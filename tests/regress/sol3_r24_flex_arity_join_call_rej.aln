@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; A different-arity join of an effect-polymorphic reference keeps only its flexible effect (`fn-eff`, parameter types
+;; lost), so a call through it charges every effect its arguments' function values carry: an !io callback is rejected
+;; inside a pure function.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def dummy0 () -> i64 0)
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (let ((g (if t twice dummy0)))
+    (g (at fs 0) 41)))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))

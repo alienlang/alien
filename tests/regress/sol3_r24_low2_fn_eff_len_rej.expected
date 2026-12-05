@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in bad: argument to len expected a sized value, got (fn ... !io)

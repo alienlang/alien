@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-4 R31 LOW-1 positive parity: nested map-of-vec, map-of-map-of-vec, and typed alist assoc of !io fns run in !io code.
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def run-mv ((m (map sym (vec (fn (i64) i64 !io))))) -> i64 !io
+  (let ((v (map-get m 'k)))
+    (if (null v) 0 (funcall (at v 0) 41))))
+(def run-mmv ((m (map sym (map sym (vec (fn (i64) i64 !io)))))) -> i64 !io
+  (let ((m2 (get m 'a)))
+    (if (null m2) 0
+      (let ((v (get m2 'b)))
+        (if (null v) 0 (funcall (at v 0) 41))))))
+(def run-al ((l (list (pair sym (fn (i64) i64 !io))))) -> i64 !io
+  (let ((f (cdr (assoc 'k l))))
+    (if (null f) 0 (funcall f 41))))
+(def main () -> (list i64) !io
+  (let* ((mv (map-put (make-map) 'k (vec io-inc)))
+         (mmv (map-put (make-map) 'a (map-put (make-map) 'b (vec io-inc))))
+         (al (list (cons 'k io-inc))))
+    (list (run-mv mv) (run-mmv mmv) (run-al al))))

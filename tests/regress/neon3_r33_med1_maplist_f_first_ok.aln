@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-4 R31 MED-1: generic list map (function argument first) with 3rd-order effect-poly ho-p3p.
+(def (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+(def (ho-p3p !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> i64
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def pure-taker ((cb (fn (i64) i64 ()))) -> i64 (cb 41))
+(def main () -> (list i64) (map-list ho-p3p (list pure-taker pure-taker)))

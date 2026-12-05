@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-4 R31 LOW-2: type printer distinguishes pure () from unconstrained nil so diagnostics never look self-contradictory.
+(def take-pure-vec ((xs (vec (fn (i64) i64 ())))) -> i64 (funcall (at xs 0) 41))
+(def bad ((ys (vec (fn (i64) i64)))) -> i64 (take-pure-vec ys))
+(def main () -> i64 (if nil (bad (vec)) 42))

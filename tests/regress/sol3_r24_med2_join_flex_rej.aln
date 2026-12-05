@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-3 R28 MED-2: the same different-arity `fn-eff` join passed through a let-bound (flexible) reference of the
+;; effect-polymorphic function is charged `!io` inside a pure function.
+(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def dummy0 () -> i64 0)
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (let ((ap apply-e)
+        (g (if t (at fs 0) dummy0)))
+    (ap g 41)))
+(def main () -> i64 (if nil (pure-bad (vec)) 42))

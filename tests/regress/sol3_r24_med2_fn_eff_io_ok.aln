@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R28 MED-2 parity: an `!io` function passing `fn-eff` values (a typed map lookup and a different-arity join)
+;; to an effect-polymorphic function, directly and through a let-bound reference, still compiles and runs.
+(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def dummy0 () -> i64 0)
+(def run ((m (map str (fn (i64) i64 !io))) (fs (vec (fn (i64) i64 !io)))) -> (list i64) !io
+  (let ((ap apply-e)
+        (g (map-get m "k"))
+        (h (if t (at fs 0) dummy0)))
+    (list (apply-e g 41) (ap g 40) (apply-e h 39) (ap h 38))))
+(def main () -> (list i64) !io (run (put (map) "k" io-inc) (vec io-inc)))

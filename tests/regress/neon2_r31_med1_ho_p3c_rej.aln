@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-2 R46 MED-1 soundness: 3rd-order `ho-p3c` returning `taker` must reject unsound widening from a pure-only
+;; `taker` parameter to an `!io`-accepting `taker` return type.
+(def (ho-p3c !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> (fn ((fn (i64) i64 !e)) i64)
+  taker)
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def use-p3c ((h (fn ((fn ((fn (i64) i64 ())) i64)) (fn ((fn (i64) i64 !io)) i64)))) -> i64
+  (funcall (h (lambda ((cb (fn (i64) i64 ()))) -> i64 (cb 41))) io-inc))
+(def main () -> i64 (use-p3c ho-p3c))

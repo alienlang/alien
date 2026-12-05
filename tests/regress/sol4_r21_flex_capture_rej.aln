@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; The flexible variable of a referenced effect-polymorphic function never stands for the caller's own effect variable
+;; of the same name: binding it to the caller's rigid !e at a call still requires !e on the caller.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def (foo !e) ((hs (vec (fn (i64) i64 !e)))) -> i64
+  (let ((g twice))
+    (g (at hs 0) 40)))
+(def main () -> i64 (if nil (foo (vec)) 42))

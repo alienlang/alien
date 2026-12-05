@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-4 R31 LOW-1: map-get on (map sym (vec (fn (i64) i64 !io))) preserves effect checking in pure functions.
+(def pure-bad ((m (map sym (vec (fn (i64) i64 !io))))) -> i64
+  (let ((v (map-get m (quote k))))
+    (if (null v) 0 (funcall (at v 0) 41))))
+(def main () -> i64 (if nil (pure-bad (map)) 42))

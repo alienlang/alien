@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-4 R31 MED-1 soundness: pmap-vec with ho-p3b-eff over !io takers must be rejected in a pure function.
+(def (ho-p3b-eff !e) ((taker (fn ((fn (i64) i64 !e)) i64 !e))) -> i64 !e
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def pure-bad ((ts (vec (fn ((fn (i64) i64 !io)) i64 !io)))) -> (vec i64)
+  (pmap-vec ho-p3b-eff ts))
+(def main () -> i64 (if nil (vec-len (pure-bad (vec))) 42))

@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-4 R31 MED-2 positive parity: returning twice or joined fn-eff through pair-up and calling with a pure callback works.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def (thrice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f (f x))))
+(def dummy0 () -> i64 0)
+(def inc ((x i64)) -> i64 (+ x 1))
+(def (pair-up a b) ((x a) (y b)) -> (fn (b) a) (lambda ((z b)) -> a x))
+(def main () -> (list i64)
+  (let* ((mk1 (pair-up twice thrice))
+         (h1 (mk1 thrice))
+         (g (if t twice dummy0))
+         (mk2 (pair-up g thrice))
+         (h2 (mk2 thrice)))
+    (list (h1 inc 40) (h2 inc 40))))

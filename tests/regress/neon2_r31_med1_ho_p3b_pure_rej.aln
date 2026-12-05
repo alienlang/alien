@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-2 R46 MED-1 soundness: 3rd-order `ho-p3b` whose `!e` binds to `!io` from a nested parameter slot must not
+;; fit an expected pure `()` return effect.
+(def (ho-p3b !e) ((taker (fn ((fn (i64) i64 !e)) i64 !e))) -> i64 !e
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def get-p3b-bad () -> (fn ((fn ((fn (i64) i64 !io)) i64 !io)) i64 ()) ho-p3b)
+(def main () -> i64 (funcall (get-p3b-bad) (lambda ((cb (fn (i64) i64 !io))) -> i64 (cb 41))))

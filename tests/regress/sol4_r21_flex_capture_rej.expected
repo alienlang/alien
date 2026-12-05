@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in foo: calling g requires effect !e not declared on foo

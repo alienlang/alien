@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-4 R31 MED-1 soundness: pmap-vec with effect-polymorphic call-cb over !io callbacks must be rejected in pure code.
+(def (call-cb !e) ((f (fn (i64) i64 !e))) -> i64 !e (f 41))
+(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> (vec i64)
+  (pmap-vec call-cb fs))
+(def main () -> i64 (if nil (vec-len (pure-bad (vec))) 42))

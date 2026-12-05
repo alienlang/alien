@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in bad: argument to take-pure-vec expected (vec (fn (i64) i64 ())), got (vec (fn (i64) i64))

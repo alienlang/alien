@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-2 R46 LOW-1: `xa-gtyp-eff-fn-lookup-type` unwraps nullable `(? (fn ... !io))`, so calling a value looked up
+;; from `(map sym (? (fn (i64) i64 !io)))` inside a pure function is rejected.
+(def pure-bad ((m (map sym (? (fn (i64) i64 !io))))) -> i64
+  (let ((v (map-get m 'k)))
+    (if (null v) 0 (v 41))))
+(def main () -> i64 (if nil (pure-bad (map)) 42))

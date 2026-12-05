@@ -2434,7 +2434,7 @@
                ((fx= hst 10)
                 (xal-scan-loop s ni n depth nil 12 hkind hname pc defuns ldefuns top-ord refs mst))
                ((xal-scan-in-hdr-p hst)
-                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (or (fx= hst 14) (fx= hst 17)) (at mst 10) 0) mst defuns ldefuns top-ord)
+                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst 7) (if (fx= hst 17) (at mst 10) 0) mst defuns ldefuns top-ord)
                   (xal-scan-loop s ni n depth nil 0 0 "" 0 d2 ld2 to2 refs nmst)))
                (t
                 (let* ((nmst0 (if (or (fx= hst 8) (fx= hst 7))
@@ -2474,7 +2474,7 @@
                ((fx= depth bdepth)
                 (xal-scan-loop s ni n depth (or (fx= c 39) (fx= c 96)) 0 0 "" 0 defuns ldefuns top-ord nrefs mst-s))
                ((xal-scan-in-hdr-p hst)
-                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-s 7) (if (or (fx= hst 14) (fx= hst 17)) (at mst-s 10) 0) mst-s defuns ldefuns top-ord)
+                (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-s 7) (if (fx= hst 17) (at mst-s 10) 0) mst-s defuns ldefuns top-ord)
                   (xal-scan-loop s ni n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))
                (t
                 (let* ((nmst0 (if (or (fx= hst 8) (fx= hst 7))
@@ -2702,8 +2702,11 @@
                       (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) 0 mst-tr defuns ldefuns top-ord)
                         (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))))
                  ((fx= hst 14)
-                  (let ((cm (if is-sym (fxor (at mst-tr 10) (xal-cap-tok-mask tok)) (at mst-tr 10))))
-                    (xal-scan-loop s e n depth nil 14 hkind hname pc defuns ldefuns top-ord nrefs (put mst-tr 10 cm))))
+                  (if (and is-sym (fx>= (len tok) 2) (fx= (at tok 0) 33))
+                    (let ((cm (fxor (at mst-tr 10) (xal-cap-tok-mask tok))))
+                      (xal-scan-loop s e n depth nil 14 hkind hname pc defuns ldefuns top-ord nrefs (put mst-tr 10 cm)))
+                    (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) 0 mst-tr defuns ldefuns top-ord)
+                      (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst))))
                  ((fx= hst 15)
                   (if (not is-sym)
                     (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)
@@ -2773,7 +2776,7 @@
 ;;; Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
 ;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 ;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
-(def xal-sig-scanner-ver () -> str "xsg8-scan-v4")
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v5")
 
 ;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 (def xal-sig-entry-hash ((src-hash16 str)) -> str
@@ -5126,7 +5129,9 @@
       (equal a "--file-arg") (equal a "--file-arg2") (equal a "--aln-file-arg")
       (equal a "--aln-manifest") (equal a "--out") (equal a "--out-elf")
       (equal a "--out-elf-hex") (equal a "--out-elf-raw") (equal a "--jit-aln")
-      (equal a "--gc-size") (equal a "--gc-thresh") (equal a "-s") (equal a "--bench")))
+      (equal a "--gc-size") (equal a "--gc-thresh") (equal a "-s") (equal a "--bench")
+      (equal a "--repl-init") (equal a "--repl-step") (equal a "--repl-reply")
+      (equal a "--turn-sep") (equal a "--script-file")))
 
 ;; Scan compiler argv tokens after argv[0] for `--call <fn>` and rewrite `<fn>` to its direct XAO7 entrypoint.
 (def- xal-xao6-cmd-loop ((args xal-StrList) (rev-pfx xal-StrList)) -> xal-StrList
@@ -6165,7 +6170,8 @@
         ((or (fx= c 39) (fx= c 96) (fx= c 44))
          (if (and (fx>= hst 1) (fx<= hst 4))
            t
-           (xal-unit-may-have-iface-loop s (fx+ i 1) n depth 0)))
+           (let ((ni (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)) (fx+ i 2) (fx+ i 1))))
+             (xal-unit-may-have-iface-loop s ni n depth 0))))
         ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
          (if (and (fx>= hst 1) (fx<= hst 4))
            t
@@ -6277,7 +6283,8 @@
             (let ((ni (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)) (fx+ i 2) (fx+ i 1))))
               (xal-iface-hdr-loop s ni n depth bdepth mode may-if (xal-xif-push-tok acc (sub s i ni)))))
            (t
-            (xal-iface-hdr-loop s (fx+ i 1) n depth bdepth 0 may-if acc))))
+            (let ((ni (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)) (fx+ i 2) (fx+ i 1))))
+              (xal-iface-hdr-loop s ni n depth bdepth 0 may-if acc)))))
         ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
          (if (or (fx= depth bdepth) (fx= mode 1) (fx= mode 2) (fx= mode 3) (fx= mode 4) (fx= mode 5)
                  (fx= mode 6) (fx= mode 8) (fx= mode 9) (fx= mode 12) (fx= mode 13))
@@ -7169,6 +7176,8 @@
            (if (car res)
              t
              (xal-may-have-defmacro-loop s (cdr res) n t))))
+        ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
+         (xal-may-have-defmacro-loop s (fx+ i 2) n t))
         ((xal-mac-delim-p c) (xal-may-have-defmacro-loop s (fx+ i 1) n t))
         ((and prev-delim (xal-mac-match-at-p s i n)) t)
         (t (xal-may-have-defmacro-loop s (fx+ i 1) n nil))))))
@@ -7255,6 +7264,8 @@
         ((fx= c 59) (xal-unit-needs-mexp-loop s (xal-mac-skip-cmt s (fx+ i 1) n) n pmset))
         ((fx= c 34) (xal-unit-needs-mexp-loop s (xal-mac-skip-str s (fx+ i 1) n) n pmset))
         ((or (fx= c 124) (fx= c 92)) t)
+        ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
+         (xal-unit-needs-mexp-loop s (fx+ i 2) n pmset))
         ((xal-prescan-delim-p c) (xal-unit-needs-mexp-loop s (fx+ i 1) n pmset))
         (t
          (let ((e (xal-prescan-atom-end s i n)))
@@ -9109,15 +9120,23 @@
   (let* ((s-str (xal-scan-sigs "(def f () -> \"i64\" !io (print 1))\n"))
          (s-sb1 (xal-scan-sigs "(def f (!io) !io)\n"))
          (s-sb2 (xal-scan-sigs "(def f () (!io))\n"))
+         (s-noncap1 (xal-scan-sigs "(def f () (!io 1) 42)\n"))
+         (s-noncap2 (xal-scan-sigs "(def f () (!io \"hi\") 42)\n"))
+         (s-noncap3 (xal-scan-sigs "(def f () (!io 'x) 42)\n"))
          (cm-str (at s-str 9))
          (cm-sb1 (at s-sb1 9))
          (cm-sb2 (at s-sb2 9))
+         (cm-nc1 (at s-noncap1 9))
+         (cm-nc2 (at s-noncap2 9))
+         (cm-nc3 (at s-noncap3 9))
          (mv-src "(def get-p () (values 1 2))\n")
+         (spl-iface-src "(def d (|\"|) `(1 ,@|\"|))\n(def add1 ((x i64)) -> i64 (+ x 1))\n")
          (base-opts (xal-default-cli-opts))
          (x6-after (xal-xao6-cmd (list "comp" "--call" "xa-compile-xao-air-x64" "--strict-types" "--arg" "u0")))
          (x6-notc (xal-xao6-cmd (list "comp" "--call" "xa-compile-xao-a64" "--no-typecheck" "--arg" "u0")))
          (x6-before (xal-xao6-cmd (list "comp" "--strict-types" "--call" "xa-compile-xao-air-x64" "--arg" "u0")))
          (x6-val-skip (xal-xao6-cmd (list "comp" "--arg" "--call" "xa-compile-xao-air-x64")))
+         (x6-repl-skip (xal-xao6-cmd (list "comp" "--repl-init" "--call" "xa-compile-xao-air-x64")))
          (cchk-ok (put (map) "noisy" 65537))
          (cchk-hi (put (map) "noisy" 131073))
          (cchk-hi-clo (put (map) "noisy" 196609))
@@ -9146,8 +9165,12 @@
                    "Self-test failed: XSG8 missed !io after string literal return type")
                   ((or (has cm-sb1 "f") (has cm-sb2 "f"))
                    "Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause")
+                  ((or (has cm-nc1 "f") (has cm-nc2 "f") (has cm-nc3 "f"))
+                   "Self-test failed: XSG8 misparsed non-cap (!io 1/\"hi\"/'x) call as capability clause")
                   ((or (not (xal-unit-may-have-iface-p mv-src)) (not mmv) (not (equal kmv "mv1")))
                    "Self-test failed: untyped (values ...) must trigger XIF1 extraction")
+                  ((not (xal-unit-may-have-iface-p spl-iface-src))
+                   "Self-test failed: xal-unit-may-have-iface-p missed typed def after ,@|\"|")
                   ((not (null (xal-check-one-cap 'clo "noisy" 0 nil cchk-ok cexp-io)))
                    "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass")
                   ((or (not (equal (xal-check-one-cap 'clo "noisy" 0 nil cchk-hi cexp-io) want-bad))
@@ -9169,7 +9192,8 @@
                   ((or (not (equal x6-after (list "comp" "--call" "xa-compile-xao7-air-x64" "--strict-types" "--arg" "u0")))
                        (not (equal x6-notc (list "comp" "--call" "xa-compile-xao7-a64" "--no-typecheck" "--arg" "u0")))
                        (not (equal x6-before (list "comp" "--strict-types" "--call" "xa-compile-xao7-air-x64" "--arg" "u0")))
-                       (not (null x6-val-skip)))
+                       (not (null x6-val-skip))
+                       (not (null x6-repl-skip)))
                    "Self-test failed: xal-xao6-cmd did not preserve XAO7 fast path with tc flags")
                   ((or e1 (not (equal (at op1 9) "strict"))
                        e3 (not (equal (at op3 9) "notc")))
@@ -9462,6 +9486,10 @@
                                                 "Self-test failed: defmacro detector broke on quote inside |...|")
                                                ((not (xal-may-have-defmacro-p "|a;b|(defmacro foo (x) x)"))
                                                 "Self-test failed: defmacro detector broke on semicolon inside |...|")
+                                               ((not (xal-may-have-defmacro-p "(def d (|\"|) `(1 ,@|\"|))\n(defmacro foo (x) x)"))
+                                                "Self-test failed: defmacro detector broke on ,@|\"|")
+                                               ((not (xal-may-have-defmacro-p "(def d (|;|) `(1 ,@|;|)) (defmacro foo (x) x)"))
+                                                "Self-test failed: defmacro detector broke on ,@|;|")
                                                ((xal-may-have-defmacro-p "(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")
                                                 "Self-test failed: defmacro detector false positive on |...|")
                                                (t (xal-st-dollar-u-checks))))))))))))))))))))))))))
@@ -11242,6 +11270,18 @@
     (xal-st-xif-build comp "cross-unit macro with escaped head"
       (list "(|def\\macro| inc1 (x) `(+ ,x 1))" "(def main () (inc1 41))")
       "42" nil)
+    (xal-st-xif-build comp "cross-unit macro after unquote-spliced bar-quote"
+      (list "(def dummy (|\"|) `(1 ,@|\"|))\n(defmacro inc1 (x) `(+ ,x 1))" "(def main () -> i64 (inc1 41))")
+      "42" nil)
+    (xal-st-xif-build comp "cross-unit macro after unquote-spliced bar-semi"
+      (list "(def dummy (|;|) `(1 ,@|;|)) (defmacro inc1 (x) `(+ ,x 1))" "(def main () -> i64 (inc1 41))")
+      "42" nil)
+    (xal-st-xif-build comp "untyped multi-branch values/scalar stays dynamic across units"
+      (list "(def f (b) (if b (values 1 2) 99))" "(def main () -> i64 (f nil))")
+      "99" nil)
+    (xal-st-xif-build comp "untyped multi-branch 2-vs-3 values stays dynamic across units"
+      (list "(def f (b) (if b (values 1 2) (values 3 4 5)))" "(def main () (bind (x y z) (f nil) (+ x (+ y z))))")
+      "12" nil)
     (xal-st-xif-build comp "module field and macro prelude"
       (list "(type Real f64)"
         "(module gm (export Wrap make-wrap wrap-x) (struct Wrap (x Real)))"

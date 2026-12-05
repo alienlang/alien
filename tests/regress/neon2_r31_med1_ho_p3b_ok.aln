@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-2 R46 MED-1: valid 3rd-order `!io` effect-polymorphic functions (`ho-p3b` passed directly and instantiated
+;; to both pure `()` and `!io` return signatures) compile and run cleanly.
+(def (ho-p3b !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> i64
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def use-p3b ((h (fn ((fn ((fn (i64) i64 !io)) i64)) i64))) -> i64 !io
+  (h (lambda ((cb (fn (i64) i64 !io))) -> i64 (cb 41))))
+(def (ho-p3b-eff !e) ((taker (fn ((fn (i64) i64 !e)) i64 !e))) -> i64 !e
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def get-p3b-pure () -> (fn ((fn ((fn (i64) i64 ())) i64 ())) i64 ()) ho-p3b-eff)
+(def get-p3b-io () -> (fn ((fn ((fn (i64) i64 !io)) i64 !io)) i64 !io) ho-p3b-eff)
+(def main () -> (list i64) !io
+  (list (use-p3b ho-p3b)
+        (funcall (get-p3b-pure) (lambda ((cb (fn (i64) i64 ()))) -> i64 (cb 41)))
+        (funcall (get-p3b-io) (lambda ((cb (fn (i64) i64 !io))) -> i64 (cb 41)))))

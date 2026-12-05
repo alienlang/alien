@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-4 R31 MED-1: compose, fmap, sum-by, pmap-vec with ho-p3b-eff, and apply1 with ho-p3c all compile and run.
+(data (Opt a) (None) (Some (val a)))
+(def (fmap a b) ((f (fn (a) b)) (o (Opt a))) -> (Opt b)
+  (match o ((None) (None)) ((Some v) (Some (f v)))))
+(def (compose a b c) ((f (fn (b) c)) (g (fn (a) b))) -> (fn (a) c)
+  (lambda ((x a)) -> c (f (g x))))
+(def (sum-by a) ((f (fn (a) i64)) (xs (list a)) (acc i64)) -> i64
+  (if (null xs) acc (sum-by f (cdr xs) (+ acc (f (car xs))))))
+(def (apply1 a b) ((f (fn (a) b)) (x a)) -> b (f x))
+(def (ho-p3p !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> i64
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def (ho-p3b-eff !e) ((taker (fn ((fn (i64) i64 !e)) i64 !e))) -> i64 !e
+  (taker (lambda ((x i64)) -> i64 (+ x 1))))
+(def (ho-p3c !e) ((taker (fn ((fn (i64) i64 !e)) i64))) -> (fn ((fn (i64) i64 !e)) i64)
+  taker)
+(def pure-taker ((cb (fn (i64) i64 ()))) -> i64 (cb 41))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def main () -> (list i64)
+  (let* ((r1 (match (fmap ho-p3p (Some pure-taker)) ((None) 0) ((Some v) v)))
+         (r2 (funcall (compose inc ho-p3p) pure-taker))
+         (r3 (sum-by ho-p3p (list pure-taker pure-taker) 0))
+         (r4 (vec-ref (pmap-vec ho-p3b-eff (vec pure-taker pure-taker)) 0))
+         (r5 (funcall (apply1 ho-p3c pure-taker) inc)))
+    (list r1 r2 r3 r4 r5)))

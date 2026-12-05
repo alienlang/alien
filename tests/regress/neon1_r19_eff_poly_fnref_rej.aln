@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; First-class reference to an effect-polymorphic function must preserve its effect variable and reject !io in a pure caller.
+(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def bad-poly ((fs (vec (fn (i64) i64 !io)))) -> i64
+  (let ((g apply-e))
+    (g (at fs 0) 41)))
+(def main () -> i64 (if nil (bad-poly (vec)) 42))

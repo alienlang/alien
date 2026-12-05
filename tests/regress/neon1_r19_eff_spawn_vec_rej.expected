@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in act-bad: calling spawn requires effect !io not declared on act-bad

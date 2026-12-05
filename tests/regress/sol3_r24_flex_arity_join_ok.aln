@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A different-arity join of an effect-polymorphic reference stays callable directly, by `funcall`, and by `apply`:
+;; with pure callbacks inside a pure function, and with !io callbacks inside an !io function.
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def dummy0 () -> i64 0)
+(def inc ((x i64)) -> i64 (+ x 1))
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def pure-ok ((fs (vec (fn (i64) i64 ())))) -> i64
+  (let ((g (if t twice dummy0)))
+    (+ (g (at fs 0) 40) (funcall g (at fs 0) 40) (apply g (list (at fs 0) 40)))))
+(def io-ok ((fs (vec (fn (i64) i64 !io)))) -> i64 !io
+  (let ((g (if t twice dummy0)))
+    (+ (g (at fs 0) 40) (funcall g (at fs 0) 40) (apply g (list (at fs 0) 40)))))
+(def main () -> (list i64) !io (list (pure-ok (vec inc)) (io-ok (vec io-inc))))

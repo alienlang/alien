@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R28 LOW-1 parity: closed-union arguments with pure or `!io` function members still compile through `apply`
+;; and inline lambdas when the caller declares the effect they carry.
+(def (uapply !e) ((us (vec (or (fn (i64) i64 !e) i64)))) -> i64 !e
+  (let ((u (at us 0))) (if (functionp u) (u 41) u)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def io-inc ((x i64)) -> i64 !io (+ x 1))
+(def pure-ok ((us (vec (or (fn (i64) i64 ()) i64)))) -> i64
+  (+ (apply uapply (list us)) (funcall (lambda (x) (if (functionp x) (x 41) x)) (at us 0))))
+(def io-ok ((us (vec (or (fn (i64) i64 !io) i64)))) -> i64 !io
+  (+ (apply uapply (list us)) (funcall (lambda (x) (if (functionp x) (x 41) x)) (at us 0))))
+(def main () -> (list i64) !io (list (pure-ok (vec inc)) (pure-ok (vec 7)) (io-ok (vec io-inc))))

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R24 MED-1: `apply` of an effect-polymorphic function inside a pure function binds its effect variable from
+;; the argument list (pure `inc`) or treats an untyped list like untyped `funcall` arguments, never demanding !dyn.
+(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def (twice !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f (f x)))
+(def inc ((x i64)) -> i64 (+ x 1))
+(def pure-apply () -> i64 (apply apply-e (list inc 41)))
+(def pure-apply-pos () -> i64 (apply apply-e inc (list 41)))
+(def pure-apply-list ((xs list)) -> i64 (apply apply-e xs))
+(def pure-apply-twice () -> i64 (apply twice (list inc 40)))
+(def main () -> (list i64)
+  (list (pure-apply) (pure-apply-pos) (pure-apply-list (list inc 41)) (pure-apply-twice)))

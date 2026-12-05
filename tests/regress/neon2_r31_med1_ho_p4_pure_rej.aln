@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; rev-2 R46 MED-1 soundness: 4th-order `ho-p4` whose `!e` binds to `!io` at depth 3 must not fit a pure `()`
+;; expected outer effect.
+(def (ho-p4 !e) ((meta (fn ((fn ((fn (i64) i64 !e)) i64)) i64))) -> i64 !e
+  (meta (lambda ((cb (fn (i64) i64 !e))) -> i64 (cb 41))))
+(def get-p4-bad () -> (fn ((fn ((fn ((fn (i64) i64 !io)) i64)) i64)) i64 ()) ho-p4)
+(def main () -> i64
+  (funcall (get-p4-bad)
+    (lambda ((taker (fn ((fn (i64) i64 !io)) i64))) -> i64
+      (taker (lambda ((x i64)) -> i64 (+ x 1))))))
