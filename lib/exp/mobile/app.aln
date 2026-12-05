@@ -205,23 +205,28 @@
   ;; Collect updated ListRtStates from laid-out MountedNode subtree.
   (def- collect-list-rt-from-node ((mn rec/MountedNode) (prev (list ListRtState))
                                    (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
-    (let ((acc1 (match (rec/mountednode-list-window mn)
-                  ((res/None) acc)
-                  ((res/Some lw)
-                   (let* ((lid (lay/listwindowinfo-list-id lw))
-                          (old (get-list-rt prev lid))
-                          (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
-                          (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old)))))
-                          (sseq (if reset-sseq 0 (listrtstate-last-sample-seq old)))
-                          (nst (make-listrtstate lid
-                                                 (lay/listwindowinfo-restore-scroll-y-q4 lw)
-                                                 0
-                                                 (lay/listwindowinfo-max-scroll lw)
-                                                 (lay/listwindowinfo-jump-seq lw)
-                                                 new-gen
-                                                 sseq)))
-                     (put-list-rt acc nst))))))
-      (collect-list-rt-from-list (rec/mountednode-children mn) prev is-reset acc1)))
+    (let ((acc1 (if (= (rec/mountednode-kind mn) (p/AM-VIEW-LAZY-LIST))
+                  (match (rec/mountednode-list-window mn)
+                    ((res/None) acc)
+                    ((res/Some lw)
+                     (let* ((lid (lay/listwindowinfo-list-id lw))
+                            (old (get-list-rt prev lid))
+                            (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
+                            (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old)))))
+                            (sseq (if reset-sseq 0 (listrtstate-last-sample-seq old)))
+                            (nst (make-listrtstate lid
+                                                   (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                                                   0
+                                                   (lay/listwindowinfo-max-scroll lw)
+                                                   (lay/listwindowinfo-jump-seq lw)
+                                                   new-gen
+                                                   sseq)))
+                       (put-list-rt acc nst))))
+                  acc))
+          (kids (rec/mountednode-children mn)))
+      (if (null kids)
+        acc1
+        (collect-list-rt-from-list kids prev is-reset acc1))))
 
   ;; Collect updated ListRtStates across child list.
   (def- collect-list-rt-from-list ((cs (list rec/MountedNode)) (prev (list ListRtState))
@@ -240,30 +245,66 @@
                                  (collect-list-rt-from-node (rec/mountedpresententry-root (car ps))
                                                             prev is-reset acc))))
 
-  ;; Collect updated ScrollViewStates from MountedNode subtree.
-  (def- collect-sv-from-node ((mn rec/MountedNode) (acc (list lay/ScrollViewState))) -> (list lay/ScrollViewState)
-    (let ((acc1 (match (rec/mountednode-scroll-info mn)
-                  ((res/None) acc)
-                  ((res/Some si)
-                   (put-scroll-sv acc (lay/make-scrollviewstate
-                                        (rec/mountednode-key mn)
-                                        (lay/scrollviewinfo-restore-scroll-y-q4 si)
-                                        (lay/scrollviewinfo-jump-seq si)))))))
-      (collect-sv-from-list (rec/mountednode-children mn) acc1)))
+  ;; Collect list and scroll states in one preorder traversal for each root.
+  (def- collect-scroll-and-list-node ((mn rec/MountedNode) (prev (list ListRtState))
+                                      (is-reset bool)
+                                      (acc (pair (list ListRtState) (list lay/ScrollViewState))))
+    -> (pair (list ListRtState) (list lay/ScrollViewState))
+    (let* ((k (rec/mountednode-kind mn))
+           (acc1 (cond
+                   ((= k (p/AM-VIEW-LAZY-LIST))
+                    (match (rec/mountednode-list-window mn)
+                      ((res/None) acc)
+                      ((res/Some lw)
+                       (let* ((lid (lay/listwindowinfo-list-id lw))
+                              (old (get-list-rt prev lid))
+                              (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
+                              (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old)))))
+                              (sseq (if reset-sseq 0 (listrtstate-last-sample-seq old)))
+                              (nst (make-listrtstate lid
+                                                     (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                                                     0
+                                                     (lay/listwindowinfo-max-scroll lw)
+                                                     (lay/listwindowinfo-jump-seq lw)
+                                                     new-gen
+                                                     sseq)))
+                         (cons (put-list-rt (car acc) nst) (cdr acc))))))
+                   ((= k (p/AM-VIEW-SCROLL-VIEW))
+                    (match (rec/mountednode-scroll-info mn)
+                      ((res/None) acc)
+                      ((res/Some si)
+                       (cons (car acc)
+                             (put-scroll-sv (cdr acc)
+                                            (lay/make-scrollviewstate
+                                              (rec/mountednode-key mn)
+                                              (lay/scrollviewinfo-restore-scroll-y-q4 si)
+                                              (lay/scrollviewinfo-jump-seq si)))))))
+                   (t acc)))
+           (kids (rec/mountednode-children mn)))
+      (if (null kids)
+        acc1
+        (collect-scroll-and-list-children kids prev is-reset acc1))))
 
-  ;; Collect updated ScrollViewStates across child list.
-  (def- collect-sv-from-list ((cs (list rec/MountedNode)) (acc (list lay/ScrollViewState))) -> (list lay/ScrollViewState)
+  ;; Collect updated ListRtStates and ScrollViewStates across child list.
+  (def- collect-scroll-and-list-children ((cs (list rec/MountedNode)) (prev (list ListRtState))
+                                          (is-reset bool)
+                                          (acc (pair (list ListRtState) (list lay/ScrollViewState))))
+    -> (pair (list ListRtState) (list lay/ScrollViewState))
     (if (null cs)
       acc
-      (collect-sv-from-list (cdr cs) (collect-sv-from-node (car cs) acc))))
+      (collect-scroll-and-list-children (cdr cs) prev is-reset
+                                        (collect-scroll-and-list-node (car cs) prev is-reset acc))))
 
-  ;; Collect updated ScrollViewStates from presentation stack.
-  (def- collect-sv-from-pres ((ps (list rec/MountedPresentEntry))
-                              (acc (list lay/ScrollViewState))) -> (list lay/ScrollViewState)
+  ;; Collect updated ListRtStates and ScrollViewStates from presentation stack entries.
+  (def- collect-scroll-and-list-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
+                                      (is-reset bool)
+                                      (acc (pair (list ListRtState) (list lay/ScrollViewState))))
+    -> (pair (list ListRtState) (list lay/ScrollViewState))
     (if (null ps)
       acc
-      (collect-sv-from-pres (cdr ps)
-                            (collect-sv-from-node (rec/mountedpresententry-root (car ps)) acc))))
+      (collect-scroll-and-list-pres (cdr ps) prev is-reset
+                                    (collect-scroll-and-list-node (rec/mountedpresententry-root (car ps))
+                                                                  prev is-reset acc))))
 
   ;; Look up staged last-host-rev for node-id nid in assoc list, falling back to committed rev.
   (def- get-staged-host-rev ((revs (list (pair i64 i64))) (nid i64) (fallback i64)) -> i64
@@ -300,10 +341,11 @@
       (t (async-member? k id (cdr xs)))))
 
   ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover).
+  ;; Prepend each receipt to the reverse accumulator instead of copying prior receipts.
   (def- register-effects ((effs (list ui/Effect)) (pend (list (pair i64 i64)))
                           (next-id i64) (acc (list cod/AmefRecord))) -> (res/Result (tuple (list (pair i64 i64)) i64 (list cod/AmefRecord)) i64)
     (if (null effs)
-      (res/Ok (vec pend next-id (reverse acc)))
+      (res/Ok (vec pend next-id acc))
       (let* ((ef (car effs))
              (k (ui/effect-kind ef))
              (async-evk (if (= k (p/AM-EFF-TIMER)) (p/AM-EV-TIMER) (p/AM-EV-EFFECT-RESULT)))
@@ -320,7 +362,8 @@
   ;; Event batch processing accumulator
   ;; ---------------------------------------------------------------------------
 
-  ;; Internal staged accumulator threaded while processing an AMEV event batch.
+  ;; Stage one AMEV batch; accumulate receipts and emitted effects in reverse
+  ;; so processing each event does not copy the receipts already collected.
   (struct (BatchAcc s)
     (state s)
     (state-changed bool)
@@ -346,7 +389,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
          (match (register-effects (cdr pr) (batchacc-pending-async acc)
-                                  (batchacc-next-async-id acc) nil)
+                                  (batchacc-next-async-id acc) (batchacc-emitted-effects acc))
            ((res/Err e) (res/Err e))
            ((res/Ok etup)
             (res/Ok (make-batchacc (car pr) t
@@ -356,7 +399,7 @@
                                    (batchacc-host-revs acc) (batchacc-text-edits acc)
                                    (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
                                    (at etup 0) (batchacc-consumed-async acc)
-                                   (at etup 1) (append (batchacc-emitted-effects acc) (at etup 2))))))))))
+                                   (at etup 1) (at etup 2)))))))))
 
   ;; Process one AMEV event record against committed snapshot and BatchAcc.
   (def- (process-one-event s) ((rt (AppRuntime s)) (ev cod/AmevRecord)
@@ -401,7 +444,7 @@
                       (res/None))
                ((res/None) (res/Ok acc))
                ((res/Some pend1)
-                (let* ((cons1 (append (batchacc-consumed-async acc) (list (cons k id))))
+                (let* ((cons1 (cons (cons k id) (batchacc-consumed-async acc)))
                        (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
                                             (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
                                             (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
@@ -432,7 +475,7 @@
                   (let* ((fid (rec/mountednode-field-id mn))
                          (hrevs1 (put-staged-host-rev (batchacc-host-revs acc) nid rev))
                          (teds1 (cons (vec nid rev (cod/amevrecord-text ev)) (batchacc-text-edits acc)))
-                         (tacks1 (append (batchacc-text-revs-ack acc) (list (cons fid rev))))
+                         (tacks1 (cons (cons fid rev) (batchacc-text-revs-ack acc)))
                          (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
                                               (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
                                               (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
@@ -466,7 +509,7 @@
                                                       (listrtstate-committed-scroll-gen lst)
                                                       sseq))
                               (ls1 (put-list-rt (batchacc-list-states acc) nlst))
-                              (sacks1 (append (batchacc-scroll-acks acc) (list (vec lid sgen sseq))))
+                              (sacks1 (cons (vec lid sgen sseq) (batchacc-scroll-acks acc)))
                               (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
                                                    (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
                                                    (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
@@ -746,7 +789,7 @@
                                                         (batchacc-text-edits b1))
                               ((res/Err e) (res/Err e))
                               ((res/Ok rout)
-                               (let ((eff-recs (batchacc-emitted-effects b1)))
+                               (let ((eff-recs (reverse (batchacc-emitted-effects b1))))
                                  (match (if (null eff-recs)
                                           (res/Ok "")
                                           (cod/encode-amef (cod/make-amefpacket
@@ -757,15 +800,13 @@
                                     (let* ((tok (+ (appruntime-pending-token rt) 1))
                                            (nsnap (rec/reconcileoutput-snapshot rout))
                                            (used-rst (rec/reconcileoutput-used-full-reset rout))
-                                           (lrt0 (match (rec/treesnapshot-root nsnap)
-                                                   ((res/None) nil)
-                                                   ((res/Some rn) (collect-list-rt-from-node rn (batchacc-list-states b1) used-rst nil))))
-                                           (lrt1 (collect-list-rt-from-pres (rec/treesnapshot-present-stack nsnap)
-                                                                            (batchacc-list-states b1) used-rst lrt0))
-                                           (sv0 (match (rec/treesnapshot-root nsnap)
-                                                  ((res/None) nil)
-                                                  ((res/Some rn) (collect-sv-from-node rn nil))))
-                                           (sv1 (collect-sv-from-pres (rec/treesnapshot-present-stack nsnap) sv0))
+                                           (sl0 (match (rec/treesnapshot-root nsnap)
+                                                  ((res/None) (cons nil nil))
+                                                  ((res/Some rn) (collect-scroll-and-list-node rn (batchacc-list-states b1) used-rst (cons nil nil)))))
+                                           (sl1 (collect-scroll-and-list-pres (rec/treesnapshot-present-stack nsnap)
+                                                                              (batchacc-list-states b1) used-rst sl0))
+                                           (lrt1 (car sl1))
+                                           (sv1 (cdr sl1))
                                            (st (make-stagedturn ns (batchacc-state-changed b1)
                                                                 nsnap t
                                                                 (rec/treesnapshot-view-epoch nsnap)
@@ -802,9 +843,9 @@
                                                                     (batchacc-mgen b1)
                                                                     (rec/reconcileoutput-bytes rout)
                                                                     (rec/reconcileoutput-packet rout)
-                                                                    (batchacc-consumed-async b1)
-                                                                    (batchacc-text-revs-ack b1)
-                                                                    (batchacc-scroll-acks b1))))
+                                                                    (reverse (batchacc-consumed-async b1))
+                                                                    (reverse (batchacc-text-revs-ack b1))
+                                                                    (reverse (batchacc-scroll-acks b1)))))
                                       (res/Ok (cons rt1 env))))))))))))))))))))))))
 
   ;; Commit staged turn atomically in O(1), publishing state, snapshot, epochs, and effects.

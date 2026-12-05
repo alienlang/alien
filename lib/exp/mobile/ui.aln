@@ -265,101 +265,124 @@
 
   ;; Return a copy of Style s with explicit width and height in q4 (-1 for auto).
   (def style-with-size ((s Style) (w-q4 i64) (h-q4 i64)) -> Style
-    (make-Style w-q4 h-q4
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) (Style-justify-content s) (Style-align-self s)))
+    (if (and (= (Style-w-q4 s) w-q4) (= (Style-h-q4 s) h-q4))
+      s
+      (make-Style w-q4 h-q4
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated minimum width and height in q4.
   (def style-with-min ((s Style) (min-w-q4 i64) (min-h-q4 i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                min-w-q4 min-h-q4
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) (Style-justify-content s) (Style-align-self s)))
+    (if (and (= (Style-min-w-q4 s) min-w-q4) (= (Style-min-h-q4 s) min-h-q4))
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  min-w-q4 min-h-q4
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated maximum width and height in q4.
   (def style-with-max ((s Style) (max-w-q4 i64) (max-h-q4 i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                max-w-q4 max-h-q4
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) (Style-justify-content s) (Style-align-self s)))
+    (if (and (= (Style-max-w-q4 s) max-w-q4) (= (Style-max-h-q4 s) max-h-q4))
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  max-w-q4 max-h-q4
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated flex grow, shrink, and basis (-1 for auto).
   (def style-with-flex ((s Style) (grow i64) (shrink i64) (basis-q4 i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                grow shrink basis-q4
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) (Style-justify-content s) (Style-align-self s)))
+    (if (and (= (Style-flex-grow s) grow)
+             (= (Style-flex-shrink s) shrink)
+             (= (Style-flex-basis-q4 s) basis-q4))
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  grow shrink basis-q4
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated top, right, bottom, and left padding in q4.
   (def style-with-pad ((s Style) (top i64) (right i64) (bot i64) (left i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                top right bot left
-                (Style-align-items s) (Style-justify-content s) (Style-align-self s)))
+    (if (and (= (Style-pad-top-q4 s) top)
+             (= (Style-pad-right-q4 s) right)
+             (= (Style-pad-bot-q4 s) bot)
+             (= (Style-pad-left-q4 s) left))
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  top right bot left
+                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated inter-child gap in q4.
   (def style-with-gap ((s Style) (gap-q4 i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                gap-q4
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) (Style-justify-content s) (Style-align-self s)))
+    (if (= (Style-gap-q4 s) gap-q4)
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  gap-q4
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated cross-axis align-items mode.
   (def style-with-align ((s Style) (align-items i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                align-items (Style-justify-content s) (Style-align-self s)))
+    (if (= (Style-align-items s) align-items)
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  align-items (Style-justify-content s) (Style-align-self s))))
 
   ;; Return a copy of Style s with updated main-axis justify-content mode.
   (def style-with-justify ((s Style) (justify i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) justify (Style-align-self s)))
+    (if (= (Style-justify-content s) justify)
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) justify (Style-align-self s))))
 
   ;; Return a copy of Style s with updated align-self override (-1 inherits parent).
   (def style-with-align-self ((s Style) (align-self i64)) -> Style
-    (make-Style (Style-w-q4 s) (Style-h-q4 s)
-                (Style-min-w-q4 s) (Style-min-h-q4 s)
-                (Style-max-w-q4 s) (Style-max-h-q4 s)
-                (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
-                (Style-gap-q4 s)
-                (Style-pad-top-q4 s) (Style-pad-right-q4 s)
-                (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
-                (Style-align-items s) (Style-justify-content s) align-self))
+    (if (= (Style-align-self s) align-self)
+      s
+      (make-Style (Style-w-q4 s) (Style-h-q4 s)
+                  (Style-min-w-q4 s) (Style-min-h-q4 s)
+                  (Style-max-w-q4 s) (Style-max-h-q4 s)
+                  (Style-flex-grow s) (Style-flex-shrink s) (Style-flex-basis-q4 s)
+                  (Style-gap-q4 s)
+                  (Style-pad-top-q4 s) (Style-pad-right-q4 s)
+                  (Style-pad-bot-q4 s) (Style-pad-left-q4 s)
+                  (Style-align-items s) (Style-justify-content s) align-self)))
 
   ;; Construct a BOX container VNode.
   (def v-box ((key i64) (style Style) (children (list VNode))) -> VNode
