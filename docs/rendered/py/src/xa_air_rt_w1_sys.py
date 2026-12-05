@@ -10752,18 +10752,11 @@ def xa_air_rt_w1s_gc_arena_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [
-                sym("impl"),
-                [sym("apple"), [sym("ret")]],
-                [
-                    sym("portable"),
-                    [
-                        sym("let"),
-                        [[sym("sa"), sym("ptr"), [sym("alloca"), 32]]],
-                        [sym("memset"), sym("sa"), 0, 32],
-                        [sym("store"), sym("i64"), sym("sa"), 0, 1],
-                        [sym("sys-void"), sym("rt_sigaction"), 13, [sym("ptr->i64"), sym("sa")], 0, 8]
-                    ]
-                ]
+                sym("let"),
+                [[sym("sa"), sym("ptr"), [sym("alloca"), 32]]],
+                [sym("memset"), sym("sa"), 0, 32],
+                [sym("store"), sym("i64"), sym("sa"), 0, 1],
+                [sym("sys-void"), sym("rt_sigaction"), 13, [sym("ptr->i64"), sym("sa")], 0, 8]
             ]
         ],
         [
@@ -11345,7 +11338,7 @@ def xa_air_rt_w1s_os_io_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [sym("if"), [sym("=="), sym("sb"), 2], [sym("ret"), 526913]],
-            [sym("impl"), [sym("linux"), [sym("ret"), 524353]], [sym("portable"), [sym("ret"), 524865]]]
+            [sym("impl"), [sym("linux-kernel"), [sym("ret"), 524353]], [sym("portable"), [sym("ret"), 524865]]]
         ],
         [
             sym("routine"),
@@ -11357,7 +11350,7 @@ def xa_air_rt_w1s_os_io_routines():
             [
                 sym("impl"),
                 [
-                    sym("linux"),
+                    sym("linux-kernel"),
                     [
                         sym("if"),
                         [sym("!="), sym("wrc"), 0],
@@ -13599,6 +13592,14 @@ def xa_air_rt_w1s_os_io_routines():
             [sym("call-void"), "rt_w1s_chk_cap", 2],
             [sym("call-void"), "rt_w1s_str_check_no_nul", sym("path")],
             [
+                sym("impl"),
+                [
+                    sym("apple"),
+                    [sym("tailcall"), "rt_pal_dir_list", [sym("+"), [sym("-"), [sym("val->i64"), sym("path")], 2], 16]]
+                ],
+                [sym("portable")]
+            ],
+            [
                 sym("let*"),
                 [
                     [sym("oflags"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 540672, 589824]],
@@ -13734,6 +13735,131 @@ def xa_air_rt_w1s_os_io_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [sym("if"), [sym(">"), sym("fd"), 2], [sym("sys-void"), sym("close"), sym("fd")]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_exec_fail_p",
+            [[sym("rc"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("=="), sym("rc"), -2],
+                    [sym("=="), sym("rc"), -13],
+                    [sym("=="), sym("rc"), -8],
+                    [sym("=="), sym("rc"), -20],
+                    [sym("=="), sym("rc"), -40]
+                ],
+                [sym("ret"), 1]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("=="), sym("rc"), -36],
+                    [sym("=="), sym("rc"), -21],
+                    [sym("=="), sym("rc"), -7],
+                    [sym("=="), sym("rc"), -26],
+                    [sym("=="), sym("rc"), -5]
+                ],
+                [sym("ret"), 1]
+            ],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_exec_fail_text",
+            [[sym("buf"), sym("i64")], [sym("cap"), sym("i64")], [sym("cmd0"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [[sym("clen"), sym("i64"), 0], [sym("has_slash"), sym("i64"), 0], [sym("n"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("<"), sym("clen"), 4096],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("c"),
+                                sym("i64"),
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("cmd0")], sym("clen")]]
+                            ]
+                        ],
+                        [sym("if"), [sym("=="), sym("c"), 0], [sym("break")]],
+                        [sym("if"), [sym("=="), sym("c"), 47], [sym("set!"), sym("has_slash"), 1]]
+                    ],
+                    [sym("set!"), sym("clen"), [sym("+"), sym("clen"), 1]]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("pre"), sym("i64"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_sexec_pre"]], 2]],
+                        [
+                            sym("post"),
+                            sym("i64"),
+                            [
+                                sym("-"),
+                                [
+                                    sym("val->i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("has_slash"), 0],
+                                        [sym("data"), "rt_d_w1s_sexec_post2"],
+                                        [sym("data"), "rt_d_w1s_sexec_post"]
+                                    ]
+                                ],
+                                2
+                            ]
+                        ],
+                        [sym("prel"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pre")], 8]],
+                        [sym("postl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("post")], 8]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym(">"),
+                            [sym("+"), [sym("+"), sym("prel"), sym("clen")], [sym("+"), sym("postl"), 1]],
+                            sym("cap")
+                        ],
+                        [sym("ret"), 0]
+                    ],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), sym("buf")],
+                        [sym("i64->ptr"), [sym("+"), sym("pre"), 16]],
+                        sym("prel")
+                    ],
+                    [sym("set!"), sym("n"), sym("prel")],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("buf"), sym("n")]],
+                        [sym("i64->ptr"), sym("cmd0")],
+                        sym("clen")
+                    ],
+                    [sym("set!"), sym("n"), [sym("+"), sym("n"), sym("clen")]],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("buf"), sym("n")]],
+                        [sym("i64->ptr"), [sym("+"), sym("post"), 16]],
+                        sym("postl")
+                    ],
+                    [sym("set!"), sym("n"), [sym("+"), sym("n"), sym("postl")]],
+                    [
+                        sym("store"),
+                        sym("i8"),
+                        [sym("i64->ptr"), [sym("+"), sym("buf"), sym("n")]],
+                        0,
+                        [sym("trunc"), sym("i8"), 10]
+                    ],
+                    [sym("ret"), [sym("+"), sym("n"), 1]]
+                ]
+            ]
         ],
         [
             sym("routine"),
@@ -13948,6 +14074,63 @@ def xa_air_rt_w1s_os_io_routines():
                                 [sym("sext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("p3")], 4]]
                             ],
                             [sym("pid"), sym("i64"), [sym("sys"), sym("clone"), 17, 0, 0, 0, 0]]
+                        ],
+                        [
+                            sym("impl"),
+                            [
+                                sym("darwin"),
+                                [
+                                    sym("set!"),
+                                    sym("pid"),
+                                    [
+                                        sym("call"),
+                                        "rt_pal_spawn_exec_search",
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], 0],
+                                        sym("av_buf"),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0],
+                                        sym("in_rd"),
+                                        sym("out_wr"),
+                                        sym("err_wr")
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("call"), "rt_w1s_exec_fail_p", sym("pid")], 0],
+                                    [
+                                        sym("let*"),
+                                        [
+                                            [sym("mb"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4608]]],
+                                            [
+                                                sym("ml"),
+                                                sym("i64"),
+                                                [
+                                                    sym("call"),
+                                                    "rt_w1s_exec_fail_text",
+                                                    sym("mb"),
+                                                    4608,
+                                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], 0]
+                                                ]
+                                            ]
+                                        ],
+                                        [sym("sys-void"), sym("close"), sym("in_rd")],
+                                        [sym("sys-void"), sym("close"), sym("in_wr")],
+                                        [sym("sys-void"), sym("close"), sym("out_rd")],
+                                        [sym("sys-void"), sym("close"), sym("out_wr")],
+                                        [sym("sys-void"), sym("close"), sym("err_rd")],
+                                        [sym("sys-void"), sym("close"), sym("err_wr")],
+                                        [
+                                            sym("let*"),
+                                            [
+                                                [sym("err_s"), sym("val"), [sym("call"), "rt_w1s_str_from_buf", sym("mb"), sym("ml")]],
+                                                [sym("l1"), sym("val"), [sym("call"), "rt_b_cons", sym("err_s"), [None]]],
+                                                [sym("l2"), sym("val"), [sym("call"), "rt_b_cons", [sym("data"), "rt_d_empty"], sym("l1")]]
+                                            ],
+                                            [sym("ret"), [sym("call"), "rt_b_cons", [sym("fix-word"), [sym("shl"), 127, 3]], sym("l2")]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("portable")]
                         ],
                         [
                             sym("if"),
@@ -21140,6 +21323,27 @@ def xa_air_rt_w1s_proc_routines():
                                     [sym("sext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("p_out")], 4]]
                                 ],
                                 [sym("pid"), sym("i64"), [sym("sys"), sym("clone"), 17, 0, 0, 0, 0]]
+                            ],
+                            [
+                                sym("impl"),
+                                [
+                                    sym("darwin"),
+                                    [
+                                        sym("set!"),
+                                        sym("pid"),
+                                        [
+                                            sym("call"),
+                                            "rt_pal_spawn_exec_search",
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], 0],
+                                            sym("av_buf"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_envp"]], 0],
+                                            sym("in_rd"),
+                                            sym("out_wr"),
+                                            -1
+                                        ]
+                                    ]
+                                ],
+                                [sym("portable")]
                             ],
                             [
                                 sym("if"),

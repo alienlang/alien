@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 996 fns, 0 structs | 111 effectful]
+// [Alien pure view (go) | 1001 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -12775,13 +12775,15 @@ func xaAirPrepCmodTc(forms any, capsStr any, shk any, prof any, pure any, o2 any
 		tcMode,
 		preP,
 		nil,
+		nil,
 	)
 }
 
 // AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
-// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
+// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only;
+// `mt-opts` (xa-mt-opts-mk, or nil for a stock static ELF64) selects a multi-target object build.
 // !caps: (!jit !try)
-func xaAirPrepCmodCore(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any, allowStash any) any {
+func xaAirPrepCmodCore(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any, allowStash any, mtOpts any) any {
 	hd := xaAirPrepCmodHead(
 		forms,
 		capsStr,
@@ -12795,6 +12797,7 @@ func xaAirPrepCmodCore(forms any, capsStr any, shk any, prof any, pure any, o2 a
 		tcMode,
 		preP,
 		allowStash,
+		mtOpts,
 	)
 	return xaAirPrepCmodCanonTail(alAt(hd, 0), alAt(hd, 1), o2)
 }
@@ -12809,15 +12812,17 @@ func xaAirPrepCmodCanonTail(mod1c any, mres0 any, o2 any) any {
 }
 
 // Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
-// the declared-type `-O2` precheck sits between the two halves so a caller may run it later.
+// the declared-type `-O2` precheck sits between the two halves so a caller may run it later. A non-nil `mt-opts` records
+// the object target (FFI validation, target capability denials) and roots export-c / ffi-callback functions like
+// `xa-air-prep-cmod-mt`.
 // !caps: (!jit !try)
-func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any, allowStash any) any {
+func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any, allowStash any, mtOpts any) any {
 	cspec := xaParseCapsSpec(capsStr)
 	tfn := func() any { if (stringp(traceFn) && (alLen(traceFn) > 0)) { return traceFn }; return nil }()
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil)) || (!(tfn == nil))) { return []any{contracts, cspec, nil, tfn} }; return nil }()
 	strictTc := alEq(tcMode, alSym("strict"))
 	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
-	cflags := xaCflagsWithTc(cflags0, noTc, strictTc)
+	cflags := xaCflagsWithMt(xaCflagsWithTc(cflags0, noTc, strictTc), mtOpts)
 	uforms := func() any { if alTruthy(preP) { return forms }; return xaExpandUserMacrosOpts(forms, allowStash) }()
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd)
@@ -12850,11 +12855,26 @@ func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 a
 	mod1r := xaScanTopLoopPre(pforms, mod0)
 	mod1 := xaRstlLowerCmod(mod1r)
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk == nil)))
-	mod1s := xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd)
+	mod1s := xaAirShakeMod(mod1u, shk, xaAirMtStdRoots(mtOpts, mod1, stdRoots), hasUserStd)
 	_dead := xaAirCheckDroppedUserFns(mod1u, mod1s)
 	mod1c := xaCheckCapsMod(func() any { if ((shk == nil) || (xaCmodCaps(mod1s) == nil)) { return mod1s }; return xaCheckFnCapsMod(mod1s, true) }())
 	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1c), xaCmodXcmfuns(mod1c), nil) }; return nil }()
 	return []any{mod1c, mres0}
+}
+
+// Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
+// non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
+func xaAirMtStdRoots(mtOpts any, mod any, stdRoots any) any {
+	if (mtOpts == nil) {
+		return stdRoots
+	} else {
+		ffi := xaCmodFfi(mod)
+		exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
+		expRoots := xaObjExportFnNames(exps, nil)
+		cbRoots := xaObjCbFnNames(xaFfiCollectCallbacks(mod), nil)
+		entRoots := func() any { if (nth(2, mtOpts) == nil) { return []any{"xa-cli-main", "main"} }; return nil }()
+		return xaAppendFast(entRoots, xaAppendFast(cbRoots, xaAppendFast(expRoots, stdRoots)))
+	}
 }
 
 // Frontend after the `-O2` declared-type precheck (`pre-done` tells whether it ran or is deferred): `-O2` precheck and
@@ -18986,7 +19006,33 @@ func xaAirM4bParVhlChunk(task any) any {
 // M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
 // !caps: (!jit !io !try)
 func xaAirM4bStage1User(forms any, capsStr any, shk any, pure any, o2 any) any {
-	cmod0 := xaAirPrepCmodOpts(forms, capsStr, shk, nil, pure, o2, nil, nil, true)
+	return xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, nil)
+}
+
+// `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
+// !caps: (!jit !io !try)
+func xaAirM4bStage1UserMt(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any) any {
+	cmod0 := func() any {
+		if (mtOpts == nil) {
+			return xaAirPrepCmodOpts(forms, capsStr, shk, nil, pure, o2, nil, nil, true)
+		} else {
+			return xaAirPrepCmodCore(
+				forms,
+				capsStr,
+				shk,
+				nil,
+				pure,
+				o2,
+				nil,
+				nil,
+				true,
+				xaAirCliTcMode(),
+				nil,
+				nil,
+				mtOpts,
+			)
+		}
+	}()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -19118,6 +19164,7 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 		traceFn,
 		true,
 		xaAirCliTcMode(),
+		nil,
 		nil,
 		nil,
 	)
@@ -20308,7 +20355,7 @@ func xaCompileAirM4bElfEval(forms any) any {
 		}
 	}()
 	return xaCompileAirM4bCmodElf(
-		xaAirPrepCmodCore(forms, "all", true, nil, true, nil, nil, nil, true, tcMode, nil, true),
+		xaAirPrepCmodCore(forms, "all", true, nil, true, nil, nil, nil, true, tcMode, nil, true, nil),
 		nil,
 	)
 }
@@ -20849,6 +20896,39 @@ func xaObjA64EmitTramps(exps any, libPfx any, tgtDesc any, fnLblMap any, acc any
 	return xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, true, acc)
 }
 
+// Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
+// placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
+func xaObjA64HasFnP(fns any, nm any) any {
+	if (fns == nil) {
+		return nil
+	} else if alEqual(xaAirFnName(alHead(fns)), nm) {
+		return true
+	} else {
+		return xaObjA64HasFnP(alTail(fns), nm)
+	}
+}
+
+// Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
+// (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
+// never start a thread keep their runtime list and get no extra IR.
+func xaObjA64ApplePthreadSwap(appleP any, fns any) any {
+	if (alTruthy(appleP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
+		return alCons(xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalA64PthreadTrampIr())
+	} else {
+		return alCons(fns, nil)
+	}
+}
+
+// Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
+// (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
+func xaObjA64DarwinMainRoots(appleP any, libP any, roots any) any {
+	if (alTruthy(appleP) && (!alTruthy(libP))) {
+		return alCons("rt_sigaction_ign_pipe", roots)
+	} else {
+		return roots
+	}
+}
+
 // Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
 func xaObjA64StripCloneLoop(ir any, acc any) any {
 	if (ir == nil) {
@@ -20860,10 +20940,11 @@ func xaObjA64StripCloneLoop(ir any, acc any) any {
 	}
 }
 
-// Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
-// try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
-func xaObjA64RtTramps(appleP any, ffiP any) any {
-	core := func() any { if alTruthy(appleP) { return xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), nil) }; return xaBeA64TrampCoreIr() }()
+// Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
+// a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
+// c-str FFI buffers when a try catches a trap.
+func xaObjA64RtTramps(stripCloneP any, ffiP any) any {
+	core := func() any { if alTruthy(stripCloneP) { return xaObjA64StripCloneLoop(xaBeA64TrampCoreIr(), nil) }; return xaBeA64TrampCoreIr() }()
 	return xaAppendFast(core, xaAppendFast(xaBeA64TrampTryIrOpts(ffiP), xaBeA64TrampSbIr()))
 }
 
@@ -21101,7 +21182,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
-	extraRoots := xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)
+	extraRoots := xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls))
 	rtPr := xaAirRtShakenModAndLblMapOpts(tgtDesc, lmod, extraRoots, nil)
 	rtMod := alHead(rtPr)
 	rtLblMap := alTail(rtPr)
@@ -21113,14 +21194,21 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
-	rr := xaObjA64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, nil)
+	pswap := xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod))
+	rr := xaObjA64CompileFns(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, nil)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
 	ipr := xaBeA64InitProgramIr(cmod3, topFn, fnLblMap)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
 	bcloRefs := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
-	trampIr := xaObjA64RtTramps(appleP, alOr(libP, func() any { return hasFfi }))
+	trampIr := xaAppendFast(
+		xaObjA64RtTramps(
+			alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
+			alOr(libP, func() any { return hasFfi }),
+		),
+		alTail(pswap),
+	)
 	expIr := xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, nil)
 	cbIr := xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap)
 	saP := xaObjSaAnchorP(libP, exps, cbs)
