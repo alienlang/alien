@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2461 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2464 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -2649,6 +2649,23 @@ func xaRetMentionsResultP(expr any) any {
 	return xaRetMentionsResultLoop([]any{expr})
 }
 
+// Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+// ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+// annotation because its head is an FBIP base, not a capability or effect variable.
+func xaEffListTargP(expr any) any {
+	return alAnd(
+		pairp(expr),
+		func() any {
+			return alAnd(
+				xaProperListP(expr),
+				func() any {
+					return alAnd(symbolp(alHead(expr)), func() any { return xaFnEffListSyntaxP(expr) })
+				},
+			)
+		},
+	)
+}
+
 // Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp any, strict any) any {
 	if (stk == nil) {
@@ -2707,7 +2724,9 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 			args := alTail(expr)
 			argc := xaListLen(args)
 			td := xaLookupTdeclInfo(s, stbl, isstypes)
-			if ((!(td == nil)) && (nth(1, td) > 0)) {
+			if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
+				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+			} else if ((!(td == nil)) && (nth(1, td) > 0)) {
 				if alEqual(nth(1, td), argc) {
 					return xaIsTypeExprLoop(
 						xaPushTargsTag(reverse(args), true, rem),
@@ -2959,7 +2978,9 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			} else if ((alLen(hs) > 0) && alEqual(alAt(hs, 0), 33)) {
-				if alTruthy(intarg) {
+				if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
+					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+				} else if alTruthy(intarg) {
 					panic("Type error: uniqueness annotation ! is only allowed at top level")
 				} else {
 					_ub := xaTypeUniqueBase(expr)
@@ -19673,21 +19694,30 @@ func xaTrChkComplete(recs any, seen any, tdisp any, tydisp any) any {
 	}
 }
 
-// Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+// Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+// every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+// both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+// dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+func xaTrChkImplNameUniq(mangled any, owner any, ctx any) any {
+	prev := xaAvlGet(alCat("mn:", mangled), ctx)
+	if ((prev == nil) || alEqual(alTail(prev), owner)) {
+		return xaAvlPut(alCat("mn:", mangled), owner, ctx)
+	} else {
+		panic(alCat("Impl error: trait impl methods ", alCat(alTail(prev), alCat(" and ", alCat(owner, alCat(" both generate ", alCat(mangled, "; rename one so the generated names stay distinct")))))))
+	}
+}
+
+// Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+// other impl method already claims that name.
 func xaTrRegImplMethods(recs any, tlow any, tylow any, ctx any) any {
 	if (recs == nil) {
 		return ctx
 	} else {
-		return xaTrRegImplMethods(
-			alTail(recs),
-			tlow,
-			tylow,
-			xaAvlPut(
-				alCat("im:", alCat(tlow, alCat("|", alCat(tylow, alCat("|", nth(0, alHead(recs))))))),
-				xaTrImplName(tlow, tylow, nth(0, alHead(recs))),
-				ctx,
-			),
-		)
+		m := nth(0, alHead(recs))
+		owner := alCat(tlow, alCat("|", alCat(tylow, alCat("|", m))))
+		mangled := xaTrImplName(tlow, tylow, m)
+		ctx1 := xaTrChkImplNameUniq(mangled, owner, ctx)
+		return xaTrRegImplMethods(alTail(recs), tlow, tylow, xaAvlPut(alCat("im:", owner), mangled, ctx1))
 	}
 }
 
@@ -28629,15 +28659,19 @@ func xaGtypFmtEff(eff any) any {
 // closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 // effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 func xaGtypEffTerm(x any, tmap any) any {
-	nm := xaEffTokenName(x)
-	if alEq(nm, alSym("cap")) {
-		return xaParseFnTypeEff(x, nil, nil)
+	if alTruthy(xaEffListTargP(x)) {
+		return xaGtypSubstEff(xaParseFnTypeEff(x, nil, nil), tmap)
 	} else {
-		hit := xaAvlGet(alCat("!", nm), tmap)
-		if ((!(hit == nil)) && pairp(alTail(hit)) && alEqual(alHead(alTail(hit)), "eff")) {
-			return alTail(hit)
+		nm := xaEffTokenName(x)
+		if alEq(nm, alSym("cap")) {
+			return xaParseFnTypeEff(x, nil, nil)
 		} else {
-			return []any{"eff", 0, []any{nm}}
+			hit := xaAvlGet(alCat("!", nm), tmap)
+			if ((!(hit == nil)) && pairp(alTail(hit)) && alEqual(alHead(alTail(hit)), "eff")) {
+				return alTail(hit)
+			} else {
+				return []any{"eff", 0, []any{nm}}
+			}
 		}
 	}
 }
@@ -28701,7 +28735,7 @@ func xaGtypChkTargKinds(hs any, params any, args any) any {
 		p := func() any { if pairp(params) { return alHead(params) }; return nil }()
 		pstr := func() any { if stringp(p) { return p }; return "" }()
 		wantEff := ((alLen(pstr) > 0) && alEqual(alAt(pstr, 0), 33))
-		got := xaEffTokenName(alHead(args))
+		got := func() any { if alTruthy(xaEffListTargP(alHead(args))) { return alSym("cap") }; return xaEffTokenName(alHead(args)) }()
 		if (alTruthy(wantEff) && (got == nil)) {
 			return xaGtypKindErr(hs, pstr, alHead(args), true)
 		} else if ((wantEff == nil) && (!(got == nil))) {
@@ -28730,6 +28764,8 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 		return xaGtypRawCont("i64", tmap, st0, kstk)
 	} else if (!(xaEffTokenName(rawt) == nil)) {
 		_evn := xaGtypChkEffVarName(xaEffTokenName(rawt))
+		return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk)
+	} else if alTruthy(xaEffListTargP(rawt)) {
 		return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk)
 	} else if (!(xaVecnParse(rawt) == nil)) {
 		pr := xaVecnParse(rawt)
@@ -30185,7 +30221,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		t1 := xaGtypDeref(alHead(pr), subst)
 		t2 := xaGtypDeref(alTail(pr), subst)
 		if alEq(t1, alSym("xa-gtyp-inv-recheck")) {
-			if alTruthy(xaGtypInvArgsOkP(nth(0, t2), nth(1, t2), nth(2, t2), subst)) {
+			if alTruthy(xaGtypInvArgsOkP(nth(0, t2), nth(1, t2), nth(2, t2), nth(3, t2), subst, 0)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else {
 				return alCons(nil, subst)
@@ -30405,12 +30441,12 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			(alEqual(alHead(t2), "g") || alEqual(alHead(t2), "m"))) {
 			if (alEqual(nth(1, t1), nth(1, t2)) && alEqual(xaListLen(nth(2, t1)), xaListLen(nth(2, t2)))) {
 				mode := xaGtypInvMode(nth(1, t1))
-				if alTruthy(xaGtypInvArgsOkP(mode, nth(2, t1), nth(2, t2), subst)) {
+				if alTruthy(xaGtypInvArgsOkP(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, 0)) {
 					return xaGtypUnifyLoopN(
 						xaGtypPushPairs(
 							nth(2, t1),
 							nth(2, t2),
-							xaGtypInvRecheckPush(mode, nth(2, t1), nth(2, t2), subst, rem),
+							xaGtypInvRecheckPush(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem),
 						),
 						subst,
 						n,
@@ -30651,14 +30687,25 @@ func xaGtypInvEqLoop(stk any, subst any) any {
 }
 
 // Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-// `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+// `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 func xaGtypInvMode(name any) any {
 	if alEqual(name, "pid") {
 		return alSym("strict")
-	} else if (alEqual(name, "list") || alEqual(name, "vec")) {
+	} else if (alEqual(name, "list") || alEqual(name, "vec") || alEqual(name, "pvec")) {
 		return alSym("cov")
 	} else {
 		return alSym("inv")
+	}
+}
+
+// Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+// immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+// and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+func xaGtypInvModeAt(name any, mode any, idx any) any {
+	if (alEq(mode, alSym("inv")) && alEqual(name, "map") && alEqual(idx, 1)) {
+		return alSym("cov")
+	} else {
+		return mode
 	}
 }
 
@@ -30673,12 +30720,12 @@ func xaGtypInvArgModeOkP(mode any, a any, b any, subst any) any {
 	}
 }
 
-// Applies the container's variance across two parallel type-argument lists.
-func xaGtypInvArgsOkP(mode any, as any, bs any, subst any) any {
+// Applies the container's variance across two parallel type-argument lists, position by position.
+func xaGtypInvArgsOkP(name any, mode any, as any, bs any, subst any, idx any) any {
 	if ((as == nil) || (bs == nil)) {
 		return true
-	} else if alTruthy(xaGtypInvArgModeOkP(mode, alHead(as), alHead(bs), subst)) {
-		return xaGtypInvArgsOkP(mode, alTail(as), alTail(bs), subst)
+	} else if alTruthy(xaGtypInvArgModeOkP(xaGtypInvModeAt(name, mode, idx), alHead(as), alHead(bs), subst)) {
+		return xaGtypInvArgsOkP(name, mode, alTail(as), alTail(bs), subst, (idx + 1))
 	} else {
 		return nil
 	}
@@ -30690,11 +30737,11 @@ func xaGtypInvArgsOkP(mode any, as any, bs any, subst any) any {
 // the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 // treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 // (otherwise the guard's verdict is final). `cov` element positions need none.
-func xaGtypInvRecheckPush(mode any, as any, bs any, subst any, rem any) any {
+func xaGtypInvRecheckPush(name any, mode any, as any, bs any, subst any, rem any) any {
 	if (alEq(mode, alSym("strict")) ||
 		(alEq(mode, alSym("inv")) &&
 			(alTruthy(xaGtypAnyOpenUvP(as, subst)) || alTruthy(xaGtypAnyOpenUvP(bs, subst))))) {
-		return alCons(alCons(alSym("xa-gtyp-inv-recheck"), []any{mode, as, bs}), rem)
+		return alCons(alCons(alSym("xa-gtyp-inv-recheck"), []any{name, mode, as, bs}), rem)
 	} else {
 		return rem
 	}

@@ -424,12 +424,12 @@ function xaAcrParHelperRoutines() {
                         ],
                         [sym("set!"), sym("wake_peer"), 1n]
                       ],
-                      [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake", sym("w")]],
+                      [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]],
                       [sym("call-void"), "rt_spin_unlock", sym("w")],
                       [
                         sym("if"),
                         [sym("!="), sym("need_wake"), 0n],
-                        [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n]
+                        [sym("call-void"), "rt_acr_signal_worker", sym("w"), sym("need_wake")]
                       ],
                       [
                         sym("if"),
