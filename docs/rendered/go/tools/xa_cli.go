@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 555 fns, 0 structs | 209 effectful]
+// [Alien pure view (go) | 560 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 package alien
 
@@ -10410,7 +10410,92 @@ func xacAllowedAxiomP(ax string) bool {
 	return (alEqual(ax, "propext") || alEqual(ax, "Classical.choice") || alEqual(ax, "Quot.sound"))
 }
 
-// Parse and validate a comma-separated Lean 4 axiom list against the allowed axiom whitelist.
+// Advance past LF, CR, or CRLF at nl to the start index of the following line.
+// local
+func xacNextLinePos(s string, nl int64, n int64) int64 {
+	if (nl >= n) {
+		return n
+	} else if ((alAt(s, nl) == 13) && (alWrap((nl + 1)) < n) && (alAt(s, alWrap((nl + 1))) == 10)) {
+		return alWrap((nl + 2))
+	} else {
+		return alWrap((nl + 1))
+	}
+}
+
+// Verify every byte in a reported Lean theorem name is printable non-whitespace without brackets or double quotes.
+// local
+func xacAxiomThmNameOkLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c <= 32) || (c == 127) || (c == 91) || (c == 93) || (c == 34)) {
+			return nil
+		} else {
+			return xacAxiomThmNameOkLoop(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Check whether a continuation line starts with horizontal whitespace and holds non-whitespace content.
+// local
+func xacAxiomContLineP(line string) bool {
+	return ((alLen(line) > 0) &&
+		((alAt(line, 0) == 32) || (alAt(line, 0) == 9)) &&
+		(alLen(xacTrim(line)) > 0))
+}
+
+// Join bounded indented continuation lines from the opening '[' tail through the closing ']', failing closed on malformed wraps.
+// local
+func xacCollectAxiomBody(text string, seg string, pos int64, n int64, contRem int64, tname string, acc XacStrList) XacResult[any] {
+	nestedLb := xacStrFindFrom(seg, "[", 0)
+	rb := xacStrFindFrom(seg, "]", 0)
+	if (nestedLb >= 0) {
+		return alCons(nil, alCat("malformed Lean axiom report: nested '[' in ", tname))
+	} else if (rb >= 0) {
+		if (!(alWrap((rb + 1)) == alLen(seg))) {
+			return alCons(nil, alCat("malformed Lean axiom report: trailing text after ']' in ", tname))
+		} else {
+			body := bytesConcat(reverse(alCons(alSub(seg, 0, rb), acc)))
+			return alCons(true, alCons(body, pos))
+		}
+	} else if (contRem <= 0) {
+		return alCons(nil, alCat("malformed Lean axiom report: too many continuation lines in ", tname))
+	} else if (pos >= n) {
+		return alCons(nil, alCat("malformed Lean axiom report: unclosed '[' in ", tname))
+	} else {
+		nl2 := xacFindNl(text, pos, n)
+		cln := alSub(text, pos, nl2)
+		nxt2 := xacNextLinePos(text, nl2, n)
+		if (!alTruthy(xacAxiomContLineP(cln))) {
+			return alCons(nil, alCat("malformed Lean axiom report: unclosed '[' in ", tname))
+		} else {
+			return xacCollectAxiomBody(
+				text,
+				cln,
+				nxt2,
+				n,
+				alWrap((contRem - 1)),
+				tname,
+				alCons("\n", alCons(seg, acc)),
+			)
+		}
+	}
+}
+
+// Check whether a trimmed axiom token contains embedded ASCII whitespace (e.g. a missing comma).
+// local
+func xacHasWsLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xacWsByteP(alAt(s, i))) {
+		return true
+	} else {
+		return xacHasWsLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Parse and validate a non-empty comma-separated Lean 4 axiom list against the allowed axiom whitelist.
 func xacSplitCheckAxiomsLoop(s string, i int64, n int64, accOk bool) any {
 	if (i > n) {
 		return accOk
@@ -10420,7 +10505,9 @@ func xacSplitCheckAxiomsLoop(s string, i int64, n int64, accOk bool) any {
 		item := xacTrim(alSub(s, i, end))
 		nxt := func() any { if (comma < 0) { return alWrap((n + 1)) }; return alWrap((comma + 1)) }()
 		if (alLen(item) == 0) {
-			return xacSplitCheckAxiomsLoop(s, nxt, n, accOk)
+			return alCons(nil, "")
+		} else if alTruthy(xacHasWsLoop(item, 0, alLen(item))) {
+			return alCons(nil, " ")
 		} else if alTruthy(xacAllowedAxiomP(item)) {
 			return xacSplitCheckAxiomsLoop(s, nxt, n, true)
 		} else {
@@ -10429,55 +10516,76 @@ func xacSplitCheckAxiomsLoop(s string, i int64, n int64, accOk bool) any {
 	}
 }
 
-// Extract the single-quoted theorem name from a Lean 4 '#print axioms' output line.
+// Extract the column-0 single-quoted theorem name ending at pos from a Lean 4 '#print axioms' output line.
 func xacExtractQuotedThm(line string, pos int64) any {
-	q1 := xacStrFindFrom(line, "'", 0)
-	if ((q1 < 0) || (q1 >= pos)) {
+	if ((pos <= 1) || (pos >= alLen(line)) || (!(alAt(line, 0) == 39)) || (!(alAt(line, pos) == 39))) {
 		return nil
 	} else {
-		q2 := xacStrFindFrom(line, "'", alWrap((q1 + 1)))
-		if ((q2 < 0) || (q2 >= pos)) {
-			return nil
+		tname := alSub(line, 1, pos)
+		if alTruthy(xacAxiomThmNameOkLoop(tname, 0, alLen(tname))) {
+			return tname
 		} else {
-			return alSub(line, alWrap((q1 + 1)), q2)
+			return nil
 		}
 	}
 }
 
-// Parse all '#print axioms' lines from Lean 4 output, rejecting malformed reports or forbidden axioms.
+// Parse all '#print axioms' lines (including bounded multi-line wrapped lists) from Lean 4 output, rejecting malformed reports or forbidden axioms.
 func xacScanAxiomLines(text string, i int64, n int64, reported XacStrSet) XacResult[any] {
 	if (i >= n) {
 		return alCons(true, reported)
 	} else {
 		nl := xacFindNl(text, i, n)
 		line := alSub(text, i, nl)
-		nxt := func() any { if (nl < n) { return alWrap((nl + 1)) }; return n }()
+		nxt := xacNextLinePos(text, nl, n)
 		depPos := xacStrFindFrom(line, "' depends on axioms: [", 0)
 		noaxPos := xacStrFindFrom(line, "' does not depend on any axioms", 0)
-		if (depPos >= 0) {
-			tname := xacExtractQuotedThm(line, alWrap((depPos + 1)))
-			lb := alWrap((depPos + 22))
-			rb := xacStrFindFrom(line, "]", lb)
-			if ((tname == nil) || (rb < 0)) {
+		if (alLen(xacTrim(line)) == 0) {
+			return xacScanAxiomLines(text, nxt, n, reported)
+		} else if (depPos >= 0) {
+			tname := xacExtractQuotedThm(line, depPos)
+			if (tname == nil) {
 				return alCons(nil, alCat("malformed Lean axiom report: ", line))
 			} else {
-				axBody := alSub(line, lb, rb)
-				chk := xacSplitCheckAxiomsLoop(axBody, 0, alLen(axBody), nil)
-				if (!(alEq(chk, true))) {
-					return alCons(nil, alCat("forbidden Lean axiom in ", tname, ": ", func() any { if pairp(chk) { return alTail(chk) }; return axBody }()))
-				} else {
-					return xacScanAxiomLines(text, nxt, n, alPut(reported, tname, true))
-				}
+				return xacLetOk(
+					(collected(
+						xacCollectAxiomBody(
+							text,
+							alSub(line, alWrap((depPos + 22)), alLen(line)),
+							nxt,
+							n,
+							8,
+							tname,
+							nil,
+						),
+					))(),
+					func() any {
+						axBody := alHead(collected)
+						nextI := alTail(collected)
+						chk := xacSplitCheckAxiomsLoop(axBody, 0, alLen(axBody), nil)
+						if (!(alEq(chk, true))) {
+							if (pairp(chk) && (alLen(alTail(chk)) == 0)) {
+								return alCons(nil, alCat("malformed Lean axiom report: empty axiom entry in ", tname))
+							} else if (pairp(chk) && alEqual(alTail(chk), " ")) {
+								return alCons(nil, alCat("malformed Lean axiom report: missing comma in ", tname))
+							} else {
+								return alCons(nil, alCat("forbidden Lean axiom in ", tname, ": ", func() any { if pairp(chk) { return alTail(chk) }; return axBody }()))
+							}
+						} else {
+							return xacScanAxiomLines(text, nextI, n, alPut(reported, tname, true))
+						}
+					}(),
+				)
 			}
 		} else if (noaxPos >= 0) {
-			tname := xacExtractQuotedThm(line, alWrap((noaxPos + 1)))
-			if (tname == nil) {
+			tname := xacExtractQuotedThm(line, noaxPos)
+			if ((tname == nil) || (!(alWrap((noaxPos + 31)) == alLen(line)))) {
 				return alCons(nil, alCat("malformed Lean axiom report: ", line))
 			} else {
 				return xacScanAxiomLines(text, nxt, n, alPut(reported, tname, true))
 			}
 		} else {
-			return xacScanAxiomLines(text, nxt, n, reported)
+			return alCons(nil, alCat("malformed Lean axiom report: ", line))
 		}
 	}
 }
