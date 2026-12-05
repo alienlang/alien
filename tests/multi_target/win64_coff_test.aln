@@ -191,6 +191,12 @@
         (w4-digits-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
         acc))))
 
+;; True when gdb exists and can actually trace a child here (ptrace may be denied in sandboxes).
+(def w4-gdb-usable-p () -> bool (!fs-ro !exec)
+  (and (w4-tool-exists-p "/usr/local/bin/gdb")
+       (w4-contains-p (nth 1 (w4-exec (list "/usr/local/bin/gdb" "-nx" "-batch" "-ex" "run" "--args" "/bin/true")))
+         "exited normally")))
+
 ;; Return the hit count gdb reports for a breakpoint on rt_gc_run while running argv, or -1 when it never fired.
 (def w4-gdb-gc-hits ((argv (list str))) -> i64 !exec
   (let* ((r (w4-exec (append (list "/usr/local/bin/gdb" "-nx" "-batch" "-ex" "break rt_gc_run" "-ex" "ignore 1 100000000"
@@ -247,7 +253,7 @@
                 (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
          (has-objdump (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
          (has-gcc (w4-tool-exists-p "/usr/bin/gcc"))
-         (has-gdb (w4-tool-exists-p "/usr/local/bin/gdb"))
+         (has-gdb (w4-gdb-usable-p))
          (st2 (if (not has-objdump)
                 (w4-skip st1 "tc-r15 live: zero %gs:/rdgsbase/wrgsbase audit" "/opt/llvm/bin/llvm-objdump")
                 (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" o2-obj)))
@@ -289,7 +295,7 @@
                     (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (equal (nth 1 e1) (nth 1 e2))
                          (w4-contains-p (nth 1 e1) "12503110,200002024400"))))
              (st4 (if (not has-gdb)
-                    (w4-skip st3 "tc-r15 live: --lib GC stress really collects (gdb rt_gc_run count)" "/usr/local/bin/gdb")
+                    (w4-skip st3 "tc-r15 live: --lib GC stress really collects (gdb rt_gc_run count)" "/usr/local/bin/gdb (usable, ptrace allowed)")
                     (let ((h1 (w4-gdb-gc-hits (list o1-bin)))
                           (h2 (w4-gdb-gc-hits (list o2-bin))))
                       (w4-check st3 (cat "tc-r15 live: --lib GC stress ran >= 8 collections at -O1 and -O2 ("
@@ -330,7 +336,7 @@
          (st4 (w4-check st3 "tc-r15 try: Android-x64 -O2 xa-try/nested-try output == x86-64-linux"
                 (and (fx= (nth 0 e-a2) 0) (equal (nth 1 e-a2) want)))))
     (if (not has-gdb)
-      (w4-skip st4 "tc-r15 try: collections happen inside xa-try (gdb rt_gc_run count)" "/usr/local/bin/gdb")
+      (w4-skip st4 "tc-r15 try: collections happen inside xa-try (gdb rt_gc_run count)" "/usr/local/bin/gdb (usable, ptrace allowed)")
       (let ((h1 (if built (w4-gdb-gc-hits (list a1-b)) -1))
             (h2 (if built (w4-gdb-gc-hits (list a2-b)) -1)))
         (w4-check st4 (cat "tc-r15 try: >= 20 collections inside xa-try frames at -O1 and -O2 ("
