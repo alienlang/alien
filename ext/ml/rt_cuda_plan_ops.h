@@ -596,6 +596,11 @@ static bool rt_cuda_plan_fill_f32(RtState *st, CUdeviceptr dst, int64_t n, float
     return true;
 }
 
+/* The EmbeddingBag, jagged and padded kernels take B and max_len as .s32 params (EmbeddingBag
+ * also launches gridDim.x = B), so a larger value must fail closed: (int32_t) truncation would
+ * silently drop bags or, for a negative wrapped max_len, skip every store and return stale VRAM. */
+#define RT_CUDA_PLAN_S32_OK(x) ((x) >= 0 && (x) <= (int64_t)INT32_MAX)
+
 /* EmbeddingBag column tiling: block = D threads when D <= 1024, else 256-wide tiles over grid.y
  * (kernels 1 and 2 compute d = ctaid.y * ntid.x + tid.x), so any D the CPU accepts also runs. */
 #define RT_CUDA_PLAN_EMB_MAX_D (65535LL * 256LL)
@@ -614,7 +619,7 @@ static bool rt_cuda_op_embedding_bag(RtState *st, const RtSlot *table, const RtS
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
         (weights && (weights->dtype != DT_F32 || weights->numel < values->numel)) ||
         (weights && mode != 0) || (mode != 0 && mode != 1) ||
-        V < 0 || B < 0 || D <= 0 || D > RT_CUDA_PLAN_EMB_MAX_D || B >= offsets->numel ||
+        V < 0 || B < 0 || B > INT32_MAX || D <= 0 || D > RT_CUDA_PLAN_EMB_MAX_D || B >= offsets->numel ||
         __builtin_mul_overflow(V, D, &vd) || __builtin_mul_overflow(B, D, &bd) ||
         table->numel < vd)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA embedding_bag args");
@@ -655,7 +660,7 @@ static bool rt_cuda_op_embedding_bag_bwd(RtState *st, const RtSlot *grad_out, co
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
         (weights && (weights->dtype != DT_F32 || weights->numel < values->numel)) ||
         (weights && mode != 0) || (mode != 0 && mode != 1) ||
-        V < 0 || B < 0 || D <= 0 || D > RT_CUDA_PLAN_EMB_MAX_D || B >= offsets->numel ||
+        V < 0 || B < 0 || B > INT32_MAX || D <= 0 || D > RT_CUDA_PLAN_EMB_MAX_D || B >= offsets->numel ||
         __builtin_mul_overflow(V, D, &vd) || __builtin_mul_overflow(B, D, &bd) ||
         grad_out->numel < bd)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA embedding_bag_bwd args");
@@ -759,7 +764,7 @@ static bool rt_cuda_op_jagged_to_padded(RtState *st, const RtSlot *values, const
      * val.f32 would silently reinterpret its bits (the CPU op rejects the same mismatch). */
     if (!values || !offsets || !pad_val || values->dtype != DT_F32 || pad_val->dtype != (int32_t)DT_F32 ||
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
-        B < 0 || max_len < 0 || D <= 0 || B >= offsets->numel ||
+        !RT_CUDA_PLAN_S32_OK(B) || !RT_CUDA_PLAN_S32_OK(max_len) || D <= 0 || B >= offsets->numel ||
         (values->numel % D) != 0 ||
         __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA jagged_to_padded args");
@@ -794,7 +799,7 @@ static bool rt_cuda_op_padded_to_jagged(RtState *st, const RtSlot *dense, const 
     int64_t bm = 0, bmd = 0, ld = 0;
     if (!dense || !offsets || dense->dtype != DT_F32 ||
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
-        B < 0 || max_len < 0 || D <= 0 || L < 0 || B >= offsets->numel ||
+        !RT_CUDA_PLAN_S32_OK(B) || !RT_CUDA_PLAN_S32_OK(max_len) || D <= 0 || L < 0 || B >= offsets->numel ||
         __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd) ||
         __builtin_mul_overflow(L, D, &ld) || dense->numel < bmd)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA padded_to_jagged args");
@@ -923,6 +928,24 @@ static bool rt_cuda_op_argsort(RtState *st, const RtSlot *in, int64_t outer, int
     return true;
 }
 
+/* Copies nbytes between device buffers in stream order for the eager (never capturing) paths.
+ * cuMemcpyDtoDAsync_v2 and cuMemcpyDtoD_v2 are optional driver symbols (NULL when absent, which
+ * used to crash UNIQUE_CONSECUTIVE), so fall back to the legacy-stream copy, which the blocking
+ * st->cu.stream orders against, and then to a synchronous bounce through host memory. */
+static CUresult rt_cuda_plan_copy_d2d(RtState *st, CUdeviceptr dst, CUdeviceptr src, size_t nbytes) {
+    if (nbytes == 0) return CUDA_SUCCESS;
+    if (st->cu.cuMemcpyDtoDAsync_v2) return st->cu.cuMemcpyDtoDAsync_v2(dst, src, nbytes, st->cu.stream);
+    if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    if (st->cu.cuMemcpyDtoD_v2) return st->cu.cuMemcpyDtoD_v2(dst, src, nbytes);
+    void *bounce = malloc(nbytes);
+    if (!bounce) return 2; /* CUDA_ERROR_OUT_OF_MEMORY */
+    CUresult r = rt_cuda_sync(st);
+    if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyDtoH_v2(bounce, src, nbytes);
+    if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyHtoD_v2(dst, bounce, nbytes);
+    free(bounce);
+    return r;
+}
+
 /* 9. UniqueConsecutive i64. Allocates worst-case N, launches scan kernel, syncs,
  * DtoH's n_unique, then D2D copies the first n_unique elements into a right-sized
  * final slot. cgraph-unsafe because of the DtoH of n_unique. */
@@ -972,7 +995,7 @@ static bool rt_cuda_op_unique_consecutive(RtState *st, const RtSlot *in, uint64_
     }
     RtSlot *out = &st->slots[slot];
     if (n_unique_host > 0 &&
-        st->cu.cuMemcpyDtoDAsync_v2(out->dev_ptr, p_out, (size_t)n_unique_host * 8, st->cu.stream) != CUDA_SUCCESS) {
+        rt_cuda_plan_copy_d2d(st, out->dev_ptr, p_out, (size_t)n_unique_host * 8) != CUDA_SUCCESS) {
         rt_cuda_free_dev(st, p_out, a_out); rt_cuda_free_dev(st, p_inv, a_inv);
         rt_cuda_free_dev(st, p_cnt, a_cnt); rt_cuda_free_dev(st, p_nu, a_nu);
         rt_free_slot_idx(st, slot); *out_h = 0;
