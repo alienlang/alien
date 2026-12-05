@@ -1703,11 +1703,11 @@
                         "tests/exp_prop_test.aln" "tests/exp_prop_cli_test.aln"
                         "tests/exp_regex_test.aln" "tests/exp_regex_redos_test.aln"
                         "tests/exp_deflate_test.aln" "tests/exp_deflate_bomb_time.aln"
-                        "tests/exp_crypto_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
+                        "tests/exp_crypto_test.aln" "tests/exp_crypto_mem_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
                         "tests/exp_wasm_scale_test.aln"
                         "tests/exp_archive_test.aln" "tests/exp_archive_bomb_time.aln"
                         "tests/exp_sat_test.aln"
-                        "tests/exp_sql_test.aln"
+                        "tests/exp_sql_test.aln" "tests/exp_sql_dos_time.aln"
                         "tests/exp_toml_test.aln" "tests/exp_toml_dos_time.aln"
                         "tests/exp_toml_mem_test.aln"
                         "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln" "tests/exp_datetime_cron_time.aln" "tests/exp_markdown_test.aln" "tests/exp_markdown_redos_test.aln" "tests/exp_semver_test.aln" "tests/exp_http1_test.aln" "tests/exp_csv_test.aln" "tests/exp_csv_scale_test.aln" "tests/exp_template_test.aln" "tests/exp_template_bomb_time.aln" "tests/exp_glob_test.aln" "tests/exp_glob_redos_test.aln" "tests/exp_cbor_test.aln" "tests/exp_cbor_bomb_time.aln" "tests/exp_xml_test.aln" "tests/exp_xml_scale_test.aln")))
