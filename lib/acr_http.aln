@@ -1796,11 +1796,33 @@
                    (if (fx< lim 4096) lim 4096) (get cfg ':read-timeout-ms) wr-tmo (empty-wire-cache))))
               (t (conn-serve-loop fd next-buf next-start handler cfg (fx- rem-reqs 1)))))))))
 
-  ;; Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
+  ;; RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
+  ;; response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
+  ;; some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
+  ;; is graceful. Returns nil only when that budget ran out.
+  (def- linger-drain ((fd i64) (first-ms i64)) -> bool !io
+    (let ((first (net/acr-tcp-read-opt fd 65536 first-ms)))
+      (if (or (null first) (fx= (len first) 0))
+        t
+        (linger-drain-loop fd (fx+ (sys-time-ns) 1000000000)))))
+
+  ;; Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
+  (def- linger-drain-loop ((fd i64) (deadline-ns i64)) -> bool !io
+    (let ((left-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (if (fx<= left-ms 0)
+        nil
+        (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< left-ms 100) left-ms 100))))
+          (if (or (null chunk) (fx= (len chunk) 0))
+            t
+            (linger-drain-loop fd deadline-ns))))))
+
+  ;; Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
+  ;; answer unless the client already closed), and notifies reaper before exiting.
   (def- (conn-actor v w !e) ((fd i64) (handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
                              (reaper (pid HttpReaperMsg))) -> sym
                             (!io !actors !e)
-    (conn-serve-loop fd "" 0 handler cfg (get cfg ':max-keep-alive-requests))
+    (let ((tag (conn-serve-loop fd "" 0 handler cfg (get cfg ':max-keep-alive-requests))))
+      (if (or (eq tag 'eof) (eq tag 'eof-partial)) nil (linger-drain fd 0)))
     (net/acr-tcp-close fd)
     (send reaper (cons 'closed (cons (self) nil)))
     'ok)
@@ -2214,7 +2236,7 @@
 
   ;; Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
   ;; already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-  ;; keep-alive requests, sends close_notify, and notifies the reaper.
+  ;; keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
   (def- (https-conn-actor v w !e) ((cfd i64) (cert-der str) (priv-seed str)
                                    (handler (fn ((map sym v)) (map sym w) !e))
                                    (cfg (map sym i64)) (reaper (pid HttpsReaperMsg)))
@@ -2228,8 +2250,12 @@
         (let ((final-conn (https-conn-serve-loop conn "" handler cfg
                             (get cfg ':max-keep-alive-requests) nil 1)))
           (if (not (null final-conn))
-            (tls/acr-tls-close final-conn)
-            (net/acr-tcp-close cfd))
+            ;; Input still in flight after the response arrives within moments; close_notify ends the client's wait.
+            (progn
+              (tls/acr-tls-close-notify final-conn)
+              (linger-drain cfd 20))
+            nil)
+          (net/acr-tcp-close cfd)
           (send reaper (cons 'closed (cons (self) nil)))
           'ok))))
 

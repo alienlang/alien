@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 188 fns, 9 structs | 103 effectful]
+// [Alien pure view (rust) | 190 fns, 9 structs | 105 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3038,11 +3038,51 @@ pub mod acr_http {
         }
     }
 
-    /// Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
+    /// RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
+    /// response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
+    /// some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
+    /// is graceful. Returns nil only when that budget ran out.
+    // local
+    // !caps: !io
+    fn linger_drain(fd: i64, first_ms: i64) -> bool {
+        let first = net::acr_tcp_read_opt(fd, 65536, first_ms);
+        if (first.is_none() || (first.len() == 0)) {
+            true
+        } else {
+            linger_drain_loop(fd, al_wrap((sys_time_ns() + 1000000000)))
+        }
+    }
+
+    /// Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
+    // local
+    // !caps: !io
+    fn linger_drain_loop(fd: i64, deadline_ns: i64) -> bool {
+        let left_ms = al_wrap(al_div(al_wrap((deadline_ns - sys_time_ns())), 1000000));
+        if (left_ms <= 0) {
+            None
+        } else {
+            let chunk = net::acr_tcp_read_opt(fd, 65536, (if (left_ms < 100) { left_ms } else { 100 }));
+            if (chunk.is_none() || (chunk.len() == 0)) {
+                true
+            } else {
+                linger_drain_loop(fd, deadline_ns)
+            }
+        }
+    }
+
+    /// Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
+    /// answer unless the client already closed), and notifies reaper before exiting.
     // local
     // !caps: (!io !actors !e)
     fn conn_actor<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpReaperMsg>) -> Symbol {
-        conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
+        {
+            let tag = conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
+            if (al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial"))) {
+                None;
+            } else {
+                linger_drain(fd, 0);
+            }
+        }
         net::acr_tcp_close(fd);
         send(reaper, cons(sym("closed"), cons(self_(), None)));
         sym("ok")
@@ -3731,7 +3771,7 @@ pub mod acr_http {
 
     /// Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
     /// already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-    /// keep-alive requests, sends close_notify, and notifies the reaper.
+    /// keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
     // local
     // !caps: (!io !fs-ro !actors !e)
     fn https_conn_actor<V, W>(cfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
@@ -3743,10 +3783,10 @@ pub mod acr_http {
         } else {
             let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1);
             if (!final_conn.is_none()) {
-                tls::acr_tls_close(final_conn);
-            } else {
-                net::acr_tcp_close(cfd);
+                tls::acr_tls_close_notify(final_conn);
+                linger_drain(cfd, 20);
             }
+            net::acr_tcp_close(cfd);
             send(reaper, cons(sym("closed"), cons(self_(), None)));
             sym("ok")
         }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 422 fns, 12 structs | 63 effectful]
+# [Alien pure view (python) | 423 fns, 12 structs | 64 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -69,7 +69,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls
 
-# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 import acr_net
 
@@ -6659,16 +6659,22 @@ def acr_tls__tls_post_hs_self_check() -> bool:
 def acr_tls__acr_tls_read[R](conn: AcrTls__TLSConnection, timeout_ms: int) -> tuple[AcrTls__TLSConnection, R] | None:
     return acr_tls__tls_read_loop(conn, acr_tls__tls_deadline(timeout_ms), None, 0, -1, 32)
 
+# Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
+# pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
+# !caps: !io
+def acr_tls__acr_tls_close_notify(conn: AcrTls__TLSConnection) -> bool:
+    client = acr_tls__tlsconnection_client(conn)
+    return al_bool((not (acr_tls__tls_write_enc(acr_tls__tlsconnection_fd(conn), (
+        acr_tls__tlsconnection_c_key(conn)
+        if al_truthy(client)
+        else acr_tls__tlsconnection_s_key(conn)
+    ), (acr_tls__tlsconnection_c_iv(conn) if al_truthy(client) else acr_tls__tlsconnection_s_iv(conn)), acr_tls__tls_write_seq(conn), 21, acr_tls__bytes_u16_be(256)) is None)))
+
 # Send close_notify when the write sequence is still usable, then release the socket once.
 # !caps: !io
 def acr_tls__acr_tls_close(conn: AcrTls__TLSConnection) -> bool:
     fd = acr_tls__tlsconnection_fd(conn)
-    client = acr_tls__tlsconnection_client(conn)
-    acr_tls__tls_write_enc(fd, (
-        acr_tls__tlsconnection_c_key(conn)
-        if al_truthy(client)
-        else acr_tls__tlsconnection_s_key(conn)
-    ), (acr_tls__tlsconnection_c_iv(conn) if al_truthy(client) else acr_tls__tlsconnection_s_iv(conn)), acr_tls__tls_write_seq(conn), 21, acr_tls__bytes_u16_be(256))
+    acr_tls__acr_tls_close_notify(conn)
     return acr_tcp_close(fd)
 
 # Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
