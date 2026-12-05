@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1210 fns, 0 structs | 147 effectful]
+// [Alien pure view (ts) | 1213 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4830,10 +4830,10 @@ export function xaeTypedVecLenFormP(args: unknown, n: bigint, disp: string): boo
 }
 
 /**
- * Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
- * from `!vec`/`!map` container sigils wherever an effect argument is legal.
+ * Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
+ * apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
  */
-export function xaeEffArgShapeP(x: unknown): boolean {
+export function xaeEffSymShapeP(x: unknown): boolean {
   return (
     al_truthy(xaeSymBangP(x))
       ? (() => {
@@ -4844,20 +4844,58 @@ export function xaeEffArgShapeP(x: unknown): boolean {
   );
 }
 
+/** True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`). */
+export function xaeEffListElemsShapeP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    const h = head(xs);
+    return (
+      al_truthy(xaeEffSymShapeP(h))
+        ? ((!(al_equal(xaeUnbangTypeStr(h), "pure"))) ? xaeEffListElemsShapeP(tail(xs)) : null)
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`. */
+export function xaeEffArgShapeP(x: unknown): boolean {
+  return al_or(xaeEffSymShapeP(x), () => (pairp(x) ? xaeEffListElemsShapeP(x) : null));
+}
+
+/** Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params. */
+export function xaeEffListTypeArgP(xs: unknown, effset: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    const low = stringDowncase(String(head(xs)));
+    const base = al_sub(low, 1n, al_len(low));
+    return (
+      al_truthy(al_or(xaeCapNameValidP(base), () => al_bool(effset.has(low))))
+        ? xaeEffListTypeArgP(tail(xs), effset)
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
 /**
- * Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
- * `!pure`, or an effect parameter declared by the enclosing header.
+ * Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
+ * a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
  */
 export function xaeEffTypeArgP(x: unknown, effset: unknown): boolean {
-  return (
-    al_truthy(xaeEffArgShapeP(x))
-      ? (() => {
-        const low = stringDowncase(String(x));
-        const base = al_sub(low, 1n, al_len(low));
-        return (al_equal(base, "pure") ? true : al_or(xaeCapNameValidP(base), () => al_bool(effset.has(low))));
-      })()
-      : null
-  );
+  if (al_truthy(xaeEffSymShapeP(x))) {
+    const low = stringDowncase(String(x));
+    const base = al_sub(low, 1n, al_len(low));
+    return (al_equal(base, "pure") ? true : al_or(xaeCapNameValidP(base), () => al_bool(effset.has(low))));
+  } else if ((pairp(x) && al_truthy(xaeEffListElemsShapeP(x)))) {
+    return xaeEffListTypeArgP(x, effset);
+  } else {
+    return null;
+  }
 }
 
 /**

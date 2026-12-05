@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T10 fix: the same non-injective mangling collides two methods of one trait. `b-c` and `b_c` are
+;; distinct names with identical signatures, and both lower to `__xat_impl_ord_i64_b_c`, so `(b-c 1)` used to
+;; return `b_c`'s answer under -O1 and -O2 while the evaluator still answered correctly.
+(trait (Ord a)
+  (b-c ((x a)) -> i64)
+  (b_c ((x a)) -> i64))
+
+(impl (Ord i64)
+  (def b-c ((x i64)) -> i64 (+ 100 x))
+  (def b_c ((x i64)) -> i64 (+ 200 x)))
+
+;; Never reached: compilation must fail on the colliding generated names.
+(def main () -> (list i64) (list (b-c 1) (b_c 1)))

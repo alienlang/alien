@@ -154875,6 +154875,12 @@ KD U2 ^ !KD0 xA8w
 (def xa-ret-mentions-result-p (expr)
   (xa-ret-mentions-result-loop (list expr)))
 
+;; Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+;; ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+;; annotation because its head is an FBIP base, not a capability or effect variable.
+(def xa-eff-list-targ-p (expr)
+  (and (pairp expr) (xa-proper-list-p expr) (symbolp (car expr)) (xa-fn-eff-list-syntax-p expr)))
+
 ;; Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 (def xa-is-type-expr-loop (stk stbl isstypes tpset allow_alltp strict)
   (if (null stk)
@@ -154926,6 +154932,8 @@ KD U2 ^ !KD0 xA8w
                 (argc (xa-list-len args))
                 (td (xa-lookup-tdecl-info s stbl isstypes)))
            (cond
+             ((and (not (null intarg)) (xa-eff-list-targ-p expr))
+              (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
              ((and (not (null td)) (> (nth 1 td) 0))
               (if (equal (nth 1 td) argc)
                 (xa-is-type-expr-loop (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp strict)
@@ -155060,10 +155068,14 @@ KD U2 ^ !KD0 xA8w
                    (xa-norm-type-validate-core (cons (cons (nth 1 pr) t) rem) stbl isstypes tpset allow_alltp partial pending))
                   (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))))
              ((and (> (len hs) 0) (equal (at hs 0) 33))
-              (if intarg
-                (error "Type error: uniqueness annotation ! is only allowed at top level")
-                (let ((_ub (xa-type-unique-base expr)))
-                  (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
+              (cond
+                ((and (not (null intarg)) (xa-eff-list-targ-p expr))
+                 (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
+                (intarg
+                 (error "Type error: uniqueness annotation ! is only allowed at top level"))
+                (t
+                 (let ((_ub (xa-type-unique-base expr)))
+                   (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))
              ((and (not (null td)) (> (nth 1 td) 0))
               (let ((want (nth 1 td)))
                 (if (not (equal want got))
@@ -165686,13 +165698,29 @@ KD U2 ^ !KD0 xA8w
      (error (cat "Impl error: impl of trait " (cat tdisp
        (cat " for " (cat tydisp (cat " is missing method " (nth 1 (car recs)))))))))))
 
-;; Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+;; Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+;; every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+;; both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+;; dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+(def xa-tr-chk-impl-name-uniq (mangled owner ctx)
+  (let ((prev (xa-avl-get (cat "mn:" mangled) ctx)))
+    (if (or (null prev) (equal (cdr prev) owner))
+      (xa-avl-put (cat "mn:" mangled) owner ctx)
+      (error (cat "Impl error: trait impl methods "
+        (cat (cdr prev) (cat " and " (cat owner (cat " both generate "
+          (cat mangled "; rename one so the generated names stay distinct"))))))))))
+
+;; Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+;; other impl method already claims that name.
 (def xa-tr-reg-impl-methods (recs tlow tylow ctx)
   (if (null recs)
     ctx
-    (xa-tr-reg-impl-methods (cdr recs) tlow tylow
-      (xa-avl-put (cat "im:" (cat tlow (cat "|" (cat tylow (cat "|" (nth 0 (car recs)))))))
-        (xa-tr-impl-name tlow tylow (nth 0 (car recs))) ctx))))
+    (let* ((m (nth 0 (car recs)))
+           (owner (cat tlow (cat "|" (cat tylow (cat "|" m)))))
+           (mangled (xa-tr-impl-name tlow tylow m))
+           (ctx1 (xa-tr-chk-impl-name-uniq mangled owner ctx)))
+      (xa-tr-reg-impl-methods (cdr recs) tlow tylow
+        (xa-avl-put (cat "im:" owner) mangled ctx1)))))
 
 ;; Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
 (def xa-tr-lower-impl (f ctx)
@@ -171619,13 +171647,15 @@ KD U2 ^ !KD0 xA8w
 ;; closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 ;; effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 (def xa-gtyp-eff-term (x tmap)
-  (let ((nm (xa-eff-token-name x)))
-    (if (eq nm 'cap)
-      (xa-parse-fn-type-eff x nil nil)
-      (let ((hit (xa-avl-get (cat "!" nm) tmap)))
-        (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
-          (cdr hit)
-          (list "eff" 0 (list nm)))))))
+  (if (xa-eff-list-targ-p x)
+    (xa-gtyp-subst-eff (xa-parse-fn-type-eff x nil nil) tmap)
+    (let ((nm (xa-eff-token-name x)))
+      (if (eq nm 'cap)
+        (xa-parse-fn-type-eff x nil nil)
+        (let ((hit (xa-avl-get (cat "!" nm) tmap)))
+          (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
+            (cdr hit)
+            (list "eff" 0 (list nm))))))))
 
 ;; Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 ;; `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
@@ -171673,7 +171703,7 @@ KD U2 ^ !KD0 xA8w
     (let* ((p (if (pairp params) (car params) nil))
            (pstr (if (stringp p) p ""))
            (want-eff (and (> (len pstr) 0) (equal (at pstr 0) 33)))
-           (got (xa-eff-token-name (car args))))
+           (got (if (xa-eff-list-targ-p (car args)) 'cap (xa-eff-token-name (car args)))))
       (cond
         ((and want-eff (null got)) (xa-gtyp-kind-err hs pstr (car args) t))
         ((and (null want-eff) (not (null got)))
@@ -171689,6 +171719,8 @@ KD U2 ^ !KD0 xA8w
     ((not (null (xa-eff-token-name rawt)))
      (let ((_evn (xa-gtyp-chk-eff-var-name (xa-eff-token-name rawt))))
        (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk)))
+    ((xa-eff-list-targ-p rawt)
+     (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk))
     ((not (null (xa-vecn-parse rawt)))
      (let* ((pr (xa-vecn-parse rawt))
             (vn (xa-vecn-check-len pr rawt))
@@ -172634,7 +172666,7 @@ KD U2 ^ !KD0 xA8w
            (t2 (xa-gtyp-deref (cdr pr) subst)))
       (cond
         ((eq t1 'xa-gtyp-inv-recheck)
-         (if (xa-gtyp-inv-args-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) subst)
+         (if (xa-gtyp-inv-args-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) (nth 3 t2) subst 0)
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
         ;; Effects are erased at runtime: an unknown value never satisfies a definite effect claim, and a definite
@@ -172783,9 +172815,9 @@ KD U2 ^ !KD0 xA8w
            ((and (equal (nth 1 t1) (nth 1 t2))
                  (equal (xa-list-len (nth 2 t1)) (xa-list-len (nth 2 t2))))
             (let ((mode (xa-gtyp-inv-mode (nth 1 t1))))
-              (if (xa-gtyp-inv-args-ok-p mode (nth 2 t1) (nth 2 t2) subst)
+              (if (xa-gtyp-inv-args-ok-p (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst 0)
                 (xa-gtyp-unify-loop-n
-                  (xa-gtyp-push-pairs (nth 2 t1) (nth 2 t2) (xa-gtyp-inv-recheck-push mode (nth 2 t1) (nth 2 t2) subst rem))
+                  (xa-gtyp-push-pairs (nth 2 t1) (nth 2 t2) (xa-gtyp-inv-recheck-push (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst rem))
                   subst n)
                 (cons nil subst))))
            ((and (equal (nth 1 t1) "vec") (equal (nth 1 t2) "tuple"))
@@ -172937,12 +172969,18 @@ KD U2 ^ !KD0 xA8w
         (t nil)))))
 
 ;; Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-;; `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+;; `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 (def xa-gtyp-inv-mode (name)
   (cond
     ((equal name "pid") 'strict)
-    ((or (equal name "list") (equal name "vec")) 'cov)
+    ((or (equal name "list") (equal name "vec") (equal name "pvec")) 'cov)
     (t 'inv)))
+
+;; Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+;; immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+;; and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+(def xa-gtyp-inv-mode-at (name mode idx)
+  (if (and (eq mode 'inv) (equal name "map") (equal idx 1)) 'cov mode))
 
 ;; Applies the variance `mode` to one container type-argument position.
 (def xa-gtyp-inv-arg-mode-ok-p (mode a b subst)
@@ -172951,12 +172989,12 @@ KD U2 ^ !KD0 xA8w
     ((eq mode 'cov) (xa-gtyp-cov-arg-ok-p a b subst))
     (t (xa-gtyp-inv-arg-ok-p a b subst))))
 
-;; Applies the container's variance across two parallel type-argument lists.
-(def xa-gtyp-inv-args-ok-p (mode as bs subst)
+;; Applies the container's variance across two parallel type-argument lists, position by position.
+(def xa-gtyp-inv-args-ok-p (name mode as bs subst idx)
   (cond
     ((or (null as) (null bs)) t)
-    ((xa-gtyp-inv-arg-mode-ok-p mode (car as) (car bs) subst)
-     (xa-gtyp-inv-args-ok-p mode (cdr as) (cdr bs) subst))
+    ((xa-gtyp-inv-arg-mode-ok-p (xa-gtyp-inv-mode-at name mode idx) (car as) (car bs) subst)
+     (xa-gtyp-inv-args-ok-p name mode (cdr as) (cdr bs) subst (+ idx 1)))
     (t nil)))
 
 ;; Queues a re-check of an invariant container's arguments under the live substitution, below the argument
@@ -172965,10 +173003,10 @@ KD U2 ^ !KD0 xA8w
 ;; the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 ;; treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 ;; (otherwise the guard's verdict is final). `cov` element positions need none.
-(def xa-gtyp-inv-recheck-push (mode as bs subst rem)
+(def xa-gtyp-inv-recheck-push (name mode as bs subst rem)
   (if (or (eq mode 'strict)
         (and (eq mode 'inv) (or (xa-gtyp-any-open-uv-p as subst) (xa-gtyp-any-open-uv-p bs subst))))
-    (cons (cons 'xa-gtyp-inv-recheck (list mode as bs)) rem)
+    (cons (cons 'xa-gtyp-inv-recheck (list name mode as bs)) rem)
     rem))
 
 ;; Tests whether any type in `ts` dereferences to an unbound unification variable.

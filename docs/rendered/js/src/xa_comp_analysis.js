@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2461 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2464 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2597,6 +2597,23 @@ function xaRetMentionsResultP(expr) {
   return xaRetMentionsResultLoop([expr]);
 }
 
+/**
+ * Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+ * ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+ * annotation because its head is an FBIP base, not a capability or effect variable.
+ */
+function xaEffListTargP(expr) {
+  return (
+    pairp(expr)
+      ? (
+        al_truthy(xaProperListP(expr))
+          ? (symbolp(head(expr)) ? xaFnEffListSyntaxP(expr) : null)
+          : null
+      )
+      : null
+  );
+}
+
 /** Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression. */
 function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
   if ((stk === null)) {
@@ -2655,7 +2672,9 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
       const args = tail(expr);
       const argc = xaListLen(args);
       const td = xaLookupTdeclInfo(s, stbl, isstypes);
-      if (((!(td === null)) && (nth(1n, td) > 0n))) {
+      if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
+        return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
+      } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
         if (al_equal(nth(1n, td), argc)) {
           return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict);
         } else {
@@ -2830,7 +2849,9 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if (((al_len(hs) > 0n) && al_equal(al_at(hs, 0n), 33n))) {
-        if (al_truthy(intarg)) {
+        if (((!(intarg === null)) && al_truthy(xaEffListTargP(expr)))) {
+          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
+        } else if (al_truthy(intarg)) {
           throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
         } else {
           const _ub = xaTypeUniqueBase(expr);
@@ -18369,16 +18390,34 @@ function xaTrChkComplete(recs, seen, tdisp, tydisp) {
   }
 }
 
-/** Registers each lowered impl method under its `(trait, type, method)` dispatch key. */
+/**
+ * Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+ * every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+ * both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+ * dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+ */
+function xaTrChkImplNameUniq(mangled, owner, ctx) {
+  const prev = xaAvlGet(("mn:" + mangled), ctx);
+  if (((prev === null) || al_equal(tail(prev), owner))) {
+    return xaAvlPut(("mn:" + mangled), owner, ctx);
+  } else {
+    throw new Error(("Impl error: trait impl methods " + (tail(prev) + (" and " + (owner + (" both generate " + (mangled + "; rename one so the generated names stay distinct")))))));
+  }
+}
+
+/**
+ * Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+ * other impl method already claims that name.
+ */
 function xaTrRegImplMethods(recs, tlow, tylow, ctx) {
   if ((recs === null)) {
     return ctx;
   } else {
-    return xaTrRegImplMethods(tail(recs), tlow, tylow, xaAvlPut(
-      ("im:" + (tlow + ("|" + (tylow + ("|" + nth(0n, head(recs))))))),
-      xaTrImplName(tlow, tylow, nth(0n, head(recs))),
-      ctx
-    ));
+    const m = nth(0n, head(recs));
+    const owner = (tlow + ("|" + (tylow + ("|" + m))));
+    const mangled = xaTrImplName(tlow, tylow, m);
+    const ctx1 = xaTrChkImplNameUniq(mangled, owner, ctx);
+    return xaTrRegImplMethods(tail(recs), tlow, tylow, xaAvlPut(("im:" + owner), mangled, ctx1));
   }
 }
 
@@ -27155,15 +27194,19 @@ function xaGtypFmtEff(eff) {
  * effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
  */
 function xaGtypEffTerm(x, tmap) {
-  const nm = xaEffTokenName(x);
-  if (al_eq(nm, sym("cap"))) {
-    return xaParseFnTypeEff(x, null, null);
+  if (al_truthy(xaEffListTargP(x))) {
+    return xaGtypSubstEff(xaParseFnTypeEff(x, null, null), tmap);
   } else {
-    const hit = xaAvlGet(("!" + nm), tmap);
-    if (((!(hit === null)) && pairp(tail(hit)) && al_equal(head(tail(hit)), "eff"))) {
-      return tail(hit);
+    const nm = xaEffTokenName(x);
+    if (al_eq(nm, sym("cap"))) {
+      return xaParseFnTypeEff(x, null, null);
     } else {
-      return ["eff", 0n, [nm]];
+      const hit = xaAvlGet(("!" + nm), tmap);
+      if (((!(hit === null)) && pairp(tail(hit)) && al_equal(head(tail(hit)), "eff"))) {
+        return tail(hit);
+      } else {
+        return ["eff", 0n, [nm]];
+      }
     }
   }
 }
@@ -27232,7 +27275,7 @@ function xaGtypChkTargKinds(hs, params, args) {
     const p = (pairp(params) ? head(params) : null);
     const pstr = (stringp(p) ? p : "");
     const wantEff = (al_bool((al_len(pstr) > 0n)) && al_equal(al_at(pstr, 0n), 33n));
-    const got = xaEffTokenName(head(args));
+    const got = (al_truthy(xaEffListTargP(head(args))) ? sym("cap") : xaEffTokenName(head(args)));
     if ((al_truthy(wantEff) && (got === null))) {
       return xaGtypKindErr(hs, pstr, head(args), true);
     } else if (((wantEff === null) && (!(got === null)))) {
@@ -27254,6 +27297,8 @@ function xaGtypRawEval(rawt, tmap, st0, kstk) {
     return xaGtypRawCont("i64", tmap, st0, kstk);
   } else if ((!(xaEffTokenName(rawt) === null))) {
     const _evn = xaGtypChkEffVarName(xaEffTokenName(rawt));
+    return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk);
+  } else if (al_truthy(xaEffListTargP(rawt))) {
     return xaGtypRawCont(xaGtypEffTerm(rawt, tmap), tmap, st0, kstk);
   } else if ((!(xaVecnParse(rawt) === null))) {
     const pr = xaVecnParse(rawt);
@@ -28633,7 +28678,7 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
     const t1 = xaGtypDeref(head(pr), subst);
     const t2 = xaGtypDeref(tail(pr), subst);
     if (al_eq(t1, sym("xa-gtyp-inv-recheck"))) {
-      if (al_truthy(xaGtypInvArgsOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), subst))) {
+      if (al_truthy(xaGtypInvArgsOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), nth(3n, t2), subst, 0n))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
         return cons(null, subst);
@@ -28849,8 +28894,8 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
       (al_equal(head(t2), "g") || al_equal(head(t2), "m")))) {
       if ((al_equal(nth(1n, t1), nth(1n, t2)) && al_equal(xaListLen(nth(2n, t1)), xaListLen(nth(2n, t2))))) {
         const mode = xaGtypInvMode(nth(1n, t1));
-        if (al_truthy(xaGtypInvArgsOkP(mode, nth(2n, t1), nth(2n, t2), subst))) {
-          return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2n, t1), nth(2n, t2), xaGtypInvRecheckPush(mode, nth(2n, t1), nth(2n, t2), subst, rem)), subst, n);
+        if (al_truthy(xaGtypInvArgsOkP(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, 0n))) {
+          return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2n, t1), nth(2n, t2), xaGtypInvRecheckPush(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, rem)), subst, n);
         } else {
           return cons(null, subst);
         }
@@ -29086,15 +29131,28 @@ function xaGtypInvEqLoop(stk, subst) {
 
 /**
  * Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
- * `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+ * `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
  */
 function xaGtypInvMode(name) {
   if (al_equal(name, "pid")) {
     return sym("strict");
-  } else if ((al_equal(name, "list") || al_equal(name, "vec"))) {
+  } else if ((al_equal(name, "list") || al_equal(name, "vec") || al_equal(name, "pvec"))) {
     return sym("cov");
   } else {
     return sym("inv");
+  }
+}
+
+/**
+ * Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+ * immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+ * and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+ */
+function xaGtypInvModeAt(name, mode, idx) {
+  if ((al_eq(mode, sym("inv")) && al_equal(name, "map") && al_equal(idx, 1n))) {
+    return sym("cov");
+  } else {
+    return mode;
   }
 }
 
@@ -29109,12 +29167,12 @@ function xaGtypInvArgModeOkP(mode, a, b, subst) {
   }
 }
 
-/** Applies the container's variance across two parallel type-argument lists. */
-function xaGtypInvArgsOkP(mode, as, bs, subst) {
+/** Applies the container's variance across two parallel type-argument lists, position by position. */
+function xaGtypInvArgsOkP(name, mode, as, bs, subst, idx) {
   if (((as === null) || (bs === null))) {
     return true;
-  } else if (al_truthy(xaGtypInvArgModeOkP(mode, head(as), head(bs), subst))) {
-    return xaGtypInvArgsOkP(mode, tail(as), tail(bs), subst);
+  } else if (al_truthy(xaGtypInvArgModeOkP(xaGtypInvModeAt(name, mode, idx), head(as), head(bs), subst))) {
+    return xaGtypInvArgsOkP(name, mode, tail(as), tail(bs), subst, (idx + 1n));
   } else {
     return null;
   }
@@ -29128,11 +29186,11 @@ function xaGtypInvArgsOkP(mode, as, bs, subst) {
  * treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
  * (otherwise the guard's verdict is final). `cov` element positions need none.
  */
-function xaGtypInvRecheckPush(mode, as, bs, subst, rem) {
+function xaGtypInvRecheckPush(name, mode, as, bs, subst, rem) {
   if ((al_eq(mode, sym("strict")) ||
     (al_eq(mode, sym("inv")) &&
       (al_truthy(xaGtypAnyOpenUvP(as, subst)) || al_truthy(xaGtypAnyOpenUvP(bs, subst)))))) {
-    return cons(cons(sym("xa-gtyp-inv-recheck"), [mode, as, bs]), rem);
+    return cons(cons(sym("xa-gtyp-inv-recheck"), [name, mode, as, bs]), rem);
   } else {
     return rem;
   }
