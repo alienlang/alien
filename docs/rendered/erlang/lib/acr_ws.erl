@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 146 fns, 21 structs | 72 effectful]
+% [Alien pure view (erlang) | 151 fns, 21 structs | 73 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -850,48 +850,79 @@ tcp_write_all(Fd, Data, TimeoutMs) ->
     Nw = acr_net:acr_tcp_write_opt(Fd, Data, TimeoutMs),
     ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Data))).
 
-%% Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
+%% Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 % local
-% -spec xor_mask_tail(string(), integer(), integer(), string(), list(string())) -> list(string()).
-xor_mask_tail(Data, End, Stop, Mask4, Acc) ->
+% -spec xor_mask_tail(string(), integer(), integer(), integer(), string(), list(string())) -> list(string()).
+xor_mask_tail(Data, Base, End, Stop, Mask4, Acc) ->
     case (End =:= Stop) of
         true -> Acc;
         false ->
             I = al_wrap((End - 1)),
             xor_mask_tail(
                 Data,
+                Base,
                 I,
                 Stop,
                 Mask4,
-                al_cons(bytes_byte((al_at(Data, I) bxor al_at(Mask4, (I band 3)))), Acc)
+                al_cons(bytes_byte((al_at(Data, al_wrap((Base + I))) bxor al_at(Mask4, (I band 3)))), Acc)
             )
     end.
 
-%% XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+%% XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
+%% without a reversal; returns the chunk list.
 % local
-% -spec xor_mask_words(string(), integer(), integer(), list(string())) -> string().
-xor_mask_words(Data, End, MaskU32, Acc) ->
+% -spec xor_mask_words(string(), integer(), integer(), integer(), list(string())) -> list(string()).
+xor_mask_words(Data, Base, End, MaskU32, Acc) ->
     case (End =:= 0) of
-        true -> bytes_concat(Acc);
+        true -> Acc;
         false ->
             I = al_wrap((End - 8)),
-            Lo = bytes_u32((bytes_u32_at(Data, I) bxor MaskU32)),
-            Hi = bytes_u32((bytes_u32_at(Data, al_wrap((I + 4))) bxor MaskU32)),
-            xor_mask_words(Data, I, MaskU32, [Lo | al_cons(Hi, Acc)])
+            Lo = bytes_u32((bytes_u32_at(Data, al_wrap((Base + I))) bxor MaskU32)),
+            Hi = bytes_u32((bytes_u32_at(Data, al_wrap((Base + al_wrap((I + 4))))) bxor MaskU32)),
+            xor_mask_words(Data, Base, I, MaskU32, [Lo | al_cons(Hi, Acc)])
+    end.
+
+%% RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
+%% list (masking is relative to the payload start, so base only selects where the payload lies).
+% local
+% -spec ws_xor_mask_chunks(string(), integer(), integer(), string()) -> list(string()).
+ws_xor_mask_chunks(Data, Base, N, Mask4) ->
+    Aligned = (N band -8),
+    case (N =:= 0) of
+        true -> nil;
+        false ->
+            xor_mask_words(
+                Data,
+                Base,
+                Aligned,
+                bytes_u32_at(Mask4, 0),
+                xor_mask_tail(Data, Base, N, Aligned, Mask4, nil)
+            )
     end.
 
 %% Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
 % local
 % -spec ws_xor_mask(string(), string()) -> string().
 ws_xor_mask(Data, Mask4) ->
-    N = al_len(Data),
-    Aligned = (N band -8),
-    case (N =:= 0) of
+    case (al_len(Data) =:= 0) of
         true -> "";
-        false -> xor_mask_words(Data, Aligned, bytes_u32_at(Mask4, 0), xor_mask_tail(Data, N, Aligned, Mask4, nil))
+        false -> bytes_concat(ws_xor_mask_chunks(Data, 0, al_len(Data), Mask4))
     end.
 
-%% Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
+%% Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
+% local
+% -spec ws_len_hdr(integer(), integer()) -> string().
+ws_len_hdr(Plen, Mbit) ->
+    case (Plen =< 125) of
+        true -> bytes_byte((Mbit bor Plen));
+        false -> case (Plen =< 65535) of
+            true -> (bytes_byte((Mbit bor 126)) ++ bytes_u16_be(Plen));
+            false -> (bytes_byte((Mbit bor 127)) ++ bytes_u32_be((Plen bsr 32)) ++ bytes_u32_be((Plen band 4294967295)))
+        end
+    end.
+
+%% Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
+%% assembled in one concatenation of the header and the masked payload chunks.
 % local
 % -spec encode_ws_frame(integer(), boolean(), boolean(), string(), string()) -> string().
 encode_ws_frame(Opcode, Fin, MaskedP, Mask4, Payload) ->
@@ -900,24 +931,9 @@ encode_ws_frame(Opcode, Fin, MaskedP, Mask4, Payload) ->
     false -> 0
 end bor (Opcode band 15)),
     Plen = al_len(Payload),
-    Mbit = case al_truthy(MaskedP) of
-        true -> 128;
-        false -> 0
-    end,
-    LenHdr = case (Plen =< 125) of
-        true -> bytes_byte((Mbit bor Plen));
-        false -> case (Plen =< 65535) of
-            true -> (bytes_byte((Mbit bor 126)) ++ bytes_u16_be(Plen));
-            false -> (bytes_byte((Mbit bor 127)) ++ bytes_u32_be((Plen bsr 32)) ++ bytes_u32_be((Plen band 4294967295)))
-        end
-    end,
-    Body = case al_truthy(MaskedP) of
-        true -> ws_xor_mask(Payload, Mask4);
-        false -> Payload
-    end,
     case al_truthy(MaskedP) of
-        true -> (bytes_byte(B0) ++ LenHdr ++ Mask4 ++ Body);
-        false -> (bytes_byte(B0) ++ LenHdr ++ Body)
+        true -> bytes_concat([bytes_byte(B0) | [ws_len_hdr(Plen, 128) | al_cons(Mask4, ws_xor_mask_chunks(Payload, 0, Plen, Mask4))]]);
+        false -> (bytes_byte(B0) ++ ws_len_hdr(Plen, 0) ++ Payload)
     end.
 
 %% Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
@@ -1056,15 +1072,14 @@ ws_valid_opcode_p(Op) ->
         (Op =:= 9) orelse
         (Op =:= 10)).
 
-%% Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
-%% Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
-%% Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+%% Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code under the IANA
+%% WebSocket Close Code registry: 1000-1003, 1007-1014 (assigned), and 3000-4999 (registered/private use).
+%% Rejects 0-999, 1004-1006 and 1015 (reserved, MUST NOT appear on the wire), unassigned 1016-2999, and 5000+.
 % local
 % -spec ws_valid_close_code_p(integer()) -> boolean().
 ws_valid_close_code_p(Code) ->
     (((Code >= 1000) andalso (Code =< 1003)) orelse
-        ((Code >= 1007) andalso (Code =< 1011)) orelse
-        ((Code >= 1012) andalso (Code =< 2999) andalso (not (Code =:= 1015))) orelse
+        ((Code >= 1007) andalso (Code =< 1014)) orelse
         ((Code >= 3000) andalso (Code =< 4999))).
 
 %% Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.
@@ -1088,13 +1103,114 @@ read_frame_payload(Fd, Buf, Fin, Rsv, Opcode, Masked, Plen, TimeoutMs) ->
             end
     end.
 
+%% Payload length of a frame whose header starts buf when it passes every check read-one-frame applies (the
+%% 7/16/64-bit forms, minimal encoding, 64-bit MSB clear, max-frame-bytes), else -1; ext is the extended-length
+%% byte count (0, 2 or 8) and buf holds at least 2 + ext bytes.
+% local
+% -spec ws_fast_plen(string(), integer(), integer(), integer()) -> integer().
+ws_fast_plen(Buf, Len7, Ext, MaxFrameBytes) ->
+    case (Ext =:= 0) of
+        true -> case (Len7 > MaxFrameBytes) of
+            true -> -1;
+            false -> Len7
+        end;
+        false -> case (Ext =:= 2) of
+            true -> Plen = u16_be_at(Buf, 2),
+            case ((Plen < 126) orelse (Plen > MaxFrameBytes)) of
+                true -> -1;
+                false -> Plen
+            end;
+            false -> Hi = u32_be_at(Buf, 2),
+            Lo = u32_be_at(Buf, 6),
+            MaxHi = (MaxFrameBytes bsr 32),
+            MaxLo = (MaxFrameBytes band 4294967295),
+            case ((not ((Hi band 2147483648) =:= 0)) orelse
+                ((Hi =:= 0) andalso (Lo < 65536)) orelse
+                (Hi > MaxHi) orelse
+                ((Hi =:= MaxHi) andalso (Lo > MaxLo))) of
+                true -> -1;
+                false -> (al_wrap((Hi bsl 32)) bor Lo)
+            end
+        end
+    end.
+
+%% Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
+%% offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
+%% buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
+%% the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
+% local
+% -spec read_frame_fast(string(), boolean(), integer()) -> wsframeres() | nil.
+read_frame_fast(Buf, IsClient, MaxFrameBytes) ->
+    Blen = al_len(Buf),
+    case (Blen < 2) of
+        true -> nil;
+        false ->
+            B0 = al_at(Buf, 0),
+            B1 = al_at(Buf, 1),
+            Fin = (not ((B0 band 128) =:= 0)),
+            Opcode = (B0 band 15),
+            Masked = (not ((B1 band 128) =:= 0)),
+            Len7 = (B1 band 127),
+            IsCtrl = (Opcode >= 8),
+            Ext = case (Len7 =< 125) of
+                true -> 0;
+                false -> case (Len7 =:= 126) of
+                    true -> 2;
+                    false -> 8
+                end
+            end,
+            Hdr = al_wrap((2 + Ext)),
+            case ((not ((B0 band 112) =:= 0)) orelse
+                (not al_truthy(ws_valid_opcode_p(Opcode))) orelse
+                (al_truthy(IsCtrl) andalso (not al_truthy(Fin))) orelse
+                (al_truthy(IsCtrl) andalso (Len7 > 125)) orelse
+                (not (Masked =:= (not al_truthy(IsClient)))) orelse
+                (Blen < Hdr)) of
+                true -> nil;
+                false ->
+                    Plen = ws_fast_plen(Buf, Len7, Ext, MaxFrameBytes),
+                    Start = case al_truthy(Masked) of
+                        true -> al_wrap((Hdr + 4));
+                        false -> Hdr
+                    end,
+                    case ((Plen < 0) orelse (Blen < Start) orelse (Plen > al_wrap((Blen - Start)))) of
+                        true -> nil;
+                        false ->
+                            End = al_wrap((Start + Plen)),
+                            {wsframeok, Fin, 0, Opcode, Masked, case (Plen =:= 0) of
+    true -> "";
+    false -> case al_truthy(Masked) of
+        true -> bytes_concat(ws_xor_mask_chunks(Buf, Start, Plen, al_sub(Buf, Hdr, Start)));
+        false -> al_sub(Buf, Start, End)
+    end
+end, case (End =:= Blen) of
+    true -> "";
+    false -> al_sub(Buf, End, Blen)
+end}
+                    end
+            end
+    end.
+
 %% Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
 %% Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
 %% minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+%% A complete valid frame already buffered is decoded in place by read-frame-fast.
 % local
 % !caps: !io
 % -spec read_one_frame(integer(), string(), boolean(), integer(), integer()) -> wsframeres().
 read_one_frame(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs) ->
+    Fast = read_frame_fast(Buf, IsClient, MaxFrameBytes),
+    case (not (Fast =:= nil orelse Fast =:= [])) of
+        true -> Fast;
+        false -> read_one_frame_slow(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs)
+    end.
+
+%% Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
+%% reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
+% local
+% !caps: !io
+% -spec read_one_frame_slow(integer(), string(), boolean(), integer(), integer()) -> wsframeres().
+read_one_frame_slow(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs) ->
     case read_exact_buf(Fd, Buf, 2, TimeoutMs) of
         {wsexacttimeout} -> {wsframetimeout};
         {wsexacterr} -> {wsframeeof};

@@ -2703,22 +2703,23 @@ pub mod acr_http {
         }
     }
 
-    /// Builds supervisor specs for all listeners so shutdown covers the entire group.
+    /// Builds supervisor specs for all listeners so shutdown covers the entire group; each listener child gets a
+    /// distinct id (http-listener-<i>) because the supervisor rejects duplicate child ids.
     /// Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
     // local
     // !caps: (!io !actors !e)
-    fn http_listener_specs(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Vec<Val> {
+    fn http_listener_specs(listeners: Vec<i64>, reaper: Pid<HttpReaperMsg>, poll_ms: i64, idx: i64) -> Vec<Val> {
         let result = if listeners.is_none() {
             None
         } else {
             cons(
                 sup::acr_child_spec(
-                    sym("http-listener"),
+                    string_to_symbol(concat("http-listener-", idx.to_string())),
                     (|| {
                         accept_loop_actor(head(listeners), reaper, poll_ms)
                     })
                 ),
-                http_listener_specs(tail(listeners), reaper, poll_ms)
+                http_listener_specs(tail(listeners), reaper, poll_ms, al_wrap((idx + 1)))
             )
         };
         debug_assert!(al_truthy(sup::childspec(sym, sym, _bange)));
@@ -2762,7 +2763,7 @@ pub mod acr_http {
                     }),
                     None
                 );
-                let specs = http_listener_specs(accept_listeners, reaper, poll_ms);
+                let specs = http_listener_specs(accept_listeners, reaper, poll_ms, 0);
                 let sup_pid = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60);
                 let handle = hrec(HashMap::from([
                     (sym(":lfd"), lfd),

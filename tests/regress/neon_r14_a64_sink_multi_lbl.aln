@@ -1,0 +1,67 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for AArch64 `sink-movz` multi-label join & entry-block soundness (cd207168).
+;; Companion to the exact IR-level check in `xa-be-a64-r12-selftest` for
+;; `(movz 5 7 0) (cbnz 9 11) (and-r 5 8 19) (b 12) (lbl 13) (sub-i 5 0 1) (lbl 11) (lbl 12) (ret)`.
+
+;; Multi-value return keeping lane 5 (`x5`) live at a shared join: taken path sets nil (7),
+;; fallthrough computes `(fxand a b)`, and a cold branch intervenes before the merged exit.
+(def mv-join-and ((flag i64) (a i64) (b i64) (mode i64))
+  (let ((v5
+          (cond
+            ((not (fx= flag 0)) nil)
+            ((fx= mode 99) (fx- a 1))
+            (t (fxand a b)))))
+    (values a b flag mode (fx+ a b) v5)))
+
+;; Consumer checking every returned lane from `mv-join-and` across taken, fallthrough, and cold paths.
+(def check-mv-join ((flag i64) (a i64) (b i64) (mode i64))
+  (bind (r0 r1 r2 r3 r4 r5) (mv-join-and flag a b mode)
+    (list r0 r1 r2 r3 r4 r5)))
+
+;; Multi-arm scalar join where one branch yields a `movz` constant and another yields `(fxand x y)`.
+(def scalar-multi-join ((k i64) (x i64) (y i64) (z i64))
+  (let ((res
+          (case k
+            (0 7)
+            (1 (fxand x y))
+            (2 (if (fx= z 0) 7 (fxand x z)))
+            (3 (if (fx> x y) (fx- x 1) (fxand y z)))
+            (else (fxand x (fxor y z))))))
+    (list res (fx+ res 1))))
+
+;; Entry-loop backedge carrying a constant (`7`) only on the backedge while initial entry uses caller's `v`.
+(def entry-backedge ((n i64) (v i64) (acc i64))
+  (let ((acc1 (fx+ acc v)))
+    (if (fx<= n 0)
+      acc1
+      (entry-backedge (fx- n 1) 7 acc1))))
+
+;; Stress multi-label joins, MV lane-5 preservation, and GC64K across varied inputs.
+(def stress-sink ((i i64) acc)
+  (if (fx<= i 0)
+    acc
+    (let* ((a (fx+ (fx* i 17) 3))
+           (b (fx+ (fx* i 31) 15))
+           (mv0 (check-mv-join 0 a b 0))
+           (mv1 (check-mv-join 1 a b 0))
+           (mv2 (check-mv-join 0 a b 99))
+           (sc (scalar-multi-join (fxmod i 5) a b (fxmod i 3)))
+           (eb (entry-backedge (fxmod i 4) a 0)))
+      (stress-sink (fx- i 1)
+        (cons (list (nth 5 mv0) (nth 5 mv1) (nth 5 mv2) (car sc) eb)
+          (if (fx= (fxmod i 20) 0) acc nil))))))
+
+;; Entrypoint returning deterministic structured output for 6-way parity verification.
+(def main ()
+  (list
+    (check-mv-join 0 255 15 0)
+    (check-mv-join 1 255 15 0)
+    (check-mv-join 0 255 15 99)
+    (scalar-multi-join 0 240 15 3)
+    (scalar-multi-join 1 240 60 3)
+    (scalar-multi-join 2 240 60 0)
+    (scalar-multi-join 2 240 60 15)
+    (scalar-multi-join 3 10 20 12)
+    (entry-backedge 0 100 0)
+    (entry-backedge 3 100 0)
+    (stress-sink 80 nil)))
