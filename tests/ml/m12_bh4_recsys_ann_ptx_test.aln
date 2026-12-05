@@ -170,6 +170,33 @@
     (assert-eq "uniform loop broadcast flag" t (gbc/smemaccessreport-broadcast-p (car (get bcast-rep "accesses"))))
     (assert-eq "short-interval padded rows stay conflict-free" 1 (get free-rep "max-conflict-degree"))
     (assert-eq "bounds unaffected" 0 (get loop-rep "oob-count")))
+  ;; i64 loops whose step or offset span leaves the fixnum range fall back to the bound instead of raising.
+  (assert-eq "negative base, 2^60 step" 32
+             (get (bank-rep "bigint step"
+                            '(def-kernel bh4-bigstep ((a (slice f32 global)))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((tx i32 (tid-x)) (i i64 -10))
+                                 (while (< i 0)
+                                   (shared-put! s (* tx 32) 1.0)
+                                   (set! i (+ i 1152921504606846976))))))
+                  "max-conflict-degree"))
+  (assert-eq "negative base, span above 2^60" 32
+             (get (bank-rep "wide span"
+                            '(def-kernel bh4-span ((a (slice f32 global)))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((tx i32 (tid-x)) (i i64 -1100000000000000000))
+                                 (while (< i 500000000000000000)
+                                   (shared-put! s (* tx 32) 1.0)
+                                   (set! i (+ i 400000000000000000))))))
+                  "max-conflict-degree"))
+  ;; A free marker whose interval ends at the fixnum maximum enumerates without stepping past it.
+  (assert-eq "free marker at fixnum max" 1
+             (get (bank-rep "fixnum-max interval"
+                            '(def-kernel bh4-fxmax ((a (slice f32 global)) (n i64))
+                               (:block (32 1 1) :smem ((s f32 1024)))
+                               (let ((q i64 (min (max n 1152921504606846970) 1152921504606846975)))
+                                 (shared-put! s (cast i32 (- q 1152921504606846970)) 1.0))))
+                  "max-conflict-degree"))
   ;; Real kernels keep their exact degrees through enumeration.
   (assert-eq "flash-attn-fwd 32x32x32" 1 (get (bank-rep "fa-fwd" (fa/flash-attn-fwd-kernel 32 32 32 nil)) "max-conflict-degree"))
   (assert-eq "flash-attn-fwd padded 33" 1 (get (bank-rep "fa-fwd-33" (fa/flash-attn-fwd-kernel 32 32 33 nil)) "max-conflict-degree"))
