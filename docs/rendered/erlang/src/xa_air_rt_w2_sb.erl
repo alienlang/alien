@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w2s_rev_prepend/2, xa_air_rt_w2s_concat_rev/2, xa_air_rt_w2s_data/0, xa_air_rt_w2s_guard_routines/0, xa_air_rt_w2s_jit_helpers/0, xa_air_rt_w2s_jev_routines/0, xa_air_rt_w2s_sb_routines/0, xa_air_rt_w2s_iso_codec_routines/0, xa_air_rt_w2s_iso_routines/0, xa_air_rt_w2s_routines/0]).
+-export([xa_air_rt_w2s_rev_prepend/2, xa_air_rt_w2s_concat_rev/2, xa_air_rt_w2s_data/0, xa_air_rt_w2s_guard_routines/0, xa_air_rt_w2s_jit_helpers/0, xa_air_rt_w2s_jev_routines/0, xa_air_rt_w2s_sb_routines/0, xa_air_rt_w2s_iso_codec_routines/0, xa_air_rt_w2s_iso_routines/0, xa_air_rt_w2s_pool_routines/0, xa_air_rt_w2s_routines/0]).
 
 %% Stage-0 tail-recursive reverse-prepend helper for assembling Wave 2 Sandbox routine lists.
 xa_air_rt_w2s_rev_prepend(Xs, Acc) ->
@@ -102,7 +102,48 @@ xa_air_rt_w2s_data() ->
             data,
             "rt_d_w2s_jit_cache",
             "bytes",
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
         ]
     ].
 
@@ -1498,7 +1539,7 @@ xa_air_rt_w2s_jit_helpers() ->
                             'or',
                             ['<=', code, 0],
                             ['u>', code, 33488896],
-                            ['u>', total, 33554352],
+                            ['u>', total, 33554344],
                             ['u>', code, total],
                             ['!=', ['and', code, align_mask], 0],
                             ['u>=', ['-', entry, base], code],
@@ -1560,6 +1601,7 @@ xa_air_rt_w2s_jit_helpers() ->
                         ],
                         [
                             portable,
+                            [store, i64, ['i64->ptr', base], 33554344, total],
                             [
                                 'let',
                                 [[chunks, val, [load, val, ['i64->ptr', ['-', cur, 1]], 8]]],
@@ -3205,7 +3247,7 @@ xa_air_rt_w2s_sb_routines() ->
                         [saved_480, i64, [load, i64, ['i64->ptr', ['+', tc, 480]], 0]],
                         [saved_488, i64, [load, i64, ['i64->ptr', ['+', tc, 488]], 0]],
                         [saved_chain, i64, [load, i64, ['i64->ptr', ['+', tc, 400]], 0]],
-                        [jit_buf, i64, [call, "rt_w2s_jit_mmap"]]
+                        [jit_buf, i64, [call, "rt_w2s_jit_acquire"]]
                     ],
                     [
                         'if',
@@ -3249,7 +3291,7 @@ xa_air_rt_w2s_sb_routines() ->
                                 [
                                     progn,
                                     [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                    ['sys-void', munmap, jit_buf, 33554432],
+                                    ['call-void', "rt_w2s_jit_release", jit_buf],
                                     ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]],
                                     [ret, [nil]]
                                 ]
@@ -3276,7 +3318,7 @@ xa_air_rt_w2s_sb_routines() ->
                                                 [
                                                     progn,
                                                     [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                                    ['sys-void', munmap, jit_buf, 33554432],
+                                                    ['call-void', "rt_w2s_jit_release", jit_buf],
                                                     ['call-void', "rt_err_catch_depth"],
                                                     [ret, [nil]]
                                                 ]
@@ -3327,7 +3369,7 @@ xa_air_rt_w2s_sb_routines() ->
                                                 [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
                                                 [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
                                                 [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                                ['sys-void', munmap, jit_buf, 33554432],
+                                                ['call-void', "rt_w2s_jit_release", jit_buf],
                                                 ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]],
                                                 [ret, [nil]]
                                             ]
@@ -3356,7 +3398,7 @@ xa_air_rt_w2s_sb_routines() ->
                                                 [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
                                                 [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
                                                 [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                                ['sys-void', munmap, jit_buf, 33554432],
+                                                ['call-void', "rt_w2s_jit_release", jit_buf],
                                                 [ret, ev_res]
                                             ]
                                         ]
@@ -3550,6 +3592,7 @@ xa_air_rt_w2s_sb_routines() ->
                             [
                                 'let',
                                 [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
+                                ['call-void', "rt_w2s_cli_freeze", 1],
                                 ['if', ['==', call_name_cstr, 0], [progn, ['call-void', "rt_w2s_jit_cli_cleanup"], [ret, [nil]]]],
                                 [
                                     'let',
@@ -6158,6 +6201,165 @@ xa_air_rt_w2s_iso_routines() ->
         ]
     ].
 
+%% Returns the Wave 2 Sandbox region cache (rt_w2s_jit_acquire / rt_w2s_jit_release) and the JIT-unit constant
+%% freeze hooks (rt_w2s_freeze_chain_roots, rt_w2s_freeze_chain_gc, rt_w2s_cli_freeze, rt_w2s_jit_init_freeze).
+xa_air_rt_w2s_pool_routines() ->
+    [
+        [
+            routine,
+            "rt_w2s_jit_acquire",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let',
+                        [[cells, i64, [call, "rt_w2s_jit_cache_cells"]], [i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, 2],
+                            [
+                                'let*',
+                                [[sp, i64, ['+', cells, ['+', 24, [shl, i, 3]]]], [r, i64, ['load-acq', i64, ['i64->ptr', sp], 0]]],
+                                [
+                                    'if',
+                                    ['!=', r, 0],
+                                    ['let-mv', [[old, i64], [ok, b1]], [cas, i64, ['i64->ptr', sp], 0, r, 0], ['if', ok, [ret, r]]]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        [tailcall, "rt_w2s_jit_mmap"]
+                    ]
+                ],
+                [portable, [tailcall, "rt_w2s_jit_mmap"]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_jit_release",
+            [[base, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    static,
+                    [
+                        'let',
+                        [[ext, i64, [load, i64, ['i64->ptr', base], 33554344]]],
+                        [
+                            'if',
+                            ['or', ['u>', ext, 1048576], ['and', ['!=', ext, 0], ['<', [sys, mprotect, base, ext, 3], 0]]],
+                            [progn, ['sys-void', munmap, base, 33554432], [ret]]
+                        ],
+                        ['if', ['!=', ext, 0], [memset, ['i64->ptr', base], 0, ext]],
+                        [memset, ['i64->ptr', ['+', base, 33554344]], 0, 88],
+                        [
+                            'let',
+                            [[cells, i64, [call, "rt_w2s_jit_cache_cells"]], [i, i64, 0]],
+                            [
+                                while,
+                                ['<', i, 2],
+                                [
+                                    'let-mv',
+                                    [[old, i64], [ok, b1]],
+                                    [cas, i64, ['i64->ptr', ['+', cells, ['+', 24, [shl, i, 3]]]], 0, 0, base],
+                                    ['if', ok, [ret]]
+                                ],
+                                ['set!', i, ['+', i, 1]]
+                            ]
+                        ],
+                        ['sys-void', munmap, base, 33554432]
+                    ]
+                ],
+                [portable, ['sys-void', munmap, base, 33554432]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_freeze_chain_roots",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[node, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 400]], 0]], [changed, i64, 0]],
+                [
+                    while,
+                    ['!=', node, 0],
+                    [
+                        'let',
+                        [
+                            [cur, i64, [load, i64, ['i64->ptr', ['+', node, 33554408]], 0]],
+                            [hi, i64, [load, i64, ['i64->ptr', ['+', node, 33554416]], 0]]
+                        ],
+                        [
+                            'if',
+                            ['!=', cur, 0],
+                            [
+                                while,
+                                ['u<', cur, hi],
+                                [
+                                    'let*',
+                                    [[v, i64, [load, i64, ['i64->ptr', cur], 0]], [fv, i64, [call, "rt_w1s_freeze_val", v]]],
+                                    ['if', ['!=', fv, v], [progn, [store, i64, ['i64->ptr', cur], 0, fv], ['set!', changed, 1]]]
+                                ],
+                                ['set!', cur, ['+', cur, 8]]
+                            ]
+                        ]
+                    ],
+                    ['set!', node, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]]
+                ],
+                [ret, changed]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_freeze_chain_gc",
+            nil,
+            '->',
+            nil,
+            [
+                'if',
+                ['!=', [call, "rt_w2s_freeze_chain_roots"], 0],
+                [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_cli_freeze",
+            [[late, i64]],
+            '->',
+            nil,
+            ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0], 0], [ret]],
+            [
+                'let',
+                [[node, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 400]], 0]]],
+                ['if', ['==', node, 0], [ret]],
+                ['if', ['!=', [load, i64, ['i64->ptr', ['+', node, 33554352]], 0], 2], [ret]],
+                ['if', ['==', [call, "rt_w2s_freeze_chain_roots"], 0], [ret]],
+                ['if', ['!=', late, 0], [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"], [ret]]],
+                ['call-void', "rt_w1s_fwd_all_roots"]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_jit_init_freeze",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [tailcall, "rt_w2s_cli_freeze", 0]
+        ]
+    ].
+
 %% Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 xa_air_rt_w2s_routines() ->
     xa_air_rt_w2s_concat_rev(
@@ -6167,7 +6369,8 @@ xa_air_rt_w2s_routines() ->
             xa_air_rt_w2s_jev_routines(),
             xa_air_rt_w2s_sb_routines(),
             xa_air_rt_w2s_iso_codec_routines(),
-            xa_air_rt_w2s_iso_routines()
+            xa_air_rt_w2s_iso_routines(),
+            xa_air_rt_w2s_pool_routines()
         ]),
         nil
     ).

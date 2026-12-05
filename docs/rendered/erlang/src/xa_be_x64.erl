@@ -30835,8 +30835,9 @@ xa_be_x64_emit_jit(UIrs, InitIr, TopIrs, Udata, Symalist, Jitvbase) ->
     xa_stream_finish_jit(Sst4, xa_be_x64_jit_rewrite_data(UdataN, LocalLbls, ExtTbl, nil), Jitvbase).
 
 %% Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
-%% symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
-%% sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+%% symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go
+%% to the perm heap before any top-level form runs), then a call to the post-init top-level function (no standalone
+%% const freeze or sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
 xa_be_x64_jit_init_program_ir(Cmod, TopFn, FnLblMap) ->
     Initregs = [3, 14, 15],
     Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, Initregs, 0, nil),
@@ -30870,9 +30871,13 @@ xa_be_x64_jit_init_program_ir(Cmod, TopFn, FnLblMap) ->
     B3 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod3)), Objpfx, B2),
     B4 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod3)), Objpfx, B3),
     B5 = xa_rev_prepend(Quocode, B4),
-    B6 = case al_null(xa_cmod_xcmtops(Smod3)) of
+    B5f = case al_truthy(SbP) of
         true -> B5;
-        false -> xa_asm(B5, call(xa_be_x64_fn_lbl(TopFn, FnLblMap)))
+        false -> xa_asm(B5, call("rt_w2s_jit_init_freeze"))
+    end,
+    B6 = case al_null(xa_cmod_xcmtops(Smod3)) of
+        true -> B5f;
+        false -> xa_asm(B5f, call(xa_be_x64_fn_lbl(TopFn, FnLblMap)))
     end,
     B7 = xa_rt_epi_onto(B6),
     al_cons(Smod3, xa_peephole_for_mod(lists:reverse(B7), Smod3)).

@@ -157,9 +157,9 @@
     (data "rt_d_w2s_iso_mal_rep" "string" "Isolated sandbox malformed reply")
     (data "rt_d_w2s_iso_rep_big" "string" "Isolated sandbox reply too large")
     (data "rt_d_w2s_iso_forms" "string" "Isolated sandbox invalid forms")
-    ;; Private zeroed static object holding three process-wide JIT cache cells (perm-heap symbol alist,
-    ;; `xa-jit-compile` closure, `xa-jit-compile-sandbox` closure). Only rt_w2s_jit_cache_cells references it.
-    (data "rt_d_w2s_jit_cache" "bytes" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+    ;; Private zeroed static object holding five process-wide JIT cache cells (perm-heap symbol alist, `xa-jit-compile`
+    ;; and `xa-jit-compile-sandbox` closures, two parked xa-jit-call region slots). Only rt_w2s_jit_cache_cells uses it.
+    (data "rt_d_w2s_jit_cache" "bytes" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
    ))
 
 ;;; ----------------------------------------------------------------------------
@@ -744,7 +744,7 @@
               (set! cur (i64->ptr (+ (ptr->i64 cur) 24))))))
         (ret (i64->val 0))))
 
-    ;; Base address of the three 8-byte JIT cache cells: the payload of rt_d_w2s_jit_cache. A byte-list data operand
+    ;; Base address of the five 8-byte JIT cache cells: the payload of rt_d_w2s_jit_cache. A byte-list data operand
     ;; is emitted once per reference site and noguard routines are never inlined, so a link holds exactly one copy.
     (routine "rt_w2s_jit_cache_cells" () -> (i64)
       (attrs noguard)
@@ -912,8 +912,7 @@
         (if (or (!= cur 7) (!= p dst_end)) (ret -1))
         (ret 0)))
 
-    ;; Install a trusted compiler's package only after checking its shape, layout,
-    ;; and exact byte count. Return a zero entry on failure; the caller owns unmapping.
+    ;; Install a checked package (shape, layout, exact byte count <= 33554344; dirty extent kept at +33554344); 0 = failure.
     (routine "rt_w2s_install_jit" ((base i64) (pkg val)) -> (i64 i64 i64 i64)
       (attrs noguard)
       (let ((cur i64 (val->i64 pkg))
@@ -938,7 +937,7 @@
                (align_mask i64 (if (== (arch-id) 1) 65535 4095))
                (data_lo i64 (+ base code))
                (end i64 (+ base total)))
-          (if (or (<= code 0) (u> code 33488896) (u> total 33554352)
+          (if (or (<= code 0) (u> code 33488896) (u> total 33554344)
                   (u> code total) (!= (and code align_mask) 0)
                   (u>= (- entry base) code)
                   (and (== (arch-id) 1) (!= (and entry 3) 0))
@@ -968,6 +967,7 @@
                 (if (== mj 0)
                   (if (< (sys mprotect base code 5) 0) (ret 0 0 0 0)))))
             (portable
+              (store i64 (i64->ptr base) 33554344 total)
               (let ((chunks val (load val (i64->ptr (- cur 1)) 8)))
                 (if (!= (call "rt_w2s_unpack_chunks" base chunks end) 0) (ret 0 0 0 0)))
               (icache-flush base code)
@@ -1780,7 +1780,7 @@
               (set! cur (load val (i64->ptr (- (val->i64 cur) 1)) 16)))
             (ret mask)))))
 
-    ;; (xa-jit-call forms fn-name args)
+    ;; (xa-jit-call forms fn-name args): the unit is call-scoped, so every exit parks jit_buf (rt_w2s_jit_release).
     ;; Link jit_buf onto TC+400 before invoking comp_clo (with r_start=r_end=0 and saved trailer fields)
     ;; instead of stashing it in TC+88/TC+312: defmacro batch expansion runs xa-jit-sandbox-stats during
     ;; comp_clo, whose OOM recovery runs rt_sb_unlock_locks and would munmap TC+88 out from under us.
@@ -1803,7 +1803,7 @@
                (saved_480 i64 (load i64 (i64->ptr (+ tc 480)) 0))
                (saved_488 i64 (load i64 (i64->ptr (+ tc 488)) 0))
                (saved_chain i64 (load i64 (i64->ptr (+ tc 400)) 0))
-               (jit_buf i64 (call "rt_w2s_jit_mmap")))
+               (jit_buf i64 (call "rt_w2s_jit_acquire")))
           (if (<= jit_buf 0)
             (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom")) (ret (nil))))
           (store i64 (i64->ptr (+ jit_buf 33554352)) 0 (if (== sb0 3) 1 0))
@@ -1827,7 +1827,7 @@
               (if (== init_fn 0)
                 (progn
                   (store i64 (i64->ptr (+ tc 400)) 0 saved_chain)
-                  (sys-void munmap jit_buf 33554432)
+                  (call-void "rt_w2s_jit_release" jit_buf)
                   (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom"))
                   (ret (nil))))
               (let ((saved_ct i64 (tc-load catch-top))
@@ -1839,7 +1839,7 @@
                       (if (u>= rec (+ tc 69632))
                         (progn
                           (store i64 (i64->ptr (+ tc 400)) 0 saved_chain)
-                          (sys-void munmap jit_buf 33554432)
+                          (call-void "rt_w2s_jit_release" jit_buf)
                           (call-void "rt_err_catch_depth")
                           (ret (nil)))))
                     (let ((rp ptr (i64->ptr rec)))
@@ -1871,7 +1871,7 @@
                       (store i64 (i64->ptr (+ tc 480)) 0 saved_480)
                       (store i64 (i64->ptr (+ tc 488)) 0 saved_488)
                       (store i64 (i64->ptr (+ tc 400)) 0 saved_chain)
-                      (sys-void munmap jit_buf 33554432)
+                      (call-void "rt_w2s_jit_release" jit_buf)
                       (call-void "rt_fatal_str" (data "rt_d_w2s_msg_notfound"))
                       (ret (nil))))
                   (let ((raw_res val (call "rt_apply_list" fn_clo args)))
@@ -1890,7 +1890,7 @@
                       (store i64 (i64->ptr (+ tc 480)) 0 saved_480)
                       (store i64 (i64->ptr (+ tc 488)) 0 saved_488)
                       (store i64 (i64->ptr (+ tc 400)) 0 saved_chain)
-                      (sys-void munmap jit_buf 33554432)
+                      (call-void "rt_w2s_jit_release" jit_buf)
                       (ret ev_res)))))))))))
 
     ;; Unregister and unmap CLI JIT buffer if active at top of TC+400 chain (kind == 2).
@@ -1915,10 +1915,9 @@
 
     ;; CLI in-process JIT execution: compiles parsed `forms` via `xa-jit-compile`, or, when `call_name_cstr != 0` and the
     ;; host exports it, via `xa-jit-compile-demand` with the entry name as a fourth argument (an out-of-band channel only
-    ;; this routine uses, so source forms and nested `xa-jit-call` compiles can never select the demand compile),
-    ;; runs `init_fn`, and if `call_name_cstr != 0` invokes the named export with `call_args`.
-    ;; Links `jit_buf` onto TC+400 (kind == 2, r_start=r_end=0) before calling `comp_clo` so
-    ;; defmacro sandbox OOM retries cannot unmap it via TC+88.
+    ;; this routine uses, so source forms and nested `xa-jit-call` compiles can never select the demand compile), runs
+    ;; `init_fn` (late constant freeze: rt_w2s_cli_freeze 1) and invokes any named export with `call_args`.
+    ;; Links `jit_buf` onto TC+400 (kind == 2, r_start=r_end=0) before `comp_clo`, so OOM retries cannot unmap it via TC+88.
     (routine "rt_w2s_jit_cli_exec" ((forms val) (call_name_cstr i64) (call_args val)) -> (val)
       (let ((comp_clo val (call "rt_w2s_host_export_cached" 8
                             (+ (- (val->i64 (data "rt_d_w2s_jit_comp")) 2) 16)))
@@ -1979,6 +1978,7 @@
               (store i64 (i64->ptr (+ tc 296)) 0 jit_exp)
               (store i64 (i64->ptr (+ tc 304)) 0 init_fn)
               (let ((_init_ign val (call-rt "rt_jit_invoke_tramp" init_fn 0 0 0 0 0 0)))
+                (call-void "rt_w2s_cli_freeze" 1)
                 (if (== call_name_cstr 0)
                   (progn
                     (call-void "rt_w2s_jit_cli_cleanup")
@@ -3373,6 +3373,136 @@
    ))
 
 ;;; ----------------------------------------------------------------------------
+;;; Group 7: Reusable W^X xa-jit-call Regions & JIT-Unit Constant Freeze
+;;; ----------------------------------------------------------------------------
+;;; JIT region layout (32 MiB per unit; external unwinders munmap nodes at this size): code [base, base + code), RX
+;;; only after unpacking; data [base + code, base + total), RW, total <= 33554344; +33554344 dirty extent (total,
+;;; written before unpacking); trailer +33554352 kind (0 xa-jit-call, 1 xa-jit-call inside xa-try, 2 CLI unit),
+;;; +33554360..+33554400 saved TC+{280,288,296,304,480,488}, +33554408/+33554416 GC root range, +33554424 next node
+;;; on the TC+400 chain. In static executables xa-jit-call regions cycle through a process-wide two-slot cache: RW and
+;;; zeroed while parked, RW while unpacking, RX while running, RW again before zeroing; never RWX. Error unwinds unmap
+;;; instead; Tier-1 sandbox units and the CLI unit always map fresh regions; Tier-2 workers are separate processes.
+;;; Constant freeze: a unit's constant slots (quote, symbol and bigint slots; JIT units have no mutable globals) name
+;;; objects on the main heap, which its collector moves, while code running on other threads reads the slots directly.
+;;; So the CLI unit's constants move to the perm heap before its code can run on another thread, as AOT constants do
+;;; (rt_freeze_const_globals): from its JIT init program right after constant init when the process is already
+;;; multicore (rt_w2s_jit_init_freeze), else when rt_w2p_enter_multicore promotes the symbols. Single-core processes
+;;; never freeze: their heap symbols are still linked from rt_sym_buckets, and a plain copy would break eq.
+
+;; Returns the Wave 2 Sandbox region cache (rt_w2s_jit_acquire / rt_w2s_jit_release) and the JIT-unit constant
+;; freeze hooks (rt_w2s_freeze_chain_roots, rt_w2s_freeze_chain_gc, rt_w2s_cli_freeze, rt_w2s_jit_init_freeze).
+(def xa-air-rt-w2s-pool-routines ()
+  '(
+    ;; A 32 MiB xa-jit-call region: in a static executable a parked one taken from the process-wide two-slot cache (a
+    ;; CAS on the slot, so racing threads never share one), else a fresh rt_w2s_jit_mmap. A parked region is all RW and
+    ;; all zero like a fresh mapping, but its pages are already populated, so a steady xa-jit-call stream maps nothing.
+    ;; Portable (library) runtimes never park a region, so their teardown leaves no mapping behind.
+    (routine "rt_w2s_jit_acquire" () -> (i64)
+      (attrs noguard)
+      (impl
+        (static
+          (let ((cells i64 (call "rt_w2s_jit_cache_cells"))
+                (i i64 0))
+            (while (< i 2)
+              (let* ((sp i64 (+ cells (+ 24 (shl i 3))))
+                     (r i64 (load-acq i64 (i64->ptr sp) 0)))
+                (if (!= r 0)
+                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 r 0)
+                    (if ok (ret r)))))
+              (set! i (+ i 1)))
+            (tailcall "rt_w2s_jit_mmap")))
+        (portable
+          (tailcall "rt_w2s_jit_mmap"))))
+
+    ;; Park a finished region (unlinked from the TC+400 chain and owned by the caller) for the next xa-jit-call. W^X:
+    ;; the RX code pages go back to RW before anything is written, then the dirty extent (+33554344) and the trailer
+    ;; are zeroed, so no byte or page permission of the old unit survives and zero-run unpacking stays valid; nothing is
+    ;; ever RWX. A region with over 1 MiB dirty (RSS bound), one that cannot be re-protected, or one that finds both
+    ;; slots taken is unmapped instead, and portable (library) runtimes always unmap.
+    (routine "rt_w2s_jit_release" ((base i64)) -> ()
+      (attrs noguard)
+      (impl
+        (static
+          (let ((ext i64 (load i64 (i64->ptr base) 33554344)))
+            (if (or (u> ext 1048576)
+                    (and (!= ext 0) (< (sys mprotect base ext 3) 0)))
+              (progn
+                (sys-void munmap base 33554432)
+                (ret)))
+            (if (!= ext 0)
+              (memset (i64->ptr base) 0 ext))
+            (memset (i64->ptr (+ base 33554344)) 0 88)
+            (let ((cells i64 (call "rt_w2s_jit_cache_cells"))
+                  (i i64 0))
+              (while (< i 2)
+                (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr (+ cells (+ 24 (shl i 3)))) 0 0 base)
+                  (if ok (ret)))
+                (set! i (+ i 1))))
+            (sys-void munmap base 33554432)))
+        (portable
+          (sys-void munmap base 33554432))))
+
+    ;; Freeze the constant slots of every unit on this thread's TC+400 chain (each region's GC root range +33554408 ..
+    ;; +33554416) into the perm heap with rt_w1s_freeze_val; 1 when any slot changed. Callers guarantee that every
+    ;; heap symbol is already promoted (the process is multicore) and repoint the other references to a moved constant.
+    (routine "rt_w2s_freeze_chain_roots" () -> (i64)
+      (attrs noguard)
+      (let ((node i64 (load i64 (i64->ptr (+ (tc-load base) 400)) 0))
+            (changed i64 0))
+        (while (!= node 0)
+          (let ((cur i64 (load i64 (i64->ptr (+ node 33554408)) 0))
+                (hi i64 (load i64 (i64->ptr (+ node 33554416)) 0)))
+            (if (!= cur 0)
+              (while (u< cur hi)
+                (let* ((v i64 (load i64 (i64->ptr cur) 0))
+                       (fv i64 (call "rt_w1s_freeze_val" v)))
+                  (if (!= fv v)
+                    (progn
+                      (store i64 (i64->ptr cur) 0 fv)
+                      (set! changed 1))))
+                (set! cur (+ cur 8)))))
+          (set! node (load i64 (i64->ptr (+ node 33554424)) 0)))
+        (ret changed)))
+
+    ;; Tail of rt_w2p_enter_multicore's fast path (no heap symbols exist, so freezing is safe): freeze the JIT units'
+    ;; constants and, when any moved, run a forced major GC, which redirects every heap object and root still naming a
+    ;; moved constant (a value built from a quote before the first spawn) before any other thread starts.
+    (routine "rt_w2s_freeze_chain_gc" () -> ()
+      (if (!= (call "rt_w2s_freeze_chain_roots") 0)
+        (progn
+          (tc-store is-major 1)
+          (call-void "rt_gc_entry"))))
+
+    ;; Freeze the constants of the CLI unit (kind 2, on top of the TC+400 chain) once the process is multicore. With
+    ;; late == 0 (the JIT init program, before any top-level form ran) only the slots and init-frame temporaries can name
+    ;; a constant, so rt_w1s_fwd_all_roots repoints them; with late != 0 (rt_w2s_jit_cli_exec after init, a no-op when
+    ;; the init program already froze) heap objects may name one too, so a forced major GC redirects them.
+    (routine "rt_w2s_cli_freeze" ((late i64)) -> ()
+      (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
+        (ret))
+      (let ((node i64 (load i64 (i64->ptr (+ (tc-load base) 400)) 0)))
+        (if (== node 0)
+          (ret))
+        (if (!= (load i64 (i64->ptr (+ node 33554352)) 0) 2)
+          (ret))
+        (if (== (call "rt_w2s_freeze_chain_roots") 0)
+          (ret))
+        (if (!= late 0)
+          (progn
+            (tc-store is-major 1)
+            (call-void "rt_gc_entry")
+            (ret)))
+        (call-void "rt_w1s_fwd_all_roots")))
+
+    ;; JIT init hook: the x86-64 and AArch64 JIT init programs of non-sandbox units call it after symbol, bigint and
+    ;; quote init, before the top-level forms, so the CLI unit's constants are perm before its code can reach another
+    ;; thread; other units return at once (their top region is not kind 2).
+    (routine "rt_w2s_jit_init_freeze" () -> ()
+      (attrs noguard)
+      (tailcall "rt_w2s_cli_freeze" 0))
+   ))
+
+;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Sandbox Routine Forms
 ;;; ----------------------------------------------------------------------------
 
@@ -3386,5 +3516,6 @@
         (xa-air-rt-w2s-jev-routines)
         (xa-air-rt-w2s-sb-routines)
         (xa-air-rt-w2s-iso-codec-routines)
-        (xa-air-rt-w2s-iso-routines)))
+        (xa-air-rt-w2s-iso-routines)
+        (xa-air-rt-w2s-pool-routines)))
     nil))

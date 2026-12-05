@@ -547,7 +547,7 @@
           (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
           (ret (i64->val (or p 3))))))
 
-    ;; Promote existing single-core symbols into permanent global table before threads spawn
+    ;; Promote single-core symbols, then any JIT unit constants (rt_w2s_freeze_chain_roots), to perm before threads spawn
     (routine "rt_w2p_enter_multicore" () -> ()
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
         (ret))
@@ -559,7 +559,7 @@
             (call-void "rt_w2p_tc_lock_clr" 2)
             (call-void "rt_spin_unlock" slk)
             (ret)))
-        ;; Fast path: when no heap-allocated symbols exist, skip the 16384-bucket walk and forced major GC.
+        ;; Fast path (no heap symbols): skip the bucket walk; rt_w2s_freeze_chain_gc still freezes JIT unit constants.
         (if (and (== (tc-load weak-sym-dirty) 0) (== (tc-load weak-sym-head) 0))
           (progn
             ;; Promote any read-only zero-page PTEs in rt_sym_buckets while still single-threaded (zero IPIs).
@@ -572,7 +572,7 @@
             (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
             (call-void "rt_w2p_tc_lock_clr" 2)
             (call-void "rt_spin_unlock" slk)
-            (ret)))
+            (tailcall "rt_w2s_freeze_chain_gc")))
         (let ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
               (ns i64 (tc-load nursery-start))
               (ne i64 (tc-load nursery-end))
@@ -654,7 +654,7 @@
           (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
           (call-void "rt_w2p_tc_lock_clr" 2)
           (call-void "rt_spin_unlock" slk)
-          (if (!= need_gc 0)
+          (if (!= (or (call "rt_w2s_freeze_chain_roots") need_gc) 0)
             (progn
               (tc-store is-major 1)
               (call-void "rt_gc_entry"))))))

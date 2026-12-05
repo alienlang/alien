@@ -16912,8 +16912,9 @@
     (xa-stream-finish-jit sst4 (xa-be-x64-jit-rewrite-data udata-n local-lbls ext-tbl nil) jitvbase)))
 
 ;; Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
-;; symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
-;; sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+;; symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go
+;; to the perm heap before any top-level form runs), then a call to the post-init top-level function (no standalone
+;; const freeze or sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
 (def xa-be-x64-jit-init-program-ir (cmod top-fn fn-lbl-map)
   (let* ((initregs (list 3 14 15))
          (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil))
@@ -16944,9 +16945,10 @@
          (b3 (xa-init-syms-buf (reverse (xa-cmod-xcmsymord smod3)) objpfx b2))
          (b4 (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod3)) objpfx b3))
          (b5 (xa-rev-prepend quocode b4))
+         (b5f (if sb-p b5 (xa-asm b5 (call "rt_w2s_jit_init_freeze"))))
          (b6 (if (null (xa-cmod-xcmtops smod3))
-               b5
-               (xa-asm b5 (call (xa-be-x64-fn-lbl top-fn fn-lbl-map)))))
+               b5f
+               (xa-asm b5f (call (xa-be-x64-fn-lbl top-fn fn-lbl-map)))))
          (b7 (xa-rt-epi-onto b6)))
     (cons smod3 (xa-peephole-for-mod (reverse b7) smod3))))
 

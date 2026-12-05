@@ -27498,8 +27498,9 @@ export function xaBeX64EmitJit(uIrs: unknown, initIr: unknown, topIrs: unknown, 
 
 /**
  * Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
- * symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
- * sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+ * symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go
+ * to the perm heap before any top-level form runs), then a call to the post-init top-level function (no standalone
+ * const freeze or sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
  */
 export function xaBeX64JitInitProgramIr(cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
   const initregs = [3n, 14n, 15n];
@@ -27530,7 +27531,8 @@ export function xaBeX64JitInitProgramIr(cmod: unknown, topFn: unknown, fnLblMap:
   const b3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod3)), objpfx, b2);
   const b4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod3)), objpfx, b3);
   const b5 = xaRevPrepend(quocode, b4);
-  const b6 = ((xaCmodXcmtops(smod3) === null) ? b5 : xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))));
+  const b5f = (al_truthy(sbP) ? b5 : xaAsm(b5, call("rt_w2s_jit_init_freeze")));
+  const b6 = ((xaCmodXcmtops(smod3) === null) ? b5f : xaAsm(b5f, call(xaBeX64FnLbl(topFn, fnLblMap))));
   const b7 = xaRtEpiOnto(b6);
   return cons(smod3, xaPeepholeForMod(reverse(b7), smod3));
 }
