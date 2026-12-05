@@ -158,14 +158,14 @@
          (err (at res 2))
          (ms (at res 3)))
     (cond
-      ((and (fx= rc 0) (s/contains out "[SKIP] "))
-       (progn
-         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-         (cons (record-skip tly (cat tag " (" (str ms) " ms)")) outputs)))
       ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (cons (record-pass tly (cat tag " (" (str ms) " ms)")) (put outputs key out))))
+      ((and (fx= rc 0) (s/contains out "[SKIP] "))
+       (progn
+         (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+         (cons (record-skip tly (cat tag " (" (str ms) " ms)")) outputs)))
       (t
        (cons (record-fail tly tag (cat "rc=" (str rc) " " (short-diag out err))) outputs)))))
 
@@ -642,6 +642,7 @@
                                     "t40_acr_crdt_swim"
                                     "t41_acr_wire_drivers"
                                     "t42_acr_sessions"
+                                    "t43_acr_uring_sendfile"
                                     "t45_acr_hot_reload"
                                     "t47_acr_grpc_h2_tls"
                                     "t_hunt_acr_cluster"

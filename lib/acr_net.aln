@@ -7,8 +7,8 @@
 (module acr_net
   (export
     acr-tcp-listen acr-tcp-accept acr-tcp-connect acr-tcp-read acr-tcp-write acr-tcp-close
-    acr-tcp6-listen acr-tcp6-connect
-    acr-udp-bind acr-udp-send-to acr-udp-recv-from acr-udp-close
+    acr-tcp6-listen acr-tcp6-connect acr-net-sendfile acr-net-sendfile-with-head acr-net-sendfile-status
+    acr-udp-bind acr-udp-send-to acr-udp-recv-from acr-udp-close acr-net-splice acr-net-uring-probe
     acr-tcp-listen-opt acr-tcp-accept-opt acr-tcp-connect-opt acr-tcp-read-opt acr-tcp-write-opt
     acr-tcp-listen-reuseport acr-tcp-listen-reuseport-opt
     acr-tcp6-listen-opt acr-tcp6-connect-opt
@@ -67,11 +67,20 @@
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
-  (def- __acr_rt_tcp_write ((fd i64) (data str) (timeout-ms i64)) -> (? i64) !io
+  (def- __acr_rt_tcp_write ((fd i64) (data (or str XferSpec)) (timeout-ms i64)) -> (? i64) !io
     (let ((_t (sys-time-ns)))
       (cond
         ((fx= _t 0) nil)
         ((and (fx>= fd 0) (stringp data) (fx>= timeout-ms -1)) 0)
+        (t nil))))
+
+  ;; Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
+  ;; spec timeout-ms). It opens paths, so acr-pass requires it (and so every caller) to hold !io and !fs-ro.
+  (def- __acr_rt_tcp_sendfile ((fd i64) (spec XferSpec) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
+    (let ((_t (sys-time-ns)))
+      (cond
+        ((fx= _t 0) nil)
+        ((and (fx>= fd 0) (fx= (at spec 0) 1) (fx>= timeout-ms -1)) 0)
         (t nil))))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_close) fd).
@@ -889,4 +898,56 @@
              (if (null servers)
                nil
                (let ((tmo (if (fx<= timeout-ms 0) 3000 timeout-ms)))
-                 (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000))))))))))))
+                 (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000)))))))))))
+
+  ;; ============================================================================
+  ;; 7. Zero-Copy Transfers (sendfile, splice) and io_uring Probe
+  ;; ============================================================================
+
+  ;; Zero-copy transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then
+  ;; sendfile b bytes of path from offset a); __acr_rt_tcp_write accepts op 2 (splice b bytes from TCP
+  ;; handle a) and op 3 (probe io_uring) in place of bytes.
+  (type XferSpec (tuple i64 str i64 i64 str))
+
+  ;; Zero-copy send of count bytes (count < 0 = to EOF) of regular file path from byte offset onto TCP
+  ;; socket fd via sendfile(2), with one timeout-ms deadline for the whole transfer (< 0 infinite).
+  ;; Returns bytes sent (fewer only if the file shrank meanwhile), or nil when path cannot be opened as a
+  ;; regular file holding count bytes past offset (nothing is sent then), or the socket fails, times
+  ;; out or the actor is killed. FIFOs and devices are rejected without blocking; cold files may still
+  ;; block the worker on disk reads, as with any sendfile(2) server.
+  (def acr-net-sendfile ((fd i64) (path str) (offset i64) (count i64) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
+    (acr-net-sendfile-with-head fd "" path offset count timeout-ms))
+
+  ;; Like acr-net-sendfile, but first writes head (e.g. HTTP response headers) corked with MSG_MORE so
+  ;; it shares packets with the file bytes. head is only written once path proved to be a regular file
+  ;; holding count bytes past offset. Returns head length plus file bytes sent, or nil.
+  (def acr-net-sendfile-with-head ((fd i64) (head str) (path str) (offset i64) (count i64) (timeout-ms i64))
+                                  -> (? i64) (!io !fs-ro)
+    (let ((r (acr-net-sendfile-status fd head path offset count timeout-ms)))
+      (if (and (not (null r)) (fx< r 0)) nil r)))
+
+  ;; Like acr-net-sendfile-with-head, but tells a file that cannot be served apart from a socket failure:
+  ;; returns head length plus file bytes sent, -1 when path is not a regular file holding count bytes past
+  ;; offset (or the total would not fit a fixnum) and nothing was written, so the caller may still send an
+  ;; error response, or nil when the socket fails, times out or the actor is killed.
+  (def acr-net-sendfile-status ((fd i64) (head str) (path str) (offset i64) (count i64) (timeout-ms i64))
+                               -> (? i64) (!io !fs-ro)
+    (if (or (fx< offset 0) (fx= (len path) 0))
+      -1
+      (__acr_rt_tcp_sendfile fd (vec 1 path offset count head) timeout-ms)))
+
+  ;; Zero-copy relay of up to count bytes (count < 0 = until EOF) from TCP socket src-fd onto TCP socket
+  ;; dst-fd through a kernel pipe via splice(2), with one timeout-ms deadline for the whole relay (< 0
+  ;; infinite). Closing either socket ends the relay. Returns bytes delivered (fewer when src-fd reached
+  ;; EOF first), or nil on error, timeout or a kill of the relaying actor.
+  (def acr-net-splice ((src-fd i64) (dst-fd i64) (count i64) (timeout-ms i64)) -> (? i64) !io
+    (if (fx= src-fd dst-fd)
+      nil
+      (__acr_rt_tcp_write dst-fd (vec 2 "" src-fd count "") timeout-ms)))
+
+  ;; Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
+  ;; errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...).
+  ;; The ACR reactor always uses epoll, so this is informational and needs no fallback.
+  (def acr-net-uring-probe () -> i64 !io
+    (let ((r (__acr_rt_tcp_write 0 (vec 3 "" 0 0 "") 0)))
+      (if (null r) -38 r))))
