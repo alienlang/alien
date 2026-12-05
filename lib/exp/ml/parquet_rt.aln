@@ -1,8 +1,10 @@
 ;;; CPU daemon client for projected Parquet row groups and Arrow IPC RecordBatches.
 ;;; Open a file, build a pq/columnar-plan from columnarfile-columns, and read at
 ;;; absolute row offsets. Advance by columnarbatch-rows, which can be smaller
-;;; than requested at a physical boundary or a 65,536-row Parquet decode
-;;; window. Free each batch (or use a daemon epoch), then close the file.
+;;; than requested at a physical boundary or the 65,536-row Parquet ceiling.
+;;; Parquet prefetch stops at a row boundary after about 8 MiB per list or
+;;; byte/string column. Requested rows still use the full budgets below.
+;;; Free each batch (or use a daemon epoch), then close the file.
 ;;; Keep the input immutable while open; a size change or short read is an error.
 ;;;
 ;;; Reads Parquet PLAIN/dictionary with UNCOMPRESSED/SNAPPY pages, and
@@ -15,6 +17,8 @@
 ;;; Arrow reads one body per RecordBatch (at most 8,388,608 rows, also the
 ;;; per-FieldNode limit). Each reader has a 256 MiB input/decode budget
 ;;; including metadata; output buffers have a separate 256 MiB batch budget.
+;;; Parquet retains up to 16 MiB of dictionaries; larger dictionaries are
+;;; loaded on demand without replaying already scanned data pages.
 (module exp.ml.parquet_rt
   (import exp.str :as s)
   (import exp.ml.parquet :as pq)
