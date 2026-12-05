@@ -156,7 +156,7 @@
 
 ;; Reports nearest-rank quantiles over throughput, reversing the time order.
 (def- report ((name str) (times (list i64)) (rows i64)) -> bool !io
-  (let* ((asc (s/sort-ints times))
+  (let* ((asc (s/sort-i64s times))
          (scaled (f64* (f64 rows) 1000000000.0)))
     (print (cat name " rows/s p10=" (str (f64/ scaled (nth-time asc 6)))
                 " median=" (str (f64/ scaled (nth-time asc 3)))
