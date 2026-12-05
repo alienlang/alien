@@ -429,126 +429,65 @@ export namespace acr_ets {
     }
   }
 
+  /** Emit a scalar shard call with a fresh ref, matching only its reply and optional error. */
+  // macro
+  export function etsKeyRpc(tbl: unknown, key: unknown, command: unknown, args: unknown, reply: unknown, field: unknown, errorReply: unknown): unknown {
+    const guard = [sym("fx="), sym("r2#"), sym("ref#")];
+    const pat = (al_truthy(field) ? [reply, sym("r2#"), field] : [reply, sym("r2#")]);
+    const ok = [pat, sym(":when"), guard, (al_truthy(field) ? field : true)];
+    const timeout = [[sym(":after"), [sym("ets-wait-ms")]], null];
+    const clauses = (
+      al_truthy(errorReply)
+        ? [ok, [[errorReply, sym("r2#"), sym("_")], sym(":when"), guard, null], timeout]
+        : [ok, timeout]
+    );
+    return [
+      sym("progn"),
+      [sym("ets-flush-stale")],
+      [
+        sym("let*"),
+        [
+          [[sym("me#"), [sym("pid"), sym("etsshardreply")]], [sym("self")]],
+          [sym("ref#"), [sym("sys-time-ns")]]
+        ],
+        [
+          sym("send"),
+          [sym("ets-shard-for"), tbl, key],
+          cons(command, cons(key, append(args, [sym("me#"), sym("ref#"), [sym("ets-deadline")]])))
+        ],
+        cons(sym("recv-match"), clauses)
+      ]
+    ];
+  }
+
   /** Insert or update a key-value pair in the sharded ETS table. */
   /** @caps (!io !actors) */
   export function etsPut(tbl: EtsTable, key: string, val: string): boolean {
-    etsFlushStale();
-    const me: Pid<EtsShardReply> = self();
-    const ref = sysTimeNs();
-    send(etsShardFor(tbl, key), EtsCmdPut(key, val, me, ref, etsDeadline()));
-    const __xar_msg = recvTimeout(etsWaitMs()); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsReplyOk")) {
-        const r2 = __xar_m.ref;
-        if ((r2 === ref)) {
-          return true;
-        }
-      }
-      return null;
-    }
+    return etsKeyRpc(tbl, key, etscmdput, val(), etsreplyok, null, null);
   }
 
   /** Retrieve the value for a key, or nil if absent. */
   /** @caps (!io !actors) */
   export function etsGet(tbl: EtsTable, key: string): string | null {
-    etsFlushStale();
-    const me: Pid<EtsShardReply> = self();
-    const ref = sysTimeNs();
-    send(etsShardFor(tbl, key), EtsCmdGet(key, me, ref, etsDeadline()));
-    const __xar_msg = recvTimeout(etsWaitMs()); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsReplyVal")) {
-        const r2 = __xar_m.ref;
-        const val = __xar_m.val;
-        if ((r2 === ref)) {
-          return val;
-        }
-      }
-      return null;
-    }
+    return etsKeyRpc(tbl, key, etscmdget, null, etsreplyval, val, null);
   }
 
   /** Check whether a key exists in the sharded ETS table. */
   /** @caps (!io !actors) */
   export function etsHas(tbl: EtsTable, key: string): boolean {
-    etsFlushStale();
-    const me: Pid<EtsShardReply> = self();
-    const ref = sysTimeNs();
-    send(etsShardFor(tbl, key), EtsCmdHas(key, me, ref, etsDeadline()));
-    const __xar_msg = recvTimeout(etsWaitMs()); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsReplyBool")) {
-        const r2 = __xar_m.ref;
-        const flag = __xar_m.flag;
-        if ((r2 === ref)) {
-          return flag;
-        }
-      }
-      return null;
-    }
+    return etsKeyRpc(tbl, key, etscmdhas, null, etsreplybool, flag, null);
   }
 
   /** Delete a key from the sharded ETS table. */
   /** @caps (!io !actors) */
   export function etsDel(tbl: EtsTable, key: string): boolean {
-    etsFlushStale();
-    const me: Pid<EtsShardReply> = self();
-    const ref = sysTimeNs();
-    send(etsShardFor(tbl, key), EtsCmdDel(key, me, ref, etsDeadline()));
-    const __xar_msg = recvTimeout(etsWaitMs()); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsReplyOk")) {
-        const r2 = __xar_m.ref;
-        if ((r2 === ref)) {
-          return true;
-        }
-      }
-      return null;
-    }
+    return etsKeyRpc(tbl, key, etscmddel, null, etsreplyok, null, null);
   }
 
-  /**
-   * Atomically add delta to a decimal counter key, returning the new value, or nil when the stored
-   * value is not a decimal fixnum, the result would leave the fixnum range, or the call timed out.
-   */
+  /** Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout. */
   /** @caps (!io !actors) */
   export function etsUpdateCounter(tbl: EtsTable, key: string, delta: bigint): bigint | null {
-    etsFlushStale();
-    const me: Pid<EtsShardReply> = self();
-    const ref = sysTimeNs();
-    send(etsShardFor(tbl, key), EtsCmdUpdateCounter(key, delta, me, ref, etsDeadline()));
-    const __xar_msg = recvTimeout(etsWaitMs()); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsReplyInt")) {
-        const r2 = __xar_m.ref;
-        const val = __xar_m.num;
-        if ((r2 === ref)) {
-          return val;
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsReplyErr")) {
-        const r2 = __xar_m.ref;
-        if ((r2 === ref)) {
-          return null;
-        }
-      }
-      return null;
-    }
+    return etsKeyRpc(tbl, key, etscmdupdatecounter, delta(), etsreplyint, val, etsreplyerr);
   }
 
   /** Group keys by shard; a read does not need to preserve input order. */

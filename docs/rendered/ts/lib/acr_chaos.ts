@@ -440,54 +440,47 @@ export namespace acr_chaos {
     return reverse(simworldTraceRev(w));
   }
 
+  /** Copy a named world with only the specified (:field expression) overrides. */
+  // macro
+  export function chaosWorldWith(w: unknown, ...changes: readonly unknown[]): unknown {
+    const field = ((key, keep) => {
+      const change = assoc(key, changes);
+      if (al_truthy(change)) {
+        return head(tail(change));
+      } else {
+        return keep;
+      }
+    });
+    return [
+      sym("make-simworld"),
+      field(sym(":now-ms"), [sym("simworld-now-ms"), w]),
+      field(sym(":step"), [sym("simworld-step"), w]),
+      field(sym(":next-seq"), [sym("simworld-next-seq"), w]),
+      field(sym(":rng"), [sym("simworld-rng"), w]),
+      field(sym(":cfg"), [sym("simworld-cfg"), w]),
+      field(sym(":queue"), [sym("simworld-queue"), w]),
+      field(sym(":partitions"), [sym("simworld-partitions"), w]),
+      field(sym(":crashed"), [sym("simworld-crashed"), w]),
+      field(sym(":clock-skew"), [sym("simworld-clock-skew"), w]),
+      field(sym(":trace-rev"), [sym("simworld-trace-rev"), w])
+    ];
+  }
+
   /** Record control faults and dispatches without advancing the dispatch step. */
   // local
   function record(w: SimWorld, kind: string, a: string, b: string, payload: string): SimWorld {
-    return makeSimworld(
-      simworldNowMs(w),
-      simworldStep(w),
-      simworldNextSeq(w),
-      simworldRng(w),
-      simworldCfg(w),
-      simworldQueue(w),
-      simworldPartitions(w),
-      simworldCrashed(w),
-      simworldClockSkew(w),
-      cons(makeTraceentry(simworldStep(w), simworldNowMs(w), kind, a, b, payload), simworldTraceRev(w))
-    );
+    return chaosWorldWith(w, _traceRev(cons(makeTraceentry(simworldStep(w), simworldNowMs(w), kind, a, b, payload), simworldTraceRev(w))));
   }
 
   /** Replace network partitions while retaining every other world component. */
   // local
   function setParts(w: SimWorld, parts: ReadonlyMap<string, boolean>): SimWorld {
-    return makeSimworld(
-      simworldNowMs(w),
-      simworldStep(w),
-      simworldNextSeq(w),
-      simworldRng(w),
-      simworldCfg(w),
-      simworldQueue(w),
-      parts,
-      simworldCrashed(w),
-      simworldClockSkew(w),
-      simworldTraceRev(w)
-    );
+    return chaosWorldWith(w, _partitions(parts));
   }
 
   /** Set and trace local skew; it never changes the global scheduler's monotonic ordering. */
   export function simWorldSetSkew(w: SimWorld, node: string, skew: bigint): SimWorld {
-    return record(makeSimworld(
-      simworldNowMs(w),
-      simworldStep(w),
-      simworldNextSeq(w),
-      simworldRng(w),
-      simworldCfg(w),
-      simworldQueue(w),
-      simworldPartitions(w),
-      simworldCrashed(w),
-      mapPut(simworldClockSkew(w), node, skew),
-      simworldTraceRev(w)
-    ), sym("skew"), node, node, al_str(skew));
+    return record(chaosWorldWith(w, _clockSkew(mapPut(simworldClockSkew(w), node, skew))), sym("skew"), node, node, al_str(skew));
   }
 
   /** Local perceived time may be negative; positive overflow saturates at i64 max. */
@@ -543,18 +536,7 @@ export namespace acr_chaos {
     const q = (al_truthy(down) ? purgeNodeTimers(node, simworldQueue(w), null) : simworldQueue(w));
     const seq = simworldNextSeq(w);
     const kind = (al_truthy(down) ? sym("crash") : sym("restart"));
-    return record(makeSimworld(
-      simworldNowMs(w),
-      simworldStep(w),
-      (seq + 1n),
-      simworldRng(w),
-      simworldCfg(w),
-      eventInsert(makeSimevent(simWorldNow(w), seq, kind, node, node, ""), q, null),
-      simworldPartitions(w),
-      mapPut(simworldCrashed(w), node, down),
-      simworldClockSkew(w),
-      simworldTraceRev(w)
-    ), kind, node, node, "");
+    return record(chaosWorldWith(w, _nextSeq((seq + 1n)), _queue(eventInsert(makeSimevent(simWorldNow(w), seq, kind, node, node, ""), q, null)), _crashed(mapPut(simworldCrashed(w), node, down))), kind, node, node, "");
   }
 
   /** Crash purges this node's timers; in-flight packets to other nodes retain their transport semantics. */
@@ -599,18 +581,7 @@ export namespace acr_chaos {
   /** Replace queue, RNG, and next sequence together after scheduling. */
   // local
   function setQueue(w: SimWorld, q: readonly SimEvent[], rng: ChaosRng, seq: bigint): SimWorld {
-    return makeSimworld(
-      simworldNowMs(w),
-      simworldStep(w),
-      seq,
-      rng,
-      simworldCfg(w),
-      q,
-      simworldPartitions(w),
-      simworldCrashed(w),
-      simworldClockSkew(w),
-      simworldTraceRev(w)
-    );
+    return chaosWorldWith(w, _nextSeq(seq), _rng(rng), _queue(q));
   }
 
   /**
@@ -634,18 +605,13 @@ export namespace acr_chaos {
     }
   }
 
-  /** Enqueue a message at an absolute deadline with a fresh deterministic identity. */
+  /** Queue a transport message or timer with a clamped deadline and a fresh sequence number. */
   // local
-  function enqueueMsg(w: SimWorld, a: string, b: string, payload: string, delay: bigint, rng: ChaosRng): SimWorld {
+  function enqueueEvent(w: SimWorld, kind: string, a: string, b: string, payload: string, delay: bigint, rng: ChaosRng): SimWorld {
     const seq = simworldNextSeq(w);
-    return setQueue(w, eventInsert(makeSimevent(
-      satAddNonneg(simWorldNow(w), ((delay < 0n) ? 0n : delay)),
-      seq,
-      sym("msg"),
-      a,
-      b,
-      payload
-    ), simworldQueue(w), null), rng, (seq + 1n));
+    const due = satAddNonneg(simWorldNow(w), ((delay < 0n) ? 0n : delay));
+    const ev = makeSimevent(due, seq, kind, a, b, payload);
+    return setQueue(w, eventInsert(ev, simworldQueue(w), null), rng, (seq + 1n));
   }
 
   /** Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws. */
@@ -662,10 +628,10 @@ export namespace acr_chaos {
       } else {
         const delay = sampleDelay(tail(drop), cfg);
         const dup = chaosRngProb(tail(delay), faultconfigDupPct(cfg));
-        const w1 = enqueueMsg(w, a, b, payload, head(delay), tail(dup));
+        const w1 = enqueueEvent(w, sym("msg"), a, b, payload, head(delay), tail(dup));
         if (al_truthy(head(dup))) {
           const d2 = sampleDelay(tail(dup), cfg);
-          return record(enqueueMsg(w1, a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload);
+          return record(enqueueEvent(w1, sym("msg"), a, b, payload, head(d2), tail(d2)), sym("dup"), a, b, payload);
         } else {
           return w1;
         }
@@ -678,15 +644,7 @@ export namespace acr_chaos {
     if (al_truthy(chaosIsCrashed(w, node))) {
       return record(w, sym("drop"), node, node, payload);
     } else {
-      const seq = simworldNextSeq(w);
-      return setQueue(w, eventInsert(makeSimevent(
-        satAddNonneg(simWorldNow(w), ((delay < 0n) ? 0n : delay)),
-        seq,
-        sym("timer"),
-        node,
-        node,
-        payload
-      ), simworldQueue(w), null), simworldRng(w), (seq + 1n));
+      return enqueueEvent(w, sym("timer"), node, node, payload, delay, simworldRng(w));
     }
   }
 
@@ -699,18 +657,7 @@ export namespace acr_chaos {
       const ev = head(q);
       const atMs = simeventDeliverMs(ev);
       const now = simWorldNow(w);
-      const w1 = makeSimworld(
-        ((atMs > now) ? atMs : now),
-        (simworldStep(w) + 1n),
-        simworldNextSeq(w),
-        simworldRng(w),
-        simworldCfg(w),
-        tail(q),
-        simworldPartitions(w),
-        simworldCrashed(w),
-        simworldClockSkew(w),
-        simworldTraceRev(w)
-      );
+      const w1 = chaosWorldWith(w, _nowMs(((atMs > now) ? atMs : now)), _step((simworldStep(w) + 1n)), _queue(tail(q)));
       const blocked = (
         (!(al_eq(simeventKind(ev), sym("crash")) || al_eq(simeventKind(ev), sym("restart"))))
           ? al_or(
@@ -1326,12 +1273,21 @@ export namespace acr_chaos {
     }
   }
 
+  /** Send a live proxy control command and await its correlated status acknowledgement. */
+  // macro
+  export function chaosProxyAckCall(proxy: unknown, command: unknown, status: unknown, ...args: readonly unknown[]): unknown {
+    return [
+      sym("let"),
+      [[sym("ref#"), [sym("fresh-ref")]]],
+      [sym("send"), proxy, cons(command, append(args, [sym("ref#"), [sym("self")]]))],
+      [sym("await-ack"), sym("ref#"), status]
+    ];
+  }
+
   /** Register or replace a typed target; correlates the reply with a fresh monotonic ref. */
   /** @caps (!io !actors) */
   export function chaosProxyRegister(proxy: ChaosProxyPid, name: string, target: ChaosNodePid): boolean {
-    const ref = freshRef();
-    send(proxy, ProxyRegister(name, target, ref, self()));
-    return awaitAck(ref, sym("ok"));
+    return chaosProxyAckCall(proxy, proxyregister, sym("ok"), name, target);
   }
 
   /** Submit an envelope; true reflects runtime send invocation, not proxy liveness or target receipt. */
@@ -1344,33 +1300,25 @@ export namespace acr_chaos {
   /** Acknowledge installation of a bidirectional live partition using a correlated ref. */
   /** @caps (!io !actors) */
   export function chaosProxyPartition(proxy: ChaosProxyPid, a: string, b: string): boolean {
-    const ref = freshRef();
-    send(proxy, ProxyPartition(a, b, ref, self()));
-    return awaitAck(ref, sym("ok"));
+    return chaosProxyAckCall(proxy, proxypartition, sym("ok"), a, b);
   }
 
   /** Acknowledge installation of a one-way live partition (a -> b only) using a correlated ref. */
   /** @caps (!io !actors) */
   export function chaosProxyPartitionOneway(proxy: ChaosProxyPid, a: string, b: string): boolean {
-    const ref = freshRef();
-    send(proxy, ProxyPartitionOneway(a, b, ref, self()));
-    return awaitAck(ref, sym("ok"));
+    return chaosProxyAckCall(proxy, proxypartitiononeway, sym("ok"), a, b);
   }
 
   /** Acknowledge healing both directed live links using a correlated ref. */
   /** @caps (!io !actors) */
   export function chaosProxyHeal(proxy: ChaosProxyPid, a: string, b: string): boolean {
-    const ref = freshRef();
-    send(proxy, ProxyHeal(a, b, ref, self()));
-    return awaitAck(ref, sym("ok"));
+    return chaosProxyAckCall(proxy, proxyheal, sym("ok"), a, b);
   }
 
   /** Acknowledge healing a single directed live link (a -> b only) using a correlated ref. */
   /** @caps (!io !actors) */
   export function chaosProxyHealOneway(proxy: ChaosProxyPid, a: string, b: string): boolean {
-    const ref = freshRef();
-    send(proxy, ProxyHealOneway(a, b, ref, self()));
-    return awaitAck(ref, sym("ok"));
+    return chaosProxyAckCall(proxy, proxyhealoneway, sym("ok"), a, b);
   }
 
   /** Read current counters via correlated ref; negative counters signal a control timeout. */
@@ -1397,9 +1345,7 @@ export namespace acr_chaos {
   /** Stop drops outstanding delayed messages and acknowledges loop termination via correlated ref. */
   /** @caps (!io !actors) */
   export function chaosProxyStop(proxy: ChaosProxyPid): boolean {
-    const ref = freshRef();
-    send(proxy, ProxyStop(ref, self()));
-    return awaitAck(ref, sym("stopped"));
+    return chaosProxyAckCall(proxy, proxystop, sym("stopped"));
   }
 
 }

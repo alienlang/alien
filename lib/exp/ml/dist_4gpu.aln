@@ -100,6 +100,13 @@
         (parse-kv (cdr toks)
                   (if (fx< eq-i 0) acc (put acc (sub tok 0 eq-i) (sub tok (fx+ eq-i 1) (len tok))))))))
 
+  ;; Bind a validated wire dtype, or return the caller's invalid-dtype error.
+  (defmacro with-wire-dtype (binding dtype who body)
+    `(let ((,binding (dt-wire ,dtype)))
+       (if (not (valid-dt-p ,binding))
+         (cons 'err (cat ,(cat who ": invalid dtype: ") ,binding))
+         ,body)))
+
   ;; Sends runtime handle in-h to peer over NCCL (grouped ncclSend).
   (def rt-dist-send ((sess rt/RtSession) (pg-id i64) (seq i64) (peer i64) (in-h i64)) -> (pair sym any) (!io !net !try)
     (let ((r (d4-rpc sess (cat "DIST_SEND " (str pg-id) " " (str seq) " " (str peer) " " (str in-h)))))
@@ -107,22 +114,18 @@
 
   ;; Receives numel elements of dtype from peer into a fresh runtime handle.
   (def rt-dist-recv ((sess rt/RtSession) (pg-id i64) (seq i64) (peer i64) (dtype any) (numel i64)) -> (pair sym any) (!io !net !try)
-    (let ((dt-s (dt-wire dtype)))
-      (if (not (valid-dt-p dt-s))
-        (cons 'err (cat "rt-dist-recv: invalid dtype: " dt-s))
-        (d4-rpc-i64 sess (cat "DIST_RECV " (str pg-id) " " (str seq) " " (str peer) " "
-                              dt-s " " (str numel))
-                    "rt-dist-recv"))))
+    (with-wire-dtype dt-s dtype "rt-dist-recv"
+      (d4-rpc-i64 sess (cat "DIST_RECV " (str pg-id) " " (str seq) " " (str peer) " "
+                            dt-s " " (str numel))
+                  "rt-dist-recv")))
 
   ;; Grouped send to send-peer and receive from recv-peer (-1 disables a side); returns recv handle or 0.
   (def rt-dist-sendrecv ((sess rt/RtSession) (pg-id i64) (seq i64) (send-peer i64) (in-h i64)
                          (recv-peer i64) (dtype any) (numel i64)) -> (pair sym any) (!io !net !try)
-    (let ((dt-s (dt-wire dtype)))
-      (if (not (valid-dt-p dt-s))
-        (cons 'err (cat "rt-dist-sendrecv: invalid dtype: " dt-s))
-        (d4-rpc-i64 sess (cat "DIST_SENDRECV " (str pg-id) " " (str seq) " " (str send-peer) " "
-                              (str in-h) " " (str recv-peer) " " dt-s " " (str numel))
-                    "rt-dist-sendrecv"))))
+    (with-wire-dtype dt-s dtype "rt-dist-sendrecv"
+      (d4-rpc-i64 sess (cat "DIST_SENDRECV " (str pg-id) " " (str seq) " " (str send-peer) " "
+                            (str in-h) " " (str recv-peer) " " dt-s " " (str numel))
+                  "rt-dist-sendrecv")))
 
   ;; Grouped all-to-all of in-h (numel divisible by world size); returns the output handle.
   (def rt-dist-alltoall ((sess rt/RtSession) (pg-id i64) (seq i64) (in-h i64)) -> (pair sym any) (!io !net !try)
@@ -189,15 +192,21 @@
   (def- free-list! ((sess rt/RtSession) (xs (list any))) -> any (!io !net !try)
     (if (null xs) nil (let ((_f (free-t! sess (car xs)))) (free-list! sess (cdr xs)))))
 
+  ;; Materialize an input for a collective and release its owned handle before inspecting the RPC result.
+  (defmacro with-sent-handle (sess in-h result pg x rpc ok)
+    `(let* ((,sess (dist/distgroup-sess ,pg))
+            (rh (ensure-handle! ,sess ,x)))
+       (if (eq (car rh) 'err)
+         rh
+         (let* ((,in-h (car (cdr rh)))
+                (,result ,rpc)
+                (_f (free-owned! ,sess ,in-h (cdr (cdr rh)))))
+           (if (eq (car ,result) 'err) ,result ,ok)))))
+
   ;; Sends tensor x to peer in pg, returning (ok . next-seq).
   (def p2p-send! ((pg dist/DistGroup) (seq i64) (x ten/Tensor) (peer i64)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((sess (dist/distgroup-sess pg))
-           (rh (ensure-handle! sess x)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((r (rt-dist-send sess (dist/distgroup-pg-id pg) seq peer (car (cdr rh))))
-               (_f (free-owned! sess (car (cdr rh)) (cdr (cdr rh)))))
-          (if (eq (car r) 'err) r (cons 'ok (fx+ seq 1)))))))
+    (with-sent-handle sess in-h r pg x
+      (rt-dist-send sess (dist/distgroup-pg-id pg) seq peer in-h) (cons 'ok (fx+ seq 1))))
 
   ;; Receives a tensor of dtype/shape from peer, returning (ok . (tensor . next-seq)).
   (def p2p-recv! ((pg dist/DistGroup) (seq i64) (peer i64) (dtype sym) (shape (list i64))) -> (pair sym any) (!io !fs !net !try)
@@ -231,16 +240,10 @@
 
   ;; Grouped all-to-all along axis 0 (block p of x goes to rank p); output keeps x's shape and dtype.
   (def all-to-all! ((pg dist/DistGroup) (seq i64) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((sess (dist/distgroup-sess pg))
-           (rh (ensure-handle! sess x)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((r (rt-dist-alltoall sess (dist/distgroup-pg-id pg) seq (car (cdr rh))))
-               (_f (free-owned! sess (car (cdr rh)) (cdr (cdr rh)))))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) (ten/tensor-dtype x) (ten/tensor-shape x))
-                            (fx+ seq 1))))))))
+    (with-sent-handle sess in-h r pg x
+      (rt-dist-alltoall sess (dist/distgroup-pg-id pg) seq in-h)
+      (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) (ten/tensor-dtype x) (ten/tensor-shape x))
+                                      (fx+ seq 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2D TP x DP mesh
@@ -599,6 +602,32 @@
     (acc any)
     (loss f64))
 
+  ;; Rebuilds PpState st with (field expr) overrides, given in constructor order, copying every other field.
+  (defmacro ppstate-with (st changes)
+    (let ((go (lambda (self fields pending acc)
+                (if (null fields)
+                  (if (null pending)
+                    (cons (car `(make-ppstate)) (reverse acc))
+                    (error "ppstate-with: unknown, duplicate, or out-of-order field"))
+                  (let ((field (car (car fields))))
+                    (if (and (not (null pending)) (eq field (car (car pending))))
+                      (self self (cdr fields) (cdr pending) (cons (nth 1 (car pending)) acc))
+                      (self self (cdr fields) pending (cons (list (nth 1 (car fields)) st) acc))))))))
+      (go go `((seq ppstate-seq) (fwd-idx ppstate-fwd-idx) (cur-in ppstate-cur-in) (out ppstate-out)
+               (gout ppstate-gout) (gin ppstate-gin) (saved ppstate-saved) (acc ppstate-acc)
+               (loss ppstate-loss))
+          changes nil)))
+
+  ;; Last-stage loss: batch-mean (scaled by inv-m) cross-entropy of the stage logits for microbatch bidx.
+  (defmacro pp-ce-loss (forward target inv-m)
+    `(let* ((logits ,forward)
+            (lsh (ten/tensor-shape logits))
+            (bs (fx* (nth 0 lsh) (nth 1 lsh)))
+            (v (nth 2 lsh)))
+       (ops/t-mul (ops/t-cross-entropy (ten/t-reshape logits (list bs v))
+                                       (ten/t-reshape ,target (list bs)) -100)
+                  ,inv-m)))
+
   ;; Accumulates grads g into acc (materialized), freeing both inputs.
   (def- acc-grads! ((sess rt/RtSession) (ks (list str)) (acc any) (g any)) -> (pair sym any) (!io !fs !net !try)
     (if (null acc)
@@ -624,25 +653,22 @@
         ;; recv-fwd: next microbatch input (ids on stage 0, activation from s-1 otherwise).
         ((eq a 'recv-fwd)
          (if first-p
-           (cons 'ok (make-ppstate seq (ppstate-fwd-idx ps) (nth (ppstate-fwd-idx ps) mb-in) (ppstate-out ps)
-                                   (ppstate-gout ps) (ppstate-gin ps) (ppstate-saved ps) (ppstate-acc ps) (ppstate-loss ps)))
+           (cons 'ok (ppstate-with ps ((cur-in (nth (ppstate-fwd-idx ps) mb-in)))))
            (let ((r (p2p-recv! pg seq (fx- s 1) 'f32 act-shape)))
              (if (eq (car r) 'err)
                r
-               (cons 'ok (make-ppstate (cdr (cdr r)) (ppstate-fwd-idx ps) (car (cdr r)) (ppstate-out ps)
-                                       (ppstate-gout ps) (ppstate-gin ps) (ppstate-saved ps) (ppstate-acc ps) (ppstate-loss ps)))))))
+               (cons 'ok (ppstate-with ps ((seq (cdr (cdr r))) (cur-in (car (cdr r))))))))))
         ;; fwd: compute this stage's output (the last stage defers to bwd, which fuses loss + grads).
         ((eq a 'fwd)
          (let* ((x (ppstate-cur-in ps))
                 (saved (append (ppstate-saved ps) (list x))))
            (if last-p
-             (cons 'ok (make-ppstate seq (fx+ (ppstate-fwd-idx ps) 1) nil nil (ppstate-gout ps) (ppstate-gin ps)
-                                     saved (ppstate-acc ps) (ppstate-loss ps)))
+             (cons 'ok (ppstate-with ps ((fwd-idx (fx+ (ppstate-fwd-idx ps) 1)) (cur-in nil) (out nil) (saved saved))))
              (let ((r (ex/ml-run! sess (list (pp-stage-fwd cfg params s n x)) nil)))
                (if (eq (car r) 'err)
                  r
-                 (cons 'ok (make-ppstate seq (fx+ (ppstate-fwd-idx ps) 1) nil (car (cdr r)) (ppstate-gout ps)
-                                         (ppstate-gin ps) saved (ppstate-acc ps) (ppstate-loss ps))))))))
+                 (cons 'ok (ppstate-with ps ((fwd-idx (fx+ (ppstate-fwd-idx ps) 1)) (cur-in nil)
+                                             (out (car (cdr r))) (saved saved)))))))))
         ;; Combined grouped exchanges with the neighbours.
         ((or (eq a 'send-fwd) (eq a 'send-fwd-recv-bwd) (eq a 'recv-bwd))
          (let* ((send-p (and (not last-p) (not (eq a 'recv-bwd))))
@@ -654,27 +680,24 @@
                (if (eq (car r) 'err)
                  r
                  (let ((_fo (if send-p (free-t! sess (ppstate-out ps)) nil)))
-                   (cons 'ok (make-ppstate (cdr (cdr r)) (ppstate-fwd-idx ps) (ppstate-cur-in ps)
-                                           (if send-p nil (ppstate-out ps))
-                                           (if recv-p (car (cdr r)) (ppstate-gout ps))
-                                           (ppstate-gin ps) (ppstate-saved ps) (ppstate-acc ps) (ppstate-loss ps)))))))))
+                   (cons 'ok (ppstate-with ps ((seq (cdr (cdr r)))
+                                               (out (if send-p nil (ppstate-out ps)))
+                                               (gout (if recv-p (car (cdr r)) (ppstate-gout ps))))))))))))
         ((or (eq a 'send-bwd) (eq a 'send-bwd-recv-fwd))
          (let* ((send-p (not first-p))
                 (recv-p (eq a 'send-bwd-recv-fwd)))
            (cond
              ((and first-p recv-p)
-              (cons 'ok (make-ppstate seq (ppstate-fwd-idx ps) (nth (ppstate-fwd-idx ps) mb-in) (ppstate-out ps)
-                                      (ppstate-gout ps) nil (ppstate-saved ps) (ppstate-acc ps) (ppstate-loss ps))))
+              (cons 'ok (ppstate-with ps ((cur-in (nth (ppstate-fwd-idx ps) mb-in)) (gin nil)))))
              ((not send-p) (cons 'ok ps))
              (t
               (let ((r (p2p-sendrecv! pg seq (ppstate-gin ps) (fx- s 1) (if recv-p (fx- s 1) -1) 'f32 act-shape)))
                 (if (eq (car r) 'err)
                   r
                   (let ((_fg (free-t! sess (ppstate-gin ps))))
-                    (cons 'ok (make-ppstate (cdr (cdr r)) (ppstate-fwd-idx ps)
-                                            (if recv-p (car (cdr r)) (ppstate-cur-in ps))
-                                            (ppstate-out ps) (ppstate-gout ps) nil (ppstate-saved ps)
-                                            (ppstate-acc ps) (ppstate-loss ps))))))))))
+                    (cons 'ok (ppstate-with ps ((seq (cdr (cdr r)))
+                                                (cur-in (if recv-p (car (cdr r)) (ppstate-cur-in ps)))
+                                                (gin nil)))))))))))
         ;; bwd: recompute the stage forward of the oldest in-flight microbatch and backprop.
         ((eq a 'bwd)
          (let* ((x (car (ppstate-saved ps)))
@@ -683,27 +706,13 @@
                 (inv-m (ten/tensor-full '() 'f32 (f64/ 1.0 (f64 m))))
                 (vg (cond
                       ((and first-p last-p)
-                       (ag/value-and-grad
-                         (lambda ((p any)) -> ten/Tensor
-                           (let* ((logits (pp-stage-fwd cfg p s n x))
-                                  (lsh (ten/tensor-shape logits))
-                                  (bs (fx* (nth 0 lsh) (nth 1 lsh)))
-                                  (v (nth 2 lsh)))
-                             (ops/t-mul (ops/t-cross-entropy (ten/t-reshape logits (list bs v))
-                                                             (ten/t-reshape (nth bidx mb-tgt) (list bs)) -100)
-                                        inv-m)))
-                         params))
+                       (ag/value-and-grad (lambda ((p any)) -> ten/Tensor
+                                            (pp-ce-loss (pp-stage-fwd cfg p s n x) (nth bidx mb-tgt) inv-m))
+                                          params))
                       (last-p
-                       (ag/value-and-grad
-                         (lambda ((pr any)) -> ten/Tensor
-                           (let* ((logits (pp-stage-fwd cfg (car pr) s n (cdr pr)))
-                                  (lsh (ten/tensor-shape logits))
-                                  (bs (fx* (nth 0 lsh) (nth 1 lsh)))
-                                  (v (nth 2 lsh)))
-                             (ops/t-mul (ops/t-cross-entropy (ten/t-reshape logits (list bs v))
-                                                             (ten/t-reshape (nth bidx mb-tgt) (list bs)) -100)
-                                        inv-m)))
-                         (cons params x)))
+                       (ag/value-and-grad (lambda ((pr any)) -> ten/Tensor
+                                            (pp-ce-loss (pp-stage-fwd cfg (car pr) s n (cdr pr)) (nth bidx mb-tgt) inv-m))
+                                          (cons params x)))
                       (first-p
                        (ag/value-and-grad
                          (lambda ((p any)) -> ten/Tensor
@@ -739,8 +748,8 @@
                        ar)
                      (let ((_fx (if first-p nil (free-t! sess x)))
                            (_fgo (free-t! sess (ppstate-gout ps))))
-                       (cons 'ok (make-ppstate seq (ppstate-fwd-idx ps) (ppstate-cur-in ps) (ppstate-out ps) nil
-                                               gin rest (cdr ar) (f64+ (ppstate-loss ps) (cdr lv))))))))))))
+                       (cons 'ok (ppstate-with ps ((gout nil) (gin gin) (saved rest) (acc (cdr ar))
+                                                   (loss (f64+ (ppstate-loss ps) (cdr lv))))))))))))))
         (t (cons 'err (cat "pp-exec!: unknown action " (str a)))))))
 
   ;; Releases every stage-owned runtime handle held in PpState (preserving caller inputs on stage 0).

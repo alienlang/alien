@@ -150,6 +150,24 @@
         ((fx> (fx+ (strbuf-len sb) n) cap) (fail-sb "output exceeds max-output-bytes"))
         (t (strbuf-push-slice! sb s start end)))))
 
+  ;; Threads the bounded buffer sb through steps in order: a string literal or (raw s) appends s, (esc s) appends s
+  ;; HTML-escaped, (byte b) appends one byte, all against cap, and any other form is an expression over sb whose
+  ;; value is the next sb. Expands to the let* chain of rebindings it replaces, the last step giving the result.
+  (defmacro sb-seq (sb cap &rest steps)
+    (let* ((step (lambda (x)
+                   (cond
+                     ((stringp x) (list 'sb-push-str sb x cap))
+                     ((and (pairp x) (eq (car x) 'raw)) (list 'sb-push-str sb (car (cdr x)) cap))
+                     ((and (pairp x) (eq (car x) 'esc)) (list 'sb-push-escaped sb (car (cdr x)) cap))
+                     ((and (pairp x) (eq (car x) 'byte)) (list 'sb-push-byte sb (car (cdr x)) cap))
+                     (t x))))
+           (go (lambda (self xs acc)
+                 (cond
+                   ((pairp (cdr xs)) (self self (cdr xs) (cons (list (list sb '!strbuf) (step (car xs))) acc)))
+                   ((null acc) (step (car xs)))
+                   (t (list 'let* (reverse acc) (step (car xs))))))))
+      (go go steps nil)))
+
   ;; Scans forward in s from i until hitting an HTML-escapable byte (& < > " ') or end.
   (def- scan-html-clean ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
@@ -159,6 +177,15 @@
           i
           (scan-html-clean s (fx+ i 1) n)))))
 
+  ;; HTML entity replacing an escapable byte found by scan-html-clean (& < > " or ').
+  (def- html-entity ((c i64)) -> str
+    (cond
+      ((fx= c 38) "&amp;")
+      ((fx= c 60) "&lt;")
+      ((fx= c 62) "&gt;")
+      ((fx= c 34) "&quot;")
+      (t "&#39;")))
+
   ;; Appends HTML-escaped bytes of s[i..n) directly into sb, enforcing cap before every write.
   (def- sb-push-escaped-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64)) -> !strbuf
     (if (fx>= i n)
@@ -167,15 +194,7 @@
              ((sb !strbuf) (if (fx> j i) (sb-push-slice sb s i j cap) sb)))
         (if (fx>= j n)
           sb
-          (let* ((c (byte s j))
-                 (esc (cond
-                        ((fx= c 38) "&amp;")
-                        ((fx= c 60) "&lt;")
-                        ((fx= c 62) "&gt;")
-                        ((fx= c 34) "&quot;")
-                        (t "&#39;")))
-                 ((sb !strbuf) (sb-push-str sb esc cap)))
-            (sb-push-escaped-loop sb s (fx+ j 1) n cap))))))
+          (sb-push-escaped-loop (sb-push-str sb (html-entity (byte s j)) cap) s (fx+ j 1) n cap)))))
 
   ;; Escapes &, <, >, ", and ' directly into the bounded output buffer.
   (def- sb-push-escaped ((sb !strbuf) (s str) (cap i64)) -> !strbuf
@@ -196,15 +215,7 @@
              ((sb !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
         (if (fx>= j n)
           sb
-          (let* ((c (byte s j))
-                 (esc (cond
-                        ((fx= c 38) "&amp;")
-                        ((fx= c 60) "&lt;")
-                        ((fx= c 62) "&gt;")
-                        ((fx= c 34) "&quot;")
-                        (t "&#39;")))
-                 ((sb !strbuf) (strbuf-push-str! sb esc)))
-            (escape-html-unbounded sb s (fx+ j 1) n))))))
+          (escape-html-unbounded (strbuf-push-str! sb (html-entity (byte s j))) s (fx+ j 1) n)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Character classification, UTF-8 encoding, and HTML entity decoding
@@ -278,69 +289,36 @@
       (strbuf-push-byte! sb cp)
       (strbuf-push-str! sb (encode-utf8-cp cp))))
 
+  ;; Expands (names value) rows into the cond chain of equal tests it replaces, in row order; names is one spelling
+  ;; or a list of alternate spellings, and no row matching yields nil.
+  (defmacro entity-table (name &rest rows)
+    (let ((go (lambda (self rs acc)
+                (if (null rs)
+                  (cons 'cond (reverse (cons (list 't nil) acc)))
+                  (let* ((ns (car (car rs)))
+                         (eqs (lambda (self2 xs out)
+                                (if (null xs) (reverse out) (self2 self2 (cdr xs) (cons (list 'equal name (car xs)) out)))))
+                         (test (if (stringp ns) (list 'equal name ns) (cons 'or (eqs eqs ns nil)))))
+                    (self self (cdr rs) (cons (list test (car (cdr (car rs)))) acc)))))))
+      (go go rows nil)))
+
   ;; Maps common HTML5 named character references (without leading & or trailing ;) to their UTF-8 expansion.
   (def- lookup-named-entity ((name str)) -> (? str)
-    (cond
-      ((or (equal name "amp") (equal name "AMP")) "&")
-      ((or (equal name "lt") (equal name "LT")) "<")
-      ((or (equal name "gt") (equal name "GT")) ">")
-      ((or (equal name "quot") (equal name "QUOT")) "\"")
-      ((equal name "apos") "'")
-      ((equal name "nbsp") (encode-utf8-cp 160))
-      ((or (equal name "copy") (equal name "COPY")) (encode-utf8-cp 169))
-      ((or (equal name "reg") (equal name "REG")) (encode-utf8-cp 174))
-      ((equal name "trade") (encode-utf8-cp 8482))
-      ((equal name "mdash") (encode-utf8-cp 8212))
-      ((equal name "ndash") (encode-utf8-cp 8211))
-      ((equal name "hellip") (encode-utf8-cp 8230))
-      ((equal name "lsquo") (encode-utf8-cp 8216))
-      ((equal name "rsquo") (encode-utf8-cp 8217))
-      ((equal name "ldquo") (encode-utf8-cp 8220))
-      ((equal name "rdquo") (encode-utf8-cp 8221))
-      ((equal name "laquo") (encode-utf8-cp 171))
-      ((equal name "raquo") (encode-utf8-cp 187))
-      ((equal name "bull") (encode-utf8-cp 8226))
-      ((equal name "middot") (encode-utf8-cp 183))
-      ((equal name "times") (encode-utf8-cp 215))
-      ((equal name "divide") (encode-utf8-cp 247))
-      ((equal name "plusmn") (encode-utf8-cp 177))
-      ((equal name "deg") (encode-utf8-cp 176))
-      ((equal name "sect") (encode-utf8-cp 167))
-      ((equal name "para") (encode-utf8-cp 182))
-      ((equal name "euro") (encode-utf8-cp 8364))
-      ((equal name "pound") (encode-utf8-cp 163))
-      ((equal name "yen") (encode-utf8-cp 165))
-      ((equal name "cent") (encode-utf8-cp 162))
-      ((equal name "minus") (encode-utf8-cp 8722))
-      ((equal name "colon") ":")
-      ((or (equal name "tab") (equal name "Tab")) "\t")
-      ((or (equal name "newline") (equal name "NewLine")) "\n")
-      ((equal name "sol") "/")
-      ((equal name "bsol") "\\")
-      ((equal name "num") "#")
-      ((equal name "excl") "!")
-      ((equal name "lpar") "(")
-      ((equal name "rpar") ")")
-      ((equal name "lsqb") "[")
-      ((equal name "rsqb") "]")
-      ((equal name "lcub") "{")
-      ((equal name "rcub") "}")
-      ((equal name "ast") "*")
-      ((equal name "lowbar") "_")
-      ((equal name "tilde") "~")
-      ((equal name "grave") "`")
-      ((equal name "verbar") "|")
-      ((equal name "commat") "@")
-      ((equal name "percnt") "%")
-      ((equal name "dollar") "$")
-      ((equal name "plus") "+")
-      ((equal name "equals") "=")
-      ((equal name "quest") "?")
-      ((equal name "semi") ";")
-      ((equal name "comma") ",")
-      ((equal name "period") ".")
-      ((equal name "hat") "^")
-      (t nil)))
+    (entity-table name
+      (("amp" "AMP") "&") (("lt" "LT") "<") (("gt" "GT") ">") (("quot" "QUOT") "\"") ("apos" "'")
+      ("nbsp" (encode-utf8-cp 160)) (("copy" "COPY") (encode-utf8-cp 169)) (("reg" "REG") (encode-utf8-cp 174))
+      ("trade" (encode-utf8-cp 8482)) ("mdash" (encode-utf8-cp 8212)) ("ndash" (encode-utf8-cp 8211))
+      ("hellip" (encode-utf8-cp 8230)) ("lsquo" (encode-utf8-cp 8216)) ("rsquo" (encode-utf8-cp 8217))
+      ("ldquo" (encode-utf8-cp 8220)) ("rdquo" (encode-utf8-cp 8221)) ("laquo" (encode-utf8-cp 171))
+      ("raquo" (encode-utf8-cp 187)) ("bull" (encode-utf8-cp 8226)) ("middot" (encode-utf8-cp 183))
+      ("times" (encode-utf8-cp 215)) ("divide" (encode-utf8-cp 247)) ("plusmn" (encode-utf8-cp 177))
+      ("deg" (encode-utf8-cp 176)) ("sect" (encode-utf8-cp 167)) ("para" (encode-utf8-cp 182))
+      ("euro" (encode-utf8-cp 8364)) ("pound" (encode-utf8-cp 163)) ("yen" (encode-utf8-cp 165))
+      ("cent" (encode-utf8-cp 162)) ("minus" (encode-utf8-cp 8722)) ("colon" ":") (("tab" "Tab") "\t")
+      (("newline" "NewLine") "\n") ("sol" "/") ("bsol" "\\") ("num" "#") ("excl" "!") ("lpar" "(") ("rpar" ")")
+      ("lsqb" "[") ("rsqb" "]") ("lcub" "{") ("rcub" "}") ("ast" "*") ("lowbar" "_") ("tilde" "~") ("grave" "`")
+      ("verbar" "|") ("commat" "@") ("percnt" "%") ("dollar" "$") ("plus" "+") ("equals" "=") ("quest" "?")
+      ("semi" ";") ("comma" ",") ("period" ".") ("hat" "^")))
 
   ;; Scans decimal digits for a numeric HTML entity, accumulating up to a safe cap.
   (def- scan-dec-entity ((s str) (i i64) (n i64) (cnt i64) (acc i64) (max-d i64)) -> (tuple i64 i64 i64)
@@ -373,22 +351,14 @@
       (let ((c1 (byte s (fx+ pos 1))))
         (cond
           ((fx= c1 35)
-           (let ((c2 (byte s (fx+ pos 2))))
-             (if (or (fx= c2 120) (fx= c2 88))
-               (let* ((r (scan-hex-entity s (fx+ pos 3) n 0 0 6))
-                      (end (at r 0))
-                      (cnt (at r 1))
-                      (cp (at r 2)))
-                 (if (and (fx> cnt 0) (fx< end n) (fx= (byte s end) 59))
-                   (vec (encode-utf8-cp cp) (fx+ end 1))
-                   nil))
-               (let* ((r (scan-dec-entity s (fx+ pos 2) n 0 0 7))
-                      (end (at r 0))
-                      (cnt (at r 1))
-                      (cp (at r 2)))
-                 (if (and (fx> cnt 0) (fx< end n) (fx= (byte s end) 59))
-                   (vec (encode-utf8-cp cp) (fx+ end 1))
-                   nil)))))
+           (let* ((c2 (byte s (fx+ pos 2)))
+                  (r (if (or (fx= c2 120) (fx= c2 88))
+                       (scan-hex-entity s (fx+ pos 3) n 0 0 6)
+                       (scan-dec-entity s (fx+ pos 2) n 0 0 7)))
+                  (end (at r 0)))
+             (if (and (fx> (at r 1) 0) (fx< end n) (fx= (byte s end) 59))
+               (vec (encode-utf8-cp (at r 2)) (fx+ end 1))
+               nil)))
           ((alpha-p c1)
            (let* ((end (scan-entity-name s (fx+ pos 1) n (fx+ pos 33))))
              (if (and (fx< end n) (fx= (byte s end) 59))
@@ -441,27 +411,15 @@
           ((not (fx= c 38))
            (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))
           ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 35))
-           (if (and (fx< (fx+ i 2) n) (or (fx= (byte s (fx+ i 2)) 120) (fx= (byte s (fx+ i 2)) 88)))
-             (let* ((z0 (fx+ i 3))
-                    (z1 (skip-ascii-zeros s z0 n))
-                    (r (scan-hex-entity s z1 n 0 0 8))
-                    (end (at r 0))
-                    (cnt (fx+ (fx- z1 z0) (at r 1)))
-                    (cp (at r 2))
-                    (nxt (if (and (fx< end n) (fx= (byte s end) 59)) (fx+ end 1) end)))
-               (if (fx> cnt 0)
-                 (decode-url-entities-loop (sb-push-cp sb cp t) s nxt n)
-                 (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n)))
-             (let* ((z0 (fx+ i 2))
-                    (z1 (skip-ascii-zeros s z0 n))
-                    (r (scan-dec-entity s z1 n 0 0 9))
-                    (end (at r 0))
-                    (cnt (fx+ (fx- z1 z0) (at r 1)))
-                    (cp (at r 2))
-                    (nxt (if (and (fx< end n) (fx= (byte s end) 59)) (fx+ end 1) end)))
-               (if (fx> cnt 0)
-                 (decode-url-entities-loop (sb-push-cp sb cp t) s nxt n)
-                 (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n)))))
+           (let* ((hex (and (fx< (fx+ i 2) n) (or (fx= (byte s (fx+ i 2)) 120) (fx= (byte s (fx+ i 2)) 88))))
+                  (z0 (fx+ i (if hex 3 2)))
+                  (z1 (skip-ascii-zeros s z0 n))
+                  (r (if hex (scan-hex-entity s z1 n 0 0 8) (scan-dec-entity s z1 n 0 0 9)))
+                  (end (at r 0))
+                  (nxt (if (and (fx< end n) (fx= (byte s end) 59)) (fx+ end 1) end)))
+             (if (fx> (fx+ (fx- z1 z0) (at r 1)) 0)
+               (decode-url-entities-loop (sb-push-cp sb (at r 2) t) s nxt n)
+               (decode-url-entities-loop (strbuf-push-byte! sb c) s (fx+ i 1) n))))
           ((and (fx< (fx+ i 1) n) (alpha-p (byte s (fx+ i 1))))
            (let* ((end (scan-entity-name s (fx+ i 1) n (fx+ i 20)))
                   (nm (string-downcase (sub s (fx+ i 1) end)))
@@ -1450,19 +1408,14 @@
                   (ind (at ai 0)))
              (cond
                ((fx>= ind content-col)
-                (let ((stripped (lv-strip-cols lv content-col)))
-                  (if (fx> in-fch 0)
-                    (if (fence-close-p stripped in-fch in-flen)
-                      (collect-list-item lines (fx+ i 1) end content-col (pvec-push acc stripped)
-                                         nil had-internal-blank nil 0 0)
-                      (collect-list-item lines (fx+ i 1) end content-col (pvec-push acc stripped)
-                                         nil had-internal-blank nil in-fch in-flen))
-                    (let ((fo (try-fence-open stripped)))
-                      (if (not (null fo))
-                        (collect-list-item lines (fx+ i 1) end content-col (pvec-push acc stripped)
-                                           nil had-internal-blank nil (at fo 0) (at fo 1))
-                        (collect-list-item lines (fx+ i 1) end content-col (pvec-push acc stripped)
-                                           nil had-internal-blank (bq-nested-open-para-p stripped 64) 0 0))))))
+                (let* ((stripped (lv-strip-cols lv content-col))
+                       (in-fence (fx> in-fch 0))
+                       (closed (and in-fence (fence-close-p stripped in-fch in-flen)))
+                       (fo (if in-fence nil (try-fence-open stripped))))
+                  (collect-list-item lines (fx+ i 1) end content-col (pvec-push acc stripped) nil had-internal-blank
+                                     (and (not in-fence) (null fo) (bq-nested-open-para-p stripped 64))
+                                     (cond (closed 0) (in-fence in-fch) ((null fo) 0) (t (at fo 0)))
+                                     (cond (closed 0) (in-fence in-flen) ((null fo) 0) (t (at fo 1))))))
                ((and can-lazy (fx= in-fch 0) (not (lazy-stop-p lines i end t)))
                 (let ((lr (collect-lazy-run lines i end t (strbuf-new 64) t (hard-max-output-bytes))))
                   (collect-list-item lines (at lr 0) end content-col (pvec-push acc (at lr 1))
@@ -1945,6 +1898,34 @@
           (vec (car pair) (cdr pair) (fx+ close-pos 1))
           nil))))
 
+  ;; Builds the call (head arg ...) from (name default) specs in argument order, where each (name value) override
+  ;; replaces that argument; used for self-calls that change only a few loop arguments.
+  (defmacro rebuild (head overrides &rest specs)
+    (let* ((find (lambda (self f ovs)
+                   (cond ((null ovs) nil) ((eq (car (car ovs)) f) (car ovs)) (t (self self f (cdr ovs))))))
+           (go (lambda (self ss hits acc)
+                 (if (null ss)
+                   (if (= hits (length overrides))
+                     (cons head (reverse acc))
+                     (error (cat "rebuild: unknown argument in " (format-sexp overrides))))
+                   (let ((hit (find find (car (car ss)) overrides)))
+                     (self self (cdr ss) (if hit (+ hits 1) hits)
+                           (cons (car (cdr (if hit hit (car ss)))) acc)))))))
+      (go go specs 0 nil)))
+
+  ;; Self-call of scan-inline-toks with the named scanner state overridden; (push tok) appends tok to toks.
+  (defmacro scan-next (&rest overrides)
+    (let ((ovs (lambda (self xs acc)
+                 (cond
+                   ((null xs) (reverse acc))
+                   ((eq (car (car xs)) 'push)
+                    (self self (cdr xs) (cons (list 'toks (list 'pvec-push 'toks (car (cdr (car xs))))) acc)))
+                   (t (self self (cdr xs) (cons (car xs) acc)))))))
+      (list 'rebuild 'scan-inline-toks (ovs ovs overrides nil)
+            '(s s) '(pos pos) '(n n) '(bt-map bt-map) '(last-rp last-rp) '(last-gt last-gt) '(refs refs) '(toks toks)
+            '(brks brks) '(next-id next-id) '(deact-up-to deact-up-to) '(dcnt dcnt) '(has-open has-open)
+            '(last-rk last-rk) '(last-rv last-rv))))
+
   ;; Stage A inline scanner: tokenizes s left-to-right in O(N) time with O(1) bracket deactivation, delim cap,
   ;; and 1-entry reference-label memoization. Returns (toks, delim-count, has-open-brackets).
   (def- scan-inline-toks ((s str) (pos i64) (n i64) (bt-map BacktickMap) (last-rp i64) (last-gt i64)
@@ -1957,25 +1938,19 @@
         (cond
           ((not (inline-special-p c))
            (let ((j (scan-plain-inline s pos n)))
-             (scan-inline-toks s j n bt-map last-rp last-gt refs
-                               (pvec-push toks (ITokText (sub s pos j))) brks next-id deact-up-to dcnt has-open last-rk last-rv)))
+             (scan-next (pos j) (push (ITokText (sub s pos j))))))
           ((fx= c 92)
            (if (fx< (fx+ pos 1) n)
              (let ((nxt (byte s (fx+ pos 1))))
                (cond
                  ((fx= nxt 10)
                   (let ((p2 (skip-hws-fwd s (fx+ pos 2) n)))
-                    (scan-inline-toks s p2 n bt-map last-rp last-gt refs
-                                      (pvec-push toks (ITokHardBreak)) brks next-id deact-up-to dcnt has-open last-rk last-rv)))
+                    (scan-next (pos p2) (push (ITokHardBreak)))))
                  ((ascii-punct-p nxt)
-                  (scan-inline-toks s (fx+ pos 2) n bt-map last-rp last-gt refs
-                                    (pvec-push toks (ITokText (sub s (fx+ pos 1) (fx+ pos 2))))
-                                    brks next-id deact-up-to dcnt has-open last-rk last-rv))
+                  (scan-next (pos (fx+ pos 2)) (push (ITokText (sub s (fx+ pos 1) (fx+ pos 2))))))
                  (t
-                  (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                                    (pvec-push toks (ITokText "\\")) brks next-id deact-up-to dcnt has-open last-rk last-rv))))
-             (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                               (pvec-push toks (ITokText "\\")) brks next-id deact-up-to dcnt has-open last-rk last-rv)))
+                  (scan-next (pos (fx+ pos 1)) (push (ITokText "\\"))))))
+             (scan-next (pos (fx+ pos 1)) (push (ITokText "\\")))))
           ((fx= c 96)
            (let* ((k (count-byte-run s pos n 96))
                   (run-end (fx+ pos k))
@@ -1984,29 +1959,22 @@
                (let* ((close-span (car bucket))
                       (bt2 (put bt-map k (cdr bucket)))
                       (code (normalize-code-span (sub s run-end (car close-span)))))
-                 (scan-inline-toks s (cdr close-span) n bt2 last-rp last-gt refs
-                                   (pvec-push toks (ITokCode code)) brks next-id deact-up-to dcnt has-open last-rk last-rv))
+                 (scan-next (pos (cdr close-span)) (bt-map bt2) (push (ITokCode code))))
                (let ((bt2 (if (has bt-map k) (put bt-map k nil) bt-map)))
-                 (scan-inline-toks s run-end n bt2 last-rp last-gt refs
-                                   (pvec-push toks (ITokText (sub s pos run-end))) brks next-id deact-up-to dcnt has-open last-rk last-rv)))))
+                 (scan-next (pos run-end) (bt-map bt2) (push (ITokText (sub s pos run-end))))))))
           ((fx= c 10)
            (let ((p2 (skip-hws-fwd s (fx+ pos 1) n)))
-             (scan-inline-toks s p2 n bt-map last-rp last-gt refs
-                               (handle-inline-newline toks) brks next-id deact-up-to dcnt has-open last-rk last-rv)))
+             (scan-next (pos p2) (toks (handle-inline-newline toks)))))
           ((fx= c 38)
            (let ((ent (try-decode-entity s pos n)))
              (if (not (null ent))
-               (scan-inline-toks s (at ent 1) n bt-map last-rp last-gt refs
-                                 (pvec-push toks (ITokText (at ent 0))) brks next-id deact-up-to dcnt has-open last-rk last-rv)
-               (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                                 (pvec-push toks (ITokText "&")) brks next-id deact-up-to dcnt has-open last-rk last-rv))))
+               (scan-next (pos (at ent 1)) (push (ITokText (at ent 0))))
+               (scan-next (pos (fx+ pos 1)) (push (ITokText "&"))))))
           ((fx= c 60)
            (let ((al (try-parse-autolink s pos n last-gt)))
              (if (not (null al))
-               (scan-inline-toks s (at al 2) n bt-map last-rp last-gt refs
-                                 (pvec-push toks (ITokSimpleLink (at al 0) "" (at al 1))) brks next-id deact-up-to dcnt has-open last-rk last-rv)
-               (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                                 (pvec-push toks (ITokText "<")) brks next-id deact-up-to dcnt has-open last-rk last-rv))))
+               (scan-next (pos (at al 2)) (push (ITokSimpleLink (at al 0) "" (at al 1))))
+               (scan-next (pos (fx+ pos 1)) (push (ITokText "<"))))))
           ((or (fx= c 42) (fx= c 95) (fx= c 126))
            (let* ((k (count-byte-run s pos n c))
                   (run-end (fx+ pos k))
@@ -2033,17 +2001,13 @@
                             (ITokDelim c k can-open can-close)
                             (ITokText (sub s pos run-end))))
                      (dcnt2 (if is-delim (fx+ dcnt 1) dcnt)))
-                 (scan-inline-toks s run-end n bt-map last-rp last-gt refs
-                                   (pvec-push toks tok) brks next-id deact-up-to dcnt2 has-open last-rk last-rv)))))
+                 (scan-next (pos run-end) (push tok) (dcnt dcnt2))))))
           ((fx= c 33)
            (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 91))
              (let ((tidx (pvec-len toks)))
-               (scan-inline-toks s (fx+ pos 2) n bt-map last-rp last-gt refs
-                                 (pvec-push toks (ITokText "!["))
-                                 (cons (make-brkentry tidx (fx+ pos 2) t next-id) brks)
-                                 (fx+ next-id 1) deact-up-to dcnt has-open last-rk last-rv))
-             (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                               (pvec-push toks (ITokText "!")) brks next-id deact-up-to dcnt has-open last-rk last-rv)))
+               (scan-next (pos (fx+ pos 2)) (push (ITokText "!["))
+                 (brks (cons (make-brkentry tidx (fx+ pos 2) t next-id) brks)) (next-id (fx+ next-id 1))))
+             (scan-next (pos (fx+ pos 1)) (push (ITokText "!")))))
           ((fx= c 91)
            (let* ((lstart (fx+ pos 1))
                   (j (if (fx> (len refs) 0) (scan-plain-inline s lstart n) lstart)))
@@ -2054,35 +2018,27 @@
                       (hit-memo (and (not (null last-rk)) (equal raw-lbl last-rk)))
                       (pair (if hit-memo last-rv (get refs (normalize-label raw-lbl)))))
                  (if (not (null pair))
-                   (scan-inline-toks s (fx+ j 1) n bt-map last-rp last-gt refs
-                                     (pvec-push toks (ITokSimpleLink (car pair) (cdr pair) raw-lbl))
-                                     brks (fx+ next-id 1) next-id dcnt has-open raw-lbl pair)
+                   (scan-next (pos (fx+ j 1)) (push (ITokSimpleLink (car pair) (cdr pair) raw-lbl))
+                     (next-id (fx+ next-id 1)) (deact-up-to next-id) (last-rk raw-lbl) (last-rv pair))
                    (let ((tidx (pvec-len toks)))
-                     (scan-inline-toks s lstart n bt-map last-rp last-gt refs
-                                       (pvec-push toks (ITokText "["))
-                                       (cons (make-brkentry tidx lstart nil next-id) brks)
-                                       (fx+ next-id 1) deact-up-to dcnt has-open last-rk last-rv))))
+                     (scan-next (pos lstart) (push (ITokText "["))
+                       (brks (cons (make-brkentry tidx lstart nil next-id) brks)) (next-id (fx+ next-id 1))))))
                (let ((tidx (pvec-len toks)))
-                 (scan-inline-toks s lstart n bt-map last-rp last-gt refs
-                                   (pvec-push toks (ITokText "["))
-                                   (cons (make-brkentry tidx lstart nil next-id) brks)
-                                   (fx+ next-id 1) deact-up-to dcnt has-open last-rk last-rv)))))
+                 (scan-next (pos lstart) (push (ITokText "["))
+                   (brks (cons (make-brkentry tidx lstart nil next-id) brks)) (next-id (fx+ next-id 1)))))))
           ((fx= c 93)
            (if (null brks)
-             (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                               (pvec-push toks (ITokText "]")) nil next-id deact-up-to dcnt has-open last-rk last-rv)
+             (scan-next (pos (fx+ pos 1)) (push (ITokText "]")) (brks nil))
              (let* ((brk (car brks))
                     (brks2 (cdr brks))
                     (is-img (brkentry-is-image brk))
                     (bid (brkentry-id brk))
                     (active (or is-img (fx> bid deact-up-to))))
                (if (not active)
-                 (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                                   (pvec-push toks (ITokText "]")) brks2 next-id deact-up-to dcnt has-open last-rk last-rv)
+                 (scan-next (pos (fx+ pos 1)) (push (ITokText "]")) (brks brks2))
                  (let ((mres (match-bracket-tail s pos n (brkentry-raw-start brk) last-rp refs)))
                    (if (null mres)
-                     (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                                       (pvec-push toks (ITokText "]")) brks2 next-id deact-up-to dcnt has-open last-rk last-rv)
+                     (scan-next (pos (fx+ pos 1)) (push (ITokText "]")) (brks brks2))
                      (let* ((url (at mres 0))
                             (title (at mres 1))
                             (next-pos (at mres 2))
@@ -2091,11 +2047,9 @@
                                      (pvec-push (pvec-set toks tidx (ITokImgOpen url title)) (ITokImgClose))
                                      (pvec-push (pvec-set toks tidx (ITokLinkOpen url title)) (ITokLinkClose))))
                             (deact2 (if (and (not is-img) (fx> bid deact-up-to)) bid deact-up-to)))
-                       (scan-inline-toks s next-pos n bt-map last-rp last-gt refs
-                                         toks2 brks2 next-id deact2 dcnt t last-rk last-rv))))))))
+                       (scan-next (pos next-pos) (toks toks2) (brks brks2) (deact-up-to deact2) (has-open t)))))))))
           (t
-           (scan-inline-toks s (fx+ pos 1) n bt-map last-rp last-gt refs
-                             (pvec-push toks (ITokText (sub s pos (fx+ pos 1)))) brks next-id deact-up-to dcnt has-open last-rk last-rv))))))
+           (scan-next (pos (fx+ pos 1)) (push (ITokText (sub s pos (fx+ pos 1))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stage B/C: O(N) CommonMark openers_bottom Emphasis/Strikethrough + AST Build
@@ -2708,6 +2662,18 @@
       ((TaskUnchecked) "<input type=\"checkbox\" disabled=\"\" /> ")
       ((TaskChecked) "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> ")))
 
+  ;; md-safe-url? of url, answered without a rescan when url is the very string (pointer identity) last found safe
+  ;; (last-ok) or unsafe (last-bad) among its siblings.
+  (def- cached-safe-url? ((url str) (last-ok (? str)) (last-bad (? str))) -> bool
+    (cond
+      ((and (not (null last-ok)) (eq url last-ok)) t)
+      ((and (not (null last-bad)) (eq url last-bad)) nil)
+      (t (md-safe-url? url))))
+
+  ;; Appends an escaped title="..." attribute when title is nonempty.
+  (def- push-title-attr ((sb !strbuf) (cap i64) (title str)) -> !strbuf
+    (if (fx> (len title) 0) (sb-seq sb cap " title=\"" (esc title) (byte 34)) sb))
+
   ;; Renders a list of MdInline nodes into sb with O(1) pointer-identity URL check caching across siblings.
   (def- render-inlines-cached ((inlines (list MdInline)) (sb !strbuf) (opts MdOpts) (depth i64)
                                (last-ok (? str)) (last-bad (? str))) -> !strbuf
@@ -2721,88 +2687,56 @@
            ((MdText s)
             (render-inlines-cached (cdr inlines) (sb-push-escaped sb s cap) opts depth last-ok last-bad))
            ((MdCode s)
-            (let* (((sb !strbuf) (sb-push-str sb "<code>" cap))
-                   ((sb !strbuf) (sb-push-escaped sb s cap))
-                   ((sb !strbuf) (sb-push-str sb "</code>" cap)))
+            (sb-seq sb cap "<code>" (esc s) "</code>"
               (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad)))
            ((MdEmph xs)
             (if (fx>= depth md)
               (fail-sb "max depth exceeded")
-              (let* (((sb !strbuf) (sb-push-str sb "<em>" cap))
-                     ((sb !strbuf) (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad))
-                     ((sb !strbuf) (sb-push-str sb "</em>" cap)))
+              (sb-seq sb cap "<em>"
+                (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad)
+                "</em>"
                 (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))
            ((MdStrong xs)
             (if (fx>= depth md)
               (fail-sb "max depth exceeded")
-              (let* (((sb !strbuf) (sb-push-str sb "<strong>" cap))
-                     ((sb !strbuf) (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad))
-                     ((sb !strbuf) (sb-push-str sb "</strong>" cap)))
+              (sb-seq sb cap "<strong>"
+                (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad)
+                "</strong>"
                 (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))
            ((MdStrike xs)
             (if (fx>= depth md)
               (fail-sb "max depth exceeded")
-              (let* (((sb !strbuf) (sb-push-str sb "<del>" cap))
-                     ((sb !strbuf) (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad))
-                     ((sb !strbuf) (sb-push-str sb "</del>" cap)))
+              (sb-seq sb cap "<del>"
+                (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad)
+                "</del>"
                 (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))
            ((MdLink url title xs)
              (if (fx>= depth md)
                (fail-sb "max depth exceeded")
-               (let* ((hit-ok (and (not (null last-ok)) (eq url last-ok)))
-                      (hit-bad (and (not hit-ok) (not (null last-bad)) (eq url last-bad)))
-                      (is-ok
-                        (cond
-                          (hit-ok t)
-                          (hit-bad nil)
-                          (t (md-safe-url? url))))
+               (let* ((is-ok (cached-safe-url? url last-ok last-bad))
                       (safe (if is-ok url ""))
                       (next-ok (if is-ok url last-ok))
-                      (next-bad (if is-ok last-bad url))
-                      ((sb !strbuf)
-                       (if (fx= (len safe) 0)
-                         (sb-push-str sb "<a href=\"\"" cap)
-                         (let* (((sb !strbuf) (sb-push-str sb "<a href=\"" cap))
-                                ((sb !strbuf) (sb-push-escaped sb safe cap)))
-                           (sb-push-byte sb 34 cap))))
-                      ((sb !strbuf)
-                       (if (fx> (len title) 0)
-                         (let* (((sb !strbuf) (sb-push-str sb " title=\"" cap))
-                                ((sb !strbuf) (sb-push-escaped sb title cap)))
-                           (sb-push-byte sb 34 cap))
-                         sb))
-                      ((sb !strbuf) (sb-push-byte sb 62 cap))
-                      ((sb !strbuf) (render-inlines-cached xs sb opts (fx+ depth 1) next-ok next-bad))
-                      ((sb !strbuf) (sb-push-str sb "</a>" cap)))
-                 (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad))))
+                      (next-bad (if is-ok last-bad url)))
+                 (sb-seq sb cap
+                   (if (fx= (len safe) 0)
+                     (sb-push-str sb "<a href=\"\"" cap)
+                     (sb-seq sb cap "<a href=\"" (esc safe) (byte 34)))
+                   (push-title-attr sb cap title)
+                   (byte 62)
+                   (render-inlines-cached xs sb opts (fx+ depth 1) next-ok next-bad)
+                   "</a>"
+                   (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad)))))
            ((MdImage url alt title)
-             (let* ((hit-ok (and (not (null last-ok)) (eq url last-ok)))
-                    (hit-bad (and (not hit-ok) (not (null last-bad)) (eq url last-bad)))
-                    (is-ok
-                      (cond
-                        (hit-ok t)
-                        (hit-bad nil)
-                        (t (md-safe-url? url))))
-                    (safe (if is-ok url ""))
+             (let* ((is-ok (cached-safe-url? url last-ok last-bad))
                     (next-ok (if is-ok url last-ok))
-                    (next-bad (if is-ok last-bad url))
-                    ((sb !strbuf) (sb-push-str sb "<img src=\"" cap))
-                    ((sb !strbuf) (sb-push-escaped sb safe cap))
-                    ((sb !strbuf) (sb-push-str sb "\" alt=\"" cap))
-                    ((sb !strbuf) (sb-push-escaped sb alt cap))
-                    ((sb !strbuf) (sb-push-byte sb 34 cap))
-                    ((sb !strbuf)
-                     (if (fx> (len title) 0)
-                       (let* (((sb !strbuf) (sb-push-str sb " title=\"" cap))
-                              ((sb !strbuf) (sb-push-escaped sb title cap)))
-                         (sb-push-byte sb 34 cap))
-                       sb))
-                    ((sb !strbuf) (sb-push-str sb " />" cap)))
-               (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad)))
+                    (next-bad (if is-ok last-bad url)))
+               (sb-seq sb cap "<img src=\"" (esc (if is-ok url "")) "\" alt=\"" (esc alt) (byte 34)
+                 (push-title-attr sb cap title) " />"
+                 (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad))))
            ((MdHardBreak)
             (render-inlines-cached (cdr inlines) (sb-push-str sb "<br />\n" cap) opts depth last-ok last-bad))
            ((MdSoftBreak)
-            (let (((sb !strbuf) (sb-push-str sb (if (mdopts-hard-breaks opts) "<br />\n" "\n") cap)))
+            (sb-seq sb cap (raw (if (mdopts-hard-breaks opts) "<br />\n" "\n"))
               (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))))))
 
   ;; Renders a list of MdInline nodes into sb, sanitizing all URLs and escaping all text/attributes.
@@ -2816,27 +2750,22 @@
       sb
       (let* ((cap (mdopts-max-output-bytes opts))
              (al (if (pairp aligns) (car aligns) (AlignNone)))
-             (rest-al (if (pairp aligns) (cdr aligns) nil))
-             ((sb !strbuf) (sb-push-byte sb 60 cap))
-             ((sb !strbuf) (sb-push-str sb tag cap))
-             ((sb !strbuf) (sb-push-str sb (align-attr al) cap))
-             ((sb !strbuf) (sb-push-byte sb 62 cap))
-             ((sb !strbuf) (render-inlines (car cells) sb opts depth))
-             ((sb !strbuf) (sb-push-str sb "</" cap))
-             ((sb !strbuf) (sb-push-str sb tag cap))
-             ((sb !strbuf) (sb-push-str sb ">\n" cap)))
-        (render-table-cells (cdr cells) rest-al tag sb opts depth))))
+             (rest-al (if (pairp aligns) (cdr aligns) nil)))
+        (sb-seq sb cap (byte 60) (raw tag) (raw (align-attr al)) (byte 62)
+          (render-inlines (car cells) sb opts depth)
+          "</" (raw tag) ">\n"
+          (render-table-cells (cdr cells) rest-al tag sb opts depth)))))
 
   ;; Renders all body rows of a GFM table inside <tbody>.
   (def- render-table-rows ((rows (list (list (list MdInline)))) (aligns (list MdAlign))
                            (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (if (null rows)
       sb
-      (let* ((cap (mdopts-max-output-bytes opts))
-             ((sb !strbuf) (sb-push-str sb "<tr>\n" cap))
-             ((sb !strbuf) (render-table-cells (car rows) aligns "td" sb opts depth))
-             ((sb !strbuf) (sb-push-str sb "</tr>\n" cap)))
-        (render-table-rows (cdr rows) aligns sb opts depth))))
+      (let* ((cap (mdopts-max-output-bytes opts)))
+        (sb-seq sb cap "<tr>\n"
+          (render-table-cells (car rows) aligns "td" sb opts depth)
+          "</tr>\n"
+          (render-table-rows (cdr rows) aligns sb opts depth)))))
 
   ;; Heading-annotated list item carrying precomputed unique heading slug ids.
   (struct HListItem (task MdTask) (tight bool) (blocks (list HBlock)))
@@ -2889,54 +2818,58 @@
   (def- render-heading-el ((lvl i64) (hid str) (xs (list MdInline)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (let* ((cap (mdopts-max-output-bytes opts))
            (clamped (cond ((fx< lvl 1) 1) ((fx> lvl 6) 6) (t lvl)))
-           (tag (str clamped))
-           ((sb !strbuf) (sb-push-str sb "<h" cap))
-           ((sb !strbuf) (sb-push-str sb tag cap))
-           ((sb !strbuf)
-            (if (fx> (len hid) 0)
-              (let* (((sb !strbuf) (sb-push-str sb " id=\"" cap))
-                     ((sb !strbuf) (sb-push-escaped sb hid cap)))
-                (sb-push-str sb "\">" cap))
-              (sb-push-byte sb 62 cap)))
-           ((sb !strbuf) (render-inlines xs sb opts depth))
-           ((sb !strbuf) (sb-push-str sb "</h" cap))
-           ((sb !strbuf) (sb-push-str sb tag cap)))
-      (sb-push-str sb ">\n" cap)))
+           (tag (str clamped)))
+      (sb-seq sb cap "<h" (raw tag)
+        (if (fx> (len hid) 0)
+          (sb-seq sb cap " id=\"" (esc hid) "\">")
+          (sb-push-byte sb 62 cap))
+        (render-inlines xs sb opts depth)
+        "</h" (raw tag) ">\n")))
 
   ;; Renders non-container leaf blocks (paragraph, code block, table, thematic break) into sb.
   (def- render-leaf-block ((blk MdBlock) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (let ((cap (mdopts-max-output-bytes opts)))
       (match blk
         ((MdParagraph xs)
-         (let* (((sb !strbuf) (sb-push-str sb "<p>" cap))
-                ((sb !strbuf) (render-inlines xs sb opts depth)))
-           (sb-push-str sb "</p>\n" cap)))
+         (sb-seq sb cap "<p>"
+           (render-inlines xs sb opts depth)
+           "</p>\n"))
         ((MdCodeBlock info code)
-         (let* ((lang (first-info-word info))
-                ((sb !strbuf) (sb-push-str sb "<pre><code" cap))
-                ((sb !strbuf)
-                 (if (fx> (len lang) 0)
-                   (let* (((sb !strbuf) (sb-push-str sb " class=\"language-" cap))
-                          ((sb !strbuf) (sb-push-escaped sb lang cap)))
-                     (sb-push-byte sb 34 cap))
-                   sb))
-                ((sb !strbuf) (sb-push-byte sb 62 cap))
-                ((sb !strbuf) (sb-push-escaped sb code cap)))
-           (sb-push-str sb "</code></pre>\n" cap)))
+         (let* ((lang (first-info-word info)))
+           (sb-seq sb cap "<pre><code"
+             (if (fx> (len lang) 0)
+               (sb-seq sb cap " class=\"language-" (esc lang) (byte 34))
+               sb)
+             (byte 62) (esc code) "</code></pre>\n")))
         ((MdTable aligns hdr rows)
-         (let* (((sb !strbuf) (sb-push-str sb "<table>\n<thead>\n<tr>\n" cap))
-                ((sb !strbuf) (render-table-cells hdr aligns "th" sb opts depth))
-                ((sb !strbuf) (sb-push-str sb "</tr>\n</thead>\n" cap))
-                ((sb !strbuf)
-                 (if (null rows)
-                   sb
-                   (let* (((sb !strbuf) (sb-push-str sb "<tbody>\n" cap))
-                          ((sb !strbuf) (render-table-rows rows aligns sb opts depth)))
-                     (sb-push-str sb "</tbody>\n" cap)))))
-           (sb-push-str sb "</table>\n" cap)))
+         (sb-seq sb cap "<table>\n<thead>\n<tr>\n"
+           (render-table-cells hdr aligns "th" sb opts depth)
+           "</tr>\n</thead>\n"
+           (if (null rows)
+             sb
+             (sb-seq sb cap "<tbody>\n"
+               (render-table-rows rows aligns sb opts depth)
+               "</tbody>\n"))
+           "</table>\n"))
         ((MdThematicBreak)
          (sb-push-str sb "<hr />\n" cap))
         (_ sb))))
+
+  ;; Opens a list item with its checkbox html cb and, when it starts with a paragraph (para), that paragraph's
+  ;; inlines xs: bare in a tight item (then a newline when more blocks follow), else wrapped in <p>.
+  (def- push-item-open ((sb !strbuf) (cap i64) (cb str) (para bool) (tight bool) (xs (list MdInline)) (more bool)
+                        (opts MdOpts) (depth i64)) -> !strbuf
+    (cond
+      ((not para) (sb-seq sb cap "<li>\n" (raw cb)))
+      (tight (sb-seq sb cap "<li>" (raw cb) (render-inlines xs sb opts depth) (if more (sb-push-byte sb 10 cap) sb)))
+      (t (sb-seq sb cap "<li>\n<p>" (raw cb) (render-inlines xs sb opts depth) "</p>\n"))))
+
+  ;; Opens an ordered list (with a start attribute unless it starts at 1) or an unordered list.
+  (def- push-list-open ((sb !strbuf) (cap i64) (ord bool) (st i64)) -> !strbuf
+    (cond
+      ((not ord) (sb-push-str sb "<ul>\n" cap))
+      ((fx= st 1) (sb-push-str sb "<ol>\n" cap))
+      (t (sb-seq sb cap "<ol start=\"" (raw (str (if (fx< st 0) 0 st))) "\">\n"))))
 
   ;; Renders one list item without heading IDs directly into sb.
   (def- render-list-item ((item MdListItem) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
@@ -2945,31 +2878,13 @@
            (tight (mdlistitem-tight item))
            (cb (task-checkbox-html (mdlistitem-task item))))
       (if (null blks)
-        (let* (((sb !strbuf) (sb-push-str sb "<li>" cap))
-               ((sb !strbuf) (sb-push-str sb cb cap)))
-          (sb-push-str sb "</li>\n" cap))
+        (sb-seq sb cap "<li>" (raw cb) "</li>\n")
         (match (car blks)
           ((MdParagraph xs)
-           (if tight
-             (let* (((sb !strbuf) (sb-push-str sb "<li>" cap))
-                    ((sb !strbuf) (sb-push-str sb cb cap))
-                    ((sb !strbuf) (render-inlines xs sb opts depth)))
-               (if (null (cdr blks))
-                 (sb-push-str sb "</li>\n" cap)
-                 (let* (((sb !strbuf) (sb-push-byte sb 10 cap))
-                        ((sb !strbuf) (render-blocks (cdr blks) sb opts depth)))
-                   (sb-push-str sb "</li>\n" cap))))
-             (let* (((sb !strbuf) (sb-push-str sb "<li>\n<p>" cap))
-                    ((sb !strbuf) (sb-push-str sb cb cap))
-                    ((sb !strbuf) (render-inlines xs sb opts depth))
-                    ((sb !strbuf) (sb-push-str sb "</p>\n" cap))
-                    ((sb !strbuf) (render-blocks (cdr blks) sb opts depth)))
-               (sb-push-str sb "</li>\n" cap))))
-          (_
-           (let* (((sb !strbuf) (sb-push-str sb "<li>\n" cap))
-                  ((sb !strbuf) (sb-push-str sb cb cap))
-                  ((sb !strbuf) (render-blocks blks sb opts depth)))
-             (sb-push-str sb "</li>\n" cap)))))))
+           (sb-seq sb cap (push-item-open sb cap cb t tight xs (pairp (cdr blks)) opts depth)
+             (render-blocks (cdr blks) sb opts depth) "</li>\n"))
+          (_ (sb-seq sb cap (push-item-open sb cap cb nil tight nil t opts depth)
+               (render-blocks blks sb opts depth) "</li>\n"))))))
 
   ;; Renders all items of an ordered or unordered list directly into sb.
   (def- render-list-items ((items (list MdListItem)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
@@ -2992,22 +2907,15 @@
                   ((MdBlockQuote inner)
                    (if (fx>= depth md)
                      (fail-sb "max depth exceeded")
-                     (let* (((sb !strbuf) (sb-push-str sb "<blockquote>\n" cap))
-                            ((sb !strbuf) (render-blocks inner sb opts (fx+ depth 1))))
-                       (sb-push-str sb "</blockquote>\n" cap))))
+                     (sb-seq sb cap "<blockquote>\n"
+                       (render-blocks inner sb opts (fx+ depth 1))
+                       "</blockquote>\n")))
                   ((MdList ord st items)
                    (if (fx>= depth md)
                      (fail-sb "max depth exceeded")
-                     (let* (((sb !strbuf)
-                             (if ord
-                               (if (fx= st 1)
-                                 (sb-push-str sb "<ol>\n" cap)
-                                 (let* (((sb !strbuf) (sb-push-str sb "<ol start=\"" cap))
-                                        ((sb !strbuf) (sb-push-str sb (str (if (fx< st 0) 0 st)) cap)))
-                                   (sb-push-str sb "\">\n" cap)))
-                               (sb-push-str sb "<ul>\n" cap)))
-                            ((sb !strbuf) (render-list-items items sb opts (fx+ depth 1))))
-                       (sb-push-str sb (if ord "</ol>\n" "</ul>\n") cap))))
+                     (sb-seq sb cap (push-list-open sb cap ord st)
+                       (render-list-items items sb opts (fx+ depth 1))
+                       (raw (if ord "</ol>\n" "</ul>\n")))))
                   (leaf (render-leaf-block leaf sb opts depth)))))
            (render-blocks (cdr blocks) sb opts depth))))))
 
@@ -3018,38 +2926,13 @@
            (tight (hlistitem-tight item))
            (cb (task-checkbox-html (hlistitem-task item))))
       (if (null blks)
-        (let* (((sb !strbuf) (sb-push-str sb "<li>" cap))
-               ((sb !strbuf) (sb-push-str sb cb cap)))
-          (sb-push-str sb "</li>\n" cap))
+        (sb-seq sb cap "<li>" (raw cb) "</li>\n")
         (match (car blks)
-          ((HLeaf leaf)
-           (match leaf
-             ((MdParagraph xs)
-              (if tight
-                (let* (((sb !strbuf) (sb-push-str sb "<li>" cap))
-                       ((sb !strbuf) (sb-push-str sb cb cap))
-                       ((sb !strbuf) (render-inlines xs sb opts depth)))
-                  (if (null (cdr blks))
-                    (sb-push-str sb "</li>\n" cap)
-                    (let* (((sb !strbuf) (sb-push-byte sb 10 cap))
-                           ((sb !strbuf) (render-hblocks (cdr blks) sb opts depth)))
-                      (sb-push-str sb "</li>\n" cap))))
-                (let* (((sb !strbuf) (sb-push-str sb "<li>\n<p>" cap))
-                       ((sb !strbuf) (sb-push-str sb cb cap))
-                       ((sb !strbuf) (render-inlines xs sb opts depth))
-                       ((sb !strbuf) (sb-push-str sb "</p>\n" cap))
-                       ((sb !strbuf) (render-hblocks (cdr blks) sb opts depth)))
-                  (sb-push-str sb "</li>\n" cap))))
-             (_
-              (let* (((sb !strbuf) (sb-push-str sb "<li>\n" cap))
-                     ((sb !strbuf) (sb-push-str sb cb cap))
-                     ((sb !strbuf) (render-hblocks blks sb opts depth)))
-                (sb-push-str sb "</li>\n" cap)))))
-          (_
-           (let* (((sb !strbuf) (sb-push-str sb "<li>\n" cap))
-                  ((sb !strbuf) (sb-push-str sb cb cap))
-                  ((sb !strbuf) (render-hblocks blks sb opts depth)))
-             (sb-push-str sb "</li>\n" cap)))))))
+          ((HLeaf (MdParagraph xs))
+           (sb-seq sb cap (push-item-open sb cap cb t tight xs (pairp (cdr blks)) opts depth)
+             (render-hblocks (cdr blks) sb opts depth) "</li>\n"))
+          (_ (sb-seq sb cap (push-item-open sb cap cb nil tight nil t opts depth)
+               (render-hblocks blks sb opts depth) "</li>\n"))))))
 
   ;; Renders all heading-annotated list items directly into sb.
   (def- render-hlist-items ((items (list HListItem)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
@@ -3072,22 +2955,15 @@
                   ((HBlockQuote inner)
                    (if (fx>= depth md)
                      (fail-sb "max depth exceeded")
-                     (let* (((sb !strbuf) (sb-push-str sb "<blockquote>\n" cap))
-                            ((sb !strbuf) (render-hblocks inner sb opts (fx+ depth 1))))
-                       (sb-push-str sb "</blockquote>\n" cap))))
+                     (sb-seq sb cap "<blockquote>\n"
+                       (render-hblocks inner sb opts (fx+ depth 1))
+                       "</blockquote>\n")))
                   ((HList ord st items)
                    (if (fx>= depth md)
                      (fail-sb "max depth exceeded")
-                     (let* (((sb !strbuf)
-                             (if ord
-                               (if (fx= st 1)
-                                 (sb-push-str sb "<ol>\n" cap)
-                                 (let* (((sb !strbuf) (sb-push-str sb "<ol start=\"" cap))
-                                        ((sb !strbuf) (sb-push-str sb (str (if (fx< st 0) 0 st)) cap)))
-                                   (sb-push-str sb "\">\n" cap)))
-                               (sb-push-str sb "<ul>\n" cap)))
-                            ((sb !strbuf) (render-hlist-items items sb opts (fx+ depth 1))))
-                       (sb-push-str sb (if ord "</ol>\n" "</ul>\n") cap))))
+                     (sb-seq sb cap (push-list-open sb cap ord st)
+                       (render-hlist-items items sb opts (fx+ depth 1))
+                       (raw (if ord "</ol>\n" "</ul>\n")))))
                   ((HLeaf leaf) (render-leaf-block leaf sb opts depth)))))
            (render-hblocks (cdr blocks) sb opts depth))))))
 

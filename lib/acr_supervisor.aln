@@ -243,6 +243,13 @@
       strategy
       (error (cat "supervisor: unsupported strategy: " (str strategy)))))
 
+  ;; Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
+  (defmacro sup-send-notice (parent tag &rest fields)
+    (let ((cells (lambda (loop xs acc)
+                   (if (null xs) acc
+                     (loop loop (cdr xs) (list 'cons (car xs) acc))))))
+      (list 'send parent (list 'cons tag (cells cells (reverse fields) nil)))))
+
   ;; Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
   ;; Parent notices are consed so every element checks against the typed SupNotice handle protocol.
   (def- (sup-loop i r !e) ((parent (pid SupNotice)) (strategy sym) (children (list (ChildEntry i r !e)))
@@ -252,7 +259,7 @@
       (cond
         ((eq msg 'stop)
          (sup-kill-all (reverse children))
-         (send parent (cons 'sup-stopped (cons (self) nil)))
+         (sup-send-notice parent 'sup-stopped (self))
          'stopped)
         ((not (pairp msg))
          (sup-loop parent strategy children restart-ts max-restarts window-ns))
@@ -282,7 +289,7 @@
                               (cid (at entry 1)))
                          (if (eq reason 'normal)
                            (progn
-                             (send parent (cons 'child-done (cons cid (cons child-pid nil))))
+                             (sup-send-notice parent 'child-done cid child-pid)
                              (sup-loop parent strategy (sup-rev-append prefix-rev suffix)
                                restart-ts max-restarts window-ns))
                            (let* ((now (sys-time-ns))
@@ -292,41 +299,24 @@
                                ((fx> recent-count max-restarts)
                                 (progn
                                   (sup-kill-all (sup-rev-append suffix prefix-rev))
-                                  (send parent
-                                    (cons 'sup-max-restarts
-                                      (cons cid (cons child-pid (cons (fx- recent-count 1) nil)))))
+                                  (sup-send-notice parent 'sup-max-restarts cid child-pid (fx- recent-count 1))
                                   'max-restarts))
-                               ((eq strategy 'one-for-all)
-                                (let* ((_kill (sup-kill-all (sup-rev-append suffix prefix-rev)))
-                                       (next-children (sup-respawn-all children nil)))
-                                  (send parent
-                                    (cons 'children-restarted
-                                      (cons strategy
-                                        (cons cid
-                                          (cons child-pid
-                                            (cons (sup-child-summary next-children nil)
-                                              (cons recent-count nil)))))))
-                                  (sup-loop parent strategy next-children recent max-restarts window-ns)))
-                               ((eq strategy 'rest-for-one)
-                                (let* ((_kill (sup-kill-all (reverse suffix)))
-                                       (restarted (sup-respawn-all (cons entry suffix) nil))
-                                       (next-children (sup-rev-append prefix-rev restarted)))
-                                  (send parent
-                                    (cons 'children-restarted
-                                      (cons strategy
-                                        (cons cid
-                                          (cons child-pid
-                                            (cons (sup-child-summary next-children nil)
-                                              (cons recent-count nil)))))))
+                               ((or (eq strategy 'one-for-all) (eq strategy 'rest-for-one))
+                                (let* ((whole-p (eq strategy 'one-for-all))
+                                       (victims (if whole-p (sup-rev-append suffix prefix-rev) (reverse suffix)))
+                                       (_kill (sup-kill-all victims))
+                                       (next-children (if whole-p
+                                                        (sup-respawn-all children nil)
+                                                        (sup-rev-append prefix-rev (sup-respawn-all (cons entry suffix) nil)))))
+                                  (sup-send-notice parent 'children-restarted strategy cid child-pid
+                                    (sup-child-summary next-children nil) recent-count)
                                   (sup-loop parent strategy next-children recent max-restarts window-ns)))
                                (t
                                 (let* ((spec (at entry 2))
                                        (new-pid (sup-spawn-child spec))
                                        (new-entry (vec new-pid cid spec))
                                        (next-children (sup-rev-append prefix-rev (cons new-entry suffix))))
-                                  (send parent
-                                    (cons 'child-restarted
-                                      (cons cid (cons child-pid (cons new-pid (cons recent-count nil))))))
+                                  (sup-send-notice parent 'child-restarted cid child-pid new-pid recent-count)
                                   (sup-loop parent strategy next-children recent max-restarts window-ns)))))))))))))
              ((and (eq tag 'which-children) (pairp rest1))
               (let ((reply-to (car rest1)))
@@ -339,7 +329,7 @@
               (let ((reply-to (car rest1)))
                 (if (pidp reply-to)
                   (send reply-to (list 'sup-stopped (self)))
-                  (send parent (cons 'sup-stopped (cons (self) nil)))))
+                  (sup-send-notice parent 'sup-stopped (self))))
               'stopped)
              (t
               (sup-loop parent strategy children restart-ts max-restarts window-ns))))))))
@@ -355,8 +345,7 @@
                       (t max-seconds)))
            (window-ns (fx* win-sec 1000000000))
            (children (sup-spawn-all child-specs nil)))
-      (send parent
-        (cons 'sup-ready (cons (self) (cons (sup-child-summary children nil) nil))))
+      (sup-send-notice parent 'sup-ready (self) (sup-child-summary children nil))
       (sup-loop parent strategy children nil max-restarts window-ns)))
 
   ;; Spawn the supervisor actor itself, which owns starting and restarting the given specs.

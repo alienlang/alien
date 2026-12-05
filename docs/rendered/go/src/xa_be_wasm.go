@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 316 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 322 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -94,6 +94,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -110,6 +111,8 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // Thread-context base address (TC slots of docs/AIR.md Appendix B, 128 KiB).
 func xaBeWasmTcBase() any {
@@ -310,11 +313,6 @@ func xaBeWasmMg(m any, k any) any {
 	return alGet(m, k)
 }
 
-// Concatenate three strings.
-func xaBeWasmCat3(a any, b any, c any) any {
-	return alCat(a, alCat(b, c))
-}
-
 // Prepend every element of a forward list onto a reversed accumulator.
 func xaBeWasmRevcat(xs any, acc any) any {
 	if (xs == nil) {
@@ -322,6 +320,131 @@ func xaBeWasmRevcat(xs any, acc any) any {
 	} else {
 		return xaBeWasmRevcat(alTail(xs), alCons(alHead(xs), acc))
 	}
+}
+
+// Expand a list of string keys into (equal v ...) tests for xa-be-wasm-str-case.
+// local
+func xaBeWasmStrEqs(v any, ks any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeWasmStrEqs(v, alTail(ks), alCons([]any{alSym("equal"), v, alHead(ks)}, acc))
+	}
+}
+
+// Lower xa-be-wasm-str-case clauses into cond clauses (supports string, list of strings, or else/t).
+// local
+func xaBeWasmStrClauses(v any, cls any, acc any) any {
+	if (cls == nil) {
+		return reverse(acc)
+	} else {
+		cl := alHead(cls)
+		pat := alHead(cl)
+		body := alTail(cl)
+		if (symbolp(pat) && (alEq(pat, true) || alEqual(stringDowncase(alStr(pat)), "else"))) {
+			return xaBeWasmStrClauses(v, alTail(cls), alCons(alCons(true, body), acc))
+		} else if stringp(pat) {
+			return xaBeWasmStrClauses(v, alTail(cls), alCons(alCons([]any{alSym("equal"), v, pat}, body), acc))
+		} else if (pairp(pat) && (alTail(pat) == nil) && stringp(alHead(pat))) {
+			return xaBeWasmStrClauses(
+				v,
+				alTail(cls),
+				alCons(alCons([]any{alSym("equal"), v, alHead(pat)}, body), acc),
+			)
+		} else if pairp(pat) {
+			return xaBeWasmStrClauses(
+				v,
+				alTail(cls),
+				alCons(alCons(alCons(alSym("or"), xaBeWasmStrEqs(v, pat, nil)), body), acc),
+			)
+		} else {
+			panic("xa-be-wasm-str-case: invalid key pattern")
+		}
+	}
+}
+
+// Stage-0 string dispatch macro expanding to cond over equal tests with single scrutinee evaluation.
+// macro
+func xaBeWasmStrCase(v any, clauses ...any) any {
+	if (symbolp(v) && (!(v == nil)) && (!(alEq(v, true)))) {
+		return alCons(alSym("cond"), xaBeWasmStrClauses(v, clauses, nil))
+	} else {
+		sv := alQuasiquote(alSym("v#"))
+		return alQuasiquote(alList(alSym("let"), alList(alList(alUnquote(sv), alUnquote(v))), alUnquote(alCons(alSym("cond"), xaBeWasmStrClauses(sv, clauses, nil)))))
+	}
+}
+
+// Lower one xa-be-wasm-asm step into a forward list of ->> pipeline forms; unknown forms pass through unchanged.
+// local
+func xaBeWasmAsmStep(form any) any {
+	if (symbolp(form) && (!(form == nil)) && (!(alEq(form, true)))) {
+		return []any{form}
+	} else if (pairp(form) && symbolp(alHead(form))) {
+		h := stringDowncase(alStr(alHead(form)))
+		a := alTail(form)
+		return xaBeWasmStrCase(
+			h,
+			"lget"([]any{alCons(alSym("xa-obj-wasm-local-get"), a)}),
+			"lset"([]any{alCons(alSym("xa-obj-wasm-local-set"), a)}),
+			"ltee"([]any{alCons(alSym("xa-obj-wasm-local-tee"), a)}),
+			"gget"([]any{alCons(alSym("xa-obj-wasm-global-get"), a)}),
+			"gset"([]any{alCons(alSym("xa-obj-wasm-global-set"), a)}),
+			"i32"([]any{alCons(alSym("xa-obj-wasm-i32-const"), a)}),
+			"i64"([]any{alCons(alSym("xa-obj-wasm-i64-const"), a)}),
+			"f64b"([]any{alCons(alSym("xa-obj-wasm-f64-const-bits"), a)}),
+			"op"([]any{alCons(alSym("xa-obj-wasm-op"), a)}),
+			"mem"([]any{alCons(alSym("xa-obj-wasm-mem"), a)}),
+			"call"([]any{alCons(alSym("xa-obj-wasm-call"), a)}),
+			"call-fn"([]any{[]any{alSym("xa-obj-wasm-call"), []any{alSym("xa-be-wasm-fidx"), alHead(a), alHead(alTail(a))}}}),
+			"rcall"([]any{alCons(alSym("xa-obj-wasm-return-call"), a)}),
+			"icall"([]any{alCons(alSym("xa-obj-wasm-call-indirect"), a)}),
+			"ricall"([]any{alCons(alSym("xa-obj-wasm-return-call-indirect"), a)}),
+			"if"([]any{alCons(alSym("xa-obj-wasm-if"), a)}),
+			"else"([]any{[]any{alSym("xa-obj-wasm-else")}}),
+			"end"([]any{[]any{alSym("xa-obj-wasm-end")}}),
+			"br"([]any{alCons(alSym("xa-obj-wasm-br"), a)}),
+			"drop"([]any{[]any{alSym("xa-obj-wasm-drop")}}),
+			"ret"([]any{[]any{alSym("xa-obj-wasm-return")}}),
+			"unreach"([]any{[]any{alSym("xa-obj-wasm-unreachable")}}),
+			"select"([]any{[]any{alSym("xa-obj-wasm-select")}}),
+			"try"([]any{alCons(alSym("xa-obj-wasm-try"), a)}),
+			"catch"([]any{alCons(alSym("xa-obj-wasm-catch"), a)}),
+			"catch-all"([]any{[]any{alSym("xa-obj-wasm-catch-all")}}),
+			"rethrow"([]any{alCons(alSym("xa-obj-wasm-rethrow"), a)}),
+			"throw"([]any{alCons(alSym("xa-obj-wasm-throw"), a)}),
+			"mcopy"([]any{[]any{alSym("xa-obj-wasm-memory-copy")}}),
+			"mfill"([]any{[]any{alSym("xa-obj-wasm-memory-fill")}}),
+			"msize"([]any{[]any{alSym("xa-obj-wasm-memory-size")}}),
+			"mgrow"([]any{[]any{alSym("xa-obj-wasm-memory-grow")}}),
+			"trap-if"(
+				[]any{
+					[]any{alSym("xa-obj-wasm-if"), 64},
+					[]any{alSym("xa-obj-wasm-call"), []any{alSym("xa-be-wasm-fidx"), alHead(a), alHead(alTail(a))}},
+					[]any{alSym("xa-obj-wasm-unreachable")},
+					[]any{alSym("xa-obj-wasm-end")},
+				},
+			),
+			else_([]any{form}),
+		)
+	} else {
+		panic("xa-be-wasm-asm: invalid instruction form")
+	}
+}
+
+// Tail-recursively lower all xa-be-wasm-asm forms into a forward list of ->> steps.
+// local
+func xaBeWasmAsmSteps(ops any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeWasmAsmSteps(alTail(ops), xaBeWasmRevcat(xaBeWasmAsmStep(alHead(ops)), acc))
+	}
+}
+
+// Stage-0 macro threading concise Wasm instructions and helpers onto a reversed byte accumulator via ->>.
+// macro
+func xaBeWasmAsm(acc any, ops ...any) any {
+	return alCons(alSym("->>"), alCons(acc, xaBeWasmAsmSteps(ops, nil)))
 }
 
 // Append a reversed-accumulator fragment (newest first) onto another reversed accumulator.
@@ -2073,27 +2196,22 @@ func xaBeWasmEmitCall(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 func xaBeWasmCloCallee(clo any, argc any, tailP any, fx_2 any, mc any, acc any) any {
 	r := xaBeWasmOp(clo, 126, nil, fx_2, mc, acc)
 	ta := alGet(fx_2, "ta")
-	a1 := func() any {
-		__th_1 := alHead(r)
-		__th_2 := xaObjWasmLocalTee(ta, __th_1)
-		__th_3 := xaObjWasmI64Const(7, __th_2)
-		__th_4 := xaObjWasmOp(131, __th_3)
-		__th_5 := xaObjWasmI64Const(4, __th_4)
-		__th_6 := xaObjWasmOp(82, __th_5)
-		__th_7 := xaObjWasmIf(64, __th_6)
-		__th_8 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_notfn", mc)), __th_7)
-		__th_9 := xaObjWasmUnreachable(__th_8)
-		__th_10 := xaObjWasmEnd(__th_9)
-		__th_11 := xaObjWasmLocalGet(ta, __th_10)
-		__th_12 := xaBeWasmCloArgv(tailP, fx_2, __th_11)
-		__th_13 := xaObjWasmI32Const(argc, __th_12)
-		__th_14 := xaObjWasmLocalGet(ta, __th_13)
-		__th_15 := xaObjWasmI64Const(-8, __th_14)
-		__th_16 := xaObjWasmOp(131, __th_15)
-		__th_17 := xaBeWasmChkAddr(16, fx_2, mc, __th_16)
-		__th_18 := xaObjWasmMem(41, 3, 8, __th_17)
-		return xaObjWasmOp(167, __th_18)
-	}()
+	a1 := xaBeWasmAsm(
+		alHead(r),
+		ltee(ta),
+		i64(7),
+		op(131),
+		i64(4),
+		op(82),
+		if_(64),
+		call(nth(0, xaBeWasmFnInfo("rt_err_notfn", mc))),
+		unreach(),
+		end(),
+		lget(ta),
+		xaBeWasmCloArgv(tailP, fx_2),
+		i32(argc),
+		xaBeWasmLoadCloIndex(ta, fx_2, mc),
+	)
 	return alCons(a1, alTail(r))
 }
 
@@ -2134,45 +2252,37 @@ func xaBeWasmEmitAlloc(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	r0 := func() any {
 		if alTruthy(immP) {
 			sz := xaBeWasmAlign(xaAirVOpArg1(opN), 8)
-			return alCons(func() any {
-				__th_1 := acc
-				__th_2 := xaObjWasmGlobalGet(xaBeWasmGHp(), __th_1)
-				__th_3 := xaObjWasmI64Const(sz, __th_2)
-				__th_4 := xaObjWasmOp(124, __th_3)
-				__th_5 := xaObjWasmLocalTee(ta, __th_4)
-				__th_6 := xaObjWasmGlobalGet(xaBeWasmGHl(), __th_5)
-				__th_7 := xaObjWasmOp(88, __th_6)
-				__th_8 := xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_7)
-				__th_9 := xaObjWasmOp(69, __th_8)
-				__th_10 := xaObjWasmOp(113, __th_9)
-				__th_11 := xaObjWasmIf(126, __th_10)
-				__th_12 := xaObjWasmGlobalGet(xaBeWasmGHp(), __th_11)
-				__th_13 := xaObjWasmLocalGet(ta, __th_12)
-				__th_14 := xaObjWasmGlobalSet(xaBeWasmGHp(), __th_13)
-				__th_15 := xaObjWasmElse(__th_14)
-				__th_16 := xaBeWasmSpill(xs, fx_2, __th_15)
-				__th_17 := xaObjWasmI64Const(sz, __th_16)
-				__th_18 := xaObjWasmCall(slowIdx, __th_17)
-				__th_19 := xaBeWasmReload(xs, fx_2, __th_18)
-				return xaObjWasmEnd(__th_19)
-			}(), mc)
+			return alCons(xaBeWasmAsm(
+				acc,
+				gget(xaBeWasmGHp()),
+				i64(sz),
+				op(124),
+				ltee(ta),
+				gget(xaBeWasmGHl()),
+				op(88),
+				gget(xaBeWasmGGcStress()),
+				op(69),
+				op(113),
+				if_(126),
+				gget(xaBeWasmGHp()),
+				lget(ta),
+				gset(xaBeWasmGHp()),
+				else_(),
+				xaBeWasmSpill(xs, fx_2),
+				i64(sz),
+				call(slowIdx),
+				xaBeWasmReload(xs, fx_2),
+				end(),
+			), mc)
 		} else {
 			a1 := xaBeWasmSpill(xs, fx_2, acc)
 			r := xaBeWasmOp(opN, 126, nil, fx_2, mc, a1)
 			return alCons(xaBeWasmReload(xs, fx_2, xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_alloc", mc)), alHead(r))), alTail(r))
 		}
 	}()
-	a2 := func() any {
-		__th_1 := alHead(r0)
-		__th_2 := xaObjWasmLocalTee(tb, __th_1)
-		return xaObjWasmOp(167, __th_2)
-	}()
+	a2 := xaBeWasmAsm(alHead(r0), ltee(tb), op(167))
 	r3 := xaBeWasmOp(opH, 126, nil, fx_2, alTail(r0), a2)
-	a4 := func() any {
-		__th_1 := alHead(r3)
-		__th_2 := xaObjWasmMem(55, 3, 0, __th_1)
-		return xaObjWasmLocalGet(tb, __th_2)
-	}()
+	a4 := xaBeWasmAsm(alHead(r3), mem(55, 3, 0), lget(tb))
 	return alCons(xaBeWasmSet(xaAirVDstName(alHead(xaAirInstDsts(ins))), 126, fx_2, a4), alTail(r3))
 }
 
@@ -2368,81 +2478,75 @@ func xaBeWasmOvf(ins any, kind any, fx_2 any, mc any, acc any) any {
 	a0 := xaObjWasmLocalSet(ta, alHead(r0))
 	r1 := xaBeWasmOp(nth(1, args), 126, nil, fx_2, alTail(r0), a0)
 	a1 := xaObjWasmLocalSet(tb, alHead(r1))
-	a2 := func() any {
-		if alEqual(kind, "add") {
-			__th_1 := a1
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			__th_4 := xaObjWasmOp(124, __th_3)
-			__th_5 := xaObjWasmLocalTee(tc, __th_4)
-			__th_6 := xaObjWasmLocalGet(ta, __th_5)
-			__th_7 := xaObjWasmOp(133, __th_6)
-			__th_8 := xaObjWasmLocalGet(tc, __th_7)
-			__th_9 := xaObjWasmLocalGet(tb, __th_8)
-			__th_10 := xaObjWasmOp(133, __th_9)
-			__th_11 := xaObjWasmOp(131, __th_10)
-			__th_12 := xaObjWasmI64Const(0, __th_11)
-			return xaObjWasmOp(83, __th_12)
-		} else if alEqual(kind, "sub") {
-			__th_1 := a1
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			__th_4 := xaObjWasmOp(125, __th_3)
-			__th_5 := xaObjWasmLocalSet(tc, __th_4)
-			__th_6 := xaObjWasmLocalGet(ta, __th_5)
-			__th_7 := xaObjWasmLocalGet(tb, __th_6)
-			__th_8 := xaObjWasmOp(133, __th_7)
-			__th_9 := xaObjWasmLocalGet(ta, __th_8)
-			__th_10 := xaObjWasmLocalGet(tc, __th_9)
-			__th_11 := xaObjWasmOp(133, __th_10)
-			__th_12 := xaObjWasmOp(131, __th_11)
-			__th_13 := xaObjWasmI64Const(0, __th_12)
-			return xaObjWasmOp(83, __th_13)
-		} else if alEqual(kind, "addc") {
-			__th_1 := a1
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			__th_4 := xaObjWasmOp(124, __th_3)
-			__th_5 := xaObjWasmLocalTee(tc, __th_4)
-			__th_6 := xaObjWasmLocalGet(ta, __th_5)
-			return xaObjWasmOp(84, __th_6)
-		} else if alEqual(kind, "subc") {
-			__th_1 := a1
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			__th_4 := xaObjWasmOp(125, __th_3)
-			__th_5 := xaObjWasmLocalSet(tc, __th_4)
-			__th_6 := xaObjWasmLocalGet(ta, __th_5)
-			__th_7 := xaObjWasmLocalGet(tb, __th_6)
-			return xaObjWasmOp(84, __th_7)
-		} else {
-			__th_1 := a1
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			__th_4 := xaObjWasmOp(126, __th_3)
-			__th_5 := xaObjWasmLocalSet(tc, __th_4)
-			__th_6 := xaObjWasmLocalGet(ta, __th_5)
-			__th_7 := xaObjWasmOp(80, __th_6)
-			__th_8 := xaObjWasmIf(127, __th_7)
-			__th_9 := xaObjWasmI32Const(0, __th_8)
-			__th_10 := xaObjWasmElse(__th_9)
-			__th_11 := xaObjWasmLocalGet(ta, __th_10)
-			__th_12 := xaObjWasmI64Const(-1, __th_11)
-			__th_13 := xaObjWasmOp(81, __th_12)
-			__th_14 := xaObjWasmIf(127, __th_13)
-			__th_15 := xaObjWasmLocalGet(tb, __th_14)
-			__th_16 := xaObjWasmI64Const(-9223372036854775808, __th_15)
-			__th_17 := xaObjWasmOp(81, __th_16)
-			__th_18 := xaObjWasmElse(__th_17)
-			__th_19 := xaObjWasmLocalGet(tc, __th_18)
-			__th_20 := xaObjWasmLocalGet(ta, __th_19)
-			__th_21 := xaObjWasmOp(127, __th_20)
-			__th_22 := xaObjWasmLocalGet(tb, __th_21)
-			__th_23 := xaObjWasmOp(82, __th_22)
-			__th_24 := xaObjWasmEnd(__th_23)
-			return xaObjWasmEnd(__th_24)
-		}
-	}()
+	a2 := xaBeWasmStrCase(
+		kind,
+		"add"(
+			xaBeWasmAsm(
+				a1,
+				lget(ta),
+				lget(tb),
+				op(124),
+				ltee(tc),
+				lget(ta),
+				op(133),
+				lget(tc),
+				lget(tb),
+				op(133),
+				op(131),
+				i64(0),
+				op(83),
+			),
+		),
+		"sub"(
+			xaBeWasmAsm(
+				a1,
+				lget(ta),
+				lget(tb),
+				op(125),
+				lset(tc),
+				lget(ta),
+				lget(tb),
+				op(133),
+				lget(ta),
+				lget(tc),
+				op(133),
+				op(131),
+				i64(0),
+				op(83),
+			),
+		),
+		"addc"(xaBeWasmAsm(a1, lget(ta), lget(tb), op(124), ltee(tc), lget(ta), op(84))),
+		"subc"(xaBeWasmAsm(a1, lget(ta), lget(tb), op(125), lset(tc), lget(ta), lget(tb), op(84))),
+		else_(
+			xaBeWasmAsm(
+				a1,
+				lget(ta),
+				lget(tb),
+				op(126),
+				lset(tc),
+				lget(ta),
+				op(80),
+				if_(127),
+				i32(0),
+				else_(),
+				lget(ta),
+				i64(-1),
+				op(81),
+				if_(127),
+				lget(tb),
+				i64(-9223372036854775808),
+				op(81),
+				else_(),
+				lget(tc),
+				lget(ta),
+				op(127),
+				lget(tb),
+				op(82),
+				end(),
+				end(),
+			),
+		),
+	)
 	a3 := func() any { if (fn0 == nil) { return xaObjWasmDrop(a2) }; return xaBeWasmSet(fn0, 127, fx_2, a2) }()
 	a4 := xaBeWasmSet(rn, 126, fx_2, xaObjWasmLocalGet(tc, a3))
 	return alCons(a4, alTail(r1))
@@ -2467,43 +2571,38 @@ func xaBeWasmDivrem(ins any, kind any, fx_2 any, mc any, acc any) any {
 		tb,
 		func() any { if (alTruthy(unsigned) && alTruthy(zm)) { return alCons(131, xaObjWasmI64Const(zm, alHead(r1))) }; return alHead(r1) }(),
 	)
-	a2 := func() any {
-		__th_1 := a1
-		__th_2 := xaObjWasmLocalGet(tb, __th_1)
-		__th_3 := xaObjWasmOp(80, __th_2)
-		__th_4 := xaObjWasmIf(64, __th_3)
-		__th_5 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_div_zero", mc)), __th_4)
-		__th_6 := xaObjWasmUnreachable(__th_5)
-		return xaObjWasmEnd(__th_6)
-	}()
-	a3 := func() any {
-		if alEqual(kind, "udiv") {
-			__th_1 := a2
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			return xaObjWasmOp(128, __th_3)
-		} else if alEqual(kind, "urem") {
-			__th_1 := a2
-			__th_2 := xaObjWasmLocalGet(ta, __th_1)
-			__th_3 := xaObjWasmLocalGet(tb, __th_2)
-			return xaObjWasmOp(130, __th_3)
-		} else {
-			__th_1 := a2
-			__th_2 := xaObjWasmLocalGet(tb, __th_1)
-			__th_3 := xaObjWasmI64Const(-1, __th_2)
-			__th_4 := xaObjWasmOp(81, __th_3)
-			__th_5 := xaObjWasmIf(126, __th_4)
-			__th_6 := xaObjWasmI64Const(0, __th_5)
-			__th_7 := xaObjWasmLocalGet(ta, __th_6)
-			__th_8 := xaObjWasmOp(125, __th_7)
-			__th_9 := xaBeWasmSdivM1Fix(kind, __th_8)
-			__th_10 := xaObjWasmElse(__th_9)
-			__th_11 := xaObjWasmLocalGet(ta, __th_10)
-			__th_12 := xaObjWasmLocalGet(tb, __th_11)
-			__th_13 := xaObjWasmOp(func() any { if alEqual(kind, "sdiv") { return 127 }; return 129 }(), __th_12)
-			return xaObjWasmEnd(__th_13)
-		}
-	}()
+	a2 := xaBeWasmAsm(
+		a1,
+		lget(tb),
+		op(80),
+		if_(64),
+		call(nth(0, xaBeWasmFnInfo("rt_div_zero", mc))),
+		unreach(),
+		end(),
+	)
+	a3 := xaBeWasmStrCase(
+		kind,
+		"udiv"(xaBeWasmAsm(a2, lget(ta), lget(tb), op(128))),
+		"urem"(xaBeWasmAsm(a2, lget(ta), lget(tb), op(130))),
+		else_(
+			xaBeWasmAsm(
+				a2,
+				lget(tb),
+				i64(-1),
+				op(81),
+				if_(126),
+				i64(0),
+				lget(ta),
+				op(125),
+				xaBeWasmSdivM1Fix(kind),
+				else_(),
+				lget(ta),
+				lget(tb),
+				op(func() any { if alEqual(kind, "sdiv") { return 127 }; return 129 }()),
+				end(),
+			),
+		),
+	)
 	return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx_2, xaBeWasmWrap(dt, a3)), alTail(r1))
 }
 
@@ -2535,23 +2634,16 @@ func xaBeWasmFcmp(ins any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	hasPred := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
 	p0 := func() any { if alTruthy(hasPred) { return stringDowncase(xaAirVOpArg1(alHead(args))) }; return "eq" }()
-	pred := func() any {
-		if alEqual(p0, "==") {
-			return "eq"
-		} else if alEqual(p0, "!=") {
-			return "une"
-		} else if alEqual(p0, "<") {
-			return "olt"
-		} else if alEqual(p0, "<=") {
-			return "ole"
-		} else if alEqual(p0, ">") {
-			return "ogt"
-		} else if alEqual(p0, ">=") {
-			return "oge"
-		} else {
-			return p0
-		}
-	}()
+	pred := xaBeWasmStrCase(
+		p0,
+		"=="("eq"),
+		"!="("une"),
+		"<"("olt"),
+		"<="("ole"),
+		">"("ogt"),
+		">="("oge"),
+		else_(p0),
+	)
 	rem := func() any { if alTruthy(hasPred) { return alTail(args) }; return args }()
 	f32p := (alEqual(xaBeWasmOpty(nth(0, rem), fx_2), "f32") ||
 		alEqual(xaBeWasmOpty(nth(1, rem), fx_2), "f32"))
@@ -2564,61 +2656,51 @@ func xaBeWasmFcmp(ins any, fx_2 any, mc any, acc any) any {
 	a1 := xaObjWasmLocalSet(tf2, alHead(r1))
 	o := func() any { if alTruthy(f32p) { return -6 }; return 0 }()
 	ab := xaObjWasmLocalGet(tf2, xaObjWasmLocalGet(tf, nil))
-	a2 := func() any {
-		if (alEqual(pred, "eq") || alEqual(pred, "oeq")) {
-			return xaBeWasmAccAppend(alCons((97 + o), ab), a1)
-		} else if (alEqual(pred, "ne") || alEqual(pred, "une")) {
-			return xaBeWasmAccAppend(alCons((98 + o), ab), a1)
-		} else if (alEqual(pred, "lt") || alEqual(pred, "olt")) {
-			return xaBeWasmAccAppend(alCons((99 + o), ab), a1)
-		} else if (alEqual(pred, "gt") || alEqual(pred, "ogt")) {
-			return xaBeWasmAccAppend(alCons((100 + o), ab), a1)
-		} else if (alEqual(pred, "le") || alEqual(pred, "ole")) {
-			return xaBeWasmAccAppend(alCons((101 + o), ab), a1)
-		} else if (alEqual(pred, "ge") || alEqual(pred, "oge")) {
-			return xaBeWasmAccAppend(alCons((102 + o), ab), a1)
-		} else if alEqual(pred, "ult") {
-			return xaBeWasmAccAppend(alCons(69, alCons((102 + o), ab)), a1)
-		} else if alEqual(pred, "ule") {
-			return xaBeWasmAccAppend(alCons(69, alCons((100 + o), ab)), a1)
-		} else if alEqual(pred, "ugt") {
-			return xaBeWasmAccAppend(alCons(69, alCons((101 + o), ab)), a1)
-		} else if alEqual(pred, "uge") {
-			return xaBeWasmAccAppend(alCons(69, alCons((99 + o), ab)), a1)
-		} else if (alEqual(pred, "ord") || alEqual(pred, "uno") || alEqual(pred, "ueq") || alEqual(pred, "one")) {
-			ord := func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmLocalGet(tf, __th_1)
-				__th_3 := xaObjWasmLocalGet(tf, __th_2)
-				__th_4 := alCons((97 + o), __th_3)
-				__th_5 := xaObjWasmLocalGet(tf2, __th_4)
-				__th_6 := xaObjWasmLocalGet(tf2, __th_5)
-				__th_7 := alCons((97 + o), __th_6)
-				return alCons(113, __th_7)
-			}()
-			one := func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmLocalGet(tf, __th_1)
-				__th_3 := xaObjWasmLocalGet(tf2, __th_2)
-				__th_4 := alCons((99 + o), __th_3)
-				__th_5 := xaObjWasmLocalGet(tf, __th_4)
-				__th_6 := xaObjWasmLocalGet(tf2, __th_5)
-				__th_7 := alCons((100 + o), __th_6)
-				return alCons(114, __th_7)
-			}()
-			if alEqual(pred, "ord") {
-				return xaBeWasmAccAppend(ord, a1)
-			} else if alEqual(pred, "uno") {
-				return xaBeWasmAccAppend(alCons(69, ord), a1)
-			} else if alEqual(pred, "one") {
-				return xaBeWasmAccAppend(one, a1)
-			} else {
-				return xaBeWasmAccAppend(alCons(69, one), a1)
-			}
-		} else {
-			panic(alCat("unsupported on wasm32: fcmp predicate ", pred))
-		}
-	}()
+	a2 := xaBeWasmStrCase(
+		pred,
+		"eq"("oeq")(xaBeWasmAccAppend(alCons((97 + o), ab), a1)),
+		"ne"("une")(xaBeWasmAccAppend(alCons((98 + o), ab), a1)),
+		"lt"("olt")(xaBeWasmAccAppend(alCons((99 + o), ab), a1)),
+		"gt"("ogt")(xaBeWasmAccAppend(alCons((100 + o), ab), a1)),
+		"le"("ole")(xaBeWasmAccAppend(alCons((101 + o), ab), a1)),
+		"ge"("oge")(xaBeWasmAccAppend(alCons((102 + o), ab), a1)),
+		"ult"(xaBeWasmAccAppend(alCons(69, alCons((102 + o), ab)), a1)),
+		"ule"(xaBeWasmAccAppend(alCons(69, alCons((100 + o), ab)), a1)),
+		"ugt"(xaBeWasmAccAppend(alCons(69, alCons((101 + o), ab)), a1)),
+		"uge"(xaBeWasmAccAppend(alCons(69, alCons((99 + o), ab)), a1)),
+		("ord"("uno", "ueq", "one"))(
+			func() any {
+				ord := xaBeWasmAsm(
+					nil,
+					lget(tf),
+					lget(tf),
+					cons((97 + o)),
+					lget(tf2),
+					lget(tf2),
+					cons((97 + o)),
+					cons(113),
+				)
+				one := xaBeWasmAsm(
+					nil,
+					lget(tf),
+					lget(tf2),
+					cons((99 + o)),
+					lget(tf),
+					lget(tf2),
+					cons((100 + o)),
+					cons(114),
+				)
+				return xaBeWasmStrCase(
+					pred,
+					"ord"(xaBeWasmAccAppend(ord, a1)),
+					"uno"(xaBeWasmAccAppend(alCons(69, ord), a1)),
+					"one"(xaBeWasmAccAppend(one, a1)),
+					else_(xaBeWasmAccAppend(alCons(69, one), a1)),
+				)
+			}(),
+		),
+		else_(func() any { panic(alCat("unsupported on wasm32: fcmp predicate ", pred)) }()),
+	)
 	return alCons(xaBeWasmSet(xaAirVDstName(alHead(xaAirInstDsts(ins))), 127, fx_2, a2), alTail(r1))
 }
 
@@ -2629,18 +2711,6 @@ func xaBeWasmOpty(op any, fx_2 any) any {
 	} else {
 		return xaBeWasmTyname(xaAirVOpType(op, nil))
 	}
-}
-
-// Lower a unary op that calls a one-argument wasm runtime helper with i64 operand and result.
-func xaBeWasmUnaryCall(ins any, helper any, fx_2 any, mc any, acc any) any {
-	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), 126, nil, fx_2, mc, acc)
-	d := alHead(xaAirInstDsts(ins))
-	return alCons(xaBeWasmSet(
-		xaAirVDstName(d),
-		126,
-		fx_2,
-		xaObjWasmCall(nth(0, xaBeWasmFnInfo(helper, mc)), alHead(r)),
-	), alTail(r))
 }
 
 // Lower a plain move-like op (val.bits, ptr<->i64, refine, fix.word with tag0) into the destination.
@@ -2798,20 +2868,17 @@ func xaBeWasmEmitMemBulk(ins any, copyP any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	tc := alGet(fx_2, "tc")
 	r0 := xaBeWasmOp(nth(2, args), 126, nil, fx_2, mc, acc)
-	a0 := func() any {
-		__th_1 := alHead(r0)
-		__th_2 := xaObjWasmLocalTee(tc, __th_1)
-		__th_3 := xaObjWasmI64Const(0, __th_2)
-		__th_4 := xaObjWasmOp(85, __th_3)
-		__th_5 := xaObjWasmIf(64, __th_4)
-		__th_6 := xaObjWasmLocalGet(tc, __th_5)
-		__th_7 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_6)
-		__th_8 := xaObjWasmOp(86, __th_7)
-		__th_9 := xaObjWasmIf(64, __th_8)
-		__th_10 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_9)
-		__th_11 := xaObjWasmUnreachable(__th_10)
-		return xaObjWasmEnd(__th_11)
-	}()
+	a0 := xaBeWasmAsm(
+		alHead(r0),
+		ltee(tc),
+		i64(0),
+		op(85),
+		if_(64),
+		lget(tc),
+		gget(xaBeWasmGMemlim()),
+		op(86),
+		trapIf("rt_wasm_oob_trap", mc),
+	)
 	r1 := xaBeWasmOp(nth(0, args), 126, nil, fx_2, alTail(r0), a0)
 	a1 := xaBeWasmChkRange(tc, fx_2, alTail(r1), xaBeWasmChkAddr(1, fx_2, alTail(r1), alHead(r1)))
 	r2 := func() any {
@@ -2822,11 +2889,7 @@ func xaBeWasmEmitMemBulk(ins any, copyP any, fx_2 any, mc any, acc any) any {
 			return xaBeWasmOp(nth(1, args), 127, nil, fx_2, alTail(r1), a1)
 		}
 	}()
-	a3 := func() any {
-		__th_1 := alHead(r2)
-		__th_2 := xaObjWasmLocalGet(tc, __th_1)
-		return xaObjWasmOp(167, __th_2)
-	}()
+	a3 := xaBeWasmAsm(alHead(r2), lget(tc), op(167))
 	a4 := func() any { if alTruthy(copyP) { return xaObjWasmMemoryCopy(a3) }; return xaObjWasmMemoryFill(a3) }()
 	return alCons(xaObjWasmEnd(a4), alTail(r2))
 }
@@ -2894,31 +2957,30 @@ func xaBeWasmSysRoutineP(nm any) any {
 
 // Model the few portable runtime probes with defined single-instance behavior.
 func xaBeWasmSysConst(nm any) any {
-	if (alEqual(nm, "futex") ||
-		alEqual(nm, "sched_yield") ||
-		alEqual(nm, "nanosleep") ||
-		alEqual(nm, "madvise") ||
-		alEqual(nm, "mprotect") ||
-		alEqual(nm, "rt_sigaction") ||
-		alEqual(nm, "rt_sigprocmask") ||
-		alEqual(nm, "sigaltstack") ||
-		alEqual(nm, "close") ||
-		alEqual(nm, "fsync") ||
-		alEqual(nm, "membarrier") ||
-		alEqual(nm, "set_robust_list") ||
-		alEqual(nm, "munlock") ||
-		alEqual(nm, "mlock")) {
-		return 0
-	} else if (alEqual(nm, "getpid") || alEqual(nm, "gettid") || alEqual(nm, "getppid")) {
-		return 1
-	} else if (alEqual(nm, "getuid") ||
-		alEqual(nm, "geteuid") ||
-		alEqual(nm, "getgid") ||
-		alEqual(nm, "getegid")) {
-		return 0
-	} else {
-		return nil
-	}
+	return xaBeWasmStrCase(
+		nm,
+		"futex"(
+			"sched_yield",
+			"nanosleep",
+			"madvise",
+			"mprotect",
+			"rt_sigaction",
+			"rt_sigprocmask",
+			"sigaltstack",
+			"close",
+			"fsync",
+			"membarrier",
+			"set_robust_list",
+			"munlock",
+			"mlock",
+			"getuid",
+			"geteuid",
+			"getgid",
+			"getegid",
+		)(0),
+		("getpid"("gettid", "getppid"))(1),
+		else_(nil),
+	)
 }
 
 // Format a user-facing diagnostic for an unsupported syscall on wasm32.
@@ -3113,146 +3175,188 @@ func xaBeWasmEmitUnary(ins any, op any, fx_2 any, mc any, acc any) any {
 	dn := xaAirVDstName(d)
 	dt := xaBeWasmTyname(xaAirVDstType(d))
 	sty := xaBeWasmOpty(src, fx_2)
-	if alEqual(op, "l.zext") {
-		if alEqual(sty, "b1") {
-			r := xaBeWasmOp(src, 127, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(173, alHead(r))), alTail(r))
-		} else {
-			r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-			zm := xaBeWasmZmask(sty)
-			return alCons(xaBeWasmSet(
-				dn,
-				126,
-				fx_2,
-				func() any { if (zm == nil) { return alHead(r) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r))) }(),
-			), alTail(r))
-		}
-	} else if alEqual(op, "l.sext") {
-		if alEqual(sty, "b1") {
-			r := xaBeWasmOp(src, 127, nil, fx_2, mc, xaObjWasmI64Const(0, acc))
-			return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(125, alCons(173, alHead(r)))), alTail(r))
-		} else {
-			r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, xaBeWasmWrap(sty, alHead(r)))), alTail(r))
-		}
-	} else if alEqual(op, "l.trunc") {
-		if alEqual(dt, "b1") {
-			r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(dn, 127, fx_2, alCons(113, xaObjWasmI32Const(1, alCons(167, alHead(r))))), alTail(r))
-		} else {
-			r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, alHead(r))), alTail(r))
-		}
-	} else if alEqual(op, "l.bitcast") {
-		svt := xaBeWasmVt(sty)
-		dvt := xaBeWasmVt(dt)
-		r := xaBeWasmOp(src, svt, nil, fx_2, mc, acc)
-		a1 := func() any {
-			if ((svt == 125) && (dvt == 126)) {
-				return alCons(172, alCons(188, alHead(r)))
-			} else if ((svt == 126) && (dvt == 125)) {
-				return alCons(190, alCons(167, alHead(r)))
-			} else {
-				return xaBeWasmConv(svt, dvt, alHead(r))
-			}
-		}()
-		a2 := func() any { if ((dvt == 126) && alEqual(dt, "i32") && (!(svt == 125))) { return alCons(196, a1) }; return a1 }()
-		return alCons(xaBeWasmSet(dn, dvt, fx_2, a2), alTail(r))
-	} else if alEqual(op, "l.not") {
-		if alEqual(dt, "b1") {
-			r := xaBeWasmOp(src, 127, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(dn, 127, fx_2, alCons(69, alHead(r))), alTail(r))
-		} else {
-			r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, alCons(133, xaObjWasmI64Const(-1, alHead(r))))), alTail(r))
-		}
-	} else if alEqual(op, "l.neg") {
-		r := xaBeWasmOp(src, 126, nil, fx_2, mc, xaObjWasmI64Const(0, acc))
-		return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, alCons(125, alHead(r)))), alTail(r))
-	} else if alEqual(op, "l.clz") {
-		r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(121, alHead(r))), alTail(r))
-	} else if alEqual(op, "l.ctz") {
-		r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(122, alHead(r))), alTail(r))
-	} else if alEqual(op, "l.popcnt") {
-		r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-		zm := xaBeWasmZmask(dt)
-		a1 := func() any { if (zm == nil) { return alHead(r) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r))) }()
-		return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(123, a1)), alTail(r))
-	} else if alEqual(op, "l.bswap") {
-		r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-		a1 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_bswap64", mc)), alHead(r))
-		a2 := func() any {
-			if alEqual(dt, "i8") {
-				return alCons(194, alHead(r))
-			} else if alEqual(dt, "i16") {
-				return alCons(195, alCons(135, xaObjWasmI64Const(48, a1)))
-			} else if alEqual(dt, "i32") {
-				return alCons(196, alCons(135, xaObjWasmI64Const(32, a1)))
-			} else {
-				return a1
-			}
-		}()
-		return alCons(xaBeWasmSet(dn, 126, fx_2, a2), alTail(r))
-	} else if alEqual(op, "l.fsqrt") {
-		f32p := alEqual(dt, "f32")
-		r := xaBeWasmOp(
-			src,
-			func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
-			nil,
-			fx_2,
-			mc,
-			acc,
-		)
-		return alCons(xaBeWasmSet(
-			dn,
-			func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
-			fx_2,
-			alCons(func() any { if alTruthy(f32p) { return 145 }; return 159 }(), alHead(r)),
-		), alTail(r))
-	} else if alEqual(op, "l.cvt.i64.f64") {
-		tf := alGet(fx_2, "tf")
-		r := xaBeWasmOp(src, 124, nil, fx_2, mc, acc)
-		a1 := func() any {
-			__th_1 := alHead(r)
-			__th_2 := xaObjWasmLocalTee(tf, __th_1)
-			__th_3 := xaObjWasmLocalGet(tf, __th_2)
-			__th_4 := xaObjWasmOp(97, __th_3)
-			__th_5 := xaObjWasmLocalGet(tf, __th_4)
-			__th_6 := xaObjWasmF64ConstBits(-4332462841530417152, __th_5)
-			__th_7 := xaObjWasmOp(102, __th_6)
-			__th_8 := xaObjWasmOp(113, __th_7)
-			__th_9 := xaObjWasmLocalGet(tf, __th_8)
-			__th_10 := xaObjWasmF64ConstBits(4890909195324358656, __th_9)
-			__th_11 := xaObjWasmOp(99, __th_10)
-			__th_12 := xaObjWasmOp(113, __th_11)
-			__th_13 := xaObjWasmIf(126, __th_12)
-			__th_14 := xaObjWasmLocalGet(tf, __th_13)
-			__th_15 := xaObjWasmOp(176, __th_14)
-			__th_16 := xaObjWasmElse(__th_15)
-			__th_17 := xaObjWasmI64Const(-9223372036854775808, __th_16)
-			return xaObjWasmEnd(__th_17)
-		}()
-		return alCons(xaBeWasmSet(dn, 126, fx_2, a1), alTail(r))
-	} else if alEqual(op, "l.cvt.f64.i64") {
-		f32p := alEqual(dt, "f32")
-		r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(
-			dn,
-			func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
-			fx_2,
-			alCons(func() any { if alTruthy(f32p) { return 180 }; return 185 }(), alHead(r)),
-		), alTail(r))
-	} else if alEqual(op, "l.cvt.f32.f64") {
-		r := xaBeWasmOp(src, 124, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(dn, 125, fx_2, alCons(182, alHead(r))), alTail(r))
-	} else if alEqual(op, "l.cvt.f64.f32") {
-		r := xaBeWasmOp(src, 125, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(dn, 124, fx_2, alCons(187, alHead(r))), alTail(r))
-	} else {
-		panic(alCat("unsupported on wasm32: ", op))
-	}
+	return xaBeWasmStrCase(
+		op,
+		"l.zext"(
+			func() any {
+				if alEqual(sty, "b1") {
+					r := xaBeWasmOp(src, 127, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(173, alHead(r))), alTail(r))
+				} else {
+					r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+					zm := xaBeWasmZmask(sty)
+					return alCons(xaBeWasmSet(
+						dn,
+						126,
+						fx_2,
+						func() any { if (zm == nil) { return alHead(r) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r))) }(),
+					), alTail(r))
+				}
+			}(),
+		),
+		"l.sext"(
+			func() any {
+				if alEqual(sty, "b1") {
+					r := xaBeWasmOp(src, 127, nil, fx_2, mc, xaObjWasmI64Const(0, acc))
+					return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(125, alCons(173, alHead(r)))), alTail(r))
+				} else {
+					r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, xaBeWasmWrap(sty, alHead(r)))), alTail(r))
+				}
+			}(),
+		),
+		"l.trunc"(
+			func() any {
+				if alEqual(dt, "b1") {
+					r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(dn, 127, fx_2, alCons(113, xaObjWasmI32Const(1, alCons(167, alHead(r))))), alTail(r))
+				} else {
+					r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, alHead(r))), alTail(r))
+				}
+			}(),
+		),
+		"l.bitcast"(
+			func() any {
+				svt := xaBeWasmVt(sty)
+				dvt := xaBeWasmVt(dt)
+				r := xaBeWasmOp(src, svt, nil, fx_2, mc, acc)
+				a1 := func() any {
+					if ((svt == 125) && (dvt == 126)) {
+						return alCons(172, alCons(188, alHead(r)))
+					} else if ((svt == 126) && (dvt == 125)) {
+						return alCons(190, alCons(167, alHead(r)))
+					} else {
+						return xaBeWasmConv(svt, dvt, alHead(r))
+					}
+				}()
+				a2 := func() any { if ((dvt == 126) && alEqual(dt, "i32") && (!(svt == 125))) { return alCons(196, a1) }; return a1 }()
+				return alCons(xaBeWasmSet(dn, dvt, fx_2, a2), alTail(r))
+			}(),
+		),
+		"l.not"(
+			func() any {
+				if alEqual(dt, "b1") {
+					r := xaBeWasmOp(src, 127, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(dn, 127, fx_2, alCons(69, alHead(r))), alTail(r))
+				} else {
+					r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, alCons(133, xaObjWasmI64Const(-1, alHead(r))))), alTail(r))
+				}
+			}(),
+		),
+		"l.neg"(
+			func() any {
+				r := xaBeWasmOp(src, 126, nil, fx_2, mc, xaObjWasmI64Const(0, acc))
+				return alCons(xaBeWasmSet(dn, 126, fx_2, xaBeWasmWrap(dt, alCons(125, alHead(r)))), alTail(r))
+			}(),
+		),
+		"l.clz"(
+			func() any {
+				r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(121, alHead(r))), alTail(r))
+			}(),
+		),
+		"l.ctz"(
+			func() any {
+				r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(122, alHead(r))), alTail(r))
+			}(),
+		),
+		"l.popcnt"(
+			func() any {
+				r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+				zm := xaBeWasmZmask(dt)
+				a1 := func() any { if (zm == nil) { return alHead(r) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r))) }()
+				return alCons(xaBeWasmSet(dn, 126, fx_2, alCons(123, a1)), alTail(r))
+			}(),
+		),
+		"l.bswap"(
+			func() any {
+				r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+				a1 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_bswap64", mc)), alHead(r))
+				a2 := xaBeWasmStrCase(
+					dt,
+					"i8"(alCons(194, alHead(r))),
+					"i16"(alCons(195, alCons(135, xaObjWasmI64Const(48, a1)))),
+					"i32"(alCons(196, alCons(135, xaObjWasmI64Const(32, a1)))),
+					else_(a1),
+				)
+				return alCons(xaBeWasmSet(dn, 126, fx_2, a2), alTail(r))
+			}(),
+		),
+		"l.fsqrt"(
+			func() any {
+				f32p := alEqual(dt, "f32")
+				r := xaBeWasmOp(
+					src,
+					func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
+					nil,
+					fx_2,
+					mc,
+					acc,
+				)
+				return alCons(xaBeWasmSet(
+					dn,
+					func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
+					fx_2,
+					alCons(func() any { if alTruthy(f32p) { return 145 }; return 159 }(), alHead(r)),
+				), alTail(r))
+			}(),
+		),
+		"l.cvt.i64.f64"(
+			func() any {
+				tf := alGet(fx_2, "tf")
+				r := xaBeWasmOp(src, 124, nil, fx_2, mc, acc)
+				a1 := xaBeWasmAsm(
+					alHead(r),
+					ltee(tf),
+					lget(tf),
+					op(97),
+					lget(tf),
+					f64b(-4332462841530417152),
+					op(102),
+					op(113),
+					lget(tf),
+					f64b(4890909195324358656),
+					op(99),
+					op(113),
+					if_(126),
+					lget(tf),
+					op(176),
+					else_(),
+					i64(-9223372036854775808),
+					end(),
+				)
+				return alCons(xaBeWasmSet(dn, 126, fx_2, a1), alTail(r))
+			}(),
+		),
+		"l.cvt.f64.i64"(
+			func() any {
+				f32p := alEqual(dt, "f32")
+				r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(
+					dn,
+					func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
+					fx_2,
+					alCons(func() any { if alTruthy(f32p) { return 180 }; return 185 }(), alHead(r)),
+				), alTail(r))
+			}(),
+		),
+		"l.cvt.f32.f64"(
+			func() any {
+				r := xaBeWasmOp(src, 124, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(dn, 125, fx_2, alCons(182, alHead(r))), alTail(r))
+			}(),
+		),
+		"l.cvt.f64.f32"(
+			func() any {
+				r := xaBeWasmOp(src, 125, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(dn, 124, fx_2, alCons(187, alHead(r))), alTail(r))
+			}(),
+		),
+		else_(func() any { panic(alCat("unsupported on wasm32: ", op)) }()),
+	)
 }
 
 // Lower l.rotr32 x k (32-bit rotate; sign-extended for i32 destinations, zero-extended otherwise).
@@ -3324,241 +3428,191 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	dsts := xaAirInstDsts(ins)
 	d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
-	if alEqual(op, "h.const") {
-		r := xaBeWasmOp(alHead(args), xaBeWasmLvt(d0, fx_2), true, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(d0, xaBeWasmLvt(d0, fx_2), fx_2, alHead(r)), alTail(r))
-	} else if alEqual(op, "l.add") {
-		return xaBeWasmAlu(ins, 124, 106, fx_2, mc, acc)
-	} else if alEqual(op, "l.sub") {
-		return xaBeWasmAlu(ins, 125, 107, fx_2, mc, acc)
-	} else if alEqual(op, "l.mul") {
-		return xaBeWasmAlu(ins, 126, 108, fx_2, mc, acc)
-	} else if alEqual(op, "l.and") {
-		return xaBeWasmAlu(ins, 131, 113, fx_2, mc, acc)
-	} else if alEqual(op, "l.or") {
-		return xaBeWasmAlu(ins, 132, 114, fx_2, mc, acc)
-	} else if alEqual(op, "l.xor") {
-		return xaBeWasmAlu(ins, 133, 115, fx_2, mc, acc)
-	} else if alEqual(op, "l.ptr.add") {
-		return xaBeWasmAlu(ins, 124, 106, fx_2, mc, acc)
-	} else if alEqual(op, "l.eq") {
-		return xaBeWasmCmp(ins, 81, 70, fx_2, mc, acc)
-	} else if alEqual(op, "l.ne") {
-		return xaBeWasmCmp(ins, 82, 71, fx_2, mc, acc)
-	} else if alEqual(op, "l.lt") {
-		return xaBeWasmCmp(ins, 83, 72, fx_2, mc, acc)
-	} else if alEqual(op, "l.le") {
-		return xaBeWasmCmp(ins, 87, 76, fx_2, mc, acc)
-	} else if alEqual(op, "l.gt") {
-		return xaBeWasmCmp(ins, 85, 74, fx_2, mc, acc)
-	} else if alEqual(op, "l.ge") {
-		return xaBeWasmCmp(ins, 89, 78, fx_2, mc, acc)
-	} else if alEqual(op, "l.ult") {
-		return xaBeWasmCmp(ins, 84, 73, fx_2, mc, acc)
-	} else if alEqual(op, "l.ule") {
-		return xaBeWasmCmp(ins, 88, 77, fx_2, mc, acc)
-	} else if alEqual(op, "l.ugt") {
-		return xaBeWasmCmp(ins, 86, 75, fx_2, mc, acc)
-	} else if alEqual(op, "l.uge") {
-		return xaBeWasmCmp(ins, 90, 79, fx_2, mc, acc)
-	} else if alEqual(op, "l.shl") {
-		return xaBeWasmShift(ins, "shl", fx_2, mc, acc)
-	} else if alEqual(op, "l.shr") {
-		return xaBeWasmShift(ins, "shr", fx_2, mc, acc)
-	} else if alEqual(op, "l.sar") {
-		return xaBeWasmShift(ins, "sar", fx_2, mc, acc)
-	} else if alEqual(op, "l.add.ovf") {
-		return xaBeWasmOvf(ins, "add", fx_2, mc, acc)
-	} else if alEqual(op, "l.sub.ovf") {
-		return xaBeWasmOvf(ins, "sub", fx_2, mc, acc)
-	} else if alEqual(op, "l.mul.ovf") {
-		return xaBeWasmOvf(ins, "mul", fx_2, mc, acc)
-	} else if alEqual(op, "l.add.c") {
-		return xaBeWasmOvf(ins, "addc", fx_2, mc, acc)
-	} else if alEqual(op, "l.sub.c") {
-		return xaBeWasmOvf(ins, "subc", fx_2, mc, acc)
-	} else if alEqual(op, "l.sdiv") {
-		return xaBeWasmDivrem(ins, "sdiv", fx_2, mc, acc)
-	} else if alEqual(op, "l.udiv") {
-		return xaBeWasmDivrem(ins, "udiv", fx_2, mc, acc)
-	} else if alEqual(op, "l.srem") {
-		return xaBeWasmDivrem(ins, "srem", fx_2, mc, acc)
-	} else if alEqual(op, "l.urem") {
-		return xaBeWasmDivrem(ins, "urem", fx_2, mc, acc)
-	} else if (alEqual(op, "l.mulh") || alEqual(op, "l.umulh")) {
-		r := xaBeWasmOp2(args, 126, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(
-			d0,
-			126,
-			fx_2,
-			xaObjWasmCall(
-				nth(
-					0,
-					xaBeWasmFnInfo(
-						func() any { if alEqual(op, "l.mulh") { return "rt_wasm_mulh" }; return "rt_wasm_umulh" }(),
-						mc,
-					),
-				),
-				alHead(r),
-			),
-		), alTail(r))
-	} else if alEqual(op, "l.select") {
-		return xaBeWasmEmitSelect(ins, fx_2, mc, acc)
-	} else if (alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.ptr.to.i64") ||
-		alEqual(op, "l.i64.to.ptr") ||
-		alEqual(op, "l.val.from.i64") ||
-		alEqual(op, "h.refine")) {
-		return xaBeWasmMove(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.fix.word") {
-		if (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)) {
-			return xaBeWasmMove(ins, fx_2, mc, acc)
-		} else {
-			r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
-			return alCons(xaBeWasmSet(d0, 126, fx_2, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
-		}
-	} else if alEqual(op, "l.tag") {
-		r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(
-			d0,
-			126,
-			fx_2,
-			alCons(124, xaObjWasmI64Const(xaAirVOpArg1(nth(1, args)), alHead(r))),
-		), alTail(r))
-	} else if alEqual(op, "l.addr") {
-		r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(d0, 126, fx_2, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
-	} else if (alEqual(op, "l.load") ||
-		alEqual(op, "l.load.imm") ||
-		alEqual(op, "l.load.vol") ||
-		alEqual(op, "l.load.acq") ||
-		alEqual(op, "l.load.sc")) {
-		return xaBeWasmEmitLoad(ins, fx_2, mc, acc)
-	} else if (alEqual(op, "l.store") || alEqual(op, "l.store.rel") || alEqual(op, "l.store.sc")) {
-		return xaBeWasmEmitStore(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.loadx") {
-		return xaBeWasmEmitLoadx(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.storex") {
-		return xaBeWasmEmitStorex(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.store.wb") {
-		return xaBeWasmEmitStoreWb(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.alloc") {
-		return xaBeWasmEmitAlloc(ins, bi, ii, fx_2, mc, acc)
-	} else if alEqual(op, "l.alloc.fill") {
-		return xaBeWasmEmitAllocFill(ins, bi, ii, fx_2, mc, acc)
-	} else if alEqual(op, "l.alloca") {
-		off := alGet(alGet(fx_2, "alloca"), d0)
-		return alCons(xaBeWasmSet(
-			d0,
-			126,
-			fx_2,
+	return xaBeWasmStrCase(
+		op,
+		"h.const"(
 			func() any {
-				__th_1 := acc
-				__th_2 := xaObjWasmLocalGet(alGet(fx_2, "tlow"), __th_1)
-				__th_3 := xaObjWasmOp(173, __th_2)
-				__th_4 := xaObjWasmI64Const(off, __th_3)
-				return xaObjWasmOp(124, __th_4)
+				r := xaBeWasmOp(alHead(args), xaBeWasmLvt(d0, fx_2), true, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(d0, xaBeWasmLvt(d0, fx_2), fx_2, alHead(r)), alTail(r))
 			}(),
-		), mc)
-	} else if alEqual(op, "l.hp.get") {
-		return alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGHp(), acc)), mc)
-	} else if alEqual(op, "l.hl.get") {
-		return alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGHl(), acc)), mc)
-	} else if alEqual(op, "l.fp.get") {
-		return alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGFp(), acc)), mc)
-	} else if alEqual(op, "l.clo.self") {
-		return alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGClo(), acc)), mc)
-	} else if alEqual(op, "l.hp.set") {
-		r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
-		return alCons(xaObjWasmGlobalSet(xaBeWasmGHp(), alHead(r)), alTail(r))
-	} else if alEqual(op, "l.hl.set") {
-		r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
-		return alCons(xaObjWasmGlobalSet(xaBeWasmGHl(), alHead(r)), alTail(r))
-	} else if alEqual(op, "l.sym.addr") {
-		return xaBeWasmEmitSymAddr(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.tc.load") {
-		return xaBeWasmEmitTcLoad(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.tc.store") {
-		return xaBeWasmEmitTcStore(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.memcpy") {
-		return xaBeWasmEmitMemBulk(ins, true, fx_2, mc, acc)
-	} else if alEqual(op, "l.memset") {
-		return xaBeWasmEmitMemBulk(ins, nil, fx_2, mc, acc)
-	} else if alEqual(op, "l.cas") {
-		return xaBeWasmEmitAtomic(ins, "cas", fx_2, mc, acc)
-	} else if alEqual(op, "l.xadd") {
-		return xaBeWasmEmitAtomic(ins, "xadd", fx_2, mc, acc)
-	} else if alEqual(op, "l.xchg") {
-		return xaBeWasmEmitAtomic(ins, "xchg", fx_2, mc, acc)
-	} else if alEqual(op, "l.fadd") {
-		return xaBeWasmFbin(ins, 160, 146, fx_2, mc, acc)
-	} else if alEqual(op, "l.fsub") {
-		return xaBeWasmFbin(ins, 161, 147, fx_2, mc, acc)
-	} else if alEqual(op, "l.fmul") {
-		return xaBeWasmFbin(ins, 162, 148, fx_2, mc, acc)
-	} else if alEqual(op, "l.fdiv") {
-		return xaBeWasmFbin(ins, 163, 149, fx_2, mc, acc)
-	} else if alEqual(op, "l.fma") {
-		return xaBeWasmEmitFma(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.fcmp") {
-		return xaBeWasmFcmp(ins, fx_2, mc, acc)
-	} else if (alEqual(op, "l.zext") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.bitcast") ||
-		alEqual(op, "l.not") ||
-		alEqual(op, "l.neg") ||
-		alEqual(op, "l.clz") ||
-		alEqual(op, "l.ctz") ||
-		alEqual(op, "l.popcnt") ||
-		alEqual(op, "l.bswap") ||
-		alEqual(op, "l.fsqrt") ||
-		alEqual(op, "l.cvt.i64.f64") ||
-		alEqual(op, "l.cvt.f64.i64") ||
-		alEqual(op, "l.cvt.f32.f64") ||
-		alEqual(op, "l.cvt.f64.f32")) {
-		return xaBeWasmEmitUnary(ins, op, fx_2, mc, acc)
-	} else if alEqual(op, "l.rotr32") {
-		return xaBeWasmEmitRotr32(ins, fx_2, mc, acc)
-	} else if alEqual(op, "l.cycles") {
-		return xaBeWasmEmitNullaryCall(ins, "rt_wasm_clock_ns", xaObjWasmI64Const(1, nil), fx_2, mc, acc)
-	} else if alEqual(op, "l.cpu.has") {
-		return alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmI64Const(0, acc)), mc)
-	} else if (alEqual(op, "l.fence") ||
-		alEqual(op, "l.spin-hint") ||
-		alEqual(op, "l.icache.flush") ||
-		alEqual(op, "v.zeroupper")) {
-		return alCons(acc, mc)
-	} else if alEqual(op, "l.sys") {
-		return xaBeWasmEmitSys(ins, bi, ii, fx_2, mc, acc)
-	} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
-		return xaBeWasmEmitCall(ins, bi, ii, fx_2, mc, acc)
-	} else if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call")) {
-		return xaBeWasmEmitCallClo(ins, bi, ii, fx_2, mc, acc)
-	} else if (alEqual(op, "call.ext") || alEqual(op, "call.ext.raw")) {
-		return xaBeWasmEmitCallExt(ins, bi, ii, fx_2, mc, acc)
-	} else if alEqual(op, "h.clo.new") {
-		return xaBeWasmEmitCloNew(ins, bi, ii, fx_2, mc, acc)
-	} else if alEqual(op, "h.arena.enter") {
-		xs := xaBeWasmAcross(bi, ii, fx_2)
-		return alCons(func() any {
-			__th_1 := acc
-			__th_2 := xaBeWasmSpill(xs, fx_2, __th_1)
-			__th_3 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_arena_enter", mc)), __th_2)
-			return xaBeWasmReload(xs, fx_2, __th_3)
-		}(), mc)
-	} else if alEqual(op, "h.arena.exit") {
-		return xaBeWasmEmitArenaExit(ins, bi, ii, fx_2, mc, acc)
-	} else if alEqual(op, "v.load") {
-		r := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
-		return alCons(xaBeWasmSet(d0, 123, fx_2, xaBeWasmLoadTy("vec", alHead(r))), alTail(r))
-	} else if alEqual(op, "v.store") {
-		r0 := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
-		r1 := xaBeWasmOp(nth(3, args), 123, nil, fx_2, alTail(r0), alHead(r0))
-		return alCons(xaBeWasmStoreTy("vec", alHead(r1)), alTail(r1))
-	} else {
-		panic(alCat("unsupported on wasm32: AIR-L op ", op))
-	}
+		),
+		"l.add"("l.ptr.add")(xaBeWasmAlu(ins, 124, 106, fx_2, mc, acc)),
+		"l.sub"(xaBeWasmAlu(ins, 125, 107, fx_2, mc, acc)),
+		"l.mul"(xaBeWasmAlu(ins, 126, 108, fx_2, mc, acc)),
+		"l.and"(xaBeWasmAlu(ins, 131, 113, fx_2, mc, acc)),
+		"l.or"(xaBeWasmAlu(ins, 132, 114, fx_2, mc, acc)),
+		"l.xor"(xaBeWasmAlu(ins, 133, 115, fx_2, mc, acc)),
+		"l.eq"(xaBeWasmCmp(ins, 81, 70, fx_2, mc, acc)),
+		"l.ne"(xaBeWasmCmp(ins, 82, 71, fx_2, mc, acc)),
+		"l.lt"(xaBeWasmCmp(ins, 83, 72, fx_2, mc, acc)),
+		"l.le"(xaBeWasmCmp(ins, 87, 76, fx_2, mc, acc)),
+		"l.gt"(xaBeWasmCmp(ins, 85, 74, fx_2, mc, acc)),
+		"l.ge"(xaBeWasmCmp(ins, 89, 78, fx_2, mc, acc)),
+		"l.ult"(xaBeWasmCmp(ins, 84, 73, fx_2, mc, acc)),
+		"l.ule"(xaBeWasmCmp(ins, 88, 77, fx_2, mc, acc)),
+		"l.ugt"(xaBeWasmCmp(ins, 86, 75, fx_2, mc, acc)),
+		"l.uge"(xaBeWasmCmp(ins, 90, 79, fx_2, mc, acc)),
+		"l.shl"(xaBeWasmShift(ins, "shl", fx_2, mc, acc)),
+		"l.shr"(xaBeWasmShift(ins, "shr", fx_2, mc, acc)),
+		"l.sar"(xaBeWasmShift(ins, "sar", fx_2, mc, acc)),
+		"l.add.ovf"(xaBeWasmOvf(ins, "add", fx_2, mc, acc)),
+		"l.sub.ovf"(xaBeWasmOvf(ins, "sub", fx_2, mc, acc)),
+		"l.mul.ovf"(xaBeWasmOvf(ins, "mul", fx_2, mc, acc)),
+		"l.add.c"(xaBeWasmOvf(ins, "addc", fx_2, mc, acc)),
+		"l.sub.c"(xaBeWasmOvf(ins, "subc", fx_2, mc, acc)),
+		"l.sdiv"(xaBeWasmDivrem(ins, "sdiv", fx_2, mc, acc)),
+		"l.udiv"(xaBeWasmDivrem(ins, "udiv", fx_2, mc, acc)),
+		"l.srem"(xaBeWasmDivrem(ins, "srem", fx_2, mc, acc)),
+		"l.urem"(xaBeWasmDivrem(ins, "urem", fx_2, mc, acc)),
+		"l.mulh"("l.umulh")(
+			func() any {
+				r := xaBeWasmOp2(args, 126, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(
+					d0,
+					126,
+					fx_2,
+					xaObjWasmCall(
+						nth(
+							0,
+							xaBeWasmFnInfo(
+								func() any { if alEqual(op, "l.mulh") { return "rt_wasm_mulh" }; return "rt_wasm_umulh" }(),
+								mc,
+							),
+						),
+						alHead(r),
+					),
+				), alTail(r))
+			}(),
+		),
+		"l.select"(xaBeWasmEmitSelect(ins, fx_2, mc, acc)),
+		("l.val.bits"("l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine"))(xaBeWasmMove(ins, fx_2, mc, acc)),
+		"l.fix.word"(
+			func() any {
+				if (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)) {
+					return xaBeWasmMove(ins, fx_2, mc, acc)
+				} else {
+					r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
+					return alCons(xaBeWasmSet(d0, 126, fx_2, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
+				}
+			}(),
+		),
+		"l.tag"(
+			func() any {
+				r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(
+					d0,
+					126,
+					fx_2,
+					alCons(124, xaObjWasmI64Const(xaAirVOpArg1(nth(1, args)), alHead(r))),
+				), alTail(r))
+			}(),
+		),
+		"l.addr"(
+			func() any {
+				r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(d0, 126, fx_2, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
+			}(),
+		),
+		("l.load"("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx_2, mc, acc)),
+		("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStore(ins, fx_2, mc, acc)),
+		"l.loadx"(xaBeWasmEmitLoadx(ins, fx_2, mc, acc)),
+		"l.storex"(xaBeWasmEmitStorex(ins, fx_2, mc, acc)),
+		"l.store.wb"(xaBeWasmEmitStoreWb(ins, fx_2, mc, acc)),
+		"l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx_2, mc, acc)),
+		"l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx_2, mc, acc)),
+		"l.alloca"(
+			func() any {
+				off := alGet(alGet(fx_2, "alloca"), d0)
+				return alCons(xaBeWasmSet(
+					d0,
+					126,
+					fx_2,
+					xaBeWasmAsm(acc, lget(alGet(fx_2, "tlow")), op(173), i64(off), op(124)),
+				), mc)
+			}(),
+		),
+		"l.hp.get"(alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGHp(), acc)), mc)),
+		"l.hl.get"(alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGHl(), acc)), mc)),
+		"l.fp.get"(alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGFp(), acc)), mc)),
+		"l.clo.self"(alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmGlobalGet(xaBeWasmGClo(), acc)), mc)),
+		"l.hp.set"(
+			func() any {
+				r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
+				return alCons(xaObjWasmGlobalSet(xaBeWasmGHp(), alHead(r)), alTail(r))
+			}(),
+		),
+		"l.hl.set"(
+			func() any {
+				r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, acc)
+				return alCons(xaObjWasmGlobalSet(xaBeWasmGHl(), alHead(r)), alTail(r))
+			}(),
+		),
+		"l.sym.addr"(xaBeWasmEmitSymAddr(ins, fx_2, mc, acc)),
+		"l.tc.load"(xaBeWasmEmitTcLoad(ins, fx_2, mc, acc)),
+		"l.tc.store"(xaBeWasmEmitTcStore(ins, fx_2, mc, acc)),
+		"l.memcpy"(xaBeWasmEmitMemBulk(ins, true, fx_2, mc, acc)),
+		"l.memset"(xaBeWasmEmitMemBulk(ins, nil, fx_2, mc, acc)),
+		"l.cas"(xaBeWasmEmitAtomic(ins, "cas", fx_2, mc, acc)),
+		"l.xadd"(xaBeWasmEmitAtomic(ins, "xadd", fx_2, mc, acc)),
+		"l.xchg"(xaBeWasmEmitAtomic(ins, "xchg", fx_2, mc, acc)),
+		"l.fadd"(xaBeWasmFbin(ins, 160, 146, fx_2, mc, acc)),
+		"l.fsub"(xaBeWasmFbin(ins, 161, 147, fx_2, mc, acc)),
+		"l.fmul"(xaBeWasmFbin(ins, 162, 148, fx_2, mc, acc)),
+		"l.fdiv"(xaBeWasmFbin(ins, 163, 149, fx_2, mc, acc)),
+		"l.fma"(xaBeWasmEmitFma(ins, fx_2, mc, acc)),
+		"l.fcmp"(xaBeWasmFcmp(ins, fx_2, mc, acc)),
+		"l.zext"(
+			"l.sext",
+			"l.trunc",
+			"l.bitcast",
+			"l.not",
+			"l.neg",
+			"l.clz",
+			"l.ctz",
+			"l.popcnt",
+			"l.bswap",
+			"l.fsqrt",
+			"l.cvt.i64.f64",
+			"l.cvt.f64.i64",
+			"l.cvt.f32.f64",
+			"l.cvt.f64.f32",
+		)(xaBeWasmEmitUnary(ins, op, fx_2, mc, acc)),
+		"l.rotr32"(xaBeWasmEmitRotr32(ins, fx_2, mc, acc)),
+		"l.cycles"(xaBeWasmEmitNullaryCall(ins, "rt_wasm_clock_ns", xaObjWasmI64Const(1, nil), fx_2, mc, acc)),
+		"l.cpu.has"(alCons(xaBeWasmSet(d0, 126, fx_2, xaObjWasmI64Const(0, acc)), mc)),
+		("l.fence"("l.spin-hint", "l.icache.flush", "v.zeroupper"))(alCons(acc, mc)),
+		"l.sys"(xaBeWasmEmitSys(ins, bi, ii, fx_2, mc, acc)),
+		("call"("call.u", "call.rt"))(xaBeWasmEmitCall(ins, bi, ii, fx_2, mc, acc)),
+		"call.clo"("h.mv.call")(xaBeWasmEmitCallClo(ins, bi, ii, fx_2, mc, acc)),
+		"call.ext"("call.ext.raw")(xaBeWasmEmitCallExt(ins, bi, ii, fx_2, mc, acc)),
+		"h.clo.new"(xaBeWasmEmitCloNew(ins, bi, ii, fx_2, mc, acc)),
+		"h.arena.enter"(
+			func() any {
+				xs := xaBeWasmAcross(bi, ii, fx_2)
+				return alCons(xaBeWasmAsm(
+					acc,
+					xaBeWasmSpill(xs, fx_2),
+					call(nth(0, xaBeWasmFnInfo("rt_arena_enter", mc))),
+					xaBeWasmReload(xs, fx_2),
+				), mc)
+			}(),
+		),
+		"h.arena.exit"(xaBeWasmEmitArenaExit(ins, bi, ii, fx_2, mc, acc)),
+		"v.load"(
+			func() any {
+				r := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
+				return alCons(xaBeWasmSet(d0, 123, fx_2, xaBeWasmLoadTy("vec", alHead(r))), alTail(r))
+			}(),
+		),
+		"v.store"(
+			func() any {
+				r0 := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
+				r1 := xaBeWasmOp(nth(3, args), 123, nil, fx_2, alTail(r0), alHead(r0))
+				return alCons(xaBeWasmStoreTy("vec", alHead(r1)), alTail(r1))
+			}(),
+		),
+		else_(func() any { panic(alCat("unsupported on wasm32: AIR-L op ", op)) }()),
+	)
 }
 
 // Wasm valtype of an FFI scalar type at the host boundary (i64/u64/int -> i64, f64, f32, else i32).
@@ -3651,51 +3705,50 @@ func xaBeWasmExtArgs(ops any, vts any, fx_2 any, mc any, acc any) any {
 // rt_wasm_host_return pops the record once the import returns.
 func xaBeWasmHostEnter(fx_2 any, mc any, acc any) any {
 	ta := alGet(fx_2, "ta")
-	__th_1 := acc
-	__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
-	__th_3 := xaObjWasmI64Const(xaBeWasmHostRecSize(), __th_2)
-	__th_4 := xaObjWasmOp(125, __th_3)
-	__th_5 := xaObjWasmLocalTee(ta, __th_4)
-	__th_6 := xaObjWasmI64Const(xaBeWasmShadowSoft(), __th_5)
-	__th_7 := xaObjWasmOp(83, __th_6)
-	__th_8 := xaObjWasmIf(64, __th_7)
-	__th_9 := xaObjWasmCall(xaBeWasmFidx("rt_sb_stack_err", mc), __th_8)
-	__th_10 := xaObjWasmUnreachable(__th_9)
-	__th_11 := xaObjWasmEnd(__th_10)
-	__th_12 := xaObjWasmLocalGet(ta, __th_11)
-	__th_13 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_12)
-	__th_14 := xaObjWasmLocalGet(ta, __th_13)
-	__th_15 := xaObjWasmOp(167, __th_14)
-	__th_16 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_15)
-	__th_17 := xaObjWasmMem(55, 3, 0, __th_16)
-	__th_18 := xaObjWasmLocalGet(ta, __th_17)
-	__th_19 := xaObjWasmOp(167, __th_18)
-	__th_20 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_19)
-	__th_21 := xaObjWasmMem(55, 3, 8, __th_20)
-	__th_22 := xaObjWasmLocalGet(ta, __th_21)
-	__th_23 := xaObjWasmOp(167, __th_22)
-	__th_24 := xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_23)
-	__th_25 := xaObjWasmMem(41, 3, 0, __th_24)
-	__th_26 := xaObjWasmMem(55, 3, 16, __th_25)
-	__th_27 := xaObjWasmLocalGet(ta, __th_26)
-	__th_28 := xaObjWasmOp(167, __th_27)
-	__th_29 := xaObjWasmI32Const(xaBeWasmTcFfiTop(), __th_28)
-	__th_30 := xaObjWasmMem(41, 3, 0, __th_29)
-	__th_31 := xaObjWasmMem(55, 3, 24, __th_30)
-	__th_32 := xaObjWasmLocalGet(ta, __th_31)
-	__th_33 := xaObjWasmOp(167, __th_32)
-	__th_34 := xaObjWasmI32Const(xaBeWasmTcCstrTop(), __th_33)
-	__th_35 := xaObjWasmMem(41, 3, 0, __th_34)
-	__th_36 := xaObjWasmMem(55, 3, 32, __th_35)
-	__th_37 := xaObjWasmLocalGet(ta, __th_36)
-	__th_38 := xaObjWasmOp(167, __th_37)
-	__th_39 := xaObjWasmGlobalGet(xaBeWasmGAct(), __th_38)
-	__th_40 := xaObjWasmOp(173, __th_39)
-	__th_41 := xaObjWasmMem(55, 3, 40, __th_40)
-	__th_42 := xaObjWasmLocalGet(ta, __th_41)
-	__th_43 := xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_42)
-	__th_44 := xaObjWasmI32Const(0, __th_43)
-	return xaObjWasmGlobalSet(xaBeWasmGAct(), __th_44)
+	return xaBeWasmAsm(
+		acc,
+		gget(xaBeWasmGSsp()),
+		i64(xaBeWasmHostRecSize()),
+		op(125),
+		ltee(ta),
+		i64(xaBeWasmShadowSoft()),
+		op(83),
+		trapIf("rt_sb_stack_err", mc),
+		lget(ta),
+		gset(xaBeWasmGSsp()),
+		lget(ta),
+		op(167),
+		gget(xaBeWasmGImpRec()),
+		mem(55, 3, 0),
+		lget(ta),
+		op(167),
+		gget(xaBeWasmGFp()),
+		mem(55, 3, 8),
+		lget(ta),
+		op(167),
+		i32(xaBeWasmTcArenaDepth()),
+		mem(41, 3, 0),
+		mem(55, 3, 16),
+		lget(ta),
+		op(167),
+		i32(xaBeWasmTcFfiTop()),
+		mem(41, 3, 0),
+		mem(55, 3, 24),
+		lget(ta),
+		op(167),
+		i32(xaBeWasmTcCstrTop()),
+		mem(41, 3, 0),
+		mem(55, 3, 32),
+		lget(ta),
+		op(167),
+		gget(xaBeWasmGAct()),
+		op(173),
+		mem(55, 3, 40),
+		lget(ta),
+		gset(xaBeWasmGImpRec()),
+		i32(0),
+		gset(xaBeWasmGAct()),
+	)
 }
 
 // Emit the frame epilogue (restore $fp and $ssp) when the function owns a shadow frame.
@@ -3703,14 +3756,16 @@ func xaBeWasmEpi(fx_2 any, acc any) any {
 	if (!(alTruthy(alGet(fx_2, "framed")))) {
 		return acc
 	} else {
-		__th_1 := acc
-		__th_2 := xaObjWasmLocalGet(alGet(fx_2, "tprev"), __th_1)
-		__th_3 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_2)
-		__th_4 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_3)
-		__th_5 := xaObjWasmOp(173, __th_4)
-		__th_6 := xaObjWasmI64Const(alWrap((8 * alWrap((alGet(fx_2, "N") + 2)))), __th_5)
-		__th_7 := xaObjWasmOp(124, __th_6)
-		return xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_7)
+		return xaBeWasmAsm(
+			acc,
+			lget(alGet(fx_2, "tprev")),
+			gset(xaBeWasmGFp()),
+			lget(alGet(fx_2, "tsb")),
+			op(173),
+			i64(alWrap((8 * alWrap((alGet(fx_2, "N") + 2))))),
+			op(124),
+			gset(xaBeWasmGSsp()),
+		)
 	}
 }
 
@@ -3733,46 +3788,36 @@ func xaBeWasmPro(fx_2 any, mc any, acc any) any {
 			func() any { if alTruthy(ng) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }(),
 			mc,
 		)
-		a0 := func() any {
-			__th_1 := acc
-			__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
-			__th_3 := xaObjWasmI64Const(tot, __th_2)
-			__th_4 := xaObjWasmOp(125, __th_3)
-			__th_5 := xaObjWasmLocalTee(ta, __th_4)
-			__th_6 := xaObjWasmI64Const(lim, __th_5)
-			__th_7 := xaObjWasmOp(83, __th_6)
-			__th_8 := xaObjWasmIf(64, __th_7)
-			__th_9 := xaObjWasmCall(err, __th_8)
-			__th_10 := xaObjWasmUnreachable(__th_9)
-			__th_11 := xaObjWasmEnd(__th_10)
-			__th_12 := xaObjWasmLocalGet(ta, __th_11)
-			__th_13 := xaObjWasmOp(167, __th_12)
-			__th_14 := xaObjWasmLocalSet(alGet(fx_2, "tlow"), __th_13)
-			__th_15 := xaObjWasmLocalGet(ta, __th_14)
-			__th_16 := xaObjWasmI64Const(rb, __th_15)
-			__th_17 := xaObjWasmOp(124, __th_16)
-			__th_18 := xaObjWasmOp(167, __th_17)
-			__th_19 := xaObjWasmLocalSet(alGet(fx_2, "tsb"), __th_18)
-			__th_20 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_19)
-			__th_21 := xaObjWasmLocalSet(alGet(fx_2, "tprev"), __th_20)
-			__th_22 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_21)
-			__th_23 := xaObjWasmLocalGet(alGet(fx_2, "tprev"), __th_22)
-			__th_24 := xaObjWasmMem(55, 3, alWrap((8 * alWrap((n + 1)))), __th_23)
-			__th_25 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_24)
-			__th_26 := xaObjWasmI64Const(n, __th_25)
-			return xaObjWasmMem(55, 3, alWrap((8 * n)), __th_26)
-		}()
-		a1 := func() any {
-			if (n > 0) {
-				__th_1 := a0
-				__th_2 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_1)
-				__th_3 := xaObjWasmI32Const(0, __th_2)
-				__th_4 := xaObjWasmI32Const(alWrap((8 * n)), __th_3)
-				return xaObjWasmMemoryFill(__th_4)
-			} else {
-				return a0
-			}
-		}()
+		a0 := xaBeWasmAsm(
+			acc,
+			gget(xaBeWasmGSsp()),
+			i64(tot),
+			op(125),
+			ltee(ta),
+			i64(lim),
+			op(83),
+			if_(64),
+			call(err),
+			unreach(),
+			end(),
+			lget(ta),
+			op(167),
+			lset(alGet(fx_2, "tlow")),
+			lget(ta),
+			i64(rb),
+			op(124),
+			op(167),
+			lset(alGet(fx_2, "tsb")),
+			gget(xaBeWasmGFp()),
+			lset(alGet(fx_2, "tprev")),
+			lget(alGet(fx_2, "tsb")),
+			lget(alGet(fx_2, "tprev")),
+			mem(55, 3, alWrap((8 * alWrap((n + 1))))),
+			lget(alGet(fx_2, "tsb")),
+			i64(n),
+			mem(55, 3, alWrap((8 * n))),
+		)
+		a1 := func() any { if (n > 0) { return xaBeWasmAsm(a0, lget(alGet(fx_2, "tsb")), i32(0), i32(alWrap((8 * n))), mfill()) }; return a0 }()
 		__th_1 := a1
 		__th_2 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_1)
 		__th_3 := xaObjWasmOp(173, __th_2)
@@ -5116,56 +5161,62 @@ func xaBeWasmStubSpecs() any {
 	}
 }
 
+// Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+func xaBeWasmBufAppend(buf any, cap_2 any, lenAddr any, lsrc any, ln any, lt any, nulTermP any, acc any) any {
+	base := xaBeWasmAsm(
+		acc,
+		i32(cap_2),
+		i32(lenAddr),
+		mem(40, 2, 0),
+		op(107),
+		lget(ln),
+		op(167),
+		ltee(lt),
+		i32(cap_2),
+		i32(lenAddr),
+		mem(40, 2, 0),
+		op(107),
+		lget(lt),
+		op(73),
+		select_(),
+		lset(lt),
+		i32(buf),
+		i32(lenAddr),
+		mem(40, 2, 0),
+		op(106),
+		lget(lsrc),
+		op(167),
+		lget(lt),
+		mcopy(),
+		i32(lenAddr),
+		i32(lenAddr),
+		mem(40, 2, 0),
+		lget(lt),
+		op(106),
+	)
+	if alTruthy(nulTermP) {
+		return xaBeWasmAsm(base, ltee(lt), mem(54, 2, 0), i32(buf), lget(lt), op(106), i32(0), mem(58, 0, 0))
+	} else {
+		return xaObjWasmMem(54, 2, 0, base)
+	}
+}
+
 // Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
 func xaBeWasmLasterrAppend(lsrc any, ln any, lt any, acc any) any {
-	scr := xaBeWasmScratch()
-	__th_1 := acc
-	__th_2 := xaObjWasmI32Const(4095, __th_1)
-	__th_3 := xaObjWasmI32Const((scr + 24), __th_2)
-	__th_4 := xaObjWasmMem(40, 2, 0, __th_3)
-	__th_5 := xaObjWasmOp(107, __th_4)
-	__th_6 := xaObjWasmLocalGet(ln, __th_5)
-	__th_7 := xaObjWasmOp(167, __th_6)
-	__th_8 := xaObjWasmLocalTee(lt, __th_7)
-	__th_9 := xaObjWasmI32Const(4095, __th_8)
-	__th_10 := xaObjWasmI32Const((scr + 24), __th_9)
-	__th_11 := xaObjWasmMem(40, 2, 0, __th_10)
-	__th_12 := xaObjWasmOp(107, __th_11)
-	__th_13 := xaObjWasmLocalGet(lt, __th_12)
-	__th_14 := xaObjWasmOp(73, __th_13)
-	__th_15 := xaObjWasmSelect(__th_14)
-	__th_16 := xaObjWasmLocalSet(lt, __th_15)
-	__th_17 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_16)
-	__th_18 := xaObjWasmI32Const((scr + 24), __th_17)
-	__th_19 := xaObjWasmMem(40, 2, 0, __th_18)
-	__th_20 := xaObjWasmOp(106, __th_19)
-	__th_21 := xaObjWasmLocalGet(lsrc, __th_20)
-	__th_22 := xaObjWasmOp(167, __th_21)
-	__th_23 := xaObjWasmLocalGet(lt, __th_22)
-	__th_24 := xaObjWasmMemoryCopy(__th_23)
-	__th_25 := xaObjWasmI32Const((scr + 24), __th_24)
-	__th_26 := xaObjWasmI32Const((scr + 24), __th_25)
-	__th_27 := xaObjWasmMem(40, 2, 0, __th_26)
-	__th_28 := xaObjWasmLocalGet(lt, __th_27)
-	__th_29 := xaObjWasmOp(106, __th_28)
-	__th_30 := xaObjWasmLocalTee(lt, __th_29)
-	__th_31 := xaObjWasmMem(54, 2, 0, __th_30)
-	__th_32 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_31)
-	__th_33 := xaObjWasmLocalGet(lt, __th_32)
-	__th_34 := xaObjWasmOp(106, __th_33)
-	__th_35 := xaObjWasmI32Const(0, __th_34)
-	return xaObjWasmMem(58, 0, 0, __th_35)
+	return xaBeWasmBufAppend(xaBeWasmLasterr(), 4095, (xaBeWasmScratch() + 24), lsrc, ln, lt, true, acc)
 }
 
 // Load the table index only after checking the untagged closure address.
 func xaBeWasmLoadCloIndex(clo any, fx_2 any, mc any, acc any) any {
-	__th_1 := acc
-	__th_2 := xaObjWasmLocalGet(clo, __th_1)
-	__th_3 := xaObjWasmI64Const(-8, __th_2)
-	__th_4 := xaObjWasmOp(131, __th_3)
-	__th_5 := xaBeWasmChkAddr(16, fx_2, mc, __th_4)
-	__th_6 := xaObjWasmMem(41, 3, 8, __th_5)
-	return xaObjWasmOp(167, __th_6)
+	return xaBeWasmAsm(
+		acc,
+		lget(clo),
+		i64(-8),
+		op(131),
+		xaBeWasmChkAddr(16, fx_2, mc),
+		mem(41, 3, 8),
+		op(167),
+	)
 }
 
 // Dispatch apply's vector through a counted, non-moving copy of its argument values.
@@ -5175,368 +5226,245 @@ func xaBeWasmCallVectorBody(mc any) any {
 	argc := alGet(fx_2, "ti2")
 	return []any{
 		xaBeWasmGenLocals(),
-		func() any {
-			__th_1 := nil
-			__th_2 := xaObjWasmLocalGet(0, __th_1)
-			__th_3 := xaObjWasmI64Const(7, __th_2)
-			__th_4 := xaObjWasmOp(131, __th_3)
-			__th_5 := xaObjWasmI64Const(4, __th_4)
-			__th_6 := xaObjWasmOp(82, __th_5)
-			__th_7 := xaObjWasmIf(64, __th_6)
-			__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_err_notfn", mc), __th_7)
-			__th_9 := xaObjWasmUnreachable(__th_8)
-			__th_10 := xaObjWasmEnd(__th_9)
-			__th_11 := xaObjWasmLocalGet(1, __th_10)
-			__th_12 := xaObjWasmI64Const(7, __th_11)
-			__th_13 := xaObjWasmOp(131, __th_12)
-			__th_14 := xaObjWasmI64Const(5, __th_13)
-			__th_15 := xaObjWasmOp(82, __th_14)
-			__th_16 := xaObjWasmIf(64, __th_15)
-			__th_17 := xaObjWasmCall(xaBeWasmFidx("rt_err_not_vec", mc), __th_16)
-			__th_18 := xaObjWasmUnreachable(__th_17)
-			__th_19 := xaObjWasmEnd(__th_18)
-			__th_20 := xaObjWasmLocalGet(1, __th_19)
-			__th_21 := xaObjWasmI64Const(5, __th_20)
-			__th_22 := xaObjWasmOp(125, __th_21)
-			__th_23 := xaBeWasmChkAddr(16, fx_2, mc, __th_22)
-			__th_24 := xaObjWasmLocalTee(vec, __th_23)
-			__th_25 := xaObjWasmMem(41, 3, 0, __th_24)
-			__th_26 := xaObjWasmI64Const(248, __th_25)
-			__th_27 := xaObjWasmOp(131, __th_26)
-			__th_28 := xaObjWasmI64Const(104, __th_27)
-			__th_29 := xaObjWasmOp(82, __th_28)
-			__th_30 := xaObjWasmIf(64, __th_29)
-			__th_31 := xaObjWasmCall(xaBeWasmFidx("rt_err_not_vec", mc), __th_30)
-			__th_32 := xaObjWasmUnreachable(__th_31)
-			__th_33 := xaObjWasmEnd(__th_32)
-			__th_34 := xaObjWasmLocalGet(vec, __th_33)
-			__th_35 := xaObjWasmMem(41, 3, 8, __th_34)
-			__th_36 := xaObjWasmLocalTee(alGet(fx_2, "tb"), __th_35)
-			__th_37 := xaObjWasmI64Const(1030, __th_36)
-			__th_38 := xaObjWasmOp(86, __th_37)
-			__th_39 := xaObjWasmIf(64, __th_38)
-			__th_40 := xaObjWasmCall(xaBeWasmFidx("rt_prim_oob", mc), __th_39)
-			__th_41 := xaObjWasmUnreachable(__th_40)
-			__th_42 := xaObjWasmEnd(__th_41)
-			__th_43 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_42)
-			__th_44 := xaObjWasmOp(167, __th_43)
-			__th_45 := xaObjWasmLocalSet(argc, __th_44)
-			__th_46 := xaObjWasmLocalGet(vec, __th_45)
-			__th_47 := xaObjWasmOp(173, __th_46)
-			__th_48 := xaObjWasmI64Const(4080, __th_47)
-			__th_49 := xaObjWasmOp(125, __th_48)
-			__th_50 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_49)
-			__th_51 := xaObjWasmI64Const(3, __th_50)
-			__th_52 := xaObjWasmOp(134, __th_51)
-			__th_53 := xaObjWasmOp(124, __th_52)
-			__th_54 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_53)
-			__th_55 := xaObjWasmOp(86, __th_54)
-			__th_56 := xaObjWasmIf(64, __th_55)
-			__th_57 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_56)
-			__th_58 := xaObjWasmUnreachable(__th_57)
-			__th_59 := xaObjWasmEnd(__th_58)
-			__th_60 := xaBeWasmPro(fx_2, mc, __th_59)
-			__th_61 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_60)
-			__th_62 := xaObjWasmLocalGet(vec, __th_61)
-			__th_63 := xaObjWasmI32Const(16, __th_62)
-			__th_64 := xaObjWasmOp(106, __th_63)
-			__th_65 := xaObjWasmLocalGet(argc, __th_64)
-			__th_66 := xaObjWasmI32Const(3, __th_65)
-			__th_67 := xaObjWasmOp(116, __th_66)
-			__th_68 := xaObjWasmMemoryCopy(__th_67)
-			__th_69 := xaObjWasmLocalGet(0, __th_68)
-			__th_70 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_69)
-			__th_71 := xaObjWasmLocalGet(argc, __th_70)
-			__th_72 := xaBeWasmLoadCloIndex(0, fx_2, mc, __th_71)
-			__th_73 := xaObjWasmCallIndirect(xaBeWasmCloType(), __th_72)
-			return xaBeWasmEpi(fx_2, __th_73)
-		}(),
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			i64(7),
+			op(131),
+			i64(4),
+			op(82),
+			trapIf("rt_err_notfn", mc),
+			lget(1),
+			i64(7),
+			op(131),
+			i64(5),
+			op(82),
+			trapIf("rt_err_not_vec", mc),
+			lget(1),
+			i64(5),
+			op(125),
+			xaBeWasmChkAddr(16, fx_2, mc),
+			ltee(vec),
+			mem(41, 3, 0),
+			i64(248),
+			op(131),
+			i64(104),
+			op(82),
+			trapIf("rt_err_not_vec", mc),
+			lget(vec),
+			mem(41, 3, 8),
+			ltee(alGet(fx_2, "tb")),
+			i64(1030),
+			op(86),
+			trapIf("rt_prim_oob", mc),
+			lget(alGet(fx_2, "tb")),
+			op(167),
+			lset(argc),
+			lget(vec),
+			op(173),
+			i64(4080),
+			op(125),
+			lget(alGet(fx_2, "tb")),
+			i64(3),
+			op(134),
+			op(124),
+			gget(xaBeWasmGMemlim()),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			xaBeWasmPro(fx_2, mc),
+			lget(alGet(fx_2, "tsb")),
+			lget(vec),
+			i32(16),
+			op(106),
+			lget(argc),
+			i32(3),
+			op(116),
+			mcopy(),
+			lget(0),
+			lget(alGet(fx_2, "tsb")),
+			lget(argc),
+			xaBeWasmLoadCloIndex(0, fx_2, mc),
+			icall(xaBeWasmCloType()),
+			xaBeWasmEpi(fx_2),
+		),
 	}
+}
+
+// Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
+func xaBeWasmWasiFdIo(scr any, wasiFn any, mc any, pre any) any {
+	return []any{
+		[]any{127},
+		xaBeWasmAsm(
+			pre,
+			i32((scr + 16)),
+			lget(1),
+			op(167),
+			mem(54, 2, 0),
+			i32((scr + 20)),
+			lget(2),
+			op(167),
+			mem(54, 2, 0),
+			lget(0),
+			op(167),
+			i32((scr + 16)),
+			i32(1),
+			i32((scr + 32)),
+			callFn(wasiFn, mc),
+			ltee(3),
+			if_(126),
+			i64(0),
+			lget(3),
+			op(173),
+			op(125),
+			else_(),
+			i32((scr + 32)),
+			mem(53, 2, 0),
+			end(),
+		),
+	}
+}
+
+// Refresh the checked-access memory limit global from the current page count (top of stack: i64 pages).
+func xaBeWasmSyncMemlim(acc any) any {
+	return xaBeWasmAsm(acc, i64(16), op(134), i64(4096), op(125), gset(xaBeWasmGMemlim()))
 }
 
 // Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev).
 func xaBeWasmStubBody(nm any, mc any) any {
 	wasi := alGet(mc, "wasi")
 	scr := xaBeWasmScratch()
-	if alEqual(nm, "rt_gc_entry") {
-		return []any{nil, xaObjWasmCall(xaBeWasmFidx("rt_gc_run", mc), nil)}
-	} else if alEqual(nm, "rt_call_clo") {
-		return []any{
-			[]any{126},
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmLocalGet(0, __th_1)
-				__th_3 := xaObjWasmI64Const(7, __th_2)
-				__th_4 := xaObjWasmOp(131, __th_3)
-				__th_5 := xaObjWasmI64Const(4, __th_4)
-				__th_6 := xaObjWasmOp(82, __th_5)
-				__th_7 := xaObjWasmIf(64, __th_6)
-				__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_err_notfn", mc), __th_7)
-				__th_9 := xaObjWasmUnreachable(__th_8)
-				__th_10 := xaObjWasmEnd(__th_9)
-				__th_11 := xaObjWasmLocalGet(0, __th_10)
-				__th_12 := xaObjWasmLocalGet(2, __th_11)
-				__th_13 := xaObjWasmOp(167, __th_12)
-				__th_14 := xaObjWasmLocalGet(1, __th_13)
-				__th_15 := xaObjWasmOp(167, __th_14)
-				__th_16 := xaBeWasmLoadCloIndex(0, alPut(map[any]any{}, "ta", 3), mc, __th_15)
-				return xaObjWasmReturnCallIndirect(xaBeWasmCloType(), __th_16)
-			}(),
-		}
-	} else if alEqual(nm, "rt_call_clo_vec") {
-		return xaBeWasmCallVectorBody(mc)
-	} else if (alEqual(nm, "rt_sha256_blocks_shani") ||
-		alEqual(nm, "rt_sb_longjmp") ||
-		alEqual(nm, "rt_jit_invoke_tramp") ||
-		alEqual(nm, "rt_lib_run_init_on_tc")) {
-		return []any{nil, xaObjWasmUnreachable(nil)}
-	} else if alEqual(nm, "rt_clone_thread") {
-		return []any{nil, xaObjWasmI64Const(-38, nil)}
-	} else if alEqual(nm, "rt_wasm_memory_size") {
-		return []any{
-			[]any{126},
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmMemorySize(__th_1)
-				__th_3 := xaObjWasmOp(173, __th_2)
-				__th_4 := xaObjWasmLocalTee(0, __th_3)
-				__th_5 := xaObjWasmI64Const(16, __th_4)
-				__th_6 := xaObjWasmOp(134, __th_5)
-				__th_7 := xaObjWasmI64Const(4096, __th_6)
-				__th_8 := xaObjWasmOp(125, __th_7)
-				__th_9 := xaObjWasmGlobalSet(xaBeWasmGMemlim(), __th_8)
-				return xaObjWasmLocalGet(0, __th_9)
-			}(),
-		}
-	} else if alEqual(nm, "rt_wasm_memory_grow") {
-		return []any{
-			[]any{127},
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmLocalGet(0, __th_1)
-				__th_3 := xaObjWasmOp(167, __th_2)
-				__th_4 := xaObjWasmMemoryGrow(__th_3)
-				__th_5 := xaObjWasmLocalTee(1, __th_4)
-				__th_6 := xaObjWasmI32Const(-1, __th_5)
-				__th_7 := xaObjWasmOp(71, __th_6)
-				__th_8 := xaObjWasmIf(64, __th_7)
-				__th_9 := xaObjWasmMemorySize(__th_8)
-				__th_10 := xaObjWasmOp(173, __th_9)
-				__th_11 := xaObjWasmI64Const(16, __th_10)
-				__th_12 := xaObjWasmOp(134, __th_11)
-				__th_13 := xaObjWasmI64Const(4096, __th_12)
-				__th_14 := xaObjWasmOp(125, __th_13)
-				__th_15 := xaObjWasmGlobalSet(xaBeWasmGMemlim(), __th_14)
-				__th_16 := xaObjWasmEnd(__th_15)
-				__th_17 := xaObjWasmLocalGet(1, __th_16)
-				return xaObjWasmOp(172, __th_17)
-			}(),
-		}
-	} else if alEqual(nm, "rt_wasm_host_write") {
-		pre := func() any {
-			__th_1 := nil
-			__th_2 := xaObjWasmLocalGet(0, __th_1)
-			__th_3 := xaObjWasmI64Const(2, __th_2)
-			__th_4 := xaObjWasmOp(81, __th_3)
-			__th_5 := xaObjWasmIf(64, __th_4)
-			__th_6 := xaBeWasmLasterrAppend(1, 2, 3, __th_5)
-			return xaObjWasmEnd(__th_6)
-		}()
-		if alTruthy(wasi) {
-			return []any{
+	return xaBeWasmStrCase(
+		nm,
+		"rt_gc_entry"([]any{nil, xaObjWasmCall(xaBeWasmFidx("rt_gc_run", mc), nil)}),
+		"rt_call_clo"(
+			[]any{
+				[]any{126},
+				xaBeWasmAsm(
+					nil,
+					lget(0),
+					i64(7),
+					op(131),
+					i64(4),
+					op(82),
+					trapIf("rt_err_notfn", mc),
+					lget(0),
+					lget(2),
+					op(167),
+					lget(1),
+					op(167),
+					xaBeWasmLoadCloIndex(0, alPut(map[any]any{}, "ta", 3), mc),
+					ricall(xaBeWasmCloType()),
+				),
+			},
+		),
+		"rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)),
+		("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([]any{nil, xaObjWasmUnreachable(nil)}),
+		"rt_clone_thread"([]any{nil, xaObjWasmI64Const(-38, nil)}),
+		"rt_wasm_memory_size"([]any{[]any{126}, xaBeWasmAsm(nil, msize(), op(173), ltee(0), xaBeWasmSyncMemlim(), lget(0))}),
+		"rt_wasm_memory_grow"(
+			[]any{
 				[]any{127},
-				func() any {
-					__th_1 := pre
-					__th_2 := xaObjWasmI32Const((scr + 16), __th_1)
-					__th_3 := xaObjWasmLocalGet(1, __th_2)
-					__th_4 := xaObjWasmOp(167, __th_3)
-					__th_5 := xaObjWasmMem(54, 2, 0, __th_4)
-					__th_6 := xaObjWasmI32Const((scr + 20), __th_5)
-					__th_7 := xaObjWasmLocalGet(2, __th_6)
-					__th_8 := xaObjWasmOp(167, __th_7)
-					__th_9 := xaObjWasmMem(54, 2, 0, __th_8)
-					__th_10 := xaObjWasmLocalGet(0, __th_9)
-					__th_11 := xaObjWasmOp(167, __th_10)
-					__th_12 := xaObjWasmI32Const((scr + 16), __th_11)
-					__th_13 := xaObjWasmI32Const(1, __th_12)
-					__th_14 := xaObjWasmI32Const((scr + 32), __th_13)
-					__th_15 := xaObjWasmCall(xaBeWasmFidx("wasi_fd_write", mc), __th_14)
-					__th_16 := xaObjWasmLocalTee(3, __th_15)
-					__th_17 := xaObjWasmIf(126, __th_16)
-					__th_18 := xaObjWasmI64Const(0, __th_17)
-					__th_19 := xaObjWasmLocalGet(3, __th_18)
-					__th_20 := xaObjWasmOp(173, __th_19)
-					__th_21 := xaObjWasmOp(125, __th_20)
-					__th_22 := xaObjWasmElse(__th_21)
-					__th_23 := xaObjWasmI32Const((scr + 32), __th_22)
-					__th_24 := xaObjWasmMem(53, 2, 0, __th_23)
-					return xaObjWasmEnd(__th_24)
-				}(),
-			}
-		} else {
-			return []any{
-				[]any{127},
-				func() any {
-					__th_1 := pre
-					__th_2 := xaObjWasmLocalGet(0, __th_1)
-					__th_3 := xaObjWasmI64Const(1, __th_2)
-					__th_4 := xaObjWasmOp(81, __th_3)
-					__th_5 := xaObjWasmLocalGet(0, __th_4)
-					__th_6 := xaObjWasmI64Const(2, __th_5)
-					__th_7 := xaObjWasmOp(81, __th_6)
-					__th_8 := xaObjWasmOp(114, __th_7)
-					__th_9 := xaObjWasmOp(69, __th_8)
-					__th_10 := xaObjWasmIf(64, __th_9)
-					__th_11 := xaObjWasmI64Const(-9, __th_10)
-					__th_12 := xaObjWasmReturn(__th_11)
-					__th_13 := xaObjWasmEnd(__th_12)
-					__th_14 := xaObjWasmI32Const(xaBeWasmOutbufCap(), __th_13)
-					__th_15 := xaObjWasmI32Const(scr, __th_14)
-					__th_16 := xaObjWasmMem(40, 2, 0, __th_15)
-					__th_17 := xaObjWasmOp(107, __th_16)
-					__th_18 := xaObjWasmLocalGet(2, __th_17)
-					__th_19 := xaObjWasmOp(167, __th_18)
-					__th_20 := xaObjWasmLocalTee(3, __th_19)
-					__th_21 := xaObjWasmI32Const(xaBeWasmOutbufCap(), __th_20)
-					__th_22 := xaObjWasmI32Const(scr, __th_21)
-					__th_23 := xaObjWasmMem(40, 2, 0, __th_22)
-					__th_24 := xaObjWasmOp(107, __th_23)
-					__th_25 := xaObjWasmLocalGet(3, __th_24)
-					__th_26 := xaObjWasmOp(73, __th_25)
-					__th_27 := xaObjWasmSelect(__th_26)
-					__th_28 := xaObjWasmLocalSet(3, __th_27)
-					__th_29 := xaObjWasmI32Const(xaBeWasmOutbuf(), __th_28)
-					__th_30 := xaObjWasmI32Const(scr, __th_29)
-					__th_31 := xaObjWasmMem(40, 2, 0, __th_30)
-					__th_32 := xaObjWasmOp(106, __th_31)
-					__th_33 := xaObjWasmLocalGet(1, __th_32)
-					__th_34 := xaObjWasmOp(167, __th_33)
-					__th_35 := xaObjWasmLocalGet(3, __th_34)
-					__th_36 := xaObjWasmMemoryCopy(__th_35)
-					__th_37 := xaObjWasmI32Const(scr, __th_36)
-					__th_38 := xaObjWasmI32Const(scr, __th_37)
-					__th_39 := xaObjWasmMem(40, 2, 0, __th_38)
-					__th_40 := xaObjWasmLocalGet(3, __th_39)
-					__th_41 := xaObjWasmOp(106, __th_40)
-					__th_42 := xaObjWasmMem(54, 2, 0, __th_41)
-					return xaObjWasmLocalGet(2, __th_42)
-				}(),
-			}
-		}
-	} else if alEqual(nm, "rt_wasm_host_read") {
-		if alTruthy(wasi) {
-			return []any{
-				[]any{127},
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmI32Const((scr + 16), __th_1)
-					__th_3 := xaObjWasmLocalGet(1, __th_2)
-					__th_4 := xaObjWasmOp(167, __th_3)
-					__th_5 := xaObjWasmMem(54, 2, 0, __th_4)
-					__th_6 := xaObjWasmI32Const((scr + 20), __th_5)
-					__th_7 := xaObjWasmLocalGet(2, __th_6)
-					__th_8 := xaObjWasmOp(167, __th_7)
-					__th_9 := xaObjWasmMem(54, 2, 0, __th_8)
-					__th_10 := xaObjWasmLocalGet(0, __th_9)
-					__th_11 := xaObjWasmOp(167, __th_10)
-					__th_12 := xaObjWasmI32Const((scr + 16), __th_11)
-					__th_13 := xaObjWasmI32Const(1, __th_12)
-					__th_14 := xaObjWasmI32Const((scr + 32), __th_13)
-					__th_15 := xaObjWasmCall(xaBeWasmFidx("wasi_fd_read", mc), __th_14)
-					__th_16 := xaObjWasmLocalTee(3, __th_15)
-					__th_17 := xaObjWasmIf(126, __th_16)
-					__th_18 := xaObjWasmI64Const(0, __th_17)
-					__th_19 := xaObjWasmLocalGet(3, __th_18)
-					__th_20 := xaObjWasmOp(173, __th_19)
-					__th_21 := xaObjWasmOp(125, __th_20)
-					__th_22 := xaObjWasmElse(__th_21)
-					__th_23 := xaObjWasmI32Const((scr + 32), __th_22)
-					__th_24 := xaObjWasmMem(53, 2, 0, __th_23)
-					return xaObjWasmEnd(__th_24)
-				}(),
-			}
-		} else {
-			return []any{nil, xaObjWasmI64Const(0, nil)}
-		}
-	} else if alEqual(nm, "rt_wasm_host_exit") {
-		if (alTruthy(wasi) && (!(alTruthy(alGet(mc, "lib-p"))))) {
-			return []any{
-				nil,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmLocalGet(0, __th_1)
-					__th_3 := xaObjWasmOp(167, __th_2)
-					__th_4 := xaObjWasmCall(xaBeWasmFidx("wasi_proc_exit", mc), __th_3)
-					return xaObjWasmUnreachable(__th_4)
-				}(),
-			}
-		} else {
-			return []any{
-				nil,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmI32Const((scr + 8), __th_1)
-					__th_3 := xaObjWasmLocalGet(0, __th_2)
-					__th_4 := xaObjWasmMem(55, 3, 0, __th_3)
-					return xaObjWasmThrow(xaBeWasmExitTag(), __th_4)
-				}(),
-			}
-		}
-	} else if alEqual(nm, "rt_wasm_clock_ns") {
-		if alTruthy(wasi) {
-			return []any{
-				nil,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmLocalGet(0, __th_1)
-					__th_3 := xaObjWasmI64Const(3, __th_2)
-					__th_4 := xaObjWasmOp(86, __th_3)
-					__th_5 := xaObjWasmIf(127, __th_4)
-					__th_6 := xaObjWasmI32Const(1, __th_5)
-					__th_7 := xaObjWasmElse(__th_6)
-					__th_8 := xaObjWasmLocalGet(0, __th_7)
-					__th_9 := xaObjWasmOp(167, __th_8)
-					__th_10 := xaObjWasmEnd(__th_9)
-					__th_11 := xaObjWasmI64Const(1, __th_10)
-					__th_12 := xaObjWasmI32Const((scr + 48), __th_11)
-					__th_13 := xaObjWasmCall(xaBeWasmFidx("wasi_clock_time_get", mc), __th_12)
-					__th_14 := xaObjWasmIf(126, __th_13)
-					__th_15 := xaObjWasmI64Const(-5, __th_14)
-					__th_16 := xaObjWasmElse(__th_15)
-					__th_17 := xaObjWasmI32Const((scr + 48), __th_16)
-					__th_18 := xaObjWasmMem(41, 3, 0, __th_17)
-					return xaObjWasmEnd(__th_18)
-				}(),
-			}
-		} else {
-			return []any{
-				nil,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmI32Const((scr + 48), __th_1)
-					__th_3 := xaObjWasmI32Const((scr + 48), __th_2)
-					__th_4 := xaObjWasmMem(41, 3, 0, __th_3)
-					__th_5 := xaObjWasmI64Const(1000, __th_4)
-					__th_6 := xaObjWasmOp(124, __th_5)
-					__th_7 := xaObjWasmMem(55, 3, 0, __th_6)
-					__th_8 := xaObjWasmI32Const((scr + 48), __th_7)
-					return xaObjWasmMem(41, 3, 0, __th_8)
-				}(),
-			}
-		}
-	} else if alEqual(nm, "rt_wasm_oob_trap") {
-		return []any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_oob", alLen(xaBeWasmMsgOob()), mc)}
-	} else if alEqual(nm, "rt_wasm_stack_trap") {
-		return []any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_stk", alLen(xaBeWasmMsgStk()), mc)}
-	} else if alEqual(nm, "rt_wasm_reset_state") {
-		return []any{[]any{127}, xaBeWasmResetStateBody(mc)}
-	} else if alEqual(nm, "rt_wasm_restore_state") {
-		return []any{nil, xaBeWasmRestoreStateBody(mc)}
-	} else if alEqual(nm, "rt_wasm_host_return") {
-		return []any{[]any{127}, xaBeWasmHostReturnBody(mc)}
-	} else {
-		panic(alCat("xa-be-wasm: no stub body for ", nm))
-	}
+				xaBeWasmAsm(
+					nil,
+					lget(0),
+					op(167),
+					mgrow(),
+					ltee(1),
+					i32(-1),
+					op(71),
+					if_(64),
+					msize(),
+					op(173),
+					xaBeWasmSyncMemlim(),
+					end(),
+					lget(1),
+					op(172),
+				),
+			},
+		),
+		"rt_wasm_host_write"(
+			func() any {
+				pre := xaBeWasmAsm(nil, lget(0), i64(2), op(81), if_(64), xaBeWasmLasterrAppend(1, 2, 3), end())
+				if alTruthy(wasi) {
+					return xaBeWasmWasiFdIo(scr, "wasi_fd_write", mc, pre)
+				} else {
+					return []any{
+						[]any{127},
+						xaBeWasmAsm(
+							pre,
+							lget(0),
+							i64(1),
+							op(81),
+							lget(0),
+							i64(2),
+							op(81),
+							op(114),
+							op(69),
+							if_(64),
+							i64(-9),
+							ret(),
+							end(),
+							xaBeWasmBufAppend(xaBeWasmOutbuf(), xaBeWasmOutbufCap(), scr, 1, 2, 3, nil),
+							lget(2),
+						),
+					}
+				}
+			}(),
+		),
+		"rt_wasm_host_read"(func() any { if alTruthy(wasi) { return xaBeWasmWasiFdIo(scr, "wasi_fd_read", mc, nil) }; return []any{nil, xaObjWasmI64Const(0, nil)} }()),
+		"rt_wasm_host_exit"(func() any { if (alTruthy(wasi) && (!(alTruthy(alGet(mc, "lib-p"))))) { return []any{nil, xaBeWasmAsm(nil, lget(0), op(167), callFn("wasi_proc_exit", mc), unreach())} }; return []any{nil, xaBeWasmAsm(nil, i32((scr + 8)), lget(0), mem(55, 3, 0), throw(xaBeWasmExitTag()))} }()),
+		"rt_wasm_clock_ns"(
+			func() any {
+				if alTruthy(wasi) {
+					return []any{
+						nil,
+						xaBeWasmAsm(
+							nil,
+							lget(0),
+							i64(3),
+							op(86),
+							if_(127),
+							i32(1),
+							else_(),
+							lget(0),
+							op(167),
+							end(),
+							i64(1),
+							i32((scr + 48)),
+							callFn("wasi_clock_time_get", mc),
+							if_(126),
+							i64(-5),
+							else_(),
+							i32((scr + 48)),
+							mem(41, 3, 0),
+							end(),
+						),
+					}
+				} else {
+					return []any{
+						nil,
+						xaBeWasmAsm(
+							nil,
+							i32((scr + 48)),
+							i32((scr + 48)),
+							mem(41, 3, 0),
+							i64(1000),
+							op(124),
+							mem(55, 3, 0),
+							i32((scr + 48)),
+							mem(41, 3, 0),
+						),
+					}
+				}
+			}(),
+		),
+		"rt_wasm_oob_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_oob", alLen(xaBeWasmMsgOob()), mc)}),
+		"rt_wasm_stack_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_stk", alLen(xaBeWasmMsgStk()), mc)}),
+		"rt_wasm_reset_state"([]any{[]any{127}, xaBeWasmResetStateBody(mc)}),
+		"rt_wasm_restore_state"([]any{nil, xaBeWasmRestoreStateBody(mc)}),
+		"rt_wasm_host_return"([]any{[]any{127}, xaBeWasmHostReturnBody(mc)}),
+		else_(func() any { panic(alCat("xa-be-wasm: no stub body for ", nm)) }()),
+	)
 }
 
 // Report a fatal runtime error from the static message at data label lbl (n bytes) without touching the shadow stack:
@@ -5594,16 +5522,38 @@ func xaBeWasmSetCstrTop(tgt any, acc any) any {
 // Body of rt_wasm_restore_state(ssp fp ad fc cs ir): reinstate the activation state an export-c wrapper or the entry
 // point saved on entry, releasing the arenas and FFI buffers the activation left behind.
 func xaBeWasmRestoreStateBody(mc any) any {
-	__th_1 := nil
-	__th_2 := xaObjWasmLocalGet(0, __th_1)
-	__th_3 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_2)
-	__th_4 := xaObjWasmLocalGet(1, __th_3)
-	__th_5 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_4)
-	__th_6 := xaBeWasmUnwindArenaTo(xaObjWasmLocalGet(2, nil), mc, __th_5)
-	__th_7 := xaBeWasmUnwindFfiTo(xaObjWasmLocalGet(3, nil), mc, __th_6)
-	__th_8 := xaBeWasmSetCstrTop(xaObjWasmLocalGet(4, nil), __th_7)
-	__th_9 := xaObjWasmLocalGet(5, __th_8)
-	return xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_9)
+	return xaBeWasmAsm(
+		nil,
+		lget(0),
+		gset(xaBeWasmGSsp()),
+		lget(1),
+		gset(xaBeWasmGFp()),
+		xaBeWasmUnwindArenaTo(xaObjWasmLocalGet(2, nil), mc),
+		xaBeWasmUnwindFfiTo(xaObjWasmLocalGet(3, nil), mc),
+		xaBeWasmSetCstrTop(xaObjWasmLocalGet(4, nil)),
+		lget(5),
+		gset(xaBeWasmGImpRec()),
+	)
+}
+
+// Load the innermost host import record into local 0 and restore $ssp, $fp, arena depth, FFI cleanup head, and c-str top.
+func xaBeWasmRestoreImpRec(mc any, acc any) any {
+	rec := xaObjWasmLocalGet(0, nil)
+	return xaBeWasmAsm(
+		acc,
+		gget(xaBeWasmGImpRec()),
+		op(167),
+		lset(0),
+		lget(0),
+		op(173),
+		gset(xaBeWasmGSsp()),
+		lget(0),
+		mem(41, 3, 8),
+		gset(xaBeWasmGFp()),
+		xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc),
+		xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc),
+		xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec)),
+	)
 }
 
 // Body of rt_wasm_host_return: pop the host import record at $imp_rec once the import returned, restoring the caller's
@@ -5611,97 +5561,79 @@ func xaBeWasmRestoreStateBody(mc any) any {
 // (the import result stays on the caller's operand stack). $fp is back on the caller's live frame before the unwind
 // routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
 func xaBeWasmHostReturnBody(mc any) any {
-	rec := xaObjWasmLocalGet(0, nil)
-	__th_1 := nil
-	__th_2 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_1)
-	__th_3 := xaObjWasmOp(167, __th_2)
-	__th_4 := xaObjWasmLocalSet(0, __th_3)
-	__th_5 := xaObjWasmLocalGet(0, __th_4)
-	__th_6 := xaObjWasmOp(173, __th_5)
-	__th_7 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_6)
-	__th_8 := xaObjWasmLocalGet(0, __th_7)
-	__th_9 := xaObjWasmMem(41, 3, 8, __th_8)
-	__th_10 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_9)
-	__th_11 := xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc, __th_10)
-	__th_12 := xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc, __th_11)
-	__th_13 := xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec), __th_12)
-	__th_14 := xaObjWasmLocalGet(0, __th_13)
-	__th_15 := xaObjWasmMem(41, 3, 40, __th_14)
-	__th_16 := xaObjWasmOp(167, __th_15)
-	__th_17 := xaObjWasmGlobalSet(xaBeWasmGAct(), __th_16)
-	__th_18 := xaObjWasmLocalGet(0, __th_17)
-	__th_19 := xaObjWasmMem(41, 3, 0, __th_18)
-	__th_20 := xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_19)
-	__th_21 := xaObjWasmLocalGet(0, __th_20)
-	__th_22 := xaObjWasmOp(173, __th_21)
-	__th_23 := xaObjWasmI64Const(xaBeWasmHostRecSize(), __th_22)
-	__th_24 := xaObjWasmOp(124, __th_23)
-	return xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_24)
+	return xaBeWasmAsm(
+		nil,
+		xaBeWasmRestoreImpRec(mc),
+		lget(0),
+		mem(41, 3, 40),
+		op(167),
+		gset(xaBeWasmGAct()),
+		lget(0),
+		mem(41, 3, 0),
+		gset(xaBeWasmGImpRec()),
+		lget(0),
+		op(173),
+		i64(xaBeWasmHostRecSize()),
+		op(124),
+		gset(xaBeWasmGSsp()),
+	)
 }
 
 // Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 // previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
 // import record, whose caller may still be live. Clears the flag.
 func xaBeWasmResetStateBody(mc any) any {
-	rec := xaObjWasmLocalGet(0, nil)
 	zero := xaObjWasmI64Const(0, nil)
-	__th_1 := nil
-	__th_2 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_1)
-	__th_3 := xaObjWasmOp(80, __th_2)
-	__th_4 := xaObjWasmIf(64, __th_3)
-	__th_5 := xaObjWasmI64Const(xaBeWasmShadowHi(), __th_4)
-	__th_6 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_5)
-	__th_7 := xaObjWasmI64Const(0, __th_6)
-	__th_8 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_7)
-	__th_9 := xaBeWasmUnwindArenaTo(zero, mc, __th_8)
-	__th_10 := xaBeWasmUnwindFfiTo(zero, mc, __th_9)
-	__th_11 := xaBeWasmSetCstrTop(zero, __th_10)
-	__th_12 := xaObjWasmElse(__th_11)
-	__th_13 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_12)
-	__th_14 := xaObjWasmOp(167, __th_13)
-	__th_15 := xaObjWasmLocalSet(0, __th_14)
-	__th_16 := xaObjWasmLocalGet(0, __th_15)
-	__th_17 := xaObjWasmOp(173, __th_16)
-	__th_18 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_17)
-	__th_19 := xaObjWasmLocalGet(0, __th_18)
-	__th_20 := xaObjWasmMem(41, 3, 8, __th_19)
-	__th_21 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_20)
-	__th_22 := xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc, __th_21)
-	__th_23 := xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc, __th_22)
-	__th_24 := xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec), __th_23)
-	__th_25 := xaObjWasmEnd(__th_24)
-	__th_26 := xaObjWasmI32Const(0, __th_25)
-	return xaObjWasmGlobalSet(xaBeWasmGAct(), __th_26)
+	return xaBeWasmAsm(
+		nil,
+		gget(xaBeWasmGImpRec()),
+		op(80),
+		if_(64),
+		i64(xaBeWasmShadowHi()),
+		gset(xaBeWasmGSsp()),
+		i64(0),
+		gset(xaBeWasmGFp()),
+		xaBeWasmUnwindArenaTo(zero, mc),
+		xaBeWasmUnwindFfiTo(zero, mc),
+		xaBeWasmSetCstrTop(zero),
+		else_(),
+		xaBeWasmRestoreImpRec(mc),
+		end(),
+		i32(0),
+		gset(xaBeWasmGAct()),
+	)
 }
 
 // Root a variadic tail handoff before calling code that can allocate or enter another closure.
 func xaBeWasmThunkVar(info any, rvt any, mc any, acc any) any {
 	fx_2 := xaBeWasmGenFx(3, 1024)
-	__th_1 := acc
-	__th_2 := xaObjWasmLocalGet(1, __th_1)
-	__th_3 := xaBeWasmAddr32("rt_wasm_tail_argv", 0, __th_2)
-	__th_4 := xaObjWasmOp(70, __th_3)
-	__th_5 := xaObjWasmIf(func() any { if (rvt == nil) { return 64 }; return rvt }(), __th_4)
-	__th_6 := xaBeWasmPro(fx_2, mc, __th_5)
-	__th_7 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_6)
-	__th_8 := xaObjWasmLocalGet(1, __th_7)
-	__th_9 := xaObjWasmLocalGet(2, __th_8)
-	__th_10 := xaObjWasmI32Const(3, __th_9)
-	__th_11 := xaObjWasmOp(116, __th_10)
-	__th_12 := xaObjWasmMemoryCopy(__th_11)
-	__th_13 := xaObjWasmLocalGet(2, __th_12)
-	__th_14 := xaObjWasmOp(173, __th_13)
-	__th_15 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_14)
-	__th_16 := xaObjWasmOp(173, __th_15)
-	__th_17 := xaObjWasmCall(nth(0, info), __th_16)
-	__th_18 := xaBeWasmEpi(fx_2, __th_17)
-	__th_19 := xaObjWasmElse(__th_18)
-	__th_20 := xaObjWasmLocalGet(2, __th_19)
-	__th_21 := xaObjWasmOp(173, __th_20)
-	__th_22 := xaObjWasmLocalGet(1, __th_21)
-	__th_23 := xaObjWasmOp(173, __th_22)
-	__th_24 := xaObjWasmCall(nth(0, info), __th_23)
-	return xaObjWasmEnd(__th_24)
+	return xaBeWasmAsm(
+		acc,
+		lget(1),
+		xaBeWasmAddr32("rt_wasm_tail_argv", 0),
+		op(70),
+		if_(func() any { if (rvt == nil) { return 64 }; return rvt }()),
+		xaBeWasmPro(fx_2, mc),
+		lget(alGet(fx_2, "tsb")),
+		lget(1),
+		lget(2),
+		i32(3),
+		op(116),
+		mcopy(),
+		lget(2),
+		op(173),
+		lget(alGet(fx_2, "tsb")),
+		op(173),
+		call(nth(0, info)),
+		xaBeWasmEpi(fx_2),
+		else_(),
+		lget(2),
+		op(173),
+		lget(1),
+		op(173),
+		call(nth(0, info)),
+		end(),
+	)
 }
 
 // Build the closure-entry thunk (env i64, argv i32, argc i32) -> i64 for callable `nm`.
@@ -5711,29 +5643,24 @@ func xaBeWasmThunkBody(nm any, mc any) any {
 	n := xaListLen(ptys)
 	rvt := xaBeWasmInfoRvt(info)
 	if alTruthy(xaBeWasmVariadicP(nm, mc)) {
-		a := func() any {
-			__th_1 := nil
-			__th_2 := xaObjWasmLocalGet(0, __th_1)
-			__th_3 := xaObjWasmGlobalSet(xaBeWasmGClo(), __th_2)
-			return xaBeWasmThunkVar(info, rvt, mc, __th_3)
-		}()
+		a := xaBeWasmAsm(nil, lget(0), gset(xaBeWasmGClo()), xaBeWasmThunkVar(info, rvt, mc))
 		return xaBeWasmThunkRet(rvt, a)
 	} else {
-		a0 := func() any {
-			__th_1 := nil
-			__th_2 := xaObjWasmLocalGet(2, __th_1)
-			__th_3 := xaObjWasmI32Const(n, __th_2)
-			__th_4 := xaObjWasmOp(71, __th_3)
-			__th_5 := xaObjWasmIf(64, __th_4)
-			__th_6 := xaObjWasmLocalGet(0, __th_5)
-			__th_7 := xaObjWasmLocalGet(2, __th_6)
-			__th_8 := xaObjWasmOp(173, __th_7)
-			__th_9 := xaObjWasmCall(xaBeWasmFidx("rt_err_arity_clo", mc), __th_8)
-			__th_10 := xaObjWasmUnreachable(__th_9)
-			__th_11 := xaObjWasmEnd(__th_10)
-			__th_12 := xaObjWasmLocalGet(0, __th_11)
-			return xaObjWasmGlobalSet(xaBeWasmGClo(), __th_12)
-		}()
+		a0 := xaBeWasmAsm(
+			nil,
+			lget(2),
+			i32(n),
+			op(71),
+			if_(64),
+			lget(0),
+			lget(2),
+			op(173),
+			callFn("rt_err_arity_clo", mc),
+			unreach(),
+			end(),
+			lget(0),
+			gset(xaBeWasmGClo()),
+		)
 		a1 := xaBeWasmThunkArgs(ptys, 0, a0)
 		if ((!(rvt == nil)) && (rvt == 126)) {
 			return xaObjWasmReturnCall(nth(0, info), a1)
@@ -6490,72 +6417,74 @@ func xaBeWasmGenInitProgram(topFn any, mc0 any) any {
 // recorded in mc, program init).
 func xaBeWasmGenRtInit(mc any) any {
 	tc := xaBeWasmTcBase()
-	a := func() any {
-		__th_1 := nil
-		__th_2 := xaObjWasmGlobalGet(xaBeWasmGInited(), __th_1)
-		__th_3 := xaObjWasmI32Const(2, __th_2)
-		__th_4 := xaObjWasmOp(70, __th_3)
-		__th_5 := xaObjWasmIf(64, __th_4)
-		__th_6 := xaObjWasmReturn(__th_5)
-		__th_7 := xaObjWasmEnd(__th_6)
-		__th_8 := xaObjWasmGlobalGet(xaBeWasmGInited(), __th_7)
-		__th_9 := xaObjWasmIf(64, __th_8)
-		__th_10 := xaObjWasmThrow(xaBeWasmExitTag(), __th_9)
-		__th_11 := xaObjWasmEnd(__th_10)
-		__th_12 := xaObjWasmI32Const(1, __th_11)
-		__th_13 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_12)
-		__th_14 := xaObjWasmTry(64, __th_13)
-		__th_15 := xaObjWasmI32Const(tc, __th_14)
-		__th_16 := xaObjWasmI64Const(tc, __th_15)
-		__th_17 := xaObjWasmMem(55, 3, 0, __th_16)
-		__th_18 := xaObjWasmI32Const((tc + 504), __th_17)
-		__th_19 := xaObjWasmI64Const(266240, __th_18)
-		__th_20 := xaObjWasmMem(55, 3, 0, __th_19)
-		__th_21 := xaBeWasmAddr32("rt_wasm_mm_brk", 0, __th_20)
-		__th_22 := xaBeWasmAddr64("rt_wasm_mmap_base", 0, __th_21)
-		__th_23 := xaObjWasmMem(55, 3, 0, __th_22)
-		__th_24 := xaBeWasmAddr32("rt_wasm_ffi_extent", 0, __th_23)
-		__th_25 := xaBeWasmAddr64("rt_wasm_ffi_base", 0, __th_24)
-		__th_26 := xaObjWasmMem(55, 3, 0, __th_25)
-		__th_27 := xaBeWasmAddr32("rt_wasm_ffi_base", 0, __th_26)
-		__th_28 := xaBeWasmAddr64("rt_wasm_ffi_limit", 0, __th_27)
-		__th_29 := xaObjWasmMem(55, 3, 8, __th_28)
-		__th_30 := xaBeWasmAddr32("rt_wasm_ffi_free_head", 0, __th_29)
-		__th_31 := xaBeWasmAddr64("rt_wasm_ffi_base", 16, __th_30)
-		__th_32 := xaObjWasmMem(55, 3, 0, __th_31)
-		__th_33 := xaBeWasmAddr32("rt_wasm_ffi_base", 16, __th_32)
-		__th_34 := xaObjWasmI64Const((xaBeWasmFfiSize() - 16), __th_33)
-		__th_35 := xaObjWasmMem(55, 3, 8, __th_34)
-		__th_36 := xaObjWasmI64Const(xaBeWasmShadowHi(), __th_35)
-		__th_37 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_36)
-		__th_38 := xaObjWasmI64Const(0, __th_37)
-		__th_39 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_38)
-		__th_40 := xaObjWasmI64Const(0, __th_39)
-		__th_41 := xaObjWasmI64Const(0, __th_40)
-		__th_42 := xaObjWasmI64Const(xaBeWasmMg(mc, "nursery"), __th_41)
-		__th_43 := xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_42)
-		__th_44 := xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_43)
-		__th_45 := xaObjWasmI32Const(2, __th_44)
-		__th_46 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_45)
-		__th_47 := xaObjWasmCatchAll(__th_46)
-		__th_48 := xaObjWasmI32Const(-1, __th_47)
-		__th_49 := xaObjWasmGlobalSet(xaBeWasmGInited(), __th_48)
-		__th_50 := xaObjWasmRethrow(0, __th_49)
-		return xaObjWasmEnd(__th_50)
-	}()
+	a := xaBeWasmAsm(
+		nil,
+		gget(xaBeWasmGInited()),
+		i32(2),
+		op(70),
+		if_(64),
+		ret(),
+		end(),
+		gget(xaBeWasmGInited()),
+		if_(64),
+		throw(xaBeWasmExitTag()),
+		end(),
+		i32(1),
+		gset(xaBeWasmGInited()),
+		try(64),
+		i32(tc),
+		i64(tc),
+		mem(55, 3, 0),
+		i32((tc + 504)),
+		i64(266240),
+		mem(55, 3, 0),
+		xaBeWasmAddr32("rt_wasm_mm_brk", 0),
+		xaBeWasmAddr64("rt_wasm_mmap_base", 0),
+		mem(55, 3, 0),
+		xaBeWasmAddr32("rt_wasm_ffi_extent", 0),
+		xaBeWasmAddr64("rt_wasm_ffi_base", 0),
+		mem(55, 3, 0),
+		xaBeWasmAddr32("rt_wasm_ffi_base", 0),
+		xaBeWasmAddr64("rt_wasm_ffi_limit", 0),
+		mem(55, 3, 8),
+		xaBeWasmAddr32("rt_wasm_ffi_free_head", 0),
+		xaBeWasmAddr64("rt_wasm_ffi_base", 16),
+		mem(55, 3, 0),
+		xaBeWasmAddr32("rt_wasm_ffi_base", 16),
+		i64((xaBeWasmFfiSize() - 16)),
+		mem(55, 3, 8),
+		i64(xaBeWasmShadowHi()),
+		gset(xaBeWasmGSsp()),
+		i64(0),
+		gset(xaBeWasmGFp()),
+		i64(0),
+		i64(0),
+		i64(xaBeWasmMg(mc, "nursery")),
+		callFn("rt_init_main_tc", mc),
+		callFn("xa_init_program", mc),
+		i32(2),
+		gset(xaBeWasmGInited()),
+		catchAll(),
+		i32(-1),
+		gset(xaBeWasmGInited()),
+		rethrow(0),
+		end(),
+	)
 	return []any{"__wasm_rt_init", nil, nil, nil, a}
 }
 
 // Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
 // rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 func xaBeWasmEnter(mc any, acc any) any {
-	__th_1 := acc
-	__th_2 := xaObjWasmGlobalGet(xaBeWasmGAct(), __th_1)
-	__th_3 := xaObjWasmIf(64, __th_2)
-	__th_4 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_reset_state", mc), __th_3)
-	__th_5 := xaObjWasmEnd(__th_4)
-	__th_6 := xaObjWasmI32Const(1, __th_5)
-	return xaObjWasmGlobalSet(xaBeWasmGAct(), __th_6)
+	return xaBeWasmAsm(
+		acc,
+		gget(xaBeWasmGAct()),
+		if_(64),
+		callFn("rt_wasm_reset_state", mc),
+		end(),
+		i32(1),
+		gset(xaBeWasmGAct()),
+	)
 }
 
 // Leave wasm for the host: clear the in-wasm flag.
@@ -6566,34 +6495,38 @@ func xaBeWasmLeave(acc any) any {
 // Save the activation state into six i64 locals from sv: $ssp, $fp, the with-arena depth, the FFI cleanup list head,
 // the c-str scratch top and the host import record ($imp_rec).
 func xaBeWasmSaveState(sv any, acc any) any {
-	__th_1 := acc
-	__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
-	__th_3 := xaObjWasmLocalSet(sv, __th_2)
-	__th_4 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_3)
-	__th_5 := xaObjWasmLocalSet(alWrap((sv + 1)), __th_4)
-	__th_6 := xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_5)
-	__th_7 := xaObjWasmMem(41, 3, 0, __th_6)
-	__th_8 := xaObjWasmLocalSet(alWrap((sv + 2)), __th_7)
-	__th_9 := xaObjWasmI32Const(xaBeWasmTcFfiTop(), __th_8)
-	__th_10 := xaObjWasmMem(41, 3, 0, __th_9)
-	__th_11 := xaObjWasmLocalSet(alWrap((sv + 3)), __th_10)
-	__th_12 := xaObjWasmI32Const(xaBeWasmTcCstrTop(), __th_11)
-	__th_13 := xaObjWasmMem(41, 3, 0, __th_12)
-	__th_14 := xaObjWasmLocalSet(alWrap((sv + 4)), __th_13)
-	__th_15 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_14)
-	return xaObjWasmLocalSet(alWrap((sv + 5)), __th_15)
+	return xaBeWasmAsm(
+		acc,
+		gget(xaBeWasmGSsp()),
+		lset(sv),
+		gget(xaBeWasmGFp()),
+		lset(alWrap((sv + 1))),
+		i32(xaBeWasmTcArenaDepth()),
+		mem(41, 3, 0),
+		lset(alWrap((sv + 2))),
+		i32(xaBeWasmTcFfiTop()),
+		mem(41, 3, 0),
+		lset(alWrap((sv + 3))),
+		i32(xaBeWasmTcCstrTop()),
+		mem(41, 3, 0),
+		lset(alWrap((sv + 4))),
+		gget(xaBeWasmGImpRec()),
+		lset(alWrap((sv + 5))),
+	)
 }
 
 // Restore the state xa-be-wasm-save-state stored at sv (stack-neutral, so a pending result stays on the stack).
 func xaBeWasmRestoreState(sv any, mc any, acc any) any {
-	__th_1 := acc
-	__th_2 := xaObjWasmLocalGet(sv, __th_1)
-	__th_3 := xaObjWasmLocalGet(alWrap((sv + 1)), __th_2)
-	__th_4 := xaObjWasmLocalGet(alWrap((sv + 2)), __th_3)
-	__th_5 := xaObjWasmLocalGet(alWrap((sv + 3)), __th_4)
-	__th_6 := xaObjWasmLocalGet(alWrap((sv + 4)), __th_5)
-	__th_7 := xaObjWasmLocalGet(alWrap((sv + 5)), __th_6)
-	return xaObjWasmCall(xaBeWasmFidx("rt_wasm_restore_state", mc), __th_7)
+	return xaBeWasmAsm(
+		acc,
+		lget(sv),
+		lget(alWrap((sv + 1))),
+		lget(alWrap((sv + 2))),
+		lget(alWrap((sv + 3))),
+		lget(alWrap((sv + 4))),
+		lget(alWrap((sv + 5))),
+		callFn("rt_wasm_restore_state", mc),
+	)
 }
 
 // Wasm valtypes of the six saved-state locals of an export-c wrapper or the entry point.
@@ -6619,50 +6552,32 @@ func xaBeWasmGenMain(entry any, mc any) any {
 			return xaBeWasmConv(xaBeWasmInfoRvt(einfo), 126, xaObjWasmCall(nth(0, einfo), nil))
 		}
 	}()
-	a0 := func() any {
-		__th_1 := nil
-		__th_2 := xaBeWasmEnter(mc, __th_1)
-		__th_3 := xaBeWasmSaveState(sv, __th_2)
-		__th_4 := xaObjWasmTry(127, __th_3)
-		__th_5 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_4)
-		__th_6 := xaBeWasmAccAppend(callEntry, __th_5)
-		__th_7 := xaObjWasmLocalTee(0, __th_6)
-		__th_8 := xaObjWasmI64Const(7, __th_7)
-		__th_9 := xaObjWasmOp(131, __th_8)
-		__th_10 := xaObjWasmOp(80, __th_9)
-		__th_11 := xaObjWasmIf(127, __th_10)
-		__th_12 := xaObjWasmLocalGet(0, __th_11)
-		__th_13 := xaObjWasmI64Const(3, __th_12)
-		__th_14 := xaObjWasmOp(135, __th_13)
-		__th_15 := xaObjWasmOp(167, __th_14)
-		__th_16 := xaObjWasmElse(__th_15)
-		__th_17 := xaObjWasmI32Const(0, __th_16)
-		__th_18 := xaObjWasmEnd(__th_17)
-		__th_19 := xaObjWasmCatch(xaBeWasmExitTag(), __th_18)
-		__th_20 := xaObjWasmI32Const((scr + 8), __th_19)
-		__th_21 := xaObjWasmMem(40, 2, 0, __th_20)
-		__th_22 := xaObjWasmCatchAll(__th_21)
-		__th_23 := xaBeWasmRestoreState(sv, mc, __th_22)
-		__th_24 := xaBeWasmLeave(__th_23)
-		__th_25 := xaObjWasmRethrow(0, __th_24)
-		__th_26 := xaObjWasmEnd(__th_25)
-		__th_27 := xaBeWasmRestoreState(sv, mc, __th_26)
-		return xaBeWasmLeave(__th_27)
-	}()
+	body := xaBeWasmAsm(
+		nil,
+		callFn("__wasm_rt_init", mc),
+		xaBeWasmAccAppend(callEntry),
+		ltee(0),
+		i64(7),
+		op(131),
+		op(80),
+		if_(127),
+		lget(0),
+		i64(3),
+		op(135),
+		op(167),
+		else_(),
+		i32(0),
+		end(),
+	)
+	dflt := xaBeWasmAsm(nil, i32((scr + 8)), mem(40, 2, 0))
+	a0 := xaBeWasmHelperGuard(sv, 127, body, dflt, mc)
 	if alTruthy(wasi) {
 		return []any{
 			"_start",
 			nil,
 			nil,
 			xaAppendFast([]any{126, 127}, xaBeWasmStateLocals()),
-			func() any {
-				__th_1 := a0
-				__th_2 := xaObjWasmLocalTee(1, __th_1)
-				__th_3 := xaObjWasmIf(64, __th_2)
-				__th_4 := xaObjWasmLocalGet(1, __th_3)
-				__th_5 := xaObjWasmCall(xaBeWasmFidx("wasi_proc_exit", mc), __th_4)
-				return xaObjWasmEnd(__th_5)
-			}(),
+			xaBeWasmAsm(a0, ltee(1), if_(64), lget(1), callFn("wasi_proc_exit", mc), end()),
 		}
 	} else {
 		return []any{"main", nil, []any{127}, alCons(126, xaBeWasmStateLocals()), a0}
@@ -6673,57 +6588,36 @@ func xaBeWasmGenMain(entry any, mc any) any {
 // its C ABI low byte (as the native movzbq / ldrb loads do), so dirty upper bits never read as true.
 func xaBeWasmFfiIn(ty any, mc any, acc any) any {
 	s := alStr(ty)
-	if (alEqual(s, "i64") || alEqual(s, "int")) {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_i64_to_val", mc), acc)
-	} else if alEqual(s, "u64") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_u64_to_val", mc), acc)
-	} else if alEqual(s, "i32") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_i64_to_val", mc), alCons(172, acc))
-	} else if (alEqual(s, "u32") || alEqual(s, "c-ptr")) {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_u64_to_val", mc), alCons(173, acc))
-	} else if alEqual(s, "bool") {
-		__th_1 := acc
-		__th_2 := xaObjWasmI32Const(255, __th_1)
-		__th_3 := alCons(113, __th_2)
-		__th_4 := alCons(173, __th_3)
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_bool_to_val", mc), __th_4)
-	} else if alEqual(s, "f64") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_box_f64", mc), acc)
-	} else if alEqual(s, "f32") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_box_f64", mc), alCons(187, acc))
-	} else if alEqual(s, "c-str") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_cstr_to_val", mc), alCons(173, acc))
-	} else {
-		panic(alCat("unsupported on wasm32: export-c parameter type ", s))
-	}
+	return xaBeWasmStrCase(
+		s,
+		"i64"("int")(xaObjWasmCall(xaBeWasmFidx("rt_ffi_i64_to_val", mc), acc)),
+		"u64"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_u64_to_val", mc), acc)),
+		"i32"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_i64_to_val", mc), alCons(172, acc))),
+		"u32"("c-ptr")(xaObjWasmCall(xaBeWasmFidx("rt_ffi_u64_to_val", mc), alCons(173, acc))),
+		"bool"(xaBeWasmAsm(acc, i32(255), cons(113), cons(173), callFn("rt_ffi_bool_to_val", mc))),
+		"f64"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_box_f64", mc), acc)),
+		"f32"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_box_f64", mc), alCons(187, acc))),
+		"c-str"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_cstr_to_val", mc), alCons(173, acc))),
+		else_(func() any { panic(alCat("unsupported on wasm32: export-c parameter type ", s)) }()),
+	)
 }
 
 // Convert the val on the stack to an FFI result of type ty (wasm valtype), or drop for void.
 func xaBeWasmFfiOut(ty any, mc any, acc any) any {
 	s := alStr(ty)
-	if (alEqual(s, "i64") || alEqual(s, "int")) {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i64", mc), acc)
-	} else if alEqual(s, "u64") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u64", mc), acc)
-	} else if alEqual(s, "i32") {
-		return alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i32", mc), acc))
-	} else if alEqual(s, "u32") {
-		return alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u32", mc), acc))
-	} else if alEqual(s, "c-ptr") {
-		return alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u32", mc), acc))
-	} else if alEqual(s, "bool") {
-		return alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_bool", mc), acc))
-	} else if alEqual(s, "f64") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_f64", mc), acc)
-	} else if alEqual(s, "f32") {
-		return xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_f32", mc), acc)
-	} else if alEqual(s, "void") {
-		return xaObjWasmDrop(acc)
-	} else if alEqual(s, "c-str") {
-		panic("unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)")
-	} else {
-		panic(alCat("unsupported on wasm32: export-c result type ", s))
-	}
+	return xaBeWasmStrCase(
+		s,
+		"i64"("int")(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i64", mc), acc)),
+		"u64"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u64", mc), acc)),
+		"i32"(alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_i32", mc), acc))),
+		"u32"("c-ptr")(alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_u32", mc), acc))),
+		"bool"(alCons(167, xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_bool", mc), acc))),
+		"f64"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_f64", mc), acc)),
+		"f32"(xaObjWasmCall(xaBeWasmFidx("rt_ffi_val_to_f32", mc), acc)),
+		"void"(xaObjWasmDrop(acc)),
+		"c-str"(func() any { panic("unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)") }()),
+		else_(func() any { panic(alCat("unsupported on wasm32: export-c result type ", s)) }()),
+	)
 }
 
 // Zero/sentinel value of an FFI result valtype for error returns.
@@ -6791,32 +6685,21 @@ func xaBeWasmGenExport(d any, mc any) any {
 			return xaBeWasmConv(xaBeWasmInfoRvt(info), 126, a)
 		}
 	}()
-	a0 := func() any {
-		__th_1 := nil
-		__th_2 := xaBeWasmEnter(mc, __th_1)
-		__th_3 := xaBeWasmSaveState(sv, __th_2)
-		__th_4 := xaObjWasmTry(bt, __th_3)
-		__th_5 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_4)
-		__th_6 := xaObjWasmI32Const((xaBeWasmScratch() + 24), __th_5)
-		__th_7 := xaObjWasmI32Const(0, __th_6)
-		__th_8 := xaObjWasmMem(54, 2, 0, __th_7)
-		__th_9 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_8)
-		__th_10 := xaObjWasmI32Const(0, __th_9)
-		__th_11 := xaObjWasmMem(58, 0, 0, __th_10)
-		__th_12 := xaBeWasmPro(fx_2, mc, __th_11)
-		__th_13 := xaBeWasmExpParams(ps, 0, fx_2, mc, __th_12)
-		__th_14 := xaBeWasmAccAppend(call, __th_13)
-		__th_15 := xaBeWasmFfiOut(ret, mc, __th_14)
-		__th_16 := xaObjWasmCatch(xaBeWasmExitTag(), __th_15)
-		__th_17 := xaBeWasmFfiZero(ret, __th_16)
-		__th_18 := xaObjWasmCatchAll(__th_17)
-		__th_19 := xaBeWasmRestoreState(sv, mc, __th_18)
-		__th_20 := xaBeWasmLeave(__th_19)
-		__th_21 := xaObjWasmRethrow(0, __th_20)
-		__th_22 := xaObjWasmEnd(__th_21)
-		__th_23 := xaBeWasmRestoreState(sv, mc, __th_22)
-		return xaBeWasmLeave(__th_23)
-	}()
+	body := xaBeWasmAsm(
+		nil,
+		callFn("__wasm_rt_init", mc),
+		i32((xaBeWasmScratch() + 24)),
+		i32(0),
+		mem(54, 2, 0),
+		i32(xaBeWasmLasterr()),
+		i32(0),
+		mem(58, 0, 0),
+		xaBeWasmPro(fx_2, mc),
+		xaBeWasmExpParams(ps, 0, fx_2, mc),
+		xaBeWasmAccAppend(call),
+		xaBeWasmFfiOut(ret, mc),
+	)
+	a0 := xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiZero(ret, nil), mc)
 	return []any{
 		csym,
 		pvts,
@@ -6839,20 +6722,22 @@ func xaBeWasmFfiPvts(ps any, acc any) any {
 // save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 // yield the reversed fragment dflt on the exit tag, and restore the state on every exit.
 func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
-	__th_1 := nil
-	__th_2 := xaBeWasmEnter(mc, __th_1)
-	__th_3 := xaBeWasmSaveState(sv, __th_2)
-	__th_4 := xaObjWasmTry(bt, __th_3)
-	__th_5 := xaBeWasmAccAppend(body, __th_4)
-	__th_6 := xaObjWasmCatch(xaBeWasmExitTag(), __th_5)
-	__th_7 := xaBeWasmAccAppend(dflt, __th_6)
-	__th_8 := xaObjWasmCatchAll(__th_7)
-	__th_9 := xaBeWasmRestoreState(sv, mc, __th_8)
-	__th_10 := xaBeWasmLeave(__th_9)
-	__th_11 := xaObjWasmRethrow(0, __th_10)
-	__th_12 := xaObjWasmEnd(__th_11)
-	__th_13 := xaBeWasmRestoreState(sv, mc, __th_12)
-	return xaBeWasmLeave(__th_13)
+	return xaBeWasmAsm(
+		nil,
+		xaBeWasmEnter(mc),
+		xaBeWasmSaveState(sv),
+		try(bt),
+		xaBeWasmAccAppend(body),
+		catch(xaBeWasmExitTag()),
+		xaBeWasmAccAppend(dflt),
+		catchAll(),
+		xaBeWasmRestoreState(sv, mc),
+		xaBeWasmLeave(),
+		rethrow(0),
+		end(),
+		xaBeWasmRestoreState(sv, mc),
+		xaBeWasmLeave(),
+	)
 }
 
 // Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code, and the
@@ -6870,14 +6755,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			xaBeWasmHelperGuard(
 				1,
 				127,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmCall(init, __th_1)
-					__th_3 := xaObjWasmLocalGet(0, __th_2)
-					__th_4 := xaObjWasmOp(173, __th_3)
-					__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_ffi_alloc", mc), __th_4)
-					return xaObjWasmOp(167, __th_5)
-				}(),
+				xaBeWasmAsm(nil, call(init), lget(0), op(173), callFn("rt_wasm_ffi_alloc", mc), op(167)),
 				xaObjWasmI32Const(0, nil),
 				mc,
 			),
@@ -6890,15 +6768,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			xaBeWasmHelperGuard(
 				2,
 				64,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmCall(init, __th_1)
-					__th_3 := xaObjWasmLocalGet(0, __th_2)
-					__th_4 := xaObjWasmOp(173, __th_3)
-					__th_5 := xaObjWasmLocalGet(1, __th_4)
-					__th_6 := xaObjWasmOp(173, __th_5)
-					return xaObjWasmCall(xaBeWasmFidx("rt_wasm_ffi_free", mc), __th_6)
-				}(),
+				xaBeWasmAsm(nil, call(init), lget(0), op(173), lget(1), op(173), callFn("rt_wasm_ffi_free", mc)),
 				nil,
 				mc,
 			),
@@ -6908,12 +6778,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			nil,
 			nil,
 			nil,
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmI64Const(0, __th_1)
-				__th_3 := xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_2)
-				return xaObjWasmCall(xaBeWasmFidx("rt_wasm_reset_state", mc), __th_3)
-			}(),
+			xaBeWasmAsm(nil, i64(0), gset(xaBeWasmGImpRec()), callFn("rt_wasm_reset_state", mc)),
 		},
 		[]any{alCat(pfx, "alien_abi_version"), nil, []any{127}, nil, xaObjWasmI32Const(1, nil)},
 		[]any{
@@ -6921,16 +6786,16 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			nil,
 			[]any{127},
 			nil,
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_1)
-				__th_3 := xaObjWasmMem(45, 0, 0, __th_2)
-				__th_4 := xaObjWasmIf(127, __th_3)
-				__th_5 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_4)
-				__th_6 := xaObjWasmElse(__th_5)
-				__th_7 := xaObjWasmI32Const(0, __th_6)
-				return xaObjWasmEnd(__th_7)
-			}(),
+			xaBeWasmAsm(
+				nil,
+				i32(xaBeWasmLasterr()),
+				mem(45, 0, 0),
+				if_(127),
+				i32(xaBeWasmLasterr()),
+				else_(),
+				i32(0),
+				end(),
+			),
 		},
 		[]any{
 			"alien_wasm_gc_stress",
@@ -6954,18 +6819,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			nil,
 			xaObjWasmMem(40, 2, 0, xaObjWasmI32Const(scr, nil)),
 		},
-		[]any{
-			"alien_out_reset",
-			nil,
-			nil,
-			nil,
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmI32Const(scr, __th_1)
-				__th_3 := xaObjWasmI32Const(0, __th_2)
-				return xaObjWasmMem(54, 2, 0, __th_3)
-			}(),
-		},
+		[]any{"alien_out_reset", nil, nil, nil, xaBeWasmAsm(nil, i32(scr), i32(0), mem(54, 2, 0))},
 		[]any{
 			"alien_exit_code",
 			nil,
@@ -6981,11 +6835,7 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			xaBeWasmHelperGuard(
 				0,
 				127,
-				func() any {
-					__th_1 := nil
-					__th_2 := xaObjWasmCall(init, __th_1)
-					return xaObjWasmI32Const(0, __th_2)
-				}(),
+				xaBeWasmAsm(nil, call(init), i32(0)),
 				xaObjWasmI32Const(-1, nil),
 				mc,
 			),
