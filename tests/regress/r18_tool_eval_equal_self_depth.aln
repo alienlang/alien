@@ -1,0 +1,96 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R18 evaluator parity with AOT rt_w1d_eq_rec: an operand compared with itself is equal iff it holds no NaN (no depth
+;; budget), and the 512 budget raises only for a structural step, so boundary leaves (including value-only NaN maps at
+;; depth 511) resolve exactly as compiled code.
+
+;; Unboxed all-f64 struct whose fields compare flat (no depth step) against raw structs and plain vectors.
+(struct R18F (x f64) (y f64))
+
+;; Unboxed all-i64 struct, identical instances of which are equal outright.
+(struct R18I (x i64) (y i64))
+
+;; Erases static types so every comparison below runs through the generic runtime equality.
+(def id (x) x)
+
+;; Produces a quiet NaN at runtime without a float literal NaN.
+(def mk-nan ()
+  (let ((inf (* 1e308 (id 10.0))))
+    (- inf inf)))
+
+;; Builds a left-nested car chain of depth n around acc.
+(def mk-car ((n i64) acc)
+  (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))
+
+;; Builds a nested 1-element vector chain of depth n around acc.
+(def mk-vec ((n i64) acc)
+  (if (= n 0) acc (mk-vec (- n 1) (vec acc))))
+
+;; Builds a nested 1-entry map chain of depth n around acc.
+(def mk-map ((n i64) acc)
+  (if (= n 0) acc (mk-map (- n 1) (put (map) 1 acc))))
+
+;; Reports the value of a thunk, or the symbol err when it raises.
+(def try1 (f) !try
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) (at r 1) 'err)))
+
+;; Compares two depth-512 vector wrappings of a and b, placing both leaves exactly at the depth budget.
+(def at512 (a b) !try
+  (try1 (lambda () (equal (mk-vec 512 a) (mk-vec 512 b)))))
+
+;; Compares two depth-511 vector wrappings of a and b, placing container children exactly at the depth budget.
+(def at511 (a b) !try
+  (try1 (lambda () (equal (mk-vec 511 a) (mk-vec 511 b)))))
+
+;; Compares two depth-510 vector wrappings of a and b, placing nested container grandchildren at the depth budget.
+(def at510 (a b) !try
+  (try1 (lambda () (equal (mk-vec 510 a) (mk-vec 510 b)))))
+
+;; Self-comparison results, boundary-leaf results, raw-struct boundary results, and NaN-map key/value boundary results.
+(def main () !try
+  (let* ((n (mk-nan))
+         (deep (mk-car 600 1))
+         (deepn (mk-car 600 n))
+         (dmap (mk-map 600 1))
+         (s (cat "a" (id "b")))
+         (fl (* 1.5 (id 2.0)))
+         (fv (f64-vec-from-list (list 1.0 2.0)))
+         (v (vec 1))
+         (m (put (map) 1 2))
+         (f1 (lambda () 1))
+         (f2 (lambda () 2))
+         (rf1 (make-r18f 1.0 2.0))
+         (rf2 (make-r18f 1.0 2.0))
+         (ri (make-r18i 4611686018427387904 2))
+         (nkm (put (map) n 1))
+         (vn (vec n)))
+    (list
+      (list (try1 (lambda () (equal deep deep)))
+            (try1 (lambda () (equal deepn deepn)))
+            (try1 (lambda () (equal (list deep) (list deep))))
+            (try1 (lambda () (equal dmap dmap)))
+            (try1 (lambda () (equal (vec deep 2) (vec deep 3)))))
+      (list (at512 s (cat "a" (id "b"))) (at512 s s) (at512 fl (* 1.5 (id 2.0))) (at512 fl fl)
+            (at512 100000000000000000000 (* 10 (id 10000000000000000000))) (at512 'a 'b) (at512 'a 'a)
+            (at512 f1 f2) (at512 f1 f1) (at512 v v) (at512 m m) (at512 fv fv) (at512 (vec) (vec))
+            (at512 1 2) (at512 (vec) "s") (at512 nil 'a) (at512 (vec) (map)))
+      (list (at511 rf1 rf2)
+            (at511 rf1 (vec 'zz 1.0 2.0))
+            (at511 rf1 (vec '__struct_r18f 1.0 2.0))
+            (at512 ri ri) (at512 rf1 rf1)
+            (equal (make-r18f n 2.0) (make-r18f n 2.0))
+            (equal ri (vec '__struct_r18i 4611686018427387904 2)))
+      (list (at511 (put (map) 1 n) (put (map) 1 n))
+            (at511 (put (map) 1 n) (put (map) 1 1.0))
+            (at511 (put (map) 1 n) (put (map) 1 1))
+            (equal (put (map) 1 n) (put (map) 1 n))
+            (equal (put (map) 1 n) (vec 1)))
+      (list (at511 (put (map) n 1) (put (map) n 1))
+            (at511 (put (map) (mk-nan) 1) (put (map) (mk-nan) 1))
+            (at510 (put (map) n 1) (put (map) n 1))
+            (at510 (put (map) (vec n) 1) (put (map) (vec n) 1))
+            (at510 (put (map) vn 1) (put (map) vn 1))
+            (at511 (put (map) n 1) (put (map) 1 1))
+            (at511 (put (map) n 1) (put (map) (vec n) 1))
+            (at511 (put (map) (vec n 1) 1) (put (map) (vec n 2) 1))
+            (at511 nkm nkm)))))

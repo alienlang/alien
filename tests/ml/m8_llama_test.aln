@@ -18,6 +18,7 @@
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.lora :as lora)
 (import exp.ml.hf_llama :as llama)
+(import exp.ml.infer_model :as mdl)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and tensor comparison helpers
@@ -161,6 +162,34 @@
 ;; ---------------------------------------------------------------------------
 ;; Test 1: Primitives (RMSNorm, RoPE with pos_offset, GQA repeat_kv, SwiGLU)
 ;; ---------------------------------------------------------------------------
+
+;; Verifies HF v5 default RoPE parameters preserve theta and unsupported or ambiguous forms fail closed.
+(def- test-hf-rope-parameters () -> bool !io
+  (let* ((base (cat "{\"model_type\":\"llama\",\"hidden_size\":8,\"num_attention_heads\":2,"
+                    "\"num_hidden_layers\":1,\"intermediate_size\":16,\"vocab_size\":32"))
+         (suffix ",\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":500000}}")
+         (nested (assert-ok "default nested RoPE" (mdl/infer-parse-hf-config (cat base suffix))))
+         (both (assert-ok "matching top-level and nested theta"
+                 (mdl/infer-parse-hf-config (cat base ",\"rope_theta\":500000.0" suffix))))
+         (scaled (mdl/infer-parse-hf-config
+                   (cat base ",\"rope_parameters\":{\"rope_theta\":500000,\"rope_type\":\"llama3\",\"factor\":8.0}}"))))
+    (assert-eq "HF v5 rejects scaled RoPE and preserves unscaled theta" (list 'err 500000.0 500000.0)
+      (list (car scaled) (mdl/infermodelconfig-rope-theta (cdr nested)) (mdl/infermodelconfig-rope-theta (cdr both))))
+    (assert-eq "two definitions of theta must agree" 'err
+      (car (mdl/infer-parse-hf-config (cat base ",\"rope_theta\":10000" suffix))))
+    (assert-eq "nested theta must be numeric" 'err
+      (car (mdl/infer-parse-hf-config (cat base ",\"rope_parameters\":{\"rope_theta\":\"500000\"}}"))))
+    (assert-eq "nested theta must be positive" 'err
+      (car (mdl/infer-parse-hf-config (cat base ",\"rope_parameters\":{\"rope_theta\":0}}"))))
+    (assert-eq "nested default RoPE cannot carry a scaling factor" 'err
+      (car (mdl/infer-parse-hf-config (cat base ",\"rope_parameters\":{\"rope_type\":\"default\",\"factor\":8.0}}"))))
+    (assert-eq "malformed RoPE parameters fail closed" 'err
+      (car (mdl/infer-parse-hf-config (cat base ",\"rope_parameters\":3}"))))
+    (assert-eq "null RoPE parameters leave legacy theta in effect" 500000.0
+      (mdl/infermodelconfig-rope-theta (cdr (assert-ok "null RoPE parameters"
+        (mdl/infer-parse-hf-config (cat base ",\"rope_theta\":500000,\"rope_parameters\":null}"))))))
+    (print "  [PASS] HF v5 default RoPE preserves theta; scaled, malformed and conflicting values are rejected")
+    t))
 
 ;; Verifies t-rope-offset matches sliced full t-rope and rejects negative offsets.
 (def test-rope-offset () -> bool (!io !try)
@@ -733,6 +762,14 @@
     (assert-eq "wrong GQA bias shape rejected" 'err (car (llama/llama-load-hf-safetensors file cfg)))
     (assert-ok "save missing-head fixture" (llama/llama-save-hf-safetensors file ps cfg))
     (assert-eq "missing untied head rejected" 'err (car (llama/llama-load-hf-safetensors file untied)))
+    (let* ((norm (get ps "model.norm.weight"))
+           (bare (put (del ps "model.norm.weight") "norm.weight" norm)))
+      (assert-ok "save bare norm alias" (llama/llama-save-hf-safetensors file bare cfg))
+      (assert-tensor-close "bare norm alias is accepted" norm
+        (get (assert-ok "load bare norm alias" (llama/llama-load-hf-safetensors file cfg)) "model.norm.weight") 0.0)
+      (assert-ok "save distinct spellings for same canonical key"
+        (llama/llama-save-hf-safetensors file (put ps "norm.weight" (ten/tensor-zeros '(8) 'f32)) cfg))
+      (assert-eq "ambiguous canonical parameter rejected" 'err (car (llama/llama-load-hf-safetensors file cfg))))
     t))
 
 ;; CLI entry point: run M8 rather than exiting after loading its definitions.
@@ -748,6 +785,7 @@
                 (xa-try
                   (lambda ()
                     (print "[M8 Llama] Running Llama-3 / Qwen architecture & LoRA verification suite...")
+                    (test-hf-rope-parameters)
                     (test-rope-offset)
                     (test-rope-narrow-positions)
                     (test-attention-mask-overflow)

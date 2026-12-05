@@ -8,6 +8,10 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 #define RT_MAX_DIST_GROUPS 16
 #define RT_DIST_MAGIC "AMLDIST1"
 #define RT_DIST_MAX_WORLD 256
@@ -483,7 +487,25 @@ static void dist_reduce_inplace(void *dst, const void *src, int64_t n, RtDtype d
         float *d = (float *)dst;
         const float *s = (const float *)src;
         if (red_op == 2) {
-            for (int64_t i = 0; i < n; ++i) d[i] = dist_max_f32(d[i], s[i]);
+            int64_t i = 0;
+#if defined(__AVX512F__)
+            for (; i <= n - 16; i += 16) {
+                __m512 a = _mm512_loadu_ps(d + i), b = _mm512_loadu_ps(s + i);
+                /* Right NaN loses unless left is also NaN. For ties keep left,
+                 * except when right has a positive sign and left a negative one. */
+                __mmask16 a_nan = _mm512_cmp_ps_mask(a, a, _CMP_UNORD_Q);
+                __mmask16 b_nan = _mm512_mask_cmp_ps_mask((__mmask16)~a_nan, b, b, _CMP_UNORD_Q);
+                __mmask16 numeric = (__mmask16)~(a_nan | b_nan);
+                __mmask16 gt = _mm512_mask_cmp_ps_mask(numeric, a, b, _CMP_GT_OQ);
+                __mmask16 tie = _mm512_mask_cmp_ps_mask(numeric, a, b, _CMP_EQ_OQ);
+                __m512i sign = _mm512_set1_epi32(INT32_MIN);
+                __mmask16 neg_a = _mm512_test_epi32_mask(_mm512_castps_si512(a), sign);
+                __mmask16 neg_b = _mm512_test_epi32_mask(_mm512_castps_si512(b), sign);
+                __mmask16 keep_a = b_nan | gt | (tie & (~neg_a | neg_b));
+                _mm512_storeu_ps(d + i, _mm512_mask_blend_ps(keep_a, b, a));
+            }
+#endif
+            for (; i < n; ++i) d[i] = dist_max_f32(d[i], s[i]);
         } else {
             for (int64_t i = 0; i < n; ++i) d[i] += s[i];
         }
@@ -491,7 +513,23 @@ static void dist_reduce_inplace(void *dst, const void *src, int64_t n, RtDtype d
         double *d = (double *)dst;
         const double *s = (const double *)src;
         if (red_op == 2) {
-            for (int64_t i = 0; i < n; ++i) d[i] = dist_max_f64(d[i], s[i]);
+            int64_t i = 0;
+#if defined(__AVX512F__)
+            for (; i <= n - 8; i += 8) {
+                __m512d a = _mm512_loadu_pd(d + i), b = _mm512_loadu_pd(s + i);
+                __mmask8 a_nan = _mm512_cmp_pd_mask(a, a, _CMP_UNORD_Q);
+                __mmask8 b_nan = _mm512_mask_cmp_pd_mask((__mmask8)~a_nan, b, b, _CMP_UNORD_Q);
+                __mmask8 numeric = (__mmask8)~(a_nan | b_nan);
+                __mmask8 gt = _mm512_mask_cmp_pd_mask(numeric, a, b, _CMP_GT_OQ);
+                __mmask8 tie = _mm512_mask_cmp_pd_mask(numeric, a, b, _CMP_EQ_OQ);
+                __m512i sign = _mm512_set1_epi64(INT64_MIN);
+                __mmask8 neg_a = _mm512_test_epi64_mask(_mm512_castpd_si512(a), sign);
+                __mmask8 neg_b = _mm512_test_epi64_mask(_mm512_castpd_si512(b), sign);
+                __mmask8 keep_a = b_nan | gt | (tie & (~neg_a | neg_b));
+                _mm512_storeu_pd(d + i, _mm512_mask_blend_pd(keep_a, b, a));
+            }
+#endif
+            for (; i < n; ++i) d[i] = dist_max_f64(d[i], s[i]);
         } else {
             for (int64_t i = 0; i < n; ++i) d[i] += s[i];
         }

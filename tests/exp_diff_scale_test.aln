@@ -94,6 +94,7 @@
                 (timed "shuffled 20011 lines stop at a 2M work budget"
                        (lambda () -> str (dist-of (df/diff-lines-with small seq shuf))) "diff: search exceeds max-work" 250000)
                 (timed "disjoint 20011 vs 100000 lines" (lambda () -> str (dist-of (df/diff-lines seq far))) "120011" 250000)
+                (timed "patience disjoint 20011 vs 100000 lines" (lambda () -> str (dist-of (df/diff-lines-patience seq far))) "120011" 250000)
                 (timed "x^100000 vs x^101000 with distinct ends" (lambda () -> str (dist-of (df/diff-lines x1 x2))) "1004" 250000)
                 (timed "4 MiB of newlines over max-lines" (lambda () -> str (dist-of (df/diff-lines nl ""))) "diff: input exceeds max-lines" 100000))))
     (if (all-true cases) "SCALE_OK" "SCALE_FAIL")))
