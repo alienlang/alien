@@ -645,6 +645,7 @@
                                     "t43_acr_uring_sendfile"
                                     "t45_acr_hot_reload"
                                     "t47_acr_grpc_h2_tls"
+                                    "t_r15_acr_h2_tls_https_sec"
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"
                                     "t_r23_wss_ping_flood"
