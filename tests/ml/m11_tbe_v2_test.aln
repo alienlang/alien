@@ -527,6 +527,80 @@
       (assert-ok "accumulator after rejected update" (rt/rt-download-bytes sess acc)))
     (assert-eq "rejection leaks no handles" handles (info-field! sess "active_handles"))))
 
+;; Runs one in-place single-table TBE_BWD_ADAGRAD_SR (RNE) step on two D-wide rows (row 0 grads g0, row 1
+;; grads g1, zero accumulators) with weights w0 stored as dt, returning the new weights as f32 values.
+(def- tbe-two-row-step! ((sess rt/RtSession) (d i64) (w0 (list f64)) (g0 (list f64)) (g1 (list f64))
+                         (lr f64) (eps f64) (wd f64) (dt str)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((f32-p (equal dt "f32"))
+         (wf (assert-ok "step w" (rt/rt-upload-f32 sess (f32-vec-from-list w0))))
+         (w (if f32-p wf (assert-ok "step cast" (rt/rt-cast sess dt wf))))
+         (a (assert-ok "step acc" (rt/rt-upload-f32 sess (f32-vec-from-list '(0.0 0.0)))))
+         (g (assert-ok "step dout" (rt/rt-upload-f32 sess (f32-vec-from-list (append g0 g1)))))
+         (ro (assert-ok "step ro" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 2)))))
+         (ix (assert-ok "step ix" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 1)))))
+         (bo (assert-ok "step bo" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 1 2)))))
+         (_r (assert-ok "step tbe" (tbrt/tbe-bwd-adagrad-sr! sess w a g ro ix bo nil 2 1 d lr eps wd 0 t 0 0 0)))
+         (vals (download-as-f32-list! sess w (if f32-p 'f32 (sym dt)) (list 2 d))))
+    (free-handles! sess (append (if f32-p (list w) (list wf w)) (list a g ro ix bo)))
+    vals))
+
+;; Runs the same two-row update through the RowWiseAdagrad state + param reference ops (f32), optionally
+;; rounding the result through dt, so TBE results can be compared bit for bit.
+(def- rwa-two-row-ref! ((sess rt/RtSession) (d i64) (w0 (list f64)) (g0 (list f64)) (g1 (list f64))
+                        (lr f64) (eps f64) (wd f64) (dt str)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((w (ten/tensor-from-f32-list (list 2 d) w0))
+         (g (ten/tensor-from-f32-list (list 2 d) (append g0 g1)))
+         (s0 (ten/tensor-from-f32-list (list 2 1) '(0.0 0.0)))
+         (s1 (ops/t-rowwise-adagrad-state w g s0 wd))
+         (outs (assert-ok "ref run" (xrt/ml-run! sess (list (ops/t-rowwise-adagrad-param w g s1 lr wd eps)) nil)))
+         (h (ten/tensor-rt-handle (car outs))))
+    (if (equal dt "f32")
+      (let ((vals (assert-ok "ref dl" (xrt/ml-to-host-list! sess (car outs)))))
+        (free-handles! sess (list h))
+        vals)
+      (let* ((h16 (daemon-cast! sess h dt))
+             (vals (download-as-f32-list! sess h16 (sym dt) (list 2 d))))
+        (free-handles! sess (list h h16))
+        vals))))
+
+;; Returns t iff every value is finite.
+(def- all-finite-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) t)
+    ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs)))
+    (t nil)))
+
+;; Checks one TBE update against the RowWiseAdagrad reference: finite and bit-identical.
+(def- check-step-fallback! ((sess rt/RtSession) (label str) (d i64) (w0 (list f64)) (g0 (list f64))
+                            (g1 (list f64)) (lr f64) (eps f64) (wd f64) (dt str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((got (tbe-two-row-step! sess d w0 g0 g1 lr eps wd dt))
+        (want (rwa-two-row-ref! sess d w0 g0 g1 lr eps wd dt)))
+    (assert-true (cat label ": reference is finite") (all-finite-p want))
+    (assert-true (cat label ": TBE weights stay finite, got " (format-sexp got)) (all-finite-p got))
+    (assert-exact-list (cat label ": TBE == RowWiseAdagrad reference") want got)))
+
+;; MED-1 cases from rev-2 R55 (E/F/G/H/Q/R) plus tiny-grad, lr-underflow and D=40 AVX-512-width rows:
+;; lr / (sqrt(acc) + eps) overflows f32 for subnormal eps or a huge lr, or underflows for a tiny lr.
+(def- check-step-fallback-cases! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((z4 '(0.0 0.0 0.0 0.0))
+        (w80 (make-const-f64 80 0.5 '()))
+        (g40 (make-const-f64 40 1.0e-25 '()))
+        (z40 (make-const-f64 40 0.0 '())))
+    (check-step-fallback! sess "D tiny grad eps=1e-6" 2 z4 '(1.0e-25 1.0e-25) '(0.0 0.0) 1.0 1.0e-6 0.0 "f32")
+    (check-step-fallback! sess "E subnormal eps=1e-40" 2 z4 '(1.0e-25 0.0) '(0.0 0.0) 1.0 1.0e-40 0.0 "f32")
+    (check-step-fallback! sess "F eps=1e-45 lr=1e-3" 2 z4 '(1.0e-30 0.0) '(0.0 0.0) 0.001 1.0e-45 0.0 "f32")
+    (check-step-fallback! sess "G subnormal sum_sq eps=1e-40" 2 z4 '(3.0e-23 0.0) '(0.0 0.0) 1.0 1.0e-40 0.0 "f32")
+    (check-step-fallback! sess "H wd=0.01 zero row eps=1e-40" 2 z4 '(0.0 0.0) '(0.0 0.0) 1.0 1.0e-40 0.01 "f32")
+    (check-step-fallback! sess "Q huge lr=1e35 eps=1e-6" 2 z4 '(1.0e-25 0.0) '(0.0 0.0) 1.0e35 1.0e-6 0.0 "f32")
+    (check-step-fallback! sess "R bf16 eps=1e-39" 2 z4 '(1.0e-25 0.0) '(0.0 0.0) 1.0 1.0e-39 0.0 "bf16")
+    (check-step-fallback! sess "R f16 eps=1e-40 lr=0.1" 2 z4 '(1.0e-36 0.0) '(0.0 0.0) 0.1 1.0e-40 0.0 "f16")
+    (check-step-fallback! sess "U lr / denom underflows" 2 z4 '(1.0e18 0.0) '(0.0 0.0) 1.0e-30 1.0e-6 0.0 "f32")
+    (check-step-fallback! sess "S lr=0 eps=1e-40" 2 z4 '(1.0e-25 0.0) '(0.0 0.0) 0.0 1.0e-40 0.0 "f32")
+    (check-step-fallback! sess "L40 D=40 eps=1e-40" 40 w80 g40 z40 1.0 1.0e-40 0.0 "f32")
+    (check-step-fallback! sess "H40 D=40 wd=0.01 zero rows eps=1e-40" 40 (make-const-f64 80 0.0 '()) z40 z40
+                          1.0 1.0e-40 0.01 "f32")
+    (check-step-fallback! sess "Q40 bf16 D=40 lr=1e35" 40 w80 g40 z40 1.0e35 1.0e-6 0.0 "bf16")))
+
 ;; Gate 3: Verifies BF16/FP16 TBE_FWD, RNE, reproducible Philox SR, plan-mode SR step advancement, and 50-step parity.
 (def test-gate3-bf16-f16-sr! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 3] BF16/FP16 TBE_FWD & TBE_BWD_ADAGRAD_SR (RNE, Philox SR reproducibility, 50-step parity)...")
@@ -681,6 +755,30 @@
                                                                   (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
                                                                   nil batch n-tables d lr eps wd 0 t 1 42 0)
                                         "ERR_STALE_HANDLE")
+                   ;; R35 regressions: reject f32-narrowing hyperparam underflow/overflow (eps=1e-50, lr/wd/eps=1e40)
+                   ;; and preserve tiny non-zero gradients (1e-25f) whose square underflows to 0.0f.
+                   (assert-err-contains "eps underflow to f32 zero"
+                                        (tbrt/tbe-bwd-adagrad-sr! s4 w-bf-sr4 (ten/tensor-rt-handle a-bf-sr4)
+                                                                  (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                                  (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                                  nil batch n-tables d 0.1 1.0e-50 0.1 0 nil 0 0 0)
+                                        "ERR_INVALID_ARG")
+                   (assert-err-contains "lr overflow past FLT_MAX"
+                                        (tbrt/tbe-bwd-adagrad-sr! s4 w-bf-sr4 (ten/tensor-rt-handle a-bf-sr4)
+                                                                  (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                                  (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                                  nil batch n-tables d 1.0e40 1.0e-6 0.0 0 nil 0 0 0)
+                                        "ERR_INVALID_ARG")
+                   (assert-err-contains "wd overflow past FLT_MAX"
+                                        (tbrt/tbe-bwd-adagrad-sr! s4 w-bf-sr4 (ten/tensor-rt-handle a-bf-sr4)
+                                                                  (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4)
+                                                                  (ten/tensor-rt-handle ri4) (ten/tensor-rt-handle rbo4)
+                                                                  nil batch n-tables d 0.1 1.0e-6 1.0e40 0 nil 0 0 0)
+                                        "ERR_INVALID_ARG")
+                   ;; R35 + rev-2 R55 MED-1 regressions: tiny gradients whose squares underflow still update,
+                   ;; and an overflowing or underflowing lr / denom uses the reference lr * (g / denom) fallback.
+                   (check-step-fallback-cases! s4)
+                   (check-step-fallback-cases! s1)
                    ;; F2 regression: PLAN_RUN with TBE_BWD_ADAGRAD_SR advances step per run (matches direct 0..4, differs from frozen step=0)
                    ;; and also supports an explicit i64 scalar step ref p:6.
                    (let* ((w-pl (daemon-cast! s4 (ten/tensor-rt-handle w0-src) "bf16"))
@@ -952,7 +1050,39 @@
          (_e1 (assert-err-contains "bad dtype" (tbrt/interact-dot-fwd! sess (ten/tensor-rt-handle i64-t) (ten/tensor-rt-handle empty0) 2 0 4) "ERR_INVALID_ARG"))
          (_e2 (assert-err-contains "neg B" (tbrt/interact-dot-fwd! sess (ten/tensor-rt-handle d4) (ten/tensor-rt-handle empty0) -1 0 4) "ERR_INVALID_ARG"))
          (_e3 (assert-err-contains "too small" (tbrt/interact-dot-fwd! sess (ten/tensor-rt-handle d4) (ten/tensor-rt-handle empty0) 2 1 4) "ERR_RANGE"))
-         (_e4 (assert-err-contains "stale bwd" (tbrt/interact-dot-bwd! sess 999999 (ten/tensor-rt-handle d4) (ten/tensor-rt-handle empty0) 2 0 4) "ERR_STALE_HANDLE")))
+         (_e4 (assert-err-contains "stale bwd" (tbrt/interact-dot-bwd! sess 999999 (ten/tensor-rt-handle d4) (ten/tensor-rt-handle empty0) 2 0 4) "ERR_STALE_HANDLE"))
+         ;; R35 regression: ops/t-dot-interact and ops/t-dot-interact-bwd reject 61-bit fixnum P = T*(T+1)/2 overflow.
+         (ovf-d (ten/tensor-zeros '(0 1) 'f32))
+         (ovf-s1 (ten/tensor-zeros '(0 2000000000 1) 'f32))
+         (ovf-s2 (ten/tensor-zeros '(0 2147483648 1) 'f32))
+         (ovf-g2 (ten/tensor-zeros '(0 1073741825) 'f32))
+         (r-ovf1 (xa-try (lambda () (ops/t-dot-interact ovf-d ovf-s1))))
+         (r-ovf2 (xa-try (lambda () (ops/t-dot-interact ovf-d ovf-s2))))
+         (r-ovfb (xa-try (lambda () (ops/t-dot-interact-bwd ovf-g2 ovf-d ovf-s2))))
+         (_e5 (assert-true "t-dot-interact rejects T=2e9 fixnum overflow" (eq (at r-ovf1 0) 'err)))
+         (_e6 (assert-true "t-dot-interact rejects T=2^31 wrap-positive overflow" (eq (at r-ovf2 0) 'err)))
+         (_e7 (assert-true "t-dot-interact-bwd rejects T=2^31 wrap-positive overflow" (eq (at r-ovfb 0) 'err)))
+         ;; rev-2 R55 LOW-4: fixnum-safe output shapes beyond the 2^50 shape-valid-p bound fail closed too.
+         (cap-s1 (ten/tensor-zeros '(0 1518500248 1) 'f32))
+         (cap-d (ten/tensor-zeros '(1 1) 'f32))
+         (cap-s2 (ten/tensor-zeros '(1 67108864 1) 'f32))
+         (cap-s3 (ten/tensor-zeros '(1 33554432 1) 'f32))
+         (cap-gd (ten/tensor-zeros '(33554432 16777217) 'f32))
+         (cap-dd (ten/tensor-zeros '(33554432 16777216) 'f32))
+         (cap-sd (ten/tensor-zeros '(33554432 1 16777216) 'f32))
+         (r-cap1 (xa-try (lambda () (ops/t-dot-interact ovf-d cap-s1))))
+         (r-cap2 (xa-try (lambda () (ops/t-dot-interact cap-d cap-s2))))
+         (r-cap3 (xa-try (lambda () (ops/t-dot-interact cap-d cap-s3))))
+         (r-cap4 (xa-try (lambda () (ops/t-dot-interact-bwd cap-gd cap-dd cap-sd))))
+         (_e8 (assert-true "t-dot-interact rejects out-dim >= 2^50 with B = 0"
+                           (and (eq (at r-cap1 0) 'err) (strx/contains (str (at r-cap1 1)) "2^50"))))
+         (_e9 (assert-true "t-dot-interact rejects (1, D + P) with D + P >= 2^50"
+                           (and (eq (at r-cap2 0) 'err) (strx/contains (str (at r-cap2 1)) "2^50"))))
+         (_e10 (assert-true "t-dot-interact keeps the largest shapes below 2^50"
+                            (and (eq (at r-cap3 0) 'ok)
+                                 (equal (ten/tensor-shape (at r-cap3 1)) '(1 562949970198529)))))
+         (_e11 (assert-true "t-dot-interact-bwd rejects packed B*(T+1)*D = 2^50"
+                            (and (eq (at r-cap4 0) 'err) (strx/contains (str (at r-cap4 1)) "2^50")))))
     (rt/rt-free sess h-t0) (rt/rt-free sess h-b0) (rt/rt-free sess h-d0)
     (rt/rt-free sess (ten/tensor-rt-handle d4))
     (rt/rt-free sess (ten/tensor-rt-handle empty0))

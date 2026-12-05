@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 257 fns, 23 structs | 46 effectful]
+// [Alien pure view (rust) | 263 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -486,6 +486,13 @@ pub mod acr_quic {
         enc_frames_loop(fs, None)
     }
 
+    /// Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+    /// received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+    // local
+    fn max_stream_count() -> i64 {
+        288230376151711744
+    }
+
     /// Count a run of zero bytes (consecutive PADDING frames).
     // local
     fn zero_run(s: String, i: i64, end: i64) -> i64 {
@@ -493,6 +500,22 @@ pub mod acr_quic {
             zero_run(s, al_wrap((i + 1)), end)
         } else {
             i
+        }
+    }
+
+    /// Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+    /// 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+    // local
+    fn stream_count_at(s: String, off: i64, end: i64) -> Option<(i64, i64)> {
+        if al_truthy(vlq_ok(s, off, end)) {
+            cons(vlq_at(s, off), al_wrap((off + vlq_size_at(s, off))))
+        } else if ((off >= 0) &&
+            (al_wrap((off + 8)) <= end) &&
+            (al_at(s, off) == 208) &&
+            (zero_run(s, al_wrap((off + 1)), al_wrap((off + 8))) == al_wrap((off + 8)))) {
+            cons(vlq_ceiling(), al_wrap((off + 8)))
+        } else {
+            None
         }
     }
 
@@ -691,17 +714,27 @@ pub mod acr_quic {
                 acr_quic::QFrame::FMaxStreamData(nth(0, v), nth(1, v))
             }))
         } else if ((ft == 18) || (ft == 19)) {
-            dec_ints(s, p, end, 1, (|v: Vec<i64>| -> QFrame {
-                acr_quic::QFrame::FMaxStreams((ft == 18), nth(0, v))
-            }))
+            let r = stream_count_at(s, p, end);
+            if r.is_none() {
+                None
+            } else {
+                cons(acr_quic::QFrame::FMaxStreams((ft == 18), head(r)), tail(r))
+            }
         } else if (ft == 21) {
             dec_ints(s, p, end, 2, (|v: Vec<i64>| -> QFrame {
                 acr_quic::QFrame::FBlocked(21, nth(0, v), nth(1, v))
             }))
-        } else if ((ft == 20) || (ft == 22) || (ft == 23)) {
+        } else if (ft == 20) {
             dec_ints(s, p, end, 1, (|v: Vec<i64>| -> QFrame {
-                acr_quic::QFrame::FBlocked(ft, 0, nth(0, v))
+                acr_quic::QFrame::FBlocked(20, 0, nth(0, v))
             }))
+        } else if ((ft == 22) || (ft == 23)) {
+            let r = stream_count_at(s, p, end);
+            if r.is_none() {
+                None
+            } else {
+                cons(acr_quic::QFrame::FBlocked(ft, 0, head(r)), tail(r))
+            }
         } else if ((ft == 26) || (ft == 27)) {
             if (al_wrap((p + 8)) > end) {
                 None
@@ -920,7 +953,7 @@ pub mod acr_quic {
         } else if ((al_at(s, 0) & 64) == 0) {
             None
         } else if ((al_at(s, 0) & 128) == 0) {
-            if (n < al_wrap((1 + short_dcid_len))) {
+            if ((short_dcid_len < 0) || (short_dcid_len > 20) || (n < al_wrap((1 + short_dcid_len)))) {
                 None
             } else {
                 make_qhdr(
@@ -1901,17 +1934,40 @@ pub mod acr_quic {
         }
     }
 
+    /// Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+    /// absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+    // local
+    fn tp_stream_count(m: HashMap<i64, String>, id: i64, dflt: i64) -> i64 {
+        if (!m.contains_key(id)) {
+            dflt
+        } else {
+            let raw = m.get(id);
+            let r = stream_count_at(raw, 0, raw.len());
+            if ((!r.is_none()) && (tail(r) == raw.len())) {
+                imin(head(r), max_stream_count())
+            } else {
+                -1
+            }
+        }
+    }
+
     /// Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
     /// not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
     // local
     fn apply_peer_tp(c: QConn, m: HashMap<i64, String>) -> QConn {
         let fl = qconn_flow(c);
+        let idle = tp_get(m, 1, 0);
+        let udp = tp_get(m, 3, 65527);
         let md = tp_get(m, 4, 0);
         let bl = tp_get(m, 5, 0);
         let br = tp_get(m, 6, 0);
         let uni = tp_get(m, 7, 0);
-        let mb = tp_get(m, 8, 0);
-        let mu = tp_get(m, 9, 0);
+        let mb = tp_stream_count(m, 8, 0);
+        let mu = tp_stream_count(m, 9, 0);
+        let ade = tp_get(m, 10, 3);
+        let mad = tp_get(m, 11, 25);
+        let acl = tp_get(m, 14, 2);
+        let mig_bad = (m.contains_key(12) && (!(m.get(12).len() == 0)));
         let cid_ok = (m.contains_key(15) && (m.get(15) == qconn_dcid(c)));
         let odcid_ok = ((!al_truthy(qconn_client(c))) || (m.contains_key(0) && (m.get(0) == qconn_odcid(c))));
         let role_ok = if al_truthy(qconn_client(c)) {
@@ -1919,7 +1975,32 @@ pub mod acr_quic {
         } else {
             (!(m.contains_key(0) || m.contains_key(2) || m.contains_key(13) || m.contains_key(16)))
         };
-        let bad = ((md < 0) || ((bl < 0) || ((br < 0) || ((uni < 0) || ((mb < 0) || (mu < 0))))));
+        let bad = if al_truthy(mig_bad) {
+            mig_bad
+        } else {
+            (
+                (idle < 0) ||
+                (
+                    (udp < 1200) ||
+                    (
+                        (md < 0) ||
+                        (
+                            (bl < 0) ||
+                            (
+                                (br < 0) ||
+                                (
+                                    (uni < 0) ||
+                                    (
+                                        (mb < 0) ||
+                                        ((mu < 0) || ((ade < 0) || ((ade > 20) || ((mad < 0) || ((mad >= 16384) || (acl < 2))))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        };
         if (al_truthy(bad) || (!al_truthy(cid_ok)) || (!al_truthy(odcid_ok)) || (!al_truthy(role_ok))) {
             fail(c, 8, "transport parameter error")
         } else {
@@ -2443,6 +2524,16 @@ pub mod acr_quic {
     /// Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
     // local
     fn on_ack(c: QConn, i: i64, rs: Vec<(i64, i64)>, now: i64) -> QConn {
+        if rs.is_none() {
+            fail(c, 7, "empty ACK ranges")
+        } else {
+            on_ack_ne(c, i, rs, now)
+        }
+    }
+
+    /// on-ack body for a non-empty range list.
+    // local
+    fn on_ack_ne(c: QConn, i: i64, rs: Vec<(i64, i64)>, now: i64) -> QConn {
         let sp = cspace(c, i);
         let largest = head(head(rs));
         if (largest >= qspace_next_pn(sp)) {
@@ -2687,7 +2778,7 @@ pub mod acr_quic {
         } else {
             qflow_with_peer_bidi_closed(fl, closed)
         };
-        if (al_wrap((lim - closed)) >= al_wrap(al_div(w, 2))) {
+        if (al_wrap((lim - closed)) >= imax(1, al_wrap(al_div(w, 2)))) {
             qconn_with_flow(c, fl1)
         } else {
             let nl = al_wrap((closed + w));
@@ -2958,6 +3049,43 @@ pub mod acr_quic {
         }
     }
 
+    /// Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14); only the
+    /// stream states of STREAM_DATA_BLOCKED can fail, as STREAMS_BLOCKED counts above 2^60 already fail decoding.
+    // local
+    fn on_blocked(c: QConn, kind: i64, sid: i64) -> QConn {
+        if ((kind == 20) || (kind == 22) || (kind == 23)) {
+            c
+        } else if (kind == 21) {
+            let local = local_sid(c, sid);
+            let uni = uni_sid(sid);
+            let fl = qconn_flow(c);
+            let idx = (sid >> 2);
+            if (al_truthy(local) && al_truthy(uni)) {
+                fail(c, 5, "STREAM_DATA_BLOCKED on send-only stream")
+            } else if qconn_streams(c).contains_key(sid) {
+                c
+            } else if al_truthy(local) {
+                if (idx < qflow_next_bidi(fl)) {
+                    c
+                } else {
+                    fail(c, 5, "STREAM_DATA_BLOCKED on unopened stream")
+                }
+            } else {
+                let cnt = (if al_truthy(uni) { qflow_peer_uni_count(fl) } else { qflow_peer_bidi_count(fl) });
+                let mlim = (if al_truthy(uni) { qflow_our_max_uni(fl) } else { qflow_our_max_bidi(fl) });
+                if (idx < cnt) {
+                    c
+                } else if (idx >= mlim) {
+                    fail(c, 4, "stream limit exceeded")
+                } else {
+                    open_peer_streams(c, uni, cnt, idx)
+                }
+            }
+        } else {
+            c
+        }
+    }
+
     /// Process an application-space-only frame.
     // local
     fn on_app_frame(c: QConn, f: QFrame) -> QConn {
@@ -2994,14 +3122,18 @@ pub mod acr_quic {
             }
             acr_quic::QFrame::FMaxStreams(bidi, n) => {
                 let fl = qconn_flow(c);
+                let lim = imin(n, max_stream_count());
                 qconn_with_flow(
                     c,
                     if al_truthy(bidi) {
-                        qflow_with_peer_max_bidi(fl, imax(n, qflow_peer_max_bidi(fl)))
+                        qflow_with_peer_max_bidi(fl, imax(lim, qflow_peer_max_bidi(fl)))
                     } else {
-                        qflow_with_peer_max_uni(fl, imax(n, qflow_peer_max_uni(fl)))
+                        qflow_with_peer_max_uni(fl, imax(lim, qflow_peer_max_uni(fl)))
                     }
                 )
+            }
+            acr_quic::QFrame::FBlocked(kind, sid, _) => {
+                on_blocked(c, kind, sid)
             }
             acr_quic::QFrame::FPathChallenge(d) => {
                 on_path_challenge(c, d)
@@ -3559,7 +3691,10 @@ pub mod acr_quic {
         let w = quicconfig_max_stream_data(qconn_cfg(c));
         let cw = quicconfig_max_data(qconn_cfg(c));
         let read = al_wrap((qstream_rx_read(st) + n));
-        let bump = ((qstream_rx_fin(st) < 0) && (al_wrap((qstream_rx_max(st) - read)) < al_wrap(al_div(w, 2))));
+        let bump = (
+            (qstream_rx_fin(st) < 0) &&
+            (al_wrap((qstream_rx_max(st) - read)) < imax(1, al_wrap(al_div(w, 2))))
+        );
         let st2 = qstream_with_rx_max(
             qstream_with_rx_read(st, read),
             (if al_truthy(bump) { al_wrap((read + w)) } else { qstream_rx_max(st) })
@@ -3571,7 +3706,7 @@ pub mod acr_quic {
         };
         let fl = qconn_flow(c1);
         let tot = al_wrap((qflow_rx_read(fl) + n));
-        let cbump = (al_wrap((qflow_rx_max_data(fl) - tot)) < al_wrap(al_div(cw, 2)));
+        let cbump = (al_wrap((qflow_rx_max_data(fl) - tot)) < imax(1, al_wrap(al_div(cw, 2))));
         let fl2 = qflow_with_rx_max_data(
             qflow_with_rx_read(fl, tot),
             (if al_truthy(cbump) { al_wrap((tot + cw)) } else { qflow_rx_max_data(fl) })
@@ -3850,7 +3985,16 @@ pub mod acr_quic {
             if ep.is_none() {
                 None;
             } else {
-                send(ep, acr_quic::QMsg::QConnDown(vec![qconn_scid(c2), qconn_odcid(c2)]));
+                send(
+                    ep,
+                    acr_quic::QMsg::QConnDown(
+                        if (qconn_state(c2) == 2) {
+                            vec![qconn_odcid(c2)]
+                        } else {
+                            vec![qconn_scid(c2), qconn_odcid(c2)]
+                        }
+                    )
+                );
             }
             qconn_with_linger(
                 c2,
@@ -3960,7 +4104,13 @@ pub mod acr_quic {
                         ))
                     }
                     acr_quic::QMsg::QReset(reply, tag, sid, code) => {
-                        let ok = ((qconn_state(c) == 1) && qconn_streams(c).contains_key(sid));
+                        let ok = (
+                            (qconn_state(c) == 1) &&
+                            (
+                                qconn_streams(c).contains_key(sid) &&
+                                (!(al_truthy(uni_sid(sid)) && (!(al_truthy(local_sid(c, sid))))))
+                            )
+                        );
                         send(reply, acr_quic::QReply::QRBool(tag, ok));
                         conn_step((if al_truthy(ok) { reset_local(c, sid, code) } else { c }))
                     }
@@ -4225,14 +4375,29 @@ pub mod acr_quic {
         }
     }
 
-    /// A server connection actor exited: forget it and every routing entry still pointing at it.
+    /// Remove a dead server connection pid from the pending accept queue.
+    // local
+    fn drop_pid(ps: Vec<Pid<QMsg>>, p: Pid<QMsg>, acc: Vec<Pid<QMsg>>) -> Vec<Pid<QMsg>> {
+        if ps.is_none() {
+            reverse(acc)
+        } else if (head(ps) == p) {
+            drop_pid(tail(ps), p, acc)
+        } else {
+            drop_pid(tail(ps), p, cons(head(ps), acc))
+        }
+    }
+
+    /// A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
     // local
     fn ep_down(ep: QEp, p: Pid<QMsg>) -> QEp {
         let conns = qep_conns(ep);
         let live = qep_live(ep);
-        qep_with_live(
-            qep_with_conns(ep, ep_forget(conns, keys_of(conns, map_keys(conns), p, None))),
-            (if live.contains_key(p) { map_del(live, p) } else { live })
+        qep_with_ready(
+            qep_with_live(
+                qep_with_conns(ep, ep_forget(conns, keys_of(conns, map_keys(conns), p, None))),
+                (if live.contains_key(p) { map_del(live, p) } else { live })
+            ),
+            drop_pid(qep_ready(ep), p, None)
         )
     }
 
@@ -4357,8 +4522,13 @@ pub mod acr_quic {
                     } else if matches!(__xar_m, acr_quic::QMsg::QStop(..)) {
                         let reply = __xar_m.reply;
                         let tag = __xar_m.tag;
-                        ep_close_all(map_keys(qep_live(ep)), None);
-                        ep_loop(qep_with_stopping(ep, make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), 3000))), rd)
+                        if (!qep_stopping(ep).is_none()) {
+                            send(reply, acr_quic::QReply::QRBool(tag, None));
+                            ep_loop(ep, rd)
+                        } else {
+                            ep_close_all(map_keys(qep_live(ep)), None);
+                            ep_loop(qep_with_stopping(ep, make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), 3000))), rd)
+                        }
                     } else {
                         ep_loop(ep, rd)
                     }

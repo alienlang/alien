@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 474 fns, 0 structs | 33 effectful]
+// [Alien pure view (js) | 475 fns, 0 structs | 33 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2807,6 +2807,8 @@ function xaireKindInfo(name) {
     return [184n, 5n];
   } else if (al_equal(name, "slice")) {
     return [200n, 5n];
+  } else if (al_equal(name, "strbuf")) {
+    return [208n, 5n];
   } else if (al_equal(name, "f64")) {
     return [216n, 5n];
   } else if (al_equal(name, "hnode")) {
@@ -2970,6 +2972,7 @@ function xaireValTag(v, deadGens, mem) {
       (dv instanceof Int32Array) ||
       (dv instanceof Uint8Array) ||
       al_truthy(slicep(dv)) ||
+      al_truthy(strbufp(dv)) ||
       al_truthy(pidp(dv)) ||
       al_truthy(futurep(dv))) ? 5n : -1n)))))))))))))];
   }
@@ -3062,7 +3065,7 @@ function xaireValIsKindP(v, kname, deadGens, mem) {
       al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))
         ? al_equal(nth(1n, dv), "raw-i64-struct")
         : null
-    ) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? al_or(futurep(dv), () => xaireTagHeadP(dv, sym("xaire-fut"))) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null)))))))))))))))))))))];
+    ) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? al_or(futurep(dv), () => xaireTagHeadP(dv, sym("xaire-fut"))) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "strbuf") ? strbufp(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null))))))))))))))))))))))];
   }
 }
 
@@ -6204,7 +6207,7 @@ function xaireRtF64ToInt(fv, astk) {
   }
 }
 
-/** Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities. */
+/** Resolve packed-vector, slice and builder entries to the trusted host builtins and their arities. */
 /** @param {string} rname */
 function xairePackedRtSpec(rname) {
   switch (rname) {
@@ -6422,6 +6425,43 @@ function xairePackedRtSpec(rname) {
     {
       return cons(2n, sliceEq);
     }
+    case "rt_b_strbuf_new":
+    {
+      return cons(1n, strbufNew);
+    }
+    case "rt_b_strbuf_len":
+    {
+      return cons(1n, strbufLen);
+    }
+    case "rt_b_strbuf_to_str":
+    {
+      return cons(1n, strbufToStr);
+    }
+    case "rt_b_strbuf_push_byte":
+    case "rt_fbip_strbuf_push_byte":
+    {
+      return cons(2n, strbufPushByteBang);
+    }
+    case "rt_b_strbuf_push_str":
+    case "rt_fbip_strbuf_push_str":
+    {
+      return cons(2n, strbufPushStrBang);
+    }
+    case "rt_b_strbuf_push_slice":
+    case "rt_fbip_strbuf_push_slice":
+    {
+      return cons(4n, strbufPushSliceBang);
+    }
+    case "rt_b_strbuf_push_i64":
+    case "rt_fbip_strbuf_push_i64":
+    {
+      return cons(2n, strbufPushI64Bang);
+    }
+    case "rt_b_strbuf_clear":
+    case "rt_fbip_strbuf_clear":
+    {
+      return cons(1n, strbufClearBang);
+    }
     default:
     {
       return null;
@@ -6470,9 +6510,112 @@ function xairePackedArgs(xs, dgen, agen, mem, acc) {
   }
 }
 
+/** Recover the native error type name for a virtual value passed to the host as a wrapper. */
+// local
+/** @param {unknown} v @param {XaaeMemMap} mem @returns {(string | null)} */
+function xaireVirtualTypeName(v, mem) {
+  if (al_truthy(xaireTagHeadP(v, sym("xaire-clo")))) {
+    return "function";
+  } else if (al_truthy(xaireTagHeadP(v, sym("xaire-struct")))) {
+    if (al_equal(nth(1n, v), "vec")) {
+      return "vec";
+    } else {
+      return "struct";
+    }
+  } else if ((al_truthy(xaireTagHeadP(v, sym("xaire-fut"))) ||
+    al_truthy(xaireTagHeadP(v, sym("xaire-hamt-fallback"))))) {
+    return "object";
+  } else if (al_truthy(xaireTagHeadP(v, sym("xaire-href")))) {
+    switch (nth(2n, v)) {
+      case 1n:
+      {
+        return "pair";
+      }
+      case 2n:
+      {
+        return "string";
+      }
+      case 3n:
+      {
+        return "symbol";
+      }
+      case 4n:
+      {
+        return "function";
+      }
+      case 6n:
+      {
+        return "integer";
+      }
+      case 5n:
+      {
+        switch (xaireHrefHdrKind(nth(1n, v), mem)) {
+          case 56n:
+          {
+            return "f64-vec";
+          }
+          case 72n:
+          {
+            return "pid";
+          }
+          case 88n:
+          {
+            return "f32-vec";
+          }
+          case 104n:
+          {
+            return "vec";
+          }
+          case 120n:
+          case 152n:
+          {
+            return "struct";
+          }
+          case 136n:
+          {
+            return "i64-vec";
+          }
+          case 168n:
+          {
+            return "map";
+          }
+          case 184n:
+          {
+            return "i32-vec";
+          }
+          case 200n:
+          {
+            return "slice";
+          }
+          case 216n:
+          {
+            return "f64";
+          }
+          case 248n:
+          {
+            return "u8-vec";
+          }
+          default:
+          {
+            return "object";
+          }
+        }
+      }
+      default:
+      {
+        return "object";
+      }
+    }
+  } else if (al_truthy(else_)) {
+    return null;
+  } else {
+    return null;
+  }
+}
+
 /** Run a checked host builtin and translate its native error into a catchable interpreter trap. */
-/** @param {XaaeAnyList} args @param {XaaeArenaStack} astk @caps !try */
-function xairePackedApply(f, args, astk) {
+/** @param {string} rname @param {XaaeAnyList} args @param {XaaeArenaStack} astk @param {XaaeMemMap} mem @caps !try */
+function xairePackedApply(rname, f, args, astk, mem) {
   const r = xaTry(
     (() => {
       return f(...args);
@@ -6493,7 +6636,18 @@ function xairePackedApply(f, args, astk) {
       (stringp(msg) &&
         (al_len(msg) >= 24n) &&
         al_equal(al_sub(msg, 0n, 24n), "Vector size out of range"))) ? "bounds" : (al_equal(msg, "Expected pair") ? "pair" : "type"));
-    return [null, [sym("trap"), kind, msg]];
+    const strbufOp = al_or(stringEqAt(rname, 0n, "rt_b_strbuf_"), () => stringEqAt(rname, 0n, "rt_fbip_strbuf_"));
+    const prefix = "strbuf: expected builder, got ";
+    const virtualType = (
+      (al_truthy(strbufOp) && stringp(msg) && al_truthy(stringEqAt(msg, 0n, prefix)))
+        ? xaireVirtualTypeName(head(args), mem)
+        : null
+    );
+    return [null, [
+      sym("trap"),
+      kind,
+      (al_truthy(virtualType) ? (prefix + virtualType + "\n") : (al_truthy(strbufOp) ? raw : (al_truthy(else_) ? msg : null)))
+    ]];
   }
 }
 
@@ -6518,7 +6672,7 @@ function xaireCallPackedRt(rname, spec, vals, st) {
       if ((ok2 === null)) {
         return [null, elems];
       } else {
-        return xairePackedApply(f, [elems], astk);
+        return xairePackedApply(rname, f, [elems], astk, mem);
       }
     }
   } else {
@@ -6526,7 +6680,7 @@ function xaireCallPackedRt(rname, spec, vals, st) {
     if ((ok === null)) {
       return [null, args];
     } else {
-      return xairePackedApply(f, args, astk);
+      return xairePackedApply(rname, f, args, astk, mem);
     }
   }
 }
@@ -6590,6 +6744,21 @@ function xaireByteOp(key) {
     {
       return ["rt_b_bytes_find_byte", 3n, sym("find")];
     }
+    case "bytes-find-byte-in":
+    case "rt_b_bytes_find_byte_in":
+    {
+      return ["rt_b_bytes_find_byte_in", 4n, sym("find-in")];
+    }
+    case "bytes-find-json-special":
+    case "rt_b_bytes_find_json_special":
+    {
+      return ["rt_b_bytes_find_json_special", 3n, sym("special")];
+    }
+    case "bytes-skip-json-ws":
+    case "rt_b_bytes_skip_json_ws":
+    {
+      return ["rt_b_bytes_skip_json_ws", 3n, sym("json-ws")];
+    }
     case "bytes-write-file":
     case "rt_b_bytes_write_file":
     {
@@ -6645,6 +6814,26 @@ function xaireByteIndexed(op, width, text, args, dgen, astk, mem) {
       return [null, [sym("trap"), "type", "Expected integer"]];
     } else {
       return [true, [xaireWrapArena(bytesPatchU32(text, i, al_mod(n, 4294967296n)), astk)]];
+    }
+  } else if ((al_eq(op, sym("find-in")) || al_eq(op, sym("special")) || al_eq(op, sym("json-ws")))) {
+    const [okEnd, end] = xaireDerefMem(head(tail(args)), dgen, mem);
+    if ((okEnd === null)) {
+      return [null, end];
+    } else if ((!al_truthy(xaireFixnumP(end)))) {
+      return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+    } else if (al_eq(op, sym("special"))) {
+      return [true, [bytesFindJsonSpecial(text, i, end)]];
+    } else if (al_eq(op, sym("json-ws"))) {
+      return [true, [bytesSkipJsonWs(text, i, end)]];
+    } else {
+      const [okByte, n] = xaireDerefMem(nth(2n, args), dgen, mem);
+      if ((okByte === null)) {
+        return [null, n];
+      } else if ((!al_truthy(xaireFixnumP(n)))) {
+        return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+      } else {
+        return [true, [bytesFindByteIn(text, i, end, n)]];
+      }
     }
   } else if (al_eq(op, sym("find"))) {
     const [okByte, n] = xaireDerefMem(head(tail(args)), dgen, mem);
@@ -6931,6 +7120,8 @@ function xaireRtTypeName(v, mem) {
     return "symbol";
   } else if (mapp(v)) {
     return "map";
+  } else if (al_truthy(strbufp(v))) {
+    return "strbuf";
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-clo")))) {
     return "function";
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-href")))) {
@@ -6945,6 +7136,8 @@ function xaireRtTypeName(v, mem) {
         return "f64";
       } else if (al_equal(hk, 168n)) {
         return "map";
+      } else if (al_equal(hk, 208n)) {
+        return "strbuf";
       } else {
         return "object";
       }
@@ -7683,16 +7876,17 @@ function xaireCallRt(rname, vals, st) {
     } else {
       return [null, [sym("trap"), "arity", "rt_b_future expects 1 arg"]];
     }
-  } else if (al_equal(rname, "rt_b_futurep")) {
+  } else if ((al_equal(rname, "rt_b_futurep") || al_equal(rname, "rt_b_strbufp"))) {
     if ((xaireListLen(vals) === 1n)) {
-      const [okk, res] = xaireValIsKindP(nth(0n, vals), "future", dgen, mem);
+      const kind = (al_equal(rname, "rt_b_strbufp") ? "strbuf" : "future");
+      const [okk, res] = xaireValIsKindP(head(vals), kind, dgen, mem);
       if ((okk === null)) {
         return [null, res];
       } else {
         return [true, [(al_truthy(res) ? true : null)]];
       }
     } else {
-      return [null, [sym("trap"), "arity", "rt_b_futurep expects 1 arg"]];
+      return [null, [sym("trap"), "arity", (rname + " expects 1 arg")]];
     }
   } else if ((al_equal(rname, "rt_cons_slow") || al_equal(rname, "rt_b_cons"))) {
     if ((xaireListLen(vals) === 2n)) {
@@ -8757,6 +8951,8 @@ function xaireHostTag5Subtag(dv) {
     return 216n;
   } else if (al_truthy(slicep(dv))) {
     return 200n;
+  } else if (al_truthy(strbufp(dv))) {
+    return 208n;
   } else if ((dv instanceof Float64Array)) {
     return 56n;
   } else if ((dv instanceof Float32Array)) {
@@ -10883,6 +11079,18 @@ function xaireCallBuiltinVals(bname, vals, st) {
     }
   } else if (al_equal(bname, "numberp")) {
     return xaireCallRt("rt_b_numberp", vals, st);
+  } else if (al_equal(bname, "strbufp")) {
+    return xaireCallRt("rt_b_strbufp", vals, st);
+  } else if (al_equal(bname, "strbuf-push-byte!")) {
+    return xaireCallRt("rt_b_strbuf_push_byte", vals, st);
+  } else if (al_equal(bname, "strbuf-push-str!")) {
+    return xaireCallRt("rt_b_strbuf_push_str", vals, st);
+  } else if (al_equal(bname, "strbuf-push-slice!")) {
+    return xaireCallRt("rt_b_strbuf_push_slice", vals, st);
+  } else if (al_equal(bname, "strbuf-push-i64!")) {
+    return xaireCallRt("rt_b_strbuf_push_i64", vals, st);
+  } else if (al_equal(bname, "strbuf-clear!")) {
+    return xaireCallRt("rt_b_strbuf_clear", vals, st);
   } else if ((al_equal(bname, "pairp") ||
     al_equal(bname, "stringp") ||
     al_equal(bname, "symbolp") ||
@@ -10912,7 +11120,7 @@ function xaireCallBuiltinVals(bname, vals, st) {
     return xaireCallRt("rt_b_vec_ref", vals, st);
   } else if (al_equal(bname, "vec-set")) {
     return xaireCallRt("rt_b_vec_set", vals, st);
-  } else if (al_equal(bname, "string-eq-at")) {
+  } else if ((al_equal(bname, "string-eq-at") || al_equal(bname, "bytes-span-eq"))) {
     return xaireCallRt("rt_b_string_eq_at", vals, st);
   } else if (al_equal(bname, "string-join")) {
     return xaireCallRt("rt_b_string_join", vals, st);

@@ -15289,16 +15289,17 @@ xa_air_m4b_rt_data_pal() ->
     _Th2 = xa_rt_data_q("rt_perm_chunk_head", 0, _Th1),
     _Th3 = xa_rt_data_q("rt_lib_lifecycle_lock", 0, _Th2),
     _Th4 = xa_rt_data_q("rt_lib_init_state", 0, _Th3),
-    _Th5 = xa_rt_data_q("rt_lib_init_owner", 0, _Th4),
-    _Th6 = xa_rt_data_q("rt_lib_tc_count", 0, _Th5),
-    _Th7 = xa_rt_data_q("rt_lib_tc_key", 0, _Th6),
-    _Th8 = xa_rt_data_q("rt_lib_thr_live", 0, _Th7),
-    _Th9 = xa_rt_data_q("rt_lib_stopping", 0, _Th8),
-    _Th10 = xa_rt_data_q("rt_pool_stop", 0, _Th9),
-    _Th11 = xa_rt_data_q("rt_lib_orphan_msgs", 0, _Th10),
-    _Th12 = xa_rt_data_q("rt_has_fsgsbase", 0, _Th11),
-    _Th13 = xa_air_m4b_data_z("rt_lib_pool_thr", 128, _Th12),
-    xa_air_m4b_data_z("rt_lib_init_errbuf", 256, _Th13)
+    _Th5 = xa_rt_data_q("rt_lib_err_active", 0, _Th4),
+    _Th6 = xa_rt_data_q("rt_lib_init_owner", 0, _Th5),
+    _Th7 = xa_rt_data_q("rt_lib_tc_count", 0, _Th6),
+    _Th8 = xa_rt_data_q("rt_lib_tc_key", 0, _Th7),
+    _Th9 = xa_rt_data_q("rt_lib_thr_live", 0, _Th8),
+    _Th10 = xa_rt_data_q("rt_lib_stopping", 0, _Th9),
+    _Th11 = xa_rt_data_q("rt_pool_stop", 0, _Th10),
+    _Th12 = xa_rt_data_q("rt_lib_orphan_msgs", 0, _Th11),
+    _Th13 = xa_rt_data_q("rt_has_fsgsbase", 0, _Th12),
+    _Th14 = xa_air_m4b_data_z("rt_lib_pool_thr", 128, _Th13),
+    xa_air_m4b_data_z("rt_lib_init_errbuf", 256, _Th14)
 end).
 
 %% PAL-only `.data` globals of a relocatable x86-64 object for target descriptor td: xa-air-m4b-rt-data-pal plus, on
@@ -20212,10 +20213,10 @@ xa_air_m4b_rt_prep_index(Task, Index) ->
         Index
     ]).
 
-%% The PAL-only data labels a static x86-64 ELF drops (none when the target keeps PAL data).
+%% The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
 xa_air_m4b_static_pal_labels(Pal) ->
     case al_truthy(xa_air_rt_static_target_p("x86-64")) of
-        true -> xa_air_rt_pal_data_label_set(Pal, #{});
+        true -> xa_air_rt_pal_nonffi_label_set(Pal, #{});
         false -> #{}
     end.
 

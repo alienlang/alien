@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 257 fns, 23 structs | 46 effectful]
+// [Alien pure view (go) | 263 fns, 23 structs | 46 effectful]
 // effects: spawn=5
 package acr_quic
 
@@ -781,6 +781,13 @@ func quicEncodeFrames(fs []QFrame) string {
 	return encFramesLoop(fs, nil)
 }
 
+// Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+// received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+// local
+func maxStreamCount() int64 {
+	return 288230376151711744
+}
+
 // Count a run of zero bytes (consecutive PADDING frames).
 // local
 func zeroRun(s string, i int64, end int64) int64 {
@@ -788,6 +795,22 @@ func zeroRun(s string, i int64, end int64) int64 {
 		return zeroRun(s, alWrap((i + 1)), end)
 	} else {
 		return i
+	}
+}
+
+// Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+// 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+// local
+func streamCountAt(s string, off int64, end int64) *struct{ Head int64; Tail int64 } {
+	if alTruthy(vlqOk(s, off, end)) {
+		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
+	} else if ((off >= 0) &&
+		(alWrap((off + 8)) <= end) &&
+		(alAt(s, off) == 208) &&
+		(zeroRun(s, alWrap((off + 1)), alWrap((off + 8))) == alWrap((off + 8)))) {
+		return alCons(vlqCeiling(), alWrap((off + 8)))
+	} else {
+		return nil
 	}
 }
 
@@ -995,15 +1018,12 @@ func decFrame(s string, p int64, end int64, ft int64) *struct{ Head QFrame; Tail
 			},
 		)
 	} else if ((ft == 18) || (ft == 19)) {
-		return decInts(
-			s,
-			p,
-			end,
-			1,
-			func(v []int64) QFrame {
-				return FMaxStreams{Bidi: (ft == 18), Limit: nth(0, v)}
-			},
-		)
+		r := streamCountAt(s, p, end)
+		if (r == nil) {
+			return nil
+		} else {
+			return alCons(FMaxStreams{Bidi: (ft == 18), Limit: alHead(r)}, alTail(r))
+		}
 	} else if (ft == 21) {
 		return decInts(
 			s,
@@ -1014,16 +1034,23 @@ func decFrame(s string, p int64, end int64, ft int64) *struct{ Head QFrame; Tail
 				return FBlocked{Kind: 21, Sid: nth(0, v), Limit: nth(1, v)}
 			},
 		)
-	} else if ((ft == 20) || (ft == 22) || (ft == 23)) {
+	} else if (ft == 20) {
 		return decInts(
 			s,
 			p,
 			end,
 			1,
 			func(v []int64) QFrame {
-				return FBlocked{Kind: ft, Sid: 0, Limit: nth(0, v)}
+				return FBlocked{Kind: 20, Sid: 0, Limit: nth(0, v)}
 			},
 		)
+	} else if ((ft == 22) || (ft == 23)) {
+		r := streamCountAt(s, p, end)
+		if (r == nil) {
+			return nil
+		} else {
+			return alCons(FBlocked{Kind: ft, Sid: 0, Limit: alHead(r)}, alTail(r))
+		}
 	} else if ((ft == 26) || (ft == 27)) {
 		if (alWrap((p + 8)) > end) {
 			return nil
@@ -1225,7 +1252,7 @@ func quicParseHeader(s string, shortDcidLen int64) *QHdr {
 	} else if ((alAt(s, 0) & 64) == 0) {
 		return nil
 	} else if ((alAt(s, 0) & 128) == 0) {
-		if (n < alWrap((1 + shortDcidLen))) {
+		if ((shortDcidLen < 0) || (shortDcidLen > 20) || (n < alWrap((1 + shortDcidLen)))) {
 			return nil
 		} else {
 			return makeQhdr(nil, 3, alSub(s, 1, alWrap((1 + shortDcidLen))), "", "", alWrap((1 + shortDcidLen)), n)
@@ -2318,21 +2345,61 @@ func tpGet(m map[int64]string, id int64, dflt int64) int64 {
 	}
 }
 
+// Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+// absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+// local
+func tpStreamCount(m map[int64]string, id int64, dflt int64) int64 {
+	if (!(alHas(m, id))) {
+		return dflt
+	} else {
+		raw := alGet(m, id)
+		r := streamCountAt(raw, 0, alLen(raw))
+		if ((!(r == nil)) && (alTail(r) == alLen(raw))) {
+			return imin(alHead(r), maxStreamCount())
+		} else {
+			return -1
+		}
+	}
+}
+
 // Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
 // not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
 // local
 func applyPeerTp(c QConn, m map[int64]string) QConn {
 	fl := qconnFlow(c)
+	idle := tpGet(m, 1, 0)
+	udp := tpGet(m, 3, 65527)
 	md := tpGet(m, 4, 0)
 	bl := tpGet(m, 5, 0)
 	br := tpGet(m, 6, 0)
 	uni := tpGet(m, 7, 0)
-	mb := tpGet(m, 8, 0)
-	mu := tpGet(m, 9, 0)
+	mb := tpStreamCount(m, 8, 0)
+	mu := tpStreamCount(m, 9, 0)
+	ade := tpGet(m, 10, 3)
+	mad := tpGet(m, 11, 25)
+	acl := tpGet(m, 14, 2)
+	migBad := (alHas(m, 12) && (!(alLen(alGet(m, 12)) == 0)))
 	cidOk := (alHas(m, 15) && alEqual(alGet(m, 15), qconnDcid(c)))
 	odcidOk := ((!alTruthy(qconnClient(c))) || (alHas(m, 0) && alEqual(alGet(m, 0), qconnOdcid(c))))
 	roleOk := func() any { if alTruthy(qconnClient(c)) { return (!(alHas(m, 16))) }; return (!(alHas(m, 0) || alHas(m, 2) || alHas(m, 13) || alHas(m, 16))) }()
-	bad := ((md < 0) || (bl < 0) || (br < 0) || (uni < 0) || (mb < 0) || (mu < 0))
+	bad := alOr(
+		migBad,
+		func() any {
+			return ((idle < 0) ||
+				(udp < 1200) ||
+				(md < 0) ||
+				(bl < 0) ||
+				(br < 0) ||
+				(uni < 0) ||
+				(mb < 0) ||
+				(mu < 0) ||
+				(ade < 0) ||
+				(ade > 20) ||
+				(mad < 0) ||
+				(mad >= 16384) ||
+				(acl < 2))
+		},
+	)
 	if (alTruthy(bad) || (!alTruthy(cidOk)) || (!alTruthy(odcidOk)) || (!alTruthy(roleOk))) {
 		return fail(c, 8, "transport parameter error")
 	} else {
@@ -2847,6 +2914,16 @@ func detectLoss(c QConn, i int64, now int64) QConn {
 // Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
 // local
 func onAck(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64) QConn {
+	if (rs == nil) {
+		return fail(c, 7, "empty ACK ranges")
+	} else {
+		return onAckNe(c, i, rs, now)
+	}
+}
+
+// on-ack body for a non-empty range list.
+// local
+func onAckNe(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64) QConn {
 	sp := cspace(c, i)
 	largest := alHead(alHead(rs))
 	if (largest >= qspaceNextPn(sp)) {
@@ -3097,7 +3174,7 @@ func creditStreams(c QConn, uni bool) QConn {
 	closed := alWrap((1 + func() any { if alTruthy(uni) { return qflowPeerUniClosed(fl) }; return qflowPeerBidiClosed(fl) }()))
 	lim := func() any { if alTruthy(uni) { return qflowOurMaxUni(fl) }; return qflowOurMaxBidi(fl) }()
 	fl1 := func() any { if alTruthy(uni) { return qflowWithPeerUniClosed(fl, closed) }; return qflowWithPeerBidiClosed(fl, closed) }()
-	if (alWrap((lim - closed)) >= alWrap(alDiv(w, 2))) {
+	if (alWrap((lim - closed)) >= imax(1, alWrap(alDiv(w, 2)))) {
 		return qconnWithFlow(c, fl1)
 	} else {
 		nl := alWrap((closed + w))
@@ -3370,6 +3447,43 @@ func countPathResps(fs []QFrame, acc int64) int64 {
 	}
 }
 
+// Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14); only the
+// stream states of STREAM_DATA_BLOCKED can fail, as STREAMS_BLOCKED counts above 2^60 already fail decoding.
+// local
+func onBlocked(c QConn, kind int64, sid int64) QConn {
+	if ((kind == 20) || (kind == 22) || (kind == 23)) {
+		return c
+	} else if (kind == 21) {
+		local := localSid(c, sid)
+		uni := uniSid(sid)
+		fl := qconnFlow(c)
+		idx := alShr(sid, 2)
+		if (alTruthy(local) && alTruthy(uni)) {
+			return fail(c, 5, "STREAM_DATA_BLOCKED on send-only stream")
+		} else if alHas(qconnStreams(c), sid) {
+			return c
+		} else if alTruthy(local) {
+			if (idx < qflowNextBidi(fl)) {
+				return c
+			} else {
+				return fail(c, 5, "STREAM_DATA_BLOCKED on unopened stream")
+			}
+		} else {
+			cnt := func() any { if alTruthy(uni) { return qflowPeerUniCount(fl) }; return qflowPeerBidiCount(fl) }()
+			mlim := func() any { if alTruthy(uni) { return qflowOurMaxUni(fl) }; return qflowOurMaxBidi(fl) }()
+			if (idx < cnt) {
+				return c
+			} else if (idx >= mlim) {
+				return fail(c, 4, "stream limit exceeded")
+			} else {
+				return openPeerStreams(c, uni, cnt, idx)
+			}
+		}
+	} else {
+		return c
+	}
+}
+
 // Process an application-space-only frame.
 // local
 func onAppFrame(c QConn, f QFrame) QConn {
@@ -3434,10 +3548,18 @@ func onAppFrame(c QConn, f QFrame) QConn {
 		n := __xar_v.Limit
 		_ = n
 		fl := qconnFlow(c)
+		lim := imin(n, maxStreamCount())
 		return qconnWithFlow(
 			c,
-			func() any { if alTruthy(bidi) { return qflowWithPeerMaxBidi(fl, imax(n, qflowPeerMaxBidi(fl))) }; return qflowWithPeerMaxUni(fl, imax(n, qflowPeerMaxUni(fl))) }(),
+			func() any { if alTruthy(bidi) { return qflowWithPeerMaxBidi(fl, imax(lim, qflowPeerMaxBidi(fl))) }; return qflowWithPeerMaxUni(fl, imax(lim, qflowPeerMaxUni(fl))) }(),
 		)
+	}
+	if __xar_v, ok := __xar_m.(FBlocked); ok {
+		kind := __xar_v.Kind
+		_ = kind
+		sid := __xar_v.Sid
+		_ = sid
+		return onBlocked(c, kind, sid)
 	}
 	if __xar_v, ok := __xar_m.(FPathChallenge); ok {
 		d := __xar_v.Data
@@ -4062,7 +4184,7 @@ func consumeCredit(c QConn, st QStream, n int64) QConn {
 	w := quicconfigMaxStreamData(qconnCfg(c))
 	cw := quicconfigMaxData(qconnCfg(c))
 	read := alWrap((qstreamRxRead(st) + n))
-	bump := ((qstreamRxFin(st) < 0) && (alWrap((qstreamRxMax(st) - read)) < alWrap(alDiv(w, 2))))
+	bump := ((qstreamRxFin(st) < 0) && (alWrap((qstreamRxMax(st) - read)) < imax(1, alWrap(alDiv(w, 2)))))
 	st2 := qstreamWithRxMax(
 		qstreamWithRxRead(st, read),
 		func() any { if alTruthy(bump) { return alWrap((read + w)) }; return qstreamRxMax(st) }(),
@@ -4070,7 +4192,7 @@ func consumeCredit(c QConn, st QStream, n int64) QConn {
 	c1 := func() any { if alTruthy(bump) { return queueFrame(putStream(c, st2), 2, FMaxStreamData{Sid: qstreamId(st), Limit: alWrap((read + w))}) }; return putStream(c, st2) }()
 	fl := qconnFlow(c1)
 	tot := alWrap((qflowRxRead(fl) + n))
-	cbump := (alWrap((qflowRxMaxData(fl) - tot)) < alWrap(alDiv(cw, 2)))
+	cbump := (alWrap((qflowRxMaxData(fl) - tot)) < imax(1, alWrap(alDiv(cw, 2))))
 	fl2 := qflowWithRxMaxData(
 		qflowWithRxRead(fl, tot),
 		func() any { if alTruthy(cbump) { return alWrap((tot + cw)) }; return qflowRxMaxData(fl) }(),
@@ -4372,7 +4494,10 @@ func checkClose(c QConn, now int64) QConn {
 		if (ep == nil) {
 			_ = nil
 		} else {
-			send(ep, QConnDown{Cids: []any{qconnScid(c2), qconnOdcid(c2)}})
+			send(
+				ep,
+				QConnDown{Cids: func() any { if (qconnState(c2) == 2) { return []any{qconnOdcid(c2)} }; return []any{qconnScid(c2), qconnOdcid(c2)} }()},
+			)
 		}
 		return qconnWithLinger(
 			c2,
@@ -4519,7 +4644,9 @@ func connLoop(c QConn) AlSym {
 			_ = sid
 			code := __xar_v.Code
 			_ = code
-			ok := ((qconnState(c) == 1) && alHas(qconnStreams(c), sid))
+			ok := ((qconnState(c) == 1) &&
+				alHas(qconnStreams(c), sid) &&
+				(!(alTruthy(uniSid(sid)) && (!(alTruthy(localSid(c, sid)))))))
 			send(reply, QRBool{Tag: tag, Ok: ok})
 			return connStep(func() any { if alTruthy(ok) { return resetLocal(c, sid, code) }; return c }())
 		}
@@ -4807,14 +4934,29 @@ func keysOf(conns map[string]AlPid[QMsg], ks []string, p AlPid[QMsg], acc []stri
 	}
 }
 
-// A server connection actor exited: forget it and every routing entry still pointing at it.
+// Remove a dead server connection pid from the pending accept queue.
+// local
+func dropPid(ps []AlPid[QMsg], p AlPid[QMsg], acc []AlPid[QMsg]) []AlPid[QMsg] {
+	if (ps == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(ps), p) {
+		return dropPid(alTail(ps), p, acc)
+	} else {
+		return dropPid(alTail(ps), p, alCons(alHead(ps), acc))
+	}
+}
+
+// A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
 // local
 func epDown(ep QEp, p AlPid[QMsg]) QEp {
 	conns := qepConns(ep)
 	live := qepLive(ep)
-	return qepWithLive(
-		qepWithConns(ep, epForget(conns, keysOf(conns, mapKeys(conns), p, nil))),
-		func() any { if alHas(live, p) { return alDel(live, p) }; return live }(),
+	return qepWithReady(
+		qepWithLive(
+			qepWithConns(ep, epForget(conns, keysOf(conns, mapKeys(conns), p, nil))),
+			func() any { if alHas(live, p) { return alDel(live, p) }; return live }(),
+		),
+		dropPid(qepReady(ep), p, nil),
 	)
 }
 
@@ -4976,8 +5118,13 @@ func epLoop(ep QEp, rd AlPid[QMsg]) AlSym {
 				_ = reply
 				tag := __xar_v.Tag
 				_ = tag
-				epCloseAll(mapKeys(qepLive(ep)), nil)
-				return epLoop(qepWithStopping(ep, makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), 3000))), rd)
+				if (!(qepStopping(ep) == nil)) {
+					send(reply, QRBool{Tag: tag, Ok: nil})
+					return epLoop(ep, rd)
+				} else {
+					epCloseAll(mapKeys(qepLive(ep)), nil)
+					return epLoop(qepWithStopping(ep, makeQpend(reply, tag, -1, deadlineAfter(sysTimeNs(), 3000))), rd)
+				}
 			}
 			return epLoop(ep, rd)
 		}

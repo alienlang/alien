@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1213 fns, 0 structs | 147 effectful]
+// [Alien pure view (go) | 1216 fns, 0 structs | 148 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -949,6 +949,8 @@ func xaeTypeName(v any) string {
 		return "i32-vec"
 	} else if u8Vecp(v) {
 		return "u8-vec"
+	} else if alTruthy(strbufp(v)) {
+		return "strbuf"
 	} else {
 		return "object"
 	}
@@ -4268,6 +4270,7 @@ func xaeKnownTypeSymP(sym any) any {
 			alEqual(s, "sym") ||
 			alEqual(s, "symbol") ||
 			alEqual(s, "slice") ||
+			alEqual(s, "strbuf") ||
 			alEqual(s, "f64-vec") ||
 			alEqual(s, "i64-vec") ||
 			alEqual(s, "f32-vec") ||
@@ -4334,7 +4337,8 @@ func xaeAtomicTypeSymP(sym any) any {
 			alEqual(s, "pair") ||
 			alEqual(s, "fn") ||
 			alEqual(s, "function") ||
-			alEqual(s, "future"))
+			alEqual(s, "future") ||
+			alEqual(s, "strbuf"))
 	}
 }
 
@@ -4342,6 +4346,7 @@ func xaeAtomicTypeSymP(sym any) any {
 func xaeTypeFbipBaseP(s any) any {
 	return (alEqual(s, "vec") ||
 		alEqual(s, "map") ||
+		alEqual(s, "strbuf") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -6658,7 +6663,7 @@ func xaeParseParamsWithReqs(xs any, who any, smap any, tpset any, effset any) an
 // Runtime type descriptors (mirror of the compiler's normalised types):
 //   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 //   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
-//   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+//   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 //   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
 //   (name-sym . dtype-key-sym)  struct / data type reference
 // Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
@@ -6681,6 +6686,7 @@ func xaeNormSymType(s any) any {
 	} else if (alEqual(s, "sym") || alEqual(s, "symbol")) {
 		return "sym"
 	} else if (alEqual(s, "slice") ||
+		alEqual(s, "strbuf") ||
 		alEqual(s, "f64-vec") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -7199,6 +7205,8 @@ func xaeTypeOkP(pt any, v any, smap any) any {
 		return i32Vecp(v)
 	} else if alEqual(pt, "u8-vec") {
 		return u8Vecp(v)
+	} else if alEqual(pt, "strbuf") {
+		return strbufp(v)
 	} else if alEqual(pt, "f64-vec") {
 		return f64Vecp(v)
 	} else if alEqual(pt, "i64raw") {
@@ -12236,6 +12244,45 @@ func xaeBStringJoin(args any, genv any) any {
 		xaeCheckJoinList(xs)
 		return stringJoin(xs, sep)
 	}
+}
+
+func init() {
+	xaeDefB(xaeBStrbufNew, "strbuf-new", strbufNew, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufp, "strbufp", strbufp, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufLen, "strbuf-len", strbufLen, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushByte, "strbuf-push-byte!", strbufPushByteBang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushStr, "strbuf-push-str!", strbufPushStrBang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufPushI64, "strbuf-push-i64!", strbufPushI64Bang, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufToStr, "strbuf-to-str", strbufToStr, any)
+}
+
+func init() {
+	xaeDefB(xaeBStrbufClear, "strbuf-clear!", strbufClearBang, any)
+}
+
+// Delegate span validation and copy-on-write to the native shared append.
+// local
+func xaeBStrbufPushSlice(args []any, genv any) Strbuf {
+	xaeArity4(args, "strbuf-push-slice!")
+	return strbufPushSliceBang(alHead(args), alHead(alTail(args)), nth(2, args), nth(3, args))
 }
 
 // Builtin handler for funcall enforcing >=1 argument and tail-applying the target callable.
@@ -22639,6 +22686,26 @@ func xaeBBytesFindByte(args any, genv any) any {
 	}
 }
 
+// Dispatch bounded scans after checking offsets with native fixnum semantics.
+func xaeBBoundedScan(args any, name any, mode any) any {
+	if alEq(mode, alSym("find")) {
+		xaeArity4(args, name)
+	} else {
+		xaeArity3(args, name)
+	}
+	b := func() any { if alEq(mode, alSym("find")) { return xaeExpectCidx(nth(3, args), name) }; return 0 }()
+	s := xaeExpectStr(alHead(args), name)
+	i := xaeExpectCidx(alHead(alTail(args)), name)
+	end := xaeExpectCidx(nth(2, args), name)
+	if alEq(mode, alSym("find")) {
+		return bytesFindByteIn(s, i, end, b)
+	} else if alEq(mode, alSym("special")) {
+		return bytesFindJsonSpecial(s, i, end)
+	} else {
+		return bytesSkipJsonWs(s, i, end)
+	}
+}
+
 func init() {
 	xaeDefBBytesAt(xaeBBytesI64At, "bytes-i64-at", 8, bytesI64At)
 }
@@ -23639,6 +23706,32 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBBytesScanAtom(argVals, genv)
 	case alSym("bytes-find-byte"):
 		return xaeBBytesFindByte(argVals, genv)
+	case alSym("bytes-find-byte-in"):
+		return xaeBBoundedScan(argVals, "bytes-find-byte-in", alSym("find"))
+	case alSym("bytes-find-json-special"):
+		return xaeBBoundedScan(argVals, "bytes-find-json-special", alSym("special"))
+	case alSym("bytes-skip-json-ws"):
+		return xaeBBoundedScan(argVals, "bytes-skip-json-ws", alSym("ws"))
+	case alSym("bytes-span-eq"):
+		return xaeBStringEqAt(argVals, genv)
+	case alSym("strbuf-new"):
+		return xaeBStrbufNew(argVals, genv)
+	case alSym("strbufp"):
+		return xaeBStrbufp(argVals, genv)
+	case alSym("strbuf-len"):
+		return xaeBStrbufLen(argVals, genv)
+	case alSym("strbuf-push-byte!"):
+		return xaeBStrbufPushByte(argVals, genv)
+	case alSym("strbuf-push-str!"):
+		return xaeBStrbufPushStr(argVals, genv)
+	case alSym("strbuf-push-slice!"):
+		return xaeBStrbufPushSlice(argVals, genv)
+	case alSym("strbuf-push-i64!"):
+		return xaeBStrbufPushI64(argVals, genv)
+	case alSym("strbuf-to-str"):
+		return xaeBStrbufToStr(argVals, genv)
+	case alSym("strbuf-clear!"):
+		return xaeBStrbufClear(argVals, genv)
 	case alSym("bytes-i64-at"):
 		return xaeBBytesI64At(argVals, genv)
 	case alSym("slice"):
@@ -23839,8 +23932,10 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
+	case alSym("sys-fd-read-ptr"), alSym("sys-fd-read-exact-ptr"), alSym("sys-fd-write-ptr"), alSym("sys-fd-read-bytes"), alSym("sys-fd-write-bytes"):
+		return xaeRaise(alCat("IO error: cannot execute raw-fd I/O builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}
@@ -24123,6 +24218,25 @@ func xaeDispatchLeaf(bname any, argVals any, genv any) any {
 	}
 }
 
+// Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
+// local
+// !caps: !try
+func xaeDispatchStrbuf(bname AlSym, args []any, genv any) any {
+	r := xaTry(
+		func() any {
+			return alCatchReturn(func() any {
+					return []any{xaeOkSentinel, xaeDispatchPure1(bname, args, genv), genv}
+				})
+		},
+	)
+	prefix := "strbuf: expected builder, got "
+	if (alEq(alAt(r, 0), alSym("err")) && alTruthy(xaeStrPfxP(alAt(r, 1), prefix))) {
+		return xaeRaiseNonl(alCat(prefix, xaeTypeName(alHead(args)), "\n"))
+	} else {
+		return xaeUnwrapGuardMv(r)
+	}
+}
+
 // Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
@@ -24156,6 +24270,8 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBPfold(argVals, genv)
 	case alSym("force"):
 		return xaeBForce(argVals, genv)
+	case alSym("strbuf-new"), alSym("strbuf-len"), alSym("strbuf-push-byte!"), alSym("strbuf-push-str!"), alSym("strbuf-push-slice!"), alSym("strbuf-push-i64!"), alSym("strbuf-to-str"), alSym("strbuf-clear!"):
+		return xaeDispatchStrbuf(bname, argVals, genv)
 	case alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("write-stdout"), alSym("append-file"), alSym("read-line"), alSym("bytes-write-file"), alSym("spawn"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("f64"), alSym("f64->int"), alSym("int"), alSym("string-to-number"), alSym("f64->str"), alSym("f64sqrt"), alSym("f64-vec-from-list"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-sum"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vec-sum"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("bytes-i64-at"), alSym("sha256"), alSym("hmac-sha256"):
 		if (xaeGenvTryDepth(genv) > 0) {
 			return xaeDispatchLeaf(bname, argVals, genv)
@@ -24333,6 +24449,19 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("bytes-scan-atom"),
 			alSym("bytes-find-byte"),
 			alSym("bytes-i64-at"),
+			alSym("bytes-find-byte-in"),
+			alSym("bytes-find-json-special"),
+			alSym("bytes-skip-json-ws"),
+			alSym("bytes-span-eq"),
+			alSym("strbuf-new"),
+			alSym("strbufp"),
+			alSym("strbuf-len"),
+			alSym("strbuf-push-byte!"),
+			alSym("strbuf-push-str!"),
+			alSym("strbuf-push-slice!"),
+			alSym("strbuf-push-i64!"),
+			alSym("strbuf-to-str"),
+			alSym("strbuf-clear!"),
 			alSym("slice"),
 			alSym("slicep"),
 			alSym("slice-len"),
@@ -24440,6 +24569,22 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-write-i64"),
 			alSym("ffi-read-f64"),
 			alSym("ffi-write-f64"),
+			alSym("ffi-read-u8"),
+			alSym("ffi-write-u8"),
+			alSym("ffi-memcpy"),
+			alSym("ffi-memset"),
+			alSym("ffi-read-f64-vec"),
+			alSym("ffi-read-f64-vec-into!"),
+			alSym("ffi-write-f64-vec"),
+			alSym("ffi-read-i64-vec"),
+			alSym("ffi-write-i64-vec"),
+			alSym("ffi-alloc-buf"),
+			alSym("ffi-free-buf"),
+			alSym("sys-fd-read-ptr"),
+			alSym("sys-fd-read-exact-ptr"),
+			alSym("sys-fd-write-ptr"),
+			alSym("sys-fd-read-bytes"),
+			alSym("sys-fd-write-bytes"),
 		},
 	)
 	return []any{
@@ -24524,6 +24669,22 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-write-i64"),
 			alSym("ffi-read-f64"),
 			alSym("ffi-write-f64"),
+			alSym("ffi-read-u8"),
+			alSym("ffi-write-u8"),
+			alSym("ffi-memcpy"),
+			alSym("ffi-memset"),
+			alSym("ffi-read-f64-vec"),
+			alSym("ffi-read-f64-vec-into!"),
+			alSym("ffi-write-f64-vec"),
+			alSym("ffi-read-i64-vec"),
+			alSym("ffi-write-i64-vec"),
+			alSym("ffi-alloc-buf"),
+			alSym("ffi-free-buf"),
+			alSym("sys-fd-read-ptr"),
+			alSym("sys-fd-read-exact-ptr"),
+			alSym("sys-fd-write-ptr"),
+			alSym("sys-fd-read-bytes"),
+			alSym("sys-fd-write-bytes"),
 		},
 	)
 	return alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil))
