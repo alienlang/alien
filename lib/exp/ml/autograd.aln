@@ -788,6 +788,24 @@
                 (d-sparse (ten/t-reshape (ten/t-slice packed 0 n-dense (fx+ n-dense n-sparse)) ssh)))
            (list (cons dense d-dense) (cons sparse d-sparse))))
         ;; CR1-W2 end
+        ;; CR1-W3 begin
+        ((eq op 'layer-norm)
+         (let* ((x (car inputs))
+                (w (car (cdr inputs)))
+                (has-b (pairp (cdr (cdr inputs))))
+                (b-opt (if has-b (car (cdr (cdr inputs))) nil))
+                (eps (car attrs))
+                (xsh (ten/tensor-shape x))
+                (md (ten/tensor-numel x))
+                (d (ten/tensor-numel w))
+                (packed (ops/t-layer-norm-bwd dout x w eps has-b))
+                (dx (ten/t-reshape (ten/t-slice packed 0 0 md) xsh))
+                (dw (ten/t-slice packed 0 md (fx+ md d))))
+           (if has-b
+             (let ((db (ten/t-slice packed 0 (fx+ md d) (fx+ md (fx* 2 d)))))
+               (list (cons x dx) (cons w dw) (cons b-opt db)))
+             (list (cons x dx) (cons w dw)))))
+        ;; CR1-W3 end
         ((or (eq op 'argsort) (eq op 'bucketize))
          '())
         (t

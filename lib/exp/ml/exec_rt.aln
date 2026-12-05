@@ -796,6 +796,31 @@
          (let ((right-p (car attrs)))
            (cons 'ok (emit-op st (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " "
                                       (if right-p "1" "0"))))))
+        ;; CR1-W3 begin
+        ((eq op 'layer-norm)
+         (let* ((x (car ins))
+                (w (car (cdr ins)))
+                (d (ten/tensor-numel w))
+                (m (if (fx> d 0) (fx/ (ten/tensor-numel x) d) 0))
+                (b-ref (if (pairp (cdr (cdr in-refs))) (car (cdr (cdr in-refs))) "none"))
+                (eps-f (format-fill-scalar 'f32 (car attrs))))
+           (if (eq (car eps-f) 'err)
+             (cons 'err (cons (cdr eps-f) st))
+             (cons 'ok (emit-op st (cat "LAYERNORM_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                        b-ref " " (str m) " " (str d) " " (cdr eps-f)))))))
+        ((eq op 'layer-norm-bwd)
+         (let* ((x (car (cdr ins)))
+                (w (car (cdr (cdr ins))))
+                (d (ten/tensor-numel w))
+                (m (if (fx> d 0) (fx/ (ten/tensor-numel x) d) 0))
+                (eps-f (format-fill-scalar 'f32 (car attrs)))
+                (has-b (car (cdr attrs))))
+           (if (eq (car eps-f) 'err)
+             (cons 'err (cons (cdr eps-f) st))
+             (cons 'ok (emit-op st (cat "LAYERNORM_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                        (car (cdr (cdr in-refs))) " " (str m) " " (str d) " "
+                                        (cdr eps-f) " " (str has-b)))))))
+        ;; CR1-W3 end
         ((eq op 'hstu-attn-fwd)
          (let* ((q (car ins))
                 (offs (car (cdr (cdr (cdr ins)))))
