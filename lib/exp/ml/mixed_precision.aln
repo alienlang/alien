@@ -3,6 +3,11 @@
 ;;;
 ;;; 100% pure (--caps none). Runs linear/matmul projections in bf16 or f16 while keeping
 ;;; RMSNorm, Softmax, residual accumulations, CrossEntropy, and master weights in f32.
+;;; CR1-W1 begin
+;;; On native AVX-512 BF16 CPU, a single-row linear projection with transposed weights
+;;; uses a different reduction tree than a multi-row projection. Results are stable
+;;; across thread counts, but a row need not be bit-identical when batched.
+;;; CR1-W1 end
 
 (module exp.ml.mixed_precision
   (import exp.ml.num :as num)
