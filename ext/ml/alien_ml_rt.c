@@ -922,15 +922,13 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         snprintf(errbuf, errsz, "invalid CUDA fill args");
         return false;
     }
-    int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
-    if (slot < 0) {
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
-    }
     if (numel == 0) {
+        if (rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz) < 0) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+            return false;
+        }
         return true;
     }
-    RtSlot *out = &st->slots[slot];
     size_t es = rt_dtype_size(dt);
     uint8_t elem[8];
     memset(elem, 0, sizeof(elem));
@@ -965,16 +963,53 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
             memcpy(elem, &val->val.u64, 8);
             break;
         default:
-            rt_free_slot_idx(st, slot);
-            *out_h = 0;
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "unsupported CUDA fill dtype");
             return false;
     }
 
+    /* Pick the fill path before allocating, so a pattern a capture cannot record is refused
+     * without touching the slot table or the pool: freeing a just-allocated slot mid-capture
+     * can reach cuMemFree when the pool is full, which a capture forbids (rev-1 R47 HIGH-1). */
     bool all_zero = true;
     for (size_t i = 0; i < es; ++i) all_zero = all_zero && elem[i] == 0;
-    if (es == 1 || all_zero || es == 4) {
+    bool byte_or_word = es == 1 || all_zero || es == 4;
+    /* The legacy-stream cuMemsetD16_v2 would invalidate a capture; the async form records a node. */
+    bool half_word = !byte_or_word && es == 2 &&
+                     (st->cu.cuMemsetD16Async || (st->cu.cuMemsetD16_v2 && !st->cu.is_capturing));
+    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (CUDA-Graph-capturable).
+     * The built-in module targets sm_80; when it cannot load, fall back to the paths below. A
+     * capture never loads it (a module load mid-capture invalidates it), only reuses it. */
+    bool fill_kernel = false;
+    if (!byte_or_word && es == 8 && !st->cu.is_mock) {
+        if (st->cu.recsys_mod) {
+            fill_kernel = true;
+        } else if (!st->cu.is_capturing) {
+            fill_kernel = rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz);
+            if (!fill_kernel) {
+                errcode[0] = '\0';
+                if (errsz > 0) errbuf[0] = '\0';
+            }
+        }
+    }
+    /* Otherwise, during capture, small nonzero 64-bit patterns are recorded as 32-bit memset nodes. */
+    bool split_words = !byte_or_word && es == 8 && !fill_kernel && st->cu.is_capturing &&
+                       (size_t)numel <= 64 && st->cu.cuMemsetD32Async;
+    if (st->cu.is_capturing && !byte_or_word && !half_word && !fill_kernel && !split_words) {
+        /* Only the legacy-stream HtoD fallback below is left, and it would invalidate the capture. */
+        strcpy(errcode, "ERR_CAPTURE");
+        snprintf(errbuf, errsz, "this FILL pattern cannot be captured in a CUDA Graph");
+        return false;
+    }
+
+    int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
+    if (slot < 0) {
+        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    RtSlot *out = &st->slots[slot];
+
+    if (byte_or_word) {
         CUresult r;
         if (es == 1 || all_zero) {
             r = st->cu.cuMemsetD8Async(out->dev_ptr, elem[0], out->nbytes, st->cu.stream);
@@ -993,7 +1028,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         return true;
     }
 
-    if (es == 2 && (st->cu.cuMemsetD16Async || st->cu.cuMemsetD16_v2)) {
+    if (half_word) {
         uint16_t u16 = 0;
         memcpy(&u16, elem, 2);
         CUresult r = st->cu.cuMemsetD16Async
@@ -1010,8 +1045,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         return true;
     }
 
-    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (100% CUDA-Graph-capturable!). */
-    if (es == 8 && !st->cu.is_mock) {
+    if (fill_kernel) {
         uint64_t u64 = 0;
         memcpy(&u64, elem, 8);
         if (!rt_cuda_fill_u64_async(st, out->dev_ptr, u64, (uint64_t)numel, errcode, errbuf, errsz)) {
@@ -1021,9 +1055,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         }
         return true;
     }
-    /* Nonzero 64-bit patterns have no driver memset. During capture, use stream-ordered
-     * 32-bit async memsets for small tensors; otherwise HtoD fallback. */
-    if (st->cu.is_capturing && es == 8 && (size_t)numel <= 64 && st->cu.cuMemsetD32Async) {
+    if (split_words) {
         uint32_t lo = 0, hi = 0;
         memcpy(&lo, elem, 4);
         memcpy(&hi, elem + 4, 4);
@@ -2710,6 +2742,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
         return true;
     }
+    if (st->cu.is_capturing && (strcmp(verb, "DOWNLOAD") == 0 || strcmp(verb, "DOWNLOAD_INLINE") == 0)) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_DOWNLOAD);
+        return true;
+    }
 
     /* Fast dispatch for highest-frequency verbs before generic split_ws. */
     switch (verb[0]) {
@@ -3168,6 +3204,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
             tmp[i] = (uint8_t)((hi << 4) | lo);
         }
+        if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(expected)) {
+            send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_UPLOAD);
+            return true;
+        }
         uint64_t h = 0;
         char errbuf[256];
         int slot = rt_alloc_slot_ex(st, dt, numel, false, &h, errbuf, sizeof(errbuf));
@@ -3296,6 +3336,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (__builtin_mul_overflow((size_t)numel, rt_dtype_size(dt), &expected) || len != expected) {
             close(ufd);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "upload byte size mismatch");
+            return true;
+        }
+        if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(len)) {
+            close(ufd);
+            send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_UPLOAD);
             return true;
         }
         uint64_t h = 0;
@@ -3619,6 +3664,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
         RtCompiledPlan *pl = NULL;
         if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+            return true;
+        }
+        if (st->cu.is_capturing && rt_plan_owns_cg(pl)) {
+            /* Releasing the plan's own CUDA Graph buffers would cuMemFree mid-capture. */
+            send_err(fd, req_id, 0, "ERR_CAPTURE",
+                     "PLAN_FREE of a plan that owns a CUDA Graph is not allowed during CUDA Graph capture");
             return true;
         }
         st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;

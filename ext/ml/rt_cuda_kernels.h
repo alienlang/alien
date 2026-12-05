@@ -1117,6 +1117,12 @@ static bool rt_kernel_launch(RtState *st, int kid,
 
         CUdeviceptr err_dev = 0;
         size_t err_alloc = 0;
+        if (checked && st->cu.is_capturing) {
+            /* A checked launch synchronizes and reads back its error flag. */
+            if (errcode) strcpy(errcode, "ERR_CAPTURE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "checked kernel launches cannot be CUDA-Graph captured");
+            return false;
+        }
         if (checked) {
             if (!rt_cuda_alloc_dev(st, sizeof(uint32_t), &err_dev, &err_alloc) ||
                 st->cu.cuMemsetD32Async(err_dev, 0, 1, st->cu.stream) != CUDA_SUCCESS) {
@@ -1237,6 +1243,8 @@ static inline unsigned int rt_cuda_grid_1d_capped(uint64_t work_items, unsigned 
     return blocks > 131072u ? 131072u : blocks;
 }
 
+/* f64 narrowing rounds once, like rt_f64_to_f16/rt_f64_to_bf16: f16 converts directly, and
+ * bf16 (sm_80 has no f64 source form) first rounds to f32 by round-to-odd. */
 static const char RT_CUDA_HALF_PTX[] =
     ".version 7.0\n"
     ".target sm_80\n"
@@ -1341,7 +1349,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f64_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<5>; .reg .u64 %rd<13>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
@@ -1349,7 +1357,8 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_L:\n"
     "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd9, %rd7, 3; add.u64 %rd10, %rd0, %rd9; ld.global.f64 %fd0, [%rd10];\n"
-    "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.bf16.f32 %h0, %f0;\n"
+    "  cvt.rz.f32.f64 %f0, %fd0; cvt.f64.f32 %fd1, %f0; setp.neu.f64 %p1, %fd1, %fd0;\n"
+    "  mov.b32 %r4, %f0; @%p1 or.b32 %r4, %r4, 1; mov.b32 %f0, %r4; cvt.rn.bf16.f32 %h0, %f0;\n"
     "  shl.b64 %rd11, %rd7, 1; add.u64 %rd12, %rd1, %rd11; st.global.u16 [%rd12], %h0;\n"
     "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
@@ -1377,7 +1386,7 @@ static const char RT_CUDA_HALF_PTX[] =
     "L_L:\n"
     "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
     "  shl.b64 %rd9, %rd7, 3; add.u64 %rd10, %rd0, %rd9; ld.global.f64 %fd0, [%rd10];\n"
-    "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.f16.f32 %h0, %f0;\n"
+    "  cvt.rn.f16.f64 %h0, %fd0;\n"
     "  shl.b64 %rd11, %rd7, 1; add.u64 %rd12, %rd1, %rd11; st.global.u16 [%rd12], %h0;\n"
     "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
@@ -1565,10 +1574,13 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
 }
 
 /* True when the strided output positions are exactly [0, out_numel): extent>1 dims sorted by
- * output stride form the dense chain 1, d0, d0*d1, ... starting at offset 0. */
+ * output stride form the dense chain 1, d0, d0*d1, ... starting at offset 0. An empty copy
+ * covers an empty output without the walk: it can carry huge dims next to a 0, e.g. shape
+ * (0, 2^62, 2^62), and with iter_n > 0 every partial product is bounded by iter_n. */
 static bool rt_strided_dense_cover(int rank, const int64_t *dims, const int64_t *ost,
                                    int64_t out_off, int64_t out_numel, int64_t iter_n) {
     if (out_off != 0 || iter_n != out_numel) return false;
+    if (iter_n == 0) return true;
     int idx[8];
     int n = 0;
     for (int d = 0; d < rank; ++d) {
