@@ -470,6 +470,48 @@ Pure GraphQL (October 2021) engine (`--caps none --strict-types`). `gql-parse` a
 
 Run `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln graphql` for zero-caps conformance in every mode, AArch64 parity and the bomb and throughput timing guard.
 
+### `exp.sketch` ([`sketch.aln`](sketch.aln))
+
+Zero-capability streaming summaries. Import with `(import exp.sketch :as sk)`.
+Start with a `*-new`, use the state returned by `*-add`, and merge compatible
+states without mutating either input. Operations return `result/Result`, with
+`Option` inside empty t-digest queries.
+
+- `hash64` is little-endian SMHasher MurmurHash64A with an unsigned 64-bit seed.
+  It returns `Word64`, a pair `(lo . hi)` of unsigned 32-bit limbs so both
+  components fit Alien's signed 61-bit `i64`. Use generic integer arithmetic
+  `(+ lo (* hi 4294967296))` to reconstruct the unsigned value if needed.
+  Integer keys are signed 64-bit words; their byte encoding intentionally hashes
+  identically to the same eight raw bytes. Byte strings must be below 64 MiB.
+- `hll-*` implements p=4..18 HLL++ with sparse p'=25 prefixes, linear counting,
+  and the published dense bias correction. `HLL1` is a versioned little-endian
+  wire format with a canonical sparse ordering. `1.04/sqrt(2^p)` is a standard
+  error, not a per-stream maximum.
+- `cms-*` uses positive exact integer weights, rejects total overflow, and tests
+  supplied heavy-hitter candidates; it cannot enumerate keys from counters.
+  Returned `SketchKey` values preserve strings and fixnums. Wider integers are
+  returned as two's-complement `Word64` pairs.
+  `bloom-*` uses double hashing, can union compatible filters, and encodes `BLM1`.
+  Probe count is derived before rounding storage up to whole words.
+  Hash-based accuracy assumes nonadversarial keys. Sketch seeds, dimensions and
+  precision must match on merge. Use `*-add-batch` for arbitrary flat key
+  vectors (unit weights), or `hll-add-range` / `cms-add-range` for sequences of
+  integer IDs. Bulk operations copy once, then update affine storage in place.
+- `td-*` buffers and merges finite centroids, normalizes signed zeros, rejects
+  NaN, and tracks each infinity as a separate mass. CDF ties use midpoint mass.
+  Merges stay exact while both digests are uncompressed and fit. Once a digest
+  has approximate centroids, queries and merges recluster buffered observations
+  before estimating ranks. Quantiles still preserve observed endpoints.
+- `reservoir-*` retains up to 4096 items: signed 61-bit integers in
+  `[-2^60, 2^60-1]` or byte strings up to 4096 bytes. Algorithm L uses a seeded
+  xorshift64* PRNG. Use `reservoir-add-batch` to validate the retained sample
+  once per batch. Merge requires equal capacities and independent samples of
+  disjoint partitions, and takes a fresh seed. Merged reservoirs use Algorithm R
+  on continuation to preserve uniform inclusion.
+
+Run `./tests/run_exp_pkg_test.aln sketch` with `build` on `PATH` for the four
+native compiler/GC modes, AArch64 under QEMU, and native scale checks.
+
 ## Scripting Extensions (`SCRIPTING.md`)
 
 Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alien-run`), test harnesses, benchmarks, and developer tooling without growing the embedded stdlib. See [`SCRIPTING.md`](SCRIPTING.md) for the full `build/alien-run` CLI reference, examples, and exact per-function capability tiers.
