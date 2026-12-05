@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 815 fns, 0 structs | 72 effectful]
-# effects: sys-exec=26
+# [Alien pure view (python) | 818 fns, 0 structs | 73 effectful]
+# effects: sys-exec=25
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -7510,6 +7510,7 @@ def xao_ematch_rule_dir(dr: list[Any], empty_env: XaoSymIntMap, eg: list[Any], s
         nids = xao_eg_opnids(eg).get(head(tail(pat)))
         if ((nids is None) or
             (not al_truthy(xao_all_match_literals_p(al_at(dr, 10), hc))) or
+            (not al_truthy(xao_match_heads_present_p(al_at(dr, 11), xao_eg_opnids(eg)))) or
             al_truthy(xao_pat_uses_shadow_p(pat, shadow)) or
             al_truthy(xao_pat_uses_shadow_p(repl, shadow))):
             return None
@@ -7590,7 +7591,28 @@ def xao_all_match_literals_p(keys: list[Any], hc: XaoHconsMap) -> bool:
         else (xao_all_match_literals_p(tail(keys), hc) if (head(keys) in hc) else None)
     )
 
-# Pack one directed rewrite rule with its precomputed arity and literal keys for fast dispatch.
+# Record operators required by nested application patterns, not heads from the replacement.
+# local
+def xao_dir_match_heads(pats: list[Any], acc: XaoSymList) -> XaoSymList:
+    if (pats is None):
+        return acc
+    else:
+        p = head(pats)
+        if al_eq(head(p), sym("papp")):
+            return xao_dir_match_heads(tail(pats), xao_dir_match_heads(head(tail(tail(p))), cons(head(tail(p)), acc)))
+        else:
+            return xao_dir_match_heads(tail(pats), acc)
+
+# A nested application cannot match unless its head occurs in some canonical e-node.
+# local
+def xao_match_heads_present_p(heads: XaoSymList, opnids: XaoOpnidsMap) -> bool:
+    return (
+        True
+        if (heads is None)
+        else (xao_match_heads_present_p(tail(heads), opnids) if (head(heads) in opnids) else None)
+    )
+
+# Pack one directed rewrite rule with its precomputed arity, literal keys and nested heads.
 def xao_make_dir_rule(ridx: int, tier: int, pat, repl, rname: str, dir: str, is_bidi: bool, pure_vars: XaoSymList, reqs: XaoReqList) -> list[Any]:
     pargs = (head(tail(tail(pat))) if al_eq(head(pat), sym("papp")) else None)
     return [
@@ -7604,7 +7626,8 @@ def xao_make_dir_rule(ridx: int, tier: int, pat, repl, rname: str, dir: str, is_
         pure_vars,
         reqs,
         xao_proper_list_len(pargs),
-        xao_dir_literal_keys(pargs, None)
+        xao_dir_literal_keys(pargs, None),
+        xao_dir_match_heads(pargs, None)
     ]
 
 # Insert a directed rule into the operator-keyed map (for `'papp` patterns) or literal-rule list (for `'plit` patterns) and mark its head op relevant.
@@ -16049,8 +16072,26 @@ def xao_st_test_opt_e2e_lean(laws, tmp_dir, rules_result):
                 else None
             )
 
-# E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
-# main in both, and require the same compile and run exit codes and the same output.
+# Compile both sides independently and wait for both exit codes before running either binary.
+# local
+# !caps: !exec
+def xao_st_compile_parity(comp: str, sp: str, op: str, sb: str, ob: str) -> int:
+    return head(sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            ("\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$2\" --out-elf \"$4\" & orig=$!; " + "\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$3\" --out-elf \"$5\"; opt_rc=$?; " + "wait \"$orig\" || exit 101; [ \"$opt_rc\" = 0 ] || exit 102"),
+            "sh",
+            comp,
+            sp,
+            op,
+            sb,
+            ob
+        ],
+        ""
+    ))
+
+# E2E parity for one program: compile both versions, then require identical run exit codes and output.
 # !caps: (!io !fs !exec !try)
 def xao_st_e2e_pair(comp, tmp_dir, tag, src, laws):
     pres = xao_parse_program(src)
@@ -16064,18 +16105,11 @@ def xao_st_e2e_pair(comp, tmp_dir, tag, src, laws):
         ob = xao_path_join(tmp_dir, (tag + "-opt.elf"))
         _w1 = write_file(sp, src)
         _w2 = write_file(op, xao_format_out(oforms))
-        c1 = sys_exec(
-            [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb],
-            ""
-        )
-        c2 = sys_exec(
-            [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob],
-            ""
-        )
-        if (not al_num_eq(head(c1), 0)):
+        rc = xao_st_compile_parity(comp, sp, op, sb, ob)
+        if al_num_eq(rc, 101):
             return cons(None, (tag + ": original failed to compile"))
-        elif (not al_num_eq(head(c2), 0)):
-            return cons(None, (tag + ": optimized output failed to compile"))
+        elif (not al_num_eq(rc, 0)):
+            return cons(None, (tag + ": optimized output or compile driver failed (exit " + str(rc) + ")"))
         else:
             r1 = sys_exec([sb, "--call", "main"], "")
             r2 = sys_exec([ob, "--call", "main"], "")

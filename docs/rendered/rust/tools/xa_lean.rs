@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1008 fns, 0 structs | 74 effectful]
+// [Alien pure view (rust) | 1009 fns, 0 structs | 74 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -25334,6 +25334,22 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
     }
 }
 
+/// Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+// local
+fn xal_st_prioritize_jobs(jobs: Vec<Vec<String>>, heavy: Vec<Vec<String>>, rest: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    if jobs.is_none() {
+        xal_rev_append(heavy, reverse(rest))
+    } else {
+        let job = head(jobs);
+        let key = head(job);
+        if ((key == "fid_pos") || (key == "types_audit") || (key == "w8_audit") || (key == "t9b_parity")) {
+            xal_st_prioritize_jobs(tail(jobs), cons(job, heavy), rest)
+        } else {
+            xal_st_prioritize_jobs(tail(jobs), heavy, cons(job, rest))
+        }
+    }
+}
+
 /// Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threads: Val) -> Val {
@@ -25359,7 +25375,8 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let p19 = xal_st_prep_w8(lean_bin, tmp_dir, true);
         let p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, true);
         let p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, true);
-        let all_jobs = xal_st_collect_jobs(vec![p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], None);
+        let jobs = xal_st_collect_jobs(vec![p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], None);
+        let all_jobs = xal_st_prioritize_jobs(jobs, None, None);
         let res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, true);
         let k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, true);
         let k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, true);
@@ -25490,8 +25507,9 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     let t0 = sys_time_ns();
     let lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None));
     let cpus = (if lean_bin.is_none() { 1 } else { xal_st_cpus() });
-    let njobs = xal_min2(cpus, xal_min2(8, al_map_get_or(opts, "jobs", 8)));
-    let threads = xal_min2(3, al_wrap(al_div(cpus, njobs)));
+    let cap = (if (cpus >= 48) { 12 } else { 8 });
+    let njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)));
+    let threads = xal_min2(3, al_wrap(al_div(xal_min2(24, cpus), njobs)));
     let all_ok = if al_truthy(xal_st_prelude_opaque()) {
         if (lean_bin.is_none() || (njobs <= 1)) {
             xal_run_self_test_serial(lean_bin, tmp_dir)
@@ -25567,16 +25585,16 @@ pub fn xal_print_help() -> Val {
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)");
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
     print("  --lean <path>        Explicit lean4 binary path for --self-test");
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)");
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)");
     print("  --stats              Print LEAN stats line");
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)");
     print("  --help, -h           Show this help message");
     0
 }
 
-/// Build the default CLI options map with an affinity-bounded eight-worker request.
+/// Default to a wide-host worker request; execution applies the affinity and thread caps.
 pub fn xal_default_opts() -> HashMap<String, Val> {
-    map_put(map_put(HashMap::new(), "module", "AlienExtracted"), "jobs", 8)
+    map_put(map_put(HashMap::new(), "module", "AlienExtracted"), "jobs", 12)
 }
 
 /// Consumes a required string argument following a CLI flag and resumes argument parsing.

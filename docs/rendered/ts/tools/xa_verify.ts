@@ -10416,24 +10416,56 @@ export function xanSGcdNormLoop(act: unknown, bank: unknown, bn: unknown, srev: 
 }
 
 /**
- * Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
- * Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+ * Pack two small term IDs and their relative unit sign into a disjoint key range.
+ * The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
  */
 // local
+function xanSCsUnitPairKey(p: [bigint, bigint], q: [bigint, bigint], fallback: readonly unknown[]): unknown {
+  const v = head(p);
+  const w = head(q);
+  const c = tail(p);
+  const d = tail(q);
+  if (((v >= 0n) &&
+    (v < w) &&
+    (w < 134217728n) &&
+    (al_eq(c, 1n) || al_eq(c, -1n)) &&
+    (al_eq(d, 1n) || al_eq(d, -1n)))) {
+    const k = al_wrap(((al_eq(c, d) ? 54043195528445952n : 36028797018963968n) + al_wrap((al_wrap((v * 134217728n)) + w))));
+    if (al_eq(c, 1n)) {
+      return k;
+    } else {
+      return al_wrap((-1n - k));
+    }
+  } else {
+    return fallback;
+  }
+}
+
+/** Encode common unit directions as fixnums, using exact structural keys outside the packed ranges. */
+// local
 function xanSCsKey(cs: readonly unknown[]): unknown {
-  if ((pairp(cs) && (tail(cs) === null))) {
+  if ((cs === null)) {
+    return cs;
+  } else {
     const p = head(cs);
-    const v = head(p);
-    const c = tail(p);
-    if ((c === 1n)) {
-      return v;
-    } else if ((c === -1n)) {
-      return al_wrap((-1n - v));
+    const tail_2 = tail(cs);
+    if ((tail_2 === null)) {
+      const v = head(p);
+      const c = tail(p);
+      if (((v < 0n) || (v >= 36028797018963968n))) {
+        return cs;
+      } else if (al_eq(c, 1n)) {
+        return v;
+      } else if (al_eq(c, -1n)) {
+        return al_wrap((-1n - v));
+      } else {
+        return cs;
+      }
+    } else if ((tail(tail_2) === null)) {
+      return xanSCsUnitPairKey(p, head(tail_2), cs);
     } else {
       return cs;
     }
-  } else {
-    return cs;
   }
 }
 
@@ -11527,11 +11559,6 @@ export function xanSProveLiaOnlyEx(hypsLe: unknown, hypsTeq: unknown, allTids: u
   }
 }
 
-/** Run the LIA refuter and immediately gate its certificate through the zero-trust kernel (for vector/NO lemmas). */
-export function xanSProveLiaOnly(hypsLe: unknown, hypsTeq: unknown, allTids: unknown, terms: unknown): unknown {
-  return xanSProveLiaOnlyEx(hypsLe, hypsTeq, allTids, terms, xanSClassifyNl(allTids, terms));
-}
-
 /** Locate an existing 'vlen(v) term ID in the terms table for vector read-over-write axiom instantiation. */
 export function xanSFindVlenId(tids: unknown, terms: unknown, v: unknown): unknown {
   if ((tids === null)) {
@@ -11550,8 +11577,8 @@ export function xanSFindVlenId(tids: unknown, terms: unknown, v: unknown): unkno
   }
 }
 
-/** Add vector read-over-write / read-over-make edges verified by LIA bounds proofs (exact int vecs only, NEVER f32vec!) */
-export function xanSCcAddVecAxioms(tids: unknown, allTids: unknown, hypsLe: unknown, hypsTeq: unknown, terms: unknown, adj: unknown): unknown {
+/** Add exact integer-vector edges using the same nonlinear inventory for every bound proof in this VC. */
+export function xanSCcAddVecAxioms(tids: unknown, allTids: unknown, hypsLe: unknown, hypsTeq: unknown, terms: unknown, nlInfo: unknown, adj: unknown): unknown {
   if ((tids === null)) {
     return adj;
   } else {
@@ -11579,8 +11606,8 @@ export function xanSCcAddVecAxioms(tids: unknown, allTids: unknown, hypsLe: unkn
           (i === j)
             ? [sym("refl"), i]
             : (() => {
-              const clt = xanSProveLiaOnly(cons(xanLinAdd(xanLinSub(xanLinVar(i), xanLinVar(j)), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms);
-              const cgt = xanSProveLiaOnly(cons(xanLinAdd(xanLinSub(xanLinVar(j), xanLinVar(i)), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms);
+              const clt = xanSProveLiaOnlyEx(cons(xanLinAdd(xanLinSub(xanLinVar(i), xanLinVar(j)), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms, nlInfo);
+              const cgt = xanSProveLiaOnlyEx(cons(xanLinAdd(xanLinSub(xanLinVar(j), xanLinVar(i)), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms, nlInfo);
               if (((!(clt === null)) && (!(cgt === null)))) {
                 return [sym("lia-eq"), clt, cgt];
               } else {
@@ -11589,15 +11616,15 @@ export function xanSCcAddVecAxioms(tids: unknown, allTids: unknown, hypsLe: unkn
             })()
         );
         if (((!(vlenId === null)) && (!(eqIj === null)))) {
-          const cGe0 = xanSProveLiaOnly(cons(xanLinAdd(xanLinVar(i), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms);
-          const cLt = xanSProveLiaOnly(cons(xanLinSub(xanLinVar(vlenId), xanLinVar(i)), hypsLe), hypsTeq, allTids, terms);
+          const cGe0 = xanSProveLiaOnlyEx(cons(xanLinAdd(xanLinVar(i), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms, nlInfo);
+          const cLt = xanSProveLiaOnlyEx(cons(xanLinSub(xanLinVar(vlenId), xanLinVar(i)), hypsLe), hypsTeq, allTids, terms, nlInfo);
           if (((!(cGe0 === null)) && (!(cLt === null)))) {
-            return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, xanSAdjAdd(adj, tid, x, [sym("vec-ref-set-same"), eqIj, vlenId, cGe0, cLt]));
+            return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, xanSAdjAdd(adj, tid, x, [sym("vec-ref-set-same"), eqIj, vlenId, cGe0, cLt]));
           } else {
-            return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, adj);
+            return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj);
           }
         } else {
-          return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, adj);
+          return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj);
         }
       } else if ((al_eq(al_at(ds, 0n), sym("app")) &&
         pairp(al_at(ds, 1n)) &&
@@ -11606,18 +11633,18 @@ export function xanSCcAddVecAxioms(tids: unknown, allTids: unknown, hypsLe: unkn
         (xanProperListLen(al_at(ds, 2n)) === 2n))) {
         const n = nth(0n, al_at(ds, 2n));
         const x = nth(1n, al_at(ds, 2n));
-        const cGe0 = xanSProveLiaOnly(cons(xanLinAdd(xanLinVar(j), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms);
-        const cLt = xanSProveLiaOnly(cons(xanLinSub(xanLinVar(n), xanLinVar(j)), hypsLe), hypsTeq, allTids, terms);
+        const cGe0 = xanSProveLiaOnlyEx(cons(xanLinAdd(xanLinVar(j), xanLinConst(1n)), hypsLe), hypsTeq, allTids, terms, nlInfo);
+        const cLt = xanSProveLiaOnlyEx(cons(xanLinSub(xanLinVar(n), xanLinVar(j)), hypsLe), hypsTeq, allTids, terms, nlInfo);
         if (((!(cGe0 === null)) && (!(cLt === null)))) {
-          return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, xanSAdjAdd(adj, tid, x, [sym("vec-ref-make"), cGe0, cLt]));
+          return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, xanSAdjAdd(adj, tid, x, [sym("vec-ref-make"), cGe0, cLt]));
         } else {
-          return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, adj);
+          return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj);
         }
       } else {
-        return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, adj);
+        return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj);
       }
     } else {
-      return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, adj);
+      return xanSCcAddVecAxioms(tail(tids), allTids, hypsLe, hypsTeq, terms, nlInfo, adj);
     }
   }
 }
@@ -11742,7 +11769,7 @@ export function xanProveRefutationCore(hypsLe: unknown, hypsTeq: unknown, hypsTn
   const buckets = xanSCcBuildBuckets(allTids, terms);
   const adj0 = xanSCcInitHyps(hypsTeq, new Map());
   const adj1 = xanSCcAddStructProjs(allTids, terms, adj0);
-  const adj2 = xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, adj1);
+  const adj2 = xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj1);
   const adj3 = xanSCcSaturateBuckets(buckets, terms, adj2, 5n);
   const ccHit = al_or(xanSCcCheckTne(hypsTne, adj3), () => xanSCcCheckDisjoint(allTids, terms, adj3));
   if ((!(ccHit === null))) {
@@ -20079,27 +20106,46 @@ function xanStSolverKeys(): boolean {
   const unit = tail(xanLinVar(vmax));
   const nonunit = [cons(0n, 1152921504606846976n)];
   const mixed = [cons(0n, -1n), cons(1n, 1n)];
+  const same = [cons(0n, -1n), cons(1n, -1n)];
+  const edge = [cons(134217726n, 1n), cons(134217727n, -1n)];
+  const wide = [cons(134217727n, 1n), cons(134217728n, -1n)];
   const hyps = [xanLinVar(0n), xanLinConst(7n), xanLinConst(8n)];
   const first = xanSLoadHyps(hyps, 0n, new Map(), null);
   return (
-    al_eq(xanSCsKey(unit), vmax)
+    al_equal(xanSCsKey(unit), unit)
       ? (
-        al_eq(xanSCsOppositeKey(vmax), xanFxMin())
+        al_equal(xanSCsOppositeKey(xanSCsKey(unit)), [cons(vmax, -1n)])
           ? (
-            al_eq(xanSCsOppositeKey(xanFxMin()), vmax)
+            al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
               ? (
-                al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
+                al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
                   ? (
-                    al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
+                    al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
                       ? (
-                        al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
+                        al_eq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([cons(0n, 1n), cons(1n, -1n)]))
                           ? (
-                            al_equal(xanSCsOppositeKey(xanSCsKey(mixed)), [cons(0n, 1n), cons(1n, -1n)])
+                            al_eq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([cons(0n, 1n), cons(1n, 1n)]))
                               ? (
-                                al_eq(head(first), 1n)
+                                (!(al_eq(xanSCsKey(same), xanSCsKey(mixed))))
                                   ? (
-                                    al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
-                                      ? xanStDirectCg()
+                                    numberp(xanSCsKey(edge))
+                                      ? (
+                                        al_equal(xanSCsKey(wide), wide)
+                                          ? (
+                                            al_equal(xanSCsKey([cons(36028797018963968n, 1n)]), [cons(36028797018963968n, 1n)])
+                                              ? (
+                                                al_eq(head(first), 1n)
+                                                  ? (
+                                                    al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
+                                                      ? xanStDirectCg()
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
                                       : null
                                   )
                                   : null

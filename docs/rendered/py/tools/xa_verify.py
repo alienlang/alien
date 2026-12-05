@@ -9006,22 +9006,50 @@ def xan_s_gcd_norm_loop(act, bank, bn, srev, out_act):
             else:
                 return xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
 
-# Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
-# Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+# Pack two small term IDs and their relative unit sign into a disjoint key range.
+# The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+# local
+def xan_s_cs_unit_pair_key(p: tuple[int, int], q: tuple[int, int], fallback: list[Any]) -> Any:
+    v = head(p)
+    w = head(q)
+    c = tail(p)
+    d = tail(q)
+    if ((v >= 0) and
+        (v < w) and
+        (w < 134217728) and
+        (al_eq(c, 1) or al_eq(c, -1)) and
+        (al_eq(d, 1) or al_eq(d, -1))):
+        k = al_wrap(((54043195528445952 if al_eq(c, d) else 36028797018963968) + al_wrap((al_wrap((v * 134217728)) + w))))
+        if al_eq(c, 1):
+            return k
+        else:
+            return al_wrap((-1 - k))
+    else:
+        return fallback
+
+# Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
 # local
 def xan_s_cs_key(cs: list[Any]) -> Any:
-    if (pairp(cs) and (tail(cs) is None)):
+    if (cs is None):
+        return cs
+    else:
         p = head(cs)
-        v = head(p)
-        c = tail(p)
-        if al_num_eq(c, 1):
-            return v
-        elif al_num_eq(c, -1):
-            return al_wrap((-1 - v))
+        tail_2 = tail(cs)
+        if (tail_2 is None):
+            v = head(p)
+            c = tail(p)
+            if ((v < 0) or (v >= 36028797018963968)):
+                return cs
+            elif al_eq(c, 1):
+                return v
+            elif al_eq(c, -1):
+                return al_wrap((-1 - v))
+            else:
+                return cs
+        elif (tail(tail_2) is None):
+            return xan_s_cs_unit_pair_key(p, head(tail_2), cs)
         else:
             return cs
-    else:
-        return cs
 
 # Look up the opposite direction using the fixnum encoding or exact coefficient negation.
 # local
@@ -9976,10 +10004,6 @@ def xan_s_prove_lia_only_ex(hyps_le, hyps_teq, all_tids, terms, nl_info):
     else:
         return None
 
-# Run the LIA refuter and immediately gate its certificate through the zero-trust kernel (for vector/NO lemmas).
-def xan_s_prove_lia_only(hyps_le, hyps_teq, all_tids, terms):
-    return xan_s_prove_lia_only_ex(hyps_le, hyps_teq, all_tids, terms, xan_s_classify_nl(all_tids, terms))
-
 # Locate an existing 'vlen(v) term ID in the terms table for vector read-over-write axiom instantiation.
 def xan_s_find_vlen_id(tids, terms, v):
     if (tids is None):
@@ -9995,8 +10019,8 @@ def xan_s_find_vlen_id(tids, terms, v):
         else:
             return xan_s_find_vlen_id(tail(tids), terms, v)
 
-# Add vector read-over-write / read-over-make edges verified by LIA bounds proofs (exact int vecs only, NEVER f32vec!)
-def xan_s_cc_add_vec_axioms(tids, all_tids, hyps_le, hyps_teq, terms, adj):
+# Add exact integer-vector edges using the same nonlinear inventory for every bound proof in this VC.
+def xan_s_cc_add_vec_axioms(tids, all_tids, hyps_le, hyps_teq, terms, nl_info, adj):
     if (tids is None):
         return adj
     else:
@@ -10026,17 +10050,17 @@ def xan_s_cc_add_vec_axioms(tids, all_tids, hyps_le, hyps_teq, terms, adj):
                     else (
                         lambda clt, cgt:
                             ([sym("lia-eq"), clt, cgt] if ((not (clt is None)) and (not (cgt is None))) else None)
-                    )(xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_sub(xan_lin_var(i), xan_lin_var(j)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms), xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_sub(xan_lin_var(j), xan_lin_var(i)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms))
+                    )(xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_sub(xan_lin_var(i), xan_lin_var(j)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info), xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_sub(xan_lin_var(j), xan_lin_var(i)), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info))
                 )
                 if ((not (vlen_id is None)) and (not (eq_ij is None))):
-                    c_ge0 = xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_var(i), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms)
-                    c_lt = xan_s_prove_lia_only(cons(xan_lin_sub(xan_lin_var(vlen_id), xan_lin_var(i)), hyps_le), hyps_teq, all_tids, terms)
+                    c_ge0 = xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_var(i), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info)
+                    c_lt = xan_s_prove_lia_only_ex(cons(xan_lin_sub(xan_lin_var(vlen_id), xan_lin_var(i)), hyps_le), hyps_teq, all_tids, terms, nl_info)
                     if ((not (c_ge0 is None)) and (not (c_lt is None))):
-                        return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, xan_s_adj_add(adj, tid, x, [sym("vec-ref-set-same"), eq_ij, vlen_id, c_ge0, c_lt]))
+                        return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, xan_s_adj_add(adj, tid, x, [sym("vec-ref-set-same"), eq_ij, vlen_id, c_ge0, c_lt]))
                     else:
-                        return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                        return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
                 else:
-                    return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                    return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
             elif (al_eq(al_at(ds, 0), sym("app")) and
                 pairp(al_at(ds, 1)) and
                 al_eq(head(al_at(ds, 1)), sym("vmake")) and
@@ -10044,16 +10068,16 @@ def xan_s_cc_add_vec_axioms(tids, all_tids, hyps_le, hyps_teq, terms, adj):
                 al_num_eq(xan_proper_list_len(al_at(ds, 2)), 2)):
                 n = nth(0, al_at(ds, 2))
                 x = nth(1, al_at(ds, 2))
-                c_ge0 = xan_s_prove_lia_only(cons(xan_lin_add(xan_lin_var(j), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms)
-                c_lt = xan_s_prove_lia_only(cons(xan_lin_sub(xan_lin_var(n), xan_lin_var(j)), hyps_le), hyps_teq, all_tids, terms)
+                c_ge0 = xan_s_prove_lia_only_ex(cons(xan_lin_add(xan_lin_var(j), xan_lin_const(1)), hyps_le), hyps_teq, all_tids, terms, nl_info)
+                c_lt = xan_s_prove_lia_only_ex(cons(xan_lin_sub(xan_lin_var(n), xan_lin_var(j)), hyps_le), hyps_teq, all_tids, terms, nl_info)
                 if ((not (c_ge0 is None)) and (not (c_lt is None))):
-                    return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, xan_s_adj_add(adj, tid, x, [sym("vec-ref-make"), c_ge0, c_lt]))
+                    return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, xan_s_adj_add(adj, tid, x, [sym("vec-ref-make"), c_ge0, c_lt]))
                 else:
-                    return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                    return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
             else:
-                return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+                return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
         else:
-            return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, adj)
+            return xan_s_cc_add_vec_axioms(tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj)
 
 # Collect CC-relevant int terms (args of repeated-op app terms, hyps-tne int endpoints, or int nodes already in adj).
 # Any int term outside this set has degree 0 in adj, no tne, and no repeated-op app parent, so Nelson-Oppen LIA->CC
@@ -10149,7 +10173,7 @@ def xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms):
     buckets = xan_s_cc_build_buckets(all_tids, terms)
     adj0 = xan_s_cc_init_hyps(hyps_teq, {})
     adj1 = xan_s_cc_add_struct_projs(all_tids, terms, adj0)
-    adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, adj1)
+    adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, nl_info, adj1)
     adj3 = xan_s_cc_saturate_buckets(buckets, terms, adj2, 5)
     cc_hit = al_or(
         xan_s_cc_check_tne(hyps_tne, adj3),
@@ -17448,6 +17472,9 @@ def xan_st_solver_keys() -> bool:
     unit = tail(xan_lin_var(vmax))
     nonunit = [cons(0, 1152921504606846976)]
     mixed = [cons(0, -1), cons(1, 1)]
+    same = [cons(0, -1), cons(1, -1)]
+    edge = [cons(134217726, 1), cons(134217727, -1)]
+    wide = [cons(134217727, 1), cons(134217728, -1)]
     hyps = [xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)]
     first = xan_s_load_hyps(hyps, 0, {}, None)
     return (
@@ -17459,32 +17486,48 @@ def xan_st_solver_keys() -> bool:
                             (
                                 (
                                     (
-                                        xan_st_direct_cg()
-                                        if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        xan_st_direct_cg()
+                                                        if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                                        else None
+                                                    )
+                                                    if al_eq(head(first), 1)
+                                                    else None
+                                                )
+                                                if al_equal(xan_s_cs_key([cons(36028797018963968, 1)]), [cons(36028797018963968, 1)])
+                                                else None
+                                            )
+                                            if al_equal(xan_s_cs_key(wide), wide)
+                                            else None
+                                        )
+                                        if numberp(xan_s_cs_key(edge))
                                         else None
                                     )
-                                    if al_eq(head(first), 1)
+                                    if (not al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))
                                     else None
                                 )
-                                if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), [cons(0, 1), cons(1, -1)])
+                                if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key([cons(0, 1), cons(1, 1)]))
                                 else None
                             )
-                            if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(nonunit)), [cons(0, -1152921504606846976)])
+                            if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key([cons(0, 1), cons(1, -1)]))
                             else None
                         )
-                        if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1)
+                        if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(nonunit)), [cons(0, -1152921504606846976)])
                         else None
                     )
-                    if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0)
+                    if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1)
                     else None
                 )
-                if al_eq(xan_s_cs_opposite_key(xan_fx_min()), vmax)
+                if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0)
                 else None
             )
-            if al_eq(xan_s_cs_opposite_key(vmax), xan_fx_min())
+            if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(unit)), [cons(vmax, -1)])
             else None
         )
-        if al_eq(xan_s_cs_key(unit), vmax)
+        if al_equal(xan_s_cs_key(unit), unit)
         else None
     )
 
