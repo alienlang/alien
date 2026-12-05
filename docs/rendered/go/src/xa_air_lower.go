@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 892 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 898 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -140,6 +140,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
+func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
 // List of SSA variable names, diagnostic messages, or reserved identifier strings.
 type XaAirLStrList = []string
@@ -18967,6 +18968,148 @@ func xaAirH2lEmitFxDivmod(isDiv any, waOp any, wbOp any, aConst any, bConst any,
 	}
 }
 
+// Split a positive integer into `(s . q)` with `n = 2^s * q` and `q` odd.
+func xaAirH2lOddSplit(n any, s int64) any {
+	if (alMod(n, 2) == 0) {
+		return xaAirH2lOddSplit(alDiv(n, 2), alWrap((s + 1)))
+	} else {
+		return alCons(s, n)
+	}
+}
+
+// One Newton step `x * (2 - q*x) mod 2^64` per call (operands kept non-negative), doubling the correct low
+// bits of the inverse of odd `q`; the seed `q` is right to 3 bits, so 5 steps reach 64.
+func xaAirH2lU64InvLoop(q any, x any, k int64) any {
+	if (k <= 0) {
+		return x
+	} else {
+		w := alBigInt("18446744073709551616")
+		qx := alMod((q * x), w)
+		f := alMod(((w + 2) - qx), w)
+		return xaAirH2lU64InvLoop(q, alMod((x * f), w), alWrap((k - 1)))
+	}
+}
+
+// The inverse of odd `q` modulo 2^64, in signed i64 form for an `imm-i` operand.
+func xaAirH2lU64Inv(q any) any {
+	x := xaAirH2lU64InvLoop(q, q, 5)
+	if (x >= alBigInt("9223372036854775808")) {
+		return (x - alBigInt("18446744073709551616"))
+	} else {
+		return x
+	}
+}
+
+// `(x . d)` when operand `m` (unsubstituted, so it still names the dividend's `h.fx.mod`) is the result of
+// `(h.fx.mod x C)` for a variable dividend `x` (after substitution) and a constant C whose |C| = d has an odd
+// factor of at least 3 (powers of two keep their cheaper mask lowering), else nil.
+func xaAirH2lFxmodDef(mOrig any, mOp any, valtbl any, blocks any, subst any) any {
+	if ((!(alEq(xaAirVOpTag(mOrig), alSym("var")))) || (!(alEqual(mOrig, mOp)))) {
+		return nil
+	} else {
+		ve := xaAirVValEntry(xaAirVOpArg1(mOrig), valtbl)
+		if ((ve == nil) ||
+			(!(alEqual(alStr(nth(5, ve)), "h.fx.mod"))) ||
+			(nth(3, ve) < 0) ||
+			(nth(4, ve) < 0)) {
+			return nil
+		} else {
+			iargs := xaAirInstArgs(xaAirVInstAt(xaAirBlkInsts(xaAirVBlkAt(blocks, nth(3, ve))), nth(4, ve)))
+			if (!(pairp(iargs) && pairp(alTail(iargs)))) {
+				return nil
+			} else {
+				c := xaAirH2lConstFixnum(alHead(alTail(iargs)), valtbl, blocks)
+				cv := func() any { if (c == nil) { return 0 }; return alTail(c) }()
+				d := func() any { if (cv < 0) { return (0 - cv) }; return cv }()
+				x := alHead(xaAirH2lSubstOps([]any{alHead(iargs)}, subst))
+				if ((d > 2) && alEq(xaAirVOpTag(x), alSym("var")) && (alTail(xaAirH2lOddSplit(d, 0)) > 1)) {
+					return alCons(x, d)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// `(x . d)` when an `h.fx.eq` compares a qualifying `(h.fx.mod x C)` result (xa-air-h2l-fxmod-def) with the
+// constant 0, on either side, else nil.
+func xaAirH2lFxEq0Mod(origArgs any, args any, aConst any, bConst any, valtbl any, blocks any, subst any) any {
+	if (!(pairp(args) && pairp(alTail(args)) && pairp(origArgs) && pairp(alTail(origArgs)))) {
+		return nil
+	} else if ((!(bConst == nil)) && (alTail(bConst) == 0) && (aConst == nil)) {
+		return xaAirH2lFxmodDef(alHead(origArgs), alHead(args), valtbl, blocks, subst)
+	} else if ((!(aConst == nil)) && (alTail(aConst) == 0) && (bConst == nil)) {
+		return xaAirH2lFxmodDef(alHead(alTail(origArgs)), alHead(alTail(args)), valtbl, blocks, subst)
+	} else {
+		return nil
+	}
+}
+
+// Lower `(fx= (fxmod x C) 0)` to a multiply divisibility test on the dividend (the `h.fx.mod`, which dominates the
+// compare, already checked x's fixnum tag; its value goes dead when the compare was its only use). With |C| = d =
+// 2^s * q, q odd: x' = x + K*d (K*d = ceil(2^60/d)*d) is a non-negative u64 below 2^62 and d | x iff d | x', and
+// d | x' iff rotr64(x' * q^-1 mod 2^64, s) <=u floor((2^64 - 1) / d).
+func xaAirH2lEmitFxDivisible(x any, d any, dst any, st any) any {
+	sq := xaAirH2lOddSplit(d, 0)
+	s := alHead(sq)
+	kd := (alDiv((1152921504606846975 + d), d) * d)
+	xb := xaAirH2lEmitFresh("i64", "l.val.bits", []any{x}, st)
+	xu := xaAirH2lEmitFresh(
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(xb)}, []any{alSym("imm-i"), 3}},
+		alTail(xb),
+	)
+	xp := xaAirH2lEmitFresh(
+		"i64",
+		"l.add",
+		[]any{[]any{alSym("var"), alHead(xu)}, []any{alSym("imm-i"), kd}},
+		alTail(xu),
+	)
+	pr := xaAirH2lEmitFresh(
+		"i64",
+		"l.mul",
+		[]any{[]any{alSym("var"), alHead(xp)}, []any{alSym("imm-i"), xaAirH2lU64Inv(alTail(sq))}},
+		alTail(xp),
+	)
+	rr := func() any {
+		if (s == 0) {
+			return pr
+		} else {
+			lo := xaAirH2lEmitFresh(
+				"i64",
+				"l.shr",
+				[]any{[]any{alSym("var"), alHead(pr)}, []any{alSym("imm-i"), s}},
+				alTail(pr),
+			)
+			hi := xaAirH2lEmitFresh(
+				"i64",
+				"l.shl",
+				[]any{[]any{alSym("var"), alHead(pr)}, []any{alSym("imm-i"), alWrap((64 - s))}},
+				alTail(lo),
+			)
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.or",
+				[]any{[]any{alSym("var"), alHead(lo)}, []any{alSym("var"), alHead(hi)}},
+				alTail(hi),
+			)
+		}
+	}()
+	return xaAirH2lEmitDst(
+		dst,
+		"b1",
+		"l.ule",
+		[]any{
+			[]any{alSym("var"), alHead(rr)},
+			[]any{alSym("imm-i"), alDiv(alBigInt("18446744073709551615"), d)},
+		},
+		nil,
+		alTail(rr),
+	)
+}
+
 // Lower any `h.fx.*` arithmetic, bitwise, shift, comparison, or divmod instruction into guarded AIR-L
 // integer operations.
 func xaAirH2lEmitFx(op any, aOp any, bOp any, dst any, attrs any, aFix any, bFix any, aConst any, bConst any, st any) any {
@@ -23043,7 +23186,10 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 					return xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)
 				},
 			)
-			if (!(gai == nil)) {
+			dvp := func() any { if (alEqual(op, "h.fx.eq") && (!(dst == nil))) { return xaAirH2lFxEq0Mod(origArgs, args, aConst, bConst, valtbl, blocks, xaAirH2lStSubst(st0)) }; return nil }()
+			if (!(dvp == nil)) {
+				return xaAirH2lEmitFxDivisible(alHead(dvp), alTail(dvp), dst, st0)
+			} else if (!(gai == nil)) {
 				return xaAirH2lEmitGenArith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, aConst, bConst, st0)
 			} else if (!(gci == nil)) {
 				return xaAirH2lEmitGenCmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, aConst, bConst, st0)
