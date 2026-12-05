@@ -1621,6 +1621,7 @@ export function xrtStage0VmSelftest(repoRoot: string, ccCmd: unknown, augPath: s
 export function xrtCompilerModules(): unknown {
   return [
     "src/xa_ir_asm.aln",
+    "src/xa_ir_asm_enc.aln",
     "src/xa_obj_elf.aln",
     "src/xa_obj_macho.aln",
     "src/xa_obj_coff.aln",
@@ -1628,6 +1629,9 @@ export function xrtCompilerModules(): unknown {
     "src/xa_stdlib.aln",
     "src/xa_stdlib_embed.aln",
     "src/xa_air.aln",
+    "src/xa_air_fmt.aln",
+    "src/xa_air_verify.aln",
+    "src/xa_air_selftest.aln",
     "src/xa_air_lower.aln",
     "src/xa_ffi_abi.aln",
     "src/xa_air_rt.aln",
@@ -1640,6 +1644,12 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_rt_w1_num.aln",
     "src/xa_air_rt_w1_num_big.aln",
     "src/xa_air_rt_w1_data.aln",
+    "src/xa_air_rt_w1_data_hamt_a.aln",
+    "src/xa_air_rt_w1_data_hamt_b.aln",
+    "src/xa_air_rt_w1_data_str.aln",
+    "src/xa_air_rt_w1_data_pvec.aln",
+    "src/xa_air_rt_w1_data_bytes.aln",
+    "src/xa_air_rt_w1_data_poly.aln",
     "src/xa_air_rt_w1_sys.aln",
     "src/xa_air_rt_w2_sb.aln",
     "src/xa_air_rt_w2_par.aln",
@@ -2657,7 +2667,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_asn1_test.aln",
     "tests/exp_asn1_scale_test.aln",
     "tests/exp_sketch_test.aln",
-    "tests/exp_sketch_scale_test.aln"
+    "tests/exp_sketch_scale_test.aln",
+    "tests/exp_mime_test.aln",
+    "tests/exp_mime_scale_test.aln"
   ];
   return append(
     srcFs,
@@ -2756,6 +2768,7 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("exp-graphql-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), envS, wd, null),
     xrtCmdJob("exp-asn1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), envS, wd, null),
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
+    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),

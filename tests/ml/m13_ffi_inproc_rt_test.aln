@@ -7,14 +7,28 @@
 ;;; Gates:
 ;;;   1. Strict C builds of BOTH the daemon and the shared library (gcc -O3 -march=native, gcc -O2
 ;;;      -mno-avx512f, clang -O2, all -Wall -Wextra -Werror), plus the C ABI self-test built with -O3,
-;;;      ASan+UBSan (leak checking on) and TSan; each must print "[PASS] rt_ffi selftest", which includes
-;;;      active_handles accounting and concurrent callers.
+;;;      ASan+UBSan (-fno-sanitize-recover=all, leak checking on) and TSan; each must print
+;;;      "[PASS] rt_ffi selftest". Besides accounting and concurrent callers, the self-test covers DLPack
+;;;      exports outliving FREE / EPOCH_POP / PLAN_RUN and BATCH donation / destroy, SHM_* refusal for
+;;;      any spelling of the request id, destroyed handles never reaching a later session, SA_SIGINFO
+;;;      SIGBUS chaining with uninstall on destroy (also racing a re-install on another thread, one-shot
+;;;      SA_RESETHAND host handlers, and fork() children leaving through exit() while another thread
+;;;      held the guard lock), and (against ext/ml/mock_libcuda.c behind a shim that tracks the current
+;;;      context and primary-context retains) CUDA context binding for calls from any thread and around
+;;;      create (also a failed one) and destroy, plus device-buffer pins. The -O3 self-test also dlopens
+;;;      the built library, faults, destroys and dlcloses it, then checks that a host SIGBUS still
+;;;      reaches the host's own handler.
 ;;;   2. An Alien driver (lib/exp/ml/runtime_ffi.aln over `extern-c`, linked with --link-exe) runs the
 ;;;      same tensor/op/batch/plan/decode workload on the SHM daemon and in-process: every output must be
 ;;;      byte-identical, error replies must match byte for byte, and both sessions end at
-;;;      active_handles == 0. It then reports an interleaved latency benchmark (daemon vs in-process).
+;;;      active_handles == 0. Four actors then share one session for 60,000 mixed calls (16 B and 6 MiB
+;;;      downloads, uploads, views, PING) that must all be exact, and rtf-stop races actors mid-call.
+;;;      It then reports an interleaved latency benchmark (daemon vs in-process). A second build with
+;;;      -O1 --gc-size 65536 reruns everything but the benchmark.
 ;;;   3. A Python ctypes bridge: array/PyTorch tensor -> libalien_ml_rt.so -> PyTorch tensor through a
-;;;      zero-copy DLPack capsule, with exact parity and active_handles == 0.
+;;;      zero-copy DLPack capsule, with exact parity and active_handles == 0, non-contiguous views
+;;;      uploaded through .contiguous(), exports that outlive FREE / EPOCH_POP / PLAN_RUN donation /
+;;;      destroy, and a capsule destructor that releases unconsumed capsules.
 ;;;
 ;;; Environment (all optional):
 ;;;   ALIEN_ML_SAN_CC         sanitizer-capable C compiler (else clang / gcc found on PATH are probed)
@@ -456,23 +470,148 @@
         (ok! "plan free" (rf/rtf-plan-free fs fplan))
         t))
 
-    ;; Runs parity, then the benchmark, then the leak check; exit code 0 only when all pass.
-    (def main () -> i64 (!io !fs !fs-ro !net !exec !try !ffi)
+    ;; ---------------------------------------------------------------------------
+    ;; Actors sharing one RtFfiSession
+    ;; ---------------------------------------------------------------------------
+
+    ;; Doubles s k times (s repeated 2^k times).
+    (def- double-str ((s str) (k i64)) -> str
+      (if (fx<= k 0) s (double-str (cat s s) (fx- k 1))))
+
+    ;; The 16-byte tensor of actor id.
+    (def- h2-small ((id i64)) -> str
+      (sub (cat "small-actor-" (str id) "-xxxxxxxxxxxxxxxx") 0 16))
+
+    ;; The 6 MiB tensor of actor id: a 192-byte unit naming the actor, doubled 15 times.
+    (def- h2-big ((id i64)) -> str
+      (let* ((u0 (cat "BIG-" (str id) "-" (double-str "0123456789abcdef" 4)))
+             (unit (sub (cat u0 u0) 0 192)))
+        (double-str unit 15)))
+
+    ;; Call i of an actor, t when its result is exact: the actor's 16-byte download, its 6 MiB download
+    ;; every 64th call, PING every 32nd, an upload + download + free every 16th, a view every 8th.
+    (def- h2-call ((fs rf/RtFfiSession) (hs i64) (hb i64) (es str) (eb str) (i i64)) -> bool !ffi
+      (cond
+        ((fx= (fxand i 63) 63) (let ((r (rf/rtf-download-bytes fs hb))) (and (eq (car r) 'ok) (equal (cdr r) eb))))
+        ((fx= (fxand i 31) 31) (let ((r (rf/rtf-ping fs))) (and (eq (car r) 'ok) (equal (cdr r) "PONG"))))
+        ((fx= (fxand i 15) 15)
+         (let ((u (rf/rtf-upload-bytes fs "u8" 16 es)))
+           (if (eq (car u) 'ok)
+             (let* ((d (rf/rtf-download-bytes fs (cdr u)))
+                    (f (rf/rtf-free fs (cdr u))))
+               (and (eq (car d) 'ok) (equal (cdr d) es) (eq (car f) 'ok)))
+             nil)))
+        ((fx= (fxand i 7) 7) (let ((v (rf/rtf-tensor-view fs hs))) (and (eq (car v) 'ok) (equal (nth 2 (cdr v)) 16))))
+        (t (let ((r (rf/rtf-download-bytes fs hs))) (and (eq (car r) 'ok) (equal (cdr r) es))))))
+
+    ;; Runs n calls, returning (exact . wrong-or-failed).
+    (def- h2-loop ((fs rf/RtFfiSession) (hs i64) (hb i64) (es str) (eb str) (n i64) (i i64) (good i64) (bad i64)) -> (pair i64 i64) !ffi
+      (if (fx>= i n)
+        (cons good bad)
+        (let ((good-p (h2-call fs hs hb es eb i)))
+          (h2-loop fs hs hb es eb n (fx+ i 1) (if good-p (fx+ good 1) good) (if good-p bad (fx+ bad 1))))))
+
+    ;; One actor on the shared session; reports #(h2 id exact bad) to parent.
+    (def- h2-actor ((parent any) (fs rf/RtFfiSession) (id i64) (hs i64) (hb i64) (es str) (eb str) (n i64)) -> bool (!ffi !actors)
+      (let ((r (h2-loop fs hs hb es eb n 0 0 0)))
+        (send parent (vec 'h2 id (car r) (cdr r)))
+        t))
+
+    ;; Uploads each actor's tensors and spawns it; returns every uploaded handle.
+    (def- h2-spawn ((fs rf/RtFfiSession) (ids (list i64)) (n i64) (acc (list i64))) -> (list i64) (!ffi !actors)
+      (if (null ids)
+        acc
+        (let* ((id (car ids))
+               (es (h2-small id))
+               (eb (h2-big id))
+               (hs (ok! "h2 upload" (rf/rtf-upload-bytes fs "u8" 16 es)))
+               (hb (ok! "h2 upload" (rf/rtf-upload-bytes fs "u8" (len eb) eb))))
+          (spawn h2-actor (list (self) fs id hs hb es eb n))
+          (h2-spawn fs (cdr ids) n (cons hs (cons hb acc))))))
+
+    ;; Sums k actor reports into (exact . bad).
+    (def- h2-collect ((k i64) (good i64) (bad i64)) -> (pair i64 i64) !actors
+      (if (fx<= k 0)
+        (cons good bad)
+        (let ((m (recv)))
+          (h2-collect (fx- k 1) (fx+ good (at m 2)) (fx+ bad (at m 3))))))
+
+    ;; 4 actors x 15000 calls on one shared session: every result exact, nothing leaked.
+    (def- h2-stress ((fs rf/RtFfiSession)) -> bool (!io !ffi !actors)
+      (let* ((before (rf/rtf-active-handles fs))
+             (hs (h2-spawn fs (list 1 2 3 4) 15000 nil))
+             (res (h2-collect 4 0 0))
+             (_f (f-free-all fs hs))
+             (after (rf/rtf-active-handles fs)))
+        (report! (cat "4 actors share one RtFfiSession: " (str (fx+ (car res) (cdr res))) " calls, " (str (car res))
+                      " exact, " (str (cdr res)) " wrong, short or failed (16 B and 6 MiB downloads, uploads, views, PING)")
+                 (and (fx= (cdr res) 0) (fx= (car res) 60000) (fx= before after)))))
+
+    ;; PINGs until a call fails (the session was stopped) or n ran; reports #(h2stop id calls failed-p).
+    (def- h2-pinger ((parent any) (fs rf/RtFfiSession) (id i64) (n i64)) -> bool (!ffi !actors)
+      (let ((r (h2-ping-loop fs n 0)))
+        (send parent (vec 'h2stop id (car r) (cdr r)))
+        t))
+
+    ;; h2-pinger loop, returning (calls . stopped-p).
+    (def- h2-ping-loop ((fs rf/RtFfiSession) (n i64) (i i64)) -> (pair i64 bool) !ffi
+      (cond
+        ((fx>= i n) (cons i nil))
+        ((eq (car (rf/rtf-ping fs)) 'ok) (h2-ping-loop fs n (fx+ i 1)))
+        (t (cons i t))))
+
+    ;; Spawns k pingers.
+    (def- h2-spawn-pingers ((fs rf/RtFfiSession) (k i64) (n i64)) -> bool (!ffi !actors)
+      (if (fx<= k 0)
+        t
+        (progn (spawn h2-pinger (list (self) fs k n)) (h2-spawn-pingers fs (fx- k 1) n))))
+
+    ;; Counts the pingers that ended on a failed call.
+    (def- h2-collect-stop ((k i64) (stopped i64)) -> i64 !actors
+      (if (fx<= k 0)
+        stopped
+        (let ((m (recv)))
+          (h2-collect-stop (fx- k 1) (if (at m 3) (fx+ stopped 1) stopped)))))
+
+    ;; Sends n PINGs.
+    (def- ping-n ((fs rf/RtFfiSession) (n i64)) -> bool !ffi
+      (if (fx<= n 0) t (progn (rf/rtf-ping fs) (ping-n fs (fx- n 1)))))
+
+    ;; rtf-stop while 4 actors are mid-call on the session: every actor ends on a clean error (its scratch
+    ;; is freed by whichever side lets go last), and a later session still works.
+    (def- h2-stop-race () -> bool (!io !ffi !actors)
+      (let* ((fs (ok! "h2 start" (rf/rtf-start "cpu" 1)))
+             (_s (h2-spawn-pingers fs 4 50000000))
+             (_w (ping-n fs 3000))
+             (stopped (rf/rtf-stop fs))
+             (ended (h2-collect-stop 4 0))
+             (fs2 (ok! "h2 restart" (rf/rtf-start "cpu" 1)))
+             (fresh (car (rf/rtf-ping fs2)))
+             (stop2 (car (rf/rtf-stop fs2))))
+        (report! (cat "rtf-stop racing 4 actors mid-call: " (str ended) " of 4 end on a clean error, restart works")
+                 (and (eq (car stopped) 'ok) (fx= ended 4) (eq fresh 'ok) (eq stop2 'ok)))))
+
+    ;; Runs parity, the shared-session actors, then the benchmark (skipped in gc mode), then the leak
+    ;; check; exit code 0 only when all pass.
+    (def main () -> i64 (!io !fs !fs-ro !net !exec !try !ffi !actors)
       (let* ((rt-line (read-line))
              (rt-bin (if (stringp rt-line) (s/trim rt-line) ""))
              (scale-line (read-line))
              (scale-v (if (stringp scale-line) (s/parse-int-strict (s/trim scale-line)) nil))
              (scale (if (or (null scale-v) (fx< scale-v 1)) 1 scale-v))
+             (mode-line (read-line))
+             (gc-mode (and (stringp mode-line) (equal (s/trim mode-line) "gc")))
              (abi (rf/rtf-abi-version))
              (sess (ok! "start daemon" (rt/rt-start rt-bin "cpu")))
              (_shm (if (fx> (rt/rtsession-shm-handle sess) 0) t (error "daemon SHM ring not active")))
              (fs (ok! "start ffi" (rf/rtf-start "cpu" 0)))
              (dh (d-setup sess))
              (fh (f-setup fs))
-             (bad (parity sess fs dh fh)))
+             (bad (parity sess fs dh fh))
+             (actors-ok (h2-stress fs)))
         (print (cat "[INFO] abi=" (str abi) " ffi_backend=" (rf/rtffisession-backend fs)
-                    " cpu_fused=" (if (rf/rtffisession-has-cpu-fused fs) "1" "0")))
-        (if (fx= bad 0) (run-bench sess fs dh fh scale) nil)
+                    " cpu_fused=" (if (rf/rtffisession-has-cpu-fused fs) "1" "0") (if gc-mode " gc_mode=1" "")))
+        (if (and (fx= bad 0) (not gc-mode)) (run-bench sess fs dh fh scale) nil)
         (d-free-all sess dh)
         (f-free-all fs fh)
         (let* ((da (d-active sess))
@@ -481,7 +620,7 @@
           (report! (cat "active_handles == 0 on both (daemon " da ", ffi " (str fa) ")") leak-ok)
           (ok! "stop daemon" (rt/rt-stop sess))
           (ok! "stop ffi" (rf/rtf-stop fs))
-          (if (and (fx= bad 0) leak-ok (post-stop fs))
+          (if (and (fx= bad 0) actors-ok leak-ok (post-stop fs) (h2-stop-race))
             (progn (print "[DRIVER] OK") 0)
             (progn (print (cat "[DRIVER] FAIL mismatches=" (str bad))) 1)))))))
 
@@ -491,6 +630,7 @@
 from array import array
 lib = ctypes.CDLL(sys.argv[1])
 c_u64p = ctypes.POINTER(ctypes.c_uint64)
+c_i64p = ctypes.POINTER(ctypes.c_int64)
 lib.alien_ml_ffi_create.restype = ctypes.c_void_p
 lib.alien_ml_ffi_create.argtypes = [ctypes.c_char_p, ctypes.c_int32]
 lib.alien_ml_ffi_destroy.argtypes = [ctypes.c_void_p]
@@ -499,15 +639,20 @@ lib.alien_ml_ffi_rpc.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint
 lib.alien_ml_ffi_upload.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, c_u64p]
 lib.alien_ml_ffi_download.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, c_u64p]
 lib.alien_ml_ffi_free.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
-lib.alien_ml_ffi_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64)]
+lib.alien_ml_ffi_stats.argtypes = [ctypes.c_void_p, c_i64p, c_i64p, c_i64p]
 lib.alien_ml_ffi_tensor_ptr.restype = ctypes.c_void_p
-lib.alien_ml_ffi_tensor_ptr.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int64)]
-lib.alien_ml_ffi_dlpack_export.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_void_p)]
+lib.alien_ml_ffi_tensor_ptr.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32), c_i64p]
+lib.alien_ml_ffi_dlpack_export.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32, c_i64p, ctypes.POINTER(ctypes.c_void_p)]
+lib.alien_ml_ffi_dlpack_stats.argtypes = [c_i64p, c_i64p, c_i64p]
 fails = []
 def check(name, ok):
     print(('[PY] ' if ok else '[PY-FAIL] ') + name)
     if not ok:
         fails.append(name)
+def dl_stats():
+    a, b, c = ctypes.c_int64(-1), ctypes.c_int64(-1), ctypes.c_int64(-1)
+    lib.alien_ml_ffi_dlpack_stats(ctypes.byref(a), ctypes.byref(b), ctypes.byref(c))
+    return (a.value, b.value, c.value)
 st = lib.alien_ml_ffi_create(b'cpu', 0)
 check('create in-process runtime', bool(st))
 out = ctypes.create_string_buffer(1 << 20)
@@ -560,18 +705,47 @@ if torch is not None:
     PyCapsule_New = ctypes.pythonapi.PyCapsule_New
     PyCapsule_New.restype = ctypes.py_object
     PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-    def to_torch(hh, shape):
+    PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
+    PyCapsule_IsValid.restype = ctypes.c_int
+    PyCapsule_IsValid.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+    PyCapsule_GetPointer.restype = ctypes.c_void_p
+    PyCapsule_GetPointer.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    DLDeleter = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+    class DLManaged(ctypes.Structure):
+        _fields_ = [('data', ctypes.c_void_p), ('device_type', ctypes.c_int32), ('device_id', ctypes.c_int32),
+                    ('ndim', ctypes.c_int32), ('dtype', ctypes.c_uint32), ('shape', ctypes.c_void_p),
+                    ('strides', ctypes.c_void_p), ('byte_offset', ctypes.c_uint64), ('manager_ctx', ctypes.c_void_p),
+                    ('deleter', DLDeleter)]
+    # A consumer renames the capsule it takes to used_dltensor; one still named dltensor when it dies was
+    # never consumed, so its descriptor is deleted here (the capsule is passed as a raw pointer: it is
+    # being destroyed and must not be reference-counted again).
+    @ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+    def capsule_destructor(cap):
+        if PyCapsule_IsValid(cap, b'dltensor'):
+            mtp = PyCapsule_GetPointer(cap, b'dltensor')
+            ctypes.cast(mtp, ctypes.POINTER(DLManaged)).contents.deleter(mtp)
+    def capsule(hh, shape):
         dims = (ctypes.c_int64 * len(shape))(*shape)
         mt = ctypes.c_void_p(0)
         rc = lib.alien_ml_ffi_dlpack_export(st, hh, len(shape), dims, ctypes.byref(mt))
         if rc != 0:
             raise RuntimeError(lib.alien_ml_ffi_last_error().decode())
-        return torch.utils.dlpack.from_dlpack(PyCapsule_New(mt.value, b'dltensor', None))
+        return PyCapsule_New(mt.value, b'dltensor', ctypes.cast(capsule_destructor, ctypes.c_void_p))
+    def to_torch(hh, shape):
+        return torch.utils.dlpack.from_dlpack(capsule(hh, shape))
+    DT = {torch.float32: 0, torch.float64: 1, torch.int32: 2, torch.int64: 4, torch.bool: 6,
+          torch.float16: 7, torch.bfloat16: 8, torch.uint8: 9}
+    # alien_ml_ffi_upload reads numel * element_size compact bytes from data_ptr(): a strided view
+    # (t.T, t[:, ::2], expand) is made compact first, and c stays alive until the call returns.
+    def upload_tensor(t):
+        c = t.detach().cpu().contiguous()
+        return upload(DT[c.dtype], c.data_ptr(), c.numel())
     g = torch.Generator().manual_seed(7)
     a = torch.randn(8, 64, generator=g, dtype=torch.float32)
     b = torch.randn(64, 32, generator=g, dtype=torch.float32)
-    ha = upload(0, a.data_ptr(), a.numel())
-    hb = upload(0, b.data_ptr(), b.numel())
+    ha = upload_tensor(a)
+    hb = upload_tensor(b)
     ta = to_torch(ha, [8, 64])
     check('PyTorch -> runtime -> PyTorch (DLPack, zero-copy) is bit-exact', torch.equal(ta, a))
     ptr2 = lib.alien_ml_ffi_tensor_ptr(st, ha, None, None)
@@ -592,7 +766,7 @@ if torch is not None:
     x = torch.randn(256, generator=g)
     t0 = time.perf_counter_ns()
     for _ in range(2000):
-        hx = upload(0, x.data_ptr(), 256)
+        hx = upload_tensor(x)
         y = to_torch(hx, [256]).clone()
         free(hx)
     rt_ns = (time.perf_counter_ns() - t0) // 2000
@@ -600,10 +774,68 @@ if torch is not None:
     check('round-trip loop result exact', torch.equal(y, x))
     for hh in (ha, hb, hr, hs, hg):
         free(hh)
+    # Non-contiguous views: transpose, strided slice, offset slice and a 16-byte storage expanded to 16 KiB.
+    base = torch.arange(48, dtype=torch.float32).reshape(6, 8)
+    wide = torch.arange(4, dtype=torch.float32).reshape(4, 1).expand(4, 1024)
+    for name, vw in (('t.T', base.T), ('t[:, ::2]', base[:, ::2]), ('t[1:, 3:]', base[1:, 3:]), ('expand', wide), ('int64 t.T', base.long().T)):
+        hv = upload_tensor(vw)
+        tv = to_torch(hv, list(vw.shape))
+        check('non-contiguous ' + name + ' uploads bit-exact through .contiguous()', torch.equal(tv, vw.contiguous()))
+        del tv
+        free(hv)
+    # An unconsumed capsule releases its export when it dies.
+    hc = upload_tensor(torch.ones(1024))
+    cap = capsule(hc, [1024])
+    check('a live unconsumed capsule holds its export', dl_stats()[0] == 1)
+    del cap
+    check('an unconsumed capsule is deleted by its destructor', dl_stats() == (0, 0, 0))
+    free(hc)
+    # H1: an export outlives its handle (8 MiB, above the host pool's largest class).
+    N = 2 * 1024 * 1024
+    def outlives(label, end_handle):
+        h8 = upload_tensor(torch.ones(N))
+        t8 = to_torch(h8, [N])
+        end_handle(h8)
+        h7 = upload_tensor(torch.full((N,), 7.0))
+        t7 = to_torch(h7, [N])
+        t8.add_(1000.0)
+        check(label + ': writes through the export never reach a new tensor', t7.data_ptr() != t8.data_ptr() and bool((t7 == 7.0).all()))
+        check(label + ': t.sum() of the 8 MiB export after its handle died', float(t8.sum()) == N * 1001.0)
+        check(label + ': the detached buffer is accounted', dl_stats()[1] == 1)
+        del t7
+        free(h7)
+        del t8
+        check(label + ': dropping the tensor frees the detached buffer', dl_stats() == (0, 0, 0))
+    outlives('H1 FREE', free)
+    rc0, r0 = rpc('V1 31 EPOCH_PUSH')
+    check('EPOCH_PUSH', rc0 == 0 and r0.startswith('OK 31'))
+    h8 = upload_tensor(torch.ones(N))
+    t8 = to_torch(h8, [N])
+    rc1, r1 = rpc('V1 32 EPOCH_POP 0')
+    check('H1 EPOCH_POP frees the handle', rc1 == 0 and r1.startswith('OK 32') and lib.alien_ml_ffi_tensor_ptr(st, h8, None, None) is None)
+    check('H1 EPOCH_POP: t.sum() after EPOCH_POP', float(t8.sum()) == float(N))
+    del t8
+    check('H1 EPOCH_POP: dropping the tensor frees the buffer', dl_stats() == (0, 0, 0))
+    pid = op('V1 33 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY relu p:0')
+    def by_donation(hh):
+        ho = op('V1 34 PLAN_RUN ' + str(pid) + ' 1 ' + str(hh) + ' 1 ' + str(hh))
+        free(ho)
+    outlives('H1 PLAN_RUN donation', by_donation)
+    rpc('V1 35 PLAN_FREE ' + str(pid))
 ah = ctypes.c_int64(-1)
 lib.alien_ml_ffi_stats(st, ctypes.byref(ah), None, None)
 check('active_handles == 0 before destroy (got ' + str(ah.value) + ')', ah.value == 0)
+td = None
+if torch is not None:
+    hd = upload_tensor(torch.full((2 * 1024 * 1024,), 3.0))
+    td = to_torch(hd, [2 * 1024 * 1024])
 check('destroy', lib.alien_ml_ffi_destroy(st) == 0)
+if td is not None:
+    check('H1 destroy: t.sum() of the 8 MiB export after alien_ml_ffi_destroy', float(td.sum()) == 3.0 * 2 * 1024 * 1024)
+    td.mul_(2.0)
+    check('H1 destroy: the export stays writable after destroy', float(td[123]) == 6.0)
+    del td
+    check('H1 destroy: the deleter after destroy frees the buffer', dl_stats() == (0, 0, 0))
 print('[PY-PASS]' if not fails else '[PY-FAILED] ' + str(len(fails)))
 sys.exit(1 if fails else 0)
 ")
@@ -621,14 +853,174 @@ sys.exit(1 if fails else 0)
     (string-join (reverse acc) "\n\n")
     (forms-src (cdr forms) (cons (str (car forms)) acc))))
 
-;; Runs one self-test binary under env and returns 1 on failure, relaying its output.
-(def- run-selftest ((label str) (exe str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
-  (let* ((r (sh/exec-timeout 1800 env (list exe) ""))
-         (good (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] rt_ffi selftest"))))
+;; Runs one self-test binary (argv) under env and returns 1 unless it exits 0 printing pass-tag.
+(def- run-selftest-argv ((label str) (argv (list str)) (env (list (pair str str))) (pass-tag str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 1800 env argv ""))
+         (good (and (fx= (at r 0) 0) (s/contains (at r 1) pass-tag))))
     (relay (cat "  [" label "] ") (at r 1))
     (if good nil (relay (cat "  [" label " stderr] ") (at r 2)))
     (print (cat (if good "[PASS] " "[FAIL] ") label " (rc " (str (at r 0)) ")"))
     (if good 0 1)))
+
+;; Runs one self-test binary under env and returns 1 on failure, relaying its output.
+(def- run-selftest ((label str) (exe str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
+  (run-selftest-argv label (list exe) env "[PASS] rt_ffi selftest"))
+
+;; Test-only CUDA driver shim linked over ext/ml/mock_libcuda.c: it tracks the current context per thread
+;; and fails context-dependent calls made without the primary context bound (the self-test's M5 checks).
+(def- cuda-shim-src () -> str
+  "/* Test-only CUDA driver shim over ext/ml/mock_libcuda.c (compiled with its context-dependent entry points
+ * renamed to mock_impl_*): it tracks the current context per thread as the real driver does, fails those
+ * calls with CUDA_ERROR_INVALID_CONTEXT (201) unless the primary context is bound on the calling thread
+ * (counting every such unbound call, and separately those made with a foreign context bound), counts primary
+ * context retains for cuDevicePrimaryCtxGetState, and can fail the next binds of a non-NULL context. */
+#include <stddef.h>
+#include <stdint.h>
+#include <rt_device_abi.h>
+
+CUresult mock_impl_cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult mock_impl_cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult mock_impl_cuCtxSetCurrent(CUcontext ctx);
+CUresult mock_impl_cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
+CUresult mock_impl_cuMemFree_v2(CUdeviceptr dptr);
+CUresult mock_impl_cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
+CUresult mock_impl_cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
+CUresult mock_impl_cuStreamSynchronize(CUstream stream);
+
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active);
+CUresult cuCtxSetCurrent(CUcontext ctx);
+CUresult cuCtxGetCurrent(CUcontext *pctx);
+CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
+CUresult cuMemFree_v2(CUdeviceptr dptr);
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
+CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
+CUresult cuStreamSynchronize(CUstream stream);
+long alien_mock_unbound_calls(void);
+long alien_mock_foreign_calls(void);
+void alien_mock_fail_ctx_set(int n);
+
+static _Thread_local CUcontext t_current;
+static CUcontext g_primary;
+static long g_unbound;
+static long g_foreign;
+static long g_primary_refs;
+static int g_fail_ctx_set;
+
+/* True when the calling thread has the primary context bound; otherwise counts the violation. */
+static int shim_bound(void) {
+    if (t_current != NULL && t_current == g_primary) return 1;
+    __atomic_add_fetch(&g_unbound, 1, __ATOMIC_SEQ_CST);
+    if (t_current != NULL) __atomic_add_fetch(&g_foreign, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+long alien_mock_unbound_calls(void) {
+    return __atomic_load_n(&g_unbound, __ATOMIC_SEQ_CST);
+}
+
+long alien_mock_foreign_calls(void) {
+    return __atomic_load_n(&g_foreign, __ATOMIC_SEQ_CST);
+}
+
+void alien_mock_fail_ctx_set(int n) {
+    __atomic_store_n(&g_fail_ctx_set, n, __ATOMIC_SEQ_CST);
+}
+
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+    CUresult r = mock_impl_cuDevicePrimaryCtxRetain(pctx, dev);
+    if (r == CUDA_SUCCESS && pctx != NULL) {
+        g_primary = *pctx;
+        __atomic_add_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
+    }
+    return r;
+}
+
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    if (__atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0) __atomic_sub_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
+    return mock_impl_cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+    return cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
+    (void)dev;
+    if (flags != NULL) *flags = 0;
+    if (active != NULL) *active = __atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSetCurrent(CUcontext ctx) {
+    if (ctx != NULL && __atomic_load_n(&g_fail_ctx_set, __ATOMIC_SEQ_CST) > 0) {
+        __atomic_sub_fetch(&g_fail_ctx_set, 1, __ATOMIC_SEQ_CST);
+        return 201;
+    }
+    t_current = ctx;
+    return mock_impl_cuCtxSetCurrent(ctx);
+}
+
+CUresult cuCtxGetCurrent(CUcontext *pctx) {
+    if (pctx == NULL) return 1;
+    *pctx = t_current;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
+    return shim_bound() ? mock_impl_cuMemAlloc_v2(dptr, bytesize) : 201;
+}
+
+CUresult cuMemFree_v2(CUdeviceptr dptr) {
+    return shim_bound() ? mock_impl_cuMemFree_v2(dptr) : 201;
+}
+
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n) {
+    return shim_bound() ? mock_impl_cuMemcpyHtoD_v2(dst, src, n) : 201;
+}
+
+CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n) {
+    return shim_bound() ? mock_impl_cuMemcpyDtoH_v2(dst, src, n) : 201;
+}
+
+CUresult cuStreamSynchronize(CUstream stream) {
+    return shim_bound() ? mock_impl_cuStreamSynchronize(stream) : 201;
+}
+")
+
+;; Entry points of mock_libcuda.c that the shim wraps; the mock is compiled with each renamed mock_impl_*.
+(def- cuda-shim-renames () -> (list str)
+  (rename-flags (list "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease" "cuDevicePrimaryCtxRelease_v2"
+                      "cuCtxSetCurrent" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+                      "cuStreamSynchronize")
+                nil))
+
+;; Maps each function name f to "-Df=mock_impl_f".
+(def- rename-flags ((fs (list str)) (acc (list str))) -> (list str)
+  (if (null fs) (reverse acc) (rename-flags (cdr fs) (cons (cat "-D" (car fs) "=mock_impl_" (car fs)) acc))))
+
+;; Builds the context-tracking CUDA mock as tmp/libcuda_ctxmock.so; returns its path, or "" on failure.
+(def- build-cuda-shim ((cc str) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((mock-o (sh/path-join tmp "mock_libcuda_ctx.o"))
+         (shim-c (sh/path-join tmp "cuda_ctx_shim.c"))
+         (shim-o (sh/path-join tmp "cuda_ctx_shim.o"))
+         (so (sh/path-join tmp "libcuda_ctxmock.so"))
+         (_w (write-file shim-c (cuda-shim-src)))
+         (r1 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml")
+                                  (append (cuda-shim-renames) (list "-c" "ext/ml/mock_libcuda.c" "-o" mock-o))) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-c" shim-c "-o" shim-o) "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0) (sh/exec-cmd (list cc "-shared" "-o" so mock-o shim-o "-lm") "") r2))
+         (good (fx= (at r3 0) 0)))
+    (print (cat (if good "[PASS] " "[FAIL] ") "build context-tracking CUDA mock (mock_libcuda.c + shim)"))
+    (if good so (progn (relay "  [cuda mock build] " (cat (at r3 1) (at r3 2))) ""))))
+
+;; Self-test environment that enables the CUDA mock checks.
+(def- cuda-env ((so str)) -> (list (pair str str))
+  (list (cons "ALIEN_ML_FFI_SELFTEST_CUDA" "1") (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" so)))
 
 ;; Returns the first non-nil string among xs.
 (def- first-str ((xs (list (? str)))) -> str
@@ -658,38 +1050,49 @@ sys.exit(1 if fails else 0)
 (def- san-jobs ((san-cc str) (tmp str)) -> (list any)
   (let ((l "ext/ml/alien_ml_rt_lib.c"))
     (list (job "selftest ASan+UBSan" san-cc (list "-O1" "-g" "-march=native")
-               (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-DALIEN_ML_RT_FFI_SELFTEST")
+               (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-DALIEN_ML_RT_FFI_SELFTEST")
                l (sh/path-join tmp "selftest_asan"))
           (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
                (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") l (sh/path-join tmp "selftest_tsan")))))
 
-;; Compiles and runs the Alien driver against the daemon and the library; returns the number of failures.
+;; Compiles and runs the Alien driver against the daemon and the library twice: the default build (with the
+;; benchmark and its speedup gate) and an -O1 --gc-size 65536 build (everything but the benchmark).
+;; Returns the number of failures.
 (def- run-driver ((tmp str) (rt-bin str) (scale str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmp "m13_driver.aln"))
-         (exe (sh/path-join tmp "m13_driver"))
-         (_w (write-file src (cat (forms-src (driver-forms) nil) "\n")))
-         (cr (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" src "--link-exe" exe
-                                "--link-lib" "alien_ml_rt" "--link-dir" tmp) "")))
+         (_w (write-file src (cat (forms-src (driver-forms) nil) "\n"))))
+    (fx+ (run-driver-build tmp src rt-bin scale "default" nil)
+         (run-driver-build tmp src rt-bin scale "gc" (list "-O1" "--gc-size" "65536")))))
+
+;; Builds the driver with extra compiler flags and runs it in mode ("default" also gates the benchmark).
+(def- run-driver-build ((tmp str) (src str) (rt-bin str) (scale str) (mode str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((exe (sh/path-join tmp (cat "m13_driver_" mode)))
+         (label (if (equal mode "gc") " [-O1 --gc-size 65536]" ""))
+         (cr (sh/exec-cmd (append (list "build/alien") (append flags (list "--lib-dir" "lib" "--file" src "--link-exe" exe
+                                                                       "--link-lib" "alien_ml_rt" "--link-dir" tmp))) "")))
     (if (not (fx= (at cr 0) 0))
-      (progn (relay "  [driver build] " (cat (at cr 1) (at cr 2))) (print "[FAIL] build Alien extern-c driver") 1)
-      (let* ((r (sh/exec-timeout 3600 (list (cons "LD_LIBRARY_PATH" tmp)) (list exe) (cat rt-bin "\n" scale "\n")))
+      (progn (relay "  [driver build] " (cat (at cr 1) (at cr 2))) (print (cat "[FAIL] build Alien extern-c driver" label)) 1)
+      (let* ((r (sh/exec-timeout 3600 (list (cons "LD_LIBRARY_PATH" tmp)) (list exe) (cat rt-bin "\n" scale "\n" mode "\n")))
              (out (at r 1))
              (lines (s/split-lines out))
              (fails (count-tag out "[PARITY-FAIL]"))
              (passes (count-tag out "[PARITY] "))
+             (gate-perf (equal mode "default"))
              (ping (min-speedup lines "PING" -1))
              (fill (min-speedup lines "FILL" -1))
              (all (min-speedup lines " " -1))
              (strict (equal (sh/getenv "ALIEN_ML_STRICT_PERF") "1"))
-             (good (and (fx= (at r 0) 0) (fx= fails 0) (fx>= passes 13) (s/contains out "[DRIVER] OK")))
-             (perf (and (fx>= ping (if strict 300 150)) (fx>= fill 125) (or (not strict) (fx>= all 100)))))
+             (good (and (fx= (at r 0) 0) (fx= fails 0) (fx>= passes 15) (s/contains out "[DRIVER] OK")))
+             (perf (or (not gate-perf) (and (fx>= ping (if strict 300 150)) (fx>= fill 125) (or (not strict) (fx>= all 100))))))
         (relay "  " out)
         (if (fx= (at r 0) 0) nil (relay "  [driver stderr] " (at r 2)))
-        (print (cat (if good "[PASS] " "[FAIL] ") "Alien runtime_ffi vs SHM daemon parity (" (str passes)
-                    " cases, " (str fails) " mismatches, active_handles == 0)"))
-        (print (cat (if perf "[PASS] " "[FAIL] ") "in-process dispatch speedup gate (PING >= " (if strict "3.00x" "1.50x") ", FILL >= 1.25x"
-                    (if strict ", every row >= 1.00x" "") "): PING x100=" (str ping) " FILL x100=" (str fill)
-                    " min x100=" (str all)))
+        (print (cat (if good "[PASS] " "[FAIL] ") "Alien runtime_ffi vs SHM daemon parity" label " (" (str passes)
+                    " cases, " (str fails) " mismatches, shared-session actors exact, active_handles == 0)"))
+        (if gate-perf
+          (print (cat (if perf "[PASS] " "[FAIL] ") "in-process dispatch speedup gate (PING >= " (if strict "3.00x" "1.50x") ", FILL >= 1.25x"
+                      (if strict ", every row >= 1.00x" "") "): PING x100=" (str ping) " FILL x100=" (str fill)
+                      " min x100=" (str all)))
+          nil)
         (fx+ (if good 0 1) (if perf 0 1))))))
 
 ;; Runs the Python ctypes / PyTorch DLPack bridge; returns (failures . skipped-torch-p).
@@ -733,14 +1136,20 @@ sys.exit(1 if fails else 0)
          (results (sh/run-parallel 12 (append base (append matrix sjobs))))
          (build-bad (check-builds results 0))
          (_b (check (cat (str build-bad) " C build(s) failed") (fx= build-bad 0)))
-         (st-bad (fx+ (run-selftest "selftest -O3" (sh/path-join tmp "selftest_o3") nil)
-                      (if (equal san-cc "")
-                        0
-                        (fx+ (run-selftest "selftest ASan+UBSan" (sh/path-join tmp "selftest_asan")
-                                           (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
-                                                 (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
-                             (run-selftest "selftest TSan" (sh/path-join tmp "selftest_tsan")
-                                           (list (cons "TSAN_OPTIONS" "halt_on_error=1")))))))
+         (shim (build-cuda-shim cc tmp))
+         (cenv (if (equal shim "") nil (cuda-env shim)))
+         (st-bad (fx+ (fx+ (if (equal shim "") 1 0) (run-selftest "selftest -O3" (sh/path-join tmp "selftest_o3") cenv))
+                      (fx+ (run-selftest-argv "selftest -O3 --dlopen (SIGBUS chaining, uninstall, dlclose)"
+                                              (list (sh/path-join tmp "selftest_o3") "--dlopen" lib) nil
+                                              "[PASS] rt_ffi dlopen host")
+                           (if (equal san-cc "")
+                             0
+                             (fx+ (run-selftest "selftest ASan+UBSan" (sh/path-join tmp "selftest_asan")
+                                                (append (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                                                              (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
+                                                        cenv))
+                                  (run-selftest "selftest TSan" (sh/path-join tmp "selftest_tsan")
+                                                (cons (cons "TSAN_OPTIONS" "halt_on_error=1") cenv)))))))
          (_mk (sh/mkdir-p "ext/ml/build"))
          (_cp (check "install ext/ml/build/libalien_ml_rt.so" (install-lib lib)))
          (env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
