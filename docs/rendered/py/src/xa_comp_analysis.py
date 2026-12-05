@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2281 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2282 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -15248,6 +15248,13 @@ def xa_bi_name(hname):
     else:
         return hname
 
+# True when `nm` is bound by a top-level `(extern-c ...)` of this module (` ?extern_c:<name>` in the struct table
+# `st`). Lowering resolves such a name before any builtin of the same name (xa-air-l-plan-call-opts), as a call and
+# as a value, so every effect, capability and purity check must read it as a foreign function (`!ffi`), never as the
+# builtin it shadows. A `__xa_b_` alias is never an `extern-c` name, so it keeps the builtin, exactly as in lowering.
+def xa_extern_c_p(nm, st):
+    return (xa_sb_has_p((" ?extern_c:" + nm), st) if (not (st is None)) else None)
+
 # Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
 def xa_prep_rename_sub_loop(txt, pat, rep, pos, acc):
     p = string_find(txt, pat, pos)
@@ -17901,9 +17908,9 @@ def xa_cap_push_letstar(bnds, bnd, stk):
         return xa_cap_push_letstar(tail(bnds), nbnd, cons(item, stk))
 
 # Static `--caps` checker step for `let`: checks RHSs in outer scope and body with bound names shadowing builtins.
-def xa_cap_check_let(args, bnd, rem, allowed, fnname):
+def xa_cap_check_let(args, bnd, rem, allowed, exts, fnname):
     if (pairp(args) is None):
-        return xa_cap_check_loop(rem, allowed, fnname)
+        return xa_cap_check_loop(rem, allowed, exts, fnname)
     else:
         bnds = head(args)
         body = tail(args)
@@ -17911,12 +17918,12 @@ def xa_cap_check_let(args, bnd, rem, allowed, fnname):
         bnames = xa_cap_let_names(bnds, None)
         nbnd = xa_sym_set_add_list(bnames, bnd)
         s2 = xa_push_exprs_with(nbnd, s1, body)
-        return xa_cap_check_loop(s2, allowed, fnname)
+        return xa_cap_check_loop(s2, allowed, exts, fnname)
 
 # Static `--caps` checker step for `let*` propagating lexical shadowing across sequential bindings.
-def xa_cap_check_letstar(args, bnd, rem, allowed, fnname):
+def xa_cap_check_letstar(args, bnd, rem, allowed, exts, fnname):
     if (pairp(args) is None):
-        return xa_cap_check_loop(rem, allowed, fnname)
+        return xa_cap_check_loop(rem, allowed, exts, fnname)
     else:
         bnds = head(args)
         body = tail(args)
@@ -17924,12 +17931,12 @@ def xa_cap_check_letstar(args, bnd, rem, allowed, fnname):
         nbnd = head(res)
         s1 = tail(res)
         s2 = xa_push_exprs_with(nbnd, s1, body)
-        return xa_cap_check_loop(s2, allowed, fnname)
+        return xa_cap_check_loop(s2, allowed, exts, fnname)
 
 # Static `--caps` checker step for `mv-let`, shadowing bound variables inside the body.
-def xa_cap_check_mvlet(args, bnd, rem, allowed, fnname):
+def xa_cap_check_mvlet(args, bnd, rem, allowed, exts, fnname):
     if ((pairp(args) is None) or (pairp(tail(args)) is None)):
-        return xa_cap_check_loop(rem, allowed, fnname)
+        return xa_cap_check_loop(rem, allowed, exts, fnname)
     else:
         vars = xa_pure_param_names(head(args), None)
         prod = nth(1, args)
@@ -17937,47 +17944,47 @@ def xa_cap_check_mvlet(args, bnd, rem, allowed, fnname):
         s1 = cons(cons(prod, bnd), rem)
         nbnd = xa_sym_set_add_list(vars, bnd)
         s2 = xa_push_exprs_with(nbnd, s1, body)
-        return xa_cap_check_loop(s2, allowed, fnname)
+        return xa_cap_check_loop(s2, allowed, exts, fnname)
 
 # Static `--caps` checker step for `lambda`, shadowing parameter names inside the body.
-def xa_cap_check_lambda(args, bnd, rem, allowed, fnname):
+def xa_cap_check_lambda(args, bnd, rem, allowed, exts, fnname):
     if (pairp(args) is None):
-        return xa_cap_check_loop(rem, allowed, fnname)
+        return xa_cap_check_loop(rem, allowed, exts, fnname)
     else:
         lh = xa_parse_lambda_hdr(args)
         ps = nth(1, lh)
         body = nth(4, lh)
         nbnd = xa_sym_set_add_list(ps, bnd)
         s1 = xa_push_exprs_with(nbnd, rem, body)
-        return xa_cap_check_loop(s1, allowed, fnname)
+        return xa_cap_check_loop(s1, allowed, exts, fnname)
 
 # Per-special-form dispatcher for static `--caps` verification; checks call heads as value/op references.
-def xa_cap_check_form(hd, hname, args, bnd, rem, allowed, fnname):
+def xa_cap_check_form(hd, hname, args, bnd, rem, allowed, exts, fnname):
     if (al_equal(hname, "quote") or al_equal(hname, "__xa_vec_lit")):
-        return xa_cap_check_loop(rem, allowed, fnname)
+        return xa_cap_check_loop(rem, allowed, exts, fnname)
     elif al_equal(hname, "let"):
-        return xa_cap_check_let(args, bnd, rem, allowed, fnname)
+        return xa_cap_check_let(args, bnd, rem, allowed, exts, fnname)
     elif al_equal(hname, "let*"):
-        return xa_cap_check_letstar(args, bnd, rem, allowed, fnname)
+        return xa_cap_check_letstar(args, bnd, rem, allowed, exts, fnname)
     elif al_equal(hname, "mv-let"):
-        return xa_cap_check_mvlet(args, bnd, rem, allowed, fnname)
+        return xa_cap_check_mvlet(args, bnd, rem, allowed, exts, fnname)
     elif al_equal(hname, "lambda"):
-        return xa_cap_check_lambda(args, bnd, rem, allowed, fnname)
+        return xa_cap_check_lambda(args, bnd, rem, allowed, exts, fnname)
     elif al_equal(hname, "cond"):
-        return xa_cap_check_loop(xa_push_cond_clauses(args, bnd, rem), allowed, fnname)
+        return xa_cap_check_loop(xa_push_cond_clauses(args, bnd, rem), allowed, exts, fnname)
     elif al_equal(hname, "case"):
         if (pairp(args) is None):
-            return xa_cap_check_loop(rem, allowed, fnname)
+            return xa_cap_check_loop(rem, allowed, exts, fnname)
         else:
             s1 = cons(cons(head(args), bnd), rem)
-            return xa_cap_check_loop(xa_push_case_clauses(tail(args), bnd, s1), allowed, fnname)
+            return xa_cap_check_loop(xa_push_case_clauses(tail(args), bnd, s1), allowed, exts, fnname)
     elif al_equal(hname, "__xa_setq"):
         if pairp(tail(args)):
-            return xa_cap_check_loop(cons(cons(nth(1, args), bnd), rem), allowed, fnname)
+            return xa_cap_check_loop(cons(cons(nth(1, args), bnd), rem), allowed, exts, fnname)
         else:
-            return xa_cap_check_loop(rem, allowed, fnname)
+            return xa_cap_check_loop(rem, allowed, exts, fnname)
     elif al_equal(hname, "__xa_uniq"):
-        return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, ([nth(1, args)] if pairp(tail(args)) else None)), allowed, fnname)
+        return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, ([nth(1, args)] if pairp(tail(args)) else None)), allowed, exts, fnname)
     elif (al_equal(hname, "if") or
         al_equal(hname, "and") or
         al_equal(hname, "or") or
@@ -17987,13 +17994,15 @@ def xa_cap_check_form(hd, hname, args, bnd, rem, allowed, fnname):
         al_equal(hname, "return-val") or
         al_equal(hname, "values") or
         al_equal(hname, "with-arena")):
-        return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, fnname)
+        return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, exts, fnname)
     else:
         s1 = xa_push_exprs_with(bnd, rem, args)
-        return xa_cap_check_loop(cons(cons(hd, bnd), s1), allowed, fnname)
+        return xa_cap_check_loop(cons(cons(hd, bnd), s1), allowed, exts, fnname)
 
 # Explicit-stack static `--caps` verifier rejecting any unshadowed reference to a builtin lacking its capability.
-def xa_cap_check_loop(stk, allowed, fnname):
+# A name bound by an `(extern-c ...)` of this module (`exts`) is a foreign function, not the builtin it shadows, so
+# it carries no builtin capability here: `xa-check-caps-mod` already gates every `extern-c` module on `ffi`.
+def xa_cap_check_loop(stk, allowed, exts, fnname):
     if (stk is None):
         return True
     else:
@@ -18003,42 +18012,42 @@ def xa_cap_check_loop(stk, allowed, fnname):
         bnd = tail(top)
         if symbolp(expr):
             nm = str(expr)
-            if (xa_sb_has_p(nm, bnd) is None):
+            if ((xa_sb_has_p(nm, bnd) is None) and (xa_extern_c_p(nm, exts) is None)):
                 rc = xa_op_required_cap(nm)
                 if ((not (rc is None)) and (xa_cap_allowed_p(rc, allowed) is None)):
                     raise RuntimeError(("Capability error in " + (fnname + (": " + (nm + (" requires capability " + rc))))))
                 else:
-                    return xa_cap_check_loop(rem, allowed, fnname)
+                    return xa_cap_check_loop(rem, allowed, exts, fnname)
             else:
-                return xa_cap_check_loop(rem, allowed, fnname)
+                return xa_cap_check_loop(rem, allowed, exts, fnname)
         elif (pairp(expr) is None):
-            return xa_cap_check_loop(rem, allowed, fnname)
+            return xa_cap_check_loop(rem, allowed, exts, fnname)
         else:
             hd = head(expr)
             args = tail(expr)
             if symbolp(hd):
-                return xa_cap_check_form(hd, str(hd), args, bnd, rem, allowed, fnname)
+                return xa_cap_check_form(hd, str(hd), args, bnd, rem, allowed, exts, fnname)
             else:
-                return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, expr), allowed, fnname)
+                return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, expr), allowed, exts, fnname)
 
 # Runs static `--caps` verification across every compiled function body in the module.
-def xa_cap_check_funs(names, funs, allowed):
+def xa_cap_check_funs(names, funs, allowed, exts):
     if (names is None):
         return True
     else:
         fname = head(names)
         hit = xa_sb_get(fname, funs)
         if (hit is None):
-            return xa_cap_check_funs(tail(names), funs, allowed)
+            return xa_cap_check_funs(tail(names), funs, allowed, exts)
         else:
             frec = tail(hit)
             params = nth(2, frec)
             body = nth(3, frec)
             bnd0 = xa_sym_set_add_list(params, None)
             stk0 = xa_push_exprs_with(bnd0, None, body)
-            ok = xa_cap_check_loop(stk0, allowed, fname)
+            ok = xa_cap_check_loop(stk0, allowed, exts, fname)
             if al_truthy(ok):
-                return xa_cap_check_funs(tail(names), funs, allowed)
+                return xa_cap_check_funs(tail(names), funs, allowed, exts)
             else:
                 return None
 
@@ -18052,6 +18061,8 @@ def xa_check_caps_mod(mod):
     td = xa_cmod_target_desc(mod)
     deny_mask = xa_tgt_caps_deny(td)
     out_obj_p = xa_cmod_out_obj_p(mod)
+    tt0 = xa_cmod_typtbl(mod)
+    exts = (None if (tt0 is None) else head(tail(tt0)))
     eff_deny = (deny_mask if al_truthy(out_obj_p) else (deny_mask | 512))
     _tok = (
         True
@@ -18063,8 +18074,8 @@ def xa_check_caps_mod(mod):
                         (
                             lambda _t2:
                                 True
-                        )(xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod)), tallow, "<top-level>"))
-                )(xa_cap_check_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), tallow))
+                        )(xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod)), tallow, exts, "<top-level>"))
+                )(xa_cap_check_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), tallow, exts))
         )(xa_caps_from_deny_mask(eff_deny))
     )
     cspec = xa_cmod_caps(mod)
@@ -18080,8 +18091,8 @@ def xa_check_caps_mod(mod):
         elif (al_truthy(has_exts) and (xa_cap_allowed_p("ffi", allowed) is None)):
             raise RuntimeError("Capability error: extern-c requires capability ffi")
         else:
-            ok1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), allowed)
-            ok2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod)), allowed, "<top-level>")
+            ok1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), allowed, exts)
+            ok2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod)), allowed, exts, "<top-level>")
             if (al_truthy(ok1) and al_truthy(ok2)):
                 return mod
             else:
@@ -26394,7 +26405,7 @@ def xa_gtyp_unwrap_poly(vt):
 
 # Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
 # `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
-# `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+# `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown (an `extern-c` name is never a builtin).
 def xa_gtyp_lam_eff_ho_arg(targ, shad, env, state, subst, rem, mask, evs):
     if al_truthy(xa_fncap_is_inline_lam_p(targ)):
         lh = xa_parse_lambda_hdr(tail(targ))
@@ -26424,7 +26435,7 @@ def xa_gtyp_lam_eff_ho_arg(targ, shad, env, state, subst, rem, mask, evs):
                     return None
                 else:
                     return [rem, (mask | nth(1, fe)), evs]
-        elif (not (xa_builtin_info(xa_bi_name(tn)) is None)):
+        elif ((xa_extern_c_p(tn, state[3]) is None) and (not (xa_builtin_info(xa_bi_name(tn)) is None))):
             bn = xa_bi_name(tn)
             thk = xa_fncap_ho_kind(bn)
             if (not (thk is None)):
@@ -26672,7 +26683,10 @@ def xa_gtyp_lam_eff_poly_work(stk, efdecl, shad, env, state, subst, rem, mask, e
                 elif (pairp(arg) and al_truthy(xa_proper_list_p(arg)) and symbolp(head(arg))):
                     ahn = str(head(arg))
                     abn = xa_bi_name(ahn)
-                    if (al_truthy(xa_sb_has_p(ahn, shad)) or al_truthy(xa_sb_has_p(ahn, state[1]))):
+                    if (al_truthy(xa_sb_has_p(ahn, shad)) or
+                        al_truthy(xa_sb_has_p(ahn, state[1])) or
+                        (not (xa_avl_get(ahn, head(env)) is None)) or
+                        al_truthy(xa_extern_c_p(ahn, state[3]))):
                         return None
                     elif al_equal(abn, "list"):
                         return xa_gtyp_lam_eff_poly_work(xa_gtyp_lam_eff_push_one_to_all(head(as_), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
@@ -26694,6 +26708,8 @@ def xa_gtyp_lam_eff_poly_work(stk, efdecl, shad, env, state, subst, rem, mask, e
                     abn = xa_bi_name(ahn)
                     if ((xa_sb_has_p(ahn, shad) is None) and
                         (xa_sb_has_p(ahn, state[1]) is None) and
+                        (xa_avl_get(ahn, head(env)) is None) and
+                        (xa_extern_c_p(ahn, state[3]) is None) and
                         al_equal(abn, "vec")):
                         return xa_gtyp_lam_eff_poly_work(xa_gtyp_lam_eff_push_one_to_all(head(as_), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
                     else:
@@ -26715,6 +26731,8 @@ def xa_gtyp_lam_eff_poly_work(stk, efdecl, shad, env, state, subst, rem, mask, e
                     abn = xa_bi_name(ahn)
                     if ((xa_sb_has_p(ahn, shad) is None) and
                         (xa_sb_has_p(ahn, state[1]) is None) and
+                        (xa_avl_get(ahn, head(env)) is None) and
+                        (xa_extern_c_p(ahn, state[3]) is None) and
                         al_equal(abn, "cons")):
                         return xa_gtyp_lam_eff_poly_work(cons(cons(nth(0, as_), nth(1, arg)), cons(cons(nth(1, as_), nth(2, arg)), srem)), efdecl, shad, env, state, subst, rem, mask, evs)
                     else:
@@ -26736,6 +26754,8 @@ def xa_gtyp_lam_eff_poly_work(stk, efdecl, shad, env, state, subst, rem, mask, e
                     abn = xa_bi_name(ahn)
                     if ((xa_sb_has_p(ahn, shad) is None) and
                         (xa_sb_has_p(ahn, state[1]) is None) and
+                        (xa_avl_get(ahn, head(env)) is None) and
+                        (xa_extern_c_p(ahn, state[3]) is None) and
                         al_equal(abn, "vec")):
                         return xa_gtyp_lam_eff_poly_work(xa_gtyp_push_type_pairs(as_, tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
                     else:
@@ -26863,6 +26883,8 @@ def xa_gtyp_lam_eff_loop(stk, env, state, subst, mask, evs):
                                 return None
                             else:
                                 return xa_gtyp_lam_eff_loop(nth(0, pr), env, state, subst, nth(1, pr), nth(2, pr))
+                elif al_truthy(xa_extern_c_p(hn, state[3])):
+                    return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | xa_cap_one_mask("ffi")), evs)
                 else:
                     bn = xa_bi_name(hn)
                     rc = xa_op_required_cap(bn)
@@ -41787,16 +41809,17 @@ def xa_fncap_pure_worker_kind_p(kind):
         (al_equal(kind, 4) or (al_equal(kind, 5) or (al_equal(kind, 6) or al_equal(kind, 7))))
     )
 
-# Validates a worker argument passed to a parallel form, rejecting effectful builtins and recording user
-# fns/lambdas for purity checks.
-def xa_fncap_scan_pure_arg(targ, kind, bnd, funs, st, sr):
+# Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
+# functions (`stypes`) and recording user fns/lambdas for purity checks.
+def xa_fncap_scan_pure_arg(targ, kind, bnd, funs, stypes, st, sr):
     if (symbolp(targ) and (xa_sb_has_p(str(targ), bnd) is None)):
         tn = str(targ)
         if al_truthy(xa_sb_has_p(tn, funs)):
             return cons(xa_fncap_st_pmapfn(st, tn), sr)
         else:
-            rc = xa_op_required_cap(tn)
-            thk = xa_fncap_ho_kind(tn)
+            ext_p = xa_extern_c_p(tn, stypes)
+            rc = ("ffi" if al_truthy(ext_p) else xa_op_required_cap(tn))
+            thk = (None if al_truthy(ext_p) else xa_fncap_ho_kind(tn))
             if (not (rc is None)):
                 raise RuntimeError((
     "Capability error: pmap worker function must be pure"
@@ -41837,12 +41860,12 @@ def xa_fncap_scan_pure_arg(targ, kind, bnd, funs, st, sr):
         return cons(xa_fncap_st_pmaplam(st, bnd, [[sym("funcall"), None]]), cons(cons(targ, bnd), sr))
 
 # Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
-def xa_fncap_scan_par_vec(elems, kind, bnd, funs, st, sr):
+def xa_fncap_scan_par_vec(elems, kind, bnd, funs, stypes, st, sr):
     if (elems is None):
         return cons(st, sr)
     else:
-        res = xa_fncap_scan_pure_arg(head(elems), kind, bnd, funs, st, sr)
-        return xa_fncap_scan_par_vec(tail(elems), kind, bnd, funs, head(res), tail(res))
+        res = xa_fncap_scan_pure_arg(head(elems), kind, bnd, funs, stypes, st, sr)
+        return xa_fncap_scan_par_vec(tail(elems), kind, bnd, funs, stypes, head(res), tail(res))
 
 # Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 # for caps, indirection, and worker purity.
@@ -41860,7 +41883,7 @@ def xa_fncap_scan_ho(kind, args, bnd, rem, funs, st, effctx):
             pairp(a0) and
             symbolp(head(a0)) and
             al_equal(str(head(a0)), "__xa_par_vec")):
-            pr = xa_fncap_scan_par_vec(tail(a0), kind, bnd, funs, st0, rem)
+            pr = xa_fncap_scan_par_vec(tail(a0), kind, bnd, funs, nth(0, effctx), st0, rem)
             return xa_fncap_scan_loop(tail(pr), funs, head(pr), effctx)
         else:
             return xa_fncap_scan_loop(xa_push_exprs_with(nbd, rem, args), funs, xa_fncap_st_pmaplam(st0, bnd, [[sym("funcall"), None]]), effctx)
@@ -41868,15 +41891,15 @@ def xa_fncap_scan_ho(kind, args, bnd, rem, funs, st, effctx):
         rest1 = tail(args)
         if pairp(rest1):
             sr0 = xa_push_exprs_with(nbd, rem, tail(rest1))
-            p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, st0, sr0)
-            p1 = xa_fncap_scan_pure_arg(head(rest1), kind, bnd, funs, head(p0), tail(p0))
+            p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, nth(0, effctx), st0, sr0)
+            p1 = xa_fncap_scan_pure_arg(head(rest1), kind, bnd, funs, nth(0, effctx), head(p0), tail(p0))
             return xa_fncap_scan_loop(tail(p1), funs, head(p1), effctx)
         else:
-            p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, st0, rem)
+            p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, nth(0, effctx), st0, rem)
             return xa_fncap_scan_loop(tail(p0), funs, head(p0), effctx)
     elif al_truthy(xa_fncap_pure_worker_kind_p(kind)):
         sr0 = xa_push_exprs_with(nbd, rem, tail(args))
-        p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, st0, sr0)
+        p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, nth(0, effctx), st0, sr0)
         return xa_fncap_scan_loop(tail(p0), funs, head(p0), effctx)
     else:
         targ = head(args)
@@ -41890,14 +41913,15 @@ def xa_fncap_scan_ho(kind, args, bnd, rem, funs, st, effctx):
             if al_truthy(xa_sb_has_p(tn, funs)):
                 return xa_fncap_scan_loop(sr, funs, xa_fncap_st_callee(st0, tn), effctx)
             else:
-                rc = xa_op_required_cap(tn)
-                thk = xa_fncap_ho_kind(tn)
+                ext_p = xa_extern_c_p(tn, nth(0, effctx))
+                rc = ("ffi" if al_truthy(ext_p) else xa_op_required_cap(tn))
+                thk = (None if al_truthy(ext_p) else xa_fncap_ho_kind(tn))
                 if (not (rc is None)):
                     if al_equal(thk, 2):
                         raise RuntimeError("Capability error: indirect pmap call cannot verify worker purity")
                     else:
                         st1 = xa_fncap_st_cap(st0, rc)
-                        st2 = (xa_fncap_st_ind(st1) if (not (thk is None)) else st1)
+                        st2 = (xa_fncap_st_ind(st1) if (al_truthy(ext_p) or (not (thk is None))) else st1)
                         return xa_fncap_scan_loop(sr, funs, st2, effctx)
                 elif (al_equal(thk, 4) or al_equal(thk, 5) or al_equal(thk, 6) or al_equal(thk, 7)):
                     raise RuntimeError(("Capability error: " + (tn + " cannot be used as first-class value (worker purity requires direct call)")))
@@ -41985,8 +42009,9 @@ def xa_fncap_scan_eff_args_loop(callee, args, idx, eps, bnd, funs, stypes, st, s
                 if al_truthy(xa_sb_has_p(sn, funs)):
                     return xa_fncap_scan_eff_args_loop(callee, tail(args), (idx + 1), eps, bnd, funs, stypes, (xa_fncap_st_targ(xa_fncap_st_callee(xa_fncap_st_ind(st), sn), [callee, emask, eevars, sym("dyn"), None, ecnt]) if (not (xa_fncap_callee_eff_params(sn, stypes) is None)) else (xa_fncap_st_targ(xa_fncap_st_ind(st), [callee, emask, eevars, sym("dyn"), None, ecnt]) if ((not (stypes is None)) and (not (xa_sb_get_val((" ?fneffdecl:" + sn), stypes) is None))) else xa_fncap_st_targ(st, [callee, emask, eevars, sym("fn"), sn, ecnt]))), sr)
                 elif (not (xa_builtin_info(xa_bi_name(sn)) is None)):
-                    rc = xa_op_required_cap(sn)
-                    thk = xa_fncap_ho_kind(sn)
+                    ext_p = xa_extern_c_p(sn, stypes)
+                    rc = ("ffi" if al_truthy(ext_p) else xa_op_required_cap(sn))
+                    thk = (None if al_truthy(ext_p) else xa_fncap_ho_kind(sn))
                     bm = (0 if (rc is None) else xa_cap_one_mask(rc))
                     if (al_equal(thk, 2) or
                         al_equal(thk, 4) or
@@ -42123,14 +42148,16 @@ def xa_fncap_scan_ho_cb(bn, cbt, args, bnd, rem, funs, st, effctx):
     return xa_fncap_scan_loop(tail(pr), funs, st1, effctx)
 
 # Dispatches capability scanning for direct user calls, effect-annotated parameter calls, local closure calls (`ind`),
-# higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks), builtins, and bad `xa-try` thunks.
+# `extern-c` calls (`!ffi`), higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks),
+# builtins, and bad `xa-try` thunks.
 def xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx):
     abnd = (bnd if al_truthy(xa_fncap_ret_ctor_p(hn, bnd)) else xa_fncap_noret(bnd, effctx))
     s1 = xa_push_exprs_with(abnd, rem, args)
     if ((al_equal(hn, "__xa_b_xa-try") or
             (al_equal(hn, "xa-try") and
                 (xa_sb_has_p(hn, bnd) is None) and
-                (xa_sb_get_val(hn, funs) is None))) and
+                (xa_sb_get_val(hn, funs) is None) and
+                (xa_extern_c_p(hn, nth(0, effctx)) is None))) and
         pairp(args) and
         (tail(args) is None) and
         al_truthy(xa_fncap_is_inline_lam_p(head(args))) and
@@ -42150,6 +42177,8 @@ def xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx):
             return xa_fncap_scan_loop(s1, funs, st, effctx)
         else:
             return xa_fncap_scan_loop(s1, funs, xa_fncap_st_ind(st), effctx)
+    elif al_truthy(xa_extern_c_p(hn, nth(0, effctx))):
+        return xa_fncap_scan_loop(s1, funs, xa_fncap_st_cap(st, "ffi"), effctx)
     else:
         frec = xa_sb_get_val(hn, funs)
         if (not (frec is None)):
@@ -42185,16 +42214,7 @@ def xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx):
                         (not (xa_fncap_bnd_peff(str(head(args)), bnd) is None)))
                     else s1
                 )
-                rc = al_or(
-                    xa_op_required_cap(hn),
-                    lambda: (
-                        "ffi"
-                        if ((not (nth(0, effctx) is None)) and
-                            al_truthy(xa_sb_has_p((" ?extern_c:" + hn), nth(0, effctx))))
-                        else None
-                    )
-                )
-                return xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, rc), effctx)
+                return xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_required_cap(hn)), effctx)
 
 # Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 def xa_fncap_sym_in_list_p(nm, syms):
@@ -42532,7 +42552,7 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                     al_eq(expr, sym("pfold"))):
                     raise RuntimeError(("Capability error: " + (nm + " cannot be used as first-class value (worker purity requires direct call)")))
                 else:
-                    rc = xa_op_required_cap(nm)
+                    rc = ("ffi" if al_truthy(xa_extern_c_p(nm, nth(0, effctx))) else xa_op_required_cap(nm))
                     if (not (rc is None)):
                         return xa_fncap_scan_loop(rem, funs, xa_fncap_st_escbi(st, nm, rc), effctx)
                     elif al_truthy(xa_sb_has_p(nm, funs)):
@@ -42663,13 +42683,14 @@ def xa_fncap_targs_lams(targs, acc):
         ta = head(targs)
         return xa_fncap_targs_lams(tail(targs), (cons(nth(4, ta), acc) if al_eq(nth(3, ta), sym("lam")) else acc))
 
-# Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`.
-def xa_fncap_escbis_mask(escbis, mask):
+# Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
+# a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+def xa_fncap_escbis_mask(escbis, stypes, mask):
     if (escbis is None):
         return mask
     else:
-        rc = xa_op_required_cap(head(escbis))
-        return xa_fncap_escbis_mask(tail(escbis), (mask if (rc is None) else (mask | xa_cap_one_mask(rc))))
+        rc = ("ffi" if al_truthy(xa_extern_c_p(head(escbis), stypes)) else xa_op_required_cap(head(escbis)))
+        return xa_fncap_escbis_mask(tail(escbis), stypes, (mask if (rc is None) else (mask | xa_cap_one_mask(rc))))
 
 # Explicit-worklist analyzer computing transitive caps, indirection, escaping/worker refs, nested typed-effect
 # args, invoked effect variables, and nested escaping lambdas of an escaping or worker lambda.
@@ -42801,7 +42822,7 @@ def xa_fncap_scan_exprs(exprs, bnd0, funs, globs, effctx):
         all_escbis = xa_fncap_union_caps(nth(7, tr), nth(9, st0))
         prop0 = xa_fncap_union_caps(nth(3, er), xa_fncap_union_caps(nth(2, er), xa_fncap_union_caps(all_escfns, nth(2, st0))))
         own_ind = xa_fncap_ind_join(nth(3, st0), xa_fncap_ind_join(nth(1, er), xa_fncap_ind_join(nth(0, tr), xa_fncap_ind_join(nth(0, pr), (True if al_truthy(xa_fncap_has_unknown_ext_p(prop0, funs, globs)) else None)))))
-        caps0 = (xa_fncap_escbis_mask(nth(7, tr), 0) | (nth(0, er) | nth(0, st0)))
+        caps0 = (xa_fncap_escbis_mask(nth(7, tr), nth(0, effctx), 0) | (nth(0, er) | nth(0, st0)))
         all_pfns = xa_fncap_union_caps(nth(1, tr), xa_fncap_union_caps(nth(1, pr), xa_fncap_union_caps(nth(4, er), nth(7, st0))))
         hasu = (nth(10, st0) | (nth(6, er) | (nth(3, tr) | nth(3, pr))))
         return [
@@ -43544,7 +43565,9 @@ def xa_fncap_param_ind_loop(stk, pmap, pset, funs, info, globs, stypes, pidxs):
                                         (xa_fncap_unknown_ext_p(tn, funs, info, globs) is None) and
                                         ((stypes is None) or (xa_sb_get_val((" ?fneffdecl:" + tn), stypes) is None))):
                                         return xa_fncap_param_ind_loop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
-                                    elif ((not (xa_builtin_info(xa_bi_name(tn)) is None)) and (xa_fncap_ho_kind(tn) is None)):
+                                    elif ((not (xa_builtin_info(xa_bi_name(tn)) is None)) and
+                                        (xa_fncap_ho_kind(tn) is None) and
+                                        (xa_extern_c_p(tn, stypes) is None)):
                                         return xa_fncap_param_ind_loop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
                                     else:
                                         return sym("bad")
@@ -43694,7 +43717,10 @@ def xa_fncap_pure_ho_arg_p(arg, sh, all_lex, cur_fn, cur_pmap, target_fn, target
         else:
             return (
                 al_bool((not (xa_builtin_info(xa_bi_name(anm)) is None))) and
-                (al_bool((xa_op_required_cap(anm) is None)) and al_bool((xa_fncap_ho_kind(anm) is None)))
+                (
+                    al_bool((xa_extern_c_p(anm, stypes) is None)) and
+                    (al_bool((xa_op_required_cap(anm) is None)) and al_bool((xa_fncap_ho_kind(anm) is None)))
+                )
             )
     else:
         return None

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 530 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 532 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -112,7 +112,7 @@ function xaAirErrP(res) {
 }
 
 /**
- * Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+ * Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 16 elements build the
  * vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
  */
 /** @param {readonly unknown[]} xs @returns {readonly unknown[]} */
@@ -150,8 +150,148 @@ function xaAirListToVec(xs) {
                 } else if ((tail(t7) === null)) {
                   return [head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6), head(t7)];
                 } else {
-                  return vec(...xs);
+                  return xaAirListToVecLong(xs, tail(t7));
                 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * xa-air-list-to-vec for a list of more than 8 elements (`t8`: the cell of its ninth): one direct `vec` call up to 16
+ * elements, `apply` beyond.
+ */
+/** @param {readonly unknown[]} xs @returns {readonly unknown[]} */
+function xaAirListToVecLong(xs, t8) {
+  const c1 = tail(xs);
+  const c2 = tail(c1);
+  const c3 = tail(c2);
+  const c4 = tail(c3);
+  const c5 = tail(c4);
+  const c6 = tail(c5);
+  const c7 = tail(c6);
+  const t9 = tail(t8);
+  if ((t9 === null)) {
+    return [head(xs), head(c1), head(c2), head(c3), head(c4), head(c5), head(c6), head(c7), head(t8)];
+  } else {
+    const t10 = tail(t9);
+    if ((t10 === null)) {
+      return [head(xs), head(c1), head(c2), head(c3), head(c4), head(c5), head(c6), head(c7), head(t8), head(t9)];
+    } else {
+      const t11 = tail(t10);
+      if ((t11 === null)) {
+        return [
+          head(xs),
+          head(c1),
+          head(c2),
+          head(c3),
+          head(c4),
+          head(c5),
+          head(c6),
+          head(c7),
+          head(t8),
+          head(t9),
+          head(t10)
+        ];
+      } else {
+        const t12 = tail(t11);
+        if ((t12 === null)) {
+          return [
+            head(xs),
+            head(c1),
+            head(c2),
+            head(c3),
+            head(c4),
+            head(c5),
+            head(c6),
+            head(c7),
+            head(t8),
+            head(t9),
+            head(t10),
+            head(t11)
+          ];
+        } else {
+          const t13 = tail(t12);
+          if ((t13 === null)) {
+            return [
+              head(xs),
+              head(c1),
+              head(c2),
+              head(c3),
+              head(c4),
+              head(c5),
+              head(c6),
+              head(c7),
+              head(t8),
+              head(t9),
+              head(t10),
+              head(t11),
+              head(t12)
+            ];
+          } else {
+            const t14 = tail(t13);
+            if ((t14 === null)) {
+              return [
+                head(xs),
+                head(c1),
+                head(c2),
+                head(c3),
+                head(c4),
+                head(c5),
+                head(c6),
+                head(c7),
+                head(t8),
+                head(t9),
+                head(t10),
+                head(t11),
+                head(t12),
+                head(t13)
+              ];
+            } else {
+              const t15 = tail(t14);
+              if ((t15 === null)) {
+                return [
+                  head(xs),
+                  head(c1),
+                  head(c2),
+                  head(c3),
+                  head(c4),
+                  head(c5),
+                  head(c6),
+                  head(c7),
+                  head(t8),
+                  head(t9),
+                  head(t10),
+                  head(t11),
+                  head(t12),
+                  head(t13),
+                  head(t14)
+                ];
+              } else if ((tail(t15) === null)) {
+                return [
+                  head(xs),
+                  head(c1),
+                  head(c2),
+                  head(c3),
+                  head(c4),
+                  head(c5),
+                  head(c6),
+                  head(c7),
+                  head(t8),
+                  head(t9),
+                  head(t10),
+                  head(t11),
+                  head(t12),
+                  head(t13),
+                  head(t14),
+                  head(t15)
+                ];
+              } else {
+                return vec(...xs);
               }
             }
           }
@@ -4597,6 +4737,14 @@ function xaAirVSetEqP(m1, m2, orderedKeys) {
   }
 }
 
+/**
+ * True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
+ * `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
+ */
+function xaAirVSetGrewP(old, new_) {
+  return al_bool((!(((old === null) ? 0n : al_len(old)) === ((new_ === null) ? 0n : al_len(new_)))));
+}
+
 /** Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map. */
 function xaAirVWlPush(b, wl, inWl) {
   if ((!(al_truthy(xaSbHasP(b, inWl))))) {
@@ -5796,10 +5944,11 @@ function xaAirVMemOperands(args) {
 
 /**
  * Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
- * refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
- * this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
- * header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
- * applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+ * refinement, or only the header word of a tag-N object when a `tag` refinement contradicts that kind. Facts that
+ * disagree describe a path no value takes, and the one access the compiler emits there is a union member guard
+ * reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
+ * contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
+ * no layout is known.
  */
 function xaAirVOffsetWindow(bname, valtbl, blocks) {
   const kf = xaAirVChainGetFactLoop(bname, "kind", valtbl, blocks, new Map(), 0n);
@@ -5813,10 +5962,12 @@ function xaAirVOffsetWindow(bname, valtbl, blocks) {
     } else {
       const tf = xaAirVChainGetFactLoop(bname, "tag", valtbl, blocks, new Map(), 0n);
       const tg = ((tf === null) ? null : tail(tf));
-      if ((numberp(tg) && (!(tg === nth(1n, kinfo))))) {
-        return [("tag " + String(tg)), tg, (0n - tg), -1n, true];
-      } else {
+      if (((!numberp(tg)) || (tg === nth(1n, kinfo)))) {
         return [kname, nth(1n, kinfo), nth(2n, kinfo), nth(3n, kinfo), nth(4n, kinfo)];
+      } else if (((tg >= 1n) && (tg <= 6n))) {
+        return [(kname + (" refined to tag " + String(tg))), tg, (0n - tg), (0n - tg), null];
+      } else {
+        return [(kname + (" refined to non-pointer tag " + String(tg))), tg, 0n, -8n, null];
       }
     }
   }
@@ -7861,25 +8012,17 @@ function xaAirVCheckExtCall(args, dsts, valtbl, fnName, blkName, src, opstr, err
       ? e0
       : xaAirVPushErr(e0, fnName, blkName, src, (opstr + " arg1 must be non-negative (i nfixed)"))
   );
-  const e2 = (
-    (pairp(dsts) && pairp(tail(dsts)))
-      ? xaAirVPushErr(e1, fnName, blkName, src, (opstr + " supports at most 1 return value"))
-      : (
-        pairp(dsts)
-          ? (() => {
-            const rty = xaAirVDstType(head(dsts));
-            if ((al_truthy(xaAirVTypeIsP(rty, "i64")) ||
-              al_truthy(xaAirVTypeIsP(rty, "ptr")) ||
-              al_truthy(xaAirVTypeIsP(rty, "f64")) ||
-              al_truthy(xaAirVTypeIsP(rty, "f32")))) {
-              return e1;
-            } else {
-              return xaAirVPushErr(e1, fnName, blkName, src, (opstr + " return must be raw i64/ptr/f64/f32 (never val)"));
-            }
-          })()
-          : e1
-      )
-  );
+  const e2 = ((pairp(dsts) && pairp(tail(dsts))) ? xaAirVPushErr(e1, fnName, blkName, src, (opstr + " supports at most 1 return value")) : (pairp(dsts) ? (() => {
+    const rty = xaAirVDstType(head(dsts));
+    if ((al_truthy(xaAirVTypeIsP(rty, "i64")) ||
+      al_truthy(xaAirVTypeIsP(rty, "ptr")) ||
+      al_truthy(xaAirVTypeIsP(rty, "f64")) ||
+      al_truthy(xaAirVTypeIsP(rty, "f32")))) {
+      return e1;
+    } else {
+      return xaAirVPushErr(e1, fnName, blkName, src, (opstr + " return must be raw i64/ptr/f64/f32 (never val)"));
+    }
+  })() : e1));
   const cargs = ((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null);
   return xaAirVCheckExtArgs(cargs, 0n, nfixed, valtbl, fnName, blkName, src, opstr, e2);
 }
@@ -9445,11 +9588,13 @@ function xaAirVPropArenaEdges(edges, aout, kout, blocks, rstackM, ainM, kinM, wl
     const newA = ((seenP === null) ? edgeA : (((tail(oldAh) === null) || (al_len(tail(oldAh)) === 0n)) ? edgeA : (((edgeA === null) || (al_len(edgeA) === 0n)) ? tail(oldAh) : xaAirVMergeArenaValsLoop(mapKeys(edgeA), tail(oldAh), edgeA, tail(oldAh)))));
     const newK = ((seenP === null) ? edgeK : xaAirVSetUnion(tail(oldKh), edgeK, orderedVars));
     const changed = (
-      al_bool((seenP === null)) ||
-      (
-        al_bool((!(al_truthy(xaAirVArenaValsEqP(tail(oldAh), newA, orderedVars))))) ||
-        al_bool((!(al_truthy(xaAirVSetEqP(tail(oldKh), newK, orderedVars)))))
-      )
+      (seenP === null)
+        ? true
+        : (
+          (!(al_truthy(xaAirVArenaValsEqP(tail(oldAh), newA, orderedVars))))
+            ? true
+            : xaAirVSetGrewP(tail(oldKh), newK)
+        )
     );
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVPropArenaEdges(tail(edges), aout, kout, blocks, rstackM, xaSbPut(tb, newA, ainM), xaSbPut(tb, newK, kinM), head(wp), tail(wp), orderedVars);
@@ -10295,11 +10440,9 @@ function xaAirVP1PropEdges(edges, dout, pout, blocks, dinM, pinM, wl, inWl, orde
     const newD = ((seenP === null) ? edgeD : xaAirVSetUnion(tail(oldDh), edgeD, orderedVars));
     const newP = ((seenP === null) ? edgeP : xaAirVSetUnion(tail(oldPh), edgeP, orderedVars));
     const changed = (
-      al_bool((seenP === null)) ||
-      (
-        al_bool((!(al_truthy(xaAirVSetEqP(tail(oldDh), newD, orderedVars))))) ||
-        al_bool((!(al_truthy(xaAirVSetEqP(tail(oldPh), newP, orderedVars)))))
-      )
+      (seenP === null)
+        ? true
+        : al_or(xaAirVSetGrewP(tail(oldDh), newD), () => xaAirVSetGrewP(tail(oldPh), newP))
     );
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVP1PropEdges(tail(edges), dout, pout, blocks, xaSbPut(tb, newD, dinM), xaSbPut(tb, newP, pinM), head(wp), tail(wp), orderedVars);
@@ -11493,10 +11636,7 @@ function xaAirVConsumeProp(edges, cout, blocks, cinM, wl, inWl, valtbl, orderedV
     const edgeC = xaAirVConsumeEdgeParams(argOps, tparams, cout, valtbl, blocks, cclean);
     const oldH = xaSbGet(tb, cinM);
     const newC = ((oldH === null) ? edgeC : xaAirVSetUnion(tail(oldH), edgeC, orderedVars));
-    const changed = (
-      al_bool((oldH === null)) ||
-      al_bool((!(al_truthy(xaAirVSetEqP(tail(oldH), newC, orderedVars)))))
-    );
+    const changed = ((oldH === null) ? true : xaAirVSetGrewP(tail(oldH), newC));
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVConsumeProp(tail(edges), cout, blocks, xaSbPut(tb, newC, cinM), head(wp), tail(wp), valtbl, orderedVars);
   }
@@ -12734,10 +12874,40 @@ function xaAirM4aSelftest() {
     ]
   ];
   const e6 = xaAirM4aCheckPassAll(r1PosUnpriv, null, e5);
-  if ((e6 === null)) {
+  const owNeg = [
+    [
+      "rev-ow-pair-tag5-far",
+      "(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))"
+    ],
+    [
+      "rev-ow-pair-tag5-car",
+      "(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w val) (l.load val q (i 7))) (ret w))))"
+    ],
+    [
+      "rev-ow-string-tag5-past-hdr",
+      "(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 3))) (ret w))))"
+    ],
+    [
+      "rev-ow-pair-tag0-word",
+      "(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))\n                    (= (w i64) (l.load i64 q (i 8))) (ret w))))"
+    ]
+  ];
+  const e7 = xaAirM4aCheckRejectAll(owNeg, null, e6);
+  const owPos = [
+    [
+      "rev-ow-pos-string-tag5-hdr",
+      "(air-module ow5 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i -5))) (ret w))))"
+    ],
+    [
+      "rev-ow-pos-pair-tag1-cdr",
+      "(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))\n                    (= (w val) (l.load val q (i 15))) (ret w))))"
+    ]
+  ];
+  const e8 = xaAirM4aCheckPassAll(owPos, null, e7);
+  if ((e8 === null)) {
     return [true, "xa-air-m4a-selftest"];
   } else {
-    return [null, "xa-air-m4a-selftest", reverse(e6)];
+    return [null, "xa-air-m4a-selftest", reverse(e8)];
   }
 }
 

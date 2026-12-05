@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 764 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 766 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -23697,6 +23697,53 @@ pub fn xa_be_x64_tail_frame_selftest(a64_p: Val) -> Val {
         xa_be_x64_tail_frame_test_loop(fns, target, a64_p, true)
     } else {
         None
+    }
+}
+
+/// Normal successor lists (xa-air-ra-mblk-norm-succs) of MIR blocks `blks` from index `i` down to 0, in block order.
+pub fn xa_be_x64_norm_succs_loop(blks: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        xa_be_x64_norm_succs_loop(blks, al_wrap((i - 1)), cons(xa_air_ra_mblk_norm_succs(al_vec_ref(blks, i)), acc))
+    }
+}
+
+/// Arena-edge shape `m1` .. `m5` of xa-air-ra-arena-edge-air built by the x86-64 (`x64-`) or AArch64 (`a64-`) backend's
+/// own MIR builder, then allocated by linear scan or, under a leading `fast-`, the fast allocator. Each block must get
+/// the normal successors the AIR-to-MIR bridge derives (a lost normal edge would escape the arena region checks), so
+/// the allocator refuses m3 .. m5 naming the handler and the post-RA checker's `(ok errs)` accepts m1/m2.
+pub fn xa_be_x64_arena_edge_refusal(which: Val) -> Val {
+    let fast_p = (if (which.len() > 5) { string_eq_at(which, 0, "fast-") } else { None });
+    let n0 = if al_truthy(fast_p) {
+        (&which[5..which.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        which
+    };
+    let a64_p = (if (n0.len() > 4) { string_eq_at(n0, 0, "a64-") } else { None });
+    let x64_p = (if (n0.len() > 4) { string_eq_at(n0, 0, "x64-") } else { None });
+    let _pok = if (al_truthy(a64_p) || al_truthy(x64_p)) {
+        true
+    } else {
+        panic!("{}", concat("be-arena-edge: expected an x64- or a64- shape, got ", which))
+    };
+    let tgt = (if al_truthy(a64_p) { xa_air_ra_target_a64() } else { xa_air_ra_target_x64() });
+    let f = tail(xa_air_parse_func(head(xa_std_parse_lisp(xa_air_ra_arena_edge_air((&n0[4..n0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))));
+    let mfn = head((if al_truthy(a64_p) { xa_be_a64_build_mir(f, tgt) } else { xa_be_x64_build_mir(f, tgt) }));
+    let blks = xa_air_ra_mfn_blks(mfn);
+    let bblks = xa_air_ra_mfn_blks(xa_air_ra_from_air_fn(f, tgt));
+    if (xa_be_x64_norm_succs_loop(blks, al_wrap((blks.len() - 1)), None) == xa_be_x64_norm_succs_loop(bblks, al_wrap((bblks.len() - 1)), None)) {
+        xa_air_ra_check_result(
+            mfn,
+            tgt,
+            if al_truthy(fast_p) {
+                xa_air_ra_allocate_fast(mfn, tgt)
+            } else {
+                xa_air_ra_allocate(mfn, tgt)
+            }
+        )
+    } else {
+        panic!("{}", concat("be-arena-edge: backend MIR normal successors differ from the AIR-to-MIR bridge for ", which));
     }
 }
 

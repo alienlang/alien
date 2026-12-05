@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2281 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2282 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -18063,6 +18063,16 @@ function xaBiName(hname) {
   }
 }
 
+/**
+ * True when `nm` is bound by a top-level `(extern-c ...)` of this module (` ?extern_c:<name>` in the struct table
+ * `st`). Lowering resolves such a name before any builtin of the same name (xa-air-l-plan-call-opts), as a call and
+ * as a value, so every effect, capability and purity check must read it as a foreign function (`!ffi`), never as the
+ * builtin it shadows. A `__xa_b_` alias is never an `extern-c` name, so it keeps the builtin, exactly as in lowering.
+ */
+function xaExternCP(nm, st) {
+  return ((!(st === null)) ? xaSbHasP((" ?extern_c:" + nm), st) : null);
+}
+
 /** Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text. */
 function xaPrepRenameSubLoop(txt, pat, rep, pos, acc) {
   const p = stringFind(txt, pat, pos);
@@ -21318,9 +21328,9 @@ function xaCapPushLetstar(bnds, bnd, stk) {
 }
 
 /** Static `--caps` checker step for `let`: checks RHSs in outer scope and body with bound names shadowing builtins. */
-function xaCapCheckLet(args, bnd, rem, allowed, fnname) {
+function xaCapCheckLet(args, bnd, rem, allowed, exts, fnname) {
   if ((pairp(args) === null)) {
-    return xaCapCheckLoop(rem, allowed, fnname);
+    return xaCapCheckLoop(rem, allowed, exts, fnname);
   } else {
     const bnds = head(args);
     const body = tail(args);
@@ -21328,14 +21338,14 @@ function xaCapCheckLet(args, bnd, rem, allowed, fnname) {
     const bnames = xaCapLetNames(bnds, null);
     const nbnd = xaSymSetAddList(bnames, bnd);
     const s2 = xaPushExprsWith(nbnd, s1, body);
-    return xaCapCheckLoop(s2, allowed, fnname);
+    return xaCapCheckLoop(s2, allowed, exts, fnname);
   }
 }
 
 /** Static `--caps` checker step for `let*` propagating lexical shadowing across sequential bindings. */
-function xaCapCheckLetstar(args, bnd, rem, allowed, fnname) {
+function xaCapCheckLetstar(args, bnd, rem, allowed, exts, fnname) {
   if ((pairp(args) === null)) {
-    return xaCapCheckLoop(rem, allowed, fnname);
+    return xaCapCheckLoop(rem, allowed, exts, fnname);
   } else {
     const bnds = head(args);
     const body = tail(args);
@@ -21343,14 +21353,14 @@ function xaCapCheckLetstar(args, bnd, rem, allowed, fnname) {
     const nbnd = head(res);
     const s1 = tail(res);
     const s2 = xaPushExprsWith(nbnd, s1, body);
-    return xaCapCheckLoop(s2, allowed, fnname);
+    return xaCapCheckLoop(s2, allowed, exts, fnname);
   }
 }
 
 /** Static `--caps` checker step for `mv-let`, shadowing bound variables inside the body. */
-function xaCapCheckMvlet(args, bnd, rem, allowed, fnname) {
+function xaCapCheckMvlet(args, bnd, rem, allowed, exts, fnname) {
   if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
-    return xaCapCheckLoop(rem, allowed, fnname);
+    return xaCapCheckLoop(rem, allowed, exts, fnname);
   } else {
     const vars = xaPureParamNames(head(args), null);
     const prod = nth(1n, args);
@@ -21358,53 +21368,53 @@ function xaCapCheckMvlet(args, bnd, rem, allowed, fnname) {
     const s1 = cons(cons(prod, bnd), rem);
     const nbnd = xaSymSetAddList(vars, bnd);
     const s2 = xaPushExprsWith(nbnd, s1, body);
-    return xaCapCheckLoop(s2, allowed, fnname);
+    return xaCapCheckLoop(s2, allowed, exts, fnname);
   }
 }
 
 /** Static `--caps` checker step for `lambda`, shadowing parameter names inside the body. */
-function xaCapCheckLambda(args, bnd, rem, allowed, fnname) {
+function xaCapCheckLambda(args, bnd, rem, allowed, exts, fnname) {
   if ((pairp(args) === null)) {
-    return xaCapCheckLoop(rem, allowed, fnname);
+    return xaCapCheckLoop(rem, allowed, exts, fnname);
   } else {
     const lh = xaParseLambdaHdr(args);
     const ps = nth(1n, lh);
     const body = nth(4n, lh);
     const nbnd = xaSymSetAddList(ps, bnd);
     const s1 = xaPushExprsWith(nbnd, rem, body);
-    return xaCapCheckLoop(s1, allowed, fnname);
+    return xaCapCheckLoop(s1, allowed, exts, fnname);
   }
 }
 
 /** Per-special-form dispatcher for static `--caps` verification; checks call heads as value/op references. */
-function xaCapCheckForm(hd, hname, args, bnd, rem, allowed, fnname) {
+function xaCapCheckForm(hd, hname, args, bnd, rem, allowed, exts, fnname) {
   if ((al_equal(hname, "quote") || al_equal(hname, "__xa_vec_lit"))) {
-    return xaCapCheckLoop(rem, allowed, fnname);
+    return xaCapCheckLoop(rem, allowed, exts, fnname);
   } else if (al_equal(hname, "let")) {
-    return xaCapCheckLet(args, bnd, rem, allowed, fnname);
+    return xaCapCheckLet(args, bnd, rem, allowed, exts, fnname);
   } else if (al_equal(hname, "let*")) {
-    return xaCapCheckLetstar(args, bnd, rem, allowed, fnname);
+    return xaCapCheckLetstar(args, bnd, rem, allowed, exts, fnname);
   } else if (al_equal(hname, "mv-let")) {
-    return xaCapCheckMvlet(args, bnd, rem, allowed, fnname);
+    return xaCapCheckMvlet(args, bnd, rem, allowed, exts, fnname);
   } else if (al_equal(hname, "lambda")) {
-    return xaCapCheckLambda(args, bnd, rem, allowed, fnname);
+    return xaCapCheckLambda(args, bnd, rem, allowed, exts, fnname);
   } else if (al_equal(hname, "cond")) {
-    return xaCapCheckLoop(xaPushCondClauses(args, bnd, rem), allowed, fnname);
+    return xaCapCheckLoop(xaPushCondClauses(args, bnd, rem), allowed, exts, fnname);
   } else if (al_equal(hname, "case")) {
     if ((pairp(args) === null)) {
-      return xaCapCheckLoop(rem, allowed, fnname);
+      return xaCapCheckLoop(rem, allowed, exts, fnname);
     } else {
       const s1 = cons(cons(head(args), bnd), rem);
-      return xaCapCheckLoop(xaPushCaseClauses(tail(args), bnd, s1), allowed, fnname);
+      return xaCapCheckLoop(xaPushCaseClauses(tail(args), bnd, s1), allowed, exts, fnname);
     }
   } else if (al_equal(hname, "__xa_setq")) {
     if (pairp(tail(args))) {
-      return xaCapCheckLoop(cons(cons(nth(1n, args), bnd), rem), allowed, fnname);
+      return xaCapCheckLoop(cons(cons(nth(1n, args), bnd), rem), allowed, exts, fnname);
     } else {
-      return xaCapCheckLoop(rem, allowed, fnname);
+      return xaCapCheckLoop(rem, allowed, exts, fnname);
     }
   } else if (al_equal(hname, "__xa_uniq")) {
-    return xaCapCheckLoop(xaPushExprsWith(bnd, rem, (pairp(tail(args)) ? [nth(1n, args)] : null)), allowed, fnname);
+    return xaCapCheckLoop(xaPushExprsWith(bnd, rem, (pairp(tail(args)) ? [nth(1n, args)] : null)), allowed, exts, fnname);
   } else if ((al_equal(hname, "if") ||
     al_equal(hname, "and") ||
     al_equal(hname, "or") ||
@@ -21414,15 +21424,19 @@ function xaCapCheckForm(hd, hname, args, bnd, rem, allowed, fnname) {
     al_equal(hname, "return-val") ||
     al_equal(hname, "values") ||
     al_equal(hname, "with-arena"))) {
-    return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, fnname);
+    return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname);
   } else {
     const s1 = xaPushExprsWith(bnd, rem, args);
-    return xaCapCheckLoop(cons(cons(hd, bnd), s1), allowed, fnname);
+    return xaCapCheckLoop(cons(cons(hd, bnd), s1), allowed, exts, fnname);
   }
 }
 
-/** Explicit-stack static `--caps` verifier rejecting any unshadowed reference to a builtin lacking its capability. */
-function xaCapCheckLoop(stk, allowed, fnname) {
+/**
+ * Explicit-stack static `--caps` verifier rejecting any unshadowed reference to a builtin lacking its capability.
+ * A name bound by an `(extern-c ...)` of this module (`exts`) is a foreign function, not the builtin it shadows, so
+ * it carries no builtin capability here: `xa-check-caps-mod` already gates every `extern-c` module on `ffi`.
+ */
+function xaCapCheckLoop(stk, allowed, exts, fnname) {
   if ((stk === null)) {
     return true;
   } else {
@@ -21432,48 +21446,48 @@ function xaCapCheckLoop(stk, allowed, fnname) {
     const bnd = tail(top);
     if (symbolp(expr)) {
       const nm = String(expr);
-      if ((xaSbHasP(nm, bnd) === null)) {
+      if (((xaSbHasP(nm, bnd) === null) && (xaExternCP(nm, exts) === null))) {
         const rc = xaOpRequiredCap(nm);
         if (((!(rc === null)) && (xaCapAllowedP(rc, allowed) === null))) {
           throw new Error(("Capability error in " + (fnname + (": " + (nm + (" requires capability " + rc))))));
         } else {
-          return xaCapCheckLoop(rem, allowed, fnname);
+          return xaCapCheckLoop(rem, allowed, exts, fnname);
         }
       } else {
-        return xaCapCheckLoop(rem, allowed, fnname);
+        return xaCapCheckLoop(rem, allowed, exts, fnname);
       }
     } else if ((pairp(expr) === null)) {
-      return xaCapCheckLoop(rem, allowed, fnname);
+      return xaCapCheckLoop(rem, allowed, exts, fnname);
     } else {
       const hd = head(expr);
       const args = tail(expr);
       if (symbolp(hd)) {
-        return xaCapCheckForm(hd, String(hd), args, bnd, rem, allowed, fnname);
+        return xaCapCheckForm(hd, String(hd), args, bnd, rem, allowed, exts, fnname);
       } else {
-        return xaCapCheckLoop(xaPushExprsWith(bnd, rem, expr), allowed, fnname);
+        return xaCapCheckLoop(xaPushExprsWith(bnd, rem, expr), allowed, exts, fnname);
       }
     }
   }
 }
 
 /** Runs static `--caps` verification across every compiled function body in the module. */
-function xaCapCheckFuns(names, funs, allowed) {
+function xaCapCheckFuns(names, funs, allowed, exts) {
   if ((names === null)) {
     return true;
   } else {
     const fname = head(names);
     const hit = xaSbGet(fname, funs);
     if ((hit === null)) {
-      return xaCapCheckFuns(tail(names), funs, allowed);
+      return xaCapCheckFuns(tail(names), funs, allowed, exts);
     } else {
       const frec = tail(hit);
       const params = nth(2n, frec);
       const body = nth(3n, frec);
       const bnd0 = xaSymSetAddList(params, null);
       const stk0 = xaPushExprsWith(bnd0, null, body);
-      const ok = xaCapCheckLoop(stk0, allowed, fname);
+      const ok = xaCapCheckLoop(stk0, allowed, exts, fname);
       if (al_truthy(ok)) {
-        return xaCapCheckFuns(tail(names), funs, allowed);
+        return xaCapCheckFuns(tail(names), funs, allowed, exts);
       } else {
         return null;
       }
@@ -21492,14 +21506,16 @@ function xaCheckCapsMod(mod) {
   const td = xaCmodTargetDesc(mod);
   const denyMask = xaTgtCapsDeny(td);
   const outObjP = xaCmodOutObjP(mod);
+  const tt0 = xaCmodTyptbl(mod);
+  const exts = ((tt0 === null) ? null : head(tail(tt0)));
   const effDeny = (al_truthy(outObjP) ? denyMask : (denyMask | 512n));
   const _tok = (
     (effDeny === 0n)
       ? true
       : (() => {
         const tallow = xaCapsFromDenyMask(effDeny);
-        const _t1 = xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), tallow);
-        const _t2 = xaCapCheckLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), tallow, "<top-level>");
+        const _t1 = xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), tallow, exts);
+        const _t2 = xaCapCheckLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), tallow, exts, "<top-level>");
         return true;
       })()
   );
@@ -21516,8 +21532,8 @@ function xaCheckCapsMod(mod) {
     } else if ((al_truthy(hasExts) && (xaCapAllowedP("ffi", allowed) === null))) {
       throw new Error("Capability error: extern-c requires capability ffi");
     } else {
-      const ok1 = xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), allowed);
-      const ok2 = xaCapCheckLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), allowed, "<top-level>");
+      const ok1 = xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), allowed, exts);
+      const ok2 = xaCapCheckLoop(xaPushExprsWith(null, null, xaCmodXcmtops(mod)), allowed, exts, "<top-level>");
       if ((al_truthy(ok1) && al_truthy(ok2))) {
         return mod;
       } else {
@@ -31383,7 +31399,7 @@ function xaGtypUnwrapPoly(vt) {
 /**
  * Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
  * `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
- * `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+ * `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown (an `extern-c` name is never a builtin).
  */
 function xaGtypLamEffHoArg(targ, shad, env, state, subst, rem, mask, evs) {
   if (al_truthy(xaFncapIsInlineLamP(targ))) {
@@ -31418,7 +31434,7 @@ function xaGtypLamEffHoArg(targ, shad, env, state, subst, rem, mask, evs) {
           return [rem, (mask | nth(1n, fe)), evs];
         }
       }
-    } else if ((!(xaBuiltinInfo(xaBiName(tn)) === null))) {
+    } else if (((xaExternCP(tn, al_vec_ref(state, 3n)) === null) && (!(xaBuiltinInfo(xaBiName(tn)) === null)))) {
       const bn = xaBiName(tn);
       const thk = xaFncapHoKind(bn);
       if ((!(thk === null))) {
@@ -31697,7 +31713,10 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
         } else if ((pairp(arg) && al_truthy(xaProperListP(arg)) && symbolp(head(arg)))) {
           const ahn = String(head(arg));
           const abn = xaBiName(ahn);
-          if ((al_truthy(xaSbHasP(ahn, shad)) || al_truthy(xaSbHasP(ahn, al_vec_ref(state, 1n))))) {
+          if ((al_truthy(xaSbHasP(ahn, shad)) ||
+            al_truthy(xaSbHasP(ahn, al_vec_ref(state, 1n))) ||
+            (!(xaAvlGet(ahn, head(env)) === null)) ||
+            al_truthy(xaExternCP(ahn, al_vec_ref(state, 3n))))) {
             return null;
           } else if (al_equal(abn, "list")) {
             return xaGtypLamEffPolyWork(xaGtypLamEffPushOneToAll(head(as), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs);
@@ -31722,6 +31741,8 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
           const abn = xaBiName(ahn);
           if (((xaSbHasP(ahn, shad) === null) &&
             (xaSbHasP(ahn, al_vec_ref(state, 1n)) === null) &&
+            (xaAvlGet(ahn, head(env)) === null) &&
+            (xaExternCP(ahn, al_vec_ref(state, 3n)) === null) &&
             al_equal(abn, "vec"))) {
             return xaGtypLamEffPolyWork(xaGtypLamEffPushOneToAll(head(as), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs);
           } else {
@@ -31746,6 +31767,8 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
           const abn = xaBiName(ahn);
           if (((xaSbHasP(ahn, shad) === null) &&
             (xaSbHasP(ahn, al_vec_ref(state, 1n)) === null) &&
+            (xaAvlGet(ahn, head(env)) === null) &&
+            (xaExternCP(ahn, al_vec_ref(state, 3n)) === null) &&
             al_equal(abn, "cons"))) {
             return xaGtypLamEffPolyWork(cons(cons(nth(0n, as), nth(1n, arg)), cons(cons(nth(1n, as), nth(2n, arg)), srem)), efdecl, shad, env, state, subst, rem, mask, evs);
           } else {
@@ -31770,6 +31793,8 @@ function xaGtypLamEffPolyWork(stk, efdecl, shad, env, state, subst, rem, mask, e
           const abn = xaBiName(ahn);
           if (((xaSbHasP(ahn, shad) === null) &&
             (xaSbHasP(ahn, al_vec_ref(state, 1n)) === null) &&
+            (xaAvlGet(ahn, head(env)) === null) &&
+            (xaExternCP(ahn, al_vec_ref(state, 3n)) === null) &&
             al_equal(abn, "vec"))) {
             return xaGtypLamEffPolyWork(xaGtypPushTypePairs(as, tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs);
           } else {
@@ -31920,6 +31945,8 @@ function xaGtypLamEffLoop(stk, env, state, subst, mask, evs) {
               }
             }
           }
+        } else if (al_truthy(xaExternCP(hn, al_vec_ref(state, 3n)))) {
+          return xaGtypLamEffLoop(xaPushExprsWith(shad, rem, args), env, state, subst, (mask | xaCapOneMask("ffi")), evs);
         } else {
           const bn = xaBiName(hn);
           const rc = xaOpRequiredCap(bn);
@@ -49466,17 +49493,18 @@ function xaFncapPureWorkerKindP(kind) {
 }
 
 /**
- * Validates a worker argument passed to a parallel form, rejecting effectful builtins and recording user
- * fns/lambdas for purity checks.
+ * Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
+ * functions (`stypes`) and recording user fns/lambdas for purity checks.
  */
-function xaFncapScanPureArg(targ, kind, bnd, funs, st, sr) {
+function xaFncapScanPureArg(targ, kind, bnd, funs, stypes, st, sr) {
   if ((symbolp(targ) && (xaSbHasP(String(targ), bnd) === null))) {
     const tn = String(targ);
     if (al_truthy(xaSbHasP(tn, funs))) {
       return cons(xaFncapStPmapfn(st, tn), sr);
     } else {
-      const rc = xaOpRequiredCap(tn);
-      const thk = xaFncapHoKind(tn);
+      const extP = xaExternCP(tn, stypes);
+      const rc = (al_truthy(extP) ? "ffi" : xaOpRequiredCap(tn));
+      const thk = (al_truthy(extP) ? null : xaFncapHoKind(tn));
       if ((!(rc === null))) {
         throw new Error((
   al_equal(kind, 2n)
@@ -49522,12 +49550,12 @@ function xaFncapScanPureArg(targ, kind, bnd, funs, st, sr) {
 }
 
 /** Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity. */
-function xaFncapScanParVec(elems, kind, bnd, funs, st, sr) {
+function xaFncapScanParVec(elems, kind, bnd, funs, stypes, st, sr) {
   if ((elems === null)) {
     return cons(st, sr);
   } else {
-    const res = xaFncapScanPureArg(head(elems), kind, bnd, funs, st, sr);
-    return xaFncapScanParVec(tail(elems), kind, bnd, funs, head(res), tail(res));
+    const res = xaFncapScanPureArg(head(elems), kind, bnd, funs, stypes, st, sr);
+    return xaFncapScanParVec(tail(elems), kind, bnd, funs, stypes, head(res), tail(res));
   }
 }
 
@@ -49550,7 +49578,7 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
       pairp(a0) &&
       symbolp(head(a0)) &&
       al_equal(String(head(a0)), "__xa_par_vec"))) {
-      const pr = xaFncapScanParVec(tail(a0), kind, bnd, funs, st0, rem);
+      const pr = xaFncapScanParVec(tail(a0), kind, bnd, funs, nth(0n, effctx), st0, rem);
       return xaFncapScanLoop(tail(pr), funs, head(pr), effctx);
     } else {
       return xaFncapScanLoop(xaPushExprsWith(nbd, rem, args), funs, xaFncapStPmaplam(st0, bnd, [[sym("funcall"), null]]), effctx);
@@ -49559,16 +49587,16 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
     const rest1 = tail(args);
     if (pairp(rest1)) {
       const sr0 = xaPushExprsWith(nbd, rem, tail(rest1));
-      const p0 = xaFncapScanPureArg(head(args), kind, bnd, funs, st0, sr0);
-      const p1 = xaFncapScanPureArg(head(rest1), kind, bnd, funs, head(p0), tail(p0));
+      const p0 = xaFncapScanPureArg(head(args), kind, bnd, funs, nth(0n, effctx), st0, sr0);
+      const p1 = xaFncapScanPureArg(head(rest1), kind, bnd, funs, nth(0n, effctx), head(p0), tail(p0));
       return xaFncapScanLoop(tail(p1), funs, head(p1), effctx);
     } else {
-      const p0 = xaFncapScanPureArg(head(args), kind, bnd, funs, st0, rem);
+      const p0 = xaFncapScanPureArg(head(args), kind, bnd, funs, nth(0n, effctx), st0, rem);
       return xaFncapScanLoop(tail(p0), funs, head(p0), effctx);
     }
   } else if (al_truthy(xaFncapPureWorkerKindP(kind))) {
     const sr0 = xaPushExprsWith(nbd, rem, tail(args));
-    const p0 = xaFncapScanPureArg(head(args), kind, bnd, funs, st0, sr0);
+    const p0 = xaFncapScanPureArg(head(args), kind, bnd, funs, nth(0n, effctx), st0, sr0);
     return xaFncapScanLoop(tail(p0), funs, head(p0), effctx);
   } else {
     const targ = head(args);
@@ -49582,14 +49610,15 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
       if (al_truthy(xaSbHasP(tn, funs))) {
         return xaFncapScanLoop(sr, funs, xaFncapStCallee(st0, tn), effctx);
       } else {
-        const rc = xaOpRequiredCap(tn);
-        const thk = xaFncapHoKind(tn);
+        const extP = xaExternCP(tn, nth(0n, effctx));
+        const rc = (al_truthy(extP) ? "ffi" : xaOpRequiredCap(tn));
+        const thk = (al_truthy(extP) ? null : xaFncapHoKind(tn));
         if ((!(rc === null))) {
           if (al_equal(thk, 2n)) {
             throw new Error("Capability error: indirect pmap call cannot verify worker purity");
           } else {
             const st1 = xaFncapStCap(st0, rc);
-            const st2 = ((!(thk === null)) ? xaFncapStInd(st1) : st1);
+            const st2 = ((al_truthy(extP) || (!(thk === null))) ? xaFncapStInd(st1) : st1);
             return xaFncapScanLoop(sr, funs, st2, effctx);
           }
         } else if ((al_equal(thk, 4n) || al_equal(thk, 5n) || al_equal(thk, 6n) || al_equal(thk, 7n))) {
@@ -49691,8 +49720,9 @@ function xaFncapScanEffArgsLoop(callee, args, idx, eps, bnd, funs, stypes, st, s
         if (al_truthy(xaSbHasP(sn, funs))) {
           return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, ((!(xaFncapCalleeEffParams(sn, stypes) === null)) ? xaFncapStTarg(xaFncapStCallee(xaFncapStInd(st), sn), [callee, emask, eevars, sym("dyn"), null, ecnt]) : (((!(stypes === null)) && (!(xaSbGetVal((" ?fneffdecl:" + sn), stypes) === null))) ? xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]) : xaFncapStTarg(st, [callee, emask, eevars, sym("fn"), sn, ecnt]))), sr);
         } else if ((!(xaBuiltinInfo(xaBiName(sn)) === null))) {
-          const rc = xaOpRequiredCap(sn);
-          const thk = xaFncapHoKind(sn);
+          const extP = xaExternCP(sn, stypes);
+          const rc = (al_truthy(extP) ? "ffi" : xaOpRequiredCap(sn));
+          const thk = (al_truthy(extP) ? null : xaFncapHoKind(sn));
           const bm = ((rc === null) ? 0n : xaCapOneMask(rc));
           if ((al_equal(thk, 2n) ||
             al_equal(thk, 4n) ||
@@ -49872,13 +49902,17 @@ function xaFncapScanHoCb(bn, cbt, args, bnd, rem, funs, st, effctx) {
 
 /**
  * Dispatches capability scanning for direct user calls, effect-annotated parameter calls, local closure calls (`ind`),
- * higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks), builtins, and bad `xa-try` thunks.
+ * `extern-c` calls (`!ffi`), higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks),
+ * builtins, and bad `xa-try` thunks.
  */
 function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
   const abnd = (al_truthy(xaFncapRetCtorP(hn, bnd)) ? bnd : xaFncapNoret(bnd, effctx));
   const s1 = xaPushExprsWith(abnd, rem, args);
   if (((al_equal(hn, "__xa_b_xa-try") ||
-      (al_equal(hn, "xa-try") && (xaSbHasP(hn, bnd) === null) && (xaSbGetVal(hn, funs) === null))) &&
+      (al_equal(hn, "xa-try") &&
+        (xaSbHasP(hn, bnd) === null) &&
+        (xaSbGetVal(hn, funs) === null) &&
+        (xaExternCP(hn, nth(0n, effctx)) === null))) &&
     pairp(args) &&
     (tail(args) === null) &&
     al_truthy(xaFncapIsInlineLamP(head(args))) &&
@@ -49899,6 +49933,8 @@ function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
     } else {
       return xaFncapScanLoop(s1, funs, xaFncapStInd(st), effctx);
     }
+  } else if (al_truthy(xaExternCP(hn, nth(0n, effctx)))) {
+    return xaFncapScanLoop(s1, funs, xaFncapStCap(st, "ffi"), effctx);
   } else {
     const frec = xaSbGetVal(hn, funs);
     if ((!(frec === null))) {
@@ -49936,15 +49972,7 @@ function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
             ? rem
             : s1
         );
-        const rc = al_or(
-          xaOpRequiredCap(hn),
-          () => (
-            ((!(nth(0n, effctx) === null)) && al_truthy(xaSbHasP((" ?extern_c:" + hn), nth(0n, effctx))))
-              ? "ffi"
-              : null
-          )
-        );
-        return xaFncapScanLoop(s2, funs, xaFncapStCap(st, rc), effctx);
+        return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpRequiredCap(hn)), effctx);
       }
     }
   }
@@ -50375,7 +50403,7 @@ function xaFncapScanLoop(stk, funs, st, effctx) {
           al_eq(expr, sym("pfold")))) {
           throw new Error(("Capability error: " + (nm + " cannot be used as first-class value (worker purity requires direct call)")));
         } else {
-          const rc = xaOpRequiredCap(nm);
+          const rc = (al_truthy(xaExternCP(nm, nth(0n, effctx))) ? "ffi" : xaOpRequiredCap(nm));
           if ((!(rc === null))) {
             return xaFncapScanLoop(rem, funs, xaFncapStEscbi(st, nm, rc), effctx);
           } else if (al_truthy(xaSbHasP(nm, funs))) {
@@ -50548,13 +50576,16 @@ function xaFncapTargsLams(targs, acc) {
   }
 }
 
-/** Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`. */
-function xaFncapEscbisMask(escbis, mask) {
+/**
+ * Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
+ * a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+ */
+function xaFncapEscbisMask(escbis, stypes, mask) {
   if ((escbis === null)) {
     return mask;
   } else {
-    const rc = xaOpRequiredCap(head(escbis));
-    return xaFncapEscbisMask(tail(escbis), ((rc === null) ? mask : (mask | xaCapOneMask(rc))));
+    const rc = (al_truthy(xaExternCP(head(escbis), stypes)) ? "ffi" : xaOpRequiredCap(head(escbis)));
+    return xaFncapEscbisMask(tail(escbis), stypes, ((rc === null) ? mask : (mask | xaCapOneMask(rc))));
   }
 }
 
@@ -50718,7 +50749,7 @@ function xaFncapScanExprs(exprs, bnd0, funs, globs, effctx) {
     const allEscbis = xaFncapUnionCaps(nth(7n, tr), nth(9n, st0));
     const prop0 = xaFncapUnionCaps(nth(3n, er), xaFncapUnionCaps(nth(2n, er), xaFncapUnionCaps(allEscfns, nth(2n, st0))));
     const ownInd = xaFncapIndJoin(nth(3n, st0), xaFncapIndJoin(nth(1n, er), xaFncapIndJoin(nth(0n, tr), xaFncapIndJoin(nth(0n, pr), (al_truthy(xaFncapHasUnknownExtP(prop0, funs, globs)) ? true : null)))));
-    const caps0 = (xaFncapEscbisMask(nth(7n, tr), 0n) | (nth(0n, er) | nth(0n, st0)));
+    const caps0 = (xaFncapEscbisMask(nth(7n, tr), nth(0n, effctx), 0n) | (nth(0n, er) | nth(0n, st0)));
     const allPfns = xaFncapUnionCaps(nth(1n, tr), xaFncapUnionCaps(nth(1n, pr), xaFncapUnionCaps(nth(4n, er), nth(7n, st0))));
     const hasu = (nth(10n, st0) | (nth(6n, er) | (nth(3n, tr) | nth(3n, pr))));
     return [
@@ -51624,7 +51655,9 @@ function xaFncapParamIndLoop(stk, pmap, pset, funs, info, globs, stypes, pidxs) 
                       (xaFncapUnknownExtP(tn, funs, info, globs) === null) &&
                       ((stypes === null) || (xaSbGetVal((" ?fneffdecl:" + tn), stypes) === null)))) {
                       return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs);
-                    } else if (((!(xaBuiltinInfo(xaBiName(tn)) === null)) && (xaFncapHoKind(tn) === null))) {
+                    } else if (((!(xaBuiltinInfo(xaBiName(tn)) === null)) &&
+                      (xaFncapHoKind(tn) === null) &&
+                      (xaExternCP(tn, stypes) === null))) {
                       return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs);
                     } else {
                       return sym("bad");
@@ -51807,7 +51840,10 @@ function xaFncapPureHoArgP(arg, sh, allLex, curFn, curPmap, targetFn, targetIdx,
     } else {
       return (
         al_bool((!(xaBuiltinInfo(xaBiName(anm)) === null))) &&
-        (al_bool((xaOpRequiredCap(anm) === null)) && al_bool((xaFncapHoKind(anm) === null)))
+        (
+          al_bool((xaExternCP(anm, stypes) === null)) &&
+          (al_bool((xaOpRequiredCap(anm) === null)) && al_bool((xaFncapHoKind(anm) === null)))
+        )
       );
     }
   } else {

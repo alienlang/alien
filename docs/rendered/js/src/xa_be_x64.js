@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 764 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 766 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -25734,6 +25734,47 @@ function xaBeX64TailFrameSelftest(a64P) {
       ? xaBeX64TailFrameTestLoop(fns, target, a64P, true)
       : null
   );
+}
+
+/** Normal successor lists (xa-air-ra-mblk-norm-succs) of MIR blocks `blks` from index `i` down to 0, in block order. */
+function xaBeX64NormSuccsLoop(blks, i, acc) {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaBeX64NormSuccsLoop(blks, al_wrap((i - 1n)), cons(xaAirRaMblkNormSuccs(al_vec_ref(blks, i)), acc));
+  }
+}
+
+/**
+ * Arena-edge shape `m1` .. `m5` of xa-air-ra-arena-edge-air built by the x86-64 (`x64-`) or AArch64 (`a64-`) backend's
+ * own MIR builder, then allocated by linear scan or, under a leading `fast-`, the fast allocator. Each block must get
+ * the normal successors the AIR-to-MIR bridge derives (a lost normal edge would escape the arena region checks), so
+ * the allocator refuses m3 .. m5 naming the handler and the post-RA checker's `(ok errs)` accepts m1/m2.
+ */
+function xaBeX64ArenaEdgeRefusal(which) {
+  const fastP = ((al_len(which) > 5n) ? stringEqAt(which, 0n, "fast-") : null);
+  const n0 = (al_truthy(fastP) ? al_sub(which, 5n, al_len(which)) : which);
+  const a64P = ((al_len(n0) > 4n) ? stringEqAt(n0, 0n, "a64-") : null);
+  const x64P = ((al_len(n0) > 4n) ? stringEqAt(n0, 0n, "x64-") : null);
+  const _pok = (
+    (al_truthy(a64P) || al_truthy(x64P))
+      ? true
+      : (() => { throw new Error(("be-arena-edge: expected an x64- or a64- shape, got " + which)); })()
+  );
+  const tgt = (al_truthy(a64P) ? xaAirRaTargetA64() : xaAirRaTargetX64());
+  const f = tail(xaAirParseFunc(head(xaStdParseLisp(xaAirRaArenaEdgeAir(al_sub(n0, 4n, al_len(n0)))))));
+  const mfn = head((al_truthy(a64P) ? xaBeA64BuildMir(f, tgt) : xaBeX64BuildMir(f, tgt)));
+  const blks = xaAirRaMfnBlks(mfn);
+  const bblks = xaAirRaMfnBlks(xaAirRaFromAirFn(f, tgt));
+  if (al_equal(xaBeX64NormSuccsLoop(blks, al_wrap((al_len(blks) - 1n)), null), xaBeX64NormSuccsLoop(bblks, al_wrap((al_len(bblks) - 1n)), null))) {
+    return xaAirRaCheckResult(
+      mfn,
+      tgt,
+      (al_truthy(fastP) ? xaAirRaAllocateFast(mfn, tgt) : xaAirRaAllocate(mfn, tgt))
+    );
+  } else {
+    throw new Error(("be-arena-edge: backend MIR normal successors differ from the AIR-to-MIR bridge for " + which));
+  }
 }
 
 /** Selftest helper: collect the `jl` targets of every contiguous sandbox fuel tick (gs:[328] load, `sub 1`, store, `jl`). */

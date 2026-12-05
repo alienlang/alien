@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Wave-T9A verifier hole: `xa-air-v-offset-window` let a `tag` refinement contradicting a value's `kind` open an
+;; unbounded window, so a `(kind pair)` value refined to `(tag 5)` passed `l.load` at +4096. Contradicting facts now
+;; admit only the tag-N header word (the union member guard's subtag probe) and no access through a non-pointer
+;; tag, while an agreeing tag keeps the kind's own window.
+
+;; One-function AIR module loading a `ty` word at offset `off` from a `(kind k)` value refined to `(tag tg)`.
+(def- mod-src ((k str) (tg str) (ty str) (off str)) -> str
+  (cat "(air-module ow (func f ((x val)) -> (" ty ") (attrs (effects read) (caps)) (block entry ((x val)) "
+       "(= (p val) (h.refine x (kind " k "))) (= (q val) (h.refine p (tag " tg "))) "
+       "(= (w " ty ") (l.load " ty " q (i " off "))) (ret w))))"))
+
+;; `xa-air-verify-str` output for that module.
+(def- verify-out ((k str) (tg str) (ty str) (off str)) -> str !exec
+  (cadr (sys-exec (list "./build/alien-compiler" "--call" "xa-air-verify-str" "--arg" (mod-src k tg ty off)) "")))
+
+;; `t` when the verifier rejects the access as an out-of-bounds constant offset.
+(def- rejects-p ((k str) (tg str) (ty str) (off str)) -> bool !exec
+  (fx= (string-find (verify-out k tg ty off) "(nil (\"[AIR verify] f (entry): Constant offset " 0) 0))
+
+;; `t` when the verifier accepts the module.
+(def- accepts-p ((k str) (tg str) (ty str) (off str)) -> bool !exec
+  (equal (verify-out k tg ty off) "(t nil)\n"))
+
+;; Checks far, field and past-header reads under contradicting facts, a non-pointer tag, and the accepted cases.
+(def main () -> (list bool) !exec
+  (list (rejects-p "pair" "5" "i64" "4096")
+        (rejects-p "pair" "5" "val" "7")
+        (rejects-p "string" "5" "i64" "3")
+        (rejects-p "pair" "0" "i64" "8")
+        (accepts-p "string" "5" "i64" "-5")
+        (accepts-p "pair" "1" "val" "15")
+        (accepts-p "pair" "1" "i64" "-1")))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 530 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 532 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -50,7 +50,7 @@ pub fn xa_air_err_p(res: XaAirRes) -> bool {
     head(res).is_none()
 }
 
-/// Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+/// Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 16 elements build the
 /// vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 pub fn xa_air_list_to_vec(xs: Vec<Val>) -> Vec<Val> {
     if xs.is_none() {
@@ -86,8 +86,156 @@ pub fn xa_air_list_to_vec(xs: Vec<Val>) -> Vec<Val> {
                                 } else if tail(t7).is_none() {
                                     vec![head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6), head(t7)]
                                 } else {
-                                    apply(vec, xs)
+                                    xa_air_list_to_vec_long(xs, tail(t7))
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// xa-air-list-to-vec for a list of more than 8 elements (`t8`: the cell of its ninth): one direct `vec` call up to 16
+/// elements, `apply` beyond.
+pub fn xa_air_list_to_vec_long(xs: Vec<Val>, t8: Val) -> Vec<Val> {
+    let c1 = tail(xs);
+    let c2 = tail(c1);
+    let c3 = tail(c2);
+    let c4 = tail(c3);
+    let c5 = tail(c4);
+    let c6 = tail(c5);
+    let c7 = tail(c6);
+    let t9 = tail(t8);
+    if t9.is_none() {
+        vec![head(xs), head(c1), head(c2), head(c3), head(c4), head(c5), head(c6), head(c7), head(t8)]
+    } else {
+        let t10 = tail(t9);
+        if t10.is_none() {
+            vec![
+                head(xs),
+                head(c1),
+                head(c2),
+                head(c3),
+                head(c4),
+                head(c5),
+                head(c6),
+                head(c7),
+                head(t8),
+                head(t9)
+            ]
+        } else {
+            let t11 = tail(t10);
+            if t11.is_none() {
+                vec![
+                    head(xs),
+                    head(c1),
+                    head(c2),
+                    head(c3),
+                    head(c4),
+                    head(c5),
+                    head(c6),
+                    head(c7),
+                    head(t8),
+                    head(t9),
+                    head(t10)
+                ]
+            } else {
+                let t12 = tail(t11);
+                if t12.is_none() {
+                    vec![
+                        head(xs),
+                        head(c1),
+                        head(c2),
+                        head(c3),
+                        head(c4),
+                        head(c5),
+                        head(c6),
+                        head(c7),
+                        head(t8),
+                        head(t9),
+                        head(t10),
+                        head(t11)
+                    ]
+                } else {
+                    let t13 = tail(t12);
+                    if t13.is_none() {
+                        vec![
+                            head(xs),
+                            head(c1),
+                            head(c2),
+                            head(c3),
+                            head(c4),
+                            head(c5),
+                            head(c6),
+                            head(c7),
+                            head(t8),
+                            head(t9),
+                            head(t10),
+                            head(t11),
+                            head(t12)
+                        ]
+                    } else {
+                        let t14 = tail(t13);
+                        if t14.is_none() {
+                            vec![
+                                head(xs),
+                                head(c1),
+                                head(c2),
+                                head(c3),
+                                head(c4),
+                                head(c5),
+                                head(c6),
+                                head(c7),
+                                head(t8),
+                                head(t9),
+                                head(t10),
+                                head(t11),
+                                head(t12),
+                                head(t13)
+                            ]
+                        } else {
+                            let t15 = tail(t14);
+                            if t15.is_none() {
+                                vec![
+                                    head(xs),
+                                    head(c1),
+                                    head(c2),
+                                    head(c3),
+                                    head(c4),
+                                    head(c5),
+                                    head(c6),
+                                    head(c7),
+                                    head(t8),
+                                    head(t9),
+                                    head(t10),
+                                    head(t11),
+                                    head(t12),
+                                    head(t13),
+                                    head(t14)
+                                ]
+                            } else if tail(t15).is_none() {
+                                vec![
+                                    head(xs),
+                                    head(c1),
+                                    head(c2),
+                                    head(c3),
+                                    head(c4),
+                                    head(c5),
+                                    head(c6),
+                                    head(c7),
+                                    head(t8),
+                                    head(t9),
+                                    head(t10),
+                                    head(t11),
+                                    head(t12),
+                                    head(t13),
+                                    head(t14),
+                                    head(t15)
+                                ]
+                            } else {
+                                apply(vec, xs)
                             }
                         }
                     }
@@ -4476,6 +4624,12 @@ pub fn xa_air_v_set_eq_p(m1: Val, m2: Val, ordered_keys: Val) -> Val {
     }
 }
 
+/// True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
+/// `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
+pub fn xa_air_v_set_grew_p(old: Val, new: Val) -> Val {
+    (!((if old.is_none() { 0 } else { old.len() }) == (if new.is_none() { 0 } else { new.len() })))
+}
+
 /// Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 pub fn xa_air_v_wl_push(b: Val, wl: Val, in_wl: Val) -> Val {
     if (!(al_truthy(xa_sb_has_p(b, in_wl)))) {
@@ -5667,10 +5821,11 @@ pub fn xa_air_v_mem_operands(args: Val) -> Val {
 }
 
 /// Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
-/// refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
-/// this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
-/// header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
-/// applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+/// refinement, or only the header word of a tag-N object when a `tag` refinement contradicts that kind. Facts that
+/// disagree describe a path no value takes, and the one access the compiler emits there is a union member guard
+/// reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
+/// contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
+/// no layout is known.
 pub fn xa_air_v_offset_window(bname: Val, valtbl: Val, blocks: Val) -> Val {
     let kf = xa_air_v_chain_get_fact_loop(bname, "kind", valtbl, blocks, HashMap::new(), 0);
     if kf.is_none() {
@@ -5683,10 +5838,12 @@ pub fn xa_air_v_offset_window(bname: Val, valtbl: Val, blocks: Val) -> Val {
         } else {
             let tf = xa_air_v_chain_get_fact_loop(bname, "tag", valtbl, blocks, HashMap::new(), 0);
             let tg = (if tf.is_none() { None } else { tail(tf) });
-            if (numberp(tg) && (!(tg == nth(1, kinfo)))) {
-                vec![concat("tag ", tg.to_string()), tg, (0 - tg), -1, true]
-            } else {
+            if ((!numberp(tg)) || (tg == nth(1, kinfo))) {
                 vec![kname, nth(1, kinfo), nth(2, kinfo), nth(3, kinfo), nth(4, kinfo)]
+            } else if ((tg >= 1) && (tg <= 6)) {
+                vec![concat(kname, concat(" refined to tag ", tg.to_string())), tg, (0 - tg), (0 - tg), None]
+            } else {
+                vec![concat(kname, concat(" refined to non-pointer tag ", tg.to_string())), tg, 0, -8, None]
             }
         }
     }
@@ -7823,25 +7980,17 @@ pub fn xa_air_v_check_ext_call(args: Val, dsts: Val, valtbl: Val, fn_name: Val, 
     } else {
         xa_air_v_push_err(e0, fn_name, blk_name, src, concat(opstr, " arg1 must be non-negative (i nfixed)"))
     };
-    let e2 = if (pairp(dsts) && pairp(tail(dsts))) {
-        xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " supports at most 1 return value"))
-    } else {
-        if pairp(dsts) {
-            {
-                let rty = xa_air_v_dst_type(head(dsts));
-                if (al_truthy(xa_air_v_type_is_p(rty, "i64")) ||
-                    al_truthy(xa_air_v_type_is_p(rty, "ptr")) ||
-                    al_truthy(xa_air_v_type_is_p(rty, "f64")) ||
-                    al_truthy(xa_air_v_type_is_p(rty, "f32"))) {
-                    e1
-                } else {
-                    xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " return must be raw i64/ptr/f64/f32 (never val)"))
-                }
-            }
-        } else {
+    let e2 = (if (pairp(dsts) && pairp(tail(dsts))) { xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " supports at most 1 return value")) } else { (if pairp(dsts) { {
+        let rty = xa_air_v_dst_type(head(dsts));
+        if (al_truthy(xa_air_v_type_is_p(rty, "i64")) ||
+            al_truthy(xa_air_v_type_is_p(rty, "ptr")) ||
+            al_truthy(xa_air_v_type_is_p(rty, "f64")) ||
+            al_truthy(xa_air_v_type_is_p(rty, "f32"))) {
             e1
+        } else {
+            xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " return must be raw i64/ptr/f64/f32 (never val)"))
         }
-    };
+    } } else { e1 }) });
     let cargs = (if (pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None });
     xa_air_v_check_ext_args(cargs, 0, nfixed, valtbl, fn_name, blk_name, src, opstr, e2)
 }
@@ -9442,13 +9591,15 @@ pub fn xa_air_v_prop_arena_edges(edges: Val, aout: Val, kout: Val, blocks: Val, 
         let seen_p = (!old_ah.is_none());
         let new_a = (if seen_p.is_none() { edge_a } else { (if (tail(old_ah).is_none() || (tail(old_ah).len() == 0)) { edge_a } else { (if (edge_a.is_none() || (edge_a.len() == 0)) { tail(old_ah) } else { xa_air_v_merge_arena_vals_loop(map_keys(edge_a), tail(old_ah), edge_a, tail(old_ah)) }) }) });
         let new_k = (if seen_p.is_none() { edge_k } else { xa_air_v_set_union(tail(old_kh), edge_k, ordered_vars) });
-        let changed = (
-            seen_p.is_none() ||
-            (
-                (!(al_truthy(xa_air_v_arena_vals_eq_p(tail(old_ah), new_a, ordered_vars)))) ||
-                (!(al_truthy(xa_air_v_set_eq_p(tail(old_kh), new_k, ordered_vars))))
-            )
-        );
+        let changed = if seen_p.is_none() {
+            true
+        } else {
+            if (!(al_truthy(xa_air_v_arena_vals_eq_p(tail(old_ah), new_a, ordered_vars)))) {
+                true
+            } else {
+                xa_air_v_set_grew_p(tail(old_kh), new_k)
+            }
+        };
         let wp = (if al_truthy(changed) { xa_air_v_wl_push(tb, wl, in_wl) } else { cons(wl, in_wl) });
         xa_air_v_prop_arena_edges(tail(edges), aout, kout, blocks, rstack_m, xa_sb_put(tb, new_a, ain_m), xa_sb_put(tb, new_k, kin_m), head(wp), tail(wp), ordered_vars)
     }
@@ -10306,13 +10457,11 @@ pub fn xa_air_v_p1_prop_edges(edges: Val, dout: Val, pout: Val, blocks: Val, din
         let seen_p = (!old_dh.is_none());
         let new_d = (if seen_p.is_none() { edge_d } else { xa_air_v_set_union(tail(old_dh), edge_d, ordered_vars) });
         let new_p = (if seen_p.is_none() { edge_p } else { xa_air_v_set_union(tail(old_ph), edge_p, ordered_vars) });
-        let changed = (
-            seen_p.is_none() ||
-            (
-                (!(al_truthy(xa_air_v_set_eq_p(tail(old_dh), new_d, ordered_vars)))) ||
-                (!(al_truthy(xa_air_v_set_eq_p(tail(old_ph), new_p, ordered_vars))))
-            )
-        );
+        let changed = if seen_p.is_none() {
+            true
+        } else {
+            al_or(xa_air_v_set_grew_p(tail(old_dh), new_d), || xa_air_v_set_grew_p(tail(old_ph), new_p))
+        };
         let wp = (if al_truthy(changed) { xa_air_v_wl_push(tb, wl, in_wl) } else { cons(wl, in_wl) });
         xa_air_v_p1_prop_edges(tail(edges), dout, pout, blocks, xa_sb_put(tb, new_d, din_m), xa_sb_put(tb, new_p, pin_m), head(wp), tail(wp), ordered_vars)
     }
@@ -11530,7 +11679,7 @@ pub fn xa_air_v_consume_prop(edges: Val, cout: Val, blocks: Val, cin_m: Val, wl:
         let edge_c = xa_air_v_consume_edge_params(arg_ops, tparams, cout, valtbl, blocks, cclean);
         let old_h = xa_sb_get(tb, cin_m);
         let new_c = (if old_h.is_none() { edge_c } else { xa_air_v_set_union(tail(old_h), edge_c, ordered_vars) });
-        let changed = (old_h.is_none() || (!(al_truthy(xa_air_v_set_eq_p(tail(old_h), new_c, ordered_vars)))));
+        let changed = (if old_h.is_none() { true } else { xa_air_v_set_grew_p(tail(old_h), new_c) });
         let wp = (if al_truthy(changed) { xa_air_v_wl_push(tb, wl, in_wl) } else { cons(wl, in_wl) });
         xa_air_v_consume_prop(tail(edges), cout, blocks, xa_sb_put(tb, new_c, cin_m), head(wp), tail(wp), valtbl, ordered_vars)
     }
@@ -12788,10 +12937,40 @@ pub fn xa_air_m4a_selftest() -> Val {
         ]
     ];
     let e6 = xa_air_m4a_check_pass_all(r1_pos_unpriv, None, e5);
-    if e6.is_none() {
+    let ow_neg = vec![
+        vec![
+            "rev-ow-pair-tag5-far",
+            "(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))"
+        ],
+        vec![
+            "rev-ow-pair-tag5-car",
+            "(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w val) (l.load val q (i 7))) (ret w))))"
+        ],
+        vec![
+            "rev-ow-string-tag5-past-hdr",
+            "(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 3))) (ret w))))"
+        ],
+        vec![
+            "rev-ow-pair-tag0-word",
+            "(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))\n                    (= (w i64) (l.load i64 q (i 8))) (ret w))))"
+        ]
+    ];
+    let e7 = xa_air_m4a_check_reject_all(ow_neg, None, e6);
+    let ow_pos = vec![
+        vec![
+            "rev-ow-pos-string-tag5-hdr",
+            "(air-module ow5 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i -5))) (ret w))))"
+        ],
+        vec![
+            "rev-ow-pos-pair-tag1-cdr",
+            "(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))\n                    (= (w val) (l.load val q (i 15))) (ret w))))"
+        ]
+    ];
+    let e8 = xa_air_m4a_check_pass_all(ow_pos, None, e7);
+    if e8.is_none() {
         vec![true, "xa-air-m4a-selftest"]
     } else {
-        vec![None, "xa-air-m4a-selftest", reverse(e6)]
+        vec![None, "xa-air-m4a-selftest", reverse(e8)]
     }
 }
 
