@@ -10642,7 +10642,7 @@ function xaAirVHdrKindTag(kind) {
   }
 }
 
-/** Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds. */
+/** Validates that an allocation header's low kind byte matches a defined heap object kind. */
 function xaAirVHdrKindValidP(kind) {
   return (
     al_bool((kind === 8n)) ||
@@ -10678,7 +10678,10 @@ function xaAirVHdrKindValidP(kind) {
                                   al_bool((kind === 184n)) ||
                                   (
                                     al_bool((kind === 200n)) ||
-                                    (al_bool((kind === 216n)) || (al_bool((kind === 232n)) || al_bool((kind === 248n))))
+                                    (
+                                      al_bool((kind === 216n)) ||
+                                      (al_bool((kind === 208n)) || (al_bool((kind === 232n)) || al_bool((kind === 248n))))
+                                    )
                                   )
                                 )
                               )
@@ -10741,6 +10744,8 @@ function xaAirVHdrKindSizeOkP(kind, sz) {
     return al_bool((sz >= 24n));
   } else if ((kind === 32n)) {
     return al_bool((sz >= 40n));
+  } else if ((kind === 208n)) {
+    return al_bool((sz >= 56n));
   } else if (((kind === 16n) ||
     (kind === 56n) ||
     (kind === 88n) ||
@@ -10765,7 +10770,10 @@ function xaAirVHdrKindPrivAllocP(kind) {
       al_bool((kind === 32n)) ||
       (
         al_bool((kind === 168n)) ||
-        (al_bool((kind === 176n)) || (al_bool((kind === 200n)) || al_bool((kind === 232n))))
+        (
+          al_bool((kind === 176n)) ||
+          (al_bool((kind === 200n)) || (al_bool((kind === 208n)) || al_bool((kind === 232n))))
+        )
       )
     )
   );

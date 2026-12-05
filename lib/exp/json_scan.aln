@@ -33,12 +33,15 @@
 
   ;; Bulk-scan ASCII runs and validate non-ASCII separately to preserve RFC 3629 error boundaries.
   (def scan-plain ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) i
+    (if (fx>= i n)
+      i
       (let ((stop (bytes-find-json-special s i n)))
-        (if (or (fx>= stop n) (fx>= stop (len s))) stop
-          (if (fx< (byte s stop) 128) stop
-            (let ((size (utf8-len s stop (if (fx< n (len s)) n (len s)))))
-              (if (fx= size 0) stop (scan-plain s (fx+ stop size) n))))))))
+        (cond
+          ((or (fx>= stop n) (fx>= stop (len s))) stop)
+          ((fx< (byte s stop) 128) stop)
+          (t
+           (let ((size (utf8-len s stop (if (fx< n (len s)) n (len s)))))
+             (if (fx= size 0) stop (scan-plain s (fx+ stop size) n))))))))
 
   ;; Scalar UTF-8 validation step; resumes the 16-byte ASCII fast loop after each valid multi-byte scalar.
   (def- scan-utf8-scalar ((s str) (i i64) (lim16 i64) (n i64)) -> i64
