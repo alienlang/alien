@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1034 fns, 0 structs | 115 effectful]
+// [Alien pure view (js) | 1035 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20107,16 +20107,21 @@ function xaObjA64CompileFns(funcs, fnLblMap, dataMap, cmod, raTgt, acc) {
   }
 }
 
-/** Emit AArch64 export-c trampolines with explicit lib-p mode and resolved AIR function labels. */
-function xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, acc) {
+/** Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf. */
+function xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, idx, acc) {
   if ((exps === null)) {
     return xaObjFlattenIrsRev(reverse(acc), null);
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
     const tir = xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP);
-    return xaObjA64EmitTrampsOpts(tail(exps), libPfx, tgtDesc, fnLblMap, libP, cons(tir, acc));
+    return xaObjA64EmitTrampsIndexed(tail(exps), libPfx, tgtDesc, fnLblMap, libP, idx, cons(xaBeA64LeafTramp(d, flbl, idx, tir), acc));
   }
+}
+
+/** Preserve the general entry at call sites without matched AIR and MIR bodies. */
+function xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, acc) {
+  return xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, null, acc);
 }
 
 /** Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
@@ -20480,7 +20485,12 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
     xaObjA64RtTramps((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), (al_truthy(libP) ? libP : hasFfi)),
     tail(pswap)
   );
-  const expIr = xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, null);
+  const expIdx = (
+    (al_truthy(libP) && pairp(exps))
+      ? xaBeA64LeafIndex(xaAirModFuncs(lmod), uIrs, new Map())
+      : null
+  );
+  const expIr = xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, null);
   const cbIr = xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);
   const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
