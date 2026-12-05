@@ -1,0 +1,119 @@
+;; Primitive label and autolink scanners for Markdown link recognition.
+(module exp.markdown_links
+  (import exp.markdown_text :only (alnum-p lower-byte ws-p ascii-punct-p skip-hws-fwd))
+  (export normalize-label scan-link-label-loop scan-autolink-scheme scan-autolink-uri-end scan-email-autolink
+    skip-link-ws shortcut-label-valid-p)
+
+  ;; Normalizes a CommonMark link label: trim whitespace, collapse internal whitespace to single space, ASCII lowercase.
+  (def- normalize-label-loop ((sb !strbuf) (s str) (i i64) (n i64) (in-ws bool) (started bool)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((c (byte s i)))
+        (if (ws-p c)
+          (normalize-label-loop sb s (fx+ i 1) n t started)
+          (let* (((sb !strbuf) (if (and started in-ws) (strbuf-push-byte! sb 32) sb))
+                 ((sb !strbuf) (strbuf-push-byte! sb (lower-byte c))))
+            (normalize-label-loop sb s (fx+ i 1) n nil t))))))
+
+  ;; True when s is already trimmed, ASCII lowercase, and contains no tabs/newlines or consecutive spaces.
+  (def- label-normalized-p ((s str) (i i64) (n i64) (prev-sp bool)) -> bool
+    (if (fx>= i n)
+      (not prev-sp)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 65) (fx<= c 90)) nil)
+          ((fx= c 32) (if (or (fx= i 0) prev-sp) nil (label-normalized-p s (fx+ i 1) n t)))
+          ((ws-p c) nil)
+          (t (label-normalized-p s (fx+ i 1) n nil))))))
+
+  ;; Normalizes a link label string for case-insensitive whitespace-collapsed lookup (zero-alloc when normalized).
+  (def- normalize-label ((s str)) -> str
+    (let ((n (len s)))
+      (if (label-normalized-p s 0 n nil)
+        s
+        (strbuf-to-str (normalize-label-loop (strbuf-new n) s 0 n nil nil)))))
+
+  ;; Scans a link label [label] starting after '[' up to 999 bytes, returning (raw-label, pos-after-']') or nil.
+  (def- scan-link-label-loop ((s str) (i i64) (n i64) (start i64) (lim i64) (has-nonws bool)) -> (? (tuple str i64))
+    (if (or (fx>= i n) (fx> i lim))
+      nil
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 93) (if has-nonws (vec (sub s start i) (fx+ i 1)) nil))
+          ((fx= c 91) nil)
+          ((and (fx= c 92) (fx< (fx+ i 1) n) (ascii-punct-p (byte s (fx+ i 1))))
+           (scan-link-label-loop s (fx+ i 2) n start lim t))
+          ((ws-p c) (scan-link-label-loop s (fx+ i 1) n start lim has-nonws))
+          (t (scan-link-label-loop s (fx+ i 1) n start lim t))))))
+
+  ;; True for a valid URI autolink scheme byte (letter, digit, '+', '-', '.').
+  (def- scheme-char-p ((c i64)) -> bool
+    (or (alnum-p c) (fx= c 43) (fx= c 45) (fx= c 46)))
+
+  ;; Scans a URI autolink scheme starting at i, returning index of ':' or -1.
+  (def- scan-autolink-scheme ((s str) (i i64) (n i64) (lim i64)) -> i64
+    (if (or (fx>= i n) (fx> i lim))
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 58) i)
+          ((scheme-char-p c) (scan-autolink-scheme s (fx+ i 1) n lim))
+          (t -1)))))
+
+  ;; Scans the body of a URI autolink up to '>', rejecting spaces, controls, and '<'.
+  (def- scan-autolink-uri-end ((s str) (i i64) (n i64) (lim i64)) -> i64
+    (if (or (fx>= i n) (fx> i lim))
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 62) i)
+          ((or (fx<= c 32) (fx= c 127) (fx= c 60)) -1)
+          (t (scan-autolink-uri-end s (fx+ i 1) n lim))))))
+
+  ;; True for a valid ASCII email autolink local-part byte.
+  (def- email-local-p ((c i64)) -> bool
+    (or (alnum-p c) (fx= c 46) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38)
+        (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 45) (fx= c 47) (fx= c 61) (fx= c 63)
+        (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 123) (fx= c 124) (fx= c 125) (fx= c 126)))
+
+  ;; Scans DNS-style labels in a CommonMark email autolink; only internal hyphens are allowed.
+  (def- scan-email-domain ((s str) (i i64) (n i64) (lim i64) (label-len i64) (last-alnum bool)) -> i64
+    (if (or (fx>= i n) (fx> i lim))
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 62) (if last-alnum i -1))
+          ((and (fx= c 46) last-alnum) (scan-email-domain s (fx+ i 1) n lim 0 nil))
+          ((fx>= label-len 63) -1)
+          ((alnum-p c) (scan-email-domain s (fx+ i 1) n lim (fx+ label-len 1) t))
+          ((and (fx= c 45) (fx> label-len 0)) (scan-email-domain s (fx+ i 1) n lim (fx+ label-len 1) nil))
+          (t -1)))))
+
+  ;; Scans a nonempty email local part and delegates to the domain scanner at '@'.
+  (def- scan-email-autolink ((s str) (i i64) (n i64) (lim i64) (start i64)) -> i64
+    (if (or (fx>= i n) (fx> i lim))
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= c 64) (fx> i start)) (scan-email-domain s (fx+ i 1) n lim 0 nil))
+          ((email-local-p c) (scan-email-autolink s (fx+ i 1) n lim start))
+          (t -1)))))
+
+  ;; Skips spaces/tabs and at most one newline plus spaces/tabs inside an inline link tail.
+  (def- skip-link-ws ((s str) (i i64) (n i64)) -> i64
+    (let ((p1 (skip-hws-fwd s i n)))
+      (if (and (fx< p1 n) (fx= (byte s p1) 10))
+        (skip-hws-fwd s (fx+ p1 1) n)
+        p1)))
+
+  ;; Checks whether s[i..end) is a valid non-blank link label with no unescaped '[' or ']'.
+  (def- shortcut-label-valid-p ((s str) (i i64) (end i64) (has-nonws bool)) -> bool
+    (if (fx>= i end)
+      has-nonws
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 91) (fx= c 93)) nil)
+          ((and (fx= c 92) (fx< (fx+ i 1) end) (ascii-punct-p (byte s (fx+ i 1))))
+           (shortcut-label-valid-p s (fx+ i 2) end t))
+          ((ws-p c) (shortcut-label-valid-p s (fx+ i 1) end has-nonws))
+          (t (shortcut-label-valid-p s (fx+ i 1) end t)))))))
