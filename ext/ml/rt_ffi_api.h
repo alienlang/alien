@@ -136,6 +136,10 @@ RT_FFI_API uint32_t alien_ml_ffi_abi_version(void);
 /* Returns this thread's last error message ("" when none); valid until this thread's next call. */
 RT_FFI_API const char *alien_ml_ffi_last_error(void);
 
+/* Returns the unique id of st while it is the live runtime, else 0. Ids are never reused, so a client
+ * that saved the id at create time detects a destroyed session even if a new one reuses the pointer. */
+RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *st);
+
 /* Creates the in-process runtime. backend: "cpu", "cuda" or "auto" (NULL = "auto"). threads caps the
  * kernel worker pool (<= 0 keeps the daemon default: min(ALIEN_ML_THREADS or 8, CPU budget)). Returns NULL
  * on failure (RT_FFI_E_BUSY / RT_FFI_E_INVAL / RT_FFI_E_INIT in alien_ml_ffi_last_error()). */
@@ -149,9 +153,11 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *st);
 /* Executes one V1 request line ("V1 <req_id> <VERB> ...", one optional trailing LF) in-process and
  * writes the exact response line (with its LF) to out[0..*out_len). Accepts every daemon verb, including
  * BATCH_INLINE, PLAN_CREATE_INLINE, PLAN_RUN, BLOB_ALLOC/UPLOAD/DOWNLOAD, KERNEL_*, except the SHM_*
- * transport verbs (answered with ERR_UNSUPPORTED). Returns RT_FFI_OK, RT_FFI_SHUTDOWN after SHUTDOWN,
- * RT_FFI_E_OVERFLOW when the response exceeds out_cap (out then holds an ERR_INTERNAL line when it fits,
- * as the SHM daemon reports), or RT_FFI_E_INVAL / RT_FFI_E_CLOSED. */
+ * transport verbs SHM_INIT / SHM_ENTER / SHM_DETACH (answered with ERR_UNSUPPORTED). Returns RT_FFI_OK,
+ * RT_FFI_SHUTDOWN after SHUTDOWN, RT_FFI_E_OVERFLOW when the response (or a framing error line) exceeds
+ * out_cap (out then holds the truncated line, an ERR_INTERNAL line when it fits, as the SHM daemon
+ * reports), or RT_FFI_E_INVAL / RT_FFI_E_CLOSED. Caller memory is written only after the session is
+ * validated. */
 RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *st, const char *cmd, uint64_t cmd_len, char *out, uint64_t out_cap,
                               uint64_t *out_len);
 
@@ -182,7 +188,9 @@ RT_FFI_API int32_t alien_ml_ffi_tensor_view(RtFfiState *st, uint64_t h, RtFfiTen
 RT_FFI_API const void *alien_ml_ffi_tensor_ptr(RtFfiState *st, uint64_t h, int32_t *out_dtype, int64_t *out_numel);
 
 /* Exports tensor h zero-copy as a legacy DLPack DLManagedTensor of the given shape (ndim 0..8;
- * the product of shape must equal numel; NULL shape with ndim == 1 means [numel]). The consumer calls
+ * the product of shape must equal numel; NULL shape with ndim == 1 means [numel], ndim == 0 is a scalar
+ * with dl_tensor.shape == NULL). Read-only mappings are refused (RT_FFI_E_UNSUPPORTED): the legacy
+ * struct cannot carry a read-only flag. The consumer calls
  * deleter exactly once; the deleter frees only the descriptor (never the tensor) and is safe after
  * alien_ml_ffi_destroy. */
 RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *st, uint64_t h, int32_t ndim, const int64_t *shape,
@@ -196,7 +204,9 @@ RT_FFI_API int32_t alien_ml_ffi_stats(RtFfiState *st, int64_t *active_handles, i
                                 int64_t *active_blobs);
 
 /* Runs compiled plan plan_id (PLAN_RUN) on n_in input handles, donating n_donate handles, and writes up to
- * out_cap output handles to outputs with their count in *n_out. */
+ * out_cap output handles to outputs with their count in *n_out. When the plan has more outputs than out_cap
+ * it returns RT_FFI_E_OVERFLOW with the required count in *n_out WITHOUT running (nothing is allocated
+ * and no donated input is consumed). */
 RT_FFI_API int32_t alien_ml_ffi_plan_run(RtFfiState *st, int64_t plan_id, const uint64_t *inputs, int32_t n_in,
                                    const uint64_t *donate, int32_t n_donate, uint64_t *outputs, int32_t out_cap,
                                    int32_t *n_out);
