@@ -515,6 +515,7 @@
         (list "ext/mobile/ios/am_ios_reconciler.c")
         (list "ext/mobile/ios/AMUIKitMockRuntime.c")
         (list "ext/mobile/ios/test_ios_smoke.c")
+        (list "tests/mobile/test_compact_slab.c")
         (list "bench/mobile/am_napi_addon.c")
         (list "ext/mobile/android/am_jni_bridge.c" "-DALIEN_MOBILE_ANDROID_SHIM")))
 
@@ -595,8 +596,29 @@
              (f8 (if (= f7 0)
                    (run "Adversarial wire-packet fuzz release run"
                      (list adv-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
-                   1)))
-        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
+                   1))
+             ;; feat-compact-slab verification suite: compile the test
+             ;; program under trapping UBSan, run it against the stock
+             ;; counter and pulse_feed fixtures, then run the same binary
+             ;; under Valgrind so slab tier allocations are leak-free, plus a
+             ;; release-mode compile + run exercising ALIEN_MOBILE_RELEASE.
+             (f9 (ubsan-valgrind clang-opt "feat-compact-slab verify"
+                   (cat dir "/compact-slab-ubsan")
+                   (cons "tests/mobile/test_compact_slab.c"
+                         (append (core-srcs) adapter))
+                   nil
+                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+             (cs-rel (cat dir "/compact-slab-release"))
+             (f10 (run "feat-compact-slab release compile"
+                    (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                  "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core" "-Iext/mobile/ios"
+                                  "tests/mobile/test_compact_slab.c")
+                            (append (core-srcs) (append adapter (list "-o" cs-rel))))))
+             (f11 (if (= f10 0)
+                    (run "feat-compact-slab release run"
+                      (list cs-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
+                    1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11))))))))))))))
 
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)

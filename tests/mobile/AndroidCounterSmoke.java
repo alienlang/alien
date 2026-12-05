@@ -106,9 +106,11 @@ public final class AndroidCounterSmoke {
         return button;
     }
 
-    private static void checkMountedCounter(byte[] bytecode) {
+    private static void checkMountedCounter(byte[] bytecode, int slabTier) {
         HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
-        try (AlienMobileHost host = new AlienMobileHost(0, backend)) {
+        try (AlienMobileHost host = (slabTier < 0)
+                ? new AlienMobileHost(0, backend)
+                : new AlienMobileHost(0, backend, slabTier)) {
             check(host.loadBytecode(bytecode) == 0, "Android host load");
             check(host.sendViewport(16, 320 * 16, 640 * 16, 0, 0) == 0, "Android host mount");
             HeadlessAndroidBackend.HeadlessNode root = backend.getNode(backend.getRootId());
@@ -124,6 +126,32 @@ public final class AndroidCounterSmoke {
             check("Count: 12".equals(backend.getNode(label).getText()), "viewport change lost the counter");
         }
         check(backend.getNodesView().isEmpty(), "Android close left widgets mounted");
+    }
+
+    private static void checkCompactTierJni(byte[] bytecode) {
+        int[] tiers = new int[] {
+            AlienJniBridge.SLAB_TIER_COMPACT,
+            AlienJniBridge.SLAB_TIER_FEED,
+            99 /* unknown tier falls back to SLAB_TIER_MAX */
+        };
+        for (int tier : tiers) {
+            long h = AlienJniBridge.nativeCreateWithTier(0, tier);
+            check(h != 0, "nativeCreateWithTier failed for tier " + tier);
+            try {
+                check(AlienJniBridge.nativeLoadBytecode(h, bytecode) == 0,
+                      "load counter bytecode on tier " + tier);
+                int epoch = (int) AlienJniBridge.nativeCommittedViewEpoch(h);
+                AlienJniBridge.StepResponse patch = AlienJniBridge.step(h, events(0, epoch, 0));
+                for (int r = 0; patch.status == 1 && r < 16; ++r) {
+                    patch = AlienJniBridge.provideMeasures(h, patch.pendingToken, answer(patch));
+                }
+                check(patch.status == 2 && patch.payload != null, "staged patch on tier " + tier);
+                checkPatch(patch.payload, 0, 0);
+                check(AlienJniBridge.nativeCommit(h, patch.pendingToken) == 0, "commit on tier " + tier);
+            } finally {
+                check(AlienJniBridge.nativeDestroy(h) == 0, "destroy on tier " + tier);
+            }
+        }
     }
 
     public static void main(String[] argv) throws Exception {
@@ -148,7 +176,9 @@ public final class AndroidCounterSmoke {
         } finally {
             check(AlienJniBridge.nativeDestroy(handle) == 0, "destroy");
         }
-        checkMountedCounter(bytecode);
-        System.out.println("[PASS] Android JNI bridge and headless reconciler: boot and 12 taps");
+        checkCompactTierJni(bytecode);
+        checkMountedCounter(bytecode, -1);
+        checkMountedCounter(bytecode, AlienJniBridge.SLAB_TIER_COMPACT);
+        System.out.println("[PASS] Android JNI bridge and headless reconciler: boot and 12 taps (MAX + COMPACT/FEED tiers)");
     }
 }

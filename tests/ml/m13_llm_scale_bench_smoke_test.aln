@@ -5,14 +5,16 @@
 ;;;   - ALN FP32, Q8_0, Q8_VNNI (B=4 continuous batch), Q4_G32
 ;;;   - Lossless speculative decoding (q4_g32 -> fp32) token-for-token parity
 ;;;   - Native AVX-512 BF16 GEMM projection parity vs FP32
-;;;   - Full-vocab ALN vs PT FP32 parity (max_abs_diff < 1e-3, top-5 exact match, non-constant
-;;;     greedy token generation across 2 distinct prompts, plus PT fp32_onednn/int8_onednn_head/bf16)
-;;;   - active_handles == 0 after every teardown and guaranteed temp-dir cleanup.
+;;;   - Full-vocab ALN vs PT eager FP32 parity across two prompts (logits, top-5, greedy tokens)
+;;;   - Execution-only smoke checks for PyTorch BF16, FP32 oneDNN and INT8 with a oneDNN head
+;;;   - active_handles == 0 after every teardown and guaranteed temp-dir cleanup
+;;;   - Scale benchmark clock/accounting checks on chunked B=1 and B=4, plus rejected CLI workloads.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_llm_scale_bench_smoke_test.aln --run main
 ;;; Optional env:
-;;;   ALIEN_BENCH_PY / PYTHON3 : path to python3 with torch for live ALN-vs-PT parity gate.
+;;;   ALIEN_BENCH_PY: required interpreter override when set; a broken override fails the test.
+;;;   PYTHON3: optional interpreter hint for automatic discovery.
 
 (import exp.str :as strx)
 (import exp.sjson :as sjson)
@@ -233,37 +235,46 @@
       (free-handles! sess (cdr hs)))))
 
 ;; ---------------------------------------------------------------------------
-;; Python + PyTorch discovery (zero hardcoded paths, timeout-guarded)
+;; Python + PyTorch discovery (timeout-guarded)
 ;; ---------------------------------------------------------------------------
 
-;; Checks whether py-bin is executable and can import torch within 15s.
-(def- py-has-torch-p ((py-bin str)) -> bool (!fs-ro !exec)
-  (if (or (fx= (len py-bin) 0) (not (sh/exec-p py-bin)))
-    nil
-    (let ((r (sh/exec-timeout 15 nil (list py-bin "-c" "import torch") "")))
-      (fx= (at r 0) 0))))
+;; Probes torch and keeps explicit launchers, which may supply their own Python environment.
+(def- probe-torch-python ((candidate (? str)) (keep-launcher bool)) -> (? str) (!fs-ro !exec)
+  (if (or (null candidate) (fx= (len candidate) 0) (not (sh/exec-p candidate))) nil
+    (let* ((r (sh/exec-timeout 15 nil (list candidate "-c" "import sys, torch; print(sys.executable)") ""))
+           (exe (strx/trim (at r 1))))
+      (cond
+        ((not (fx= (at r 0) 0)) nil)
+        ((or keep-launcher (equal candidate exe) (not (sh/exec-p exe))) candidate)
+        (t (let ((direct (sh/exec-timeout 15 nil (list exe "-c" "import torch") "")))
+             (if (fx= (at direct 0) 0) exe candidate)))))))
 
-;; Searches PATH directories for python3 without touching /usr/local/bin/python3.
+;; Searches PATH without running the Meta telemetry wrapper as an automatic candidate.
 (def- find-torch-in-path ((dirs (list str))) -> (? str) (!fs-ro !exec)
   (if (null dirs) nil
-    (let ((cand (sh/path-join (car dirs) "python3")))
-      (if (and (not (equal cand "/usr/local/bin/python3")) (py-has-torch-p cand))
-        cand
-        (find-torch-in-path (cdr dirs))))))
+    (let* ((cand (sh/path-join (car dirs) "python3"))
+           (exe (if (equal cand "/usr/local/bin/python3") nil (probe-torch-python cand nil))))
+      (if (null exe) (find-torch-in-path (cdr dirs)) exe))))
 
-;; Discovers Python with torch via ALIEN_BENCH_PY, PYTHON3, VIRTUAL_ENV, or PATH.
+;; Fails closed on explicit overrides; only auto-discovery may return nil and skip Gate 4.
 (def- resolve-torch-python () -> (? str) (!fs-ro !exec)
-  (let* ((e1 (sh/getenv "ALIEN_BENCH_PY"))
-         (e2 (sh/getenv "PYTHON3"))
-         (e3 (sh/getenv "VIRTUAL_ENV"))
-         (venv-py (if (and (not (null e3)) (fx> (len e3) 0)) (sh/path-join e3 "bin/python3") ""))
-         (path-env (sh/getenv "PATH")))
-    (cond
-      ((and (not (null e1)) (py-has-torch-p e1)) e1)
-      ((and (not (null e2)) (py-has-torch-p e2)) e2)
-      ((and (fx> (len venv-py) 0) (py-has-torch-p venv-py)) venv-py)
-      ((not (null path-env)) (find-torch-in-path (strx/split-str path-env ":")))
-      (t nil))))
+  (let ((override (sh/getenv "ALIEN_BENCH_PY")))
+    (if (not (null override))
+      (let ((exe (probe-torch-python override t)))
+        (if (null exe)
+          (error (cat "ALIEN_BENCH_PY cannot run Python with torch: " override))
+          exe))
+      (let* ((venv (sh/getenv-or "VIRTUAL_ENV" ""))
+             (hint (probe-torch-python (sh/getenv "PYTHON3") nil))
+             (venv-exe (if (or (not (null hint)) (fx= (len venv) 0)) nil
+                         (probe-torch-python (sh/path-join venv "bin/python3") nil)))
+             (platform-exe (if (or (not (null hint)) (not (null venv-exe))) nil
+                             (probe-torch-python "/usr/local/fbcode/platform010/bin/python3.12" nil))))
+        (cond
+          ((not (null hint)) hint)
+          ((not (null venv-exe)) venv-exe)
+          ((not (null platform-exe)) platform-exe)
+          (t (find-torch-in-path (strx/split-str (sh/getenv-or "PATH" "") ":"))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate runners
@@ -363,27 +374,24 @@
     (let ((d (abs-f64 (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
       (f32-vec-max-diff a b (fx+ i 1) n (if (f64> d best) d best)))))
 
-;; Checks full-vocab FP32 parity against bench_llm_scale_pt.py for one start-tok prompt.
-(def- check-pt-prompt! ((py-bin str) (tmpdir str) (aln-row (list f64)) (aln-gen (list i64))
-                        (prompt-len i64) (max-new i64) (seed i64) (start-tok i64) (modes-csv str))
-  -> f64 (!io !fs-ro !exec)
-  (let* ((pbin (sh/path-join tmpdir (cat "pt_logits_" (str start-tok) ".f32")))
-         (cmd (list py-bin "bench/ml/bench_llm_scale_pt.py"
-                    "--model" "mini"
-                    "--seed" (str seed)
-                    "--threads" "4"
-                    "--modes" modes-csv
-                    "--prompt-len" (str prompt-len)
-                    "--max-new" (str max-new)
-                    "--start-tok" (str start-tok)
-                    "--reps" "2"
-                    "--warmup" "1"
-                    "--batch-sizes" "1,4"
-                    "--parity"
+;; Runs requested miniature PT modes, keeping correctness claims in the caller.
+(def- run-pt-mini! ((py-bin str) (prompt-len i64) (max-new i64) (seed i64) (start-tok i64)
+                    (modes-csv str) (pbin str)) -> (map str any) (!fs-ro !exec)
+  (let* ((script "bench/ml/bench_llm_scale_pt.py")
+         (_p (assert-true "PyTorch reference script not found" (sh/file-p script)))
+         (cmd (list py-bin script "--model" "mini" "--seed" (str seed) "--threads" "4"
+                    "--modes" modes-csv "--prompt-len" (str prompt-len) "--max-new" (str max-new)
+                    "--start-tok" (str start-tok) "--reps" "2" "--warmup" "1" "--batch-sizes" "1,4"
                     "--parity-bin" pbin))
-         (res (sh/exec-timeout 90 nil cmd ""))
-         (_rc (assert-eq (cat "bench_llm_scale_pt.py exit code (stderr=" (at res 2) ")") 0 (at res 0)))
-         (doc (assert-ok "parse PT JSON" (sjson/decode (at res 1))))
+         (res (sh/exec-timeout 90 nil cmd "")))
+    (assert-eq (cat "bench_llm_scale_pt.py exit code (stderr=" (at res 2) ")") 0 (at res 0))
+    (assert-ok "parse PT JSON" (sjson/decode (at res 1)))))
+
+;; Checks only eager FP32 for exact ALN-vs-PT logits, top-5 and greedy token parity.
+(def- check-pt-prompt! ((py-bin str) (tmpdir str) (aln-row (list f64)) (aln-gen (list i64))
+                        (prompt-len i64) (max-new i64) (seed i64) (start-tok i64)) -> f64 (!fs-ro !exec)
+  (let* ((pbin (sh/path-join tmpdir (cat "pt_logits_" (str start-tok) ".f32")))
+         (doc (run-pt-mini! py-bin prompt-len max-new seed start-tok "fp32" pbin))
          (results (sjson/jget-map doc "results" (make-map)))
          (fp32 (sjson/jget-map results "fp32" (make-map)))
          (par (sjson/jget-map fp32 "parity" (make-map)))
@@ -405,27 +413,96 @@
                            (fx>= (count-unique-i64 pt-gen (make-map)) 2))))
     mdiff))
 
-;; Gate 4: Invokes bench/ml/bench_llm_scale_pt.py on 2 distinct prompts + verifies PT oneDNN/INT8/BF16 modes.
-(def- run-pt-parity-gate! ((tmpdir str) (row1 (list f64)) (gen1 (list i64))
-                           (row2 (list f64)) (gen2 (list i64))
-                           (prompt-len i64) (max-new i64) (seed i64)) -> bool (!io !fs-ro !exec)
-  (let ((py-bin (resolve-torch-python)))
-    (if (null py-bin)
+;; Requires positive prefill and decode timings instead of just a zero Python exit status.
+(def- check-pt-smoke-modes ((results (map str any)) (modes (list str))) -> bool
+  (if (null modes) t
+    (let* ((mode (car modes))
+           (row (sjson/jget-map results mode (make-map))))
+      (assert-true (cat "missing or unmeasured PyTorch smoke mode " mode)
+        (and (f64> (sjson/jget-f64 row "median_ttft_ms" 0.0) 0.0)
+             (f64> (sjson/jget-f64 row "median_tpot_ms" 0.0) 0.0)))
+      (check-pt-smoke-modes results (cdr modes)))))
+
+;; Exercises BF16 and oneDNN/INT8 execution without claiming numerical parity.
+(def- run-pt-execution-gate! ((py-bin str) (prompt-len i64) (max-new i64) (seed i64)) -> bool (!io !fs-ro !exec)
+  (let* ((modes (list "bf16" "fp32_onednn" "int8_onednn_head" "bf16_onednn"))
+         (doc (run-pt-mini! py-bin prompt-len max-new seed 1 (string-join modes ",") ""))
+         (results (sjson/jget-map doc "results" (make-map))))
+    (check-pt-smoke-modes results modes)
+    (print "  [PASS] Gate 4b: PT BF16 and INT8/oneDNN-requested modes executed (smoke only, no parity)")
+    (if (sjson/json-true-p (map-get-or doc "mkldnn_linear_pointwise" nil)) t
       (progn
-        (print "  [SKIP] Gate 4: PyTorch parity check (python3 with torch not found)")
-        t)
-      (let* ((d1 (check-pt-prompt! py-bin tmpdir row1 gen1 prompt-len max-new seed 1
-                                   "fp32,fp32_onednn,int8_onednn_head,bf16,bf16_onednn"))
-             (d2 (check-pt-prompt! py-bin tmpdir row2 gen2 prompt-len max-new seed 57 "fp32"))
-             (worst (if (f64> d1 d2) d1 d2)))
-        (print (cat "  [PASS] Gate 4: ALN vs PT full-vocab (V=256) 2-prompt parity (worst max_abs_diff="
-                    (str worst) ", top-5 & non-constant greedy tokens identical; PT oneDNN/INT8/BF16 verified)"))
+        (print "  [SKIP] Gate 4b oneDNN kernels: PyTorch oneDNN linear unavailable (fallback exercised)")
         t))))
 
-;; Test entrypoint running all 5 smoke & parity gates with guaranteed temp-dir cleanup.
+;; Separates eager FP32 parity from execution-only checks for the other PT modes.
+(def- run-pt-parity-gate! ((py-bin (? str)) (tmpdir str) (row1 (list f64)) (gen1 (list i64))
+                           (row2 (list f64)) (gen2 (list i64)) (prompt-len i64) (max-new i64) (seed i64))
+  -> bool (!io !fs-ro !exec)
+  (if (null py-bin)
+    (progn
+      (print "  [SKIP] Gate 4: PyTorch FP32 parity and mode smoke checks: python3 with torch not found")
+      nil)
+    (let* ((d1 (check-pt-prompt! py-bin tmpdir row1 gen1 prompt-len max-new seed 1))
+           (d2 (check-pt-prompt! py-bin tmpdir row2 gen2 prompt-len max-new seed 57))
+           (worst (if (f64> d1 d2) d1 d2)))
+      (print (cat "  [PASS] Gate 4a: ALN vs PT eager FP32 parity on 2 prompts (full-vocab max_abs_diff="
+                  (str worst) ", top-5 and non-constant greedy tokens identical)"))
+      (run-pt-execution-gate! py-bin prompt-len max-new seed))))
+
+;; Requires a failing CLI invocation with the diagnostic for the intended validation guard.
+(def- check-bench-reject! ((bin str) (args (list str)) (diagnostic str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 20 nil (append (list bin "--" "--model" "mini" "--skip-pt") args) "")))
+    (assert-true (cat "expected scale benchmark rejection: " diagnostic "; got " (at r 2))
+      (and (not (fx= (at r 0) 0)) (strx/contains (at r 2) diagnostic)))))
+
+;; The token clock measures all requests, whereas a scheduler step advances each one once.
+(def- check-batch-accounting ((batches (map str any)) (bs i64)) -> bool
+  (let* ((row (sjson/jget-map batches (str bs) (map)))
+         (step (sjson/jget-f64 row "median_step_ms" 0.0))
+         (token (sjson/jget-f64 (sjson/jget-map row "decode_token_ms_spread" (map)) "p50" 0.0))
+         (rate (sjson/jget-f64 row "agg_decode_tok_per_sec" 0.0)))
+    (assert-true (cat "positive timings and rate for B=" (str bs))
+      (and (f64> step 0.0) (f64> token 0.0) (f64> rate 0.0)))
+    (assert-true (cat "decode accounting for B=" (str bs))
+      (and (f64< (abs-f64 (f64- (f64/ step token) (f64 bs))) 1.0e-6)
+           (f64< (abs-f64 (f64- (f64* token rate) 1000.0)) 1.0e-6)))))
+
+;; Runs the real scale harness on chunked prompts and checks invalid workloads fail before setup.
+(def- run-bench-accounting-gate! ((tmpdir str) (rt-bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((hint (sh/getenv-or "ALIEN_BIN" (sh/getenv-or "ALIEN" "build/alien")))
+         (alien (if (sh/exec-p hint) hint (sh/which (if (equal hint "build/alien") "alien" hint))))
+         (script "bench/ml/bench_llm_scale_cpu.aln")
+         (_tool (assert-true "scale accounting needs an executable Alien CLI" (not (null alien))))
+         (_script (assert-true "scale accounting benchmark source missing" (sh/file-p script)))
+         (bin (sh/path-join tmpdir "bench-accounting"))
+         (build (sh/exec-timeout 120 nil
+                  (list alien "-O1" "--lib-dir" "lib" "--file" script "--bin" bin) ""))
+         (_built (assert-eq (cat "compile scale benchmark: " (at build 2)) 0 (at build 0)))
+         (_g (check-bench-reject! bin (list "--max-new" "1") "--max-new must be >= 2"))
+         (_p (check-bench-reject! bin (list "--prompt-len" "512" "--max-new" "2") "context limit"))
+         (_kv (check-bench-reject! bin (list "--prompt-len" "64" "--batch-sizes" "65") "simultaneous KV capacity"))
+         (path (sh/path-join tmpdir "accounting.json"))
+         (run (sh/exec-timeout 100 nil
+                (list bin "--" "--model" "mini" "--skip-pt" "--modes" "fp32,batch"
+                      "--threads" "1" "--prompt-len" "160" "--max-new" "8" "--reps" "4"
+                      "--batch-sizes" "1,4" "--rt-bin" rt-bin "--json" path) ""))
+         (_ran (assert-eq (cat "scale accounting run: " (at run 2)) 0 (at run 0)))
+         (doc (assert-ok "scale accounting JSON" (sjson/decode (read-file path))))
+         (runs (sjson/jget-vec (sjson/jget-map doc "llm_scale_cpu" (map)) "runs" (vec)))
+         (_cell (assert-eq "one scale accounting run" 1 (len runs)))
+         (batch (sjson/jget-map (at runs 0) "same_precision_continuous_batch" (map)))
+         (fp32 (sjson/jget-map batch "fp32_alien" (map))))
+    (check-batch-accounting fp32 1)
+    (check-batch-accounting fp32 4)
+    (print "  [PASS] Gate 6: Scale batch accounting (B=1 and B=4), decode/context/KV bounds")
+    t))
+
+;; Runs smoke, parity and accounting gates with guaranteed temp-dir cleanup.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== M13 LLM Scale Benchmark Smoke & Full-Vocab Parity Test ===")
-  (let* ((tmpdir (sh/mktemp-dir "m13_llm_scale_smoke_"))
+  (let* ((py-bin (resolve-torch-python))
+         (tmpdir (sh/mktemp-dir "m13_llm_scale_smoke_"))
          (res
            (xa-try
              (lambda ()
@@ -446,13 +523,14 @@
                       (g1 (run-aln-modes-gate! sess cfg params n-base-hs prompt1 prompt2 max-new scfg))
                       (_g2 (run-spec-gate! sess cfg params n-base-hs prompt1 max-new scfg (nth 1 g1)))
                       (_g3 (run-bf16-gate! sess params n-base-hs))
-                      (_g4 (run-pt-parity-gate! tmpdir (nth 0 g1) (nth 1 g1) (nth 2 g1) (nth 3 g1)
+                      (_g4 (run-pt-parity-gate! py-bin tmpdir (nth 0 g1) (nth 1 g1) (nth 2 g1) (nth 3 g1)
                                                 prompt-len max-new seed))
                       (_fb (free-handles! sess owned-hs))
                       (_az (assert-active-handles! "final teardown" sess 0))
                       (_st (assert-ok "rt-stop" (rt/rt-stop sess))))
                  (print "  [PASS] Gate 5: Final active_handles == 0 after full teardown")
-                 (print "ALL M13 LLM SCALE SMOKE & PARITY GATES PASSED!")
+                 (run-bench-accounting-gate! tmpdir rt-bin)
+                 (print "M13_LLM_SCALE_SMOKE_OK")
                  t))))
          (_rm (sh/rm-rf tmpdir)))
     (if (and (vecp res) (eq (at res 0) 'ok))

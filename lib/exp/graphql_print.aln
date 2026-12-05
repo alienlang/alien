@@ -1,0 +1,181 @@
+;; GraphQL string codecs, layout primitives and name emission shared by both printers.
+(module exp.graphql_print
+  (import exp.graphql_lex :only (hex4-str peek-at cont?))
+  (export op-word nl bs-plan b01 m-block-str e-block-str ps-size e-str m-names e-names e-block-open e-block-close
+    c-space c-word c-names k-word k-str k-names)
+
+  ;; Keyword spelling of an operation kind.
+  (def- op-word ((k i64)) -> str
+    (cond ((fx= k 0) "query") ((fx= k 1) "mutation") (t "subscription")))
+
+  ;; Sixty-four spaces, the indentation chunk.
+  (def- spaces64 () -> str
+    "                                                                ")
+
+  ;; Appends k spaces.
+  (def- push-spaces ((out !strbuf) (k i64)) -> !strbuf
+    (cond
+      ((fx<= k 0) out)
+      ((fx>= k 64) (let* (((o !strbuf) (strbuf-push-str! out (spaces64)))) (push-spaces o (fx- k 64))))
+      (t (strbuf-push-slice! out (spaces64) 0 k))))
+
+  ;; Appends a line break indented to level lvl (2 spaces per level).
+  (def- nl ((out !strbuf) (lvl i64)) -> !strbuf
+    (let* (((o !strbuf) (strbuf-push-byte! out 10))) (push-spaces o (fx* 2 lvl))))
+
+  ;; Facts about a block-string value: (values line-breaks triple-quotes lines-after-first-blank-or-indented
+  ;; ends-with-escaped-triple-quote utf16-length), replacing """ left to right as printBlockString does.
+  (def- bs-scan ((v str) (i i64) (n i64) (nls i64) (tqs i64) (lead-ok bool) (tq-end bool) (u16 i64))
+                 -> (values i64 i64 bool bool i64)
+    (if (fx>= i n)
+      (values nls tqs lead-ok tq-end u16)
+      (let ((b (byte v i)))
+        (cond
+          ((and (fx= b 34) (string-eq-at v i "\"\"\""))
+           (bs-scan v (fx+ i 3) n nls (fx+ tqs 1) lead-ok (fx= (fx+ i 3) n) (fx+ u16 3)))
+          ((fx= b 10)
+           (let ((nb (peek-at v (fx+ i 1) n)))
+             (bs-scan v (fx+ i 1) n (fx+ nls 1) tqs (and lead-ok (or (fx< nb 0) (fx= nb 10) (fx= nb 32) (fx= nb 9)))
+               nil (fx+ u16 1))))
+          (t (bs-scan v (fx+ i 1) n nls tqs lead-ok nil
+               (cond ((fx< b 128) (fx+ u16 1)) ((fx< b 192) u16) ((fx< b 240) (fx+ u16 1)) (t (fx+ u16 2)))))))))
+
+  ;; printBlockString layout of v as (values lead trail line-breaks triple-quotes utf16-length): lead and trail
+  ;; add a line break after the opening and before the closing quotes; minimize drops the optional ones.
+  (def- bs-plan ((v str) (minimize bool)) -> (values bool bool i64 i64 i64)
+    (let ((n (len v)))
+      (bind (nls tqs lead-ok tq-end u16) (bs-scan v 0 n 0 0 t nil 0)
+        (let* ((single (fx= nls 0))
+               (force-lead (and (not single) lead-ok))
+               (last (if (fx> n 0) (byte v (fx- n 1)) -1))
+               (force-trail (or (and (fx= last 34) (not tq-end)) (fx= last 92)))
+               (multi (and (not minimize) (or (not single) (fx> u16 70) force-trail force-lead tq-end)))
+               (skip-lead (and single (fx> n 0) (or (fx= (byte v 0) 32) (fx= (byte v 0) 9))))
+               (lead (or (and multi (not skip-lead)) force-lead)))
+          (values lead (or multi force-trail) nls tqs u16)))))
+
+  ;; One if b holds, else zero.
+  (def- b01 ((b bool)) -> i64
+    (if b 1 0))
+
+  ;; Printed bytes of a block string at level lvl.
+  (def- m-block-str ((v str) (minimize bool) (lvl i64)) -> i64
+    (bind (lead trail nls tqs u16) (bs-plan v minimize)
+      (fx+ (fx+ 6 (fx+ (len v) tqs)) (fx+ (fx* (fx+ (b01 lead) (b01 trail)) (fx+ 1 (fx* 2 lvl)))
+                                       (fx* nls (fx* 2 lvl))))))
+
+  ;; Appends the body of printBlockString(v), escaping """ and indenting each line break to lvl.
+  (def- e-bs-body ((v str) (i i64) (run i64) (n i64) (lvl i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-slice! out v run n)
+      (let ((b (byte v i)))
+        (cond
+          ((and (fx= b 34) (string-eq-at v i "\"\"\""))
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (strbuf-push-str! o1 "\\\"\"\"")))
+             (e-bs-body v (fx+ i 3) (fx+ i 3) n lvl o2)))
+          ((fx= b 10)
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (nl o1 lvl)))
+             (e-bs-body v (fx+ i 1) (fx+ i 1) n lvl o2)))
+          (t (e-bs-body v (fx+ i 1) run n lvl out))))))
+
+  ;; Appends printBlockString(v) at level lvl.
+  (def- e-block-str ((v str) (minimize bool) (lvl i64) (out !strbuf)) -> !strbuf
+    (bind (lead trail nls tqs u16) (bs-plan v minimize)
+      (let* (((o1 !strbuf) (strbuf-push-str! out "\"\"\""))
+             ((o2 !strbuf) (if lead (nl o1 lvl) o1))
+             ((o3 !strbuf) (e-bs-body v 0 0 (len v) lvl o2))
+             ((o4 !strbuf) (if trail (nl o3 lvl) o3)))
+        (strbuf-push-str! o4 "\"\"\""))))
+
+  ;; True when byte i starts a C1 control (U+0080..U+009F).
+  (def- c1-at? ((v str) (i i64) (n i64)) -> bool
+    (and (fx= (byte v i) 194) (cont? v (fx+ i 1) n 128 159)))
+
+  ;; Byte and UTF-16 lengths of printString(v) without its quotes.
+  (def- ps-size ((v str) (i i64) (n i64) (bytes i64) (u16 i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values bytes u16)
+      (let ((b (byte v i)))
+        (cond
+          ((fx< b 32)
+           (let ((k (if (or (fx= b 8) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)) 2 6)))
+             (ps-size v (fx+ i 1) n (fx+ bytes k) (fx+ u16 k))))
+          ((or (fx= b 34) (fx= b 92)) (ps-size v (fx+ i 1) n (fx+ bytes 2) (fx+ u16 2)))
+          ((fx= b 127) (ps-size v (fx+ i 1) n (fx+ bytes 6) (fx+ u16 6)))
+          ((fx< b 128) (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 1)))
+          ((c1-at? v i n) (ps-size v (fx+ i 2) n (fx+ bytes 6) (fx+ u16 6)))
+          ((fx< b 192) (ps-size v (fx+ i 1) n (fx+ bytes 1) u16))
+          ((fx< b 240) (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 1)))
+          (t (ps-size v (fx+ i 1) n (fx+ bytes 1) (fx+ u16 2)))))))
+
+  ;; Escape sequence printString uses for an ASCII byte that needs one.
+  (def- esc-ascii ((b i64)) -> str
+    (cond
+      ((fx= b 8) "\\b") ((fx= b 9) "\\t") ((fx= b 10) "\\n") ((fx= b 12) "\\f") ((fx= b 13) "\\r")
+      ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") (t (cat "\\u" (hex4-str b)))))
+
+  ;; Appends the body of printString(v), copying unescaped runs in bulk.
+  (def- e-pstr ((v str) (i i64) (run i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-slice! out v run n)
+      (let ((b (byte v i)))
+        (cond
+          ((or (fx< b 32) (fx= b 34) (fx= b 92) (fx= b 127))
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i)) ((o2 !strbuf) (strbuf-push-str! o1 (esc-ascii b))))
+             (e-pstr v (fx+ i 1) (fx+ i 1) n o2)))
+          ((c1-at? v i n)
+           (let* (((o1 !strbuf) (strbuf-push-slice! out v run i))
+                  ((o2 !strbuf) (strbuf-push-str! o1 (cat "\\u" (hex4-str (byte v (fx+ i 1)))))))
+             (e-pstr v (fx+ i 2) (fx+ i 2) n o2)))
+          (t (e-pstr v (fx+ i 1) run n out))))))
+
+  ;; Appends a quoted printString(v).
+  (def- e-str ((v str) (out !strbuf)) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-byte! out 34)) ((o2 !strbuf) (e-pstr v 0 0 (len v) o1)))
+      (strbuf-push-byte! o2 34)))
+
+  ;; Bytes of names joined by a separator of sep bytes.
+  (def- m-names ((xs (list str)) (sep i64) (k i64) (acc i64)) -> i64
+    (if (null xs) acc (m-names (cdr xs) sep (fx+ k 1) (fx+ acc (fx+ (if (fx> k 0) sep 0) (len (car xs)))))))
+
+  ;; Appends names joined by sep.
+  (def- e-names ((xs (list str)) (sep str) (k i64) (out !strbuf)) -> !strbuf
+    (if (null xs)
+      out
+      (let* (((o1 !strbuf) (if (fx> k 0) (strbuf-push-str! out sep) out)) ((o2 !strbuf) (strbuf-push-str! o1 (car xs))))
+        (e-names (cdr xs) sep (fx+ k 1) o2))))
+
+  ;; Opens a top-level `{ ... }` block after a definition head.
+  (def- e-block-open ((out !strbuf)) -> !strbuf
+    (strbuf-push-str! out " {"))
+
+  ;; Closes a block opened at level 0.
+  (def- e-block-close ((out !strbuf)) -> !strbuf
+    (strbuf-push-str! out "\n}"))
+
+  ;; Appends a space when the previous token was a word (Name, number or string).
+  (def- c-space ((out !strbuf) (pw bool)) -> !strbuf
+    (if pw (strbuf-push-byte! out 32) out))
+
+  ;; Appends a word token, space-separated from a preceding word.
+  (def- c-word ((out !strbuf) (pw bool) (w str)) -> !strbuf
+    (let* (((o !strbuf) (c-space out pw))) (strbuf-push-str! o w)))
+
+  ;; Appends names joined by a punctuator byte.
+  (def- c-names ((xs (list str)) (sep i64) (pw bool) (out !strbuf)) -> !strbuf
+    (if (null xs)
+      out
+      (let* (((o !strbuf) (c-word out pw (car xs))))
+        (if (null (cdr xs)) o (let* (((p !strbuf) (strbuf-push-byte! o sep))) (c-names (cdr xs) sep nil p))))))
+
+  ;; Compact bytes of a word token after a word (pw adds one space).
+  (def- k-word ((pw bool) (w str)) -> i64
+    (fx+ (b01 pw) (len w)))
+
+  ;; Compact bytes of a string value or description.
+  (def- k-str ((val str) (block bool)) -> i64
+    (if block (m-block-str val t 0) (bind (b u) (ps-size val 0 (len val) 0 0) (fx+ 2 b))))
+
+  ;; Compact bytes of names joined by one-byte punctuators.
+  (def- k-names ((xs (list str)) (pw bool) (acc i64)) -> i64
+    (if (null xs) acc (k-names (cdr xs) nil (fx+ acc (fx+ (k-word pw (car xs)) (if (null (cdr xs)) 0 1)))))))
