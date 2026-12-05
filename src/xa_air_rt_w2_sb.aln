@@ -96,6 +96,7 @@
     (data "rt_d_w2s_ok" "string" "ok")
     (data "rt_d_w2s_err" "string" "err")
     (data "rt_d_w2s_jit_comp" "string" "xa-jit-compile")
+    (data "rt_d_w2s_jit_dem" "string" "xa-jit-compile-demand")
     (data "rt_d_w2s_jit_sb" "string" "xa-jit-compile-sandbox")
     (data "rt_d_w2s_msg_sb_fuel" "string" "Sandbox fuel limit exceeded")
     (data "rt_d_w2s_msg_sb_mem" "string" "Sandbox memory limit exceeded")
@@ -1879,15 +1880,21 @@
               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
                 (sys-void munmap node 33554432)))))))
 
-    ;; CLI in-process JIT execution: compiles parsed `forms` via `xa-jit-compile`,
+    ;; CLI in-process JIT execution: compiles parsed `forms` via `xa-jit-compile`, or, when `call_name_cstr != 0` and the
+    ;; host exports it, via `xa-jit-compile-demand` with the entry name as a fourth argument (an out-of-band channel only
+    ;; this routine uses, so source forms and nested `xa-jit-call` compiles can never select the demand compile),
     ;; runs `init_fn`, and if `call_name_cstr != 0` invokes the named export with `call_args`.
     ;; Links `jit_buf` onto TC+400 (kind == 2, r_start=r_end=0) before calling `comp_clo` so
     ;; defmacro sandbox OOM retries cannot unmap it via TC+88.
     (routine "rt_w2s_jit_cli_exec" ((forms val) (call_name_cstr i64) (call_args val)) -> (val)
       (let ((comp_clo val (call "rt_w2s_host_export_cached" 8
-                            (+ (- (val->i64 (data "rt_d_w2s_jit_comp")) 2) 16))))
+                            (+ (- (val->i64 (data "rt_d_w2s_jit_comp")) 2) 16)))
+            (dem_clo val (i64->val 0)))
         (if (== (val->i64 comp_clo) 0)
           (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit")) (ret (nil))))
+        (if (!= call_name_cstr 0)
+          (set! dem_clo (call "rt_find_export" (sym-addr "xa_exports_table")
+                          (+ (- (val->i64 (data "rt_d_w2s_jit_dem")) 2) 16))))
         (let* ((tc i64 (tc-load base))
                (saved_jrs i64 (load i64 (i64->ptr (+ tc 280)) 0))
                (saved_jre i64 (load i64 (i64->ptr (+ tc 288)) 0))
@@ -1911,10 +1918,17 @@
           (store i64 (i64->ptr (+ jit_buf 33554424)) 0 saved_chain)
           (store i64 (i64->ptr (+ tc 400)) 0 jit_buf)
           (let* ((symalist val (call "rt_build_jit_symalist"))
-                 (cargs val (call "rt_b_cons" forms
-                              (call "rt_b_cons" symalist
-                                (call "rt_b_cons" (i64->val (shl jit_buf 3)) (nil)))))
-                 (pkg val (call "rt_apply_list" comp_clo cargs)))
+                 (pkg val (nil)))
+            (if (!= (val->i64 dem_clo) 0)
+              (set! pkg (call "rt_apply_list" dem_clo
+                          (call "rt_b_cons" forms
+                            (call "rt_b_cons" symalist
+                              (call "rt_b_cons" (i64->val (shl jit_buf 3))
+                                (call "rt_b_cons" (call "rt_w1s_str_from_cstr" call_name_cstr) (nil)))))))
+              (set! pkg (call "rt_apply_list" comp_clo
+                          (call "rt_b_cons" forms
+                            (call "rt_b_cons" symalist
+                              (call "rt_b_cons" (i64->val (shl jit_buf 3)) (nil)))))))
             (let-mv ((init_fn i64) (jit_exp i64) (r_start i64) (r_end i64))
                 (call "rt_w2s_install_jit" jit_buf pkg)
               (if (== init_fn 0)

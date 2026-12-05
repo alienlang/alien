@@ -753,12 +753,15 @@ pub mod acr_grpc {
         }
     }
 
-    /// Format a positive millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+    /// Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
+    /// one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
     pub fn grpc_format_timeout(ms: i64) -> String {
-        if (ms <= 99999999) {
+        if (ms <= 0) {
+            "0m"
+        } else if (ms <= 99999999) {
             concat(ms.to_string(), "m")
         } else {
-            concat((imin(ceil_div(ms, 1000), 99999999)).to_string(), "S")
+            concat((imin(al_wrap((al_wrap(al_div(ms, 1000)) + (if (al_mod(ms, 1000) == 0) { 0 } else { 1 }))), 99999999)).to_string(), "S")
         }
     }
 
