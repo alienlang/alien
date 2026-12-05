@@ -437,6 +437,27 @@
         (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (equal (nth 1 r1) src) (equal (nth 1 r2) src))
         (cat "rc=" (str (nth 0 r1)) " out=" (nth 1 r1) (nth 2 r1))))))
 
+;; Exercise the Python renderer's callback rewrite at the boundary between code and reader data.
+(def fv2-test-render (st tmp) (!io !fs !exec)
+  (if (null (fv2-exists "build/alien-render"))
+    (fv2-skip st "render quasiquoted callbacks" "build/alien-render not found")
+    (let* ((p (cat tmp "/fv2_qq.aln"))
+           (_w (write-file p
+                 (cat "(def add2 (a) a)\n"
+                      "(def g (x) `(ffi-callback add2 ((a i64)) -> ,x))\n"
+                      "(def active () !ffi `(outer `(inner ,(ffi-callback add2 ((a i64)) -> i64)) ,(ffi-callback add2 ((a i64)) -> i64)))\n"
+                      "(def dispatch (x) (case x (((ffi-callback add2 ((a i64)) -> i64)) 7) (t 9)))\n")))
+           (r (sys-exec (list "build/alien-render" "--lang" "py" p) ""))
+           (out (nth 1 r))
+           (quoted "[sym(\"ffi-callback\"), sym(\"add2\"), [[sym(\"a\"), sym(\"i64\")]], sym(\"->\"), ")
+           (s1 (fv2-ok st "render preserves a quasiquoted ffi-callback and expands its unquote"
+                 (and (fx= (nth 0 r) 0) (fv2-has out (cat "return " quoted "x]"))) (cat out (nth 2 r))))
+           (s2 (fv2-ok s1 "render normalizes callbacks only in active unquotes"
+                 (and (fv2-has out (cat "[sym(\"unquote\"), " quoted "sym(\"i64\")]]"))
+                      (fx= (fv2-count out "ffi_callback(add2, \"i64->i64\")" 0 0) 1)) out)))
+      (fv2-ok s2 "render leaves case keys containing ffi-callback as data"
+        (fv2-has out (cat "if al_equal(__xar_case_k, " quoted "sym(\"i64\")])")) out))))
+
 ;; Return the Alien source for a live SysV stack-argument or callback case.
 (def fv2-live-src (tag)
   (cond
@@ -563,7 +584,7 @@
          (s3 (fv2-test-target-arity (fv2-test-callback-flow (fv2-test-analysis s2))))
          (s4 (fv2-test-lowering s3))
          (s5 (fv2-test-header s4 tmp))
-         (s6 (fv2-test-fmt s5 tmp))
+         (s6 (fv2-test-render (fv2-test-fmt s5 tmp) tmp))
          (s7 (fv2-test-live s6 tmp)))
     (print (cat "=== FFI v2: PASS=" (str (at s7 0)) " FAIL=" (str (at s7 1)) " SKIP=" (str (at s7 2)) " ==="))
     (if (fx= (at s7 1) 0) 0 1)))
