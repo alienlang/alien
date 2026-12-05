@@ -128,8 +128,10 @@
 
   ;; Copies trained centroids ('centroids) or PQ codebooks ('codebook) into a new f32 tensor handle.
   (def ann-rt-export ((sess rt/RtSession) (idx i64) (what sym)) -> (pair sym any) (!io !net !try)
-    (parse-int-res (ann-rt-raw sess (cat "ANN_EXPORT " (str idx) " " (if (eq what 'codebook) "codebook" "centroids")))
-                   "ann-rt-export"))
+    (cond
+      ((eq what 'codebook) (parse-int-res (ann-rt-raw sess (cat "ANN_EXPORT " (str idx) " codebook")) "ann-rt-export"))
+      ((eq what 'centroids) (parse-int-res (ann-rt-raw sess (cat "ANN_EXPORT " (str idx) " centroids")) "ann-rt-export"))
+      (t (cons 'err (cat "ann-rt-export: expected 'centroids or 'codebook, got: " (str what))))))
 
   ;; Decodes little-endian signed 64-bit values (labels may be -1) into an i64-vec.
   (def- decode-i64-loop ((raw str) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
