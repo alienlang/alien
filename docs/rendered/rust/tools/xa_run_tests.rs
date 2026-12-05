@@ -2624,7 +2624,7 @@ pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Va
     }
 }
 
-/// Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+/// Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let repo = cfg.get("repo");
@@ -2635,6 +2635,16 @@ pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let ex_jobs = vec![
         xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: traits_demo.aln", "", vec![
+            "build/alien",
+            "--strict-types",
+            "--caps",
+            "none",
+            "--file",
+            "examples/traits_demo.aln",
+            "--run",
+            "main"
+        ], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path, work])

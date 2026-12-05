@@ -22226,6 +22226,8 @@ func xaBeA64SysNum(sname any) any {
 		return 214
 	} else if alEqual(sname, "munmap") {
 		return 215
+	} else if alEqual(sname, "madvise") {
+		return 233
 	} else if alEqual(sname, "clone") {
 		return 220
 	} else if alEqual(sname, "execve") {

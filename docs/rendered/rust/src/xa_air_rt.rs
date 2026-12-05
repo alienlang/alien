@@ -2011,6 +2011,8 @@ pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
         "rt_pal_munmap"
     } else if (sname == "mprotect") {
         "rt_pal_mprotect"
+    } else if (sname == "madvise") {
+        "rt_pal_madvise"
     } else if (sname == "close") {
         "rt_pal_close"
     } else if (sname == "read") {

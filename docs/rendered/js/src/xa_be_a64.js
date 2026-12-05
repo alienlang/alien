@@ -22408,6 +22408,8 @@ function xaBeA64SysNum(sname) {
     return 214n;
   } else if (al_equal(sname, "munmap")) {
     return 215n;
+  } else if (al_equal(sname, "madvise")) {
+    return 233n;
   } else if (al_equal(sname, "clone")) {
     return 220n;
   } else if (al_equal(sname, "execve")) {
