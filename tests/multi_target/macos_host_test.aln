@@ -379,6 +379,128 @@
     (mh-check st7 "explicit --target x86-64-linux --bin from macOS still emits a static Linux ELF"
       (and (fx= (nth 0 r-xl) 0) (equal (mh-magic xbin) "7f454c46")))))
 
+;; Body of the `(def <name> () -> str` shell prelude in a tool source ("" when absent).
+(def mh-prelude-body ((src str) (name str)) -> str
+  (let* ((hd (cat "\n(def " name " () -> str\n"))
+         (b (string-find src hd 0))
+         (e (if (fx< b 0) -1 (string-find src "\n\n" b))))
+    (if (fx< e 0) "" (sub src (fx+ b (len hd)) e))))
+
+;; The alien, alien-run and alien-fmt GNU/BSD shell preludes are byte-identical and cover the BSD stat translation.
+(def mh-prelude-check ((st (list i64))) -> (list i64) (!io !fs-ro)
+  (let* ((a (mh-prelude-body (read-file "tools/xa_cli.aln") "xac-sh-portable-fns"))
+         (b (mh-prelude-body (read-file "tools/xa_run.aln") "xar-sh-portable-fns"))
+         (c (mh-prelude-body (read-file "tools/xa_fmt.aln") "xaf-sh-portable-fns")))
+    (mh-check st "MAC-LIVE-3: alien / alien-run / alien-fmt share one GNU+BSD shell prelude (st, cm_d, mv_t, cp_mode, os_lnk)"
+      (and (fx> (len a) 0) (equal a b) (equal a c)
+           (mh-all-p a (list "stat -c " "stat -f " "%Mp%Lp" "mv -fh" "private$1" "shasum -a 256"))))))
+
+;; bwrap argv for a Linux sandbox laid out like macOS: no /proc, /System/.../SystemVersion.plist, /tmp -> private/tmp,
+;; /var -> private/var, /etc -> private/etc, the BSD tool stubs of tests/multi_target/bsd_userland over GNU stat, mv,
+;; chmod, realpath, dd and sha256sum, the repo at /Users/dev/repo (cwd) and the scratch dir at /Users/dev/t.
+(def mh-emu-argv ((bw str) (repo str) (tdir str)) -> (list str)
+  (append (list bw "--unshare-pid" "--die-with-parent" "--ro-bind" "/usr" "/usr" "--ro-bind" "/usr/bin" "/bin"
+                "--symlink" "usr/lib64" "/lib64" "--symlink" "usr/lib" "/lib" "--dev" "/dev"
+                "--dir" "/private/tmp" "--dir" "/private/var/folders/zz/T" "--symlink" "private/tmp" "/tmp"
+                "--symlink" "private/var" "/var" "--ro-bind" "/etc" "/private/etc" "--symlink" "private/etc" "/etc"
+                "--dir" "/System/Library/CoreServices" "--ro-bind" (cat tdir "/SystemVersion.plist")
+                "/System/Library/CoreServices/SystemVersion.plist")
+          (mh-emu-stub-args repo (list "stat" "mv" "chmod" "realpath" "dd") nil)
+          (list "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/usr/bin/sha256sum"
+                "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/bin/sha256sum"
+                "--dir" "/Users/dev" "--bind" repo "/Users/dev/repo" "--ro-bind" tdir "/Users/dev/t"
+                "--setenv" "HOME" "/Users/dev" "--setenv" "TMPDIR" "/var/folders/zz/T/" "--setenv" "PATH" "/usr/bin:/bin"
+                "--unsetenv" "ALIEN_SCRIPT_CACHE" "--chdir" "/Users/dev/repo" "/bin/sh" "-c")))
+
+;; bwrap binds placing each BSD stub over /usr/bin/<tool> and /bin/<tool>, with the GNU tool kept at /opt/gnu/<tool>.
+(def mh-emu-stub-args ((repo str) (tools (list str)) (acc (list str))) -> (list str)
+  (if (null tools)
+    acc
+    (let ((t0 (car tools))
+          (stub (cat repo "/tests/multi_target/bsd_userland/" (car tools))))
+      (mh-emu-stub-args repo (cdr tools)
+        (append acc (list "--ro-bind" (cat "/usr/bin/" t0) (cat "/opt/gnu/" t0) "--ro-bind" stub (cat "/usr/bin/" t0)
+                          "--ro-bind" stub (cat "/bin/" t0)))))))
+
+;; Run one shell script inside the macOS-layout sandbox, returning (rc stdout stderr).
+(def mh-emu-run ((argv (list str)) (script str)) -> (list any) !exec
+  (mh-run (append argv (list script))))
+
+;; macOS userland emulation on Linux (bwrap): reproduces the three live-Mac failures without a Mac and checks the fixes
+;; (relative build/alien and build/alien-run find their siblings without /proc, --link-exe and the alien-run cache accept
+;; the Apple /tmp and /var root symlinks but refuse every other symlink, and BSD stat/mv/chmod/dd/shasum paths work).
+(def mh-emu ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+  (let* ((bw (sh/which "bwrap"))
+         (name "macOS userland emulation (no /proc, BSD stat/mv/chmod, /tmp -> private/tmp)"))
+    (cond
+      ((null bw) (mh-skip st0 name "bwrap not found"))
+      ((not (sh/exec-p "/usr/bin/sh")) (mh-skip st0 name "host /usr/bin/sh not found (non-merged /usr)"))
+      (t
+       (let* ((repo (nth 1 (mh-run (list "/bin/sh" "-c" "printf %s \"$(pwd -P)\""))))
+              (_p (write-file (cat tmp "/SystemVersion.plist") "<plist><dict><key>ProductName</key><string>macOS</string></dict></plist>\n"))
+              (_h (write-file (cat tmp "/h.aln") "(def xa-cli-main () !io (print \"MH_EMU_OK\") 0)\n"))
+              (fdir (cat tmp "/fk"))
+              (_d (mh-run (list "/bin/mkdir" "-m" "700" "-p" fdir)))
+              (_w (write-file (cat fdir "/cc") (mh-fake-cc-src)))
+              (_c (mh-run (list "/bin/chmod" "700" (cat fdir "/cc"))))
+              (argv (mh-emu-argv bw repo tmp))
+              (probe (mh-emu-run argv "[ ! -e /proc/self ] && [ \"$(readlink /tmp)\" = private/tmp ] && ! stat -c %u / 2>/dev/null")))
+         (if (not (fx= (nth 0 probe) 0))
+           (mh-skip st0 name "bwrap cannot create the sandbox (user namespaces disabled?)")
+           (let* ((r1 (mh-emu-run argv "build/alien --file /Users/dev/t/h.aln --run xa-cli-main && cd build && ./alien --file /Users/dev/t/h.aln --run xa-cli-main"))
+                  (st1 (mh-check st0 "MAC-LIVE-1: relative build/alien and ./alien find build/alien-compiler without /proc"
+                         (and (fx= (nth 0 r1) 0) (fx= (mh-count (nth 1 r1) "MH_EMU_OK" 0 0) 2))))
+                  (lk (cat "CC=/Users/dev/t/fk/cc build/alien --target aarch64-apple-darwin --file /Users/dev/t/h.aln "
+                           "--link-exe"))
+                  (r2 (mh-emu-run argv (cat lk " /tmp/hd && [ -f /private/tmp/hd ] && " lk " /var/folders/zz/T/hd && "
+                                            "[ -f /private/var/folders/zz/T/hd ] && " lk " /tmp/../tmp/hd2 && echo LINK_OK")))
+                  (st2 (mh-check st1 "MAC-LIVE-2: --link-exe accepts the Apple /tmp and /var root symlinks"
+                         (mh-has-p (nth 1 r2) "LINK_OK")))
+                  (r3 (mh-emu-run argv (cat "mkdir /tmp/real && ln -s /tmp/real /tmp/ulink && for o in /tmp/ulink/hd /etc/hd; do "
+                                            lk " \"$o\" 2>&1; done")))
+                  (st3 (mh-check st2 "MAC-LIVE-2: every other symlink (user /tmp/ulink, Apple /etc) is still refused"
+                         (and (mh-has-p (nth 1 r3) "refusing symlinked --link-exe path: /private/tmp/ulink")
+                              (mh-has-p (nth 1 r3) "refusing symlinked --link-exe path: /etc"))))
+                  (ar "build/alien-run --lib-dir lib --cache-dir /tmp/arc /Users/dev/t/h.aln")
+                  (r4 (mh-emu-run argv (cat ar " && " ar " && [ \"$(stat -f %Mp%Lp /tmp/arc)\" = 0700 ] && "
+                                            "[ \"$(stat -f %Mp%Lp:%l /tmp/arc/.alien-run-v2-owner)\" = 0600:1 ] && "
+                                            "build/alien-run --lib-dir lib /Users/dev/t/h.aln")))
+                  (st4 (mh-check st3 "MAC-LIVE-1/2/3: relative build/alien-run (cold + warm /tmp cache, mode 0700, BSD stat)"
+                         (and (fx= (nth 0 r4) 0) (fx= (mh-count (nth 1 r4) "MH_EMU_OK" 0 0) 3))))
+                  (r5 (mh-emu-run argv (cat "printf '(def f () (let ((a 1)) (let ((b 2)) (+ a b))))\\n' > /tmp/g.aln && "
+                                            "chmod 640 /tmp/g.aln && build/alien-fmt -i /tmp/g.aln >/dev/null && "
+                                            "grep -q 'let\\*' /tmp/g.aln && [ \"$(stat -f %Mp%Lp /tmp/g.aln)\" = 0640 ] && echo FMT_OK"))))
+             (if (fx= (nth 0 r4) 0) nil (print-err (nth 2 r4)))
+             (mh-check st4 "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
+               (mh-has-p (nth 1 r5) "FMT_OK")))))))))
+
+;; Number of non-overlapping occurrences of needle in s from pos.
+(def mh-count ((s str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((k (string-find s needle pos)))
+    (if (fx< k 0) n (mh-count s needle (fx+ k (len needle)) (fx+ n 1)))))
+
+;; Live MAC-LIVE checks on a real Mac: --link-exe and the alien-run cache under the Apple /tmp root symlink.
+(def mh-macos-live ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+  (let* ((r-d (mh-run (list "/bin/sh" "-c" "d=$(mktemp -d /tmp/mh-live.XXXXXX) && printf %s \"$d\"")))
+         (d (nth 1 r-d))
+         (hello (cat tmp "/hello.aln"))
+         (lexe (cat d "/hello_tmp"))
+         (r-l (mh-run (list "build/alien" "--file" hello "--link-exe" lexe)))
+         (r-lx (if (fx= (nth 0 r-l) 0) (mh-run (list lexe)) (list 1 "" (nth 2 r-l))))
+         (st1 (mh-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... (Apple root symlink) links and runs"
+                (mh-has-p (nth 1 r-lx) "MACOS_HOST_HELLO")))
+         (_s (mh-run (list "/bin/ln" "-s" d (cat d "/ulink"))))
+         (r-u (mh-run (list "build/alien" "--file" hello "--link-exe" (cat d "/ulink/x"))))
+         (st2 (mh-check st1 "MAC-LIVE-2: a user symlink under /tmp is still refused"
+                (mh-has-p (nth 2 r-u) "refusing symlinked --link-exe path")))
+         (ar (list "build/alien-run" "--lib-dir" "lib" "--cache-dir" (cat d "/arc") hello))
+         (r-a1 (mh-run ar))
+         (r-a2 (mh-run ar)))
+    (if (fx= (nth 0 r-a1) 0) nil (print-err (nth 2 r-a1)))
+    (sh/rm-rf d)
+    (mh-check st2 "MAC-LIVE-1/3: relative build/alien-run with a /tmp cache dir (cold + warm, BSD stat mode 0700)"
+      (and (mh-has-p (nth 1 r-a1) "MACOS_HOST_HELLO") (mh-has-p (nth 1 r-a2) "MACOS_HOST_HELLO")))))
+
 ;; Linux + qemu-aarch64 heavy check: the dispatcher-enabled compiler built as an AArch64 ELF emits the same Mach-O
 ;; compiler object as build/alien-compiler (the stage1 object `make bootstrap BOOTSTRAP_OBJ=...` links on macOS).
 (def mh-heavy ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec)
@@ -410,10 +532,11 @@
       (let* ((macos (mh-macos-host-p))
              (s1 (mh-common tmp (list 0 0 0) macos))
              (s2 (mh-stage0 tmp (mh-dispatch tmp s1 macos)))
+             (s2b (mh-prelude-check s2))
              (s3 (if macos
-                   (mh-macos tmp s2)
-                   (mh-skip s2 "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
-                     "not a macOS Apple Silicon host")))
+                   (mh-macos-live tmp (mh-macos tmp s2b))
+                   (mh-emu tmp (mh-skip s2b "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
+                                 "not a macOS Apple Silicon host"))))
              (st (if (and (not macos) (not (null (member "--heavy" (sys-argv))))) (mh-heavy tmp s3) s3)))
         (sh/rm-rf tmp)
         (print (cat "=== macos_host_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st))

@@ -1,0 +1,4 @@
+#!/bin/sh
+# macOS userland emulation stub: BSD chmod has no --reference.
+for a in "$@"; do case $a in --reference*) echo "chmod: illegal option -- -" >&2; exit 1;; esac; done
+exec /opt/gnu/chmod "$@"
