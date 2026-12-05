@@ -11903,6 +11903,8 @@ xa_air_rt_bclo_table() ->
             ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
             ["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
             ["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"],
+            ["ffi_f64_dot_ptr", 3, "rt_ffi_f64_dot_ptr"],
+            ["ffi_f64_dot_norm_ptr", 3, "rt_ffi_f64_dot_norm_ptr"],
             ["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
             ["ffi_free_buf", 2, "rt_ffi_free_buf"],
             ["sys_fd_read_ptr", 3],
