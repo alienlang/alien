@@ -16,10 +16,16 @@
 ;;;       PyTorch interpreter (ALIEN_ML_TORCH_PY or ALIEN_BENCH_PY) are available ([SKIP] otherwise).
 ;;;   (5) Optional: --asan builds a Clang ASan + UBSan daemon (ALIEN_ML_ASAN_CC, else clang on PATH) and
 ;;;       reruns gate (2) on mock CUDA.
+;;;   Gates (2), (3) and (5) also run the fix-round regressions first: TBE_BWD_ADAGRAD with bags that overlap
+;;;   across tables over recycled scratch (direct and plan; active rows clamped to rows_cap), PLAN_RUN inside a
+;;;   caller's CGRAPH_BEGIN capture replayed after PLAN_FREE, PLAN_FREE refused mid-capture, and a
+;;;   KERNEL_LAUNCH on a plan input that auto-captures once and replays.
 (import exp.ml.runtime :as rt)
 (import exp.ml.bin_codec :as bc)
 (import exp.sh :as sh)
 (import exp.str :as s)
+(import exp.ml.cuda_ops :as cops)
+(import exp.ml.gpu_ir :as ir)
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -654,6 +660,203 @@
   (if (fx>= i d) v (let (((v1 !f32-vec) (put v (fx+ (fx* i d) i) 1.0))) (eye-fill! v1 (fx+ i 1) d))))
 
 ;; ---------------------------------------------------------------------------
+;; Fix-round regressions: bounded TBE scratch, plan scratch vs caller capture, KERNEL_LAUNCH capture
+;; ---------------------------------------------------------------------------
+
+;; Sends one raw verb and returns the trimmed reply line ("OK ..." or "ERR ...").
+(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (s/trim (expect-ok line (rt/rt-raw-rpc sess (cat "V1 96 " line)))))
+
+;; Raises unless a raw reply is OK; returns its first payload token as an integer (-1 when absent).
+(def- ok-i! ((label str) (r str)) -> i64 !io
+  (let* ((_c (check (cat label ": " r) (s/starts-with r "OK")))
+         (parts (s/split-ws r))
+         (v (if (fx>= (len parts) 3) (s/parse-int-strict (nth 2 parts)) nil)))
+    (if (null v) -1 v)))
+
+;; True when every value is finite.
+(def- all-finite ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((let ((x (f32-vec-ref v i))) (and (f64= x x) (f64< (fabs x) 1.0e30))) (all-finite v (fx+ i 1) n))
+    (t nil)))
+
+;; True when lanes [i, e) of a and b are bitwise-equal values.
+(def- same-span ((a f32-vec) (b f32-vec) (i i64) (e i64)) -> bool
+  (cond
+    ((fx>= i e) t)
+    ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (same-span a b (fx+ i 1) e))
+    (t nil)))
+
+;; True when row r lies in one of the half-open ranges.
+(def- in-ranges ((r i64) (rs (list (pair i64 i64)))) -> bool
+  (cond
+    ((null rs) nil)
+    ((and (fx>= r (car (car rs))) (fx< r (cdr (car rs)))) t)
+    (t (in-ranges r (cdr rs)))))
+
+;; Compares two [n, d] tables row by row: (rows changed . rows changed outside the allowed ranges).
+(def- row-diff ((a f32-vec) (b f32-vec) (d i64) (allowed (list (pair i64 i64))) (r i64) (n i64) (chg i64) (bad i64))
+  -> (pair i64 i64)
+  (if (fx>= r n)
+    (cons chg bad)
+    (let ((c (not (same-span a b (fx* r d) (fx* (fx+ r 1) d)))))
+      (row-diff a b d allowed (fx+ r 1) n (if c (fx+ chg 1) chg) (if (and c (not (in-ranges r allowed))) (fx+ bad 1) bad)))))
+
+;; C-1 inputs: T=2, B=2, D=8, R=100, ro=[0,50,100], indices 0..4 and bag offsets [0,5,0,5,0]. Bags (t=0,b=0)
+;; and (t=1,b=0) both cover [0,5), so 10 distinct rows compete for rows_cap = min(L, R) = 5 scratch rows.
+(def- c1-bufs () -> (list Buf)
+  (list (make-buf 'f32 (rnd-f32 201 800 0.5)) (make-buf 'f32 (rnd-pos 202 100 0.1)) (make-buf 'f32 (rnd-f32 203 32 1.0))
+        (make-buf 'i64 (iv (list 0 50 100))) (make-buf 'i64 (iv (list 0 1 2 3 4))) (make-buf 'i64 (iv (list 0 5 0 5 0)))))
+
+;; Frees a 1280-byte tensor of 0x77777777777 words so the next pooled TBE scratch of that size starts as garbage.
+(def- dirty-pool! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((h (buf-up sess (make-buf 'i64 (i64-vec-make 160 8209686820727)))))
+    (rt/rt-free sess h)
+    t))
+
+;; C-1 invariants after n-rows-max scratch rows were updated: only rows 0..4 / 50..54 move, every value stays
+;; finite and the session still serves requests (a device OOB write poisons a real CUDA session).
+(def- c1-check! ((label str) (sess rt/RtSession) (hw i64) (ha i64) (w0 f32-vec) (a0 f32-vec) (lo i64) (hi i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((w1 (down sess hw 'f32))
+         (a1 (down sess ha 'f32))
+         (allowed (list (cons 0 5) (cons 50 55)))
+         (dw (row-diff w0 w1 8 allowed 0 100 0 0))
+         (da (row-diff a0 a1 1 allowed 0 100 0 0)))
+    (check (cat label ": table rows updated " (str (car dw)) " (want " (str lo) ".." (str hi) "), outside bags " (str (cdr dw)))
+           (and (fx>= (car dw) lo) (fx<= (car dw) hi) (fx= (cdr dw) 0)))
+    (check (cat label ": accumulator rows updated " (str (car da)) ", outside bags " (str (cdr da)))
+           (and (fx<= (car da) hi) (fx= (cdr da) 0)))
+    (check (cat label ": non-finite table / accumulator") (and (all-finite w1 0 800) (all-finite a1 0 100)))
+    (check (cat label ": session healthy after update") (fx> (ok-i! (cat label " FILL") (raw! sess "FILL f32 4 1.0")) 0))
+    t))
+
+;; C-1 direct verb: overlapping bags across tables with recycled non-zero scratch must update at most rows_cap rows.
+(def- c1-direct! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bufs (c1-bufs))
+         (hs (bufs-up sess bufs))
+         (w0 (buf-v (nth 0 bufs)))
+         (a0 (buf-v (nth 1 bufs)))
+         (_d (dirty-pool! sess))
+         (r (raw! sess (cat (fill "TBE_BWD_ADAGRAD $0 $1 $2 $3 $4 $5 none " hs 0) "2 2 8 0.1 1e-5 0.0 0 1")))
+         (_o (check (cat tag " C-1 direct TBE_BWD_ADAGRAD: " r) (s/starts-with r "OK")))
+         (_c (c1-check! (cat tag " C-1 direct") sess (nth 0 hs) (nth 1 hs) w0 a0 5 5)))
+    (free-all! sess hs)))
+
+;; C-1 plan mode: the active-row output is clamped to rows_cap = 5 on the captured run and on the replay.
+(def- c1-plan! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bufs (c1-bufs))
+         (hs (bufs-up sess bufs))
+         (w0 (buf-v (nth 0 bufs)))
+         (a0 (buf-v (nth 1 bufs)))
+         (op (cat "TBE_BWD_ADAGRAD h:" (str (nth 0 hs)) " h:" (str (nth 1 hs)) " p:0 h:" (str (nth 3 hs)) " h:" (str (nth 4 hs))
+                  " h:" (str (nth 5 hs)) " none 2 2 8 0.1 1e-5 0.0 0 1"))
+         (_d (dirty-pool! sess))
+         (pid (expect-ok "C-1 plan" (rt/rt-plan-create sess 1 (list 0) (list op))))
+         (o1 (expect-ok "C-1 PLAN_RUN 1" (rt/rt-plan-run sess pid (list (nth 2 hs)) nil)))
+         (c1 (expect-ok "C-1 cnt 1" (rt/rt-download-i64 sess (car o1))))
+         (_k1 (check (cat tag " C-1 plan active rows " (str (i64-vec-ref c1 0)) " != rows_cap 5") (fx= (i64-vec-ref c1 0) 5)))
+         (_c1 (c1-check! (cat tag " C-1 plan run 1") sess (nth 0 hs) (nth 1 hs) w0 a0 5 5))
+         (o2 (expect-ok "C-1 PLAN_RUN 2" (rt/rt-plan-run sess pid (list (nth 2 hs)) o1)))
+         (c2 (expect-ok "C-1 cnt 2" (rt/rt-download-i64 sess (car o2))))
+         (_k2 (check (cat tag " C-1 plan run 2 active rows " (str (i64-vec-ref c2 0))) (fx= (i64-vec-ref c2 0) 5)))
+         (_c2 (c1-check! (cat tag " C-1 plan run 2") sess (nth 0 hs) (nth 1 hs) w0 a0 5 10))
+         (_f (free-all! sess o2))
+         (_p (expect-ok "C-1 PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (free-all! sess hs)))
+
+;; H-2 then H-1: an eagerly run TBE_BWD_ADAGRAD plan (weights are plan input p:0, so it never auto-captures)
+;; owns persistent device scratch. PLAN_FREE inside a caller's capture must be refused like every other
+;; capture refusal (ERR_CAPTURE, capture aborted cleanly) instead of cuMemFree'ing mid-capture (error 901
+;; at CGRAPH_END and a leaked buffer), and a caller graph recorded from PLAN_RUN must not embed that
+;; scratch, so it replays safely after PLAN_FREE.
+(def- plan-scratch-capture! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((live0 (live-handles sess))
+         (hs (bufs-up sess (list (make-buf 'f32 (rnd-f32 211 800 0.5)) (make-buf 'f32 (rnd-pos 212 100 0.1))
+                                 (make-buf 'f32 (rnd-f32 213 32 1.0)) (make-buf 'i64 (iv (list 0 50 100)))
+                                 (make-buf 'i64 (iv (list 0 1 2 3 4))) (make-buf 'i64 (iv (list 0 2 3 4 5))))))
+         (hw (nth 0 hs))
+         (op (cat "TBE_BWD_ADAGRAD p:0 h:" (str (nth 1 hs)) " p:1 h:" (str (nth 3 hs)) " h:" (str (nth 4 hs))
+                  " h:" (str (nth 5 hs)) " none 2 2 8 0.1 1e-5 0.0 0 1"))
+         (pid (expect-ok "H plan" (rt/rt-plan-create sess 2 (list 0) (list op))))
+         (o1 (expect-ok "H eager PLAN_RUN" (rt/rt-plan-run sess pid (list hw (nth 2 hs)) nil)))
+         (_f1 (free-all! sess o1))
+         (_b1 (ok-i! "H-2 CGRAPH_BEGIN" (raw! sess "CGRAPH_BEGIN")))
+         (hf (ok-i! "H-2 FILL in capture" (raw! sess "FILL f32 4 1.0")))
+         (r2 (raw! sess (cat "PLAN_FREE " (str pid))))
+         (_c2 (check (cat tag " H-2 PLAN_FREE mid-capture must be refused (ERR_CAPTURE, capture aborted cleanly): " r2)
+                     (and (s/contains r2 "ERR_CAPTURE") (s/contains r2 "CUDA Graph capture aborted"))))
+         (e2 (raw! sess "CGRAPH_END"))
+         (_e2 (check (cat tag " H-2 CGRAPH_END after the refusal must find the cleanly aborted capture, not error 901: " e2)
+                     (s/contains e2 "no active CUDA Graph capture")))
+         (_i2 (expect-ok "H-2 plan still alive after the refusal" (rt/rt-plan-info sess pid)))
+         (_b2 (ok-i! "H-2 CGRAPH_BEGIN again" (raw! sess "CGRAPH_BEGIN")))
+         (hf2 (ok-i! "H-2 FILL in the new capture" (raw! sess "FILL f32 4 2.0")))
+         (g2 (ok-i! (cat tag " H-2 CGRAPH_END of the next capture") (raw! sess "CGRAPH_END")))
+         (_r2 (ok-i! (cat tag " H-2 CGRAPH_RUN of the next capture") (raw! sess (cat "CGRAPH_RUN " (str g2) " 1 1"))))
+         (_g2 (ok-i! "H-2 CGRAPH_FREE" (raw! sess (cat "CGRAPH_FREE " (str g2)))))
+         (_f2 (free-all! sess (list hf hf2)))
+         (_b3 (ok-i! "H-1 CGRAPH_BEGIN" (raw! sess "CGRAPH_BEGIN")))
+         (o3 (expect-ok "H-1 PLAN_RUN in caller capture" (rt/rt-plan-run sess pid (list hw (nth 2 hs)) nil)))
+         (g3 (ok-i! (cat tag " H-1 CGRAPH_END") (raw! sess "CGRAPH_END")))
+         (_p (expect-ok "H-1 PLAN_FREE after capture" (rt/rt-plan-free sess pid)))
+         (w0 (down sess hw 'f32))
+         (_r (ok-i! (cat tag " H-1 CGRAPH_RUN after PLAN_FREE") (raw! sess (cat "CGRAPH_RUN " (str g3) " 1 1"))))
+         (w1 (down sess hw 'f32))
+         (_u (check (cat tag " H-1 replay must apply the update") (f64> (max-rel w0 w1) 0.0)))
+         (_n (check (cat tag " H-1 replay non-finite table") (all-finite w1 0 800)))
+         (_g3 (ok-i! "H-1 CGRAPH_FREE" (raw! sess (cat "CGRAPH_FREE " (str g3)))))
+         (_f3 (free-all! sess (append o3 hs)))
+         (live1 (live-handles sess)))
+    (check (cat tag " H-1/H-2 handle leak: " (str live0) " -> " (str live1)) (fx= live0 live1))))
+
+;; H-3: a KERNEL_LAUNCH reading plan input p:0 resolves to a synthetic capture slot during auto-capture;
+;; the plan must still capture once and replay. On a physical GPU the output must equal relu(x).
+(def- klaunch-capture! ((tag str) (sess rt/RtSession) (real bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 64)
+         (k (ir/gir-with-checked (cops/cuda-op-unary-kernel 'relu 'f32) nil))
+         (kid (expect-ok "H-3 load relu" (rt/rt-kernel-load sess k)))
+         (bx (ir/girkernel-bx k))
+         (gx (fx/ (fx+ n (fx- bx 1)) bx))
+         (xv (rnd-f32 221 n 1.0))
+         (hx (buf-up sess (make-buf 'f32 xv)))
+         (ops (list (cat "FILL f32 " (str n) " 0.0")
+                    (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 " (str bx) " 1 1 0 3 r:f32:p:0 w:f32:r:0 s:i64:" (str n))))
+         (pid (expect-ok "H-3 plan" (rt/rt-plan-create sess 1 (list 0) ops)))
+         (o1 (expect-ok "H-3 PLAN_RUN 1" (rt/rt-plan-run sess pid (list hx) nil)))
+         (o2 (expect-ok "H-3 PLAN_RUN 2" (rt/rt-plan-run sess pid (list hx) o1)))
+         (info (expect-ok "H-3 PLAN_INFO" (rt/rt-plan-info sess pid)))
+         (_c (check (cat tag " H-3 KERNEL_LAUNCH on p:0 must capture once and replay: " info)
+                    (and (fx= (field info "cgraph") 1) (fx= (field info "captures") 1) (fx= (field info "replays") 1))))
+         (_v (if real
+               (let* ((y (down sess (car o2) 'f32))
+                      ((want !f32-vec) (f32-vec-make n 0.0))
+                      (want2 (relu-fill! want xv 0 n)))
+                 (check (cat tag " H-3 replay output != relu(x)") (f64< (max-rel y want2) 1.0e-7)))
+               t))
+         (_f (free-all! sess (cons hx o2))))
+    (expect-ok "H-3 PLAN_FREE" (rt/rt-plan-free sess pid))))
+
+;; Fills v with max(x, 0).
+(def- relu-fill! ((v !f32-vec) (x f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((a (f32-vec-ref x i))
+           ((v1 !f32-vec) (put v i (if (f64> a 0.0) a 0.0))))
+      (relu-fill! v1 x (fx+ i 1) n))))
+
+;; Runs every fix-round regression on one CUDA session (mock or physical).
+(def- regress-suite! ((tag str) (dev rt/RtSession) (real bool)) -> bool (!io !fs !fs-ro !net !try)
+  (c1-direct! tag dev)
+  (c1-plan! tag dev)
+  (plan-scratch-capture! tag dev)
+  (klaunch-capture! tag dev real)
+  (print (cat "[M12] " tag ": C-1 bounded TBE scratch (direct + plan), H-1 caller-capture scratch, "
+              "H-2 PLAN_FREE mid-capture, H-3 KERNEL_LAUNCH p:0 capture PASS"))
+  t)
+
+;; ---------------------------------------------------------------------------
 ;; Sessions
 ;; ---------------------------------------------------------------------------
 
@@ -681,6 +884,7 @@
          (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
          (dev (expect-ok "mock cuda daemon" (rt/rt-start ln "cuda")))
          (_b (check (cat "mock daemon backend: " (rt/rtsession-backend dev)) (equal (rt/rtsession-backend dev) "cuda")))
+         (_r (regress-suite! tag dev nil))
          (_o (op-suite! tag cpu dev))
          (_p (plan-suite! tag cpu dev))
          (_s1 (expect-ok "stop cpu" (rt/rt-stop cpu)))
@@ -696,6 +900,7 @@
              (_m (print "[SKIP] physical GPU gate: no CUDA device / driver"))) nil)
       (let* ((dev (cdr (at r 1)))
              (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
+             (_r (regress-suite! "physical GPU" dev t))
              (_o (op-suite! "physical GPU" cpu dev))
              (_p (plan-suite! "physical GPU" cpu dev))
              (_s1 (expect-ok "stop cpu" (rt/rt-stop cpu)))
