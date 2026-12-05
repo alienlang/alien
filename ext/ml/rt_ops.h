@@ -3400,15 +3400,15 @@ static void rt_gemv_f32_pool_task(void *ctx, int tid, int nthreads) {
     rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
 }
 
-/* GEMV is bandwidth-bound. Require at least this many MACs per requested
- * worker, and keep small matrices on the dispatch thread. */
-static inline int rt_f32_gemv_workers(int64_t N, int64_t K) {
+/* Keep the original GEMV fanout for spinning workers, but demand more
+ * work per thread when paying to wake the pool. */
+static inline int rt_f32_gemv_workers(const RtPool *pool, int64_t N, int64_t K) {
     if (N < 64) return 1;
     double work = (double)N * (double)K;
-    if (work < 262144.0) return 1;
+    if (work < 131072.0) return 1;
     int64_t strips = (N + 15) / 16;
     int cap = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
-    return work >= 131072.0 * cap ? cap : (int)(work / 131072.0);
+    return rt_pool_gemv_workers(pool, cap, work, 131072.0);
 }
 
 /* Runs one GEMM into C: f32 M == 1 products take the dedicated column-sharded GEMV
@@ -3419,7 +3419,7 @@ static bool rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void 
                              int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
 /* CR1-W1 end */
     if (dt == DT_F32 && M == 1) {
-        int max_t = rt_f32_gemv_workers(N, K);
+        int max_t = rt_f32_gemv_workers(&st->pool, N, K);
         if (max_t > 1) {
             RtGemvF32PoolCtx vctx = {
                 (const float *)A, (const float *)B, (float *)C, N, K, trans_b
