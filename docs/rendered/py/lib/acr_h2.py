@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 40 structs | 80 effectful]
+# [Alien pure view (python) | 205 fns, 40 structs | 80 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h2
 
-# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
 import acr_net as net
 
@@ -645,6 +645,7 @@ class AcrH2__HuffDecStep:
     bits_in_sym: int
     all_ones: bool
     out: list[str]
+    count: int
 
 # Result of one round-robin pass draining pending outbound DATA frames.
 @dataclass(frozen=True)
@@ -1389,45 +1390,62 @@ def acr_h2__huff_encode_with_table(ht: AcrH2__H2HuffTable, s: str) -> str:
 def acr_h2__acr_h2_huffman_encode(s: str) -> str:
     return acr_h2__huff_encode_with_table(acr_h2__build_huff_table(), s)
 
-# Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection.
+# Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
+# as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
 # local
-def acr_h2__huff_dec_byte_bits(oct: int, bit_idx: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], out: list[str]) -> AcrH2__HuffDecStep:
+def acr_h2__huff_dec_byte_bits(oct: int, bit_idx: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], out: list[str], count: int, limit: int) -> AcrH2__HuffDecStep:
     if (bit_idx < 0):
-        return acr_h2__make_huffdecstep(True, node, bits_in_sym, all_ones, out)
+        return acr_h2__make_huffdecstep(True, node, bits_in_sym, all_ones, out, count)
     else:
         b = ((oct >> (bit_idx & 63)) & 1)
         next = (al_vec_ref(left, node) if al_num_eq(b, 0) else al_vec_ref(right, node))
         if (next < 0):
-            return acr_h2__make_huffdecstep(None, 0, 0, None, None)
+            return acr_h2__make_huffdecstep(None, 0, 0, None, None, 0)
         else:
             sym_2 = al_vec_ref(syms, next)
             ao1 = (al_bool(al_num_eq(b, 1)) if al_truthy(all_ones) else None)
             if al_num_eq(sym_2, 256):
-                return acr_h2__make_huffdecstep(None, 0, 0, None, None)
+                return acr_h2__make_huffdecstep(None, 0, 0, None, None, 0)
             elif (sym_2 >= 0):
-                return acr_h2__huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), 0, 0, True, left, right, syms, cons(bytes_byte(sym_2), out))
+                if (count >= limit):
+                    return acr_h2__make_huffdecstep(None, 0, 0, None, None, -1)
+                else:
+                    return acr_h2__huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), 0, 0, True, left, right, syms, cons(bytes_byte(sym_2), out), al_wrap((count + 1)), limit)
             else:
-                return acr_h2__huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), next, al_wrap((bits_in_sym + 1)), ao1, left, right, syms, out)
+                return acr_h2__huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), next, al_wrap((bits_in_sym + 1)), ao1, left, right, syms, out, count, limit)
 
 # Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
+# Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
+# so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
 # local
-def acr_h2__huff_decode_loop(s: str, i: int, n: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], out: list[str]) -> str | None:
+def acr_h2__huff_decode_loop(s: str, i: int, n: int, node: int, bits_in_sym: int, all_ones: bool, left: list[int], right: list[int], syms: list[int], out: list[str], count: int, limit: int) -> AcrH2__HpackStrRes:
     if (i >= n):
         if ((bits_in_sym <= 7) and (al_num_eq(bits_in_sym, 0) or al_truthy(all_ones))):
-            return bytes_concat(reverse(out))
+            return AcrH2__HpackStrOk(bytes_concat(reverse(out)), n)
         else:
-            return None
+            return AcrH2__HpackStrErr("invalid HPACK Huffman string")
     else:
-        st = acr_h2__huff_dec_byte_bits(al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, out)
-        if (not al_truthy(acr_h2__huffdecstep_ok(st))):
-            return None
+        st = acr_h2__huff_dec_byte_bits(al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, out, count, limit)
+        if al_truthy(acr_h2__huffdecstep_ok(st)):
+            return acr_h2__huff_decode_loop(s, al_wrap((i + 1)), n, acr_h2__huffdecstep_node(st), acr_h2__huffdecstep_bits_in_sym(st), acr_h2__huffdecstep_all_ones(st), left, right, syms, acr_h2__huffdecstep_out(st), acr_h2__huffdecstep_count(st), limit)
+        elif (acr_h2__huffdecstep_count(st) < 0):
+            return AcrH2__HpackStrErr(acr_h2__hpack_list_err())
         else:
-            return acr_h2__huff_decode_loop(s, al_wrap((i + 1)), n, acr_h2__huffdecstep_node(st), acr_h2__huffdecstep_bits_in_sym(st), acr_h2__huffdecstep_all_ones(st), left, right, syms, acr_h2__huffdecstep_out(st))
+            return AcrH2__HpackStrErr("invalid HPACK Huffman string")
+
+# Decode directly from a checked input range, allowing at most limit decoded bytes.
+# local
+def acr_h2__huff_decode_bounded(ht: AcrH2__H2HuffTable, s: str, start: int, end: int, limit: int) -> AcrH2__HpackStrRes:
+    return acr_h2__huff_decode_loop(s, start, end, 0, 0, True, acr_h2__h2hufftable_trie_left(ht), acr_h2__h2hufftable_trie_right(ht), acr_h2__h2hufftable_trie_sym(ht), None, 0, limit)
 
 # Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
 # local
 def acr_h2__huff_decode_with_table(ht: AcrH2__H2HuffTable, s: str) -> str | None:
-    return acr_h2__huff_decode_loop(s, 0, al_len(s), 0, 0, True, acr_h2__h2hufftable_trie_left(ht), acr_h2__h2hufftable_trie_right(ht), acr_h2__h2hufftable_trie_sym(ht), None)
+    match acr_h2__huff_decode_bounded(ht, s, 0, al_len(s), al_wrap((al_len(s) * 2))):
+        case AcrH2__HpackStrOk(v, np):
+            return v
+        case AcrH2__HpackStrErr(detail):
+            return None
 
 # Decode an RFC 7541 Appendix B Huffman-encoded byte string, returning nil on invalid code or padding.
 def acr_h2__acr_h2_huffman_decode(s: str) -> str | None:
@@ -1744,12 +1762,20 @@ def acr_h2__acr_h2_hpack_encode(ctx: AcrH2__HpackCtx, headers: list[tuple[str, s
         )
         return acr_h2__hpack_encode_loop(ctx1, headers, use_huffman, [acr_h2__acr_h2_hpack_int_encode(pend, 32, 5)])
 
-# Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block.
+# Error detail for a decoded header list past acr-h2-max-header-list.
 # local
-def acr_h2__hpack_decode_str(ht: AcrH2__H2HuffTable, block: str, pos: int) -> AcrH2__HpackStrRes:
+def acr_h2__hpack_list_err() -> str:
+    return "HPACK decoded header list exceeds acr-h2-max-header-list"
+
+# Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block, failing closed
+# before slicing or decoding once its decoded length would exceed budget bytes.
+# local
+def acr_h2__hpack_decode_str(ht: AcrH2__H2HuffTable, block: str, pos: int, budget: int) -> AcrH2__HpackStrRes:
     blen = al_len(block)
     if (pos >= blen):
         return AcrH2__HpackStrErr("truncated HPACK string")
+    elif (budget < 0):
+        return AcrH2__HpackStrErr(acr_h2__hpack_list_err())
     else:
         is_huff = al_bool((not al_num_eq((al_at(block, pos) & 128), 0)))
         match acr_h2__acr_h2_hpack_int_decode(block, pos, 7):
@@ -1758,20 +1784,24 @@ def acr_h2__hpack_decode_str(ht: AcrH2__H2HuffTable, block: str, pos: int) -> Ac
             case AcrH2__HpackIntOk(slen, p1):
                 if (al_wrap((p1 + slen)) > blen):
                     return AcrH2__HpackStrErr("HPACK string exceeds header block")
-                else:
-                    raw = al_sub(block, p1, al_wrap((p1 + slen)))
-                    if (not al_truthy(is_huff)):
-                        return AcrH2__HpackStrOk(raw, al_wrap((p1 + slen)))
+                elif (not al_truthy(is_huff)):
+                    if (slen > budget):
+                        return AcrH2__HpackStrErr(acr_h2__hpack_list_err())
                     else:
-                        dec = acr_h2__huff_decode_with_table(ht, raw)
-                        if (dec is None):
-                            return AcrH2__HpackStrErr("invalid HPACK Huffman string")
-                        else:
-                            return AcrH2__HpackStrOk(dec, al_wrap((p1 + slen)))
+                        return AcrH2__HpackStrOk(al_sub(block, p1, al_wrap((p1 + slen))), al_wrap((p1 + slen)))
+                elif (al_wrap((slen * 8)) > al_wrap((al_wrap((budget * 30)) + 7))):
+                    return AcrH2__HpackStrErr(acr_h2__hpack_list_err())
+                else:
+                    return acr_h2__huff_decode_bounded(ht, block, p1, al_wrap((p1 + slen)), budget)
+
+# Remaining decoded bytes available to the next field's name and value under the list bound.
+# local
+def acr_h2__hpack_field_budget(used: int) -> int:
+    return al_wrap((al_wrap((acr_h2__acr_h2_max_header_list() - used)) - 32))
 
 # Decode literal header field name+value (incremental, without-indexing, or never-indexed).
 # local
-def acr_h2__hpack_decode_literal(ctx: AcrH2__HpackCtx, block: str, pos: int, prefix_bits: int, do_index: bool, acc: list[tuple[str, str]]) -> AcrH2__HpackDecodeRes:
+def acr_h2__hpack_decode_literal(ctx: AcrH2__HpackCtx, block: str, pos: int, prefix_bits: int, do_index: bool, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
     ht = acr_h2__hpackctx_huff(ctx)
     match acr_h2__acr_h2_hpack_int_decode(block, pos, prefix_bits):
         case AcrH2__HpackIntErr(detail):
@@ -1782,28 +1812,49 @@ def acr_h2__hpack_decode_literal(ctx: AcrH2__HpackCtx, block: str, pos: int, pre
                 if (entry is None):
                     return AcrH2__HpackErr("HPACK literal name index out of bounds")
                 else:
-                    match acr_h2__hpack_decode_str(ht, block, p1):
+                    match acr_h2__hpack_decode_str(ht, block, p1, al_wrap((acr_h2__hpack_field_budget(used) - al_len(head(entry))))):
                         case AcrH2__HpackStrErr(detail):
                             return AcrH2__HpackErr(detail)
                         case AcrH2__HpackStrOk(val, p2):
-                            name = head(entry)
-                            ctx1 = (acr_h2__hpack_insert(ctx, name, val) if al_truthy(do_index) else ctx)
-                            return acr_h2__hpack_decode_loop(ctx1, block, p2, al_len(block), None, cons(cons(name, val), acc))
+                            return acr_h2__hpack_decode_insert_emit(ctx, block, p2, head(entry), val, do_index, acc, used)
             else:
-                match acr_h2__hpack_decode_str(ht, block, p1):
+                match acr_h2__hpack_decode_str(ht, block, p1, acr_h2__hpack_field_budget(used)):
                     case AcrH2__HpackStrErr(detail):
                         return AcrH2__HpackErr(detail)
                     case AcrH2__HpackStrOk(name, p2):
-                        match acr_h2__hpack_decode_str(ht, block, p2):
+                        match acr_h2__hpack_decode_str(ht, block, p2, al_wrap((acr_h2__hpack_field_budget(used) - al_len(name)))):
                             case AcrH2__HpackStrErr(detail):
                                 return AcrH2__HpackErr(detail)
                             case AcrH2__HpackStrOk(val, p3):
-                                ctx1 = (acr_h2__hpack_insert(ctx, name, val) if al_truthy(do_index) else ctx)
-                                return acr_h2__hpack_decode_loop(ctx1, block, p3, al_len(block), None, cons(cons(name, val), acc))
+                                return acr_h2__hpack_decode_insert_emit(ctx, block, p3, name, val, do_index, acc, used)
+
+# Check one decoded literal against the header list bound before any dynamic table insertion,
+# then index it (when do-index) and append it.
+# local
+def acr_h2__hpack_decode_insert_emit(ctx: AcrH2__HpackCtx, block: str, pos: int, name: str, val: str, do_index: bool, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
+    if (al_wrap((used + acr_h2__hpack_entry_size(name, val))) > acr_h2__acr_h2_max_header_list()):
+        return AcrH2__HpackErr(acr_h2__hpack_list_err())
+    else:
+        return acr_h2__hpack_decode_emit((acr_h2__hpack_insert(ctx, name, val) if al_truthy(do_index) else ctx), block, pos, al_len(block), name, val, acc, used)
+
+# Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
+# references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
+# repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
+def acr_h2__acr_h2_max_header_list() -> int:
+    return 65536
+
+# Append one decoded field, failing closed once the decoded header list exceeds its bound.
+# local
+def acr_h2__hpack_decode_emit(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: int, name: str, val: str, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
+    used1 = al_wrap((used + acr_h2__hpack_entry_size(name, val)))
+    if (used1 > acr_h2__acr_h2_max_header_list()):
+        return AcrH2__HpackErr(acr_h2__hpack_list_err())
+    else:
+        return acr_h2__hpack_decode_loop(ctx, block, pos, blen, None, cons(cons(name, val), acc), used1)
 
 # Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
 # local
-def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: int, allow_size_upd: bool, acc: list[tuple[str, str]]) -> AcrH2__HpackDecodeRes:
+def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: int, allow_size_upd: bool, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
     if (pos >= blen):
         return AcrH2__HpackOk(reverse(acc), ctx)
     else:
@@ -1817,9 +1868,9 @@ def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: 
                     if (entry is None):
                         return AcrH2__HpackErr("HPACK indexed field out of bounds")
                     else:
-                        return acr_h2__hpack_decode_loop(ctx, block, p1, blen, None, cons(entry, acc))
+                        return acr_h2__hpack_decode_emit(ctx, block, p1, blen, head(entry), tail(entry), acc, used)
         elif (not al_num_eq((b & 64), 0)):
-            return acr_h2__hpack_decode_literal(ctx, block, pos, 6, True, acc)
+            return acr_h2__hpack_decode_literal(ctx, block, pos, 6, True, acc, used)
         elif (not al_num_eq((b & 32), 0)):
             if (not al_truthy(allow_size_upd)):
                 return AcrH2__HpackErr("HPACK dynamic table size update after header field")
@@ -1831,13 +1882,13 @@ def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: 
                         if (nsz > acr_h2__hpackctx_proto_max_size(ctx)):
                             return AcrH2__HpackErr("HPACK dynamic table size update exceeds protocol max")
                         else:
-                            return acr_h2__hpack_decode_loop(acr_h2__acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, True, acc)
+                            return acr_h2__hpack_decode_loop(acr_h2__acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, True, acc, used)
         else:
-            return acr_h2__hpack_decode_literal(ctx, block, pos, 4, None, acc)
+            return acr_h2__hpack_decode_literal(ctx, block, pos, 4, None, acc, used)
 
 # Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
 def acr_h2__acr_h2_hpack_decode(ctx: AcrH2__HpackCtx, block: str) -> AcrH2__HpackDecodeRes:
-    return acr_h2__hpack_decode_loop(ctx, block, 0, al_len(block), True, None)
+    return acr_h2__hpack_decode_loop(ctx, block, 0, al_len(block), True, None, 0)
 
 # Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
 def acr_h2__acr_h2_tcp_transport(fd: int) -> AcrH2__H2Transport:
@@ -2168,20 +2219,30 @@ def acr_h2__parse_status(v: str) -> int:
         else:
             return -1
 
-# Add a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie joins
-# with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+# Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+# joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
 # local
-def acr_h2__hdr_add(hdrs: dict[str, str], k: str, v: str) -> dict[str, str]:
-    if (not (k in hdrs)):
-        return map_put(hdrs, k, v)
+def acr_h2__hdr_join_sep(k: str) -> str:
+    if al_equal(k, "cookie"):
+        return "; "
+    elif al_equal(k, "set-cookie"):
+        return "\n"
     else:
-        old = hdrs.get(k)
-        if al_equal(k, "cookie"):
-            return map_put(hdrs, k, (old + "; " + v))
-        elif al_equal(k, "set-cookie"):
-            return map_put(hdrs, k, (old + "\n" + v))
-        else:
-            return map_put(hdrs, k, (old + ", " + v))
+        return ", "
+
+# Record one regular field value, newest first, so repeated fields are joined once (linear time).
+# local
+def acr_h2__hdr_frag_add(frags: dict[str, list[str]], k: str, v: str) -> dict[str, list[str]]:
+    return map_put(frags, k, cons(v, (frags.get(k) if (k in frags) else None)))
+
+# Join each field's collected values once with its separator into the regular header map.
+# local
+def acr_h2__hdr_join_frags(frags: dict[str, list[str]], keys: list[str], hdrs: dict[str, str]) -> dict[str, str]:
+    if (keys is None):
+        return hdrs
+    else:
+        k = head(keys)
+        return acr_h2__hdr_join_frags(frags, tail(keys), map_put(hdrs, k, string_join(reverse(frags.get(k)), acr_h2__hdr_join_sep(k))))
 
 # Return ph marked malformed with detail.
 # local
@@ -2221,11 +2282,14 @@ def acr_h2__ph_add_clen(ph: AcrH2__H2ParsedHeaders, v: str) -> AcrH2__H2ParsedHe
 
 # Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
 # local
-def acr_h2__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_reg: bool, seen: dict[str, bool], ph: AcrH2__H2ParsedHeaders) -> AcrH2__H2ParsedHeaders:
+def acr_h2__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_reg: bool, seen: dict[str, bool], ph: AcrH2__H2ParsedHeaders, frags: dict[str, list[str]]) -> AcrH2__H2ParsedHeaders:
     if (not al_equal(acr_h2__h2parsedheaders_err(ph), "")):
         return ph
     elif (pairs is None):
-        return acr_h2__finish_parsed_headers(ph, mode, seen)
+        return acr_h2__finish_parsed_headers(acr_h2__h2parsedheaders_with_headers(
+            ph,
+            acr_h2__hdr_join_frags(frags, map_keys(frags), acr_h2__h2parsedheaders_headers(ph))
+        ), mode, seen)
     else:
         k = head(head(pairs))
         v = tail(head(pairs))
@@ -2243,19 +2307,19 @@ def acr_h2__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_reg: bo
                 return acr_h2__ph_fail(ph, ("duplicate pseudo-header " + k))
             elif al_num_eq(mode, 1):
                 if al_equal(k, ":status"):
-                    return acr_h2__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2__h2parsedheaders_with_status(ph, acr_h2__parse_status(v)))
+                    return acr_h2__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2__h2parsedheaders_with_status(ph, acr_h2__parse_status(v)), frags)
                 else:
                     return acr_h2__ph_fail(ph, ("unknown response pseudo-header " + k))
             else:
-                return acr_h2__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2__ph_set_req_pseudo(ph, k, v))
+                return acr_h2__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2__ph_set_req_pseudo(ph, k, v), frags)
         elif al_truthy(acr_h2__conn_specific_hdr_p(k)):
             return acr_h2__ph_fail(ph, ("connection-specific header " + k))
         elif (al_equal(k, "te") and (not al_equal(v, "trailers"))):
             return acr_h2__ph_fail(ph, "TE other than trailers")
         elif al_equal(k, "content-length"):
-            return acr_h2__parse_hdr_loop(rest, mode, True, seen, acr_h2__ph_add_clen(ph, v))
+            return acr_h2__parse_hdr_loop(rest, mode, True, seen, acr_h2__ph_add_clen(ph, v), frags)
         else:
-            return acr_h2__parse_hdr_loop(rest, mode, True, seen, acr_h2__h2parsedheaders_with_headers(ph, acr_h2__hdr_add(acr_h2__h2parsedheaders_headers(ph), k, v)))
+            return acr_h2__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2__hdr_frag_add(frags, k, v))
 
 # Apply the required pseudo-header rules once all fields of a block were validated.
 # local
@@ -2288,7 +2352,7 @@ def acr_h2__finish_parsed_headers(ph: AcrH2__H2ParsedHeaders, mode: int, seen: d
 # Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
 # local
 def acr_h2__parse_header_block(pairs: list[tuple[str, str]], mode: int) -> AcrH2__H2ParsedHeaders:
-    return acr_h2__parse_hdr_loop(pairs, mode, None, {}, acr_h2__make_h2parsedheaders("", "", "", "", "", -1, {}, -1))
+    return acr_h2__parse_hdr_loop(pairs, mode, None, {}, acr_h2__make_h2parsedheaders("", "", "", "", "", -1, {}, -1), {})
 
 # Split s on LF bytes from i into a reversed list of pieces.
 # local

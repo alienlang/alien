@@ -678,12 +678,18 @@
       ((has (get topics (car ks)) who) t)
       (t (ps-subscribed-p topics (cdr ks) who))))
 
-  ;; Send a message to each subscriber pid for a topic.
-  (def- (ps-fanout q) ((ks (list (pid (PubSubSubMsg q)))) (topic sym) (payload q)) -> bool !actors
+  ;; Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+  ;; (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
+  (def- (ps-try-send q) ((sub (pid (PubSubSubMsg q))) (msg (PubSubSubMsg q))) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send sub msg) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+  (def- (ps-fanout q) ((ks (list (pid (PubSubSubMsg q)))) (topic sym) (payload q)) -> bool (!actors !try)
     (if (null ks)
       t
       (progn
-        (send (car ks) (PsEvent topic payload))
+        (ps-try-send (car ks) (PsEvent topic payload))
         (ps-fanout (cdr ks) topic payload))))
 
   ;; Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
@@ -696,10 +702,19 @@
         (del monitored who))
       monitored))
 
-  ;; Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
-  ;; each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+  ;; Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
+  (def- ps-ack-stop ((to (pid PubSubReply)) (reply PubSubReply) (retries i64)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () (send to reply)))))
+      (cond
+        ((eq (at r 0) 'ok) t)
+        ((fx<= retries 0) nil)
+        (t (recv-match ((:after 10) (ps-ack-stop to reply (fx- retries 1))))))))
+
+  ;; Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
+  ;; the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
+  ;; monitored stores remote refs, or 0 for local subscribers.
   (def- (ps-loop q) ((topics (map sym (map (pid (PubSubSubMsg q)) bool)))
-                     (monitored (map (pid (PubSubSubMsg q)) i64))) -> sym !actors
+                     (monitored (map (pid (PubSubSubMsg q)) i64))) -> sym (!actors !try)
     (recv-match
       ((PsSubscribe topic subscriber)
        (let* ((subs (if (has topics topic) (get topics topic) (map)))
@@ -734,13 +749,14 @@
                   (del monitored dead-pid))
          (ps-loop topics monitored)))
       ((PsStop ref from)
-       (send from (PubSubStopped ref))
+       (ps-ack-stop from (PubSubStopped ref) 50)
        'stopped)
       (_
        (ps-loop topics monitored))))
 
-  ;; Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction.
-  (def (pubsub-start q) () -> (pid (PubSubCmd q)) !actors
+  ;; Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+  ;; !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+  (def (pubsub-start q) () -> (pid (PubSubCmd q)) (!actors !try)
     (spawn (lambda () (ps-loop (map) (map))) nil))
 
   ;; Subscribe a pid to a topic on the pub-sub actor.
@@ -755,7 +771,7 @@
   (def (pubsub-publish q) ((ps (pid (PubSubCmd q))) (topic sym) (msg q)) -> bool !actors
     (send ps (PsPublish topic msg)))
 
-  ;; Cleanly stop the pub-sub actor.
+  ;; Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
   (def (pubsub-stop q) ((ps (pid (PubSubCmd q)))) -> bool (!io !actors)
     (let* (((me (pid PubSubReply)) (self))
            (ref (sys-time-ns)))
