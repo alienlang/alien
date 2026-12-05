@@ -39,23 +39,24 @@ static inline float hstu_norm_scale(int64_t L_b, int64_t max_S, int norm_mode) {
 }
 
 static inline void hstu_silu_and_grad_scalar(float s, float *out_silu, float *out_dsilu) {
-    if (isnan(s)) {
+    uint32_t u = rt_f32_bits(s), ax = u & 0x7fffffffu;
+    if (ax > 0x7f800000u) {
         *out_silu = s;
         *out_dsilu = s;
         return;
     }
-    if (s > 87.0f) {
-        *out_silu = s;
-        *out_dsilu = 1.0f;
-        return;
-    }
-    if (s < -87.0f) {
-        *out_silu = 0.0f;
-        *out_dsilu = 0.0f;
+    if (ax > rt_f32_abs_bits(87.0f)) {
+        if (u >> 31) {
+            *out_silu = 0.0f;
+            *out_dsilu = 0.0f;
+        } else {
+            *out_silu = s;
+            *out_dsilu = 1.0f;
+        }
         return;
     }
     float sig, one_m_sig;
-    if (s >= 0.0f) {
+    if (!(u >> 31)) {
         float e = expf(-s);
         float inv = 1.0f / (1.0f + e);
         sig = inv;
@@ -71,10 +72,10 @@ static inline void hstu_silu_and_grad_scalar(float s, float *out_silu, float *ou
 }
 
 static inline float hstu_silu_scalar(float s) {
-    if (isnan(s)) return s;
-    if (s > 87.0f) return s;
-    if (s < -87.0f) return 0.0f;
-    if (s >= 0.0f) {
+    uint32_t u = rt_f32_bits(s), ax = u & 0x7fffffffu;
+    if (ax > 0x7f800000u) return s;
+    if (ax > rt_f32_abs_bits(87.0f)) return (u >> 31) ? 0.0f : s;
+    if (!(u >> 31)) {
         float e = expf(-s);
         return s / (1.0f + e);
     }
@@ -92,55 +93,64 @@ static inline __mmask16 hstu_mask16(int count) {
 static inline __m512 hstu_silu_scaled_avx512(__m512 s, __m512 norm_scale) {
     const __m512 vzero = _mm512_setzero_ps();
     const __m512 vone  = _mm512_set1_ps(1.0f);
-    const __m512 v87   = _mm512_set1_ps(87.0f);
-    const __m512 vm87  = _mm512_set1_ps(-87.0f);
     const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i v87_i = _mm512_set1_epi32((int)rt_f32_abs_bits(87.0f));
+    const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
 
-    __mmask16 nan_m = _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
-    __m512 ax_c = _mm512_min_ps(ax, v87);
+    __m512i vsi = _mm512_castps_si512(s);
+    __m512i abits = _mm512_and_si512(vsi, vabs_mask);
+    __mmask16 bad = _mm512_cmpgt_epi32_mask(abits, v87_i);
+    __mmask16 nan_m = _mm512_cmpgt_epi32_mask(abits, vinf_i);
+    __mmask16 sign_m = _mm512_cmplt_epi32_mask(vsi, _mm512_setzero_si512());
+    __mmask16 lt_m87 = bad & (__mmask16)~nan_m & sign_m;
+    __mmask16 gt_87  = bad & (__mmask16)~nan_m & (__mmask16)~sign_m;
+
+    __m512 sc = _mm512_mask_mov_ps(s, bad, vzero);
+    __m512 ax_c = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(sc), vabs_mask));
     __m512 e = rt_avx512_exp_ps(_mm512_sub_ps(vzero, ax_c));
     __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
 
-    __mmask16 neg_m = _mm512_cmp_ps_mask(s, vzero, _CMP_LT_OQ);
+    __mmask16 neg_m = _mm512_cmp_ps_mask(sc, vzero, _CMP_LT_OQ);
     __m512 sig = _mm512_mask_blend_ps(neg_m, inv, _mm512_mul_ps(e, inv));
 
-    __mmask16 lt_m87 = _mm512_cmp_ps_mask(s, vm87, _CMP_LT_OQ);
-    __mmask16 gt_87  = _mm512_cmp_ps_mask(s, v87, _CMP_GT_OQ);
-    __m512 silu = _mm512_mul_ps(s, sig);
+    __m512 silu = _mm512_mul_ps(sc, sig);
     silu = _mm512_mask_blend_ps(gt_87, silu, s);
     silu = _mm512_mask_blend_ps(lt_m87, silu, vzero);
-    silu = _mm512_mask_blend_ps(nan_m, silu, s);
-    return _mm512_mul_ps(silu, norm_scale);
+    __m512 scaled = _mm512_mul_ps(silu, norm_scale);
+    return _mm512_mask_blend_ps(nan_m, scaled, s);
 }
 
 static inline void hstu_silu_and_grad_avx512(__m512 s, __m512 *out_silu, __m512 *out_dsilu) {
     const __m512 vzero = _mm512_setzero_ps();
     const __m512 vone  = _mm512_set1_ps(1.0f);
-    const __m512 v87   = _mm512_set1_ps(87.0f);
-    const __m512 vm87  = _mm512_set1_ps(-87.0f);
     const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i v87_i = _mm512_set1_epi32((int)rt_f32_abs_bits(87.0f));
+    const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
 
-    __mmask16 nan_m = _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
-    __m512 ax_c = _mm512_min_ps(ax, v87);
+    __m512i vsi = _mm512_castps_si512(s);
+    __m512i abits = _mm512_and_si512(vsi, vabs_mask);
+    __mmask16 bad = _mm512_cmpgt_epi32_mask(abits, v87_i);
+    __mmask16 nan_m = _mm512_cmpgt_epi32_mask(abits, vinf_i);
+    __mmask16 sign_m = _mm512_cmplt_epi32_mask(vsi, _mm512_setzero_si512());
+    __mmask16 lt_m87 = bad & (__mmask16)~nan_m & sign_m;
+    __mmask16 gt_87  = bad & (__mmask16)~nan_m & (__mmask16)~sign_m;
+
+    __m512 sc = _mm512_mask_mov_ps(s, bad, vzero);
+    __m512 ax_c = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(sc), vabs_mask));
     __m512 e = rt_avx512_exp_ps(_mm512_sub_ps(vzero, ax_c));
     __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
     __m512 e_inv = _mm512_mul_ps(e, inv);
 
-    __mmask16 neg_m = _mm512_cmp_ps_mask(s, vzero, _CMP_LT_OQ);
+    __mmask16 neg_m = _mm512_cmp_ps_mask(sc, vzero, _CMP_LT_OQ);
     __m512 sig = _mm512_mask_blend_ps(neg_m, inv, e_inv);
     __m512 one_m_sig = _mm512_mask_blend_ps(neg_m, e_inv, inv);
 
-    __mmask16 lt_m87 = _mm512_cmp_ps_mask(s, vm87, _CMP_LT_OQ);
-    __mmask16 gt_87  = _mm512_cmp_ps_mask(s, v87, _CMP_GT_OQ);
-
-    __m512 silu = _mm512_mul_ps(s, sig);
+    __m512 silu = _mm512_mul_ps(sc, sig);
     silu = _mm512_mask_blend_ps(gt_87, silu, s);
     silu = _mm512_mask_blend_ps(lt_m87, silu, vzero);
     silu = _mm512_mask_blend_ps(nan_m, silu, s);
 
-    __m512 dsilu = _mm512_mul_ps(sig, _mm512_fmadd_ps(s, one_m_sig, vone));
+    __m512 dsilu = _mm512_mul_ps(sig, _mm512_fmadd_ps(sc, one_m_sig, vone));
     dsilu = _mm512_mask_blend_ps(gt_87, dsilu, vone);
     dsilu = _mm512_mask_blend_ps(lt_m87, dsilu, vzero);
     dsilu = _mm512_mask_blend_ps(nan_m, dsilu, s);
@@ -353,7 +363,8 @@ static void hstu_wv_tile_accum_avx512(const float *W_tile, const float *V_base,
             const float *wr = W_tile + r * HSTU_BC;
             for (int j = 0; j < n; ++j) {
                 __m512 vj = _mm512_maskz_loadu_ps(dm, V_base + (int64_t)j * row_st + d0);
-                o0 = _mm512_fmadd_ps(_mm512_set1_ps(wr[j]), vj, o0);
+                __m512 pw = _mm512_castsi512_ps(_mm512_maskz_mov_epi32(dm, _mm512_set1_epi32((int)rt_f32_bits(wr[j]))));
+                o0 = _mm512_fmadd_ps(pw, vj, o0);
             }
             _mm512_mask_storeu_ps(orow, dm, o0);
         }
@@ -519,8 +530,8 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
             int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
             /* Chunk 0: j in [0, 16) */
             {
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
                 __mmask16 jm = hstu_mask16(j_valid);
+                __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, sw_row), vscale);
                 if (bias_row) {
                     if (j_valid >= 16) {
                         __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15));
@@ -538,8 +549,8 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
             /* Chunk 1: j in [16, 32) */
             if (j_valid > 16) {
                 int rem = j_valid - 16;
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
                 __mmask16 jm = hstu_mask16(rem);
+                __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, sw_row + 16), vscale);
                 if (bias_row) {
                     if (rem >= 16) {
                         __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31));
@@ -660,8 +671,8 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
                 /* Chunk 0: j in [0, 16) */
                 {
-                    __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row), vscale);
                     __mmask16 jm = hstu_mask16(j_valid);
+                    __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, s_row), vscale);
                     if (bias_row) {
                         if (j_valid >= 16) {
                             __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15));
@@ -676,7 +687,7 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                     __m512 silu, dsilu;
                     hstu_silu_and_grad_avx512(s, &silu, &dsilu);
                     __m512 w = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(silu, vnorm));
-                    __m512 dw = _mm512_load_ps(dw_row);
+                    __m512 dw = _mm512_maskz_load_ps(jm, dw_row);
                     __m512 ds_raw = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(_mm512_mul_ps(dw, vnorm), dsilu));
                     _mm512_store_ps(w_row, w);
                     _mm512_store_ps(ds_row, _mm512_mul_ps(ds_raw, vscale));
@@ -696,8 +707,8 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 /* Chunk 1: j in [16, 32) */
                 if (j_valid > 16) {
                     int rem = j_valid - 16;
-                    __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row + 16), vscale);
                     __mmask16 jm = hstu_mask16(rem);
+                    __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, s_row + 16), vscale);
                     if (bias_row) {
                         if (rem >= 16) {
                             __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31));
@@ -712,7 +723,7 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                     __m512 silu, dsilu;
                     hstu_silu_and_grad_avx512(s, &silu, &dsilu);
                     __m512 w = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(silu, vnorm));
-                    __m512 dw = _mm512_load_ps(dw_row + 16);
+                    __m512 dw = _mm512_maskz_load_ps(jm, dw_row + 16);
                     __m512 ds_raw = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(_mm512_mul_ps(dw, vnorm), dsilu));
                     _mm512_store_ps(w_row + 16, w);
                     _mm512_store_ps(ds_row + 16, _mm512_mul_ps(ds_raw, vscale));
@@ -1204,8 +1215,8 @@ static bool hstu_fwd_qtile_bf16(const uint16_t *Q, const uint16_t *K, const uint
             }
             int64_t bias_base = qi - k0 + (max_S - 1);
             {
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
                 __mmask16 jm = hstu_mask16(j_valid);
+                __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, sw_row), vscale);
                 if (bias_row) {
                     if (j_valid >= 16) {
                         __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15));
@@ -1222,8 +1233,8 @@ static bool hstu_fwd_qtile_bf16(const uint16_t *Q, const uint16_t *K, const uint
             }
             if (j_valid > 16) {
                 int rem = j_valid - 16;
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
                 __mmask16 jm = hstu_mask16(rem);
+                __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, sw_row + 16), vscale);
                 if (bias_row) {
                     if (rem >= 16) {
                         __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31));
@@ -1348,8 +1359,8 @@ static void hstu_bwd_bh_bf16(const uint16_t *dO, const uint16_t *Q, const uint16
                 }
                 int64_t bias_base = qi - k0 + (max_S - 1);
                 {
-                    __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row), vscale);
                     __mmask16 jm = hstu_mask16(j_valid);
+                    __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, s_row), vscale);
                     if (bias_row) {
                         if (j_valid >= 16) {
                             __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15));
@@ -1364,7 +1375,7 @@ static void hstu_bwd_bh_bf16(const uint16_t *dO, const uint16_t *Q, const uint16
                     __m512 silu, dsilu;
                     hstu_silu_and_grad_avx512(s, &silu, &dsilu);
                     __m512 w = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(silu, vnorm));
-                    __m512 dw = _mm512_load_ps(dw_row);
+                    __m512 dw = _mm512_maskz_load_ps(jm, dw_row);
                     __m512 ds_raw = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(_mm512_mul_ps(dw, vnorm), dsilu));
                     _mm512_store_ps(w_row, w);
                     _mm512_store_ps(ds_row, _mm512_mul_ps(ds_raw, vscale));
@@ -1383,8 +1394,8 @@ static void hstu_bwd_bh_bf16(const uint16_t *dO, const uint16_t *Q, const uint16
                 }
                 if (j_valid > 16) {
                     int rem = j_valid - 16;
-                    __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row + 16), vscale);
                     __mmask16 jm = hstu_mask16(rem);
+                    __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, s_row + 16), vscale);
                     if (bias_row) {
                         if (rem >= 16) {
                             __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31));
@@ -1399,7 +1410,7 @@ static void hstu_bwd_bh_bf16(const uint16_t *dO, const uint16_t *Q, const uint16
                     __m512 silu, dsilu;
                     hstu_silu_and_grad_avx512(s, &silu, &dsilu);
                     __m512 w = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(silu, vnorm));
-                    __m512 dw = _mm512_load_ps(dw_row + 16);
+                    __m512 dw = _mm512_maskz_load_ps(jm, dw_row + 16);
                     __m512 ds_raw = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(_mm512_mul_ps(dw, vnorm), dsilu));
                     _mm512_store_ps(w_row + 16, w);
                     _mm512_store_ps(ds_row + 16, _mm512_mul_ps(ds_raw, vscale));
@@ -1600,13 +1611,13 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
             const float *brow = bias_bh + qi * max_S + k0;
             {
                 __mmask16 jm = hstu_mask16(j_valid);
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
+                __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, sw_row), vscale);
                 s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(jm, brow));
                 _mm512_store_ps(sw_row, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
             }
             if (j_valid > 16) {
                 __mmask16 jm = hstu_mask16(j_valid - 16);
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
+                __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, sw_row + 16), vscale);
                 s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(jm, brow + 16));
                 _mm512_store_ps(sw_row + 16, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
             } else {
@@ -1715,12 +1726,12 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                         continue;
                     }
                     __mmask16 jm = hstu_mask16(cnt);
-                    __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row + 16 * c), vscale);
+                    __m512 s = _mm512_mul_ps(_mm512_maskz_load_ps(jm, s_row + 16 * c), vscale);
                     s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(jm, brow + 16 * c));
                     __m512 silu, dsilu;
                     hstu_silu_and_grad_avx512(s, &silu, &dsilu);
                     __m512 w = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(silu, vnorm));
-                    __m512 dw = _mm512_load_ps(dw_row + 16 * c);
+                    __m512 dw = _mm512_maskz_load_ps(jm, dw_row + 16 * c);
                     __m512 ds_raw = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(_mm512_mul_ps(dw, vnorm), dsilu));
                     _mm512_store_ps(w_row + 16 * c, w);
                     _mm512_store_ps(ds_row + 16 * c, _mm512_mul_ps(ds_raw, vscale));

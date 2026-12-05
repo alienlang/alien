@@ -1,0 +1,441 @@
+;;; tests/ml/m11_bug_swarm_neon2_r42_test.aln -- Adversarial regression suite for BugSwarm Round 42
+;;;
+;;; Verifies zero FE_INVALID / FE_OVERFLOW / FE_DIVBYZERO traps across GCC and Clang
+;;; -O3 -march=native trapping daemons (plus exact bit/value results and live trap control):
+;;;   R42-1: ReLU / ReLU-bwd across EW_UNARY (f32/f64/f16/bf16), CPU_FUSED (f32 + wide f64),
+;;;          EW_CHAIN, GEMM_EPI relu and GEMM_EPI relu_bwd (body + tail, qNaN + sNaN)
+;;;   R42-2: EW_UNARY f64/f16/bf16 exp/tanh/sigmoid/silu/gelu/relu (including exp(100/710/1e308)),
+;;;          EW_BINARY max/min/eq/ne/lt/le/gt/ge (qNaN/sNaN/-0.0), REDUCE_AXIS max (n=35 qNaN/sNaN)
+;;;   R42-3: HSTU_ATTN_FWD and HSTU_ATTN_BWD causal D=17 (dense + Toeplitz) with poisoned future
+;;;          tokens (NaN/+Inf): zero traps in hstu_silu_*_avx512, masked loads, and tail fmadd
+;;;   R42-4: CPU_GELU_TANH_FWD (+-1e13/+-FLT_MAX/+-Inf/NaN), CPU_SWIGLU_{FWD,BWD_GATE,BWD_UP}
+;;;          (+-Inf/+-100/NaN), CPU_SOFTMAX_FWD and CPU_CE_FWD (qNaN)
+;;;   R42-5: LAYERNORM_FWD on D=20 with finite +-1e20f (mu0==0), +FLT_MAX, and qNaN
+;;;
+;;; Run:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_bug_swarm_neon2_r42_test.aln --run main
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.ml.num :as num)
+(import exp.ml.runtime :as rt)
+(import exp.ml.plan_opt_rt :as popt)
+
+;; Unwraps an (ok . v) result or raises a descriptive failure.
+(def- assert-ok ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok)
+    (cdr res)
+    (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- assert-true ((label str) (cond-v bool)) -> bool
+  (if cond-v
+    t
+    (error (cat "FAIL [" label "]"))))
+
+;; Frees every handle in hs, verifying each succeeds.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "rt-free" (rt/rt-free sess (car hs)))))
+      (free-all! sess (cdr hs)))))
+
+;; Appends the 4 little-endian bytes of each u32 in bits to reversed byte accumulator acc.
+(def- collect-u32-le ((bits (list i64)) (acc (list i64))) -> (list i64)
+  (if (null bits)
+    (reverse acc)
+    (let ((u (car bits)))
+      (collect-u32-le (cdr bits)
+                      (cons (fxand (fxshr u 24) 255)
+                            (cons (fxand (fxshr u 16) 255)
+                                  (cons (fxand (fxshr u 8) 255)
+                                        (cons (fxand u 255) acc))))))))
+
+;; Encodes a list of u32 bit patterns as little-endian raw f32 u8-vec bytes.
+(def- pack-u32-le ((bits (list i64))) -> u8-vec
+  (u8-vec-from-list (collect-u32-le bits nil)))
+
+;; Decodes the 32-bit little-endian integer at f32 lane idx inside raw bytes.
+(def- read-u32-le ((raw str) (idx i64)) -> i64
+  (let ((off (fx* idx 4)))
+    (fxor (byte raw off)
+          (fxor (fxshl (byte raw (fx+ off 1)) 8)
+                (fxor (fxshl (byte raw (fx+ off 2)) 16)
+                      (fxshl (byte raw (fx+ off 3)) 24))))))
+
+;; Uploads raw f32 bit patterns without touching the host FPU (preserves sNaN payloads).
+(def- up-f32-bits! ((sess rt/RtSession) (bits (list i64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload raw f32" (rt/rt-upload-bytes sess "f32" (length bits) (pack-u32-le bits))))
+
+;; Builds a list of n copies of v.
+(def- repeat-list ((v any) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0)
+    acc
+    (repeat-list v (fx- n 1) (cons v acc))))
+
+;; Returns compiler flags matching rt-build-daemon (-O3 -march=native -Werror).
+(def- trap-cflags () -> (list str)
+  (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; Returns the C wrapper that arms FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO before daemon startup.
+(def- trap-wrapper-src () -> str
+  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
+       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
+       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
+       "    return rt_daemon_main(argc, argv);\n}\n"))
+
+;; Filters a directory listing down to .c and .h source files.
+(def- c-h-names ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) acc)
+        ((or (s/ends-with (car names) ".c") (s/ends-with (car names) ".h"))
+         (c-h-names (cdr names) (cons (car names) acc)))
+        (t (c-h-names (cdr names) acc))))
+
+;; Computes "name:sha256" digest lines for sorted source files in dir.
+(def- file-digests ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    (reverse acc)
+    (file-digests dir (cdr names)
+                  (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names)))))) acc))))
+
+;; Finds the first "flags" line in /proc/cpuinfo so native builds stay host-keyed.
+(def- cpu-flags-line ((lines (list str))) -> str
+  (cond ((null lines) "")
+        ((s/starts-with (car lines) "flags") (car lines))
+        (t (cpu-flags-line (cdr lines)))))
+
+;; Computes the content-addressed build key for a trapping daemon (shared with m10_fused_cpu_perf_test).
+(def- trap-build-key ((ml-dir str) (cc str)) -> str (!fs-ro !exec)
+  (let* ((ver (at (sh/exec-cmd (list cc "--version") "") 1))
+         (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
+         (head (string-join (cons cc (append (trap-cflags) (list ver cpu (trap-wrapper-src)))) "\n")))
+    (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n")))))
+
+;; Builds or reuses the content-keyed FP-trapping runtime daemon for compiler cc.
+(def- trap-daemon! ((cc str) (tag str) (tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((ml-dir (sh/abs-path "ext/ml"))
+         (bdir (sh/path-join ml-dir "build"))
+         (key (trap-build-key ml-dir cc))
+         (out (sh/path-join bdir (cat "alien-ml-rt-fptrap-" tag)))
+         (side (cat out ".sha256")))
+    (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
+      out
+      (let* ((_mk (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir)))
+             (src (sh/path-join tmpdir (cat "r42_fptrap_" tag ".c")))
+             (_w (write-file src (trap-wrapper-src)))
+             (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
+             (rc (sh/exec-cmd (append (cons cc (trap-cflags)) (list "-I" ml-dir src "-o" tmp "-pthread" "-ldl" "-lm")) "")))
+        (assert-true (cat "trapping daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
+        (sys-rename tmp out)
+        (write-file side (cat key "\n"))
+        out))))
+
+;; Executes one batch command and returns its output handle.
+(def- batch1! ((sess rt/RtSession) (label str) (cmd str)) -> i64 (!io !fs !net !try)
+  (car (assert-ok label (rt/rt-batch-run sess nil (list 0) (list cmd)))))
+
+;; Formats handle id as a batch reference ("h:<id>").
+(def- href ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; 19-lane raw f32 bit vector containing qNaN and sNaN in both the 16-lane AVX-512 body and tail.
+(def- edge-f32-bits-19 () -> (list i64)
+  (list
+    1065353216   ;; 1.0f
+    3212836864   ;; -1.0f
+    0            ;; +0.0f
+    2147483648   ;; -0.0f
+    2143289344   ;; +qNaN (0x7fc00000) in body
+    2139095041   ;; +sNaN (0x7f800001) in body
+    2139095040   ;; +Inf
+    4286578688   ;; -Inf
+    2139095039   ;; +FLT_MAX
+    4286578687   ;; -FLT_MAX
+    1            ;; +subnormal
+    2147483649   ;; -subnormal
+    1120403456   ;; 100.0f
+    3267887104   ;; -100.0f
+    1427587427   ;; +1e13f
+    3575071075   ;; -1e13f
+    2143293999   ;; +qNaN payload (0x7fc0122f) in tail
+    2139095042   ;; +sNaN payload (0x7f800002) in tail
+    1056964608)) ;; 0.5f
+
+;; Same 19-lane edge vector with qNaN in place of sNaN (for ops that widen f32->f64 or do float arithmetic).
+(def- edge-f32-qnan-bits-19 () -> (list i64)
+  (list
+    1065353216   ;; 1.0f
+    3212836864   ;; -1.0f
+    0            ;; +0.0f
+    2147483648   ;; -0.0f
+    2143289344   ;; +qNaN (0x7fc00000) in body
+    2143289345   ;; +qNaN (0x7fc00001) in body
+    2139095040   ;; +Inf
+    4286578688   ;; -Inf
+    2139095039   ;; +FLT_MAX
+    4286578687   ;; -FLT_MAX
+    1            ;; +subnormal
+    2147483649   ;; -subnormal
+    1120403456   ;; 100.0f
+    3267887104   ;; -100.0f
+    1427587427   ;; +1e13f
+    3575071075   ;; -1e13f
+    2143293999   ;; +qNaN payload (0x7fc0122f) in tail
+    2143289346   ;; +qNaN payload (0x7fc00002) in tail
+    1056964608)) ;; 0.5f
+
+;; Checks R42-1: ReLU and ReLU-bwd across EW_UNARY, CPU_FUSED (f32 + wide f64), EW_CHAIN, and GEMM_EPI.
+(def- test-r42-1-relu! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bits (edge-f32-bits-19))
+         (hx (up-f32-bits! ts bits))
+         (hxq (up-f32-bits! ts (edge-f32-qnan-bits-19)))
+         ;; EW_UNARY relu (f32)
+         (hu (assert-ok (cat tag " EW_UNARY relu f32") (rt/rt-ew-unary ts "relu" hx)))
+         (ub (assert-ok "dl relu f32" (rt/rt-download-bytes ts hu)))
+         ;; Verify exact bit preservation on key lanes (body + tail)
+         (_b0 (assert-true "relu(+1)==+1" (fx= (read-u32-le ub 0) 1065353216)))
+         (_b1 (assert-true "relu(-1)==+0" (fx= (read-u32-le ub 1) 0)))
+         (_b3 (assert-true "relu(-0)==+0" (fx= (read-u32-le ub 3) 0)))
+         (_b4 (assert-true "relu(body qNaN) preserves bits" (fx= (read-u32-le ub 4) 2143289344)))
+         (_b5 (assert-true "relu(body sNaN) preserves bits" (fx= (read-u32-le ub 5) 2139095041)))
+         (_b7 (assert-true "relu(-Inf)==+0" (fx= (read-u32-le ub 7) 0)))
+         (_b16 (assert-true "relu(tail qNaN) preserves bits" (fx= (read-u32-le ub 16) 2143293999)))
+         (_b17 (assert-true "relu(tail sNaN) preserves bits" (fx= (read-u32-le ub 17) 2139095042)))
+         ;; CPU_FUSED relu (f32) matches EW_UNARY bit-for-bit
+         (pf32 (assert-ok "plan CPU_FUSED relu f32"
+                          (rt/rt-plan-create ts 1 (list 0) (list "CPU_FUSED 1 19 input:0:1 relu:0:1"))))
+         (hcf (car (assert-ok (cat tag " CPU_FUSED relu f32") (rt/rt-plan-run ts pf32 (list hx) nil))))
+         (cfb (assert-ok "dl cf relu f32" (rt/rt-download-bytes ts hcf)))
+         (_eq1 (assert-true "CPU_FUSED relu f32 == EW_UNARY bitwise" (equal ub cfb)))
+         ;; CPU_FUSED relu wide f64 (uses qNaN input since f32->f64 widen signals on sNaN per IEEE-754)
+         (pf64 (assert-ok "plan CPU_FUSED relu f64"
+                          (rt/rt-plan-create ts 1 (list 0) (list "CPU_FUSED 1 19 input:0:1 widen:0:1 relu:1:1 narrow:2:1"))))
+         (hcf64 (car (assert-ok (cat tag " CPU_FUSED relu f64") (rt/rt-plan-run ts pf64 (list hxq) nil))))
+         ;; EW_CHAIN relu matches EW_UNARY bit-for-bit
+         (hch (assert-ok (cat tag " EW_CHAIN relu") (popt/rt-ew-chain! ts hx (list "relu"))))
+         (chb (assert-ok "dl chain relu" (rt/rt-download-bytes ts hch)))
+         (_eq2 (assert-true "EW_CHAIN relu == EW_UNARY bitwise" (equal ub chb)))
+         ;; GEMM_EPI relu and relu_bwd (1 x 19 x 1 with zeros A, B and edge res in body + tail)
+         (ha (assert-ok "up a" (rt/rt-upload-f32 ts (f32-vec-from-list (list 0.0)))))
+         (hb (assert-ok "up b" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 0.0 19 nil)))))
+         (hge (assert-ok (cat tag " GEMM_EPI relu") (popt/rt-gemm-epi! ts 'relu ha hb 0 hxq 1 19 1 nil nil)))
+         (huq (assert-ok "EW_UNARY relu qNaN" (rt/rt-ew-unary ts "relu" hxq)))
+         (ubq (assert-ok "dl relu qNaN" (rt/rt-download-bytes ts huq)))
+         (geb (assert-ok "dl gemm_epi relu" (rt/rt-download-bytes ts hge)))
+         (_eq3 (assert-true "GEMM_EPI relu == EW_UNARY bitwise" (equal ubq geb)))
+         (ha1 (assert-ok "up a1" (rt/rt-upload-f32 ts (f32-vec-from-list (list 1.0)))))
+         (hb1 (assert-ok "up b1" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 2.0 19 nil)))))
+         (hgb (assert-ok (cat tag " GEMM_EPI relu_bwd") (popt/rt-gemm-epi! ts 'relu_bwd ha1 hb1 0 hx 1 19 1 nil nil)))
+         (gbb (assert-ok "dl gemm_epi relu_bwd" (rt/rt-download-bytes ts hgb)))
+         ;; For relu_bwd: z<=0 -> 0.0f; z>0 or NaN -> keep grad (2.0f = 0x40000000 = 1073741824)
+         (_gb0 (assert-true "relu_bwd(+1) keeps grad" (fx= (read-u32-le gbb 0) 1073741824)))
+         (_gb1 (assert-true "relu_bwd(-1) zeroes grad" (fx= (read-u32-le gbb 1) 0)))
+         (_gb2 (assert-true "relu_bwd(+0) zeroes grad" (fx= (read-u32-le gbb 2) 0)))
+         (_gb3 (assert-true "relu_bwd(-0) zeroes grad" (fx= (read-u32-le gbb 3) 0)))
+         (_gb4 (assert-true "relu_bwd(body qNaN) keeps grad" (fx= (read-u32-le gbb 4) 1073741824)))
+         (_gb5 (assert-true "relu_bwd(body sNaN) keeps grad" (fx= (read-u32-le gbb 5) 1073741824)))
+         (_gb16 (assert-true "relu_bwd(tail qNaN) keeps grad" (fx= (read-u32-le gbb 16) 1073741824)))
+         (_gb17 (assert-true "relu_bwd(tail sNaN) keeps grad" (fx= (read-u32-le gbb 17) 1073741824)))
+         (_pf1 (assert-ok "free pf32" (rt/rt-plan-free ts pf32)))
+         (_pf2 (assert-ok "free pf64" (rt/rt-plan-free ts pf64))))
+    (free-all! ts (list hx hxq hu huq hcf hcf64 hch ha hb hge ha1 hb1 hgb))))
+
+;; Runs a list of unary ops on handle h and verifies none trap.
+(def- run-unary-list! ((ts rt/RtSession) (tag str) (h i64) (ops (list str))) -> bool (!io !net !try)
+  (if (null ops)
+    t
+    (let* ((ho (assert-ok (cat tag " " (car ops)) (rt/rt-ew-unary ts (car ops) h)))
+           (_f (assert-ok "free" (rt/rt-free ts ho))))
+      (run-unary-list! ts tag h (cdr ops)))))
+
+;; Runs a list of binary ops on (ha, hb) and verifies none trap.
+(def- run-binary-list! ((ts rt/RtSession) (tag str) (ha i64) (hb i64) (ops (list str))) -> bool (!io !net !try)
+  (if (null ops)
+    t
+    (let* ((ho (assert-ok (cat tag " " (car ops)) (rt/rt-ew-binary ts (car ops) ha hb)))
+           (_f (assert-ok "free" (rt/rt-free ts ho))))
+      (run-binary-list! ts tag ha hb (cdr ops)))))
+
+;; Checks R42-2: EW_UNARY on f64/f16/bf16, EW_BINARY max/min/cmp, and REDUCE_AXIS max (n=35).
+(def- test-r42-2-unary-binary-reduce! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((uops (list "exp" "tanh" "sigmoid" "silu" "gelu" "relu" "neg" "abs"))
+         (bops (list "max" "min" "eq" "ne" "lt" "le" "gt" "ge"))
+         (dvals (list 1.0 -1.0 0.0 -0.0 (num/f64-nan) (num/f64-inf) (num/f64-ninf) 1.0e308 -1.0e308 710.0 100.0 -100.0))
+         (h64 (assert-ok "up f64" (rt/rt-upload-f64 ts (f64-vec-from-list dvals))))
+         (h16 (assert-ok "up f16" (rt/rt-upload-f16 ts (list 1.0 -1.0 0.0 -0.0 (num/f64-nan) (num/f64-inf) (num/f64-ninf) 100.0 710.0 65504.0))))
+         (hbf (assert-ok "up bf16" (rt/rt-upload-bf16 ts (list 1.0 -1.0 0.0 -0.0 (num/f64-nan) (num/f64-inf) (num/f64-ninf) 100.0 710.0 1.0e38))))
+         (_u64 (run-unary-list! ts (cat tag " f64") h64 uops))
+         (_u16 (run-unary-list! ts (cat tag " f16") h16 uops))
+         (_ubf (run-unary-list! ts (cat tag " bf16") hbf uops))
+         ;; Verify exp(1e308) on f64 == +Inf and exp(100.0) on f16/bf16 == +Inf
+         (he64 (assert-ok "exp f64" (rt/rt-ew-unary ts "exp" h64)))
+         (e64v (assert-ok "dl exp f64" (rt/rt-download-f64 ts he64)))
+         (_chk64 (assert-true "f64 exp(1e308)==+Inf" (and (num/f64-inf-p (at e64v 7)) (f64> (at e64v 7) 0.0))))
+         (he16 (assert-ok "exp f16" (rt/rt-ew-unary ts "exp" h16)))
+         (e16v (assert-ok "dl exp f16" (rt/rt-download-f16 ts he16)))
+         (_chk16 (assert-true "f16 exp(100)==+Inf" (and (num/f64-inf-p (at e16v 7)) (f64> (at e16v 7) 0.0))))
+         ;; EW_BINARY max/min/cmp with qNaN, sNaN, and +-0.0
+         (hfa (up-f32-bits! ts (edge-f32-bits-19)))
+         (hfb (assert-ok "up f32 b" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 0.0 19 nil)))))
+         (_bf32 (run-binary-list! ts (cat tag " bin f32") hfa hfb bops))
+         (_bf64 (run-binary-list! ts (cat tag " bin f64") h64 h64 bops))
+         (_bf16 (run-binary-list! ts (cat tag " bin f16") h16 h16 bops))
+         (_bbf (run-binary-list! ts (cat tag " bin bf16") hbf hbf bops))
+         ;; Verify -0.0 == +0.0, max(-0.0, +0.0) == +0.0, min(-0.0, +0.0) == -0.0
+         (hz-neg (up-f32-bits! ts (list 2147483648)))
+         (hz-pos (up-f32-bits! ts (list 0)))
+         (hmax0 (assert-ok "max(-0,+0)" (rt/rt-ew-binary ts "max" hz-neg hz-pos)))
+         (hmin0 (assert-ok "min(-0,+0)" (rt/rt-ew-binary ts "min" hz-neg hz-pos)))
+         (heq0 (assert-ok "eq(-0,+0)" (rt/rt-ew-binary ts "eq" hz-neg hz-pos)))
+         (_cm0 (assert-true "max(-0,+0)==+0 bits" (fx= (read-u32-le (assert-ok "dl max0" (rt/rt-download-bytes ts hmax0)) 0) 0)))
+         (_cn0 (assert-true "min(-0,+0)==-0 bits" (fx= (read-u32-le (assert-ok "dl min0" (rt/rt-download-bytes ts hmin0)) 0) 2147483648)))
+         (_ce0 (assert-true "eq(-0,+0)==1" (fx= (byte (assert-ok "dl eq0" (rt/rt-download-bytes ts heq0)) 0) 1)))
+         ;; REDUCE_AXIS max on n=35 (>= 32 AVX-512 fast path) with qNaN and sNaN
+         (r35-bits (append (edge-f32-bits-19) (repeat-list 1065353216 16 nil)))
+         (hr35 (up-f32-bits! ts r35-bits))
+         (hrmax (assert-ok (cat tag " REDUCE_AXIS max n=35") (rt/rt-reduce-axis ts "max" hr35 1 35 1)))
+         (rmv (assert-ok "dl reduce max" (rt/rt-download-f32 ts hrmax)))
+         (_crm (assert-true "REDUCE_AXIS max(qNaN/sNaN) is NaN" (num/f64-nan-p (at rmv 0)))))
+    (free-all! ts (list h64 h16 hbf he64 he16 hfa hfb hz-neg hz-pos hmax0 hmin0 heq0 hr35 hrmax))))
+
+;; Verifies every f32 in v[i..end) is finite.
+(def- assert-f32-finite! ((label str) (v f32-vec) (i i64) (end i64)) -> bool
+  (cond ((fx>= i end) t)
+        ((num/f64-finite-p (at v i)) (assert-f32-finite! label v (fx+ i 1) end))
+        (t (error (cat "FAIL [" label "]: non-finite at " (str i))))))
+
+;; Checks R42-3: HSTU causal fwd+bwd at D=17 (non-multiple of 16) with poisoned future tokens (NaN/+Inf).
+(def- test-r42-3-hstu! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((s-len 35)
+         (d-dim 17)
+         (n-el (fx* s-len d-dim))
+         ;; Token 10: K=NaN, V=+Inf; Token 11: K=+Inf, V=NaN. Tokens 0..9 cannot attend to them causally.
+         (q-vals (repeat-list 0.1 n-el nil))
+         (hq (assert-ok "up hstu q" (rt/rt-upload-f32 ts (f32-vec-from-list q-vals))))
+         (k-mix (append (repeat-list 0.1 (fx* 10 d-dim) nil)
+                        (append (repeat-list (num/f64-nan) d-dim nil)
+                                (append (repeat-list (num/f64-inf) d-dim nil)
+                                        (repeat-list 0.1 (fx* (fx- s-len 12) d-dim) nil)))))
+         (v-mix (append (repeat-list 0.1 (fx* 10 d-dim) nil)
+                        (append (repeat-list (num/f64-inf) d-dim nil)
+                                (append (repeat-list (num/f64-nan) d-dim nil)
+                                        (repeat-list 0.1 (fx* (fx- s-len 12) d-dim) nil)))))
+         (hk (assert-ok "up hstu k" (rt/rt-upload-f32 ts (f32-vec-from-list k-mix))))
+         (hv (assert-ok "up hstu v" (rt/rt-upload-f32 ts (f32-vec-from-list v-mix))))
+         (hdo (assert-ok "up hstu do" (rt/rt-upload-f32 ts (f32-vec-from-list q-vals))))
+         (ho (assert-ok "up hstu offs" (rt/rt-upload-i64 ts (i64-vec-from-list (list 0 s-len)))))
+         ;; Dense bias [1, 1, 35, 35]
+         (hbd (assert-ok "up dense bias" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 0.02 (fx* s-len s-len) nil)))))
+         ;; Toeplitz bias [1, 2*35-1]
+         (hbt (assert-ok "up toep bias" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 0.02 (fx- (fx* 2 s-len) 1) nil)))))
+         ;; Dense causal fwd + bwd
+         (hof-d (assert-ok (cat tag " HSTU dense causal fwd")
+                           (rt/rt-hstu-attn-fwd ts hq hk hv ho hbd 1 s-len 1 d-dim s-len -2 0.25 0 t)))
+         (hob-d (assert-ok (cat tag " HSTU dense causal bwd")
+                           (rt/rt-hstu-attn-bwd ts hdo hq hk hv ho hbd 1 s-len 1 d-dim s-len -2 0.25 0 t)))
+         (od-v (assert-ok "dl hstu dense fwd" (rt/rt-download-f32 ts hof-d)))
+         (bd-v (assert-ok "dl hstu dense bwd" (rt/rt-download-f32 ts hob-d)))
+         (_fd1 (assert-f32-finite! "hstu dense O[0..9]" od-v 0 (fx* 10 d-dim)))
+         (_fd2 (assert-f32-finite! "hstu dense dQ[0..9]" bd-v 0 (fx* 10 d-dim)))
+         ;; Toeplitz causal fwd + bwd
+         (hof-t (assert-ok (cat tag " HSTU toep causal fwd")
+                           (rt/rt-hstu-attn-fwd ts hq hk hv ho hbt 1 s-len 1 d-dim s-len 1 0.25 0 t)))
+         (hob-t (assert-ok (cat tag " HSTU toep causal bwd")
+                           (rt/rt-hstu-attn-bwd ts hdo hq hk hv ho hbt 1 s-len 1 d-dim s-len 1 0.25 0 t)))
+         (ot-v (assert-ok "dl hstu toep fwd" (rt/rt-download-f32 ts hof-t)))
+         (bt-v (assert-ok "dl hstu toep bwd" (rt/rt-download-f32 ts hob-t)))
+         (_ft1 (assert-f32-finite! "hstu toep O[0..9]" ot-v 0 (fx* 10 d-dim)))
+         (_ft2 (assert-f32-finite! "hstu toep dQ[0..9]" bt-v 0 (fx* 10 d-dim))))
+    (free-all! ts (list hq hk hv hdo ho hbd hbt hof-d hob-d hof-t hob-t))))
+
+;; Checks R42-4: CPU_GELU_TANH_FWD, CPU_SWIGLU_{FWD,BWD_GATE,BWD_UP}, CPU_SOFTMAX_FWD, CPU_CE_FWD.
+(def- test-r42-4-fused-verbs! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (up-f32-bits! ts (edge-f32-bits-19)))
+         (h1 (assert-ok "up ones" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 1.0 19 nil)))))
+         (hgt (batch1! ts (cat tag " CPU_GELU_TANH_FWD f32") (cat "CPU_GELU_TANH_FWD " (href hx))))
+         (gtv (assert-ok "dl gelu_tanh f32" (rt/rt-download-f32 ts hgt)))
+         (_g1 (assert-true "gelu_tanh(+Inf)==+Inf" (and (num/f64-inf-p (at gtv 6)) (f64> (at gtv 6) 0.0))))
+         (_g2 (assert-true "gelu_tanh(-Inf)==NaN" (num/f64-nan-p (at gtv 7))))
+         (_g3 (assert-true "gelu_tanh(+1e13)==+1e13" (f64= (at gtv 14) (at (assert-ok "dl x" (rt/rt-download-f32 ts hx)) 14))))
+         (_g4 (assert-true "gelu_tanh(-1e13)==0" (f64= (at gtv 15) 0.0)))
+         ;; SwiGLU fwd / bwd_gate / bwd_up (f32)
+         (hs0 (batch1! ts (cat tag " CPU_SWIGLU_FWD f32") (cat "CPU_SWIGLU_FWD " (href hx) " " (href h1))))
+         (hs1 (batch1! ts (cat tag " CPU_SWIGLU_BWD_GATE f32") (cat "CPU_SWIGLU_BWD_GATE " (href h1) " " (href hx) " " (href h1))))
+         (hs2 (batch1! ts (cat tag " CPU_SWIGLU_BWD_UP f32") (cat "CPU_SWIGLU_BWD_UP " (href h1) " " (href hx))))
+         ;; f64 GELU_TANH and SwiGLU
+         (hd (assert-ok "up f64 verbs"
+                        (rt/rt-upload-f64 ts (f64-vec-from-list
+                                               (list 1.0 -1.0 (num/f64-nan) (num/f64-inf) (num/f64-ninf) 1.0e150 -1.0e150)))))
+         (hd1 (assert-ok "up f64 ones" (rt/rt-upload-f64 ts (f64-vec-from-list (repeat-list 1.0 7 nil)))))
+         (hgt64 (batch1! ts (cat tag " CPU_GELU_TANH_FWD f64") (cat "CPU_GELU_TANH_FWD " (href hd))))
+         (hsw64 (batch1! ts (cat tag " CPU_SWIGLU_BWD_GATE f64") (cat "CPU_SWIGLU_BWD_GATE " (href hd1) " " (href hd) " " (href hd1))))
+         ;; Softmax and Cross-Entropy with qNaN in 19-col row
+         (hxq (up-f32-bits! ts (edge-f32-qnan-bits-19)))
+         (hsm (batch1! ts (cat tag " CPU_SOFTMAX_FWD qNaN") (cat "CPU_SOFTMAX_FWD " (href hxq) " 1 19")))
+         (htgt (assert-ok "up ce tgt" (rt/rt-upload-i64 ts (i64-vec-from-list (list 0)))))
+         (hce (batch1! ts (cat tag " CPU_CE_FWD qNaN") (cat "CPU_CE_FWD " (href hxq) " " (href htgt) " 1 19 -100"))))
+    (free-all! ts (list hx hxq h1 hgt hs0 hs1 hs2 hd hd1 hgt64 hsw64 hsm htgt hce))))
+
+;; Builds alternating +v, -v list of length n (exact zero mean for even n).
+(def- alt-list ((i i64) (n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (alt-list (fx+ i 1) n v (cons (if (fx= (fxand i 1) 0) v (f64- 0.0 v)) acc))))
+
+;; Checks R42-5: LAYERNORM_FWD on D=20 with finite +-1e20f (mu0==0), +FLT_MAX, and qNaN.
+(def- test-r42-5-layernorm! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hw (assert-ok "up ln w" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 1.0 20 nil)))))
+         ;; Even D=20 alternating +-1e20f: mu0==0 passes pass-1 mean check; pass-2 d^2 previously trapped FE_OVERFLOW.
+         (hx1 (assert-ok "up ln +-1e20" (rt/rt-upload-f32 ts (f32-vec-from-list (alt-list 0 20 1.0e20 nil)))))
+         (hy1 (assert-ok (cat tag " LAYERNORM_FWD +-1e20") (popt/rt-layernorm-fwd! ts hx1 hw 0 1 20 1.0e-5)))
+         (yv1 (assert-ok "dl ln +-1e20" (rt/rt-download-f32 ts hy1)))
+         (_c0 (assert-true "ln(+1e20) ~= +1.0" (f64< (num/f64-abs (f64- (at yv1 0) 1.0)) 1.0e-5)))
+         (_c1 (assert-true "ln(-1e20) ~= -1.0" (f64< (num/f64-abs (f64+ (at yv1 1) 1.0)) 1.0e-5)))
+         ;; Huge finite row +FLT_MAX (would overflow pass-1 sum without bit guard)
+         (hx2 (assert-ok "up ln flt_max" (rt/rt-upload-f32 ts (f32-vec-from-list (repeat-list 3.4e38 20 nil)))))
+         (hy2 (assert-ok (cat tag " LAYERNORM_FWD flt_max") (popt/rt-layernorm-fwd! ts hx2 hw 0 1 20 1.0e-5)))
+         (yv2 (assert-ok "dl ln flt_max" (rt/rt-download-f32 ts hy2)))
+         (_c2 (assert-true "ln(const flt_max) == 0.0" (f64= (at yv2 0) 0.0)))
+         ;; Row containing qNaN
+         (hx3 (assert-ok "up ln qNaN" (rt/rt-upload-f32 ts (f32-vec-from-list (cons (num/f64-nan) (repeat-list 1.0 19 nil))))))
+         (hy3 (assert-ok (cat tag " LAYERNORM_FWD qNaN") (popt/rt-layernorm-fwd! ts hx3 hw 0 1 20 1.0e-5)))
+         (yv3 (assert-ok "dl ln qNaN" (rt/rt-download-f32 ts hy3)))
+         (_c3 (assert-true "ln(qNaN) is NaN" (num/f64-nan-p (at yv3 0)))))
+    (free-all! ts (list hw hx1 hy1 hx2 hy2 hx3 hy3))))
+
+;; Runs all R42-1..R42-5 gates on a trapping daemon built with compiler cc, then proves traps are live.
+(def- run-trapping-suite! ((tmpdir str) (cc str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((ts (assert-ok (cat "start " tag " trapping daemon") (rt/rt-start (trap-daemon! cc tag tmpdir) "cpu"))))
+    (test-r42-1-relu! ts tag)
+    (test-r42-2-unary-binary-reduce! ts tag)
+    (test-r42-3-hstu! ts tag)
+    (test-r42-4-fused-verbs! ts tag)
+    (test-r42-5-layernorm! ts tag)
+    ;; Verify zero leaked handles/blobs before triggering the live-trap control.
+    (let ((info (assert-ok "rt-info" (rt/rt-info ts))))
+      (assert-true (cat tag " zero active_handles") (equal (get-or info "active_handles" "?") "0"))
+      (assert-true (cat tag " zero active_blobs") (equal (get-or info "active_blobs" "?") "0")))
+    ;; Live-trap control: sqrt(-1.0) MUST kill the trapping daemon with SIGFPE.
+    (let* ((h (assert-ok "up -1" (rt/rt-upload-f32 ts (f32-vec-from-list (list -1.0)))))
+           (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
+           (_st (xa-try (lambda () (rt/rt-stop ts)))))
+      (assert-true (cat "control: sqrt(-1) kills " tag " trapping daemon")
+                   (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))))
+    (print (cat "[PASS] R42 (" tag "): R42-1..R42-5 zero FP traps (relu/relu_bwd, f64/f16/bf16 unary, binary max/min/cmp, reduce max, HSTU causal D=17, fused verbs, LayerNorm +-1e20f) + live-trap control"))
+    t))
+
+;; Entry point running the R42 trapping regression suite under both GCC and Clang.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (assert-ok "mktemp" (let ((r (sh/mktemp-dir "alien-r42"))) (if (stringp r) (cons 'ok r) (cons 'err "mktemp-dir")))))
+         (gcc (sh/sys-which "gcc"))
+         (clang (sh/sys-which "clang"))
+         (ran (if (null gcc)
+                (progn (print "[SKIP] R42 GCC trapping daemon: gcc not found") 0)
+                (progn (run-trapping-suite! tmpdir gcc "gcc") 1)))
+         (ran2 (if (null clang)
+                 (progn (print "[SKIP] R42 Clang trapping daemon: clang not found") ran)
+                 (progn (run-trapping-suite! tmpdir clang "clang") (fx+ ran 1))))
+         (_rm (sh/rm-rf tmpdir)))
+    (assert-true "at least one compiler ran" (fx> ran2 0))
+    (print "M11_BUG_SWARM_NEON2_R42_ALL_PASSED")
+    0))

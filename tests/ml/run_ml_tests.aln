@@ -1388,10 +1388,14 @@
             (t20 (if (or all-p (equal section "m11"))
                    (run-modes repo-dir alien "m11_bug_swarm_neon2_r35_test" "tests/ml/m11_bug_swarm_neon2_r35_test.aln"
                      nil "M11_BUG_SWARM_NEON2_R35_ALL_PASSED" (ml-modes) t19)
-                   t19)))
+                   t19))
+            (t21 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_bug_swarm_neon2_r42_test" "tests/ml/m11_bug_swarm_neon2_r42_test.aln"
+                     nil "M11_BUG_SWARM_NEON2_R42_ALL_PASSED" (ml-modes) t20)
+                   t20)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t20)
-         t20)))))
+         (run-cli repo-dir alien tmp-dir t21)
+         t21)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
