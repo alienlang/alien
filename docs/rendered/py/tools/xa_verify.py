@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1006 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 1005 fns, 0 structs | 35 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -9345,12 +9345,9 @@ def xan_s_enrich_nl(tids, all_tids, terms, lom, him, st, done):
         else:
             return xan_s_enrich_nl(tail(tids), all_tids, terms, lom, him, st, done)
 
-# Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
-# Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
-def xan_s_find_lin_defs(act, seen_map):
-    return xan_s_find_eq_pairs(act, {}, None)
-
-# Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n).
+# Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
+# so the constant need not be part of the key, but must be compared exactly before returning a pair.
+# local
 def xan_s_find_eq_pairs(act: list[Any], tbl: XanAnyUMap, eqs: list[Any]) -> list[Any]:
     if (act is None):
         return eqs
@@ -9358,12 +9355,11 @@ def xan_s_find_eq_pairs(act: list[Any], tbl: XanAnyUMap, eqs: list[Any]) -> list
         it = head(act)
         lin = tail(it)
         cs_key = xan_s_cs_key(tail(lin))
-        opp_key = cons((0 - head(lin)), xan_s_cs_opposite_key(cs_key))
-        hit = tbl.get(opp_key)
-        if (not (hit is None)):
+        hit = tbl.get(xan_s_cs_opposite_key(cs_key))
+        if ((not (hit is None)) and al_num_eq((head(lin) + head(tail(hit))), 0)):
             return xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
         else:
-            return xan_s_find_eq_pairs(tail(act), map_put(tbl, cons(head(lin), cs_key), it), eqs)
+            return xan_s_find_eq_pairs(tail(act), map_put(tbl, cs_key, it), eqs)
 
 # Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 def xan_s_build_poly_defs(eq_pairs, mul_tids, terms, pmap, dsteps_rev, rounds):
@@ -19514,6 +19510,10 @@ def xan_st_solver_keys() -> bool:
     wide = [cons(134217727, 1), cons(134217728, -1)]
     hyps = [xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)]
     first = xan_s_load_hyps(hyps, 0, {}, None)
+    large = 1152921504606846977
+    pos = cons(0, cons(large, mixed))
+    neg = cons(1, cons((0 - large), xan_lin_neg_coeffs(mixed, None)))
+    loose = cons(1, cons((-1 - large), tail(tail(neg))))
     return (
         (
             (
@@ -19527,44 +19527,52 @@ def xan_st_solver_keys() -> bool:
                                             (
                                                 (
                                                     (
-                                                        xan_st_direct_cg()
-                                                        if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                                        (
+                                                            (
+                                                                xan_st_direct_cg()
+                                                                if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                                                else None
+                                                            )
+                                                            if al_eq(head(first), 1)
+                                                            else None
+                                                        )
+                                                        if al_equal(xan_s_cs_key([cons(36028797018963968, 1)]), [cons(36028797018963968, 1)])
                                                         else None
                                                     )
-                                                    if al_eq(head(first), 1)
+                                                    if al_equal(xan_s_cs_key(wide), wide)
                                                     else None
                                                 )
-                                                if al_equal(xan_s_cs_key([cons(36028797018963968, 1)]), [cons(36028797018963968, 1)])
+                                                if numberp(xan_s_cs_key(edge))
                                                 else None
                                             )
-                                            if al_equal(xan_s_cs_key(wide), wide)
+                                            if (not al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))
                                             else None
                                         )
-                                        if numberp(xan_s_cs_key(edge))
+                                        if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key([cons(0, 1), cons(1, 1)]))
                                         else None
                                     )
-                                    if (not al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))
+                                    if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key([cons(0, 1), cons(1, -1)]))
                                     else None
                                 )
-                                if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key([cons(0, 1), cons(1, 1)]))
+                                if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(nonunit)), [cons(0, -1152921504606846976)])
                                 else None
                             )
-                            if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key([cons(0, 1), cons(1, -1)]))
+                            if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1)
                             else None
                         )
-                        if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(nonunit)), [cons(0, -1152921504606846976)])
+                        if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0)
                         else None
                     )
-                    if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1)
+                    if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(unit)), [cons(vmax, -1)])
                     else None
                 )
-                if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0)
+                if al_equal(xan_s_cs_key(unit), unit)
                 else None
             )
-            if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(unit)), [cons(vmax, -1)])
+            if (xan_s_find_eq_pairs([pos, loose], {}, None) is None)
             else None
         )
-        if al_equal(xan_s_cs_key(unit), unit)
+        if al_equal(xan_s_find_eq_pairs([pos, neg], {}, None), [cons(neg, pos)])
         else None
     )
 
