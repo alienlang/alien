@@ -328,10 +328,11 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Writes an executable wrapper launching the daemon with a fixed ALIEN_ML_THREADS.
-(def write-thread-wrapper! (dir rt-bin nt) (!fs !exec)
-  (let ((p (sh/path-join dir (cat "rt_threads_" (str nt) ".sh"))))
-    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " exec " rt-bin " \"$@\"\n"))
-    (sh/exec-cmd (list "chmod" "+x" p) "")
+;; Optional extra env assignment (e.g. a tiny d_bias scratch budget) goes in front of the exec.
+(def write-thread-wrapper! (dir rt-bin nt extra-env) (!fs !exec)
+  (let ((p (sh/path-join dir (cat "rt_threads_" (str nt) (if (equal extra-env "") "" "_x") ".sh"))))
+    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " " extra-env " exec " rt-bin " \"$@\"\n"))
+    (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
     p))
 
 ;; Runs the determinism workload on sess and returns the host lists of (fwd, bwd) for each bias mode.
@@ -366,9 +367,9 @@
 ;; Starts a daemon with nt threads, runs the workload (plus deterministic mode at nt=8), and compares to ref.
 (def thread-det-loop! (rt-bin tmpdir nts ref) (!io !fs !fs-ro !net !exec !try)
   (if (null nts)
-    t
+    ref
     (let* ((nt (car nts))
-           (wr (write-thread-wrapper! tmpdir rt-bin nt))
+           (wr (write-thread-wrapper! tmpdir rt-bin nt ""))
            (sess (assert-ok "rt-start threads" (rt/rt-start wr "cpu")))
            (tr (xa-try (lambda () (determinism-workload! sess))))
            (tr2 (if (fx= nt 8)
@@ -396,7 +397,15 @@
 ;; Verifies dense-bias fwd/bwd are bit-identical for ALIEN_ML_THREADS in {1, 3, 8, 32} and deterministic mode.
 (def test-thread-determinism! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
   (print "M11-3: bit-identical dense-bias fwd/bwd across ALIEN_ML_THREADS=1,3,8,32 + SET_DETERMINISTIC 1")
-  (thread-det-loop! rt-bin tmpdir '(1 3 8 32) nil))
+  (let* ((ref (thread-det-loop! rt-bin tmpdir '(1 3 8 32) nil))
+         (wr (write-thread-wrapper! tmpdir rt-bin 8 "ALIEN_ML_HSTU_SCRATCH_FLOATS=5000"))
+         (sess (assert-ok "rt-start small-scratch" (rt/rt-start wr "cpu")))
+         (tr (xa-try (lambda () (determinism-workload! sess))))
+         (_s (rt/rt-stop sess))
+         (got (if (eq (at tr 0) 'ok) (at tr 1) (error (cat "small-scratch workload failed: " (format-sexp (at tr 1)))))))
+    (assert-bits "multi-wave d_bias scratch (budget 5000 floats) vs default" got ref)
+    (print "  [OK] threads=8 with ALIEN_ML_HSTU_SCRATCH_FLOATS=5000 (many reduction waves) bit-identical")
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; T4: hstu-layer-fwd fused fast path vs composed path (outputs + every grad incl. d_bias)
