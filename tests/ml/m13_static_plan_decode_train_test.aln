@@ -177,7 +177,42 @@
     (check "rejected capture must not leak slots" (equal live0 (active! sess)))
     (check "rejected capture changed layer-0 K bytes" (equal k0 (ok! "read K bytes" (rt/rt-download-bytes sess k))))
     (check "rejected capture changed layer-0 V bytes" (equal v0 (ok! "read V bytes" (rt/rt-download-bytes sess v))))
+    (let ((direct (rt/rt-plan-create sess 0 (list 1)
+                    (list "FILL f32 1 0.0" (cat "EW_BINARY add r:0 h:" (str bad-h) ":f32:1")))))
+      (check "typed reference error reports actual op index"
+             (and (eq (car direct) 'err) (fx>= (string-find (str (cdr direct)) " 1 BAD_SHAPE " 0) 0))))
     (free! sess bad-h)))
+
+;; Takes byte snapshots of every head in every pool, including already-populated rows.
+(def- pool-bytes! ((sess rt/RtSession) (hs (list i64))) -> (list str) (!io !fs-ro !net !try)
+  (if (null hs) nil
+    (cons (ok! "snapshot KV pool" (rt/rt-download-bytes sess (car hs))) (pool-bytes! sess (cdr hs)))))
+
+;; Forces a finite projection to overflow after layer 0, or after both layers have appended KV.
+(def- overflow-decode! ((sess rt/RtSession) (w mdl/ModelWeights) (ks (list i64)) (vs (list i64)) (layer i64))
+  -> any (!io !fs !fs-ro !net !try)
+  (let* ((prefix (cat "model.layers." (str layer) ".self_attn."))
+         (okey (cat prefix "o_proj.weight"))
+         (vkey (cat prefix "v_proj.bias"))
+         (oh (ok! "upload finite huge O projection" (rt/rt-upload-f32 sess (f32-vec-make 16384 3.0e38))))
+         (vh (ok! "upload positive V bias" (rt/rt-upload-f32 sess (f32-vec-make 64 8.0))))
+         (fp (put (put (mdl/modelweights-fp-handles w) okey oh) vkey vh))
+         (qw (del (mdl/modelweights-q-weights w) okey))
+         (over (mdl/make-modelweights 'llama (mdl/modelweights-cfg w) 'q8_vnni fp qw nil (map)))
+         (plan (ok! "capture overflow fixture" (sp/capture-decode-plan! sess over 12 3 4)))
+         (meta (ok! "upload overflow metadata" (rt/rt-upload-i32 sess (i32-vec-from-list (list 17 1 3 1 3 1 4)))))
+         (hs (append ks vs))
+         (original (pool-bytes! sess hs))
+         (live (active! sess))
+         (r (sp/run-decode-plan! plan meta ks vs)))
+    (check (cat "expected NON_FINITE after append at layer " (str layer) ": " (str (cdr r)))
+           (and (eq (car r) 'err) (fx>= (string-find (str (cdr r)) " NON_FINITE " 0) 0)))
+    (ok! "daemon healthy after rolled-back PLAN_RUN" (rt/rt-ping sess))
+    (check "rollback preserves every K/V byte" (equal original (pool-bytes! sess hs)))
+    (check "rollback released temporary handles" (equal live (active! sess)))
+    (ok! "free overflow plan" (sp/free-decode-plan! plan))
+    (check "overflow plan ID still live" (eq (car (rt/rt-plan-info sess (sp/decodeplan-id plan))) 'err))
+    (free-pools! sess (list meta oh vh))))
 
 ;; Validates failed captures, bad runtime handles and metadata, and no leaks on successful teardown.
 (def- check-decode! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (params (map str ten/Tensor)) (mode sym) (perf bool))
@@ -213,6 +248,9 @@
     (free! sess meta)
     (check "freed metadata is rejected" (eq (car (sp/run-decode-plan! plan meta ks vs)) 'err))
     (decode-parity! sess e plan ks vs 0 5)
+    (if (eq mode 'q8_vnni)
+      (progn (overflow-decode! sess w ks vs 0) (overflow-decode! sess w ks vs 1)
+             (print "[PASS] overflow rollback after one and two KV appends")) nil)
     (arena! sess (sp/decodeplan-id plan))
     (if (and perf (eq mode 'none) (eq (mdl/infermodelconfig-arch cfg) 'llama))
       (let ((r (decode-time! sess e plan ks vs 0 48 7 0 0)))
