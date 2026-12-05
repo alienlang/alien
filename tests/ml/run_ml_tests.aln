@@ -814,6 +814,8 @@
         nil "xa-cli-main" "M10_FUSED_CPU_PERF_PASSED" (list 'o2))
       (run-modes repo-dir alien "m10_cpu_fused_ops_test" "tests/ml/m10_cpu_fused_ops_test.aln"
         nil "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED" (list 'o1 'o2))
+      (run-modes repo-dir alien "m10_cpu_gemm_sdpa_r16_test" "tests/ml/m10_cpu_gemm_sdpa_r16_test.aln"
+        nil "M10_CPU_GEMM_SDPA_R16_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
         nil "M10_FAST_LOWERING_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_ipc_rt_perf_test" "tests/ml/m10_ipc_rt_perf_test.aln"
