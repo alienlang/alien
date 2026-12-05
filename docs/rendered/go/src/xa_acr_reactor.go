@@ -784,6 +784,15 @@ func xaAcrReactorUringRoutines() any {
 									},
 									0,
 								},
+								[]any{
+									alSym("and"),
+									[]any{alSym("=="), alSym("mode"), 0},
+									[]any{
+										alSym("<"),
+										[]any{alSym("call"), "rt_acr_sys_io_uring_enter", alSym("fd"), 0, 0, 0, 0, 0},
+										0,
+									},
+								},
 							},
 							[]any{
 								alSym("progn"),
@@ -3097,7 +3106,12 @@ func xaAcrReactorUringRoutines() any {
 												[]any{
 													alSym("or"),
 													[]any{alSym("!="), []any{alSym("and"), alSym("em"), alSym("rev")}, 0},
-													[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 8216}, 0},
+													[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 24}, 0},
+													[]any{
+														alSym("and"),
+														[]any{alSym("!="), []any{alSym("and"), alSym("em"), 1}, 0},
+														[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 8192}, 0},
+													},
 												},
 												[]any{
 													alSym("progn"),
@@ -3591,171 +3605,166 @@ func xaAcrReactorUringRoutines() any {
 					},
 				},
 				[]any{
-					alSym("if"),
+					alSym("let*"),
 					[]any{
-						alSym("!="),
+						[]any{alSym("whd"), alSym("i64"), []any{alSym("+"), alSym("sb"), 24}},
 						[]any{
-							alSym("and"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 240},
-							8192,
-						},
-						0,
-					},
-					[]any{
-						alSym("let*"),
-						[]any{
-							[]any{alSym("whd"), alSym("i64"), []any{alSym("+"), alSym("sb"), 24}},
-							[]any{
-								alSym("cursor"),
-								alSym("i64"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 280},
-							},
-							[]any{
-								alSym("w"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("cursor"), 0},
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("whd")}, 0},
-									alSym("cursor"),
-								},
-							},
-							[]any{alSym("pfds"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 512}}},
-							[]any{alSym("waiters"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 512}}},
-							[]any{alSym("ts"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
-							[]any{alSym("n"), alSym("i64"), 0},
-							[]any{alSym("visited"), alSym("i64"), 0},
+							alSym("cursor"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 280},
 						},
 						[]any{
-							alSym("while"),
-							[]any{alSym("and"), []any{alSym("!="), alSym("w"), 0}, []any{alSym("<"), alSym("visited"), 64}},
+							alSym("w"),
+							alSym("i64"),
 							[]any{
 								alSym("if"),
-								[]any{
-									alSym("=="),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 112},
-									2,
-								},
-								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("off"), alSym("i64"), []any{alSym("shl"), alSym("n"), 3}}},
-									[]any{
-										alSym("store"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), alSym("waiters")},
-										alSym("off"),
-										alSym("w"),
-									},
-									[]any{
-										alSym("store"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), alSym("pfds")},
-										alSym("off"),
-										[]any{
-											alSym("or"),
-											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 16},
-											[]any{
-												alSym("shl"),
-												[]any{
-													alSym("or"),
-													8192,
-													[]any{
-														alSym("and"),
-														[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 24},
-														65535,
-													},
-												},
-												32,
-											},
-										},
-									},
-									[]any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}},
-								},
-								[]any{alSym("set!"), alSym("raw"), 1},
+								[]any{alSym("=="), alSym("cursor"), 0},
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("whd")}, 0},
+								alSym("cursor"),
 							},
-							[]any{
-								alSym("set!"),
-								alSym("w"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 0},
-							},
-							[]any{alSym("set!"), alSym("visited"), []any{alSym("+"), alSym("visited"), 1}},
 						},
-						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 280, alSym("w")},
-						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 0, 0},
-						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 8, 0},
+						[]any{alSym("pfds"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 512}}},
+						[]any{alSym("waiters"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 512}}},
+						[]any{alSym("ts"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+						[]any{alSym("n"), alSym("i64"), 0},
+						[]any{alSym("visited"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("and"), []any{alSym("!="), alSym("w"), 0}, []any{alSym("<"), alSym("visited"), 64}},
 						[]any{
 							alSym("if"),
 							[]any{
-								alSym("and"),
-								[]any{alSym("!="), alSym("n"), 0},
-								[]any{
-									alSym(">"),
-									[]any{alSym("sys"), alSym("ppoll"), alSym("pfds"), alSym("n"), alSym("ts"), 0, 8},
-									0,
-								},
+								alSym("=="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 112},
+								2,
 							},
 							[]any{
 								alSym("let"),
-								[]any{[]any{alSym("i"), alSym("i64"), 0}},
 								[]any{
-									alSym("while"),
-									[]any{alSym("<"), alSym("i"), alSym("n")},
+									[]any{alSym("off"), alSym("i64"), []any{alSym("shl"), alSym("n"), 3}},
 									[]any{
-										alSym("let"),
+										alSym("em"),
+										alSym("i64"),
 										[]any{
+											alSym("and"),
+											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 24},
+											65535,
+										},
+									},
+								},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), alSym("waiters")},
+									alSym("off"),
+									alSym("w"),
+								},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), alSym("pfds")},
+									alSym("off"),
+									[]any{
+										alSym("or"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 16},
+										[]any{
+											alSym("shl"),
 											[]any{
-												alSym("rev"),
+												alSym("or"),
+												alSym("em"),
+												[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("em"), 1}, 0}, 8192, 0},
+											},
+											32,
+										},
+									},
+								},
+								[]any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}},
+							},
+							[]any{alSym("set!"), alSym("raw"), 1},
+						},
+						[]any{
+							alSym("set!"),
+							alSym("w"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 0},
+						},
+						[]any{alSym("set!"), alSym("visited"), []any{alSym("+"), alSym("visited"), 1}},
+					},
+					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 280, alSym("w")},
+					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 0, 0},
+					[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts")}, 8, 0},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), alSym("n"), 0},
+							[]any{
+								alSym(">"),
+								[]any{alSym("sys"), alSym("ppoll"), alSym("pfds"), alSym("n"), alSym("ts"), 0, 8},
+								0,
+							},
+						},
+						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("i"), alSym("i64"), 0}},
+							[]any{
+								alSym("while"),
+								[]any{alSym("<"), alSym("i"), alSym("n")},
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{
+											alSym("rev"),
+											alSym("i64"),
+											[]any{
+												alSym("zext"),
 												alSym("i64"),
 												[]any{
-													alSym("zext"),
-													alSym("i64"),
-													[]any{
-														alSym("load"),
-														alSym("i16"),
-														[]any{alSym("i64->ptr"), alSym("pfds")},
-														[]any{alSym("+"), []any{alSym("shl"), alSym("i"), 3}, 6},
-													},
+													alSym("load"),
+													alSym("i16"),
+													[]any{alSym("i64->ptr"), alSym("pfds")},
+													[]any{alSym("+"), []any{alSym("shl"), alSym("i"), 3}, 6},
 												},
-											},
-										},
-										[]any{
-											alSym("if"),
-											[]any{alSym("!="), alSym("rev"), 0},
-											[]any{
-												alSym("let"),
-												[]any{
-													[]any{
-														alSym("ready"),
-														alSym("i64"),
-														[]any{
-															alSym("load"),
-															alSym("i64"),
-															[]any{alSym("i64->ptr"), alSym("waiters")},
-															[]any{alSym("shl"), alSym("i"), 3},
-														},
-													},
-												},
-												[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("whd"), alSym("ready")},
-												[]any{alSym("call-void"), "rt_acr_uring_writer_left_locked", alSym("sb"), alSym("ready")},
-												[]any{
-													alSym("store"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), alSym("ready")},
-													48,
-													[]any{
-														alSym("if"),
-														[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 32}, 0},
-														-9,
-														alSym("rev"),
-													},
-												},
-												[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ready")}, 0, alSym("wake")},
-												[]any{alSym("set!"), alSym("wake"), alSym("ready")},
 											},
 										},
 									},
-									[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), alSym("rev"), 0},
+										[]any{
+											alSym("let"),
+											[]any{
+												[]any{
+													alSym("ready"),
+													alSym("i64"),
+													[]any{
+														alSym("load"),
+														alSym("i64"),
+														[]any{alSym("i64->ptr"), alSym("waiters")},
+														[]any{alSym("shl"), alSym("i"), 3},
+													},
+												},
+											},
+											[]any{alSym("call-void"), "rt_acr_reactor_unlink_locked", alSym("whd"), alSym("ready")},
+											[]any{alSym("call-void"), "rt_acr_uring_writer_left_locked", alSym("sb"), alSym("ready")},
+											[]any{
+												alSym("store"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), alSym("ready")},
+												48,
+												[]any{
+													alSym("if"),
+													[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 32}, 0},
+													-9,
+													alSym("rev"),
+												},
+											},
+											[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ready")}, 0, alSym("wake")},
+											[]any{alSym("set!"), alSym("wake"), alSym("ready")},
+										},
+									},
 								},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
 							},
 						},
 					},
@@ -8524,6 +8533,20 @@ func xaAcrReactorCoreRoutines() any {
 						[]any{alSym("whd"), alSym("i64"), []any{alSym("+"), alSym("sp"), 24}},
 						[]any{alSym("wake_head"), alSym("i64"), 0},
 						[]any{
+							alSym("ring"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("=="),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 64},
+									0,
+								},
+								0,
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sp")}, 48},
+							},
+						},
+						[]any{
 							alSym("retire"),
 							alSym("i64"),
 							[]any{
@@ -8543,6 +8566,40 @@ func xaAcrReactorCoreRoutines() any {
 								},
 								[]any{alSym("call"), "rt_acr_uring_forget_locked", alSym("sp"), alSym("fd")},
 								0,
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("=="), alSym("retire"), 0},
+							[]any{alSym("!="), alSym("ring"), 0},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("!="),
+									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ring")}, 392},
+									0,
+								},
+								[]any{
+									alSym("!="),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ring")}, 232},
+									0,
+								},
+								[]any{alSym("!="), []any{alSym("call"), "rt_acr_uring_local_p", alSym("sp")}, 0},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("=="),
+									[]any{alSym("call"), "rt_acr_uring_submit_locked", alSym("sp"), alSym("ring")},
+									0,
+								},
+								[]any{alSym("set!"), alSym("retire"), 1},
 							},
 						},
 					},
@@ -9545,7 +9602,12 @@ func xaAcrReactorCoreRoutines() any {
 																		[]any{
 																			alSym("or"),
 																			[]any{alSym("!="), []any{alSym("and"), alSym("em"), alSym("rev")}, 0},
-																			[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 8216}, 0},
+																			[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 24}, 0},
+																			[]any{
+																				alSym("and"),
+																				[]any{alSym("!="), []any{alSym("and"), alSym("em"), 1}, 0},
+																				[]any{alSym("!="), []any{alSym("and"), alSym("rev"), 8192}, 0},
+																			},
 																		},
 																		[]any{
 																			alSym("progn"),
@@ -16668,6 +16730,24 @@ func xaAcrReactorTcpRoutines() any {
 								[]any{
 									alSym("fix-word"),
 									[]any{alSym("shl"), []any{alSym("call"), "rt_acr_uring_test_stat", alSym("a")}, 3},
+								},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("op"), 6},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("fd"), alSym("i64"), []any{alSym("call"), "rt_acr_tcp_fd_get", alSym("th")}}},
+								[]any{alSym("if"), []any{alSym("<"), alSym("fd"), 0}, []any{alSym("ret"), []any{nil}}},
+								[]any{
+									alSym("let"),
+									[]any{[]any{alSym("rc"), alSym("i64"), []any{alSym("sys"), alSym("shutdown"), alSym("fd"), 1}}},
+									[]any{alSym("call-void"), "rt_acr_tcp_fd_put", alSym("th")},
+									[]any{
+										alSym("ret"),
+										[]any{alSym("if"), []any{alSym("<"), alSym("rc"), 0}, []any{nil}, []any{alSym("fix-word"), 0}},
+									},
 								},
 							},
 						},
