@@ -142,6 +142,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuGraphDestroy", &cu.cuGraphDestroy);
     rt_cuda_load_opt_sym(h, "cuThreadExchangeStreamCaptureMode", &cu.cuThreadExchangeStreamCaptureMode);
     rt_cuda_load_opt_sym(h, "cuMemGetInfo_v2", &cu.cuMemGetInfo_v2);
+    rt_cuda_load_opt_sym(h, "cuCtxGetCurrent", &cu.cuCtxGetCurrent);
 
     if (!ok) {
         dlclose(h);
@@ -215,6 +216,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         return !require_cuda;
     }
 
+    cu.caller_ctx_known = cu.cuCtxGetCurrent && cu.cuCtxGetCurrent(&cu.caller_ctx) == CUDA_SUCCESS;
+    if (!cu.caller_ctx_known) cu.caller_ctx = NULL;
     r = cu.cuCtxSetCurrent(cu.ctx);
     if (r != CUDA_SUCCESS) {
         cu.cuDevicePrimaryCtxRelease(cu.dev);
@@ -228,7 +231,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
      * the legacy default stream, which orders with this stream in both directions. */
     r = cu.cuStreamCreate(&cu.stream, 0);
     if (r != CUDA_SUCCESS) {
-        (void)cu.cuCtxSetCurrent(NULL);
+        (void)cu.cuCtxSetCurrent(cu.caller_ctx); /* this thread's own binding (NULL when unknown) */
         cu.cuDevicePrimaryCtxRelease(cu.dev);
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamCreate failed: %d", r);
