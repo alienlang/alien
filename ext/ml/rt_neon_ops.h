@@ -136,7 +136,7 @@ static inline float rt_neon_gelu_tanh_scalar_f32(float x) {
 
 #if defined(__aarch64__)
 
-/* Accurate (< 1 ULP) 4-lane NEON expf for finite |x| <= 87.0f.
+/* Fast 4-lane NEON expf (~2.7 ULP max error) for finite |x| <= 87.0f.
  * Callers guard out-of-range / NaN / Inf lanes with scalar expf. */
 static inline float32x4_t rt_neon_exp_poly_f32x4(float32x4_t x) {
     const float32x4_t inv_ln2 = vdupq_n_f32(1.44269504088896341f);
@@ -718,42 +718,58 @@ static inline bool rt_neon_quantize_row_q8_s8(const float *src, int8_t *dst,
     return true;
 }
 
-/* Exact int32 dot product of two int8 rows:
- * uses vdotq_s32 (SDOT) on ARMv8.2-A+dotprod, vmull_s8+vpadalq_s16 on ARMv8-A,
- * and exact int32 scalar fallback on non-AArch64. Bit-identical across all tiers. */
-static inline int32_t rt_neon_sdot_i8_row(const int8_t *a, const int8_t *b, int64_t k) {
-    int64_t j = 0;
-    int32_t acc = 0;
+/* Exact int64 dot product of two int8 rows, chunked at 16384 elements so
+ * int32 lane accumulators never overflow even for K > 131072 with all -128
+ * inputs (16384 * 128 * 128 = 268,435,456 << INT32_MAX). Uses vdotq_s32
+ * (SDOT) on ARMv8.2-A+dotprod, vmull_s8+vpadalq_s16 on ARMv8-A, and exact
+ * int64 scalar fallback on non-AArch64. Bit-identical across all tiers. */
+static inline int64_t rt_neon_sdot_i8_row_i64(const int8_t *a, const int8_t *b, int64_t k) {
+    enum { SDOT_CHUNK = 16384 };
+    int64_t total = 0;
+    for (int64_t base = 0; base < k; base += SDOT_CHUNK) {
+        int64_t len = (k - base < SDOT_CHUNK) ? (k - base) : SDOT_CHUNK;
+        const int8_t *ap = a + base;
+        const int8_t *bp = b + base;
+        int64_t j = 0;
+        int32_t acc = 0;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    int32x4_t v0 = vdupq_n_s32(0);
-    int32x4_t v1 = vdupq_n_s32(0);
-    for (; j + 32 <= k; j += 32) {
-        v0 = vdotq_s32(v0, vld1q_s8(a + j),      vld1q_s8(b + j));
-        v1 = vdotq_s32(v1, vld1q_s8(a + j + 16), vld1q_s8(b + j + 16));
-    }
-    v0 = vaddq_s32(v0, v1);
-    for (; j + 16 <= k; j += 16) {
-        v0 = vdotq_s32(v0, vld1q_s8(a + j), vld1q_s8(b + j));
-    }
-    acc = vaddvq_s32(v0);
+        int32x4_t v0 = vdupq_n_s32(0);
+        int32x4_t v1 = vdupq_n_s32(0);
+        for (; j + 32 <= len; j += 32) {
+            v0 = vdotq_s32(v0, vld1q_s8(ap + j),      vld1q_s8(bp + j));
+            v1 = vdotq_s32(v1, vld1q_s8(ap + j + 16), vld1q_s8(bp + j + 16));
+        }
+        v0 = vaddq_s32(v0, v1);
+        for (; j + 16 <= len; j += 16) {
+            v0 = vdotq_s32(v0, vld1q_s8(ap + j), vld1q_s8(bp + j));
+        }
+        acc = vaddvq_s32(v0);
 #elif defined(__aarch64__)
-    int32x4_t v0 = vdupq_n_s32(0);
-    int32x4_t v1 = vdupq_n_s32(0);
-    for (; j + 16 <= k; j += 16) {
-        int8x16_t va = vld1q_s8(a + j);
-        int8x16_t vb = vld1q_s8(b + j);
-        int16x8_t plo = vmull_s8(vget_low_s8(va),  vget_low_s8(vb));
-        int16x8_t phi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
-        v0 = vpadalq_s16(v0, plo);
-        v1 = vpadalq_s16(v1, phi);
-    }
-    acc = vaddvq_s32(vaddq_s32(v0, v1));
+        int32x4_t v0 = vdupq_n_s32(0);
+        int32x4_t v1 = vdupq_n_s32(0);
+        for (; j + 16 <= len; j += 16) {
+            int8x16_t va = vld1q_s8(ap + j);
+            int8x16_t vb = vld1q_s8(bp + j);
+            int16x8_t plo = vmull_s8(vget_low_s8(va),  vget_low_s8(vb));
+            int16x8_t phi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+            v0 = vpadalq_s16(v0, plo);
+            v1 = vpadalq_s16(v1, phi);
+        }
+        acc = vaddvq_s32(vaddq_s32(v0, v1));
 #endif
-    for (; j < k; ++j) acc += (int32_t)a[j] * (int32_t)b[j];
-    return acc;
+        int64_t chunk_sum = (int64_t)acc;
+        for (; j < len; ++j) chunk_sum += (int64_t)ap[j] * (int64_t)bp[j];
+        total += chunk_sum;
+    }
+    return total;
 }
 
-/* SDOT int8 x int8 Q8_0 GEMV: out[n] = (float)((double)dot_i32 * a_scale * w_scales[n]). */
+static inline int32_t rt_neon_sdot_i8_row(const int8_t *a, const int8_t *b, int64_t k) {
+    return (int32_t)rt_neon_sdot_i8_row_i64(a, b, k);
+}
+
+/* SDOT int8 x int8 Q8_0 GEMV: out[n] = (float)((double)dot_i64 * a_scale * w_scales[n]).
+ * Chunks int32 SDOT accumulators at 16384 elements to prevent overflow for arbitrary K. */
 static inline void rt_neon_q8_sdot_gemv_f32(const int8_t *aq, float a_scale,
                                             const int8_t *wq, const float *w_scales,
                                             float *out, int64_t N, int64_t K) {
@@ -764,29 +780,39 @@ static inline void rt_neon_q8_sdot_gemv_f32(const int8_t *aq, float a_scale,
     }
     int64_t ni = 0;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    enum { SDOT_CHUNK = 16384 };
     for (; ni + 4 <= N; ni += 4) {
         const int8_t *w0 = wq + (ni + 0) * K;
         const int8_t *w1 = wq + (ni + 1) * K;
         const int8_t *w2 = wq + (ni + 2) * K;
         const int8_t *w3 = wq + (ni + 3) * K;
-        int32x4_t c0 = vdupq_n_s32(0), c1 = vdupq_n_s32(0);
-        int32x4_t c2 = vdupq_n_s32(0), c3 = vdupq_n_s32(0);
-        int64_t j = 0;
-        for (; j + 16 <= K; j += 16) {
-            int8x16_t va = vld1q_s8(aq + j);
-            c0 = vdotq_s32(c0, va, vld1q_s8(w0 + j));
-            c1 = vdotq_s32(c1, va, vld1q_s8(w1 + j));
-            c2 = vdotq_s32(c2, va, vld1q_s8(w2 + j));
-            c3 = vdotq_s32(c3, va, vld1q_s8(w3 + j));
-        }
-        int32_t d0 = vaddvq_s32(c0), d1 = vaddvq_s32(c1);
-        int32_t d2 = vaddvq_s32(c2), d3 = vaddvq_s32(c3);
-        for (; j < K; ++j) {
-            int32_t aj = (int32_t)aq[j];
-            d0 += aj * (int32_t)w0[j];
-            d1 += aj * (int32_t)w1[j];
-            d2 += aj * (int32_t)w2[j];
-            d3 += aj * (int32_t)w3[j];
+        int64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        for (int64_t base = 0; base < K; base += SDOT_CHUNK) {
+            int64_t len = (K - base < SDOT_CHUNK) ? (K - base) : SDOT_CHUNK;
+            const int8_t *ap = aq + base;
+            const int8_t *p0 = w0 + base, *p1 = w1 + base;
+            const int8_t *p2 = w2 + base, *p3 = w3 + base;
+            int32x4_t c0 = vdupq_n_s32(0), c1 = vdupq_n_s32(0);
+            int32x4_t c2 = vdupq_n_s32(0), c3 = vdupq_n_s32(0);
+            int64_t j = 0;
+            for (; j + 16 <= len; j += 16) {
+                int8x16_t va = vld1q_s8(ap + j);
+                c0 = vdotq_s32(c0, va, vld1q_s8(p0 + j));
+                c1 = vdotq_s32(c1, va, vld1q_s8(p1 + j));
+                c2 = vdotq_s32(c2, va, vld1q_s8(p2 + j));
+                c3 = vdotq_s32(c3, va, vld1q_s8(p3 + j));
+            }
+            d0 += (int64_t)vaddvq_s32(c0);
+            d1 += (int64_t)vaddvq_s32(c1);
+            d2 += (int64_t)vaddvq_s32(c2);
+            d3 += (int64_t)vaddvq_s32(c3);
+            for (; j < len; ++j) {
+                int64_t aj = (int64_t)ap[j];
+                d0 += aj * (int64_t)p0[j];
+                d1 += aj * (int64_t)p1[j];
+                d2 += aj * (int64_t)p2[j];
+                d3 += aj * (int64_t)p3[j];
+            }
         }
         out[ni + 0] = (float)((double)d0 * (double)a_scale * (double)w_scales[ni + 0]);
         out[ni + 1] = (float)((double)d1 * (double)a_scale * (double)w_scales[ni + 1]);
@@ -795,7 +821,7 @@ static inline void rt_neon_q8_sdot_gemv_f32(const int8_t *aq, float a_scale,
     }
 #endif
     for (; ni < N; ++ni) {
-        int32_t d = rt_neon_sdot_i8_row(aq, wq + ni * K, K);
+        int64_t d = rt_neon_sdot_i8_row_i64(aq, wq + ni * K, K);
         out[ni] = (float)((double)d * (double)a_scale * (double)w_scales[ni]);
     }
 }
@@ -1161,7 +1187,9 @@ static inline void rt_neon_silu_mul_f32(const float *gate, const float *up,
     for (; i < n; ++i) y[i] = rt_neon_silu_scalar_f32(gate[i]) * up[i];
 }
 
-/* Exact erf-form GELU matching rt_gelu_libm_f32 in rt_ops.h. */
+/* Erf-form GELU: uses fast A&S 7.1.26 polynomial erf approximation on NEON
+ * for |x| <= 12 (matching rt_avx512_gelu_poly_ps) with libm erff/erfcf
+ * fallback outside that range and on non-AArch64 hosts. */
 static inline void rt_neon_gelu_f32(const float *x, float *y, int64_t n) {
     int64_t i = 0;
 #if defined(__aarch64__)
@@ -1301,8 +1329,21 @@ static inline void rt_neon_rope_interleaved_f32(const float *x, const float *cos
  * 10. PagedAttention primitives & single-head online-softmax kernel
  * ------------------------------------------------------------------------- */
 
+/* Single-key paged attention dot: uses the exact same single float32x4_t
+ * accumulation tree as rt_neon_paged_attn_dot4_f32 so a key's score is
+ * bit-identical whether it lands in a 4-key group or the scalar tail. */
 static inline float rt_neon_paged_attn_dot_f32(const float *q, const float *k, int64_t d) {
-    return rt_neon_fdot_f32(q, k, d);
+    int64_t i = 0;
+    float acc = 0.0f;
+#if defined(__aarch64__)
+    float32x4_t v0 = vdupq_n_f32(0.0f);
+    for (; i + 4 <= d; i += 4) {
+        v0 = vfmaq_f32(v0, vld1q_f32(q + i), vld1q_f32(k + i));
+    }
+    acc = vaddvq_f32(v0);
+#endif
+    for (; i < d; ++i) acc = fmaf(q[i], k[i], acc);
+    return acc;
 }
 
 static inline void rt_neon_paged_attn_dot4_f32(const float *q,
