@@ -339,6 +339,22 @@
         (list "live compiler JIT bytes-skip-ws sandbox fuel" (append (list a "--compiler" (ctx-m4b ctx)) args) 'eq want))
       pass)))
 
+;; Meter a non-growing shared append: reserving 16 KiB and copying it each need their own fuel.
+(def- sec-strbuf-fuel (ctx pass) (!fs !exec)
+  (let* ((src (write-src ctx "strbuf_fuel.aln"
+"(def main () !jit
+  (let* ((forms '((def append-once ()
+                    (let* ((sb (strbuf-new 16384))
+                           (out (strbuf-push-byte! sb 65)))
+                      (strbuf-len out)))))
+         (low (xa-jit-sandbox forms \"append-once\" nil \"none\" 1048576 400))
+         (high (xa-jit-sandbox forms \"append-once\" nil \"none\" 1048576 900)))
+    (list (at low 0) (at low 1) (at high 0) (at high 1))))
+"))
+         (argv (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "-O2" "--jit-aln" src "--run" "main")))
+    (run-checks (list (list "JIT shared strbuf append fuel" argv 'eq
+                       "(err \"Sandbox fuel limit exceeded\" ok 1)")) pass)))
+
 ;; Runs a single argv check n consecutive times to catch intermittent exit-time munmap races (R3-01).
 (def- repeat-check (label argv kind expected n) !exec
   (if (fx<= n 0)
@@ -699,6 +715,7 @@
          (st (if (car st) (sec-2c-toplevel-parity ctx (cdr st)) st))
          (st (if (car st) (sec-2d-closure-names ctx (cdr st)) st))
          (st (if (car st) (sec-2e-skip-ws-fuel ctx (cdr st)) st))
+         (st (if (car st) (sec-strbuf-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-2f-jit-lifetime ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))
          (st (if (car st) (sec-4-note-spoof ctx (cdr st)) st))
