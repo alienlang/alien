@@ -415,8 +415,8 @@
     (xa-acr-a64-clear-pairs 0 32)
     (cons '(lbl "rt_acr_clear_tc"))
     (cons '(ret))
-    ;; [0..224): all descriptor fields.
-    (xa-acr-a64-clear-pairs 0 14)
+    ;; [0..256): all descriptor fields.
+    (xa-acr-a64-clear-pairs 0 16)
     (cons '(lbl "rt_acr_clear_desc"))))
 
 ;; Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
