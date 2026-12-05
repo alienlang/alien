@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 87 fns, 7 structs | 14 effectful]
+% [Alien pure view (erlang) | 89 fns, 7 structs | 14 effectful]
 % effects: spawn=1
 -module(acr_pg).
 -export([pg_protocol_v3/0, pg_max_msg_len/0, pg_max_cols/0, pg_max_rows/0, pg_max_result_bytes/0, pg_max_startup_msgs/0, pg_max_query_msgs/0, pg_max_startup_len/0, pg_max_timeout_ms/0, pg_md5_hex/1, pg_md5_password/3, pg_encode_startup/3, pg_encode_password/1, pg_encode_query/1, pg_encode_terminate/0, pg_encode_copy_fail/1, pg_encode_auth_ok/0, pg_encode_auth_cleartext/0, pg_encode_auth_md5/1, pg_encode_param_status/2, pg_encode_backend_key/2, pg_encode_ready/1, pg_encode_row_desc/1, pg_encode_data_row/1, pg_encode_cmd_complete/1, pg_encode_error/1, pg_decode_msg_at/2, pg_decode_msg/1, pg_error_message/1, pg_connect/6, pg_query/2, pg_close/1]).
@@ -140,24 +140,23 @@ u32_plus_(A, B) ->
 u32_rotl(V, N) ->
     u32((al_wrap((V bsl (N band 63))) bor (u32(V) bsr (al_wrap((32 - N)) band 63)))).
 
-%% Encode an integer as 2 big-endian bytes.
+%% Encode an integer as 2 big-endian bytes via a single bytes-u32 slice.
 % local
 % -spec encode_i16_be(integer()) -> string().
 encode_i16_be(V) ->
-    (bytes_byte(((V bsr 8) band 255)) ++ bytes_byte((V band 255))).
+    al_sub(bytes_u32((((V bsr 8) band 255) bor al_wrap(((V band 255) bsl 8)))), 0, 2).
 
-%% Encode an integer as 4 big-endian bytes.
+%% Encode an integer as 4 big-endian bytes in one allocation via bytes-u32.
 % local
 % -spec encode_i32_be(integer()) -> string().
 encode_i32_be(V) ->
-    bytes_concat(
-        [
-            bytes_byte(((V bsr 24) band 255)),
-            bytes_byte(((V bsr 16) band 255)),
-            bytes_byte(((V bsr 8) band 255)),
-            bytes_byte((V band 255))
-        ]
-    ).
+    bytes_u32((((V bsr 24) band 255) bor (al_wrap((((V bsr 16) band 255) bsl 8)) bor (al_wrap((((V bsr 8) band 255) bsl 16)) bor al_wrap(((V band 255) bsl 24)))))).
+
+%% Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64.
+% local
+% -spec encode_msg_hdr(integer(), integer()) -> string().
+encode_msg_hdr(Tag, Mlen) ->
+    al_sub(bytes_u64(((Tag band 255) bor (al_wrap((((Mlen bsr 24) band 255) bsl 8)) bor (al_wrap((((Mlen bsr 16) band 255) bsl 16)) bor (al_wrap((((Mlen bsr 8) band 255) bsl 24)) bor al_wrap(((Mlen band 255) bsl 32))))))), 0, 5).
 
 %% Decode an unsigned 16-bit big-endian integer at pos.
 % local
@@ -542,18 +541,23 @@ end),
 % local
 % -spec encode_tagged_msg(integer(), string()) -> result(string(), string()).
 encode_tagged_msg(Tag, Body) ->
-    case (al_len(Body) > 16777212) of
+    Blen = al_len(Body),
+    case (Blen > 16777212) of
         true -> err("limit: Postgres message body exceeds 16 MiB");
-        false -> ok(bytes_concat([bytes_byte(Tag), encode_i32_be(al_wrap((4 + al_len(Body)))), Body]))
+        false -> ok((encode_msg_hdr(Tag, al_wrap((4 + Blen))) ++ Body))
     end.
 
-%% Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs.
+%% Encode a tagged message whose body is one NUL-terminated C-string in a single copy, rejecting embedded NULs.
 % local
 % -spec encode_cstr_msg(integer(), string(), string()) -> result(string(), string()).
 encode_cstr_msg(Tag, S, What) ->
+    Slen = al_len(S),
     case al_truthy(has_nul(S)) of
         true -> err(("protocol: NUL byte in Postgres " ++ What));
-        false -> encode_tagged_msg(Tag, (S ++ bytes_byte(0)))
+        false -> case (Slen > 16777211) of
+            true -> err("limit: Postgres message body exceeds 16 MiB");
+            false -> ok((encode_msg_hdr(Tag, al_wrap((5 + Slen))) ++ S ++ bytes_byte(0)))
+        end
     end.
 
 %% Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
@@ -569,7 +573,7 @@ pg_encode_query(Sql) ->
 %% Encode a PostgreSQL Terminate ('X') message.
 % -spec pg_encode_terminate() -> string().
 pg_encode_terminate() ->
-    (bytes_byte(88) ++ encode_i32_be(4)).
+    encode_msg_hdr(88, 4).
 
 %% Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
 % -spec pg_encode_copy_fail(string()) -> result(string(), string()).
@@ -579,34 +583,38 @@ pg_encode_copy_fail(Reason) ->
 %% Encode a backend AuthenticationOk ('R', code=0) message.
 % -spec pg_encode_auth_ok() -> string().
 pg_encode_auth_ok() ->
-    (bytes_byte(82) ++ encode_i32_be(8) ++ encode_i32_be(0)).
+    (encode_msg_hdr(82, 8) ++ bytes_u32(0)).
 
 %% Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
 % -spec pg_encode_auth_cleartext() -> string().
 pg_encode_auth_cleartext() ->
-    (bytes_byte(82) ++ encode_i32_be(8) ++ encode_i32_be(3)).
+    (encode_msg_hdr(82, 8) ++ encode_i32_be(3)).
 
 %% Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
 % -spec pg_encode_auth_md5(string()) -> result(string(), string()).
 pg_encode_auth_md5(Salt) ->
     case (not (al_len(Salt) =:= 4)) of
         true -> err("protocol: AuthenticationMD5Password salt must be 4 bytes");
-        false -> encode_tagged_msg(82, (encode_i32_be(5) ++ Salt))
+        false -> ok((encode_msg_hdr(82, 12) ++ encode_i32_be(5) ++ Salt))
     end.
 
 %% Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
 % -spec pg_encode_param_status(string(), string()) -> result(string(), string()).
 pg_encode_param_status(Name, Val) ->
+    Blen = al_wrap((al_wrap((al_len(Name) + al_len(Val))) + 2)),
     case (al_truthy(has_nul(Name)) orelse al_truthy(has_nul(Val))) of
         true -> err("protocol: NUL byte in Postgres ParameterStatus");
-        false -> encode_tagged_msg(83, bytes_concat([Name, bytes_byte(0), Val, bytes_byte(0)]))
+        false -> case (Blen > 16777212) of
+            true -> err("limit: Postgres message body exceeds 16 MiB");
+            false -> ok((encode_msg_hdr(83, al_wrap((4 + Blen))) ++ Name ++ bytes_byte(0) ++ Val ++ bytes_byte(0)))
+        end
     end.
 
 %% Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
 % -spec pg_encode_backend_key(integer(), integer()) -> result(string(), string()).
 pg_encode_backend_key(Pid, Secret) ->
     case (al_truthy(i32_p(Pid)) andalso al_truthy(i32_p(Secret))) of
-        true -> encode_tagged_msg(75, (encode_i32_be(Pid) ++ encode_i32_be(Secret)));
+        true -> ok((encode_msg_hdr(75, 12) ++ encode_i32_be(Pid) ++ encode_i32_be(Secret)));
         false -> err("protocol: BackendKeyData pid/secret outside signed 32-bit range")
     end.
 
@@ -614,18 +622,19 @@ pg_encode_backend_key(Pid, Secret) ->
 % -spec pg_encode_ready(integer()) -> result(string(), string()).
 pg_encode_ready(Status) ->
     case ((Status =:= 73) orelse (Status =:= 84) orelse (Status =:= 69)) of
-        true -> encode_tagged_msg(90, bytes_byte(Status));
+        true -> ok(al_sub(bytes_u64((90 bor (al_wrap((5 bsl 32)) bor al_wrap((Status bsl 40))))), 0, 6));
         false -> err("protocol: ReadyForQuery status must be I, T, or E")
     end.
 
-%% Return t iff every column descriptor has a NUL-free name and in-range wire fields.
+%% Validate all column descriptors and compute total RowDescription body bytes (-1 on invalid column, -2 on > 4096 cols).
 % local
-% -spec col_descs_ok_p(list(pgcoldesc())) -> boolean().
-col_descs_ok_p(Cols) ->
-    case (Cols =:= nil orelse Cols =:= []) of
-        true -> true;
-        false ->
-            C = al_car(Cols),
+% -spec col_descs_measure(list(pgcoldesc()), integer(), integer()) -> {integer(), integer()}.
+col_descs_measure(Cols, Cnt, Blen) ->
+    case (Cnt > 4096) of
+        true -> al_cons(-2, 0);
+        false -> case (Cols =:= nil orelse Cols =:= []) of
+            true -> al_cons(Cnt, Blen);
+            false -> C = al_car(Cols),
             case ((not al_truthy(has_nul(pgcoldesc_name(C)))) andalso
                 al_truthy(u32_p(pgcoldesc_table_oid(C))) andalso
                 al_truthy(i16_p(pgcoldesc_attr_num(C))) andalso
@@ -633,66 +642,101 @@ col_descs_ok_p(Cols) ->
                 al_truthy(i16_p(pgcoldesc_type_size(C))) andalso
                 al_truthy(i32_p(pgcoldesc_type_mod(C))) andalso
                 al_truthy(i16_p(pgcoldesc_fmt_code(C)))) of
-                true -> col_descs_ok_p(al_cdr(Cols));
-                false -> nil
+                true ->
+                    col_descs_measure(
+                        al_cdr(Cols),
+                        al_wrap((Cnt + 1)),
+                        al_wrap((Blen + al_wrap((al_len(pgcoldesc_name(C)) + 19))))
+                    );
+                false -> al_cons(-1, 0)
             end
-    end.
-
-%% Encode all PgColDesc entries for a RowDescription body.
-% local
-% -spec encode_col_descs(list(pgcoldesc()), list(string())) -> string().
-encode_col_descs(Cols, Acc) ->
-    case (Cols =:= nil orelse Cols =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            C = al_car(Cols),
-            Entry = bytes_concat(
-                [
-                    pgcoldesc_name(C),
-                    bytes_byte(0),
-                    encode_i32_be(pgcoldesc_table_oid(C)),
-                    encode_i16_be(pgcoldesc_attr_num(C)),
-                    encode_i32_be(pgcoldesc_type_oid(C)),
-                    encode_i16_be(pgcoldesc_type_size(C)),
-                    encode_i32_be(pgcoldesc_type_mod(C)),
-                    encode_i16_be(pgcoldesc_fmt_code(C))
-                ]
-            ),
-            encode_col_descs(al_cdr(Cols), al_cons(Entry, Acc))
-    end.
-
-%% Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
-% -spec pg_encode_row_desc(list(pgcoldesc())) -> result(string(), string()).
-pg_encode_row_desc(Cols) ->
-    case (al_len(Cols) > 4096) of
-        true -> err("limit: RowDescription exceeds 4096 columns");
-        false -> case (not al_truthy(col_descs_ok_p(Cols))) of
-            true -> err("protocol: invalid RowDescription column descriptor");
-            false -> encode_tagged_msg(84, (encode_i16_be(al_len(Cols)) ++ encode_col_descs(Cols, nil)))
         end
     end.
 
-%% Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL).
+%% Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat.
 % local
-% -spec encode_row_fields(list(string() | nil), list(string())) -> string().
-encode_row_fields(Fields, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
+% -spec push_col_descs(list(pgcoldesc()), list(string())) -> list(string()).
+push_col_descs(Cols, Acc) ->
+    case (Cols =:= nil orelse Cols =:= []) of
+        true -> Acc;
         false ->
-            F = al_car(Fields),
-            Chunk = case (F =:= nil orelse F =:= []) of
-                true -> encode_i32_be(-1);
-                false -> (encode_i32_be(al_len(F)) ++ F)
-            end,
-            encode_row_fields(al_cdr(Fields), al_cons(Chunk, Acc))
+            C = al_car(Cols),
+            Toid = pgcoldesc_table_oid(C),
+            Anum = pgcoldesc_attr_num(C),
+            Tyoid = pgcoldesc_type_oid(C),
+            Tsize = pgcoldesc_type_size(C),
+            Tmod = pgcoldesc_type_mod(C),
+            Fcode = pgcoldesc_fmt_code(C),
+            NulB = bytes_byte(0),
+            push_col_descs(
+                al_cdr(Cols),
+                [encode_i16_be(Fcode) | [encode_i32_be(Tmod) | [encode_i16_be(Tsize) | [encode_i32_be(Tyoid) | [encode_i16_be(Anum) | [encode_i32_be(Toid) | [NulB | al_cons(pgcoldesc_name(C), Acc)]]]]]]]
+            )
     end.
 
-%% Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields.
+%% Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy.
+% -spec pg_encode_row_desc(list(pgcoldesc())) -> result(string(), string()).
+pg_encode_row_desc(Cols) ->
+    M = col_descs_measure(Cols, 0, 2),
+    Cnt = al_car(M),
+    Blen = al_cdr(M),
+    case (Cnt =:= -2) of
+        true -> err("limit: RowDescription exceeds 4096 columns");
+        false -> case (Cnt =:= -1) of
+            true -> err("protocol: invalid RowDescription column descriptor");
+            false -> case (Blen > 16777212) of
+                true -> err("limit: Postgres message body exceeds 16 MiB");
+                false -> ok(bytes_concat(lists:reverse(push_col_descs(Cols, [encode_i16_be(Cnt) | [encode_msg_hdr(84, al_wrap((4 + Blen)))]]))))
+            end
+        end
+    end.
+
+%% Count DataRow fields and compute total body byte length in one pass.
+% local
+% -spec data_row_measure(list(string() | nil), integer(), integer()) -> {integer(), integer()}.
+data_row_measure(Fields, Cnt, Blen) ->
+    case (Cnt > 4096) of
+        true -> al_cons(-2, 0);
+        false -> case (Fields =:= nil orelse Fields =:= []) of
+            true -> al_cons(Cnt, Blen);
+            false -> F = al_car(Fields),
+            data_row_measure(
+                al_cdr(Fields),
+                al_wrap((Cnt + 1)),
+                al_wrap((Blen + al_wrap((4 + case (F =:= nil orelse F =:= []) of
+                    true -> 0;
+                    false -> al_len(F)
+                end))))
+            )
+        end
+    end.
+
+%% Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
+% local
+% -spec push_row_fields(list(string() | nil), list(string())) -> list(string()).
+push_row_fields(Fields, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Fields),
+            case (F =:= nil orelse F =:= []) of
+                true -> push_row_fields(al_cdr(Fields), al_cons(bytes_u32(4294967295), Acc));
+                false -> push_row_fields(al_cdr(Fields), [F | al_cons(encode_i32_be(al_len(F)), Acc)])
+            end
+    end.
+
+%% Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy.
 % -spec pg_encode_data_row(list(string() | nil)) -> result(string(), string()).
 pg_encode_data_row(Fields) ->
-    case (al_len(Fields) > 4096) of
+    M = data_row_measure(Fields, 0, 2),
+    Cnt = al_car(M),
+    Blen = al_cdr(M),
+    case (Cnt =:= -2) of
         true -> err("limit: DataRow exceeds 4096 fields");
-        false -> encode_tagged_msg(68, (encode_i16_be(al_len(Fields)) ++ encode_row_fields(Fields, nil)))
+        false -> case (Blen > 16777212) of
+            true -> err("limit: Postgres message body exceeds 16 MiB");
+            false -> ok(bytes_concat(lists:reverse(push_row_fields(Fields, [encode_i16_be(Cnt) | [encode_msg_hdr(68, al_wrap((4 + Blen)))]]))))
+        end
     end.
 
 %% Encode a backend CommandComplete ('C') message.
@@ -755,32 +799,33 @@ read_cstr(Buf, Pos, End) ->
 % -spec decode_row_desc_cols(string(), integer(), integer(), integer(), list(pgcoldesc())) -> result(list(pgcoldesc()), string()).
 decode_row_desc_cols(Buf, Pos, End, Rem, Acc) ->
     case (Rem =:= 0) of
-        true ->
-            case (Pos =:= End) of
-                true -> ok(lists:reverse(Acc));
-                false -> err("protocol: trailing bytes in RowDescription")
-            end;
-        false ->
-            case read_cstr(Buf, Pos, End) of
-                _ -> err(e);
-                _ -> Name = al_car(np),
-                P = al_cdr(np),
-                case (al_wrap((P + 18)) > End) of
-                    true -> err("protocol: truncated RowDescription column metadata");
-                    false ->
-                        Col = make_pgcoldesc(
-                            Name,
-                            decode_u32_be(Buf, P),
-                            decode_i16_be(Buf, al_wrap((P + 4))),
-                            decode_u32_be(Buf, al_wrap((P + 6))),
-                            decode_i16_be(Buf, al_wrap((P + 10))),
-                            decode_i32_be(Buf, al_wrap((P + 12))),
-                            decode_i16_be(Buf, al_wrap((P + 16)))
-                        ),
-                        decode_row_desc_cols(Buf, al_wrap((P + 18)), End, al_wrap((Rem - 1)), al_cons(Col, Acc))
-                end;
-                _ -> nil
+        true -> case (Pos =:= End) of
+            true -> ok(lists:reverse(Acc));
+            false -> err("protocol: trailing bytes in RowDescription")
+        end;
+        false -> case (Pos >= End) of
+            true -> err("protocol: missing NUL terminator in Postgres string");
+            false -> Nul = bytes_find_byte(Buf, Pos, 0),
+            case ((Nul < 0) orelse (Nul >= End)) of
+                true -> err("protocol: unterminated C-string in Postgres message");
+                false ->
+                    P = al_wrap((Nul + 1)),
+                    case (al_wrap((P + 18)) > End) of
+                        true -> err("protocol: truncated RowDescription column metadata");
+                        false ->
+                            Col = make_pgcoldesc(
+                                al_sub(Buf, Pos, Nul),
+                                decode_u32_be(Buf, P),
+                                decode_i16_be(Buf, al_wrap((P + 4))),
+                                decode_u32_be(Buf, al_wrap((P + 6))),
+                                decode_i16_be(Buf, al_wrap((P + 10))),
+                                decode_i32_be(Buf, al_wrap((P + 12))),
+                                decode_i16_be(Buf, al_wrap((P + 16)))
+                            ),
+                            decode_row_desc_cols(Buf, al_wrap((P + 18)), End, al_wrap((Rem - 1)), al_cons(Col, Acc))
+                    end
             end
+        end
     end.
 
 %% Decode rem column values from a DataRow body that must end exactly at end.
@@ -929,13 +974,17 @@ decode_pg_body(Tag, Buf, Bstart, Bend) ->
                                     end
                             end;
                             false -> case (Tag =:= 67) of
-                                true -> case read_cstr(Buf, Bstart, Bend) of
-                                    _ -> err(e);
-                                    _ -> case (al_cdr(tp) =:= Bend) of
-                                        true -> ok({pgcmdcomplete, al_car(tp)});
-                                        false -> err("protocol: trailing bytes in CommandComplete")
-                                    end;
-                                    _ -> nil
+                                true -> case (Bstart >= Bend) of
+                                    true -> err("protocol: missing NUL terminator in Postgres string");
+                                    false ->
+                                        Nul = bytes_find_byte(Buf, Bstart, 0),
+                                        case ((Nul < 0) orelse (Nul >= Bend)) of
+                                            true -> err("protocol: unterminated C-string in Postgres message");
+                                            false -> case (al_wrap((Nul + 1)) =:= Bend) of
+                                                true -> ok({pgcmdcomplete, al_sub(Buf, Bstart, Nul)});
+                                                false -> err("protocol: trailing bytes in CommandComplete")
+                                            end
+                                        end
                                 end;
                                 false -> case (Tag =:= 73) of
                                     true -> case (Blen =:= 0) of

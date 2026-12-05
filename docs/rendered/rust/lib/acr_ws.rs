@@ -749,14 +749,14 @@ pub mod acr_ws {
         if (got >= want) {
             let joined = bytes_concat(reverse(chunks));
             let jlen = joined.len();
-            acr_ws::WsExactRes::WsExactOk(
-                (&joined[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                if (jlen == want) {
-                    ""
-                } else {
+            if (jlen == want) {
+                acr_ws::WsExactRes::WsExactOk(joined, "")
+            } else {
+                acr_ws::WsExactRes::WsExactOk(
+                    (&joined[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                     (&joined[want..jlen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                }
-            )
+                )
+            }
         } else {
             let rem = al_wrap((want - got));
             let ask = (if (rem < 4096) { 4096 } else { (if (rem > 65536) { 65536 } else { rem }) });
@@ -806,12 +806,13 @@ pub mod acr_ws {
 
     /// Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
     // local
-    fn xor_mask_tail(data: String, base: i64, end: i64, stop: i64, mask4: String, acc: Vec<String>) -> Vec<String> {
+    fn xor_mask_tail(data: String, base: i64, end: i64, stop: i64, mask_u32: i64, acc: Vec<String>) -> Vec<String> {
         if (end == stop) {
             acc
         } else {
             let i = al_wrap((end - 1));
-            xor_mask_tail(data, base, i, stop, mask4, cons(bytes_byte((al_at(data, al_wrap((base + i))) ^ al_at(mask4, (i & 3)))), acc))
+            let k = ((mask_u32 >> (al_wrap(((i & 3) << 3)) & 63)) & 255);
+            xor_mask_tail(data, base, i, stop, mask_u32, cons(bytes_byte((al_at(data, al_wrap((base + i))) ^ k)), acc))
         }
     }
 
@@ -832,22 +833,18 @@ pub mod acr_ws {
     /// RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
     /// list (masking is relative to the payload start, so base only selects where the payload lies).
     // local
-    fn ws_xor_mask_chunks(data: String, base: i64, n: i64, mask4: String) -> Vec<String> {
+    fn ws_xor_mask_chunks(data: String, base: i64, n: i64, mask_u32: i64) -> Vec<String> {
         let aligned = (n & -8);
-        if (n == 0) {
-            None
-        } else {
-            xor_mask_words(data, base, aligned, bytes_u32_at(mask4, 0), xor_mask_tail(data, base, n, aligned, mask4, None))
-        }
+        xor_mask_words(data, base, aligned, mask_u32, xor_mask_tail(data, base, n, aligned, mask_u32, None))
     }
 
-    /// Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
+    /// Unmask the payload directly from its enclosing buffer, with the key at mask-off.
     // local
-    fn ws_xor_mask(data: String, mask4: String) -> String {
-        if (data.len() == 0) {
+    fn ws_unmask(buf: String, base: i64, n: i64, mask_off: i64) -> String {
+        if (n == 0) {
             ""
         } else {
-            bytes_concat(ws_xor_mask_chunks(data, 0, data.len(), mask4))
+            bytes_concat(ws_xor_mask_chunks(buf, base, n, bytes_u32_at(buf, mask_off)))
         }
     }
 
@@ -873,7 +870,10 @@ pub mod acr_ws {
             bytes_concat(
                 cons(
                     bytes_byte(b0),
-                    cons(ws_len_hdr(plen, 128), cons(mask4, ws_xor_mask_chunks(payload, 0, plen, mask4)))
+                    cons(
+                        ws_len_hdr(plen, 128),
+                        cons(mask4, ws_xor_mask_chunks(payload, 0, plen, bytes_u32_at(mask4, 0)))
+                    )
                 )
             )
         } else {
@@ -892,6 +892,8 @@ pub mod acr_ws {
     fn ws_valid_utf8_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
+        } else if ((al_wrap((n - i)) >= 4) && ((bytes_u32_at(s, i) & 2155905152) == 0)) {
+            ws_valid_utf8_loop(s, al_wrap((i + 4)), n)
         } else {
             let b0 = al_at(s, i);
             if (b0 <= 127) {
@@ -1031,19 +1033,37 @@ pub mod acr_ws {
     // !caps: !io
     fn read_frame_payload(fd: i64, buf: String, fin: bool, rsv: i64, opcode: i64, masked: bool, plen: i64, timeout_ms: i64) -> WsFrameRes {
         if al_truthy(masked) {
-            match read_exact_buf(fd, buf, 4, timeout_ms) {
-                acr_ws::WsExactRes::WsExactOk(mask4, buf1) => {
-                    match read_exact_buf(fd, buf1, plen, timeout_ms) {
-                        acr_ws::WsExactRes::WsExactOk(raw, buf2) => {
-                            acr_ws::WsFrameRes::WsFrameOk(fin, rsv, opcode, true, ws_xor_mask(raw, mask4), buf2)
-                        }
-                        _ => {
-                            acr_ws::WsFrameRes::WsFrameEof
-                        }
+            if (plen <= 1152921504606846971) {
+                match read_exact_buf(fd, buf, al_wrap((4 + plen)), timeout_ms) {
+                    acr_ws::WsExactRes::WsExactOk(wire, rest) => {
+                        acr_ws::WsFrameRes::WsFrameOk(fin, rsv, opcode, true, ws_unmask(wire, 4, plen, 0), rest)
+                    }
+                    _ => {
+                        acr_ws::WsFrameRes::WsFrameEof
                     }
                 }
-                _ => {
-                    acr_ws::WsFrameRes::WsFrameEof
+            } else {
+                match read_exact_buf(fd, buf, 4, timeout_ms) {
+                    acr_ws::WsExactRes::WsExactOk(key, rest) => {
+                        match read_exact_buf(fd, rest, plen, timeout_ms) {
+                            acr_ws::WsExactRes::WsExactOk(wire, rest1) => {
+                                acr_ws::WsFrameRes::WsFrameOk(
+                                    fin,
+                                    rsv,
+                                    opcode,
+                                    true,
+                                    bytes_concat(ws_xor_mask_chunks(wire, 0, plen, bytes_u32_at(key, 0))),
+                                    rest1
+                                )
+                            }
+                            _ => {
+                                acr_ws::WsFrameRes::WsFrameEof
+                            }
+                        }
+                    }
+                    _ => {
+                        acr_ws::WsFrameRes::WsFrameEof
+                    }
                 }
             }
         } else {
@@ -1130,7 +1150,7 @@ pub mod acr_ws {
                         0,
                         opcode,
                         masked,
-                        (if (plen == 0) { "" } else { (if al_truthy(masked) { bytes_concat(ws_xor_mask_chunks(buf, start, plen, (&buf[hdr..start] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) } else { (&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) }),
+                        (if (plen == 0) { "" } else { (if al_truthy(masked) { ws_unmask(buf, start, plen, hdr) } else { (&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) }),
                         if (end == blen) {
                             ""
                         } else {
@@ -2557,14 +2577,13 @@ pub mod acr_ws {
             acr_ws::WssParse::WssParseNeed(total)
         } else {
             let pstart = al_wrap((off + al_wrap((hlen + mlen))));
-            let raw = (&buf[pstart..al_wrap((pstart + plen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             acr_ws::WssParse::WssParseFrame(
                 fin,
                 opcode,
                 if al_truthy(masked) {
-                    ws_xor_mask(raw, (&buf[al_wrap((off + hlen))..al_wrap((off + al_wrap((hlen + 4))))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                    ws_unmask(buf, pstart, plen, al_wrap((off + hlen)))
                 } else {
-                    raw
+                    (&buf[pstart..al_wrap((pstart + plen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 },
                 total
             )

@@ -796,10 +796,10 @@ read_exact_more(Fd, Want, Got, TimeoutMs, Chunks) ->
         true ->
             Joined = bytes_concat(lists:reverse(Chunks)),
             Jlen = al_len(Joined),
-            {wsexactok, al_sub(Joined, 0, Want), case (Jlen =:= Want) of
-    true -> "";
-    false -> al_sub(Joined, Want, Jlen)
-end};
+            case (Jlen =:= Want) of
+                true -> {wsexactok, Joined, ""};
+                false -> {wsexactok, al_sub(Joined, 0, Want), al_sub(Joined, Want, Jlen)}
+            end;
         false ->
             Rem = al_wrap((Want - Got)),
             Ask = case (Rem < 4096) of
@@ -852,19 +852,20 @@ tcp_write_all(Fd, Data, TimeoutMs) ->
 
 %% Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 % local
-% -spec xor_mask_tail(string(), integer(), integer(), integer(), string(), list(string())) -> list(string()).
-xor_mask_tail(Data, Base, End, Stop, Mask4, Acc) ->
+% -spec xor_mask_tail(string(), integer(), integer(), integer(), integer(), list(string())) -> list(string()).
+xor_mask_tail(Data, Base, End, Stop, MaskU32, Acc) ->
     case (End =:= Stop) of
         true -> Acc;
         false ->
             I = al_wrap((End - 1)),
+            K = ((MaskU32 bsr (al_wrap(((I band 3) bsl 3)) band 63)) band 255),
             xor_mask_tail(
                 Data,
                 Base,
                 I,
                 Stop,
-                Mask4,
-                al_cons(bytes_byte((al_at(Data, al_wrap((Base + I))) bxor al_at(Mask4, (I band 3)))), Acc)
+                MaskU32,
+                al_cons(bytes_byte((al_at(Data, al_wrap((Base + I))) bxor K)), Acc)
             )
     end.
 
@@ -885,28 +886,18 @@ xor_mask_words(Data, Base, End, MaskU32, Acc) ->
 %% RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
 %% list (masking is relative to the payload start, so base only selects where the payload lies).
 % local
-% -spec ws_xor_mask_chunks(string(), integer(), integer(), string()) -> list(string()).
-ws_xor_mask_chunks(Data, Base, N, Mask4) ->
+% -spec ws_xor_mask_chunks(string(), integer(), integer(), integer()) -> list(string()).
+ws_xor_mask_chunks(Data, Base, N, MaskU32) ->
     Aligned = (N band -8),
-    case (N =:= 0) of
-        true -> nil;
-        false ->
-            xor_mask_words(
-                Data,
-                Base,
-                Aligned,
-                bytes_u32_at(Mask4, 0),
-                xor_mask_tail(Data, Base, N, Aligned, Mask4, nil)
-            )
-    end.
+    xor_mask_words(Data, Base, Aligned, MaskU32, xor_mask_tail(Data, Base, N, Aligned, MaskU32, nil)).
 
-%% Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
+%% Unmask the payload directly from its enclosing buffer, with the key at mask-off.
 % local
-% -spec ws_xor_mask(string(), string()) -> string().
-ws_xor_mask(Data, Mask4) ->
-    case (al_len(Data) =:= 0) of
+% -spec ws_unmask(string(), integer(), integer(), integer()) -> string().
+ws_unmask(Buf, Base, N, MaskOff) ->
+    case (N =:= 0) of
         true -> "";
-        false -> bytes_concat(ws_xor_mask_chunks(Data, 0, al_len(Data), Mask4))
+        false -> bytes_concat(ws_xor_mask_chunks(Buf, Base, N, bytes_u32_at(Buf, MaskOff)))
     end.
 
 %% Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
@@ -932,7 +923,7 @@ encode_ws_frame(Opcode, Fin, MaskedP, Mask4, Payload) ->
 end bor (Opcode band 15)),
     Plen = al_len(Payload),
     case al_truthy(MaskedP) of
-        true -> bytes_concat([bytes_byte(B0) | [ws_len_hdr(Plen, 128) | al_cons(Mask4, ws_xor_mask_chunks(Payload, 0, Plen, Mask4))]]);
+        true -> bytes_concat([bytes_byte(B0) | [ws_len_hdr(Plen, 128) | al_cons(Mask4, ws_xor_mask_chunks(Payload, 0, Plen, bytes_u32_at(Mask4, 0)))]]);
         false -> (bytes_byte(B0) ++ ws_len_hdr(Plen, 0) ++ Payload)
     end.
 
@@ -948,8 +939,9 @@ utf8_cont_p(B) ->
 ws_valid_utf8_loop(S, I, N) ->
     case (I >= N) of
         true -> true;
-        false ->
-            B0 = al_at(S, I),
+        false -> case ((al_wrap((N - I)) >= 4) andalso ((bytes_u32_at(S, I) band 2155905152) =:= 0)) of
+            true -> ws_valid_utf8_loop(S, al_wrap((I + 4)), N);
+            false -> B0 = al_at(S, I),
             case (B0 =< 127) of
                 true -> ws_valid_utf8_loop(S, al_wrap((I + 1)), N);
                 false -> case ((B0 >= 194) andalso (B0 =< 223)) of
@@ -1023,6 +1015,7 @@ ws_valid_utf8_loop(S, I, N) ->
                     end
                 end
             end
+        end
     end.
 
 %% Return t iff byte string s is valid RFC 3629 UTF-8.
@@ -1089,16 +1082,24 @@ ws_valid_close_code_p(Code) ->
 read_frame_payload(Fd, Buf, Fin, Rsv, Opcode, Masked, Plen, TimeoutMs) ->
     case al_truthy(Masked) of
         true ->
-            case read_exact_buf(Fd, Buf, 4, TimeoutMs) of
-                {wsexactok, Mask4, Buf1} -> case read_exact_buf(Fd, Buf1, Plen, TimeoutMs) of
-                    {wsexactok, Raw, Buf2} -> {wsframeok, Fin, Rsv, Opcode, true, ws_xor_mask(Raw, Mask4), Buf2};
-                    _ -> {wsframeeof}
-                end;
-                _ -> {wsframeeof}
+            case (Plen =< 1152921504606846971) of
+                true ->
+                    case read_exact_buf(Fd, Buf, al_wrap((4 + Plen)), TimeoutMs) of
+                        {wsexactok, Wire, Rest} -> {wsframeok, Fin, Rsv, Opcode, true, ws_unmask(Wire, 4, Plen, 0), Rest};
+                        _ -> {wsframeeof}
+                    end;
+                false ->
+                    case read_exact_buf(Fd, Buf, 4, TimeoutMs) of
+                        {wsexactok, Key, Rest_1} -> case read_exact_buf(Fd, Rest_1, Plen, TimeoutMs) of
+                            {wsexactok, Wire_1, Rest1} -> {wsframeok, Fin, Rsv, Opcode, true, bytes_concat(ws_xor_mask_chunks(Wire_1, 0, Plen, bytes_u32_at(Key, 0))), Rest1};
+                            _ -> {wsframeeof}
+                        end;
+                        _ -> {wsframeeof}
+                    end
             end;
         false ->
             case read_exact_buf(Fd, Buf, Plen, TimeoutMs) of
-                {wsexactok, Raw_1, Buf1_1} -> {wsframeok, Fin, Rsv, Opcode, nil, Raw_1, Buf1_1};
+                {wsexactok, Raw, Buf1} -> {wsframeok, Fin, Rsv, Opcode, nil, Raw, Buf1};
                 _ -> {wsframeeof}
             end
     end.
@@ -1180,7 +1181,7 @@ read_frame_fast(Buf, IsClient, MaxFrameBytes) ->
                             {wsframeok, Fin, 0, Opcode, Masked, case (Plen =:= 0) of
     true -> "";
     false -> case al_truthy(Masked) of
-        true -> bytes_concat(ws_xor_mask_chunks(Buf, Start, Plen, al_sub(Buf, Hdr, Start)));
+        true -> ws_unmask(Buf, Start, Plen, Hdr);
         false -> al_sub(Buf, Start, End)
     end
 end, case (End =:= Blen) of
@@ -2441,10 +2442,9 @@ wss_parse_body(Buf, Off, N, Fin, Opcode, Masked, Hlen, Plen) ->
         true -> {wssparseneed, Total};
         false ->
             Pstart = al_wrap((Off + al_wrap((Hlen + Mlen)))),
-            Raw = al_sub(Buf, Pstart, al_wrap((Pstart + Plen))),
             {wssparseframe, Fin, Opcode, case al_truthy(Masked) of
-    true -> ws_xor_mask(Raw, al_sub(Buf, al_wrap((Off + Hlen)), al_wrap((Off + al_wrap((Hlen + 4))))));
-    false -> Raw
+    true -> ws_unmask(Buf, Pstart, Plen, al_wrap((Off + Hlen)));
+    false -> al_sub(Buf, Pstart, al_wrap((Pstart + Plen)))
 end, Total}
     end.
 

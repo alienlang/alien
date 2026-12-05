@@ -125,95 +125,164 @@
   ;; 3. RESP3 / RESP2 Encoder
   ;; ============================================================================
 
+  ;; Pre-allocated decimal strings for 0..63 to avoid per-token integer formatting allocations.
+  (def- small-int-table () -> (vec str)
+    #("0" "1" "2" "3" "4" "5" "6" "7" "8" "9"
+      "10" "11" "12" "13" "14" "15" "16" "17" "18" "19"
+      "20" "21" "22" "23" "24" "25" "26" "27" "28" "29"
+      "30" "31" "32" "33" "34" "35" "36" "37" "38" "39"
+      "40" "41" "42" "43" "44" "45" "46" "47" "48" "49"
+      "50" "51" "52" "53" "54" "55" "56" "57" "58" "59"
+      "60" "61" "62" "63"))
+
+  ;; Format integer n as decimal string, using the zero-alloc constant table for 0..63.
+  (def- int-str ((n i64)) -> str
+    (if (and (fx>= n 0) (fx< n 64))
+      (vec-ref (small-int-table) n)
+      (str n)))
+
   ;; Return t iff s can be framed as a RESP line: no CR or LF bytes and at most RESP-MAX-LINE-LEN bytes.
   (def- line-safe-p ((s str)) -> bool
     (and (fx<= (len s) 65536)
          (fx< (bytes-find-byte s 0 13) 0)
          (fx< (bytes-find-byte s 0 10) 0)))
 
-  ;; Encode a list of RespVal items at depth into the reversed chunk accumulator, failing on any item.
-  (def- encode-items ((xs (list RespVal)) (depth i64) (acc (list str))) -> (Result str str)
+  ;; Push a length-prefixed blob (bulk string or blob error) onto reversed chunk list acc.
+  (def- push-blob ((prefix str) (s str) (acc (list str))) -> (Result (list str) str)
+    (let ((n (len s)))
+      (if (fx> n 16777216)
+        (Err "limit: RESP bulk payload exceeds 16 MiB")
+        (Ok (cons "\r\n" (cons s (cons "\r\n" (cons (int-str n) (cons prefix acc)))))))))
+
+  ;; Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item.
+  (def- encode-items-acc ((xs (list RespVal)) (depth i64) (acc (list str))) -> (Result (list str) str)
     (if (null xs)
-      (Ok (bytes-concat (reverse acc)))
-      (match (encode-depth (car xs) depth)
+      (Ok acc)
+      (match (encode-depth-acc (car xs) depth acc)
         ((Err e) (Err e))
-        ((Ok s) (encode-items (cdr xs) depth (cons s acc))))))
+        ((Ok acc1) (encode-items-acc (cdr xs) depth acc1)))))
 
-  ;; Encode a list of key-value RespVal pairs at depth into the reversed chunk accumulator.
-  (def- encode-pairs ((xs (list (pair RespVal RespVal))) (depth i64) (acc (list str))) -> (Result str str)
+  ;; Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc.
+  (def- encode-pairs-acc ((xs (list (pair RespVal RespVal))) (depth i64) (acc (list str))) -> (Result (list str) str)
     (if (null xs)
-      (Ok (bytes-concat (reverse acc)))
+      (Ok acc)
       (let ((kv (car xs)))
-        (match (encode-depth (car kv) depth)
+        (match (encode-depth-acc (car kv) depth acc)
           ((Err e) (Err e))
-          ((Ok ks)
-           (match (encode-depth (cdr kv) depth)
+          ((Ok acc1)
+           (match (encode-depth-acc (cdr kv) depth acc1)
              ((Err e) (Err e))
-             ((Ok vs) (encode-pairs (cdr xs) depth (cons vs (cons ks acc))))))))))
+             ((Ok acc2) (encode-pairs-acc (cdr xs) depth acc2))))))))
 
-  ;; Encode an aggregate header (prefix + count) followed by its encoded items, bounding the count.
-  (def- encode-aggregate ((prefix str) (items (list RespVal)) (depth i64)) -> (Result str str)
-    (if (fx> (len items) 65536)
-      (Err "limit: RESP aggregate exceeds 65536 elements")
-      (encode-items items (fx+ depth 1) (list (cat prefix (str (len items)) "\r\n")))))
+  ;; Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc.
+  (def- encode-aggregate-acc ((prefix str) (items (list RespVal)) (depth i64) (acc (list str)))
+      -> (Result (list str) str)
+    (let ((cnt (len items)))
+      (if (fx> cnt 65536)
+        (Err "limit: RESP aggregate exceeds 65536 elements")
+        (encode-items-acc items (fx+ depth 1)
+          (cons "\r\n" (cons (int-str cnt) (cons prefix acc)))))))
 
-  ;; Encode a length-prefixed blob (bulk string or blob error) bounded by RESP-MAX-BULK-LEN.
-  (def- encode-blob ((prefix str) (s str)) -> (Result str str)
-    (if (fx> (len s) 16777216)
-      (Err "limit: RESP bulk payload exceeds 16 MiB")
-      (Ok (cat prefix (str (len s)) "\r\n" s "\r\n"))))
-
-  ;; Encode one RespVal at nesting depth, failing closed on CR/LF in line types, invalid bignums,
-  ;; non-3-byte verbatim encodings, oversized payloads, or nesting deeper than RESP-MAX-DEPTH.
-  (def- encode-depth ((v RespVal) (depth i64)) -> (Result str str)
+  ;; Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
+  ;; line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
+  (def- encode-depth-acc ((v RespVal) (depth i64) (acc (list str))) -> (Result (list str) str)
     (if (fx> depth 64)
       (Err "limit: RESP nesting depth exceeds 64")
       (match v
         ((RespSimple s)
-         (if (line-safe-p s) (Ok (cat "+" s "\r\n")) (Err "protocol: CR/LF in RESP simple string")))
+         (if (line-safe-p s)
+           (Ok (cons "\r\n" (cons s (cons "+" acc))))
+           (Err "protocol: CR/LF in RESP simple string")))
         ((RespError s)
-         (if (line-safe-p s) (Ok (cat "-" s "\r\n")) (Err "protocol: CR/LF in RESP simple error")))
-        ((RespInt n) (Ok (cat ":" (str n) "\r\n")))
-        ((RespBulk s) (encode-blob "$" s))
-        ((RespNull) (Ok "_\r\n"))
-        ((RespBool b) (Ok (if b "#t\r\n" "#f\r\n")))
+         (if (line-safe-p s)
+           (Ok (cons "\r\n" (cons s (cons "-" acc))))
+           (Err "protocol: CR/LF in RESP simple error")))
+        ((RespInt n) (Ok (cons "\r\n" (cons (int-str n) (cons ":" acc)))))
+        ((RespBulk s) (push-blob "$" s acc))
+        ((RespNull) (Ok (cons "_\r\n" acc)))
+        ((RespBool b) (Ok (cons (if b "#t\r\n" "#f\r\n") acc)))
         ((RespDouble d)
          (let ((s (f64->str d)))
            (match (parse-resp-double s)
              ((Err _) (Err "protocol: RESP3 double has no valid wire form"))
-             ((Ok _) (Ok (cat "," s "\r\n"))))))
+             ((Ok _) (Ok (cons "\r\n" (cons s (cons "," acc))))))))
         ((RespBigNum s)
          (if (and (line-safe-p s) (valid-bignum-p s))
-           (Ok (cat "(" s "\r\n"))
+           (Ok (cons "\r\n" (cons s (cons "(" acc))))
            (Err "protocol: invalid RESP3 bignum")))
-        ((RespBlobError s) (encode-blob "!" s))
+        ((RespBlobError s) (push-blob "!" s acc))
         ((RespVerbatim enc s)
-         (cond
-           ((not (fx= (len enc) 3)) (Err "protocol: RESP3 verbatim encoding must be 3 bytes"))
-           (t (encode-blob "=" (cat enc ":" s)))))
-        ((RespArray items) (encode-aggregate "*" items depth))
+         (if (not (fx= (len enc) 3))
+           (Err "protocol: RESP3 verbatim encoding must be 3 bytes")
+           (let ((n (fx+ 4 (len s))))
+             (if (fx> n 16777216)
+               (Err "limit: RESP bulk payload exceeds 16 MiB")
+               (Ok (cons "\r\n" (cons s (cons ":" (cons enc (cons "\r\n" (cons (int-str n) (cons "=" acc))))))))))))
+        ((RespArray items) (encode-aggregate-acc "*" items depth acc))
         ((RespMap entries)
-         (if (fx> (len entries) 65536)
-           (Err "limit: RESP aggregate exceeds 65536 elements")
-           (encode-pairs entries (fx+ depth 1) (list (cat "%" (str (len entries)) "\r\n")))))
-        ((RespSet items) (encode-aggregate "~" items depth))
-        ((RespPush items) (encode-aggregate ">" items depth)))))
+         (let ((cnt (len entries)))
+           (if (fx> cnt 65536)
+             (Err "limit: RESP aggregate exceeds 65536 elements")
+             (encode-pairs-acc entries (fx+ depth 1)
+               (cons "\r\n" (cons (int-str cnt) (cons "%" acc)))))))
+        ((RespSet items) (encode-aggregate-acc "~" items depth acc))
+        ((RespPush items) (encode-aggregate-acc ">" items depth acc)))))
 
-  ;; Encode any RespVal into canonical RESP3 wire bytes, or (Err msg) when it cannot be framed safely.
+  ;; Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error.
   (def resp-encode ((v RespVal)) -> (Result str str)
-    (encode-depth v 0))
+    (match v
+      ((RespSimple s)
+       (if (line-safe-p s) (Ok (cat "+" s "\r\n")) (Err "protocol: CR/LF in RESP simple string")))
+      ((RespError s)
+       (if (line-safe-p s) (Ok (cat "-" s "\r\n")) (Err "protocol: CR/LF in RESP simple error")))
+      ((RespInt n) (Ok (cat ":" (int-str n) "\r\n")))
+      ((RespBulk s)
+       (let ((n (len s)))
+         (if (fx> n 16777216)
+           (Err "limit: RESP bulk payload exceeds 16 MiB")
+           (Ok (cat "$" (int-str n) "\r\n" s "\r\n")))))
+      ((RespNull) (Ok "_\r\n"))
+      ((RespBool b) (Ok (if b "#t\r\n" "#f\r\n")))
+      (_
+       (match (encode-depth-acc v 0 nil)
+         ((Err e) (Err e))
+         ((Ok chunks) (Ok (bytes-concat (reverse chunks))))))))
 
-  ;; Encode a list of bulk string arguments as a RESP command array.
-  (def- encode-cmd-args ((args (list str)) (acc (list str))) -> str
+  ;; Push bulk string argument tokens onto reversed chunk list acc.
+  (def- push-cmd-args ((args (list str)) (acc (list str))) -> (list str)
     (if (null args)
-      (bytes-concat (reverse acc))
+      acc
       (let ((a (car args)))
-        (encode-cmd-args (cdr args) (cons (cat "$" (str (len a)) "\r\n" a "\r\n") acc)))))
+        (push-cmd-args (cdr args)
+          (cons "\r\n" (cons a (cons "\r\n" (cons (int-str (len a)) (cons "$" acc)))))))))
 
   ;; Encode a Redis command (list of argument strings) as a RESP array of length-prefixed bulk strings,
-  ;; which is binary-safe and therefore immune to CRLF frame injection.
+  ;; which is binary-safe and therefore immune to CRLF frame injection. Fast-paths 1..4 arg commands.
   (def resp-encode-cmd ((args (list str))) -> str
-    (cat "*" (str (len args)) "\r\n" (encode-cmd-args args nil)))
+    (if (null args)
+      "*0\r\n"
+      (let ((a0 (car args))
+            (r1 (cdr args)))
+        (if (null r1)
+          (cat "*1\r\n$" (int-str (len a0)) "\r\n" a0 "\r\n")
+          (let ((a1 (car r1))
+                (r2 (cdr r1)))
+            (if (null r2)
+              (cat "*2\r\n$" (int-str (len a0)) "\r\n" a0 "\r\n$" (int-str (len a1)) "\r\n" a1 "\r\n")
+              (let ((a2 (car r2))
+                    (r3 (cdr r2)))
+                (if (null r3)
+                  (cat "*3\r\n$" (int-str (len a0)) "\r\n" a0 "\r\n$" (int-str (len a1)) "\r\n" a1 "\r\n$"
+                       (int-str (len a2)) "\r\n" a2 "\r\n")
+                  (let ((a3 (car r3))
+                        (r4 (cdr r3)))
+                    (if (null r4)
+                      (cat "*4\r\n$" (int-str (len a0)) "\r\n" a0 "\r\n$" (int-str (len a1)) "\r\n" a1 "\r\n$"
+                           (int-str (len a2)) "\r\n" a2 "\r\n$" (int-str (len a3)) "\r\n" a3 "\r\n")
+                      (bytes-concat
+                        (reverse
+                          (push-cmd-args args
+                            (cons "\r\n" (cons (int-str (len args)) (list "*"))))))))))))))))
 
   ;; ============================================================================
   ;; 4. Strict Bounded RESP3 / RESP2 Decoder
@@ -246,16 +315,15 @@
                   (Err "limit: RESP integer overflows 61-bit i64")
                   (parse-strict-int-loop s (fx+ pos 1) end neg next)))))))))
 
-  ;; Strictly parse an exact signed decimal integer from s (non-empty, optional leading '-').
-  (def- parse-strict-int ((s str)) -> (Result i64 str)
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) (Err "protocol: empty integer in RESP frame"))
-        ((fx= (byte s 0) 45)
-         (if (fx= n 1)
-           (Err "protocol: lone minus sign in RESP integer")
-           (parse-strict-int-loop s 1 n t 0)))
-        (t (parse-strict-int-loop s 0 n nil 0)))))
+  ;; Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
+  (def- parse-strict-int-range ((s str) (start i64) (end i64)) -> (Result i64 str)
+    (cond
+      ((fx>= start end) (Err "protocol: empty integer in RESP frame"))
+      ((fx= (byte s start) 45)
+       (if (fx= (fx+ start 1) end)
+         (Err "protocol: lone minus sign in RESP integer")
+         (parse-strict-int-loop s (fx+ start 1) end t 0)))
+      (t (parse-strict-int-loop s start end nil 0))))
 
   ;; Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
   (def- valid-bignum-loop ((s str) (pos i64) (n i64)) -> bool
@@ -348,7 +416,52 @@
             (decode-n-pairs buf n (cdr vp) (fx- rem 1) depth
               (cons (cons (car kp) (car vp)) acc))))))))
 
-  ;; Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard.
+  ;; General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
+  (def- decode-bulk-slow ((buf str) (n i64) (lstart i64)) -> (Result (pair RespVal i64) str)
+    (let ((cr (find-crlf buf n lstart 65536)))
+      (cond
+        ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
+        ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
+        (t
+         (match (parse-strict-int-range buf lstart cr)
+           ((Err e) (Err e))
+           ((Ok blen)
+            (if (fx= blen -1)
+              (Ok (cons (RespNull) (fx+ cr 2)))
+              (match (decode-bulk-payload buf n (fx+ cr 2) blen)
+                ((Err e) (Err e))
+                ((Ok p) (Ok (cons (RespBulk (car p)) (cdr p))))))))))))
+
+  ;; Fast-path bulk string decode after prefix '$': handles 1-digit and 2-digit lengths without
+  ;; calling find-crlf or allocating intermediate Result/pair wrappers.
+  (def- decode-bulk-fast ((buf str) (n i64) (lstart i64)) -> (Result (pair RespVal i64) str)
+    (let ((b0 (if (fx< lstart n) (byte buf lstart) -1)))
+      (if (and (fx>= b0 48) (fx<= b0 57) (fx< (fx+ lstart 2) n))
+        (let ((b1 (byte buf (fx+ lstart 1))))
+          (cond
+            ((and (fx= b1 13) (fx= (byte buf (fx+ lstart 2)) 10))
+             (let* ((blen (fx- b0 48))
+                    (bstart (fx+ lstart 3))
+                    (end (fx+ bstart blen)))
+               (cond
+                 ((fx> (fx+ end 2) n) (Err "incomplete: bulk payload truncated"))
+                 ((and (fx= (byte buf end) 13) (fx= (byte buf (fx+ end 1)) 10))
+                  (Ok (cons (RespBulk (sub buf bstart end)) (fx+ end 2))))
+                 (t (Err "protocol: missing CRLF after RESP bulk payload")))))
+            ((and (fx>= b1 48) (fx<= b1 57) (fx< (fx+ lstart 3) n)
+                  (fx= (byte buf (fx+ lstart 2)) 13) (fx= (byte buf (fx+ lstart 3)) 10))
+             (let* ((blen (fx+ (fx* (fx- b0 48) 10) (fx- b1 48)))
+                    (bstart (fx+ lstart 4))
+                    (end (fx+ bstart blen)))
+               (cond
+                 ((fx> (fx+ end 2) n) (Err "incomplete: bulk payload truncated"))
+                 ((and (fx= (byte buf end) 13) (fx= (byte buf (fx+ end 1)) 10))
+                  (Ok (cons (RespBulk (sub buf bstart end)) (fx+ end 2))))
+                 (t (Err "protocol: missing CRLF after RESP bulk payload")))))
+            (t (decode-bulk-slow buf n lstart))))
+        (decode-bulk-slow buf n lstart))))
+
+  ;; Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing.
   (def- decode-resp-depth ((buf str) (n i64) (pos i64) (depth i64))
       -> (Result (pair RespVal i64) str)
     (cond
@@ -356,130 +469,126 @@
       ((fx>= pos n) (Err "incomplete: empty buffer"))
       (t
        (let ((prefix (byte buf pos))
-             (cr (find-crlf buf n (fx+ pos 1) 65536)))
-         (cond
-           ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
-           ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
-           (t
-            (let ((line (sub buf (fx+ pos 1) cr))
-                  (next (fx+ cr 2)))
-              (cond
-                ;; '+' Simple string
-                ((fx= prefix 43) (Ok (cons (RespSimple line) next)))
-                ;; '-' Simple error
-                ((fx= prefix 45) (Ok (cons (RespError line) next)))
-                ;; ':' Integer
-                ((fx= prefix 58)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok v) (Ok (cons (RespInt v) next)))))
-                ;; '_' RESP3 Null
-                ((fx= prefix 95)
-                 (if (fx= (len line) 0)
-                   (Ok (cons (RespNull) next))
-                   (Err "protocol: non-empty RESP3 null frame")))
-                ;; '#' RESP3 Boolean
-                ((fx= prefix 35)
-                 (cond
-                   ((equal line "t") (Ok (cons (RespBool t) next)))
-                   ((equal line "f") (Ok (cons (RespBool nil) next)))
-                   (t (Err "protocol: invalid RESP3 boolean (expected t or f)"))))
-                ;; ',' RESP3 Double
-                ((fx= prefix 44)
-                 (match (parse-resp-double line)
-                   ((Err e) (Err e))
-                   ((Ok d) (Ok (cons (RespDouble d) next)))))
-                ;; '(' RESP3 BigNumber
-                ((fx= prefix 40)
-                 (if (valid-bignum-p line)
-                   (Ok (cons (RespBigNum line) next))
-                   (Err "protocol: invalid RESP3 bignum")))
-                ;; '$' Bulk string (with RESP2 $-1 null compatibility)
-                ((fx= prefix 36)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok blen)
-                    (if (fx= blen -1)
-                      (Ok (cons (RespNull) next))
-                      (match (decode-bulk-payload buf n next blen)
-                        ((Err e) (Err e))
-                        ((Ok p) (Ok (cons (RespBulk (car p)) (cdr p)))))))))
-                ;; '!' RESP3 Blob error
-                ((fx= prefix 33)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok blen)
-                    (match (decode-bulk-payload buf n next blen)
-                      ((Err e) (Err e))
-                      ((Ok p) (Ok (cons (RespBlobError (car p)) (cdr p))))))))
-                ;; '=' RESP3 Verbatim string (enc:payload where enc is 3 bytes)
-                ((fx= prefix 61)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok blen)
-                    (if (fx< blen 4)
-                      (Err "protocol: RESP3 verbatim length < 4")
-                      (match (decode-bulk-payload buf n next blen)
-                        ((Err e) (Err e))
-                        ((Ok p)
-                         (let ((body (car p)))
-                           (if (not (fx= (byte body 3) 58))
-                             (Err "protocol: RESP3 verbatim missing ':' separator")
-                             (Ok (cons (RespVerbatim (sub body 0 3) (sub body 4 (len body))) (cdr p)))))))))))
-                ;; '*' Array (with RESP2 *-1 null compatibility)
-                ((fx= prefix 42)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok cnt)
-                    (cond
-                      ((fx= cnt -1) (Ok (cons (RespNull) next)))
-                      ((or (fx< cnt 0) (fx> cnt 65536))
-                       (Err "limit: RESP array length out of bounds"))
-                      (t
-                       (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
-                         ((Err e) (Err e))
-                         ((Ok p) (Ok (cons (RespArray (car p)) (cdr p))))))))))
-                ;; '~' RESP3 Set
-                ((fx= prefix 126)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok cnt)
-                    (if (or (fx< cnt 0) (fx> cnt 65536))
-                      (Err "limit: RESP3 set length out of bounds")
-                      (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
-                        ((Err e) (Err e))
-                        ((Ok p) (Ok (cons (RespSet (car p)) (cdr p)))))))))
-                ;; '>' RESP3 Push
-                ((fx= prefix 62)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok cnt)
-                    (if (or (fx< cnt 0) (fx> cnt 65536))
-                      (Err "limit: RESP3 push length out of bounds")
-                      (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
-                        ((Err e) (Err e))
-                        ((Ok p) (Ok (cons (RespPush (car p)) (cdr p)))))))))
-                ;; '|' RESP3 Attribute: decode and discard the metadata map, then return the value it annotates
-                ((fx= prefix 124)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok cnt)
-                    (if (or (fx< cnt 0) (fx> cnt 65536))
-                      (Err "limit: RESP3 attribute length out of bounds")
-                      (match (decode-n-pairs buf n next cnt (fx+ depth 1) nil)
-                        ((Err e) (Err e))
-                        ((Ok p) (decode-resp-depth buf n (cdr p) (fx+ depth 1))))))))
-                ;; '%' RESP3 Map
-                ((fx= prefix 37)
-                 (match (parse-strict-int line)
-                   ((Err e) (Err e))
-                   ((Ok cnt)
-                    (if (or (fx< cnt 0) (fx> cnt 65536))
-                      (Err "limit: RESP3 map length out of bounds")
-                      (match (decode-n-pairs buf n next cnt (fx+ depth 1) nil)
-                        ((Err e) (Err e))
-                        ((Ok p) (Ok (cons (RespMap (car p)) (cdr p)))))))))
-                (t (Err "protocol: unknown RESP prefix byte"))))))))))
+             (lstart (fx+ pos 1)))
+         (if (fx= prefix 36)
+           (decode-bulk-fast buf n lstart)
+           (let ((cr (find-crlf buf n lstart 65536)))
+             (cond
+               ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
+               ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
+               (t
+                (let ((next (fx+ cr 2)))
+                  (cond
+                    ;; '*' Array (with RESP2 *-1 null compatibility)
+                    ((fx= prefix 42)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok cnt)
+                        (cond
+                          ((fx= cnt -1) (Ok (cons (RespNull) next)))
+                          ((or (fx< cnt 0) (fx> cnt 65536))
+                           (Err "limit: RESP array length out of bounds"))
+                          (t
+                           (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
+                             ((Err e) (Err e))
+                             ((Ok p) (Ok (cons (RespArray (car p)) (cdr p))))))))))
+                    ;; '+' Simple string
+                    ((fx= prefix 43) (Ok (cons (RespSimple (sub buf lstart cr)) next)))
+                    ;; ':' Integer
+                    ((fx= prefix 58)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok v) (Ok (cons (RespInt v) next)))))
+                    ;; '-' Simple error
+                    ((fx= prefix 45) (Ok (cons (RespError (sub buf lstart cr)) next)))
+                    ;; '_' RESP3 Null
+                    ((fx= prefix 95)
+                     (if (fx= cr lstart)
+                       (Ok (cons (RespNull) next))
+                       (Err "protocol: non-empty RESP3 null frame")))
+                    ;; '#' RESP3 Boolean
+                    ((fx= prefix 35)
+                     (if (fx= (fx- cr lstart) 1)
+                       (let ((bc (byte buf lstart)))
+                         (cond
+                           ((fx= bc 116) (Ok (cons (RespBool t) next)))
+                           ((fx= bc 102) (Ok (cons (RespBool nil) next)))
+                           (t (Err "protocol: invalid RESP3 boolean (expected t or f)"))))
+                       (Err "protocol: invalid RESP3 boolean (expected t or f)")))
+                    ;; '%' RESP3 Map
+                    ((fx= prefix 37)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok cnt)
+                        (if (or (fx< cnt 0) (fx> cnt 65536))
+                          (Err "limit: RESP3 map length out of bounds")
+                          (match (decode-n-pairs buf n next cnt (fx+ depth 1) nil)
+                            ((Err e) (Err e))
+                            ((Ok p) (Ok (cons (RespMap (car p)) (cdr p)))))))))
+                    ;; ',' RESP3 Double
+                    ((fx= prefix 44)
+                     (match (parse-resp-double (sub buf lstart cr))
+                       ((Err e) (Err e))
+                       ((Ok d) (Ok (cons (RespDouble d) next)))))
+                    ;; '(' RESP3 BigNumber
+                    ((fx= prefix 40)
+                     (let ((line (sub buf lstart cr)))
+                       (if (valid-bignum-p line)
+                         (Ok (cons (RespBigNum line) next))
+                         (Err "protocol: invalid RESP3 bignum"))))
+                    ;; '!' RESP3 Blob error
+                    ((fx= prefix 33)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok blen)
+                        (match (decode-bulk-payload buf n next blen)
+                          ((Err e) (Err e))
+                          ((Ok p) (Ok (cons (RespBlobError (car p)) (cdr p))))))))
+                    ;; '=' RESP3 Verbatim string (enc:payload where enc is 3 bytes)
+                    ((fx= prefix 61)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok blen)
+                        (if (fx< blen 4)
+                          (Err "protocol: RESP3 verbatim length < 4")
+                          (match (decode-bulk-payload buf n next blen)
+                            ((Err e) (Err e))
+                            ((Ok p)
+                             (let ((body (car p)))
+                               (if (not (fx= (byte body 3) 58))
+                                 (Err "protocol: RESP3 verbatim missing ':' separator")
+                                 (Ok (cons (RespVerbatim (sub body 0 3) (sub body 4 (len body))) (cdr p)))))))))))
+                    ;; '~' RESP3 Set
+                    ((fx= prefix 126)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok cnt)
+                        (if (or (fx< cnt 0) (fx> cnt 65536))
+                          (Err "limit: RESP3 set length out of bounds")
+                          (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
+                            ((Err e) (Err e))
+                            ((Ok p) (Ok (cons (RespSet (car p)) (cdr p)))))))))
+                    ;; '>' RESP3 Push
+                    ((fx= prefix 62)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok cnt)
+                        (if (or (fx< cnt 0) (fx> cnt 65536))
+                          (Err "limit: RESP3 push length out of bounds")
+                          (match (decode-n-items buf n next cnt (fx+ depth 1) nil)
+                            ((Err e) (Err e))
+                            ((Ok p) (Ok (cons (RespPush (car p)) (cdr p)))))))))
+                    ;; '|' RESP3 Attribute: decode and discard the metadata map, then return the value it annotates
+                    ((fx= prefix 124)
+                     (match (parse-strict-int-range buf lstart cr)
+                       ((Err e) (Err e))
+                       ((Ok cnt)
+                        (if (or (fx< cnt 0) (fx> cnt 65536))
+                          (Err "limit: RESP3 attribute length out of bounds")
+                          (match (decode-n-pairs buf n next cnt (fx+ depth 1) nil)
+                            ((Err e) (Err e))
+                            ((Ok p) (decode-resp-depth buf n (cdr p) (fx+ depth 1))))))))
+                    (t (Err "protocol: unknown RESP prefix byte"))))))))))))
 
   ;; Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
   (def resp-decode-at ((buf str) (pos i64)) -> (Result (pair RespVal i64) str)
@@ -536,7 +645,7 @@
             (let ((cr (find-crlf buf n 1 65536)))
               (if (fx< cr 0)
                 (fx+ n 1)
-                (match (parse-strict-int (sub buf 1 cr))
+                (match (parse-strict-int-range buf 1 cr)
                   ((Err _) (fx+ n 1))
                   ((Ok blen)
                    (if (or (fx< blen 0) (fx> blen 16777216))
@@ -630,11 +739,13 @@
         ((fx>= pos (len buf)) "")
         (t (sub buf pos (len buf))))))
 
-  ;; Encode a list of Redis commands into one contiguous pipelined byte buffer.
+  ;; Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
   (def- encode-pipeline ((cmds (list (list str))) (acc (list str))) -> str
     (if (null cmds)
       (bytes-concat (reverse acc))
-      (encode-pipeline (cdr cmds) (cons (resp-encode-cmd (car cmds)) acc))))
+      (let ((args (car cmds)))
+        (encode-pipeline (cdr cmds)
+          (push-cmd-args args (cons "\r\n" (cons (int-str (len args)) (cons "*" acc))))))))
 
   ;; Tail-recursive Wave-T9A connection actor owning the TCP socket fd and leftover read buffer.
   ;; Each request runs against one monotonic deadline of timeout-ms covering its write and all reads.
