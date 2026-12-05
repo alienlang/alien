@@ -11,6 +11,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,7 +49,7 @@ typedef struct {
     size_t payload_bytes;
 } GuardBuf;
 
-static int g_guard_errors = 0;
+static _Atomic int g_guard_errors = 0;
 
 static GuardBuf guard_alloc(size_t bytes) {
     GuardBuf gb;
@@ -57,7 +58,7 @@ static GuardBuf guard_alloc(size_t bytes) {
     gb.payload_bytes = bytes;
     if (!gb.raw) {
         gb.ptr = NULL;
-        g_guard_errors++;
+        atomic_fetch_add_explicit(&g_guard_errors, 1, memory_order_relaxed);
         return gb;
     }
     memset(gb.raw, GUARD_MAGIC, GUARD_BYTES);
@@ -79,7 +80,7 @@ static bool guard_verify(const GuardBuf *gb) {
 static void guard_free(GuardBuf *gb) {
     if (!gb->raw) return;
     if (!guard_verify(gb)) {
-        g_guard_errors++;
+        atomic_fetch_add_explicit(&g_guard_errors, 1, memory_order_relaxed);
     }
     free(gb->raw);
     gb->raw = NULL;
@@ -368,6 +369,10 @@ static void ref_paged_attn_head_f64(const double *q_row,
                                     int64_t k_limit, double scale,
                                     double *out_row) {
     double *scores = (double *)malloc((size_t)k_limit * sizeof(double));
+    if (!scores) {
+        for (int64_t d = 0; d < D; ++d) out_row[d] = NAN;
+        return;
+    }
     double mx = -INFINITY;
     for (int64_t kp = 0; kp < k_limit; ++kp) {
         int64_t blk = kp / block_size;
@@ -411,6 +416,14 @@ static int test_gemm_parity(Prng *rng) {
         GuardBuf gB = guard_alloc((size_t)(K * N) * sizeof(float));
         GuardBuf gC = guard_alloc((size_t)(M * N) * sizeof(float));
         double *ref = (double *)malloc((size_t)(M * N) * sizeof(double));
+        if (!gA.ptr || !gB.ptr || !gC.ptr || !ref) {
+            fprintf(stderr, "FAIL gemm OOM\n");
+            free(ref);
+            guard_free(&gA);
+            guard_free(&gB);
+            guard_free(&gC);
+            return fails + 1;
+        }
         fill_f32(rng, (float *)gA.ptr, M * K, -1.0f, 1.0f);
         fill_f32(rng, (float *)gB.ptr, K * N, -1.0f, 1.0f);
 
@@ -449,6 +462,13 @@ static int test_q8_0_parity(Prng *rng) {
         GuardBuf gAs = guard_alloc((size_t)M * sizeof(float));
         GuardBuf gOut = guard_alloc((size_t)(M * N) * sizeof(float));
         double *ref = (double *)malloc((size_t)(M * N) * sizeof(double));
+        if (!gA.ptr || !gW.ptr || !gWq.ptr || !gWs.ptr || !gAq.ptr || !gAs.ptr || !gOut.ptr || !ref) {
+            fprintf(stderr, "FAIL q8_0 OOM\n");
+            free(ref);
+            guard_free(&gA); guard_free(&gW); guard_free(&gWq); guard_free(&gWs);
+            guard_free(&gAq); guard_free(&gAs); guard_free(&gOut);
+            return fails + 1;
+        }
 
         fill_f32(rng, (float *)gA.ptr, M * K, -1.0f, 1.0f);
         fill_f32(rng, (float *)gW.ptr, N * K, -1.0f, 1.0f);
@@ -511,6 +531,13 @@ static int test_q4_g32_parity(Prng *rng) {
         GuardBuf gAs = guard_alloc((size_t)ng * sizeof(float));
         GuardBuf gOut = guard_alloc((size_t)(M * N) * sizeof(float));
         double *ref = (double *)malloc((size_t)(M * N) * sizeof(double));
+        if (!gA.ptr || !gW.ptr || !gWq.ptr || !gWs.ptr || !gAq.ptr || !gAs.ptr || !gOut.ptr || !ref) {
+            fprintf(stderr, "FAIL q4_g32 OOM\n");
+            free(ref);
+            guard_free(&gA); guard_free(&gW); guard_free(&gWq); guard_free(&gWs);
+            guard_free(&gAq); guard_free(&gAs); guard_free(&gOut);
+            return fails + 1;
+        }
 
         fill_f32(rng, (float *)gA.ptr, M * K, -1.0f, 1.0f);
         fill_f32(rng, (float *)gW.ptr, N * K, -1.0f, 1.0f);
@@ -567,6 +594,12 @@ static int test_elementwise_and_norm_parity(Prng *rng) {
         double *xd = (double *)malloc((size_t)(rows * D) * sizeof(double));
         double *wd = (double *)malloc((size_t)D * sizeof(double));
         double *ref = (double *)malloc((size_t)(rows * D) * sizeof(double));
+        if (!gX.ptr || !gW.ptr || !gY.ptr || !xd || !wd || !ref) {
+            fprintf(stderr, "FAIL rmsnorm OOM\n");
+            free(xd); free(wd); free(ref);
+            guard_free(&gX); guard_free(&gW); guard_free(&gY);
+            return fails + 1;
+        }
         fill_f32(rng, (float *)gX.ptr, rows * D, -2.0f, 2.0f);
         fill_f32(rng, (float *)gW.ptr, D, 0.5f, 1.5f);
         for (int64_t j = 0; j < rows * D; ++j) xd[j] = (double)((float *)gX.ptr)[j];
@@ -588,6 +621,12 @@ static int test_elementwise_and_norm_parity(Prng *rng) {
         GuardBuf gX = guard_alloc((size_t)(rows * D) * sizeof(float));
         GuardBuf gY = guard_alloc((size_t)(rows * D) * sizeof(float));
         double *ref = (double *)malloc((size_t)(rows * D) * sizeof(double));
+        if (!gX.ptr || !gY.ptr || !ref) {
+            fprintf(stderr, "FAIL softmax OOM\n");
+            free(ref);
+            guard_free(&gX); guard_free(&gY);
+            return fails + 1;
+        }
         fill_f32(rng, (float *)gX.ptr, rows * D, -4.0f, 4.0f);
         rt_neon_softmax_f32((const float *)gX.ptr, (float *)gY.ptr, rows, D);
         ref_softmax_f64((const float *)gX.ptr, ref, rows, D);
@@ -609,6 +648,12 @@ static int test_elementwise_and_norm_parity(Prng *rng) {
         double *gd = (double *)malloc((size_t)n * sizeof(double));
         double *ud = (double *)malloc((size_t)n * sizeof(double));
         double *ref = (double *)malloc((size_t)n * sizeof(double));
+        if (!gG.ptr || !gU.ptr || !gY.ptr || !gd || !ud || !ref) {
+            fprintf(stderr, "FAIL swiglu OOM\n");
+            free(gd); free(ud); free(ref);
+            guard_free(&gG); guard_free(&gU); guard_free(&gY);
+            return fails + 1;
+        }
         fill_f32(rng, (float *)gG.ptr, n, -5.0f, 5.0f);
         fill_f32(rng, (float *)gU.ptr, n, -2.0f, 2.0f);
         for (int64_t j = 0; j < n; ++j) {
@@ -638,6 +683,12 @@ static int test_elementwise_and_norm_parity(Prng *rng) {
         double *cd = (double *)malloc((size_t)(S * half) * sizeof(double));
         double *sd = (double *)malloc((size_t)(S * half) * sizeof(double));
         double *ref = (double *)malloc((size_t)(rows * D) * sizeof(double));
+        if (!gX.ptr || !gY.ptr || !gC.ptr || !gS.ptr || !xd || !cd || !sd || !ref) {
+            fprintf(stderr, "FAIL rope OOM\n");
+            free(xd); free(cd); free(sd); free(ref);
+            guard_free(&gX); guard_free(&gY); guard_free(&gC); guard_free(&gS);
+            return fails + 1;
+        }
         fill_f32(rng, (float *)gX.ptr, rows * D, -2.0f, 2.0f);
         for (int64_t s = 0; s < S; ++s) {
             for (int64_t k = 0; k < half; ++k) {
@@ -688,6 +739,12 @@ static int test_paged_attention_parity(Prng *rng) {
         double *kd = (double *)malloc((size_t)pool_sz * sizeof(double));
         double *vd = (double *)malloc((size_t)pool_sz * sizeof(double));
         double *ref = (double *)malloc((size_t)D * sizeof(double));
+        if (!gQ.ptr || !gK.ptr || !gV.ptr || !gO.ptr || !qd || !kd || !vd || !ref) {
+            fprintf(stderr, "FAIL paged_attn OOM\n");
+            free(qd); free(kd); free(vd); free(ref);
+            guard_free(&gQ); guard_free(&gK); guard_free(&gV); guard_free(&gO);
+            return fails + 1;
+        }
 
         fill_f32(rng, (float *)gQ.ptr, H * D, -1.0f, 1.0f);
         fill_f32(rng, (float *)gK.ptr, pool_sz, -1.0f, 1.0f);
@@ -748,19 +805,6 @@ typedef struct {
     int64_t K;
 } QuantLinear;
 
-static void linear_init(Prng *rng, QuantLinear *lin, int64_t N, int64_t K, float scale_std) {
-    lin->N = N;
-    lin->K = K;
-    lin->f32 = (float *)malloc((size_t)(N * K) * sizeof(float));
-    lin->q8 = (int8_t *)malloc((size_t)(N * K) * sizeof(int8_t));
-    lin->q8_s = (float *)malloc((size_t)N * sizeof(float));
-    lin->q4 = (uint8_t *)malloc((size_t)(N * (K / 2)) * sizeof(uint8_t));
-    lin->q4_s = (float *)malloc((size_t)(N * (K / 32)) * sizeof(float));
-    fill_f32(rng, lin->f32, N * K, -scale_std, scale_std);
-    quantize_mat_q8_0(lin->f32, lin->q8, lin->q8_s, N, K);
-    quantize_mat_q4_g32(lin->f32, lin->q4, lin->q4_s, N, K);
-}
-
 static void linear_free(QuantLinear *lin) {
     free(lin->f32);
     free(lin->q8);
@@ -768,6 +812,25 @@ static void linear_free(QuantLinear *lin) {
     free(lin->q4);
     free(lin->q4_s);
     memset(lin, 0, sizeof(*lin));
+}
+
+static bool linear_init(Prng *rng, QuantLinear *lin, int64_t N, int64_t K, float scale_std) {
+    memset(lin, 0, sizeof(*lin));
+    lin->N = N;
+    lin->K = K;
+    lin->f32 = (float *)malloc((size_t)(N * K) * sizeof(float));
+    lin->q8 = (int8_t *)malloc((size_t)(N * K) * sizeof(int8_t));
+    lin->q8_s = (float *)malloc((size_t)N * sizeof(float));
+    lin->q4 = (uint8_t *)malloc((size_t)(N * (K / 2)) * sizeof(uint8_t));
+    lin->q4_s = (float *)malloc((size_t)(N * (K / 32)) * sizeof(float));
+    if (!lin->f32 || !lin->q8 || !lin->q8_s || !lin->q4 || !lin->q4_s) {
+        linear_free(lin);
+        return false;
+    }
+    fill_f32(rng, lin->f32, N * K, -scale_std, scale_std);
+    quantize_mat_q8_0(lin->f32, lin->q8, lin->q8_s, N, K);
+    quantize_mat_q4_g32(lin->f32, lin->q4, lin->q4_s, N, K);
+    return true;
 }
 
 typedef struct {
@@ -794,10 +857,27 @@ typedef struct {
     int32_t bt_row[LLAMA_NBLK];
 } TinyLlama;
 
-static void tiny_llama_init(TinyLlama *m, uint64_t seed) {
+static void tiny_llama_free(TinyLlama *m) {
+    for (int l = 0; l < LLAMA_L; ++l) {
+        linear_free(&m->layers[l].wq);
+        linear_free(&m->layers[l].wk);
+        linear_free(&m->layers[l].wv);
+        linear_free(&m->layers[l].wo);
+        linear_free(&m->layers[l].w_gate);
+        linear_free(&m->layers[l].w_up);
+        linear_free(&m->layers[l].w_down);
+        free(m->layers[l].k_pool_init);
+        free(m->layers[l].v_pool_init);
+    }
+    linear_free(&m->lm_head);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool tiny_llama_init(TinyLlama *m, uint64_t seed) {
     Prng rng = {seed};
     const int64_t kv_dim = LLAMA_HKV * LLAMA_HD;
     const int64_t pool_sz = LLAMA_NBLK * LLAMA_HKV * LLAMA_BLK * LLAMA_HD;
+    memset(m, 0, sizeof(*m));
 
     m->bt_row[0] = 2;
     m->bt_row[1] = 0;
@@ -818,43 +898,31 @@ static void tiny_llama_init(TinyLlama *m, uint64_t seed) {
         TinyLlamaLayer *ly = &m->layers[l];
         fill_f32(&rng, ly->norm_attn, LLAMA_D, 0.8f, 1.2f);
         fill_f32(&rng, ly->norm_ffn, LLAMA_D, 0.8f, 1.2f);
-        linear_init(&rng, &ly->wq, LLAMA_D, LLAMA_D, 0.12f);
-        linear_init(&rng, &ly->wk, kv_dim, LLAMA_D, 0.12f);
-        linear_init(&rng, &ly->wv, kv_dim, LLAMA_D, 0.12f);
-        linear_init(&rng, &ly->wo, LLAMA_D, LLAMA_D, 0.12f);
-        linear_init(&rng, &ly->w_gate, LLAMA_FFN, LLAMA_D, 0.10f);
-        linear_init(&rng, &ly->w_up, LLAMA_FFN, LLAMA_D, 0.10f);
-        linear_init(&rng, &ly->w_down, LLAMA_D, LLAMA_FFN, 0.10f);
+        if (!linear_init(&rng, &ly->wq, LLAMA_D, LLAMA_D, 0.12f) ||
+            !linear_init(&rng, &ly->wk, kv_dim, LLAMA_D, 0.12f) ||
+            !linear_init(&rng, &ly->wv, kv_dim, LLAMA_D, 0.12f) ||
+            !linear_init(&rng, &ly->wo, LLAMA_D, LLAMA_D, 0.12f) ||
+            !linear_init(&rng, &ly->w_gate, LLAMA_FFN, LLAMA_D, 0.10f) ||
+            !linear_init(&rng, &ly->w_up, LLAMA_FFN, LLAMA_D, 0.10f) ||
+            !linear_init(&rng, &ly->w_down, LLAMA_D, LLAMA_FFN, 0.10f)) {
+            tiny_llama_free(m);
+            return false;
+        }
         ly->k_pool_init = (float *)malloc((size_t)pool_sz * sizeof(float));
         ly->v_pool_init = (float *)malloc((size_t)pool_sz * sizeof(float));
+        if (!ly->k_pool_init || !ly->v_pool_init) {
+            tiny_llama_free(m);
+            return false;
+        }
         fill_f32(&rng, ly->k_pool_init, pool_sz, -0.4f, 0.4f);
         fill_f32(&rng, ly->v_pool_init, pool_sz, -0.4f, 0.4f);
     }
 
-    linear_init(&rng, &m->lm_head, LLAMA_VOCAB, LLAMA_D, 0.12f);
-    /* Boost one deterministic vocab row slightly so top-1 token has a clean margin above Q4 noise. */
-    int64_t target_tok = (int64_t)(seed % (uint64_t)LLAMA_VOCAB);
-    for (int64_t d = 0; d < LLAMA_D; ++d) {
-        float dir = (m->x_in[d] >= 0.0f) ? 0.18f : -0.18f;
-        m->lm_head.f32[target_tok * LLAMA_D + d] += dir;
+    if (!linear_init(&rng, &m->lm_head, LLAMA_VOCAB, LLAMA_D, 0.12f)) {
+        tiny_llama_free(m);
+        return false;
     }
-    quantize_mat_q8_0(m->lm_head.f32, m->lm_head.q8, m->lm_head.q8_s, LLAMA_VOCAB, LLAMA_D);
-    quantize_mat_q4_g32(m->lm_head.f32, m->lm_head.q4, m->lm_head.q4_s, LLAMA_VOCAB, LLAMA_D);
-}
-
-static void tiny_llama_free(TinyLlama *m) {
-    for (int l = 0; l < LLAMA_L; ++l) {
-        linear_free(&m->layers[l].wq);
-        linear_free(&m->layers[l].wk);
-        linear_free(&m->layers[l].wv);
-        linear_free(&m->layers[l].wo);
-        linear_free(&m->layers[l].w_gate);
-        linear_free(&m->layers[l].w_up);
-        linear_free(&m->layers[l].w_down);
-        free(m->layers[l].k_pool_init);
-        free(m->layers[l].v_pool_init);
-    }
-    linear_free(&m->lm_head);
+    return true;
 }
 
 static void apply_linear_mode(const float *x, const QuantLinear *lin, float *out, int mode) {
@@ -874,7 +942,7 @@ static void apply_linear_mode(const float *x, const QuantLinear *lin, float *out
 }
 
 /* mode: 0 = FP32 NEON, 1 = Q8_0 SDOT, 2 = Q4_G32 SDOT */
-static void tiny_llama_decode_neon(const TinyLlama *m, int mode, float *logits_out) {
+static bool tiny_llama_decode_neon(const TinyLlama *m, int mode, float *logits_out) {
     const int64_t pos = LLAMA_SEQ - 1;
     const int64_t pool_sz = LLAMA_NBLK * LLAMA_HKV * LLAMA_BLK * LLAMA_HD;
     const float attn_scale = 1.0f / sqrtf((float)LLAMA_HD);
@@ -893,6 +961,14 @@ static void tiny_llama_decode_neon(const TinyLlama *m, int mode, float *logits_o
     GuardBuf gSwi = guard_alloc(LLAMA_FFN * sizeof(float));
     GuardBuf gKpool = guard_alloc((size_t)pool_sz * sizeof(float));
     GuardBuf gVpool = guard_alloc((size_t)pool_sz * sizeof(float));
+
+    if (!gX.ptr || !gNorm.ptr || !gQ.ptr || !gK.ptr || !gV.ptr || !gAttn.ptr ||
+        !gProj.ptr || !gGate.ptr || !gUp.ptr || !gSwi.ptr || !gKpool.ptr || !gVpool.ptr) {
+        guard_free(&gX); guard_free(&gNorm); guard_free(&gQ); guard_free(&gK);
+        guard_free(&gV); guard_free(&gAttn); guard_free(&gProj); guard_free(&gGate);
+        guard_free(&gUp); guard_free(&gSwi); guard_free(&gKpool); guard_free(&gVpool);
+        return false;
+    }
 
     float *x = (float *)gX.ptr;
     float *norm = (float *)gNorm.ptr;
@@ -968,6 +1044,7 @@ static void tiny_llama_decode_neon(const TinyLlama *m, int mode, float *logits_o
     guard_free(&gSwi);
     guard_free(&gKpool);
     guard_free(&gVpool);
+    return true;
 }
 
 static void ref_linear_f64(const double *x, const float *w, double *out, int64_t N, int64_t K) {
@@ -978,7 +1055,7 @@ static void ref_linear_f64(const double *x, const float *w, double *out, int64_t
     }
 }
 
-static void tiny_llama_decode_f64_ref(const TinyLlama *m, double *logits_out) {
+static bool tiny_llama_decode_f64_ref(const TinyLlama *m, double *logits_out) {
     const int64_t pos = LLAMA_SEQ - 1;
     const int64_t pool_sz = LLAMA_NBLK * LLAMA_HKV * LLAMA_BLK * LLAMA_HD;
     const double attn_scale = 1.0 / sqrt((double)LLAMA_HD);
@@ -990,6 +1067,11 @@ static void tiny_llama_decode_f64_ref(const TinyLlama *m, double *logits_out) {
     double cos_p[LLAMA_HD / 2], sin_p[LLAMA_HD / 2];
     double *k_pool = (double *)malloc((size_t)pool_sz * sizeof(double));
     double *v_pool = (double *)malloc((size_t)pool_sz * sizeof(double));
+    if (!k_pool || !v_pool) {
+        free(k_pool);
+        free(v_pool);
+        return false;
+    }
 
     for (int64_t d = 0; d < LLAMA_D; ++d) x[d] = (double)m->x_in[d];
     for (int64_t i = 0; i < LLAMA_HD / 2; ++i) {
@@ -1046,6 +1128,7 @@ static void tiny_llama_decode_f64_ref(const TinyLlama *m, double *logits_out) {
 
     free(k_pool);
     free(v_pool);
+    return true;
 }
 
 static int64_t argmax_f64(const double *v, int64_t n) {
@@ -1086,20 +1169,34 @@ static double ref_topk_sum_f64(const double *v, int64_t n, int64_t k) {
 static int test_llama_2layer_e2e(void) {
     int fails = 0;
     TinyLlama model;
-    tiny_llama_init(&model, 0x5A17C0DE2026ULL);
+    if (!tiny_llama_init(&model, 0x5A17C0DE2026ULL)) {
+        fprintf(stderr, "FAIL llama_init OOM\n");
+        return 1;
+    }
 
     double ref_logits[LLAMA_VOCAB];
     GuardBuf gFp32 = guard_alloc(LLAMA_VOCAB * sizeof(float));
     GuardBuf gQ8 = guard_alloc(LLAMA_VOCAB * sizeof(float));
     GuardBuf gQ4 = guard_alloc(LLAMA_VOCAB * sizeof(float));
+    if (!gFp32.ptr || !gQ8.ptr || !gQ4.ptr) {
+        fprintf(stderr, "FAIL llama_logits OOM\n");
+        guard_free(&gFp32); guard_free(&gQ8); guard_free(&gQ4);
+        tiny_llama_free(&model);
+        return 1;
+    }
     float *l_fp32 = (float *)gFp32.ptr;
     float *l_q8 = (float *)gQ8.ptr;
     float *l_q4 = (float *)gQ4.ptr;
 
-    tiny_llama_decode_f64_ref(&model, ref_logits);
-    tiny_llama_decode_neon(&model, 0, l_fp32);
-    tiny_llama_decode_neon(&model, 1, l_q8);
-    tiny_llama_decode_neon(&model, 2, l_q4);
+    if (!tiny_llama_decode_f64_ref(&model, ref_logits) ||
+        !tiny_llama_decode_neon(&model, 0, l_fp32) ||
+        !tiny_llama_decode_neon(&model, 1, l_q8) ||
+        !tiny_llama_decode_neon(&model, 2, l_q4)) {
+        fprintf(stderr, "FAIL llama_decode OOM\n");
+        guard_free(&gFp32); guard_free(&gQ8); guard_free(&gQ4);
+        tiny_llama_free(&model);
+        return 1;
+    }
 
     double err_fp32 = max_abs_diff_f32_f64(l_fp32, ref_logits, LLAMA_VOCAB);
     double cos_q8 = cosine_sim_f32_f64(l_q8, ref_logits, LLAMA_VOCAB);
@@ -1188,7 +1285,7 @@ static int test_llama_2layer_e2e(void) {
 
 int mobile_ml_run_parity(void) {
     Prng rng = {0x123456789ABCDEF0ULL};
-    g_guard_errors = 0;
+    int err_before = atomic_load_explicit(&g_guard_errors, memory_order_relaxed);
     int fails = 0;
     fails += test_gemm_parity(&rng);
     fails += test_q8_0_parity(&rng);
@@ -1196,16 +1293,20 @@ int mobile_ml_run_parity(void) {
     fails += test_elementwise_and_norm_parity(&rng);
     fails += test_paged_attention_parity(&rng);
     fails += test_llama_2layer_e2e();
-    fails += g_guard_errors;
+    int err_after = atomic_load_explicit(&g_guard_errors, memory_order_relaxed);
+    fails += (err_after - err_before);
     return fails;
 }
 
 int mobile_ml_decode_step_q8(int32_t seed, int32_t *out_top1, double *out_top1_logit) {
     if (!out_top1 || !out_top1_logit) return -1;
     TinyLlama model;
-    tiny_llama_init(&model, (uint64_t)(uint32_t)seed + 0x1000ULL);
+    if (!tiny_llama_init(&model, (uint64_t)(uint32_t)seed + 0x1000ULL)) return -3;
     float logits[LLAMA_VOCAB];
-    tiny_llama_decode_neon(&model, 1, logits);
+    if (!tiny_llama_decode_neon(&model, 1, logits)) {
+        tiny_llama_free(&model);
+        return -3;
+    }
     int64_t top = argmax_f32(logits, LLAMA_VOCAB);
     *out_top1 = (int32_t)top;
     *out_top1_logit = (double)logits[top];
@@ -1216,14 +1317,23 @@ int mobile_ml_decode_step_q8(int32_t seed, int32_t *out_top1, double *out_top1_l
 double mobile_ml_bench_decode_tok_per_sec(int32_t mode, int32_t iters) {
     if (iters <= 0) iters = 10;
     TinyLlama model;
-    tiny_llama_init(&model, 0xCAFEBABE2026ULL);
+    if (!tiny_llama_init(&model, 0xCAFEBABE2026ULL)) return 0.0;
     float logits[LLAMA_VOCAB];
-    tiny_llama_decode_neon(&model, mode, logits); /* warmup */
+    if (!tiny_llama_decode_neon(&model, mode, logits)) { /* warmup */
+        tiny_llama_free(&model);
+        return 0.0;
+    }
+    volatile float sink = 0.0f;
     double t0 = now_sec();
     for (int32_t i = 0; i < iters; ++i) {
-        tiny_llama_decode_neon(&model, mode, logits);
+        if (!tiny_llama_decode_neon(&model, mode, logits)) {
+            tiny_llama_free(&model);
+            return 0.0;
+        }
+        sink += logits[i & 15];
     }
     double dt = now_sec() - t0;
+    (void)sink;
     tiny_llama_free(&model);
     if (!(dt > 0.0)) return 0.0;
     return (double)iters / dt;
@@ -1240,16 +1350,28 @@ static void run_bench_suite(void) {
     /* 1. gemm_f32 256x256 */
     {
         const int64_t N = 256;
-        const int iters = 8;
         float *A = (float *)malloc((size_t)(N * N) * sizeof(float));
         float *B = (float *)malloc((size_t)(N * N) * sizeof(float));
         float *C = (float *)malloc((size_t)(N * N) * sizeof(float));
+        if (!A || !B || !C) {
+            fprintf(stderr, "FAIL bench gemm_f32 OOM\n");
+            free(A); free(B); free(C);
+            return;
+        }
         fill_f32(&rng, A, N * N, -1.0f, 1.0f);
         fill_f32(&rng, B, N * N, -1.0f, 1.0f);
         rt_neon_gemm_f32(A, B, C, N, N, N, false, false);
+        volatile float sink = 0.0f;
+        int iters = 0;
         double t0 = now_sec();
-        for (int i = 0; i < iters; ++i) rt_neon_gemm_f32(A, B, C, N, N, N, false, false);
-        double dt = now_sec() - t0;
+        double dt = 0.0;
+        do {
+            rt_neon_gemm_f32(A, B, C, N, N, N, false, false);
+            sink += C[iters & 15];
+            iters++;
+            dt = now_sec() - t0;
+        } while ((iters < 20 || dt < 0.005) && iters < 100000);
+        (void)sink;
         double gflops = (dt > 0.0) ? ((2.0 * (double)N * (double)N * (double)N * (double)iters) / (dt * 1e9)) : 0.0;
         printf("gemm_f32 256x256 gflops=%.3f\n", gflops);
         free(A); free(B); free(C);
@@ -1258,18 +1380,30 @@ static void run_bench_suite(void) {
     /* 2. q8_0_gemv 2048x2048 (SDOT path) */
     {
         const int64_t N = 2048, K = 2048;
-        const int iters = 10;
         int8_t *aq = (int8_t *)malloc((size_t)K * sizeof(int8_t));
         int8_t *wq = (int8_t *)malloc((size_t)(N * K) * sizeof(int8_t));
         float *ws = (float *)malloc((size_t)N * sizeof(float));
         float *out = (float *)malloc((size_t)N * sizeof(float));
+        if (!aq || !wq || !ws || !out) {
+            fprintf(stderr, "FAIL bench q8_0_gemv OOM\n");
+            free(aq); free(wq); free(ws); free(out);
+            return;
+        }
         for (int64_t i = 0; i < K; ++i) aq[i] = (int8_t)((i % 127) - 63);
         for (int64_t i = 0; i < N * K; ++i) wq[i] = (int8_t)((i * 7 % 127) - 63);
         for (int64_t i = 0; i < N; ++i) ws[i] = 0.01f;
         rt_neon_q8_sdot_gemv_f32(aq, 0.01f, wq, ws, out, N, K);
+        volatile float sink = 0.0f;
+        int iters = 0;
         double t0 = now_sec();
-        for (int i = 0; i < iters; ++i) rt_neon_q8_sdot_gemv_f32(aq, 0.01f, wq, ws, out, N, K);
-        double dt = now_sec() - t0;
+        double dt = 0.0;
+        do {
+            rt_neon_q8_sdot_gemv_f32(aq, 0.01f, wq, ws, out, N, K);
+            sink += out[iters & 15];
+            iters++;
+            dt = now_sec() - t0;
+        } while ((iters < 20 || dt < 0.005) && iters < 100000);
+        (void)sink;
         double bytes = (double)(N * K + N * (int64_t)sizeof(float) + K);
         double gbs = (dt > 0.0) ? ((bytes * (double)iters) / (dt * 1e9)) : 0.0;
         printf("q8_0_gemv 2048x2048 gbs=%.3f\n", gbs);
@@ -1279,20 +1413,32 @@ static void run_bench_suite(void) {
     /* 3. q4_g32_gemv 2048x2048 (SDOT path) */
     {
         const int64_t N = 2048, K = 2048, ng = K / 32;
-        const int iters = 10;
         int8_t *aq = (int8_t *)malloc((size_t)K * sizeof(int8_t));
         float *as = (float *)malloc((size_t)ng * sizeof(float));
         uint8_t *wq = (uint8_t *)malloc((size_t)(N * (K / 2)) * sizeof(uint8_t));
         float *ws = (float *)malloc((size_t)(N * ng) * sizeof(float));
         float *out = (float *)malloc((size_t)N * sizeof(float));
+        if (!aq || !as || !wq || !ws || !out) {
+            fprintf(stderr, "FAIL bench q4_g32_gemv OOM\n");
+            free(aq); free(as); free(wq); free(ws); free(out);
+            return;
+        }
         for (int64_t i = 0; i < K; ++i) aq[i] = (int8_t)((i % 127) - 63);
         for (int64_t i = 0; i < ng; ++i) as[i] = 0.01f;
         for (int64_t i = 0; i < N * (K / 2); ++i) wq[i] = (uint8_t)(i & 0xFFu);
         for (int64_t i = 0; i < N * ng; ++i) ws[i] = 0.02f;
         rt_neon_q4_g32_sdot_gemv_f32(aq, as, wq, ws, out, N, K);
+        volatile float sink = 0.0f;
+        int iters = 0;
         double t0 = now_sec();
-        for (int i = 0; i < iters; ++i) rt_neon_q4_g32_sdot_gemv_f32(aq, as, wq, ws, out, N, K);
-        double dt = now_sec() - t0;
+        double dt = 0.0;
+        do {
+            rt_neon_q4_g32_sdot_gemv_f32(aq, as, wq, ws, out, N, K);
+            sink += out[iters & 15];
+            iters++;
+            dt = now_sec() - t0;
+        } while ((iters < 20 || dt < 0.005) && iters < 100000);
+        (void)sink;
         double bytes = (double)(N * (K / 2) + N * ng * (int64_t)sizeof(float) + K);
         double gbs = (dt > 0.0) ? ((bytes * (double)iters) / (dt * 1e9)) : 0.0;
         printf("q4_g32_gemv 2048x2048 gbs=%.3f\n", gbs);
