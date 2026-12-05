@@ -775,6 +775,19 @@
                     (b-num (ten/tensor-numel b-opt))
                     (db (ten/t-reshape (ten/t-slice packed 0 (fx* 3 n-qkv) (fx+ (fx* 3 n-qkv) b-num)) bsh)))
                (list (cons q dq) (cons k dk) (cons v dv) (cons b-opt db))))))
+        ;; CR1-W2 begin
+        ((eq op 'dot-interact-fwd)
+         (let* ((dense (car inputs))
+                (sparse (car (cdr inputs)))
+                (dsh (ten/tensor-shape dense))
+                (ssh (ten/tensor-shape sparse))
+                (n-dense (ten/tensor-numel dense))
+                (n-sparse (ten/tensor-numel sparse))
+                (packed (ops/t-dot-interact-bwd dout dense sparse))
+                (d-dense (ten/t-reshape (ten/t-slice packed 0 0 n-dense) dsh))
+                (d-sparse (ten/t-reshape (ten/t-slice packed 0 n-dense (fx+ n-dense n-sparse)) ssh)))
+           (list (cons dense d-dense) (cons sparse d-sparse))))
+        ;; CR1-W2 end
         ((or (eq op 'argsort) (eq op 'bucketize))
          '())
         (t

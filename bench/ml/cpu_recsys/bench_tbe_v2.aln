@@ -1,0 +1,652 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/cpu_recsys/bench_tbe_v2.aln -- Interleaved A/B CPU benchmarks for TBE v2 + fused DLRM dot interaction
+;;;
+;;; Measures (median / p10 / p90, matched threads, interleaved A/B, with live parity checks):
+;;;   1. Multi-GB (8.65 GB) 26-table x 1.3M rows x D=64 Zipf TBE_FWD (NEW f32/bf16 vs origin/main)
+;;;      and Parallel Deterministic TBE_BWD_ADAGRAD (NEW parallel+arena vs origin/main serial)
+;;;   2. Small L2-resident (213 KB) 26-table TBE_FWD (zero regression vs origin/main)
+;;;   3. End-to-end 26-table DLRM Inference & Train Step at B in {20, 256, 2048}:
+;;;      dlrm-forward-tbe (TBE + INTERACT_DOT_FWD/BWD + PLAN_RUN) vs dlrm-forward-csr (PLAN_RUN)
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.num :as num)
+(import exp.ml.philox :as ph)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.autograd :as ag)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as xrt)
+(import exp.ml.fuse_rt :as frt)
+(import exp.ml.tbe :as tbe)
+(import exp.ml.recsys :as rec)
+
+;; ---------------------------------------------------------------------------
+;; Small helpers: assertions, sorting, quantiles, Zipf index generation
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or aborts with message.
+(def must-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "BENCH FAILED in " name ": " (format-sexp res)))))
+
+;; Absolute value of f64.
+(def f64-abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Computes max absolute diff between two f64 lists.
+(def max-abs-diff (xs ys best)
+  (if (or (null xs) (null ys))
+    best
+    (let ((d (f64-abs (f64- (car xs) (car ys)))))
+      (max-abs-diff (cdr xs) (cdr ys) (if (f64> d best) d best)))))
+
+;; Inserts an f64 into a sorted ascending list.
+(def insert-f64 (x xs)
+  (cond
+    ((null xs) (list x))
+    ((num/f64-le x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Insertion-sorts a short list of f64 timings in ascending order.
+(def sort-f64 (xs acc)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+;; Returns element at index idx in a list of f64.
+(def nth-f64 (xs idx)
+  (if (fx<= idx 0) (car xs) (nth-f64 (cdr xs) (fx- idx 1))))
+
+;; Formats median, p10, p90 in ms from an unsorted list of millisecond samples.
+(def fmt-stats (samples)
+  (let* ((s (sort-f64 samples '()))
+         (n (length s))
+         (med (nth-f64 s (fx/ n 2)))
+         (p10 (nth-f64 s (fx/ (fx* (fx- n 1) 10) 100)))
+         (p90 (nth-f64 s (fx/ (fx* (fx- n 1) 90) 100))))
+    (list med p10 p90)))
+
+;; Computes elapsed milliseconds from monotonic nanosecond timestamps.
+(def elapsed-ms (t0 t1)
+  (f64/ (f64 (fx- t1 t0)) 1000000.0))
+
+;; Formats a single benchmark summary line with median, p10, and p90.
+(def print-stat (tag st) (!io)
+  (print (cat "  " tag ": median=" (str (nth 0 st)) " ms  p10=" (str (nth 1 st)) " ms  p90=" (str (nth 2 st)) " ms")))
+
+;; Fast deterministic power-law / Zipf-like index generator into a list of i64.
+;; Mixes hot head (~30% in top 0.5% rows), warm mid (~30% in top 10%), and cold tail (~40% uniform across [0, vocab)).
+(def fill-zipf-indices-loop ((i i64) (n i64) (vocab i64) (state i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((st1 (fxand (fx+ (fx* state 1103515245) 12345) 2147483647))
+           (st2 (fxand (fx+ (fx* st1 1103515245) 12345) 2147483647))
+           (bucket (fxmod (fx/ st1 65536) 100))
+           (raw st2)
+           (hot-cap (let ((h (fx/ vocab 200))) (if (fx< h 8) (if (fx< vocab 8) vocab 8) h)))
+           (mid-cap (let ((m (fx/ vocab 10))) (if (fx< m 32) (if (fx< vocab 32) vocab 32) m)))
+           (idx (cond
+                  ((fx< bucket 30) (fxmod raw hot-cap))
+                  ((fx< bucket 60) (fxmod raw mid-cap))
+                  (t (fxmod raw vocab)))))
+      (fill-zipf-indices-loop (fx+ i 1) n vocab st2 (cons idx acc)))))
+
+;; Builds a 1D i64 tensor of length n filled with deterministic power-law indices in [0, vocab).
+(def make-zipf-idx-tensor ((n i64) (vocab i64) (seed i64)) -> ten/Tensor
+  (ten/tensor-from-i64-list (list n) (fill-zipf-indices-loop 0 n vocab (fx+ seed 1234567) '())))
+
+;; Builds uniform offsets [0, stride, 2*stride, ..., count*stride] as a 1D i64 tensor.
+(def fill-uniform-offs-loop ((i i64) (n i64) (stride i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n)
+    (reverse acc)
+    (fill-uniform-offs-loop (fx+ i 1) n stride (cons (fx* i stride) acc))))
+
+(def make-uniform-offs-tensor ((count i64) (stride i64)) -> ten/Tensor
+  (ten/tensor-from-i64-list (list (fx+ count 1)) (fill-uniform-offs-loop 0 count stride '())))
+
+;; Builds a deterministic f32 list of length n in [-1.0, 1.0].
+(def make-det-f32-list ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (make-det-f32-list (fx+ i 1) n (cons (f64- (f64* (f64 (fxmod (fx* i 37) 97)) 0.02) 0.96) acc))))
+
+;; Parses a CLI flag value (--key value) or returns default-val.
+(def cli-flag-or (argv key default-val)
+  (cond
+    ((or (null argv) (null (cdr argv))) default-val)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (cli-flag-or (cdr argv) key default-val))))
+
+;; Generates table names ("t0" .. "t{n-1}") and uniform vocab sizes.
+(def make-table-names (i n acc)
+  (if (fx>= i n) (reverse acc) (make-table-names (fx+ i 1) n (cons (cat "t" (str i)) acc))))
+
+(def make-const-i64-list (n val acc)
+  (if (fx<= n 0) acc (make-const-i64-list (fx- n 1) val (cons val acc))))
+
+;; ---------------------------------------------------------------------------
+;; Bench 1: Multi-GB (8.65 GB) TBE_FWD (NEW f32/bf16 vs origin/main) & Parallel BWD
+;; ---------------------------------------------------------------------------
+
+;; Interleaved A/B timing loop for TBE_FWD on s-new (f32 + bf16) and s-base (f32).
+(def bench-large-fwd-loop! (rep warmup total s-new s-base
+                            w-new-f32 w-new-bf16 ro-new i-new bo-new
+                            w-base-f32 ro-base i-base bo-base
+                            batch n-tables d t-new-f32 t-new-bf16 t-base-f32) (!io !net !try)
+  (if (fx>= rep total)
+    (list (reverse t-new-f32) (reverse t-new-bf16) (reverse t-base-f32))
+    (let* ((even-p (fx= (fxmod rep 2) 0))
+           ;; Alternate execution order (A-B-C vs B-A-C) to eliminate thermal/load bias.
+           (r1 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "new f32" (rt/rt-tbe-fwd s-new w-new-f32 ro-new i-new bo-new nil batch n-tables d 0)))
+                        (t1 (sys-time-ns))
+                        (_f (rt/rt-free s-new h)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "base f32" (rt/rt-tbe-fwd s-base w-base-f32 ro-base i-base bo-base nil batch n-tables d 0)))
+                        (t1 (sys-time-ns))
+                        (_f (rt/rt-free s-base h)))
+                   (elapsed-ms t0 t1))))
+           (r2 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "base f32" (rt/rt-tbe-fwd s-base w-base-f32 ro-base i-base bo-base nil batch n-tables d 0)))
+                        (t1 (sys-time-ns))
+                        (_f (rt/rt-free s-base h)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "new f32" (rt/rt-tbe-fwd s-new w-new-f32 ro-new i-new bo-new nil batch n-tables d 0)))
+                        (t1 (sys-time-ns))
+                        (_f (rt/rt-free s-new h)))
+                   (elapsed-ms t0 t1))))
+           (r-bf (let* ((t0 (sys-time-ns))
+                        (h (must-ok "new bf16" (rt/rt-tbe-fwd s-new w-new-bf16 ro-new i-new bo-new nil batch n-tables d 0)))
+                        (t1 (sys-time-ns))
+                        (_f (rt/rt-free s-new h)))
+                   (elapsed-ms t0 t1)))
+           (ms-new (if even-p r1 r2))
+           (ms-base (if even-p r2 r1)))
+      (if (fx< rep warmup)
+        (bench-large-fwd-loop! (fx+ rep 1) warmup total s-new s-base
+                               w-new-f32 w-new-bf16 ro-new i-new bo-new
+                               w-base-f32 ro-base i-base bo-base
+                               batch n-tables d t-new-f32 t-new-bf16 t-base-f32)
+        (bench-large-fwd-loop! (fx+ rep 1) warmup total s-new s-base
+                               w-new-f32 w-new-bf16 ro-new i-new bo-new
+                               w-base-f32 ro-base i-base bo-base
+                               batch n-tables d
+                               (cons ms-new t-new-f32)
+                               (cons r-bf t-new-bf16)
+                               (cons ms-base t-base-f32))))))
+
+;; Interleaved A/B timing loop for TBE_BWD_ADAGRAD (in-place): NEW parallel+arena vs BASE serial+malloc.
+(def bench-large-bwd-loop! (rep warmup total s-new s-base
+                            w-new acc-new dout-new ro-new i-new bo-new
+                            w-base acc-base dout-base ro-base i-base bo-base
+                            batch n-tables d t-new t-base) (!io !net !try)
+  (if (fx>= rep total)
+    (cons (reverse t-new) (reverse t-base))
+    (let* ((even-p (fx= (fxmod rep 2) 0))
+           (r1 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (_r (must-ok "new bwd" (rt/rt-tbe-bwd-adagrad s-new w-new acc-new dout-new ro-new i-new bo-new nil
+                                                                      batch n-tables d 0.01 1e-6 0.0 0 t)))
+                        (t1 (sys-time-ns)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (_r (must-ok "base bwd" (rt/rt-tbe-bwd-adagrad s-base w-base acc-base dout-base ro-base i-base bo-base nil
+                                                                       batch n-tables d 0.01 1e-6 0.0 0 t)))
+                        (t1 (sys-time-ns)))
+                   (elapsed-ms t0 t1))))
+           (r2 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (_r (must-ok "base bwd" (rt/rt-tbe-bwd-adagrad s-base w-base acc-base dout-base ro-base i-base bo-base nil
+                                                                       batch n-tables d 0.01 1e-6 0.0 0 t)))
+                        (t1 (sys-time-ns)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (_r (must-ok "new bwd" (rt/rt-tbe-bwd-adagrad s-new w-new acc-new dout-new ro-new i-new bo-new nil
+                                                                      batch n-tables d 0.01 1e-6 0.0 0 t)))
+                        (t1 (sys-time-ns)))
+                   (elapsed-ms t0 t1))))
+           (ms-new (if even-p r1 r2))
+           (ms-base (if even-p r2 r1)))
+      (if (fx< rep warmup)
+        (bench-large-bwd-loop! (fx+ rep 1) warmup total s-new s-base
+                               w-new acc-new dout-new ro-new i-new bo-new
+                               w-base acc-base dout-base ro-base i-base bo-base
+                               batch n-tables d t-new t-base)
+        (bench-large-bwd-loop! (fx+ rep 1) warmup total s-new s-base
+                               w-new acc-new dout-new ro-new i-new bo-new
+                               w-base acc-base dout-base ro-base i-base bo-base
+                               batch n-tables d (cons ms-new t-new) (cons ms-base t-base))))))
+
+;; Runs Bench 1: 8.65 GB 26-table x 1.3M rows x D=64 TBE_FWD + TBE_BWD_ADAGRAD.
+(def run-bench-large-tbe! (s-new s-base warmup reps) (!io !fs !net !try)
+  (let* ((n-tables 26)
+         (vocab 1300000)
+         (d 64)
+         (batch 256)
+         (pf 40)
+         (total-rows (fx* n-tables vocab))
+         (total-elems (fx* total-rows d))
+         (nnz (fx* (fx* n-tables batch) pf))
+         (ro-t (make-uniform-offs-tensor n-tables vocab))
+         (bo-t (make-uniform-offs-tensor (fx* n-tables batch) pf))
+         (idx-t (make-zipf-idx-tensor nnz vocab 777)))
+    (print (cat "\n[Bench 1] Multi-GB TBE (T=26, rows=1.3M/tbl, D=64 => 8.65 GB f32 / 4.33 GB bf16, Zipf, PF=40, B=256)"))
+    (let* ((w-new-f32 (must-ok "fill new f32" (rt/rt-fill s-new "f32" total-elems 0.0125)))
+           (w-base-f32 (must-ok "fill base f32" (rt/rt-fill s-base "f32" total-elems 0.0125)))
+           (w-new-bf16 (must-ok "fill new bf16" (rt/rt-fill s-new "bf16" total-elems 0.0125)))
+           (ro-new (ten/tensor-rt-handle (must-ok "up ro n" (xrt/ml-upload-tensor! s-new ro-t))))
+           (i-new (ten/tensor-rt-handle (must-ok "up i n" (xrt/ml-upload-tensor! s-new idx-t))))
+           (bo-new (ten/tensor-rt-handle (must-ok "up bo n" (xrt/ml-upload-tensor! s-new bo-t))))
+           (ro-base (ten/tensor-rt-handle (must-ok "up ro b" (xrt/ml-upload-tensor! s-base ro-t))))
+           (i-base (ten/tensor-rt-handle (must-ok "up i b" (xrt/ml-upload-tensor! s-base idx-t))))
+           (bo-base (ten/tensor-rt-handle (must-ok "up bo b" (xrt/ml-upload-tensor! s-base bo-t))))
+           ;; Parity check before timing
+           (chk-n (must-ok "chk n" (rt/rt-tbe-fwd s-new w-new-f32 ro-new i-new bo-new nil batch n-tables d 0)))
+           (chk-b (must-ok "chk b" (rt/rt-tbe-fwd s-base w-base-f32 ro-base i-base bo-base nil batch n-tables d 0)))
+           (vn (must-ok "dl n" (xrt/ml-to-host-list! s-new (ten/tensor-from-rt-handle chk-n 'f32 (list batch n-tables d)))))
+           (vb (must-ok "dl b" (xrt/ml-to-host-list! s-base (ten/tensor-from-rt-handle chk-b 'f32 (list batch n-tables d)))))
+           (diff (max-abs-diff vn vb 0.0))
+           (_f1 (rt/rt-free s-new chk-n))
+           (_f2 (rt/rt-free s-base chk-b))
+           (_pchk (if (f64> diff 1e-6) (error (cat "Bench 1 parity failed: diff=" (str diff))) t))
+           (fwd-res (bench-large-fwd-loop! 0 warmup (fx+ warmup reps) s-new s-base
+                                           w-new-f32 w-new-bf16 ro-new i-new bo-new
+                                           w-base-f32 ro-base i-base bo-base
+                                           batch n-tables d '() '() '()))
+           (st-nf (fmt-stats (nth 0 fwd-res)))
+           (st-nbf (fmt-stats (nth 1 fwd-res)))
+           (st-bf (fmt-stats (nth 2 fwd-res))))
+      (print (cat "  Parity f32 NEW vs BASE: max_abs_diff=" (str diff)))
+      (print-stat "TBE_FWD f32  BASE (origin/main, no prefetch)" st-bf)
+      (print-stat "TBE_FWD f32  NEW  (PF=12 + reg-tiled)       " st-nf)
+      (print-stat "TBE_FWD bf16 NEW  (PF=12 + reg-tiled, 4.3GB)" st-nbf)
+      (print (cat "  Speedup f32 NEW vs BASE : " (str (f64/ (nth 0 st-bf) (nth 0 st-nf))) "x"))
+      (print (cat "  Speedup bf16 NEW vs BASE: " (str (f64/ (nth 0 st-bf) (nth 0 st-nbf))) "x"))
+      ;; Free bf16 weights before allocating row_acc for backward benchmark
+      (rt/rt-free s-new w-new-bf16)
+      (let* ((acc-new (must-ok "acc n" (rt/rt-fill s-new "f32" total-rows 0.1)))
+             (acc-base (must-ok "acc b" (rt/rt-fill s-base "f32" total-rows 0.1)))
+             (dout-new (must-ok "dout n" (rt/rt-fill s-new "f32" (fx* (fx* batch n-tables) d) 0.05)))
+             (dout-base (must-ok "dout b" (rt/rt-fill s-base "f32" (fx* (fx* batch n-tables) d) 0.05)))
+             (bwd-res (bench-large-bwd-loop! 0 warmup (fx+ warmup reps) s-new s-base
+                                             w-new-f32 acc-new dout-new ro-new i-new bo-new
+                                             w-base-f32 acc-base dout-base ro-base i-base bo-base
+                                             batch n-tables d '() '()))
+             (st-bn (fmt-stats (car bwd-res)))
+             (st-bb (fmt-stats (cdr bwd-res))))
+        (print-stat "TBE_BWD_ADAGRAD BASE (serial + malloc)      " st-bb)
+        (print-stat "TBE_BWD_ADAGRAD NEW  (parallel det + arena) " st-bn)
+        (print (cat "  Speedup BWD NEW vs BASE : " (str (f64/ (nth 0 st-bb) (nth 0 st-bn))) "x"))
+        (rt/rt-free s-new acc-new) (rt/rt-free s-new dout-new)
+        (rt/rt-free s-base acc-base) (rt/rt-free s-base dout-base))
+      (rt/rt-free s-new w-new-f32) (rt/rt-free s-new ro-new) (rt/rt-free s-new i-new) (rt/rt-free s-new bo-new)
+      (rt/rt-free s-base w-base-f32) (rt/rt-free s-base ro-base) (rt/rt-free s-base i-base) (rt/rt-free s-base bo-base)
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Bench 2: Small L2-resident TBE_FWD (213 KB) -- verify zero regression
+;; ---------------------------------------------------------------------------
+
+;; Interleaved A/B timing loop for small L2-resident TBE_FWD.
+(def bench-small-fwd-loop! (rep warmup total s-new s-base
+                            wn ron in-h bon wb rob ib bob batch n-tables d tn tb) (!io !net !try)
+  (if (fx>= rep total)
+    (cons (reverse tn) (reverse tb))
+    (let* ((even-p (fx= (fxmod rep 2) 0))
+           (r1 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "sn" (rt/rt-tbe-fwd s-new wn ron in-h bon nil batch n-tables d 0)))
+                        (t1 (sys-time-ns)) (_f (rt/rt-free s-new h)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "sb" (rt/rt-tbe-fwd s-base wb rob ib bob nil batch n-tables d 0)))
+                        (t1 (sys-time-ns)) (_f (rt/rt-free s-base h)))
+                   (elapsed-ms t0 t1))))
+           (r2 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "sb" (rt/rt-tbe-fwd s-base wb rob ib bob nil batch n-tables d 0)))
+                        (t1 (sys-time-ns)) (_f (rt/rt-free s-base h)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (h (must-ok "sn" (rt/rt-tbe-fwd s-new wn ron in-h bon nil batch n-tables d 0)))
+                        (t1 (sys-time-ns)) (_f (rt/rt-free s-new h)))
+                   (elapsed-ms t0 t1))))
+           (ms-n (if even-p r1 r2))
+           (ms-b (if even-p r2 r1)))
+      (if (fx< rep warmup)
+        (bench-small-fwd-loop! (fx+ rep 1) warmup total s-new s-base wn ron in-h bon wb rob ib bob batch n-tables d tn tb)
+        (bench-small-fwd-loop! (fx+ rep 1) warmup total s-new s-base wn ron in-h bon wb rob ib bob batch n-tables d
+                               (cons ms-n tn) (cons ms-b tb))))))
+
+;; Runs Bench 2: Small L2-resident tables (26 x 32 x 64 = 213 KB).
+(def run-bench-small-tbe! (s-new s-base warmup reps) (!io !fs !net !try)
+  (let* ((n-tables 26) (vocab 32) (d 64) (batch 256) (pf 20)
+         (total-elems (fx* (fx* n-tables vocab) d))
+         (nnz (fx* (fx* n-tables batch) pf))
+         (ro-t (make-uniform-offs-tensor n-tables vocab))
+         (bo-t (make-uniform-offs-tensor (fx* n-tables batch) pf))
+         (idx-t (make-zipf-idx-tensor nnz vocab 333))
+         (wn (must-ok "wn" (rt/rt-fill s-new "f32" total-elems 0.025)))
+         (wb (must-ok "wb" (rt/rt-fill s-base "f32" total-elems 0.025)))
+         (ron (ten/tensor-rt-handle (must-ok "ron" (xrt/ml-upload-tensor! s-new ro-t))))
+         (in-h (ten/tensor-rt-handle (must-ok "in" (xrt/ml-upload-tensor! s-new idx-t))))
+         (bon (ten/tensor-rt-handle (must-ok "bon" (xrt/ml-upload-tensor! s-new bo-t))))
+         (rob (ten/tensor-rt-handle (must-ok "rob" (xrt/ml-upload-tensor! s-base ro-t))))
+         (ib (ten/tensor-rt-handle (must-ok "ib" (xrt/ml-upload-tensor! s-base idx-t))))
+         (bob (ten/tensor-rt-handle (must-ok "bob" (xrt/ml-upload-tensor! s-base bo-t))))
+         (res (bench-small-fwd-loop! 0 warmup (fx+ warmup reps) s-new s-base wn ron in-h bon wb rob ib bob batch n-tables d '() '()))
+         (st-n (fmt-stats (car res)))
+         (st-b (fmt-stats (cdr res))))
+    (print "\n[Bench 2] Small L2-resident TBE_FWD (T=26, rows=32/tbl, D=64 => 213 KB, PF=20, B=256)")
+    (print-stat "TBE_FWD small BASE (origin/main)" st-b)
+    (print-stat "TBE_FWD small NEW  (v2)         " st-n)
+    (print (cat "  Speedup small NEW vs BASE: " (str (f64/ (nth 0 st-b) (nth 0 st-n))) "x"))
+    (rt/rt-free s-new wn) (rt/rt-free s-new ron) (rt/rt-free s-new in-h) (rt/rt-free s-new bon)
+    (rt/rt-free s-base wb) (rt/rt-free s-base rob) (rt/rt-free s-base ib) (rt/rt-free s-base bob)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Bench 3: End-to-End 26-table DLRM Inference & Train Step (B in {20, 256, 2048})
+;;          dlrm-forward-tbe (TBE + INTERACT_DOT_FWD/BWD) vs dlrm-forward-csr
+;; ---------------------------------------------------------------------------
+
+;; Frees a list of rt-backed Tensors.
+(def free-rt-tensors! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (progn
+      (rt/rt-free sess (ten/tensor-rt-handle (car ts)))
+      (free-rt-tensors! sess (cdr ts)))))
+
+;; Builds a map of per-table CsrBags slicing the shared Zipf indices tensor for 26 tables.
+(def build-csr-bags-from-zipf (names batch pf vocab t-idx acc)
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (vals (make-zipf-idx-tensor (fx* batch pf) vocab (fx+ 500 (fx* t-idx 31))))
+           (offs (make-uniform-offs-tensor batch pf))
+           (cbag (rec/make-csrbag batch vals offs nil)))
+      (build-csr-bags-from-zipf (cdr names) batch pf vocab (fx+ t-idx 1) (put acc nm cbag)))))
+
+;; Concatenates all per-table CsrBag values into one flat i64 tensor for TBE_FWD.
+(def concat-csr-idx-loop (names csr-bags acc)
+  (if (null names)
+    (reverse acc)
+    (let ((v (rec/csrbag-values (get csr-bags (car names)))))
+      (concat-csr-idx-loop (cdr names) csr-bags (cons v acc)))))
+
+;; Extracts sparse tables in canonical name order.
+(def collect-tables (sp-map names acc)
+  (if (null names) (reverse acc) (collect-tables sp-map (cdr names) (cons (get sp-map (car names)) acc))))
+
+;; Extracts ordered dense parameter keys and values from dense-p map.
+(def map-vals-ordered (m ks acc)
+  (if (null ks) (reverse acc) (map-vals-ordered m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Rebuilds a map from parallel key and value lists.
+(def map-from-kv (ks vs acc)
+  (if (null ks) acc (map-from-kv (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Builds ml-compile-fast input specs from a list of named tensors.
+(def tensors-to-specs (prefix idx ts acc)
+  (if (null ts)
+    (reverse acc)
+    (let ((tn (car ts)))
+      (tensors-to-specs prefix (fx+ idx 1) (cdr ts)
+                        (cons (list (cat prefix (str idx)) (ten/tensor-dtype tn) (ten/tensor-shape tn)) acc)))))
+
+;; Uploads a list of tensors to sess.
+(def upload-list! (sess ts acc) (!io !fs !net !try)
+  (if (null ts)
+    (reverse acc)
+    (upload-list! sess (cdr ts) (cons (must-ok "up" (xrt/ml-upload-tensor! sess (car ts))) acc))))
+
+;; Interleaved A/B timing loop for compiled DLRM inference plans (TBE vs CSR).
+(def bench-dlrm-infer-loop! (rep warmup total sess cg-tbe ins-tbe cg-csr ins-csr tt tc) (!io !fs !net !try)
+  (if (fx>= rep total)
+    (cons (reverse tt) (reverse tc))
+    (let* ((even-p (fx= (fxmod rep 2) 0))
+           (r1 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (o (must-ok "inf tbe" (frt/ml-exec-compiled! sess cg-tbe ins-tbe nil)))
+                        (t1 (sys-time-ns)) (_f (free-rt-tensors! sess o)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (o (must-ok "inf csr" (frt/ml-exec-compiled! sess cg-csr ins-csr nil)))
+                        (t1 (sys-time-ns)) (_f (free-rt-tensors! sess o)))
+                   (elapsed-ms t0 t1))))
+           (r2 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (o (must-ok "inf csr" (frt/ml-exec-compiled! sess cg-csr ins-csr nil)))
+                        (t1 (sys-time-ns)) (_f (free-rt-tensors! sess o)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (o (must-ok "inf tbe" (frt/ml-exec-compiled! sess cg-tbe ins-tbe nil)))
+                        (t1 (sys-time-ns)) (_f (free-rt-tensors! sess o)))
+                   (elapsed-ms t0 t1))))
+           (ms-t (if even-p r1 r2))
+           (ms-c (if even-p r2 r1)))
+      (if (fx< rep warmup)
+        (bench-dlrm-infer-loop! (fx+ rep 1) warmup total sess cg-tbe ins-tbe cg-csr ins-csr tt tc)
+        (bench-dlrm-infer-loop! (fx+ rep 1) warmup total sess cg-tbe ins-tbe cg-csr ins-csr
+                                (cons ms-t tt) (cons ms-c tc))))))
+
+;; Runs one full TBE DLRM train step: TBE_FWD -> compiled dense+interact fwd+bwd -> TBE_BWD_ADAGRAD.
+(def run-one-tbe-train-step! (sess cg-step flat-w-h acc-h ro-h idx-h bo-h dense-x-t labels-t
+                              batch n-tables d) (!io !fs !net !try)
+  (let* ((sp-h (must-ok "tr tbe fwd" (rt/rt-tbe-fwd sess flat-w-h ro-h idx-h bo-h nil batch n-tables d 0)))
+         (sp-t (ten/tensor-from-rt-handle sp-h 'f32 (list batch n-tables d)))
+         (outs (must-ok "tr tbe step" (frt/ml-exec-compiled! sess cg-step (list dense-x-t sp-t labels-t) nil)))
+         (d-sp-t (nth 1 outs))
+         (_bwd (must-ok "tr tbe bwd" (rt/rt-tbe-bwd-adagrad sess flat-w-h acc-h (ten/tensor-rt-handle d-sp-t)
+                                                            ro-h idx-h bo-h nil batch n-tables d 0.01 1e-6 0.0 0 t))))
+    (rt/rt-free sess sp-h)
+    (free-rt-tensors! sess outs)
+    t))
+
+;; Interleaved A/B timing loop for DLRM train steps (TBE vs CSR PLAN_RUN).
+(def bench-dlrm-train-loop! (rep warmup total sess
+                             cg-tbe-tr flat-w-h acc-h ro-h idx-h bo-h dx-t lbl-t batch n-tables d
+                             cg-csr-tr csr-ins tt tc) (!io !fs !net !try)
+  (if (fx>= rep total)
+    (cons (reverse tt) (reverse tc))
+    (let* ((even-p (fx= (fxmod rep 2) 0))
+           (r1 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (_ (run-one-tbe-train-step! sess cg-tbe-tr flat-w-h acc-h ro-h idx-h bo-h dx-t lbl-t batch n-tables d))
+                        (t1 (sys-time-ns)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (o (must-ok "tr csr" (frt/ml-exec-compiled! sess cg-csr-tr csr-ins nil)))
+                        (t1 (sys-time-ns)) (_f (free-rt-tensors! sess o)))
+                   (elapsed-ms t0 t1))))
+           (r2 (if even-p
+                 (let* ((t0 (sys-time-ns))
+                        (o (must-ok "tr csr" (frt/ml-exec-compiled! sess cg-csr-tr csr-ins nil)))
+                        (t1 (sys-time-ns)) (_f (free-rt-tensors! sess o)))
+                   (elapsed-ms t0 t1))
+                 (let* ((t0 (sys-time-ns))
+                        (_ (run-one-tbe-train-step! sess cg-tbe-tr flat-w-h acc-h ro-h idx-h bo-h dx-t lbl-t batch n-tables d))
+                        (t1 (sys-time-ns)))
+                   (elapsed-ms t0 t1))))
+           (ms-t (if even-p r1 r2))
+           (ms-c (if even-p r2 r1)))
+      (if (fx< rep warmup)
+        (bench-dlrm-train-loop! (fx+ rep 1) warmup total sess
+                                cg-tbe-tr flat-w-h acc-h ro-h idx-h bo-h dx-t lbl-t batch n-tables d
+                                cg-csr-tr csr-ins tt tc)
+        (bench-dlrm-train-loop! (fx+ rep 1) warmup total sess
+                                cg-tbe-tr flat-w-h acc-h ro-h idx-h bo-h dx-t lbl-t batch n-tables d
+                                cg-csr-tr csr-ins (cons ms-t tt) (cons ms-c tc))))))
+
+;; Benchmarks 26-table DLRM inference & train step at one batch size B (TBE vs CSR PLAN_RUN).
+(def run-bench-dlrm-batch! (sess batch warmup reps) (!io !fs !net !try)
+  (let* ((n-tables 26)
+         (vocab 4096)
+         (d 64)
+         (pf 20)
+         (num-dense 13)
+         (tnames (make-table-names 0 n-tables '()))
+         (tsizes (make-const-i64-list n-tables vocab '()))
+         (cfg (rec/make-dlrmcfg num-dense d tnames tsizes (list 256 128 d) (list 256 128 1) 'sum))
+         (params (rec/init-dlrm cfg (ph/rng-key-from-int (fx+ 900 batch))))
+         (sparse-p (get params "sparse"))
+         (dense-p (get params "dense"))
+         (dense-ks (map-keys dense-p))
+         (triu (rec/dlrm-triu-indices n-tables))
+         ;; Build shared Zipf bags for both CSR and TBE
+         (csr-bags (build-csr-bags-from-zipf tnames batch pf vocab 0 (map)))
+         (idx-list (concat-csr-idx-loop tnames csr-bags '()))
+         (tbe-idxs-rt (car (must-ok "cat idx" (xrt/ml-run! sess (list (ops/t-concat idx-list 0)) nil))))
+         (tbe-boffs (make-uniform-offs-tensor (fx* n-tables batch) pf))
+         (row-offs (make-uniform-offs-tensor n-tables vocab))
+         (tbl-list (collect-tables sparse-p tnames '()))
+         ;; Pack 26 tables on daemon via CONCAT so Lisp doesn't copy 26*4096*64 floats as a list!
+         (flat-w-rt (car (must-ok "cat w" (xrt/ml-run! sess (list (ops/t-concat tbl-list 0)) nil))))
+         (total-rows (fx* n-tables vocab))
+         (acc-h (must-ok "acc" (rt/rt-fill sess "f32" total-rows 0.1)))
+         (dense-x (ten/tensor-from-f32-list (list batch num-dense)
+                                            (make-det-f32-list 0 (fx* batch num-dense) '())))
+         (labels (ten/tensor-full (list batch 1) 'f32 1.0))
+         ;; Upload runtime inputs
+         (ro-rt (must-ok "up ro" (xrt/ml-upload-tensor! sess row-offs)))
+         (bo-rt (must-ok "up bo" (xrt/ml-upload-tensor! sess tbe-boffs)))
+         (dx-rt (must-ok "up dx" (xrt/ml-upload-tensor! sess dense-x)))
+         (lbl-rt (must-ok "up lbl" (xrt/ml-upload-tensor! sess labels)))
+         ;; Compile Inference Plan A: dlrm-forward-tbe (1 TBE_FWD + INTERACT_DOT_FWD + MLPs)
+         (tbe-inf-specs (list (list "fw" 'f32 (list total-rows d))
+                              (list "ro" 'i64 (ten/tensor-shape row-offs))
+                              (list "ix" 'i64 (ten/tensor-shape tbe-idxs-rt))
+                              (list "bo" 'i64 (ten/tensor-shape tbe-boffs))
+                              (list "dx" 'f32 (list batch num-dense))))
+         (cg-tbe-inf (must-ok "compile tbe inf"
+                              (frt/ml-compile-fast sess (cat "dlrm_tbe_inf_" (str batch)) 1
+                                                   (lambda (ins)
+                                                     (list (rec/dlrm-forward-tbe cfg dense-p
+                                                                                 (nth 0 ins) (nth 1 ins)
+                                                                                 (nth 2 ins) (nth 3 ins)
+                                                                                 nil (nth 4 ins))))
+                                                   tbe-inf-specs nil)))
+         ;; Compile Inference Plan B: dlrm-forward-csr (26 EMBEDDING_BAG + BMM interaction + MLPs)
+         (csr-inf-specs (list (list "dx" 'f32 (list batch num-dense))))
+         (cg-csr-inf (must-ok "compile csr inf"
+                              (frt/ml-compile-fast sess (cat "dlrm_csr_inf_" (str batch)) 1
+                                                   (lambda (ins)
+                                                     (list (rec/dlrm-forward-csr cfg params (car ins) csr-bags triu)))
+                                                   csr-inf-specs nil)))
+         ;; Verify exact logit parity between compiled dlrm-forward-tbe and compiled dlrm-forward-csr!
+         (p-tbe (must-ok "p tbe" (frt/ml-exec-compiled! sess cg-tbe-inf (list flat-w-rt ro-rt tbe-idxs-rt bo-rt dx-rt) nil)))
+         (p-csr (must-ok "p csr" (frt/ml-exec-compiled! sess cg-csr-inf (list dx-rt) nil)))
+         (vt (must-ok "dl pt" (xrt/ml-to-host-list! sess (car p-tbe))))
+         (vc (must-ok "dl pc" (xrt/ml-to-host-list! sess (car p-csr))))
+         (ldiff (max-abs-diff vt vc 0.0))
+         (_fp1 (free-rt-tensors! sess p-tbe))
+         (_fp2 (free-rt-tensors! sess p-csr))
+         (_lchk (if (f64> ldiff 1e-5) (error (cat "DLRM parity failed B=" (str batch) " diff=" (str ldiff))) t))
+         ;; Benchmark Inference (interleaved A/B)
+         (inf-res (bench-dlrm-infer-loop! 0 warmup (fx+ warmup reps) sess
+                                          cg-tbe-inf (list flat-w-rt ro-rt tbe-idxs-rt bo-rt dx-rt)
+                                          cg-csr-inf (list dx-rt) '() '()))
+         (st-ti (fmt-stats (car inf-res)))
+         (st-ci (fmt-stats (cdr inf-res)))
+         ;; Compile Train Step A: dlrm-loss-tbe-embs fwd+bwd (returns loss, d_sparse, and all dense grads)
+         (tbe-tr-specs (list (list "dx" 'f32 (list batch num-dense))
+                             (list "sp" 'f32 (list batch n-tables d))
+                             (list "lb" 'f32 (list batch 1))))
+         (cg-tbe-tr (must-ok "compile tbe tr"
+                             (frt/ml-compile-fast sess (cat "dlrm_tbe_tr_" (str batch)) 1
+                                                  (lambda (ins)
+                                                    (let* ((dx (nth 0 ins))
+                                                           (sp (nth 1 ins))
+                                                           (lb (nth 2 ins))
+                                                           (vg (ag/value-and-grad
+                                                                 (lambda (pr)
+                                                                   (rec/dlrm-loss-tbe-embs cfg (cdr pr) dx (car pr) lb nil))
+                                                                 (cons sp dense-p)))
+                                                           (loss (car vg))
+                                                           (dsp (car (cdr vg)))
+                                                           (gd-map (cdr (cdr vg))))
+                                                      (cons loss (cons dsp (map-vals-ordered gd-map dense-ks '())))))
+                                                  tbe-tr-specs nil)))
+         ;; Compile Train Step B: dlrm-loss-csr fwd+bwd (loss + all 26 sparse grads + all dense grads)
+         (csr-tr-specs (list (list "dx" 'f32 (list batch num-dense))
+                             (list "lb" 'f32 (list batch 1))))
+         (cg-csr-tr (must-ok "compile csr tr"
+                             (frt/ml-compile-fast sess (cat "dlrm_csr_tr_" (str batch)) 1
+                                                  (lambda (ins)
+                                                    (let* ((dx (nth 0 ins))
+                                                           (lb (nth 1 ins))
+                                                           (vg (ag/value-and-grad
+                                                                 (lambda (p)
+                                                                   (rec/dlrm-loss-csr cfg p dx csr-bags lb nil triu))
+                                                                 params))
+                                                           (loss (car vg))
+                                                           (gsp (get (cdr vg) "sparse"))
+                                                           (gdn (get (cdr vg) "dense")))
+                                                      (cons loss
+                                                            (append (map-vals-ordered gsp tnames '())
+                                                                    (map-vals-ordered gdn dense-ks '())))))
+                                                  csr-tr-specs nil)))
+         ;; Benchmark Train Step (interleaved A/B)
+         (tr-res (bench-dlrm-train-loop! 0 warmup (fx+ warmup reps) sess
+                                         cg-tbe-tr (ten/tensor-rt-handle flat-w-rt) acc-h
+                                         (ten/tensor-rt-handle ro-rt) (ten/tensor-rt-handle tbe-idxs-rt)
+                                         (ten/tensor-rt-handle bo-rt) dx-rt lbl-rt batch n-tables d
+                                         cg-csr-tr (list dx-rt lbl-rt) '() '()))
+         (st-tt (fmt-stats (car tr-res)))
+         (st-ct (fmt-stats (cdr tr-res))))
+    (print (cat "\n[Bench 3] 26-table DLRM B=" (str batch) " (D=64, V=4096/tbl, PF=20, logit max_diff=" (str ldiff) ")"))
+    (print-stat "Infer CSR PLAN_RUN (baseline)  " st-ci)
+    (print-stat "Infer TBE+Interact PLAN_RUN    " st-ti)
+    (print (cat "  Infer Speedup TBE vs CSR: " (str (f64/ (nth 0 st-ci) (nth 0 st-ti))) "x"))
+    (print-stat "Train CSR PLAN_RUN (baseline)  " st-ct)
+    (print-stat "Train TBE+Interact+AdaGrad     " st-tt)
+    (print (cat "  Train Speedup TBE vs CSR: " (str (f64/ (nth 0 st-ct) (nth 0 st-tt))) "x"))
+    (frt/ml-free-compiled! sess cg-tbe-inf)
+    (frt/ml-free-compiled! sess cg-csr-inf)
+    (frt/ml-free-compiled! sess cg-tbe-tr)
+    (frt/ml-free-compiled! sess cg-csr-tr)
+    (rt/rt-free sess acc-h)
+    (free-rt-tensors! sess (list flat-w-rt tbe-idxs-rt ro-rt bo-rt dx-rt lbl-rt))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Runs all interleaved A/B TBE v2 and DLRM benchmarks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (new-rt (cli-flag-or argv "--new-rt" ""))
+         (base-rt (cli-flag-or argv "--base-rt" ""))
+         (skip-large (equal (cli-flag-or argv "--skip-large" "0") "1"))
+         (warmup 3)
+         (reps 9)
+         (rt-new (if (fx> (len new-rt) 0) new-rt (must-ok "build new" (rt/rt-build-daemon "." nil))))
+         (rt-base (if (fx> (len base-rt) 0) base-rt rt-new))
+         (s-new (must-ok "start new" (rt/rt-start rt-new "cpu")))
+         (s-base (must-ok "start base" (rt/rt-start rt-base "cpu")))
+         (tr (xa-try
+               (lambda ()
+                 (print (cat "=== CPU TBE v2 + Fused Dot Interaction Benchmark (warmup=" (str warmup) ", reps=" (str reps) ") ==="))
+                 (print (cat "  new-rt : " rt-new))
+                 (print (cat "  base-rt: " rt-base))
+                 (if (not skip-large)
+                   (run-bench-large-tbe! s-new s-base warmup reps)
+                   nil)
+                 (run-bench-small-tbe! s-new s-base warmup reps)
+                 (run-bench-dlrm-batch! s-new 20 warmup reps)
+                 (run-bench-dlrm-batch! s-new 256 warmup reps)
+                 (run-bench-dlrm-batch! s-new 2048 warmup reps)
+                 t))))
+    (rt/rt-stop s-new)
+    (rt/rt-stop s-base)
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print "\nBENCH_TBE_V2_DONE")
+        0)
+      (error (cat "BENCH_TBE_V2 FAILED: " (str (at tr 1)))))))
