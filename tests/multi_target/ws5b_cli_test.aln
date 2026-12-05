@@ -201,7 +201,7 @@
          (cases
            (list
              (cons (list "--target" "x86_64-apple-darwin" "--out-obj" o "--file" src) "invalid --target value")
-             (cons (list "--target" "wasm32" "--out-obj" o "--file" src) "invalid --target value")
+             (cons (list "--target" "wasm64-unknown-unknown" "--out-obj" o "--file" src) "invalid --target value")
              (cons (list "--target") "missing value for --target")
              (cons (list "--out-obj" o "--lib" "--lib-prefix" "" "--file" src) "invalid --lib-prefix value")
              (cons (list "--out-obj" o "--lib" "--lib-prefix" "1bad" "--file" src) "invalid --lib-prefix value")
