@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 12 structs | 43 effectful]
+% [Alien pure view (erlang) | 94 fns, 12 structs | 43 effectful]
 % effects: spawn=3
 -module(acr_redis).
 -export([resp_max_depth/0, resp_max_bulk_len/0, resp_max_elems/0, resp_max_line_len/0, resp_max_push_skip/0, redis_max_timeout_ms/0, redis_pool_checkout_ms/0, resp_encode/1, resp_encode_cmd/1, resp_decode_at/2, resp_decode/1, redis_connect/3, redis_cmd/2, redis_get/2, redis_set/3, redis_del/2, redis_incr/2, redis_pipeline/2, redis_close/1, redis_pool_start/4, redis_pool_checkout/2, redis_pool_checkin/2, redis_pool_drop/2, redis_pool_cmd_opts/3, redis_pool_cmd/2, redis_pool_stats/1, redis_pool_stop/1]).
@@ -114,6 +114,86 @@ redispool_with_actor(Rec, Val) -> Rec#redispool{actor = Val}.
 fresh_ref() ->
     sys_time_ns().
 
+%% Pre-allocated decimal strings for 0..63 to avoid per-token integer formatting allocations.
+% local
+% -spec small_int_table() -> list(string()).
+small_int_table() ->
+    al_vec([
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29",
+        "30",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39",
+        "40",
+        "41",
+        "42",
+        "43",
+        "44",
+        "45",
+        "46",
+        "47",
+        "48",
+        "49",
+        "50",
+        "51",
+        "52",
+        "53",
+        "54",
+        "55",
+        "56",
+        "57",
+        "58",
+        "59",
+        "60",
+        "61",
+        "62",
+        "63"
+    ]).
+
+%% Format integer n as decimal string, using the zero-alloc constant table for 0..63.
+% local
+% -spec int_str(integer()) -> string().
+int_str(N) ->
+    case ((N >= 0) andalso (N < 64)) of
+        true -> al_at(small_int_table(), N);
+        false -> al_str(N)
+    end.
+
 %% Return t iff s can be framed as a RESP line: no CR or LF bytes and at most RESP-MAX-LINE-LEN bytes.
 % local
 % -spec line_safe_p(string()) -> boolean().
@@ -122,130 +202,192 @@ line_safe_p(S) ->
         (bytes_find_byte(S, 0, 13) < 0) andalso
         (bytes_find_byte(S, 0, 10) < 0)).
 
-%% Encode a list of RespVal items at depth into the reversed chunk accumulator, failing on any item.
+%% Push a length-prefixed blob (bulk string or blob error) onto reversed chunk list acc.
 % local
-% -spec encode_items(list(respval()), integer(), list(string())) -> result(string(), string()).
-encode_items(Xs, Depth, Acc) ->
+% -spec push_blob(string(), string(), list(string())) -> result(list(string()), string()).
+push_blob(Prefix, S, Acc) ->
+    N = al_len(S),
+    case (N > 16777216) of
+        true -> err("limit: RESP bulk payload exceeds 16 MiB");
+        false -> ok(["\r\n" | [S | ["\r\n" | [int_str(N) | al_cons(Prefix, Acc)]]]])
+    end.
+
+%% Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item.
+% local
+% -spec encode_items_acc(list(respval()), integer(), list(string())) -> result(list(string()), string()).
+encode_items_acc(Xs, Depth, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> ok(bytes_concat(lists:reverse(Acc)));
+        true -> ok(Acc);
         false ->
-            case encode_depth(al_car(Xs), Depth) of
+            case encode_depth_acc(al_car(Xs), Depth, Acc) of
                 _ -> err(e);
-                _ -> encode_items(al_cdr(Xs), Depth, al_cons(s, Acc));
+                _ -> encode_items_acc(al_cdr(Xs), Depth, acc1);
                 _ -> nil
             end
     end.
 
-%% Encode a list of key-value RespVal pairs at depth into the reversed chunk accumulator.
+%% Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc.
 % local
-% -spec encode_pairs(list({respval(), respval()}), integer(), list(string())) -> result(string(), string()).
-encode_pairs(Xs, Depth, Acc) ->
+% -spec encode_pairs_acc(list({respval(), respval()}), integer(), list(string())) -> result(list(string()), string()).
+encode_pairs_acc(Xs, Depth, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> ok(bytes_concat(lists:reverse(Acc)));
+        true -> ok(Acc);
         false ->
             Kv = al_car(Xs),
-            case encode_depth(al_car(Kv), Depth) of
+            case encode_depth_acc(al_car(Kv), Depth, Acc) of
                 _ -> err(e);
-                _ -> case encode_depth(al_cdr(Kv), Depth) of
+                _ -> case encode_depth_acc(al_cdr(Kv), Depth, acc1) of
                     _ -> err(e);
-                    _ -> encode_pairs(al_cdr(Xs), Depth, [vs | al_cons(ks, Acc)]);
+                    _ -> encode_pairs_acc(al_cdr(Xs), Depth, acc2);
                     _ -> nil
                 end;
                 _ -> nil
             end
     end.
 
-%% Encode an aggregate header (prefix + count) followed by its encoded items, bounding the count.
+%% Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc.
 % local
-% -spec encode_aggregate(string(), list(respval()), integer()) -> result(string(), string()).
-encode_aggregate(Prefix, Items, Depth) ->
-    case (al_len(Items) > 65536) of
+% -spec encode_aggregate_acc(string(), list(respval()), integer(), list(string())) -> result(list(string()), string()).
+encode_aggregate_acc(Prefix, Items, Depth, Acc) ->
+    Cnt = al_len(Items),
+    case (Cnt > 65536) of
         true -> err("limit: RESP aggregate exceeds 65536 elements");
-        false -> encode_items(Items, al_wrap((Depth + 1)), [(Prefix ++ al_str(al_len(Items)) ++ "\r\n")])
+        false -> encode_items_acc(Items, al_wrap((Depth + 1)), ["\r\n" | [int_str(Cnt) | al_cons(Prefix, Acc)]])
     end.
 
-%% Encode a length-prefixed blob (bulk string or blob error) bounded by RESP-MAX-BULK-LEN.
+%% Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
+%% line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
 % local
-% -spec encode_blob(string(), string()) -> result(string(), string()).
-encode_blob(Prefix, S) ->
-    case (al_len(S) > 16777216) of
-        true -> err("limit: RESP bulk payload exceeds 16 MiB");
-        false -> ok((Prefix ++ al_str(al_len(S)) ++ "\r\n" ++ S ++ "\r\n"))
-    end.
-
-%% Encode one RespVal at nesting depth, failing closed on CR/LF in line types, invalid bignums,
-%% non-3-byte verbatim encodings, oversized payloads, or nesting deeper than RESP-MAX-DEPTH.
-% local
-% -spec encode_depth(respval(), integer()) -> result(string(), string()).
-encode_depth(V, Depth) ->
+% -spec encode_depth_acc(respval(), integer(), list(string())) -> result(list(string()), string()).
+encode_depth_acc(V, Depth, Acc) ->
     case (Depth > 64) of
         true -> err("limit: RESP nesting depth exceeds 64");
         false ->
             case V of
                 {respsimple, S} -> case al_truthy(line_safe_p(S)) of
-                    true -> ok(("+" ++ S ++ "\r\n"));
+                    true -> ok(["\r\n" | [S | al_cons("+", Acc)]]);
                     false -> err("protocol: CR/LF in RESP simple string")
                 end;
                 {resperror, S_1} -> case al_truthy(line_safe_p(S_1)) of
-                    true -> ok(("-" ++ S_1 ++ "\r\n"));
+                    true -> ok(["\r\n" | [S_1 | al_cons("-", Acc)]]);
                     false -> err("protocol: CR/LF in RESP simple error")
                 end;
-                {respint, N} -> ok((":" ++ al_str(N) ++ "\r\n"));
-                {respbulk, S_2} -> encode_blob("$", S_2);
-                {respnull} -> ok("_\r\n");
+                {respint, N} -> ok(["\r\n" | [int_str(N) | al_cons(":", Acc)]]);
+                {respbulk, S_2} -> push_blob("$", S_2, Acc);
+                {respnull} -> ok(al_cons("_\r\n", Acc));
                 {respbool, B} -> ok(
-                    case al_truthy(B) of
+                    al_cons(case al_truthy(B) of
                         true -> "#t\r\n";
                         false -> "#f\r\n"
-                    end
+                    end, Acc)
                 );
                 {respdouble, D} -> S_3 = al_str(D),
                 case parse_resp_double(S_3) of
                     _ -> err("protocol: RESP3 double has no valid wire form");
-                    _ -> ok(("," ++ S_3 ++ "\r\n"));
+                    _ -> ok(["\r\n" | [S_3 | al_cons(",", Acc)]]);
                     _ -> nil
                 end;
                 {respbignum, S_4} -> case (al_truthy(line_safe_p(S_4)) andalso al_truthy(valid_bignum_p(S_4))) of
-                    true -> ok(("(" ++ S_4 ++ "\r\n"));
+                    true -> ok(["\r\n" | [S_4 | al_cons("(", Acc)]]);
                     false -> err("protocol: invalid RESP3 bignum")
                 end;
-                {respbloberror, S_5} -> encode_blob("!", S_5);
+                {respbloberror, S_5} -> push_blob("!", S_5, Acc);
                 {respverbatim, Enc, S_6} -> case (not (al_len(Enc) =:= 3)) of
                     true -> err("protocol: RESP3 verbatim encoding must be 3 bytes");
-                    false -> encode_blob("=", (Enc ++ ":" ++ S_6))
+                    false ->
+                        N_1 = al_wrap((4 + al_len(S_6))),
+                        case (N_1 > 16777216) of
+                            true -> err("limit: RESP bulk payload exceeds 16 MiB");
+                            false -> ok(["\r\n" | [S_6 | [":" | [Enc | ["\r\n" | [int_str(N_1) | al_cons("=", Acc)]]]]]])
+                        end
                 end;
-                {resparray, Items} -> encode_aggregate("*", Items, Depth);
-                {respmap, Entries} -> case (al_len(Entries) > 65536) of
+                {resparray, Items} -> encode_aggregate_acc("*", Items, Depth, Acc);
+                {respmap, Entries} -> Cnt = al_len(Entries),
+                case (Cnt > 65536) of
                     true -> err("limit: RESP aggregate exceeds 65536 elements");
-                    false -> encode_pairs(Entries, al_wrap((Depth + 1)), [("%" ++ al_str(al_len(Entries)) ++ "\r\n")])
+                    false -> encode_pairs_acc(Entries, al_wrap((Depth + 1)), ["\r\n" | [int_str(Cnt) | al_cons("%", Acc)]])
                 end;
-                {respset, Items_1} -> encode_aggregate("~", Items_1, Depth);
-                {resppush, Items_2} -> encode_aggregate(">", Items_2, Depth);
+                {respset, Items_1} -> encode_aggregate_acc("~", Items_1, Depth, Acc);
+                {resppush, Items_2} -> encode_aggregate_acc(">", Items_2, Depth, Acc);
                 _ -> nil
             end
     end.
 
-%% Encode any RespVal into canonical RESP3 wire bytes, or (Err msg) when it cannot be framed safely.
+%% Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error.
 % -spec resp_encode(respval()) -> result(string(), string()).
 resp_encode(V) ->
-    encode_depth(V, 0).
+    case V of
+        {respsimple, S} -> case al_truthy(line_safe_p(S)) of
+            true -> ok(("+" ++ S ++ "\r\n"));
+            false -> err("protocol: CR/LF in RESP simple string")
+        end;
+        {resperror, S_1} -> case al_truthy(line_safe_p(S_1)) of
+            true -> ok(("-" ++ S_1 ++ "\r\n"));
+            false -> err("protocol: CR/LF in RESP simple error")
+        end;
+        {respint, N} -> ok((":" ++ int_str(N) ++ "\r\n"));
+        {respbulk, S_2} -> N_1 = al_len(S_2),
+        case (N_1 > 16777216) of
+            true -> err("limit: RESP bulk payload exceeds 16 MiB");
+            false -> ok(("$" ++ int_str(N_1) ++ "\r\n" ++ S_2 ++ "\r\n"))
+        end;
+        {respnull} -> ok("_\r\n");
+        {respbool, B} -> ok(
+            case al_truthy(B) of
+                true -> "#t\r\n";
+                false -> "#f\r\n"
+            end
+        );
+        _ -> case encode_depth_acc(V, 0, nil) of
+            _ -> err(e);
+            _ -> ok(bytes_concat(lists:reverse(chunks)));
+            _ -> nil
+        end
+    end.
 
-%% Encode a list of bulk string arguments as a RESP command array.
+%% Push bulk string argument tokens onto reversed chunk list acc.
 % local
-% -spec encode_cmd_args(list(string()), list(string())) -> string().
-encode_cmd_args(Args, Acc) ->
+% -spec push_cmd_args(list(string()), list(string())) -> list(string()).
+push_cmd_args(Args, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
+        true -> Acc;
         false ->
             A = al_car(Args),
-            encode_cmd_args(al_cdr(Args), al_cons(("$" ++ al_str(al_len(A)) ++ "\r\n" ++ A ++ "\r\n"), Acc))
+            push_cmd_args(al_cdr(Args), ["\r\n" | [A | ["\r\n" | [int_str(al_len(A)) | al_cons("$", Acc)]]]])
     end.
 
 %% Encode a Redis command (list of argument strings) as a RESP array of length-prefixed bulk strings,
-%% which is binary-safe and therefore immune to CRLF frame injection.
+%% which is binary-safe and therefore immune to CRLF frame injection. Fast-paths 1..4 arg commands.
 % -spec resp_encode_cmd(list(string())) -> string().
 resp_encode_cmd(Args) ->
-    ("*" ++ al_str(al_len(Args)) ++ "\r\n" ++ encode_cmd_args(Args, nil)).
+    case (Args =:= nil orelse Args =:= []) of
+        true -> "*0\r\n";
+        false ->
+            A0 = al_car(Args),
+            R1 = al_cdr(Args),
+            case (R1 =:= nil orelse R1 =:= []) of
+                true -> ("*1\r\n$" ++ int_str(al_len(A0)) ++ "\r\n" ++ A0 ++ "\r\n");
+                false ->
+                    A1 = al_car(R1),
+                    R2 = al_cdr(R1),
+                    case (R2 =:= nil orelse R2 =:= []) of
+                        true -> ("*2\r\n$" ++ int_str(al_len(A0)) ++ "\r\n" ++ A0 ++ "\r\n$" ++ int_str(al_len(A1)) ++ "\r\n" ++ A1 ++ "\r\n");
+                        false ->
+                            A2 = al_car(R2),
+                            R3 = al_cdr(R2),
+                            case (R3 =:= nil orelse R3 =:= []) of
+                                true -> ("*3\r\n$" ++ int_str(al_len(A0)) ++ "\r\n" ++ A0 ++ "\r\n$" ++ int_str(al_len(A1)) ++ "\r\n" ++ A1 ++ "\r\n$" ++ int_str(al_len(A2)) ++ "\r\n" ++ A2 ++ "\r\n");
+                                false ->
+                                    A3 = al_car(R3),
+                                    R4 = al_cdr(R3),
+                                    case (R4 =:= nil orelse R4 =:= []) of
+                                        true -> ("*4\r\n$" ++ int_str(al_len(A0)) ++ "\r\n" ++ A0 ++ "\r\n$" ++ int_str(al_len(A1)) ++ "\r\n" ++ A1 ++ "\r\n$" ++ int_str(al_len(A2)) ++ "\r\n" ++ A2 ++ "\r\n$" ++ int_str(al_len(A3)) ++ "\r\n" ++ A3 ++ "\r\n");
+                                        false -> bytes_concat(lists:reverse(push_cmd_args(Args, ["\r\n" | [int_str(al_len(Args)) | ["*"]]])))
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
 %% Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
@@ -300,19 +442,18 @@ parse_strict_int_loop(S, Pos, End, Neg, Acc) ->
             end
     end.
 
-%% Strictly parse an exact signed decimal integer from s (non-empty, optional leading '-').
+%% Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
 % local
-% -spec parse_strict_int(string()) -> result(integer(), string()).
-parse_strict_int(S) ->
-    N = al_len(S),
-    case (N =:= 0) of
+% -spec parse_strict_int_range(string(), integer(), integer()) -> result(integer(), string()).
+parse_strict_int_range(S, Start, End) ->
+    case (Start >= End) of
         true -> err("protocol: empty integer in RESP frame");
-        false -> case (al_at(S, 0) =:= 45) of
-            true -> case (N =:= 1) of
+        false -> case (al_at(S, Start) =:= 45) of
+            true -> case (al_wrap((Start + 1)) =:= End) of
                 true -> err("protocol: lone minus sign in RESP integer");
-                false -> parse_strict_int_loop(S, 1, N, true, 0)
+                false -> parse_strict_int_loop(S, al_wrap((Start + 1)), End, true, 0)
             end;
-            false -> parse_strict_int_loop(S, 0, N, nil, 0)
+            false -> parse_strict_int_loop(S, Start, End, nil, 0)
         end
     end.
 
@@ -465,7 +606,76 @@ decode_n_pairs(Buf, N, Pos, Rem, Depth, Acc) ->
             end
     end.
 
-%% Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard.
+%% General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
+% local
+% -spec decode_bulk_slow(string(), integer(), integer()) -> result({respval(), integer()}, string()).
+decode_bulk_slow(Buf, N, Lstart) ->
+    Cr = find_crlf(Buf, N, Lstart, 65536),
+    case (Cr =:= -1) of
+        true -> err("incomplete: header line awaiting CRLF");
+        false -> case (Cr =:= -2) of
+            true -> err("limit: RESP header line exceeds 64 KiB");
+            false -> case parse_strict_int_range(Buf, Lstart, Cr) of
+                _ -> err(e);
+                _ -> case (blen =:= -1) of
+                    true -> ok(al_cons({respnull}, al_wrap((Cr + 2))));
+                    false ->
+                        case decode_bulk_payload(Buf, N, al_wrap((Cr + 2)), blen) of
+                            _ -> err(e);
+                            _ -> ok(al_cons({respbulk, al_car(p)}, al_cdr(p)));
+                            _ -> nil
+                        end
+                end;
+                _ -> nil
+            end
+        end
+    end.
+
+%% Fast-path bulk string decode after prefix '$': handles 1-digit and 2-digit lengths without
+%% calling find-crlf or allocating intermediate Result/pair wrappers.
+% local
+% -spec decode_bulk_fast(string(), integer(), integer()) -> result({respval(), integer()}, string()).
+decode_bulk_fast(Buf, N, Lstart) ->
+    B0 = case (Lstart < N) of
+        true -> al_at(Buf, Lstart);
+        false -> -1
+    end,
+    case ((B0 >= 48) andalso (B0 =< 57) andalso (al_wrap((Lstart + 2)) < N)) of
+        true ->
+            B1 = al_at(Buf, al_wrap((Lstart + 1))),
+            case ((B1 =:= 13) andalso (al_at(Buf, al_wrap((Lstart + 2))) =:= 10)) of
+                true -> Blen = al_wrap((B0 - 48)),
+                Bstart = al_wrap((Lstart + 3)),
+                End = al_wrap((Bstart + Blen)),
+                case (al_wrap((End + 2)) > N) of
+                    true -> err("incomplete: bulk payload truncated");
+                    false -> case ((al_at(Buf, End) =:= 13) andalso (al_at(Buf, al_wrap((End + 1))) =:= 10)) of
+                        true -> ok(al_cons({respbulk, al_sub(Buf, Bstart, End)}, al_wrap((End + 2))));
+                        false -> err("protocol: missing CRLF after RESP bulk payload")
+                    end
+                end;
+                false -> case ((B1 >= 48) andalso
+                    (B1 =< 57) andalso
+                    (al_wrap((Lstart + 3)) < N) andalso
+                    (al_at(Buf, al_wrap((Lstart + 2))) =:= 13) andalso
+                    (al_at(Buf, al_wrap((Lstart + 3))) =:= 10)) of
+                    true -> Blen_1 = al_wrap((al_wrap((al_wrap((B0 - 48)) * 10)) + al_wrap((B1 - 48)))),
+                    Bstart_1 = al_wrap((Lstart + 4)),
+                    End_1 = al_wrap((Bstart_1 + Blen_1)),
+                    case (al_wrap((End_1 + 2)) > N) of
+                        true -> err("incomplete: bulk payload truncated");
+                        false -> case ((al_at(Buf, End_1) =:= 13) andalso (al_at(Buf, al_wrap((End_1 + 1))) =:= 10)) of
+                            true -> ok(al_cons({respbulk, al_sub(Buf, Bstart_1, End_1)}, al_wrap((End_1 + 2))));
+                            false -> err("protocol: missing CRLF after RESP bulk payload")
+                        end
+                    end;
+                    false -> decode_bulk_slow(Buf, N, Lstart)
+                end
+            end;
+        false -> decode_bulk_slow(Buf, N, Lstart)
+    end.
+
+%% Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing.
 % local
 % -spec decode_resp_depth(string(), integer(), integer(), integer()) -> result({respval(), integer()}, string()).
 decode_resp_depth(Buf, N, Pos, Depth) ->
@@ -474,162 +684,158 @@ decode_resp_depth(Buf, N, Pos, Depth) ->
         false -> case (Pos >= N) of
             true -> err("incomplete: empty buffer");
             false -> Prefix = al_at(Buf, Pos),
-            Cr = find_crlf(Buf, N, al_wrap((Pos + 1)), 65536),
-            case (Cr =:= -1) of
-                true -> err("incomplete: header line awaiting CRLF");
-                false -> case (Cr =:= -2) of
-                    true -> err("limit: RESP header line exceeds 64 KiB");
-                    false -> Line = al_sub(Buf, al_wrap((Pos + 1)), Cr),
-                    Next = al_wrap((Cr + 2)),
-                    case (Prefix =:= 43) of
-                        true -> ok(al_cons({respsimple, Line}, Next));
-                        false -> case (Prefix =:= 45) of
-                            true -> ok(al_cons({resperror, Line}, Next));
-                            false -> case (Prefix =:= 58) of
-                                true -> case parse_strict_int(Line) of
+            Lstart = al_wrap((Pos + 1)),
+            case (Prefix =:= 36) of
+                true -> decode_bulk_fast(Buf, N, Lstart);
+                false ->
+                    Cr = find_crlf(Buf, N, Lstart, 65536),
+                    case (Cr =:= -1) of
+                        true -> err("incomplete: header line awaiting CRLF");
+                        false -> case (Cr =:= -2) of
+                            true -> err("limit: RESP header line exceeds 64 KiB");
+                            false -> Next = al_wrap((Cr + 2)),
+                            case (Prefix =:= 42) of
+                                true -> case parse_strict_int_range(Buf, Lstart, Cr) of
                                     _ -> err(e);
-                                    _ -> ok(al_cons({respint, v}, Next));
+                                    _ -> case (cnt =:= -1) of
+                                        true -> ok(al_cons({respnull}, Next));
+                                        false -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                            true -> err("limit: RESP array length out of bounds");
+                                            false -> case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                _ -> err(e);
+                                                _ -> ok(al_cons({resparray, al_car(p)}, al_cdr(p)));
+                                                _ -> nil
+                                            end
+                                        end
+                                    end;
                                     _ -> nil
                                 end;
-                                false -> case (Prefix =:= 95) of
-                                    true -> case (al_len(Line) =:= 0) of
-                                        true -> ok(al_cons({respnull}, Next));
-                                        false -> err("protocol: non-empty RESP3 null frame")
-                                    end;
-                                    false -> case (Prefix =:= 35) of
-                                        true -> case (Line =:= "t") of
-                                            true -> ok(al_cons({respbool, true}, Next));
-                                            false -> case (Line =:= "f") of
-                                                true -> ok(al_cons({respbool, nil}, Next));
-                                                false -> err("protocol: invalid RESP3 boolean (expected t or f)")
-                                            end
+                                false -> case (Prefix =:= 43) of
+                                    true -> ok(al_cons({respsimple, al_sub(Buf, Lstart, Cr)}, Next));
+                                    false -> case (Prefix =:= 58) of
+                                        true -> case parse_strict_int_range(Buf, Lstart, Cr) of
+                                            _ -> err(e);
+                                            _ -> ok(al_cons({respint, v}, Next));
+                                            _ -> nil
                                         end;
-                                        false -> case (Prefix =:= 44) of
-                                            true -> case parse_resp_double(Line) of
-                                                _ -> err(e);
-                                                _ -> ok(al_cons({respdouble, d}, Next));
-                                                _ -> nil
-                                            end;
-                                            false -> case (Prefix =:= 40) of
-                                                true -> case al_truthy(valid_bignum_p(Line)) of
-                                                    true -> ok(al_cons({respbignum, Line}, Next));
-                                                    false -> err("protocol: invalid RESP3 bignum")
+                                        false -> case (Prefix =:= 45) of
+                                            true -> ok(al_cons({resperror, al_sub(Buf, Lstart, Cr)}, Next));
+                                            false -> case (Prefix =:= 95) of
+                                                true -> case (Cr =:= Lstart) of
+                                                    true -> ok(al_cons({respnull}, Next));
+                                                    false -> err("protocol: non-empty RESP3 null frame")
                                                 end;
-                                                false -> case (Prefix =:= 36) of
-                                                    true -> case parse_strict_int(Line) of
-                                                        _ -> err(e);
-                                                        _ -> case (blen =:= -1) of
-                                                            true -> ok(al_cons({respnull}, Next));
-                                                            false ->
-                                                                case decode_bulk_payload(Buf, N, Next, blen) of
-                                                                    _ -> err(e);
-                                                                    _ -> ok(al_cons({respbulk, al_car(p)}, al_cdr(p)));
-                                                                    _ -> nil
+                                                false -> case (Prefix =:= 35) of
+                                                    true -> case (al_wrap((Cr - Lstart)) =:= 1) of
+                                                        true ->
+                                                            Bc = al_at(Buf, Lstart),
+                                                            case (Bc =:= 116) of
+                                                                true -> ok(al_cons({respbool, true}, Next));
+                                                                false -> case (Bc =:= 102) of
+                                                                    true -> ok(al_cons({respbool, nil}, Next));
+                                                                    false -> err("protocol: invalid RESP3 boolean (expected t or f)")
                                                                 end
-                                                        end;
-                                                        _ -> nil
+                                                            end;
+                                                        false -> err("protocol: invalid RESP3 boolean (expected t or f)")
                                                     end;
-                                                    false -> case (Prefix =:= 33) of
-                                                        true -> case parse_strict_int(Line) of
+                                                    false -> case (Prefix =:= 37) of
+                                                        true -> case parse_strict_int_range(Buf, Lstart, Cr) of
                                                             _ -> err(e);
-                                                            _ -> case decode_bulk_payload(Buf, N, Next, blen) of
-                                                                _ -> err(e);
-                                                                _ -> ok(al_cons({respbloberror, al_car(p)}, al_cdr(p)));
-                                                                _ -> nil
+                                                            _ -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                true -> err("limit: RESP3 map length out of bounds");
+                                                                false ->
+                                                                    case decode_n_pairs(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                        _ -> err(e);
+                                                                        _ -> ok(al_cons({respmap, al_car(p)}, al_cdr(p)));
+                                                                        _ -> nil
+                                                                    end
                                                             end;
                                                             _ -> nil
                                                         end;
-                                                        false -> case (Prefix =:= 61) of
-                                                            true -> case parse_strict_int(Line) of
+                                                        false -> case (Prefix =:= 44) of
+                                                            true -> case parse_resp_double(al_sub(Buf, Lstart, Cr)) of
                                                                 _ -> err(e);
-                                                                _ -> case (blen < 4) of
-                                                                    true -> err("protocol: RESP3 verbatim length < 4");
-                                                                    false ->
-                                                                        case decode_bulk_payload(Buf, N, Next, blen) of
-                                                                            _ -> err(e);
-                                                                            _ -> Body = al_car(p),
-                                                                            case (not (al_at(Body, 3) =:= 58)) of
-                                                                                true -> err("protocol: RESP3 verbatim missing ':' separator");
-                                                                                false -> ok(al_cons({respverbatim, al_sub(Body, 0, 3), al_sub(Body, 4, al_len(Body))}, al_cdr(p)))
-                                                                            end;
-                                                                            _ -> nil
-                                                                        end
-                                                                end;
+                                                                _ -> ok(al_cons({respdouble, d}, Next));
                                                                 _ -> nil
                                                             end;
-                                                            false -> case (Prefix =:= 42) of
-                                                                true -> case parse_strict_int(Line) of
-                                                                    _ -> err(e);
-                                                                    _ -> case (cnt =:= -1) of
-                                                                        true -> ok(al_cons({respnull}, Next));
-                                                                        false -> case ((cnt < 0) orelse (cnt > 65536)) of
-                                                                            true -> err("limit: RESP array length out of bounds");
-                                                                            false -> case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
-                                                                                _ -> err(e);
-                                                                                _ -> ok(al_cons({resparray, al_car(p)}, al_cdr(p)));
-                                                                                _ -> nil
-                                                                            end
-                                                                        end
-                                                                    end;
-                                                                    _ -> nil
+                                                            false -> case (Prefix =:= 40) of
+                                                                true -> Line = al_sub(Buf, Lstart, Cr),
+                                                                case al_truthy(valid_bignum_p(Line)) of
+                                                                    true -> ok(al_cons({respbignum, Line}, Next));
+                                                                    false -> err("protocol: invalid RESP3 bignum")
                                                                 end;
-                                                                false -> case (Prefix =:= 126) of
-                                                                    true -> case parse_strict_int(Line) of
+                                                                false -> case (Prefix =:= 33) of
+                                                                    true -> case parse_strict_int_range(Buf, Lstart, Cr) of
                                                                         _ -> err(e);
-                                                                        _ -> case ((cnt < 0) orelse (cnt > 65536)) of
-                                                                            true -> err("limit: RESP3 set length out of bounds");
-                                                                            false ->
-                                                                                case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
-                                                                                    _ -> err(e);
-                                                                                    _ -> ok(al_cons({respset, al_car(p)}, al_cdr(p)));
-                                                                                    _ -> nil
-                                                                                end
+                                                                        _ -> case decode_bulk_payload(Buf, N, Next, blen) of
+                                                                            _ -> err(e);
+                                                                            _ -> ok(al_cons({respbloberror, al_car(p)}, al_cdr(p)));
+                                                                            _ -> nil
                                                                         end;
                                                                         _ -> nil
                                                                     end;
-                                                                    false -> case (Prefix =:= 62) of
-                                                                        true -> case parse_strict_int(Line) of
+                                                                    false -> case (Prefix =:= 61) of
+                                                                        true -> case parse_strict_int_range(Buf, Lstart, Cr) of
                                                                             _ -> err(e);
-                                                                            _ -> case ((cnt < 0) orelse (cnt > 65536)) of
-                                                                                true -> err("limit: RESP3 push length out of bounds");
+                                                                            _ -> case (blen < 4) of
+                                                                                true -> err("protocol: RESP3 verbatim length < 4");
                                                                                 false ->
-                                                                                    case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                    case decode_bulk_payload(Buf, N, Next, blen) of
                                                                                         _ -> err(e);
-                                                                                        _ -> ok(al_cons({resppush, al_car(p)}, al_cdr(p)));
+                                                                                        _ -> Body = al_car(p),
+                                                                                        case (not (al_at(Body, 3) =:= 58)) of
+                                                                                            true -> err("protocol: RESP3 verbatim missing ':' separator");
+                                                                                            false -> ok(al_cons({respverbatim, al_sub(Body, 0, 3), al_sub(Body, 4, al_len(Body))}, al_cdr(p)))
+                                                                                        end;
                                                                                         _ -> nil
                                                                                     end
                                                                             end;
                                                                             _ -> nil
                                                                         end;
-                                                                        false -> case (Prefix =:= 124) of
-                                                                            true -> case parse_strict_int(Line) of
+                                                                        false -> case (Prefix =:= 126) of
+                                                                            true -> case parse_strict_int_range(Buf, Lstart, Cr) of
                                                                                 _ -> err(e);
                                                                                 _ -> case ((cnt < 0) orelse (cnt > 65536)) of
-                                                                                    true -> err("limit: RESP3 attribute length out of bounds");
+                                                                                    true -> err("limit: RESP3 set length out of bounds");
                                                                                     false ->
-                                                                                        case decode_n_pairs(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                        case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
                                                                                             _ -> err(e);
-                                                                                            _ -> decode_resp_depth(Buf, N, al_cdr(p), al_wrap((Depth + 1)));
+                                                                                            _ -> ok(al_cons({respset, al_car(p)}, al_cdr(p)));
                                                                                             _ -> nil
                                                                                         end
                                                                                 end;
                                                                                 _ -> nil
                                                                             end;
-                                                                            false -> case (Prefix =:= 37) of
-                                                                                true -> case parse_strict_int(Line) of
+                                                                            false -> case (Prefix =:= 62) of
+                                                                                true -> case parse_strict_int_range(Buf, Lstart, Cr) of
                                                                                     _ -> err(e);
                                                                                     _ -> case ((cnt < 0) orelse (cnt > 65536)) of
-                                                                                        true -> err("limit: RESP3 map length out of bounds");
+                                                                                        true -> err("limit: RESP3 push length out of bounds");
                                                                                         false ->
-                                                                                            case decode_n_pairs(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                            case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
                                                                                                 _ -> err(e);
-                                                                                                _ -> ok(al_cons({respmap, al_car(p)}, al_cdr(p)));
+                                                                                                _ -> ok(al_cons({resppush, al_car(p)}, al_cdr(p)));
                                                                                                 _ -> nil
                                                                                             end
                                                                                     end;
                                                                                     _ -> nil
                                                                                 end;
-                                                                                false -> err("protocol: unknown RESP prefix byte")
+                                                                                false -> case (Prefix =:= 124) of
+                                                                                    true -> case parse_strict_int_range(Buf, Lstart, Cr) of
+                                                                                        _ -> err(e);
+                                                                                        _ -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                                            true -> err("limit: RESP3 attribute length out of bounds");
+                                                                                            false ->
+                                                                                                case decode_n_pairs(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                                    _ -> err(e);
+                                                                                                    _ -> decode_resp_depth(Buf, N, al_cdr(p), al_wrap((Depth + 1)));
+                                                                                                    _ -> nil
+                                                                                                end
+                                                                                        end;
+                                                                                        _ -> nil
+                                                                                    end;
+                                                                                    false -> err("protocol: unknown RESP prefix byte")
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -645,7 +851,6 @@ decode_resp_depth(Buf, N, Pos, Depth) ->
                             end
                         end
                     end
-                end
             end
         end
     end.
@@ -729,7 +934,7 @@ resp_need(Buf) ->
                     case (Cr < 0) of
                         true -> al_wrap((N + 1));
                         false ->
-                            case parse_strict_int(al_sub(Buf, 1, Cr)) of
+                            case parse_strict_int_range(Buf, 1, Cr) of
                                 _ -> al_wrap((N + 1));
                                 _ -> case ((blen < 0) orelse (blen > 16777216)) of
                                     true -> al_wrap((N + 1));
@@ -875,13 +1080,18 @@ cur_rest(Cur) ->
         end
     end.
 
-%% Encode a list of Redis commands into one contiguous pipelined byte buffer.
+%% Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
 % local
 % -spec encode_pipeline(list(list(string())), list(string())) -> string().
 encode_pipeline(Cmds, Acc) ->
     case (Cmds =:= nil orelse Cmds =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
-        false -> encode_pipeline(al_cdr(Cmds), al_cons(resp_encode_cmd(al_car(Cmds)), Acc))
+        false ->
+            Args = al_car(Cmds),
+            encode_pipeline(
+                al_cdr(Cmds),
+                push_cmd_args(Args, ["\r\n" | [int_str(al_len(Args)) | al_cons("*", Acc)]])
+            )
     end.
 
 %% Tail-recursive Wave-T9A connection actor owning the TCP socket fd and leftover read buffer.
@@ -1665,6 +1875,8 @@ al_div(A, B) when is_float(A), is_float(B) ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 12 structs | 43 effectful]
+// [Alien pure view (go) | 94 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 package acr_redis
 
@@ -85,6 +85,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -441,47 +442,139 @@ func freshRef() int64 {
 	return sysTimeNs()
 }
 
+// Pre-allocated decimal strings for 0..63 to avoid per-token integer formatting allocations.
+// local
+func smallIntTable() []string {
+	return []any{
+		"0",
+		"1",
+		"2",
+		"3",
+		"4",
+		"5",
+		"6",
+		"7",
+		"8",
+		"9",
+		"10",
+		"11",
+		"12",
+		"13",
+		"14",
+		"15",
+		"16",
+		"17",
+		"18",
+		"19",
+		"20",
+		"21",
+		"22",
+		"23",
+		"24",
+		"25",
+		"26",
+		"27",
+		"28",
+		"29",
+		"30",
+		"31",
+		"32",
+		"33",
+		"34",
+		"35",
+		"36",
+		"37",
+		"38",
+		"39",
+		"40",
+		"41",
+		"42",
+		"43",
+		"44",
+		"45",
+		"46",
+		"47",
+		"48",
+		"49",
+		"50",
+		"51",
+		"52",
+		"53",
+		"54",
+		"55",
+		"56",
+		"57",
+		"58",
+		"59",
+		"60",
+		"61",
+		"62",
+		"63",
+	}
+}
+
+// Format integer n as decimal string, using the zero-alloc constant table for 0..63.
+// local
+func intStr(n int64) string {
+	if ((n >= 0) && (n < 64)) {
+		return alVecRef(smallIntTable(), n)
+	} else {
+		return alStr(n)
+	}
+}
+
 // Return t iff s can be framed as a RESP line: no CR or LF bytes and at most RESP-MAX-LINE-LEN bytes.
 // local
 func lineSafeP(s string) bool {
 	return ((alLen(s) <= 65536) && (bytesFindByte(s, 0, 13) < 0) && (bytesFindByte(s, 0, 10) < 0))
 }
 
-// Encode a list of RespVal items at depth into the reversed chunk accumulator, failing on any item.
+// Push a length-prefixed blob (bulk string or blob error) onto reversed chunk list acc.
 // local
-func encodeItems(xs []RespVal, depth int64, acc []string) Result[string, string] {
-	if (xs == nil) {
-		return ok(bytesConcat(reverse(acc)))
+func pushBlob(prefix string, s string, acc []string) Result[[]string, string] {
+	n := alLen(s)
+	if (n > 16777216) {
+		return err("limit: RESP bulk payload exceeds 16 MiB")
 	} else {
-		_ = encodeDepth(alHead(xs), depth)
+		return ok(alCons("\r\n", alCons(s, alCons("\r\n", alCons(intStr(n), alCons(prefix, acc))))))
+	}
+}
+
+// Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item.
+// local
+func encodeItemsAcc(xs []RespVal, depth int64, acc []string) Result[[]string, string] {
+	if (xs == nil) {
+		return ok(acc)
+	} else {
+		_ = encodeDepthAcc(alHead(xs), depth, acc)
 		if false {
 			return err(e)
 		}
 		if false {
-			return encodeItems(alTail(xs), depth, alCons(s, acc))
+			return encodeItemsAcc(alTail(xs), depth, acc1)
 		}
 		panic("non-exhaustive")
 	}
 }
 
-// Encode a list of key-value RespVal pairs at depth into the reversed chunk accumulator.
+// Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc.
 // local
-func encodePairs(xs []struct{ Head RespVal; Tail RespVal }, depth int64, acc []string) Result[string, string] {
+func encodePairsAcc(xs []struct{ Head RespVal; Tail RespVal }, depth int64, acc []string) Result[[]string, string] {
 	if (xs == nil) {
-		return ok(bytesConcat(reverse(acc)))
+		return ok(acc)
 	} else {
 		kv := alHead(xs)
-		_ = encodeDepth(alHead(kv), depth)
+		_ = encodeDepthAcc(alHead(kv), depth, acc)
 		if false {
 			return err(e)
 		}
 		if false {
-			_ = encodeDepth(alTail(kv), depth)
+			_ = encodeDepthAcc(alTail(kv), depth, acc1)
 			if false {
 				return err(e)
 			}
 			if false {
-				return encodePairs(alTail(xs), depth, alCons(vs, alCons(ks, acc)))
+				return encodePairsAcc(alTail(xs), depth, acc2)
 			}
 			panic("non-exhaustive")
 		}
@@ -489,30 +582,25 @@ func encodePairs(xs []struct{ Head RespVal; Tail RespVal }, depth int64, acc []s
 	}
 }
 
-// Encode an aggregate header (prefix + count) followed by its encoded items, bounding the count.
+// Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc.
 // local
-func encodeAggregate(prefix string, items []RespVal, depth int64) Result[string, string] {
-	if (alLen(items) > 65536) {
+func encodeAggregateAcc(prefix string, items []RespVal, depth int64, acc []string) Result[[]string, string] {
+	cnt := alLen(items)
+	if (cnt > 65536) {
 		return err("limit: RESP aggregate exceeds 65536 elements")
 	} else {
-		return encodeItems(items, alWrap((depth + 1)), []any{alCat(prefix, alStr(alLen(items)), "\r\n")})
+		return encodeItemsAcc(
+			items,
+			alWrap((depth + 1)),
+			alCons("\r\n", alCons(intStr(cnt), alCons(prefix, acc))),
+		)
 	}
 }
 
-// Encode a length-prefixed blob (bulk string or blob error) bounded by RESP-MAX-BULK-LEN.
+// Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
+// line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
 // local
-func encodeBlob(prefix string, s string) Result[string, string] {
-	if (alLen(s) > 16777216) {
-		return err("limit: RESP bulk payload exceeds 16 MiB")
-	} else {
-		return ok(alCat(prefix, alStr(alLen(s)), "\r\n", s, "\r\n"))
-	}
-}
-
-// Encode one RespVal at nesting depth, failing closed on CR/LF in line types, invalid bignums,
-// non-3-byte verbatim encodings, oversized payloads, or nesting deeper than RESP-MAX-DEPTH.
-// local
-func encodeDepth(v RespVal, depth int64) Result[string, string] {
+func encodeDepthAcc(v RespVal, depth int64, acc []string) Result[[]string, string] {
 	if (depth > 64) {
 		return err("limit: RESP nesting depth exceeds 64")
 	} else {
@@ -521,7 +609,7 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 			s := __xar_v.Val
 			_ = s
 			if alTruthy(lineSafeP(s)) {
-				return ok(alCat("+", s, "\r\n"))
+				return ok(alCons("\r\n", alCons(s, alCons("+", acc))))
 			} else {
 				return err("protocol: CR/LF in RESP simple string")
 			}
@@ -530,7 +618,7 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 			s := __xar_v.Val
 			_ = s
 			if alTruthy(lineSafeP(s)) {
-				return ok(alCat("-", s, "\r\n"))
+				return ok(alCons("\r\n", alCons(s, alCons("-", acc))))
 			} else {
 				return err("protocol: CR/LF in RESP simple error")
 			}
@@ -538,20 +626,20 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 		if __xar_v, ok := __xar_m.(RespInt); ok {
 			n := __xar_v.Val
 			_ = n
-			return ok(alCat(":", alStr(n), "\r\n"))
+			return ok(alCons("\r\n", alCons(intStr(n), alCons(":", acc))))
 		}
 		if __xar_v, ok := __xar_m.(RespBulk); ok {
 			s := __xar_v.Val
 			_ = s
-			return encodeBlob("$", s)
+			return pushBlob("$", s, acc)
 		}
 		if _, ok := __xar_m.(RespNull); ok {
-			return ok("_\r\n")
+			return ok(alCons("_\r\n", acc))
 		}
 		if __xar_v, ok := __xar_m.(RespBool); ok {
 			b := __xar_v.Val
 			_ = b
-			return ok(func() any { if alTruthy(b) { return "#t\r\n" }; return "#f\r\n" }())
+			return ok(alCons(func() any { if alTruthy(b) { return "#t\r\n" }; return "#f\r\n" }(), acc))
 		}
 		if __xar_v, ok := __xar_m.(RespDouble); ok {
 			d := __xar_v.Val
@@ -562,7 +650,7 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 				return err("protocol: RESP3 double has no valid wire form")
 			}
 			if false {
-				return ok(alCat(",", s, "\r\n"))
+				return ok(alCons("\r\n", alCons(s, alCons(",", acc))))
 			}
 			panic("non-exhaustive")
 		}
@@ -570,7 +658,7 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 			s := __xar_v.Val
 			_ = s
 			if (alTruthy(lineSafeP(s)) && alTruthy(validBignumP(s))) {
-				return ok(alCat("(", s, "\r\n"))
+				return ok(alCons("\r\n", alCons(s, alCons("(", acc))))
 			} else {
 				return err("protocol: invalid RESP3 bignum")
 			}
@@ -578,7 +666,7 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 		if __xar_v, ok := __xar_m.(RespBlobError); ok {
 			s := __xar_v.Val
 			_ = s
-			return encodeBlob("!", s)
+			return pushBlob("!", s, acc)
 		}
 		if __xar_v, ok := __xar_m.(RespVerbatim); ok {
 			enc := __xar_v.Enc
@@ -588,57 +676,147 @@ func encodeDepth(v RespVal, depth int64) Result[string, string] {
 			if (!(alLen(enc) == 3)) {
 				return err("protocol: RESP3 verbatim encoding must be 3 bytes")
 			} else {
-				return encodeBlob("=", alCat(enc, ":", s))
+				n := alWrap((4 + alLen(s)))
+				if (n > 16777216) {
+					return err("limit: RESP bulk payload exceeds 16 MiB")
+				} else {
+					return ok(alCons("\r\n", alCons(s, alCons(":", alCons(enc, alCons("\r\n", alCons(intStr(n), alCons("=", acc))))))))
+				}
 			}
 		}
 		if __xar_v, ok := __xar_m.(RespArray); ok {
 			items := __xar_v.Items
 			_ = items
-			return encodeAggregate("*", items, depth)
+			return encodeAggregateAcc("*", items, depth, acc)
 		}
 		if __xar_v, ok := __xar_m.(RespMap); ok {
 			entries := __xar_v.Entries
 			_ = entries
-			if (alLen(entries) > 65536) {
+			cnt := alLen(entries)
+			if (cnt > 65536) {
 				return err("limit: RESP aggregate exceeds 65536 elements")
 			} else {
-				return encodePairs(entries, alWrap((depth + 1)), []any{alCat("%", alStr(alLen(entries)), "\r\n")})
+				return encodePairsAcc(
+					entries,
+					alWrap((depth + 1)),
+					alCons("\r\n", alCons(intStr(cnt), alCons("%", acc))),
+				)
 			}
 		}
 		if __xar_v, ok := __xar_m.(RespSet); ok {
 			items := __xar_v.Items
 			_ = items
-			return encodeAggregate("~", items, depth)
+			return encodeAggregateAcc("~", items, depth, acc)
 		}
 		if __xar_v, ok := __xar_m.(RespPush); ok {
 			items := __xar_v.Items
 			_ = items
-			return encodeAggregate(">", items, depth)
+			return encodeAggregateAcc(">", items, depth, acc)
 		}
 		panic("non-exhaustive")
 	}
 }
 
-// Encode any RespVal into canonical RESP3 wire bytes, or (Err msg) when it cannot be framed safely.
+// Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error.
 func respEncode(v RespVal) Result[string, string] {
-	return encodeDepth(v, 0)
+	__xar_m := v
+	if __xar_v, ok := __xar_m.(RespSimple); ok {
+		s := __xar_v.Val
+		_ = s
+		if alTruthy(lineSafeP(s)) {
+			return ok(alCat("+", s, "\r\n"))
+		} else {
+			return err("protocol: CR/LF in RESP simple string")
+		}
+	}
+	if __xar_v, ok := __xar_m.(RespError); ok {
+		s := __xar_v.Val
+		_ = s
+		if alTruthy(lineSafeP(s)) {
+			return ok(alCat("-", s, "\r\n"))
+		} else {
+			return err("protocol: CR/LF in RESP simple error")
+		}
+	}
+	if __xar_v, ok := __xar_m.(RespInt); ok {
+		n := __xar_v.Val
+		_ = n
+		return ok(alCat(":", intStr(n), "\r\n"))
+	}
+	if __xar_v, ok := __xar_m.(RespBulk); ok {
+		s := __xar_v.Val
+		_ = s
+		n := alLen(s)
+		if (n > 16777216) {
+			return err("limit: RESP bulk payload exceeds 16 MiB")
+		} else {
+			return ok(alCat("$", intStr(n), "\r\n", s, "\r\n"))
+		}
+	}
+	if _, ok := __xar_m.(RespNull); ok {
+		return ok("_\r\n")
+	}
+	if __xar_v, ok := __xar_m.(RespBool); ok {
+		b := __xar_v.Val
+		_ = b
+		return ok(func() any { if alTruthy(b) { return "#t\r\n" }; return "#f\r\n" }())
+	}
+	_ = encodeDepthAcc(v, 0, nil)
+	if false {
+		return err(e)
+	}
+	if false {
+		return ok(bytesConcat(reverse(chunks)))
+	}
+	panic("non-exhaustive")
 }
 
-// Encode a list of bulk string arguments as a RESP command array.
+// Push bulk string argument tokens onto reversed chunk list acc.
 // local
-func encodeCmdArgs(args []string, acc []string) string {
+func pushCmdArgs(args []string, acc []string) []string {
 	if (args == nil) {
-		return bytesConcat(reverse(acc))
+		return acc
 	} else {
 		a := alHead(args)
-		return encodeCmdArgs(alTail(args), alCons(alCat("$", alStr(alLen(a)), "\r\n", a, "\r\n"), acc))
+		return pushCmdArgs(
+			alTail(args),
+			alCons("\r\n", alCons(a, alCons("\r\n", alCons(intStr(alLen(a)), alCons("$", acc))))),
+		)
 	}
 }
 
 // Encode a Redis command (list of argument strings) as a RESP array of length-prefixed bulk strings,
-// which is binary-safe and therefore immune to CRLF frame injection.
+// which is binary-safe and therefore immune to CRLF frame injection. Fast-paths 1..4 arg commands.
 func respEncodeCmd(args []string) string {
-	return alCat("*", alStr(alLen(args)), "\r\n", encodeCmdArgs(args, nil))
+	if (args == nil) {
+		return "*0\r\n"
+	} else {
+		a0 := alHead(args)
+		r1 := alTail(args)
+		if (r1 == nil) {
+			return alCat("*1\r\n$", intStr(alLen(a0)), "\r\n", a0, "\r\n")
+		} else {
+			a1 := alHead(r1)
+			r2 := alTail(r1)
+			if (r2 == nil) {
+				return alCat("*2\r\n$", intStr(alLen(a0)), "\r\n", a0, "\r\n$", intStr(alLen(a1)), "\r\n", a1, "\r\n")
+			} else {
+				a2 := alHead(r2)
+				r3 := alTail(r2)
+				if (r3 == nil) {
+					return alCat("*3\r\n$", intStr(alLen(a0)), "\r\n", a0, "\r\n$", intStr(alLen(a1)), "\r\n", a1, "\r\n$", intStr(alLen(a2)), "\r\n", a2, "\r\n")
+				} else {
+					a3 := alHead(r3)
+					r4 := alTail(r3)
+					if (r4 == nil) {
+						return alCat("*4\r\n$", intStr(alLen(a0)), "\r\n", a0, "\r\n$", intStr(alLen(a1)), "\r\n", a1, "\r\n$", intStr(alLen(a2)), "\r\n", a2, "\r\n$", intStr(alLen(a3)), "\r\n", a3, "\r\n")
+					} else {
+						return bytesConcat(reverse(pushCmdArgs(args, alCons("\r\n", alCons(intStr(alLen(args)), []any{"*"})))))
+					}
+				}
+			}
+		}
+	}
 }
 
 // Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
@@ -688,20 +866,19 @@ func parseStrictIntLoop(s string, pos int64, end int64, neg bool, acc int64) Res
 	}
 }
 
-// Strictly parse an exact signed decimal integer from s (non-empty, optional leading '-').
+// Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
 // local
-func parseStrictInt(s string) Result[int64, string] {
-	n := alLen(s)
-	if (n == 0) {
+func parseStrictIntRange(s string, start int64, end int64) Result[int64, string] {
+	if (start >= end) {
 		return err("protocol: empty integer in RESP frame")
-	} else if (alAt(s, 0) == 45) {
-		if (n == 1) {
+	} else if (alAt(s, start) == 45) {
+		if (alWrap((start + 1)) == end) {
 			return err("protocol: lone minus sign in RESP integer")
 		} else {
-			return parseStrictIntLoop(s, 1, n, true, 0)
+			return parseStrictIntLoop(s, alWrap((start + 1)), end, true, 0)
 		}
 	} else {
-		return parseStrictIntLoop(s, 0, n, nil, 0)
+		return parseStrictIntLoop(s, start, end, nil, 0)
 	}
 }
 
@@ -857,7 +1034,79 @@ func decodeNPairs(buf string, n int64, pos int64, rem int64, depth int64, acc []
 	}
 }
 
-// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard.
+// General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
+// local
+func decodeBulkSlow(buf string, n int64, lstart int64) Result[struct{ Head RespVal; Tail int64 }, string] {
+	cr := findCrlf(buf, n, lstart, 65536)
+	if (cr == -1) {
+		return err("incomplete: header line awaiting CRLF")
+	} else if (cr == -2) {
+		return err("limit: RESP header line exceeds 64 KiB")
+	} else {
+		_ = parseStrictIntRange(buf, lstart, cr)
+		if false {
+			return err(e)
+		}
+		if false {
+			if (blen == -1) {
+				return ok(alCons(RespNull{}, alWrap((cr + 2))))
+			} else {
+				_ = decodeBulkPayload(buf, n, alWrap((cr + 2)), blen)
+				if false {
+					return err(e)
+				}
+				if false {
+					return ok(alCons(RespBulk{Val: alHead(p)}, alTail(p)))
+				}
+				panic("non-exhaustive")
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Fast-path bulk string decode after prefix '$': handles 1-digit and 2-digit lengths without
+// calling find-crlf or allocating intermediate Result/pair wrappers.
+// local
+func decodeBulkFast(buf string, n int64, lstart int64) Result[struct{ Head RespVal; Tail int64 }, string] {
+	b0 := func() any { if (lstart < n) { return alAt(buf, lstart) }; return -1 }()
+	if ((b0 >= 48) && (b0 <= 57) && (alWrap((lstart + 2)) < n)) {
+		b1 := alAt(buf, alWrap((lstart + 1)))
+		if ((b1 == 13) && (alAt(buf, alWrap((lstart + 2))) == 10)) {
+			blen := alWrap((b0 - 48))
+			bstart := alWrap((lstart + 3))
+			end := alWrap((bstart + blen))
+			if (alWrap((end + 2)) > n) {
+				return err("incomplete: bulk payload truncated")
+			} else if ((alAt(buf, end) == 13) && (alAt(buf, alWrap((end + 1))) == 10)) {
+				return ok(alCons(RespBulk{Val: alSub(buf, bstart, end)}, alWrap((end + 2))))
+			} else {
+				return err("protocol: missing CRLF after RESP bulk payload")
+			}
+		} else if ((b1 >= 48) &&
+			(b1 <= 57) &&
+			(alWrap((lstart + 3)) < n) &&
+			(alAt(buf, alWrap((lstart + 2))) == 13) &&
+			(alAt(buf, alWrap((lstart + 3))) == 10)) {
+			blen := alWrap((alWrap((alWrap((b0 - 48)) * 10)) + alWrap((b1 - 48))))
+			bstart := alWrap((lstart + 4))
+			end := alWrap((bstart + blen))
+			if (alWrap((end + 2)) > n) {
+				return err("incomplete: bulk payload truncated")
+			} else if ((alAt(buf, end) == 13) && (alAt(buf, alWrap((end + 1))) == 10)) {
+				return ok(alCons(RespBulk{Val: alSub(buf, bstart, end)}, alWrap((end + 2))))
+			} else {
+				return err("protocol: missing CRLF after RESP bulk payload")
+			}
+		} else {
+			return decodeBulkSlow(buf, n, lstart)
+		}
+	} else {
+		return decodeBulkSlow(buf, n, lstart)
+	}
+}
+
+// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing.
 // local
 func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{ Head RespVal; Tail int64 }, string] {
 	if (depth > 64) {
@@ -866,221 +1115,211 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 		return err("incomplete: empty buffer")
 	} else {
 		prefix := alAt(buf, pos)
-		cr := findCrlf(buf, n, alWrap((pos + 1)), 65536)
-		if (cr == -1) {
-			return err("incomplete: header line awaiting CRLF")
-		} else if (cr == -2) {
-			return err("limit: RESP header line exceeds 64 KiB")
+		lstart := alWrap((pos + 1))
+		if (prefix == 36) {
+			return decodeBulkFast(buf, n, lstart)
 		} else {
-			line := alSub(buf, alWrap((pos + 1)), cr)
-			next := alWrap((cr + 2))
-			if (prefix == 43) {
-				return ok(alCons(RespSimple{Val: line}, next))
-			} else if (prefix == 45) {
-				return ok(alCons(RespError{Val: line}, next))
-			} else if (prefix == 58) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					return ok(alCons(RespInt{Val: v}, next))
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 95) {
-				if (alLen(line) == 0) {
-					return ok(alCons(RespNull{}, next))
-				} else {
-					return err("protocol: non-empty RESP3 null frame")
-				}
-			} else if (prefix == 35) {
-				if alEqual(line, "t") {
-					return ok(alCons(RespBool{Val: true}, next))
-				} else if alEqual(line, "f") {
-					return ok(alCons(RespBool{Val: nil}, next))
-				} else {
-					return err("protocol: invalid RESP3 boolean (expected t or f)")
-				}
-			} else if (prefix == 44) {
-				_ = parseRespDouble(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					return ok(alCons(RespDouble{Val: d}, next))
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 40) {
-				if alTruthy(validBignumP(line)) {
-					return ok(alCons(RespBigNum{Val: line}, next))
-				} else {
-					return err("protocol: invalid RESP3 bignum")
-				}
-			} else if (prefix == 36) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if (blen == -1) {
-						return ok(alCons(RespNull{}, next))
-					} else {
-						_ = decodeBulkPayload(buf, n, next, blen)
-						if false {
-							return err(e)
-						}
-						if false {
-							return ok(alCons(RespBulk{Val: alHead(p)}, alTail(p)))
-						}
-						panic("non-exhaustive")
-					}
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 33) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					_ = decodeBulkPayload(buf, n, next, blen)
+			cr := findCrlf(buf, n, lstart, 65536)
+			if (cr == -1) {
+				return err("incomplete: header line awaiting CRLF")
+			} else if (cr == -2) {
+				return err("limit: RESP header line exceeds 64 KiB")
+			} else {
+				next := alWrap((cr + 2))
+				if (prefix == 42) {
+					_ = parseStrictIntRange(buf, lstart, cr)
 					if false {
 						return err(e)
 					}
 					if false {
-						return ok(alCons(RespBlobError{Val: alHead(p)}, alTail(p)))
+						if (cnt == -1) {
+							return ok(alCons(RespNull{}, next))
+						} else if ((cnt < 0) || (cnt > 65536)) {
+							return err("limit: RESP array length out of bounds")
+						} else {
+							_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
+							if false {
+								return err(e)
+							}
+							if false {
+								return ok(alCons(RespArray{Items: alHead(p)}, alTail(p)))
+							}
+							panic("non-exhaustive")
+						}
 					}
 					panic("non-exhaustive")
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 61) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if (blen < 4) {
-						return err("protocol: RESP3 verbatim length < 4")
+				} else if (prefix == 43) {
+					return ok(alCons(RespSimple{Val: alSub(buf, lstart, cr)}, next))
+				} else if (prefix == 58) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
+					}
+					if false {
+						return ok(alCons(RespInt{Val: v}, next))
+					}
+					panic("non-exhaustive")
+				} else if (prefix == 45) {
+					return ok(alCons(RespError{Val: alSub(buf, lstart, cr)}, next))
+				} else if (prefix == 95) {
+					if (cr == lstart) {
+						return ok(alCons(RespNull{}, next))
 					} else {
+						return err("protocol: non-empty RESP3 null frame")
+					}
+				} else if (prefix == 35) {
+					if (alWrap((cr - lstart)) == 1) {
+						bc := alAt(buf, lstart)
+						if (bc == 116) {
+							return ok(alCons(RespBool{Val: true}, next))
+						} else if (bc == 102) {
+							return ok(alCons(RespBool{Val: nil}, next))
+						} else {
+							return err("protocol: invalid RESP3 boolean (expected t or f)")
+						}
+					} else {
+						return err("protocol: invalid RESP3 boolean (expected t or f)")
+					}
+				} else if (prefix == 37) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
+					}
+					if false {
+						if ((cnt < 0) || (cnt > 65536)) {
+							return err("limit: RESP3 map length out of bounds")
+						} else {
+							_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
+							if false {
+								return err(e)
+							}
+							if false {
+								return ok(alCons(RespMap{Entries: alHead(p)}, alTail(p)))
+							}
+							panic("non-exhaustive")
+						}
+					}
+					panic("non-exhaustive")
+				} else if (prefix == 44) {
+					_ = parseRespDouble(alSub(buf, lstart, cr))
+					if false {
+						return err(e)
+					}
+					if false {
+						return ok(alCons(RespDouble{Val: d}, next))
+					}
+					panic("non-exhaustive")
+				} else if (prefix == 40) {
+					line := alSub(buf, lstart, cr)
+					if alTruthy(validBignumP(line)) {
+						return ok(alCons(RespBigNum{Val: line}, next))
+					} else {
+						return err("protocol: invalid RESP3 bignum")
+					}
+				} else if (prefix == 33) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
+					}
+					if false {
 						_ = decodeBulkPayload(buf, n, next, blen)
 						if false {
 							return err(e)
 						}
 						if false {
-							body := alHead(p)
-							if (!(alAt(body, 3) == 58)) {
-								return err("protocol: RESP3 verbatim missing ':' separator")
-							} else {
-								return ok(alCons(RespVerbatim{Enc: alSub(body, 0, 3), Val: alSub(body, 4, alLen(body))}, alTail(p)))
+							return ok(alCons(RespBlobError{Val: alHead(p)}, alTail(p)))
+						}
+						panic("non-exhaustive")
+					}
+					panic("non-exhaustive")
+				} else if (prefix == 61) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
+					}
+					if false {
+						if (blen < 4) {
+							return err("protocol: RESP3 verbatim length < 4")
+						} else {
+							_ = decodeBulkPayload(buf, n, next, blen)
+							if false {
+								return err(e)
 							}
+							if false {
+								body := alHead(p)
+								if (!(alAt(body, 3) == 58)) {
+									return err("protocol: RESP3 verbatim missing ':' separator")
+								} else {
+									return ok(alCons(RespVerbatim{Enc: alSub(body, 0, 3), Val: alSub(body, 4, alLen(body))}, alTail(p)))
+								}
+							}
+							panic("non-exhaustive")
 						}
-						panic("non-exhaustive")
 					}
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 42) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if (cnt == -1) {
-						return ok(alCons(RespNull{}, next))
-					} else if ((cnt < 0) || (cnt > 65536)) {
-						return err("limit: RESP array length out of bounds")
-					} else {
-						_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
-						if false {
-							return err(e)
-						}
-						if false {
-							return ok(alCons(RespArray{Items: alHead(p)}, alTail(p)))
-						}
-						panic("non-exhaustive")
+					panic("non-exhaustive")
+				} else if (prefix == 126) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
 					}
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 126) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if ((cnt < 0) || (cnt > 65536)) {
-						return err("limit: RESP3 set length out of bounds")
-					} else {
-						_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
-						if false {
-							return err(e)
+					if false {
+						if ((cnt < 0) || (cnt > 65536)) {
+							return err("limit: RESP3 set length out of bounds")
+						} else {
+							_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
+							if false {
+								return err(e)
+							}
+							if false {
+								return ok(alCons(RespSet{Items: alHead(p)}, alTail(p)))
+							}
+							panic("non-exhaustive")
 						}
-						if false {
-							return ok(alCons(RespSet{Items: alHead(p)}, alTail(p)))
-						}
-						panic("non-exhaustive")
 					}
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 62) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if ((cnt < 0) || (cnt > 65536)) {
-						return err("limit: RESP3 push length out of bounds")
-					} else {
-						_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
-						if false {
-							return err(e)
-						}
-						if false {
-							return ok(alCons(RespPush{Items: alHead(p)}, alTail(p)))
-						}
-						panic("non-exhaustive")
+					panic("non-exhaustive")
+				} else if (prefix == 62) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
 					}
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 124) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if ((cnt < 0) || (cnt > 65536)) {
-						return err("limit: RESP3 attribute length out of bounds")
-					} else {
-						_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
-						if false {
-							return err(e)
+					if false {
+						if ((cnt < 0) || (cnt > 65536)) {
+							return err("limit: RESP3 push length out of bounds")
+						} else {
+							_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
+							if false {
+								return err(e)
+							}
+							if false {
+								return ok(alCons(RespPush{Items: alHead(p)}, alTail(p)))
+							}
+							panic("non-exhaustive")
 						}
-						if false {
-							return decodeRespDepth(buf, n, alTail(p), alWrap((depth + 1)))
-						}
-						panic("non-exhaustive")
 					}
-				}
-				panic("non-exhaustive")
-			} else if (prefix == 37) {
-				_ = parseStrictInt(line)
-				if false {
-					return err(e)
-				}
-				if false {
-					if ((cnt < 0) || (cnt > 65536)) {
-						return err("limit: RESP3 map length out of bounds")
-					} else {
-						_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
-						if false {
-							return err(e)
-						}
-						if false {
-							return ok(alCons(RespMap{Entries: alHead(p)}, alTail(p)))
-						}
-						panic("non-exhaustive")
+					panic("non-exhaustive")
+				} else if (prefix == 124) {
+					_ = parseStrictIntRange(buf, lstart, cr)
+					if false {
+						return err(e)
 					}
+					if false {
+						if ((cnt < 0) || (cnt > 65536)) {
+							return err("limit: RESP3 attribute length out of bounds")
+						} else {
+							_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
+							if false {
+								return err(e)
+							}
+							if false {
+								return decodeRespDepth(buf, n, alTail(p), alWrap((depth + 1)))
+							}
+							panic("non-exhaustive")
+						}
+					}
+					panic("non-exhaustive")
+				} else {
+					return err("protocol: unknown RESP prefix byte")
 				}
-				panic("non-exhaustive")
-			} else {
-				return err("protocol: unknown RESP prefix byte")
 			}
 		}
 	}
@@ -1169,7 +1408,7 @@ func respNeed(buf string) int64 {
 			if (cr < 0) {
 				return alWrap((n + 1))
 			} else {
-				_ = parseStrictInt(alSub(buf, 1, cr))
+				_ = parseStrictIntRange(buf, 1, cr)
 				if false {
 					return alWrap((n + 1))
 				}
@@ -1336,13 +1575,17 @@ func curRest(cur struct{ Head string; Tail int64 }) string {
 	}
 }
 
-// Encode a list of Redis commands into one contiguous pipelined byte buffer.
+// Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
 // local
 func encodePipeline(cmds [][]string, acc []string) string {
 	if (cmds == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
-		return encodePipeline(alTail(cmds), alCons(respEncodeCmd(alHead(cmds)), acc))
+		args := alHead(cmds)
+		return encodePipeline(
+			alTail(cmds),
+			pushCmdArgs(args, alCons("\r\n", alCons(intStr(alLen(args)), alCons("*", acc)))),
+		)
 	}
 }
 

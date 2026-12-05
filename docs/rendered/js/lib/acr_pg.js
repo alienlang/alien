@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 87 fns, 7 structs | 14 effectful]
+// [Alien pure view (js) | 89 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -232,25 +232,25 @@ function acr_pg__u32Rotl(v, n) {
   return acr_pg__u32((al_wrap((v << (n & 63n))) | (acr_pg__u32(v) >> (al_wrap((32n - n)) & 63n))));
 }
 
-/** Encode an integer as 2 big-endian bytes. */
+/** Encode an integer as 2 big-endian bytes via a single bytes-u32 slice. */
 // local
 /** @param {bigint} v @returns {string} */
 function acr_pg__encodeI16Be(v) {
-  return (bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
+  return al_sub((bytesU32((((v >> 8n) & 255n) | al_wrap(((v & 255n) << 8n))))), 0n, 2n);
 }
 
-/** Encode an integer as 4 big-endian bytes. */
+/** Encode an integer as 4 big-endian bytes in one allocation via bytes-u32. */
 // local
 /** @param {bigint} v @returns {string} */
 function acr_pg__encodeI32Be(v) {
-  return bytesConcat(
-    [
-      bytesByte(((v >> 24n) & 255n)),
-      bytesByte(((v >> 16n) & 255n)),
-      bytesByte(((v >> 8n) & 255n)),
-      bytesByte((v & 255n))
-    ]
-  );
+  return bytesU32((((v >> 24n) & 255n) | (al_wrap((((v >> 16n) & 255n) << 8n)) | (al_wrap((((v >> 8n) & 255n) << 16n)) | al_wrap(((v & 255n) << 24n))))));
+}
+
+/** Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64. */
+// local
+/** @param {bigint} tag @param {bigint} mlen @returns {string} */
+function acr_pg__encodeMsgHdr(tag, mlen) {
+  return al_sub((bytesU64(((tag & 255n) | (al_wrap((((mlen >> 24n) & 255n) << 8n)) | (al_wrap((((mlen >> 16n) & 255n) << 16n)) | (al_wrap((((mlen >> 8n) & 255n) << 24n)) | al_wrap(((mlen & 255n) << 32n)))))))), 0n, 5n);
 }
 
 /** Decode an unsigned 16-bit big-endian integer at pos. */
@@ -624,21 +624,25 @@ function acr_pg__pgEncodeStartup(user, database, params) {
 // local
 /** @param {bigint} tag @param {string} body @returns {Result<string, string>} */
 function acr_pg__encodeTaggedMsg(tag, body) {
-  if ((al_len(body) > 16777212n)) {
+  const blen = al_len(body);
+  if ((blen > 16777212n)) {
     return err("limit: Postgres message body exceeds 16 MiB");
   } else {
-    return ok(bytesConcat([bytesByte(tag), acr_pg__encodeI32Be(al_wrap((4n + al_len(body)))), body]));
+    return ok((acr_pg__encodeMsgHdr(tag, al_wrap((4n + blen))) + body));
   }
 }
 
-/** Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs. */
+/** Encode a tagged message whose body is one NUL-terminated C-string in a single copy, rejecting embedded NULs. */
 // local
 /** @param {bigint} tag @param {string} s @param {string} what @returns {Result<string, string>} */
 function acr_pg__encodeCstrMsg(tag, s, what) {
+  const slen = al_len(s);
   if (al_truthy(acr_pg__hasNul(s))) {
     return err(("protocol: NUL byte in Postgres " + what));
+  } else if ((slen > 16777211n)) {
+    return err("limit: Postgres message body exceeds 16 MiB");
   } else {
-    return acr_pg__encodeTaggedMsg(tag, (s + bytesByte(0n)));
+    return ok((acr_pg__encodeMsgHdr(tag, al_wrap((5n + slen))) + s + bytesByte(0n)));
   }
 }
 
@@ -657,7 +661,7 @@ function acr_pg__pgEncodeQuery(sql) {
 /** Encode a PostgreSQL Terminate ('X') message. */
 /** @returns {string} */
 function acr_pg__pgEncodeTerminate() {
-  return (bytesByte(88n) + acr_pg__encodeI32Be(4n));
+  return acr_pg__encodeMsgHdr(88n, 4n);
 }
 
 /** Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request. */
@@ -669,13 +673,13 @@ function acr_pg__pgEncodeCopyFail(reason) {
 /** Encode a backend AuthenticationOk ('R', code=0) message. */
 /** @returns {string} */
 function acr_pg__pgEncodeAuthOk() {
-  return (bytesByte(82n) + acr_pg__encodeI32Be(8n) + acr_pg__encodeI32Be(0n));
+  return (acr_pg__encodeMsgHdr(82n, 8n) + bytesU32(0n));
 }
 
 /** Encode a backend AuthenticationCleartextPassword ('R', code=3) message. */
 /** @returns {string} */
 function acr_pg__pgEncodeAuthCleartext() {
-  return (bytesByte(82n) + acr_pg__encodeI32Be(8n) + acr_pg__encodeI32Be(3n));
+  return (acr_pg__encodeMsgHdr(82n, 8n) + acr_pg__encodeI32Be(3n));
 }
 
 /** Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes. */
@@ -684,17 +688,20 @@ function acr_pg__pgEncodeAuthMd5(salt) {
   if ((!(al_len(salt) === 4n))) {
     return err("protocol: AuthenticationMD5Password salt must be 4 bytes");
   } else {
-    return acr_pg__encodeTaggedMsg(82n, (acr_pg__encodeI32Be(5n) + salt));
+    return ok((acr_pg__encodeMsgHdr(82n, 12n) + acr_pg__encodeI32Be(5n) + salt));
   }
 }
 
 /** Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value. */
 /** @param {string} name @param {string} val @returns {Result<string, string>} */
 function acr_pg__pgEncodeParamStatus(name, val) {
+  const blen = al_wrap((al_wrap((al_len(name) + al_len(val))) + 2n));
   if ((al_truthy(acr_pg__hasNul(name)) || al_truthy(acr_pg__hasNul(val)))) {
     return err("protocol: NUL byte in Postgres ParameterStatus");
+  } else if ((blen > 16777212n)) {
+    return err("limit: Postgres message body exceeds 16 MiB");
   } else {
-    return acr_pg__encodeTaggedMsg(83n, bytesConcat([name, bytesByte(0n), val, bytesByte(0n)]));
+    return ok((acr_pg__encodeMsgHdr(83n, al_wrap((4n + blen))) + name + bytesByte(0n) + val + bytesByte(0n)));
   }
 }
 
@@ -702,7 +709,7 @@ function acr_pg__pgEncodeParamStatus(name, val) {
 /** @param {bigint} pid @param {bigint} secret @returns {Result<string, string>} */
 function acr_pg__pgEncodeBackendKey(pid, secret) {
   if ((al_truthy(acr_pg__i32P(pid)) && al_truthy(acr_pg__i32P(secret)))) {
-    return acr_pg__encodeTaggedMsg(75n, (acr_pg__encodeI32Be(pid) + acr_pg__encodeI32Be(secret)));
+    return ok((acr_pg__encodeMsgHdr(75n, 12n) + acr_pg__encodeI32Be(pid) + acr_pg__encodeI32Be(secret)));
   } else {
     return err("protocol: BackendKeyData pid/secret outside signed 32-bit range");
   }
@@ -712,18 +719,20 @@ function acr_pg__pgEncodeBackendKey(pid, secret) {
 /** @param {bigint} status @returns {Result<string, string>} */
 function acr_pg__pgEncodeReady(status) {
   if (((status === 73n) || (status === 84n) || (status === 69n))) {
-    return acr_pg__encodeTaggedMsg(90n, bytesByte(status));
+    return ok(al_sub((bytesU64((90n | (al_wrap((5n << 32n)) | al_wrap((status << 40n)))))), 0n, 6n));
   } else {
     return err("protocol: ReadyForQuery status must be I, T, or E");
   }
 }
 
-/** Return t iff every column descriptor has a NUL-free name and in-range wire fields. */
+/** Validate all column descriptors and compute total RowDescription body bytes (-1 on invalid column, -2 on > 4096 cols). */
 // local
-/** @param {readonly AcrPg__PgColDesc[]} cols @returns {boolean} */
-function acr_pg__colDescsOkP(cols) {
-  if ((cols === null)) {
-    return true;
+/** @param {readonly AcrPg__PgColDesc[]} cols @param {bigint} cnt @param {bigint} blen @returns {[bigint, bigint]} */
+function acr_pg__colDescsMeasure(cols, cnt, blen) {
+  if ((cnt > 4096n)) {
+    return cons(-2n, 0n);
+  } else if ((cols === null)) {
+    return cons(cnt, blen);
   } else {
     const c = head(cols);
     if (((!al_truthy(acr_pg__hasNul(acr_pg__pgcoldescName(c)))) &&
@@ -733,69 +742,106 @@ function acr_pg__colDescsOkP(cols) {
       al_truthy(acr_pg__i16P(acr_pg__pgcoldescTypeSize(c))) &&
       al_truthy(acr_pg__i32P(acr_pg__pgcoldescTypeMod(c))) &&
       al_truthy(acr_pg__i16P(acr_pg__pgcoldescFmtCode(c))))) {
-      return acr_pg__colDescsOkP(tail(cols));
+      return acr_pg__colDescsMeasure(tail(cols), al_wrap((cnt + 1n)), al_wrap((blen + al_wrap((al_len(acr_pg__pgcoldescName(c)) + 19n)))));
     } else {
-      return null;
+      return cons(-1n, 0n);
     }
   }
 }
 
-/** Encode all PgColDesc entries for a RowDescription body. */
+/** Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat. */
 // local
-/** @param {readonly AcrPg__PgColDesc[]} cols @param {readonly string[]} acc @returns {string} */
-function acr_pg__encodeColDescs(cols, acc) {
+/** @param {readonly AcrPg__PgColDesc[]} cols @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_pg__pushColDescs(cols, acc) {
   if ((cols === null)) {
-    return bytesConcat(reverse(acc));
+    return acc;
   } else {
     const c = head(cols);
-    const entry = bytesConcat(
-      [
-        acr_pg__pgcoldescName(c),
-        bytesByte(0n),
-        acr_pg__encodeI32Be(acr_pg__pgcoldescTableOid(c)),
-        acr_pg__encodeI16Be(acr_pg__pgcoldescAttrNum(c)),
-        acr_pg__encodeI32Be(acr_pg__pgcoldescTypeOid(c)),
-        acr_pg__encodeI16Be(acr_pg__pgcoldescTypeSize(c)),
-        acr_pg__encodeI32Be(acr_pg__pgcoldescTypeMod(c)),
-        acr_pg__encodeI16Be(acr_pg__pgcoldescFmtCode(c))
-      ]
-    );
-    return acr_pg__encodeColDescs(tail(cols), cons(entry, acc));
+    const toid = acr_pg__pgcoldescTableOid(c);
+    const anum = acr_pg__pgcoldescAttrNum(c);
+    const tyoid = acr_pg__pgcoldescTypeOid(c);
+    const tsize = acr_pg__pgcoldescTypeSize(c);
+    const tmod = acr_pg__pgcoldescTypeMod(c);
+    const fcode = acr_pg__pgcoldescFmtCode(c);
+    const nulB = bytesByte(0n);
+    return acr_pg__pushColDescs(tail(cols), cons(
+      acr_pg__encodeI16Be(fcode),
+      cons(
+        acr_pg__encodeI32Be(tmod),
+        cons(
+          acr_pg__encodeI16Be(tsize),
+          cons(
+            acr_pg__encodeI32Be(tyoid),
+            cons(
+              acr_pg__encodeI16Be(anum),
+              cons(acr_pg__encodeI32Be(toid), cons(nulB, cons(acr_pg__pgcoldescName(c), acc)))
+            )
+          )
+        )
+      )
+    ));
   }
 }
 
-/** Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns. */
+/** Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy. */
 /** @param {readonly AcrPg__PgColDesc[]} cols @returns {Result<string, string>} */
 function acr_pg__pgEncodeRowDesc(cols) {
-  if ((al_len(cols) > 4096n)) {
+  const m = acr_pg__colDescsMeasure(cols, 0n, 2n);
+  const cnt = head(m);
+  const blen = tail(m);
+  if ((cnt === -2n)) {
     return err("limit: RowDescription exceeds 4096 columns");
-  } else if ((!al_truthy(acr_pg__colDescsOkP(cols)))) {
+  } else if ((cnt === -1n)) {
     return err("protocol: invalid RowDescription column descriptor");
+  } else if ((blen > 16777212n)) {
+    return err("limit: Postgres message body exceeds 16 MiB");
   } else {
-    return acr_pg__encodeTaggedMsg(84n, (acr_pg__encodeI16Be(al_len(cols)) + acr_pg__encodeColDescs(cols, null)));
+    return ok(bytesConcat(reverse(acr_pg__pushColDescs(cols, cons(acr_pg__encodeI16Be(cnt), [acr_pg__encodeMsgHdr(84n, al_wrap((4n + blen)))])))));
   }
 }
 
-/** Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL). */
+/** Count DataRow fields and compute total body byte length in one pass. */
 // local
-/** @param {readonly (string | null)[]} fields @param {readonly string[]} acc @returns {string} */
-function acr_pg__encodeRowFields(fields, acc) {
-  if ((fields === null)) {
-    return bytesConcat(reverse(acc));
+/** @param {readonly (string | null)[]} fields @param {bigint} cnt @param {bigint} blen @returns {[bigint, bigint]} */
+function acr_pg__dataRowMeasure(fields, cnt, blen) {
+  if ((cnt > 4096n)) {
+    return cons(-2n, 0n);
+  } else if ((fields === null)) {
+    return cons(cnt, blen);
   } else {
     const f = head(fields);
-    const chunk = ((f === null) ? acr_pg__encodeI32Be(-1n) : (acr_pg__encodeI32Be(al_len(f)) + f));
-    return acr_pg__encodeRowFields(tail(fields), cons(chunk, acc));
+    return acr_pg__dataRowMeasure(tail(fields), al_wrap((cnt + 1n)), al_wrap((blen + al_wrap((4n + ((f === null) ? 0n : al_len(f)))))));
   }
 }
 
-/** Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields. */
+/** Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat. */
+// local
+/** @param {readonly (string | null)[]} fields @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_pg__pushRowFields(fields, acc) {
+  if ((fields === null)) {
+    return acc;
+  } else {
+    const f = head(fields);
+    if ((f === null)) {
+      return acr_pg__pushRowFields(tail(fields), cons(bytesU32(4294967295n), acc));
+    } else {
+      return acr_pg__pushRowFields(tail(fields), cons(f, cons(acr_pg__encodeI32Be(al_len(f)), acc)));
+    }
+  }
+}
+
+/** Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy. */
 /** @param {readonly (string | null)[]} fields @returns {Result<string, string>} */
 function acr_pg__pgEncodeDataRow(fields) {
-  if ((al_len(fields) > 4096n)) {
+  const m = acr_pg__dataRowMeasure(fields, 0n, 2n);
+  const cnt = head(m);
+  const blen = tail(m);
+  if ((cnt === -2n)) {
     return err("limit: DataRow exceeds 4096 fields");
+  } else if ((blen > 16777212n)) {
+    return err("limit: Postgres message body exceeds 16 MiB");
   } else {
-    return acr_pg__encodeTaggedMsg(68n, (acr_pg__encodeI16Be(al_len(fields)) + acr_pg__encodeRowFields(fields, null)));
+    return ok(bytesConcat(reverse(acr_pg__pushRowFields(fields, cons(acr_pg__encodeI16Be(cnt), [acr_pg__encodeMsgHdr(68n, al_wrap((4n + blen)))])))));
   }
 }
 
@@ -868,19 +914,19 @@ function acr_pg__decodeRowDescCols(buf, pos, end, rem, acc) {
     } else {
       return err("protocol: trailing bytes in RowDescription");
     }
+  } else if ((pos >= end)) {
+    return err("protocol: missing NUL terminator in Postgres string");
   } else {
-    const __xar_m = acr_pg__readCstr(buf, pos, end);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      const name = head(np);
-      const p = tail(np);
+    const nul = bytesFindByte(buf, pos, 0n);
+    if (((nul < 0n) || (nul >= end))) {
+      return err("protocol: unterminated C-string in Postgres message");
+    } else {
+      const p = al_wrap((nul + 1n));
       if ((al_wrap((p + 18n)) > end)) {
         return err("protocol: truncated RowDescription column metadata");
       } else {
         const col = acr_pg__makePgcoldesc(
-          name,
+          al_sub(buf, pos, nul),
           acr_pg__decodeU32Be(buf, p),
           acr_pg__decodeI16Be(buf, al_wrap((p + 4n))),
           acr_pg__decodeU32Be(buf, al_wrap((p + 6n))),
@@ -891,7 +937,6 @@ function acr_pg__decodeRowDescCols(buf, pos, end, rem, acc) {
         return acr_pg__decodeRowDescCols(buf, al_wrap((p + 18n)), end, al_wrap((rem - 1n)), cons(col, acc));
       }
     }
-    return null;
   }
 }
 
@@ -1066,18 +1111,18 @@ function acr_pg__decodePgBody(tag, buf, bstart, bend) {
       }
     }
   } else if ((tag === 67n)) {
-    const __xar_m = acr_pg__readCstr(buf, bstart, bend);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      if ((tail(tp) === bend)) {
-        return ok(AcrPg__PgCmdComplete(head(tp)));
+    if ((bstart >= bend)) {
+      return err("protocol: missing NUL terminator in Postgres string");
+    } else {
+      const nul = bytesFindByte(buf, bstart, 0n);
+      if (((nul < 0n) || (nul >= bend))) {
+        return err("protocol: unterminated C-string in Postgres message");
+      } else if ((al_wrap((nul + 1n)) === bend)) {
+        return ok(AcrPg__PgCmdComplete(al_sub(buf, bstart, nul)));
       } else {
         return err("protocol: trailing bytes in CommandComplete");
       }
     }
-    return null;
   } else if ((tag === 73n)) {
     if ((blen === 0n)) {
       return ok(AcrPg__PgEmptyQuery());
