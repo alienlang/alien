@@ -135,7 +135,7 @@ build/alien --acr -O2 --acr-workers 4 --file pmap_demo.aln --run main
 # => (1 2)
 ```
 
-This exact `pmap` + `with-arena` pattern powers the `parallel-batch` benchmark (`199.9 ms` in Alien `-O2` vs `276.6 ms` in `rustc -O` and `293.3 ms` in `gcc -O2`).
+This exact `pmap` + `with-arena` pattern powers the `parallel-batch` workload in the [Runtime Comparison benchmarks](benchmarks.md#3-runtime-comparison).
 
 ### `catch-return` Barrier Rule
 
@@ -599,7 +599,7 @@ build/alien --acr --target aarch64-linux -O2 --lib-dir lib \
 make test-acr      # x86-64 strict test suite (217 checks)
 make test-acr-a64  # AArch64 QEMU test suite (51 checks)
 make bench-acr     # head-to-head ACR vs stock benchmark suite
-./bench/acr/conc_bench/run_conc_bench.sh  # 5-language concurrency & HTTP/1.1 benchmark suite
+./bench/acr/conc_bench/run_conc_bench.sh  # 6-language concurrency & HTTP/1.1 benchmark suite
 ```
 
 ### Runtime Environment Variables (`ALIEN_ACR_*`)
@@ -622,22 +622,22 @@ Compiled ACR binaries read these settings when the relevant subsystem starts:
 
 ## 8. Measured Benchmark Results
 
-These measurements were recorded on `7f516d9` (Linux x86-64, `-O2`). They are not pass thresholds. See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and the [full ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for methodology and raw JSON.
+These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-language table below carries its source commit from [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json). They are not pass thresholds. See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and the [full ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for methodology and raw JSON.
 
-### 5-Language Concurrency & HTTP/1.1 Head-to-Head (`W=4`, Zero External Deps)
+### 6-Language Concurrency & HTTP/1.1 Head-to-Head (`W=4`, Zero External Deps)
 
-![Concurrency Comparison: Alien ACR vs. Go, Erlang, C & Rust](assets/bench-concurrency.svg)
+![Concurrency Comparison: Alien ACR vs. Go, Erlang, Node.js, C & Rust](assets/bench-concurrency.svg)
 
 <!-- BENCH:CONCURRENCY_TABLE:START -->
-| Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | C (`pthreads`/`epoll`) | Rust (`std`) |
-|---|---|---:|---:|---:|---:|---:|
-| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **111.53** (22.30 ms) | 275.43 (55.09 ms) | 384.75 (76.95 ms) | 9,451.48 (1,890.30 ms) | 10,525.66 (2,105.13 ms) |
-| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | 462.56 (46.25 ms) | **418.17** (41.82 ms) | 538.99 (53.90 ms) | 26,693.73 (2,669.37 ms) | 30,140.33 (3,014.03 ms) |
-| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | 3,913.99 ms / 1,366,512 KB (27.33 KB/act, N=50k) | **161.36 ms / 135,604 KB** (2.71 KB/act, N=50k) | 401.33 ms / 194,108 KB (3.88 KB/act, N=50k) | 77.46 ms / 5,316 KB (5.32 KB/act, N=1k OS-limit) | 108.43 ms / 5,356 KB (5.36 KB/act, N=1k OS-limit) |
-| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | 4.37 (43.77 ms) | **1.29** (12.85 ms) | 4.89 (48.92 ms) | 36.15 (361.53 ms) | 37.73 (377.31 ms) |
-| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | 195,799.7 (257.9 / 1,943.0 us, 7,500 KB) | 96,380.2 (487.0 / 2,836.2 us, 14,272 KB) | 138,212.8 (332.9 / 1,072.2 us, 67,648 KB) | **334,548.9** (151.1 / 503.2 us, 2,220 KB) | 260,157.7 (127.8 / 459.7 us, 3,476 KB) |
+| Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **94.79** (18.95 ms) | 162.18 (32.44 ms) | 212.75 (42.55 ms) | 206.47 (41.29 ms) | 7,756.30 (1,551.26 ms) | 8,320.13 (1,664.03 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **207.10** (20.71 ms) | 218.75 (21.88 ms) | 453.79 (45.38 ms) | 388.17 (38.82 ms) | 15,255.66 (1,525.57 ms) | 18,537.66 (1,853.77 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | 1,655.50 ms / 1,391,744 KB (27.83 KB/act, N=50k) | 142.63 ms / 138,260 KB (2.77 KB/act, N=50k) | 272.68 ms / 203,652 KB (4.07 KB/act, N=50k) | **112.45 ms / 182,588 KB** (3.65 KB/act, N=50k) | 54.24 ms / 3,988 KB (3.99 KB/act, N=1k OS-limit) | 70.65 ms / 5,356 KB (5.36 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | 3.50 (35.04 ms) | 0.91 (9.06 ms) | 3.32 (33.23 ms) | **0.65** (6.50 ms) | 24.20 (241.97 ms) | 34.72 (347.18 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | 380,465.1 (152.5 / 265.2 us, 7,940 KB) | 173,975.7 (274.9 / 1,416.2 us, 13,956 KB) | 200,156.1 (248.9 / 611.2 us, 71,656 KB) | 98,137.0 (392.2 / 2,215.5 us, 349,820 KB) | 418,656.3 (113.2 / 298.7 us, 2,228 KB) | **529,023.5** (105.2 / 300.4 us, 3,488 KB) |
 
-Verified bit-for-bit identical checksums across all 5 languages (`W=4` workers, median of 3 runs, stdlib-only with zero external packages, commit `7f516d9`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 3 runs, stdlib-only with zero external packages, commit `5b9876b`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 ### Core Microbenchmarks & Scale (ACR vs. Stock OS Threads, `-O2`)
