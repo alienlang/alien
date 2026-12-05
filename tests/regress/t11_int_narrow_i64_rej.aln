@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: widening is one-way, so an `int` (which may hold a BigInt) never satisfies a 61-bit
+;; `i64` slot without a `fixnump` refinement.
+(def bad ((x int)) -> i64 x)
+
+(def main () -> i64 0)

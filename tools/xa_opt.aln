@@ -1296,11 +1296,40 @@
        (let ((s (str x)))
          (and (fx> (len s) 0) (fx= (at s 0) 33)))))
 
-;; Check whether a type annotation names an integer type (i64, int, or fixnum).
-(def xao-int-type-p (ty)
+;; Check whether a type annotation names the fixnum-backed machine integer (i64 or fixnum): the only integer type
+;; whose values are known to carry the 61-bit fix61 range the fixnum-only rewrite families assume.
+(def xao-i64-type-p (ty)
   (and (symbolp ty)
        (let ((s (string-downcase (str ty))))
-         (or (equal s "i64") (equal s "int") (equal s "fixnum")))))
+         (or (equal s "i64") (equal s "fixnum")))))
+
+;; Check whether a type annotation names the exact arbitrary-precision integer `int` (alias `integer`). It carries no
+;; fix61 range, so wrap-or-trap fixnum reasoning is unavailable on it even though its values are exact integers.
+(def xao-exact-int-type-p (ty)
+  (and (symbolp ty)
+       (let ((s (string-downcase (str ty))))
+         (or (equal s "int") (equal s "integer")))))
+
+;; Check whether a type annotation names the numeric union `num` (alias `number`), which widens from i64, int and
+;; f64; a `num` value may be a float, so arithmetic over it is unmodelled here and every such rewrite fails closed.
+(def xao-num-type-p (ty)
+  (and (symbolp ty)
+       (let ((s (string-downcase (str ty))))
+         (or (equal s "num") (equal s "number")))))
+
+;; Check whether a type annotation names an exact integer type: the fixnum-backed i64/fixnum or the
+;; arbitrary-precision int/integer. Exactness alone never licenses a fixnum-only rewrite (see xao-i64-type-p).
+(def xao-int-type-p (ty)
+  (or (xao-i64-type-p ty) (xao-exact-int-type-p ty)))
+
+;; Map a declared binder or parameter annotation to the type-environment kind it forces, or nil when the annotation
+;; decides nothing: `int` binds the exact-integer kind (no fix61 facts) and `num` the fail-closed numeric kind, so
+;; neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference.
+(def xao-declared-type-kind (ty)
+  (cond
+    ((xao-exact-int-type-p ty) 'exact-int)
+    ((xao-num-type-p ty) 'num)
+    (t nil)))
 
 ;; Check whether a type annotation names a list type (bare list or parameterized (list T)).
 (def xao-list-type-p (ty)
@@ -1333,7 +1362,8 @@
   (and (xao-non-nil-sym-p x)
        (equal (string-downcase (str x)) "&rest")))
 
-;; Return true if a declared type annotation is non-empty and not a plain integer type (i64, int, fixnum).
+;; Return true if a declared type annotation is non-empty and names no exact integer type (so neither i64/fixnum nor
+;; int/integer); such a binder gets no integer facts at all.
 (def xao-non-int-type-p (ty) -> bool
   (and (not (null ty)) (not (xao-int-type-p ty))))
 
@@ -1386,12 +1416,15 @@
         (xao-intvars-del-syms (cdr syms) iv)))))
 
 ;; Mark setq-mutated symbols as `'non-int` so mutation invalidates integer/list facts and blocks i64 laws on reassigned variables.
+;; A variable whose kind came from an `int` or `num` type keeps a fail-closed numeric kind instead: its value is no
+;; longer a known exact integer, but it may still be one, so no fixnum-only or custom rewrite may observe it.
 (def xao-intvars-del-mut-syms ((syms (list any)) (iv xao-sym-any-map)) -> xao-sym-any-map
   (if (null syms)
     iv
     (let ((s (car syms)))
       (if (symbolp s)
-        (xao-intvars-del-mut-syms (cdr syms) (put iv s 'non-int))
+        (xao-intvars-del-mut-syms (cdr syms)
+          (put iv s (if (xao-var-is-nonfix-typed-p s iv) 'num 'non-int)))
         (xao-intvars-del-mut-syms (cdr syms) iv)))))
 
 ;; Mark a list of newly bound pattern or binder symbols as `'non-int` in the type environment.
@@ -1412,21 +1445,25 @@
         (xao-intvars-del-params (cdr params) iv)
         (xao-intvars-del-params (cdr params) (del iv ps))))))
 
-;; Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`.
+;; Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
+;; a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
 (def xao-intvars-update-binder-params-loop ((params (list any)) (iv xao-sym-any-map) (after-rest bool)) -> xao-sym-any-map
   (if (null params)
     iv
     (let ((p (car params)))
       (if (xao-rest-kw-p p)
         (xao-intvars-update-binder-params-loop (cdr params) iv t)
-        (let ((ps (xao-param-sym p))
-              (pt (xao-param-type p)))
+        (let* ((ps (xao-param-sym p))
+               (pt (xao-param-type p))
+               (dk (xao-declared-type-kind pt)))
           (if (null ps)
             (xao-intvars-update-binder-params-loop (cdr params) iv after-rest)
             (xao-intvars-update-binder-params-loop (cdr params)
-              (if (or after-rest (xao-non-int-type-p pt))
-                (put iv ps 'non-int)
-                (del iv ps))
+              (cond
+                (after-rest (put iv ps 'non-int))
+                ((not (null dk)) (put iv ps dk))
+                ((xao-non-int-type-p pt) (put iv ps 'non-int))
+                (t (del iv ps)))
               after-rest)))))))
 
 ;; Update the type environment on lambda or bind/mv-let entry: drop outer facts and mark rest or non-int binders as `'non-int`.
@@ -2526,15 +2563,16 @@
     ((and (pairp (car prefix)) (symbolp (car (car prefix))) (equal (string-downcase (str (car (car prefix)))) "ensures")) t)
     (t (xao-prefix-has-ensures-p (cdr prefix)))))
 
-;; Declared return class enabling the root exception: a plain i64/int/fixnum, str/string, f64/float or sym/symbol
-;; return type on a non-generic def with a single body form and no ensures clause; nil otherwise.
+;; Declared return class enabling the root exception: a plain i64/fixnum, str/string, f64/float or sym/symbol
+;; return type on a non-generic def with a single body form and no ensures clause; nil otherwise. An exact `int`
+;; or a `num` return yields nil, so the i64-only root folds and narrowing rewrites fail closed there.
 (def xao-def-root-class (fhdr prefix body)
   (let ((rt (xao-prefix-ret-type prefix)))
     (if (or (null rt) (not (symbolp rt)) (pairp fhdr) (not (xao-list-len-eq body 1)) (xao-prefix-has-ensures-p prefix))
       nil
       (let ((s (string-downcase (str rt))))
         (cond
-          ((or (equal s "i64") (equal s "int") (equal s "fixnum")) 'i64)
+          ((or (equal s "i64") (equal s "fixnum")) 'i64)
           ((or (equal s "str") (equal s "string")) 'str)
           ((or (equal s "f64") (equal s "float")) 'f64)
           ((or (equal s "sym") (equal s "symbol")) 'sym)
@@ -2555,21 +2593,24 @@
     (cadr prefix)
     nil))
 
-;; Tail-recursive parameter info collector tracking `&rest` so both typed and bare rest params are marked `'non-int`.
+;; Tail-recursive parameter info collector tracking `&rest` so both typed and bare rest params are marked `'non-int`;
+;; `int` parameters bind the exact-integer kind and `num` parameters the fail-closed numeric kind, never a fixnum fact.
 (def xao-split-param-info-loop (params shadow iv allow-big (after-rest bool))
   (if (null params)
     (values shadow iv)
     (let ((p (car params)))
       (if (xao-rest-kw-p p)
         (xao-split-param-info-loop (cdr params) shadow iv allow-big t)
-        (let ((ps (xao-param-sym p))
-              (pt (xao-param-type p)))
+        (let* ((ps (xao-param-sym p))
+               (pt (xao-param-type p))
+               (dk (xao-declared-type-kind pt)))
           (if (null ps)
             (xao-split-param-info-loop (cdr params) shadow iv allow-big after-rest)
             (let ((sh1 (put shadow ps t))
                   (iv1 (cond
                          (after-rest (put iv ps 'non-int))
-                         ((xao-int-type-p pt) (put iv ps (if allow-big 'int 'fix)))
+                         ((not (null dk)) (put iv ps dk))
+                         ((xao-i64-type-p pt) (put iv ps (if allow-big 'int 'fix)))
                          ((xao-non-int-type-p pt) (put iv ps 'non-int))
                          (t (del iv ps)))))
               (xao-split-param-info-loop (cdr params) sh1 iv1 allow-big after-rest))))))))
@@ -3082,17 +3123,26 @@
 (def xao-pure-expr-p (expr)
   (xao-pure-expr-loop-ctx (list (cons expr (map))) nil nil))
 
-;; Unwrap the active type-declaration map from either a bare map or a `#(tdecls aliases mod-tdecls)` bundle.
+;; Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle.
+(def- xao-tdecls-bundle-p (env) -> bool
+  (and (vecp env) (fx= (len env) 4) (eq (at env 0) 'tdecls)))
+
+;; Unwrap the active type-declaration map from either a bare map or a type-declaration bundle.
 (def- xao-env-al (env)
-  (if (and (vecp env) (fx= (len env) 3) (eq (at env 0) 'tdecls)) (at env 1) env))
+  (if (xao-tdecls-bundle-p env) (at env 1) env))
 
-;; Unwrap the module type-declaration table from a `#(tdecls aliases mod-tdecls)` bundle, or nil.
+;; Unwrap the module type-declaration table from a type-declaration bundle, or nil.
 (def- xao-env-mt (env)
-  (if (and (vecp env) (fx= (len env) 3) (eq (at env 0) 'tdecls)) (at env 2) nil))
+  (if (xao-tdecls-bundle-p env) (at env 2) nil))
 
-;; Pack a type-declaration map and module type-declaration table into one opaque environment bundle.
-(def- xao-pack-tdecls (al mt)
-  (vec 'tdecls al mt))
+;; Unwrap the declared `int`/`num` taint map (callee return types and struct/ADT field types) from a
+;; type-declaration bundle, or an empty map when the environment carries none.
+(def- xao-env-taints (env)
+  (if (xao-tdecls-bundle-p env) (at env 3) (map)))
+
+;; Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle.
+(def- xao-pack-tdecls (al mt taints)
+  (vec 'tdecls al mt taints))
 
 ;; Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.
 (def xao-scan-defuns-impure-pass-mod-a ((forms (list any)) mod-pfx (imp xao-sym-set) (chg bool) aliases) -> (pair bool xao-sym-set)
@@ -3103,7 +3153,7 @@
         ((and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f)))
          (let* ((mpfx (string-downcase (str (cadr f))))
                 (mar (xao-collect-and-validate-aliases-with (cddr f) (xao-env-al aliases) (xao-env-mt aliases)))
-                (mal (if (at mar 0) (xao-pack-tdecls (at mar 1) (at mar 2)) aliases))
+                (mal (if (at mar 0) (xao-pack-tdecls (at mar 1) (at mar 2) (xao-env-taints aliases)) aliases))
                 (sub (xao-scan-defuns-impure-pass-mod-a (cddr f) mpfx imp chg mal)))
            (xao-scan-defuns-impure-pass-mod-a (cdr forms) mod-pfx (cdr sub) (or chg (car sub)) aliases)))
         ((and (pairp f)
@@ -3745,10 +3795,23 @@
   (let ((k (get-or int-vars s nil)))
     (or (eq k 'fix) (eq k t))))
 
-;; Return true if a variable is statically known to hold an exact integer (fixnum or BigInt).
+;; Return true if a variable is statically known to hold an exact integer (fixnum, BigInt, or a declared `int`).
 (def xao-var-is-int-p ((s sym) (int-vars xao-sym-any-map)) -> bool
   (let ((k (get-or int-vars s nil)))
-    (or (eq k 'int) (eq k 'fix) (eq k t))))
+    (or (eq k 'int) (eq k 'fix) (eq k 'exact-int) (eq k t))))
+
+;; Return true if a symbol carries a fail-closed `int`/`num` fact: a binder of declared static type `int` or `num`,
+;; or the name of a callee or field accessor whose declared result type is one of them. An exact integer carries no
+;; fix61 range and a `num` may be a float, so no fixnum-only rewrite may observe either.
+(def xao-var-is-nonfix-typed-p ((s sym) (int-vars xao-sym-any-map)) -> bool
+  (let ((k (get-or int-vars s nil)))
+    (or (eq k 'exact-int) (eq k 'num) (eq k 'ret-exact-int) (eq k 'ret-num))))
+
+;; Return true if a symbol carries a `num` fact, as a binder of declared type `num` or as the name of a callee or
+;; field accessor whose declared result type is `num`.
+(def xao-var-is-num-typed-p ((s sym) (int-vars xao-sym-any-map)) -> bool
+  (let ((k (get-or int-vars s nil)))
+    (or (eq k 'num) (eq k 'ret-num))))
 
 ;; Return true if a variable is statically known to hold a proper list.
 (def xao-var-is-list-p ((s sym) (int-vars xao-sym-any-map)) -> bool
@@ -4144,6 +4207,93 @@
       (eq rname 'sub-add-cancel) (eq rname 'add-comm) (eq rname 'add-assoc)
       (eq rname 'mul-comm) (eq rname 'mul-distrib)))
 
+;; Built-in laws that stay sound on a value whose declared static type is exact `int`: the exact ring rewrites over
+;; Z and the structural, type-agnostic ones. Every other rewrite, the fixnum-only `fx` family and all custom laws
+;; included, fails closed on an `int` or `num` operand instead of assuming 61-bit wrap-or-trap semantics.
+(def xao-exact-int-safe-law-p (rname) -> bool
+  (or (eq rname 'add-comm) (eq rname 'add-assoc) (eq rname 'mul-comm) (eq rname 'mul-distrib)
+      (eq rname 'add-zero-r) (eq rname 'add-zero-l) (eq rname 'sub-zero-r) (eq rname 'sub-self)
+      (eq rname 'mul-one-r) (eq rname 'mul-one-l) (eq rname 'mul-zero-r) (eq rname 'mul-zero-l)
+      (eq rname 'add-sub-cancel) (eq rname 'sub-add-cancel)
+      (eq rname 'if-true) (eq rname 'if-false) (eq rname 'if-same)
+      (eq rname 'and-true) (eq rname 'and-false) (eq rname 'or-false) (eq rname 'or-true)
+      (eq rname 'append-nil-l) (eq rname 'car-cons) (eq rname 'cdr-cons)))
+
+;; Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
+;; subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
+;; narrows the scan to the numeric kind alone.
+(def- xao-expr-has-kind-loop ((stk (list any)) (int-vars xao-sym-any-map) (num-only bool)) -> bool
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp e) (xao-expr-has-kind-loop (cons (car e) (cons (cdr e) rem)) int-vars num-only))
+        ((vecp e) (xao-expr-has-kind-loop (xao-push-vec-elems e (fx- (len e) 1) rem) int-vars num-only))
+        ((and (symbolp e) (not (null e))
+              (if num-only
+                (xao-var-is-num-typed-p e int-vars)
+                (xao-var-is-nonfix-typed-p e int-vars)))
+         t)
+        (t (xao-expr-has-kind-loop rem int-vars num-only))))))
+
+;; Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`.
+(def xao-expr-has-nonfix-typed-p (e (int-vars xao-sym-any-map)) -> bool
+  (xao-expr-has-kind-loop (list e) int-vars nil))
+
+;; Return true if an expression mentions any value of declared static type `num`/`number`.
+(def xao-expr-has-num-typed-p (e (int-vars xao-sym-any-map)) -> bool
+  (xao-expr-has-kind-loop (list e) int-vars t))
+
+;; Strictest fail-closed kind an expression forces on a binder that captures its value, so the `int`/`num` facts
+;; of the operands survive every binding form instead of decaying into a plain integer or non-int fact: nil when no
+;; `int` or `num` value is involved, `'exact-int` when no `num` value is involved and the expression provably
+;; produces an exact integer, and `'num` otherwise.
+(def xao-expr-taint-kind (e shadow (int-vars xao-sym-any-map))
+  (cond
+    ((not (xao-expr-has-nonfix-typed-p e int-vars)) nil)
+    ((and (not (xao-expr-has-num-typed-p e int-vars)) (xao-int-result-p e shadow int-vars)) 'exact-int)
+    (t 'num)))
+
+;; Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
+;; fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
+(def xao-scrutinee-pvar-kind (e (may-be-non-int bool) shadow (int-vars xao-sym-any-map))
+  (let ((tk (xao-expr-taint-kind e shadow int-vars)))
+    (cond
+      ((not (null tk)) tk)
+      (may-be-non-int 'non-int)
+      (t nil))))
+
+;; Record one type-environment kind for a list of binder symbols.
+(def xao-intvars-put-syms ((syms (list any)) k (iv xao-sym-any-map)) -> xao-sym-any-map
+  (if (null syms)
+    iv
+    (let ((s (car syms)))
+      (if (symbolp s)
+        (xao-intvars-put-syms (cdr syms) k (put iv s k))
+        (xao-intvars-put-syms (cdr syms) k iv)))))
+
+;; Bind match pattern variables with the kind their scrutinee forces: no fact, `'non-int`, or the scrutinee's
+;; fail-closed `int`/`num` taint, which a pattern variable must inherit so a fixnum rewrite cannot observe it.
+(def xao-intvars-bind-pat-vars ((pvars (list any)) k (iv xao-sym-any-map)) -> xao-sym-any-map
+  (cond
+    ((null k) (xao-intvars-del-syms pvars iv))
+    ((eq k 'non-int) (xao-intvars-mark-non-int-syms pvars iv))
+    (t (xao-intvars-put-syms pvars k iv))))
+
+;; Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value.
+(def xao-env-has-nonfix-typed-p (ks env (int-vars xao-sym-any-map)) -> bool
+  (cond
+    ((null ks) nil)
+    ((xao-expr-has-nonfix-typed-p (get env (car ks)) int-vars) t)
+    (t (xao-env-has-nonfix-typed-p (cdr ks) env int-vars))))
+
+;; Fail-closed T11 guard: a rewrite that is not certified sound over exact integers may not fire when any matched
+;; operand mentions an `int` or `num` value, since neither carries the fix61 range those rewrites reason with.
+(def xao-law-exact-int-blocked-p (rname ks env (int-vars xao-sym-any-map)) -> bool
+  (and (not (xao-exact-int-safe-law-p rname))
+       (xao-env-has-nonfix-typed-p ks env int-vars)))
+
 ;; Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
 (def xao-push-ni-exprs (xs sh iv stk)
   (if (null xs)
@@ -4171,8 +4321,9 @@
         (let ((ca (or has-ca (eq (car cl) 'else) (eq (car cl) t))))
           (xao-push-ni-case (cdr clauses) sh iv (cons (vec (xao-last-elem (cdr cl)) sh iv) stk) ca))))))
 
-;; Push result-position match clause tails onto the non-int worklist, marking pattern vars `'non-int` when scrutinee may be non-int.
-(def xao-push-ni-match (clauses sh iv (scrut-ni bool) stk)
+;; Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
+;; scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
+(def xao-push-ni-match (clauses sh iv scrut-k stk)
   (if (null clauses)
     (cons t stk)
     (let ((cl (car clauses)))
@@ -4183,49 +4334,58 @@
             (cons nil nil)
             (let* ((pvars (xao-collect-match-pat-vars pat nil))
                    (csh (xao-shadow-add-syms pvars sh))
-                   (civ (if scrut-ni
-                          (xao-intvars-mark-non-int-syms pvars iv)
-                          (xao-intvars-del-syms pvars iv))))
-              (xao-push-ni-match (cdr clauses) sh iv scrut-ni
+                   (civ (xao-intvars-bind-pat-vars pvars scrut-k iv)))
+              (xao-push-ni-match (cdr clauses) sh iv scrut-k
                 (cons (vec (xao-last-elem body) csh civ) stk)))))))))
 
-;; Propagate positional `'non-int` facts from `(values e1 ...)` into `bind`/`mv-let` binders.
+;; Propagate positional `'non-int` facts from `(values e1 ...)` into `bind`/`mv-let` binders, with declared `int`
+;; and `num` binders taking their fail-closed kind and untyped binders inheriting their value's `int`/`num` taint.
 (def xao-bind-mv-values-loop (vars vals shadow eval-iv target-iv tctx)
   (if (null vars)
     target-iv
     (let* ((v (car vars))
            (ps (xao-param-sym v))
            (pt (xao-param-type v))
+           (dk (xao-declared-type-kind pt))
            (has-val (pairp vals))
+           (tk (if has-val (xao-expr-taint-kind (car vals) shadow eval-iv) nil))
            (nvals (if has-val (cdr vals) nil)))
       (if (null ps)
         (xao-bind-mv-values-loop (cdr vars) nvals shadow eval-iv target-iv tctx)
-        (let ((iv1 (if (or (xao-non-int-type-p pt)
-                           (not has-val)
-                           (xao-expr-may-be-non-int-ctx-p (car vals) shadow eval-iv tctx))
-                     (put target-iv ps 'non-int)
-                     (del target-iv ps))))
+        (let ((iv1 (cond
+                     ((not (null dk)) (put target-iv ps dk))
+                     ((not (null tk)) (put target-iv ps tk))
+                     ((or (xao-non-int-type-p pt)
+                          (not has-val)
+                          (xao-expr-may-be-non-int-ctx-p (car vals) shadow eval-iv tctx))
+                      (put target-iv ps 'non-int))
+                     (t (del target-iv ps)))))
           (xao-bind-mv-values-loop (cdr vars) nvals shadow eval-iv iv1 tctx))))))
 
-;; Propagate non-int status from a single-expression `bind`/`mv-let` RHS into its binders.
-(def xao-bind-mv-single-loop (vars (rhs-ni bool) target-iv)
+;; Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
+;; with declared `int` and `num` binders keeping their own fail-closed kind.
+(def xao-bind-mv-single-loop (vars (rhs-ni bool) rhs-tk target-iv)
   (if (null vars)
     target-iv
     (let* ((v (car vars))
            (ps (xao-param-sym v))
-           (pt (xao-param-type v)))
+           (pt (xao-param-type v))
+           (dk (xao-declared-type-kind pt)))
       (if (null ps)
-        (xao-bind-mv-single-loop (cdr vars) rhs-ni target-iv)
-        (let ((iv1 (if (or rhs-ni (xao-non-int-type-p pt))
-                     (put target-iv ps 'non-int)
-                     (del target-iv ps))))
-          (xao-bind-mv-single-loop (cdr vars) rhs-ni iv1))))))
+        (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk target-iv)
+        (let ((iv1 (cond
+                     ((not (null dk)) (put target-iv ps dk))
+                     ((not (null rhs-tk)) (put target-iv ps rhs-tk))
+                     ((or rhs-ni (xao-non-int-type-p pt)) (put target-iv ps 'non-int))
+                     (t (del target-iv ps)))))
+          (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk iv1))))))
 
 ;; Update `target-iv` for `bind`/`mv-let` binders, propagating union/pid/non-int status precisely from `(values ...)` or single-expr RHS.
 (def xao-bind-update-mv-intvars (vars rhs shadow eval-iv target-iv tctx)
   (if (and (pairp rhs) (xao-proper-list-p rhs) (eq (car rhs) 'values) (not (has shadow 'values)))
     (xao-bind-mv-values-loop vars (cdr rhs) shadow eval-iv target-iv tctx)
-    (xao-bind-mv-single-loop vars (xao-expr-may-be-non-int-ctx-p rhs shadow eval-iv tctx) target-iv)))
+    (xao-bind-mv-single-loop vars (xao-expr-may-be-non-int-ctx-p rhs shadow eval-iv tctx)
+                             (xao-expr-taint-kind rhs shadow eval-iv) target-iv)))
 
 ;; Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
 (def xao-expr-may-be-non-int-loop-ctx (stk tctx) -> bool
@@ -4241,7 +4401,7 @@
         ((or (null e) (eq e t) (stringp e) (f64p e) (xao-fl-form-p e)) t)
         ((symbolp e)
          (let ((k (get-or iv e nil)))
-           (if (or (eq k 'non-int) (eq k 'list))
+           (if (or (eq k 'non-int) (eq k 'list) (eq k 'num))
              t
              (xao-expr-may-be-non-int-loop-ctx rem tctx))))
         ((not (and (pairp e) (xao-proper-list-p e) (symbolp (car e)))) t)
@@ -4299,9 +4459,10 @@
                 (if (car r) (xao-expr-may-be-non-int-loop-ctx (cdr r) tctx) t)))
              ((and (eq hd 'match) (pairp args) (pairp (cdr args)))
               (let* ((scrut (car args))
-                     (scrut-ni (xao-expr-may-be-non-int-ctx-p scrut sh iv tctx))
+                     (scrut-k (xao-scrutinee-pvar-kind scrut
+                                (xao-expr-may-be-non-int-ctx-p scrut sh iv tctx) sh iv))
                      (iv0 (xao-intvars-del-mut-syms (xao-collect-setq-vars scrut nil) iv))
-                     (r (xao-push-ni-match (cdr args) sh iv0 scrut-ni rem)))
+                     (r (xao-push-ni-match (cdr args) sh iv0 scrut-k rem)))
                 (if (car r) (xao-expr-may-be-non-int-loop-ctx (cdr r) tctx) t)))
              (t t))))))))
 
@@ -4324,9 +4485,11 @@
 (def xao-env-has-non-int-p (ks env shadow (int-vars xao-sym-any-map)) -> bool
   (xao-env-has-non-int-ctx-p ks env shadow int-vars nil))
 
-;; Static-type guard for one law instance under type/effect context `tctx`.
+;; Static-type guard for one law instance under type/effect context `tctx`. The T11 exact-int gate runs first: an
+;; `int` or `num` operand carries no fix61 range, so every rewrite outside the exact-integer-safe set fails closed.
 (def xao-law-type-ok-k-ctx-p (rname env res shadow (int-vars xao-sym-any-map) k tctx) -> bool
   (cond
+    ((xao-law-exact-int-blocked-p rname (map-keys env) env int-vars) nil)
     ((and (xao-i64-law-p rname) (xao-env-has-non-int-ctx-p (map-keys env) env shadow int-vars tctx)) nil)
     ((eq k 'untyped) t)
     ((xao-type-narrowing-law-p rname) (xao-root-narrow-ok-p rname env res shadow int-vars k))
@@ -4432,17 +4595,23 @@
           (xao-find-single-bind-diff (cdr b1) (cdr b2) (cons (cadr p1) (cadr p2)))))))))
 
 ;; Infer fix/int/list/non-int type knowledge for a binding under `tctx`, respecting declared non-int annotations and RHS non-int propagation.
+;; A declared `int` or `num` binder keeps its fail-closed kind, and an untyped binder inherits the `int`/`num` taint
+;; of its RHS, so neither can be refined into a fixnum fact by the shape of the right-hand side.
 (def xao-bind-update-intvars-into-ctx (b shadow eval-iv target-iv tctx)
   (let ((vs (xao-bind-var-sym b)))
     (if (null vs)
       target-iv
-      (let ((has-rhs (and (pairp b) (xao-list-len-eq b 2)))
-            (bt (xao-bind-var-type b)))
+      (let* ((has-rhs (and (pairp b) (xao-list-len-eq b 2)))
+             (bt (xao-bind-var-type b))
+             (dk (xao-declared-type-kind bt))
+             (tk (if has-rhs (xao-expr-taint-kind (cadr b) shadow eval-iv) nil)))
         (cond
+          ((not (null dk)) (put target-iv vs dk))
           ((xao-non-int-type-p bt)
            (if (and has-rhs (xao-list-type-p bt) (xao-list-result-p (cadr b) shadow eval-iv))
              (put target-iv vs 'list)
              (put target-iv vs 'non-int)))
+          ((not (null tk)) (put target-iv vs tk))
           ((and has-rhs (xao-fix-result-p (cadr b) shadow eval-iv))
            (put target-iv vs 'fix))
           ((and has-rhs (xao-int-result-p (cadr b) shadow eval-iv))
@@ -4782,9 +4951,10 @@
                                (csh (xao-shadow-add-syms pvars shadow))
                                (scrut-ni (or (not is-m) (xao-expr-may-be-non-int-ctx-p s1 shadow int-vars tctx)))
                                (iv0 (if is-m (xao-intvars-del-mut-syms (xao-collect-setq-vars s1 nil) int-vars) int-vars))
-                               (civ (if scrut-ni
-                                      (xao-intvars-mark-non-int-syms pvars iv0)
-                                      (xao-intvars-del-syms pvars iv0)))
+                               (scrut-k (if is-m
+                                          (xao-scrutinee-pvar-kind s1 scrut-ni shadow int-vars)
+                                          'non-int))
+                               (civ (xao-intvars-bind-pat-vars pvars scrut-k iv0))
                                (db (xao-find-single-diff-prefix (cdr c1) (cdr c2) civ nil)))
                           (and (not (null db))
                                (not (and (symbolp (car (at (cdr db) 0)))
@@ -5651,9 +5821,22 @@
 (def xao-cenv-has-non-int-p (ks (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map)) -> bool
   (xao-cenv-has-non-int-ctx-p ks cenv rawtbl shadow int-vars nil))
 
-;; E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`.
+;; Return true if any concretized e-match variable mentions an `int`- or `num`-typed value.
+(def xao-cenv-has-nonfix-typed-p (ks (cenv xao-sym-int-map) (rawtbl xao-raw-table) (int-vars xao-sym-any-map)) -> bool
+  (if (null ks)
+    nil
+    (let ((nd (get rawtbl (get cenv (car ks)))))
+      (if (and (not (null nd)) (xao-expr-has-nonfix-typed-p (xao-nd-expr nd) int-vars))
+        t
+        (xao-cenv-has-nonfix-typed-p (cdr ks) cenv rawtbl int-vars)))))
+
+;; E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
+;; fail-closed T11 exact-int gate in front of the i64 guard.
 (def xao-match-type-ok-ctx-p (rname repl (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map) k tctx) -> bool
   (cond
+    ((and (not (xao-exact-int-safe-law-p rname))
+          (xao-cenv-has-nonfix-typed-p (map-keys cenv) cenv rawtbl int-vars))
+     nil)
     ((and (xao-i64-law-p rname) (xao-cenv-has-non-int-ctx-p (map-keys cenv) cenv rawtbl shadow int-vars tctx)) nil)
     ((and (xao-type-narrowing-law-p rname) (null k)) nil)
     ((or (xao-type-narrowing-law-p rname) (eq rname 'if-true) (eq rname 'if-false))
@@ -6480,14 +6663,13 @@
         (xao-opt-case-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq epset
                               (cons cl acc) certs all-ok any-chg)))))
 
-;; Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses.
-(def- xao-opt-pattern-clause (cl laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars (has-setq bool) epset (scrut-ni bool))
+;; Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
+;; is the kind the scrutinee forces on every variable the pattern binds.
+(def- xao-opt-pattern-clause (cl laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars (has-setq bool) epset scrut-k)
   (bind (pat has-g guard body wkw) (xao-split-match-clause cl)
     (let* ((pvars (xao-collect-match-pat-vars pat nil))
            (csh (xao-shadow-add-syms pvars shadow))
-           (civ (if scrut-ni
-                  (xao-intvars-mark-non-int-syms pvars int-vars)
-                  (xao-intvars-del-syms pvars int-vars))))
+           (civ (xao-intvars-bind-pat-vars pvars scrut-k int-vars)))
       (if has-g
         (bind (og _gs ok1 chg1 gpc)
           (xao-optimize-expr-rec guard laws max-iters node-cap impure-fns csh civ has-setq epset)
@@ -6518,7 +6700,7 @@
 
 ;; Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
 (def- xao-opt-pattern-clauses (clauses laws (max-iters i64) (node-cap i64) impure-fns shadow int-vars
-                               (has-setq bool) epset (recv bool) (scrut-ni bool) acc certs (all-ok bool) (any-chg bool))
+                               (has-setq bool) epset (recv bool) scrut-k acc certs (all-ok bool) (any-chg bool))
   (if (null clauses)
     (values (reverse acc) all-ok any-chg (vec 'opaque certs))
     (let ((cl (car clauses)))
@@ -6529,18 +6711,18 @@
                 (equal (string-downcase (str (car (car cl)))) ":after"))
            (xao-opt-timeout-clause cl laws max-iters node-cap impure-fns shadow int-vars has-setq epset))
           ((pairp (cdr cl))
-           (xao-opt-pattern-clause cl laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-ni))
+           (xao-opt-pattern-clause cl laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-k))
           (t (values cl t nil nil)))
-        (xao-opt-pattern-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq epset recv scrut-ni
+        (xao-opt-pattern-clauses (cdr clauses) laws max-iters node-cap impure-fns shadow int-vars has-setq epset recv scrut-k
           (cons out acc) (xao-append-fast local-certs certs) (and all-ok ok) (or any-chg chg))))))
 
 ;; Match patterns inherit the caller's scrutinee classification.
-(def xao-opt-match-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset (scrut-ni bool) acc certs all-ok any-chg)
-  (xao-opt-pattern-clauses clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset nil scrut-ni acc certs all-ok any-chg))
+(def xao-opt-match-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset scrut-k acc certs all-ok any-chg)
+  (xao-opt-pattern-clauses clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset nil scrut-k acc certs all-ok any-chg))
 
 ;; Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
 (def xao-opt-recv-clauses (clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset acc certs all-ok any-chg)
-  (xao-opt-pattern-clauses clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset t t acc certs all-ok any-chg))
+  (xao-opt-pattern-clauses clauses laws max-iters node-cap impure-fns shadow int-vars has-setq epset t 'non-int acc certs all-ok any-chg))
 
 ;; Single-pass classification of a regular call's subexpressions:
 ;;   0 = no special/shadowed descendant AND no relevant law/const-fold op (skip completely!)
@@ -6691,10 +6873,11 @@
         ((and (eq hd 'match) (fx>= (xao-proper-list-len expr) 2))
          (bind (oscrut ssteps ok1 chg1 spc)
            (xao-optimize-expr-rec (cadr expr) laws max-iters node-cap impure-fns shadow int-vars has-setq epset)
-           (let ((scrut-ni (xao-expr-may-be-non-int-ctx-p (cadr expr) shadow int-vars epset))
+           (let ((scrut-k (xao-scrutinee-pvar-kind (cadr expr)
+                            (xao-expr-may-be-non-int-ctx-p (cadr expr) shadow int-vars epset) shadow int-vars))
                  (iv0 (xao-drop-setq-iv (cadr expr) has-setq int-vars)))
              (bind (ocl ok2 chg2 cpc)
-               (xao-opt-match-clauses (cddr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq epset scrut-ni nil nil t nil)
+               (xao-opt-match-clauses (cddr expr) laws max-iters node-cap impure-fns shadow iv0 has-setq epset scrut-k nil nil t nil)
                (let ((anyc (or chg1 chg2)))
                  (values (if anyc (cons 'match (cons oscrut ocl)) expr) nil (and ok1 ok2) anyc
                          (if anyc (vec 'opaque (list spc cpc)) nil)))))))
@@ -6833,7 +7016,8 @@
       (and (symbolp x)
            (let ((s (string-downcase (str x))))
              (or (equal s "f64") (equal s "float") (equal s "bool")
-                 (equal s "boolean") (equal s "str") (equal s "string")
+                 (equal s "boolean") (equal s "num") (equal s "number")
+                 (equal s "str") (equal s "string")
                  (equal s "sym") (equal s "symbol") (equal s "any") (equal s "val")
                  (equal s "map") (equal s "vec") (equal s "vector") (equal s "pvec")
                  (equal s "i64-vec") (equal s "f64-vec") (equal s "f32-vec")
@@ -6877,16 +7061,159 @@
 (def xao-extract-struct-fields (r2)
   (xao-extract-struct-fields-with r2 (map)))
 
+;; Recognize the Traits v2 `:super` header option keyword, whose following element lists supertraits rather than a
+;; method spec, so neither contributes a dispatchable method name.
+(def xao-trait-super-kw-p (x) -> bool
+  (and (xao-non-nil-sym-p x)
+       (equal (string-downcase (str x)) ":super")))
+
+;; Fail-closed taint kind a declared type in a result position (a return type or a field type) forces on every call
+;; site that reads it: `'ret-exact-int` for `int`/`integer` and `'ret-num` for `num`/`number`, else nil. A refined
+;; type such as `(int (> result 0))` is classified by its base.
+(def xao-decl-result-taint-kind (ty)
+  (let ((base (if (and (pairp ty) (xao-proper-list-p ty) (pairp (cdr ty))) (car ty) ty)))
+    (cond
+      ((xao-exact-int-type-p base) 'ret-exact-int)
+      ((xao-num-type-p base) 'ret-num)
+      (t nil))))
+
+;; Record a taint kind under both the exact and the lowercased spelling of a name, matching how shadow entries are
+;; keyed, so a call site spelled either way is covered.
+(def- xao-taints-put-sym ((acc xao-sym-any-map) s k) -> xao-sym-any-map
+  (if (or (not (symbolp s)) (null k))
+    acc
+    (put (put acc s k) (sym (string-downcase (str s))) k)))
+
+;; Declared return type of a def form's tail, or nil: `->` is always the first prefix element (xao-prefix-ret-type).
+(def- xao-defun-decl-ret-type (f)
+  (let ((rest (cdr (cddr f))))
+    (if (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
+             (equal (string-downcase (str (car rest))) "->")
+             (pairp (cdr rest)))
+      (cadr rest)
+      nil)))
+
+;; Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
+;; The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
+(def- xao-taints-fields ((pfx str) (fields (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (if (null fields)
+    acc
+    (let ((fld (car fields)))
+      (if (not (and (pairp fld) (symbolp (car fld)) (pairp (cdr fld))))
+        (xao-taints-fields pfx (cdr fields) acc)
+        (xao-taints-fields pfx (cdr fields)
+          (xao-taints-put-sym acc (sym (cat pfx "-" (str (car fld))))
+            (xao-decl-result-taint-kind (cadr fld))))))))
+
+;; Record the field taints of every variant of an ADT declaration.
+(def- xao-taints-data-variants ((vs (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (if (null vs)
+    acc
+    (let ((v (car vs)))
+      (if (and (pairp v) (symbolp (car v)) (xao-proper-list-p (cdr v)))
+        (xao-taints-data-variants (cdr vs) (xao-taints-fields (str (car v)) (cdr v) acc))
+        (xao-taints-data-variants (cdr vs) acc)))))
+
+;; Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
+;; bodyless Wave-T9C spec `(m (params) -> R ...)`.
+(def- xao-taints-trait-member (m (acc xao-sym-any-map)) -> xao-sym-any-map
+  (cond
+    ((not (and (pairp m) (xao-proper-list-p m) (pairp (cdr m)))) acc)
+    ((xao-defun-head-p (car m))
+     (if (fx>= (xao-proper-list-len m) 4)
+       (xao-taints-put-sym acc (xao-fn-hdr-name (cadr m)) (xao-decl-result-taint-kind (xao-defun-decl-ret-type m)))
+       acc))
+    ((xao-non-nil-sym-p (car m))
+     (let ((rest (cddr m)))
+       (if (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
+                (equal (string-downcase (str (car rest))) "->")
+                (pairp (cdr rest)))
+         (xao-taints-put-sym acc (car m) (xao-decl-result-taint-kind (cadr rest)))
+         acc)))
+    (t acc)))
+
+;; Record the return taints of every member of a trait or impl block.
+(def- xao-taints-members ((ms (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (if (null ms)
+    acc
+    (xao-taints-members (cdr ms) (xao-taints-trait-member (car ms) acc))))
+
+;; Add the module-qualified `m/name` spelling of every name a module body declares as tainted.
+(def- xao-taints-prefix-all ((ks (list any)) (sub xao-sym-any-map) (mpfx str) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (if (null ks)
+    acc
+    (let ((s (car ks)))
+      (xao-taints-prefix-all (cdr ks) sub mpfx
+        (xao-taints-put-sym acc (sym (cat mpfx "/" (string-downcase (str s)))) (get sub s))))))
+
+;; Index every declared `int`/`num` result position a call site can read: def, impl and trait method return types
+;; and struct/ADT field accessors, module-qualified names included. The optimizer keeps no type for a call result,
+;; so without this index an `int` field or an `int`-returning callee would reach a fixnum-only or trusted custom
+;; rewrite as an untyped value; with it, every such operand fails closed exactly like an `int` parameter.
+(def xao-collect-taint-decls ((forms (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (xao-proper-list-p f)))
+        (xao-collect-taint-decls (cdr forms) acc)
+        (let ((hd (car f)))
+          (cond
+            ((and (xao-defun-head-p hd) (fx>= (xao-proper-list-len f) 4) (xao-fn-hdr-valid-p (cadr f)))
+             (xao-collect-taint-decls (cdr forms)
+               (xao-taints-put-sym acc (xao-fn-hdr-name (cadr f))
+                 (xao-decl-result-taint-kind (xao-defun-decl-ret-type f)))))
+            ((or (eq hd 'struct) (eq hd 'defstruct))
+             (let ((sn-sym (xao-type-hdr-name (cadr f))))
+               (if (null sn-sym)
+                 (xao-collect-taint-decls (cdr forms) acc)
+                 (let ((tpset (xao-tparams-set (xao-type-hdr-tparams (cadr f)) (map))))
+                   (xao-collect-taint-decls (cdr forms)
+                     (xao-taints-fields (str sn-sym) (xao-extract-struct-fields-with (cddr f) tpset) acc))))))
+            ((eq hd 'data)
+             (if (xao-proper-list-p (cddr f))
+               (xao-collect-taint-decls (cdr forms) (xao-taints-data-variants (cddr f) acc))
+               (xao-collect-taint-decls (cdr forms) acc)))
+            ((and (eq hd 'module) (symbolp (cadr f)))
+             (let* ((mpfx (string-downcase (str (cadr f))))
+                    (sub (xao-collect-taint-decls (cddr f) (map))))
+               (xao-collect-taint-decls (cdr forms) (xao-taints-prefix-all (map-keys sub) sub mpfx acc))))
+            ((xao-opt-trait-form-p f)
+             (xao-collect-taint-decls (cdr forms) (xao-taints-members (cddr f) acc)))
+            ((xao-opt-impl-form-p f)
+             (xao-collect-taint-decls (cdr forms) (xao-taints-members (cddr f) acc)))
+            ((xao-opt-param-impl-form-p f)
+             (xao-collect-taint-decls (cdr forms) (xao-taints-members (cdr (cddr f)) acc)))
+            (t (xao-collect-taint-decls (cdr forms) acc))))))))
+
+;; Index the declared `int`/`num` result positions of a module body under both their plain and module-qualified
+;; spellings, so a call inside the module and a qualified call outside it fail closed alike.
+(def xao-collect-module-taints ((body (list any)) (mpfx str) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (let ((sub (xao-collect-taint-decls body (map))))
+    (xao-taints-prefix-all (map-keys sub) sub mpfx (xao-taints-merge (map-keys sub) sub acc))))
+
+;; Merge one taint map into another, keeping every entry of both.
+(def xao-taints-merge ((ks (list any)) (src xao-sym-any-map) (dst xao-sym-any-map)) -> xao-sym-any-map
+  (if (null ks)
+    dst
+    (xao-taints-merge (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
 ;; A trait method name is callable wherever the trait is in scope and dispatches to an impl, so it shadows any
-;; same-named builtin for the whole file; bodyless member specs contribute only their head symbol.
+;; same-named builtin for the whole file; bodyless member specs contribute their head symbol, Traits v2 `(def m ...)`
+;; default methods contribute the declared method name, and a `:super` option with its supertrait list contributes none.
 (def xao-shadow-trait-members ((ms (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null ms)
     acc
     (let ((m (car ms)))
-      (xao-shadow-trait-members (cdr ms)
-        (if (and (pairp m) (xao-non-nil-sym-p (car m)))
-          (xao-put-sym-both acc (car m))
-          acc)))))
+      (cond
+        ((xao-trait-super-kw-p m)
+         (xao-shadow-trait-members (if (pairp (cdr ms)) (cddr ms) nil) acc))
+        ((and (pairp m) (xao-defun-head-p (car m)) (pairp (cdr m)))
+         (let ((mn (xao-fn-hdr-name (cadr m))))
+           (xao-shadow-trait-members (cdr ms)
+             (if (xao-non-nil-sym-p mn) (xao-put-sym-both acc mn) acc))))
+        ((and (pairp m) (xao-non-nil-sym-p (car m)))
+         (xao-shadow-trait-members (cdr ms) (xao-put-sym-both acc (car m))))
+        (t (xao-shadow-trait-members (cdr ms) acc))))))
 
 ;; Collect all top-level definitions (defuns, defvars, structs, ADTs, traits, and module-qualified names) that shadow builtins.
 (def xao-collect-top-shadow ((forms (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
@@ -6938,6 +7265,9 @@
             ;; implemented method name shadows a same-named builtin for the whole file.
             ((xao-opt-impl-form-p f)
              (xao-collect-top-shadow (cdr forms) (xao-collect-top-shadow (cddr f) acc)))
+            ;; A parameterized impl's members shadow the same way; its constraint list and head type define no name.
+            ((xao-opt-param-impl-form-p f)
+             (xao-collect-top-shadow (cdr forms) (xao-collect-top-shadow (cdr (cddr f)) acc)))
             (t (xao-collect-top-shadow (cdr forms) acc))))))))
 
 ;; Add module-qualified (mod/sym) shadow-only entries for every symbol defined inside a module.
@@ -7320,7 +7650,9 @@
             (if (null rok)
               (values f 1 0 0 nil)
               (let ((allow-big (xao-user-struct-base-with-p rbase tpset)))
-                (bind (psh piv0) (xao-split-param-info params top-shadow (map) allow-big)
+                ;; Seed with the program's declared `int`/`num` result positions: a call or field read of one of
+                ;; them must fail closed exactly like an `int` parameter. Parameters of the same name shadow them.
+                (bind (psh piv0) (xao-split-param-info params top-shadow (xao-env-taints aliases) allow-big)
                   (let* ((setq-vars (xao-collect-setq-vars-list body nil))
                          (has-setq (not (null setq-vars)))
                          (piv (if has-setq (xao-intvars-del-mut-syms setq-vars piv0) piv0)))
@@ -7383,7 +7715,10 @@
          (let ((mod-shadow (xao-shadow-merge top-shadow (xao-collect-top-shadow (cddr f) (map)))))
            (bind (mobody mcnts mcrecs)
              (xao-opt-program-loop-ex-a (cddr f) laws max-iters node-cap impure-fns mod-shadow mod-exps
-                                        require-lean-cert bmap allow-par (xao-pack-tdecls (at mar 1) (at mar 2)))
+                                        require-lean-cert bmap allow-par
+                                        (xao-pack-tdecls (at mar 1) (at mar 2)
+                                          (xao-collect-module-taints (cddr f)
+                                            (string-downcase (str (cadr f))) (xao-env-taints aliases))))
              (values (cons 'module (cons (cadr f) mobody))
                      (at mcnts 0) (at mcnts 1) (at mcnts 2) mcrecs))))))
     ;; Impl members are ordinary defs: optimize each one, and let the sibling member names shadow same-named builtins
@@ -7395,6 +7730,16 @@
                                     require-lean-cert bmap aliases nil nil 0 0 0)
          (values (cons 'impl (cons (cadr f) ibody))
                  (at icnts 0) (at icnts 1) (at icnts 2) icrecs))))
+    ;; A Traits v2 parameterized impl optimizes its members the same way; its constraint list and applied head type
+    ;; are structure, not code, and are reprinted verbatim ahead of the optimized members.
+    ((xao-opt-param-impl-form-p f)
+     (let* ((pms (cdr (cddr f)))
+            (pimpl-shadow (xao-shadow-merge top-shadow (xao-collect-top-shadow pms (map)))))
+       (bind (pbody pcnts pcrecs)
+         (xao-opt-impl-members-loop pms laws max-iters node-cap impure-fns pimpl-shadow
+                                    require-lean-cert bmap aliases nil nil 0 0 0)
+         (values (cons 'impl (cons (cadr f) (cons (nth 2 f) pbody)))
+                 (at pcnts 0) (at pcnts 1) (at pcnts 2) pcrecs))))
     ((xao-opt-defun-form-p f)
      (xao-opt-one-defun-form-a f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap aliases))
     ;; Everything else, `(trait ...)` declarations and malformed impls included, is returned byte-identical.
@@ -7439,7 +7784,9 @@
       (values forms (vec (xao-count-defuns forms 0) 0 0) nil)
       (xao-opt-program-seq-loop-m-a forms (xao-ensure-law-index laws) max-iters node-cap impure-fns top-shadow
                                     (xao-collect-mod-exports forms (map))
-                                    require-lean-cert bmap allow-par (xao-pack-tdecls (at ar 1) (at ar 2)) acc crecs dcnt rcnt vcnt))))
+                                    require-lean-cert bmap allow-par
+                                    (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls forms (map)))
+                                    acc crecs dcnt rcnt vcnt))))
 
 ;; Pre-tag each top-level form with its effective shadow map across sequential (import ...) forms
 (def xao-pair-forms-with-shadow (forms shadow mod-exps acc)
@@ -7611,7 +7958,7 @@
       (values forms (vec (xao-count-defuns forms 0) 0 0) nil)
       (xao-opt-program-loop-ex-a forms laws max-iters node-cap impure-fns top-shadow
                                  (xao-collect-mod-exports forms (map)) require-lean-cert bmap t
-                                 (xao-pack-tdecls (at ar 1) (at ar 2))))))
+                                 (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls forms (map)))))))
 
 ;; Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
 (def- xao-optimize-program-cert-with-shadow-ex-t ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (top-shadow xao-shadow-set) (mod-exps xao-mod-exports) mod-tdecls)
@@ -7619,7 +7966,7 @@
          (ar (xao-collect-and-validate-aliases-with forms (map) (if (null mod-tdecls) (map) mod-tdecls))))
     (if (null (at ar 0))
       (values forms (vec (xao-count-defuns forms 0) 0 0 orig-nodes orig-nodes 0) nil)
-      (let* ((aliases (xao-pack-tdecls (at ar 1) (at ar 2)))
+      (let* ((aliases (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls forms (map))))
              (impure-fns (xao-find-impure-defuns-with forms aliases))
              (law-idx (xao-ensure-law-index laws))
              (bmap (xao-builtin-law-names-map)))
@@ -8511,6 +8858,8 @@
   (xao-emit-cert-proof-ctx orig opt pcert vmap pmap shadow int-vars law-map nil ctr))
 
 ;; Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun (skipping valid `&rest`).
+;; Only an i64/fixnum parameter outside a BigInt-capable scope gets the `BitVec 61` fix61 binder; an exact `int`
+;; parameter is modelled as a mathematical `Int`, and a `num` parameter stays an opaque total `OptVal`.
 (def xao-build-param-cert-envs ((params (list any)) (allow-big bool) (seen-lids xao-str-set) (binders xao-str-list) (vmap xao-sym-str-map) (pmap xao-sym-any-map)) -> (values bool xao-str-list xao-sym-str-map xao-sym-any-map)
   (if (null params)
     (values t (reverse binders) vmap pmap)
@@ -8527,16 +8876,17 @@
               (if (or (has seen-lids lid) (has vmap ps))
                 (values nil nil vmap pmap)
                 (let* ((is-int (xao-int-type-p pt))
+                       (is-fix (and (xao-i64-type-p pt) (null allow-big)))
                        (bstr (cond
-                               ((and is-int (null allow-big)) (cat "(" lid " : BitVec 61)"))
+                               (is-fix (cat "(" lid " : BitVec 61)"))
                                (is-int (cat "(" lid " : Int)"))
                                (t (cat "(" lid " : OptVal)"))))
                        (vexpr (cond
-                                ((and is-int (null allow-big)) (cat "(.ok (.fix " lid "))"))
+                                (is-fix (cat "(.ok (.fix " lid "))"))
                                 (is-int (cat "(.ok (ofInt " lid "))"))
                                 (t (cat "(.ok " lid ")"))))
                        (pk (cond
-                             ((and is-int (null allow-big)) 'tfix)
+                             (is-fix 'tfix)
                              (is-int 'tint)
                              (t 'total))))
                   (xao-build-param-cert-envs (cdr params) allow-big (put seen-lids lid t)
@@ -8980,12 +9330,12 @@
 (def xao-st-test-macro-guard-and-laws (laws) (!io !fs-ro !try)
   (let* ((src1 (cat "(defmacro nm (x) (if (pairp x) (len x) -1))"
                     "(defmacro qq (x) (quasiquote (quote (unquote x))))"
-                    "(def f ((x int)) (list (nm (fx+ 1 2)) (qq (fx+ x 0)) (fx+ x 0)))"
-                    "(def g ((x int)) (fx+ x 0))"))
+                    "(def f ((x i64)) (list (nm (fx+ 1 2)) (qq (fx+ x 0)) (fx+ x 0)))"
+                    "(def g ((x i64)) (fx+ x 0))"))
          (exp1 '((defmacro nm (x) (if (pairp x) (len x) -1))
                  (defmacro qq (x) (quasiquote (quote (unquote x))))
-                 (def f ((x int)) (list (nm (fx+ 1 2)) (qq (fx+ x 0)) (fx+ x 0)))
-                 (def g ((x int)) x)))
+                 (def f ((x i64)) (list (nm (fx+ 1 2)) (qq (fx+ x 0)) (fx+ x 0)))
+                 (def g ((x i64)) x)))
          (p1 (xao-parse-lisp src1))
          (r1 (if (null (car p1)) nil
                (bind (of sv cr) (xao-optimize-program-guarded (cdr p1) laws 4 250 nil ".")
@@ -9002,7 +9352,7 @@
          (a3 (xao-st-report "custom-law-differential-reject" (null (car bad)) "(law bad (x) (+ x 1) x) rejected"))
          (good (xao-parse-law-forms '((law dsq-t1 (x) (+ (* x 2) (* x 2)) (* x 4)))))
          (r4 (if (null (car good)) nil
-               (let ((p4 (xao-parse-lisp "(def f ((x int)) -> int (+ (* x 2) (* x 2)))")))
+               (let ((p4 (xao-parse-lisp "(def f ((x i64)) -> i64 (+ (* x 2) (* x 2)))")))
                  (bind (of sv cr) (xao-optimize-program-guarded (cdr p4) (xao-append-fast laws (cdr good)) 4 250 nil ".")
                    (and (fx= (at sv 1) 1) (fx= (at sv 2) 0) (fx= (at sv 5) 1))))))
          (a4 (xao-st-report "custom-law-rewrite-not-counted-verified" r4 "rewritten=1 verified=0 unverified_custom=1"))
@@ -9031,8 +9381,8 @@
                "laws with unevaluable operators are reported as unchecked")))
     (and a1 a2 a3 a4 a5 a6 a7 a8 a9
          (xao-st-check-prog "quasiquote-template-kept"
-           "(def f ((x int)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) (fx+ x 0)))"
-           '((def f ((x int)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) x))) laws))))
+           "(def f ((x i64)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) (fx+ x 0)))"
+           '((def f ((x i64)) (list (quasiquote (a (unquote (fx+ x 0)) (fx+ 1 2))) x))) laws))))
 
 ;; Reject overflowing aggregate costs in both extraction tables, even if a later addition would wrap back positive.
 (def- xao-st-extraction-cost-overflow () -> bool
@@ -10572,9 +10922,9 @@
              " (def f4 ((x i64) (y i64)) -> (i64 (> result 0)) (- (+ x y) y)) (def f5 ((x i64) (y i64)) -> bool (- (+ x y) y))")
         tmp-dir laws)
       (xao-st-check-guarded "r3-root-forms"
-        (cat "(def a () -> i64 (+ 1 2)) (def b ((x i64)) -> int (car (cons x 0))) (def c () -> string (and t \"s\"))"
+        (cat "(def a () -> i64 (+ 1 2)) (def b ((x i64)) -> i64 (car (cons x 0))) (def c () -> string (and t \"s\"))"
              " (def e () -> symbol (car (cons (quote q) 0))) (def g ((x i64)) -> fixnum (* x 1))")
-        '((def a nil -> i64 3) (def b ((x i64)) -> int x) (def c nil -> string "s")
+        '((def a nil -> i64 3) (def b ((x i64)) -> i64 x) (def c nil -> string "s")
           (def e nil -> symbol 'q) (def g ((x i64)) -> fixnum x))
         5 tmp-dir laws)
       (xao-st-check-text "r3-root-float" "(def d () -> float (or nil 1.5)) (def k () -> f64 (+ 1.5 0))"
@@ -11917,6 +12267,445 @@
                "10 top-forms (trait + 2 impls + constrained generic) pmap-vec AST, count & Lean4 cert exact parity, defuns=10 certified=9 uncertified-rewritten=10")))
     (and r1 r2 r3 r4 r5 r6 r6b r7 r8)))
 
+;; Self-test Wave-T11 semantics: an exact `int` (alias `integer`) and the numeric union `num` (alias `number`) never
+;; receive a fixnum-only rewrite, every i64/fixnum rewrite still fires, the i64-only root exception and generic fold
+;; fail closed on an `int` return, and Traits v2 supertraits, default methods and parameterized impls survive,
+;; shadow their method names, and optimize with sequential == pmap-vec parity.  The five parts run in sequence and
+;; every part is evaluated before their results are combined, so each reports whether or not an earlier one failed.
+(def xao-st-test-t11 (laws tmp-dir) (!io !fs-ro !try)
+  (let* ((p1 (xao-st-test-t11-types laws))
+         (p2 (xao-st-test-t11-laws laws))
+         (p3 (xao-st-test-t11-taint laws))
+         (p4 (xao-st-test-t11-decl-taint laws))
+         (p5 (xao-st-test-t11-traits laws tmp-dir)))
+    (and p1 p2 p3 p4 p5)))
+
+;; Wave-T11 part 1: int/num are primitive type names of their own, only i64/fixnum carries a fix61 fact, and the
+;; parameter-kind split, the zero-trust root-step verifier and the Lean certificate binders all agree on that.
+(def xao-st-test-t11-types (laws) (!io !fs-ro !try)
+  (let* ((lm (xao-build-law-map laws))
+         (iv-fix (put (map) 'x 'fix))
+         (iv-int (put (map) 'x 'exact-int))
+         (iv-num (put (map) 'x 'num))
+         ;; 1. int/num are primitive type names of their own, and only i64/fixnum keeps a fix61 fact
+         (pred-ok
+           (and (xao-i64-type-p 'i64) (xao-i64-type-p 'fixnum)
+                (null (xao-i64-type-p 'int)) (null (xao-i64-type-p 'integer))
+                (null (xao-i64-type-p 'num)) (null (xao-i64-type-p 'number))
+                (xao-exact-int-type-p 'int) (xao-exact-int-type-p 'integer)
+                (xao-num-type-p 'num) (xao-num-type-p 'number)
+                (xao-int-type-p 'int) (xao-int-type-p 'i64) (null (xao-int-type-p 'num))
+                (xao-known-field-type-p 'num) (xao-known-field-type-p 'number)
+                (xao-known-field-type-p 'int) (xao-known-field-type-p 'integer)
+                ;; int/integer and num/number name primitive types for typing, but only the pre-existing reserved
+                ;; names stay reserved, so a user `(struct Num ...)` or `(type num i64)` declaration still parses
+                (null (xao-reserved-type-alias-name-p "num"))
+                (null (xao-reserved-type-alias-name-p "number"))
+                (eq (xao-declared-type-kind 'int) 'exact-int)
+                (eq (xao-declared-type-kind 'number) 'num)
+                (null (xao-declared-type-kind 'i64))
+                (eq (xao-def-root-class nil '(-> i64) '(x)) 'i64)
+                (eq (xao-def-root-class nil '(-> fixnum) '(x)) 'i64)
+                (null (xao-def-root-class nil '(-> int) '(x)))
+                (null (xao-def-root-class nil '(-> integer) '(x)))
+                (null (xao-def-root-class nil '(-> num) '(x)))))
+         (r1 (xao-st-report "t11-int-num-type-predicates" pred-ok
+               "int/integer and num/number are primitive types distinct from i64/fixnum, reserve no user type name, and only an i64/fixnum return keeps the root exception"))
+         ;; 1b. A user type named Num or an alias named num keeps parsing and optimizing: naming int/num as
+         ;; primitives must never turn an existing declaration into a fail-closed program
+         (r1b (xao-st-check-prog "t11-user-num-type-still-optimizes"
+                (cat "(struct Num (val i64) (end i64))\n"
+                     "(type num2 i64)\n"
+                     "(def nf ((x i64)) -> i64 (fx* x 8))\n"
+                     "(def ng ((x num2)) -> num2 (fx* x 8))\n")
+                '((struct num (val i64) (end i64))
+                  (type num2 i64)
+                  (def nf ((x i64)) -> i64 (fxshl x 3))
+                  (def ng ((x num2)) -> num2 (fx* x 8))) laws))
+         ;; 2. Parameter kinds: int binds the exact-integer kind, num the fail-closed numeric kind, neither a fixnum
+         (kinds-ok
+           (bind (_psh piv)
+             (xao-split-param-info '((x i64) (n int) (m integer) (y num) (z number)) (map) (map) nil)
+             (and (eq (get-or piv 'x nil) 'fix)
+                  (eq (get-or piv 'n nil) 'exact-int)
+                  (eq (get-or piv 'm nil) 'exact-int)
+                  (eq (get-or piv 'y nil) 'num)
+                  (eq (get-or piv 'z nil) 'num)
+                  (xao-var-is-fix-p 'x piv) (null (xao-var-is-fix-p 'n piv)) (null (xao-var-is-fix-p 'y piv))
+                  (xao-var-is-int-p 'n piv) (null (xao-var-is-int-p 'y piv))
+                  (xao-var-is-nonfix-typed-p 'n piv) (xao-var-is-nonfix-typed-p 'y piv)
+                  (null (xao-var-is-nonfix-typed-p 'x piv))
+                  (xao-total-int-p 'n (map) piv) (null (xao-total-fix-p 'n (map) piv))
+                  (null (xao-total-int-p 'y (map) piv))
+                  (xao-expr-has-nonfix-typed-p '(fx+ (fx* n 2) 1) piv)
+                  (xao-expr-has-nonfix-typed-p '(list (vec y)) piv)
+                  (null (xao-expr-has-nonfix-typed-p '(fx+ (fx* x 2) 1) piv)))))
+         (r2 (xao-st-report "t11-int-num-param-kinds" kinds-ok
+               "int/num parameters carry no fix61 fact, int stays a total exact integer, and the nested-operand scan finds both"))
+         ;; 3. The independent root-step verifier rejects a fixnum law step over an int or num operand
+         (ver-ok
+           (and (xao-verify-root-step '(fx+ x 0) 'x 'fxadd-zero-r 'fwd lm nil (map) iv-fix)
+                (null (xao-verify-root-step '(fx+ x 0) 'x 'fxadd-zero-r 'fwd lm nil (map) iv-int))
+                (null (xao-verify-root-step '(fx+ x 0) 'x 'fxadd-zero-r 'fwd lm nil (map) iv-num))
+                (xao-verify-root-step '(fx* x 2) '(fxshl x 1) 'fxmul-2-r 'fwd lm nil (map) iv-fix)
+                (null (xao-verify-root-step '(fx* x 2) '(fxshl x 1) 'fxmul-2-r 'fwd lm nil (map) iv-int))
+                (null (xao-verify-root-step '(fx* x 2) '(fxshl x 1) 'fxmul-2-r 'fwd lm nil (map) iv-num))
+                (null (xao-verify-root-step '(fxand x 0) 0 'fxand-zero-r 'fwd lm nil (map) iv-int))))
+         (r3 (xao-st-report "t11-verifier-rejects-fixnum-step-on-int-num" ver-ok
+               "the zero-trust step verifier accepts fx laws on a fixnum and rejects the same steps on int and num"))
+         ;; 4. Lean certificate binders never claim a 61-bit range for an int or num parameter
+         (cert-ok
+           (bind (cok cbinders _cvmap cpmap)
+             (xao-build-param-cert-envs '((x i64) (n int) (y num)) nil (map) nil (map) (map))
+             (and cok
+                  (equal cbinders (list "(p_x : BitVec 61)" "(p_n : Int)" "(p_y : OptVal)"))
+                  (eq (get-or cpmap 'x nil) 'tfix)
+                  (eq (get-or cpmap 'n nil) 'tint)
+                  (eq (get-or cpmap 'y nil) 'total))))
+         (r4 (xao-st-report "t11-lean-cert-int-is-not-bitvec61" cert-ok
+               "an int parameter is modelled as a mathematical Int and a num parameter as an opaque total OptVal, never as BitVec 61")))
+    (and r1 r1b r2 r3 r4)))
+
+;; Wave-T11 part 2: whole-program behaviour, where every fixnum-only law fails closed on int/integer and on
+;; num/number, i64 and fixnum keep every rewrite, exact ring laws still fire, and no binder launders the taint.
+(def xao-st-test-t11-laws (laws) (!io !fs-ro !try)
+  (let* ((r5 (xao-st-check-prog "t11-int-fixnum-laws-fail-closed"
+               (cat "(def f1 ((x int)) -> int (fx+ x 0))\n"
+                    "(def f2 ((x int)) -> int (fx* x 8))\n"
+                    "(def f3 ((x int) (y int)) -> int (fx- (fx+ x y) y))\n"
+                    "(def f4 ((x int)) -> int (fxand x 0))\n"
+                    "(def f5 ((x integer)) -> integer (fx+ x 0))\n"
+                    "(def f6 ((x int)) -> int (fxshl x 0))\n")
+               '((def f1 ((x int)) -> int (fx+ x 0))
+                 (def f2 ((x int)) -> int (fx* x 8))
+                 (def f3 ((x int) (y int)) -> int (fx- (fx+ x y) y))
+                 (def f4 ((x int)) -> int (fxand x 0))
+                 (def f5 ((x integer)) -> integer (fx+ x 0))
+                 (def f6 ((x int)) -> int (fxshl x 0))) laws))
+         (r6 (xao-st-check-prog "t11-num-arith-laws-fail-closed"
+               (cat "(def g1 ((y num)) -> num (fx+ y 0))\n"
+                    "(def g2 ((y num)) -> num (+ y 0))\n"
+                    "(def g3 ((y number)) -> number (fx* y 8))\n"
+                    "(def g4 ((y num)) (- y y))\n"
+                    "(def g5 ((y num)) (* y 0))\n")
+               '((def g1 ((y num)) -> num (fx+ y 0))
+                 (def g2 ((y num)) -> num (+ y 0))
+                 (def g3 ((y number)) -> number (fx* y 8))
+                 (def g4 ((y num)) (- y y))
+                 (def g5 ((y num)) (* y 0))) laws))
+         ;; 6. i64 and fixnum keep every fixnum rewrite, and exact ring laws still fire over int
+         (r7 (xao-st-check-prog "t11-i64-fixnum-laws-still-fire"
+               (cat "(def h1 ((x i64)) -> i64 (fx* x 8))\n"
+                    "(def h2 ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y))\n"
+                    "(def h3 ((x fixnum)) -> fixnum (fx+ x 0))\n"
+                    "(def h4 ((x i64)) -> i64 (fxand x 0))\n")
+               '((def h1 ((x i64)) -> i64 (fxshl x 3))
+                 (def h2 ((x i64) (y i64)) -> i64 x)
+                 (def h3 ((x fixnum)) -> fixnum x)
+                 (def h4 ((x i64)) -> i64 0)) laws))
+         (r8 (xao-st-check-prog "t11-int-exact-ring-law-ok"
+               "(def e1 ((a int) (b int) (c int)) (+ (* a b) (* a c)))\n"
+               '((def e1 ((a int) (b int) (c int)) (* a (+ b c)))) laws))
+         ;; 7. The i64-only root exception and generic fold never apply to an int return
+         (r9 (xao-st-check-prog "t11-int-root-exception-fails-closed"
+               (cat "(def a1 () -> int (+ 1 2))\n"
+                    "(def a2 () -> i64 (+ 1 2))\n"
+                    "(def a3 ((x i64)) -> int (car (cons x 0)))\n"
+                    "(def a4 ((x i64)) -> i64 (car (cons x 0)))\n")
+               '((def a1 nil -> int (+ 1 2))
+                 (def a2 nil -> i64 3)
+                 (def a3 ((x i64)) -> int (car (cons x 0)))
+                 (def a4 ((x i64)) -> i64 x)) laws))
+         ;; 8. An int annotation on a let, lambda or bind binder is never refined into a fixnum fact by its RHS
+         (r10 (xao-st-check-prog "t11-int-binders-fail-closed"
+                (cat "(def l1 ((x i64)) (let (((y int) (fx+ x 1))) (fx+ y 0)))\n"
+                     "(def l2 ((x i64)) (lambda ((y int)) (fx+ y 0)))\n"
+                     "(def l3 ((x i64)) (let* (((y num) (fx+ x 1))) (fx* y 2)))\n"
+                     "(def l4 ((x i64)) (bind ((y int)) (values (fx+ x 1)) (fx+ y 0)))\n")
+                '((def l1 ((x i64)) (let (((y int) (fx+ x 1))) (fx+ y 0)))
+                  (def l2 ((x i64)) (lambda ((y int)) (fx+ y 0)))
+                  (def l3 ((x i64)) (let* (((y num) (fx+ x 1))) (fx* y 2)))
+                  (def l4 ((x i64)) (bind ((y int)) (values (fx+ x 1)) (fx+ y 0)))) laws))
+         ;; 8b. An untyped binder inherits the int/num taint of its RHS: no binding form may launder an `int` or
+         ;; `num` value into a fact-free or plain-integer binder that a fixnum law would then rewrite
+         (r10b (xao-st-check-prog "t11-untyped-binder-taint-fails-closed"
+                 (cat "(def b1 ((x int)) -> int (let ((y x)) (fx* y 8)))\n"
+                      "(def b2 ((x int)) -> int (let ((y (+ x 1))) (fx* y 4)))\n"
+                      "(def b3 ((x int)) -> int (let* ((y x) (z y)) (fx* z 8)))\n"
+                      "(def b4 ((x int)) -> int (par-let ((y x)) (fx* y 8)))\n"
+                      "(def b5 ((x int)) -> int (bind (y) (values x) (fx* y 8)))\n"
+                      "(def b6 ((x int)) -> int (bind (y) x (fx* y 8)))\n"
+                      "(def b7 ((x int)) -> int (mv-let (y) (values x) (fx* y 8)))\n"
+                      "(def b8 ((x int)) -> int (match x (y (fx* y 8))))\n"
+                      "(def b9 ((x int)) -> int (let ((y (fx+ x 1))) (fx* y 8)))\n"
+                      "(def b10 ((x num)) -> num (let ((y (if t x 1))) (fx* y 8)))\n")
+                 '((def b1 ((x int)) -> int (let ((y x)) (fx* y 8)))
+                   (def b2 ((x int)) -> int (let ((y (+ x 1))) (fx* y 4)))
+                   (def b3 ((x int)) -> int (let* ((y x) (z y)) (fx* z 8)))
+                   (def b4 ((x int)) -> int (par-let ((y x)) (fx* y 8)))
+                   (def b5 ((x int)) -> int (bind (y) (values x) (fx* y 8)))
+                   (def b6 ((x int)) -> int (bind (y) x (fx* y 8)))
+                   (def b7 ((x int)) -> int (mv-let (y) (values x) (fx* y 8)))
+                   (def b8 ((x int)) -> int (match x (y (fx* y 8))))
+                   (def b9 ((x int)) -> int (let ((y (fx+ x 1))) (fx* y 8)))
+                   (def b10 ((x num)) -> num (let ((y (if t x 1))) (fx* y 8)))) laws)))
+    (and r5 r6 r7 r8 r9 r10 r10b)))
+
+;; Wave-T11 part 3: a trusted custom law is never certified sound over exact integers, expression taint kinds
+;; propagate exact-int and num correctly, and a container impl optimizes its members like any other impl.
+(def xao-st-test-t11-taint (laws) (!io !fs-ro !try)
+  (let* ((cl-parsed (xao-parse-law-forms '((law t11-fx-id (a) (fx* a 1) (fx+ a 0)))))
+         (cl-laws (if (car cl-parsed) (xao-append-fast laws (cdr cl-parsed)) laws))
+         (r10c (and (not (null (car cl-parsed)))
+                    (xao-st-check-prog "t11-custom-law-blocked-on-int-num"
+                      (cat "(def d1 ((x int)) -> int (let ((y x)) (fx* y 1)))\n"
+                           "(def d2 ((x num)) -> num (let ((y x)) (fx* y 1)))\n"
+                           "(def d3 ((x int)) -> int (fx* x 1))\n"
+                           "(def d4 ((x num)) -> num (match x (y (fx* y 1))))\n")
+                      '((def d1 ((x int)) -> int (let ((y x)) (fx* y 1)))
+                        (def d2 ((x num)) -> num (let ((y x)) (fx* y 1)))
+                        (def d3 ((x int)) -> int (fx* x 1))
+                        (def d4 ((x num)) -> num (match x (y (fx* y 1))))) cl-laws)))
+         ;; 8d. Taint kinds themselves: an int-valued RHS stays exact, anything touched by num fails closed as num
+         (taint-ok
+           (bind (_tsh tiv)
+             (xao-split-param-info '((x i64) (n int) (y num)) (map) (map) nil)
+             (and (null (xao-expr-taint-kind '(fx+ x 1) (map) tiv))
+                  (eq (xao-expr-taint-kind 'n (map) tiv) 'exact-int)
+                  (eq (xao-expr-taint-kind '(+ n 1) (map) tiv) 'exact-int)
+                  (eq (xao-expr-taint-kind '(if t n 1) (map) tiv) 'num)
+                  (eq (xao-expr-taint-kind 'y (map) tiv) 'num)
+                  (eq (xao-expr-taint-kind '(+ n y) (map) tiv) 'num)
+                  (eq (xao-scrutinee-pvar-kind 'n nil (map) tiv) 'exact-int)
+                  (eq (xao-scrutinee-pvar-kind 'y t (map) tiv) 'num)
+                  (eq (xao-scrutinee-pvar-kind '(cons x 1) t (map) tiv) 'non-int)
+                  (null (xao-scrutinee-pvar-kind 'x nil (map) tiv))
+                  (eq (get-or (xao-intvars-bind-pat-vars '(p q) 'exact-int (map)) 'p nil) 'exact-int)
+                  (eq (get-or (xao-intvars-bind-pat-vars '(p) 'non-int (map)) 'p nil) 'non-int)
+                  (null (get-or (xao-intvars-bind-pat-vars '(p) nil (put (map) 'p 'fix)) 'p nil)))))
+         (r10d (xao-st-report "t11-expr-taint-kinds" taint-ok
+                 "an int-valued expression taints a binder as exact-int, anything mentioning num as num, and pattern binders inherit that kind"))
+         ;; 8e. A container impl type optimizes its members and shadows their method names like any other impl
+         (r10e (xao-st-check-prog "t11-container-impl-members-optimized"
+                 (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+                      "(impl (Ord (list i64)) (def cmp ((x i64) (y i64)) -> i64 (fx+ x 0))"
+                      " (def len ((x i64)) -> str \"s\"))\n"
+                      "(def user ((ys (list i64))) (if t (len ys) 1))\n")
+                 '((trait (ord a) (cmp ((x a) (y a)) -> i64))
+                   (impl (ord (list i64)) (def cmp ((x i64) (y i64)) -> i64 x)
+                         (def len ((x i64)) -> str "s"))
+                   (def user ((ys (list i64))) (if t (len ys) 1))) laws)))
+    (and r10c r10d r10e)))
+
+;; Wave-T11 part 4: declared `int`/`num` result positions the optimizer only sees through a callee signature or a
+;; field (struct fields, ADT variant fields, def returns, module-qualified callees, setq-mutated binders) and the
+;; taint index that records them.
+(def xao-st-test-t11-decl-taint (laws) (!io !fs-ro !try)
+  (let* ((cl-parsed (xao-parse-law-forms '((law t11-fx-id (a) (fx* a 1) (fx+ a 0)))))
+         (cl-laws (if (car cl-parsed) (xao-append-fast laws (cdr cl-parsed)) laws))
+         (decl-src (cat "(struct S (v int) (w i64) (q num))\n"
+                        "(data T (A (n int)) (B (m i64)) (C (p num)))\n"
+                        "(def g ((x i64)) -> int (+ x 1))\n"
+                        "(def gn ((x i64)) -> num (+ x 1))\n"
+                        "(module mm (def mf ((x i64)) -> int (+ x 1)))\n"
+                        "(def e1 ((s S)) (fx* (s-v s) 8))\n"
+                        "(def e2 ((s S)) (fx* (s-q s) 8))\n"
+                        "(def e3 ((t T)) (fx* (A-n t) 8))\n"
+                        "(def e4 ((t T)) (fx* (C-p t) 8))\n"
+                        "(def e5 ((x i64)) (fx* (g x) 8))\n"
+                        "(def e6 ((x i64)) (fx* (gn x) 8))\n"
+                        "(def e7 ((x i64)) (fx* (mm/mf x) 8))\n"
+                        "(def e8 ((s S)) (let ((y (s-v s))) (fx* y 8)))\n"
+                        "(def e9 ((x i64)) (match (g x) (y (fx* y 8))))\n"))
+         (decl-exp '((struct s (v int) (w i64) (q num))
+                     (data t (a (n int)) (b (m i64)) (c (p num)))
+                     (def g ((x i64)) -> int (+ x 1))
+                     (def gn ((x i64)) -> num (+ x 1))
+                     (module mm (def mf ((x i64)) -> int (+ x 1)))
+                     (def e1 ((s s)) (fx* (s-v s) 8))
+                     (def e2 ((s s)) (fx* (s-q s) 8))
+                     (def e3 ((t t)) (fx* (a-n t) 8))
+                     (def e4 ((t t)) (fx* (c-p t) 8))
+                     (def e5 ((x i64)) (fx* (g x) 8))
+                     (def e6 ((x i64)) (fx* (gn x) 8))
+                     (def e7 ((x i64)) (fx* (mm/mf x) 8))
+                     (def e8 ((s s)) (let ((y (s-v s))) (fx* y 8)))
+                     (def e9 ((x i64)) (match (g x) (y (fx* y 8))))))
+         (r10g (xao-st-check-prog "t11-declared-result-taint-fails-closed" decl-src decl-exp laws))
+         (r10h (and (not (null (car cl-parsed)))
+                    (xao-st-check-prog "t11-declared-result-taint-custom-law-blocked"
+                      (cat "(struct S (v int) (q num))\n"
+                           "(data T (A (n int)) (C (p num)))\n"
+                           "(def g ((x i64)) -> int (+ x 1))\n"
+                           "(def gn ((x i64)) -> num (+ x 1))\n"
+                           "(def c1 ((s S)) (fx* (s-v s) 1))\n"
+                           "(def c2 ((s S)) (fx* (s-q s) 1))\n"
+                           "(def c3 ((t T)) (fx* (A-n t) 1))\n"
+                           "(def c4 ((t T)) (fx* (C-p t) 1))\n"
+                           "(def c5 ((x i64)) (fx* (g x) 1))\n"
+                           "(def c6 ((x i64)) (fx* (gn x) 1))\n"
+                           "(def c7 ((s S)) (let ((y (s-v s))) (fx* y 1)))\n")
+                      '((struct s (v int) (q num))
+                        (data t (a (n int)) (c (p num)))
+                        (def g ((x i64)) -> int (+ x 1))
+                        (def gn ((x i64)) -> num (+ x 1))
+                        (def c1 ((s s)) (fx* (s-v s) 1))
+                        (def c2 ((s s)) (fx* (s-q s) 1))
+                        (def c3 ((t t)) (fx* (a-n t) 1))
+                        (def c4 ((t t)) (fx* (c-p t) 1))
+                        (def c5 ((x i64)) (fx* (g x) 1))
+                        (def c6 ((x i64)) (fx* (gn x) 1))
+                        (def c7 ((s s)) (let ((y (s-v s))) (fx* y 1)))) cl-laws)))
+         ;; 8i. The index itself: only int/num result positions are recorded, under plain and qualified spellings,
+         ;; and a field updater, which returns the aggregate, is never recorded
+         (idx (xao-collect-taint-decls
+                '((struct s (v int) (w i64) (q num))
+                  (data t (a (n int)) (b (m i64)) (c (p num)))
+                  (def g ((x i64)) -> int (+ x 1))
+                  (def gn ((x i64)) -> num (+ x 1))
+                  (def gi ((x i64)) -> i64 (+ x 1))
+                  (def gr ((x i64)) -> (int (> result 0)) (+ x 1))
+                  (module mm (def mf ((x i64)) -> int (+ x 1))))
+                (map)))
+         (idx-ok
+           (and (eq (get-or idx (sym "s-v") nil) 'ret-exact-int)
+                (eq (get-or idx (sym "s-q") nil) 'ret-num)
+                (null (get-or idx (sym "s-w") nil))
+                (null (get-or idx (sym "s-with-v") nil))
+                (eq (get-or idx (sym "a-n") nil) 'ret-exact-int)
+                (eq (get-or idx (sym "c-p") nil) 'ret-num)
+                (null (get-or idx (sym "b-m") nil))
+                (eq (get-or idx 'g nil) 'ret-exact-int)
+                (eq (get-or idx 'gn nil) 'ret-num)
+                (null (get-or idx 'gi nil))
+                (eq (get-or idx 'gr nil) 'ret-exact-int)
+                (eq (get-or idx (sym "mm/mf") nil) 'ret-exact-int)
+                (eq (xao-decl-result-taint-kind 'integer) 'ret-exact-int)
+                (eq (xao-decl-result-taint-kind 'number) 'ret-num)
+                (null (xao-decl-result-taint-kind '(list int)))
+                (null (xao-decl-result-taint-kind 'i64))
+                ;; the name of an int-returning callee is still not an int value itself
+                (null (xao-var-is-int-p 'g idx))
+                (null (xao-var-is-fix-p 'g idx))
+                (xao-var-is-nonfix-typed-p 'g idx)))
+         (r10i (xao-st-report "t11-declared-result-taint-index" idx-ok
+                 "def, impl and field result types index as ret-exact-int/ret-num under plain and module-qualified names, i64 and field updaters not at all"))
+         ;; builtin nor a trusted custom law may rewrite it after the mutation
+         (r10f (and (not (null (car cl-parsed)))
+                    (xao-st-check-prog "t11-setq-mutated-int-stays-fail-closed"
+                      (cat "(def m1 ((x int)) -> int (let ((y x)) (setq y y) (fx* y 1)))\n"
+                           "(def m2 ((x int)) -> int (let (((y int) x)) (setq y y) (fx* y 1)))\n"
+                           "(def m3 ((x num)) -> num (let ((y x)) (setq y y) (fx* y 1)))\n"
+                           "(def m4 ((x int)) -> int (let ((y x)) (setq y y) (fx* y 8)))\n")
+                      '((def m1 ((x int)) -> int (let ((y x)) (setq y y) (fx* y 1)))
+                        (def m2 ((x int)) -> int (let (((y int) x)) (setq y y) (fx* y 1)))
+                        (def m3 ((x num)) -> num (let ((y x)) (setq y y) (fx* y 1)))
+                        (def m4 ((x int)) -> int (let ((y x)) (setq y y) (fx* y 8)))) cl-laws))))
+    (and r10g r10h r10i r10f)))
+
+;; Wave-T11 part 5: Traits v2 supertraits, default methods and parameterized impls survive a roundtrip and
+;; optimize, a default method shadows a builtin, malformed impls fail closed, the macro guard stays off, and the
+;; sequential and pmap-vec paths agree exactly.
+(def xao-st-test-t11-traits (laws tmp-dir) (!io !fs-ro !try)
+  (let* ((r11 (xao-st-check-prog "t11-traits-v2-roundtrip-and-opt"
+                (cat "(trait (Eq a) (def eqv ((x a) (y a)) -> bool))\n"
+                     "(trait (Ord a) :super (Eq a) (def cmp ((x a) (y a)) -> i64)"
+                     " (def le ((x a) (y a)) -> bool (fx<= (fx+ (cmp x y) 0) 0)))\n"
+                     "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y)))\n"
+                     "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (fx* 3 1)))\n"
+                     "(impl ((a Ord) (b Ord)) (Ord (pair a b)) \"doc\" (def cmp ((x i64) (y i64)) -> i64 (fx+ x 0)))\n"
+                     "(def q0 ((x i64)) -> i64 (fx* x 8))\n")
+                '((trait (eq a) (def eqv ((x a) (y a)) -> bool))
+                  (trait (ord a) :super (eq a) (def cmp ((x a) (y a)) -> i64)
+                         (def le ((x a) (y a)) -> bool (fx<= (fx+ (cmp x y) 0) 0)))
+                  (impl (ord i64) (def cmp ((x i64) (y i64)) -> i64 x))
+                  (impl ((a ord)) (ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 3))
+                  (impl ((a ord) (b ord)) (ord (pair a b)) "doc" (def cmp ((x i64) (y i64)) -> i64 x))
+                  (def q0 ((x i64)) -> i64 (fxshl x 3))) laws))
+         ;; 10. A Traits v2 default method shadows a same-named builtin for the whole file, exactly as a bodyless
+         ;; member spec does, so no builtin law may fire on a call that really dispatches to the trait method
+         (r12 (xao-st-check-prog "t11-traits-v2-default-method-shadows-builtin"
+                (cat "(trait (Shown a) (def len ((x a)) -> str \"s\"))\n"
+                     "(def user ((ys (list i64))) (if t (len ys) 1))\n")
+                '((trait (shown a) (def len ((x a)) -> str "s"))
+                  (def user ((ys (list i64))) (if t (len ys) 1))) laws))
+         ;; 11. Malformed parameterized impls fail closed: nothing inside them is touched
+         (r13 (xao-st-check-prog "t11-param-impl-malformed-fail-closed"
+                (cat "(impl ((a)) (Ord (list a)) (def c1 ((x i64)) -> i64 (fx+ x 0)))\n"
+                     "(impl ((a Ord)) (Ord) (def c2 ((x i64)) -> i64 (fx+ x 0)))\n"
+                     "(impl ((a Ord) (a Show)) (Ord (list a)) (def c3 ((x i64)) -> i64 (fx+ x 0)))\n"
+                     "(impl ((a i64)) (Ord (list a)) (def c4 ((x i64)) -> i64 (fx+ x 0)))\n"
+                     "(impl () (Ord (list a)) (def c5 ((x i64)) -> i64 (fx+ x 0)))\n")
+                '((impl ((a)) (ord (list a)) (def c1 ((x i64)) -> i64 (fx+ x 0)))
+                  (impl ((a ord)) (ord) (def c2 ((x i64)) -> i64 (fx+ x 0)))
+                  (impl ((a ord) (a show)) (ord (list a)) (def c3 ((x i64)) -> i64 (fx+ x 0)))
+                  (impl ((a i64)) (ord (list a)) (def c4 ((x i64)) -> i64 (fx+ x 0)))
+                  (impl nil (ord (list a)) (def c5 ((x i64)) -> i64 (fx+ x 0)))) laws))
+         ;; 12. A parameterized impl keeps the file out of strict macro-guard mode and its macro-calling member is
+         ;; restored verbatim while its siblings still optimize
+         (mg-src (cat "(defmacro twice (e) (list 'fx+ e e))\n"
+                      "(trait (Ord a) :super (Eq a) (def cmp ((x a) (y a)) -> i64))\n"
+                      "(impl ((a Ord)) (Ord (list a)) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))"
+                      " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n"
+                      "(def plain ((n i64)) -> i64 (fx+ n 0))\n"))
+         (mg-p (xao-parse-program mg-src))
+         (mg-ok
+           (and (car mg-p)
+                (bind (mg-of mg-sv _mg-cr) (xao-optimize-program-guarded (cdr mg-p) laws 4 250 nil tmp-dir)
+                  (and (equal mg-of
+                              '((defmacro twice (e) (list (quote fx+) e e))
+                                (trait (ord a) :super (eq a) (def cmp ((x a) (y a)) -> i64))
+                                (impl ((a ord)) (ord (list a))
+                                      (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))
+                                      (def eqv ((x i64) (y i64)) -> bool (fx= x y)))
+                                (def plain ((n i64)) -> i64 n)))
+                       (fx= (at mg-sv 0) 3)
+                       (fx= (at mg-sv 1) 2)))))
+         (r14 (xao-st-report "t11-param-impl-macro-guard" mg-ok
+                "a parameterized impl keeps the file out of strict mode; its macro-calling member is restored verbatim, defuns=3 rewritten=2"))
+         ;; 13. Sequential and pmap-vec paths agree exactly on a Traits v2 + int/num program
+         (par-src (cat
+                    "(trait (Eq a) (def eqv ((x a) (y a)) -> bool))\n"
+                    "(trait (Ord a) :super (Eq a) (def cmp ((x a) (y a)) -> i64)"
+                    " (def le ((x a) (y a)) -> bool (fx<= (fx+ (cmp x y) 0) 0)))\n"
+                    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y)))\n"
+                    "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (fx* 3 1)))\n"
+                    "(def p0 ((x int)) -> int (fx+ x 0))\n"
+                    "(def p1 ((y num)) -> num (fx* y 8))\n"
+                    "(def p2 ((x i64)) -> i64 (fx* x 8))\n"
+                    "(def p3 ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y))\n"
+                    "(def p4 ((a int) (b int) (c int)) (+ (* a b) (* a c)))\n"
+                    "(def p5 ((x integer)) -> integer (fxshl x 0))\n"))
+         (par-p (xao-parse-lisp par-src))
+         (par-ok
+           (and (car par-p)
+                (let* ((pf (cdr par-p))
+                       (imp (xao-find-impure-defuns pf))
+                       (sh (xao-collect-top-shadow pf (map)))
+                       (bmap (xao-builtin-law-names-map)))
+                  (bind (par-of par-sv par-cr) (xao-optimize-program-cert pf laws 4 250)
+                    (bind (seq-of seq-cnt seq-cr)
+                      (xao-opt-program-seq-loop pf laws 4 250 imp sh t bmap nil nil nil 0 0 0)
+                      (and (equal par-of seq-of)
+                           (fx= (at par-sv 0) (at seq-cnt 0))
+                           (fx= (at par-sv 1) (at seq-cnt 1))
+                           (fx= (at par-sv 2) (at seq-cnt 2))
+                           (equal (xao-emit-lean-proof-text par-cr laws)
+                                  (xao-emit-lean-proof-text seq-cr laws))
+                           (fx= (at par-sv 0) 8)
+                           (fx= (at par-sv 1) 5)
+                           (fx= (at par-sv 2) 5)
+                           ;; both trait declarations come back as the identical objects on both paths
+                           (equal (nth 0 par-of) (nth 0 pf))
+                           (equal (nth 1 par-of) (nth 1 pf))
+                           ;; int, integer and num defs are byte-identical on both paths
+                           (equal (nth 4 par-of) (nth 4 pf))
+                           (equal (nth 5 par-of) (nth 5 pf))
+                           (equal (nth 9 par-of) (nth 9 pf))))))))
+         (r15 (xao-st-report "t11-traits-v2-int-num-parallel-parity" par-ok
+                "Traits v2 plus int/num program: pmap-vec AST, count and Lean 4 certificate parity with the sequential path")))
+    (and r11 r12 r13 r14 r15)))
+
 ;; R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
 (def xao-st-test-r29-soundness (laws tmp-dir) (!io !fs !try)
   (let* ((_wext (write-file (xao-path-join tmp-dir "r29ext.aln")
@@ -12026,6 +12815,7 @@
              (xao-st-test-t9a laws tmp-dir)
              (xao-st-test-t9b laws tmp-dir certs)
              (xao-st-test-t9c laws tmp-dir)
+             (xao-st-test-t11 laws tmp-dir)
              (xao-st-test-r29-soundness laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
@@ -12404,13 +13194,55 @@
        (xao-trait-name-p (car (cadr f)))
        (xao-trait-name-p (cadr (cadr f)))))
 
-;; Wave-T9C impl shape `(impl (TraitName ConcreteType) def ...)` the optimizer recurses into (shared by the optimizer,
-;; defun counting, the protect pass and the restore pass); the concrete type may be any type name, builtins included.
+;; Wave-T9C impl shape `(impl (TraitName Type) def ...)` the optimizer recurses into (shared by the optimizer,
+;; defun counting, the protect pass and the restore pass); the implemented type may be any type name, builtins
+;; included, or a container application such as `(list i64)`, which Wave-T11 alien-verify also accepts.
 (def xao-opt-impl-form-p (f) -> bool
   (and (pairp f) (eq (car f) 'impl) (fx>= (xao-proper-list-len f) 2)
        (xao-list-len-eq (cadr f) 2)
        (xao-trait-name-p (car (cadr f)))
-       (xao-non-nil-sym-p (cadr (cadr f)))))
+       (xao-impl-type-expr-ok-p (cadr (cadr f)))))
+
+;; Recognize an implemented type in an impl header: a plain type name or a container application such as
+;; `(list i64)` or `(pair a b)`, never an empty or non-symbol-headed form.
+(def xao-impl-type-expr-ok-p (ty) -> bool
+  (or (xao-non-nil-sym-p ty)
+      (and (pairp ty) (xao-proper-list-p ty) (pairp (cdr ty)) (xao-non-nil-sym-p (car ty)))))
+
+;; Validate a Traits v2 parameterized impl constraint list: a non-empty proper list of `(tyvar Trait ...)` binders
+;; with distinct tyvars, exactly the binder shape a constrained generic header accepts.
+(def- xao-param-impl-constraints-loop (cs (seen xao-str-set) (n i64)) -> bool
+  (cond
+    ((null cs) (fx> n 0))
+    ((not (pairp cs)) nil)
+    ((not (xao-fn-hdr-constraint-p (car cs))) nil)
+    (t
+     (let ((low (string-downcase (str (car (car cs))))))
+       (if (has seen low)
+         nil
+         (xao-param-impl-constraints-loop (cdr cs) (put seen low t) (fx+ n 1)))))))
+
+;; Validate a parameterized impl head `(TraitName TypeExpr)`, where the implemented type may be a plain name or a
+;; type application such as `(list a)` or `(pair a b)`.
+(def- xao-param-impl-head-ok-p (h) -> bool
+  (and (pairp h) (xao-list-len-eq h 2)
+       (xao-trait-name-p (car h))
+       (xao-impl-type-expr-ok-p (cadr h))))
+
+;; Traits v2 parameterized impl shape `(impl ((a Trait ...) ...) (TraitName TypeExpr) def ...)`: the constraint list
+;; binds tyvars with trait bounds before the applied head type. Recognized so its members optimize like a plain
+;; impl's while the constraint list and head type are reprinted verbatim; never overlaps the plain impl shape, whose
+;; header is always a 2-element `(Trait Type)` list.
+(def xao-opt-param-impl-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'impl) (fx>= (xao-proper-list-len f) 3)
+       (not (xao-opt-impl-form-p f))
+       (xao-param-impl-constraints-loop (cadr f) (map) 0)
+       (xao-param-impl-head-ok-p (nth 2 f))))
+
+;; Member forms of a recognized impl block: a parameterized impl carries its constraint list and applied head type
+;; before the members, a plain Wave-T9C impl only its `(Trait Type)` header.
+(def xao-impl-member-forms (f)
+  (if (xao-opt-param-impl-form-p f) (cdr (cddr f)) (cddr f)))
 
 ;; Defun form shape the per-defun optimizer accepts, shared by the top-level branch, impl members and defun counting.
 (def xao-opt-defun-form-p (f) -> bool
@@ -12436,6 +13268,10 @@
         ((xao-opt-impl-form-p f)
          (bind (sub n2) (xao-mg-protect-loop (cddr f) macros nil n)
            (xao-mg-protect-loop (cdr forms) macros (cons (cons 'impl (cons (cadr f) sub)) acc) n2)))
+        ((xao-opt-param-impl-form-p f)
+         (bind (sub n2) (xao-mg-protect-loop (cdr (cddr f)) macros nil n)
+           (xao-mg-protect-loop (cdr forms) macros
+             (cons (cons 'impl (cons (cadr f) (cons (nth 2 f) sub))) acc) n2)))
         ((xao-mg-guarded-def-p f macros)
          (xao-mg-protect-loop (cdr forms) macros (cons (list (car f) (cadr f) (nth 2 f) nil) acc) (fx+ n 1)))
         (t (xao-mg-protect-loop (cdr forms) macros (cons f acc) n))))))
@@ -12464,6 +13300,15 @@
               (if (car sub)
                 (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
                   (cons (cons 'impl (cons (cadr f) (cdr sub))) acc))
+                sub))
+            (cons nil nil)))
+         ((xao-opt-param-impl-form-p f)
+          (if (and (pairp of) (eq (car of) 'impl) (fx>= (xao-proper-list-len of) 3)
+                   (equal (cadr of) (cadr f)) (equal (nth 2 of) (nth 2 f)))
+            (let ((sub (xao-mg-restore-loop (cdr (cddr f)) (cdr (cddr of)) macros nil)))
+              (if (car sub)
+                (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
+                  (cons (cons 'impl (cons (cadr f) (cons (nth 2 f) (cdr sub)))) acc))
                 sub))
             (cons nil nil)))
          ((xao-mg-guarded-def-p f macros)
@@ -12514,7 +13359,7 @@
          (let ((r (xao-mg-scan-toplevel (cddr f) strict m)))
            (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
         ((and (symbolp (car f)) (eq (car f) 'impl) (not (has m (car f))) (xao-proper-list-p f))
-         (let ((r (xao-mg-scan-toplevel (cddr f) strict m)))
+         (let ((r (xao-mg-scan-toplevel (xao-impl-member-forms f) strict m)))
            (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
         ((and (symbolp (car f)) (xao-mg-decl-head-p (car f)) (not (has m (car f))))
          (xao-mg-scan-toplevel (cdr forms)
@@ -12522,7 +13367,8 @@
            m))
         (t (xao-mg-scan-toplevel (cdr forms) t (xao-mg-add-atoms (list f) m)))))))
 
-;; Count valid defun forms at top level and inside modules and impls (for fail-closed stats when imports are unresolved).
+;; Count valid defun forms at top level and inside modules and impls, parameterized impls included (for fail-closed
+;; stats when imports are unresolved).
 (def xao-count-defuns ((forms (list any)) (acc i64)) -> i64
   (if (null forms)
     acc
@@ -12532,6 +13378,8 @@
          (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
         ((xao-opt-impl-form-p f)
          (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
+        ((xao-opt-param-impl-form-p f)
+         (xao-count-defuns (cdr forms) (xao-count-defuns (cdr (cddr f)) acc)))
         ((xao-opt-defun-form-p f)
          (xao-count-defuns (cdr forms) (fx+ acc 1)))
         (t (xao-count-defuns (cdr forms) acc))))))

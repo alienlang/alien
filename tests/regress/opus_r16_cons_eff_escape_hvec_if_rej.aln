@@ -1,5 +1,9 @@
 ;; regress: modes=o1,o2,gc64k
 ;; Join audit: an `if` of two heterogeneous vectors kept one branch's recorded slot types for both.
+;; Wave-T11 makes the effect argument of `(Router !e)` covariant (its only field is `(fn (i64) i64 !e)`, and a
+;; function's effect is covariant), so the branch join no longer stops at the effect argument itself: it unions
+;; the two branches into `(Router !io)` and the slot-exact tuple check rejects the laundering one step later,
+;; naming the tuple `use-tup` actually declares. The escape is still refused on every target and tier.
 
 ;; Router whose effect parameter `!e` is erased at runtime: only the checker keeps `(Router !io)` and `(Router !pure)` apart.
 (struct (Router !e) (h (fn (i64) i64 !e)))
