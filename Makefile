@@ -23,13 +23,23 @@ RENDER_JOBS ?= 4
 # $ALIEN_SCRIPT_NO_CACHE=1 bypass it. `make assemble` is a plain concatenation (about 0.1 s) and is never cached.
 GIT_COMMON_DIR := $(shell git rev-parse --git-common-dir 2>/dev/null || true)
 ifneq ($(strip $(ALIEN_DERIVED_CACHE)),)
-DERIVED_CACHE_DIR ?= $(ALIEN_DERIVED_CACHE)
+ifeq ($(origin DERIVED_CACHE_DIR),undefined)
+DERIVED_CACHE_DIR := $(ALIEN_DERIVED_CACHE)
+endif
 else ifneq ($(strip $(GIT_COMMON_DIR)),)
 DERIVED_CACHE_DIR ?= $(GIT_COMMON_DIR)/alien-derived-cache
 else
 DERIVED_CACHE_DIR ?= $(BUILD_CACHE_DIR)/derived
 endif
 export DERIVED_CACHE_DIR
+# abspath splits words, so prefix rather than normalize when the directory contains spaces.
+override export ALIEN_DERIVED_CACHE := $(if $(findstring $(space),$(DERIVED_CACHE_DIR)),$(if $(filter /%,$(firstword $(DERIVED_CACHE_DIR))),,$(CURDIR)/)$(DERIVED_CACHE_DIR),$(abspath $(DERIVED_CACHE_DIR)))
+ifneq ($(NO_CACHE),0)
+override export ALIEN_NO_MACRO_CACHE := 1
+endif
+ifeq ($(ALIEN_SCRIPT_NO_CACHE),1)
+override export ALIEN_NO_MACRO_CACHE := 1
+endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
@@ -81,7 +91,7 @@ DERIVED_SH = derived_dir() { _dc="$${DERIVED_CACHE_DIR:-}"; \
 derived_mark() { { [ -e "$$1/.alien-cache-marker" ] || [ -L "$$1/.alien-cache-marker" ]; } && return 0; \
 	if [ "$$2" != 1 ]; then \
 		for _e in "$$1"/* "$$1"/.[!.]*; do [ -e "$$_e" ] || [ -L "$$_e" ] || continue; \
-			case "$${_e\#\#*/}" in assemble|templates|render|doclinks|.tmp.*) ;; *) return 0;; esac; \
+			case "$${_e\#\#*/}" in assemble|templates|render|doclinks|.tmp.*) ;; macros) [ ! -L "$$_e" ] && [ -f "$$_e/.alien-cache-marker" ] && [ ! -L "$$_e/.alien-cache-marker" ] || return 0 ;; *) return 0;; esac; \
 		done; \
 	fi; \
 	_mt=$$(mktemp "$$1/.tmp.mark.XXXXXX" 2>/dev/null) || return 0; \
@@ -580,7 +590,12 @@ clean:
 # tree and any directory containing it are refused after resolving symlinks. The quoted case pattern compares the
 # resolved paths literally (no glob or backslash-escape processing).
 clean-cache:
-	@set -u; for raw in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
+	@set -u; macros=; derived="$${DERIVED_CACHE_DIR%/}"; \
+	if [ -n "$$derived" ]; then \
+		case "$$derived" in /*) abs="$$derived" ;; *) abs="$$PWD/$$derived" ;; esac; \
+		if [ "$$(realpath -m -- "$$abs" 2>/dev/null)" = "$$abs" ]; then macros="$$derived/macros"; fi; \
+	fi; \
+	for raw in "$$macros" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
 		if [ -L "$$raw" ]; then echo "[clean-cache] refusing '$$raw': it is a symlink, not a plain directory" >&2; continue; fi; \
@@ -593,5 +608,5 @@ clean-cache:
 		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$raw'" >&2; continue; fi; \
 		if [ -f "$$raw/.alien-cache-marker" ] && [ ! -L "$$raw/.alien-cache-marker" ]; then \
 			if rm -rf -- "$$raw" && [ ! -e "$$raw" ]; then echo "[clean-cache] removed $$raw"; else echo "[clean-cache] failed to remove '$$raw'" >&2; fi; \
-		else echo "[clean-cache] refusing '$$raw': no .alien-cache-marker (the Makefile did not create it); remove it manually if it is really a cache" >&2; fi; \
+		else echo "[clean-cache] refusing '$$raw': no .alien-cache-marker; remove it manually if it is really a cache" >&2; fi; \
 	done
