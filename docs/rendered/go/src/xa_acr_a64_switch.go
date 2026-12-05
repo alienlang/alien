@@ -433,7 +433,7 @@ func xaAcrA64ClearIr() any {
 	__th_13 := xaAcrA64ClearPairs(0, 32, __th_12)
 	__th_14 := alCons([]any{alSym("lbl"), "rt_acr_clear_tc"}, __th_13)
 	__th_15 := alCons([]any{alSym("ret")}, __th_14)
-	__th_16 := xaAcrA64ClearPairs(0, 14, __th_15)
+	__th_16 := xaAcrA64ClearPairs(0, 16, __th_15)
 	return alCons([]any{alSym("lbl"), "rt_acr_clear_desc"}, __th_16)
 }
 

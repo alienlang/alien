@@ -2504,7 +2504,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/jsonrpc.aln",
         "lib/exp/fs_safe.aln",
         "lib/exp/path.aln",
-        "lib/exp/lsp.aln"
+        "lib/exp/lsp.aln",
+        "lib/exp/prop.aln",
+        "lib/exp/prop_json.aln",
+        "lib/exp/prop_try.aln",
+        "lib/exp/regex.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2523,7 +2527,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tools/scripts/update-bench-docs.aln",
         "tools/scripts/sync-doc-links.aln",
         "tools/scripts/alien-flamegraph.aln",
-        "tools/scripts/alien-lsp.aln"
+        "tools/scripts/alien-lsp.aln",
+        "tools/scripts/alien-prop.aln"
     ],
     TestFs = [
         "tests/tooling_harness_check.aln",
@@ -2557,7 +2562,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_jsonrpc_regress_test.aln",
         "tests/exp_lib_fastpaths_test.aln",
         "tests/exp_lsp_test.aln",
-        "tests/exp_lsp_e2e_test.aln"
+        "tests/exp_lsp_e2e_test.aln",
+        "tests/exp_prop_test.aln",
+        "tests/exp_prop_cli_test.aln",
+        "tests/exp_regex_test.aln",
+        "tests/exp_regex_redos_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2792,6 +2801,22 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             Wd,
             nil
         ),
+        xrt_cmd_job(
+            "exp-prop-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prop"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-regex-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["regex"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], EnvS, Wd, nil),
         xrt_cmd_job(
             "alien-air-eval --self-test",
@@ -2975,7 +3000,7 @@ xrt_do_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
             St2
     end.
 
-%% Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+%% Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 % !caps: (!io !fs !exec !actors !try)
 xrt_run_examples_work(St, Cfg, Work, Jobs) ->
     Repo = maps:get("repo", Cfg, nil),
@@ -2999,6 +3024,23 @@ xrt_run_examples_work(St, Cfg, Work, Jobs) ->
             "example: macros_demo.aln",
             "",
             ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"],
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "example: traits_demo.aln",
+            "",
+            [
+                "build/alien",
+                "--strict-types",
+                "--caps",
+                "none",
+                "--file",
+                "examples/traits_demo.aln",
+                "--run",
+                "main"
+            ],
             EnvS,
             Wd,
             nil

@@ -943,135 +943,132 @@ xa_acr_a64_compile_user_chunks(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target,
     end.
 
 %% Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
-%% static ELF64 binary. Runs Stage 1 + ACR audit/rewrite/preempt pass, validates the AArch64 ACR
-%% manifest + ASM IR, live-lowers optional Alien-S v2 routines for "aarch64", verifies AIR + ASM
-%% call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+%% static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
+%% the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
+%% verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
 % !caps: (!jit !io !try)
 xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
-    S1 = xa_air_m4b_stage1_user(Forms, "all", true, true, O2P),
-    TopFn = al_nth(0, S1),
-    FnLblMap0 = al_nth(1, S1),
-    Cmod0b = al_nth(2, S1),
-    DataMap = al_nth(3, S1),
-    Lmod0 = al_nth(4, S1),
-    UsesJitP = al_nth(5, S1),
-    BcloRefs0 = al_nth(6, S1),
-    case al_truthy(UsesJitP) of
-        true -> error("acr-compile-a64: JIT-host compilation is not supported by the ACR runtime");
-        false ->
-            PassRes = xa_acr_audit_and_rewrite_mod(Lmod0, Cmod0b, BcloRefs0, PreemptP),
-            Lmod1 = al_nth(0, PassRes),
-            BcloRefs1 = al_nth(1, PassRes),
-            FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
-            A64AsmIr = xa_acr_a64_full_asm_ir(),
-            Man = xa_acr_a64_manifest(A64AsmIr),
-            Manifest = xa_acr_prepare_manifest(Man),
-            StockRaw = al_cdr(Manifest),
-            Vr = al_car(Manifest),
-            case (not al_truthy(xa_acr_ok_p(Vr))) of
-                true -> error(al_cdr(Vr));
-                false -> case (not al_null(xa_acr_man_bridge_map(Man))) of
-                    true -> error("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest");
-                    false -> Vv = al_cdr(Vr),
-                    OptData = al_nth(0, Vv),
-                    OptRforms0 = al_nth(1, Vv),
-                    OptSigs = al_nth(2, Vv),
-                    OptLbls = al_nth(3, Vv),
-                    DataNorm0 = al_nth(5, Vv),
-                    UserLfuncs = xa_air_mod_funcs(Lmod1),
-                    URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
-                    OptUserRefs = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
-                        true -> URefs0;
-                        false -> xa_rev_prepend(BcloRefs1, URefs0)
+    Fr = xa_acr_front(
+        Forms,
+        O2P,
+        PreemptP,
+        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime"
+    ),
+    TopFn = al_nth(0, Fr),
+    FnLblMap0 = al_nth(1, Fr),
+    Cmod0b = al_nth(2, Fr),
+    DataMap = al_nth(3, Fr),
+    Lmod1 = al_nth(4, Fr),
+    BcloRefs1 = al_nth(5, Fr),
+    FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
+    A64AsmIr = xa_acr_a64_full_asm_ir(),
+    Man = xa_acr_a64_manifest(A64AsmIr),
+    Manifest = xa_acr_prepare_manifest(Man),
+    StockRaw = al_cdr(Manifest),
+    Vr = al_car(Manifest),
+    case (not al_truthy(xa_acr_ok_p(Vr))) of
+        true -> error(al_cdr(Vr));
+        false -> case (not al_null(xa_acr_man_bridge_map(Man))) of
+            true -> error("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest");
+            false -> Vv = al_cdr(Vr),
+            OptData = al_nth(0, Vv),
+            OptRforms0 = al_nth(1, Vv),
+            OptSigs = al_nth(2, Vv),
+            OptLbls = al_nth(3, Vv),
+            DataNorm0 = al_nth(5, Vv),
+            UserLfuncs = xa_air_mod_funcs(Lmod1),
+            URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
+            OptUserRefs = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+                true -> URefs0;
+                false -> xa_rev_prepend(BcloRefs1, URefs0)
+            end,
+            AsmOptRefs = xa_acr_scan_a64_asm_refs(A64AsmIr, nil),
+            Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, "aarch64"),
+            OptRforms = al_nth(0, Shaken),
+            DataNorm = al_nth(1, Shaken),
+            MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
+            MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
+            OptFns0 = xa_air_rt_lower_routines(OptRforms, "aarch64", MergedSigs),
+            OptFns = xa_air_l_fix_effects_opts(OptFns0, true),
+            _AsmOk = xa_acr_a64_check_asm_calls(OptFns, xa_acr_man_asm_roots(Man)),
+            OptLmod = xa_air_mk_mod(xa_acr_man_name(Man), OptData, OptFns, ["privileged"]),
+            Ver = xa_acr_verify_mod_par(OptLmod, true),
+            case al_null(al_nth(0, Ver)) of
+                true -> error(("acr-compile-a64: optional AIR verification failed: " ++ xa_be_a64_join_errs(al_nth(1, Ver))));
+                false ->
+                    Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
+                    FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
+                    RaTgt = xa_air_ra_target_a64(),
+                    SvM = xa_be_a64_compute_sv_lbls(UserLfuncs, FnLblMap),
+                    UPr = xa_acr_a64_compile_user_chunks(al_car(FSp), FnLblMap, DataMap, Cmod0p, PreemptP, RaTgt, 0, SvM),
+                    UChunks = al_nth(0, UPr),
+                    Cmod0c1 = al_nth(1, UPr),
+                    TPr = xa_acr_a64_compile_user_chunks(
+                        al_cdr(FSp),
+                        FnLblMap,
+                        DataMap,
+                        Cmod0c1,
+                        PreemptP,
+                        RaTgt,
+                        al_nth(2, UPr),
+                        SvM
+                    ),
+                    TopChunks = al_nth(0, TPr),
+                    Cmod0c = al_nth(1, TPr),
+                    Mf = al_nth(2, TPr),
+                    BcloTbl = xa_air_rt_bclo_table(),
+                    BcloRefs2 = xa_be_a64_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(OptLmod, Cmod0c)),
+                    BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs2, BcloTbl, nil),
+                    URefs1 = xa_air_rt_shake_scan_mod_fns(OptFns, URefs0),
+                    AsmRefs = xa_acr_rt_stock_asm_refs(),
+                    URefs = case (AsmRefs =:= nil orelse AsmRefs =:= []) of
+                        true -> URefs1;
+                        false -> xa_append_fast(AsmRefs, URefs1)
                     end,
-                    AsmOptRefs = xa_acr_scan_a64_asm_refs(A64AsmIr, nil),
-                    Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, "aarch64"),
-                    OptRforms = al_nth(0, Shaken),
-                    DataNorm = al_nth(1, Shaken),
-                    MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
-                    MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
-                    OptFns0 = xa_air_rt_lower_routines(OptRforms, "aarch64", MergedSigs),
-                    OptFns = xa_air_l_fix_effects_opts(OptFns0, true),
-                    _AsmOk = xa_acr_a64_check_asm_calls(OptFns, xa_acr_man_asm_roots(Man)),
-                    OptLmod = xa_air_mk_mod(xa_acr_man_name(Man), OptData, OptFns, ["privileged"]),
-                    Ver = xa_air_verify_mod_opts(OptLmod, true),
-                    case al_null(al_nth(0, Ver)) of
-                        true -> error(("acr-compile-a64: optional AIR verification failed: " ++ xa_be_a64_join_errs(al_nth(1, Ver))));
-                        false ->
-                            Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
-                            FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
-                            RaTgt = xa_air_ra_target_a64(),
-                            SvM = xa_be_a64_compute_sv_lbls(UserLfuncs, FnLblMap),
-                            UPr = xa_acr_a64_compile_user_chunks(al_car(FSp), FnLblMap, DataMap, Cmod0p, PreemptP, RaTgt, 0, SvM),
-                            UChunks = al_nth(0, UPr),
-                            Cmod0c1 = al_nth(1, UPr),
-                            TPr = xa_acr_a64_compile_user_chunks(
-                                al_cdr(FSp),
-                                FnLblMap,
-                                DataMap,
-                                Cmod0c1,
-                                PreemptP,
-                                RaTgt,
-                                al_nth(2, UPr),
-                                SvM
-                            ),
-                            TopChunks = al_nth(0, TPr),
-                            Cmod0c = al_nth(1, TPr),
-                            Mf = al_nth(2, TPr),
-                            BcloTbl = xa_air_rt_bclo_table(),
-                            BcloRefs2 = xa_be_a64_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(OptLmod, Cmod0c)),
-                            BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs2, BcloTbl, nil),
-                            URefs1 = xa_air_rt_shake_scan_mod_fns(OptFns, URefs0),
-                            AsmRefs = xa_acr_rt_stock_asm_refs(),
-                            URefs = case (AsmRefs =:= nil orelse AsmRefs =:= []) of
-                                true -> URefs1;
-                                false -> xa_append_fast(AsmRefs, URefs1)
-                            end,
-                            ExtraRoots = xa_append_fast(URefs, xa_be_a64_extra_roots(Cmod0c, BcloFlbls, nil)),
-                            RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts("aarch64", nil, ExtraRoots, nil),
-                            RtMod = al_car(RtPr),
-                            RtFnLblMap = al_cdr(RtPr),
-                            BcloRefs3 = xa_be_a64_merge_bclos(BcloRefs2, xa_air_rt_collect_bclo_refs(RtMod, Cmod0c)),
-                            RtModData = xa_air_mod_data(RtMod),
-                            RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
-                            Cmod0r = xa_air_preintern_data_loop(RtModData, Cmod0c),
-                            RtRes = xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(RtMod), RtFnLblMap, RtDm, Cmod0r, nil, nil),
-                            RtPl = case al_truthy(xa_air_err_p(RtRes)) of
-                                true -> error(al_cdr(RtRes));
-                                false -> al_cdr(RtRes)
-                            end,
-                            RtChunks = al_nth(0, RtPl),
-                            Cmod1 = xa_be_a64_cmod_reset_code(al_nth(1, RtPl)),
-                            OptDm = xa_be_a64_build_data_map_loop(OptData, #{}),
-                            Cmod1p = xa_air_preintern_data_loop(OptData, Cmod1),
-                            OptRes = xa_be_a64_compile_mod_packed_par(OptFns, MergedLbls, OptDm, Cmod1p, nil, nil),
-                            OptPl = case al_truthy(xa_air_err_p(OptRes)) of
-                                true -> error(al_cdr(OptRes));
-                                false -> al_cdr(OptRes)
-                            end,
-                            OptChunks = al_nth(0, OptPl),
-                            Cmod2 = xa_be_a64_cmod_reset_code(al_nth(1, OptPl)),
-                            AsmChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(A64AsmIr, 0, xa_be_a64_stream_new(0, nil))),
-                            Ipr = xa_be_a64_init_program_ir(Cmod2, TopFn, FnLblMap),
-                            Modf = al_car(Ipr),
-                            InitIr = al_cdr(Ipr),
-                            BcloRefsF = xa_be_a64_merge_bclos(BcloRefs3, xa_air_rt_collect_bclo_refs(nil, Modf)),
-                            JitStubs = xa_be_a64_unused_jit_cli_stubs(RtMod),
-                            PfxIr = xa_append_fast(xa_be_a64_trampoline_ir(), JitStubs),
-                            PfxChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(PfxIr, 0, xa_be_a64_stream_new(0, nil))),
-                            InitChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(InitIr, 0, xa_be_a64_stream_new(0, nil))),
-                            CodeChunks = al_cons(PfxChunk, xa_append_fast(
+                    ExtraRoots = xa_append_fast(URefs, xa_be_a64_extra_roots(Cmod0c, BcloFlbls, nil)),
+                    RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts("aarch64", nil, ExtraRoots, nil),
+                    RtMod = al_car(RtPr),
+                    RtFnLblMap = al_cdr(RtPr),
+                    BcloRefs3 = xa_be_a64_merge_bclos(BcloRefs2, xa_air_rt_collect_bclo_refs(RtMod, Cmod0c)),
+                    RtModData = xa_air_mod_data(RtMod),
+                    RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
+                    Cmod0r = xa_air_preintern_data_loop(RtModData, Cmod0c),
+                    RtRes = xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(RtMod), RtFnLblMap, RtDm, Cmod0r, nil, nil),
+                    RtPl = case al_truthy(xa_air_err_p(RtRes)) of
+                        true -> error(al_cdr(RtRes));
+                        false -> al_cdr(RtRes)
+                    end,
+                    RtChunks = al_nth(0, RtPl),
+                    Cmod1 = xa_be_a64_cmod_reset_code(al_nth(1, RtPl)),
+                    OptDm = xa_be_a64_build_data_map_loop(OptData, #{}),
+                    Cmod1p = xa_air_preintern_data_loop(OptData, Cmod1),
+                    OptRes = xa_be_a64_compile_mod_packed_par(OptFns, MergedLbls, OptDm, Cmod1p, nil, nil),
+                    OptPl = case al_truthy(xa_air_err_p(OptRes)) of
+                        true -> error(al_cdr(OptRes));
+                        false -> al_cdr(OptRes)
+                    end,
+                    OptChunks = al_nth(0, OptPl),
+                    Cmod2 = xa_be_a64_cmod_reset_code(al_nth(1, OptPl)),
+                    AsmChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(A64AsmIr, 0, xa_be_a64_stream_new(0, nil))),
+                    Ipr = xa_be_a64_init_program_ir(Cmod2, TopFn, FnLblMap),
+                    Modf = al_car(Ipr),
+                    InitIr = al_cdr(Ipr),
+                    BcloRefsF = xa_be_a64_merge_bclos(BcloRefs3, xa_air_rt_collect_bclo_refs(nil, Modf)),
+                    JitStubs = xa_be_a64_unused_jit_cli_stubs(RtMod),
+                    PfxIr = xa_append_fast(xa_be_a64_trampoline_ir(), JitStubs),
+                    PfxChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(PfxIr, 0, xa_be_a64_stream_new(0, nil))),
+                    InitChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(InitIr, 0, xa_be_a64_stream_new(0, nil))),
+                    CodeChunks = al_cons(PfxChunk, xa_append_fast(
     RtChunks,
     xa_append_fast(OptChunks, al_cons(AsmChunk, xa_append_fast(UChunks, al_cons(InitChunk, TopChunks))))
 )),
-                            RtData = xa_be_a64_rt_data_for_opts(BcloRefsF, nil),
-                            AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(DataNorm, Mf, nil), nil)),
-                            Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
-                            DataForms = xa_append_fast(RtData, xa_append_fast(AcrData, Udata)),
-                            xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, 0, nil)
-                    end
-                end
+                    RtData = xa_be_a64_rt_data_for_opts(BcloRefsF, nil),
+                    AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(DataNorm, Mf, nil), nil)),
+                    Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
+                    DataForms = xa_append_fast(RtData, xa_append_fast(AcrData, Udata)),
+                    xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, 0, nil)
             end
+        end
     end.
 
 %% Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.

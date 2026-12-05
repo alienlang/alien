@@ -13258,6 +13258,11 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                             vec![sym("ret"), 0]
                         ],
                         vec![
+                            sym("if"),
+                            vec![sym("=="), sym("mfl"), 16418],
+                            vec![sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("ssz"), 0]
+                        ],
+                        vec![
                             sym("let"),
                             vec![vec![sym("os"), sym("i64"), 0], vec![sym("oe"), sym("i64"), 0]],
                             vec![
@@ -15620,6 +15625,11 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                                             ],
                                             vec![sym("call-void"), "rt_w2p_pool_init_abort", 0, sym("plk")]
                                         ]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("=="), sym("mfl"), 16418],
+                                        vec![sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("wsz"), 0]
                                     ],
                                     vec![
                                         sym("let"),

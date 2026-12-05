@@ -36,6 +36,7 @@
           accumulate-openai-event
           parse-openai-stream)
   (import exp.json :as json)
+  (import exp.json_scan :as scan)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal string, whitespace, UTF-8 & numeric-sort helpers
@@ -69,50 +70,9 @@
       (sub s 3 (len s))
       s))
 
-  ;; Advances past valid UTF-8; two byte words can share one ASCII test on long runs.
+  ;; Advances past valid UTF-8 via the shared 16-byte SWAR scanner.
   (def- utf8-scan-valid ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((and (fx<= (fx+ i 8) n)
-            (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4))) 2155905152) 0))
-       (utf8-scan-valid s (fx+ i 8) n))
-      ((and (fx<= (fx+ i 4) n)
-            (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
-       (utf8-scan-valid s (fx+ i 4) n))
-      (t
-       (let ((b0 (char-code-at s i)))
-         (cond
-           ((fx< b0 128)
-            (utf8-scan-valid s (fx+ i 1) n))
-           ((and (fx>= b0 194) (fx<= b0 223))
-            (if (and (fx< (fx+ i 1) n)
-                     (let ((b1 (char-code-at s (fx+ i 1))))
-                       (and (fx>= b1 128) (fx<= b1 191))))
-              (utf8-scan-valid s (fx+ i 2) n)
-              i))
-           ((and (fx>= b0 224) (fx<= b0 239))
-            (let ((lo (if (fx= b0 224) 160 128))
-                  (hi (if (fx= b0 237) 159 191)))
-              (if (and (fx< (fx+ i 2) n)
-                       (let ((b1 (char-code-at s (fx+ i 1)))
-                             (b2 (char-code-at s (fx+ i 2))))
-                         (and (fx>= b1 lo) (fx<= b1 hi)
-                              (fx>= b2 128) (fx<= b2 191))))
-                (utf8-scan-valid s (fx+ i 3) n)
-                i)))
-           ((and (fx>= b0 240) (fx<= b0 244))
-            (let ((lo (if (fx= b0 240) 144 128))
-                  (hi (if (fx= b0 244) 143 191)))
-              (if (and (fx< (fx+ i 3) n)
-                       (let ((b1 (char-code-at s (fx+ i 1)))
-                             (b2 (char-code-at s (fx+ i 2)))
-                             (b3 (char-code-at s (fx+ i 3))))
-                         (and (fx>= b1 lo) (fx<= b1 hi)
-                              (fx>= b2 128) (fx<= b2 191)
-                              (fx>= b3 128) (fx<= b3 191))))
-                (utf8-scan-valid s (fx+ i 4) n)
-                i)))
-           (t i))))))
+    (scan/scan-utf8 s i n))
 
   ;; Checks whether trailing bytes s[j..n) form a valid incomplete UTF-8 prefix that a subsequent chunk can complete.
   (def- utf8-incomplete-prefix-p ((s str) (j i64) (n i64)) -> bool
@@ -474,8 +434,10 @@
            (res (feed-cr-segments-loop s 0 (len s) st1 nil)))
       (cons (car res) (reverse (cdr res)))))
 
-  ;; Scans decoded SSE text in O(N) via monotonic CR/LF cursors, dispatching only on blank lines and discarding EOF tails.
-  (def- parse-events-scan ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64) (st map) (acc list)) -> list
+  ;; Scans decoded SSE text in O(N) via monotonic CR/LF cursors with register-threaded event buffers
+  ;; (zero per-line HAMT state updates), dispatching on blank lines and discarding EOF tails.
+  (def- parse-events-scan ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
+                           (data-parts (list str)) (ev-type str) (last-id str) (acc list)) -> list
     (if (fx>= pos n)
       (reverse acc)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos))
@@ -492,17 +454,55 @@
                  (next-pos (if use-cr
                              (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1))
                              (fx+ lf 1))))
-            (cond
-              ((fx= eol pos)
-               (let* ((flushed (sse-flush-line-state st))
-                      (next-st (car flushed))
-                      (ev (cdr flushed))
-                      (next-acc (if (null ev) acc (cons ev acc))))
-                 (parse-events-scan s next-pos n lf cr next-st next-acc)))
-              ((fx= (char-code-at s pos) 58)
-               (parse-events-scan s next-pos n lf cr st acc))
-              (t
-               (parse-events-scan s next-pos n lf cr (sse-update-line st s pos eol) acc))))))))
+            (if (fx= eol pos)
+              (if (null data-parts)
+                (parse-events-scan s next-pos n lf cr nil "" last-id acc)
+                (let* ((ev-name (if (fx= (len ev-type) 0) "message" ev-type))
+                       (data-str (if (null (cdr data-parts))
+                                   (car data-parts)
+                                   (string-join (reverse data-parts) "\n")))
+                       (ev (map "event" ev-name "data" data-str "id" last-id)))
+                  (parse-events-scan s next-pos n lf cr nil "" last-id (cons ev acc))))
+              (case (byte s pos)
+                (100
+                 (let ((end (fx+ pos 4)))
+                   (cond
+                     ((and (fx< end eol) (fx= (byte s end) 58) (string-eq-at s pos "data"))
+                      (let* ((v0 (fx+ end 1))
+                             (val (if (and (fx< v0 eol) (fx= (byte s v0) 32))
+                                    (sub s (fx+ v0 1) eol)
+                                    (sub s v0 eol))))
+                        (parse-events-scan s next-pos n lf cr (cons val data-parts) ev-type last-id acc)))
+                     ((and (fx= end eol) (string-eq-at s pos "data"))
+                      (parse-events-scan s next-pos n lf cr (cons "" data-parts) ev-type last-id acc))
+                     (t (parse-events-scan s next-pos n lf cr data-parts ev-type last-id acc)))))
+                (101
+                 (let ((end (fx+ pos 5)))
+                   (cond
+                     ((and (fx< end eol) (fx= (byte s end) 58) (string-eq-at s pos "event"))
+                      (let* ((v0 (fx+ end 1))
+                             (val (if (and (fx< v0 eol) (fx= (byte s v0) 32))
+                                    (sub s (fx+ v0 1) eol)
+                                    (sub s v0 eol))))
+                        (parse-events-scan s next-pos n lf cr data-parts val last-id acc)))
+                     ((and (fx= end eol) (string-eq-at s pos "event"))
+                      (parse-events-scan s next-pos n lf cr data-parts "" last-id acc))
+                     (t (parse-events-scan s next-pos n lf cr data-parts ev-type last-id acc)))))
+                (105
+                 (let ((end (fx+ pos 2)))
+                   (cond
+                     ((and (fx< end eol) (fx= (byte s end) 58) (string-eq-at s pos "id"))
+                      (let* ((v0 (fx+ end 1))
+                             (val (if (and (fx< v0 eol) (fx= (byte s v0) 32))
+                                    (sub s (fx+ v0 1) eol)
+                                    (sub s v0 eol))))
+                        (if (fx< (bytes-find-byte val 0 0) 0)
+                          (parse-events-scan s next-pos n lf cr data-parts ev-type val acc)
+                          (parse-events-scan s next-pos n lf cr data-parts ev-type last-id acc))))
+                     ((and (fx= end eol) (string-eq-at s pos "id"))
+                      (parse-events-scan s next-pos n lf cr data-parts ev-type "" acc))
+                     (t (parse-events-scan s next-pos n lf cr data-parts ev-type last-id acc)))))
+                (else (parse-events-scan s next-pos n lf cr data-parts ev-type last-id acc)))))))))
 
   ;; Parses raw WHATWG SSE bytes into a list of event maps, decoding UTF-8, stripping BOM, and discarding EOF tails.
   (def parse-events ((raw-text str)) -> list
@@ -513,10 +513,10 @@
              (n (len clean)))
         (if (fx= n 0)
           nil
-          (let ((init-lf (bytes-find-byte clean 0 10))
-                (init-cr (bytes-find-byte clean 0 13))
-                (st0 (put (sse-state-init) "seen-line" t)))
-            (parse-events-scan clean 0 n init-lf init-cr st0 nil))))))
+          (parse-events-scan clean 0 n
+                             (bytes-find-byte clean 0 10)
+                             (bytes-find-byte clean 0 13)
+                             nil "" "" nil)))))
 
   ;; Creates an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
   (def sse-chunk-state-init () -> map
@@ -531,10 +531,20 @@
   (def sse-chunk-events ((st map)) -> list
     (get st "last-events"))
 
-  ;; Scans one decoded chunk slice with monotonic CR/LF cursors, returning (values sse-st line-parts pending-cr evs-rev).
-  (def- scan-chunk-loop ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64) (sse-st map) (line-parts list) (ev-rev list)) -> (values map list bool list)
+  ;; Materializes register-threaded SSE fields back into the line-state map at chunk exit.
+  (def- pack-sse-state ((data-parts (list str)) (ev-type str) (last-id str) (retry (? i64))) -> map
+    (map "data-parts" data-parts
+         "event-type" ev-type
+         "last-id" last-id
+         "retry" retry
+         "seen-line" t))
+
+  ;; Scans one decoded chunk slice with monotonic CR/LF cursors and register-threaded SSE state.
+  (def- scan-chunk-loop ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
+                         (data-parts (list str)) (ev-type str) (last-id str) (retry (? i64))
+                         (line-parts list) (ev-rev list)) -> (values map list bool list)
     (if (fx>= pos n)
-      (values sse-st line-parts nil ev-rev)
+      (values (pack-sse-state data-parts ev-type last-id retry) line-parts nil ev-rev)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos))
                   (bytes-find-byte s pos 10)
                   next-lf))
@@ -542,7 +552,7 @@
                   (bytes-find-byte s pos 13)
                   next-cr)))
         (if (and (fx< lf 0) (fx< cr 0))
-          (values sse-st (cons (sub s pos n) line-parts) nil ev-rev)
+          (values (pack-sse-state data-parts ev-type last-id retry) (cons (sub s pos n) line-parts) nil ev-rev)
           (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
                  (eol (if use-cr cr lf))
                  (is-crlf (and use-cr (fx= lf (fx+ cr 1))))
@@ -550,21 +560,63 @@
                              (if is-crlf (fx+ cr 2) (fx+ cr 1))
                              (fx+ lf 1)))
                  (trail-cr (and use-cr (not is-crlf) (fx= next-pos n)))
-                 (step
-                   (if (null line-parts)
-                     (cond
-                       ((fx= eol pos) (sse-flush-line-state sse-st))
-                       ((fx= (char-code-at s pos) 58) (cons sse-st nil))
-                       (t (sse-feed-clean-slice sse-st s pos eol)))
-                     (let* ((parts1 (if (fx> eol pos) (cons (sub s pos eol) line-parts) line-parts))
-                            (full-line (if (null (cdr parts1)) (car parts1) (string-join (reverse parts1) ""))))
-                       (sse-feed-clean-line sse-st full-line))))
-                 (sse-st1 (car step))
-                 (ev (cdr step))
-                 (next-ev-rev (if (null ev) ev-rev (cons ev ev-rev))))
-            (if trail-cr
-              (values sse-st1 nil t next-ev-rev)
-              (scan-chunk-loop s next-pos n lf cr sse-st1 nil next-ev-rev)))))))
+                 (ls (if (null line-parts) s
+                       (let ((parts1 (if (fx> eol pos) (cons (sub s pos eol) line-parts) line-parts)))
+                         (if (null (cdr parts1)) (car parts1) (string-join (reverse parts1) "")))))
+                 (lpos (if (null line-parts) pos 0))
+                 (leol (if (null line-parts) eol (len ls))))
+            (if (fx>= lpos leol)
+              (let ((next-ev-rev
+                      (if (null data-parts)
+                        ev-rev
+                        (let* ((ev-name (if (fx= (len ev-type) 0) "message" ev-type))
+                               (data-str (if (null (cdr data-parts))
+                                           (car data-parts)
+                                           (string-join (reverse data-parts) "\n"))))
+                          (cons (map "event" ev-name "data" data-str "id" last-id) ev-rev)))))
+                (if trail-cr
+                  (values (pack-sse-state nil "" last-id retry) nil t next-ev-rev)
+                  (scan-chunk-loop s next-pos n lf cr nil "" last-id retry nil next-ev-rev)))
+              (let ((b (byte ls lpos)))
+                (case b
+                  (100
+                   (let* ((end (fx+ lpos 4))
+                          (dp1 (if (and (field-end-p ls end leol) (string-eq-at ls lpos "data"))
+                                 (cons (field-value ls end leol) data-parts)
+                                 data-parts)))
+                     (if trail-cr
+                       (values (pack-sse-state dp1 ev-type last-id retry) nil t ev-rev)
+                       (scan-chunk-loop s next-pos n lf cr dp1 ev-type last-id retry nil ev-rev))))
+                  (101
+                   (let* ((end (fx+ lpos 5))
+                          (et1 (if (and (field-end-p ls end leol) (string-eq-at ls lpos "event"))
+                                 (field-value ls end leol)
+                                 ev-type)))
+                     (if trail-cr
+                       (values (pack-sse-state data-parts et1 last-id retry) nil t ev-rev)
+                       (scan-chunk-loop s next-pos n lf cr data-parts et1 last-id retry nil ev-rev))))
+                  (105
+                   (let* ((end (fx+ lpos 2))
+                          (id1 (if (and (field-end-p ls end leol) (string-eq-at ls lpos "id"))
+                                 (let ((val (field-value ls end leol)))
+                                   (if (fx< (bytes-find-byte val 0 0) 0) val last-id))
+                                 last-id)))
+                     (if trail-cr
+                       (values (pack-sse-state data-parts ev-type id1 retry) nil t ev-rev)
+                       (scan-chunk-loop s next-pos n lf cr data-parts ev-type id1 retry nil ev-rev))))
+                  (114
+                   (let* ((end (fx+ lpos 5))
+                          (r1 (if (and (field-end-p ls end leol) (string-eq-at ls lpos "retry"))
+                                (let ((ms (parse-retry-ms (field-value ls end leol))))
+                                  (if (fx>= ms 0) ms retry))
+                                retry)))
+                     (if trail-cr
+                       (values (pack-sse-state data-parts ev-type last-id r1) nil t ev-rev)
+                       (scan-chunk-loop s next-pos n lf cr data-parts ev-type last-id r1 nil ev-rev))))
+                  (else
+                   (if trail-cr
+                     (values (pack-sse-state data-parts ev-type last-id retry) nil t ev-rev)
+                     (scan-chunk-loop s next-pos n lf cr data-parts ev-type last-id retry nil ev-rev)))))))))))
 
   ;; Feeds one raw byte chunk into streaming SSE chunk state, returning (cons next-st emitted-events-list).
   ;; Handles arbitrary splits across multi-byte UTF-8 sequences, leading UTF-8 BOM, and CRLF boundaries in O(1) retained event memory.
@@ -587,10 +639,14 @@
                      (start-pos (if (and pending-cr0 (fx= (char-code-at s0 0) 10)) 1 0)))
                 (if (fx>= start-pos n0)
                   (cons (put (put (put (put st "utf8-pending" next-utf8-pending) "bom-checked" t) "pending-cr" nil) "last-events" nil) nil)
-                  (let ((init-lf (bytes-find-byte s0 start-pos 10))
-                        (init-cr (bytes-find-byte s0 start-pos 13)))
+                  (let* ((init-lf (bytes-find-byte s0 start-pos 10))
+                         (init-cr (bytes-find-byte s0 start-pos 13))
+                         (sse0 (get st "sse")))
                     (bind ((sse-st1 map) (next-parts list) (next-pending-cr bool) (chunk-ev-rev list))
-                          (scan-chunk-loop s0 start-pos n0 init-lf init-cr (get st "sse") (get st "line-parts") nil)
+                          (scan-chunk-loop s0 start-pos n0 init-lf init-cr
+                                           (get sse0 "data-parts") (get sse0 "event-type")
+                                           (get sse0 "last-id") (get sse0 "retry")
+                                           (get st "line-parts") nil)
                       (let* ((chunk-events (reverse chunk-ev-rev))
                              (next-st (map "sse" sse-st1
                                            "utf8-pending" next-utf8-pending

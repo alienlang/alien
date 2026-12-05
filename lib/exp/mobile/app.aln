@@ -1,0 +1,869 @@
+;;; lib/exp/mobile/app.aln -- Pure dual-epoch transactional Mobile App state machine.
+;;; Executes (init, update, view, render-row) with TEXT_FIELD rev admission, LazyList
+;;; scroll_gen/sample_seq/jump_seq staging, AM_EV_FLAG_REQUEST_RESET, and quarantine.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.mobile.app
+  (import exp.mobile.proto_ids :as p)
+  (import exp.mobile.ui :as ui)
+  (import exp.mobile.layout :as lay)
+  (import exp.mobile.codec :as cod)
+  (import exp.mobile.reconcile :as rec)
+  (import result :as res)
+  (export TURN-IDLE TURN-MEASURE-PENDING TURN-PATCH-PENDING
+          AppSpec make-appspec appspec-p
+          PatchEnvelope make-patchenvelope patchenvelope-p
+          patchenvelope-pending-token patchenvelope-code-epoch
+          patchenvelope-measure-env-gen patchenvelope-patch-bytes
+          patchenvelope-patch-packet patchenvelope-consumed-async
+          patchenvelope-committed-text-revs patchenvelope-committed-scroll-acks
+          AppRuntime appruntime-p
+          appruntime-state appruntime-committed-view-epoch appruntime-next-view-epoch
+          appruntime-committed-code-epoch appruntime-committed-frame-seq
+          appruntime-committed-measure-env-gen appruntime-turn-state
+          appruntime-pending-token appruntime-force-full-reset
+          appruntime-unacked-effects appruntime-committed-snapshot
+          appruntime-pending-async
+          app-init app-step app-commit app-abort
+          app-read-effects app-ack-effects app-emit-recovery-reset)
+
+  ;; Turn state constants matching IDLE / MEASURE_PENDING / PATCH_PENDING.
+  (def TURN-IDLE () -> i64 0)
+  (def TURN-MEASURE-PENDING () -> i64 1)
+  (def TURN-PATCH-PENDING () -> i64 2)
+
+  ;; Pure application callbacks defining init, update, view, render-row, and text measurer.
+  (struct (AppSpec s)
+    (init-fn (fn () s))
+    (update-fn (fn (s cod/AmevRecord) (res/Result (pair s (list ui/Effect)) i64)))
+    (view-fn (fn (s) ui/ViewTree))
+    (render-row-fn (res/Option (fn (s i64 i64) (res/Result ui/VNode i64))))
+    (measure-fn (fn (str i64 i64 i64 i64) (pair i64 i64))))
+
+  ;; Unified staged patch envelope returned by app-step and app-emit-recovery-reset.
+  (struct PatchEnvelope
+    (pending-token i64)
+    (code-epoch i64)
+    (measure-env-gen i64)
+    (patch-bytes str)
+    (patch-packet cod/AmbpPacket)
+    (consumed-async (list (pair i64 i64)))
+    (committed-text-revs (list (pair i64 i64)))
+    (committed-scroll-acks (list (tuple i64 i64 i64))))
+
+  ;; Per-LazyList runtime scroll watermark state.
+  (struct ListRtState
+    (list-id i64)
+    (effective-scroll-y-q4 i64)
+    (velocity-q4 i64)
+    (committed-max-scroll i64)
+    (committed-jump-seq i64)
+    (committed-scroll-gen i64)
+    (last-sample-seq i64))
+
+  ;; Staged turn data held between PATCH_PENDING and app-commit / app-abort.
+  (struct (StagedTurn s)
+    (state s)
+    (state-changed bool)
+    (snapshot rec/TreeSnapshot)
+    (tree-changed bool)
+    (view-epoch i64)
+    (code-epoch i64)
+    (frame-seq i64)
+    (measure-env-gen i64)
+    (display-scale-q4 i64)
+    (vp-w-q4 i64)
+    (vp-h-q4 i64)
+    (list-states (list ListRtState))
+    (scroll-states (list lay/ScrollViewState))
+    (pending-async (list (pair i64 i64)))
+    (next-async-id i64)
+    (effects-bytes str)
+    (has-effects bool)
+    (clear-force-reset bool))
+
+  ;; Complete immutable reference state machine for an Alien-Mobile application.
+  (struct (AppRuntime s)
+    (spec (AppSpec s))
+    (state s)
+    (committed-snapshot rec/TreeSnapshot)
+    (committed-view-epoch i64)
+    (next-view-epoch i64)
+    (committed-code-epoch i64)
+    (committed-frame-seq i64)
+    (committed-measure-env-gen i64)
+    (display-scale-q4 i64)
+    (vp-w-q4 i64)
+    (vp-h-q4 i64)
+    (turn-state i64)
+    (pending-token i64)
+    (force-full-reset bool)
+    (unacked-effects bool)
+    (committed-effects-bytes str)
+    (list-states (list ListRtState))
+    (scroll-states (list lay/ScrollViewState))
+    (pending-async (list (pair i64 i64)))
+    (next-async-id i64)
+    (staged (res/Option (StagedTurn s))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tree lookup helpers on committed TreeSnapshot
+  ;; ---------------------------------------------------------------------------
+
+  ;; Find a MountedNode by node-id within a single subtree.
+  (def- find-mounted-in-node ((mn rec/MountedNode) (nid i64)) -> (res/Option rec/MountedNode)
+    (if (= (rec/mountednode-node-id mn) nid)
+      (res/Some mn)
+      (find-mounted-in-list (rec/mountednode-children mn) nid)))
+
+  ;; Find a MountedNode by node-id in a list of subtrees.
+  (def- find-mounted-in-list ((cs (list rec/MountedNode)) (nid i64)) -> (res/Option rec/MountedNode)
+    (if (null cs)
+      (res/None)
+      (match (find-mounted-in-node (car cs) nid)
+        ((res/Some found) (res/Some found))
+        ((res/None) (find-mounted-in-list (cdr cs) nid)))))
+
+  ;; Find a MountedNode by node-id across main root and presentation stack.
+  (def- find-mounted-in-pres ((ps (list rec/MountedPresentEntry)) (nid i64)) -> (res/Option rec/MountedNode)
+    (if (null ps)
+      (res/None)
+      (match (find-mounted-in-node (rec/mountedpresententry-root (car ps)) nid)
+        ((res/Some found) (res/Some found))
+        ((res/None) (find-mounted-in-pres (cdr ps) nid)))))
+
+  ;; Find a MountedNode by node-id anywhere in committed TreeSnapshot.
+  (def- find-mounted-node ((snap rec/TreeSnapshot) (nid i64)) -> (res/Option rec/MountedNode)
+    (match (rec/treesnapshot-root snap)
+      ((res/Some rn)
+       (match (find-mounted-in-node rn nid)
+         ((res/Some found) (res/Some found))
+         ((res/None) (find-mounted-in-pres (rec/treesnapshot-present-stack snap) nid))))
+      ((res/None)
+       (find-mounted-in-pres (rec/treesnapshot-present-stack snap) nid))))
+
+  ;; Look up committed handler-id for ev-kind on MountedNode mn (0 if unbound).
+  (def- find-bound-handler ((bs (list ui/EventBind)) (evk i64)) -> i64
+    (cond
+      ((null bs) 0)
+      ((= (ui/eventbind-ev-kind (car bs)) evk)
+       (ui/eventbind-handler-id (car bs)))
+      (t (find-bound-handler (cdr bs) evk))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; List, ScrollView, TextRev, and Async table helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Look up ListRtState by list-id, defaulting to zeroed state.
+  (def- get-list-rt ((ls (list ListRtState)) (lid i64)) -> ListRtState
+    (cond
+      ((null ls) (make-listrtstate lid 0 0 0 0 0 0))
+      ((= (listrtstate-list-id (car ls)) lid) (car ls))
+      (t (get-list-rt (cdr ls) lid))))
+
+  ;; Upsert ListRtState by list-id.
+  (def- put-list-rt ((ls (list ListRtState)) (st ListRtState)) -> (list ListRtState)
+    (cond
+      ((null ls) (list st))
+      ((= (listrtstate-list-id (car ls)) (listrtstate-list-id st))
+       (cons st (cdr ls)))
+      (t (cons (car ls) (put-list-rt (cdr ls) st)))))
+
+  ;; Upsert ScrollViewState by key.
+  (def- put-scroll-sv ((ss (list lay/ScrollViewState)) (st lay/ScrollViewState)) -> (list lay/ScrollViewState)
+    (cond
+      ((null ss) (list st))
+      ((= (lay/scrollviewstate-key (car ss)) (lay/scrollviewstate-key st))
+       (cons st (cdr ss)))
+      (t (cons (car ss) (put-scroll-sv (cdr ss) st)))))
+
+  ;; Look up committed ScrollViewState by key.
+  (def- get-scroll-sv ((ss (list lay/ScrollViewState)) (k i64)) -> lay/ScrollViewState
+    (cond
+      ((null ss) (lay/make-scrollviewstate k 0 0))
+      ((= (lay/scrollviewstate-key (car ss)) k) (car ss))
+      (t (get-scroll-sv (cdr ss) k))))
+
+  ;; Convert ListRtState list into layout ListScrollState list.
+  (def- rt-to-layout-lists ((ls (list ListRtState)) (acc (list lay/ListScrollState))) -> (list lay/ListScrollState)
+    (if (null ls)
+      (reverse acc)
+      (let ((x (car ls)))
+        (rt-to-layout-lists (cdr ls)
+                            (cons (lay/make-listscrollstate
+                                    (listrtstate-list-id x)
+                                    (listrtstate-effective-scroll-y-q4 x)
+                                    (listrtstate-velocity-q4 x)
+                                    (listrtstate-committed-max-scroll x)
+                                    (listrtstate-committed-jump-seq x)
+                                    (listrtstate-committed-scroll-gen x)
+                                    nil)
+                                  acc)))))
+
+  ;; Collect updated ListRtStates from laid-out MountedNode subtree.
+  (def- collect-list-rt-from-node ((mn rec/MountedNode) (prev (list ListRtState))
+                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
+    (let ((acc1 (match (rec/mountednode-list-window mn)
+                  ((res/None) acc)
+                  ((res/Some lw)
+                   (let* ((lid (lay/listwindowinfo-list-id lw))
+                          (old (get-list-rt prev lid))
+                          (new-gen (if is-reset 0 (lay/listwindowinfo-scroll-gen lw)))
+                          (reset-sseq (or is-reset (not (= new-gen (listrtstate-committed-scroll-gen old)))))
+                          (sseq (if reset-sseq 0 (listrtstate-last-sample-seq old)))
+                          (nst (make-listrtstate lid
+                                                 (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                                                 0
+                                                 (lay/listwindowinfo-max-scroll lw)
+                                                 (lay/listwindowinfo-jump-seq lw)
+                                                 new-gen
+                                                 sseq)))
+                     (put-list-rt acc nst))))))
+      (collect-list-rt-from-list (rec/mountednode-children mn) prev is-reset acc1)))
+
+  ;; Collect updated ListRtStates across child list.
+  (def- collect-list-rt-from-list ((cs (list rec/MountedNode)) (prev (list ListRtState))
+                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
+    (if (null cs)
+      acc
+      (collect-list-rt-from-list (cdr cs) prev is-reset
+                                 (collect-list-rt-from-node (car cs) prev is-reset acc))))
+
+  ;; Collect updated ListRtStates from presentation stack entries.
+  (def- collect-list-rt-from-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
+                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
+    (if (null ps)
+      acc
+      (collect-list-rt-from-pres (cdr ps) prev is-reset
+                                 (collect-list-rt-from-node (rec/mountedpresententry-root (car ps))
+                                                            prev is-reset acc))))
+
+  ;; Collect updated ScrollViewStates from MountedNode subtree.
+  (def- collect-sv-from-node ((mn rec/MountedNode) (acc (list lay/ScrollViewState))) -> (list lay/ScrollViewState)
+    (let ((acc1 (match (rec/mountednode-scroll-info mn)
+                  ((res/None) acc)
+                  ((res/Some si)
+                   (put-scroll-sv acc (lay/make-scrollviewstate
+                                        (rec/mountednode-key mn)
+                                        (lay/scrollviewinfo-restore-scroll-y-q4 si)
+                                        (lay/scrollviewinfo-jump-seq si)))))))
+      (collect-sv-from-list (rec/mountednode-children mn) acc1)))
+
+  ;; Collect updated ScrollViewStates across child list.
+  (def- collect-sv-from-list ((cs (list rec/MountedNode)) (acc (list lay/ScrollViewState))) -> (list lay/ScrollViewState)
+    (if (null cs)
+      acc
+      (collect-sv-from-list (cdr cs) (collect-sv-from-node (car cs) acc))))
+
+  ;; Collect updated ScrollViewStates from presentation stack.
+  (def- collect-sv-from-pres ((ps (list rec/MountedPresentEntry))
+                              (acc (list lay/ScrollViewState))) -> (list lay/ScrollViewState)
+    (if (null ps)
+      acc
+      (collect-sv-from-pres (cdr ps)
+                            (collect-sv-from-node (rec/mountedpresententry-root (car ps)) acc))))
+
+  ;; Look up staged last-host-rev for node-id nid in assoc list, falling back to committed rev.
+  (def- get-staged-host-rev ((revs (list (pair i64 i64))) (nid i64) (fallback i64)) -> i64
+    (cond
+      ((null revs) fallback)
+      ((= (car (car revs)) nid) (cdr (car revs)))
+      (t (get-staged-host-rev (cdr revs) nid fallback))))
+
+  ;; Upsert (nid . rev) in staged host-rev assoc list.
+  (def- put-staged-host-rev ((revs (list (pair i64 i64))) (nid i64) (rev i64)) -> (list (pair i64 i64))
+    (cond
+      ((null revs) (list (cons nid rev)))
+      ((= (car (car revs)) nid) (cons (cons nid rev) (cdr revs)))
+      (t (cons (car revs) (put-staged-host-rev (cdr revs) nid rev)))))
+
+  ;; Check whether async pair (kind . id) exists in pending-async list.
+  (def- async-in-list? ((k i64) (id i64) (xs (list (pair i64 i64)))) -> bool
+    (if (null xs)
+      nil
+      (let ((h (car xs)))
+        (if (and (= (car h) k) (= (cdr h) id))
+          t
+          (async-in-list? k id (cdr xs))))))
+
+  ;; Remove async pair (kind . id) from pending-async list.
+  (def- remove-async ((k i64) (id i64) (xs (list (pair i64 i64)))
+                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs)
+      (reverse acc)
+      (let ((h (car xs)))
+        (if (and (= (car h) k) (= (cdr h) id))
+          (append (reverse acc) (cdr xs))
+          (remove-async k id (cdr xs) (cons h acc))))))
+
+  ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover).
+  (def- register-effects ((effs (list ui/Effect)) (pend (list (pair i64 i64)))
+                          (next-id i64) (acc (list cod/AmefRecord))) -> (res/Result (tuple (list (pair i64 i64)) i64 (list cod/AmefRecord)) i64)
+    (if (null effs)
+      (res/Ok (vec pend next-id (reverse acc)))
+      (let* ((ef (car effs))
+             (k (ui/effect-kind ef))
+             (async-evk (if (= k (p/AM-EFF-TIMER)) (p/AM-EV-TIMER) (p/AM-EV-EFFECT-RESULT)))
+             (tracks-async (or (= k (p/AM-EFF-TIMER)) (= k (p/AM-EFF-HTTP)) (= k (p/AM-EFF-STORAGE)))))
+        (cond
+          ((>= next-id (p/AM-ROLLOVER-LIMIT)) (res/Err (p/AM-ERR-EFFECT-CAP)))
+          ((and tracks-async (>= (len pend) (p/AM-MAX-EFFECTS-LIVE))) (res/Err (p/AM-ERR-EFFECT-CAP)))
+          (t
+           (let ((pend1 (if tracks-async (cons (cons async-evk next-id) pend) pend))
+                 (rec (cod/make-amefrecord next-id k (ui/effect-payload ef))))
+             (register-effects (cdr effs) pend1 (+ next-id 1) (cons rec acc))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Event batch processing accumulator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Internal staged accumulator threaded while processing an AMEV event batch.
+  (struct (BatchAcc s)
+    (state s)
+    (state-changed bool)
+    (scale-q4 i64)
+    (vp-w-q4 i64)
+    (vp-h-q4 i64)
+    (mgen i64)
+    (list-states (list ListRtState))
+    (scroll-states (list lay/ScrollViewState))
+    (host-revs (list (pair i64 i64)))
+    (text-edits (list (tuple i64 i64 str)))
+    (text-revs-ack (list (pair i64 i64)))
+    (scroll-acks (list (tuple i64 i64 i64)))
+    (pending-async (list (pair i64 i64)))
+    (consumed-async (list (pair i64 i64)))
+    (next-async-id i64)
+    (emitted-effects (list cod/AmefRecord)))
+
+  ;; Invoke app update-fn on ev and merge resulting state and effects into BatchAcc.
+  (def- (apply-update s) ((spec (AppSpec s)) (ev cod/AmevRecord) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
+    (let ((ufn (appspec-update-fn spec)))
+      (match (ufn (batchacc-state acc) ev)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (match (register-effects (cdr pr) (batchacc-pending-async acc)
+                                  (batchacc-next-async-id acc) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok etup)
+            (res/Ok (make-batchacc (car pr) t
+                                   (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
+                                   (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
+                                   (batchacc-list-states acc) (batchacc-scroll-states acc)
+                                   (batchacc-host-revs acc) (batchacc-text-edits acc)
+                                   (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
+                                   (at etup 0) (batchacc-consumed-async acc)
+                                   (at etup 1) (append (batchacc-emitted-effects acc) (at etup 2))))))))))
+
+  ;; Process one AMEV event record against committed snapshot and BatchAcc.
+  (def- (process-one-event s) ((rt (AppRuntime s)) (ev cod/AmevRecord)
+                               (allow-ui bool) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
+    (let ((k (cod/amevrecord-kind ev))
+          (vep (appruntime-committed-view-epoch rt))
+          (cep (appruntime-committed-code-epoch rt))
+          (snap (appruntime-committed-snapshot rt))
+          (spec (appruntime-spec rt)))
+      (cond
+        ((= k (p/AM-EV-VIEWPORT))
+         (let* ((sc (cod/amevrecord-arg0 ev))
+                (vw (cod/amevrecord-arg1 ev))
+                (vh (cod/amevrecord-arg2 ev))
+                (mg (cod/amevrecord-aux-seq ev))
+                (cur-mg (batchacc-mgen acc))
+                (cur-sc (batchacc-scale-q4 acc))
+                (scale-changed (not (= sc cur-sc))))
+           (if (or (< mg cur-mg) (and scale-changed (<= mg cur-mg)))
+             (res/Err (p/AM-ERR-MEASURE-ENV))
+             (let ((acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
+                                        sc vw vh mg
+                                        (batchacc-list-states acc) (batchacc-scroll-states acc)
+                                        (batchacc-host-revs acc) (batchacc-text-edits acc)
+                                        (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
+                                        (batchacc-pending-async acc) (batchacc-consumed-async acc)
+                                        (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
+               (res/Ok acc1)))))
+        ((or (= k (p/AM-EV-TIMER)) (= k (p/AM-EV-EFFECT-RESULT)))
+         (let ((id (cod/u32-bits (cod/amevrecord-arg1 ev)))
+               (ev-cep (cod/u32-bits (cod/amevrecord-arg3 ev))))
+           (if (not (= ev-cep cep))
+             (res/Ok acc)
+             (let ((pend1 (remove-async k id (batchacc-pending-async acc) nil))
+                   (cons1 (append (batchacc-consumed-async acc) (list (cons k id)))))
+               (let ((acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
+                                          (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
+                                          (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
+                                          (batchacc-list-states acc) (batchacc-scroll-states acc)
+                                          (batchacc-host-revs acc) (batchacc-text-edits acc)
+                                          (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
+                                          pend1 cons1
+                                          (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
+                 (apply-update spec ev acc1))))))
+        ((not allow-ui)
+         (res/Ok acc))
+        ((not (= (cod/u32-bits (cod/amevrecord-arg3 ev)) vep))
+         (res/Ok acc))
+        ((= k (p/AM-EV-TEXT-CHANGE))
+         (let ((nid (cod/amevrecord-target-node-id ev))
+               (hid (cod/amevrecord-handler-id ev))
+               (rev (cod/u32-bits (cod/amevrecord-arg1 ev))))
+           (match (find-mounted-node snap nid)
+             ((res/None) (res/Ok acc))
+             ((res/Some mn)
+              (let ((bound (find-bound-handler (rec/mountednode-binds mn) k))
+                    (last-hrev (get-staged-host-rev (batchacc-host-revs acc) nid
+                                                    (rec/mountednode-last-host-rev mn))))
+                (if (or (not (= (rec/mountednode-kind mn) (p/AM-VIEW-TEXT-FIELD)))
+                        (= bound 0) (not (= bound hid))
+                        (<= rev 0) (not (= (mod rev 2) 0)) (<= rev last-hrev))
+                  (res/Ok acc)
+                  (let* ((fid (rec/mountednode-field-id mn))
+                         (hrevs1 (put-staged-host-rev (batchacc-host-revs acc) nid rev))
+                         (teds1 (cons (vec nid rev (cod/amevrecord-text ev)) (batchacc-text-edits acc)))
+                         (tacks1 (append (batchacc-text-revs-ack acc) (list (cons fid rev))))
+                         (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
+                                              (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
+                                              (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
+                                              (batchacc-list-states acc) (batchacc-scroll-states acc)
+                                              hrevs1 teds1 tacks1 (batchacc-scroll-acks acc)
+                                              (batchacc-pending-async acc) (batchacc-consumed-async acc)
+                                              (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
+                    (apply-update spec ev acc1))))))))
+        ((= k (p/AM-EV-SCROLL))
+         (let ((nid (cod/amevrecord-target-node-id ev))
+               (hid (cod/amevrecord-handler-id ev))
+               (sgen (cod/u32-bits (cod/amevrecord-arg4 ev)))
+               (sseq (cod/amevrecord-aux-seq ev)))
+           (match (find-mounted-node snap nid)
+             ((res/None) (res/Ok acc))
+             ((res/Some mn)
+              (let ((mk (rec/mountednode-kind mn))
+                    (bound (find-bound-handler (rec/mountednode-binds mn) k)))
+                (cond
+                  ((= mk (p/AM-VIEW-LAZY-LIST))
+                   (let* ((lid (rec/mountednode-list-id mn))
+                          (lst (get-list-rt (batchacc-list-states acc) lid)))
+                     (if (or (not (= sgen (listrtstate-committed-scroll-gen lst)))
+                             (<= sseq (listrtstate-last-sample-seq lst)))
+                       (res/Ok acc)
+                       (let* ((nlst (make-listrtstate lid
+                                                      (cod/amevrecord-arg0 ev)
+                                                      (cod/amevrecord-arg2 ev)
+                                                      (listrtstate-committed-max-scroll lst)
+                                                      (listrtstate-committed-jump-seq lst)
+                                                      (listrtstate-committed-scroll-gen lst)
+                                                      sseq))
+                              (ls1 (put-list-rt (batchacc-list-states acc) nlst))
+                              (sacks1 (append (batchacc-scroll-acks acc) (list (vec lid sgen sseq))))
+                              (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
+                                                   (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
+                                                   (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
+                                                   ls1 (batchacc-scroll-states acc)
+                                                   (batchacc-host-revs acc) (batchacc-text-edits acc)
+                                                   (batchacc-text-revs-ack acc) sacks1
+                                                   (batchacc-pending-async acc) (batchacc-consumed-async acc)
+                                                   (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
+                         (if (and (not (= bound 0)) (= bound hid))
+                           (apply-update spec ev acc1)
+                           (res/Ok acc1))))))
+                  ((= mk (p/AM-VIEW-SCROLL-VIEW))
+                   (let* ((sv (get-scroll-sv (batchacc-scroll-states acc) (rec/mountednode-key mn)))
+                          (nsv (lay/make-scrollviewstate (rec/mountednode-key mn)
+                                                         (cod/amevrecord-arg0 ev)
+                                                         (lay/scrollviewstate-committed-jump-seq sv)))
+                          (ss1 (put-scroll-sv (batchacc-scroll-states acc) nsv))
+                          (acc1 (make-batchacc (batchacc-state acc) (batchacc-state-changed acc)
+                                               (batchacc-scale-q4 acc) (batchacc-vp-w-q4 acc)
+                                               (batchacc-vp-h-q4 acc) (batchacc-mgen acc)
+                                               (batchacc-list-states acc) ss1
+                                               (batchacc-host-revs acc) (batchacc-text-edits acc)
+                                               (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
+                                               (batchacc-pending-async acc) (batchacc-consumed-async acc)
+                                               (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
+                     (if (and (not (= bound 0)) (= bound hid))
+                       (apply-update spec ev acc1)
+                       (res/Ok acc1))))
+                  (t (res/Ok acc))))))))
+        ((= k (p/AM-EV-NAV-POP))
+         (apply-update spec ev acc))
+        (t
+         (let ((nid (cod/amevrecord-target-node-id ev))
+               (hid (cod/amevrecord-handler-id ev)))
+           (match (find-mounted-node snap nid)
+             ((res/None) (res/Ok acc))
+             ((res/Some mn)
+              (let ((bound (find-bound-handler (rec/mountednode-binds mn) k)))
+                (if (and (not (= bound 0)) (= bound hid))
+                  (apply-update spec ev acc)
+                  (res/Ok acc))))))))))
+
+  ;; Process a list of AMEV records sequentially.
+  (def- (process-events-loop s) ((rt (AppRuntime s)) (evs (list cod/AmevRecord))
+                                 (allow-ui bool) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
+    (if (null evs)
+      (res/Ok acc)
+      (match (process-one-event rt (car evs) allow-ui acc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok acc1) (process-events-loop rt (cdr evs) allow-ui acc1)))))
+
+  ;; Return true iff event list contains an EV_VIEWPORT record.
+  (def- has-viewport-event? ((evs (list cod/AmevRecord))) -> bool
+    (cond
+      ((null evs) nil)
+      ((= (cod/amevrecord-kind (car evs)) (p/AM-EV-VIEWPORT)) t)
+      (t (has-viewport-event? (cdr evs)))))
+
+  ;; Lay out all presentation stack screens under LayoutCtx.
+  (def- layout-pres-entries ((ps (list ui/PresentEntry)) (vp-w i64) (vp-h i64)
+                             (ctx lay/LayoutCtx)
+                             (acc (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result (list (tuple i64 lay/LayoutNode i64 str)) i64)
+    (if (null ps)
+      (res/Ok (reverse acc))
+      (let ((e (car ps)))
+        (match (lay/layout-tree (ui/presententry-root e) vp-w vp-h ctx)
+          ((res/Err err) (res/Err err))
+          ((res/Ok ln)
+           (layout-pres-entries (cdr ps) vp-w vp-h ctx
+                                (cons (vec (ui/presententry-screen-id e)
+                                           ln
+                                           (ui/presententry-pres-kind e)
+                                           (ui/presententry-title e))
+                                      acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public AppRuntime API: init, step, commit, abort, effects, recovery-reset
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a fresh AppRuntime at view_epoch=0, code_epoch=1, frame_seq=0, IDLE.
+  (def (app-init s) ((spec (AppSpec s))) -> (AppRuntime s)
+    (let* ((ifn (appspec-init-fn spec))
+           (s0 (ifn)))
+      (make-appruntime spec s0 (rec/empty-tree-snapshot)
+                       0 1 1 0 0
+                       16 0 0
+                       (TURN-IDLE) 0 t nil ""
+                       nil nil nil 1 (res/None))))
+
+  ;; Execute non-executing transactional async quarantine (AM_EV_FLAG_QUARANTINE_ASYNC).
+  (def- (step-quarantine-async s) ((rt (AppRuntime s)) (evs (list cod/AmevRecord))) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
+    (if (not (= (len evs) 1))
+      (res/Err (p/AM-ERR-INVALID))
+      (let* ((ev (car evs))
+             (k (cod/amevrecord-kind ev))
+             (id (cod/u32-bits (cod/amevrecord-arg1 ev)))
+             (ev-cep (cod/u32-bits (cod/amevrecord-arg3 ev))))
+        (if (or (not (or (= k (p/AM-EV-TIMER)) (= k (p/AM-EV-EFFECT-RESULT))))
+                (not (= ev-cep (appruntime-committed-code-epoch rt))))
+          (res/Err (p/AM-ERR-INVALID))
+          (let* ((tok (+ (appruntime-pending-token rt) 1))
+                 (pend1 (remove-async k id (appruntime-pending-async rt) nil))
+                 (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
+                                           (appruntime-committed-frame-seq rt) nil)))
+            (match (cod/encode-ambp pkt)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pbytes)
+               (let* ((st (make-stagedturn (appruntime-state rt) nil
+                                           (appruntime-committed-snapshot rt) nil
+                                           (appruntime-committed-view-epoch rt)
+                                           (appruntime-committed-code-epoch rt)
+                                           (appruntime-committed-frame-seq rt)
+                                           (appruntime-committed-measure-env-gen rt)
+                                           (appruntime-display-scale-q4 rt)
+                                           (appruntime-vp-w-q4 rt)
+                                           (appruntime-vp-h-q4 rt)
+                                           (appruntime-list-states rt)
+                                           (appruntime-scroll-states rt)
+                                           pend1 (appruntime-next-async-id rt)
+                                           "" nil nil))
+                      (rt1 (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+                                            (appruntime-committed-snapshot rt)
+                                            (appruntime-committed-view-epoch rt)
+                                            (appruntime-next-view-epoch rt)
+                                            (appruntime-committed-code-epoch rt)
+                                            (appruntime-committed-frame-seq rt)
+                                            (appruntime-committed-measure-env-gen rt)
+                                            (appruntime-display-scale-q4 rt)
+                                            (appruntime-vp-w-q4 rt)
+                                            (appruntime-vp-h-q4 rt)
+                                            (TURN-PATCH-PENDING) tok
+                                            (appruntime-force-full-reset rt)
+                                            (appruntime-unacked-effects rt)
+                                            (appruntime-committed-effects-bytes rt)
+                                            (appruntime-list-states rt)
+                                            (appruntime-scroll-states rt)
+                                            (appruntime-pending-async rt)
+                                            (appruntime-next-async-id rt)
+                                            (res/Some st)))
+                      (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
+                                               (appruntime-committed-measure-env-gen rt)
+                                               pbytes pkt (list (cons k id)) nil nil)))
+                 (res/Ok (cons rt1 env))))))))))
+
+  ;; Emit direct zero-layout recovery reset patch from committed snapshot.
+  (def (app-emit-recovery-reset s) ((rt (AppRuntime s))) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
+    (cond
+      ((not (= (appruntime-turn-state rt) (TURN-IDLE)))
+       (res/Err (p/AM-ERR-PENDING)))
+      ((appruntime-unacked-effects rt)
+       (res/Err (p/AM-ERR-EFFECTS-PENDING)))
+      (t
+       (match (rec/emit-recovery-reset-patch (appruntime-committed-snapshot rt)
+                                             (appruntime-next-view-epoch rt))
+         ((res/Err e) (res/Err e))
+         ((res/Ok rout)
+          (let* ((tok (+ (appruntime-pending-token rt) 1))
+                 (nsnap (rec/reconcileoutput-snapshot rout))
+                 (lrt0 (match (rec/treesnapshot-root nsnap)
+                         ((res/None) nil)
+                         ((res/Some rn) (collect-list-rt-from-node rn (appruntime-list-states rt) t nil))))
+                 (lrt1 (collect-list-rt-from-pres (rec/treesnapshot-present-stack nsnap)
+                                                  (appruntime-list-states rt) t lrt0))
+                 (st (make-stagedturn (appruntime-state rt) nil
+                                      nsnap t
+                                      (rec/treesnapshot-view-epoch nsnap)
+                                      (appruntime-committed-code-epoch rt)
+                                      (rec/treesnapshot-frame-seq nsnap)
+                                      (rec/treesnapshot-measure-env-gen nsnap)
+                                      (appruntime-display-scale-q4 rt)
+                                      (appruntime-vp-w-q4 rt)
+                                      (appruntime-vp-h-q4 rt)
+                                      lrt1 (appruntime-scroll-states rt)
+                                      (appruntime-pending-async rt)
+                                      (appruntime-next-async-id rt)
+                                      "" nil t))
+                 (rt1 (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+                                       (appruntime-committed-snapshot rt)
+                                       (appruntime-committed-view-epoch rt)
+                                       (rec/reconcileoutput-next-view-epoch rout)
+                                       (appruntime-committed-code-epoch rt)
+                                       (appruntime-committed-frame-seq rt)
+                                       (appruntime-committed-measure-env-gen rt)
+                                       (appruntime-display-scale-q4 rt)
+                                       (appruntime-vp-w-q4 rt)
+                                       (appruntime-vp-h-q4 rt)
+                                       (TURN-PATCH-PENDING) tok
+                                       (appruntime-force-full-reset rt)
+                                       (appruntime-unacked-effects rt)
+                                       (appruntime-committed-effects-bytes rt)
+                                       (appruntime-list-states rt)
+                                       (appruntime-scroll-states rt)
+                                       (appruntime-pending-async rt)
+                                       (appruntime-next-async-id rt)
+                                       (res/Some st)))
+                 (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
+                                          (rec/treesnapshot-measure-env-gen nsnap)
+                                          (rec/reconcileoutput-bytes rout)
+                                          (rec/reconcileoutput-packet rout)
+                                          nil nil nil)))
+            (res/Ok (cons rt1 env))))))))
+
+  ;; Execute one transactional app step from an encoded AMEV v1 batch buffer.
+  (def (app-step s) ((rt (AppRuntime s)) (amev-bytes str)) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
+    (cond
+      ((not (= (appruntime-turn-state rt) (TURN-IDLE)))
+       (res/Err (p/AM-ERR-PENDING)))
+      ((appruntime-unacked-effects rt)
+       (res/Err (p/AM-ERR-EFFECTS-PENDING)))
+      (t
+       (match (cod/decode-amev amev-bytes)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pkt)
+          (let* ((flags (cod/amevpacket-flags pkt))
+                 (evs (cod/amevpacket-events pkt))
+                 (req-reset (not (= (fxand flags (p/AM-EV-FLAG-REQUEST-RESET)) 0)))
+                 (quar-async (not (= (fxand flags (p/AM-EV-FLAG-QUARANTINE-ASYNC)) 0)))
+                 (in-sync (and (= (cod/amevpacket-view-epoch pkt) (appruntime-committed-view-epoch rt))
+                               (= (cod/amevpacket-last-applied-frame-seq pkt)
+                                  (appruntime-committed-frame-seq rt))))
+                 (has-committed (> (appruntime-committed-view-epoch rt) 0))
+                 (has-vp (has-viewport-event? evs)))
+            (cond
+              (quar-async
+               (step-quarantine-async rt evs))
+              ((and req-reset in-sync (= (len evs) 0) has-committed)
+               (app-emit-recovery-reset rt))
+              ((and (not in-sync) has-committed (not (and req-reset has-vp)))
+               (app-emit-recovery-reset rt))
+              (t
+               (let* ((allow-ui (or in-sync (not has-committed)))
+                      (b0 (make-batchacc (appruntime-state rt) nil
+                                         (appruntime-display-scale-q4 rt)
+                                         (appruntime-vp-w-q4 rt)
+                                         (appruntime-vp-h-q4 rt)
+                                         (appruntime-committed-measure-env-gen rt)
+                                         (appruntime-list-states rt)
+                                         (appruntime-scroll-states rt)
+                                         nil nil nil nil
+                                         (appruntime-pending-async rt) nil
+                                         (appruntime-next-async-id rt) nil)))
+                 (match (process-events-loop rt evs allow-ui b0)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok b1)
+                    (let* ((spec (appruntime-spec rt))
+                           (vfn (appspec-view-fn spec))
+                           (ns (batchacc-state b1))
+                           (vt (vfn ns))
+                           (force-rst (or (appruntime-force-full-reset rt) req-reset (not has-committed)))
+                           (rrow-opt (match (appspec-render-row-fn spec)
+                                       ((res/None) (res/None))
+                                       ((res/Some f) (res/Some (lambda ((lid i64) (idx i64)) -> (res/Result ui/VNode i64) (f ns lid idx))))))
+                           (lctx (lay/make-layoutctx (batchacc-scale-q4 b1) force-rst
+                                                     (appspec-measure-fn spec) rrow-opt
+                                                     (rt-to-layout-lists (batchacc-list-states b1) nil)
+                                                     (batchacc-scroll-states b1)))
+                           (vp-w (batchacc-vp-w-q4 b1))
+                           (vp-h (batchacc-vp-h-q4 b1)))
+                      (match (match (ui/viewtree-root vt)
+                               ((res/None) (res/Ok (res/None)))
+                               ((res/Some rn)
+                                (match (lay/layout-tree rn vp-w vp-h lctx)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok ln) (res/Ok (res/Some ln))))))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok lroot)
+                         (match (layout-pres-entries (ui/viewtree-present-stack vt) vp-w vp-h lctx nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok lpres)
+                            (match (rec/reconcile-trees (appruntime-committed-snapshot rt)
+                                                        lroot lpres force-rst
+                                                        (appruntime-next-view-epoch rt)
+                                                        (batchacc-mgen b1)
+                                                        (batchacc-text-edits b1))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok rout)
+                               (let ((eff-recs (batchacc-emitted-effects b1)))
+                                 (match (if (null eff-recs)
+                                          (res/Ok "")
+                                          (cod/encode-amef (cod/make-amefpacket
+                                                             (appruntime-committed-code-epoch rt)
+                                                             eff-recs)))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok eff-bytes)
+                                    (let* ((tok (+ (appruntime-pending-token rt) 1))
+                                           (nsnap (rec/reconcileoutput-snapshot rout))
+                                           (used-rst (rec/reconcileoutput-used-full-reset rout))
+                                           (lrt0 (match (rec/treesnapshot-root nsnap)
+                                                   ((res/None) nil)
+                                                   ((res/Some rn) (collect-list-rt-from-node rn (batchacc-list-states b1) used-rst nil))))
+                                           (lrt1 (collect-list-rt-from-pres (rec/treesnapshot-present-stack nsnap)
+                                                                            (batchacc-list-states b1) used-rst lrt0))
+                                           (sv0 (match (rec/treesnapshot-root nsnap)
+                                                  ((res/None) nil)
+                                                  ((res/Some rn) (collect-sv-from-node rn nil))))
+                                           (sv1 (collect-sv-from-pres (rec/treesnapshot-present-stack nsnap) sv0))
+                                           (st (make-stagedturn ns (batchacc-state-changed b1)
+                                                                nsnap t
+                                                                (rec/treesnapshot-view-epoch nsnap)
+                                                                (appruntime-committed-code-epoch rt)
+                                                                (rec/treesnapshot-frame-seq nsnap)
+                                                                (batchacc-mgen b1)
+                                                                (batchacc-scale-q4 b1) vp-w vp-h
+                                                                lrt1 sv1
+                                                                (batchacc-pending-async b1)
+                                                                (batchacc-next-async-id b1)
+                                                                eff-bytes (not (null eff-recs))
+                                                                used-rst))
+                                           (rt1 (make-appruntime spec (appruntime-state rt)
+                                                                 (appruntime-committed-snapshot rt)
+                                                                 (appruntime-committed-view-epoch rt)
+                                                                 (rec/reconcileoutput-next-view-epoch rout)
+                                                                 (appruntime-committed-code-epoch rt)
+                                                                 (appruntime-committed-frame-seq rt)
+                                                                 (appruntime-committed-measure-env-gen rt)
+                                                                 (appruntime-display-scale-q4 rt)
+                                                                 (appruntime-vp-w-q4 rt)
+                                                                 (appruntime-vp-h-q4 rt)
+                                                                 (TURN-PATCH-PENDING) tok
+                                                                 (appruntime-force-full-reset rt)
+                                                                 (appruntime-unacked-effects rt)
+                                                                 (appruntime-committed-effects-bytes rt)
+                                                                 (appruntime-list-states rt)
+                                                                 (appruntime-scroll-states rt)
+                                                                 (appruntime-pending-async rt)
+                                                                 (appruntime-next-async-id rt)
+                                                                 (res/Some st)))
+                                           (env (make-patchenvelope tok
+                                                                    (appruntime-committed-code-epoch rt)
+                                                                    (batchacc-mgen b1)
+                                                                    (rec/reconcileoutput-bytes rout)
+                                                                    (rec/reconcileoutput-packet rout)
+                                                                    (batchacc-consumed-async b1)
+                                                                    (batchacc-text-revs-ack b1)
+                                                                    (batchacc-scroll-acks b1))))
+                                      (res/Ok (cons rt1 env))))))))))))))))))))))))
+
+  ;; Commit staged turn atomically in O(1), publishing state, snapshot, epochs, and effects.
+  (def (app-commit s) ((rt (AppRuntime s)) (token i64)) -> (res/Result (AppRuntime s) i64)
+    (if (or (not (= (appruntime-turn-state rt) (TURN-PATCH-PENDING)))
+            (not (= token (appruntime-pending-token rt))))
+      (res/Err (p/AM-ERR-INVALID))
+      (match (appruntime-staged rt)
+        ((res/None) (res/Err (p/AM-ERR-INVALID)))
+        ((res/Some st)
+         (let ((nstate (if (stagedturn-state-changed st) (stagedturn-state st) (appruntime-state rt)))
+               (nsnap (if (stagedturn-tree-changed st) (stagedturn-snapshot st) (appruntime-committed-snapshot rt)))
+               (nvep (if (stagedturn-tree-changed st) (stagedturn-view-epoch st) (appruntime-committed-view-epoch rt)))
+               (nfseq (if (stagedturn-tree-changed st) (stagedturn-frame-seq st) (appruntime-committed-frame-seq rt)))
+               (nmgen (if (stagedturn-tree-changed st) (stagedturn-measure-env-gen st) (appruntime-committed-measure-env-gen rt)))
+               (nforce (if (stagedturn-clear-force-reset st) nil (appruntime-force-full-reset rt))))
+           (res/Ok (make-appruntime (appruntime-spec rt) nstate nsnap
+                                    nvep (appruntime-next-view-epoch rt)
+                                    (stagedturn-code-epoch st) nfseq nmgen
+                                    (stagedturn-display-scale-q4 st)
+                                    (stagedturn-vp-w-q4 st) (stagedturn-vp-h-q4 st)
+                                    (TURN-IDLE) (appruntime-pending-token rt)
+                                    nforce (stagedturn-has-effects st)
+                                    (stagedturn-effects-bytes st)
+                                    (stagedturn-list-states st)
+                                    (stagedturn-scroll-states st)
+                                    (stagedturn-pending-async st)
+                                    (stagedturn-next-async-id st)
+                                    (res/None))))))))
+
+  ;; Abort a pending turn (MEASURE_PENDING or PATCH_PENDING) without publishing staged state.
+  (def (app-abort s) ((rt (AppRuntime s)) (token i64) (reason i64)) -> (res/Result (AppRuntime s) i64)
+    (if (or (= (appruntime-turn-state rt) (TURN-IDLE))
+            (not (= token (appruntime-pending-token rt)))
+            (and (not (= reason (p/AM-ABORT-VALIDATION)))
+                 (not (= reason (p/AM-ABORT-HOST-RESET)))))
+      (res/Err (p/AM-ERR-INVALID))
+      (let ((nforce (if (= reason (p/AM-ABORT-HOST-RESET)) t (appruntime-force-full-reset rt))))
+        (res/Ok (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+                                 (appruntime-committed-snapshot rt)
+                                 (appruntime-committed-view-epoch rt)
+                                 (appruntime-next-view-epoch rt)
+                                 (appruntime-committed-code-epoch rt)
+                                 (appruntime-committed-frame-seq rt)
+                                 (appruntime-committed-measure-env-gen rt)
+                                 (appruntime-display-scale-q4 rt)
+                                 (appruntime-vp-w-q4 rt) (appruntime-vp-h-q4 rt)
+                                 (TURN-IDLE) (appruntime-pending-token rt)
+                                 nforce (appruntime-unacked-effects rt)
+                                 (appruntime-committed-effects-bytes rt)
+                                 (appruntime-list-states rt)
+                                 (appruntime-scroll-states rt)
+                                 (appruntime-pending-async rt)
+                                 (appruntime-next-async-id rt)
+                                 (res/None))))))
+
+  ;; Read committed post-commit AMEF v1 effect buffer (retryable until app-ack-effects).
+  (def (app-read-effects s) ((rt (AppRuntime s))) -> str
+    (appruntime-committed-effects-bytes rt))
+
+  ;; Acknowledge committed effects, clearing unacked-effects to unblock future steps.
+  (def (app-ack-effects s) ((rt (AppRuntime s))) -> (AppRuntime s)
+    (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+                     (appruntime-committed-snapshot rt)
+                     (appruntime-committed-view-epoch rt)
+                     (appruntime-next-view-epoch rt)
+                     (appruntime-committed-code-epoch rt)
+                     (appruntime-committed-frame-seq rt)
+                     (appruntime-committed-measure-env-gen rt)
+                     (appruntime-display-scale-q4 rt)
+                     (appruntime-vp-w-q4 rt) (appruntime-vp-h-q4 rt)
+                     (appruntime-turn-state rt) (appruntime-pending-token rt)
+                     (appruntime-force-full-reset rt) nil ""
+                     (appruntime-list-states rt)
+                     (appruntime-scroll-states rt)
+                     (appruntime-pending-async rt)
+                     (appruntime-next-async-id rt)
+                     (appruntime-staged rt))))

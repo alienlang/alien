@@ -21,6 +21,7 @@
   (import exp.ml.cuda_fuse_lower :as fz)
   (import exp.ml.cuda_mem_plan :as mem)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
+          ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
           ml-plan-compile! ml-plan-run! ml-plan-free!)
 
@@ -76,6 +77,76 @@
       ((eq dt 'bool)
        (cons 'ok (if (or (null val) (and (numberp val) (fx= val 0))) "0" "1")))
       (t (cons 'ok (str val)))))
+
+  ;; Describes the V1 CPU fusion wire contract. Optional refs use 0, never h:0.
+  (def- cpu-fused-schema ((verb sym)) -> (list any)
+    (cond
+      ((eq verb 'rmsnorm-fwd) '("CPU_RMSNORM_FWD" ref ref i64 i64 f64))
+      ((eq verb 'rmsnorm-bwd-dx) '("CPU_RMSNORM_BWD_DX" ref ref ref i64 i64 f64))
+      ((eq verb 'rmsnorm-bwd-dw) '("CPU_RMSNORM_BWD_DW" ref ref ref i64 i64 f64))
+      ((eq verb 'layernorm-fwd) '("CPU_LAYERNORM_FWD" ref opt-ref opt-ref i64 i64 f64))
+      ((eq verb 'layernorm-bwd-dx) '("CPU_LAYERNORM_BWD_DX" ref ref opt-ref i64 i64 f64))
+      ((eq verb 'softmax-fwd) '("CPU_SOFTMAX_FWD" ref i64 i64))
+      ((eq verb 'softmax-bwd) '("CPU_SOFTMAX_BWD" ref ref i64 i64))
+      ((eq verb 'gelu-tanh-fwd) '("CPU_GELU_TANH_FWD" ref))
+      ((eq verb 'swiglu-fwd) '("CPU_SWIGLU_FWD" ref ref))
+      ((eq verb 'swiglu-bwd-gate) '("CPU_SWIGLU_BWD_GATE" ref ref ref))
+      ((eq verb 'swiglu-bwd-up) '("CPU_SWIGLU_BWD_UP" ref ref))
+      ((eq verb 'rope-neox-fwd) '("CPU_ROPE_NEOX_FWD" ref i64 i64 i64 i64 i64 f64))
+      ((eq verb 'rope-neox-bwd) '("CPU_ROPE_NEOX_BWD" ref i64 i64 i64 i64 i64 f64))
+      ((eq verb 'sdpa-fwd) '("CPU_SDPA_FWD" ref ref ref i64 i64 i64 i64 flag f64))
+      ((eq verb 'sdpa-bwd-q) '("CPU_SDPA_BWD_Q" ref ref ref ref ref i64 i64 i64 i64 flag f64))
+      ((eq verb 'sdpa-bwd-kv) '("CPU_SDPA_BWD_KV" ref ref ref ref ref i64 i64 i64 i64 flag f64 flag))
+      ((eq verb 'ce-fwd) '("CPU_CE_FWD" ref ref i64 i64 i64))
+      ((eq verb 'ce-bwd) '("CPU_CE_BWD" ref ref ref i64 i64 i64))
+      ((eq verb 'linear-bias) '("CPU_LINEAR_BIAS" ref ref opt-ref i64 i64 i64))
+      ((eq verb 'sum-sq-f64) '("CPU_SUM_SQ_F64" ref))
+      ((eq verb 'adamw-m) '("CPU_ADAMW_M" ref ref opt-ref f64 f64))
+      ((eq verb 'adamw-v) '("CPU_ADAMW_V" ref ref opt-ref f64 f64))
+      ((eq verb 'adamw-param) '("CPU_ADAMW_PARAM" ref ref ref f64 f64 f64 f64 f64))
+      (t nil)))
+
+  ;; Accepts positive handles and nonnegative register indices, not arbitrary wire text.
+  (def- cpu-fused-ref-p ((arg any)) -> bool
+    (if (not (stringp arg)) nil
+      (let* ((n (len arg))
+             (h (s/starts-with arg "h:"))
+             (r (s/starts-with arg "r:"))
+             (i (if (and (or h r) (fx>= n 3) (fx<= n 21)
+                         (or (and r (fx= n 3)) (not (fx= (byte arg 2) 48))))
+                  (s/parse-uint (sub arg 2 n)) nil)))
+        (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807)))))
+
+  ;; Validates the number and types of tokens before assembling the batch command.
+  (def- cpu-fused-tokens ((schema (list any)) (args (list any)) (rev (list str))) -> (pair sym str)
+    (cond
+      ((and (null schema) (null args)) (cons 'ok (string-join (reverse rev) " ")))
+      ((or (null schema) (null args)) (cons 'err "CPU fusion: wrong argument count"))
+      (t
+       (let* ((kind (car schema))
+              (arg (car args))
+              (token (cond
+                       ((and (eq kind 'opt-ref) (null arg)) "0")
+                       ((and (or (eq kind 'ref) (eq kind 'opt-ref)) (cpu-fused-ref-p arg)) arg)
+                       ((and (eq kind 'f64) (f64p arg)) (cdr (format-fill-scalar 'f64 arg)))
+                       ((and (eq kind 'i64) (numberp arg)
+                             (>= arg -9223372036854775808) (<= arg 9223372036854775807)) (str arg))
+                       ((and (eq kind 'flag) (or (eq arg t) (null arg))) (if arg "1" "0"))
+                       (t nil))))
+         (if (null token)
+           (cons 'err "CPU fusion: invalid wire argument")
+           (cpu-fused-tokens (cdr schema) (cdr args) (cons token rev)))))))
+
+  ;; Encodes one CPU fusion command in wire order. Flags are booleans; nil also denotes an absent optional ref.
+  (def cpu-fused-line ((verb sym) (args (list any))) -> (pair sym str)
+    (let ((schema (cpu-fused-schema verb)))
+      (if (null schema)
+        (cons 'err "CPU fusion: unsupported verb")
+        (cpu-fused-tokens (cdr schema) args (list (car schema))))))
+
+  ;; Accepts only the explicit W3 capability in a caller-cached successful INFO response.
+  (def cpu-fused-verbs-enabled ((info (map str str))) -> bool
+    (equal (map-get-or info "cpu_fused" "0") "1"))
 
   ;; Formats the zero scalar literal for allocating a kernel output buffer via FILL.
   (def- format-zero-scalar ((dt sym)) -> (pair sym str)
@@ -403,7 +474,7 @@
     (kcache any)
     (klist any)
     (kcache-synced bool)
-    (fz any)
+    (fz any) ;; CUDA use-counts, 'cpu-fused for negotiated eager CPU lowering, or nil.
     (plan-memory bool))
 
   ;; One loaded PTX kernel signature from a KERNEL_LIST `@kid:nparams:bx:by:bz:smem:aliases:sha:name` token.
@@ -613,19 +684,23 @@
 
   ;; Lowers a single op node on already-lowered contiguous input refs.
   (def- lower-op-node ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str)) (attrs any) (st LowerState)) -> (pair sym any)
-    (let* ((dt (ten/tensor-dtype tn))
-           (dt-s (str dt)))
+    (let ((dt (ten/tensor-dtype tn)))
       (cond
         ((eq op 'fill)
          (let ((rf (format-fill-scalar dt (car attrs))))
            (if (eq (car rf) 'err)
              (cons 'err (cons (cdr rf) st))
-             (let ((line (cat "FILL " dt-s " " (str (ten/tensor-numel tn)) " " (cdr rf))))
+             (let ((line (cat "FILL " (str dt) " " (str (ten/tensor-numel tn)) " " (cdr rf))))
                (cons 'ok (emit-op st line))))))
         ((eq op 'arange)
-         (let* ((line (cat "ARANGE " dt-s " " (str (car attrs)))))
+         (let* ((line (cat "ARANGE " (str dt) " " (str (car attrs)))))
            (cons 'ok (emit-op st line))))
         ((or (eq op 'contiguous) (eq op 'reshape))
+         (cons 'ok (cons (car in-refs) st)))
+        ;; Operands are packed by lower-node!. A permutation between contiguous layouts
+        ;; preserves that packed order, including when it moves only singleton axes.
+        ((and (or (eq op 'transpose) (eq op 'permute))
+              (ten/tensor-contiguous-p (car ins)) (ten/tensor-contiguous-p tn))
          (cons 'ok (cons (car in-refs) st)))
         ((or (eq op 'transpose) (eq op 'permute) (eq op 'slice) (eq op 'expand))
          (let* ((src (car ins))
@@ -653,10 +728,8 @@
              (eq op 'relu) (eq op 'silu) (eq op 'gelu) (eq op 'sin) (eq op 'cos))
          (cons 'ok (emit-op st (cat "EW_UNARY " (str op) " " (car in-refs)))))
         ((eq op 'cast)
-         (cons 'ok (emit-op st (cat "CAST " dt-s " " (car in-refs)))))
-        ((or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
-             (eq op 'pow) (eq op 'max) (eq op 'min)
-             (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge))
+         (cons 'ok (emit-op st (cat "CAST " (str dt) " " (car in-refs)))))
+        ((cpu-ew-binary-p op)
          (cons 'ok (emit-op st (cat "EW_BINARY " (str op) " " (car in-refs) " " (car (cdr in-refs))))))
         ((eq op 'where)
          (cons 'ok (emit-op st (cat "EW_TERNARY where " (car in-refs) " " (car (cdr in-refs)) " " (car (cdr (cdr in-refs)))))))
@@ -671,9 +744,11 @@
                     (m (car (cdr (cdr info))))
                     (k (car (cdr (cdr (cdr info)))))
                     (n (car (cdr (cdr (cdr (cdr info)))))))
-               (if (null bsh)
+               (if (or (null bsh) (fx= (ten/tensor-rank b) 2))
+                 ;; A shared rank-2 weight applies to every consecutive row of A. Flatten
+                 ;; the batch into M rather than copying that weight for each batch member.
                  (cons 'ok (emit-op st (cat "GEMM " (car in-refs) " " (car (cdr in-refs)) " "
-                                            (str m) " " (str n) " " (str k) " 0 0")))
+                                            (str (* (sh/shape-numel bsh) m)) " " (str n) " " (str k) " 0 0")))
                  (let ((ra (maybe-bcast-matmul-op (car in-refs) (ten/tensor-shape a) bsh m k st)))
                    (if (eq (car ra) 'err)
                      ra
@@ -772,7 +847,7 @@
                 (pv-f (format-fill-scalar dt pv)))
            (if (eq (car pv-f) 'err)
              (cons 'err (cons (cdr pv-f) st))
-             (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " dt-s " " (car in-refs) " " (car (cdr in-refs)) " "
+             (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " (str dt) " " (car in-refs) " " (car (cdr in-refs)) " "
                                         (str b) " " (str ml) " " (str d) " " (cdr pv-f)))))))
         ((eq op 'padded-to-jagged)
          (let* ((dsh (ten/tensor-shape (car ins)))
@@ -940,9 +1015,10 @@
                      (r-col (car e3))
                      (e4 (emit-op (cdr e3) (cat "EW_BINARY gt " r-col " " r-row)))
                      (r-cond (car e4))
-                     (e5 (emit-op (cdr e4) (cat "FILL " dt-s " " (str n2) " " (cdr rf-ninf))))
+                     (dtype-token (str dt))
+                     (e5 (emit-op (cdr e4) (cat "FILL " dtype-token " " (str n2) " " (cdr rf-ninf))))
                      (r-ninf (car e5))
-                     (e6 (emit-op (cdr e5) (cat "FILL " dt-s " " (str n2) " " (cdr rf-zero))))
+                     (e6 (emit-op (cdr e5) (cat "FILL " dtype-token " " (str n2) " " (cdr rf-zero))))
                      (r-zero (car e6))
                      (e7 (emit-op (cdr e6) (cat "EW_TERNARY where " r-cond " " r-ninf " " r-zero))))
                 (cons 'ok e7))))))
@@ -2332,67 +2408,126 @@
                       (cons 'ok (emit-op st2 (cat "GEMM " a-ref " " b-ref " "
                                                   (str m-out) " " (str n-out) " " (str k-flat) " 1 0")))))))))))))
 
-  ;; Normalizes a rank-2 transpose axis (-2..1) to 0/1, or -1 when out of range.
-  (def- norm-axis2 ((a any)) -> i64
-    (cond
-      ((not (numberp a)) -1)
-      ((and (fx>= a 0) (fx<= a 1)) a)
-      ((and (fx>= a -2) (fx<= a -1)) (fx+ a 2))
-      (t -1)))
-
-  ;; Returns the rank-2 source of a rank-2 transpose view that swaps its two axes, or nil.
-  (def- transpose2d-source ((t ten/Tensor)) -> any
-    (let ((node (ten/tensor-node t)))
-      (if (and (pairp node) (eq (car node) 'op) (eq (car (cdr node)) 'transpose))
-        (let* ((ins (car (cdr (cdr node))))
-               (attrs (car (cdr (cdr (cdr node)))))
-               (src (if (pairp ins) (car ins) nil)))
-          (if (and (not (null src))
-                   (pairp attrs)
-                   (pairp (cdr attrs))
-                   (fx= (length (ten/tensor-shape t)) 2)
-                   (fx= (length (ten/tensor-shape src)) 2)
-                   (fx>= (norm-axis2 (car attrs)) 0)
-                   (fx>= (norm-axis2 (car (cdr attrs))) 0)
-                   (not (fx= (norm-axis2 (car attrs)) (norm-axis2 (car (cdr attrs))))))
-            src
-            nil))
+  ;; Returns a matrix transpose source unless the view already denotes a bound input/ref.
+  (def- cpu-last2-transpose-source ((x ten/Tensor) (rank i64) (memo any)) -> (? ten/Tensor)
+    (let ((node (ten/tensor-node x)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose)
+               (not (has memo (ten/tensor-id x))))
+        (let* ((attrs (at node 3))
+               (a (car attrs))
+               (b (cadr attrs))
+               (a0 (if (fx< a 0) (fx+ a rank) a))
+               (b0 (if (fx< b 0) (fx+ b rank) b))
+               (m (fx- rank 2))
+               (n (fx- rank 1))
+               (src (car (at node 2))))
+          (if (and (or (and (fx= a0 m) (fx= b0 n)) (and (fx= a0 n) (fx= b0 m)))
+                   (eq (ten/tensor-storage x) (ten/tensor-storage src)))
+            src nil))
         nil)))
 
-  ;; For a CPU 2D x 2D matmul, returns (list a-src b-src) naming the sources of operands that are
-  ;; plain 2D transpose views (nil entries otherwise), or nil when no operand qualifies.
+  ;; Selects transpose folding for matching batches or an unchanged, shared right weight.
   (def- gemm-trans-sources ((op sym) (inputs (list ten/Tensor)) (st LowerState)) -> any
-    (if (and (eq op 'matmul)
-             (not (lowerstate-is-cuda st))
-             (fx= (length inputs) 2)
-             (fx= (length (ten/tensor-shape (car inputs))) 2)
-             (fx= (length (ten/tensor-shape (car (cdr inputs)))) 2))
-      (let ((sa (transpose2d-source (car inputs)))
-            (sb (transpose2d-source (car (cdr inputs)))))
+    (if (and (or (eq op 'matmul) (eq op 'bmm)) (not (lowerstate-is-cuda st)))
+      (let* ((a (car inputs))
+             (b (cadr inputs))
+             (ar (ten/tensor-rank a))
+             (br (ten/tensor-rank b))
+             (matched (and (fx= ar br)
+                           (equal (list-take-i64 (ten/tensor-shape a) (fx- ar 2))
+                                  (list-take-i64 (ten/tensor-shape b) (fx- br 2)))))
+             (memo (lowerstate-memo st))
+             (sa (if matched (cpu-last2-transpose-source a ar memo) nil))
+             (sb (if (or matched (fx= br 2)) (cpu-last2-transpose-source b br memo) nil)))
         (if (or (not (null sa)) (not (null sb))) (list sa sb) nil))
       nil))
 
-  ;; Emits GEMM with transpose flags, avoiding a full weight copy for x @ W^T each decode step.
-  ;; The transpose kernel may accumulate in a different order than GEMM on a materialized transpose.
+  ;; Emits the GEMM/BMM transpose flags so prepared weights and cached keys need no layout copy.
   (def- lower-gemm-trans ((inputs (list ten/Tensor)) (src-refs (list str)) (ta bool) (tb bool) (st LowerState)) -> (pair sym any)
-    (let ((mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape (car (cdr inputs)))))))
+    (let* ((b (cadr inputs))
+           (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape b)))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
         (let* ((info (cdr mr))
-               (m (car (cdr (cdr info))))
-               (k (car (cdr (cdr (cdr info)))))
-               (n (car (cdr (cdr (cdr (cdr info)))))))
-          (cons 'ok (emit-op st (cat "GEMM " (car src-refs) " " (car (cdr src-refs)) " "
-                                     (str m) " " (str n) " " (str k) " "
+               (bsh (cadr info))
+               (m (at info 2))
+               (k (at info 3))
+               (n (at info 4))
+               (batch (sh/shape-numel bsh))
+               (prefix (cat (if (fx= (ten/tensor-rank b) 2) "GEMM " "BMM ")
+                            (car src-refs) " " (cadr src-refs) " ")))
+          (cons 'ok (emit-op st (cat prefix
+                                     (if (fx= (ten/tensor-rank b) 2) (str (* batch m))
+                                       (cat (str batch) " " (str m)))
+                                     " " (str n) " " (str k) " "
                                      (if ta "1" "0") " " (if tb "1" "0"))))))))
+
+  ;; Identifies the binary ALU op family whose CPU wire verb broadcasts packed scalars.
+  (def- cpu-ew-binary-p ((op sym)) -> bool
+    (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
+        (eq op 'pow) (eq op 'max) (eq op 'min)
+        (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
+
+  ;; Finds an expanded scalar unless a plan input already binds this expanded value.
+  (def- expanded-scalar-source ((x ten/Tensor) (memo any)) -> (? ten/Tensor)
+    (let ((node (ten/tensor-node x)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'expand))
+        (let ((src (car (at node 2))))
+          (if (and (fx= (ten/tensor-numel src) 1)
+                   (eq (ten/tensor-storage x) (ten/tensor-storage src))
+                   (not (has memo (ten/tensor-id x)))) src nil))
+        nil)))
+
+  ;; Uses stock CPU scalar broadcasting when it doesn't forfeit the large f64 SIMD kernel.
+  ;; At least one packed operand must
+  ;; retain the full size (even for all-scalar expands), and empty outputs do not broadcast.
+  (def- cpu-ew-inputs ((op sym) (out ten/Tensor) (ins (list ten/Tensor)) (memo any)) -> (list ten/Tensor)
+    (let ((ternary (eq op 'where)))
+      (if (or ternary (cpu-ew-binary-p op))
+        (let* ((a (expanded-scalar-source (car ins) memo))
+               (b (expanded-scalar-source (cadr ins) memo))
+               (c (if ternary (expanded-scalar-source (at ins 2) memo) nil)))
+          (if (and (null a) (null b) (null c)) ins
+            (let ((n (ten/tensor-numel out)))
+              ;; f32 has native scalar SIMD; large f64 outputs keep the stock dense SIMD path.
+              (if (or (fx<= n 1) (and (eq (ten/tensor-dtype out) 'f64) (fx> n 8192))) ins
+                (let* ((first (if (and (not (null a)) (or (null b) (and ternary (null c)))) a (car ins)))
+                       (second (if (null b) (cadr ins) b)))
+                  (if ternary
+                    (list first second (if (null c) (at ins 2) c))
+                    (list first second)))))))
+        ins)))
+
+  ;; Materializes the fused inputs in contract order and emits one output register.
+  (def- lower-cpu-fused! ((sess rt/RtSession) (hint ops/CpuFusion) (ts (list (? ten/Tensor)))
+                         (st LowerState) (refs-rev (list any))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ts)
+      (let ((line (cpu-fused-line (ops/cpufusion-verb hint) (append (reverse refs-rev) (ops/cpufusion-args hint)))))
+        (if (eq (car line) 'ok)
+          (cons 'ok (emit-op st (cdr line)))
+          (cons 'err (cons (cdr line) st))))
+      (let ((x (car ts)))
+        (if (null x)
+          (lower-cpu-fused! sess hint (cdr ts) st (cons nil refs-rev))
+          (let ((r (lower-node! sess x st)))
+            (if (eq (car r) 'err)
+              r
+              (lower-cpu-fused! sess hint (cdr ts) (cddr r) (cons (cadr r) refs-rev))))))))
 
   ;; Lowers a Tensor node in deterministic topological order with 120-bit ID memoization.
   (def- lower-node! ((sess rt/RtSession) (tn ten/Tensor) (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((key (ten/tensor-id tn))
-           (cached (get-or (lowerstate-memo st) key nil))
-           (node (ten/tensor-node tn)))
+           (memo (lowerstate-memo st))
+           (known (get-or memo key nil))
+           (node (ten/tensor-node tn))
+           (hint (if (and (null known) (eq (lowerstate-fz st) 'cpu-fused) (null (ten/tensor-storage tn)))
+                   (ops/tensor-cpu-fusion tn) nil)))
       (cond
-        ((not (null cached)) (cons 'ok (cons cached st)))
+        ((not (null known)) (cons 'ok (cons known st)))
+        ((not (null hint))
+         (let ((r (lower-cpu-fused! sess hint (ops/cpufusion-inputs hint) st nil)))
+           (if (eq (car r) 'err) r
+             (cons 'ok (cons (cadr r) (memo-put (cddr r) key (cadr r)))))))
         ((ten/tensor-is-symbolic-p tn)
          (cons 'err (cons "ml-run!: cannot execute symbolic tensor" st)))
         ((and (pairp node) (eq (car node) 'tag-leaf))
@@ -2440,10 +2575,11 @@
                        (or (and (lowerstate-has-cublas st) (or (eq dt 'f32) (eq dt 'f64)))
                            (and (lowerstate-has-cublas-gemm-ex st) (or (eq dt 'f16) (eq dt 'bf16))))))
                 (expand-fill-p
-                  (and (lowerstate-is-cuda st)
-                       (eq op 'expand)
-                       (let ((snode (ten/tensor-node (car inputs))))
-                         (and (pairp snode) (eq (car snode) 'op) (eq (car (cdr snode)) 'fill)))))
+                  (and (eq op 'expand)
+                       (let* ((src (car inputs))
+                              (snode (ten/tensor-node src)))
+                         (and (pairp snode) (eq (car snode) 'op) (eq (car (cdr snode)) 'fill)
+                              (not (has memo (ten/tensor-id src)))))))
                 ;; cuda_fuse_lower: identity folds, fused elementwise groups, collapsed/zero-copy view chains.
                 (fz-on (and (lowerstate-is-cuda st) (not (null (lowerstate-fz st)))))
                 (fz-fold (if fz-on (fz/fz-alias-fold tn) nil))
@@ -2452,7 +2588,7 @@
                 ;; A skipped fused group keeps its synced kernel cache (with the failure recorded) for op-by-op lowering.
                 (st (if (and (not (null fz-res)) (eq (car fz-res) 'skip)) (cdr fz-res) st))
                 (fz-view (if (and fz-on (null fz-fold) (null fz-plan)) (fz/fz-view-plan tn (lowerstate-memo st)) nil))
-                ;; CPU only: (a-src b-src) when a matmul operand is a plain 2D transpose view.
+                ;; CPU only: packed sources of transpose views usable by GEMM/BMM.
                 (tsrc (gemm-trans-sources op inputs st)))
            (cond
              ((not (null fz-fold))
@@ -2514,7 +2650,8 @@
                              (st2 (memo-put (cdr (cdr ro)) key ref)))
                         (cons 'ok (cons ref st2))))))))
              (t
-              (let ((ri (lower-tensor-list! sess inputs st nil)))
+              (let* ((args (if (lowerstate-is-cuda st) inputs (cpu-ew-inputs op tn inputs memo)))
+                     (ri (lower-tensor-list! sess args st nil)))
                 (if (eq (car ri) 'err)
                   ri
                   (let* ((in-refs (car (cdr ri)))
@@ -2605,11 +2742,9 @@
                       (cons 'err (cons "ml-run!: internal error: expected batch register ref" (cdr (cdr rc))))
                       (ensure-output-regs! sess (cdr outs) (cdr refs) (put used new-idx t) (cdr (cdr rc)) (cons new-idx acc))))))
               (let* ((line (fmt-copy-strided ref 0 sh-t cs (ten/tensor-numel t) 0 cs))
-                     (em (emit-op st line))
-                     (new-idx (ref-reg-index (car em))))
-                (if (null new-idx)
-                  (cons 'err (cons "ml-run!: internal error: expected batch register ref" (cdr em)))
-                  (ensure-output-regs! sess (cdr outs) (cdr refs) (put used new-idx t) (cdr em) (cons new-idx acc))))))))))
+                     (new-idx (lowerstate-next-reg st))
+                     (em (emit-op st line)))
+                (ensure-output-regs! sess (cdr outs) (cdr refs) (put used new-idx t) (cdr em) (cons new-idx acc)))))))))
 
   ;; Extracts rt-handle integers from donate-tensors list.
   (def- collect-donate-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
@@ -2631,11 +2766,23 @@
 
   ;; Lowers lazy Tensor DAGs into one transactional BATCH_RUN and returns (ok . (list Tensor)).
   ;; On --backend cuda, cuda_fuse_lower fusion is on unless ALIEN_ML_FUSE=0 is set in the environment.
+  ;; On --backend cpu, negotiated CPU_* fused verbs are enabled automatically when advertised by INFO.
   (def ml-run! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
-    (ml-run-fused! sess outputs donate-tensors 'env))
+    (ml-run-lowered! sess outputs donate-tensors 'env (rt/rtsession-has-cpu-fused sess)))
 
-  ;; ml-run! with an explicit fusion mode: t (fuse), nil (op-by-op lowering) or 'env (ALIEN_ML_FUSE switch).
+  ;; ml-run! with an explicit CUDA fusion mode: t, nil (op-by-op) or 'env (ALIEN_ML_FUSE).
   (def ml-run-fused! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor)) (fuse any)) -> (pair sym any) (!io !fs !net !try)
+    (ml-run-lowered! sess outputs donate-tensors fuse nil))
+
+  ;; Opts into eager CPU fusion using INFO from this session; no INFO RPC is issued per batch.
+  ;; CUDA ignores the CPU capability and still uses its normal portable graph lowering.
+  (def ml-run-with-cpu-fusion! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor))
+                                (info (map str str))) -> (pair sym any) (!io !fs !net !try)
+    (ml-run-lowered! sess outputs donate-tensors 'env (cpu-fused-verbs-enabled info)))
+
+  ;; Shares batching, donation and cleanup between portable execution and opt-in backend fusion.
+  (def- ml-run-lowered! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor))
+                         (fuse any) (cpu-fused bool)) -> (pair sym any) (!io !fs !net !try)
     (let ((rd (collect-donate-handles donate-tensors nil)))
       (if (eq (car rd) 'err)
         rd
@@ -2649,7 +2796,10 @@
                    (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
                    (env (if is-cuda (fz/fz-env-read) ""))
                    (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
-                   (fz-ctx (if (and is-cuda fuse-p) (fz/fz-use-counts outputs) nil))
+                   (fz-ctx (cond
+                             ((and is-cuda fuse-p) (fz/fz-use-counts outputs))
+                             ((and (not is-cuda) cpu-fused) 'cpu-fused)
+                             (t nil)))
                    (planned (and is-cuda (mem/planning-enabled!)))
                    (st0 (make-lowerstate nil 0 (map) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx planned))
                    (rl (lower-tensor-list! sess outputs st0 nil)))

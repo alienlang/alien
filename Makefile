@@ -34,6 +34,7 @@ TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln be_wasm.aln comp_analysis.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
+TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -43,7 +44,7 @@ COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj
 #     an entry without its verified sidecar.
 #  cache_fetch ENTRY DEST TMPL: copy ENTRY out of the cache only if its content matches ENTRY.sha256.
 #  comp_sha COMPILER CACHE_DIR: compute sha256 of COMPILER once per (dev,inode,size,ns-mtime,ns-ctime) across `make -j`.
-CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|render-stamps|scripts|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
+CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|render-stamps|scripts|derived|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
 cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; stmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || { rm -f -- "$$ctmp"; ctmp=""; return 1; }; if cp -p -- "$$1" "$$ctmp" && chmod 755 -- "$$ctmp" && sha256sum -- "$$ctmp" | cut -d' ' -f1 > "$$stmp" && mv -f -- "$$stmp" "$$2.sha256"; then stmp=""; if mv -f -- "$$ctmp" "$$2"; then ctmp=""; return 0; fi; rm -f -- "$$2.sha256"; fi; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; ctmp=""; stmp=""; return 1; }; \
 cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
 comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
@@ -64,7 +65,12 @@ DERIVED_SH = derived_dir() { _dc="$${DERIVED_CACHE_DIR:-}"; \
 	if [ "$(NO_CACHE)" != 0 ] || [ "$${ALIEN_NO_DERIVED_CACHE:-0}" = 1 ] || [ "$${ALIEN_SCRIPT_NO_CACHE:-0}" = 1 ]; then return 0; fi; \
 	while [ -n "$$_dc" ] && [ "$$_dc" != / ] && [ "$$_dc" != "$${_dc%/}" ]; do _dc="$${_dc%/}"; done; \
 	{ [ -n "$$_dc" ] && [ "$$_dc" != / ] && [ ! -L "$$_dc" ]; } || return 0; \
-	case "$$_dc" in /*) [ "$$(realpath -m -- "$$_dc" 2>/dev/null)" = "$$_dc" ] || return 0 ;; esac; \
+	case "$$_dc" in \
+		/*) [ "$$(realpath -m -- "$$_dc" 2>/dev/null)" = "$$_dc" ] || return 0 ;; \
+		*) _rel="$${_dc\#./}"; case "$$_rel" in ""|.|..|*/..|../*|*/../*) return 0 ;; esac; \
+		   _cp=$$(pwd -P 2>/dev/null) || return 0; \
+		   [ "$$(realpath -m -- "$$_dc" 2>/dev/null)" = "$$_cp/$$_rel" ] || return 0 ;; \
+	esac; \
 	_fresh=0; [ -e "$$_dc" ] || _fresh=1; \
 	( umask 077; mkdir -p -- "$$_dc/$$1" ) 2>/dev/null || return 0; \
 	{ [ -d "$$_dc" ] && [ ! -L "$$_dc" ] && [ -d "$$_dc/$$1" ] && [ ! -L "$$_dc/$$1" ]; } || return 0; \
@@ -356,19 +362,34 @@ assemble: src/xa_compiler_all.aln
 # only the shards whose bytes changed rewritten). Run it after any change to the portable runtime, the AIR pipeline or
 # the x86-64 backend; tests/run_air_m4b_selftest.aln fails while stale.
 # air-m4b-templates / air-m4b-templates-check are aliases. A regeneration is also published to the shared derived
-# cache (keyed by the compiler, build/alien, build/alien-run, the generator sources and every compiler module), so the
-# same regeneration in another worktree or after a branch switch is installed in milliseconds. The shards are cached
-# and installed as one all-or-nothing set; NO_CACHE=1 always re-runs the generator and templates-check never consults
-# the cache.
+# cache, keyed by the Makefile, the compiler, build/alien, build/alien-run, the generator sources, every compiler module
+# that is not a shard, and each shard's hand-written text outside its BEGIN/END GENERATED region (the generator rebuilds
+# every region, so a stale or other-branch region still hits). The same regeneration in another worktree or after a
+# branch switch is then installed in milliseconds. A shard without exactly one ordered marker pair bypasses the cache
+# (fail closed: a partial key could restore stale shards over hand-written edits). The shards are cached and installed
+# as one all-or-nothing set; NO_CACHE=1 always re-runs the generator and templates-check never consults the cache.
 .PHONY: templates templates-check air-m4b-templates air-m4b-templates-check
 templates: assemble | build/alien-run
 	@set -eu; $(DERIVED_SH); dtmp=""; s1=""; s2=""; stage=""; \
 	trap '[ -z "$$dtmp" ] || rm -f -- "$$dtmp"; [ -z "$$s1" ] || rm -f -- "$$s1"; [ -z "$$s2" ] || rm -f -- "$$s2"; [ -z "$$stage" ] || rm -rf -- "$$stage"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
-	cdir=$$(derived_dir templates); key=""; hit=0; keysrc=""; \
-	if [ -n "$$cdir" ] && [ -x "$(COMPILER)" ] && [ -x build/alien ] && [ -x build/alien-run ] && \
-	   keysrc=$$(sha256sum -- Makefile "$(COMPILER)" build/alien build/alien-run $(TMPL_GEN_SRCS) $(COMPILER_MODULES) 2>/dev/null); then \
-		key=$$(printf 'templates-v3\n%s\n' "$$keysrc" | sha256sum | cut -d' ' -f1); \
+	cdir=$$(derived_dir templates); key=""; hit=0; keysrc=""; shard_key=""; \
+	tmpl_markers_ok() { for m in $(TMPL_SHARDS); do \
+		name=$${m#src/xa_air_rt_x64_tmpl_}; name=$${name%.aln}; \
+		awk -v b=";; BEGIN GENERATED AIR-M4B RUNTIME $$name" -v e=";; END GENERATED AIR-M4B RUNTIME $$name" \
+		    '$$0 == b { nb++; lb = NR } $$0 == e { ne++; le = NR } END { exit !(nb == 1 && ne == 1 && lb < le) }' "$$m" 2>/dev/null || { \
+			echo "[CACHE] $$m is unreadable or lacks exactly one ordered BEGIN/END GENERATED marker pair; bypassing the shared derived cache" >&2; \
+			return 1; }; \
+	done; }; \
+	if [ -n "$$cdir" ] && [ -x "$(COMPILER)" ] && [ -x build/alien ] && [ -x build/alien-run ] && tmpl_markers_ok && \
+	   keysrc=$$(sha256sum -- Makefile "$(COMPILER)" build/alien build/alien-run $(TMPL_GEN_SRCS) $(TMPL_NON_SHARD_MODULES) 2>/dev/null) && \
+	   shard_key=$$(for m in $(TMPL_SHARDS); do \
+	       name=$${m#src/xa_air_rt_x64_tmpl_}; name=$${name%.aln}; \
+	       awk -v b=";; BEGIN GENERATED AIR-M4B RUNTIME $$name" -v e=";; END GENERATED AIR-M4B RUNTIME $$name" \
+	           '$$0 == b { inside = 1; print; next } $$0 == e { inside = 0; print; next } !inside { print }' "$$m"; \
+	       printf '\0%s\0\n' "$$m"; \
+	   done | sha256sum | cut -d' ' -f1); then \
+		key=$$(printf 'templates-v4\n%s\n%s\n' "$$keysrc" "$$shard_key" | sha256sum | cut -d' ' -f1); \
 		stage=$$(mktemp -d src/.tmplstage.XXXXXX); \
 		hit=1; \
 		for m in $(TMPL_SHARDS); do \
@@ -487,7 +508,7 @@ check: all
 fuzz: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner fuzz
 
-# Regenerate benchmark SVG charts (docs/assets/bench-*.svg) and auto-updated tables in README.md + docs/benchmarks.md (pure Alien, zero python3)
+# Regenerate all 11 managed benchmark outputs (7 SVG charts under docs/assets/bench-*.svg plus README.md, docs/benchmarks.md, docs/concurrency-guide.md, and docs/ML-GUIDE.md; pure Alien, zero python3)
 update-bench-docs: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/update-bench-docs.aln
 
@@ -501,8 +522,8 @@ verify: all verify-acr
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
 
-# Run 6-language head-to-head benchmark (Alien vs Python vs C vs Rust vs Go vs Erlang)
-# bench/run_bench.aln gates update-bench-docs on full GCC+Rust arms and honors UPDATE_BENCH_DOCS=0.
+# Run 7-language head-to-head benchmark (Alien vs Python vs Node.js vs C vs Rust vs Go vs Erlang)
+# bench/run_bench.aln gates update-bench-docs on full 7-language runs and honors UPDATE_BENCH_DOCS=0.
 bench: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/run_bench.aln
@@ -542,16 +563,24 @@ setup-git-merge:
 clean:
 	rm -rf build .xao_cache
 
+# Delete BUILD_CACHE_DIR, XAO_CACHE_DIR and the derived cache. Each one must be a plain directory carrying the
+# .alien-cache-marker the Makefile drops. A cache path that is itself a symlink is refused, so its target is never
+# deleted; a symlinked parent directory (such as ~/.cache) is fine, as it is for alien-link. "/", $HOME, the working
+# tree and any directory containing it are refused after resolving symlinks. The quoted case pattern compares the
+# resolved paths literally (no glob or backslash-escape processing).
 clean-cache:
-	@set -u; for d in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
-		[ -n "$$d" ] || continue; \
-		d=$$(realpath -m -- "$$d" 2>/dev/null || printf '%s' "$$d"); \
+	@set -u; for raw in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
+		[ -n "$$raw" ] || continue; \
+		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
+		if [ -L "$$raw" ]; then echo "[clean-cache] refusing '$$raw': it is a symlink, not a plain directory" >&2; continue; fi; \
+		[ -e "$$raw" ] || continue; \
+		if [ ! -d "$$raw" ]; then echo "[clean-cache] refusing '$$raw': not a plain directory" >&2; continue; fi; \
+		d=$$(realpath -m -- "$$raw" 2>/dev/null || printf '%s' "$$raw"); \
 		cur=$$(realpath -m -- "$(CURDIR)" 2>/dev/null || printf '%s' "$(CURDIR)"); \
 		home=$$(realpath -m -- "$$HOME" 2>/dev/null || printf '%s' "$$HOME"); \
-		case "$$cur/" in "$$d"/*) echo "[clean-cache] refusing '$$d': it contains the working tree" >&2; continue;; esac; \
-		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$d'" >&2; continue; fi; \
-		[ -e "$$d" ] || continue; \
-		if [ -L "$$d" ] || [ ! -d "$$d" ]; then echo "[clean-cache] refusing '$$d': not a plain directory" >&2; continue; fi; \
-		if [ -f "$$d/.alien-cache-marker" ] && [ ! -L "$$d/.alien-cache-marker" ]; then rm -rf -- "$$d"; echo "[clean-cache] removed $$d"; \
-		else echo "[clean-cache] refusing '$$d': no .alien-cache-marker (the Makefile did not create it); remove it manually if it is really a cache" >&2; fi; \
+		case "$$cur/" in "$$d"/*) echo "[clean-cache] refusing '$$raw': it contains the working tree" >&2; continue;; esac; \
+		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$raw'" >&2; continue; fi; \
+		if [ -f "$$raw/.alien-cache-marker" ] && [ ! -L "$$raw/.alien-cache-marker" ]; then \
+			if rm -rf -- "$$raw" && [ ! -e "$$raw" ]; then echo "[clean-cache] removed $$raw"; else echo "[clean-cache] failed to remove '$$raw'" >&2; fi; \
+		else echo "[clean-cache] refusing '$$raw': no .alien-cache-marker (the Makefile did not create it); remove it manually if it is really a cache" >&2; fi; \
 	done

@@ -918,7 +918,7 @@
         (let* ((xs (at nd 1))
                (hn (xaf-sym-low (xaf-item-node (car xs)))))
           (cond
-            ((and (equal hn "module") (pairp (cdr xs)))
+            ((and (or (equal hn "module") (xaf-trait-impl-head-p hn)) (pairp (cdr xs)))
              (xaf-collect-evars-items (cdr items) (xaf-collect-evars-items (cddr xs) acc)))
             ((and (or (equal hn "type") (equal hn "struct") (equal hn "defstruct") (equal hn "data")
                       (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
@@ -2136,6 +2136,15 @@
 (def xaf-cst-node-cmts (nd)
   (reverse (xaf-cst-node-cmts-acc nd nil)))
 
+;; Check whether a trait method declaration or an impl member definition in this file binds a name.
+;; This set only ever blocks a fold (a call to such a name resolves to the method, not to a macro);
+;; it is deliberately separate from `topdefs`, which `xaf-tmpl-sym-mod-unsafe-p` also reads to permit folds.
+(def- xaf-tim-shadowed-p (sym bound)
+  (if (or (null sym) (null bound))
+    nil
+    (let ((m (get bound "__xaf_tim_defs__")))
+      (and (not (null m)) (not (null (get m sym)))))))
+
 ;; Verify a core operator or target macro name is not shadowed by locals, top-level defs, or macros.
 (def xaf-core-unshadowed-p (sym bound fctx)
   (let ((topdefs (at fctx 2))
@@ -2143,6 +2152,7 @@
     (and (null (get bound sym))
          (null (get topdefs sym))
          (null (get mcnts sym))
+         (not (xaf-tim-shadowed-p sym bound))
          (not (xaf-has-mac-p sym bound)))))
 
 ;; Whitelist side-effect-free pure operations safe to duplicate when collapsing repeated macro parameters.
@@ -2323,16 +2333,28 @@
      (xaf-sym-low (xaf-item-node (car (at nd 1)))))
     (t nil)))
 
+;; Resolve one generic header element to its type variable: bare `a` or constrained `(a Ord Show)`.
+;; Returns nil for `!`-prefixed effect variables and anything that is not a type variable.
+(def- xaf-tparam-name (pn)
+  (let ((snd (cond
+               ((xaf-is-sym-node pn) pn)
+               ((and (eq (at pn 0) 'list) (pairp (at pn 1)))
+                (let ((h (xaf-item-node (car (at pn 1)))))
+                  (if (xaf-is-sym-node h) h nil)))
+               (t nil))))
+    (if (null snd)
+      nil
+      (let ((s (at snd 2)))
+        (if (and (fx> (len s) 0) (not (fx= (at s 0) 33))) s nil)))))
+
 ;; Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
 (def xaf-bind-tparams-map (pitems bmap)
   (if (null pitems)
     bmap
-    (let ((pn (xaf-item-node (car pitems))))
-      (if (and (xaf-is-sym-node pn)
-               (let ((s (at pn 2)))
-                 (and (fx> (len s) 0) (not (fx= (at s 0) 33)))))
-        (xaf-bind-tparams-map (cdr pitems) (put bmap (at pn 2) t))
-        (xaf-bind-tparams-map (cdr pitems) bmap)))))
+    (let ((nm (xaf-tparam-name (xaf-item-node (car pitems)))))
+      (if (null nm)
+        (xaf-bind-tparams-map (cdr pitems) bmap)
+        (xaf-bind-tparams-map (cdr pitems) (put bmap nm t))))))
 
 ;; Collect generic value type parameter names from a parameterized `def`/`struct`/`data` header (excluding `!e` effect vars).
 (def xaf-type-hdr-tparams (nd)
@@ -2939,6 +2961,49 @@
     ((has used (car params)) (xaf-t2-all-params-used-p (cdr params) used))
     (t nil)))
 
+;; Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
+;; defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+(def- xaf-trait-impl-member-name (nd)
+  (if (not (and (eq (at nd 0) 'list) (pairp (at nd 1))))
+    nil
+    (let* ((xs (at nd 1))
+           (hn (xaf-sym-low (xaf-item-node (car xs)))))
+      (cond
+        ((null hn) nil)
+        ((xaf-defun-head-p hn)
+         (if (pairp (cdr xs)) (xaf-type-hdr-name (xaf-item-node (cadr xs))) nil))
+        (t hn)))))
+
+;; Collect the member names declared by every `trait` and defined by every `impl` in a scope,
+;; descending into inline modules, so folding never emits a call those methods would capture.
+(def- xaf-collect-trait-impl-defs (items acc)
+  (if (null items)
+    acc
+    (let ((nd (xaf-item-node (car items))))
+      (if (not (and (eq (at nd 0) 'list) (pairp (at nd 1))))
+        (xaf-collect-trait-impl-defs (cdr items) acc)
+        (let* ((xs (at nd 1))
+               (hn (xaf-sym-low (xaf-item-node (car xs)))))
+          (cond
+            ((and (equal hn "module") (pairp (cdr xs)))
+             (xaf-collect-trait-impl-defs (cdr items) (xaf-collect-trait-impl-defs (cddr xs) acc)))
+            ((and (xaf-trait-impl-head-p hn) (pairp (cdr xs)))
+             (xaf-collect-trait-impl-defs (cdr items)
+               (xaf-collect-member-names (cddr xs) acc)))
+            (t (xaf-collect-trait-impl-defs (cdr items) acc))))))))
+
+;; Fold one trait/impl body into the shadow set, skipping members that declare no name.
+(def- xaf-collect-member-names (members acc)
+  (if (null members)
+    acc
+    (let ((nm (xaf-trait-impl-member-name (xaf-item-node (car members)))))
+      (xaf-collect-member-names (cdr members) (if (null nm) acc (put acc nm t))))))
+
+;; Recognize the `trait` and `impl` declaration heads, whose headers and method declarations
+;; are never expression sites for rewriting, folding, or discovery.
+(def- xaf-trait-impl-head-p (name)
+  (or (equal name "trait") (equal name "impl")))
+
 ;; Reject top-level definition forms, quotes, and unquoted heads as Tier 2 template roots.
 (def xaf-t2-bad-tmpl-head-p (hd)
   (or (not (null (xaf-unq-inner hd)))
@@ -2951,6 +3016,7 @@
             (equal hn "struct") (equal hn "defstruct") (equal hn "data")
             (equal hn "module") (equal hn "import") (equal hn "export")
             (equal hn "extern-c") (equal hn "export-c")
+            (xaf-trait-impl-head-p hn)
             (equal hn "quote") (equal hn "quasiquote")
             (equal hn "unquote") (equal hn "unquote-splicing")))))
 
@@ -3643,6 +3709,7 @@
         (params (at spec 2))
         (tmpl (at spec 3)))
     (if (or (not (null (get bound m-low)))
+            (xaf-tim-shadowed-p m-low bound)
             ;; An unqualified opaque import can resolve the emitted macro call
             ;; to an unseen export before the compiler expands macros.
             (at fctx 7)
@@ -4010,6 +4077,29 @@
         (values (reverse acc) rest)))
     (values (reverse acc) rest)))
 
+;; Transform only the member definitions (`def`, `def-`, `defun`, `defun-local`, fixed-arity or
+;; rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
+(def- xaf-xform-trait-members (items bound flags acc any-chg)
+  (if (null items)
+    (values any-chg (reverse acc))
+    (let* ((it (car items))
+           (nd (xaf-item-node it))
+           (xs (if (and (eq (at nd 0) 'list) (pairp (at nd 1))) (at nd 1) nil))
+           (defp (and (not (null xs))
+                      (xaf-defun-head-p (xaf-sym-low (xaf-item-node (car xs))))
+                      (fx>= (xaf-list-len xs) 3))))
+      (if (null defp)
+        (xaf-xform-trait-members (cdr items) bound flags (cons it acc) any-chg)
+        (bind (chg nd2) (xaf-xform-node nd bound flags)
+          (let ((it2 (if chg (xaf-item-with-node it nd2) it)))
+            (xaf-xform-trait-members (cdr items) bound flags (cons it2 acc) (or any-chg chg))))))))
+
+;; Declaration-level handler for `(trait (C a) ...)` and `(impl (C T) ...)`: never rewrite or fold the
+;; form itself, its constraint header, or a method declaration; only descend into member definition bodies.
+(def- xaf-xform-trait-impl-form (nd items bound flags)
+  (bind (chg ms) (xaf-xform-trait-members (cddr items) bound flags nil nil)
+    (xaf-ret-list-if chg (cons (car items) (cons (cadr items) ms)) (at nd 2) nd)))
+
 ;; Top-level CST node transformer; folds discovered templates in preorder before descending.
 (def xaf-xform-node (nd bound flags)
   ;; Fold discovered templates in the same preorder used to count matches.
@@ -4161,8 +4251,16 @@
                                 (at nd 2) nd bound flags))))
                         (xaf-xform-call-default nd items bound flags)))
                      (105
-                      (if (equal hn "if")
-                        (xaf-xform-if-form nd bound flags)
+                      (cond
+                        ((equal hn "if") (xaf-xform-if-form nd bound flags))
+                        ((and (equal hn "impl") (null (get bound hn))
+                              (fx>= (xaf-list-len items) 2))
+                         (xaf-xform-trait-impl-form nd items bound flags))
+                        (t (xaf-xform-call-default nd items bound flags))))
+                     (116
+                      (if (and (equal hn "trait") (null (get bound hn))
+                               (fx>= (xaf-list-len items) 2))
+                        (xaf-xform-trait-impl-form nd items bound flags)
                         (xaf-xform-call-default nd items bound flags)))
                      (99
                       (cond
@@ -4567,8 +4665,10 @@
                              (hdr-s (xaf-emit-defun-hdr src lhdr col hdr-col))
                              (rest-s (if (null lbody) "" (cat "\n" (xaf-emit-lines-loop src lbody (fx+ col 2) nil)))))
                         (xaf-emit-close (cat "(" hd-s " " ps-s hdr-s rest-s) trail (fx+ col 2)))))
-                   ((and (or (equal hn "case") (equal hn "match") (equal hn "module"))
-                         (pairp args)
+                   ((and (pairp args)
+                         (or (equal hn "case") (equal hn "match") (equal hn "module")
+                             (and (xaf-trait-impl-head-p hn)
+                                  (eq (at (xaf-item-node (car args)) 0) 'list)))
                          (not (xaf-item-has-cmts-p (car args))))
                     (let* ((a0-s (xaf-emit-item-body src (car args) (+ col (len hn) 2)))
                            (rest-s (if (null (cdr args)) "" (cat "\n" (xaf-emit-lines-loop src (cdr args) (fx+ col 2) nil)))))
@@ -4944,7 +5044,9 @@
       (if (vec-get-or flags 4 nil)
         (let* ((fctx0 (xaf-build-fold-ctx-init items nil nil))
                (aconf (xaf-collect-alias-conflicts items mmods (map)))
-               (b1 (put (put (put (put b0 "__xaf_mmods__" mmods)
+               (tim (xaf-collect-trait-impl-defs items (map)))
+               (b0t (if (fx= (map-len tim) 0) b0 (put b0 "__xaf_tim_defs__" tim)))
+               (b1 (put (put (put (put b0t "__xaf_mmods__" mmods)
                                   "__xaf_mexports__" mexports)
                              "__xaf_file_topdefs__" (at fctx0 2))
                         "__xaf_fold_ctx__" fctx0)))
@@ -5463,7 +5565,7 @@
          (xaf-disc-push-thread-steps (cdr rsteps) bound fctx (cons (vec 'enter snd bound fctx) stk)))
         (t (xaf-disc-push-thread-steps (cdr rsteps) bound fctx stk))))))
 
-;; Skip non-expression forms, quotes, contracts, defs, and user/Tier-1 macros during discovery site extraction.
+;; Skip non-expression forms, quotes, contracts, defs, trait/impl declarations, and user/Tier-1 macros during discovery site extraction.
 (def xaf-disc-skip-form-p (hn bound)
   (or (equal hn "quote") (equal hn "quasiquote")
       (equal hn "unquote") (equal hn "unquote-splicing")
@@ -5475,6 +5577,7 @@
       (equal hn "requires") (equal hn "ensures")
       (equal hn "decreases") (equal hn "invariant")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+      (and (xaf-trait-impl-head-p hn) (null (get bound hn)))
       (xaf-is-user-mac-p hn bound)
       (xaf-is-t1-active-head-p hn bound)))
 
@@ -8176,6 +8279,380 @@
           "    step3))\n")
         all))))
 
+;; Wave T9C self-tests: `trait`/`impl` declarations and constrained generic headers stay byte-exact,
+;; lay out one member per line when rebuilt, and are never folded or discovered as macro call sites.
+(def xaf-run-wave-t9c-self-tests () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil))
+        (fold-disc (vec nil nil nil nil t t))
+        (dcfg-low (vec t "auto-mac-" 1 15 nil))
+        (dcfg-ho (vec t "auto-mac-" 1 15 t))
+        (s-canon
+          (cat
+            ";; Total ordering over one type.\n"
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "\n"
+            ";; Machine integers order by value.\n"
+            "(impl (Ord i64)\n"
+            "  (def cmp ((x i64) (y i64)) -> i64\n"
+            "    (cond\n"
+            "      ((fx< x y) -1)\n"
+            "      ((fx> x y) 1)\n"
+            "      (t 0)))\n"
+            "  (def- eqv ((x i64) (y i64)) -> bool (fx= x y)))\n"
+            "\n"
+            ";; Pick the larger of two ordered values, tagging the comparison.\n"
+            "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e\n"
+            "  (if (fx> (cmp x y) 0) x y))\n"
+            "\n"
+            ";; Equality over one constrained type variable.\n"
+            "(def (same (a Eq)) ((x a) (y a)) -> bool\n"
+            "  (eqv x y))\n"))
+        (s-messy-impl
+          (cat
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "\n"
+            "(impl (Ord i64)\n"
+            "       (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0)))\n"
+            "    (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n"))
+        (s-messy-impl-out
+          (cat
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "\n"
+            "(impl (Ord i64)\n"
+            "  (def cmp ((x i64) (y i64)) -> i64\n"
+            "    (cond\n"
+            "      ((fx< x y) -1)\n"
+            "      ((fx> x y) 1)\n"
+            "      (t 0)))\n"
+            "  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n"))
+        (s-trait-impl-macros
+          (cat
+            "(defmacro cmp-sig (r)\n"
+            "  `(cmp ((x a) (y a)) -> ,r))\n"
+            "(defmacro ord-of (k)\n"
+            "  `(Ord (map ,k i64)))\n"
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(impl (Ord (map str i64))\n"
+            "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+            "(def mirror (f)\n"
+            "  (list (f (cmp ((x a) (y a)) -> i64)) (f (Ord (map str i64)))))\n"))
+        (s-trait-impl-macros-out
+          (cat
+            "(defmacro cmp-sig (r)\n"
+            "  `(cmp ((x a) (y a)) -> ,r))\n"
+            "(defmacro ord-of (k)\n"
+            "  `(Ord (map ,k i64)))\n"
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(impl (Ord (map str i64))\n"
+            "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+            "(def mirror (f)\n"
+            "  (list (f (cmp-sig i64)) (f (ord-of str))))\n"))
+        (s-disc-trait
+          (cat
+            "(trait (Ord a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(trait (Eq a)\n"
+            "  (cmp ((x a) (y a)) -> i64)\n"
+            "  (eqv ((x a) (y a)) -> bool))\n"
+            "(impl (Ord i64)\n"
+            "  (def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n"
+            "  (def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n"))
+        (s-disc-def
+          (cat
+            "(def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n"
+            "(def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n")))
+    (xaf-all-pass
+      (xaf-st-unchanged "t9c-trait-impl-constrained-headers-stable" s-canon all)
+      (xaf-st-unchanged "t9c-trait-impl-constrained-headers-stable-fold" s-canon all-fold)
+      (xaf-st-case "t9c-impl-members-reindent-one-per-line"
+        s-messy-impl s-messy-impl-out all)
+      (xaf-st-case "t9c-trait-member-never-collapsed-inline"
+        "(trait (Sh a) (def shw ((x a)) -> str (let ((p (pre x))) (let ((q (post p))) (str q)))))\n"
+        (cat
+          "(trait (Sh a)\n"
+          "  (def shw ((x a)) -> str\n"
+          "    (->> x\n"
+          "      pre\n"
+          "      post\n"
+          "      str)))\n")
+        all)
+      (xaf-st-case "t9c-long-trait-impl-header-stays-on-head-line"
+        (cat
+          "(impl (Ordering (map str (vec (pair i64 i64) 32)) (list str) i64 bool f64)\n"
+          "       (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0))))\n"
+          "(trait (Ordering (vvvvvvvvvvvvvvvvvvvvvvvvvvvv a) (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww b) c)\n"
+          "    (def cmp ((x a) (y b)) -> i64 (let ((p (pre x))) (let ((q (post p))) (fin q)))))\n")
+        (cat
+          "(impl (Ordering (map str (vec (pair i64 i64) 32)) (list str) i64 bool f64)\n"
+          "  (def cmp ((x i64) (y i64)) -> i64\n"
+          "    (cond\n"
+          "      ((fx< x y) -1)\n"
+          "      ((fx> x y) 1)\n"
+          "      (t 0))))\n"
+          "(trait (Ordering (vvvvvvvvvvvvvvvvvvvvvvvvvvvv a) (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww b) c)\n"
+          "  (def cmp ((x a) (y b)) -> i64\n"
+          "    (->> x\n"
+          "      pre\n"
+          "      post\n"
+          "      fin)))\n")
+        all)
+      (xaf-st-case "t9c-constrained-header-kept-on-def-line"
+        (cat
+          "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e\n"
+          "  (let ((c (cmp x y)))\n"
+          "    (let ((d (sign c)))\n"
+          "      (if (fx> d 0) x y))))\n"
+          "(def (same (a Eq)) ((x a) (y a)) -> bool\n"
+          "  (let ((u (norm x)))\n"
+          "    (let ((v (norm y)))\n"
+          "      (eqv u v))))\n")
+        (cat
+          "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e\n"
+          "  (let* ((c (cmp x y))\n"
+          "         (d (sign c)))\n"
+          "    (if (fx> d 0) x y)))\n"
+          "(def (same (a Eq)) ((x a) (y a)) -> bool\n"
+          "  (let* ((u (norm x))\n"
+          "         (v (norm y)))\n"
+          "    (eqv u v)))\n")
+        all)
+      (bind (okf1 chgf1 outf1) (xaf-format-source s-messy-impl all)
+        (bind (okf2 chgf2 outf2) (xaf-format-source outf1 all)
+          (bind (okf3 chgf3 outf3) (xaf-format-source outf2 all)
+            (if (and okf1 okf2 okf3
+                     (not (equal outf1 s-messy-impl))
+                     (equal outf2 outf1)
+                     (equal outf3 outf1))
+              (progn (print "  [PASS] t9c-format-twice-equals-once") t)
+              (progn (print (cat "[FAIL] t9c-format-twice-equals-once:\n" outf1 "\n--\n" outf2)) nil)))))
+      (xaf-st-case "t9c-no-false-fold-macros-trait-impl"
+        s-trait-impl-macros s-trait-impl-macros-out all-fold)
+      (xaf-st-case "t9c-no-false-fold-discovered-trait-impl"
+        s-trait-impl-macros s-trait-impl-macros-out fold-disc)
+      (xaf-st-unchanged "t9c-no-fold-whole-trait-impl-form"
+        (cat
+          "(defmacro mk-impl (b)\n"
+          "  `(impl (Ord i64)\n"
+          "     (def cmp ((x i64) (y i64)) -> i64 ,b)))\n"
+          "(defmacro mk-trait (nm)\n"
+          "  `(trait (,nm a)\n"
+          "     (cmp ((x a) (y a)) -> i64)\n"
+          "     (eqv ((x a) (y a)) -> bool)))\n"
+          "(impl (Ord i64)\n"
+          "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+          "(trait (Ord a)\n"
+          "  (cmp ((x a) (y a)) -> i64)\n"
+          "  (eqv ((x a) (y a)) -> bool))\n")
+        all-fold)
+      (xaf-st-case "t9c-tier2-still-folds-impl-member-body"
+        (cat
+          "(defmacro inc1 (x)\n"
+          "  `(+ (* ,x 2) 1))\n"
+          "(def top-use ((n i64)) -> i64\n"
+          "  (+ (* n 2) 1))\n"
+          "(impl (Ord i64)\n"
+          "  (def cmp ((x i64) (y i64)) -> i64\n"
+          "    (+ (* x 2) 1)))\n")
+        (cat
+          "(defmacro inc1 (x)\n"
+          "  `(+ (* ,x 2) 1))\n"
+          "(def top-use ((n i64)) -> i64\n"
+          "  (inc1 n))\n"
+          "(impl (Ord i64)\n"
+          "  (def cmp ((x i64) (y i64)) -> i64\n"
+          "    (inc1 x)))\n")
+        all-fold)
+      (bind (okd1 outd1 topd1) (xaf-discover-sources (list (cons "t9c-trait.aln" s-disc-trait)) dcfg-low)
+        (bind (okd2 outd2 topd2) (xaf-discover-sources (list (cons "t9c-trait.aln" s-disc-trait)) dcfg-ho)
+          (bind (okd3 outd3 topd3) (xaf-discover-sources (list (cons "t9c-def.aln" s-disc-def)) dcfg-low)
+            (if (and okd1 (null topd1) okd2 (null topd2)
+                     okd3 (fx= (xaf-list-len topd3) 1))
+              (progn (print "  [PASS] t9c-no-false-discover-macros-and-ho") t)
+              (progn (print (cat "[FAIL] t9c-no-false-discover-macros-and-ho:\n" outd1 "\n" outd2 "\n" outd3)) nil)))))
+      (xaf-st-case "t9c-constrained-tparam-is-not-unique"
+        (cat
+          "(import other/mod)\n"
+          "(def step1 (x) x)\n"
+          "(def step2 (x) x)\n"
+          "(def step3 (x) x)\n"
+          "(def (f-plain a) ((c a)) -> a\n"
+          "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n"
+          "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n"
+          "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n")
+        (cat
+          "(import other/mod)\n"
+          "(def step1 (x) x)\n"
+          "(def step2 (x) x)\n"
+          "(def step3 (x) x)\n"
+          "(def (f-plain a) ((c a)) -> a\n"
+          "  (->> c\n"
+          "    step1\n"
+          "    step2\n"
+          "    step3))\n"
+          "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n"
+          "  (->> c\n"
+          "    step1\n"
+          "    step2\n"
+          "    step3))\n")
+        all)
+      (xaf-st-case "t9c-no-fold-t1-shadowed-by-trait-method"
+        (cat
+          "(import macros)\n"
+          "(trait (Guard a) (when ((x a)) -> a))\n"
+          "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n"
+          "(def (use-it (a Guard)) ((x a)) -> a\n"
+          "  (if (fx> 1 0) (when x) nil))\n"
+          "(def (other (a Guard)) ((x a)) -> a\n"
+          "  (let ((v (lookup x)))\n"
+          "    (if v (+ v 1) 0)))\n")
+        (cat
+          "(import macros)\n"
+          "(trait (Guard a) (when ((x a)) -> a))\n"
+          "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n"
+          "(def (use-it (a Guard)) ((x a)) -> a\n"
+          "  (if (fx> 1 0) (when x) nil))\n"
+          "(def (other (a Guard)) ((x a)) -> a\n"
+          "  (if-let (v (lookup x))\n"
+          "    (+ v 1)\n"
+          "    0))\n")
+        all-fold)
+      (xaf-st-case "t9c-fold-t1-when-no-trait-shadow"
+        (cat
+          "(import macros)\n"
+          "(trait (Guard a) (grd ((x a)) -> a))\n"
+          "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n"
+          "(def (use-it (a Guard)) ((x a)) -> a\n"
+          "  (if (fx> 1 0) (grd x) nil))\n")
+        (cat
+          "(import macros)\n"
+          "(trait (Guard a) (grd ((x a)) -> a))\n"
+          "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n"
+          "(def (use-it (a Guard)) ((x a)) -> a\n"
+          "  (when (fx> 1 0) (grd x)))\n")
+        all-fold)
+      (xaf-st-case "t9c-no-fold-t2-macro-shadowed-by-impl-method"
+        (cat
+          "(defmacro cmp (x y)\n"
+          "  `(+ (* ,x 2) ,y))\n"
+          "(defmacro inc1 (x)\n"
+          "  `(+ (* ,x 3) 1))\n"
+          "(trait (Ord a)\n"
+          "  (cmp ((x a) (y a)) -> i64))\n"
+          "(impl (Ord i64)\n"
+          "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+          "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n"
+          "  (list (+ (* x 2) y) (+ (* y 3) 1)))\n")
+        (cat
+          "(defmacro cmp (x y)\n"
+          "  `(+ (* ,x 2) ,y))\n"
+          "(defmacro inc1 (x)\n"
+          "  `(+ (* ,x 3) 1))\n"
+          "(trait (Ord a)\n"
+          "  (cmp ((x a) (y a)) -> i64))\n"
+          "(impl (Ord i64)\n"
+          "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+          "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n"
+          "  (list (+ (* x 2) y) (inc1 y)))\n")
+        all-fold)
+      (xaf-st-unchanged "t9c-no-fold-t2-shadowed-by-module-trait-method"
+        (cat
+          "(defmacro cmp (x y)\n"
+          "  `(+ (* ,x 2) ,y))\n"
+          "(module m\n"
+          "  (trait (Ord a)\n"
+          "    (cmp ((x a) (y a)) -> i64))\n"
+          "  (def use-m ((x i64) (y i64)) -> i64\n"
+          "    (+ (* x 2) y)))\n"
+          "(def use-top ((x i64) (y i64)) -> i64\n"
+          "  (+ (* x 2) y))\n")
+        all-fold)
+      (xaf-st-case "t9c-lexically-bound-trait-impl-names-still-formatted"
+        (cat
+          "(def uses-trait-var () -> i64\n"
+          "  (let ((trait (lambda (x y) (fx+ x y)))\n"
+          "        (impl (lambda (x y) (fx* x y))))\n"
+          "    (let ((a (trait 1 (if (fx> 2 1) 3 (if (fx> 1 0) 4 5)))))\n"
+          "      (impl a 2))))\n")
+        (cat
+          "(def uses-trait-var () -> i64\n"
+          "  (let* ((trait (lambda (x y) (fx+ x y)))\n"
+          "         (impl (lambda (x y) (fx* x y)))\n"
+          "         (a\n"
+          "           (trait 1\n"
+          "             (cond\n"
+          "               ((fx> 2 1) 3)\n"
+          "               ((fx> 1 0) 4)\n"
+          "               (t 5)))))\n"
+          "    (impl a 2)))\n")
+        all)
+      (xaf-st-case "t9c-impl-member-spellings-and-rest-params"
+        (cat
+          "(impl (Ex i64)\n"
+          "  (def m1 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n"
+          "  (def- m2 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n"
+          "  (defun m3 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n"
+          "  (defun-local m4 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n"
+          "  (def m5 args (let ((p (f1 args))) (let ((q (f2 p))) (f3 q)))))\n")
+        (cat
+          "(impl (Ex i64)\n"
+          "  (def m1 ((x i64)) -> i64\n"
+          "    (->> x\n"
+          "      f1\n"
+          "      f2\n"
+          "      f3))\n"
+          "  (def- m2 ((x i64)) -> i64\n"
+          "    (->> x\n"
+          "      f1\n"
+          "      f2\n"
+          "      f3))\n"
+          "  (defun m3 ((x i64)) -> i64\n"
+          "    (->> x\n"
+          "      f1\n"
+          "      f2\n"
+          "      f3))\n"
+          "  (defun-local m4 ((x i64)) -> i64\n"
+          "    (->> x\n"
+          "      f1\n"
+          "      f2\n"
+          "      f3))\n"
+          "  (def m5 args\n"
+          "    (->> args\n"
+          "      f1\n"
+          "      f2\n"
+          "      f3)))\n")
+        all)
+      (xaf-st-case "t9c-impl-member-effect-var-not-unique"
+        (cat
+          "(def step1 (x) x)\n"
+          "(def step2 (x) x)\n"
+          "(def step3 (x) x)\n"
+          "(impl (Ord i64)\n"
+          "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n"
+          "    (let* ((p (step1 r)) (q (step2 p))) (step3 q))))\n")
+        (cat
+          "(def step1 (x) x)\n"
+          "(def step2 (x) x)\n"
+          "(def step3 (x) x)\n"
+          "(impl (Ord i64)\n"
+          "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n"
+          "    (->> r\n"
+          "      step1\n"
+          "      step2\n"
+          "      step3)))\n")
+        all))))
+
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)
   (let* ((all (vec t t t t nil nil))
@@ -8408,9 +8885,10 @@
              (xaf-run-n08-n09-self-tests)
              (xaf-run-wave-t7-self-tests)
              (xaf-run-wave-t9a-self-tests)
-             (xaf-run-wave-t9b-self-tests))))
+             (xaf-run-wave-t9b-self-tests)
+             (xaf-run-wave-t9c-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 199/199 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 220/220 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: one trait may be implemented only once per target type.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))
+(def main () -> i64 0)

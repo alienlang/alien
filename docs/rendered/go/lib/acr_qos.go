@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 169 fns, 21 structs | 86 effectful]
-// effects: sys-exec=1, spawn=7
+// [Alien pure view (go) | 178 fns, 22 structs | 96 effectful]
+// effects: sys-exec=1, spawn=8
 package acr_qos
 
 // Alien semantics helpers used below
@@ -155,7 +155,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_qos
 
-// export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
+// export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-config-from-file, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qossubmit, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
 
 // import acr_supervisor as sup
 
@@ -267,25 +267,22 @@ func qosConfigFromEnviron(env string, buildFlag bool) QosConfig {
 	)
 }
 
-// Read the process's initial environment, or "" when procfs is unavailable.
-// local
-// !caps: !fs-ro
-func qosReadEnviron() string {
-	if (sysStat("/proc/self/environ") == nil) {
-		return ""
-	} else {
-		return readFile("/proc/self/environ")
-	}
+// Configuration from a raw environ image file (as /proc/self/environ); a missing, unreadable or
+// non-regular path is trapped and reads as an empty environment instead of raising.
+// !caps: (!fs-ro !try)
+func qosConfigFromFile(path string, buildFlag bool) QosConfig {
+	env := qosReadProc(path)
+	return qosConfigFromEnviron(func() any { if (env == nil) { return "" }; return env }(), buildFlag)
 }
 
 // Effective rt-qos configuration of the running process.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func qosConfig() QosConfig {
-	return qosConfigFromEnviron(qosReadEnviron(), qosBuildFlagP())
+	return qosConfigFromFile("/proc/self/environ", qosBuildFlagP())
 }
 
 // True when rt-qos was requested by `--acr-rt-qos` or ALIEN_ACR_RT_QOS=1.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func qosEnabledP() bool {
 	return qosconfigEnabled(qosConfig())
 }
@@ -576,6 +573,49 @@ func qosNextSlice(s int64) int64 {
 	} else {
 		return alWrap((s * 2))
 	}
+}
+
+// Whole milliseconds left before deadline (sys-time-ns), rounded UP so a positive sub-millisecond
+// remainder still waits 1 ms instead of spinning on `:after 0`; 0 once the deadline has passed.
+// local
+// !caps: !io
+func qosMsLeft(deadline int64) int64 {
+	rem := alWrap((deadline - sysTimeNs()))
+	if (rem <= 0) {
+		return 0
+	} else {
+		return alWrap((1 + alWrap(alDiv(alWrap((rem - 1)), 1000000))))
+	}
+}
+
+// Quiet-slice wait before the next liveness probe: the slice, capped by the deadline (< 0: none).
+// local
+// !caps: !io
+func qosSliceWait(slice int64, deadline int64) int64 {
+	if (deadline < 0) {
+		return slice
+	} else {
+		left := qosMsLeft(deadline)
+		if (left < slice) {
+			return left
+		} else {
+			return slice
+		}
+	}
+}
+
+// Send from a server actor, trapping a raised send failure (a message nested past the wire encoder's
+// depth limit, a full mailbox): t when the runtime took the message, nil when the send raised. A send to
+// a dead pid is taken and silently dropped, so dead peers are detected through links or probes instead.
+// local
+// !caps: (!actors !try)
+func qosSend[M any](p AlPid[M], msg M) bool {
+	r := xaTry(
+		func() bool {
+			return send(p, msg)
+		},
+	)
+	return (vecp(r) && alEq(alAt(r, 0), alSym("ok")))
 }
 
 // Skip spaces and tabs from i.
@@ -984,12 +1024,14 @@ func makeQostask[A any, R any](id int64, lane AlSym, arg A, replyTo AlPid[QosRep
 }
 
 // Replies sent by the dispatcher. Every admitted task gets exactly one terminal QosDone or
-// QosFailed, unless its caller canceled it first (qos-call timeout).
+// QosFailed, unless its caller canceled it first (qos-call timeout). Task ids are only unique per
+// scheduler, so terminal replies carry the dispatcher's pid (sched) to keep schedulers apart.
 type QosReply[R any] interface {
 	isQosReply()
 }
 
 type QosDone[R any] struct {
+	Sched AlPid[AlSym]
 	Id int64
 	Lane AlSym
 	Val R
@@ -1000,6 +1042,7 @@ type QosDone[R any] struct {
 func (QosDone[R]) isQosReply() {}
 
 type QosFailed[R any] struct {
+	Sched AlPid[AlSym]
 	Id int64
 	Lane AlSym
 }
@@ -1241,12 +1284,6 @@ func qosQRemoveFor[A any, R any](q QosQueue[A, R], id int64, owner *AlPid[QosRep
 	}
 }
 
-// Remove the task with id from a queue, returning (pair found-task new-queue).
-// local
-func qosQRemove[A any, R any](q QosQueue[A, R], id int64) struct{ Head *QosTask[A, R]; Tail QosQueue[A, R] } {
-	return qosQRemoveFor(q, id, nil)
-}
-
 // Add delta to one named counter.
 // local
 func qosBump(ctr map[string]int64, k string, delta int64) map[string]int64 {
@@ -1396,15 +1433,35 @@ func qosIdleOf[A any, R any](st QosSt[A, R], cls AlSym) []AlPid[QosWorkerCmd[A, 
 	return alMapGetOr(qosstIdle(st), cls, nil)
 }
 
-// Wait of a normalized queue head at now, or -1 when the queue is empty.
+// Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
+// never reads as empty), or -1 strictly for an empty queue.
 // local
 func qosHeadWait[A any, R any](q QosQueue[A, R], now int64) int64 {
 	h := qosQHead(q)
 	if (h == nil) {
 		return -1
 	} else {
-		return alWrap((now - qostaskSubmitNs(h)))
+		w := alWrap((now - qostaskSubmitNs(h)))
+		if (w < 0) {
+			return 0
+		} else {
+			return w
+		}
 	}
+}
+
+// The dispatcher's own pid, stamped on terminal replies (only ever called inside the dispatcher).
+// local
+// !caps: !actors
+func qosMe() AlPid[AlSym] {
+	return self()
+}
+
+// Terminal failure reply for task tk.
+// local
+// !caps: (!actors !try)
+func qosSendFailed[A any, R any](tk QosTask[A, R]) bool {
+	return qosSend(qostaskReplyTo(tk), QosFailed{Sched: qosMe(), Id: qostaskId(tk), Lane: qostaskLane(tk)})
 }
 
 // Choose the lane a general worker serves next (weighted round-robin with aging) from a state
@@ -1452,24 +1509,30 @@ func qosPickLane[A any, R any](st QosSt[A, R], now int64) struct{ Head *AlSym; T
 	}
 }
 
-// Hand task to worker w, recording it busy and updating wait counters.
+// Hand task to worker w, recording it busy and updating wait counters. A task the runtime cannot
+// forward (its argument nested past the wire depth limit) fails alone with QosFailed (counter
+// "undeliverable") and w is offered the next task, so the dispatcher itself never dies of it.
 // local
-// !caps: !actors
+// !caps: (!io !actors !try)
 func qosDispatch[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], task QosTask[A, R], now int64) QosSt[A, R] {
-	lane := qostaskLane(task)
-	k := qosLaneKey(lane)
-	ctr := qosRaise(
-		qosBump(qosstCtr(st), alCat("dispatched.", k), 1),
-		alCat("maxwait_us.", k),
-		alWrap(alDiv(alWrap((now - qostaskSubmitNs(task))), 1000)),
-	)
-	send(w, QosRun{Task: task})
-	return qosStSetWorkers(
-		qosStSetCtr(st, ctr, qosstStreak(st)),
-		qosstIdle(st),
-		alPut(qosstBusy(st), w, task),
-		qosstClasses(st),
-	)
+	if (!(alTruthy(qosSend(w, QosRun{Task: task})))) {
+		qosSendFailed(task)
+		return qosAssign(qosStBump(st, "undeliverable"), w, alMapGetOr(qosstClasses(st), w, alSym(":any")))
+	} else {
+		lane := qostaskLane(task)
+		k := qosLaneKey(lane)
+		ctr := qosRaise(
+			qosBump(qosstCtr(st), alCat("dispatched.", k), 1),
+			alCat("maxwait_us.", k),
+			alWrap(alDiv(alWrap((now - qostaskSubmitNs(task))), 1000)),
+		)
+		return qosStSetWorkers(
+			qosStSetCtr(st, ctr, qosstStreak(st)),
+			qosstIdle(st),
+			alPut(qosstBusy(st), w, task),
+			qosstClasses(st),
+		)
+	}
 }
 
 // Park an idle worker of class cls on its idle list.
@@ -1486,7 +1549,7 @@ func qosParkIdle[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], cls 
 
 // Give an idle worker of class cls its next task, or park it on the idle list for its class.
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosAssign[A any, R any](st0 QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], cls AlSym) QosSt[A, R] {
 	st := qosStNorm(st0)
 	now := sysTimeNs()
@@ -1538,7 +1601,7 @@ func qosAssign[A any, R any](st0 QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], cls A
 
 // Re-offer queued work to each worker in ws (each is parked again when nothing suits it).
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosAssignAll[A any, R any](st QosSt[A, R], ws []AlPid[QosWorkerCmd[A, R]], cls AlSym) QosSt[A, R] {
 	if (ws == nil) {
 		return st
@@ -1549,7 +1612,7 @@ func qosAssignAll[A any, R any](st QosSt[A, R], ws []AlPid[QosWorkerCmd[A, R]], 
 
 // Re-offer queued work to every idle worker of the given classes, in order.
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosPumpClasses[A any, R any](st QosSt[A, R], cs []AlSym) QosSt[A, R] {
 	if (cs == nil) {
 		return st
@@ -1564,7 +1627,7 @@ func qosPumpClasses[A any, R any](st QosSt[A, R], cs []AlSym) QosSt[A, R] {
 // Dispatch queued work onto idle eligible workers (dedicated lanes first, then general workers);
 // run after a task changes lane so an idle reserved worker picks it up at once.
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosPump[A any, R any](st QosSt[A, R]) QosSt[A, R] {
 	return qosPumpClasses(st, []any{alSym(":high"), alSym(":normal"), alSym(":low"), alSym(":any")})
 }
@@ -1607,7 +1670,7 @@ func qosSpawnWorker[A any, R any](sched AlPid[QosCmd[A, R]], workerFn func(A) R)
 
 // Spawn n workers of class cls, registering each and offering it queued work.
 // local
-// !caps: (!io !actors !e)
+// !caps: (!io !actors !try !e)
 func qosAddWorkers[A any, R any](st QosSt[A, R], sched AlPid[QosCmd[A, R]], workerFn func(A) R, cls AlSym, n int64) QosSt[A, R] {
 	if (n <= 0) {
 		return st
@@ -1637,10 +1700,13 @@ func qosFindIdle[A any, R any](st QosSt[A, R], lane AlSym) struct{ Head *AlSym; 
 
 // Admit one submitted task under the next id: acknowledge the submitter (QosSubmitted), then
 // dispatch it to a suitable idle worker, append it to its lane queue, or reject it with QosFailed
-// (counter "rejected") when that queue already holds `cap` tasks.
+// (counter "rejected") when that queue already holds `cap` tasks. A submit stamp ahead of the
+// dispatcher's clock is clamped to now, so reported waits are never negative.
 // local
-// !caps: (!io !actors)
-func qosAdmit[A any, R any](st0 QosSt[A, R], ref int64, task QosTask[A, R]) QosSt[A, R] {
+// !caps: (!io !actors !try)
+func qosAdmit[A any, R any](st0 QosSt[A, R], ref int64, task0 QosTask[A, R]) QosSt[A, R] {
+	now := sysTimeNs()
+	task := func() any { if (qostaskSubmitNs(task0) > now) { return makeQostask(qostaskId(task0), qostaskLane(task0), qostaskArg(task0), qostaskReplyTo(task0), now) }; return task0 }()
 	lane := qostaskLane(task)
 	id := qostaskId(task)
 	from := qostaskReplyTo(task)
@@ -1648,14 +1714,14 @@ func qosAdmit[A any, R any](st0 QosSt[A, R], ref int64, task QosTask[A, R]) QosS
 	hit := qosFindIdle(st, lane)
 	cls := alHead(hit)
 	if ((cls == nil) && (qosqueueN(qosStQueue(st, lane)) >= qosstCap(st))) {
-		send(from, QosSubmitted{Ref: ref, Id: id, Ok: nil})
-		send(from, QosFailed{Id: id, Lane: lane})
+		qosSend(from, QosSubmitted{Ref: ref, Id: id, Ok: nil})
+		qosSendFailed(task)
 		return qosStBump(st, "rejected")
 	} else if (cls == nil) {
-		send(from, QosSubmitted{Ref: ref, Id: id, Ok: true})
+		qosSend(from, QosSubmitted{Ref: ref, Id: id, Ok: true})
 		return qosStSetQueue(st, lane, qosQPush(qosStQueue(st, lane), task))
 	} else {
-		send(from, QosSubmitted{Ref: ref, Id: id, Ok: true})
+		qosSend(from, QosSubmitted{Ref: ref, Id: id, Ok: true})
 		ws := alTail(hit)
 		st2 := qosStSetWorkers(st, alPut(qosstIdle(st), cls, alTail(ws)), qosstBusy(st), qosstClasses(st))
 		return qosDispatch(st2, alHead(ws), task, sysTimeNs())
@@ -1683,17 +1749,12 @@ func qosRemoveAnyFor[A any, R any](st QosSt[A, R], id int64, owner *AlPid[QosRep
 	}
 }
 
-// Remove a queued task by id from whichever lane holds it; (pair found-or-nil new-state).
+// Move a queued task owned by from (its submitter, like a cancel) to another lane, keeping its submit
+// stamp and honoring the target lane cap; (pair outcome new-state) with outcome :moved, :same,
+// :capped, or :missing (also for another actor's task, so ids cannot be hijacked).
 // local
-func qosRemoveAny[A any, R any](st QosSt[A, R], id int64) struct{ Head *QosTask[A, R]; Tail QosSt[A, R] } {
-	return qosRemoveAnyFor(st, id, nil)
-}
-
-// Move a queued task to another lane, keeping its submit stamp and honoring the target lane cap;
-// (pair outcome new-state) with outcome :moved, :same, :capped, or :missing.
-// local
-func qosReprio[A any, R any](st QosSt[A, R], id int64, lane AlSym) struct{ Head AlSym; Tail QosSt[A, R] } {
-	rm := qosRemoveAny(st, id)
+func qosReprio[A any, R any](st QosSt[A, R], id int64, lane AlSym, from AlPid[QosReply[R]]) struct{ Head AlSym; Tail QosSt[A, R] } {
+	rm := qosRemoveAnyFor(st, id, from)
 	found := alHead(rm)
 	if (found == nil) {
 		return alCons(alSym(":missing"), st)
@@ -1743,22 +1804,19 @@ func qosSnapshot[A any, R any](st QosSt[A, R]) QosStats {
 
 // Reply QosFailed to every task in a list.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosFailList[A any, R any](xs []QosTask[A, R]) bool {
 	if (xs == nil) {
 		return true
 	} else {
-		send(
-			qostaskReplyTo(alHead(xs)),
-			QosFailed{Id: qostaskId(alHead(xs)), Lane: qostaskLane(alHead(xs))},
-		)
+		qosSendFailed(alHead(xs))
 		return qosFailList(alTail(xs))
 	}
 }
 
 // Fail every queued task of a queue.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosFailQueue[A any, R any](q QosQueue[A, R]) bool {
 	qosFailList(qosqueueFront(q))
 	return qosFailList(reverse(qosqueueBack(q)))
@@ -1779,7 +1837,7 @@ func qosRemovePid[A any, R any](ws []AlPid[QosWorkerCmd[A, R]], w AlPid[QosWorke
 // Complete the task worker w reported: relay QosDone to its submitter unless the caller abandoned
 // it, count it done, and mark w no longer busy. A stale or duplicate report changes nothing.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosComplete[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], id int64, v R, wait int64, run int64) struct{ Head bool; Tail QosSt[A, R] } {
 	busy := qosstBusy(st)
 	if (alHas(busy, w) && (qostaskId(alGet(busy, w)) == id)) {
@@ -1789,7 +1847,10 @@ func qosComplete[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], id i
 		if alHas(abd, id) {
 			_ = nil
 		} else {
-			send(qostaskReplyTo(tk), QosDone{Id: id, Lane: lane, Val: v, WaitNs: wait, RunNs: run})
+			qosSend(
+				qostaskReplyTo(tk),
+				QosDone{Sched: qosMe(), Id: id, Lane: lane, Val: v, WaitNs: wait, RunNs: run},
+			)
 		}
 		return alCons(true, qosStSetIds(
 			qosStSetWorkers(
@@ -1809,7 +1870,7 @@ func qosComplete[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], id i
 // Fail the task held by a dead (or abandoned-at-stop) worker w: QosFailed unless its caller already
 // gave up, counted "failed"; w is no longer busy.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosFailBusy[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]]) QosSt[A, R] {
 	busy := qosstBusy(st)
 	if alHas(busy, w) {
@@ -1819,7 +1880,7 @@ func qosFailBusy[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]]) QosS
 		if alHas(abd, id) {
 			_ = nil
 		} else {
-			send(qostaskReplyTo(tk), QosFailed{Id: id, Lane: qostaskLane(tk)})
+			qosSendFailed(tk)
 		}
 		return qosStSetIds(
 			qosStSetWorkers(qosStBump(st, "failed"), qosstIdle(st), alDel(busy, w), qosstClasses(st)),
@@ -1846,7 +1907,7 @@ func qosForgetWorker[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]]) 
 
 // Fail the tasks of every worker in ws.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosFailAllBusy[A any, R any](st QosSt[A, R], ws []AlPid[QosWorkerCmd[A, R]]) QosSt[A, R] {
 	if (ws == nil) {
 		return st
@@ -1871,17 +1932,17 @@ func qosKillAll[A any, R any](ws []AlPid[QosWorkerCmd[A, R]]) bool {
 // may cancel it; a queued task is dropped silently (:removed), an in-flight task is marked so its
 // result is discarded (:abandoned), anything else is :gone.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosOnCancel[A any, R any](st QosSt[A, R], ref int64, id int64, from AlPid[QosReply[R]]) QosSt[A, R] {
 	rm := qosRemoveAnyFor(st, id, from)
 	if (!(alHead(rm) == nil)) {
-		send(from, QosCancelAck{Ref: ref, State: alSym(":removed")})
+		qosSend(from, QosCancelAck{Ref: ref, State: alSym(":removed")})
 		return qosStBump(alTail(rm), "canceled")
 	} else if alTruthy(qosBusyIdForP(mapKeys(qosstBusy(st)), qosstBusy(st), id, from)) {
-		send(from, QosCancelAck{Ref: ref, State: alSym(":abandoned")})
+		qosSend(from, QosCancelAck{Ref: ref, State: alSym(":abandoned")})
 		return qosStSetIds(st, qosstSeq(st), alPut(qosstAbandoned(st), id, true))
 	} else {
-		send(from, QosCancelAck{Ref: ref, State: alSym(":gone")})
+		qosSend(from, QosCancelAck{Ref: ref, State: alSym(":gone")})
 		return st
 	}
 }
@@ -1889,7 +1950,7 @@ func qosOnCancel[A any, R any](st QosSt[A, R], ref int64, id int64, from AlPid[Q
 // After stop: reject every message already queued (submits get QosSubmitted nil plus QosFailed,
 // controls get negative acks), collecting extra stop requesters; ends when the mailbox is empty.
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; Tail AlPid[QosReply[R]] }) []struct{ Head int64; Tail AlPid[QosReply[R]] } {
 	__xar_msg := alRecvTimeout(0) // recv-match
 	if __xar_msg == nil {
@@ -1904,8 +1965,8 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 			from := __xar_v.ReplyTo
 			_ = from
 			id := alWrap((qosstSeq(st) + 1))
-			send(from, QosSubmitted{Ref: ref, Id: id, Ok: nil})
-			send(from, QosFailed{Id: id, Lane: qosLaneNorm(lane)})
+			qosSend(from, QosSubmitted{Ref: ref, Id: id, Ok: nil})
+			qosSend(from, QosFailed{Sched: qosMe(), Id: id, Lane: qosLaneNorm(lane)})
 			return qosStopDrain(qosStSetIds(st, id, qosstAbandoned(st)), stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosSetPrio); ok {
@@ -1913,7 +1974,7 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 			_ = ref
 			from := __xar_v.ReplyTo
 			_ = from
-			send(from, QosPrioAck{Ref: ref, Found: nil})
+			qosSend(from, QosPrioAck{Ref: ref, Found: nil})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosCancel); ok {
@@ -1921,7 +1982,7 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 			_ = ref
 			from := __xar_v.ReplyTo
 			_ = from
-			send(from, QosCancelAck{Ref: ref, State: alSym(":gone")})
+			qosSend(from, QosCancelAck{Ref: ref, State: alSym(":gone")})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosAddLane); ok {
@@ -1929,7 +1990,7 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 			_ = ref
 			from := __xar_v.ReplyTo
 			_ = from
-			send(from, QosLaneAck{Ref: ref, Count: -1})
+			qosSend(from, QosLaneAck{Ref: ref, Count: -1})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosStatsReq); ok {
@@ -1937,7 +1998,7 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 			_ = ref
 			from := __xar_v.ReplyTo
 			_ = from
-			send(from, QosStatsAck{Ref: ref, Stats: qosSnapshot(st)})
+			qosSend(from, QosStatsAck{Ref: ref, Stats: qosSnapshot(st)})
 			return qosStopDrain(st, stoppers)
 		}
 		if __xar_v, ok := __xar_m.(QosSchedStop); ok {
@@ -1953,12 +2014,12 @@ func qosStopDrain[A any, R any](st QosSt[A, R], stoppers []struct{ Head int64; T
 
 // Acknowledge every stop requester with whether all workers were confirmed dead.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosAckStoppers[R any](xs []struct{ Head int64; Tail AlPid[QosReply[R]] }, clean bool) bool {
 	if (xs == nil) {
 		return true
 	} else {
-		send(alTail(alHead(xs)), QosStopAck{Ref: alHead(alHead(xs)), Clean: clean})
+		qosSend(alTail(alHead(xs)), QosStopAck{Ref: alHead(alHead(xs)), Clean: clean})
 		return qosAckStoppers(alTail(xs), clean)
 	}
 }
@@ -1966,7 +2027,7 @@ func qosAckStoppers[R any](xs []struct{ Head int64; Tail AlPid[QosReply[R]] }, c
 // Wait (until deadline-ns) for every killed worker's exit report, relaying results that raced the
 // kill, so each task gets exactly one terminal outcome; then drain the mailbox and acknowledge.
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosStopWait[A any, R any](st QosSt[A, R], deadline int64, stoppers []struct{ Head int64; Tail AlPid[QosReply[R]] }) AlSym {
 	if (alLen(qosstClasses(st)) == 0) {
 		qosAckStoppers(qosStopDrain(st, stoppers), true)
@@ -2017,7 +2078,7 @@ func qosStopWait[A any, R any](st QosSt[A, R], deadline int64, stoppers []struct
 
 // Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits.
 // local
-// !caps: (!io !actors)
+// !caps: (!io !actors !try)
 func qosStopBegin[A any, R any](st QosSt[A, R], ref int64, from AlPid[QosReply[R]]) AlSym {
 	qosFailQueue(qosstHi(st))
 	qosFailQueue(qosstNm(st))
@@ -2034,7 +2095,7 @@ func qosStopBegin[A any, R any](st QosSt[A, R], ref int64, from AlPid[QosReply[R
 // cancellation, lane growth, telemetry, crash replacement (an in-flight task of a crashed worker
 // gets QosFailed), and stop.
 // local
-// !caps: (!io !actors !e)
+// !caps: (!io !actors !try !e)
 func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st QosSt[A, R]) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(QosSubmit); ok {
@@ -2081,9 +2142,9 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		_ = lane
 		from := __xar_v.ReplyTo
 		_ = from
-		rp := qosReprio(st, id, qosLaneNorm(lane))
+		rp := qosReprio(st, id, qosLaneNorm(lane), from)
 		out := alHead(rp)
-		send(
+		qosSend(
 			from,
 			QosPrioAck{Ref: ref, Found: (alEq(out, alSym(":moved")) || alEq(out, alSym(":same")))},
 		)
@@ -2113,7 +2174,7 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		_ = from
 		cls := func() any { if alEq(lane, alSym(":any")) { return alSym(":any") }; return qosLaneNorm(lane) }()
 		st1 := qosAddWorkers(st, me, workerFn, cls, n)
-		send(from, QosLaneAck{Ref: ref, Count: alLen(qosstClasses(st1))})
+		qosSend(from, QosLaneAck{Ref: ref, Count: alLen(qosstClasses(st1))})
 		return qosSchedLoop(me, workerFn, st1)
 	}
 	if __xar_v, ok := __xar_msg.(QosStatsReq); ok {
@@ -2121,7 +2182,7 @@ func qosSchedLoop[A any, R any](me AlPid[QosCmd[A, R]], workerFn func(A) R, st Q
 		_ = ref
 		from := __xar_v.ReplyTo
 		_ = from
-		send(from, QosStatsAck{Ref: ref, Stats: qosSnapshot(st)})
+		qosSend(from, QosStatsAck{Ref: ref, Stats: qosSnapshot(st)})
 		return qosSchedLoop(me, workerFn, st)
 	}
 	if __xar_v, ok := __xar_msg.(QosSchedStop); ok {
@@ -2382,13 +2443,19 @@ func qosSubmit[A any, R any](sched AlPid[QosCmd[A, R]], lane AlSym, arg A) int64
 	}
 }
 
-// Wait for the reply to one submitted id (any id when id < 0); nil on timeout (timeout-ms < 0
-// waits forever, 0 only takes an already-queued reply).
+// Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
+// (pair :ok reply), or (pair :dead nil) when there is none.
+// local
 // !caps: !actors
-func qosAwait[R any](id int64, timeoutMs int64) *QosReply[R] {
-	if (timeoutMs < 0) {
-		__xar_msg := alRecv() // recv-match
-		if __xar_v, ok := __xar_msg.(QosDone); ok {
+func qosAwaitDrain[A any, R any](sched AlPid[QosCmd[A, R]], id int64) struct{ Head AlSym; Tail *QosReply[R] } {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return alCons(alSym(":dead"), nil)
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(QosDone); ok {
+			s := __xar_v.Sched
+			_ = s
 			i := __xar_v.Id
 			_ = i
 			l := __xar_v.Lane
@@ -2399,53 +2466,80 @@ func qosAwait[R any](id int64, timeoutMs int64) *QosReply[R] {
 			_ = w
 			x := __xar_v.RunNs
 			_ = x
-			if ((id < 0) || (i == id)) {
-				return QosDone{Id: i, Lane: l, Val: v, WaitNs: w, RunNs: x}
+			if (alEqual(s, sched) && ((id < 0) || (i == id))) {
+				return alCons(alSym(":ok"), QosDone{Sched: s, Id: i, Lane: l, Val: v, WaitNs: w, RunNs: x})
 			}
 		}
-		if __xar_v, ok := __xar_msg.(QosFailed); ok {
+		if __xar_v, ok := __xar_m.(QosFailed); ok {
+			s := __xar_v.Sched
+			_ = s
 			i := __xar_v.Id
 			_ = i
 			l := __xar_v.Lane
 			_ = l
-			if ((id < 0) || (i == id)) {
-				return QosFailed{Id: i, Lane: l}
+			if (alEqual(s, sched) && ((id < 0) || (i == id))) {
+				return alCons(alSym(":ok"), QosFailed{Sched: s, Id: i, Lane: l})
 			}
 		}
 		panic("non-exhaustive")
-	} else {
-		__xar_msg := alRecvTimeout(timeoutMs) // recv-match
-		if __xar_msg == nil {
-			return nil
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(QosDone); ok {
-				i := __xar_v.Id
-				_ = i
-				l := __xar_v.Lane
-				_ = l
-				v := __xar_v.Val
-				_ = v
-				w := __xar_v.WaitNs
-				_ = w
-				x := __xar_v.RunNs
-				_ = x
-				if ((id < 0) || (i == id)) {
-					return QosDone{Id: i, Lane: l, Val: v, WaitNs: w, RunNs: x}
-				}
-			}
-			if __xar_v, ok := __xar_m.(QosFailed); ok {
-				i := __xar_v.Id
-				_ = i
-				l := __xar_v.Lane
-				_ = l
-				if ((id < 0) || (i == id)) {
-					return QosFailed{Id: i, Lane: l}
-				}
-			}
-			panic("non-exhaustive")
-		}
 	}
+}
+
+// Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
+// only that scheduler's replies and probing its liveness after each quiet slice: (pair :ok reply),
+// (pair :timeout nil), or (pair :dead nil) once the dispatcher is gone with nothing queued.
+// local
+// !caps: (!io !actors)
+func qosAwaitLoop[A any, R any](sched AlPid[QosCmd[A, R]], id int64, slice int64, deadline int64) struct{ Head AlSym; Tail *QosReply[R] } {
+	__xar_msg := alRecvTimeout(qosSliceWait(slice, deadline)) // recv-match
+	if __xar_msg == nil {
+		if ((deadline >= 0) && (sysTimeNs() >= deadline)) {
+			return alCons(alSym(":timeout"), nil)
+		} else if alTruthy(qosAliveP(sched)) {
+			return qosAwaitLoop(sched, id, qosNextSlice(slice), deadline)
+		} else {
+			return qosAwaitDrain(sched, id)
+		}
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(QosDone); ok {
+			s := __xar_v.Sched
+			_ = s
+			i := __xar_v.Id
+			_ = i
+			l := __xar_v.Lane
+			_ = l
+			v := __xar_v.Val
+			_ = v
+			w := __xar_v.WaitNs
+			_ = w
+			x := __xar_v.RunNs
+			_ = x
+			if (alEqual(s, sched) && ((id < 0) || (i == id))) {
+				return alCons(alSym(":ok"), QosDone{Sched: s, Id: i, Lane: l, Val: v, WaitNs: w, RunNs: x})
+			}
+		}
+		if __xar_v, ok := __xar_m.(QosFailed); ok {
+			s := __xar_v.Sched
+			_ = s
+			i := __xar_v.Id
+			_ = i
+			l := __xar_v.Lane
+			_ = l
+			if (alEqual(s, sched) && ((id < 0) || (i == id))) {
+				return alCons(alSym(":ok"), QosFailed{Sched: s, Id: i, Lane: l})
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
+// dispatcher is gone (timeout-ms < 0 waits until one of those, 0 only takes an already-queued reply).
+// Replies from other schedulers are never taken, even when their ids collide.
+// !caps: (!io !actors)
+func qosAwait[A any, R any](sched AlPid[QosCmd[A, R]], id int64, timeoutMs int64) *QosReply[R] {
+	return alTail(qosAwaitLoop(sched, id, 25, qosDeadline(timeoutMs)))
 }
 
 // Value of a QosDone reply, or nil.
@@ -2470,7 +2564,7 @@ func qosCallAbandon[A any, R any](sched AlPid[QosCmd[A, R]], id int64) *R {
 	ref := qosFreshRef()
 	send(sched, QosCancel{Ref: ref, Id: id, ReplyTo: me})
 	qosCtlWait(sched, ref, 25)
-	var late *QosReply[R] = qosAwait(id, 0)
+	var late *QosReply[R] = alTail(qosAwaitDrain(sched, id))
 	if (late == nil) {
 		return nil
 	} else {
@@ -2478,19 +2572,22 @@ func qosCallAbandon[A any, R any](sched AlPid[QosCmd[A, R]], id int64) *R {
 	}
 }
 
-// Synchronous submit: the task result, or nil on failure or timeout (a timed-out task is canceled
-// and leaves no stray reply behind).
+// Synchronous submit: the task result, or nil on failure, timeout (a timed-out task is canceled and
+// leaves no stray reply behind), or the dispatcher's death (even with timeout-ms < 0).
 // !caps: (!io !actors)
 func qosCall[A any, R any](sched AlPid[QosCmd[A, R]], lane AlSym, arg A, timeoutMs int64) *R {
 	id := qosSubmit(sched, lane, arg)
 	if (id < 0) {
 		return nil
 	} else {
-		var rep *QosReply[R] = qosAwait(id, timeoutMs)
-		if (rep == nil) {
-			return qosCallAbandon(sched, id)
-		} else {
+		w := qosAwaitLoop(sched, id, 25, qosDeadline(timeoutMs))
+		var rep *QosReply[R] = alTail(w)
+		if (!(rep == nil)) {
 			return qosReplyVal(rep)
+		} else if alEq(alHead(w), alSym(":dead")) {
+			return nil
+		} else {
+			return qosCallAbandon(sched, id)
 		}
 	}
 }
@@ -2580,21 +2677,23 @@ func qosSchedStop[A any, R any](sched AlPid[QosCmd[A, R]]) bool {
 	}
 }
 
-// Usage reports sent by a metered actor to its guard.
+// Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
+// (releases included), so the guard's final view is exact; over marks a refused overrun.
 type QosGuardMsg interface {
 	isQosGuardMsg()
 }
 
 type QosUsage struct {
 	Used int64
+	Peak int64
 	Over bool
 }
 
 func (QosUsage) isQosGuardMsg() {}
 
-// Supervisor notice delivered when a quota-guarded actor terminates (reason :normal, :error,
-// :heap_quota_exceeded, or :unknown when only a liveness probe saw it die), with its last reported
-// and peak usage and its quota in bytes.
+// Supervisor notice delivered exactly once when a quota-guarded actor terminates (reason :normal,
+// :error, :heap_quota_exceeded, :guard_down when its guard died first and the actor was killed, or
+// :unknown when only a liveness probe saw it die), with its final used and peak bytes and its quota.
 type QosNotice interface {
 	isQosNotice()
 }
@@ -2609,20 +2708,38 @@ type QosDown struct {
 
 func (QosDown) isQosNotice() {}
 
+// Guard-to-notifier messages: the usage shadow after each report, then the final notice fields.
+type QosNotifyMsg interface {
+	isQosNotifyMsg()
+}
+
+type QosShadow struct {
+	Used int64
+	Peak int64
+}
+
+func (QosShadow) isQosNotifyMsg() {}
+
+type QosFinal struct {
+	Reason AlSym
+	Used int64
+	Peak int64
+}
+
+func (QosFinal) isQosNotifyMsg() {}
+
 // Allocation meter threaded through a quota-guarded actor: charges are checked against the quota
-// (invariant 0 <= used <= quota) and progress is reported to the guard every report-step bytes.
+// (invariant 0 <= used <= quota) and every change is reported to the guard.
 type QosMeter struct {
 	Guard AlPid[QosGuardMsg]
 	Quota int64
 	Used int64
 	Peak int64
 	Charges int64
-	ReportStep int64
-	Reported int64
 }
 
-func makeQosmeter(guard AlPid[QosGuardMsg], quota int64, used int64, peak int64, charges int64, reportStep int64, reported int64) QosMeter {
-	return QosMeter{Guard: guard, Quota: quota, Used: used, Peak: peak, Charges: charges, ReportStep: reportStep, Reported: reported}
+func makeQosmeter(guard AlPid[QosGuardMsg], quota int64, used int64, peak int64, charges int64) QosMeter {
+	return QosMeter{Guard: guard, Quota: quota, Used: used, Peak: peak, Charges: charges}
 }
 
 // Start-up handoff from a freshly spawned quota-guarded actor to its creator.
@@ -2655,18 +2772,23 @@ func qosFixMax() int64 {
 	return 1152921504606846975
 }
 
-// Send a usage report, retrying up to tries more times (1 ms apart) while the guard's mailbox is
-// full; a raised mailbox-full never escapes, so the quota error is always what the caller sees.
+// Largest of three byte counts.
+// local
+func qosMax3(a int64, b int64, c int64) int64 {
+	ab := func() any { if (a > b) { return a }; return b }()
+	if (ab > c) {
+		return ab
+	} else {
+		return c
+	}
+}
+
+// Send a usage report, retrying up to tries more times (1 ms apart) while the send raises (a full guard
+// mailbox); a raised send failure never escapes. t once the runtime took the report.
 // local
 // !caps: (!actors !try)
-func qosReport(g AlPid[QosGuardMsg], used int64, over bool, tries int64) bool {
-	r := xaTry(
-		func() bool {
-			send(g, QosUsage{Used: used, Over: over})
-			return true
-		},
-	)
-	if (vecp(r) && alEq(alAt(r, 0), alSym("ok"))) {
+func qosReport(g AlPid[QosGuardMsg], used int64, peak int64, over bool, tries int64) bool {
+	if alTruthy(qosSend(g, QosUsage{Used: used, Peak: peak, Over: over})) {
 		return true
 	} else if (tries <= 0) {
 		return nil
@@ -2678,14 +2800,16 @@ func qosReport(g AlPid[QosGuardMsg], used int64, over bool, tries int64) bool {
 			} else {
 			}
 		}
-		return qosReport(g, used, over, alWrap((tries - 1)))
+		return qosReport(g, used, peak, over, alWrap((tries - 1)))
 	}
 }
 
 // Charge bytes (>= 0) against the meter. The fit test compares against the remaining capacity
 // before adding, so no charge (even 2^60-1) can wrap the meter. Crossing the quota delivers the
 // overrun to the guard (retrying while its mailbox is full), which kills the actor even if it
-// catches the raised "heap_quota_exceeded". A negative charge raises "qos: negative byte count".
+// catches the raised "heap_quota_exceeded". Every accepted charge is reported. The guard's death is
+// enforced by its link to the actor (and, for an actor that traps exits, the hidden notifier's
+// untrappable kill), not by charges. A negative charge raises "qos: negative byte count".
 // !caps: (!actors !try)
 func qosCharge(m QosMeter, bytes int64) QosMeter {
 	used0 := qosmeterUsed(m)
@@ -2694,43 +2818,30 @@ func qosCharge(m QosMeter, bytes int64) QosMeter {
 		panic("qos: negative byte count")
 	} else if (bytes > room) {
 		sat := func() any { if (bytes > alWrap((qosFixMax() - used0))) { return qosFixMax() }; return alWrap((used0 + bytes)) }()
-		qosReport(qosmeterGuard(m), sat, true, 5000)
+		qosReport(qosmeterGuard(m), sat, sat, true, 5000)
 		panic("heap_quota_exceeded")
 	} else {
 		used := alWrap((used0 + bytes))
 		peak := func() any { if (used > qosmeterPeak(m)) { return used }; return qosmeterPeak(m) }()
-		due := (alWrap((used - qosmeterReported(m))) >= qosmeterReportStep(m))
-		if alTruthy(due) {
-			qosReport(qosmeterGuard(m), used, nil, 0)
+		if (bytes > 0) {
+			qosReport(qosmeterGuard(m), used, peak, nil, 0)
 		}
-		return makeQosmeter(
-			qosmeterGuard(m),
-			qosmeterQuota(m),
-			used,
-			peak,
-			alWrap((qosmeterCharges(m) + 1)),
-			qosmeterReportStep(m),
-			func() any { if alTruthy(due) { return used }; return qosmeterReported(m) }(),
-		)
+		return makeQosmeter(qosmeterGuard(m), qosmeterQuota(m), used, peak, alWrap((qosmeterCharges(m) + 1)))
 	}
 }
 
-// Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0); a
-// negative count raises "qos: negative byte count", matching qos-charge.
+// Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0) and report
+// the new usage; a negative count raises "qos: negative byte count", matching qos-charge.
+// !caps: (!actors !try)
 func qosRelease(m QosMeter, bytes int64) QosMeter {
 	if (bytes < 0) {
 		panic("qos: negative byte count")
 	} else {
 		used := func() any { if (bytes > qosmeterUsed(m)) { return 0 }; return alWrap((qosmeterUsed(m) - bytes)) }()
-		return makeQosmeter(
-			qosmeterGuard(m),
-			qosmeterQuota(m),
-			used,
-			qosmeterPeak(m),
-			qosmeterCharges(m),
-			qosmeterReportStep(m),
-			func() any { if (used < qosmeterReported(m)) { return used }; return qosmeterReported(m) }(),
-		)
+		if (used < qosmeterUsed(m)) {
+			qosReport(qosmeterGuard(m), used, qosmeterPeak(m), nil, 0)
+		}
+		return makeQosmeter(qosmeterGuard(m), qosmeterQuota(m), used, qosmeterPeak(m), qosmeterCharges(m))
 	}
 }
 
@@ -2745,7 +2856,7 @@ func qosQuotaStats(m QosMeter) map[string]int64 {
 	return alPut(alPut(alPut(alPut(alPut(map[any]any{}, "used", qosmeterUsed(m)), "peak", qosmeterPeak(m)), "quota", qosmeterQuota(m)), "remaining", alWrap((qosmeterQuota(m) - qosmeterUsed(m)))), "charges", qosmeterCharges(m))
 }
 
-// Map a local monitor reason onto the notice reason vocabulary.
+// Map a local exit reason onto the notice reason vocabulary.
 // local
 func qosDownReason(why AlSym, over bool) AlSym {
 	if alTruthy(over) {
@@ -2757,15 +2868,16 @@ func qosDownReason(why AlSym, over bool) AlSym {
 	}
 }
 
-// Fold reports already queued behind a death into (pair over peak), then send the notice.
+// Fold reports already queued behind the actor's exit, then hand the final notice to the notifier,
+// which delivers it, so the notice still goes out exactly once if this guard dies right after.
 // local
-// !caps: !actors
-func qosGuardFinal[M any](id AlSym, w AlPid[M], quota int64, supPid AlPid[QosNotice], used int64, peak int64, over bool, why AlSym) AlSym {
+// !caps: (!actors !try)
+func qosGuardFinal[M any](w AlPid[M], quota int64, nt AlPid[QosNotifyMsg], used int64, peak int64, over bool, why AlSym) AlSym {
 	__xar_msg := alRecvTimeout(0) // recv-match
 	if __xar_msg == nil {
-		send(
-			supPid,
-			QosDown{Id: id, Reason: func() any { if alTruthy(over) { return alSym(":heap_quota_exceeded") }; return why }(), Used: used, Peak: peak, Quota: quota},
+		qosSend(
+			nt,
+			QosFinal{Reason: func() any { if alTruthy(over) { return alSym(":heap_quota_exceeded") }; return why }(), Used: used, Peak: peak},
 		)
 		return alSym("done")
 	} else {
@@ -2773,15 +2885,16 @@ func qosGuardFinal[M any](id AlSym, w AlPid[M], quota int64, supPid AlPid[QosNot
 		if __xar_v, ok := __xar_m.(QosUsage); ok {
 			u := __xar_v.Used
 			_ = u
+			p := __xar_v.Peak
+			_ = p
 			o := __xar_v.Over
 			_ = o
 			return qosGuardFinal(
-				id,
 				w,
 				quota,
-				supPid,
+				nt,
 				u,
-				func() any { if (u > peak) { return u }; return peak }(),
+				qosMax3(peak, p, u),
 				alOr(over, func() any { return alOr(o, func() any { return (u > quota) }) }),
 				why,
 			)
@@ -2790,42 +2903,38 @@ func qosGuardFinal[M any](id AlSym, w AlPid[M], quota int64, supPid AlPid[QosNot
 	}
 }
 
-// Guard watchdog loop: tracks reported usage, kills the actor on overrun, and on its exit sends
-// exactly one QosDown notice to the supervisor. A liveness probe after 5 s of silence covers a
-// `down` the runtime dropped on a full mailbox, so the guard never waits forever.
+// Guard watchdog loop: trapping the exit of the actor it is linked to, it tracks reported usage
+// (mirroring it to the notifier), kills the actor on overrun, and finalizes once it exits. A
+// liveness probe after 5 s of silence covers an exit notice the runtime dropped on a full mailbox.
 // local
-// !caps: (!io !actors)
-func qosGuardLoop[M any](id AlSym, w AlPid[M], quota int64, supPid AlPid[QosNotice], used int64, peak int64, over bool) AlSym {
+// !caps: (!io !actors !try)
+func qosGuardLoop[M any](w AlPid[M], quota int64, nt AlPid[QosNotifyMsg], used int64, peak int64, over bool) AlSym {
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		if alTruthy(qosAliveP(w)) {
-			return qosGuardLoop(id, w, quota, supPid, used, peak, over)
+			return qosGuardLoop(w, quota, nt, used, peak, over)
 		} else {
-			return qosGuardFinal(id, w, quota, supPid, used, peak, over, alSym(":unknown"))
+			return qosGuardFinal(w, quota, nt, used, peak, over, alSym(":unknown"))
 		}
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if __xar_v, ok := __xar_m.(QosUsage); ok {
 			u := __xar_v.Used
 			_ = u
+			p := __xar_v.Peak
+			_ = p
 			o := __xar_v.Over
 			_ = o
 			nowOver := alOr(over, func() any { return alOr(o, func() any { return (u > quota) }) })
+			pk := qosMax3(peak, p, u)
 			if (alTruthy(nowOver) && (!alTruthy(over))) {
 				sup.exitActor(w, alSym("kill"))
 			}
-			return qosGuardLoop(
-				id,
-				w,
-				quota,
-				supPid,
-				u,
-				func() any { if (u > peak) { return u }; return peak }(),
-				nowOver,
-			)
+			qosSend(nt, QosShadow{Used: u, Peak: pk})
+			return qosGuardLoop(w, quota, nt, u, pk, nowOver)
 		}
 		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("down")) &&
+			(alHead(__xar_m) == alSym("exit")) &&
 			(alIsPair(alTail(__xar_m)) &&
 				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 			p := alHead(alTail(__xar_m))
@@ -2834,10 +2943,9 @@ func qosGuardLoop[M any](id AlSym, w AlPid[M], quota int64, supPid AlPid[QosNoti
 			_ = why
 			if (alTruthy(pidp(p)) && alEqual(p, w)) {
 				return qosGuardFinal(
-					id,
 					w,
 					quota,
-					supPid,
+					nt,
 					used,
 					peak,
 					over,
@@ -2845,15 +2953,107 @@ func qosGuardLoop[M any](id AlSym, w AlPid[M], quota int64, supPid AlPid[QosNoti
 				)
 			}
 		}
-		return qosGuardLoop(id, w, quota, supPid, used, peak, over)
+		return qosGuardLoop(w, quota, nt, used, peak, over)
 	}
 }
 
+// Hidden notifier loop (its pid is never handed out): it sends the single QosDown, either the guard's
+// final notice or, when the guard dies first, :guard_down with the last usage shadow after killing
+// the guarded actor, which could otherwise keep running without a quota.
+// local
+// !caps: (!actors !try)
+func qosNotifyLoop[M any](id AlSym, w AlPid[M], g AlPid[QosGuardMsg], quota int64, supPid AlPid[QosNotice], used int64, peak int64, wDead bool) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(QosShadow); ok {
+		u := __xar_v.Used
+		_ = u
+		p := __xar_v.Peak
+		_ = p
+		return qosNotifyLoop(id, w, g, quota, supPid, u, p, wDead)
+	}
+	if __xar_v, ok := __xar_msg.(QosFinal); ok {
+		why := __xar_v.Reason
+		_ = why
+		u := __xar_v.Used
+		_ = u
+		p := __xar_v.Peak
+		_ = p
+		qosSend(supPid, QosDown{Id: id, Reason: why, Used: u, Peak: p, Quota: quota})
+		return alSym("done")
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		q := alHead(alTail(__xar_msg))
+		_ = q
+		if (alTruthy(pidp(q)) && alEqual(q, w)) {
+			return qosNotifyLoop(id, w, g, quota, supPid, used, peak, true)
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("exit")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		q := alHead(alTail(__xar_msg))
+		_ = q
+		if (alTruthy(pidp(q)) && alEqual(q, g)) {
+			sup.exitActor(w, alSym("kill"))
+			if alTruthy(wDead) {
+				_ = true
+			} else {
+				__xar_msg_2 := alRecvTimeout(5000) // recv-match
+				if __xar_msg_2 == nil {
+					_ = true
+				} else {
+					__xar_m := alAt(__xar_msg_2, 1)
+					if ((alIsPair(__xar_m) &&
+							(alHead(__xar_m) == alSym("down")) &&
+							(alIsPair(alTail(__xar_m)) &&
+								(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
+						func() bool { q2 := alHead(alTail(__xar_m)); _ = q2; return (alTruthy(pidp(q2)) && alEqual(q2, w)) }()) {
+						q2 := alHead(alTail(__xar_m))
+						_ = q2
+						_ = true
+					}
+				}
+			}
+			qosSend(
+				supPid,
+				QosDown{Id: id, Reason: alSym(":guard_down"), Used: used, Peak: peak, Quota: quota},
+			)
+			return alSym("guard-down")
+		}
+	}
+	return qosNotifyLoop(id, w, g, quota, supPid, used, peak, wDead)
+}
+
+// Guard entry: trap exits and link the actor (so killing the guard also kills the actor), start the
+// hidden notifier, then release the actor's start gate.
+// local
+// !caps: (!io !actors !try)
+func qosGuardStart[M any](id AlSym, w AlPid[M], gate AlPid[QosGuardMsg], quota int64, supPid AlPid[QosNotice]) AlSym {
+	sup.trapExit(true)
+	sup.link(w)
+	var g AlPid[QosGuardMsg] = self()
+	var nt AlPid[QosNotifyMsg] = spawn(
+		func() any {
+			sup.trapExit(true)
+			sup.link(g)
+			monitor(w)
+			return qosNotifyLoop(id, w, g, quota, supPid, 0, 0, nil)
+		},
+		nil,
+	)
+	qosSend(gate, QosUsage{Used: 0, Peak: 0, Over: nil})
+	return qosGuardLoop(w, quota, nt, 0, 0, nil)
+}
+
 // Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
-// else 64 MiB). A guard actor monitors the body; when the body charges past its quota it is
-// killed and sup-pid receives (QosDown id :heap_quota_exceeded used peak quota) while siblings
-// keep running. Normal and crashed exits are reported as :normal and :error.
-// !caps: (!io !fs-ro !actors !e)
+// else 64 MiB). A guard actor linked to the body kills it when it charges past its quota, and sup-pid
+// receives (QosDown id :heap_quota_exceeded used peak quota) while siblings keep running. Normal and
+// crashed exits are reported as :normal and :error; killing the guard kills the body (:guard_down).
+// !caps: (!io !fs-ro !actors !try !e)
 func qosSpawnQuota[M any, R any](supPid AlPid[QosNotice], id AlSym, quota int64, body func(QosMeter) R) QosHandle[M] {
 	qkb := func() any { if (quota > 0) { return 0 }; return qosconfigHeapQuotaKb(qosConfig()) }()
 	q := func() any {
@@ -2865,14 +3065,6 @@ func qosSpawnQuota[M any, R any](supPid AlPid[QosNotice], id AlSym, quota int64,
 			return 67108864
 		}
 	}()
-	step := func() any {
-		s := alWrap(alDiv(q, 16))
-		if (s < 4096) {
-			return 4096
-		} else {
-			return s
-		}
-	}()
 	ref := qosFreshRef()
 	var me AlPid[QosHandoff[M]] = self()
 	var w0 AlPid[M] = spawn(
@@ -2881,20 +3073,23 @@ func qosSpawnQuota[M any, R any](supPid AlPid[QosNotice], id AlSym, quota int64,
 			var wm AlPid[M] = self()
 			var g AlPid[QosGuardMsg] = spawn(
 				func() any {
-					monitor(wm)
-					send(wg, QosUsage{Used: 0, Over: nil})
-					return qosGuardLoop(id, wm, q, supPid, 0, 0, nil)
+					return qosGuardStart(id, wm, wg, q, supPid)
 				},
 				nil,
 			)
 			{
-				__xar_msg := alRecv() // recv-match
-				if func() bool { _, ok := __xar_msg.(QosUsage); return ok }() {
-					_ = true
+				__xar_msg := alRecvTimeout(10000) // recv-match
+				if __xar_msg == nil {
+					panic("qos-spawn-quota: guard failed to start")
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if func() bool { _, ok := __xar_m.(QosUsage); return ok }() {
+						_ = true
+					}
 				}
 			}
 			send(me, QosHandoffMsg{Ref: ref, Worker: wm, Guard: g})
-			return body(makeQosmeter(g, q, 0, 0, 0, step, 0))
+			return body(makeQosmeter(g, q, 0, 0, 0))
 		},
 		nil,
 	)
@@ -2980,6 +3175,8 @@ func (QosRecvDenied[V]) isQosRecvResult() {}
 type QosChanStats = map[string]int64
 
 // Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first).
+// QosRGot hands over an item at the same nesting depth its QosPut carried it, so any value a producer
+// could send can be delivered; QosRItem carries the other receive outcomes.
 type QosChanReply[V any] interface {
 	isQosChanReply()
 }
@@ -2990,6 +3187,13 @@ type QosRSent[V any] struct {
 }
 
 func (QosRSent[V]) isQosChanReply() {}
+
+type QosRGot[V any] struct {
+	Ref int64
+	Val V
+}
+
+func (QosRGot[V]) isQosChanReply() {}
 
 type QosRCancelAck[V any] struct {
 	Ref int64
@@ -3289,22 +3493,24 @@ func qosCsEnqueue[V any](st QosChanSt[V], x V) QosChanSt[V] {
 	)
 }
 
-// Deliver x straight to the consumer's blocked take, or enqueue it.
+// Deliver x straight to the consumer's blocked take, or enqueue it (also when that delivery fails,
+// so an accepted item is never lost).
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsOffer[V any](st QosChanSt[V], x V) QosChanSt[V] {
 	w := qoschanstWaiter(st)
 	if (w == nil) {
 		return qosCsEnqueue(st, x)
-	} else {
-		send(qoswaiterReplyTo(w), QosRItem{Ref: qoswaiterRef(w), Res: QosGot{Val: x}})
+	} else if alTruthy(qosSend(qoswaiterReplyTo(w), QosRGot{Ref: qoswaiterRef(w), Val: x})) {
 		return qosCsBump(qosCsBump(qosCsWait(st, nil), "sent", 1), "received", 1)
+	} else {
+		return qosCsEnqueue(qosCsWait(st, nil), x)
 	}
 }
 
 // Admit parked producers in FIFO order while back-pressure is released, releasing their watch.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsAdmit[V any](st QosChanSt[V]) QosChanSt[V] {
 	pf0 := qoschanstPfront(st)
 	pf := func() any { if (pf0 == nil) { return reverse(qoschanstPback(st)) }; return pf0 }()
@@ -3314,19 +3520,29 @@ func qosCsAdmit[V any](st QosChanSt[V]) QosChanSt[V] {
 	} else {
 		p := alHead(pf)
 		st1 := qosCsOffer(qosCsPark(st, alTail(pf), pb, alWrap((qoschanstNpark(st) - 1))), qosparkedVal(p))
-		send(
+		qosSend(
 			qosparkedReplyTo(p),
 			QosRSent{Ref: qosparkedRef(p), Res: QosAccepted{Depth: qoschanstDepth(st1)}},
 		)
-		send(qoschanstWatcher(st), QosUnwatch{Who: qosparkedReplyTo(p)})
+		qosSend(qoschanstWatcher(st), QosUnwatch{Who: qosparkedReplyTo(p)})
 		return qosCsAdmit(st1)
+	}
+}
+
+// Persist a normalized item FIFO, so a non-empty FIFO always has a non-empty front to peek.
+// local
+func qosCsNorm[V any](st QosChanSt[V]) QosChanSt[V] {
+	if ((qoschanstFront(st) == nil) && (!(qoschanstBack(st) == nil))) {
+		return qosCsItems(st, reverse(qoschanstBack(st)), nil, qoschanstDepth(st))
+	} else {
+		return st
 	}
 }
 
 // Pop the oldest item as (pair (list item) state), with an empty list when the FIFO is empty (so a
 // nil payload is never mistaken for emptiness), releasing back-pressure at the low watermark.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsPop[V any](st QosChanSt[V]) struct{ Head []V; Tail QosChanSt[V] } {
 	front0 := qoschanstFront(st)
 	front := func() any { if (front0 == nil) { return reverse(qoschanstBack(st)) }; return front0 }()
@@ -3348,25 +3564,25 @@ func qosCsPop[V any](st QosChanSt[V]) struct{ Head []V; Tail QosChanSt[V] } {
 
 // Wake every parked producer with res and release its watch, returning how many were woken.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosWakeParked[V any](ps []QosParked[V], res QosSendResult, watcher AlPid[QosWatchCmd[V]], n int64) int64 {
 	if (ps == nil) {
 		return n
 	} else {
-		send(qosparkedReplyTo(alHead(ps)), QosRSent{Ref: qosparkedRef(alHead(ps)), Res: res})
-		send(watcher, QosUnwatch{Who: qosparkedReplyTo(alHead(ps))})
+		qosSend(qosparkedReplyTo(alHead(ps)), QosRSent{Ref: qosparkedRef(alHead(ps)), Res: res})
+		qosSend(watcher, QosUnwatch{Who: qosparkedReplyTo(alHead(ps))})
 		return qosWakeParked(alTail(ps), res, watcher, alWrap((n + 1)))
 	}
 }
 
 // Wake the consumer's blocked take, if any, with res.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosWakeWaiter[V any](w *QosWaiter[V], res QosRecvResult[V]) bool {
 	if (w == nil) {
 		return nil
 	} else {
-		send(qoswaiterReplyTo(w), QosRItem{Ref: qoswaiterRef(w), Res: res})
+		qosSend(qoswaiterReplyTo(w), QosRItem{Ref: qoswaiterRef(w), Res: res})
 		return true
 	}
 }
@@ -3397,9 +3613,9 @@ func qosPrune[V any](ps []QosParked[V], who AlPid[QosChanReply[V]], n int64, acc
 
 // Bind c as the consumer and watch it so its death wakes blocked producers.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsBind[V any](st QosChanSt[V], c AlPid[QosChanReply[V]]) QosChanSt[V] {
-	send(qoschanstWatcher(st), QosWatch{Who: c})
+	qosSend(qoschanstWatcher(st), QosWatch{Who: c})
 	return qosCsTerm(st, c, qoschanstDead(st), qoschanstClosed(st))
 }
 
@@ -3412,20 +3628,20 @@ func qosCsSnapshot[V any](st QosChanSt[V]) QosChanStats {
 // Answer one put request according to the channel state; a blocking put that must wait is parked
 // and its producer watched, so a producer that dies while parked is pruned.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsPut[V any](st QosChanSt[V], ref int64, x V, block bool, from AlPid[QosChanReply[V]]) QosChanSt[V] {
 	if alTruthy(qoschanstClosed(st)) {
-		send(from, QosRSent{Ref: ref, Res: QosClosed{}})
+		qosSend(from, QosRSent{Ref: ref, Res: QosClosed{}})
 		return st
 	} else if alTruthy(qoschanstDead(st)) {
-		send(from, QosRSent{Ref: ref, Res: QosDeadConsumer{}})
+		qosSend(from, QosRSent{Ref: ref, Res: QosDeadConsumer{}})
 		return st
 	} else if (!alTruthy(qoschanstBp(st))) {
 		st1 := qosCsOffer(st, x)
-		send(from, QosRSent{Ref: ref, Res: QosAccepted{Depth: qoschanstDepth(st1)}})
+		qosSend(from, QosRSent{Ref: ref, Res: QosAccepted{Depth: qoschanstDepth(st1)}})
 		return st1
 	} else if alTruthy(block) {
-		send(qoschanstWatcher(st), QosWatch{Who: from})
+		qosSend(qoschanstWatcher(st), QosWatch{Who: from})
 		return qosCsPark(
 			st,
 			qoschanstPfront(st),
@@ -3433,39 +3649,41 @@ func qosCsPut[V any](st QosChanSt[V], ref int64, x V, block bool, from AlPid[Qos
 			alWrap((qoschanstNpark(st) + 1)),
 		)
 	} else {
-		send(from, QosRSent{Ref: ref, Res: QosFull{Depth: qoschanstDepth(st)}})
+		qosSend(from, QosRSent{Ref: ref, Res: QosFull{Depth: qoschanstDepth(st)}})
 		return qosCsBump(st, "full", 1)
 	}
 }
 
 // Answer one take request. Only the bound consumer may take (the first taker binds when nobody
 // is bound); others get QosRecvDenied. A dead or closed-and-empty channel answers QosRecvClosed.
+// The oldest item is removed only once its delivery succeeded, so a failed send never loses it.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsTake[V any](st0 QosChanSt[V], ref int64, block bool, from AlPid[QosChanReply[V]]) QosChanSt[V] {
 	c := qoschanstConsumer(st0)
 	if alTruthy(qoschanstDead(st0)) {
-		send(from, QosRItem{Ref: ref, Res: QosRecvClosed{}})
+		qosSend(from, QosRItem{Ref: ref, Res: QosRecvClosed{}})
 		return st0
 	} else if ((!(c == nil)) && (!(alEqual(c, from)))) {
-		send(from, QosRItem{Ref: ref, Res: QosRecvDenied{}})
+		qosSend(from, QosRItem{Ref: ref, Res: QosRecvDenied{}})
 		return qosCsBump(st0, "denied", 1)
 	} else {
-		st := func() any { if ((c == nil) && (!alTruthy(qoschanstClosed(st0)))) { return qosCsBind(st0, from) }; return st0 }()
-		popped := qosCsPop(st)
-		items := alHead(popped)
-		st1 := alTail(popped)
-		if (!(items == nil)) {
-			send(from, QosRItem{Ref: ref, Res: QosGot{Val: alHead(items)}})
-			return st1
-		} else if alTruthy(qoschanstClosed(st1)) {
-			send(from, QosRItem{Ref: ref, Res: QosRecvClosed{}})
-			return st1
+		st := qosCsNorm(func() any { if ((c == nil) && (!alTruthy(qoschanstClosed(st0)))) { return qosCsBind(st0, from) }; return st0 }())
+		front := qoschanstFront(st)
+		if (!(front == nil)) {
+			if alTruthy(qosSend(from, QosRGot{Ref: ref, Val: alHead(front)})) {
+				return alTail(qosCsPop(st))
+			} else {
+				return st
+			}
+		} else if alTruthy(qoschanstClosed(st)) {
+			qosSend(from, QosRItem{Ref: ref, Res: QosRecvClosed{}})
+			return st
 		} else if alTruthy(block) {
-			return qosCsWait(st1, makeQoswaiter(ref, from))
+			return qosCsWait(st, makeQoswaiter(ref, from))
 		} else {
-			send(from, QosRItem{Ref: ref, Res: QosEmpty{}})
-			return st1
+			qosSend(from, QosRItem{Ref: ref, Res: QosEmpty{}})
+			return st
 		}
 	}
 }
@@ -3473,7 +3691,7 @@ func qosCsTake[V any](st0 QosChanSt[V], ref int64, block bool, from AlPid[QosCha
 // React to a watched actor's death: the consumer's death drops queued items and wakes parked
 // producers with QosDeadConsumer; a dead producer's parked puts are pruned.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsDown[V any](st QosChanSt[V], who AlPid[QosChanReply[V]]) QosChanSt[V] {
 	c := qoschanstConsumer(st)
 	if ((!(c == nil)) && alEqual(c, who) && (!alTruthy(qoschanstDead(st)))) {
@@ -3498,7 +3716,7 @@ func qosCsDown[V any](st QosChanSt[V], who AlPid[QosChanReply[V]]) QosChanSt[V] 
 // Close: wake parked producers with QosClosed and a blocked take with QosRecvClosed; queued items
 // stay receivable and the broker exits once the FIFO is empty.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosCsClose[V any](st QosChanSt[V]) QosChanSt[V] {
 	qosWakeParked(qosCsParked(st), QosClosed{}, qoschanstWatcher(st), 0)
 	qosWakeWaiter(qoschanstWaiter(st), QosRecvClosed[V]{})
@@ -3513,7 +3731,7 @@ func qosCsClose[V any](st QosChanSt[V]) QosChanSt[V] {
 // Continue the broker loop, or exit (terminating the actor and, through its link, the watcher)
 // once the channel is closed and drained.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosChanNext[V any](st QosChanSt[V]) AlSym {
 	if (alTruthy(qoschanstClosed(st)) && (qoschanstDepth(st) == 0)) {
 		return alSym("closed")
@@ -3524,7 +3742,7 @@ func qosChanNext[V any](st QosChanSt[V]) AlSym {
 
 // Broker recv-match TCO loop.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(QosPut); ok {
@@ -3544,9 +3762,9 @@ func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 		from := __xar_v.ReplyTo
 		_ = from
 		hit := qosUnpark(qosCsParked(st), ref, from, nil)
-		send(from, QosRCancelAck{Ref: ref, Canceled: alHead(hit)})
+		qosSend(from, QosRCancelAck{Ref: ref, Canceled: alHead(hit)})
 		if alTruthy(alHead(hit)) {
-			send(qoschanstWatcher(st), QosUnwatch{Who: from})
+			qosSend(qoschanstWatcher(st), QosUnwatch{Who: from})
 			return qosChanNext(qosCsBump(qosCsPark(st, alTail(hit), nil, alWrap((qoschanstNpark(st) - 1))), "timeouts", 1))
 		} else {
 			return qosChanNext(st)
@@ -3568,7 +3786,7 @@ func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 		_ = from
 		w := qoschanstWaiter(st)
 		hit := ((!(w == nil)) && (qoswaiterRef(w) == ref) && alEqual(qoswaiterReplyTo(w), from))
-		send(from, QosRCancelAck{Ref: ref, Canceled: hit})
+		qosSend(from, QosRCancelAck{Ref: ref, Canceled: hit})
 		return qosChanNext(func() any { if alTruthy(hit) { return qosCsBump(qosCsWait(st, nil), "timeouts", 1) }; return st }())
 	}
 	if __xar_v, ok := __xar_msg.(QosBind); ok {
@@ -3578,16 +3796,16 @@ func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 		_ = c
 		cur := qoschanstConsumer(st)
 		if (alTruthy(qoschanstDead(st)) || alTruthy(qoschanstClosed(st))) {
-			send(c, QosRBind{Ref: ref, Ok: nil})
+			qosSend(c, QosRBind{Ref: ref, Ok: nil})
 			return qosChanNext(st)
 		} else if (cur == nil) {
-			send(c, QosRBind{Ref: ref, Ok: true})
+			qosSend(c, QosRBind{Ref: ref, Ok: true})
 			return qosChanNext(qosCsBind(st, c))
 		} else if alEqual(cur, c) {
-			send(c, QosRBind{Ref: ref, Ok: true})
+			qosSend(c, QosRBind{Ref: ref, Ok: true})
 			return qosChanNext(st)
 		} else {
-			send(c, QosRBind{Ref: ref, Ok: nil})
+			qosSend(c, QosRBind{Ref: ref, Ok: nil})
 			return qosChanNext(qosCsBump(st, "bind_rejected", 1))
 		}
 	}
@@ -3596,7 +3814,7 @@ func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 		_ = ref
 		from := __xar_v.ReplyTo
 		_ = from
-		send(from, QosRStats{Ref: ref, Stats: qosCsSnapshot(st)})
+		qosSend(from, QosRStats{Ref: ref, Stats: qosCsSnapshot(st)})
 		return qosChanNext(st)
 	}
 	if __xar_v, ok := __xar_msg.(QosCClose); ok {
@@ -3605,7 +3823,7 @@ func qosChanLoop[V any](st QosChanSt[V]) AlSym {
 		from := __xar_v.ReplyTo
 		_ = from
 		st1 := qosCsClose(st)
-		send(from, QosRAck{Ref: ref})
+		qosSend(from, QosRAck{Ref: ref})
 		return qosChanNext(st1)
 	}
 	if __xar_v, ok := __xar_msg.(QosWatchDown); ok {
@@ -3632,7 +3850,7 @@ func qosUnlinkAll[V any](ps []AlPid[QosChanReply[V]]) bool {
 // each death to the broker; when the broker exits the watcher unlinks everyone and exits, so a
 // closed channel leaves no actor, link, or monitor behind.
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosWatchLoop[V any](broker AlPid[QosChanCmd[V]], cnt map[AlPid[QosChanReply[V]]]int64) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(QosWatch); ok {
@@ -3668,7 +3886,7 @@ func qosWatchLoop[V any](broker AlPid[QosChanCmd[V]], cnt map[AlPid[QosChanReply
 				qosUnlinkAll(mapKeys(cnt))
 				return alSym("done")
 			} else if alHas(cnt, q) {
-				send(broker, QosWatchDown{Who: q})
+				qosSend(broker, QosWatchDown{Who: q})
 				return qosWatchLoop(broker, alDel(cnt, q))
 			} else {
 				return qosWatchLoop(broker, cnt)
@@ -3680,7 +3898,7 @@ func qosWatchLoop[V any](broker AlPid[QosChanCmd[V]], cnt map[AlPid[QosChanReply
 
 // Watcher entry: trap exits and link the broker (a broker that already exited reports noproc).
 // local
-// !caps: !actors
+// !caps: (!actors !try)
 func qosWatchStart[V any](broker AlPid[QosChanCmd[V]]) AlSym {
 	sup.trapExit(true)
 	sup.link(broker)
@@ -3689,7 +3907,7 @@ func qosWatchStart[V any](broker AlPid[QosChanCmd[V]]) AlSym {
 
 // Create a bounded channel: back-pressure engages when depth reaches high (<= 0 uses
 // ALIEN_ACR_MBOX_WATERMARK under rt-qos, else 1024) and releases at low (clamped below high).
-// !caps: (!fs-ro !actors)
+// !caps: (!fs-ro !actors !try)
 func qosChanNew[V any](high int64, low int64) AlPid[QosChanCmd[V]] {
 	wm := func() any { if (high > 0) { return 0 }; return qosconfigMboxWatermark(qosConfig()) }()
 	h := func() any {
@@ -3743,6 +3961,15 @@ func qosCwDrain[V any](ref int64) struct{ Head AlSym; Tail *QosChanReply[V] } {
 				return alCons(alSym(":ok"), QosRSent{Ref: r2, Res: x})
 			}
 		}
+		if __xar_v, ok := __xar_m.(QosRGot); ok {
+			r2 := __xar_v.Ref
+			_ = r2
+			x := __xar_v.Val
+			_ = x
+			if (r2 == ref) {
+				return alCons(alSym(":ok"), QosRGot{Ref: r2, Val: x})
+			}
+		}
 		if __xar_v, ok := __xar_m.(QosRCancelAck); ok {
 			r2 := __xar_v.Ref
 			_ = r2
@@ -3791,25 +4018,20 @@ func qosCwDrain[V any](ref int64) struct{ Head AlSym; Tail *QosChanReply[V] } {
 }
 
 // Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
-// liveness after each quiet slice. Returns (pair :ok reply), (pair :timeout nil), or (pair :dead
-// nil) once the broker is gone with nothing queued (a dead broker can admit nothing further).
+// liveness after each quiet slice; the wait rounds the remaining time up, so a sub-millisecond rest
+// never spins. Returns (pair :ok reply), (pair :timeout nil) only while the broker is alive, or (pair
+// :dead nil) once it is gone with nothing queued (a dead broker can admit nothing further).
 // local
 // !caps: (!io !actors)
 func qosCwWait[V any](ch AlPid[QosChanCmd[V]], ref int64, slice int64, deadline int64) struct{ Head AlSym; Tail *QosChanReply[V] } {
-	left := func() any { if (deadline < 0) { return slice }; return alWrap(alDiv(alWrap((deadline - sysTimeNs())), 1000000)) }()
-	wait := func() any {
-		if (left < 0) {
-			return 0
-		} else if (left < slice) {
-			return left
-		} else {
-			return slice
-		}
-	}()
-	__xar_msg := alRecvTimeout(wait) // recv-match
+	__xar_msg := alRecvTimeout(qosSliceWait(slice, deadline)) // recv-match
 	if __xar_msg == nil {
 		if ((deadline >= 0) && (sysTimeNs() >= deadline)) {
-			return alCons(alSym(":timeout"), nil)
+			if alTruthy(qosAliveP(ch)) {
+				return alCons(alSym(":timeout"), nil)
+			} else {
+				return qosCwDrain(ref)
+			}
 		} else if alTruthy(qosAliveP(ch)) {
 			return qosCwWait(ch, ref, qosNextSlice(slice), deadline)
 		} else {
@@ -3824,6 +4046,15 @@ func qosCwWait[V any](ch AlPid[QosChanCmd[V]], ref int64, slice int64, deadline 
 			_ = x
 			if (r2 == ref) {
 				return alCons(alSym(":ok"), QosRSent{Ref: r2, Res: x})
+			}
+		}
+		if __xar_v, ok := __xar_m.(QosRGot); ok {
+			r2 := __xar_v.Ref
+			_ = r2
+			x := __xar_v.Val
+			_ = x
+			if (r2 == ref) {
+				return alCons(alSym(":ok"), QosRGot{Ref: r2, Val: x})
 			}
 		}
 		if __xar_v, ok := __xar_m.(QosRCancelAck); ok {
@@ -3907,6 +4138,11 @@ func qosItemOf[V any](rep *QosChanReply[V]) QosRecvResult[V] {
 		return QosRecvClosed[V]{}
 	} else {
 		__xar_m := rep
+		if __xar_v, ok := __xar_m.(QosRGot); ok {
+			x := __xar_v.Val
+			_ = x
+			return QosGot[V]{Val: x}
+		}
 		if __xar_v, ok := __xar_m.(QosRItem); ok {
 			x := __xar_v.Res
 			_ = x
@@ -3917,9 +4153,9 @@ func qosItemOf[V any](rep *QosChanReply[V]) QosRecvResult[V] {
 }
 
 // Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
-// first when it already admitted or failed the put). Returns that decision, or QosTimedOut only
-// when the broker confirmed the put was withdrawn (or died before deciding), so a timed-out value
-// is never admitted behind the caller's back.
+// first when it already admitted or failed the put). Returns that decision, QosTimedOut only when
+// the broker confirmed the put was withdrawn, or QosClosed when it died before deciding, so a
+// timed-out value is never admitted behind the caller's back.
 // local
 // !caps: (!io !actors)
 func qosSendSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosSendResult, acked bool) QosSendResult {
@@ -3927,7 +4163,7 @@ func qosSendSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosSendResult
 	rep := alTail(w)
 	if ((!(alEq(alHead(w), alSym(":ok")))) || (rep == nil)) {
 		if (got == nil) {
-			return QosTimedOut{}
+			return QosClosed{}
 		} else {
 			return got
 		}
@@ -3966,12 +4202,21 @@ func qosRecvSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosRecvResult
 	rep := alTail(w)
 	if ((!(alEq(alHead(w), alSym(":ok")))) || (rep == nil)) {
 		if (got == nil) {
-			return QosRecvTimedOut[V]{}
+			return QosRecvClosed[V]{}
 		} else {
 			return got
 		}
 	} else {
 		__xar_m := rep
+		if __xar_v, ok := __xar_m.(QosRGot); ok {
+			x := __xar_v.Val
+			_ = x
+			if alTruthy(acked) {
+				return QosGot[V]{Val: x}
+			} else {
+				return qosRecvSettle(ch, ref, QosGot{Val: x}, nil)
+			}
+		}
 		if __xar_v, ok := __xar_m.(QosRItem); ok {
 			x := __xar_v.Res
 			_ = x

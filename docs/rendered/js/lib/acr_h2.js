@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 225 fns, 41 structs | 95 effectful]
+// [Alien pure view (js) | 226 fns, 39 structs | 96 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -137,13 +137,14 @@ function AcrH2__HpackStrErr(detail) { return { tag: "AcrH2__HpackStrErr", detail
 
 /** RFC 7541 HPACK dynamic table state (newest entry at head of entries list) with cached Huffman table. */
 class AcrH2__HpackCtx {
-  constructor(entries, size, maxSize, protoMaxSize, huff, pendingUpd) {
+  constructor(entries, size, maxSize, protoMaxSize, huff, pendingUpd, staticNames) {
     this.entries = entries;
     this.size = size;
     this.maxSize = maxSize;
     this.protoMaxSize = protoMaxSize;
     this.huff = huff;
     this.pendingUpd = pendingUpd;
+    this.staticNames = staticNames;
     Object.freeze(this);
   }
 }
@@ -557,29 +558,6 @@ class AcrH2__HuffTrieAcc {
   }
 }
 
-/** Result of flushing complete bytes from the Huffman bit accumulator. */
-class AcrH2__HuffFlushRes {
-  constructor(acc, nbits, out) {
-    this.acc = acc;
-    this.nbits = nbits;
-    this.out = out;
-    Object.freeze(this);
-  }
-}
-
-/** Result of decoding 8 bits of one Huffman input octet. */
-class AcrH2__HuffDecStep {
-  constructor(ok, node, bitsInSym, allOnes, out, count) {
-    this.ok = ok;
-    this.node = node;
-    this.bitsInSym = bitsInSym;
-    this.allOnes = allOnes;
-    this.out = out;
-    this.count = count;
-    Object.freeze(this);
-  }
-}
-
 /** Result of one round-robin pass draining pending outbound DATA frames. */
 class AcrH2__DrainPassRes {
   constructor(ws, progressed) {
@@ -614,25 +592,18 @@ function acr_h2__u16Be(v) {
   return bytesConcat([bytesByte(((v >> 8n) & 255n)), bytesByte((v & 255n))]);
 }
 
-/** Encode an unsigned 24-bit integer as 3 big-endian bytes. */
+/** Reverse an unsigned 32-bit word for network-order reads and writes. */
 // local
-/** @param {bigint} v @returns {string} */
-function acr_h2__u24Be(v) {
-  return bytesConcat([bytesByte(((v >> 16n) & 255n)), bytesByte(((v >> 8n) & 255n)), bytesByte((v & 255n))]);
+/** @param {bigint} v @returns {bigint} */
+function acr_h2__swapU32(v) {
+  return (al_wrap(((v & 255n) << 24n)) | (al_wrap(((v & 65280n) << 8n)) | (((v >> 8n) & 65280n) | ((v >> 24n) & 255n))));
 }
 
 /** Encode an unsigned 32-bit integer as 4 big-endian bytes. */
 // local
 /** @param {bigint} v @returns {string} */
 function acr_h2__u32Be(v) {
-  return bytesConcat(
-    [
-      bytesByte(((v >> 24n) & 255n)),
-      bytesByte(((v >> 16n) & 255n)),
-      bytesByte(((v >> 8n) & 255n)),
-      bytesByte((v & 255n))
-    ]
-  );
+  return bytesU32(acr_h2__swapU32(v));
 }
 
 /** Read an unsigned 16-bit big-endian integer from s at offset off. */
@@ -653,7 +624,7 @@ function acr_h2__readU24Be(s, off) {
 // local
 /** @param {string} s @param {bigint} off @returns {bigint} */
 function acr_h2__readU32Be(s, off) {
-  return (al_wrap((al_at(s, off) << 24n)) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((off + 2n))) << 8n)) | al_at(s, al_wrap((off + 3n))))));
+  return acr_h2__swapU32(bytesU32At(s, off));
 }
 
 /** Read a 31-bit big-endian integer (masking the reserved MSB) from s at offset off. */
@@ -718,15 +689,7 @@ function acr_h2__fxMax(a, b) {
 function acr_h2__acrH2EncodeFrame(ftype, flags, streamId, payload) {
   const plen = al_len(payload);
   const sid = (streamId & 2147483647n);
-  return bytesConcat(
-    [
-      acr_h2__u24Be(plen),
-      bytesByte((ftype & 255n)),
-      bytesByte((flags & 255n)),
-      acr_h2__u32Be(sid),
-      payload
-    ]
-  );
+  return (acr_h2__u32Be((al_wrap(((plen & 16777215n) << 8n)) | (ftype & 255n))) + bytesByte((flags & 255n)) + acr_h2__u32Be(sid) + payload);
 }
 
 /** Validate padding length inside a PADDED DATA or HEADERS payload, returning t if valid. */
@@ -1405,40 +1368,42 @@ function acr_h2__buildHuffTable() {
   );
 }
 
-/** Flush all complete 8-bit octets from bit accumulator acc (nbits high-to-low) into out. */
+/** Drain the up-to-four trailing bytes (lowest byte first) and join output once. */
 // local
-/** @param {bigint} acc @param {bigint} nbits @param {readonly string[]} out @returns {AcrH2__HuffFlushRes} */
-function acr_h2__huffFlushBytes(acc, nbits, out) {
-  if ((nbits < 8n)) {
-    return acr_h2__makeHuffflushres(acc, nbits, out);
+/** @param {bigint} word @param {bigint} n @param {readonly string[]} out @returns {string} */
+function acr_h2__huffFinish(word, n, out) {
+  if ((n === 0n)) {
+    return bytesConcat(reverse(out));
   } else {
-    const rem = al_wrap((nbits - 8n));
-    const oct = ((acc >> (rem & 63n)) & 255n);
-    const mask = al_wrap((al_wrap((1n << (rem & 63n))) - 1n));
-    return acr_h2__huffFlushBytes((acc & mask), rem, cons(bytesByte(oct), out));
+    return acr_h2__huffFinish((word >> 8n), al_wrap((n - 1n)), cons(bytesByte(word), out));
   }
 }
 
-/** Encode bytes s[i..n) using the RFC 7541 Huffman table, padding final partial octet with 1-bits. */
+/** Encode full words without a temporary per input byte; the accumulator holds at most 61 bits. */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @param {bigint[]} codes @param {readonly bigint[]} lens @param {bigint} acc @param {bigint} nbits @param {readonly string[]} out @returns {string} */
 function acr_h2__huffEncodeLoop(s, i, n, codes, lens, acc, nbits, out) {
   if ((i >= n)) {
-    if ((nbits === 0n)) {
-      return bytesConcat(reverse(out));
+    const pad = (al_wrap((0n - nbits)) & 7n);
+    const tail_2 = (al_wrap((acc << (pad & 63n))) | al_wrap((al_wrap((1n << (pad & 63n))) - 1n)));
+    const bits = al_wrap((nbits + pad));
+    if ((bits === 0n)) {
+      return acr_h2__huffFinish(0n, 0n, out);
     } else {
-      const pad = al_wrap((8n - nbits));
-      const finalOct = (al_wrap((acc << (pad & 63n))) | al_wrap((al_wrap((1n << (pad & 63n))) - 1n)));
-      return bytesConcat(reverse(cons(bytesByte(finalOct), out)));
+      return acr_h2__huffFinish(acr_h2__swapU32(al_wrap((tail_2 << (al_wrap((32n - bits)) & 63n)))), (bits >> 3n), out);
     }
   } else {
     const b = al_at(s, i);
-    const c = al_vec_ref(codes, b);
     const bl = al_at(lens, b);
-    const acc1 = (al_wrap((acc << (bl & 63n))) | c);
+    const acc1 = (al_wrap((acc << (bl & 63n))) | al_vec_ref(codes, b));
     const nb1 = al_wrap((nbits + bl));
-    const fl = acr_h2__huffFlushBytes(acc1, nb1, out);
-    return acr_h2__huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, acr_h2__huffflushresAcc(fl), acr_h2__huffflushresNbits(fl), acr_h2__huffflushresOut(fl));
+    if ((nb1 < 32n)) {
+      return acr_h2__huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, acc1, nb1, out);
+    } else {
+      const rem = al_wrap((nb1 - 32n));
+      const word = ((acc1 >> (rem & 63n)) & 4294967295n);
+      return acr_h2__huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, (acc1 & al_wrap((al_wrap((1n << (rem & 63n))) - 1n))), rem, cons(acr_h2__u32Be(word), out));
+    }
   }
 }
 
@@ -1456,59 +1421,45 @@ function acr_h2__acrH2HuffmanEncode(s) {
 }
 
 /**
- * Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
- * as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
+ * Traverse the trie within each input byte, carrying scalar state across byte boundaries.
+ * Check the output limit before accepting each symbol, even when the word is not yet flushed.
  */
 // local
-/** @param {bigint} oct @param {bigint} bitIdx @param {bigint} node @param {bigint} bitsInSym @param {boolean} allOnes @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {readonly string[]} out @param {bigint} count @param {bigint} limit @returns {AcrH2__HuffDecStep} */
-function acr_h2__huffDecByteBits(oct, bitIdx, node, bitsInSym, allOnes, left, right, syms, out, count, limit) {
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} oct @param {bigint} bitIdx @param {bigint} node @param {bigint} bitsInSym @param {boolean} allOnes @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} word @param {readonly string[]} out @param {bigint} count @param {bigint} limit @returns {AcrH2__HpackStrRes} */
+function acr_h2__huffDecodeLoop(s, i, n, oct, bitIdx, node, bitsInSym, allOnes, left, right, syms, word, out, count, limit) {
   if ((bitIdx < 0n)) {
-    return acr_h2__makeHuffdecstep(true, node, bitsInSym, allOnes, out, count);
+    if ((i >= n)) {
+      if (((bitsInSym <= 7n) && ((bitsInSym === 0n) || al_truthy(allOnes)))) {
+        return AcrH2__HpackStrOk(acr_h2__huffFinish(word, (count & 3n), out), n);
+      } else {
+        return AcrH2__HpackStrErr("invalid HPACK Huffman string");
+      }
+    } else {
+      return acr_h2__huffDecodeLoop(s, al_wrap((i + 1n)), n, al_at(s, i), 7n, node, bitsInSym, allOnes, left, right, syms, word, out, count, limit);
+    }
   } else {
     const b = ((oct >> (bitIdx & 63n)) & 1n);
     const next = ((b === 0n) ? al_vec_ref(left, node) : al_vec_ref(right, node));
+    const bit1 = al_wrap((bitIdx - 1n));
     if ((next < 0n)) {
-      return acr_h2__makeHuffdecstep(null, 0n, 0n, null, null, 0n);
+      return AcrH2__HpackStrErr("invalid HPACK Huffman string");
     } else {
-      const sym_2 = al_vec_ref(syms, next);
-      const ao1 = (al_truthy(allOnes) ? al_bool((b === 1n)) : null);
-      if ((sym_2 === 256n)) {
-        return acr_h2__makeHuffdecstep(null, 0n, 0n, null, null, 0n);
-      } else if ((sym_2 >= 0n)) {
-        if ((count >= limit)) {
-          return acr_h2__makeHuffdecstep(null, 0n, 0n, null, null, -1n);
-        } else {
-          return acr_h2__huffDecByteBits(oct, al_wrap((bitIdx - 1n)), 0n, 0n, true, left, right, syms, cons(bytesByte(sym_2), out), al_wrap((count + 1n)), limit);
-        }
+      const symbol = al_vec_ref(syms, next);
+      if ((symbol === 256n)) {
+        return AcrH2__HpackStrErr("invalid HPACK Huffman string");
+      } else if ((symbol < 0n)) {
+        return acr_h2__huffDecodeLoop(s, i, n, oct, bit1, next, al_wrap((bitsInSym + 1n)), (al_truthy(allOnes) ? al_bool((b === 1n)) : null), left, right, syms, word, out, count, limit);
+      } else if ((count >= limit)) {
+        return AcrH2__HpackStrErr(acr_h2__hpackListErr());
       } else {
-        return acr_h2__huffDecByteBits(oct, al_wrap((bitIdx - 1n)), next, al_wrap((bitsInSym + 1n)), ao1, left, right, syms, out, count, limit);
+        const slot = (count & 3n);
+        const word1 = (word | al_wrap((symbol << (al_wrap((slot << 3n)) & 63n))));
+        if ((slot === 3n)) {
+          return acr_h2__huffDecodeLoop(s, i, n, oct, bit1, 0n, 0n, true, left, right, syms, 0n, cons(bytesU32(word1), out), al_wrap((count + 1n)), limit);
+        } else {
+          return acr_h2__huffDecodeLoop(s, i, n, oct, bit1, 0n, 0n, true, left, right, syms, word1, out, al_wrap((count + 1n)), limit);
+        }
       }
-    }
-  }
-}
-
-/**
- * Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
- * Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
- * so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
- */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} node @param {bigint} bitsInSym @param {boolean} allOnes @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {readonly string[]} out @param {bigint} count @param {bigint} limit @returns {AcrH2__HpackStrRes} */
-function acr_h2__huffDecodeLoop(s, i, n, node, bitsInSym, allOnes, left, right, syms, out, count, limit) {
-  if ((i >= n)) {
-    if (((bitsInSym <= 7n) && ((bitsInSym === 0n) || al_truthy(allOnes)))) {
-      return AcrH2__HpackStrOk(bytesConcat(reverse(out)), n);
-    } else {
-      return AcrH2__HpackStrErr("invalid HPACK Huffman string");
-    }
-  } else {
-    const st = acr_h2__huffDecByteBits(al_at(s, i), 7n, node, bitsInSym, allOnes, left, right, syms, out, count, limit);
-    if (al_truthy(acr_h2__huffdecstepOk(st))) {
-      return acr_h2__huffDecodeLoop(s, al_wrap((i + 1n)), n, acr_h2__huffdecstepNode(st), acr_h2__huffdecstepBitsInSym(st), acr_h2__huffdecstepAllOnes(st), left, right, syms, acr_h2__huffdecstepOut(st), acr_h2__huffdecstepCount(st), limit);
-    } else if ((acr_h2__huffdecstepCount(st) < 0n)) {
-      return AcrH2__HpackStrErr(acr_h2__hpackListErr());
-    } else {
-      return AcrH2__HpackStrErr("invalid HPACK Huffman string");
     }
   }
 }
@@ -1517,7 +1468,7 @@ function acr_h2__huffDecodeLoop(s, i, n, node, bitsInSym, allOnes, left, right, 
 // local
 /** @param {AcrH2__H2HuffTable} ht @param {string} s @param {bigint} start @param {bigint} end @param {bigint} limit @returns {AcrH2__HpackStrRes} */
 function acr_h2__huffDecodeBounded(ht, s, start, end, limit) {
-  return acr_h2__huffDecodeLoop(s, start, end, 0n, 0n, true, acr_h2__h2hufftableTrieLeft(ht), acr_h2__h2hufftableTrieRight(ht), acr_h2__h2hufftableTrieSym(ht), null, 0n, limit);
+  return acr_h2__huffDecodeLoop(s, start, end, 0n, -1n, 0n, 0n, true, acr_h2__h2hufftableTrieLeft(ht), acr_h2__h2hufftableTrieRight(ht), acr_h2__h2hufftableTrieSym(ht), 0n, null, 0n, limit);
 }
 
 /** Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table. */
@@ -1543,134 +1494,21 @@ function acr_h2__acrH2HuffmanDecode(s) {
   return acr_h2__huffDecodeWithTable(acr_h2__buildHuffTable(), s);
 }
 
-/** Look up 1-based index idx (1..61) in the RFC 7541 Appendix A static table. */
+/** RFC 7541 Appendix A in wire-index order; slot zero is not a valid index. */
 // local
-/** @param {bigint} idx @returns {([string, string] | null)} */
-function acr_h2__hpackStaticGet(idx) {
-  if ((idx === 1n)) {
-    return cons(":authority", "");
-  } else if ((idx === 2n)) {
-    return cons(":method", "GET");
-  } else if ((idx === 3n)) {
-    return cons(":method", "POST");
-  } else if ((idx === 4n)) {
-    return cons(":path", "/");
-  } else if ((idx === 5n)) {
-    return cons(":path", "/index.html");
-  } else if ((idx === 6n)) {
-    return cons(":scheme", "http");
-  } else if ((idx === 7n)) {
-    return cons(":scheme", "https");
-  } else if ((idx === 8n)) {
-    return cons(":status", "200");
-  } else if ((idx === 9n)) {
-    return cons(":status", "204");
-  } else if ((idx === 10n)) {
-    return cons(":status", "206");
-  } else if ((idx === 11n)) {
-    return cons(":status", "304");
-  } else if ((idx === 12n)) {
-    return cons(":status", "400");
-  } else if ((idx === 13n)) {
-    return cons(":status", "404");
-  } else if ((idx === 14n)) {
-    return cons(":status", "500");
-  } else if ((idx === 15n)) {
-    return cons("accept-charset", "");
-  } else if ((idx === 16n)) {
-    return cons("accept-encoding", "gzip, deflate");
-  } else if ((idx === 17n)) {
-    return cons("accept-language", "");
-  } else if ((idx === 18n)) {
-    return cons("accept-ranges", "");
-  } else if ((idx === 19n)) {
-    return cons("accept", "");
-  } else if ((idx === 20n)) {
-    return cons("access-control-allow-origin", "");
-  } else if ((idx === 21n)) {
-    return cons("age", "");
-  } else if ((idx === 22n)) {
-    return cons("allow", "");
-  } else if ((idx === 23n)) {
-    return cons("authorization", "");
-  } else if ((idx === 24n)) {
-    return cons("cache-control", "");
-  } else if ((idx === 25n)) {
-    return cons("content-disposition", "");
-  } else if ((idx === 26n)) {
-    return cons("content-encoding", "");
-  } else if ((idx === 27n)) {
-    return cons("content-language", "");
-  } else if ((idx === 28n)) {
-    return cons("content-length", "");
-  } else if ((idx === 29n)) {
-    return cons("content-location", "");
-  } else if ((idx === 30n)) {
-    return cons("content-range", "");
-  } else if ((idx === 31n)) {
-    return cons("content-type", "");
-  } else if ((idx === 32n)) {
-    return cons("cookie", "");
-  } else if ((idx === 33n)) {
-    return cons("date", "");
-  } else if ((idx === 34n)) {
-    return cons("etag", "");
-  } else if ((idx === 35n)) {
-    return cons("expect", "");
-  } else if ((idx === 36n)) {
-    return cons("expires", "");
-  } else if ((idx === 37n)) {
-    return cons("from", "");
-  } else if ((idx === 38n)) {
-    return cons("host", "");
-  } else if ((idx === 39n)) {
-    return cons("if-match", "");
-  } else if ((idx === 40n)) {
-    return cons("if-modified-since", "");
-  } else if ((idx === 41n)) {
-    return cons("if-none-match", "");
-  } else if ((idx === 42n)) {
-    return cons("if-range", "");
-  } else if ((idx === 43n)) {
-    return cons("if-unmodified-since", "");
-  } else if ((idx === 44n)) {
-    return cons("last-modified", "");
-  } else if ((idx === 45n)) {
-    return cons("link", "");
-  } else if ((idx === 46n)) {
-    return cons("location", "");
-  } else if ((idx === 47n)) {
-    return cons("max-forwards", "");
-  } else if ((idx === 48n)) {
-    return cons("proxy-authenticate", "");
-  } else if ((idx === 49n)) {
-    return cons("proxy-authorization", "");
-  } else if ((idx === 50n)) {
-    return cons("range", "");
-  } else if ((idx === 51n)) {
-    return cons("referer", "");
-  } else if ((idx === 52n)) {
-    return cons("refresh", "");
-  } else if ((idx === 53n)) {
-    return cons("retry-after", "");
-  } else if ((idx === 54n)) {
-    return cons("server", "");
-  } else if ((idx === 55n)) {
-    return cons("set-cookie", "");
-  } else if ((idx === 56n)) {
-    return cons("strict-transport-security", "");
-  } else if ((idx === 57n)) {
-    return cons("transfer-encoding", "");
-  } else if ((idx === 58n)) {
-    return cons("user-agent", "");
-  } else if ((idx === 59n)) {
-    return cons("vary", "");
-  } else if ((idx === 60n)) {
-    return cons("via", "");
-  } else if ((idx === 61n)) {
-    return cons("www-authenticate", "");
+/** @returns {readonly [string, string][]} */
+function acr_h2__hpackStaticEntries() {
+  return [""(""), ":authority"(""), ":method"("GET"), ":method"("POST"), ":path"("/"), ":path"("/index.html"), ":scheme"("http"), ":scheme"("https"), ":status"("200"), ":status"("204"), ":status"("206"), ":status"("304"), ":status"("400"), ":status"("404"), ":status"("500"), "accept-charset"(""), "accept-encoding"("gzip, deflate"), "accept-language"(""), "accept-ranges"(""), "accept"(""), "access-control-allow-origin"(""), "age"(""), "allow"(""), "authorization"(""), "cache-control"(""), "content-disposition"(""), "content-encoding"(""), "content-language"(""), "content-length"(""), "content-location"(""), "content-range"(""), "content-type"(""), "cookie"(""), "date"(""), "etag"(""), "expect"(""), "expires"(""), "from"(""), "host"(""), "if-match"(""), "if-modified-since"(""), "if-none-match"(""), "if-range"(""), "if-unmodified-since"(""), "last-modified"(""), "link"(""), "location"(""), "max-forwards"(""), "proxy-authenticate"(""), "proxy-authorization"(""), "range"(""), "referer"(""), "refresh"(""), "retry-after"(""), "server"(""), "set-cookie"(""), "strict-transport-security"(""), "transfer-encoding"(""), "user-agent"(""), "vary"(""), "via"(""), "www-authenticate"("")];
+}
+
+/** Build the name-to-first-index lookup once when creating a context, from the wire table. */
+// local
+/** @param {bigint} idx @param {ReadonlyMap<string, bigint>} names @returns {ReadonlyMap<string, bigint>} */
+function acr_h2__hpackIndexNames(idx, names) {
+  if ((idx === 0n)) {
+    return names;
   } else {
-    return null;
+    return acr_h2__hpackIndexNames(al_wrap((idx - 1n)), mapPut(names, head(al_at(acr_h2__hpackStaticEntries(), idx)), idx));
   }
 }
 
@@ -1684,7 +1522,15 @@ function acr_h2__hpackEntrySize(name, val) {
 /** Construct a fresh HPACK context with the given initial and protocol max dynamic table size. */
 /** @param {bigint} maxTableSize @returns {AcrH2__HpackCtx} */
 function acr_h2__acrH2HpackNew(maxTableSize) {
-  return acr_h2__makeHpackctx(null, 0n, maxTableSize, maxTableSize, acr_h2__buildHuffTable(), -1n);
+  return acr_h2__makeHpackctx(
+    null,
+    0n,
+    maxTableSize,
+    maxTableSize,
+    acr_h2__buildHuffTable(),
+    -1n,
+    acr_h2__hpackIndexNames(61n, new Map())
+  );
 }
 
 /** Drop the oldest (last) entry from a non-empty dynamic table entry list. */
@@ -1723,7 +1569,8 @@ function acr_h2__acrH2HpackSetMaxSize(ctx, newMax) {
     newMax,
     acr_h2__hpackctxProtoMaxSize(ctx),
     acr_h2__hpackctxHuff(ctx),
-    acr_h2__hpackctxPendingUpd(ctx)
+    acr_h2__hpackctxPendingUpd(ctx),
+    acr_h2__hpackctxStaticNames(ctx)
   );
 }
 
@@ -1737,7 +1584,15 @@ function acr_h2__acrH2HpackSetProtoMax(ctx, protoMax) {
   const effMax = acr_h2__fxMin(oldMax, protoMax);
   const ev = acr_h2__hpackEvict(acr_h2__hpackctxEntries(ctx), acr_h2__hpackctxSize(ctx), effMax);
   const pend = ((effMax === oldMax) ? acr_h2__hpackctxPendingUpd(ctx) : effMax);
-  return acr_h2__makeHpackctx(head(ev), tail(ev), effMax, protoMax, acr_h2__hpackctxHuff(ctx), pend);
+  return acr_h2__makeHpackctx(
+    head(ev),
+    tail(ev),
+    effMax,
+    protoMax,
+    acr_h2__hpackctxHuff(ctx),
+    pend,
+    acr_h2__hpackctxStaticNames(ctx)
+  );
 }
 
 /** Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4. */
@@ -1749,7 +1604,15 @@ function acr_h2__hpackInsert(ctx, name, val) {
   const pmsz = acr_h2__hpackctxProtoMaxSize(ctx);
   const ht = acr_h2__hpackctxHuff(ctx);
   if ((esz > msz)) {
-    return acr_h2__makeHpackctx(null, 0n, msz, pmsz, ht, acr_h2__hpackctxPendingUpd(ctx));
+    return acr_h2__makeHpackctx(
+      null,
+      0n,
+      msz,
+      pmsz,
+      ht,
+      acr_h2__hpackctxPendingUpd(ctx),
+      acr_h2__hpackctxStaticNames(ctx)
+    );
   } else {
     const ev = acr_h2__hpackEvict(acr_h2__hpackctxEntries(ctx), acr_h2__hpackctxSize(ctx), al_wrap((msz - esz)));
     return acr_h2__makeHpackctx(
@@ -1758,7 +1621,8 @@ function acr_h2__hpackInsert(ctx, name, val) {
       msz,
       pmsz,
       ht,
-      acr_h2__hpackctxPendingUpd(ctx)
+      acr_h2__hpackctxPendingUpd(ctx),
+      acr_h2__hpackctxStaticNames(ctx)
     );
   }
 }
@@ -1783,28 +1647,26 @@ function acr_h2__hpackTableGet(ctx, idx) {
   if ((idx <= 0n)) {
     return null;
   } else if ((idx <= 61n)) {
-    return acr_h2__hpackStaticGet(idx);
+    return al_at(acr_h2__hpackStaticEntries(), idx);
   } else {
     return acr_h2__listNthEntry(acr_h2__hpackctxEntries(ctx), al_wrap((idx - 62n)));
   }
 }
 
-/** Search static table 1..61 for exact (name, val) match or first name-only match. */
+/** Check only the selected name's contiguous entries (at most seven, for :status). */
 // local
-/** @param {string} name @param {string} val @param {bigint} idx @param {bigint} nameIdx @returns {[bigint, boolean]} */
-function acr_h2__hpackFindStatic(name, val, idx, nameIdx) {
+/** @param {string} name @param {string} val @param {bigint} idx @returns {bigint} */
+function acr_h2__hpackStaticExact(name, val, idx) {
   if ((idx > 61n)) {
-    return cons(nameIdx, null);
+    return 0n;
   } else {
-    const e = acr_h2__hpackStaticGet(idx);
-    if (((!(e === null)) && al_equal(head(e), name))) {
-      if (al_equal(tail(e), val)) {
-        return cons(idx, true);
-      } else {
-        return acr_h2__hpackFindStatic(name, val, al_wrap((idx + 1n)), ((nameIdx === 0n) ? idx : nameIdx));
-      }
+    const entry = al_at(acr_h2__hpackStaticEntries(), idx);
+    if ((!(al_equal(head(entry), name)))) {
+      return 0n;
+    } else if (al_equal(tail(entry), val)) {
+      return idx;
     } else {
-      return acr_h2__hpackFindStatic(name, val, al_wrap((idx + 1n)), nameIdx);
+      return acr_h2__hpackStaticExact(name, val, al_wrap((idx + 1n)));
     }
   }
 }
@@ -1833,28 +1695,24 @@ function acr_h2__hpackFindDynamic(xs, name, val, idx, nameIdx) {
 // local
 /** @param {AcrH2__HpackCtx} ctx @param {string} name @param {string} val @returns {[bigint, boolean]} */
 function acr_h2__hpackFind(ctx, name, val) {
-  const st = acr_h2__hpackFindStatic(name, val, 1n, 0n);
-  if (al_truthy(tail(st))) {
-    return st;
+  const first = al_map_get_or(acr_h2__hpackctxStaticNames(ctx), name, 0n);
+  const exact = ((first === 0n) ? 0n : acr_h2__hpackStaticExact(name, val, first));
+  if ((exact > 0n)) {
+    return cons(exact, true);
   } else {
-    const dy = acr_h2__hpackFindDynamic(acr_h2__hpackctxEntries(ctx), name, val, 62n, head(st));
-    return dy;
+    return acr_h2__hpackFindDynamic(acr_h2__hpackctxEntries(ctx), name, val, 62n, first);
   }
 }
 
-/** Encode an HPACK string literal (raw or Huffman-coded when use-huffman is true and shorter). */
+/** Add the HPACK literal's prefix and body to the reverse wire list without copying the body. */
 // local
-/** @param {AcrH2__H2HuffTable} ht @param {string} s @param {boolean} useHuffman @returns {string} */
-function acr_h2__hpackEncodeStr(ht, s, useHuffman) {
-  if ((!al_truthy(useHuffman))) {
-    return (acr_h2__acrH2HpackIntEncode(al_len(s), 0n, 7n) + s);
+/** @param {AcrH2__H2HuffTable} ht @param {string} s @param {boolean} useHuffman @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_h2__hpackEncodeStr(ht, s, useHuffman, acc) {
+  const hs = (al_truthy(useHuffman) ? acr_h2__huffEncodeWithTable(ht, s) : s);
+  if ((al_len(hs) < al_len(s))) {
+    return cons(hs, cons(acr_h2__acrH2HpackIntEncode(al_len(hs), 128n, 7n), acc));
   } else {
-    const hs = acr_h2__huffEncodeWithTable(ht, s);
-    if ((al_len(hs) < al_len(s))) {
-      return (acr_h2__acrH2HpackIntEncode(al_len(hs), 128n, 7n) + hs);
-    } else {
-      return (acr_h2__acrH2HpackIntEncode(al_len(s), 0n, 7n) + s);
-    }
+    return cons(s, cons(acr_h2__acrH2HpackIntEncode(al_len(s), 0n, 7n), acc));
   }
 }
 
@@ -1876,13 +1734,14 @@ function acr_h2__hpackEncodeLoop(ctx, hdrs, useHuffman, acc) {
       const wire = acr_h2__acrH2HpackIntEncode(idx, 128n, 7n);
       return acr_h2__hpackEncodeLoop(ctx, tail(hdrs), useHuffman, cons(wire, acc));
     } else if ((idx > 0n)) {
-      const wire = (acr_h2__acrH2HpackIntEncode(idx, 64n, 6n) + acr_h2__hpackEncodeStr(ht, val, useHuffman));
+      const chunks = acr_h2__hpackEncodeStr(ht, val, useHuffman, cons(acr_h2__acrH2HpackIntEncode(idx, 64n, 6n), acc));
       const ctx1 = acr_h2__hpackInsert(ctx, name, val);
-      return acr_h2__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, cons(wire, acc));
+      return acr_h2__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, chunks);
     } else {
-      const wire = (bytesByte(64n) + acr_h2__hpackEncodeStr(ht, name, useHuffman) + acr_h2__hpackEncodeStr(ht, val, useHuffman));
+      const nameChunks = acr_h2__hpackEncodeStr(ht, name, useHuffman, cons(bytesByte(64n), acc));
+      const chunks = acr_h2__hpackEncodeStr(ht, val, useHuffman, nameChunks);
       const ctx1 = acr_h2__hpackInsert(ctx, name, val);
-      return acr_h2__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, cons(wire, acc));
+      return acr_h2__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, chunks);
     }
   }
 }
@@ -1900,7 +1759,8 @@ function acr_h2__acrH2HpackEncode(ctx, headers, useHuffman) {
       acr_h2__hpackctxMaxSize(ctx),
       acr_h2__hpackctxProtoMaxSize(ctx),
       acr_h2__hpackctxHuff(ctx),
-      -1n
+      -1n,
+      acr_h2__hpackctxStaticNames(ctx)
     );
     return acr_h2__hpackEncodeLoop(ctx1, headers, useHuffman, [acr_h2__acrH2HpackIntEncode(pend, 32n, 5n)]);
   }
@@ -2332,21 +2192,42 @@ function acr_h2__transportWriteAll(tr, data, timeoutMs) {
   }
 }
 
-/** Read exact byte count need from tr starting with buffered bytes buf. */
+/** Gather short transport reads without recopying the accumulated prefix on every read. */
+// local
+/** @param {AcrH2__H2Transport} tr @param {bigint} rem @param {bigint} timeoutMs @param {readonly string[]} chunks @caps (!io !actors) @returns {AcrH2__H2ExactRes} */
+function acr_h2__transportReadMore(tr, rem, timeoutMs, chunks) {
+  const chunk = acr_h2__transportRead(tr, acr_h2__fxMax(4096n, rem), timeoutMs);
+  if ((chunk === null)) {
+    return AcrH2__H2ExactEof();
+  } else {
+    const n = al_len(chunk);
+    if ((n === 0n)) {
+      return AcrH2__H2ExactEof();
+    } else if ((n < rem)) {
+      return acr_h2__transportReadMore(tr, al_wrap((rem - n)), timeoutMs, cons(chunk, chunks));
+    } else {
+      const last = ((n === rem) ? chunk : al_sub(chunk, 0n, rem));
+      return AcrH2__H2ExactOk(
+        ((chunks === null) ? last : bytesConcat(reverse(cons(last, chunks)))),
+        ((n === rem) ? "" : al_sub(chunk, rem, n))
+      );
+    }
+  }
+}
+
+/** Read exactly need bytes, keeping any overread separate from the concatenated payload. */
 // local
 /** @param {AcrH2__H2Transport} tr @param {string} buf @param {bigint} need @param {bigint} timeoutMs @caps (!io !actors) @returns {AcrH2__H2ExactRes} */
 function acr_h2__transportReadExact(tr, buf, need, timeoutMs) {
   const blen = al_len(buf);
-  if ((blen >= need)) {
-    return AcrH2__H2ExactOk(al_sub(buf, 0n, need), ((blen === need) ? "" : al_sub(buf, need, blen)));
+  if ((need === 0n)) {
+    return AcrH2__H2ExactOk("", buf);
+  } else if ((blen === need)) {
+    return AcrH2__H2ExactOk(buf, "");
+  } else if ((blen > need)) {
+    return AcrH2__H2ExactOk(al_sub(buf, 0n, need), al_sub(buf, need, blen));
   } else {
-    const ask = acr_h2__fxMax(4096n, al_wrap((need - blen)));
-    const chunk = acr_h2__transportRead(tr, ask, timeoutMs);
-    if (((chunk === null) || (al_len(chunk) === 0n))) {
-      return AcrH2__H2ExactEof();
-    } else {
-      return acr_h2__transportReadExact(tr, (buf + chunk), need, timeoutMs);
-    }
+    return acr_h2__transportReadMore(tr, al_wrap((need - blen)), timeoutMs, ((blen === 0n) ? null : [buf]));
   }
 }
 

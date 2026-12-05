@@ -1,16 +1,16 @@
-% [Alien pure view (erlang) | 27 fns, 3 structs | 17 effectful]
+% [Alien pure view (erlang) | 38 fns, 3 structs | 24 effectful]
 % effects: spawn=1
 -module(acr_ets).
--export([ets_new/1, ets_put/3, ets_get/2, ets_has/2, ets_del/2, ets_update_counter/3, ets_size/1, ets_keys/1, ets_delete_table/1]).
+-export([ets_new/1, ets_put/3, ets_get/2, ets_has/2, ets_del/2, ets_update_counter/3, ets_get_many/2, ets_put_many/2, ets_size/1, ets_keys/1, ets_delete_table/1]).
 
 %% Sharded ETS table handle holding the list of typed shard actor pids.
 -record(etstable, {shards, n_shards}).
 
 %% Reply messages sent from a shard actor back to the calling actor.
-%% -type etsshardreply() :: {etsreplyok, integer()} | {etsreplyval, integer(), string() | nil} | {etsreplybool, integer(), boolean()} | {etsreplyint, integer(), integer()} | {etsreplykeys, integer(), list(string())} | {etsreplyerr, integer(), atom()}.
+%% -type etsshardreply() :: {etsreplyok, integer()} | {etsreplyval, integer(), string() | nil} | {etsreplybool, integer(), boolean()} | {etsreplyint, integer(), integer()} | {etsreplykeys, integer(), list(string())} | {etsreplymany, integer(), list({string(), string()})} | {etsreplyerr, integer(), atom()}.
 
 %% Command messages accepted by each ETS shard actor; deadline is an absolute sys-time-ns (0 = none).
-%% -type etsshardcmd() :: {etscmdput, string(), string(), pid(), integer(), integer()} | {etscmdget, string(), pid(), integer(), integer()} | {etscmdhas, string(), pid(), integer(), integer()} | {etscmddel, string(), pid(), integer(), integer()} | {etscmdupdatecounter, string(), integer(), pid(), integer(), integer()} | {etscmdsize, pid(), integer(), integer()} | {etscmdkeys, pid(), integer(), integer()} | {etscmdstop}.
+%% -type etsshardcmd() :: {etscmdput, string(), string(), pid(), integer(), integer()} | {etscmdget, string(), pid(), integer(), integer()} | {etscmdhas, string(), pid(), integer(), integer()} | {etscmddel, string(), pid(), integer(), integer()} | {etscmdupdatecounter, string(), integer(), pid(), integer(), integer()} | {etscmdsize, pid(), integer(), integer()} | {etscmdkeys, pid(), integer(), integer()} | {etscmdgetmany, list(string()), pid(), integer(), integer()} | {etscmdputmany, list({string(), string()}), pid(), integer(), integer()} | {etscmdstop}.
 
 % module acr_ets
 
@@ -127,6 +127,36 @@ ets_counter_add(CurText, Delta) ->
 ets_expired_p(Deadline) ->
     ((Deadline > 0) andalso (sys_time_ns() > Deadline)).
 
+%% Collect only present keys without a separate membership probe.
+% local
+% -spec ets_read_entries(#{string() => string()}, list(string()), list({string(), string()})) -> list({string(), string()}).
+ets_read_entries(Data, Keys, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            Key = al_car(Keys),
+            Value = al_map_get_or(Data, Key, nil),
+            ets_read_entries(
+                Data,
+                al_cdr(Keys),
+                case (Value =:= nil orelse Value =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(Key, Value), Acc)
+                end
+            )
+    end.
+
+%% Apply writes in list order so later duplicate keys win.
+% local
+% -spec ets_write_entries(#{string() => string()}, list({string(), string()})) -> #{string() => string()}.
+ets_write_entries(Data, Entries) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> Data;
+        false ->
+            Entry = al_car(Entries),
+            ets_write_entries(al_put(Data, al_car(Entry), al_cdr(Entry)), al_cdr(Entries))
+    end.
+
 %% Shard actor recv-match TCO loop managing one partition of the key-value table.
 % local
 % !caps: (!io !actors)
@@ -141,11 +171,7 @@ ets_shard_loop(Data) ->
         end;
         {etscmdget, Key_1, From_1, Ref_1, Dl_1} -> case al_truthy(ets_expired_p(Dl_1)) of
             true -> nil;
-            false ->
-                (From_1 ! {etsreplyval, Ref_1, case maps:is_key(Key_1, Data) of
-    true -> maps:get(Key_1, Data, nil);
-    false -> nil
-end})
+            false -> (From_1 ! {etsreplyval, Ref_1, al_map_get_or(Data, Key_1, nil)})
         end,
         ets_shard_loop(Data);
         {etscmdhas, Key_2, From_2, Ref_2, Dl_2} -> case al_truthy(ets_expired_p(Dl_2)) of
@@ -166,13 +192,7 @@ end})
         {etscmdupdatecounter, Key_4, Delta, From_4, Ref_4, Dl_4} -> case al_truthy(ets_expired_p(Dl_4)) of
             true -> ets_shard_loop(Data);
             false ->
-                Res = ets_counter_add(
-                    case maps:is_key(Key_4, Data) of
-                        true -> maps:get(Key_4, Data, nil);
-                        false -> nil
-                    end,
-                    Delta
-                ),
+                Res = ets_counter_add(al_map_get_or(Data, Key_4, nil), Delta),
                 case is_atom(Res) of
                     true ->
                         (From_4 ! {etsreplyerr, Ref_4, Res}),
@@ -193,6 +213,18 @@ end})
             false -> (From_6 ! {etsreplykeys, Ref_6, maps:keys(Data)})
         end,
         ets_shard_loop(Data);
+        {etscmdgetmany, Keys, From_7, Ref_7, Dl_7} -> case al_truthy(ets_expired_p(Dl_7)) of
+            true -> nil;
+            false -> (From_7 ! {etsreplymany, Ref_7, ets_read_entries(Data, Keys, nil)})
+        end,
+        ets_shard_loop(Data);
+        {etscmdputmany, Entries, From_8, Ref_8, Dl_8} -> case al_truthy(ets_expired_p(Dl_8)) of
+            true -> ets_shard_loop(Data);
+            false ->
+                Data1_1 = ets_write_entries(Data, Entries),
+                (From_8 ! {etsreplyok, Ref_8}),
+                ets_shard_loop(Data1_1)
+        end;
         {etscmdstop} -> stopped;
         _ -> ets_shard_loop(Data)
     end.
@@ -256,6 +288,7 @@ ets_flush_stale() ->
         {etsreplybool, _, _} -> ets_flush_stale();
         {etsreplyint, _, _} -> ets_flush_stale();
         {etsreplykeys, _, _} -> ets_flush_stale();
+        {etsreplymany, _, _} -> ets_flush_stale();
         {etsreplyerr, _, _} -> ets_flush_stale()
     after 0 ->
         true
@@ -331,6 +364,137 @@ ets_update_counter(Tbl, Key, Delta) ->
         {etsreplyerr, R2_1, _} when (R2_1 =:= Ref) -> nil
     after ets_wait_ms() ->
         nil
+    end.
+
+%% Group keys by shard; a read does not need to preserve input order.
+% local
+% -spec ets_group_keys(list(string()), integer(), #{integer() => list(string())}) -> #{integer() => list(string())}.
+ets_group_keys(Keys, N, Groups) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Groups;
+        false ->
+            Key = al_car(Keys),
+            Idx = ets_hash_key(Key, N),
+            ets_group_keys(al_cdr(Keys), N, al_put(Groups, Idx, al_cons(Key, al_map_get_or(Groups, Idx, nil))))
+    end.
+
+%% Accumulate writes in reverse input order. Reverse each group before sending.
+% local
+% -spec ets_group_entries(list({string(), string()}), integer(), #{integer() => list({string(), string()})}) -> #{integer() => list({string(), string()})}.
+ets_group_entries(Entries, N, Groups) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> Groups;
+        false ->
+            Entry = al_car(Entries),
+            Idx = ets_hash_key(al_car(Entry), N),
+            ets_group_entries(
+                al_cdr(Entries),
+                N,
+                al_put(Groups, Idx, al_cons(Entry, al_map_get_or(Groups, Idx, nil)))
+            )
+    end.
+
+%% Bound each wait against the same batch deadline with the scalar reply grace period.
+% local
+% !caps: !io
+% -spec ets_batch_wait(integer()) -> integer().
+ets_batch_wait(Deadline) ->
+    Left = al_wrap((al_wrap((Deadline + 2000000000)) - sys_time_ns())),
+    case (Left =< 0) of
+        true -> 0;
+        false -> al_wrap((al_wrap(al_div(Left, 1000000)) + 1))
+    end.
+
+%% Send one read batch per populated shard before awaiting any responses.
+% local
+% !caps: !actors
+% -spec ets_send_reads(list(pid()), integer(), #{integer() => list(string())}, pid(), integer(), integer()) -> boolean().
+ets_send_reads(Shards, Idx, Groups, Me, Ref, Deadline) ->
+    case (Shards =:= nil orelse Shards =:= []) of
+        true -> true;
+        false ->
+            Keys = al_map_get_or(Groups, Idx, nil),
+            case (Keys =:= nil orelse Keys =:= []) of
+                true -> nil;
+                false -> (al_car(Shards) ! {etscmdgetmany, Keys, Me, Ref, Deadline})
+            end,
+            ets_send_reads(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline)
+    end.
+
+%% Send each populated shard one ordered write batch.
+% local
+% !caps: !actors
+% -spec ets_send_writes(list(pid()), integer(), #{integer() => list({string(), string()})}, pid(), integer(), integer()) -> boolean().
+ets_send_writes(Shards, Idx, Groups, Me, Ref, Deadline) ->
+    case (Shards =:= nil orelse Shards =:= []) of
+        true -> true;
+        false ->
+            Entries = al_map_get_or(Groups, Idx, nil),
+            case (Entries =:= nil orelse Entries =:= []) of
+                true -> nil;
+                false -> (al_car(Shards) ! {etscmdputmany, lists:reverse(Entries), Me, Ref, Deadline})
+            end,
+            ets_send_writes(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline)
+    end.
+
+%% Merge shard replies as they arrive, discarding partial read results on timeout.
+% local
+% !caps: (!io !actors)
+% -spec ets_await_reads(integer(), integer(), integer(), #{string() => string()}) -> #{string() => string()} | nil.
+ets_await_reads(N, Ref, Deadline, Acc) ->
+    case (N =:= 0) of
+        true -> Acc;
+        false ->
+            receive
+                {etsreplymany, R2, Entries} when (R2 =:= Ref) -> ets_await_reads(al_wrap((N - 1)), Ref, Deadline, ets_write_entries(Acc, Entries))
+            after ets_batch_wait(Deadline) ->
+                nil
+            end
+    end.
+
+%% Acknowledge success only after every destination shard completes its batch.
+% local
+% !caps: (!io !actors)
+% -spec ets_await_writes(integer(), integer(), integer()) -> boolean().
+ets_await_writes(N, Ref, Deadline) ->
+    case (N =:= 0) of
+        true -> true;
+        false ->
+            receive
+                {etsreplyok, R2} when (R2 =:= Ref) -> ets_await_writes(al_wrap((N - 1)), Ref, Deadline)
+            after ets_batch_wait(Deadline) ->
+                nil
+            end
+    end.
+
+%% Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+% !caps: (!io !actors)
+% -spec ets_get_many(etstable(), list(string())) -> #{string() => string()} | nil.
+ets_get_many(Tbl, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> #{};
+        false ->
+            Groups = ets_group_keys(Keys, etstable_n_shards(Tbl), #{}),
+            _Flushed = ets_flush_stale(),
+            Ref = sys_time_ns(),
+            Deadline = al_wrap((Ref + al_wrap((ets_timeout_ms() * 1000000)))),
+            ets_send_reads(etstable_shards(Tbl), 0, Groups, self(), Ref, Deadline),
+            ets_await_reads(al_len(Groups), Ref, Deadline, #{})
+    end.
+
+%% Write independently across shards; last duplicate wins. Failure may leave partial writes.
+% !caps: (!io !actors)
+% -spec ets_put_many(etstable(), list({string(), string()})) -> boolean().
+ets_put_many(Tbl, Entries) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> true;
+        false ->
+            Groups = ets_group_entries(Entries, etstable_n_shards(Tbl), #{}),
+            _Flushed = ets_flush_stale(),
+            Ref = sys_time_ns(),
+            Deadline = al_wrap((Ref + al_wrap((ets_timeout_ms() * 1000000)))),
+            ets_send_writes(etstable_shards(Tbl), 0, Groups, self(), Ref, Deadline),
+            ets_await_writes(al_len(Groups), Ref, Deadline)
     end.
 
 %% Accumulate shard sizes by querying each shard sequentially.
@@ -439,6 +603,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

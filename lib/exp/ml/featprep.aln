@@ -264,9 +264,12 @@
           (let ((b (if (f64= (at d 4) 2.0) (f64- (at d 6) (at d 5)) (at d 6))))
             (f64/ (f64- y (at d 5)) (num/f64-max-nan b (at d 7))))))))
 
+  ;; Dense fitting returns either fitted parameters or a validation diagnostic.
+  (type FitDenseResult (or (pair sym str) (pair sym f64-vec)))
+
   ;; Installs population z-score or min/max from DENSE_STATS. Fit on the
   ;; pre-normalization domain (after fill/clip/log when those are enabled).
-  (def fit-dense-params ((params f64-vec) (stats f64-vec)) -> (pair sym any)
+  (def fit-dense-params ((params f64-vec) (stats f64-vec)) -> FitDenseResult
     (if (not (and (dense-params-valid-p params) (fx= (len stats) 5)
                   (num/f64-finite-p (at stats 0)) (f64> (at stats 0) 0.0)))
       (cons 'err "dense fit: invalid parameters or empty finite sample")

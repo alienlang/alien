@@ -54,7 +54,8 @@ typedef enum {
     POP_LAYERNORM_BWD,
     POP_EW_CHAIN,
     /* CR1-W3 end */
-    POP_KERNEL_LAUNCH
+    POP_KERNEL_LAUNCH,
+    POP_CPU_FUSED
 } RtPlanOpKind;
 
 typedef enum {
@@ -86,6 +87,39 @@ typedef struct {
     RtPlanKernelArg args[48];
 } RtPlanKernelLaunch;
 
+#define RT_CPU_FUSED_REGS 32
+#define RT_CPU_FUSED_MAX_SUMS 2
+
+typedef enum {
+    CF_INPUT, CF_LITERAL, CF_SUM,
+    CF_ADD, CF_SUB, CF_MUL, CF_DIV,
+    CF_NEG, CF_ABS, CF_SQRT, CF_RSQRT, CF_RELU,
+    CF_EXP, CF_TANH, CF_SIGMOID, CF_SILU, CF_GELU,
+    CF_LITERAL64, CF_WIDEN, CF_NARROW
+} RtCpuFusedOpcode;
+
+/* The low bit denotes varying columns; the high bit denotes varying rows. */
+enum { CF_SCALAR = 0, CF_COL = 1, CF_ROW = 2, CF_MATRIX = 3 };
+
+typedef union { float f32; double f64; } RtCpuFusedValue;
+
+typedef struct {
+    uint8_t code, a, b, layout;
+    bool wide, splat;
+    uint8_t wide_sum_input; /* source register + 1 for a direct widened row sum */
+    bool wide_sum_square;
+    uint16_t input;
+    RtCpuFusedValue literal;
+    uint32_t tiles;
+} RtCpuFusedInsn;
+
+typedef struct {
+    int64_t rows, cols;
+    int count, n_row_insns;
+    uint8_t row_insns[RT_CPU_FUSED_REGS];
+    RtCpuFusedInsn insns[RT_CPU_FUSED_REGS];
+} RtCpuFused;
+
 typedef struct {
     RtPlanOpKind kind;
     RtDtype dtype;
@@ -104,6 +138,7 @@ typedef struct {
     /* CR1-W3 begin */
     RtEwChainSpec *ew_chain;
     /* CR1-W3 end */
+    RtCpuFused *cpu_fused;
 } RtPlanOp;
 
 typedef struct {
@@ -422,6 +457,7 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
             /* CR1-W3 begin */
             free(pl->ops[i].ew_chain);
             /* CR1-W3 end */
+            free(pl->ops[i].cpu_fused);
         }
         free(pl->ops);
     }
@@ -467,7 +503,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
             || k == POP_QGEMM || k == POP_GEMM_EPI ||
             k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
             /* CR1-W3 end */
-            ) return false;
+            || k == POP_CPU_FUSED) return false;
         if (k == POP_KERNEL_LAUNCH) {
             if (!op->klaunch) return false;
             if (op->klaunch->checked) return false;
@@ -619,6 +655,112 @@ static bool rt_plan_parse_f64_tok(const char *tok, double *out) {
     return true;
 }
 
+/* Parse one bounded, topologically ordered f32 program. The physical layout of
+ * an argument may broadcast into the result, but never in the other direction. */
+static bool rt_plan_parse_cpu_fused(char **toks, int ntoks, int n_inputs,
+                                    RtPlanOp *op, char *errbuf, size_t errsz) {
+    static const char *const names[] = {
+        "input", "lit", "sum", "add", "sub", "mul", "div", "neg", "abs",
+        "sqrt", "rsqrt", "relu", "exp", "tanh", "sigmoid", "silu", "gelu",
+        "lit64", "widen", "narrow"
+    };
+    _Static_assert(sizeof(names) / sizeof(*names) == CF_NARROW + 1, "CPU fused opcode table is incomplete");
+    _Static_assert(RT_CPU_FUSED_REGS <= 32 && RT_CPU_FUSED_REGS + 3 < 64, "CPU fused plan token or mask overflow");
+    RtCpuFused prog = {0};
+    if (ntoks < 4 || ntoks > 3 + RT_CPU_FUSED_REGS ||
+        !rt_parse_i64(toks[1], &prog.rows) || !rt_parse_i64(toks[2], &prog.cols) ||
+        prog.rows <= 0 || prog.cols <= 0 ||
+        (uint64_t)prog.rows > (RT_MAX_SLOT_BYTES / sizeof(float)) / (uint64_t)prog.cols ||
+        (prog.rows > 1 && prog.cols % 16 != 0)) goto bad;
+    prog.count = ntoks - 3;
+    int sums = 0;
+    for (int i = 0; i < prog.count; ++i) {
+        char *fields[4] = {0}, *p = toks[i + 3];
+        int nf = 0;
+        do {
+            if (nf == 4 || *p == '\0') goto bad;
+            fields[nf++] = p;
+            p = strchr(p, ':');
+            if (p) *p++ = '\0';
+        } while (p);
+        unsigned code = 0;
+        while (code < sizeof(names) / sizeof(*names) && strcmp(names[code], fields[0]) != 0) ++code;
+        if (code >= sizeof(names) / sizeof(*names)) goto bad;
+        RtCpuFusedInsn *ins = &prog.insns[i];
+        ins->code = (uint8_t)code;
+        uint64_t a, b, layout;
+        if (code == CF_INPUT) {
+            if (nf != 3 || !rt_parse_u64(fields[1], &a) || a >= (uint64_t)n_inputs ||
+                !rt_parse_u64(fields[2], &layout) || layout > CF_MATRIX) goto bad;
+            ins->input = (uint16_t)a;
+            ins->layout = (uint8_t)layout;
+        } else if (code == CF_LITERAL || code == CF_LITERAL64) {
+            AlienArg lit;
+            ins->wide = code == CF_LITERAL64;
+            if (nf != 2 || !rt_parse_scalar_val(ins->wide ? DT_F64 : DT_F32, fields[1], &lit)) goto bad;
+            if (ins->wide) ins->literal.f64 = lit.val.f64;
+            else ins->literal.f32 = lit.val.f32;
+        } else if (code == CF_SUM) {
+            if (nf != 2 || !rt_parse_u64(fields[1], &a) || a >= (uint64_t)i ||
+                prog.insns[a].layout != CF_MATRIX || ++sums > RT_CPU_FUSED_MAX_SUMS) goto bad;
+            ins->a = (uint8_t)a;
+            ins->layout = CF_ROW;
+            ins->wide = prog.insns[a].wide;
+            const RtCpuFusedInsn *operand = &prog.insns[a];
+            bool square = operand->code == CF_MUL && operand->a == operand->b;
+            const RtCpuFusedInsn *widen = square ? &prog.insns[operand->a] : operand;
+            if (ins->wide && widen->code == CF_WIDEN && prog.insns[widen->a].code == CF_INPUT &&
+                prog.insns[widen->a].layout == CF_MATRIX) {
+                ins->wide_sum_input = widen->a + 1;
+                ins->wide_sum_square = square;
+            }
+        } else {
+            bool binary = code <= CF_DIV;
+            bool activation = code >= CF_EXP && code <= CF_GELU;
+            if (nf != (binary ? 4 : 3) || !rt_parse_u64(fields[1], &a) || a >= (uint64_t)i ||
+                !rt_parse_u64(fields[nf - 1], &layout) || layout > CF_MATRIX) goto bad;
+            unsigned needed = prog.insns[a].layout;
+            ins->a = (uint8_t)a;
+            ins->tiles = prog.insns[a].tiles;
+            ins->wide = prog.insns[a].wide;
+            if (binary) {
+                if (!rt_parse_u64(fields[2], &b) || b >= (uint64_t)i || prog.insns[b].wide != ins->wide) goto bad;
+                ins->b = (uint8_t)b;
+                needed |= prog.insns[b].layout;
+                ins->tiles |= prog.insns[b].tiles;
+            }
+            if (code == CF_WIDEN || code == CF_NARROW) {
+                if (ins->wide != (code == CF_NARROW)) goto bad;
+                ins->wide = !ins->wide;
+            }
+            if ((needed & layout) != needed || (activation && (ins->wide || (layout == CF_ROW && prog.rows >= 16))))
+                goto bad;
+            ins->layout = (uint8_t)layout;
+            if (layout & CF_COL) {
+                if (!(prog.insns[a].layout & CF_COL)) prog.insns[a].splat = true;
+                if (binary && !(prog.insns[ins->b].layout & CF_COL)) prog.insns[ins->b].splat = true;
+            }
+        }
+        if (ins->layout & CF_COL)
+            ins->tiles |= UINT32_C(1) << i;
+        else
+            prog.row_insns[prog.n_row_insns++] = (uint8_t)i;
+    }
+    unsigned out = prog.insns[prog.count - 1].layout;
+    if (prog.insns[prog.count - 1].wide || (out != CF_MATRIX && !(prog.rows == 1 && out == CF_COL))) goto bad;
+    op->cpu_fused = malloc(sizeof(prog));
+    if (!op->cpu_fused) {
+        snprintf(errbuf, errsz, "could not allocate CPU fused program");
+        return false;
+    }
+    *op->cpu_fused = prog;
+    op->kind = POP_CPU_FUSED;
+    return true;
+bad:
+    snprintf(errbuf, errsz, "invalid CPU_FUSED program");
+    return false;
+}
+
 static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
                              int n_inputs, int cur_op, int *last_use,
                              RtPlanOp *op, char *errbuf, size_t errsz) {
@@ -633,6 +775,13 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         }
         op->kind = POP_FILL;
         return true;
+    }
+    if (strcmp(v, "CPU_FUSED") == 0) {
+        if (st->is_cuda) {
+            snprintf(errbuf, errsz, "CPU_FUSED requires a CPU backend");
+            return false;
+        }
+        return rt_plan_parse_cpu_fused(toks, ntoks, n_inputs, op, errbuf, errsz);
     }
     if (strcmp(v, "ARANGE") == 0) {
         if (ntoks != 3 || !rt_parse_dtype(toks[1], &op->dtype) ||
@@ -1372,11 +1521,356 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     return true;
 }
 
+/* Use the same f32 operation and exceptional-value rules as eager rt_ops. */
+static inline float rt_cpu_fused_scalar(unsigned code, float a, float b) {
+    switch (code) {
+        case CF_ADD: return a + b;
+        case CF_SUB: return a - b;
+        case CF_MUL: return a * b;
+        case CF_DIV: return a / b;
+        case CF_NEG: return -a;
+        case CF_ABS: return fabsf(a);
+        case CF_SQRT: return sqrtf(a);
+        case CF_RSQRT: return 1.0f / sqrtf(a);
+        case CF_RELU: return isnan(a) ? a : (a > 0.0f ? a : 0.0f);
+        case CF_EXP: return expf(a);
+        case CF_TANH: return tanhf(a);
+        case CF_SIGMOID: return a >= 0.0f ? 1.0f / (1.0f + expf(-a)) : expf(a) / (1.0f + expf(a));
+        case CF_SILU: return rt_silu_f32(a);
+        case CF_GELU: return rt_gelu_f32(a);
+        default: return 0.0f;
+    }
+}
+
+static inline double rt_cpu_fused_scalar_wide(unsigned code, double a, double b) {
+    switch (code) {
+        case CF_ADD: return a + b;
+        case CF_SUB: return a - b;
+        case CF_MUL: return a * b;
+        case CF_DIV: return a / b;
+        case CF_NEG: return -a;
+        case CF_ABS: return fabs(a);
+        case CF_SQRT: return sqrt(a);
+        case CF_RSQRT: return 1.0 / sqrt(a);
+        case CF_RELU: return isnan(a) ? a : (a > 0.0 ? a : 0.0);
+        default: return 0.0;
+    }
+}
+
+static inline RtCpuFusedValue rt_cpu_fused_scalar_insn(const RtCpuFusedInsn *ins, const RtCpuFusedValue *r) {
+    unsigned code = ins->code;
+    if (code == CF_WIDEN) return (RtCpuFusedValue){.f64 = (double)r[ins->a].f32};
+    if (code == CF_NARROW) return (RtCpuFusedValue){.f32 = (float)r[ins->a].f64};
+    if (ins->wide)
+        return (RtCpuFusedValue){.f64 = rt_cpu_fused_scalar_wide(code, r[ins->a].f64,
+                                                              code <= CF_DIV ? r[ins->b].f64 : 0.0)};
+    return (RtCpuFusedValue){.f32 = rt_cpu_fused_scalar(code, r[ins->a].f32,
+                                                     code <= CF_DIV ? r[ins->b].f32 : 0.0f)};
+}
+
+#if defined(__AVX512F__)
+/* Match eager's approximation, rounding, and whole-tile fallback on exceptional
+ * lanes. Switching only the exceptional lanes would change the other lanes. */
+static inline __m512 rt_cpu_fused_activation(unsigned code, __m512 x) {
+#define CF_V(x) _mm512_set1_ps(x)
+    const __m512 one = CF_V(1.0f), zero = _mm512_setzero_ps();
+    const __m512i bits = _mm512_castps_si512(x);
+    const __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(bits, _mm512_set1_epi32(0x7fffffff)));
+    const float limit = code == CF_GELU ? 12.0f : code == CF_TANH ? 10.0f : 87.0f;
+    if (__builtin_expect(_mm512_cmp_ps_mask(ax, CF_V(limit), _CMP_NLE_UQ) != 0, 0)) {
+        float lanes[16];
+        _mm512_storeu_ps(lanes, x);
+        for (int i = 0; i < 16; ++i) lanes[i] = rt_cpu_fused_scalar(code, lanes[i], 0.0f);
+        return _mm512_loadu_ps(lanes);
+    }
+    if (code == CF_EXP) return rt_avx512_exp_ps(x);
+    if (code == CF_TANH) {
+        __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(CF_V(-2.0f), ax));
+        __m512 t = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+        __m512 res = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(t),
+                           _mm512_and_si512(bits, _mm512_set1_epi32(INT32_MIN))));
+        __mmask16 sm = _mm512_cmp_ps_mask(ax, CF_V(0.0625f), _CMP_LT_OQ);
+        if (__builtin_expect(sm != 0, 0)) {
+            __m512 x2 = _mm512_mul_ps(x, x);
+            __m512 q = _mm512_sub_ps(CF_V(2.0f / 15.0f), _mm512_mul_ps(x2, CF_V(17.0f / 315.0f)));
+            q = _mm512_add_ps(CF_V(-1.0f / 3.0f), _mm512_mul_ps(x2, q));
+            q = _mm512_add_ps(one, _mm512_mul_ps(x2, q));
+            res = _mm512_mask_mov_ps(res, sm, _mm512_mul_ps(x, q));
+        }
+        return res;
+    }
+    const __mmask16 neg = _mm512_cmp_ps_mask(x, zero, _CMP_LT_OQ);
+    if (code == CF_GELU) {
+        __m512 y = _mm512_mul_ps(ax, CF_V(0.7071067811865475f));
+        __m512 t = _mm512_div_ps(one, _mm512_add_ps(one, _mm512_mul_ps(CF_V(0.3275911f), y)));
+        __m512 poly = _mm512_add_ps(_mm512_mul_ps(CF_V(1.061405429f), t), CF_V(-1.453152027f));
+        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), CF_V(1.421413741f));
+        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), CF_V(-0.284496736f));
+        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), CF_V(0.254829592f));
+        poly = _mm512_mul_ps(poly, t);
+        __m512 erfc_y = _mm512_mul_ps(poly, rt_avx512_exp_ps(_mm512_mul_ps(CF_V(-1.0f), _mm512_mul_ps(y, y))));
+        __m512 factor = _mm512_mask_mov_ps(_mm512_sub_ps(CF_V(2.0f), erfc_y), neg, erfc_y);
+        return _mm512_mul_ps(_mm512_mul_ps(CF_V(0.5f), x), factor);
+    }
+    __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(CF_V(-1.0f), ax));
+    __m512 inv = _mm512_div_ps(one, _mm512_add_ps(one, e));
+    __m512 sigmoid = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
+    return code == CF_SILU ? _mm512_mul_ps(x, sigmoid) : sigmoid;
+#undef CF_V
+}
+
+/* Evaluate several independent tiles per dispatch, amortizing bytecode decode. */
+#define RT_CPU_FUSED_TILES 4
+
+typedef union {
+    __m512 f32[RT_CPU_FUSED_TILES];
+    struct { __m512d lo, hi; } f64[RT_CPU_FUSED_TILES];
+} RtCpuFusedVec;
+
+static inline __m512d rt_cpu_fused_vector_wide(unsigned code, __m512d a, __m512d b) {
+    switch (code) {
+        case CF_ADD: return _mm512_add_pd(a, b);
+        case CF_SUB: return _mm512_sub_pd(a, b);
+        case CF_MUL: return _mm512_mul_pd(a, b);
+        case CF_DIV: return _mm512_div_pd(a, b);
+        case CF_NEG:
+            return _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(a), _mm512_set1_epi64(INT64_MIN)));
+        case CF_ABS:
+            return _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a), _mm512_set1_epi64(INT64_MAX)));
+        case CF_SQRT: return _mm512_sqrt_pd(a);
+        case CF_RSQRT: return _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(a));
+        default: {
+            __m512d zero = _mm512_setzero_pd();
+            return _mm512_mask_mov_pd(zero, _mm512_cmp_pd_mask(a, zero, _CMP_NLE_UQ), a);
+        }
+    }
+}
+
+/* Evaluate only the transitive tile dependencies of this sum or final output.
+ * Row constants (including earlier reductions) already occupy their registers. */
+static inline void rt_cpu_fused_tiles(const RtCpuFused *p, uint8_t result, int64_t col, int count,
+                                     const float *const *src, RtCpuFusedVec *r) {
+    uint32_t pending = p->insns[result].tiles;
+    while (pending) {
+        unsigned i = (unsigned)__builtin_ctz(pending);
+        pending &= pending - 1;
+        const RtCpuFusedInsn *ins = &p->insns[i];
+        unsigned code = ins->code;
+        if (code == CF_INPUT) {
+            for (int k = 0; k < count; ++k) r[i].f32[k] = _mm512_loadu_ps(src[i] + col + 16 * k);
+            continue;
+        }
+        if (code == CF_WIDEN) {
+            for (int k = 0; k < count; ++k) {
+                __m512 f = r[ins->a].f32[k];
+                r[i].f64[k].lo = _mm512_cvtps_pd(_mm512_castps512_ps256(f));
+                r[i].f64[k].hi = _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_shuffle_f32x4(f, f, 0x4e)));
+            }
+            continue;
+        }
+        if (code == CF_NARROW) {
+            for (int k = 0; k < count; ++k) {
+                __m512 lo = _mm512_castps256_ps512(_mm512_cvtpd_ps(r[ins->a].f64[k].lo));
+                __m512 hi = _mm512_castps256_ps512(_mm512_cvtpd_ps(r[ins->a].f64[k].hi));
+                r[i].f32[k] = _mm512_shuffle_f32x4(lo, hi, 0x44);
+            }
+            continue;
+        }
+        if (ins->wide) {
+            for (int k = 0; k < count; ++k) {
+                __m512d blo = code <= CF_DIV ? r[ins->b].f64[k].lo : _mm512_setzero_pd();
+                __m512d bhi = code <= CF_DIV ? r[ins->b].f64[k].hi : _mm512_setzero_pd();
+                r[i].f64[k].lo = rt_cpu_fused_vector_wide(code, r[ins->a].f64[k].lo, blo);
+                r[i].f64[k].hi = rt_cpu_fused_vector_wide(code, r[ins->a].f64[k].hi, bhi);
+            }
+            continue;
+        }
+        const __m512 *a = r[ins->a].f32, *b = r[ins->b].f32;
+        __m512 *out = r[i].f32;
+#define CF_TILE_MAP(expr) do { for (int k = 0; k < count; ++k) out[k] = (expr); } while (0)
+        switch (code) {
+            case CF_ADD: CF_TILE_MAP(_mm512_add_ps(a[k], b[k])); break;
+            case CF_SUB: CF_TILE_MAP(_mm512_sub_ps(a[k], b[k])); break;
+            case CF_MUL: CF_TILE_MAP(_mm512_mul_ps(a[k], b[k])); break;
+            case CF_DIV: CF_TILE_MAP(_mm512_div_ps(a[k], b[k])); break;
+            case CF_NEG:
+                CF_TILE_MAP(_mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(a[k]), _mm512_set1_epi32(INT32_MIN))));
+                break;
+            case CF_ABS:
+                CF_TILE_MAP(_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(a[k]), _mm512_set1_epi32(INT32_MAX))));
+                break;
+            case CF_SQRT: CF_TILE_MAP(_mm512_sqrt_ps(a[k])); break;
+            case CF_RSQRT: CF_TILE_MAP(_mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_sqrt_ps(a[k]))); break;
+            case CF_RELU: {
+                __m512 zero = _mm512_setzero_ps();
+                CF_TILE_MAP(_mm512_mask_mov_ps(zero, _mm512_cmp_ps_mask(a[k], zero, _CMP_NLE_UQ), a[k]));
+                break;
+            }
+            default: CF_TILE_MAP(rt_cpu_fused_activation(code, a[k])); break;
+        }
+#undef CF_TILE_MAP
+    }
+}
+static inline int rt_cpu_fused_tile_count(int64_t remaining) {
+    int64_t full = remaining / 16;
+    return (int)(full < RT_CPU_FUSED_TILES ? full : RT_CPU_FUSED_TILES);
+}
+
+/* Direct widened norm inputs avoid decoding the same load/cast/square program
+ * twice. Keep the eager reduction's f64 summation order and the f32 cast. */
+static inline double rt_cpu_fused_wide_sum(const float *in, int64_t n, bool square) {
+    double sum = 0.0;
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        double lanes[8];
+        __m512d x = _mm512_cvtps_pd(_mm256_loadu_ps(in + j));
+        if (square) x = _mm512_mul_pd(x, x);
+        _mm512_storeu_pd(lanes, x);
+        for (int k = 0; k < 8; ++k) sum += lanes[k];
+    }
+    for (; j < n; ++j) {
+        double x = (double)in[j];
+        sum += square ? x * x : x;
+    }
+    return sum;
+}
+#endif
+
+/* Scalar tail and portable fallback. Register writes round each graph node to
+ * f32, just like the eager temporary buffers. */
+static inline RtCpuFusedValue rt_cpu_fused_lane(const RtCpuFused *p, uint8_t result, int64_t col,
+                                                 const float *const *src, RtCpuFusedValue *r) {
+    uint32_t pending = p->insns[result].tiles;
+    while (pending) {
+        unsigned i = (unsigned)__builtin_ctz(pending);
+        pending &= pending - 1;
+        const RtCpuFusedInsn *ins = &p->insns[i];
+        r[i] = ins->code == CF_INPUT ? (RtCpuFusedValue){.f32 = src[i][col]} : rt_cpu_fused_scalar_insn(ins, r);
+    }
+    return r[result];
+}
+
+typedef struct {
+    const RtCpuFused *prog;
+    const float *inputs[RT_CPU_FUSED_REGS];
+    float *out;
+} RtCpuFusedTask;
+
+static void rt_cpu_fused_worker(void *ctx, int tid, int nt) {
+    const RtCpuFusedTask *task = ctx;
+    const RtCpuFused *p = task->prog;
+    const int64_t start = p->rows * tid / nt, end = p->rows * (tid + 1) / nt;
+    const uint8_t result = (uint8_t)(p->count - 1);
+    for (int64_t row = start; row < end; ++row) {
+        const float *src[RT_CPU_FUSED_REGS];
+        RtCpuFusedValue r[RT_CPU_FUSED_REGS];
+#if defined(__AVX512F__)
+        RtCpuFusedVec v[RT_CPU_FUSED_REGS];
+#endif
+        for (int i = 0; i < p->count; ++i) {
+            if (p->insns[i].code == CF_INPUT) {
+                unsigned mode = p->insns[i].layout;
+                src[i] = task->inputs[i] + (mode == CF_MATRIX ? row * p->cols : mode == CF_ROW ? row : 0);
+            }
+        }
+        for (int j = 0; j < p->n_row_insns; ++j) {
+            unsigned i = p->row_insns[j];
+            const RtCpuFusedInsn *ins = &p->insns[i];
+#if defined(__AVX512F__)
+            if (ins->wide_sum_input) {
+                r[i].f64 = rt_cpu_fused_wide_sum(src[ins->wide_sum_input - 1], p->cols, ins->wide_sum_square);
+            } else
+#endif
+            if (ins->code == CF_SUM && ins->wide) {
+                /* Eager f64 sums contiguous axes in index order. Keep that order
+                 * even though the producer can compute a whole vector at once. */
+                int64_t col = 0;
+                double sum = 0.0;
+#if defined(__AVX512F__)
+                for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
+                    rt_cpu_fused_tiles(p, ins->a, col, count, src, v);
+                    for (int k = 0; k < count; ++k) {
+                        double lanes[16];
+                        _mm512_storeu_pd(lanes, v[ins->a].f64[k].lo);
+                        _mm512_storeu_pd(lanes + 8, v[ins->a].f64[k].hi);
+                        for (int j2 = 0; j2 < 16; ++j2) sum += lanes[j2];
+                    }
+                }
+#endif
+                for (; col < p->cols; ++col) sum += rt_cpu_fused_lane(p, ins->a, col, src, r).f64;
+                r[i].f64 = sum;
+            } else if (ins->code == CF_SUM) {
+                int64_t col = 0;
+                float sum = 0.0f;
+#if defined(__AVX512F__)
+                if (p->cols >= 16) {
+                    __m512 acc = _mm512_setzero_ps();
+                    for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
+                        rt_cpu_fused_tiles(p, ins->a, col, count, src, v);
+                        for (int k = 0; k < count; ++k) acc = _mm512_add_ps(acc, v[ins->a].f32[k]);
+                    }
+                    sum = _mm512_reduce_add_ps(acc);
+                }
+#endif
+                for (; col < p->cols; ++col) sum += rt_cpu_fused_lane(p, ins->a, col, src, r).f32;
+                r[i].f32 = sum;
+            } else if (ins->code == CF_INPUT) {
+                r[i].f32 = *src[i];
+            } else if (ins->code == CF_LITERAL || ins->code == CF_LITERAL64) {
+                r[i] = ins->literal;
+            } else {
+                r[i] = rt_cpu_fused_scalar_insn(ins, r);
+            }
+#if defined(__AVX512F__)
+            if (ins->splat) {
+                for (int k = 0; k < RT_CPU_FUSED_TILES; ++k) {
+                    if (ins->wide) v[i].f64[k].lo = v[i].f64[k].hi = _mm512_set1_pd(r[i].f64);
+                    else v[i].f32[k] = _mm512_set1_ps(r[i].f32);
+                }
+            }
+#endif
+        }
+        float *out = task->out + row * p->cols;
+        int64_t col = 0;
+#if defined(__AVX512F__)
+        for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
+            rt_cpu_fused_tiles(p, result, col, count, src, v);
+            for (int k = 0; k < count; ++k) _mm512_storeu_ps(out + col + 16 * k, v[result].f32[k]);
+        }
+#endif
+        for (; col < p->cols; ++col) out[col] = rt_cpu_fused_lane(p, result, col, src, r).f32;
+    }
+}
+
+static bool rt_plan_cpu_fused(RtState *st, const RtCpuFused *p, RtSlot *const *in_slots,
+                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    RtCpuFusedTask task = {.prog = p};
+    const int64_t total = p->rows * p->cols;
+    for (int i = 0; i < p->count; ++i) {
+        const RtCpuFusedInsn *ins = &p->insns[i];
+        if (ins->code != CF_INPUT) continue;
+        const RtSlot *s = in_slots[ins->input];
+        int64_t want = (ins->layout & CF_COL ? p->cols : 1) * (ins->layout & CF_ROW ? p->rows : 1);
+        if (!s || s->is_cuda || s->dtype != DT_F32 || s->numel != want)
+            return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "CPU_FUSED input layout or dtype mismatch");
+        task.inputs[i] = s->host_ptr;
+    }
+    int slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    task.out = st->slots[slot].host_ptr;
+    int max_threads = p->rows >= 4 && total >= 4096 ?
+        (int)(p->rows < RT_POOL_MAX_THREADS ? p->rows : RT_POOL_MAX_THREADS) : 1;
+    rt_pool_run(&st->pool, max_threads, rt_cpu_fused_worker, &task);
+    return true;
+}
+
 static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                             const uint64_t *reg_h, RtSlot *const *in_slots,
                             uint64_t *out_h, bool *mutated_ext,
                             char *errcode, char *errbuf, size_t errsz) {
     switch (op->kind) {
+        case POP_CPU_FUSED:
+            return rt_plan_cpu_fused(st, op->cpu_fused, in_slots, out_h, errcode, errbuf, errsz);
         case POP_FILL:
             if (st->is_cuda) return rt_cuda_fill(st, op->dtype, op->dims[0], &op->scalar, out_h, errcode, errbuf, errsz);
             return rt_op_fill(st, op->dtype, op->dims[0], &op->scalar, out_h, errcode, errbuf, errsz);

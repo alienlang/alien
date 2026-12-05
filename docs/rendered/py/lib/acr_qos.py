@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 169 fns, 21 structs | 86 effectful]
-# effects: sys-exec=1, spawn=7
+# [Alien pure view (python) | 178 fns, 22 structs | 96 effectful]
+# effects: sys-exec=1, spawn=8
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -51,7 +51,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_qos
 
-# export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
+# export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-config-from-file, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qossubmit, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
 
 import acr_supervisor as sup
 
@@ -138,22 +138,20 @@ def acr_qos__qos_config_from_environ(env: str, build_flag: bool) -> AcrQos__QosC
         (wm if (al_truthy(enabled) and (wm > 0)) else 0)
     )
 
-# Read the process's initial environment, or "" when procfs is unavailable.
-# local
-# !caps: !fs-ro
-def acr_qos__qos_read_environ() -> str:
-    if (sys_stat("/proc/self/environ") is None):
-        return ""
-    else:
-        return read_file("/proc/self/environ")
+# Configuration from a raw environ image file (as /proc/self/environ); a missing, unreadable or
+# non-regular path is trapped and reads as an empty environment instead of raising.
+# !caps: (!fs-ro !try)
+def acr_qos__qos_config_from_file(path: str, build_flag: bool) -> AcrQos__QosConfig:
+    env = acr_qos__qos_read_proc(path)
+    return acr_qos__qos_config_from_environ(("" if (env is None) else env), build_flag)
 
 # Effective rt-qos configuration of the running process.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def acr_qos__qos_config() -> AcrQos__QosConfig:
-    return acr_qos__qos_config_from_environ(acr_qos__qos_read_environ(), acr_qos__qos_build_flag_p())
+    return acr_qos__qos_config_from_file("/proc/self/environ", acr_qos__qos_build_flag_p())
 
 # True when rt-qos was requested by `--acr-rt-qos` or ALIEN_ACR_RT_QOS=1.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def acr_qos__qos_enabled_p() -> bool:
     return acr_qos__qosconfig_enabled(acr_qos__qos_config())
 
@@ -381,6 +379,39 @@ def acr_qos__qos_next_slice(s: int) -> int:
         return 2000
     else:
         return al_wrap((s * 2))
+
+# Whole milliseconds left before deadline (sys-time-ns), rounded UP so a positive sub-millisecond
+# remainder still waits 1 ms instead of spinning on `:after 0`; 0 once the deadline has passed.
+# local
+# !caps: !io
+def acr_qos__qos_ms_left(deadline: int) -> int:
+    rem = al_wrap((deadline - sys_time_ns()))
+    if (rem <= 0):
+        return 0
+    else:
+        return al_wrap((1 + al_wrap((al_wrap((rem - 1)) // 1000000))))
+
+# Quiet-slice wait before the next liveness probe: the slice, capped by the deadline (< 0: none).
+# local
+# !caps: !io
+def acr_qos__qos_slice_wait(slice: int, deadline: int) -> int:
+    if (deadline < 0):
+        return slice
+    else:
+        left = acr_qos__qos_ms_left(deadline)
+        if (left < slice):
+            return left
+        else:
+            return slice
+
+# Send from a server actor, trapping a raised send failure (a message nested past the wire encoder's
+# depth limit, a full mailbox): t when the runtime took the message, nil when the send raised. A send to
+# a dead pid is taken and silently dropped, so dead peers are detected through links or probes instead.
+# local
+# !caps: (!actors !try)
+def acr_qos__qos_send[M](p: Pid[M], msg: M) -> bool:
+    r = xa_try((lambda : send(p, msg)))
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
 # Skip spaces and tabs from i.
 # local
@@ -696,9 +727,11 @@ class AcrQos__QosTask(Generic[A, R]):
     submit_ns: int
 
 # Replies sent by the dispatcher. Every admitted task gets exactly one terminal QosDone or
-# QosFailed, unless its caller canceled it first (qos-call timeout).
+# QosFailed, unless its caller canceled it first (qos-call timeout). Task ids are only unique per
+# scheduler, so terminal replies carry the dispatcher's pid (sched) to keep schedulers apart.
 @dataclass(frozen=True)
 class AcrQos__QosDone(Generic[R]):
+    sched: Pid[str]
     id: int
     lane: str
     val: R
@@ -707,6 +740,7 @@ class AcrQos__QosDone(Generic[R]):
 
 @dataclass(frozen=True)
 class AcrQos__QosFailed(Generic[R]):
+    sched: Pid[str]
     id: int
     lane: str
 
@@ -901,11 +935,6 @@ def acr_qos__qos_q_remove_for[A, R](q: AcrQos__QosQueue[A, R], id: int, owner: P
     else:
         return cons(head(hit), acr_qos__make_qosqueue(tail(hit), None, al_wrap((acr_qos__qosqueue_n(q) - 1))))
 
-# Remove the task with id from a queue, returning (pair found-task new-queue).
-# local
-def acr_qos__qos_q_remove[A, R](q: AcrQos__QosQueue[A, R], id: int) -> tuple[AcrQos__QosTask[A, R] | None, AcrQos__QosQueue[A, R]]:
-    return acr_qos__qos_q_remove_for(q, id, None)
-
 # Add delta to one named counter.
 # local
 def acr_qos__qos_bump(ctr: dict[str, int], k: str, delta: int) -> dict[str, int]:
@@ -1035,14 +1064,31 @@ def acr_qos__qos_st_bump[A, R](st: AcrQos__QosSt[A, R], k: str) -> AcrQos__QosSt
 def acr_qos__qos_idle_of[A, R](st: AcrQos__QosSt[A, R], cls: str) -> list[Pid[AcrQos__QosWorkerCmd[A, R]]]:
     return al_map_get_or(acr_qos__qosst_idle(st), cls, None)
 
-# Wait of a normalized queue head at now, or -1 when the queue is empty.
+# Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
+# never reads as empty), or -1 strictly for an empty queue.
 # local
 def acr_qos__qos_head_wait[A, R](q: AcrQos__QosQueue[A, R], now: int) -> int:
     h = acr_qos__qos_q_head(q)
     if (h is None):
         return -1
     else:
-        return al_wrap((now - acr_qos__qostask_submit_ns(h)))
+        w = al_wrap((now - acr_qos__qostask_submit_ns(h)))
+        if (w < 0):
+            return 0
+        else:
+            return w
+
+# The dispatcher's own pid, stamped on terminal replies (only ever called inside the dispatcher).
+# local
+# !caps: !actors
+def acr_qos__qos_me() -> Pid[str]:
+    return self()
+
+# Terminal failure reply for task tk.
+# local
+# !caps: (!actors !try)
+def acr_qos__qos_send_failed[A, R](tk: AcrQos__QosTask[A, R]) -> bool:
+    return acr_qos__qos_send(acr_qos__qostask_reply_to(tk), AcrQos__QosFailed(acr_qos__qos_me(), acr_qos__qostask_id(tk), acr_qos__qostask_lane(tk)))
 
 # Choose the lane a general worker serves next (weighted round-robin with aging) from a state
 # whose queues are normalized. While :high work waits it wins, except that after `burst`
@@ -1077,15 +1123,20 @@ def acr_qos__qos_pick_lane[A, R](st: AcrQos__QosSt[A, R], now: int) -> tuple[str
     else:
         return cons(None, sym(":strict"))
 
-# Hand task to worker w, recording it busy and updating wait counters.
+# Hand task to worker w, recording it busy and updating wait counters. A task the runtime cannot
+# forward (its argument nested past the wire depth limit) fails alone with QosFailed (counter
+# "undeliverable") and w is offered the next task, so the dispatcher itself never dies of it.
 # local
-# !caps: !actors
+# !caps: (!io !actors !try)
 def acr_qos__qos_dispatch[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorkerCmd[A, R]], task: AcrQos__QosTask[A, R], now: int) -> AcrQos__QosSt[A, R]:
-    lane = acr_qos__qostask_lane(task)
-    k = acr_qos__qos_lane_key(lane)
-    ctr = acr_qos__qos_raise(acr_qos__qos_bump(acr_qos__qosst_ctr(st), ("dispatched." + k), 1), ("maxwait_us." + k), al_wrap((al_wrap((now - acr_qos__qostask_submit_ns(task))) // 1000)))
-    send(w, AcrQos__QosRun(task))
-    return acr_qos__qos_st_set_workers(acr_qos__qos_st_set_ctr(st, ctr, acr_qos__qosst_streak(st)), acr_qos__qosst_idle(st), map_put(acr_qos__qosst_busy(st), w, task), acr_qos__qosst_classes(st))
+    if (not al_truthy(acr_qos__qos_send(w, AcrQos__QosRun(task)))):
+        acr_qos__qos_send_failed(task)
+        return acr_qos__qos_assign(acr_qos__qos_st_bump(st, "undeliverable"), w, al_map_get_or(acr_qos__qosst_classes(st), w, sym(":any")))
+    else:
+        lane = acr_qos__qostask_lane(task)
+        k = acr_qos__qos_lane_key(lane)
+        ctr = acr_qos__qos_raise(acr_qos__qos_bump(acr_qos__qosst_ctr(st), ("dispatched." + k), 1), ("maxwait_us." + k), al_wrap((al_wrap((now - acr_qos__qostask_submit_ns(task))) // 1000)))
+        return acr_qos__qos_st_set_workers(acr_qos__qos_st_set_ctr(st, ctr, acr_qos__qosst_streak(st)), acr_qos__qosst_idle(st), map_put(acr_qos__qosst_busy(st), w, task), acr_qos__qosst_classes(st))
 
 # Park an idle worker of class cls on its idle list.
 # local
@@ -1095,7 +1146,7 @@ def acr_qos__qos_park_idle[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWork
 
 # Give an idle worker of class cls its next task, or park it on the idle list for its class.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_assign[A, R](st0: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorkerCmd[A, R]], cls: str) -> AcrQos__QosSt[A, R]:
     st = acr_qos__qos_st_norm(st0)
     now = sys_time_ns()
@@ -1120,7 +1171,7 @@ def acr_qos__qos_assign[A, R](st0: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorker
 
 # Re-offer queued work to each worker in ws (each is parked again when nothing suits it).
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_assign_all[A, R](st: AcrQos__QosSt[A, R], ws: list[Pid[AcrQos__QosWorkerCmd[A, R]]], cls: str) -> AcrQos__QosSt[A, R]:
     if (ws is None):
         return st
@@ -1129,7 +1180,7 @@ def acr_qos__qos_assign_all[A, R](st: AcrQos__QosSt[A, R], ws: list[Pid[AcrQos__
 
 # Re-offer queued work to every idle worker of the given classes, in order.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_pump_classes[A, R](st: AcrQos__QosSt[A, R], cs: list[str]) -> AcrQos__QosSt[A, R]:
     if (cs is None):
         return st
@@ -1142,7 +1193,7 @@ def acr_qos__qos_pump_classes[A, R](st: AcrQos__QosSt[A, R], cs: list[str]) -> A
 # Dispatch queued work onto idle eligible workers (dedicated lanes first, then general workers);
 # run after a task changes lane so an idle reserved worker picks it up at once.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_pump[A, R](st: AcrQos__QosSt[A, R]) -> AcrQos__QosSt[A, R]:
     return acr_qos__qos_pump_classes(st, [sym(":high"), sym(":normal"), sym(":low"), sym(":any")])
 
@@ -1182,7 +1233,7 @@ def acr_qos__qos_spawn_worker[A, R](sched: Pid[AcrQos__QosCmd[A, R]], worker_fn:
 
 # Spawn n workers of class cls, registering each and offering it queued work.
 # local
-# !caps: (!io !actors !e)
+# !caps: (!io !actors !try !e)
 def acr_qos__qos_add_workers[A, R](st: AcrQos__QosSt[A, R], sched: Pid[AcrQos__QosCmd[A, R]], worker_fn: Callable[[A], R], cls: str, n: int) -> AcrQos__QosSt[A, R]:
     if (n <= 0):
         return st
@@ -1207,10 +1258,23 @@ def acr_qos__qos_find_idle[A, R](st: AcrQos__QosSt[A, R], lane: str) -> tuple[st
 
 # Admit one submitted task under the next id: acknowledge the submitter (QosSubmitted), then
 # dispatch it to a suitable idle worker, append it to its lane queue, or reject it with QosFailed
-# (counter "rejected") when that queue already holds `cap` tasks.
+# (counter "rejected") when that queue already holds `cap` tasks. A submit stamp ahead of the
+# dispatcher's clock is clamped to now, so reported waits are never negative.
 # local
-# !caps: (!io !actors)
-def acr_qos__qos_admit[A, R](st0: AcrQos__QosSt[A, R], ref: int, task: AcrQos__QosTask[A, R]) -> AcrQos__QosSt[A, R]:
+# !caps: (!io !actors !try)
+def acr_qos__qos_admit[A, R](st0: AcrQos__QosSt[A, R], ref: int, task0: AcrQos__QosTask[A, R]) -> AcrQos__QosSt[A, R]:
+    now = sys_time_ns()
+    task = (
+        acr_qos__make_qostask(
+            acr_qos__qostask_id(task0),
+            acr_qos__qostask_lane(task0),
+            acr_qos__qostask_arg(task0),
+            acr_qos__qostask_reply_to(task0),
+            now
+        )
+        if (acr_qos__qostask_submit_ns(task0) > now)
+        else task0
+    )
     lane = acr_qos__qostask_lane(task)
     id = acr_qos__qostask_id(task)
     from_ = acr_qos__qostask_reply_to(task)
@@ -1219,14 +1283,14 @@ def acr_qos__qos_admit[A, R](st0: AcrQos__QosSt[A, R], ref: int, task: AcrQos__Q
     cls = head(hit)
     if ((cls is None) and
         (acr_qos__qosqueue_n(acr_qos__qos_st_queue(st, lane)) >= acr_qos__qosst_cap(st))):
-        send(from_, AcrQos__QosSubmitted(ref, id, None))
-        send(from_, AcrQos__QosFailed(id, lane))
+        acr_qos__qos_send(from_, AcrQos__QosSubmitted(ref, id, None))
+        acr_qos__qos_send_failed(task)
         return acr_qos__qos_st_bump(st, "rejected")
     elif (cls is None):
-        send(from_, AcrQos__QosSubmitted(ref, id, True))
+        acr_qos__qos_send(from_, AcrQos__QosSubmitted(ref, id, True))
         return acr_qos__qos_st_set_queue(st, lane, acr_qos__qos_q_push(acr_qos__qos_st_queue(st, lane), task))
     else:
-        send(from_, AcrQos__QosSubmitted(ref, id, True))
+        acr_qos__qos_send(from_, AcrQos__QosSubmitted(ref, id, True))
         ws = tail(hit)
         st2 = acr_qos__qos_st_set_workers(st, map_put(acr_qos__qosst_idle(st), cls, tail(ws)), acr_qos__qosst_busy(st), acr_qos__qosst_classes(st))
         return acr_qos__qos_dispatch(st2, head(ws), task, sys_time_ns())
@@ -1248,16 +1312,12 @@ def acr_qos__qos_remove_any_for[A, R](st: AcrQos__QosSt[A, R], id: int, owner: P
             else:
                 return cons(None, st)
 
-# Remove a queued task by id from whichever lane holds it; (pair found-or-nil new-state).
+# Move a queued task owned by from (its submitter, like a cancel) to another lane, keeping its submit
+# stamp and honoring the target lane cap; (pair outcome new-state) with outcome :moved, :same,
+# :capped, or :missing (also for another actor's task, so ids cannot be hijacked).
 # local
-def acr_qos__qos_remove_any[A, R](st: AcrQos__QosSt[A, R], id: int) -> tuple[AcrQos__QosTask[A, R] | None, AcrQos__QosSt[A, R]]:
-    return acr_qos__qos_remove_any_for(st, id, None)
-
-# Move a queued task to another lane, keeping its submit stamp and honoring the target lane cap;
-# (pair outcome new-state) with outcome :moved, :same, :capped, or :missing.
-# local
-def acr_qos__qos_reprio[A, R](st: AcrQos__QosSt[A, R], id: int, lane: str) -> tuple[str, AcrQos__QosSt[A, R]]:
-    rm = acr_qos__qos_remove_any(st, id)
+def acr_qos__qos_reprio[A, R](st: AcrQos__QosSt[A, R], id: int, lane: str, from_: Pid[AcrQos__QosReply[R]]) -> tuple[str, AcrQos__QosSt[A, R]]:
+    rm = acr_qos__qos_remove_any_for(st, id, from_)
     found = head(rm)
     if (found is None):
         return cons(sym(":missing"), st)
@@ -1307,20 +1367,17 @@ def acr_qos__qos_snapshot[A, R](st: AcrQos__QosSt[A, R]) -> AcrQos__QosStats:
 
 # Reply QosFailed to every task in a list.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_fail_list[A, R](xs: list[AcrQos__QosTask[A, R]]) -> bool:
     if (xs is None):
         return True
     else:
-        send(
-            acr_qos__qostask_reply_to(head(xs)),
-            AcrQos__QosFailed(acr_qos__qostask_id(head(xs)), acr_qos__qostask_lane(head(xs)))
-        )
+        acr_qos__qos_send_failed(head(xs))
         return acr_qos__qos_fail_list(tail(xs))
 
 # Fail every queued task of a queue.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_fail_queue[A, R](q: AcrQos__QosQueue[A, R]) -> bool:
     acr_qos__qos_fail_list(acr_qos__qosqueue_front(q))
     return acr_qos__qos_fail_list(reverse(acr_qos__qosqueue_back(q)))
@@ -1338,7 +1395,7 @@ def acr_qos__qos_remove_pid[A, R](ws: list[Pid[AcrQos__QosWorkerCmd[A, R]]], w: 
 # Complete the task worker w reported: relay QosDone to its submitter unless the caller abandoned
 # it, count it done, and mark w no longer busy. A stale or duplicate report changes nothing.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_complete[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorkerCmd[A, R]], id: int, v: R, wait: int, run: int) -> tuple[bool, AcrQos__QosSt[A, R]]:
     busy = acr_qos__qosst_busy(st)
     if ((w in busy) and al_num_eq(acr_qos__qostask_id(busy.get(w)), id)):
@@ -1348,7 +1405,7 @@ def acr_qos__qos_complete[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorke
         if (id in abd):
             None
         else:
-            send(acr_qos__qostask_reply_to(tk), AcrQos__QosDone(id, lane, v, wait, run))
+            acr_qos__qos_send(acr_qos__qostask_reply_to(tk), AcrQos__QosDone(acr_qos__qos_me(), id, lane, v, wait, run))
         return cons(
             True,
             acr_qos__qos_st_set_ids(acr_qos__qos_st_set_workers(acr_qos__qos_st_bump(st, ("done." + acr_qos__qos_lane_key(lane))), acr_qos__qosst_idle(st), map_del(busy, w), acr_qos__qosst_classes(st)), acr_qos__qosst_seq(st), map_del(abd, id))
@@ -1359,7 +1416,7 @@ def acr_qos__qos_complete[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorke
 # Fail the task held by a dead (or abandoned-at-stop) worker w: QosFailed unless its caller already
 # gave up, counted "failed"; w is no longer busy.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_fail_busy[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWorkerCmd[A, R]]) -> AcrQos__QosSt[A, R]:
     busy = acr_qos__qosst_busy(st)
     if (w in busy):
@@ -1369,7 +1426,7 @@ def acr_qos__qos_fail_busy[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__QosWork
         if (id in abd):
             None
         else:
-            send(acr_qos__qostask_reply_to(tk), AcrQos__QosFailed(id, acr_qos__qostask_lane(tk)))
+            acr_qos__qos_send_failed(tk)
         return acr_qos__qos_st_set_ids(acr_qos__qos_st_set_workers(acr_qos__qos_st_bump(st, "failed"), acr_qos__qosst_idle(st), map_del(busy, w), acr_qos__qosst_classes(st)), acr_qos__qosst_seq(st), map_del(abd, id))
     else:
         return st
@@ -1383,7 +1440,7 @@ def acr_qos__qos_forget_worker[A, R](st: AcrQos__QosSt[A, R], w: Pid[AcrQos__Qos
 
 # Fail the tasks of every worker in ws.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_fail_all_busy[A, R](st: AcrQos__QosSt[A, R], ws: list[Pid[AcrQos__QosWorkerCmd[A, R]]]) -> AcrQos__QosSt[A, R]:
     if (ws is None):
         return st
@@ -1404,23 +1461,23 @@ def acr_qos__qos_kill_all[A, R](ws: list[Pid[AcrQos__QosWorkerCmd[A, R]]]) -> bo
 # may cancel it; a queued task is dropped silently (:removed), an in-flight task is marked so its
 # result is discarded (:abandoned), anything else is :gone.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_on_cancel[A, R](st: AcrQos__QosSt[A, R], ref: int, id: int, from_: Pid[AcrQos__QosReply[R]]) -> AcrQos__QosSt[A, R]:
     rm = acr_qos__qos_remove_any_for(st, id, from_)
     if (not (head(rm) is None)):
-        send(from_, AcrQos__QosCancelAck(ref, sym(":removed")))
+        acr_qos__qos_send(from_, AcrQos__QosCancelAck(ref, sym(":removed")))
         return acr_qos__qos_st_bump(tail(rm), "canceled")
     elif al_truthy(acr_qos__qos_busy_id_for_p(map_keys(acr_qos__qosst_busy(st)), acr_qos__qosst_busy(st), id, from_)):
-        send(from_, AcrQos__QosCancelAck(ref, sym(":abandoned")))
+        acr_qos__qos_send(from_, AcrQos__QosCancelAck(ref, sym(":abandoned")))
         return acr_qos__qos_st_set_ids(st, acr_qos__qosst_seq(st), map_put(acr_qos__qosst_abandoned(st), id, True))
     else:
-        send(from_, AcrQos__QosCancelAck(ref, sym(":gone")))
+        acr_qos__qos_send(from_, AcrQos__QosCancelAck(ref, sym(":gone")))
         return st
 
 # After stop: reject every message already queued (submits get QosSubmitted nil plus QosFailed,
 # controls get negative acks), collecting extra stop requesters; ends when the mailbox is empty.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_stop_drain[A, R](st: AcrQos__QosSt[A, R], stoppers: list[tuple[int, Pid[AcrQos__QosReply[R]]]]) -> list[tuple[int, Pid[AcrQos__QosReply[R]]]]:
     __xar_msg = recv_timeout(0)  # recv-match
     if __xar_msg is None:
@@ -1430,20 +1487,20 @@ def acr_qos__qos_stop_drain[A, R](st: AcrQos__QosSt[A, R], stoppers: list[tuple[
         match __xar_m:
             case AcrQos__QosSubmit(ref, lane, _, from_, _):
                 id = al_wrap((acr_qos__qosst_seq(st) + 1))
-                send(from_, AcrQos__QosSubmitted(ref, id, None))
-                send(from_, AcrQos__QosFailed(id, acr_qos__qos_lane_norm(lane)))
+                acr_qos__qos_send(from_, AcrQos__QosSubmitted(ref, id, None))
+                acr_qos__qos_send(from_, AcrQos__QosFailed(acr_qos__qos_me(), id, acr_qos__qos_lane_norm(lane)))
                 return acr_qos__qos_stop_drain(acr_qos__qos_st_set_ids(st, id, acr_qos__qosst_abandoned(st)), stoppers)
             case AcrQos__QosSetPrio(ref, _, _, from_):
-                send(from_, AcrQos__QosPrioAck(ref, None))
+                acr_qos__qos_send(from_, AcrQos__QosPrioAck(ref, None))
                 return acr_qos__qos_stop_drain(st, stoppers)
             case AcrQos__QosCancel(ref, _, from_):
-                send(from_, AcrQos__QosCancelAck(ref, sym(":gone")))
+                acr_qos__qos_send(from_, AcrQos__QosCancelAck(ref, sym(":gone")))
                 return acr_qos__qos_stop_drain(st, stoppers)
             case AcrQos__QosAddLane(ref, _, _, from_):
-                send(from_, AcrQos__QosLaneAck(ref, -1))
+                acr_qos__qos_send(from_, AcrQos__QosLaneAck(ref, -1))
                 return acr_qos__qos_stop_drain(st, stoppers)
             case AcrQos__QosStatsReq(ref, from_):
-                send(from_, AcrQos__QosStatsAck(ref, acr_qos__qos_snapshot(st)))
+                acr_qos__qos_send(from_, AcrQos__QosStatsAck(ref, acr_qos__qos_snapshot(st)))
                 return acr_qos__qos_stop_drain(st, stoppers)
             case AcrQos__QosSchedStop(ref, from_):
                 return acr_qos__qos_stop_drain(st, cons(cons(ref, from_), stoppers))
@@ -1452,18 +1509,18 @@ def acr_qos__qos_stop_drain[A, R](st: AcrQos__QosSt[A, R], stoppers: list[tuple[
 
 # Acknowledge every stop requester with whether all workers were confirmed dead.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_ack_stoppers[R](xs: list[tuple[int, Pid[AcrQos__QosReply[R]]]], clean: bool) -> bool:
     if (xs is None):
         return True
     else:
-        send(tail(head(xs)), AcrQos__QosStopAck(head(head(xs)), clean))
+        acr_qos__qos_send(tail(head(xs)), AcrQos__QosStopAck(head(head(xs)), clean))
         return acr_qos__qos_ack_stoppers(tail(xs), clean)
 
 # Wait (until deadline-ns) for every killed worker's exit report, relaying results that raced the
 # kill, so each task gets exactly one terminal outcome; then drain the mailbox and acknowledge.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_stop_wait[A, R](st: AcrQos__QosSt[A, R], deadline: int, stoppers: list[tuple[int, Pid[AcrQos__QosReply[R]]]]) -> str:
     if al_num_eq(al_len(acr_qos__qosst_classes(st)), 0):
         acr_qos__qos_ack_stoppers(acr_qos__qos_stop_drain(st, stoppers), True)
@@ -1487,7 +1544,7 @@ def acr_qos__qos_stop_wait[A, R](st: AcrQos__QosSt[A, R], deadline: int, stopper
 
 # Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_qos__qos_stop_begin[A, R](st: AcrQos__QosSt[A, R], ref: int, from_: Pid[AcrQos__QosReply[R]]) -> str:
     acr_qos__qos_fail_queue(acr_qos__qosst_hi(st))
     acr_qos__qos_fail_queue(acr_qos__qosst_nm(st))
@@ -1499,7 +1556,7 @@ def acr_qos__qos_stop_begin[A, R](st: AcrQos__QosSt[A, R], ref: int, from_: Pid[
 # cancellation, lane growth, telemetry, crash replacement (an in-flight task of a crashed worker
 # gets QosFailed), and stop.
 # local
-# !caps: (!io !actors !e)
+# !caps: (!io !actors !try !e)
 def acr_qos__qos_sched_loop[A, R](me: Pid[AcrQos__QosCmd[A, R]], worker_fn: Callable[[A], R], st: AcrQos__QosSt[A, R]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -1519,19 +1576,19 @@ def acr_qos__qos_sched_loop[A, R](me: Pid[AcrQos__QosCmd[A, R]], worker_fn: Call
                 else tail(c)
             ))
         case AcrQos__QosSetPrio(ref, id, lane, from_):
-            rp = acr_qos__qos_reprio(st, id, acr_qos__qos_lane_norm(lane))
+            rp = acr_qos__qos_reprio(st, id, acr_qos__qos_lane_norm(lane), from_)
             out = head(rp)
-            send(from_, AcrQos__QosPrioAck(ref, (al_eq(out, sym(":moved")) or al_eq(out, sym(":same")))))
+            acr_qos__qos_send(from_, AcrQos__QosPrioAck(ref, (al_eq(out, sym(":moved")) or al_eq(out, sym(":same")))))
             return acr_qos__qos_sched_loop(me, worker_fn, (acr_qos__qos_pump(tail(rp)) if al_eq(out, sym(":moved")) else tail(rp)))
         case AcrQos__QosCancel(ref, id, from_):
             return acr_qos__qos_sched_loop(me, worker_fn, acr_qos__qos_on_cancel(st, ref, id, from_))
         case AcrQos__QosAddLane(ref, lane, n, from_):
             cls = (sym(":any") if al_eq(lane, sym(":any")) else acr_qos__qos_lane_norm(lane))
             st1 = acr_qos__qos_add_workers(st, me, worker_fn, cls, n)
-            send(from_, AcrQos__QosLaneAck(ref, al_len(acr_qos__qosst_classes(st1))))
+            acr_qos__qos_send(from_, AcrQos__QosLaneAck(ref, al_len(acr_qos__qosst_classes(st1))))
             return acr_qos__qos_sched_loop(me, worker_fn, st1)
         case AcrQos__QosStatsReq(ref, from_):
-            send(from_, AcrQos__QosStatsAck(ref, acr_qos__qos_snapshot(st)))
+            acr_qos__qos_send(from_, AcrQos__QosStatsAck(ref, acr_qos__qos_snapshot(st)))
             return acr_qos__qos_sched_loop(me, worker_fn, st)
         case AcrQos__QosSchedStop(ref, from_):
             return acr_qos__qos_stop_begin(st, ref, from_)
@@ -1674,34 +1731,56 @@ def acr_qos__qos_submit[A, R](sched: Pid[AcrQos__QosCmd[A, R]], lane: str, arg: 
             case _:
                 return -1
 
-# Wait for the reply to one submitted id (any id when id < 0); nil on timeout (timeout-ms < 0
-# waits forever, 0 only takes an already-queued reply).
+# Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
+# (pair :ok reply), or (pair :dead nil) when there is none.
+# local
 # !caps: !actors
-def acr_qos__qos_await[R](id: int, timeout_ms: int) -> AcrQos__QosReply[R] | None:
-    if (timeout_ms < 0):
-        __xar_msg = recv()  # recv-match
-        match __xar_msg:
-            case AcrQos__QosDone(i, l, v, w, x) if ((id < 0) or al_num_eq(i, id)):
-                return AcrQos__QosDone(i, l, v, w, x)
-            case AcrQos__QosFailed(i, l) if ((id < 0) or al_num_eq(i, id)):
-                return AcrQos__QosFailed(i, l)
+def acr_qos__qos_await_drain[A, R](sched: Pid[AcrQos__QosCmd[A, R]], id: int) -> tuple[str, AcrQos__QosReply[R] | None]:
+    __xar_msg = recv_timeout(0)  # recv-match
+    if __xar_msg is None:
+        return cons(sym(":dead"), None)
     else:
-        __xar_msg = recv_timeout(timeout_ms)  # recv-match
-        if __xar_msg is None:
-            return None
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrQos__QosDone(s, i, l, v, w, x) if (al_equal(s, sched) and ((id < 0) or al_num_eq(i, id))):
+                return cons(sym(":ok"), AcrQos__QosDone(s, i, l, v, w, x))
+            case AcrQos__QosFailed(s, i, l) if (al_equal(s, sched) and ((id < 0) or al_num_eq(i, id))):
+                return cons(sym(":ok"), AcrQos__QosFailed(s, i, l))
+
+# Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
+# only that scheduler's replies and probing its liveness after each quiet slice: (pair :ok reply),
+# (pair :timeout nil), or (pair :dead nil) once the dispatcher is gone with nothing queued.
+# local
+# !caps: (!io !actors)
+def acr_qos__qos_await_loop[A, R](sched: Pid[AcrQos__QosCmd[A, R]], id: int, slice: int, deadline: int) -> tuple[str, AcrQos__QosReply[R] | None]:
+    __xar_msg = recv_timeout(acr_qos__qos_slice_wait(slice, deadline))  # recv-match
+    if __xar_msg is None:
+        if ((deadline >= 0) and (sys_time_ns() >= deadline)):
+            return cons(sym(":timeout"), None)
+        elif al_truthy(acr_qos__qos_alive_p(sched)):
+            return acr_qos__qos_await_loop(sched, id, acr_qos__qos_next_slice(slice), deadline)
         else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case AcrQos__QosDone(i, l, v, w, x) if ((id < 0) or al_num_eq(i, id)):
-                    return AcrQos__QosDone(i, l, v, w, x)
-                case AcrQos__QosFailed(i, l) if ((id < 0) or al_num_eq(i, id)):
-                    return AcrQos__QosFailed(i, l)
+            return acr_qos__qos_await_drain(sched, id)
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrQos__QosDone(s, i, l, v, w, x) if (al_equal(s, sched) and ((id < 0) or al_num_eq(i, id))):
+                return cons(sym(":ok"), AcrQos__QosDone(s, i, l, v, w, x))
+            case AcrQos__QosFailed(s, i, l) if (al_equal(s, sched) and ((id < 0) or al_num_eq(i, id))):
+                return cons(sym(":ok"), AcrQos__QosFailed(s, i, l))
+
+# Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
+# dispatcher is gone (timeout-ms < 0 waits until one of those, 0 only takes an already-queued reply).
+# Replies from other schedulers are never taken, even when their ids collide.
+# !caps: (!io !actors)
+def acr_qos__qos_await[A, R](sched: Pid[AcrQos__QosCmd[A, R]], id: int, timeout_ms: int) -> AcrQos__QosReply[R] | None:
+    return tail(acr_qos__qos_await_loop(sched, id, 25, acr_qos__qos_deadline(timeout_ms)))
 
 # Value of a QosDone reply, or nil.
 # local
 def acr_qos__qos_reply_val[R](rep: AcrQos__QosReply[R]) -> R | None:
     match rep:
-        case AcrQos__QosDone(_, _, v, _, _):
+        case AcrQos__QosDone(_, _, _, v, _, _):
             return v
         case _:
             return None
@@ -1716,25 +1795,28 @@ def acr_qos__qos_call_abandon[A, R](sched: Pid[AcrQos__QosCmd[A, R]], id: int) -
     ref = acr_qos__qos_fresh_ref()
     send(sched, AcrQos__QosCancel(ref, id, me))
     acr_qos__qos_ctl_wait(sched, ref, 25)
-    late: AcrQos__QosReply[R] | None = acr_qos__qos_await(id, 0)
+    late: AcrQos__QosReply[R] | None = tail(acr_qos__qos_await_drain(sched, id))
     if (late is None):
         return None
     else:
         return acr_qos__qos_reply_val(late)
 
-# Synchronous submit: the task result, or nil on failure or timeout (a timed-out task is canceled
-# and leaves no stray reply behind).
+# Synchronous submit: the task result, or nil on failure, timeout (a timed-out task is canceled and
+# leaves no stray reply behind), or the dispatcher's death (even with timeout-ms < 0).
 # !caps: (!io !actors)
 def acr_qos__qos_call[A, R](sched: Pid[AcrQos__QosCmd[A, R]], lane: str, arg: A, timeout_ms: int) -> R | None:
     id = acr_qos__qos_submit(sched, lane, arg)
     if (id < 0):
         return None
     else:
-        rep: AcrQos__QosReply[R] | None = acr_qos__qos_await(id, timeout_ms)
-        if (rep is None):
-            return acr_qos__qos_call_abandon(sched, id)
-        else:
+        w = acr_qos__qos_await_loop(sched, id, 25, acr_qos__qos_deadline(timeout_ms))
+        rep: AcrQos__QosReply[R] | None = tail(w)
+        if (not (rep is None)):
             return acr_qos__qos_reply_val(rep)
+        elif al_eq(head(w), sym(":dead")):
+            return None
+        else:
+            return acr_qos__qos_call_abandon(sched, id)
 
 # Add count workers dedicated to lane (:high, :normal, :low, or :any for general workers);
 # returns the total worker count, or -1 when the scheduler is gone or stopping.
@@ -1805,17 +1887,19 @@ def acr_qos__qos_sched_stop[A, R](sched: Pid[AcrQos__QosCmd[A, R]]) -> bool:
             case _:
                 return None
 
-# Usage reports sent by a metered actor to its guard.
+# Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
+# (releases included), so the guard's final view is exact; over marks a refused overrun.
 @dataclass(frozen=True)
 class AcrQos__QosUsage:
     used: int
+    peak: int
     over: bool
 
 AcrQos__QosGuardMsg = AcrQos__QosUsage
 
-# Supervisor notice delivered when a quota-guarded actor terminates (reason :normal, :error,
-# :heap_quota_exceeded, or :unknown when only a liveness probe saw it die), with its last reported
-# and peak usage and its quota in bytes.
+# Supervisor notice delivered exactly once when a quota-guarded actor terminates (reason :normal,
+# :error, :heap_quota_exceeded, :guard_down when its guard died first and the actor was killed, or
+# :unknown when only a liveness probe saw it die), with its final used and peak bytes and its quota.
 @dataclass(frozen=True)
 class AcrQos__QosDown:
     id: str
@@ -1826,8 +1910,22 @@ class AcrQos__QosDown:
 
 AcrQos__QosNotice = AcrQos__QosDown
 
+# Guard-to-notifier messages: the usage shadow after each report, then the final notice fields.
+@dataclass(frozen=True)
+class AcrQos__QosShadow:
+    used: int
+    peak: int
+
+@dataclass(frozen=True)
+class AcrQos__QosFinal:
+    reason: str
+    used: int
+    peak: int
+
+AcrQos__QosNotifyMsg = AcrQos__QosShadow | AcrQos__QosFinal
+
 # Allocation meter threaded through a quota-guarded actor: charges are checked against the quota
-# (invariant 0 <= used <= quota) and progress is reported to the guard every report-step bytes.
+# (invariant 0 <= used <= quota) and every change is reported to the guard.
 @dataclass(frozen=True)
 class AcrQos__QosMeter:
     guard: Pid[AcrQos__QosGuardMsg]
@@ -1835,8 +1933,6 @@ class AcrQos__QosMeter:
     used: int
     peak: int
     charges: int
-    report_step: int
-    reported: int
 
 # Start-up handoff from a freshly spawned quota-guarded actor to its creator.
 @dataclass(frozen=True)
@@ -1859,13 +1955,21 @@ class AcrQos__QosHandle(Generic[M]):
 def acr_qos__qos_fix_max() -> int:
     return 1152921504606846975
 
-# Send a usage report, retrying up to tries more times (1 ms apart) while the guard's mailbox is
-# full; a raised mailbox-full never escapes, so the quota error is always what the caller sees.
+# Largest of three byte counts.
+# local
+def acr_qos__qos_max3(a: int, b: int, c: int) -> int:
+    ab = (a if (a > b) else b)
+    if (ab > c):
+        return ab
+    else:
+        return c
+
+# Send a usage report, retrying up to tries more times (1 ms apart) while the send raises (a full guard
+# mailbox); a raised send failure never escapes. t once the runtime took the report.
 # local
 # !caps: (!actors !try)
-def acr_qos__qos_report(g: Pid[AcrQos__QosGuardMsg], used: int, over: bool, tries: int) -> bool:
-    r = xa_try((lambda : (send(g, AcrQos__QosUsage(used, over)), True)[-1]))
-    if (vecp(r) and al_eq(al_at(r, 0), sym("ok"))):
+def acr_qos__qos_report(g: Pid[AcrQos__QosGuardMsg], used: int, peak: int, over: bool, tries: int) -> bool:
+    if al_truthy(acr_qos__qos_send(g, AcrQos__QosUsage(used, peak, over))):
         return True
     elif (tries <= 0):
         return None
@@ -1875,12 +1979,14 @@ def acr_qos__qos_report(g: Pid[AcrQos__QosGuardMsg], used: int, over: bool, trie
             True
         else:
             pass
-        return acr_qos__qos_report(g, used, over, al_wrap((tries - 1)))
+        return acr_qos__qos_report(g, used, peak, over, al_wrap((tries - 1)))
 
 # Charge bytes (>= 0) against the meter. The fit test compares against the remaining capacity
 # before adding, so no charge (even 2^60-1) can wrap the meter. Crossing the quota delivers the
 # overrun to the guard (retrying while its mailbox is full), which kills the actor even if it
-# catches the raised "heap_quota_exceeded". A negative charge raises "qos: negative byte count".
+# catches the raised "heap_quota_exceeded". Every accepted charge is reported. The guard's death is
+# enforced by its link to the actor (and, for an actor that traps exits, the hidden notifier's
+# untrappable kill), not by charges. A negative charge raises "qos: negative byte count".
 # !caps: (!actors !try)
 def acr_qos__qos_charge(m: AcrQos__QosMeter, bytes: int) -> AcrQos__QosMeter:
     used0 = acr_qos__qosmeter_used(m)
@@ -1893,39 +1999,37 @@ def acr_qos__qos_charge(m: AcrQos__QosMeter, bytes: int) -> AcrQos__QosMeter:
             if (bytes > al_wrap((acr_qos__qos_fix_max() - used0)))
             else al_wrap((used0 + bytes))
         )
-        acr_qos__qos_report(acr_qos__qosmeter_guard(m), sat, True, 5000)
+        acr_qos__qos_report(acr_qos__qosmeter_guard(m), sat, sat, True, 5000)
         raise RuntimeError("heap_quota_exceeded")
     else:
         used = al_wrap((used0 + bytes))
         peak = (used if (used > acr_qos__qosmeter_peak(m)) else acr_qos__qosmeter_peak(m))
-        due = al_bool((al_wrap((used - acr_qos__qosmeter_reported(m))) >= acr_qos__qosmeter_report_step(m)))
-        if al_truthy(due):
-            acr_qos__qos_report(acr_qos__qosmeter_guard(m), used, None, 0)
+        if (bytes > 0):
+            acr_qos__qos_report(acr_qos__qosmeter_guard(m), used, peak, None, 0)
         return acr_qos__make_qosmeter(
             acr_qos__qosmeter_guard(m),
             acr_qos__qosmeter_quota(m),
             used,
             peak,
-            al_wrap((acr_qos__qosmeter_charges(m) + 1)),
-            acr_qos__qosmeter_report_step(m),
-            (used if al_truthy(due) else acr_qos__qosmeter_reported(m))
+            al_wrap((acr_qos__qosmeter_charges(m) + 1))
         )
 
-# Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0); a
-# negative count raises "qos: negative byte count", matching qos-charge.
+# Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0) and report
+# the new usage; a negative count raises "qos: negative byte count", matching qos-charge.
+# !caps: (!actors !try)
 def acr_qos__qos_release(m: AcrQos__QosMeter, bytes: int) -> AcrQos__QosMeter:
     if (bytes < 0):
         raise RuntimeError("qos: negative byte count")
     else:
         used = (0 if (bytes > acr_qos__qosmeter_used(m)) else al_wrap((acr_qos__qosmeter_used(m) - bytes)))
+        if (used < acr_qos__qosmeter_used(m)):
+            acr_qos__qos_report(acr_qos__qosmeter_guard(m), used, acr_qos__qosmeter_peak(m), None, 0)
         return acr_qos__make_qosmeter(
             acr_qos__qosmeter_guard(m),
             acr_qos__qosmeter_quota(m),
             used,
             acr_qos__qosmeter_peak(m),
-            acr_qos__qosmeter_charges(m),
-            acr_qos__qosmeter_report_step(m),
-            (used if (used < acr_qos__qosmeter_reported(m)) else acr_qos__qosmeter_reported(m))
+            acr_qos__qosmeter_charges(m)
         )
 
 # True when charging bytes more would still fit the quota (nil for a negative count, matching
@@ -1940,7 +2044,7 @@ def acr_qos__qos_check_quota(m: AcrQos__QosMeter, bytes: int) -> bool:
 def acr_qos__qos_quota_stats(m: AcrQos__QosMeter) -> dict[str, int]:
     return map_put(map_put(map_put(map_put(map_put({}, "used", acr_qos__qosmeter_used(m)), "peak", acr_qos__qosmeter_peak(m)), "quota", acr_qos__qosmeter_quota(m)), "remaining", al_wrap((acr_qos__qosmeter_quota(m) - acr_qos__qosmeter_used(m)))), "charges", acr_qos__qosmeter_charges(m))
 
-# Map a local monitor reason onto the notice reason vocabulary.
+# Map a local exit reason onto the notice reason vocabulary.
 # local
 def acr_qos__qos_down_reason(why: str, over: bool) -> str:
     if al_truthy(over):
@@ -1950,57 +2054,104 @@ def acr_qos__qos_down_reason(why: str, over: bool) -> str:
     else:
         return sym(":error")
 
-# Fold reports already queued behind a death into (pair over peak), then send the notice.
+# Fold reports already queued behind the actor's exit, then hand the final notice to the notifier,
+# which delivers it, so the notice still goes out exactly once if this guard dies right after.
 # local
-# !caps: !actors
-def acr_qos__qos_guard_final[M](id: str, w: Pid[M], quota: int, sup_pid: Pid[AcrQos__QosNotice], used: int, peak: int, over: bool, why: str) -> str:
+# !caps: (!actors !try)
+def acr_qos__qos_guard_final[M](w: Pid[M], quota: int, nt: Pid[AcrQos__QosNotifyMsg], used: int, peak: int, over: bool, why: str) -> str:
     __xar_msg = recv_timeout(0)  # recv-match
     if __xar_msg is None:
-        send(
-            sup_pid,
-            AcrQos__QosDown(id, (sym(":heap_quota_exceeded") if al_truthy(over) else why), used, peak, quota)
-        )
+        acr_qos__qos_send(nt, AcrQos__QosFinal((sym(":heap_quota_exceeded") if al_truthy(over) else why), used, peak))
         return sym("done")
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case AcrQos__QosUsage(u, o):
-                return acr_qos__qos_guard_final(id, w, quota, sup_pid, u, (u if (u > peak) else peak), (over if al_truthy(over) else (o if al_truthy(o) else al_bool((u > quota)))), why)
+            case AcrQos__QosUsage(u, p, o):
+                return acr_qos__qos_guard_final(w, quota, nt, u, acr_qos__qos_max3(peak, p, u), (over if al_truthy(over) else (o if al_truthy(o) else al_bool((u > quota)))), why)
 
-# Guard watchdog loop: tracks reported usage, kills the actor on overrun, and on its exit sends
-# exactly one QosDown notice to the supervisor. A liveness probe after 5 s of silence covers a
-# `down` the runtime dropped on a full mailbox, so the guard never waits forever.
+# Guard watchdog loop: trapping the exit of the actor it is linked to, it tracks reported usage
+# (mirroring it to the notifier), kills the actor on overrun, and finalizes once it exits. A
+# liveness probe after 5 s of silence covers an exit notice the runtime dropped on a full mailbox.
 # local
-# !caps: (!io !actors)
-def acr_qos__qos_guard_loop[M](id: str, w: Pid[M], quota: int, sup_pid: Pid[AcrQos__QosNotice], used: int, peak: int, over: bool) -> str:
+# !caps: (!io !actors !try)
+def acr_qos__qos_guard_loop[M](w: Pid[M], quota: int, nt: Pid[AcrQos__QosNotifyMsg], used: int, peak: int, over: bool) -> str:
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
         if al_truthy(acr_qos__qos_alive_p(w)):
-            return acr_qos__qos_guard_loop(id, w, quota, sup_pid, used, peak, over)
+            return acr_qos__qos_guard_loop(w, quota, nt, used, peak, over)
         else:
-            return acr_qos__qos_guard_final(id, w, quota, sup_pid, used, peak, over, sym(":unknown"))
+            return acr_qos__qos_guard_final(w, quota, nt, used, peak, over, sym(":unknown"))
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case AcrQos__QosUsage(u, o):
+            case AcrQos__QosUsage(u, p, o):
                 now_over = (over if al_truthy(over) else (o if al_truthy(o) else al_bool((u > quota))))
+                pk = acr_qos__qos_max3(peak, p, u)
                 if (al_truthy(now_over) and (not al_truthy(over))):
                     sup.exit_actor(w, sym("kill"))
-                return acr_qos__qos_guard_loop(id, w, quota, sup_pid, u, (u if (u > peak) else peak), now_over)
-            case [_xa_m0, p, why] if (_xa_m0 == sym("down") and (al_truthy(pidp(p)) and al_equal(p, w))):
-                return acr_qos__qos_guard_final(id, w, quota, sup_pid, used, peak, over, acr_qos__qos_down_reason((why if symbolp(why) else sym("error")), None))
+                acr_qos__qos_send(nt, AcrQos__QosShadow(u, pk))
+                return acr_qos__qos_guard_loop(w, quota, nt, u, pk, now_over)
+            case [_xa_m0, p, why] if (_xa_m0 == sym("exit") and (al_truthy(pidp(p)) and al_equal(p, w))):
+                return acr_qos__qos_guard_final(w, quota, nt, used, peak, over, acr_qos__qos_down_reason((why if symbolp(why) else sym("error")), None))
             case _:
-                return acr_qos__qos_guard_loop(id, w, quota, sup_pid, used, peak, over)
+                return acr_qos__qos_guard_loop(w, quota, nt, used, peak, over)
+
+# Hidden notifier loop (its pid is never handed out): it sends the single QosDown, either the guard's
+# final notice or, when the guard dies first, :guard_down with the last usage shadow after killing
+# the guarded actor, which could otherwise keep running without a quota.
+# local
+# !caps: (!actors !try)
+def acr_qos__qos_notify_loop[M](id: str, w: Pid[M], g: Pid[AcrQos__QosGuardMsg], quota: int, sup_pid: Pid[AcrQos__QosNotice], used: int, peak: int, w_dead: bool) -> str:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrQos__QosShadow(u, p):
+            return acr_qos__qos_notify_loop(id, w, g, quota, sup_pid, u, p, w_dead)
+        case AcrQos__QosFinal(why, u, p):
+            acr_qos__qos_send(sup_pid, AcrQos__QosDown(id, why, u, p, quota))
+            return sym("done")
+        case [_xa_m0, q, _] if (_xa_m0 == sym("down") and (al_truthy(pidp(q)) and al_equal(q, w))):
+            return acr_qos__qos_notify_loop(id, w, g, quota, sup_pid, used, peak, True)
+        case [_xa_m0, q, _] if (_xa_m0 == sym("exit") and (al_truthy(pidp(q)) and al_equal(q, g))):
+            sup.exit_actor(w, sym("kill"))
+            if al_truthy(w_dead):
+                True
+            else:
+                __xar_msg_2 = recv_timeout(5000)  # recv-match
+                if __xar_msg_2 is None:
+                    True
+                else:
+                    __xar_m = __xar_msg_2[1]
+                    match __xar_m:
+                        case [_xa_m1, q2, _] if (_xa_m1 == sym("down") and (al_truthy(pidp(q2)) and al_equal(q2, w))):
+                            True
+            acr_qos__qos_send(sup_pid, AcrQos__QosDown(id, sym(":guard_down"), used, peak, quota))
+            return sym("guard-down")
+        case _:
+            return acr_qos__qos_notify_loop(id, w, g, quota, sup_pid, used, peak, w_dead)
+
+# Guard entry: trap exits and link the actor (so killing the guard also kills the actor), start the
+# hidden notifier, then release the actor's start gate.
+# local
+# !caps: (!io !actors !try)
+def acr_qos__qos_guard_start[M](id: str, w: Pid[M], gate: Pid[AcrQos__QosGuardMsg], quota: int, sup_pid: Pid[AcrQos__QosNotice]) -> str:
+    sup.trap_exit(True)
+    sup.link(w)
+    g: Pid[AcrQos__QosGuardMsg] = self()
+    nt: Pid[AcrQos__QosNotifyMsg] = spawn(
+        (lambda : (sup.trap_exit(True), sup.link(g), monitor(w), acr_qos__qos_notify_loop(id, w, g, quota, sup_pid, 0, 0, None))[-1]),
+        None
+    )
+    acr_qos__qos_send(gate, AcrQos__QosUsage(0, 0, None))
+    return acr_qos__qos_guard_loop(w, quota, nt, 0, 0, None)
 
 # Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
-# else 64 MiB). A guard actor monitors the body; when the body charges past its quota it is
-# killed and sup-pid receives (QosDown id :heap_quota_exceeded used peak quota) while siblings
-# keep running. Normal and crashed exits are reported as :normal and :error.
-# !caps: (!io !fs-ro !actors !e)
+# else 64 MiB). A guard actor linked to the body kills it when it charges past its quota, and sup-pid
+# receives (QosDown id :heap_quota_exceeded used peak quota) while siblings keep running. Normal and
+# crashed exits are reported as :normal and :error; killing the guard kills the body (:guard_down).
+# !caps: (!io !fs-ro !actors !try !e)
 def acr_qos__qos_spawn_quota[M, R](sup_pid: Pid[AcrQos__QosNotice], id: str, quota: int, body: Callable[[AcrQos__QosMeter], R]) -> AcrQos__QosHandle[M]:
     qkb = (0 if (quota > 0) else acr_qos__qosconfig_heap_quota_kb(acr_qos__qos_config()))
     q = (quota if (quota > 0) else (al_wrap((qkb * 1024)) if (qkb > 0) else 67108864))
-    step = (lambda s: (4096 if (s < 4096) else s))(al_wrap((q // 16)))
     ref = acr_qos__qos_fresh_ref()
     me: Pid[AcrQos__QosHandoff[M]] = self()
     w0: Pid[M] = spawn(
@@ -2010,11 +2161,15 @@ def acr_qos__qos_spawn_quota[M, R](sup_pid: Pid[AcrQos__QosNotice], id: str, quo
                     lambda wm:
                         (
                             lambda g:
-                                ((lambda __xar_m: (True if isinstance(__xar_m, AcrQos__QosUsage) else None))(recv()), send(me, AcrQos__QosHandoffMsg(ref, wm, g)), body(acr_qos__make_qosmeter(g, q, 0, 0, 0, step, 0)))[-1]
-                        )(spawn(
-                                (lambda : (monitor(wm), send(wg, AcrQos__QosUsage(0, None)), acr_qos__qos_guard_loop(id, wm, q, sup_pid, 0, 0, None))[-1]),
-                                None
-                            ))
+                                ((
+                                    lambda __xar_msg:
+                                        (
+                                            raise_err("qos-spawn-quota: guard failed to start")
+                                            if (__xar_msg is None)
+                                            else (lambda __xar_m: (True if isinstance(__xar_m, AcrQos__QosUsage) else None))(__xar_msg[1])
+                                        )
+                                )(recv_timeout(10000)), send(me, AcrQos__QosHandoffMsg(ref, wm, g)), body(acr_qos__make_qosmeter(g, q, 0, 0, 0)))[-1]
+                        )(spawn((lambda : acr_qos__qos_guard_start(id, wm, wg, q, sup_pid)), None))
                 )(self())
         )(self())),
         None
@@ -2080,10 +2235,17 @@ AcrQos__QosRecvResult = AcrQos__QosGot[V] | AcrQos__QosEmpty[V] | AcrQos__QosRec
 type AcrQos__QosChanStats = dict[str, int]
 
 # Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first).
+# QosRGot hands over an item at the same nesting depth its QosPut carried it, so any value a producer
+# could send can be delivered; QosRItem carries the other receive outcomes.
 @dataclass(frozen=True)
 class AcrQos__QosRSent(Generic[V]):
     ref: int
     res: AcrQos__QosSendResult
+
+@dataclass(frozen=True)
+class AcrQos__QosRGot(Generic[V]):
+    ref: int
+    val: V
 
 @dataclass(frozen=True)
 class AcrQos__QosRCancelAck(Generic[V]):
@@ -2109,7 +2271,7 @@ class AcrQos__QosRBind(Generic[V]):
 class AcrQos__QosRAck(Generic[V]):
     ref: int
 
-AcrQos__QosChanReply = AcrQos__QosRSent[V] | AcrQos__QosRCancelAck[V] | AcrQos__QosRItem[V] | AcrQos__QosRStats[V] | AcrQos__QosRBind[V] | AcrQos__QosRAck[V]
+AcrQos__QosChanReply = AcrQos__QosRSent[V] | AcrQos__QosRGot[V] | AcrQos__QosRCancelAck[V] | AcrQos__QosRItem[V] | AcrQos__QosRStats[V] | AcrQos__QosRBind[V] | AcrQos__QosRAck[V]
 
 # Commands accepted by a channel broker. Requests and cancels are matched on (ref, reply-to).
 @dataclass(frozen=True)
@@ -2330,20 +2492,22 @@ def acr_qos__qos_cs_enqueue[V](st: AcrQos__QosChanSt[V], x: V) -> AcrQos__QosCha
         else acr_qos__qoschanst_ctr(st1)
     ), "sent", 1))
 
-# Deliver x straight to the consumer's blocked take, or enqueue it.
+# Deliver x straight to the consumer's blocked take, or enqueue it (also when that delivery fails,
+# so an accepted item is never lost).
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_offer[V](st: AcrQos__QosChanSt[V], x: V) -> AcrQos__QosChanSt[V]:
     w = acr_qos__qoschanst_waiter(st)
     if (w is None):
         return acr_qos__qos_cs_enqueue(st, x)
-    else:
-        send(acr_qos__qoswaiter_reply_to(w), AcrQos__QosRItem(acr_qos__qoswaiter_ref(w), AcrQos__QosGot(x)))
+    elif al_truthy(acr_qos__qos_send(acr_qos__qoswaiter_reply_to(w), AcrQos__QosRGot(acr_qos__qoswaiter_ref(w), x))):
         return acr_qos__qos_cs_bump(acr_qos__qos_cs_bump(acr_qos__qos_cs_wait(st, None), "sent", 1), "received", 1)
+    else:
+        return acr_qos__qos_cs_enqueue(acr_qos__qos_cs_wait(st, None), x)
 
 # Admit parked producers in FIFO order while back-pressure is released, releasing their watch.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_admit[V](st: AcrQos__QosChanSt[V]) -> AcrQos__QosChanSt[V]:
     pf0 = acr_qos__qoschanst_pfront(st)
     pf = (reverse(acr_qos__qoschanst_pback(st)) if (pf0 is None) else pf0)
@@ -2353,17 +2517,22 @@ def acr_qos__qos_cs_admit[V](st: AcrQos__QosChanSt[V]) -> AcrQos__QosChanSt[V]:
     else:
         p = head(pf)
         st1 = acr_qos__qos_cs_offer(acr_qos__qos_cs_park(st, tail(pf), pb, al_wrap((acr_qos__qoschanst_npark(st) - 1))), acr_qos__qosparked_val(p))
-        send(
-            acr_qos__qosparked_reply_to(p),
-            AcrQos__QosRSent(acr_qos__qosparked_ref(p), AcrQos__QosAccepted(acr_qos__qoschanst_depth(st1)))
-        )
-        send(acr_qos__qoschanst_watcher(st), AcrQos__QosUnwatch(acr_qos__qosparked_reply_to(p)))
+        acr_qos__qos_send(acr_qos__qosparked_reply_to(p), AcrQos__QosRSent(acr_qos__qosparked_ref(p), AcrQos__QosAccepted(acr_qos__qoschanst_depth(st1))))
+        acr_qos__qos_send(acr_qos__qoschanst_watcher(st), AcrQos__QosUnwatch(acr_qos__qosparked_reply_to(p)))
         return acr_qos__qos_cs_admit(st1)
+
+# Persist a normalized item FIFO, so a non-empty FIFO always has a non-empty front to peek.
+# local
+def acr_qos__qos_cs_norm[V](st: AcrQos__QosChanSt[V]) -> AcrQos__QosChanSt[V]:
+    if ((acr_qos__qoschanst_front(st) is None) and (not (acr_qos__qoschanst_back(st) is None))):
+        return acr_qos__qos_cs_items(st, reverse(acr_qos__qoschanst_back(st)), None, acr_qos__qoschanst_depth(st))
+    else:
+        return st
 
 # Pop the oldest item as (pair (list item) state), with an empty list when the FIFO is empty (so a
 # nil payload is never mistaken for emptiness), releasing back-pressure at the low watermark.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_pop[V](st: AcrQos__QosChanSt[V]) -> tuple[list[V], AcrQos__QosChanSt[V]]:
     front0 = acr_qos__qoschanst_front(st)
     front = (reverse(acr_qos__qoschanst_back(st)) if (front0 is None) else front0)
@@ -2379,23 +2548,23 @@ def acr_qos__qos_cs_pop[V](st: AcrQos__QosChanSt[V]) -> tuple[list[V], AcrQos__Q
 
 # Wake every parked producer with res and release its watch, returning how many were woken.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_wake_parked[V](ps: list[AcrQos__QosParked[V]], res: AcrQos__QosSendResult, watcher: Pid[AcrQos__QosWatchCmd[V]], n: int) -> int:
     if (ps is None):
         return n
     else:
-        send(acr_qos__qosparked_reply_to(head(ps)), AcrQos__QosRSent(acr_qos__qosparked_ref(head(ps)), res))
-        send(watcher, AcrQos__QosUnwatch(acr_qos__qosparked_reply_to(head(ps))))
+        acr_qos__qos_send(acr_qos__qosparked_reply_to(head(ps)), AcrQos__QosRSent(acr_qos__qosparked_ref(head(ps)), res))
+        acr_qos__qos_send(watcher, AcrQos__QosUnwatch(acr_qos__qosparked_reply_to(head(ps))))
         return acr_qos__qos_wake_parked(tail(ps), res, watcher, al_wrap((n + 1)))
 
 # Wake the consumer's blocked take, if any, with res.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_wake_waiter[V](w: AcrQos__QosWaiter[V] | None, res: AcrQos__QosRecvResult[V]) -> bool:
     if (w is None):
         return None
     else:
-        send(acr_qos__qoswaiter_reply_to(w), AcrQos__QosRItem(acr_qos__qoswaiter_ref(w), res))
+        acr_qos__qos_send(acr_qos__qoswaiter_reply_to(w), AcrQos__QosRItem(acr_qos__qoswaiter_ref(w), res))
         return True
 
 # Remove the parked producer matching (ref, from), returning (pair found new-list).
@@ -2421,9 +2590,9 @@ def acr_qos__qos_prune[V](ps: list[AcrQos__QosParked[V]], who: Pid[AcrQos__QosCh
 
 # Bind c as the consumer and watch it so its death wakes blocked producers.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_bind[V](st: AcrQos__QosChanSt[V], c: Pid[AcrQos__QosChanReply[V]]) -> AcrQos__QosChanSt[V]:
-    send(acr_qos__qoschanst_watcher(st), AcrQos__QosWatch(c))
+    acr_qos__qos_send(acr_qos__qoschanst_watcher(st), AcrQos__QosWatch(c))
     return acr_qos__qos_cs_term(st, c, acr_qos__qoschanst_dead(st), acr_qos__qoschanst_closed(st))
 
 # Telemetry snapshot of a broker.
@@ -2434,62 +2603,63 @@ def acr_qos__qos_cs_snapshot[V](st: AcrQos__QosChanSt[V]) -> AcrQos__QosChanStat
 # Answer one put request according to the channel state; a blocking put that must wait is parked
 # and its producer watched, so a producer that dies while parked is pruned.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_put[V](st: AcrQos__QosChanSt[V], ref: int, x: V, block: bool, from_: Pid[AcrQos__QosChanReply[V]]) -> AcrQos__QosChanSt[V]:
     if al_truthy(acr_qos__qoschanst_closed(st)):
-        send(from_, AcrQos__QosRSent(ref, AcrQos__QosClosed()))
+        acr_qos__qos_send(from_, AcrQos__QosRSent(ref, AcrQos__QosClosed()))
         return st
     elif al_truthy(acr_qos__qoschanst_dead(st)):
-        send(from_, AcrQos__QosRSent(ref, AcrQos__QosDeadConsumer()))
+        acr_qos__qos_send(from_, AcrQos__QosRSent(ref, AcrQos__QosDeadConsumer()))
         return st
     elif (not al_truthy(acr_qos__qoschanst_bp(st))):
         st1 = acr_qos__qos_cs_offer(st, x)
-        send(from_, AcrQos__QosRSent(ref, AcrQos__QosAccepted(acr_qos__qoschanst_depth(st1))))
+        acr_qos__qos_send(from_, AcrQos__QosRSent(ref, AcrQos__QosAccepted(acr_qos__qoschanst_depth(st1))))
         return st1
     elif al_truthy(block):
-        send(acr_qos__qoschanst_watcher(st), AcrQos__QosWatch(from_))
+        acr_qos__qos_send(acr_qos__qoschanst_watcher(st), AcrQos__QosWatch(from_))
         return acr_qos__qos_cs_park(st, acr_qos__qoschanst_pfront(st), cons(acr_qos__make_qosparked(ref, x, from_), acr_qos__qoschanst_pback(st)), al_wrap((acr_qos__qoschanst_npark(st) + 1)))
     else:
-        send(from_, AcrQos__QosRSent(ref, AcrQos__QosFull(acr_qos__qoschanst_depth(st))))
+        acr_qos__qos_send(from_, AcrQos__QosRSent(ref, AcrQos__QosFull(acr_qos__qoschanst_depth(st))))
         return acr_qos__qos_cs_bump(st, "full", 1)
 
 # Answer one take request. Only the bound consumer may take (the first taker binds when nobody
 # is bound); others get QosRecvDenied. A dead or closed-and-empty channel answers QosRecvClosed.
+# The oldest item is removed only once its delivery succeeded, so a failed send never loses it.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_take[V](st0: AcrQos__QosChanSt[V], ref: int, block: bool, from_: Pid[AcrQos__QosChanReply[V]]) -> AcrQos__QosChanSt[V]:
     c = acr_qos__qoschanst_consumer(st0)
     if al_truthy(acr_qos__qoschanst_dead(st0)):
-        send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvClosed()))
+        acr_qos__qos_send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvClosed()))
         return st0
     elif ((not (c is None)) and (not al_equal(c, from_))):
-        send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvDenied()))
+        acr_qos__qos_send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvDenied()))
         return acr_qos__qos_cs_bump(st0, "denied", 1)
     else:
-        st = (
+        st = acr_qos__qos_cs_norm((
             acr_qos__qos_cs_bind(st0, from_)
             if ((c is None) and (not al_truthy(acr_qos__qoschanst_closed(st0))))
             else st0
-        )
-        popped = acr_qos__qos_cs_pop(st)
-        items = head(popped)
-        st1 = tail(popped)
-        if (not (items is None)):
-            send(from_, AcrQos__QosRItem(ref, AcrQos__QosGot(head(items))))
-            return st1
-        elif al_truthy(acr_qos__qoschanst_closed(st1)):
-            send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvClosed()))
-            return st1
+        ))
+        front = acr_qos__qoschanst_front(st)
+        if (not (front is None)):
+            if al_truthy(acr_qos__qos_send(from_, AcrQos__QosRGot(ref, head(front)))):
+                return tail(acr_qos__qos_cs_pop(st))
+            else:
+                return st
+        elif al_truthy(acr_qos__qoschanst_closed(st)):
+            acr_qos__qos_send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvClosed()))
+            return st
         elif al_truthy(block):
-            return acr_qos__qos_cs_wait(st1, acr_qos__make_qoswaiter(ref, from_))
+            return acr_qos__qos_cs_wait(st, acr_qos__make_qoswaiter(ref, from_))
         else:
-            send(from_, AcrQos__QosRItem(ref, AcrQos__QosEmpty()))
-            return st1
+            acr_qos__qos_send(from_, AcrQos__QosRItem(ref, AcrQos__QosEmpty()))
+            return st
 
 # React to a watched actor's death: the consumer's death drops queued items and wakes parked
 # producers with QosDeadConsumer; a dead producer's parked puts are pruned.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_down[V](st: AcrQos__QosChanSt[V], who: Pid[AcrQos__QosChanReply[V]]) -> AcrQos__QosChanSt[V]:
     c = acr_qos__qoschanst_consumer(st)
     if ((not (c is None)) and al_equal(c, who) and (not al_truthy(acr_qos__qoschanst_dead(st)))):
@@ -2507,7 +2677,7 @@ def acr_qos__qos_cs_down[V](st: AcrQos__QosChanSt[V], who: Pid[AcrQos__QosChanRe
 # Close: wake parked producers with QosClosed and a blocked take with QosRecvClosed; queued items
 # stay receivable and the broker exits once the FIFO is empty.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_cs_close[V](st: AcrQos__QosChanSt[V]) -> AcrQos__QosChanSt[V]:
     acr_qos__qos_wake_parked(acr_qos__qos_cs_parked(st), AcrQos__QosClosed(), acr_qos__qoschanst_watcher(st), 0)
     acr_qos__qos_wake_waiter(acr_qos__qoschanst_waiter(st), AcrQos__QosRecvClosed())
@@ -2516,7 +2686,7 @@ def acr_qos__qos_cs_close[V](st: AcrQos__QosChanSt[V]) -> AcrQos__QosChanSt[V]:
 # Continue the broker loop, or exit (terminating the actor and, through its link, the watcher)
 # once the channel is closed and drained.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_chan_next[V](st: AcrQos__QosChanSt[V]) -> str:
     if (al_truthy(acr_qos__qoschanst_closed(st)) and al_num_eq(acr_qos__qoschanst_depth(st), 0)):
         return sym("closed")
@@ -2525,7 +2695,7 @@ def acr_qos__qos_chan_next[V](st: AcrQos__QosChanSt[V]) -> str:
 
 # Broker recv-match TCO loop.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_chan_loop[V](st: AcrQos__QosChanSt[V]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -2533,9 +2703,9 @@ def acr_qos__qos_chan_loop[V](st: AcrQos__QosChanSt[V]) -> str:
             return acr_qos__qos_chan_next(acr_qos__qos_cs_put(st, ref, x, block, from_))
         case AcrQos__QosPutCancel(ref, from_):
             hit = acr_qos__qos_unpark(acr_qos__qos_cs_parked(st), ref, from_, None)
-            send(from_, AcrQos__QosRCancelAck(ref, head(hit)))
+            acr_qos__qos_send(from_, AcrQos__QosRCancelAck(ref, head(hit)))
             if al_truthy(head(hit)):
-                send(acr_qos__qoschanst_watcher(st), AcrQos__QosUnwatch(from_))
+                acr_qos__qos_send(acr_qos__qoschanst_watcher(st), AcrQos__QosUnwatch(from_))
                 return acr_qos__qos_chan_next(acr_qos__qos_cs_bump(acr_qos__qos_cs_park(st, tail(hit), None, al_wrap((acr_qos__qoschanst_npark(st) - 1))), "timeouts", 1))
             else:
                 return acr_qos__qos_chan_next(st)
@@ -2550,28 +2720,28 @@ def acr_qos__qos_chan_loop[V](st: AcrQos__QosChanSt[V]) -> str:
                     al_equal(acr_qos__qoswaiter_reply_to(w), from_)
                 )
             )
-            send(from_, AcrQos__QosRCancelAck(ref, hit))
+            acr_qos__qos_send(from_, AcrQos__QosRCancelAck(ref, hit))
             return acr_qos__qos_chan_next((acr_qos__qos_cs_bump(acr_qos__qos_cs_wait(st, None), "timeouts", 1) if al_truthy(hit) else st))
         case AcrQos__QosBind(ref, c):
             cur = acr_qos__qoschanst_consumer(st)
             if (al_truthy(acr_qos__qoschanst_dead(st)) or al_truthy(acr_qos__qoschanst_closed(st))):
-                send(c, AcrQos__QosRBind(ref, None))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref, None))
                 return acr_qos__qos_chan_next(st)
             elif (cur is None):
-                send(c, AcrQos__QosRBind(ref, True))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref, True))
                 return acr_qos__qos_chan_next(acr_qos__qos_cs_bind(st, c))
             elif al_equal(cur, c):
-                send(c, AcrQos__QosRBind(ref, True))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref, True))
                 return acr_qos__qos_chan_next(st)
             else:
-                send(c, AcrQos__QosRBind(ref, None))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref, None))
                 return acr_qos__qos_chan_next(acr_qos__qos_cs_bump(st, "bind_rejected", 1))
         case AcrQos__QosCStats(ref, from_):
-            send(from_, AcrQos__QosRStats(ref, acr_qos__qos_cs_snapshot(st)))
+            acr_qos__qos_send(from_, AcrQos__QosRStats(ref, acr_qos__qos_cs_snapshot(st)))
             return acr_qos__qos_chan_next(st)
         case AcrQos__QosCClose(ref, from_):
             st1 = acr_qos__qos_cs_close(st)
-            send(from_, AcrQos__QosRAck(ref))
+            acr_qos__qos_send(from_, AcrQos__QosRAck(ref))
             return acr_qos__qos_chan_next(st1)
         case AcrQos__QosWatchDown(who):
             return acr_qos__qos_chan_next(acr_qos__qos_cs_down(st, who))
@@ -2592,7 +2762,7 @@ def acr_qos__qos_unlink_all[V](ps: list[Pid[AcrQos__QosChanReply[V]]]) -> bool:
 # each death to the broker; when the broker exits the watcher unlinks everyone and exits, so a
 # closed channel leaves no actor, link, or monitor behind.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_watch_loop[V](broker: Pid[AcrQos__QosChanCmd[V]], cnt: dict[Pid[AcrQos__QosChanReply[V]], int]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -2615,7 +2785,7 @@ def acr_qos__qos_watch_loop[V](broker: Pid[AcrQos__QosChanCmd[V]], cnt: dict[Pid
                 acr_qos__qos_unlink_all(map_keys(cnt))
                 return sym("done")
             elif (q in cnt):
-                send(broker, AcrQos__QosWatchDown(q))
+                acr_qos__qos_send(broker, AcrQos__QosWatchDown(q))
                 return acr_qos__qos_watch_loop(broker, map_del(cnt, q))
             else:
                 return acr_qos__qos_watch_loop(broker, cnt)
@@ -2624,7 +2794,7 @@ def acr_qos__qos_watch_loop[V](broker: Pid[AcrQos__QosChanCmd[V]], cnt: dict[Pid
 
 # Watcher entry: trap exits and link the broker (a broker that already exited reports noproc).
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_qos__qos_watch_start[V](broker: Pid[AcrQos__QosChanCmd[V]]) -> str:
     sup.trap_exit(True)
     sup.link(broker)
@@ -2632,7 +2802,7 @@ def acr_qos__qos_watch_start[V](broker: Pid[AcrQos__QosChanCmd[V]]) -> str:
 
 # Create a bounded channel: back-pressure engages when depth reaches high (<= 0 uses
 # ALIEN_ACR_MBOX_WATERMARK under rt-qos, else 1024) and releases at low (clamped below high).
-# !caps: (!fs-ro !actors)
+# !caps: (!fs-ro !actors !try)
 def acr_qos__qos_chan_new[V](high: int, low: int) -> Pid[AcrQos__QosChanCmd[V]]:
     wm = (0 if (high > 0) else acr_qos__qosconfig_mbox_watermark(acr_qos__qos_config()))
     h = (high if (high > 0) else (wm if (wm > 0) else 1024))
@@ -2660,6 +2830,8 @@ def acr_qos__qos_cw_drain[V](ref: int) -> tuple[str, AcrQos__QosChanReply[V] | N
         match __xar_m:
             case AcrQos__QosRSent(r2, x) if al_num_eq(r2, ref):
                 return cons(sym(":ok"), AcrQos__QosRSent(r2, x))
+            case AcrQos__QosRGot(r2, x) if al_num_eq(r2, ref):
+                return cons(sym(":ok"), AcrQos__QosRGot(r2, x))
             case AcrQos__QosRCancelAck(r2, x) if al_num_eq(r2, ref):
                 return cons(sym(":ok"), AcrQos__QosRCancelAck(r2, x))
             case AcrQos__QosRItem(r2, x) if al_num_eq(r2, ref):
@@ -2672,17 +2844,19 @@ def acr_qos__qos_cw_drain[V](ref: int) -> tuple[str, AcrQos__QosChanReply[V] | N
                 return cons(sym(":ok"), AcrQos__QosRAck(r2))
 
 # Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
-# liveness after each quiet slice. Returns (pair :ok reply), (pair :timeout nil), or (pair :dead
-# nil) once the broker is gone with nothing queued (a dead broker can admit nothing further).
+# liveness after each quiet slice; the wait rounds the remaining time up, so a sub-millisecond rest
+# never spins. Returns (pair :ok reply), (pair :timeout nil) only while the broker is alive, or (pair
+# :dead nil) once it is gone with nothing queued (a dead broker can admit nothing further).
 # local
 # !caps: (!io !actors)
 def acr_qos__qos_cw_wait[V](ch: Pid[AcrQos__QosChanCmd[V]], ref: int, slice: int, deadline: int) -> tuple[str, AcrQos__QosChanReply[V] | None]:
-    left = (slice if (deadline < 0) else al_wrap((al_wrap((deadline - sys_time_ns())) // 1000000)))
-    wait = (0 if (left < 0) else (left if (left < slice) else slice))
-    __xar_msg = recv_timeout(wait)  # recv-match
+    __xar_msg = recv_timeout(acr_qos__qos_slice_wait(slice, deadline))  # recv-match
     if __xar_msg is None:
         if ((deadline >= 0) and (sys_time_ns() >= deadline)):
-            return cons(sym(":timeout"), None)
+            if al_truthy(acr_qos__qos_alive_p(ch)):
+                return cons(sym(":timeout"), None)
+            else:
+                return acr_qos__qos_cw_drain(ref)
         elif al_truthy(acr_qos__qos_alive_p(ch)):
             return acr_qos__qos_cw_wait(ch, ref, acr_qos__qos_next_slice(slice), deadline)
         else:
@@ -2692,6 +2866,8 @@ def acr_qos__qos_cw_wait[V](ch: Pid[AcrQos__QosChanCmd[V]], ref: int, slice: int
         match __xar_m:
             case AcrQos__QosRSent(r2, x) if al_num_eq(r2, ref):
                 return cons(sym(":ok"), AcrQos__QosRSent(r2, x))
+            case AcrQos__QosRGot(r2, x) if al_num_eq(r2, ref):
+                return cons(sym(":ok"), AcrQos__QosRGot(r2, x))
             case AcrQos__QosRCancelAck(r2, x) if al_num_eq(r2, ref):
                 return cons(sym(":ok"), AcrQos__QosRCancelAck(r2, x))
             case AcrQos__QosRItem(r2, x) if al_num_eq(r2, ref):
@@ -2731,15 +2907,17 @@ def acr_qos__qos_item_of[V](rep: AcrQos__QosChanReply[V] | None) -> AcrQos__QosR
         return AcrQos__QosRecvClosed()
     else:
         match rep:
+            case AcrQos__QosRGot(_, x):
+                return AcrQos__QosGot(x)
             case AcrQos__QosRItem(_, x):
                 return x
             case _:
                 return AcrQos__QosRecvClosed()
 
 # Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
-# first when it already admitted or failed the put). Returns that decision, or QosTimedOut only
-# when the broker confirmed the put was withdrawn (or died before deciding), so a timed-out value
-# is never admitted behind the caller's back.
+# first when it already admitted or failed the put). Returns that decision, QosTimedOut only when
+# the broker confirmed the put was withdrawn, or QosClosed when it died before deciding, so a
+# timed-out value is never admitted behind the caller's back.
 # local
 # !caps: (!io !actors)
 def acr_qos__qos_send_settle[V](ch: Pid[AcrQos__QosChanCmd[V]], ref: int, got: AcrQos__QosSendResult | None, acked: bool) -> AcrQos__QosSendResult:
@@ -2747,7 +2925,7 @@ def acr_qos__qos_send_settle[V](ch: Pid[AcrQos__QosChanCmd[V]], ref: int, got: A
     rep = tail(w)
     if ((not al_eq(head(w), sym(":ok"))) or (rep is None)):
         if (got is None):
-            return AcrQos__QosTimedOut()
+            return AcrQos__QosClosed()
         else:
             return got
     else:
@@ -2776,11 +2954,16 @@ def acr_qos__qos_recv_settle[V](ch: Pid[AcrQos__QosChanCmd[V]], ref: int, got: A
     rep = tail(w)
     if ((not al_eq(head(w), sym(":ok"))) or (rep is None)):
         if (got is None):
-            return AcrQos__QosRecvTimedOut()
+            return AcrQos__QosRecvClosed()
         else:
             return got
     else:
         match rep:
+            case AcrQos__QosRGot(_, x):
+                if al_truthy(acked):
+                    return AcrQos__QosGot(x)
+                else:
+                    return acr_qos__qos_recv_settle(ch, ref, AcrQos__QosGot(x), None)
             case AcrQos__QosRItem(_, x):
                 if al_truthy(acked):
                     return x

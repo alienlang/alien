@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 41 structs | 95 effectful]
+// [Alien pure view (go) | 226 fns, 39 structs | 96 effectful]
 // effects: spawn=12
 package acr_h2
 
@@ -313,10 +313,11 @@ type HpackCtx struct {
 	ProtoMaxSize int64
 	Huff H2HuffTable
 	PendingUpd int64
+	StaticNames map[string]int64
 }
 
-func makeHpackctx(entries []struct{ Head string; Tail string }, size int64, maxSize int64, protoMaxSize int64, huff H2HuffTable, pendingUpd int64) HpackCtx {
-	return HpackCtx{Entries: entries, Size: size, MaxSize: maxSize, ProtoMaxSize: protoMaxSize, Huff: huff, PendingUpd: pendingUpd}
+func makeHpackctx(entries []struct{ Head string; Tail string }, size int64, maxSize int64, protoMaxSize int64, huff H2HuffTable, pendingUpd int64, staticNames map[string]int64) HpackCtx {
+	return HpackCtx{Entries: entries, Size: size, MaxSize: maxSize, ProtoMaxSize: protoMaxSize, Huff: huff, PendingUpd: pendingUpd, StaticNames: staticNames}
 }
 
 // Result of decoding an HPACK header block.
@@ -1020,31 +1021,6 @@ func makeHufftrieacc(left []int64, right []int64, syms []int64, alloc int64) Huf
 	return HuffTrieAcc{Left: left, Right: right, Syms: syms, Alloc: alloc}
 }
 
-// Result of flushing complete bytes from the Huffman bit accumulator.
-type HuffFlushRes struct {
-	Acc int64
-	Nbits int64
-	Out []string
-}
-
-func makeHuffflushres(acc int64, nbits int64, out []string) HuffFlushRes {
-	return HuffFlushRes{Acc: acc, Nbits: nbits, Out: out}
-}
-
-// Result of decoding 8 bits of one Huffman input octet.
-type HuffDecStep struct {
-	Ok bool
-	Node int64
-	BitsInSym int64
-	AllOnes bool
-	Out []string
-	Count int64
-}
-
-func makeHuffdecstep(ok bool, node int64, bitsInSym int64, allOnes bool, out []string, count int64) HuffDecStep {
-	return HuffDecStep{Ok: ok, Node: node, BitsInSym: bitsInSym, AllOnes: allOnes, Out: out, Count: count}
-}
-
 // Result of one round-robin pass draining pending outbound DATA frames.
 type DrainPassRes struct {
 	Ws H2WState
@@ -1079,23 +1055,16 @@ func u16Be(v int64) string {
 	return bytesConcat([]any{bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255))})
 }
 
-// Encode an unsigned 24-bit integer as 3 big-endian bytes.
+// Reverse an unsigned 32-bit word for network-order reads and writes.
 // local
-func u24Be(v int64) string {
-	return bytesConcat([]any{bytesByte((alShr(v, 16) & 255)), bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255))})
+func swapU32(v int64) int64 {
+	return (alWrap(alShl((v & 255), 24)) | (alWrap(alShl((v & 65280), 8)) | ((alShr(v, 8) & 65280) | (alShr(v, 24) & 255))))
 }
 
 // Encode an unsigned 32-bit integer as 4 big-endian bytes.
 // local
 func u32Be(v int64) string {
-	return bytesConcat(
-		[]any{
-			bytesByte((alShr(v, 24) & 255)),
-			bytesByte((alShr(v, 16) & 255)),
-			bytesByte((alShr(v, 8) & 255)),
-			bytesByte((v & 255)),
-		},
-	)
+	return bytesU32(swapU32(v))
 }
 
 // Read an unsigned 16-bit big-endian integer from s at offset off.
@@ -1113,7 +1082,7 @@ func readU24Be(s string, off int64) int64 {
 // Read an unsigned 32-bit big-endian integer from s at offset off.
 // local
 func readU32Be(s string, off int64) int64 {
-	return (alWrap(alShl(alAt(s, off), 24)) | (alWrap(alShl(alAt(s, alWrap((off + 1))), 16)) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 8)) | alAt(s, alWrap((off + 3))))))
+	return swapU32(bytesU32At(s, off))
 }
 
 // Read a 31-bit big-endian integer (masking the reserved MSB) from s at offset off.
@@ -1172,7 +1141,7 @@ func fxMax(a int64, b int64) int64 {
 func acrH2EncodeFrame(ftype int64, flags int64, streamId int64, payload string) string {
 	plen := alLen(payload)
 	sid := (streamId & 2147483647)
-	return bytesConcat([]any{u24Be(plen), bytesByte((ftype & 255)), bytesByte((flags & 255)), u32Be(sid), payload})
+	return alCat(u32Be((alWrap(alShl((plen & 16777215), 8)) | (ftype & 255))), bytesByte((flags & 255)), u32Be(sid), payload)
 }
 
 // Validate padding length inside a PADDED DATA or HEADERS payload, returning t if valid.
@@ -1870,47 +1839,49 @@ func buildHuffTable() H2HuffTable {
 	)
 }
 
-// Flush all complete 8-bit octets from bit accumulator acc (nbits high-to-low) into out.
+// Drain the up-to-four trailing bytes (lowest byte first) and join output once.
 // local
-func huffFlushBytes(acc int64, nbits int64, out []string) HuffFlushRes {
-	if (nbits < 8) {
-		return makeHuffflushres(acc, nbits, out)
+func huffFinish(word int64, n int64, out []string) string {
+	if (n == 0) {
+		return bytesConcat(reverse(out))
 	} else {
-		rem := alWrap((nbits - 8))
-		oct := (alShr(acc, rem) & 255)
-		mask := alWrap((alWrap(alShl(1, rem)) - 1))
-		return huffFlushBytes((acc & mask), rem, alCons(bytesByte(oct), out))
+		return huffFinish(alShr(word, 8), alWrap((n - 1)), alCons(bytesByte(word), out))
 	}
 }
 
-// Encode bytes s[i..n) using the RFC 7541 Huffman table, padding final partial octet with 1-bits.
+// Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
 // local
 func huffEncodeLoop(s string, i int64, n int64, codes []int64, lens []int64, acc int64, nbits int64, out []string) string {
 	if (i >= n) {
-		if (nbits == 0) {
-			return bytesConcat(reverse(out))
+		pad := (alWrap((0 - nbits)) & 7)
+		tail := (alWrap(alShl(acc, pad)) | alWrap((alWrap(alShl(1, pad)) - 1)))
+		bits := alWrap((nbits + pad))
+		if (bits == 0) {
+			return huffFinish(0, 0, out)
 		} else {
-			pad := alWrap((8 - nbits))
-			finalOct := (alWrap(alShl(acc, pad)) | alWrap((alWrap(alShl(1, pad)) - 1)))
-			return bytesConcat(reverse(alCons(bytesByte(finalOct), out)))
+			return huffFinish(swapU32(alWrap(alShl(tail, alWrap((32 - bits))))), alShr(bits, 3), out)
 		}
 	} else {
 		b := alAt(s, i)
-		c := alVecRef(codes, b)
 		bl := alAt(lens, b)
-		acc1 := (alWrap(alShl(acc, bl)) | c)
+		acc1 := (alWrap(alShl(acc, bl)) | alVecRef(codes, b))
 		nb1 := alWrap((nbits + bl))
-		fl := huffFlushBytes(acc1, nb1, out)
-		return huffEncodeLoop(
-			s,
-			alWrap((i + 1)),
-			n,
-			codes,
-			lens,
-			huffflushresAcc(fl),
-			huffflushresNbits(fl),
-			huffflushresOut(fl),
-		)
+		if (nb1 < 32) {
+			return huffEncodeLoop(s, alWrap((i + 1)), n, codes, lens, acc1, nb1, out)
+		} else {
+			rem := alWrap((nb1 - 32))
+			word := (alShr(acc1, rem) & 4294967295)
+			return huffEncodeLoop(
+				s,
+				alWrap((i + 1)),
+				n,
+				codes,
+				lens,
+				(acc1 & alWrap((alWrap(alShl(1, rem)) - 1))),
+				rem,
+				alCons(u32Be(word), out),
+			)
+		}
 	}
 }
 
@@ -1925,91 +1896,107 @@ func acrH2HuffmanEncode(s string) string {
 	return huffEncodeWithTable(buildHuffTable(), s)
 }
 
-// Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
-// as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
+// Traverse the trie within each input byte, carrying scalar state across byte boundaries.
+// Check the output limit before accepting each symbol, even when the word is not yet flushed.
 // local
-func huffDecByteBits(oct int64, bitIdx int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, out []string, count int64, limit int64) HuffDecStep {
+func huffDecodeLoop(s string, i int64, n int64, oct int64, bitIdx int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, word int64, out []string, count int64, limit int64) HpackStrRes {
 	if (bitIdx < 0) {
-		return makeHuffdecstep(true, node, bitsInSym, allOnes, out, count)
+		if (i >= n) {
+			if ((bitsInSym <= 7) && ((bitsInSym == 0) || alTruthy(allOnes))) {
+				return HpackStrOk{Val: huffFinish(word, (count & 3), out), NextPos: n}
+			} else {
+				return HpackStrErr{Detail: "invalid HPACK Huffman string"}
+			}
+		} else {
+			return huffDecodeLoop(
+				s,
+				alWrap((i + 1)),
+				n,
+				alAt(s, i),
+				7,
+				node,
+				bitsInSym,
+				allOnes,
+				left,
+				right,
+				syms,
+				word,
+				out,
+				count,
+				limit,
+			)
+		}
 	} else {
 		b := (alShr(oct, bitIdx) & 1)
 		next := func() any { if (b == 0) { return alVecRef(left, node) }; return alVecRef(right, node) }()
+		bit1 := alWrap((bitIdx - 1))
 		if (next < 0) {
-			return makeHuffdecstep(nil, 0, 0, nil, nil, 0)
+			return HpackStrErr{Detail: "invalid HPACK Huffman string"}
 		} else {
-			sym := alVecRef(syms, next)
-			ao1 := alAnd(allOnes, func() any { return (b == 1) })
-			if (sym == 256) {
-				return makeHuffdecstep(nil, 0, 0, nil, nil, 0)
-			} else if (sym >= 0) {
-				if (count >= limit) {
-					return makeHuffdecstep(nil, 0, 0, nil, nil, -1)
-				} else {
-					return huffDecByteBits(
+			symbol := alVecRef(syms, next)
+			if (symbol == 256) {
+				return HpackStrErr{Detail: "invalid HPACK Huffman string"}
+			} else if (symbol < 0) {
+				return huffDecodeLoop(
+					s,
+					i,
+					n,
+					oct,
+					bit1,
+					next,
+					alWrap((bitsInSym + 1)),
+					alAnd(allOnes, func() any { return (b == 1) }),
+					left,
+					right,
+					syms,
+					word,
+					out,
+					count,
+					limit,
+				)
+			} else if (count >= limit) {
+				return HpackStrErr{Detail: hpackListErr()}
+			} else {
+				slot := (count & 3)
+				word1 := (word | alWrap(alShl(symbol, alWrap(alShl(slot, 3)))))
+				if (slot == 3) {
+					return huffDecodeLoop(
+						s,
+						i,
+						n,
 						oct,
-						alWrap((bitIdx - 1)),
+						bit1,
 						0,
 						0,
 						true,
 						left,
 						right,
 						syms,
-						alCons(bytesByte(sym), out),
+						0,
+						alCons(bytesU32(word1), out),
+						alWrap((count + 1)),
+						limit,
+					)
+				} else {
+					return huffDecodeLoop(
+						s,
+						i,
+						n,
+						oct,
+						bit1,
+						0,
+						0,
+						true,
+						left,
+						right,
+						syms,
+						word1,
+						out,
 						alWrap((count + 1)),
 						limit,
 					)
 				}
-			} else {
-				return huffDecByteBits(
-					oct,
-					alWrap((bitIdx - 1)),
-					next,
-					alWrap((bitsInSym + 1)),
-					ao1,
-					left,
-					right,
-					syms,
-					out,
-					count,
-					limit,
-				)
 			}
-		}
-	}
-}
-
-// Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
-// Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
-// so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
-// local
-func huffDecodeLoop(s string, i int64, n int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, out []string, count int64, limit int64) HpackStrRes {
-	if (i >= n) {
-		if ((bitsInSym <= 7) && ((bitsInSym == 0) || alTruthy(allOnes))) {
-			return HpackStrOk{Val: bytesConcat(reverse(out)), NextPos: n}
-		} else {
-			return HpackStrErr{Detail: "invalid HPACK Huffman string"}
-		}
-	} else {
-		st := huffDecByteBits(alAt(s, i), 7, node, bitsInSym, allOnes, left, right, syms, out, count, limit)
-		if alTruthy(huffdecstepOk(st)) {
-			return huffDecodeLoop(
-				s,
-				alWrap((i + 1)),
-				n,
-				huffdecstepNode(st),
-				huffdecstepBitsInSym(st),
-				huffdecstepAllOnes(st),
-				left,
-				right,
-				syms,
-				huffdecstepOut(st),
-				huffdecstepCount(st),
-				limit,
-			)
-		} else if (huffdecstepCount(st) < 0) {
-			return HpackStrErr{Detail: hpackListErr()}
-		} else {
-			return HpackStrErr{Detail: "invalid HPACK Huffman string"}
 		}
 	}
 }
@@ -2022,11 +2009,14 @@ func huffDecodeBounded(ht H2HuffTable, s string, start int64, end int64, limit i
 		start,
 		end,
 		0,
+		-1,
+		0,
 		0,
 		true,
 		h2hufftableTrieLeft(ht),
 		h2hufftableTrieRight(ht),
 		h2hufftableTrieSym(ht),
+		0,
 		nil,
 		0,
 		limit,
@@ -2057,133 +2047,82 @@ func acrH2HuffmanDecode(s string) *string {
 	return huffDecodeWithTable(buildHuffTable(), s)
 }
 
-// Look up 1-based index idx (1..61) in the RFC 7541 Appendix A static table.
+// RFC 7541 Appendix A in wire-index order; slot zero is not a valid index.
 // local
-func hpackStaticGet(idx int64) *struct{ Head string; Tail string } {
-	if (idx == 1) {
-		return alCons(":authority", "")
-	} else if (idx == 2) {
-		return alCons(":method", "GET")
-	} else if (idx == 3) {
-		return alCons(":method", "POST")
-	} else if (idx == 4) {
-		return alCons(":path", "/")
-	} else if (idx == 5) {
-		return alCons(":path", "/index.html")
-	} else if (idx == 6) {
-		return alCons(":scheme", "http")
-	} else if (idx == 7) {
-		return alCons(":scheme", "https")
-	} else if (idx == 8) {
-		return alCons(":status", "200")
-	} else if (idx == 9) {
-		return alCons(":status", "204")
-	} else if (idx == 10) {
-		return alCons(":status", "206")
-	} else if (idx == 11) {
-		return alCons(":status", "304")
-	} else if (idx == 12) {
-		return alCons(":status", "400")
-	} else if (idx == 13) {
-		return alCons(":status", "404")
-	} else if (idx == 14) {
-		return alCons(":status", "500")
-	} else if (idx == 15) {
-		return alCons("accept-charset", "")
-	} else if (idx == 16) {
-		return alCons("accept-encoding", "gzip, deflate")
-	} else if (idx == 17) {
-		return alCons("accept-language", "")
-	} else if (idx == 18) {
-		return alCons("accept-ranges", "")
-	} else if (idx == 19) {
-		return alCons("accept", "")
-	} else if (idx == 20) {
-		return alCons("access-control-allow-origin", "")
-	} else if (idx == 21) {
-		return alCons("age", "")
-	} else if (idx == 22) {
-		return alCons("allow", "")
-	} else if (idx == 23) {
-		return alCons("authorization", "")
-	} else if (idx == 24) {
-		return alCons("cache-control", "")
-	} else if (idx == 25) {
-		return alCons("content-disposition", "")
-	} else if (idx == 26) {
-		return alCons("content-encoding", "")
-	} else if (idx == 27) {
-		return alCons("content-language", "")
-	} else if (idx == 28) {
-		return alCons("content-length", "")
-	} else if (idx == 29) {
-		return alCons("content-location", "")
-	} else if (idx == 30) {
-		return alCons("content-range", "")
-	} else if (idx == 31) {
-		return alCons("content-type", "")
-	} else if (idx == 32) {
-		return alCons("cookie", "")
-	} else if (idx == 33) {
-		return alCons("date", "")
-	} else if (idx == 34) {
-		return alCons("etag", "")
-	} else if (idx == 35) {
-		return alCons("expect", "")
-	} else if (idx == 36) {
-		return alCons("expires", "")
-	} else if (idx == 37) {
-		return alCons("from", "")
-	} else if (idx == 38) {
-		return alCons("host", "")
-	} else if (idx == 39) {
-		return alCons("if-match", "")
-	} else if (idx == 40) {
-		return alCons("if-modified-since", "")
-	} else if (idx == 41) {
-		return alCons("if-none-match", "")
-	} else if (idx == 42) {
-		return alCons("if-range", "")
-	} else if (idx == 43) {
-		return alCons("if-unmodified-since", "")
-	} else if (idx == 44) {
-		return alCons("last-modified", "")
-	} else if (idx == 45) {
-		return alCons("link", "")
-	} else if (idx == 46) {
-		return alCons("location", "")
-	} else if (idx == 47) {
-		return alCons("max-forwards", "")
-	} else if (idx == 48) {
-		return alCons("proxy-authenticate", "")
-	} else if (idx == 49) {
-		return alCons("proxy-authorization", "")
-	} else if (idx == 50) {
-		return alCons("range", "")
-	} else if (idx == 51) {
-		return alCons("referer", "")
-	} else if (idx == 52) {
-		return alCons("refresh", "")
-	} else if (idx == 53) {
-		return alCons("retry-after", "")
-	} else if (idx == 54) {
-		return alCons("server", "")
-	} else if (idx == 55) {
-		return alCons("set-cookie", "")
-	} else if (idx == 56) {
-		return alCons("strict-transport-security", "")
-	} else if (idx == 57) {
-		return alCons("transfer-encoding", "")
-	} else if (idx == 58) {
-		return alCons("user-agent", "")
-	} else if (idx == 59) {
-		return alCons("vary", "")
-	} else if (idx == 60) {
-		return alCons("via", "")
-	} else if (idx == 61) {
-		return alCons("www-authenticate", "")
+func hpackStaticEntries() []struct{ Head string; Tail string } {
+	return []any{
+		""(""),
+		":authority"(""),
+		":method"("GET"),
+		":method"("POST"),
+		":path"("/"),
+		":path"("/index.html"),
+		":scheme"("http"),
+		":scheme"("https"),
+		":status"("200"),
+		":status"("204"),
+		":status"("206"),
+		":status"("304"),
+		":status"("400"),
+		":status"("404"),
+		":status"("500"),
+		"accept-charset"(""),
+		"accept-encoding"("gzip, deflate"),
+		"accept-language"(""),
+		"accept-ranges"(""),
+		"accept"(""),
+		"access-control-allow-origin"(""),
+		"age"(""),
+		"allow"(""),
+		"authorization"(""),
+		"cache-control"(""),
+		"content-disposition"(""),
+		"content-encoding"(""),
+		"content-language"(""),
+		"content-length"(""),
+		"content-location"(""),
+		"content-range"(""),
+		"content-type"(""),
+		"cookie"(""),
+		"date"(""),
+		"etag"(""),
+		"expect"(""),
+		"expires"(""),
+		"from"(""),
+		"host"(""),
+		"if-match"(""),
+		"if-modified-since"(""),
+		"if-none-match"(""),
+		"if-range"(""),
+		"if-unmodified-since"(""),
+		"last-modified"(""),
+		"link"(""),
+		"location"(""),
+		"max-forwards"(""),
+		"proxy-authenticate"(""),
+		"proxy-authorization"(""),
+		"range"(""),
+		"referer"(""),
+		"refresh"(""),
+		"retry-after"(""),
+		"server"(""),
+		"set-cookie"(""),
+		"strict-transport-security"(""),
+		"transfer-encoding"(""),
+		"user-agent"(""),
+		"vary"(""),
+		"via"(""),
+		"www-authenticate"(""),
+	}
+}
+
+// Build the name-to-first-index lookup once when creating a context, from the wire table.
+// local
+func hpackIndexNames(idx int64, names map[string]int64) map[string]int64 {
+	if (idx == 0) {
+		return names
 	} else {
-		return nil
+		return hpackIndexNames(alWrap((idx - 1)), alPut(names, alHead(alAt(hpackStaticEntries(), idx)), idx))
 	}
 }
 
@@ -2195,7 +2134,15 @@ func hpackEntrySize(name string, val string) int64 {
 
 // Construct a fresh HPACK context with the given initial and protocol max dynamic table size.
 func acrH2HpackNew(maxTableSize int64) HpackCtx {
-	return makeHpackctx(nil, 0, maxTableSize, maxTableSize, buildHuffTable(), -1)
+	return makeHpackctx(
+		nil,
+		0,
+		maxTableSize,
+		maxTableSize,
+		buildHuffTable(),
+		-1,
+		hpackIndexNames(61, map[any]any{}),
+	)
 }
 
 // Drop the oldest (last) entry from a non-empty dynamic table entry list.
@@ -2232,6 +2179,7 @@ func acrH2HpackSetMaxSize(ctx HpackCtx, newMax int64) HpackCtx {
 		hpackctxProtoMaxSize(ctx),
 		hpackctxHuff(ctx),
 		hpackctxPendingUpd(ctx),
+		hpackctxStaticNames(ctx),
 	)
 }
 
@@ -2242,7 +2190,15 @@ func acrH2HpackSetProtoMax(ctx HpackCtx, protoMax int64) HpackCtx {
 	effMax := fxMin(oldMax, protoMax)
 	ev := hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), effMax)
 	pend := func() any { if (effMax == oldMax) { return hpackctxPendingUpd(ctx) }; return effMax }()
-	return makeHpackctx(alHead(ev), alTail(ev), effMax, protoMax, hpackctxHuff(ctx), pend)
+	return makeHpackctx(
+		alHead(ev),
+		alTail(ev),
+		effMax,
+		protoMax,
+		hpackctxHuff(ctx),
+		pend,
+		hpackctxStaticNames(ctx),
+	)
 }
 
 // Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4.
@@ -2253,7 +2209,7 @@ func hpackInsert(ctx HpackCtx, name string, val string) HpackCtx {
 	pmsz := hpackctxProtoMaxSize(ctx)
 	ht := hpackctxHuff(ctx)
 	if (esz > msz) {
-		return makeHpackctx(nil, 0, msz, pmsz, ht, hpackctxPendingUpd(ctx))
+		return makeHpackctx(nil, 0, msz, pmsz, ht, hpackctxPendingUpd(ctx), hpackctxStaticNames(ctx))
 	} else {
 		ev := hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), alWrap((msz - esz)))
 		return makeHpackctx(
@@ -2263,6 +2219,7 @@ func hpackInsert(ctx HpackCtx, name string, val string) HpackCtx {
 			pmsz,
 			ht,
 			hpackctxPendingUpd(ctx),
+			hpackctxStaticNames(ctx),
 		)
 	}
 }
@@ -2285,32 +2242,25 @@ func hpackTableGet(ctx HpackCtx, idx int64) *struct{ Head string; Tail string } 
 	if (idx <= 0) {
 		return nil
 	} else if (idx <= 61) {
-		return hpackStaticGet(idx)
+		return alAt(hpackStaticEntries(), idx)
 	} else {
 		return listNthEntry(hpackctxEntries(ctx), alWrap((idx - 62)))
 	}
 }
 
-// Search static table 1..61 for exact (name, val) match or first name-only match.
+// Check only the selected name's contiguous entries (at most seven, for :status).
 // local
-func hpackFindStatic(name string, val string, idx int64, nameIdx int64) struct{ Head int64; Tail bool } {
+func hpackStaticExact(name string, val string, idx int64) int64 {
 	if (idx > 61) {
-		return alCons(nameIdx, nil)
+		return 0
 	} else {
-		e := hpackStaticGet(idx)
-		if ((!(e == nil)) && alEqual(alHead(e), name)) {
-			if alEqual(alTail(e), val) {
-				return alCons(idx, true)
-			} else {
-				return hpackFindStatic(
-					name,
-					val,
-					alWrap((idx + 1)),
-					func() any { if (nameIdx == 0) { return idx }; return nameIdx }(),
-				)
-			}
+		entry := alAt(hpackStaticEntries(), idx)
+		if (!(alEqual(alHead(entry), name))) {
+			return 0
+		} else if alEqual(alTail(entry), val) {
+			return idx
 		} else {
-			return hpackFindStatic(name, val, alWrap((idx + 1)), nameIdx)
+			return hpackStaticExact(name, val, alWrap((idx + 1)))
 		}
 	}
 }
@@ -2343,27 +2293,23 @@ func hpackFindDynamic(xs []struct{ Head string; Tail string }, name string, val 
 // Search static then dynamic table for (name . val), returning (cons index exact-match-p).
 // local
 func hpackFind(ctx HpackCtx, name string, val string) struct{ Head int64; Tail bool } {
-	st := hpackFindStatic(name, val, 1, 0)
-	if alTruthy(alTail(st)) {
-		return st
+	first := alMapGetOr(hpackctxStaticNames(ctx), name, 0)
+	exact := func() any { if (first == 0) { return 0 }; return hpackStaticExact(name, val, first) }()
+	if (exact > 0) {
+		return alCons(exact, true)
 	} else {
-		dy := hpackFindDynamic(hpackctxEntries(ctx), name, val, 62, alHead(st))
-		return dy
+		return hpackFindDynamic(hpackctxEntries(ctx), name, val, 62, first)
 	}
 }
 
-// Encode an HPACK string literal (raw or Huffman-coded when use-huffman is true and shorter).
+// Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
 // local
-func hpackEncodeStr(ht H2HuffTable, s string, useHuffman bool) string {
-	if (!alTruthy(useHuffman)) {
-		return alCat(acrH2HpackIntEncode(alLen(s), 0, 7), s)
+func hpackEncodeStr(ht H2HuffTable, s string, useHuffman bool, acc []string) []string {
+	hs := func() any { if alTruthy(useHuffman) { return huffEncodeWithTable(ht, s) }; return s }()
+	if (alLen(hs) < alLen(s)) {
+		return alCons(hs, alCons(acrH2HpackIntEncode(alLen(hs), 128, 7), acc))
 	} else {
-		hs := huffEncodeWithTable(ht, s)
-		if (alLen(hs) < alLen(s)) {
-			return alCat(acrH2HpackIntEncode(alLen(hs), 128, 7), hs)
-		} else {
-			return alCat(acrH2HpackIntEncode(alLen(s), 0, 7), s)
-		}
+		return alCons(s, alCons(acrH2HpackIntEncode(alLen(s), 0, 7), acc))
 	}
 }
 
@@ -2384,13 +2330,14 @@ func hpackEncodeLoop(ctx HpackCtx, hdrs []struct{ Head string; Tail string }, us
 			wire := acrH2HpackIntEncode(idx, 128, 7)
 			return hpackEncodeLoop(ctx, alTail(hdrs), useHuffman, alCons(wire, acc))
 		} else if (idx > 0) {
-			wire := alCat(acrH2HpackIntEncode(idx, 64, 6), hpackEncodeStr(ht, val, useHuffman))
+			chunks := hpackEncodeStr(ht, val, useHuffman, alCons(acrH2HpackIntEncode(idx, 64, 6), acc))
 			ctx1 := hpackInsert(ctx, name, val)
-			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, alCons(wire, acc))
+			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, chunks)
 		} else {
-			wire := alCat(bytesByte(64), hpackEncodeStr(ht, name, useHuffman), hpackEncodeStr(ht, val, useHuffman))
+			nameChunks := hpackEncodeStr(ht, name, useHuffman, alCons(bytesByte(64), acc))
+			chunks := hpackEncodeStr(ht, val, useHuffman, nameChunks)
 			ctx1 := hpackInsert(ctx, name, val)
-			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, alCons(wire, acc))
+			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, chunks)
 		}
 	}
 }
@@ -2408,6 +2355,7 @@ func acrH2HpackEncode(ctx HpackCtx, headers []struct{ Head string; Tail string }
 			hpackctxProtoMaxSize(ctx),
 			hpackctxHuff(ctx),
 			-1,
+			hpackctxStaticNames(ctx),
 		)
 		return hpackEncodeLoop(ctx1, headers, useHuffman, []any{acrH2HpackIntEncode(pend, 32, 5)})
 	}
@@ -2884,21 +2832,44 @@ func transportWriteAll(tr H2Transport, data string, timeoutMs int64) bool {
 	}
 }
 
-// Read exact byte count need from tr starting with buffered bytes buf.
+// Gather short transport reads without recopying the accumulated prefix on every read.
+// local
+// !caps: (!io !actors)
+func transportReadMore(tr H2Transport, rem int64, timeoutMs int64, chunks []string) H2ExactRes {
+	chunk := transportRead(tr, fxMax(4096, rem), timeoutMs)
+	if (chunk == nil) {
+		return H2ExactEof{}
+	} else {
+		n := alLen(chunk)
+		if (n == 0) {
+			return H2ExactEof{}
+		} else if (n < rem) {
+			return transportReadMore(tr, alWrap((rem - n)), timeoutMs, alCons(chunk, chunks))
+		} else {
+			last := func() any { if (n == rem) { return chunk }; return alSub(chunk, 0, rem) }()
+			return H2ExactOk{Data: func() any { if (chunks == nil) { return last }; return bytesConcat(reverse(alCons(last, chunks))) }(), Rest: func() any { if (n == rem) { return "" }; return alSub(chunk, rem, n) }()}
+		}
+	}
+}
+
+// Read exactly need bytes, keeping any overread separate from the concatenated payload.
 // local
 // !caps: (!io !actors)
 func transportReadExact(tr H2Transport, buf string, need int64, timeoutMs int64) H2ExactRes {
 	blen := alLen(buf)
-	if (blen >= need) {
-		return H2ExactOk{Data: alSub(buf, 0, need), Rest: func() any { if (blen == need) { return "" }; return alSub(buf, need, blen) }()}
+	if (need == 0) {
+		return H2ExactOk{Data: "", Rest: buf}
+	} else if (blen == need) {
+		return H2ExactOk{Data: buf, Rest: ""}
+	} else if (blen > need) {
+		return H2ExactOk{Data: alSub(buf, 0, need), Rest: alSub(buf, need, blen)}
 	} else {
-		ask := fxMax(4096, alWrap((need - blen)))
-		chunk := transportRead(tr, ask, timeoutMs)
-		if ((chunk == nil) || (alLen(chunk) == 0)) {
-			return H2ExactEof{}
-		} else {
-			return transportReadExact(tr, alCat(buf, chunk), need, timeoutMs)
-		}
+		return transportReadMore(
+			tr,
+			alWrap((need - blen)),
+			timeoutMs,
+			func() any { if (blen == 0) { return nil }; return []any{buf} }(),
+		)
 	}
 }
 

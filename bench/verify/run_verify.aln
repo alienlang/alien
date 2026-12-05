@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/run_verify.aln -- Pure Alien Workload 5 Formal Verifiability & Security Proof Harness
 ;;; Runs the Workload 5 verification benchmark without a Python dependency.
-;;; Supports --summary-selftest, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
+;;; Supports --summary-selftest, --audit-lean-file, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
 
 (import macros)
 (import exp.sh :as sh)
@@ -603,12 +603,12 @@
           (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
                  (cl (string-find str "»" (fx+ i 2))))
             (if (and (fx>= cl 0) (fx= (rv-count-lf str i cl 0) 0))
-              (let ((acc2 (cons " " (cons (sub str (fx+ i 2) cl) (cons " " acc1)))))
+              (let ((acc2 (cons "_" (cons (sub str (fx+ i 2) cl) (cons "_" acc1)))))
                 (rv-strip-lean-loop str (fx+ cl 2) n (fx+ cl 2) 0 nil nil istk acc2))
-              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons " " acc1)))))
+              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons "_" acc1)))))
          ((and (fx= c 194) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 187))
           (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons " " acc1))))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons "_" acc1))))
          ((fx= c 39)
           (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
             (if (not prev-ident)
@@ -624,7 +624,9 @@
               (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
                 (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk (cons " " acc1)))
               (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((and (fx= c 114) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 35))
+         ((and (fx= c 114)
+               (fx< (fx+ i 1) n)
+               (or (fx= (byte str (fx+ i 1)) 35) (fx= (byte str (fx+ i 1)) 34)))
           (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
             (if (not prev-ident)
               (let ((j (rv-scan-hashes str (fx+ i 1) n)))
@@ -651,6 +653,15 @@
   (rv-strip-lean-loop txt 0 (len txt) 0 0 nil nil nil nil))
 
 ;; Test whether word tok is one of the forbidden Lean 4 escape-hatch tokens.
+;; `native` covers every compiler-evaluation spelling at once: the Lean 4 tactic configuration `decide +native`
+;; (whose `+native` form is matched separately below), the long form `decide (config := { native := true })`,
+;; and `native_decide`; `config` and `DecideConfig` close the positional spelling
+;; `decide (config := ⟨false, true, true, false⟩)`, which names no field at all; `bv_decide` runs an external
+;; SAT solver; `ofReduceBool` / `ofReduceNat` / `reduceBool` / `reduceNat` / `trustCompiler` name the kernel
+;; escape hatches those tactics introduce. `elab`, `elab_rules`, `macro_rules`, `syntax`, `run_cmd`, `run_meta`,
+;; `initialize` and `builtin_initialize` are metaprogramming commands: they can add axioms or define a command
+;; that forges a `#print axioms` report, so a proof file may not use them (a `macro ... : tactic` is still
+;; allowed, and is checked separately).
 (def rv-forbidden-word-p (tok)
   (or (equal tok "sorry")
       (equal tok "admit")
@@ -659,12 +670,30 @@
       (equal tok "opaque")
       (equal tok "partial")
       (equal tok "unsafe")
+      (equal tok "native")
       (equal tok "native_decide")
+      (equal tok "bv_decide")
+      (equal tok "config")
+      (equal tok "DecideConfig")
+      (equal tok "ofReduceBool")
+      (equal tok "ofReduceNat")
+      (equal tok "reduceBool")
+      (equal tok "reduceNat")
+      (equal tok "trustCompiler")
       (equal tok "implemented_by")
       (equal tok "extern")
-      (equal tok "csimp")))
+      (equal tok "csimp")
+      (equal tok "elab")
+      (equal tok "elab_rules")
+      (equal tok "macro_rules")
+      (equal tok "syntax")
+      (equal tok "run_cmd")
+      (equal tok "run_meta")
+      (equal tok "initialize")
+      (equal tok "builtin_initialize")))
 
-;; Collect all forbidden escape-hatch tokens (`\b(...)\b` or `#eval\b`) in stripped Lean code.
+;; Collect all forbidden escape-hatch tokens (`\b(...)\b`, `#eval\b`, or the `+native` tactic configuration) in
+;; stripped Lean code. `+native` is punctuation-prefixed, so a word scan alone would miss `decide +native`.
 (def rv-find-forbidden-loop (code i n acc)
   (if (fx>= i n)
     (reverse acc)
@@ -675,6 +704,11 @@
               (string-eq-at code i "#eval")
               (rv-word-end-p code (fx+ i 5) n))
          (rv-find-forbidden-loop code (fx+ i 5) n (cons "#eval" acc)))
+        ((and (fx= c 43)
+              (fx<= (fx+ i 7) n)
+              (string-eq-at code i "+native")
+              (rv-word-end-p code (fx+ i 7) n))
+         (rv-find-forbidden-loop code (fx+ i 7) n (cons "+native" acc)))
         ((rv-word-p c)
          (let* ((ed (rv-scan-word code (fx+ i 1) n))
                 (tok (sub code i ed)))
@@ -687,59 +721,338 @@
 (def rv-find-forbidden-tokens (stripped)
   (rv-find-forbidden-loop stripped 0 (len stripped) nil))
 
-;; Skip zero or more Lean 4 `@[...]` attribute blocks and trailing `[ \t\r\n]*` starting at index i.
-(def rv-skip-lean-attrs (code i n)
-  (if (and (fx<= (fx+ i 2) n) (string-eq-at code i "@["))
-    (let ((rb (bytes-find-byte code (fx+ i 2) 93)))
-      (if (fx< rb 0)
-        i
-        (rv-skip-lean-attrs code (rv-skip-ws code (fx+ rb 1) n) n)))
+;; ===========================================================================
+;; Lean 4 Declaration Scanner: Scopes, Fully-Qualified Theorems & `#print axioms` Audits
+;; ===========================================================================
+
+;; Test whether byte c may appear inside a Lean 4 declaration name (identifier bytes, primes, dots, `!`, `?`, UTF-8).
+(def rv-lean-name-char-p (c)
+  (or (rv-word-p c) (fx= c 39) (fx= c 46) (fx= c 33) (fx= c 63) (fx>= c 128)))
+
+;; Test whether byte c can join an ASCII keyword to a preceding identifier (`foo.theorem`, `x'theorem`).
+;; Non-ASCII bytes are deliberately excluded: Lean punctuation such as `⟨0, 0⟩` ends a term, so
+;; `⟨0, 0⟩theorem` really does start a declaration and must never read as an identifier tail.
+(def rv-ascii-ident-prev-p (c)
+  (or (rv-word-p c) (fx= c 39) (fx= c 46) (fx= c 33) (fx= c 63)))
+
+;; Advance i past one (possibly dot-qualified) Lean 4 declaration name in str[i..n).
+(def rv-scan-lean-name (str i n)
+  (if (and (fx< i n) (rv-lean-name-char-p (byte str i)))
+    (rv-scan-lean-name str (fx+ i 1) n)
     i))
 
-;; Skip zero or more Lean 4 theorem visibility modifiers (`protected`, `scoped`, `noncomputable`) followed by whitespace.
-(def rv-skip-lean-mods (code i n)
+;; Return the nearest non-whitespace byte before index i, or 0 at the start of the buffer.
+(def rv-prev-nonws-byte (code i)
   (cond
-    ((and (fx<= (fx+ i 10) n) (string-eq-at code i "protected") (rv-ws-p (byte code (fx+ i 9))))
-     (rv-skip-lean-mods code (rv-skip-ws code (fx+ i 10) n) n))
-    ((and (fx<= (fx+ i 7) n) (string-eq-at code i "scoped") (rv-ws-p (byte code (fx+ i 6))))
-     (rv-skip-lean-mods code (rv-skip-ws code (fx+ i 7) n) n))
-    ((and (fx<= (fx+ i 14) n) (string-eq-at code i "noncomputable") (rv-ws-p (byte code (fx+ i 13))))
-     (rv-skip-lean-mods code (rv-skip-ws code (fx+ i 14) n) n))
-    (t i)))
+    ((fx<= i 0) 0)
+    ((rv-ws-p (byte code (fx- i 1))) (rv-prev-nonws-byte code (fx- i 1)))
+    (t (byte code (fx- i 1)))))
 
-;; Scan a Lean theorem identifier until whitespace, '(', ':', or '{'.
-(def rv-scan-thm-name (code i n)
-  (if (fx>= i n)
-    n
-    (let ((c (byte code i)))
-      (if (or (rv-ws-p c) (fx= c 40) (fx= c 58) (fx= c 123))
-        i
-        (rv-scan-thm-name code (fx+ i 1) n)))))
+;; Test whether tok is a Lean 4 command keyword, so it can never be a scope name or a declaration name.
+(def rv-lean-kw-p (tok)
+  (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
+      (equal tok "example") (equal tok "structure") (equal tok "inductive") (equal tok "class")
+      (equal tok "namespace") (equal tok "section") (equal tok "end") (equal tok "mutual")
+      (equal tok "private") (equal tok "protected") (equal tok "scoped") (equal tok "noncomputable")
+      (equal tok "open") (equal tok "import") (equal tok "set_option") (equal tok "macro")
+      (equal tok "macro_rules") (equal tok "syntax") (equal tok "notation") (equal tok "attribute")
+      (equal tok "variable") (equal tok "universe") (equal tok "deriving") (equal tok "where")
+      (equal tok "local") (equal tok "elab") (equal tok "export") (equal tok "axiom")
+      (equal tok "opaque") (equal tok "partial") (equal tok "unsafe") (equal tok "nonrec")))
 
-;; Extract all public theorem names from stripped Lean 4 code (including multi-line modifiers and `theorem\n  name`).
-(def rv-list-public-theorems-loop (code i n acc)
-  (if (fx>= i n)
+;; Test whether tok is a declaration modifier that keeps a pending `private` marker attached to the next declaration.
+(def rv-decl-modifier-p (tok)
+  (or (equal tok "protected") (equal tok "scoped") (equal tok "noncomputable")
+      (equal tok "local") (equal tok "nonrec") (equal tok "partial") (equal tok "unsafe")))
+
+;; Collect the namespace names currently open on the scope stack, outermost first.
+(def rv-ns-components-loop (stack acc)
+  (if (null stack)
+    acc
+    (let ((e (car stack)))
+      (rv-ns-components-loop (cdr stack) (if (eq (at e 0) 'ns) (cons (at e 1) acc) acc)))))
+
+;; Fully qualify declaration name nm declared inside the open namespace components comps (`_root_.` escapes to the root).
+(def rv-qualify-name (comps nm)
+  (cond
+    ((s/starts-with nm "_root_.") (sub nm 7 (len nm)))
+    ((null comps) nm)
+    (t (cat (string-join comps ".") "." nm))))
+
+;; Build the open namespace prefixes (longest first) from outermost-first components.
+(def rv-ns-prefixes-loop (comps pre acc)
+  (if (null comps)
+    acc
+    (let ((pre2 (if (fx= (len pre) 0) (car comps) (cat pre "." (car comps)))))
+      (rv-ns-prefixes-loop (cdr comps) pre2 (cons pre2 acc)))))
+
+;; Prefix every open namespace path onto nm, preserving the longest-first order.
+(def rv-join-prefixes (prefixes nm acc)
+  (if (null prefixes)
     (reverse acc)
-    (let* ((p0 (rv-skip-htab code i n))
-           (p1 (rv-skip-lean-attrs code p0 n))
-           (p2 (rv-skip-lean-mods code p1 n)))
-      (if (and (fx<= (fx+ p2 8) n)
-               (string-eq-at code p2 "theorem")
-               (rv-ws-p (byte code (fx+ p2 7))))
-        (let* ((ns (rv-skip-ws code (fx+ p2 8) n))
-               (ne (rv-scan-thm-name code ns n)))
-          (if (fx> ne ns)
-            (let* ((nl (bytes-find-byte code ne 10))
-                   (nxt (if (fx< nl 0) n (fx+ nl 1))))
-              (rv-list-public-theorems-loop code nxt n (cons (sub code ns ne) acc)))
-            (let ((nl (bytes-find-byte code p2 10)))
-              (if (fx< nl 0) (reverse acc) (rv-list-public-theorems-loop code (fx+ nl 1) n acc)))))
-        (let ((nl (bytes-find-byte code i 10)))
-          (if (fx< nl 0) (reverse acc) (rv-list-public-theorems-loop code (fx+ nl 1) n acc)))))))
+    (rv-join-prefixes (cdr prefixes) nm (cons (cat (car prefixes) "." nm) acc))))
 
-;; Return the ordered list of all public theorem names declared in stripped Lean 4 source.
+;; Candidate fully-qualified resolutions of relative Lean name nm under comps, longest namespace prefix first.
+;; Lean resolves a `#print axioms` argument the same way, innermost namespace outward, so this is a prefix rule,
+;; never a suffix wildcard: `Decoy.hidden` can never stand in for `AlienProofs.hidden`.
+(def rv-name-candidates (comps nm)
+  (if (s/starts-with nm "_root_.")
+    (list (sub nm 7 (len nm)))
+    (append (rv-join-prefixes (rv-ns-prefixes-loop comps "" nil) nm nil) (list nm))))
+
+;; Split a dotted Lean scope name into its components, so `namespace A.B` opens two scopes exactly as Lean does
+;; (`end B` then closes only the inner one).
+(def rv-split-dots-loop (nm i start acc)
+  (let ((n (len nm)))
+    (cond
+      ((fx>= i n) (reverse (if (fx> i start) (cons (sub nm start i) acc) acc)))
+      ((fx= (byte nm i) 46)
+       (rv-split-dots-loop nm (fx+ i 1) (fx+ i 1) (if (fx> i start) (cons (sub nm start i) acc) acc)))
+      (t (rv-split-dots-loop nm (fx+ i 1) start acc)))))
+
+;; Return the dot-separated components of a scope name (never empty for a non-empty name).
+(def rv-split-dots (nm)
+  (let ((parts (rv-split-dots-loop nm 0 0 nil)))
+    (if (null parts) (list nm) parts)))
+
+;; Push one scope entry per component of a dotted scope name, innermost last.
+(def rv-push-scopes (kind parts st)
+  (if (null parts)
+    st
+    (rv-push-scopes kind (cdr parts) (cons (vec kind (car parts)) st))))
+
+;; Close the named Lean scopes that `end <name>` terminates, returning ('ok . rest-stack) or ('err . msg).
+(def rv-scope-close-named (st name acc)
+  (cond
+    ((null st)
+     (cons 'err (cat "'end " name "' does not match any open namespace or section")))
+    ((eq (at (car st) 0) 'anon)
+     (cons 'err (cat "'end " name "' cannot close an unnamed section or mutual block")))
+    (t
+     (let* ((acc2 (cons (at (car st) 1) acc))
+            (joined (string-join acc2 ".")))
+       (if (equal joined name)
+         (cons 'ok (cdr st))
+         (rv-scope-close-named (cdr st) name acc2))))))
+
+;; Push the namespace opened by `namespace <name>` onto the scope stack, one entry per dotted component.
+(def rv-scan-namespace (code i n st priv pub prv aud dcl)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-scan-lean-name code p n))
+         (nm (if (fx> ed p) (sub code p ed) "")))
+    (if (or (fx<= ed p) (rv-lean-kw-p nm))
+      (cons 'err "'namespace' without a name")
+      (rv-scan-decls-loop code ed n (rv-push-scopes 'ns (rv-split-dots nm) st) nil pub prv aud dcl))))
+
+;; Push the scope opened by `section` or `section <name>` (an unnamed section is closed by a bare `end`).
+(def rv-scan-section (code i n st priv pub prv aud dcl)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-scan-lean-name code p n))
+         (nm (if (fx> ed p) (sub code p ed) "")))
+    (if (and (fx> ed p) (not (rv-lean-kw-p nm)))
+      (rv-scan-decls-loop code ed n (rv-push-scopes 'sec (rv-split-dots nm) st) nil pub prv aud dcl)
+      (rv-scan-decls-loop code i n (cons (vec 'anon "") st) nil pub prv aud dcl))))
+
+;; Close the scope an `end` command terminates, failing closed on an unbalanced or mismatched scope.
+(def rv-scan-end (code i n st priv pub prv aud dcl)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-scan-lean-name code p n))
+         (nm (if (fx> ed p) (sub code p ed) "")))
+    (if (or (fx<= ed p) (rv-lean-kw-p nm))
+      (cond
+        ((null st) (cons 'err "'end' without an open namespace, section or mutual block"))
+        ((not (eq (at (car st) 0) 'anon))
+         (cons 'err (cat "'end' without a name cannot close named scope '" (at (car st) 1) "'")))
+        (t (rv-scan-decls-loop code i n (cdr st) nil pub prv aud dcl)))
+      (let ((cl (rv-scope-close-named st nm nil)))
+        (if (not (eq (car cl) 'ok))
+          cl
+          (rv-scan-decls-loop code ed n (cdr cl) nil pub prv aud dcl))))))
+
+;; Record one theorem under its exact fully-qualified name, keeping private theorems out of the audited set but
+;; still resolvable by a later `#print axioms`.
+(def rv-scan-theorem (code i n st priv pub prv aud dcl)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-scan-lean-name code p n))
+         (nm (if (fx> ed p) (sub code p ed) "")))
+    (cond
+      ((fx<= ed p) (cons 'err "'theorem' without a name"))
+      ((rv-lean-kw-p nm) (cons 'err (cat "'theorem' followed by reserved word '" nm "'")))
+      (t
+       (let ((full (rv-qualify-name (rv-ns-components-loop st nil) nm)))
+         (rv-scan-decls-loop code ed n st nil
+           (if priv pub (cons full pub))
+           (if priv (cons full prv) prv)
+           aud
+           (put dcl full t)))))))
+
+;; Reject `import Lean`, which is what turns a proof file into a metaprogram able to forge axiom reports.
+(def rv-scan-import (code i n st priv pub prv aud dcl)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-scan-lean-name code p n))
+         (nm (if (fx> ed p) (sub code p ed) "")))
+    (if (or (equal nm "Lean") (s/starts-with nm "Lean."))
+      (cons 'err (cat "forbidden 'import " nm "': a proof file may not import the Lean metaprogramming API"))
+      (rv-scan-decls-loop code (if (fx> ed p) ed p) n st nil pub prv aud dcl))))
+
+;; Accept only `macro <syntax> : tactic => ...`. A `macro ... : command => ...` can define a command that
+;; prints whatever it likes, including a forged `#print axioms` report, so every other macro category is rejected.
+(def rv-scan-macro (code i n st priv pub prv aud dcl)
+  (let ((arrow (string-find code "=>" i)))
+    (if (fx< arrow 0)
+      (cons 'err "'macro' without a '=>' body")
+      (let* ((head (sub code i arrow))
+             (colon (s/last-index-of head ":")))
+        (if (fx< colon 0)
+          (cons 'err "'macro' without a syntax category (only ': tactic' macros are allowed)")
+          (let ((cat-name (s/trim (sub head (fx+ colon 1) (len head)))))
+            (if (not (equal cat-name "tactic"))
+              (cons 'err (cat "forbidden 'macro ... : " cat-name
+                              " =>' command (only ': tactic' macros are allowed in a proof file)"))
+              (rv-scan-decls-loop code (fx+ arrow 2) n st nil pub prv aud dcl))))))))
+
+;; Accept `#[...]` array literals, BitVec literals such as `0#64`, and syntax-quotation forms, then accept
+;; `#print axioms <thm>` and reject every other `#` command. `#eval`, `#check` and `#print "<text>"` can each
+;; print a line that looks exactly like an axiom report, so only the genuine audit command may appear.
+;; A `#` command is recognized by its ASCII letter, never by a preceding non-ASCII byte, so `⟨0, 0⟩#print`
+;; cannot hide a command behind Lean punctuation.
+(def rv-scan-hash-cmd (code i n st priv pub prv aud dcl)
+  (let ((nxt (if (fx< (fx+ i 1) n) (byte code (fx+ i 1)) 0))
+        (prv-b (if (fx> i 0) (byte code (fx- i 1)) 0)))
+    (cond
+      ((fx= nxt 91) (rv-scan-decls-loop code (fx+ i 2) n st nil pub prv aud dcl))
+      ((and (rv-digit-p nxt) (rv-word-p prv-b))
+       (rv-scan-decls-loop code (fx+ i 1) n st nil pub prv aud dcl))
+      ((not (and (fx>= nxt 97) (fx<= nxt 122)))
+       (rv-scan-decls-loop code (fx+ i 1) n st nil pub prv aud dcl))
+      (t
+       (let* ((ed (rv-scan-word code (fx+ i 1) n))
+              (tok (sub code (fx+ i 1) ed)))
+         (if (not (equal tok "print"))
+           (cons 'err (cat "forbidden Lean command '#" tok "': only '#print axioms <thm>' may appear in a proof file"))
+           (let* ((p1 (rv-skip-ws code ed n))
+                  (ed2 (rv-scan-word code p1 n))
+                  (kw (sub code p1 ed2)))
+             (if (not (equal kw "axioms"))
+               (cons 'err (cat "forbidden Lean command '#print " kw
+                               "': only '#print axioms <thm>' may appear in a proof file"))
+               (let* ((p2 (rv-skip-ws code ed2 n))
+                      (ed3 (rv-scan-lean-name code p2 n)))
+                 (if (fx<= ed3 p2)
+                   (cons 'err "'#print axioms' without a declaration name")
+                   (let* ((raw (sub code p2 ed3))
+                          (cands (rv-name-candidates (rv-ns-components-loop st nil) raw))
+                          (hit (rv-resolve-audit-name cands dcl))
+                          (nm (if (fx= (len hit) 0) (car cands) hit)))
+                     (rv-scan-decls-loop code ed3 n st nil pub prv (cons nm aud) dcl))))))))))))
+
+;; Dispatch one word token of the Lean command stream, threading the pending `private` modifier.
+(def rv-scan-decls-word (code i ed n st priv pub prv aud dcl)
+  (let ((tok (sub code i ed)))
+    (cond
+      ((equal tok "namespace") (rv-scan-namespace code ed n st priv pub prv aud dcl))
+      ((equal tok "section") (rv-scan-section code ed n st priv pub prv aud dcl))
+      ((equal tok "mutual") (rv-scan-decls-loop code ed n (cons (vec 'anon "") st) nil pub prv aud dcl))
+      ((equal tok "end")
+       (if (fx= (rv-prev-nonws-byte code i) 124)
+         (rv-scan-decls-loop code ed n st nil pub prv aud dcl)
+         (rv-scan-end code ed n st priv pub prv aud dcl)))
+      ((equal tok "theorem") (rv-scan-theorem code ed n st priv pub prv aud dcl))
+      ((equal tok "import") (rv-scan-import code ed n st priv pub prv aud dcl))
+      ((equal tok "macro") (rv-scan-macro code ed n st priv pub prv aud dcl))
+      ((equal tok "private") (rv-scan-decls-loop code ed n st t pub prv aud dcl))
+      ((rv-decl-modifier-p tok) (rv-scan-decls-loop code ed n st priv pub prv aud dcl))
+      (t (rv-scan-decls-loop code ed n st nil pub prv aud dcl)))))
+
+;; Token-stream scanner over stripped Lean 4 code tracking `namespace` / `section` / `mutual` scopes, so every
+;; theorem is recorded under its exact fully-qualified path no matter how the file lays its commands out
+;; (several commands may share one line, which a line-oriented scan would miss entirely). A pending `private`
+;; survives only whitespace and `@[...]` attributes, so `private ⟨0⟩ theorem t` cannot hide a public theorem.
+(def rv-scan-decls-loop (code i n st priv pub prv aud dcl)
+  (if (fx>= i n)
+    (if (null st)
+      (cons 'ok (vec (reverse pub) (reverse prv) (reverse aud)))
+      (cons 'err (cat "unterminated Lean scope '" (at (car st) 1) "' at end of file")))
+    (let ((c (byte code i)))
+      (cond
+        ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 91))
+         (let ((rb (bytes-find-byte code (fx+ i 2) 93)))
+           (if (fx< rb 0)
+             (cons 'err "unterminated '@[' attribute block")
+             (rv-scan-decls-loop code (fx+ rb 1) n st priv pub prv aud dcl))))
+        ((fx= c 35) (rv-scan-hash-cmd code i n st priv pub prv aud dcl))
+        ((rv-word-p c)
+         (let ((ed (rv-scan-word code (fx+ i 1) n)))
+           (if (and (fx> i 0) (rv-ascii-ident-prev-p (byte code (fx- i 1))))
+             (rv-scan-decls-loop code ed n st nil pub prv aud dcl)
+             (rv-scan-decls-word code i ed n st priv pub prv aud dcl))))
+        ((rv-ws-p c) (rv-scan-decls-loop code (fx+ i 1) n st priv pub prv aud dcl))
+        (t (rv-scan-decls-loop code (fx+ i 1) n st nil pub prv aud dcl))))))
+
+;; Scan stripped Lean 4 source into ('ok . #(public-theorems private-theorems audited-names)) or ('err . msg).
+;; Audited names are resolved in source order against the declarations seen so far, exactly as Lean resolves them.
+(def rv-scan-lean-decls (stripped)
+  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil (map)))
+
+;; Return the ordered list of fully-qualified public theorem names declared in stripped Lean 4 source, or nil on error.
 (def rv-list-public-theorems (stripped)
-  (rv-list-public-theorems-loop stripped 0 (len stripped) nil))
+  (let ((sc (rv-scan-lean-decls stripped)))
+    (if (eq (car sc) 'ok) (at (cdr sc) 0) nil)))
+
+;; Build a membership set from a list of names.
+(def rv-name-set (names acc)
+  (if (null names)
+    acc
+    (rv-name-set (cdr names) (put acc (car names) t))))
+
+;; Return the first repeated name in a list, or nil when every name is distinct.
+(def rv-first-dup (names seen)
+  (cond
+    ((null names) nil)
+    ((has seen (car names)) (car names))
+    (t (rv-first-dup (cdr names) (put seen (car names) t)))))
+
+;; Pick the first candidate resolution that names a declaration of this file, or "" when none does.
+(def rv-resolve-audit-name (cands declared)
+  (cond
+    ((null cands) "")
+    ((has declared (car cands)) (car cands))
+    (t (rv-resolve-audit-name (cdr cands) declared))))
+
+;; Collect expected theorems that have no exact axiom report or audit command.
+(def rv-find-missing-theorems (expected covered acc)
+  (if (null expected)
+    (reverse acc)
+    (let ((thm (car expected)))
+      (rv-find-missing-theorems (cdr expected) covered
+        (if (has covered thm) acc (cons thm acc))))))
+
+;; Require one distinct `#print axioms` command per audited theorem (and, with require-full, for every public
+;; theorem), returning ('ok . audited-names) or ('err . msg). Padding a file with decoy declarations can no
+;; longer satisfy another namespace's theorem: names are matched whole, never by suffix.
+(def rv-check-audit-coverage (scan label require-full)
+  (let* ((pub (at scan 0))
+         (resolved (at scan 2))
+         (dup (rv-first-dup resolved (map)))
+         (missing (if require-full
+                    (rv-find-missing-theorems pub (rv-name-set resolved (map)) nil)
+                    nil)))
+    (cond
+      ((not (null dup))
+       (cons 'err (cat label ": duplicate '#print axioms " dup
+                       "' command (every theorem must be audited exactly once)")))
+      ((not (null missing))
+       (cons 'err (cat label ": public theorem(s) without a '#print axioms' command: "
+                       (string-join missing ", "))))
+      (t (cons 'ok resolved)))))
+
+;; Scan a stripped proof file and return ('ok . audited-theorem-names) or ('err . msg); with require-full every
+;; public theorem must carry its own audit command.
+(def rv-audit-theorem-names (stripped label require-full)
+  (let ((sc (rv-scan-lean-decls stripped)))
+    (if (not (eq (car sc) 'ok))
+      (cons 'err (cat label ": " (cdr sc)))
+      (rv-check-audit-coverage (cdr sc) label require-full))))
 
 ;; ===========================================================================
 ;; Lean 4 Axiom Allowlist & Proof Completeness Verification
@@ -751,92 +1064,66 @@
       (equal a "Classical.choice")
       (equal a "Quot.sound")))
 
-;; Walk backwards from idx skipping ASCII whitespace to locate the character immediately preceding a phrase.
-(def rv-skip-ws-back (out idx)
-  (if (and (fx>= idx 0) (rv-ws-p (byte out idx)))
-    (rv-skip-ws-back out (fx- idx 1))
-    idx))
+;; Count non-overlapping occurrences of needle in hay from index i.
+(def rv-count-substr (hay needle i acc)
+  (let ((hit (string-find hay needle i)))
+    (if (fx< hit 0)
+      acc
+      (rv-count-substr hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
 
-;; Walk backwards from idx to the start of the current line (index 0 or byte immediately after '\n').
-(def rv-line-start-back (out idx)
-  (cond
-    ((fx<= idx 0) 0)
-    ((fx= (byte out (fx- idx 1)) 10) idx)
-    (t (rv-line-start-back out (fx- idx 1)))))
+;; Parse Lean `#print axioms` reports anchored at the start of a line, so nothing indented, concatenated or
+;; wrapped inside another message can pass for one. Each entry is (name . axiom-list-text), with nil axioms for
+;; `does not depend on any axioms`; the axiom list may wrap across lines, which Lean does for long lists.
+(def rv-parse-reports-loop (out i n deps noax acc)
+  (if (fx>= i n)
+    (cons 'ok (vec (reverse acc) deps noax))
+    (let* ((nl (bytes-find-byte out i 10))
+           (eol (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (if (not (and (fx< i eol) (fx= (byte out i) 39)))
+        (rv-parse-reports-loop out nxt n deps noax acc)
+        (let ((dep (string-find out "' depends on axioms: [" i))
+              (nax (string-find out "' does not depend on any axioms" i)))
+          (cond
+            ((and (fx>= dep 0) (fx< dep eol) (fx> dep (fx+ i 1)))
+             (let ((rb (bytes-find-byte out (fx+ dep 22) 93)))
+               (if (fx< rb 0)
+                 (cons 'err "malformed Lean axiom report: unterminated axiom list")
+                 (let ((nl2 (bytes-find-byte out rb 10)))
+                   (rv-parse-reports-loop out (if (fx< nl2 0) n (fx+ nl2 1)) n (fx+ deps 1) noax
+                     (cons (cons (sub out (fx+ i 1) dep) (sub out (fx+ dep 22) rb)) acc))))))
+            ((and (fx>= nax 0) (fx< nax eol) (fx> nax (fx+ i 1)) (fx= (fx+ nax 31) eol))
+             (rv-parse-reports-loop out nxt n deps (fx+ noax 1)
+               (cons (cons (sub out (fx+ i 1) nax) nil) acc)))
+            (t (rv-parse-reports-loop out nxt n deps noax acc))))))))
 
-;; Extract quoted theorem name immediately before a `depends on axioms:` / `does not depend on any axioms` phrase (supports primes like `foo'`).
-(def rv-extract-quoted-thm-before (out phrase-pos)
-  (let ((q1 (rv-skip-ws-back out (fx- phrase-pos 1))))
-    (if (not (and (fx> q1 0)
-                  (fx< q1 (fx- phrase-pos 1))
-                  (fx= (byte out q1) 39)))
-      nil
-      (let* ((bol (rv-line-start-back out q1))
-             (q0 (bytes-find-byte out bol 39)))
-        (if (and (fx>= q0 bol) (fx< (fx+ q0 1) q1))
-          (sub out (fx+ q0 1) q1)
-          nil)))))
+;; Parse every axiom report in Lean output, failing closed when any `depends on axioms` phrase in the text was
+;; not consumed as a line-anchored report.
+(def rv-parse-reports (out)
+  (let ((pr (rv-parse-reports-loop out 0 (len out) 0 0 nil)))
+    (if (not (eq (car pr) 'ok))
+      pr
+      (let* ((v (cdr pr))
+             (entries (at v 0))
+             (deps (at v 1))
+             (noax (at v 2)))
+        (if (and (fx= deps (rv-count-substr out "' depends on axioms: [" 0 0))
+                 (fx= noax (rv-count-substr out "' does not depend on any axioms" 0 0)))
+          (cons 'ok entries)
+          (cons 'err "malformed Lean axiom report: an axiom phrase appeared outside a line-anchored report"))))))
 
-;; Parse multiline `'<thm>' depends on axioms: [<axs>]` and `'<thm>' does not depend on any axioms` (supporting primed names).
-(def rv-parse-axiom-scan (out i n ax-entries no-ax-names)
-  (let* ((d-hit (string-find out "depends on axioms:" i))
-         (n-hit (string-find out "does not depend on any axioms" i))
-         (pick (cond
-                 ((and (fx< d-hit 0) (fx< n-hit 0)) -1)
-                 ((fx< d-hit 0) 2)
-                 ((fx< n-hit 0) 1)
-                 ((fx< d-hit n-hit) 1)
-                 (t 2))))
-    (cond
-      ((fx< pick 0)
-       (cons (reverse ax-entries) (reverse no-ax-names)))
-      ((fx= pick 1)
-       (let ((thm (rv-extract-quoted-thm-before out d-hit))
-             (p2 (rv-skip-ws out (fx+ d-hit 18) n)))
-         (if (and (not (null thm)) (fx< p2 n) (fx= (byte out p2) 91))
-           (let ((rb (bytes-find-byte out (fx+ p2 1) 93)))
-             (if (fx>= rb 0)
-               (rv-parse-axiom-scan out (fx+ rb 1) n
-                 (cons (cons thm (sub out (fx+ p2 1) rb)) ax-entries) no-ax-names)
-               (rv-parse-axiom-scan out (fx+ d-hit 18) n ax-entries no-ax-names)))
-           (rv-parse-axiom-scan out (fx+ d-hit 18) n ax-entries no-ax-names))))
-      (t
-       (let ((thm (rv-extract-quoted-thm-before out n-hit)))
-         (if (not (null thm))
-           (rv-parse-axiom-scan out (fx+ n-hit 29) n ax-entries (cons thm no-ax-names))
-           (rv-parse-axiom-scan out (fx+ n-hit 29) n ax-entries no-ax-names)))))))
-
-;; Insert all theorem names from ax-entries and no-ax-names into a proved-names HAMT set.
-(def rv-collect-proved-names (ax-entries no-ax-names pmap)
-  (cond
-    ((not (null ax-entries))
-     (rv-collect-proved-names (cdr ax-entries) no-ax-names (put pmap (car (car ax-entries)) t)))
-    ((not (null no-ax-names))
-     (rv-collect-proved-names nil (cdr no-ax-names) (put pmap (car no-ax-names) t)))
-    (t pmap)))
-
-;; Insert each dot-delimited suffix to preserve exact-or-qualified report coverage without pairwise scans.
-(def- rv-index-theorem-suffixes ((name str) (start i64) (index (!map str bool))) -> (!map str bool)
-  (let ((dot (string-find name "." start)))
-    (if (fx< dot 0)
-      index
-      (let ((next (fx+ dot 1)))
-        (rv-index-theorem-suffixes name next (put index (sub name next (len name)) t))))))
-
-;; Index audited names and their qualified suffixes once per proof file.
-(def- rv-index-theorem-coverage ((names (list str)) (index (!map str bool))) -> (!map str bool)
-  (if (null names)
-    index
-    (let ((name (car names)))
-      (rv-index-theorem-coverage (cdr names) (rv-index-theorem-suffixes name 0 (put index name t))))))
-
-;; Collect expected public theorems that have no exact or dot-qualified axiom report.
-(def- rv-find-missing-theorems ((expected (list str)) (covered (map str bool)) (acc (list str))) -> (list str)
-  (if (null expected)
+;; Project the reported theorem names out of parsed axiom reports.
+(def rv-report-names (entries acc)
+  (if (null entries)
     (reverse acc)
-    (let ((thm (car expected)))
-      (rv-find-missing-theorems (cdr expected) covered
-        (if (has covered thm) acc (cons thm acc))))))
+    (rv-report-names (cdr entries) (cons (car (car entries)) acc))))
+
+;; Keep only the reports that list axioms (dropping `does not depend on any axioms` entries).
+(def rv-report-ax-entries (entries acc)
+  (if (null entries)
+    (reverse acc)
+    (let ((e (car entries)))
+      (rv-report-ax-entries (cdr entries) (if (null (cdr e)) acc (cons e acc))))))
 
 ;; Check one theorem's comma-separated axiom list against ALLOWED_AXIOMS, updating axiom set and sorryAx count.
 (def rv-check-ax-list (thm axs label ax-map sax-cnt)
@@ -860,43 +1147,50 @@
         r
         (rv-check-all-ax-entries (cdr entries) label (car (cdr r)) (cdr (cdr r)))))))
 
-;; Strictly verify Lean #print axioms output (minimum reports, public theorem coverage, allowlist, zero warnings/sorry).
+;; Strictly verify Lean #print axioms output: line-anchored reports, one unique exact report per expected
+;; theorem, the 3-axiom allowlist, and zero warnings/sorry. Expected names are fully qualified, so a report for
+;; a decoy declaration can never cover a theorem of another namespace.
 ;; Returns (ok . #(sorted-axioms-list sorry-ax-cnt proved-names-map)) or (err . msg).
 (def rv-parse-and-verify-axioms (output expected-min label expected-theorems)
-  (let* ((parsed (rv-parse-axiom-scan output 0 (len output) nil nil))
-         (ax-entries (car parsed))
-         (no-ax-names (cdr parsed))
-         (proved (rv-collect-proved-names ax-entries no-ax-names (map)))
-         (total-reports (fx+ (length ax-entries) (length no-ax-names))))
-    (cond
-      ((fx< total-reports expected-min)
-       (cons 'err (cat label ": expected >= " (str expected-min) " axiom reports, got " (str total-reports))))
-      ((and (not (null expected-theorems)) (fx< total-reports (length expected-theorems)))
-       (cons 'err (cat label ": #print axioms count (" (str total-reports) ") < public theorem count ("
-                       (str (length expected-theorems)) ")!")))
-      ((and (not (null expected-theorems)) (fx< (map-len proved) (length expected-theorems)))
-       (cons 'err (cat label ": unique axiom-audited theorems (" (str (map-len proved)) ") < public theorem count ("
-                       (str (length expected-theorems)) ")!")))
-      (t
-       (let ((missing (if (null expected-theorems)
-                        nil
-                        (rv-find-missing-theorems expected-theorems (rv-index-theorem-coverage (map-keys proved) (map)) nil))))
-         (if (not (null missing))
-           (cons 'err (cat label ": public theorem(s) missing #print axioms report: " (string-join missing ", ")))
-           (let ((chk (rv-check-all-ax-entries ax-entries label (map) 0)))
-             (cond
-               ((not (eq (car chk) 'ok)) chk)
-               ((s/contains output "sorryAx")
-                (cons 'err (cat label ": sorryAx appeared in Lean output!")))
-               ((or (s/contains output "uses 'sorry'") (s/contains output "uses `sorry`"))
-                (cons 'err (cat label ": sorry warning appeared in Lean output!")))
-               ((s/contains (string-downcase output) "warning:")
-                (cons 'err (cat label ": Lean emitted warnings:\n" output)))
-               (t
-                (let* ((ax-map (car (cdr chk)))
-                       (sax-cnt (cdr (cdr chk)))
-                       (sorted-axs (s/sort-strings (map-keys ax-map))))
-                  (cons 'ok (vec sorted-axs sax-cnt proved))))))))))))
+  (let ((pr (rv-parse-reports output)))
+    (if (not (eq (car pr) 'ok))
+      (cons 'err (cat label ": " (cdr pr)))
+      (let* ((entries (cdr pr))
+             (names (rv-report-names entries nil))
+             (dup (rv-first-dup names (map)))
+             (proved (rv-name-set names (map)))
+             (ax-entries (rv-report-ax-entries entries nil))
+             (total-reports (length entries)))
+        (cond
+          ((not (null dup))
+           (cons 'err (cat label ": theorem " dup " has more than one #print axioms report"
+                           " (every audited theorem must report exactly once)")))
+          ((fx< total-reports expected-min)
+           (cons 'err (cat label ": expected >= " (str expected-min) " axiom reports, got " (str total-reports))))
+          ((and (not (null expected-theorems)) (fx< total-reports (length expected-theorems)))
+           (cons 'err (cat label ": #print axioms count (" (str total-reports) ") < audited theorem count ("
+                           (str (length expected-theorems)) ")!")))
+          (t
+           (let ((missing (if (null expected-theorems)
+                            nil
+                            (rv-find-missing-theorems expected-theorems proved nil))))
+             (if (not (null missing))
+               (cons 'err (cat label ": theorem(s) missing an exact #print axioms report: "
+                               (string-join missing ", ")))
+               (let ((chk (rv-check-all-ax-entries ax-entries label (map) 0)))
+                 (cond
+                   ((not (eq (car chk) 'ok)) chk)
+                   ((s/contains output "sorryAx")
+                    (cons 'err (cat label ": sorryAx appeared in Lean output!")))
+                   ((or (s/contains output "uses 'sorry'") (s/contains output "uses `sorry`"))
+                    (cons 'err (cat label ": sorry warning appeared in Lean output!")))
+                   ((s/contains (string-downcase output) "warning:")
+                    (cons 'err (cat label ": Lean emitted warnings:\n" output)))
+                   (t
+                    (let* ((ax-map (car (cdr chk)))
+                           (sax-cnt (cdr (cdr chk)))
+                           (sorted-axs (s/sort-strings (map-keys ax-map))))
+                      (cons 'ok (vec sorted-axs sax-cnt proved))))))))))))))
 
 ;; ===========================================================================
 ;; Live Gate Helpers: RawEncCheck, Seccomp-BPF Parity, Macro Parity, IR Verifier
@@ -1571,6 +1865,20 @@
            (ok2 (rv-st-check ok (fx= rc 2) (cat "'" label "' must exit 2 (got " (str rc) ")"))))
       (rv-st-check-cli-exit2 self-exe (cdr cases) ok2))))
 
+;; Verify every `--audit-lean-file` fixture `(label . (path . expected-rc))` yields its expected exit code.
+(def rv-st-check-audit-files (self-exe cases ok) (!io !exec)
+  (if (null cases)
+    ok
+    (let* ((c (car cases))
+           (label (car c))
+           (path (car (cdr c)))
+           (want (cdr (cdr c)))
+           (res (sh/exec-cmd (list self-exe "--audit-lean-file" path) ""))
+           (rc (at res 0))
+           (ok2 (rv-st-check ok (fx= rc want)
+                  (cat "--audit-lean-file " label " must exit " (str want) " (got " (str rc) ")"))))
+      (rv-st-check-audit-files self-exe (cdr cases) ok2))))
+
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
 (def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
   (let ((tdir (sh/mktemp-dir "verify-selftest")))
@@ -1647,9 +1955,12 @@
                    (list (cons "--bogus-flag" (list "--bogus-flag"))
                          (cons "--lean-selftest-log" (list "--lean-selftest-log"))
                          (cons "--ir-verify-log" (list "--ir-verify-log"))
+                         (cons "--audit-lean-file" (list "--audit-lean-file"))
                          (cons "--lean-selftest-log=" (list "--lean-selftest-log="))
                          (cons "--ir-verify-log=" (list "--ir-verify-log="))
+                         (cons "--audit-lean-file=" (list "--audit-lean-file="))
                          (cons "--lean-selftest-log ''" (list "--lean-selftest-log" ""))
+                         (cons "--audit-lean-file ''" (list "--audit-lean-file" ""))
                          (cons "--ir-verify-log ''" (list "--ir-verify-log" "")))
                    ok))
              ;; Adversarial Lean stripper & axiom scanner regressions (C1, C2, H1)
@@ -1713,6 +2024,201 @@
                    "live IR prep must ignore .invalidOp text inside Lean comments and count only real entries"))
              (ok (rv-st-check ok (and (eq (car lv-empty) 'err) (s/contains (cdr lv-empty) "contained 0 RawEncCheck entries"))
                    "an empty live IR list must fail closed even when a comment names a record"))
+             ;; R15 bypass regressions: `decide +native` and decoy-namespace `#print axioms` masking
+             (nat-st (rv-strip-lean-comments-and-strings
+                       (cat "namespace AlienProofs\n"
+                            "theorem nd_evil : 10 + 10 = 20 := by decide +native\n"
+                            "#print axioms AlienProofs.nd_evil\n"
+                            "end AlienProofs\n")))
+             (ok (rv-st-check ok (not (null (rv-find-forbidden-tokens nat-st)))
+                   "'decide +native' must be rejected as a forbidden Lean 4 escape hatch"))
+             (cfg-st (rv-strip-lean-comments-and-strings
+                       "theorem c : 2 + 2 = 4 := by decide (config := { native := true })\n"))
+             (ok (rv-st-check ok (not (null (rv-find-forbidden-tokens cfg-st)))
+                   "'decide (config := { native := true })' must be rejected"))
+             (ofr-st (rv-strip-lean-comments-and-strings
+                       "theorem c : True := by exact Lean.ofReduceBool _ _ _\n"))
+             (ok (rv-st-check ok (not (null (rv-find-forbidden-tokens ofr-st)))
+                   "Lean.ofReduceBool must be rejected"))
+             (krn-st (rv-strip-lean-comments-and-strings
+                       "theorem k : 2 + 2 = 4 := by first | rfl | decide +kernel\n"))
+             (ok (rv-st-check ok (null (rv-find-forbidden-tokens krn-st))
+                   "kernel-checked 'decide +kernel' must stay allowed"))
+             (dec-st (rv-strip-lean-comments-and-strings
+                       (cat "namespace AlienProofs\n"
+                            "theorem hidden_trust : True := trivial\n"
+                            "end AlienProofs\n"
+                            "namespace Decoy\n"
+                            "theorem hidden_trust : True := trivial\n"
+                            "def pad : Nat := 0\n"
+                            "end Decoy\n"
+                            "#print axioms Decoy.hidden_trust\n"
+                            "#print axioms Decoy.pad\n")))
+             (dec-cov (rv-audit-theorem-names dec-st "decoy.lean" t))
+             (ok (rv-st-check ok (and (eq (car dec-cov) 'err)
+                                      (s/contains (cdr dec-cov) "AlienProofs.hidden_trust"))
+                   "a decoy namespace must not satisfy another namespace's #print axioms coverage"))
+             (sfx-ax (rv-parse-and-verify-axioms "'Decoy.hidden_trust' does not depend on any axioms\n"
+                       1 "decoy-out" (list "AlienProofs.hidden_trust")))
+             (ok (rv-st-check ok (eq (car sfx-ax) 'err)
+                   "a dot-suffix report must no longer cover a fully-qualified theorem"))
+             (dup-ax (rv-parse-and-verify-axioms
+                       (cat "'A.t' does not depend on any axioms\n'A.t' does not depend on any axioms\n")
+                       1 "dup-out" (list "A.t")))
+             (ok (rv-st-check ok (eq (car dup-ax) 'err)
+                   "a theorem reported twice must fail closed"))
+             (ua-ax (rv-parse-and-verify-axioms "  'A.t' does not depend on any axioms\n" 1 "unanchored" (list "A.t")))
+             (ok (rv-st-check ok (eq (car ua-ax) 'err)
+                   "an indented or embedded axiom report must fail closed"))
+             (fp-cov (rv-audit-theorem-names
+                       (rv-strip-lean-comments-and-strings
+                         (cat "namespace AlienProofs\n"
+                              "theorem forged : True := trivial\n"
+                              "end AlienProofs\n"
+                              "#print \"'AlienProofs.forged' does not depend on any axioms\"\n"))
+                       "forged.lean" t))
+             (ok (rv-st-check ok (eq (car fp-cov) 'err)
+                   "'#print <string>' must never pass for a '#print axioms' audit command"))
+             (il-sc (rv-scan-lean-decls
+                      (rv-strip-lean-comments-and-strings
+                        "namespace AlienProofs theorem inline_evil : True := trivial end AlienProofs\n")))
+             (ok (rv-st-check ok (and (eq (car il-sc) 'ok)
+                                      (equal (at (cdr il-sc) 0) (list "AlienProofs.inline_evil")))
+                   "a theorem sharing one line with its namespace command must still be audited"))
+             (ub-sc (rv-scan-lean-decls "namespace A\ntheorem t : True := trivial\n"))
+             (ok (rv-st-check ok (eq (car ub-sc) 'err)
+                   "an unterminated namespace must fail closed"))
+             (be-sc (rv-scan-lean-decls "namespace A\ntheorem t : True := trivial\nend\n"))
+             (ok (rv-st-check ok (eq (car be-sc) 'err)
+                   "a bare 'end' must not close a named namespace"))
+             (ns-cov (rv-audit-theorem-names
+                       (rv-strip-lean-comments-and-strings
+                         (cat "namespace A\nnamespace B\n"
+                              "theorem t1 : True := trivial\n"
+                              "private theorem p1 : True := trivial\n"
+                              "@[simp] protected theorem t2 : True := trivial\n"
+                              "end B\nend A\n"
+                              "#print axioms A.B.t1\n#print axioms A.B.t2\n"))
+                       "ns.lean" t))
+             (ok (rv-st-check ok (and (eq (car ns-cov) 'ok) (equal (cdr ns-cov) (list "A.B.t1" "A.B.t2")))
+                   "nested namespaces must qualify theorem names and skip private theorems"))
+             (mu-cov (rv-audit-theorem-names
+                       (rv-strip-lean-comments-and-strings
+                         (cat "namespace A\nmutual\ntheorem m1 : True := trivial\nend\n"
+                              "#print axioms m1\nend A\n"))
+                       "mutual.lean" t))
+             (ok (rv-st-check ok (and (eq (car mu-cov) 'ok) (equal (cdr mu-cov) (list "A.m1")))
+                   "mutual blocks must not disturb namespace tracking or relative audit names"))
+             ;; R15 round 2: stripper, scanner and resolution attacks found by adversarial review
+             (raw-st (rv-strip-lean-comments-and-strings
+                       (cat "def pad : String := r\"\\\"\ntheorem raw_thm : True := trivial\n")))
+             (ok (rv-st-check ok (s/contains raw-st "raw_thm")
+                   "a 0-hash raw string r\"...\" must not swallow the declarations after it"))
+             (gp-sc (rv-scan-lean-decls
+                      (rv-strip-lean-comments-and-strings
+                        (cat "abbrev «private» : Nat := 0\nabbrev a : Nat := «private»\n"
+                             "theorem guill_thm : True := trivial\n"))))
+             (ok (rv-st-check ok (and (eq (car gp-sc) 'ok) (equal (at (cdr gp-sc) 0) (list "guill_thm")))
+                   "a «private» identifier must not mark the next theorem private"))
+             (ge-sc (rv-scan-lean-decls
+                      (rv-strip-lean-comments-and-strings
+                        (cat "namespace A\nabbrev «end» : Nat := 1\ntheorem t : True := trivial\nend A\n"))))
+             (ok (rv-st-check ok (and (eq (car ge-sc) 'ok) (equal (at (cdr ge-sc) 0) (list "A.t")))
+                   "an «end» identifier must not close a namespace"))
+             (pp-sc (rv-scan-lean-decls
+                      (rv-strip-lean-comments-and-strings "private (x) theorem pub_thm : True := trivial\n")))
+             (ok (rv-st-check ok (and (eq (car pp-sc) 'ok) (equal (at (cdr pp-sc) 0) (list "pub_thm")))
+                   "a pending 'private' must not survive punctuation"))
+             (uni-sc (rv-scan-lean-decls
+                       (rv-strip-lean-comments-and-strings
+                         "def pr : Nat × Nat := ⟨0, 0⟩theorem uni_thm : True := trivial\n")))
+             (ok (rv-st-check ok (and (eq (car uni-sc) 'ok) (equal (at (cdr uni-sc) 0) (list "uni_thm")))
+                   "non-ASCII Lean punctuation must not hide the declaration that follows it"))
+             (uh-cov (rv-audit-theorem-names
+                       (rv-strip-lean-comments-and-strings
+                         (cat "theorem t : True := trivial\n#print axioms t\n"
+                              "def pr : Nat × Nat := ⟨0, 0⟩#print \"forged\"\n"))
+                       "unicode-hash.lean" t))
+             (ok (rv-st-check ok (eq (car uh-cov) 'err)
+                   "non-ASCII Lean punctuation must not hide a '#' command"))
+             (pe-sc (rv-scan-lean-decls
+                      (rv-strip-lean-comments-and-strings
+                        (cat "namespace A\ninductive I where\n  | end\n  | send (t : Nat)\n"
+                             "theorem t : True := trivial\nend A\n"))))
+             (ok (rv-st-check ok (and (eq (car pe-sc) 'ok) (equal (at (cdr pe-sc) 0) (list "A.t")))
+                   "an '| end' constructor must not read as a scope-closing command"))
+             (dot-cov (rv-audit-theorem-names
+                        (rv-strip-lean-comments-and-strings
+                          (cat "namespace A.B\ntheorem t : True := trivial\n#print axioms B.t\nend B\nend A\n"))
+                        "dotted.lean" t))
+             (ok (rv-st-check ok (and (eq (car dot-cov) 'ok) (equal (cdr dot-cov) (list "A.B.t")))
+                   "a dotted 'namespace A.B' must open one scope per component"))
+             (ord-cov (rv-audit-theorem-names
+                        (rv-strip-lean-comments-and-strings
+                          (cat "namespace A\ntheorem t : True := trivial\nnamespace B\n#print axioms t\n"
+                               "theorem t : True := trivial\nend B\n#print axioms A.t\nend A\n"))
+                        "order.lean" t))
+             (ok (rv-st-check ok (eq (car ord-cov) 'err)
+                   "a '#print axioms' name must resolve only against declarations that precede it"))
+             (meta-st (rv-strip-lean-comments-and-strings
+                        (cat "elab \"forge\" : command => logInfo \"x\"\nrun_cmd Lean.logInfo \"y\"\n"
+                             "macro_rules | `(tactic| trivial) => `(tactic| rfl)\nsyntax \"mytac\" : tactic\n")))
+             (ok (rv-st-check ok (fx>= (length (rv-find-forbidden-tokens meta-st)) 4)
+                   "elab, run_cmd, macro_rules and syntax must be rejected as metaprogramming commands"))
+             (mc-cov (rv-audit-theorem-names
+                       (rv-strip-lean-comments-and-strings
+                         (cat "macro \"my_print\" x:ident : command => `(#print axioms $x)\n"
+                              "theorem t : True := trivial\nmy_print t\n"))
+                       "macro-cmd.lean" t))
+             (ok (rv-st-check ok (eq (car mc-cov) 'err)
+                   "a 'macro ... : command' may not define a command in a proof file"))
+             (mt-cov (rv-audit-theorem-names
+                       (rv-strip-lean-comments-and-strings
+                         (cat "macro \"opt_guard\" : tactic => `(tactic| trivial)\n"
+                              "theorem t : True := by opt_guard\n#print axioms t\n"))
+                       "macro-tactic.lean" t))
+             (ok (rv-st-check ok (eq (car mt-cov) 'ok)
+                   "a tactic 'macro ... : tactic' must stay allowed"))
+             (imp-cov (rv-audit-theorem-names
+                        (rv-strip-lean-comments-and-strings
+                          (cat "import Lean.Elab.Command\ntheorem t : True := trivial\n#print axioms t\n"))
+                        "import.lean" t))
+             (ok (rv-st-check ok (eq (car imp-cov) 'err)
+                   "'import Lean' must be rejected in a proof file"))
+             (bv-st (rv-strip-lean-comments-and-strings
+                      (cat "theorem a : True := by bv_decide\n"
+                           "theorem b : True := by decide (config := ⟨false, true, true, false⟩)\n")))
+             (ok (rv-st-check ok (fx>= (length (rv-find-forbidden-tokens bv-st)) 2)
+                   "bv_decide and a positional decide config must be rejected"))
+             (clean-lean (sh/path-join tdir "clean.lean"))
+             (native-lean (sh/path-join tdir "attack_native.lean"))
+             (decoy-lean (sh/path-join tdir "attack_decoy.lean"))
+             (_ (rv-try-write-file clean-lean
+                  (cat "namespace AlienProofs\n"
+                       "theorem ok_thm : 2 + 2 = 4 := by decide +kernel\n"
+                       "#print axioms ok_thm\n"
+                       "end AlienProofs\n")))
+             (_ (rv-try-write-file native-lean
+                  (cat "namespace AlienProofs\n"
+                       "theorem nd_evil : 10 + 10 = 20 := by decide +native\n"
+                       "#print axioms nd_evil\n"
+                       "end AlienProofs\n")))
+             (_ (rv-try-write-file decoy-lean
+                  (cat "namespace AlienProofs\n"
+                       "theorem hidden_trust : 10 + 10 = 20 := by decide\n"
+                       "end AlienProofs\n"
+                       "namespace Decoy\n"
+                       "theorem hidden_trust : True := trivial\n"
+                       "def pad : Nat := 0\n"
+                       "end Decoy\n"
+                       "#print axioms Decoy.hidden_trust\n"
+                       "#print axioms Decoy.pad\n")))
+             (ok (rv-st-check-audit-files self-exe
+                   (list (cons "clean fixture" (cons clean-lean 0))
+                         (cons "decide +native attack" (cons native-lean 1))
+                         (cons "decoy-namespace attack" (cons decoy-lean 1))
+                         (cons "missing file" (cons (sh/path-join tdir "no_such.lean") 1)))
+                   ok))
              (_rm (sh/rm-rf tdir)))
         (if ok
           (progn (print "[PASS] run_verify.aln summary-selftest") 0)
@@ -1796,8 +2302,10 @@
            (sms (at r 4))
            (raw (get raw-map sname))
            (stripped (get strip-map sname))
-           (pub-thms (rv-list-public-theorems stripped))
-           (axr (rv-parse-and-verify-axioms sout min-cnt (sh/basename spath) pub-thms)))
+           (cov (rv-audit-theorem-names stripped (sh/basename spath) t))
+           (axr (if (not (eq (car cov) 'ok))
+                  cov
+                  (rv-parse-and-verify-axioms sout min-cnt (sh/basename spath) (cdr cov)))))
       (if (not (eq (car axr) 'ok))
         axr
         (let* ((av (cdr axr))
@@ -1900,8 +2408,10 @@
   (if (not (fx= (at r 1) 0))
     (cons 'err (cat "Lean failed on " (sh/basename ir-path) " (exit " (str (at r 1)) ")\n" (at r 2) (at r 3)))
     (let* ((out (rv-combine-out-err r))
-           (pub (rv-list-public-theorems stripped))
-           (axr (rv-parse-and-verify-axioms out 1 (sh/basename ir-path) pub)))
+           (cov (rv-audit-theorem-names stripped (sh/basename ir-path) t))
+           (axr (if (not (eq (car cov) 'ok))
+                  cov
+                  (rv-parse-and-verify-axioms out 1 (sh/basename ir-path) (cdr cov)))))
       (if (not (eq (car axr) 'ok))
         axr
         (let* ((av (cdr axr))
@@ -2348,7 +2858,12 @@
         ((s/contains (string-downcase ext-out) "warning:")
          (cons 'err (cat "alien_extracted.lean: Lean emitted warnings:\n" ext-out)))
         (t
-         (let ((c-axr (rv-parse-and-verify-axioms cp-out 7 "c_model_proofs.lean" nil)))
+         ;; c_model_proofs.lean audits a 7-theorem subset of its public theorems by design, so full coverage is
+         ;; not required here; every theorem it does audit must still report exactly once under its exact name.
+         (let* ((c-cov (rv-audit-theorem-names (get strip-map "c_proofs") "c_model_proofs.lean" nil))
+                (c-axr (if (not (eq (car c-cov) 'ok))
+                         c-cov
+                         (rv-parse-and-verify-axioms cp-out 7 "c_model_proofs.lean" (cdr c-cov)))))
            (if (not (eq (car c-axr) 'ok))
              c-axr
              (let* ((c-axioms (at (cdr c-axr) 0))
@@ -2378,8 +2893,10 @@
                                  (proofs-lean-ms (at r-ap 4)))
                             (if (not (fx= (at r-ap 1) 0))
                               (cons 'err (cat "Lean failed on alien_proofs.lean (exit " (str (at r-ap 1)) ")\n" ap-out))
-                              (let ((ap-axr (rv-parse-and-verify-axioms ap-out 8 "alien_proofs.lean"
-                                              (rv-list-public-theorems (get strip-map "alien_proofs")))))
+                              (let* ((ap-cov (rv-audit-theorem-names (get strip-map "alien_proofs") "alien_proofs.lean" t))
+                                     (ap-axr (if (not (eq (car ap-cov) 'ok))
+                                               ap-cov
+                                               (rv-parse-and-verify-axioms ap-out 8 "alien_proofs.lean" (cdr ap-cov)))))
                                 (if (not (eq (car ap-axr) 'ok))
                                   ap-axr
                                   (let* ((alien-axioms (at (cdr ap-axr) 0))
@@ -2396,8 +2913,10 @@
                                       (t
                                        (let* ((oc-out (rv-combine-out-err r-oc))
                                               (live-oc-ms (+ (at (get rmap1 "oc_prep") 4) (at r-oc 4)))
-                                              (oc-axr (rv-parse-and-verify-axioms oc-out 8 "xa_opt_cert.lean"
-                                                        (rv-list-public-theorems oc-stripped))))
+                                              (oc-cov (rv-audit-theorem-names oc-stripped "xa_opt_cert.lean" t))
+                                              (oc-axr (if (not (eq (car oc-cov) 'ok))
+                                                        oc-cov
+                                                        (rv-parse-and-verify-axioms oc-out 8 "xa_opt_cert.lean" (cdr oc-cov)))))
                                          (if (not (eq (car oc-axr) 'ok))
                                            oc-axr
                                            (let* ((oc-axs (at (cdr oc-axr) 0))
@@ -2675,6 +3194,33 @@
                   (sh/rm-rf tmp-dir)
                   1)))))))))
 
+;; Run the static Lean 4 proof-gate audit on one file: forbidden escape-hatch tokens, scope-tracked theorem
+;; names, and one exact `#print axioms` command per public theorem. Returns the process exit code, so an
+;; attack file (a `decide +native` proof, or a decoy namespace masking an unaudited theorem) exits non-zero.
+(def rv-run-audit-lean-file (path) (!io !fs-ro !exec !try)
+  (let ((rd (rv-read-nonlink-file path)))
+    (if (not (car rd))
+      (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
+      (let* ((label (sh/basename path))
+             (stripped (rv-strip-lean-comments-and-strings (cdr rd)))
+             (bad (rv-find-forbidden-tokens stripped)))
+        (if (not (null bad))
+          (progn
+            (print-err (cat "[REJECT] " label ": forbidden token(s) ["
+                            (string-join (s/uniq-sorted (s/sort-strings bad)) ", ") "]"))
+            1)
+          (let ((sc (rv-scan-lean-decls stripped)))
+            (if (not (eq (car sc) 'ok))
+              (progn (print-err (cat "[REJECT] " label ": " (cdr sc))) 1)
+              (let ((cov (rv-check-audit-coverage (cdr sc) label t)))
+                (if (not (eq (car cov) 'ok))
+                  (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
+                  (progn
+                    (print (cat "[OK] " label ": " (str (length (at (cdr sc) 0)))
+                                " public theorem(s), " (str (length (cdr cov)))
+                                " '#print axioms' command(s), 0 forbidden tokens"))
+                    0))))))))))
+
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv-all (sys-argv))
@@ -2682,6 +3228,7 @@
          (args (cdr argv-all))
          (specs (list
                   (list "summary-selftest" 'flag nil nil "Run fail-closed headline, log-validator, and flag exit-2 self-tests")
+                  (list "audit-lean-file" 'str nil nil "Statically audit one Lean 4 proof file against the proof gate and exit 1 if it is rejected")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
          (parsed (cli/parse-args args specs)))
@@ -2689,7 +3236,7 @@
       ((not (cli/ok-p parsed))
        (progn
          (print-err (cat "ERROR: " (cdr parsed)))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--summary-selftest]")
          2))
       ((get (cdr parsed) "help")
        (progn
@@ -2698,17 +3245,22 @@
       ((not (null (get (cdr parsed) "_pos")))
        (progn
          (print-err (cat "ERROR: unknown argument '" (car (get (cdr parsed) "_pos")) "'"))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--summary-selftest]")
          2))
       (t
        (let* ((opts (cdr parsed))
               (lean-st-log (get opts "lean-selftest-log"))
+              (audit-file (get opts "audit-lean-file"))
               (ir-ver-log (get opts "ir-verify-log")))
          (cond
            ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
             (progn (print-err "ERROR: --lean-selftest-log requires a non-empty file path") 2))
            ((and (not (null ir-ver-log)) (fx= (len ir-ver-log) 0))
             (progn (print-err "ERROR: --ir-verify-log requires a non-empty file path") 2))
+           ((and (not (null audit-file)) (fx= (len audit-file) 0))
+            (progn (print-err "ERROR: --audit-lean-file requires a non-empty file path") 2))
+           ((not (null audit-file))
+            (rv-run-audit-lean-file audit-file))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
            (t

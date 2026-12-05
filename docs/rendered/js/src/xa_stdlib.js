@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -500,9 +500,27 @@ function xaStdFormatProgram(forms) {
   }
 }
 
-/** Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer. */
+/** Recognizes ASCII whitespace bytes (space, LF, tab, CR) for the Lisp tokenizer. */
 function xaStdIsWs(cc) {
-  return (al_equal(cc, 32n) || (al_equal(cc, 9n) || (al_equal(cc, 10n) || al_equal(cc, 13n))));
+  return (
+    al_bool((cc === 32n)) ||
+    (al_bool((cc === 10n)) || (al_bool((cc === 9n)) || al_bool((cc === 13n))))
+  );
+}
+
+/** Advances past contiguous ASCII whitespace in a tight 3-argument loop (Stage-0 compliant). */
+/** @param {string} s @param {bigint} idx @param {bigint} n @returns {bigint} */
+function xaStdSkipWs(s, idx, n) {
+  if ((idx >= n)) {
+    return idx;
+  } else {
+    const cc = al_at(s, idx);
+    if (((cc === 32n) || (cc === 10n) || (cc === 9n) || (cc === 13n))) {
+      return xaStdSkipWs(s, al_wrap((idx + 1n)), n);
+    } else {
+      return idx;
+    }
+  }
 }
 
 /**
@@ -526,12 +544,26 @@ function xaStdSkipComment(s, idx, n) {
   }
 }
 
-/** Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings. */
+/** Scans from after a bare atom's first byte to its delimiter or EOF, with inlined delimiter test. */
+/** @param {string} s @param {bigint} idx @param {bigint} n @returns {bigint} */
 function xaStdScanAtom(s, idx, n) {
-  if (((idx >= n) || al_truthy(xaStdIsDelim(al_at(s, idx))))) {
+  if ((idx >= n)) {
     return idx;
   } else {
-    return xaStdScanAtom(s, al_wrap((idx + 1n)), n);
+    const cc = al_at(s, idx);
+    if ((cc > 96n)) {
+      return xaStdScanAtom(s, al_wrap((idx + 1n)), n);
+    } else if ((cc >= 60n)) {
+      if ((cc === 96n)) {
+        return idx;
+      } else {
+        return xaStdScanAtom(s, al_wrap((idx + 1n)), n);
+      }
+    } else if ((((576482214255011328n >> (cc & 63n)) & 1n) === 0n)) {
+      return xaStdScanAtom(s, al_wrap((idx + 1n)), n);
+    } else {
+      return idx;
+    }
   }
 }
 
@@ -733,19 +765,41 @@ function xaStdFlLitP(s) {
   }
 }
 
-/** Converts an atom span without allocating lowercase copies or testing number syntax on symbols. */
+/** Folds up to 18 ASCII decimal digits directly from s[idx..end) without slicing; returns -1 on any non-digit. */
+/** @param {string} s @param {bigint} idx @param {bigint} end @param {bigint} acc @returns {bigint} */
+function xaStdParseFixnum(s, idx, end, acc) {
+  if ((idx >= end)) {
+    return acc;
+  } else {
+    const d = al_wrap((al_at(s, idx) - 48n));
+    if (((d >= 0n) && (d <= 9n))) {
+      return xaStdParseFixnum(s, al_wrap((idx + 1n)), end, al_wrap((al_wrap((acc * 10n)) + d)));
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/** Converts an atom span with zero heap allocation for t, nil, +, -, and <=18-digit fixnums. */
 function xaStdParseAtom(s, idx, end, cc) {
   const n = al_wrap((end - idx));
-  if (((n === 1n) && (cc === 46n))) {
-    return xaStdDotMarker();
-  } else if (((n === 1n) && ((cc === 116n) || (cc === 84n)))) {
-    return true;
-  } else {
-    const text = al_sub(s, idx, end);
-    if ((
-      al_bool((cc === 45n)) ||
-      (al_bool((cc === 43n)) || (al_bool((cc >= 48n)) && al_bool((cc <= 57n))))
-    )) {
+  if (((cc >= 48n) && (cc <= 57n))) {
+    if ((n === 1n)) {
+      return al_wrap((cc - 48n));
+    } else if ((n <= 18n)) {
+      const v = xaStdParseFixnum(s, al_wrap((idx + 1n)), end, al_wrap((cc - 48n)));
+      if ((v >= 0n)) {
+        return v;
+      } else {
+        const text = al_sub(s, idx, end);
+        if (al_truthy(xaStdFlLitP(text))) {
+          return xaStdF64Parse(text);
+        } else {
+          return stringToSymbol(text);
+        }
+      }
+    } else {
+      const text = al_sub(s, idx, end);
       if (al_truthy(xaStdIsIntStr(text))) {
         return al_int(text);
       } else if (al_truthy(xaStdFlLitP(text))) {
@@ -753,11 +807,60 @@ function xaStdParseAtom(s, idx, end, cc) {
       } else {
         return stringToSymbol(text);
       }
-    } else if (((n === 3n) && ((cc === 110n) || (cc === 78n)) && al_equal(stringDowncase(text), "nil"))) {
-      return null;
-    } else {
-      return stringToSymbol(text);
     }
+  } else if ((cc === 45n)) {
+    if ((n === 1n)) {
+      return sym("-");
+    } else if ((n <= 19n)) {
+      const v = xaStdParseFixnum(s, al_wrap((idx + 1n)), end, 0n);
+      if ((v >= 0n)) {
+        return al_wrap((0n - v));
+      } else {
+        const text = al_sub(s, idx, end);
+        if (al_truthy(xaStdFlLitP(text))) {
+          return xaStdF64Parse(text);
+        } else {
+          return stringToSymbol(text);
+        }
+      }
+    } else {
+      const text = al_sub(s, idx, end);
+      if (al_truthy(xaStdIsIntStr(text))) {
+        return al_int(text);
+      } else if (al_truthy(xaStdFlLitP(text))) {
+        return xaStdF64Parse(text);
+      } else {
+        return stringToSymbol(text);
+      }
+    }
+  } else if (((n === 1n) && ((cc === 116n) || (cc === 84n)))) {
+    return true;
+  } else if (((n === 3n) &&
+    ((cc === 110n) || (cc === 78n)) &&
+    al_truthy((() => {
+      const c1 = al_at(s, al_wrap((idx + 1n)));
+      const c2 = al_at(s, al_wrap((idx + 2n)));
+      return (
+        (al_bool((c1 === 105n)) || al_bool((c1 === 73n))) &&
+        (al_bool((c2 === 108n)) || al_bool((c2 === 76n)))
+      );
+    })()))) {
+    return null;
+  } else if ((cc === 43n)) {
+    if ((n === 1n)) {
+      return sym("+");
+    } else {
+      const text = al_sub(s, idx, end);
+      if (al_truthy(xaStdFlLitP(text))) {
+        return xaStdF64Parse(text);
+      } else {
+        return stringToSymbol(text);
+      }
+    }
+  } else if (((n === 1n) && (cc === 46n))) {
+    return xaStdDotMarker();
+  } else {
+    return stringToSymbol(al_sub(s, idx, end));
   }
 }
 
@@ -839,13 +942,17 @@ function xaStdCloseVec(items) {
   return vec(...(xaStdFixDots(items, null)));
 }
 
-/** Constructs the active frame's value after its delimiter and prefixes have been checked. */
+/** Constructs the active frame's value: dot-free frames use native reverse directly without scanning for sentinels. */
 /** @param {bigint} kind @param {readonly unknown[]} items */
 function xaStdCloseFrame(kind, items) {
-  if ((kind === 2n)) {
-    return xaStdCloseVec(items);
-  } else {
+  if ((kind === 1n)) {
+    return reverse(items);
+  } else if ((kind === 2n)) {
+    return vec(...reverse(items));
+  } else if ((kind === 5n)) {
     return xaStdCloseList(items);
+  } else {
+    return xaStdCloseVec(items);
   }
 }
 
@@ -859,10 +966,10 @@ function xaStdParseEnd(items, pfx, parents) {
   }
 }
 
-/** Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame. */
+/** Wraps pending prefixes and adds a non-dot value to the current frame. */
 /** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} kind @returns {[string, unknown]} */
 function xaStdAttach(val, s, idx, n, items, pfx, kind, parents) {
-  const v = ((pfx === null) ? val : xaStdWrapQuotes(xaStdUndot(val), pfx));
+  const v = ((pfx === null) ? val : xaStdWrapQuotes(val, pfx));
   return xaStdParseLoop(s, idx, n, cons(v, items), null, kind, parents);
 }
 
@@ -873,7 +980,7 @@ function xaStdParseRparen(s, idx, n, items, pfx, kind, parents) {
     return xaStdTokLoop(s, idx, n, "Unexpected ')'");
   } else if ((!(pfx === null))) {
     return xaStdTokLoop(s, idx, n, "Dangling quote before ')'");
-  } else if (((kind === 2n) && al_truthy(xaStdDotPenultP(items)))) {
+  } else if (((kind === 6n) && al_truthy(xaStdDotPenultP(items)))) {
     return xaStdTokLoop(s, idx, n, "Dotted pair syntax not allowed inside vector literal");
   } else {
     const val = xaStdCloseFrame(kind, items);
@@ -894,17 +1001,20 @@ function xaStdParseDelimited(s, idx, n, items, pfx, kind, parents, cc) {
   }
 }
 
-/** Reads directly into reversed frame elements instead of building and then walking a token list. */
+/** Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel. */
 /** @param {string} s @param {bigint} idx @param {bigint} n @param {bigint} kind @returns {[string, unknown]} */
 function xaStdParseLoop(s, idx, n, items, pfx, kind, parents) {
-  if ((idx >= n)) {
-    return xaStdParseEnd(items, pfx, parents);
+  const idx_2 = xaStdSkipWs(s, idx, n);
+  if ((idx_2 >= n)) {
+    if (((parents === null) && (pfx === null) && (kind === 0n))) {
+      return [sym("ok"), reverse(items)];
+    } else {
+      return xaStdParseEnd(items, pfx, parents);
+    }
   } else {
-    const cc = al_at(s, idx);
-    const next = al_wrap((idx + 1n));
-    if (al_truthy(xaStdIsWs(cc))) {
-      return xaStdParseLoop(s, next, n, items, pfx, kind, parents);
-    } else if ((cc === 40n)) {
+    const cc = al_at(s, idx_2);
+    const next = al_wrap((idx_2 + 1n));
+    if ((cc === 40n)) {
       return xaStdParseLoop(s, next, n, null, null, 1n, cons(cons(cons(kind, items), pfx), parents));
     } else if ((cc === 41n)) {
       return xaStdParseRparen(s, next, n, items, pfx, kind, parents);
@@ -926,9 +1036,17 @@ function xaStdParseLoop(s, idx, n, items, pfx, kind, parents) {
       return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc);
     } else {
       const end = xaStdScanAtom(s, next, n);
-      const val = xaStdParseAtom(s, idx, end, cc);
-      const v = ((pfx === null) ? val : xaStdWrapQuotes(xaStdUndot(val), pfx));
-      return xaStdParseLoop(s, end, n, cons(v, items), null, kind, parents);
+      if (((end === next) && (cc === 46n))) {
+        if ((pfx === null)) {
+          return xaStdParseLoop(s, end, n, cons(xaStdDotMarker(), items), null, (kind | 4n), parents);
+        } else {
+          return xaStdParseLoop(s, end, n, cons(xaStdWrapQuotes(sym("."), pfx), items), null, kind, parents);
+        }
+      } else {
+        const val = xaStdParseAtom(s, idx_2, end, cc);
+        const v = ((pfx === null) ? val : xaStdWrapQuotes(val, pfx));
+        return xaStdParseLoop(s, end, n, cons(v, items), null, kind, parents);
+      }
     }
   }
 }
@@ -2123,6 +2241,191 @@ function xaStdSortStrKeys(a, b, c, d, r4) {
   }
 }
 
+/** Compares two pairs directly with eq and string fast paths before falling back to the iterative worklist. */
+function xaStdCmpPair(a, b) {
+  if (al_eq(a, b)) {
+    return 0n;
+  } else {
+    const ah = head(a);
+    const bh = head(b);
+    if (al_eq(ah, bh)) {
+      const at = tail(a);
+      const bt = tail(b);
+      if (al_eq(at, bt)) {
+        return 0n;
+      } else if ((stringp(at) && stringp(bt))) {
+        return xaStdCmpStr(at, bt);
+      } else {
+        return xaStdKcmpLoop(cons(cons(at, bt), null));
+      }
+    } else if ((stringp(ah) && stringp(bh))) {
+      const c = xaStdCmpStr(ah, bh);
+      if ((c === 0n)) {
+        return xaStdKcmpLoop(cons(cons(tail(a), tail(b)), null));
+      } else {
+        return c;
+      }
+    } else {
+      return xaStdKcmpLoop(cons(cons(ah, bh), cons(cons(tail(a), tail(b)), null)));
+    }
+  }
+}
+
+/** Compares equal-length vectors from index i with eq and string fast paths, falling back to the iterative worklist. */
+function xaStdCmpVecAt(a, b, i, n) {
+  if ((i >= n)) {
+    return 0n;
+  } else {
+    const av = al_vec_ref(a, i);
+    const bv = al_vec_ref(b, i);
+    const next = al_wrap((i + 1n));
+    if (al_eq(av, bv)) {
+      return xaStdCmpVecAt(a, b, next, n);
+    } else if ((stringp(av) && stringp(bv))) {
+      const c = xaStdCmpStr(av, bv);
+      if ((c === 0n)) {
+        return xaStdCmpVecAt(a, b, next, n);
+      } else {
+        return c;
+      }
+    } else {
+      return xaStdKcmpLoop(xaStdPushElems(a, b, al_wrap((n - 1n)), null));
+    }
+  }
+}
+
+/** Compares two vectors directly by length then elements without rank decoration overhead. */
+function xaStdCmpVec(a, b) {
+  if (al_eq(a, b)) {
+    return 0n;
+  } else {
+    const la = al_len(a);
+    const lb = al_len(b);
+    if ((la < lb)) {
+      return -1n;
+    } else if ((la > lb)) {
+      return 1n;
+    } else {
+      return xaStdCmpVecAt(a, b, 0n, la);
+    }
+  }
+}
+
+/** Merges two same-rank undecorated runs of direction dir (1 asc / -1 desc) into a reversed-direction run. */
+function xaStdRmsMerge(r, a, b, acc, dir) {
+  if ((a === null)) {
+    return xaStdMsRevOnto(b, acc);
+  } else if ((b === null)) {
+    return xaStdMsRevOnto(a, acc);
+  } else if (al_truthy((() => {
+    const c = ((r === 5n) ? xaStdCmpPair(head(a), head(b)) : ((r === 6n) ? xaStdCmpVec(head(a), head(b)) : ((r === 0n) ? xaStdCmpNum(head(a), head(b)) : xaStdCmpF64(head(a), head(b)))));
+    if ((dir === 1n)) {
+      return al_bool((c <= 0n));
+    } else {
+      return al_bool((c >= 0n));
+    }
+  })())) {
+    return xaStdRmsMerge(r, tail(a), b, cons(head(a), acc), dir);
+  } else {
+    return xaStdRmsMerge(r, a, tail(b), cons(head(b), acc), dir);
+  }
+}
+
+/** Merges adjacent pairs of undecorated same-rank runs in one bottom-up pass. */
+function xaStdRmsPass(r, runs, dir, acc) {
+  if ((runs === null)) {
+    return acc;
+  } else if ((tail(runs) === null)) {
+    return cons(reverse(head(runs)), acc);
+  } else {
+    return xaStdRmsPass(r, tail(tail(runs)), dir, cons(xaStdRmsMerge(r, head(runs), head(tail(runs)), null, dir), acc));
+  }
+}
+
+/** Alternates bottom-up merge passes over same-rank runs until one ascending list remains. */
+function xaStdRmsLoop(r, runs, dir) {
+  if ((tail(runs) === null)) {
+    if ((dir === 1n)) {
+      return head(runs);
+    } else {
+      return reverse(head(runs));
+    }
+  } else {
+    return xaStdRmsLoop(r, xaStdRmsPass(r, runs, dir, null), al_wrap((0n - dir)));
+  }
+}
+
+/** Pairs raw keys into descending 2-element runs to skip pass 1 of undecorated same-rank merge sort. */
+function xaStdRmsPairs(r, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const a = head(ks);
+    const t1 = tail(ks);
+    if ((t1 === null)) {
+      return cons(ks, acc);
+    } else {
+      const b = head(t1);
+      const c = ((r === 5n) ? xaStdCmpPair(a, b) : ((r === 6n) ? xaStdCmpVec(a, b) : ((r === 0n) ? xaStdCmpNum(a, b) : xaStdCmpF64(a, b))));
+      return xaStdRmsPairs(r, tail(t1), cons(((c <= 0n) ? [b, a] : [a, b]), acc));
+    }
+  }
+}
+
+/** Sorts a homogeneous same-rank bucket without allocating decoration tuples. */
+function xaStdSortRank(r, ks) {
+  if (((ks === null) || (tail(ks) === null))) {
+    return ks;
+  } else {
+    return xaStdRmsLoop(r, xaStdRmsPairs(r, ks, null), -1n);
+  }
+}
+
+/** Concatenates two sorted rank buckets without copying when either side is empty. */
+function xaStdCatBucket(a, b) {
+  if ((a === null)) {
+    return b;
+  } else if ((b === null)) {
+    return a;
+  } else {
+    return append(a, b);
+  }
+}
+
+/** Partitions mixed keys by canonical type rank in one pass, sorts each non-empty bucket undecorated, and joins them. */
+function xaStdBucketLoop(ks, b0, b1, b2, b3, b4, b5, b6, b7) {
+  if ((ks === null)) {
+    const __th_1 = (((b7 === null) || (tail(b7) === null)) ? b7 : xaStdSortDecorated(b7));
+    const __th_2 = xaStdCatBucket(xaStdSortRank(6n, b6), __th_1);
+    const __th_3 = xaStdCatBucket(xaStdSortRank(5n, b5), __th_2);
+    const __th_4 = xaStdCatBucket(b4, __th_3);
+    const __th_5 = xaStdCatBucket((((b3 === null) || (tail(b3) === null)) ? b3 : xaStdSortDecorated(b3)), __th_4);
+    const __th_6 = xaStdCatBucket(xaStdSortKeys(b2), __th_5);
+    const __th_7 = xaStdCatBucket(xaStdSortRank(1n, b1), __th_6);
+    return xaStdCatBucket(xaStdSortRank(0n, b0), __th_7);
+  } else {
+    const k = head(ks);
+    const rest = tail(ks);
+    if (stringp(k)) {
+      return xaStdBucketLoop(rest, b0, b1, cons(k, b2), b3, b4, b5, b6, b7);
+    } else if (numberp(k)) {
+      return xaStdBucketLoop(rest, cons(k, b0), b1, b2, b3, b4, b5, b6, b7);
+    } else if (symbolp(k)) {
+      return xaStdBucketLoop(rest, b0, b1, b2, cons(k, b3), b4, b5, b6, b7);
+    } else if (pairp(k)) {
+      return xaStdBucketLoop(rest, b0, b1, b2, b3, b4, cons(k, b5), b6, b7);
+    } else if (vecp(k)) {
+      return xaStdBucketLoop(rest, b0, b1, b2, b3, b4, b5, cons(k, b6), b7);
+    } else if ((k === null)) {
+      return xaStdBucketLoop(rest, b0, b1, b2, b3, cons(k, b4), b5, b6, b7);
+    } else if (f64p(k)) {
+      return xaStdBucketLoop(rest, b0, cons(k, b1), b2, b3, b4, b5, b6, b7);
+    } else {
+      return xaStdBucketLoop(rest, b0, b1, b2, b3, b4, b5, b6, cons(k, b7));
+    }
+  }
+}
+
 /** Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order. */
 function xaStdSortKeys(ks) {
   if ((ks === null)) {
@@ -2144,7 +2447,7 @@ function xaStdSortKeys(ks) {
           if ((stringp(a) && stringp(b) && stringp(c))) {
             return xaStdSort3Str(a, b, c, ks);
           } else {
-            return xaStdSortDecorated(ks);
+            return xaStdBucketLoop(ks, null, null, null, null, null, null, null, null);
           }
         } else {
           const d = head(t3);
@@ -2153,12 +2456,12 @@ function xaStdSortKeys(ks) {
             if ((stringp(a) && stringp(b) && stringp(c) && stringp(d))) {
               return xaStdSort4Str(a, b, c, d);
             } else {
-              return xaStdSortDecorated(ks);
+              return xaStdBucketLoop(ks, null, null, null, null, null, null, null, null);
             }
           } else if ((stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xaStdAllStrP(t4)))) {
             return xaStdSortStrKeys(a, b, c, d, t4);
           } else {
-            return xaStdSortDecorated(ks);
+            return xaStdBucketLoop(ks, null, null, null, null, null, null, null, null);
           }
         }
       }

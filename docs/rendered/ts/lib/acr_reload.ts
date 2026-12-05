@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 105 fns, 22 structs | 69 effectful]
+// [Alien pure view (ts) | 125 fns, 22 structs | 76 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -71,7 +71,7 @@ import * as sup from "./acr_supervisor";
 import * as otp from "./acr_otp";
 
 export namespace acr_reload {
-  // export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+  // export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
   /** Verified metadata extracted from a real XAO7 (.xao2) or XAO1 (.xao) artifact. */
   export interface XaoInfo {
@@ -234,6 +234,210 @@ export namespace acr_reload {
     }
   }
 
+  /**
+   * Walk packed [u32 off, u32 len, name] definitions exactly to end. Every offset must lie in
+   * [0, sec-len] below the linker's 29-bit local-reloc limit, and a data section must be non-empty.
+   */
+  // local
+  function xao7DefsOk(bin: string, pos: bigint, end: bigint, secLen: bigint, data: boolean): boolean {
+    if ((pos === end)) {
+      return true;
+    } else if ((al_wrap((pos + 8n)) > end)) {
+      return null;
+    } else {
+      const off = bytesU32At(bin, pos);
+      const slen = bytesU32At(bin, al_wrap((pos + 4n)));
+      return (
+        (off <= secLen)
+          ? (
+            (off < 536870912n)
+              ? (
+                (!(al_truthy(data) && (secLen === 0n)))
+                  ? (
+                    (slen <= al_wrap((end - al_wrap((pos + 8n)))))
+                      ? xao7DefsOk(bin, al_wrap((al_wrap((pos + 8n)) + slen)), end, secLen, data)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    }
+  }
+
+  /** Count the packed [u32 len, bytes] relocation symbol names that exactly fill [pos, end), or -1. */
+  // local
+  function xao7SymsCount(bin: string, pos: bigint, end: bigint, n: bigint): bigint {
+    if ((pos === end)) {
+      return n;
+    } else if ((al_wrap((pos + 4n)) > end)) {
+      return -1n;
+    } else {
+      const slen = bytesU32At(bin, pos);
+      if ((slen > al_wrap((end - al_wrap((pos + 4n)))))) {
+        return -1n;
+      } else {
+        return xao7SymsCount(bin, al_wrap((al_wrap((pos + 4n)) + slen)), end, al_wrap((n + 1n)));
+      }
+    }
+  }
+
+  /**
+   * A relocation target is a symbol-table index or a local code 0x80000000 | sec << 29 | off whose
+   * offset stays inside that section (lens holds the text, gdata, mdata and cdata lengths).
+   */
+  // local
+  function xao7TargetOk(target: bigint, nsyms: bigint, lens: bigint[]): boolean {
+    if (((target & 2147483648n) === 0n)) {
+      return al_bool((target < nsyms));
+    } else {
+      return al_bool(((target & 536870911n) <= al_at(lens, ((target >> 29n) & 3n))));
+    }
+  }
+
+  /**
+   * Walk 8-byte [u32 site, u32 target] records. The patched field must fit its section: cdata (mode 0)
+   * 8 bytes, x86-64 text (mode 1) 4, AArch64 text (mode 2) a word-aligned 4 except kind-3 ABS64 (8).
+   */
+  // local
+  function xao7RelsOk(bin: string, pos: bigint, end: bigint, secLen: bigint, mode: bigint, nsyms: bigint, lens: bigint[]): boolean {
+    if ((pos >= end)) {
+      return al_bool((pos === end));
+    } else {
+      const site = bytesU32At(bin, pos);
+      const a64 = al_bool((mode === 2n));
+      const kind = (al_truthy(a64) ? (site >> 29n) : 0n);
+      const off = (al_truthy(a64) ? (site & 536870911n) : site);
+      const need = (((mode === 0n) || (kind === 3n)) ? 8n : 4n);
+      return (
+        (kind <= 3n)
+          ? (
+            ((!al_truthy(a64)) || (kind === 3n) || ((off & 3n) === 0n))
+              ? (
+                (al_wrap((off + need)) <= secLen)
+                  ? (
+                    al_truthy(xao7TargetOk(bytesU32At(bin, al_wrap((pos + 4n))), nsyms, lens))
+                      ? xao7RelsOk(bin, al_wrap((pos + 8n)), end, secLen, mode, nsyms, lens)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+    }
+  }
+
+  /**
+   * Walk packed exports: a [u32 len, name] function, a 16-byte closure and an 8-byte cstring field
+   * (local .cdata offset or external name, as in BTBL), then a u32 arity, exactly filling [pos, end).
+   */
+  // local
+  function xao7ExportsOk(bin: string, pos: bigint, end: bigint, clen: bigint): boolean {
+    if ((pos === end)) {
+      return true;
+    } else if ((al_wrap((pos + 4n)) > end)) {
+      return null;
+    } else {
+      const slen = bytesU32At(bin, pos);
+      if ((slen > al_wrap((end - al_wrap((pos + 4n)))))) {
+        return null;
+      } else {
+        const p1 = xaoBtblFieldEnd(bin, al_wrap((al_wrap((pos + 4n)) + slen)), end, clen, 16n);
+        const p2 = ((p1 < 0n) ? -1n : xaoBtblFieldEnd(bin, p1, end, clen, 8n));
+        return (
+          (p2 >= 0n)
+            ? ((al_wrap((p2 + 4n)) <= end) ? xao7ExportsOk(bin, al_wrap((p2 + 4n)), end, clen) : null)
+            : null
+        );
+      }
+    }
+  }
+
+  /** Walk packed [u32 len, name, u64 value] uniqueness or capability entries exactly filling [pos, end). */
+  // local
+  function xao7U64mapOk(bin: string, pos: bigint, end: bigint): boolean {
+    if ((pos === end)) {
+      return true;
+    } else if ((al_wrap((pos + 12n)) > end)) {
+      return null;
+    } else {
+      const slen = bytesU32At(bin, pos);
+      return (
+        (slen <= al_wrap((end - al_wrap((pos + 12n)))))
+          ? xao7U64mapOk(bin, al_wrap((al_wrap((pos + 12n)) + slen)), end)
+          : null
+      );
+    }
+  }
+
+  /**
+   * Validate the internal framing the linker parses after decoding: definition tables, relocation
+   * tables (sites and targets), relocation symbols, exports, and the uniqueness/capability tables.
+   */
+  // local
+  function xao7TablesOk(raw: string, pos: bigint[], lens: bigint[], isA64: boolean): boolean {
+    const nsyms = xao7SymsCount(raw, al_at(pos, 12n), al_at(pos, 13n), 0n);
+    return (
+      al_truthy(xao7DefsOk(raw, al_at(pos, 6n), al_at(pos, 7n), al_at(lens, 0n), null))
+        ? (
+          al_truthy(xao7DefsOk(raw, al_at(pos, 7n), al_at(pos, 8n), al_at(lens, 1n), true))
+            ? (
+              al_truthy(xao7DefsOk(raw, al_at(pos, 8n), al_at(pos, 9n), al_at(lens, 2n), true))
+                ? (
+                  al_truthy(xao7DefsOk(raw, al_at(pos, 9n), al_at(pos, 10n), al_at(lens, 3n), true))
+                    ? (
+                      al_truthy(xao7DefsOk(raw, al_at(pos, 14n), al_at(pos, 15n), al_at(lens, 3n), true))
+                        ? (
+                          (nsyms >= 0n)
+                            ? (
+                              al_truthy(xao7RelsOk(raw, al_at(pos, 10n), al_at(pos, 11n), al_at(lens, 0n), (al_truthy(isA64) ? 2n : 1n), nsyms, lens))
+                                ? (
+                                  al_truthy(xao7RelsOk(raw, al_at(pos, 11n), al_at(pos, 12n), al_at(lens, 3n), 0n, nsyms, lens))
+                                    ? (
+                                      al_truthy(xao7ExportsOk(raw, al_at(pos, 13n), al_at(pos, 14n), al_at(lens, 3n)))
+                                        ? (
+                                          al_truthy(xao7U64mapOk(raw, al_at(pos, 15n), al_at(pos, 16n)))
+                                            ? (
+                                              al_truthy(xao7U64mapOk(raw, al_at(pos, 16n), al_at(pos, 17n)))
+                                                ? xao7U64mapOk(raw, al_at(pos, 17n), al_at(pos, 18n))
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Start offsets of the 20 XAO7 sections (plus the payload end), accumulated from the header lengths. */
+  // local
+  function xao7Positions(raw: string, idx: bigint, p: bigint, acc: readonly bigint[]): bigint[] {
+    if ((idx > 20n)) {
+      return [...reverse(acc)];
+    } else {
+      return xao7Positions(raw, al_wrap((idx + 1n)), ((idx < 20n) ? al_wrap((p + bytesU32At(raw, al_wrap((8n + al_wrap((idx * 4n))))))) : p), cons(p, acc));
+    }
+  }
+
   /** Validate a binary XAO7 (.xao2) payload against header, alignment, framing, and arch rules. */
   // local
   function validateXao7Bytes(raw: string, actualSha: string, expectedArch: string | null): res.Result<XaoInfo, string> {
@@ -258,26 +462,17 @@ export namespace acr_reload {
         const lGb = bytesU32At(raw, 20n);
         const lMb = bytesU32At(raw, 24n);
         const lCb = bytesU32At(raw, 28n);
-        const lTd = bytesU32At(raw, 32n);
-        const lGd = bytesU32At(raw, 36n);
-        const lMd = bytesU32At(raw, 40n);
-        const lCd = bytesU32At(raw, 44n);
         const lTr = bytesU32At(raw, 48n);
         const lCr = bytesU32At(raw, 52n);
-        const lRs = bytesU32At(raw, 56n);
-        const lEx = bytesU32At(raw, 60n);
-        const lXc = bytesU32At(raw, 64n);
-        const lUe = bytesU32At(raw, 68n);
-        const lUc = bytesU32At(raw, 72n);
-        const lCe = bytesU32At(raw, 76n);
-        const lCc = bytesU32At(raw, 80n);
-        const lBt = bytesU32At(raw, 84n);
         const uteRaw = bytesU32At(raw, 88n);
         const hasUte = al_bool((!(uteRaw === 4294967295n)));
-        const pCc = al_wrap((92n + al_wrap((lId + al_wrap((lIn + al_wrap((lTb + al_wrap((lGb + al_wrap((lMb + al_wrap((lCb + al_wrap((lTd + al_wrap((lGd + al_wrap((lMd + al_wrap((lCd + al_wrap((lTr + al_wrap((lCr + al_wrap((lRs + al_wrap((lEx + al_wrap((lXc + al_wrap((lUe + al_wrap((lUc + lCe))))))))))))))))))))))))))))))))))));
-        const pBt = al_wrap((pCc + lCc));
+        const pos = xao7Positions(raw, 0n, 92n, null);
+        const pCc = al_at(pos, 18n);
+        const pBt = al_at(pos, 19n);
         if ((lId === 0n)) {
           return res.err("xao7: empty obj_id");
+        } else if ((!(al_eq(al_bool(((flags & 2n) === 0n)), al_bool((lIn === 0n)))))) {
+          return res.err("xao7: init flag does not match init_sym length");
         } else if ((al_truthy(isA64) && (!((lTb & 3n) === 0n)))) {
           return res.err("xao7: AArch64 .text length is not 4-byte aligned");
         } else if (((!((lTr & 7n) === 0n)) || (!((lCr & 7n) === 0n)))) {
@@ -289,6 +484,8 @@ export namespace acr_reload {
           return res.err("xao7: malformed cchk capability section");
         } else if ((!(al_truthy(xaoValidateBtbl(raw, pBt, n, lCb))))) {
           return res.err("xao7: malformed btbl section");
+        } else if ((!(al_truthy(xao7TablesOk(raw, pos, [...[lTb, lGb, lMb, lCb]], isA64))))) {
+          return res.err("xao7: malformed definition, relocation, symbol, export or table section");
         } else if (((!(expectedArch === null)) && (!(al_eq(arch, expectedArch))))) {
           return res.err(("xao7: arch mismatch (got " + String(arch) + ", expected " + String(expectedArch) + ")"));
         } else {
@@ -460,7 +657,7 @@ export namespace acr_reload {
                 al_truthy(xao1NameOk(b, 0n))
                   ? (
                     al_truthy(xao1NameOk(nth(2n, args), 0n))
-                      ? al_bool((parseNonnegDec(nth(3n, args), 0n, 0n, 1152921504606846975n) >= 0n))
+                      ? al_bool((parseNonnegDec(nth(3n, args), 0n, 0n, 1000000000000000n) >= 0n))
                       : null
                   )
                   : null
@@ -503,6 +700,39 @@ export namespace acr_reload {
       }
     } else {
       return al_map_get_or(sizes, ("CDATA_DEF:" + name), -2n);
+    }
+  }
+
+  /**
+   * Key of a directive or definition name that may appear only once, since the linker silently keeps
+   * the last copy (INIT, flags, any *_DEF symbol, case-folded UNIQ/CAP names); nil when it may repeat.
+   */
+  // local
+  function xao1OnceKey(tag: string, a: string): string | null {
+    if ((al_equal(tag, "INIT") || al_equal(tag, "EFF_ESCAPE") || al_equal(tag, "PURE_IND_CALL"))) {
+      return tag;
+    } else if ((al_equal(tag, "TEXT_DEF") ||
+      al_equal(tag, "GDATA_DEF") ||
+      al_equal(tag, "CDATA_DEF") ||
+      al_equal(tag, "MDATA_DEF"))) {
+      return ("DEF:" + a);
+    } else if ((al_equal(tag, "UNIQ_EXPORT") ||
+      al_equal(tag, "UNIQ_CHECKED") ||
+      al_equal(tag, "CAP_EXPORT") ||
+      al_equal(tag, "CAP_CHECKED"))) {
+      return (tag + ":" + stringDowncase(a));
+    } else {
+      return null;
+    }
+  }
+
+  /** Record a once-only key in the scan table. */
+  // local
+  function xao1Mark(sizes: ReadonlyMap<string, bigint>, key: string | null): ReadonlyMap<string, bigint> {
+    if ((key === null)) {
+      return sizes;
+    } else {
+      return mapPut(sizes, key, 1n);
     }
   }
 
@@ -596,10 +826,10 @@ export namespace acr_reload {
             return res.err("xao1: duplicate or malformed ARCH");
           } else if (al_equal(a, "aarch64")) {
             return scanXao1Lines(raw, next, id, sym("aarch64"), sizes, bounds, null, sha, expected);
-          } else if ((al_equal(a, "x86_64") || al_equal(a, "x86-64"))) {
+          } else if (al_equal(a, "x86_64")) {
             return scanXao1Lines(raw, next, id, sym("x86-64"), sizes, bounds, null, sha, expected);
           } else {
-            return res.err("xao1: unknown ARCH");
+            return res.err("xao1: unknown ARCH (the linker accepts aarch64 or x86_64)");
           }
         } else if ((al_equal(tag, "TEXT_LEN") ||
           al_equal(tag, "GDATA_LEN") ||
@@ -628,9 +858,12 @@ export namespace acr_reload {
           }
         } else {
           const bound = ((argc === 2n) ? xao1Bound(tag, a, b) : null);
-          if (al_truthy(bound)) {
+          const once = xao1OnceKey(tag, a);
+          if (((!(once === null)) && sizes.has(once))) {
+            return res.err(("xao1: duplicate " + tag + " " + a));
+          } else if (al_truthy(bound)) {
             const table = (al_equal(tag, "CDATA_DEF") ? mapPut(sizes, ("CDATA_DEF:" + a), xao1boundOffset(bound)) : sizes);
-            return scanXao1Lines(raw, next, id, arch, table, cons(bound, bounds), null, sha, expected);
+            return scanXao1Lines(raw, next, id, arch, xao1Mark(table, once), cons(bound, bounds), null, sha, expected);
           } else if (al_truthy(xao1MetadataOk(tag, argc, a, b, args))) {
             const export_ = al_equal(tag, "EXPORT");
             const checked = (
@@ -650,7 +883,7 @@ export namespace acr_reload {
                 )
                 : bounds
             );
-            return scanXao1Lines(raw, next, id, arch, sizes, checked, null, sha, expected);
+            return scanXao1Lines(raw, next, id, arch, xao1Mark(sizes, once), checked, null, sha, expected);
           } else {
             return res.err(("xao1: unknown or malformed directive " + tag));
           }
@@ -806,6 +1039,7 @@ export namespace acr_reload {
     readonly rollbackCount: bigint;
     readonly canaryActive: boolean;
     readonly lastError: string;
+    readonly shadowDivergences: bigint;
   }
 
   /** Per-worker result in input order, including unconfirmed status/restore/resume. */
@@ -855,11 +1089,15 @@ export namespace acr_reload {
   export function SrvStopped<R>(ref: bigint): ReloadSrvReply<R> { return { tag: "SrvStopped", ref }; }
   export function SrvRpcDone<R>(proxy: Pid<string>, reply: ReloadSrvReply<R> | null): ReloadSrvReply<R> { return { tag: "SrvRpcDone", proxy, reply }; }
 
-  /** A worker returns exactly one typed value or a failure before exiting. */
-  export type WorkValue<S, R> = { tag: "WorkCall"; state: S; reply: R } | { tag: "WorkState"; state: S } | { tag: "WorkHealth" };
+  /**
+   * A worker returns exactly one typed value or a failure before exiting. WorkRefused is produced
+   * only by the server itself, when an operation could not be forwarded and no user code ran.
+   */
+  export type WorkValue<S, R> = { tag: "WorkCall"; state: S; reply: R } | { tag: "WorkState"; state: S } | { tag: "WorkHealth" } | { tag: "WorkRefused"; reason: string };
   export function WorkCall<S, R>(state: S, reply: R): WorkValue<S, R> { return { tag: "WorkCall", state, reply }; }
   export function WorkState<S, R>(state: S): WorkValue<S, R> { return { tag: "WorkState", state }; }
   export function WorkHealth<S, R>(): WorkValue<S, R> { return { tag: "WorkHealth" }; }
+  export function WorkRefused<S, R>(reason: string): WorkValue<S, R> { return { tag: "WorkRefused", reason }; }
 
   /** Mailbox commands carry absolute monotonic deadlines on mutations that can arrive late. */
   export type ReloadSrvMsg<S, Q, R, K, X> = { tag: "SrvCall"; ref: bigint; from: Pid<ReloadSrvReply<R>>; req: Q } | { tag: "SrvCast"; msg: K } | { tag: "SrvUpgrade"; ref: bigint; from: Pid<ReloadSrvReply<R>>; targetVsn: string; extra: X; deadline: bigint; canaryMs: bigint; owner: Pid<string> | null; downgrade: boolean } | { tag: "SrvSuspend"; ref: bigint; from: Pid<ReloadSrvReply<R>>; deadline: bigint; lease: bigint; owner: Pid<string> | null; hold: boolean } | { tag: "SrvResume"; ref: bigint; from: Pid<ReloadSrvReply<R>>; owner: Pid<string> | null; commit: boolean } | { tag: "SrvRestoreSnapshot"; ref: bigint; from: Pid<ReloadSrvReply<R>>; owner: Pid<string> } | { tag: "SrvGetStatus"; ref: bigint; from: Pid<ReloadSrvReply<R>> } | { tag: "SrvGetFleetStatus"; ref: bigint; from: Pid<ReloadSrvReply<R>>; owner: Pid<string> } | { tag: "SrvStop"; ref: bigint; from: Pid<ReloadSrvReply<R>> } | { tag: "SrvDrain" } | { tag: "SrvWorkStarted"; ref: bigint; worker: Pid<string> } | { tag: "SrvWorkDone"; ref: bigint; outcome: res.Result<WorkValue<S, R>, string> };
@@ -1010,32 +1248,90 @@ export namespace acr_reload {
     return null;
   }
 
-  /** Park until the server has the pid and monitors it. Late workers never enter user code. */
+  /** Run the operation once the server sent 'run, unless its exit was already queued, and report back. */
+  // local
+  /** @caps (!io !actors !try) */
+  function workRun<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to_2: ReloadSrvPid<S, Q, R, K, X>, ref: bigint, deadline: bigint): string {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      if ((remainingMs(deadline) > 0n)) {
+        const tr = xaTry(
+          (() => {
+            return runWork(spec, op);
+          })
+        );
+        send(
+          to_2,
+          SrvWorkDone(ref, (al_eq(al_at(tr, 0n), sym("ok")) ? al_at(tr, 1n) : res.err(tryErrStr(tr))))
+        );
+      }
+      return sym("done");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, to_2)) {
+          return sym("dead");
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Park until the server has the pid and monitors it; late workers never enter user code. The worker
+   * links the server before parking, trapping exits only while parked, so a server that is already dead
+   * (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
+   * once running, the untrapped link kills it with its server.
+   */
   // local
   /** @caps (!io !actors !try) */
   function workLoop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to_2: ReloadSrvPid<S, Q, R, K, X>, ref: bigint, deadline: bigint): string {
+    sup.trapExit(true);
+    sup.link(to_2);
     const __xar_msg = recvTimeout(remainingMs(deadline)); // recv-match
     if (__xar_msg === null) {
       return sym("expired");
     } else {
       const __xar_m = __xar_msg[1];
       if ((__xar_m === sym("run"))) {
-        sup.link(to_2);
-        if ((remainingMs(deadline) > 0n)) {
-          const tr = xaTry(
-            (() => {
-              return runWork(spec, op);
-            })
-          );
-          send(
-            to_2,
-            SrvWorkDone(ref, (al_eq(al_at(tr, 0n), sym("ok")) ? al_at(tr, 1n) : res.err(tryErrStr(tr))))
-          );
+        sup.trapExit(null);
+        return workRun(spec, op, to_2, ref, deadline);
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, to_2)) {
+          return sym("dead");
         }
-        return sym("done");
       }
       return null;
     }
+  }
+
+  /**
+   * Spawn one parked worker and announce it, killing it when the announcement raises (a dead server is
+   * caught by the worker's own link); a failed spawn or send never escapes, since every server of this
+   * version shares the dispatcher.
+   */
+  // local
+  /** @caps (!io !actors !try) */
+  function modDispatch<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to_2: ReloadSrvPid<S, Q, R, K, X>, ref: bigint, deadline: bigint): boolean {
+    const r = xaTry(
+      ((): boolean => {
+        const worker: Pid<string> = spawn(
+          (() => {
+            return workLoop(spec, op, to_2, ref, deadline);
+          }),
+          null
+        );
+        if (al_truthy(srvSend(to_2, SrvWorkStarted(ref, worker)))) {
+          return true;
+        } else {
+          return sup.exitActor(worker, sym("kill"));
+        }
+      })
+    );
+    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
   }
 
   /** Dispatch without invoking user code or waiting for another server's worker. */
@@ -1049,17 +1345,7 @@ export namespace acr_reload {
       const deadline = __xar_msg.deadline;
       const op = __xar_msg.op;
       if ((remainingMs(deadline) > 0n)) {
-        const worker: Pid<string> = spawn(
-          (() => {
-            return workLoop(spec, op, to_2, ref, deadline);
-          }),
-          null
-        );
-        if (al_truthy(send(to_2, SrvWorkStarted(ref, worker)))) {
-          true;
-        } else {
-          sup.exitActor(worker, sym("kill"));
-        }
+        modDispatch(spec, op, to_2, ref, deadline);
       }
       return modActorLoop(spec);
     }
@@ -1069,12 +1355,17 @@ export namespace acr_reload {
     return modActorLoop(spec);
   }
 
-  /** Spawn a dispatch-only actor encapsulating a registered version's compiled functions. */
+  /**
+   * Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
+   * servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
+   * dispatcher (and with it every other server on the version) down; the exit notices are discarded.
+   */
   // local
   /** @caps (!io !actors !try) */
   function spawnModActor<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>): ModActorPid<S, Q, R, K, X> {
     return spawn(
       (() => {
+        sup.trapExit(true);
         return modActorLoop(spec);
       }),
       null
@@ -1254,9 +1545,14 @@ export namespace acr_reload {
 
   /** Send local audit events without waiting on the registry from inside the server loop. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function regAuditAsync<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, action: string, from: string | null, to_2: string, outcome: string, detail: string): boolean {
-    return otp.genCast(reg, RegRecordAudit(action, from, to_2, outcome, detail));
+    const r = xaTry(
+      ((): boolean => {
+        return otp.genCast(reg, RegRecordAudit(action, from, to_2, outcome, detail));
+      })
+    );
+    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
   }
 
   /** Apply fire-and-forget registry messages through the same state transition as calls. */
@@ -1490,6 +1786,7 @@ export namespace acr_reload {
     readonly downs: bigint;
     readonly rollbacks: bigint;
     readonly lastError: string;
+    readonly divergences: bigint;
   }
 
   /** Check whether this lease currently holds business traffic. */
@@ -1539,7 +1836,8 @@ export namespace acr_reload {
       srvstateDowns(st),
       srvstateRollbacks(st),
       srvCanaryActive(st),
-      srvstateLastError(st)
+      srvstateLastError(st),
+      srvstateDivergences(st)
     );
   }
 
@@ -1556,7 +1854,8 @@ export namespace acr_reload {
       srvstateUps(st),
       srvstateDowns(st),
       srvstateRollbacks(st),
-      srvstateLastError(st)
+      srvstateLastError(st),
+      srvstateDivergences(st)
     );
   }
 
@@ -1573,13 +1872,60 @@ export namespace acr_reload {
       srvstateUps(st),
       srvstateDowns(st),
       srvstateRollbacks(st),
-      err
+      err,
+      srvstateDivergences(st)
     );
+  }
+
+  /** Count one canary request the old version could not replay and record why as the last error. */
+  // local
+  function srvDiverged<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, why: string): SrvState<S, Q, R, K, X> {
+    return makeSrvstate(
+      srvstateReg(st),
+      srvstateEntry(st),
+      srvstateApp(st),
+      srvstateLease(st),
+      srvstateQueue(st),
+      srvstateSnap(st),
+      srvstateUps(st),
+      srvstateDowns(st),
+      srvstateRollbacks(st),
+      ("canary shadow diverged: " + why),
+      al_wrap((srvstateDivergences(st) + 1n))
+    );
+  }
+
+  /**
+   * Send from a long-lived server without letting a failed send (a message nested past the wire
+   * encoder's depth limit, a full mailbox) raise and kill it: t when the runtime took the message, nil
+   * when the send raised. A send to a dead pid is taken and dropped; links detect dead peers instead.
+   */
+  // local
+  /** @caps (!actors !try) */
+  function srvSend<M>(p: Pid<M>, msg: M): boolean {
+    const r = xaTry(
+      ((): boolean => {
+        return send(p, msg);
+      })
+    );
+    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
+  }
+
+  /** Fire-and-forget registry update that can never raise inside the server loop. */
+  // local
+  /** @caps (!actors !try) */
+  function srvRegCast<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, msg: ReloadRegReq<S, Q, R, K, X>): boolean {
+    const r = xaTry(
+      ((): boolean => {
+        return otp.genCast(reg, msg);
+      })
+    );
+    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
   }
 
   /** Reject overflow explicitly for calls; fire-and-forget casts may be dropped and leave a status error. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function srvEnqueue<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>): SrvState<S, Q, R, K, X> {
     const qu = srvstateQueue(st);
     if ((reloadqueueCount(qu) >= 4096n)) {
@@ -1589,7 +1935,7 @@ export namespace acr_reload {
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PendCall")) {
           const ref = __xar_m.ref;
           const from = __xar_m.from;
-          send(from, SrvCallFailed(ref, err));
+          srvSend(from, SrvCallFailed(ref, err));
         } else {
           null;
         }
@@ -1606,7 +1952,7 @@ export namespace acr_reload {
 
   /** The worker is monitored only once and is always killed on timeout. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvAwaitWork<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref: bigint, worker: Pid<string>, deadline: bigint, phase: string, statusOk: boolean): res.Result<WorkValue<S, R>, string> {
     const ms = remainingMs(deadline);
     const timeout = (phase + " timed out");
@@ -1648,7 +1994,7 @@ export namespace acr_reload {
           const ticket = __xar_m.ref;
           const from = __xar_m.from;
           if (al_truthy(statusOk)) {
-            send(from, SrvStatusReply(ticket, srvMakeStatus(st)));
+            srvSend(from, SrvStatusReply(ticket, srvMakeStatus(st)));
             return srvAwaitWork(st, ref, worker, deadline, phase, statusOk);
           }
         }
@@ -1659,7 +2005,7 @@ export namespace acr_reload {
 
   /** Watch the dispatcher through a removable link until its parked worker has been announced. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvAwaitWorker<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref: bigint, mp: ModActorPid<S, Q, R, K, X>, deadline: bigint, statusOk: boolean): Pid<string> | null {
     const ms = remainingMs(deadline);
     if ((ms === 0n)) {
@@ -1687,7 +2033,7 @@ export namespace acr_reload {
           const ticket = __xar_m.ref;
           const from = __xar_m.from;
           if (al_truthy(statusOk)) {
-            send(from, SrvStatusReply(ticket, srvMakeStatus(st)));
+            srvSend(from, SrvStatusReply(ticket, srvMakeStatus(st)));
             return srvAwaitWorker(st, ref, mp, deadline, statusOk);
           }
         }
@@ -1696,9 +2042,12 @@ export namespace acr_reload {
     }
   }
 
-  /** Leave all business and mutating control traffic in the native FIFO mailbox during work. */
+  /**
+   * Leave all business and mutating control traffic in the native FIFO mailbox during work. An operation
+   * the runtime cannot forward (its payload nested past the wire depth limit) is WorkRefused: no user code ran.
+   */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvWork<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ent: RegModEntry<S, Q, R, K, X>, ref: bigint, op: WorkOp<S, Q, K, X>, deadline: bigint, phase: string, statusOk: boolean): res.Result<WorkValue<S, R>, string> {
     if ((remainingMs(deadline) === 0n)) {
       return res.err((phase + " timed out"));
@@ -1706,13 +2055,17 @@ export namespace acr_reload {
       const me: ReloadSrvPid<S, Q, R, K, X> = self();
       const mp = regmodentryModPid(ent);
       const _watch = sup.link(mp);
-      const worker = (
-        al_truthy(send(mp, ModWork(ref, me, deadline, op)))
-          ? srvAwaitWorker(st, ref, mp, deadline, statusOk)
-          : null
+      const sent = xaTry(
+        ((): boolean => {
+          return send(mp, ModWork(ref, me, deadline, op));
+        })
       );
+      const refused = al_bool((!(vecp(sent) && al_eq(al_at(sent, 0n), sym("ok")))));
+      const worker = (al_truthy(refused) ? null : srvAwaitWorker(st, ref, mp, deadline, statusOk));
       sup.unlink(mp);
-      if ((worker === null)) {
+      if (al_truthy(refused)) {
+        return res.ok(WorkRefused((phase + " request not deliverable: " + tryErrStr(sent))));
+      } else if ((worker === null)) {
         return res.err((phase + ((remainingMs(deadline) === 0n) ? " timed out" : " module unavailable")));
       } else if ((remainingMs(deadline) === 0n)) {
         sup.exitActor(worker, sym("kill"));
@@ -1732,28 +2085,25 @@ export namespace acr_reload {
   }
 
   /**
-   * Snapshot restoration never runs code-change. A local rollback hook sees the CURRENT live
-   * state and must preserve its writes; without a successful hook, use the pre-ack replay shadow.
+   * Snapshot restoration never runs code-change. The failed version's rollback hook, when it has one,
+   * sees the CURRENT live state and must preserve its writes (local and fleet restores alike); without
+   * a successful hook the pre-ack replay shadow is restored.
    */
   // local
-  /** @caps (!io !actors) */
-  function srvRestore<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, snap: RollbackSnap<S, Q, R, K, X>, ref: bigint, reason: string, useHook: boolean): SrvState<S, Q, R, K, X> {
+  /** @caps (!io !actors !try) */
+  function srvRestore<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, snap: RollbackSnap<S, Q, R, K, X>, ref: bigint, reason: string): SrvState<S, Q, R, K, X> {
     const ent = srvstateEntry(st);
     const old = rollbacksnapOldEntry(snap);
     const failed = regmodentryVersion(ent);
     const vsn = regmodentryVersion(old);
     const fallback = rollbacksnapReplayedState(snap);
-    const app = (
-      al_truthy(useHook)
-        ? (() => {
-          const __xar_m = srvWork(st, ent, ref, DoRollback(failed, vsn, srvstateApp(st)), deadlineIn(2000n), "rollback hook", true);
-          if (false) {
-            return v;
-          }
-          return fallback;
-        })()
-        : fallback
-    );
+    const app = (() => {
+      const __xar_m = srvWork(st, ent, ref, DoRollback(failed, vsn, srvstateApp(st)), deadlineIn(2000n), "rollback hook", true);
+      if (false) {
+        return v;
+      }
+      return fallback;
+    })();
     const reg = srvstateReg(st);
     const owner = srvOwner(st);
     const saved = (
@@ -1762,7 +2112,7 @@ export namespace acr_reload {
         : makeRollbacksnap(old, rollbacksnapOldState(snap), app, rollbacksnapCanaryDeadline(snap), true)
     );
     if ((owner === null)) {
-      otp.genCast(reg, RegSetCurrent(vsn, 0n));
+      srvRegCast(reg, RegSetCurrent(vsn, 0n));
     }
     regAuditAsync(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason);
     return makeSrvstate(
@@ -1775,17 +2125,72 @@ export namespace acr_reload {
       srvstateUps(st),
       srvstateDowns(st),
       al_wrap((srvstateRollbacks(st) + 1n)),
-      reason
+      reason,
+      srvstateDivergences(st)
     );
   }
 
   /**
-   * Run on the new behavior, and replay each successful pure operation on the old behavior
-   * before acknowledging it. If replay fails, neither state is committed. This bounds storage
-   * and ensures a throwing/timed-out rollback hook cannot discard acknowledged writes.
+   * Replay an operation the new version already served on the old version, advancing the rollback
+   * shadow. The replay is diagnostic only: when the old version cannot handle it, the divergence is
+   * reported (second) and the shadow keeps its last replayed state.
    */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
+  function srvShadow<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, snap: RollbackSnap<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, ref: bigint, deadline: bigint): [RollbackSnap<S, Q, R, K, X>, string | null] {
+    const oldApp = rollbacksnapReplayedState(snap);
+    const oldOp = (() => {
+      const __xar_m = item;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PendCall")) {
+        const req = __xar_m.req;
+        return DoCall(oldApp, req);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PendCast")) {
+        const msg = __xar_m.msg;
+        return DoCast(oldApp, msg);
+      }
+      return null;
+    })();
+    const shadow = srvWork(st, rollbacksnapOldEntry(snap), ref, oldOp, deadline, "canary replay", null);
+    const __xar_m = shadow;
+    if (false) {
+      return cons(srvReplayed(snap, v), null);
+    }
+    if (false) {
+      return cons(srvReplayed(snap, v), null);
+    }
+    if (false) {
+      return cons(snap, why);
+    }
+    if (false) {
+      return cons(snap, "unexpected replay reply");
+    }
+    if (false) {
+      return cons(snap, why);
+    }
+    return null;
+  }
+
+  /** Advance the old-schema shadow state, keeping the snapshot's entry, base state and canary window. */
+  // local
+  function srvReplayed<S, Q, R, K, X>(snap: RollbackSnap<S, Q, R, K, X>, replayed: S): RollbackSnap<S, Q, R, K, X> {
+    return makeRollbacksnap(
+      rollbacksnapOldEntry(snap),
+      rollbacksnapOldState(snap),
+      replayed,
+      rollbacksnapCanaryDeadline(snap),
+      null
+    );
+  }
+
+  /**
+   * Run on the new behavior, then replay each successful operation on the old behavior before
+   * acknowledging it, so a throwing or timed-out rollback hook cannot discard acknowledged writes.
+   * A handler failure during the canary rolls back and retries on the old version; an operation that
+   * could not be forwarded is rejected without a rollback (the new version never saw it).
+   */
+  // local
+  /** @caps (!io !actors !try) */
   function srvBusiness<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, ref: bigint, retry: boolean): SrvState<S, Q, R, K, X> {
     const ent = srvstateEntry(st);
     const app = srvstateApp(st);
@@ -1807,54 +2212,20 @@ export namespace acr_reload {
     const result = srvWork(st, ent, ref, op, deadline, "handler", null);
     const __xar_m = result;
     if (false) {
+      return srvReject(st, item, why);
+    }
+    if (false) {
       if ((al_truthy(retry) && al_truthy(canary) && (!(snap === null)))) {
-        return srvBusiness(srvRestore(st, snap, al_wrap((ref + 1n)), ("canary-crash: " + reason), al_bool((srvOwner(st) === null))), item, al_wrap((ref + 2n)), null);
+        return srvBusiness(srvRestore(st, snap, al_wrap((ref + 1n)), ("canary-crash: " + reason)), item, al_wrap((ref + 2n)), null);
       } else {
         return srvReject(st, item, reason);
       }
     }
     if (false) {
       if ((al_truthy(canary) && (!(snap === null)))) {
-        const oldApp = rollbacksnapReplayedState(snap);
-        const oldOp = (() => {
-          const __xar_m_2 = item;
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "PendCall")) {
-            const req = __xar_m_2.req;
-            return DoCall(oldApp, req);
-          }
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "PendCast")) {
-            const msg = __xar_m_2.msg;
-            return DoCast(oldApp, msg);
-          }
-          return null;
-        })();
-        const shadow = srvWork(st, rollbacksnapOldEntry(snap), al_wrap((ref + 1n)), oldOp, deadline, "canary replay", null);
-        const __xar_m_2 = shadow;
-        if (false) {
-          return srvReject(st, item, reason);
-        }
-        if (false) {
-          const oldNew = (() => {
-            const __xar_m_3 = oldValue;
-            if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "WorkCall")) {
-              const v = __xar_m_3.state;
-              return v;
-            }
-            if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "WorkState")) {
-              const v = __xar_m_3.state;
-              return v;
-            }
-            return oldApp;
-          })();
-          return srvAccept(st, item, value, makeRollbacksnap(
-            rollbacksnapOldEntry(snap),
-            rollbacksnapOldState(snap),
-            oldNew,
-            rollbacksnapCanaryDeadline(snap),
-            null
-          ));
-        }
-        return null;
+        const sh = srvShadow(st, snap, item, al_wrap((ref + 1n)), deadline);
+        const why = tail(sh);
+        return srvAccept(((why === null) ? st : srvDiverged(st, why)), item, value, head(sh));
       } else {
         return srvAccept(st, item, value, snap);
       }
@@ -1864,14 +2235,14 @@ export namespace acr_reload {
 
   /** Report a rejected operation without changing either application state. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function srvReject<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, reason: string): SrvState<S, Q, R, K, X> {
     {
       const __xar_m = item;
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PendCall")) {
         const ref = __xar_m.ref;
         const from = __xar_m.from;
-        send(from, SrvCallFailed(ref, reason));
+        srvSend(from, SrvCallFailed(ref, reason));
       } else {
         null;
       }
@@ -1881,7 +2252,7 @@ export namespace acr_reload {
 
   /** Publish the result only after both new and rollback states have been computed. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function srvAccept<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, item: ReloadPending<Q, R, K>, value: WorkValue<S, R>, snap: RollbackSnap<S, Q, R, K, X> | null): SrvState<S, Q, R, K, X> {
     const __xar_m = value;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WorkCall")) {
@@ -1892,7 +2263,7 @@ export namespace acr_reload {
         if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "PendCall")) {
           const ref = __xar_m_2.ref;
           const from = __xar_m_2.from;
-          send(from, SrvCallReply(ref, answer));
+          srvSend(from, SrvCallReply(ref, answer));
         } else {
           null;
         }
@@ -1908,7 +2279,7 @@ export namespace acr_reload {
 
   /** Keep the original state on failed validation and record the reason without blocking the server. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function srvTransitionError<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, vsn: string, reason: string): [SrvState<S, Q, R, K, X>, res.Result<string, string>] {
     regAuditAsync(srvstateReg(st), sym("rollback"), regmodentryVersion(srvstateEntry(st)), vsn, sym("rolled-back"), reason);
     return cons(
@@ -1922,7 +2293,8 @@ export namespace acr_reload {
         srvstateUps(st),
         srvstateDowns(st),
         al_wrap((srvstateRollbacks(st) + 1n)),
-        reason
+        reason,
+        srvstateDivergences(st)
       ),
       res.err(reason)
     );
@@ -1930,7 +2302,7 @@ export namespace acr_reload {
 
   /** Registry lookup, migration and health check all share the caller's absolute deadline. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvRunTransition<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, target: string, extra: X, deadline: bigint, canaryMs: bigint, owner: Pid<string> | null, down: boolean, ref: bigint): [SrvState<S, Q, R, K, X>, res.Result<string, string>] {
     const lease = srvstateLease(st);
     const limit = (
@@ -1955,12 +2327,18 @@ export namespace acr_reload {
       } else {
         const __xar_m = srvWork(st, ent, ref, DoChange(oldVsn, app, extra), limit, "code-change", null);
         if (false) {
+          return cons(st, res.err(why));
+        }
+        if (false) {
           return srvTransitionError(st, target, err);
         }
         if (false) {
           const __xar_m_2 = srvWork(st, ent, al_wrap((ref + 1n)), DoHealth(migrated), limit, "health-check", null);
           if (false) {
             return srvTransitionError(st, target, err);
+          }
+          if (false) {
+            return srvTransitionError(st, target, why);
           }
           if (false) {
             const snap = makeRollbacksnap(old, app, app, deadlineIn(canaryMs), null);
@@ -1974,13 +2352,14 @@ export namespace acr_reload {
               al_wrap((srvstateUps(st) + (al_truthy(down) ? 0n : 1n))),
               al_wrap((srvstateDowns(st) + (al_truthy(down) ? 1n : 0n))),
               srvstateRollbacks(st),
-              ""
+              "",
+              srvstateDivergences(st)
             );
             if ((remainingMs(limit) === 0n)) {
               return srvTransitionError(st, target, "reload: upgrade deadline expired");
             } else {
               if ((owner === null)) {
-                otp.genCast(reg, RegSetCurrent(target, 0n));
+                srvRegCast(reg, RegSetCurrent(target, 0n));
               }
               regAuditAsync(reg, (al_truthy(down) ? sym("downgrade") : sym("upgrade")), oldVsn, target, sym("ok"), "transition committed");
               return cons(next, res.ok(target));
@@ -1995,40 +2374,55 @@ export namespace acr_reload {
 
   /** A single self-tick drains one pending item, then yields to FIFO mailbox controls. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function srvKick<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>): boolean {
     if ((al_truthy(srvHeld(st)) || (reloadqueueCount(srvstateQueue(st)) === 0n))) {
       return null;
     } else {
       const me: ReloadSrvPid<S, Q, R, K, X> = self();
-      return send(me, SrvDrain());
+      return srvSend(me, SrvDrain());
     }
   }
 
-  /** Expired transactions restore the old snapshot and release the queue without a coordinator. */
+  /**
+   * With the fleet decision unconfirmed (registry unreachable), keep holding the staged version and its
+   * snapshot and re-check after a short re-lease: guessing either way could split the fleet's versions.
+   */
   // local
-  /** @caps (!io !actors) */
+  /** @caps !io */
+  function srvHoldUnconfirmed<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, lease: Lease): SrvState<S, Q, R, K, X> {
+    return srvApp(srvFlow(st, makeLease(leaseOwner(lease), deadlineIn(1000n), leaseHold(lease)), srvstateQueue(st)), srvstateApp(st), srvstateSnap(st), "reload: fleet decision unconfirmed; holding staged version");
+  }
+
+  /**
+   * An expired fleet lease restores the old snapshot only on a definitive 'aborted decision, keeps the
+   * staged version on 'committed, and keeps holding while the registry answer is 'unknown.
+   */
+  // local
+  /** @caps (!io !actors !try) */
   function srvExpire<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref: bigint): SrvState<S, Q, R, K, X> {
     const lease = srvstateLease(st);
     const snap = srvstateSnap(st);
     if ((al_truthy(lease) && (remainingMs(leaseDeadline(lease)) === 0n))) {
       const owner = leaseOwner(lease);
-      const old = (
-        (al_truthy(owner) &&
-          al_truthy(snap) &&
-          (!al_truthy(rollbacksnapRestored(snap))) &&
-          (!(al_eq(regFleetDecision(srvstateReg(st), owner), sym("committed")))))
-          ? srvRestore(st, snap, ref, "fleet lease expired", null)
-          : st
+      const decision = (
+        (al_truthy(owner) && al_truthy(snap) && (!al_truthy(rollbacksnapRestored(snap))))
+          ? regFleetDecision(srvstateReg(st), owner)
+          : sym("released")
       );
-      const released = srvFlow(old, null, srvstateQueue(old));
-      const next = (
-        al_truthy(leaseOwner(lease))
-          ? srvApp(released, srvstateApp(old), null, srvstateLastError(old))
-          : released
-      );
-      srvKick(next);
-      return next;
+      if (al_eq(decision, sym("unknown"))) {
+        return srvHoldUnconfirmed(st, lease);
+      } else {
+        const old = (
+          (al_truthy(snap) && al_eq(decision, sym("aborted")))
+            ? srvRestore(st, snap, ref, "fleet lease expired")
+            : st
+        );
+        const released = srvFlow(old, null, srvstateQueue(old));
+        const next = (al_truthy(owner) ? srvApp(released, srvstateApp(old), null, srvstateLastError(old)) : released);
+        srvKick(next);
+        return next;
+      }
     } else if ((al_truthy(snap) && (srvOwner(st) === null) && (!al_truthy(srvCanaryActive(st))))) {
       return srvApp(st, srvstateApp(st), null, srvstateLastError(st));
     } else {
@@ -2076,7 +2470,7 @@ export namespace acr_reload {
    * Each turn reserves eight monotonic correlation ids, including for shadow and retry workers.
    */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvLoop<S, Q, R, K, X>(st0: SrvState<S, Q, R, K, X>, ref: bigint): string {
     const st = srvExpire(st0, ref);
     const next = al_wrap((ref + 8n));
@@ -2130,7 +2524,7 @@ export namespace acr_reload {
         const owner = __xar_m.owner;
         const down = __xar_m.downgrade;
         const tr = srvRunTransition(st, target, extra, deadline, canary, owner, down, al_wrap((ref + 1n)));
-        send(from, SrvUpgradeReply(ticket, tail(tr)));
+        srvSend(from, SrvUpgradeReply(ticket, tail(tr)));
         return srvLoop(head(tr), next);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvSuspend")) {
@@ -2153,7 +2547,7 @@ export namespace acr_reload {
             : st
         );
         const after = (al_truthy(ok) ? srvFlow(base, makeLease(owner, expires, newHold), qu) : st);
-        send(from, SrvBoolReply(ticket, ok));
+        srvSend(from, SrvBoolReply(ticket, ok));
         if ((al_truthy(ok) && al_truthy(hold) && (!al_truthy(newHold)))) {
           srvKick(after);
         }
@@ -2168,10 +2562,10 @@ export namespace acr_reload {
         const outcome = ((!al_truthy(belongs)) ? sym("restore-failed") : ((snap === null) ? sym("unchanged") : (al_truthy(rollbacksnapRestored(snap)) ? sym("already-restored") : sym("restored"))));
         const after = (
           (al_truthy(snap) && al_eq(outcome, sym("restored")))
-            ? srvRestore(st, snap, al_wrap((ref + 1n)), "fleet aborted", null)
+            ? srvRestore(st, snap, al_wrap((ref + 1n)), "fleet aborted")
             : st
         );
-        send(from, SrvRestored(ticket, outcome));
+        srvSend(from, SrvRestored(ticket, outcome));
         return srvLoop(after, next);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvResume")) {
@@ -2195,7 +2589,7 @@ export namespace acr_reload {
             : st
         );
         const after = (al_truthy(ok) ? srvFlow(base, null, qu) : st);
-        send(from, SrvBoolReply(ticket, ok));
+        srvSend(from, SrvBoolReply(ticket, ok));
         if ((al_truthy(ok) && al_truthy(hold))) {
           srvKick(after);
         }
@@ -2204,7 +2598,7 @@ export namespace acr_reload {
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvGetStatus")) {
         const ticket = __xar_m.ref;
         const from = __xar_m.from;
-        send(from, SrvStatusReply(ticket, srvMakeStatus(st)));
+        srvSend(from, SrvStatusReply(ticket, srvMakeStatus(st)));
         return srvLoop(st, next);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvGetFleetStatus")) {
@@ -2212,16 +2606,16 @@ export namespace acr_reload {
         const from = __xar_m.from;
         const owner = __xar_m.owner;
         if (al_equal(owner, srvOwner(st))) {
-          send(from, SrvStatusReply(ticket, srvMakeStatus(st)));
+          srvSend(from, SrvStatusReply(ticket, srvMakeStatus(st)));
         } else {
-          send(from, SrvBoolReply(ticket, null));
+          srvSend(from, SrvBoolReply(ticket, null));
         }
         return srvLoop(st, next);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvStop")) {
         const ticket = __xar_m.ref;
         const from = __xar_m.from;
-        send(from, SrvStopped(ticket));
+        srvSend(from, SrvStopped(ticket));
         return sym("stopped");
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvWorkStarted")) {
@@ -2234,14 +2628,14 @@ export namespace acr_reload {
   }
 
   /** Start a server using the registered version and an empty bounded queue. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadServerStart<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, initVsn: string, app: S): res.Result<ReloadSrvPid<S, Q, R, K, X>, string> {
     const ent = reloadGetVersion(reg, initVsn);
     if ((ent === null)) {
       return res.err(("reload-server-start: unknown version " + String(initVsn)));
     } else {
       const qu: ReloadQueue<Q, R, K> = makeReloadqueue(null, null, 0n);
-      const st = makeSrvstate(reg, ent, app, null, qu, null, 0n, 0n, 0n, "");
+      const st = makeSrvstate(reg, ent, app, null, qu, null, 0n, 0n, 0n, "", 0n);
       const srv: ReloadSrvPid<S, Q, R, K, X> = spawn(
         (() => {
           sup.trapExit(true);
@@ -2255,17 +2649,23 @@ export namespace acr_reload {
 
   /**
    * A one-shot proxy watches the server through a removable link, absorbs late replies and
-   * identifies itself to the caller by pid, so concurrent actors never share a clock-based ref.
+   * identifies itself to the caller by pid, so concurrent actors never share a clock-based ref. A request
+   * the runtime cannot send (nested past the wire depth limit) is answered at once with SrvCallFailed.
    */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvRpcProxy<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, request: ((a0: Pid<ReloadSrvReply<R>>) => boolean), caller: Pid<ReloadSrvReply<R>>, deadline: bigint): string {
     sup.trapExit(true);
     sup.link(srv);
     const me: Pid<ReloadSrvReply<R>> = self();
     const tag: Pid<string> = self();
+    const sent = xaTry(
+      ((): boolean => {
+        return request(me);
+      })
+    );
     const answer = (
-      al_truthy(request(me))
+      (vecp(sent) && al_eq(al_at(sent, 0n), sym("ok")))
         ? (() => {
           const __xar_msg = recvTimeout(remainingMs(deadline)); // recv-match
           if (__xar_msg === null) {
@@ -2282,7 +2682,7 @@ export namespace acr_reload {
             return message;
           }
         })()
-        : null
+        : SrvCallFailed(0n, ("reload: request not deliverable: " + tryErrStr(sent)))
     );
     sup.unlink(srv);
     send(caller, SrvRpcDone(tag, answer));
@@ -2315,7 +2715,7 @@ export namespace acr_reload {
 
   /** Use a small bounded grace for scheduling the proxy's final reply. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function srvRpc<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, request: ((a0: Pid<ReloadSrvReply<R>>) => boolean), deadline: bigint): ReloadSrvReply<R> | null {
     const me: Pid<ReloadSrvReply<R>> = self();
     const proxy: Pid<string> = spawn(
@@ -2327,11 +2727,16 @@ export namespace acr_reload {
     return srvAwaitRpc(proxy, al_wrap((deadline + 100000000n)));
   }
 
-  /** Return the failure reason (including queue overflow) rather than conflating errors with nil. */
-  /** @caps (!io !actors) */
+  /**
+   * Return the failure reason (including queue overflow) rather than conflating errors with nil. A zero
+   * timeout can never observe a reply, so it fails at once without sending (no unobserved state change).
+   */
+  /** @caps (!io !actors !try) */
   export function reloadCallResult<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, req: Q, timeoutMs: bigint): res.Result<R, string> {
     if ((timeoutMs < 0n)) {
       return res.err("reload: call timeout must be non-negative");
+    } else if ((timeoutMs === 0n)) {
+      return res.err("reload: call timed out (zero timeout; request not sent)");
     } else {
       const reply = srvRpc(srv, ((from) => {
         return send(srv, SrvCall(0n, from, req));
@@ -2355,7 +2760,7 @@ export namespace acr_reload {
   }
 
   /** Preserve the optional-value call API, rejecting negative timeouts without sending anything. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadCall<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, req: Q, timeoutMs: bigint): R | null {
     const __xar_m = reloadCallResult(srv, req, timeoutMs);
     if (false) {
@@ -2372,7 +2777,7 @@ export namespace acr_reload {
 
   /** Use the deadline computed before enqueue for both the server and its caller. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function requestUpgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: string, extra: X, timeoutMs: bigint, canary: bigint, owner: Pid<string> | null, down: boolean): res.Result<string, string> {
     const deadline = deadlineIn(boundedMs(timeoutMs, 5000n));
     const window = boundedMs(canary, 0n);
@@ -2393,20 +2798,20 @@ export namespace acr_reload {
   }
 
   /** Migrate and health-check under one caller deadline, optionally protecting canary writes. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadUpgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: string, extra: X, timeoutMs: bigint, canaryMs: bigint): res.Result<string, string> {
     return requestUpgrade(srv, vsn, extra, timeoutMs, canaryMs, null, null);
   }
 
   /** Explicit downgrade deliberately runs the target code-change, unlike snapshot restoration. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadDowngrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: string, extra: X, timeoutMs: bigint): res.Result<string, string> {
     return requestUpgrade(srv, vsn, extra, timeoutMs, 0n, null, true);
   }
 
   /** Reserve or suspend only while this request's deadline and requested lease are still live. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function requestSuspend<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint, leaseMs: bigint, owner: Pid<string> | null, hold: boolean): boolean {
     const deadline = deadlineIn(boundedMs(timeoutMs, 5000n));
     const lease = deadlineIn(leaseMs);
@@ -2426,20 +2831,20 @@ export namespace acr_reload {
   }
 
   /** Buffer business traffic until explicitly resumed or the positive suspend lease elapses. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadSuspendLease<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint, leaseMs: bigint): boolean {
     return ((leaseMs > 0n) ? requestSuspend(srv, timeoutMs, boundedMs(leaseMs, 30000n), null, true) : null);
   }
 
   /** Default suspension leases expire after 30 seconds; an abandoned controller cannot wedge the server. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadSuspend<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint): boolean {
     return reloadSuspendLease(srv, timeoutMs, 30000n);
   }
 
   /** End a reservation only for its owner and never release an unrestored abort snapshot. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function requestResume<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint, owner: Pid<string> | null, commit: boolean): boolean {
     const reply = srvRpc(srv, ((from) => {
       return send(srv, SrvResume(0n, from, owner, commit));
@@ -2457,13 +2862,13 @@ export namespace acr_reload {
   }
 
   /** Resume pending work in FIFO order without waiting for handlers to finish. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadResume<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint): boolean {
     return requestResume(srv, timeoutMs, null, null);
   }
 
   /** Query committed live status, or return nil if the server does not respond. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadStatus<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint): ReloadStatus | null {
     const reply = srvRpc(srv, ((from) => {
       return send(srv, SrvGetStatus(0n, from));
@@ -2481,7 +2886,7 @@ export namespace acr_reload {
   }
 
   /** Stop at the next FIFO control opportunity, even when business traffic is suspended. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadServerStop<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint): boolean {
     const reply = srvRpc(srv, ((from) => {
       return send(srv, SrvStop(0n, from));
@@ -2497,15 +2902,31 @@ export namespace acr_reload {
     }
   }
 
-  /** Spawn n hot-upgradeable worker actors initialized at init-vsn. */
+  /** Kill servers started by a fleet start that failed part-way, so no orphan keeps running. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps !actors */
+  function fleetKillAll<S, Q, R, K, X>(srvs: readonly ReloadSrvPid<S, Q, R, K, X>[]): boolean {
+    if ((srvs === null)) {
+      return true;
+    } else {
+      sup.exitActor(head(srvs), sym("kill"));
+      return fleetKillAll(tail(srvs));
+    }
+  }
+
+  /**
+   * Spawn n hot-upgradeable worker actors initialized at init-vsn; on a failure, the servers already
+   * started are killed before the error is returned.
+   */
+  // local
+  /** @caps (!io !actors !try) */
   function fleetStartLoop<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, initVsn: string, initState: S, rem: bigint, acc: readonly ReloadSrvPid<S, Q, R, K, X>[]): res.Result<readonly ReloadSrvPid<S, Q, R, K, X>[], string> {
     if ((rem <= 0n)) {
       return res.ok(reverse(acc));
     } else {
       const __xar_m = reloadServerStart(reg, initVsn, initState);
       if (false) {
+        fleetKillAll(acc);
         return res.err(e);
       }
       if (false) {
@@ -2515,8 +2936,8 @@ export namespace acr_reload {
     }
   }
 
-  /** Start a managed fleet of count hot-upgradeable worker actors on init-vsn. */
-  /** @caps (!io !actors) */
+  /** Start a managed fleet of count hot-upgradeable worker actors on init-vsn (all or none). */
+  /** @caps (!io !actors !try) */
   export function reloadFleetStart<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, initVsn: string, initState: S, count: bigint): res.Result<readonly ReloadSrvPid<S, Q, R, K, X>[], string> {
     if ((count <= 0n)) {
       return res.err("reload-fleet-start: count must be positive");
@@ -2526,7 +2947,7 @@ export namespace acr_reload {
   }
 
   /** Stop all worker actors in a fleet. */
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   export function reloadFleetStop<S, Q, R, K, X>(workers: readonly ReloadSrvPid<S, Q, R, K, X>[], timeoutMs: bigint): boolean {
     if ((workers === null)) {
       return true;
@@ -2544,9 +2965,21 @@ export namespace acr_reload {
     readonly error: string;
   }
 
+  /** True when some pid occurs twice in the worker list. */
+  // local
+  function fleetDupP<S, Q, R, K, X>(workers: readonly ReloadSrvPid<S, Q, R, K, X>[]): boolean {
+    if ((workers === null)) {
+      return null;
+    } else if (al_truthy(member(head(workers), tail(workers)))) {
+      return true;
+    } else {
+      return fleetDupP(tail(workers));
+    }
+  }
+
   /** Reserve and query every worker before starting migration; nil status is a failure, not a skip. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function fleetReserve<S, Q, R, K, X>(workers: readonly ReloadSrvPid<S, Q, R, K, X>[], owner: Pid<string>, timeout: bigint, leaseMs: bigint, probeFirst: boolean, blocked: boolean, rev: readonly FleetItem<S, Q, R, K, X>[]): readonly FleetItem<S, Q, R, K, X>[] {
     if ((workers === null)) {
       return reverse(rev);
@@ -2656,7 +3089,7 @@ export namespace acr_reload {
 
   /** Ensure the held worker still belongs to this transaction when checking its version. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function requestFleetStatus<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<string>, timeout: bigint): ReloadStatus | null {
     const reply = srvRpc(srv, ((from) => {
       return send(srv, SrvGetFleetStatus(0n, from, owner));
@@ -2675,7 +3108,7 @@ export namespace acr_reload {
 
   /** Check every held worker and reject missing status or uncommitted versions before publication. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function fleetReady<S, Q, R, K, X>(items: readonly FleetItem<S, Q, R, K, X>[], owner: Pid<string>, target: string, timeout: bigint, rev: readonly FleetItem<S, Q, R, K, X>[]): readonly FleetItem<S, Q, R, K, X>[] {
     if ((items === null)) {
       return reverse(rev);
@@ -2690,7 +3123,7 @@ export namespace acr_reload {
 
   /** Ask the worker to restore its own saved entry and state, and distinguish failure from no-op. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function requestRestore<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<string>, timeout: bigint): string {
     const reply = srvRpc(srv, ((from) => {
       return send(srv, SrvRestoreSnapshot(0n, from, owner));
@@ -2709,7 +3142,7 @@ export namespace acr_reload {
 
   /** Verify restore and resume independently, and report unavailable versions explicitly as nil. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function fleetFinish<S, Q, R, K, X>(items: readonly FleetItem<S, Q, R, K, X>[], owner: Pid<string>, timeout: bigint, decision: string, rev: readonly FleetWorkerOutcome[]): readonly FleetWorkerOutcome[] {
     if ((items === null)) {
       return reverse(rev);
@@ -2765,6 +3198,8 @@ export namespace acr_reload {
       return res.err("reload-fleet-upgrade: empty worker fleet");
     } else if ((!(al_eq(strategy, sym("atomic")) || al_eq(strategy, sym("canary"))))) {
       return res.err("reload-fleet-upgrade: unknown strategy");
+    } else if (al_truthy(fleetDupP(workers))) {
+      return res.err("reload-fleet-upgrade: duplicate worker pid");
     } else {
       const owner: Pid<string> = spawn(
         (() => {

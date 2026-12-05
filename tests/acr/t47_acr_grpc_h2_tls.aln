@@ -9,6 +9,11 @@
 ;;; (d) TLS 1.3 + mTLS gRPC under both cipher suites: client identity check, 16 concurrent multiplexed RPCs
 ;;;     on one connection with out-of-order completion, KeyUpdate in both directions, rejected anonymous
 ;;;     clients, and clean server shutdown
+;;; (e) Hardening: 256 idle half-open connections are evicted (PINGs do not keep them alive) while busy
+;;;     connections survive, stalled requests are cancelled, silent TCP sockets cannot block TLS
+;;;     handshakes, one RPC's deadline never tears down a sibling stream, >16 MiB replies and requests fail
+;;;     with RESOURCE_EXHAUSTED, RFC 9113 zero WINDOW_UPDATE / field whitespace rules, and rapid resets
+;;;     cannot exceed max-streams live handlers
 
 (import acr_net :as net)
 (import acr_h2 :as h2)
@@ -175,9 +180,19 @@
     ((grpc/grpc-emit em (cat "item-" (str i))) (emit-loop em (fx+ i 1) n))
     (t nil)))
 
+;; test.Echo/Edge: FAILED_PRECONDITION whose message starts and ends with a space.
+(def- h-edge ((req str) (md (map str str))) -> grpc/GrpcReply
+  (grpc/grpc-error 9 " edge "))
+
+;; test.Stream/Huge: emit one message of count bytes, then claim success (the server must not).
+(def- h-huge ((req str) (md (map str str)) (em grpc/GrpcEmitter)) -> grpc/GrpcStatus (!io !actors)
+  (let ((fs (fields-of req)))
+    (grpc/grpc-emit em (repeat-str "h" (if (null fs) 0 (field-int fs 2 0)) nil))
+    (grpc/grpc-status-ok)))
+
 ;; Build the test service route table.
 (def- test-routes () -> grpc/GrpcRoutes (!io !actors !dyn)
-  (let* ((r0 (grpc/grpc-new-routes))
+  (let* ((r0 (grpc/grpc-route-stream (grpc/grpc-new-routes) "test.Stream" "Huge" h-huge))
          (r1 (grpc/grpc-route-unary r0 "test.Echo" "Unary" h-unary))
          (r2 (grpc/grpc-route-unary r1 "test.Echo" "Validate" h-validate))
          (r3 (grpc/grpc-route-unary r2 "test.Echo" "Lookup" h-lookup))
@@ -186,8 +201,9 @@
          (r6 (grpc/grpc-route-unary r5 "test.Echo" "Big" h-big))
          (r7 (grpc/grpc-route-unary r6 "test.Echo" "Size" h-size))
          (r8 (grpc/grpc-route-unary r7 "test.Echo" "Who" h-who))
-         (r9 (grpc/grpc-route-unary r8 "test.Echo" "Binary" h-bin)))
-    (grpc/grpc-route-stream r9 "test.Stream" "Count" h-count)))
+         (r9 (grpc/grpc-route-unary r8 "test.Echo" "Binary" h-bin))
+         (r10 (grpc/grpc-route-unary r9 "test.Echo" "Edge" h-edge)))
+    (grpc/grpc-route-stream r10 "test.Stream" "Count" h-count)))
 
 ;; ============================================================================
 ;; (a) Pure helpers
@@ -637,7 +653,7 @@
 
 ;; Small-limit server: requests over max-recv get RESOURCE_EXHAUSTED, responses over max-send too.
 (def- test-limits () -> bool (!io !actors !dyn !try)
-  (let* ((opts (grpc/make-grpcserveropts 1024 2048 4 0 1 10000))
+  (let* ((opts (grpc/make-grpcserveropts 1024 2048 4 0 1 10000 15000))
          (srv (need "limits server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
          (c (need "limits client" (grpc/grpc-connect "127.0.0.1" (grpc/grpc-server-port srv)))))
     (check "request over max-recv -> RESOURCE_EXHAUSTED"
@@ -648,6 +664,13 @@
     (check "response over max-send -> RESOURCE_EXHAUSTED"
       (fx= (grpc/grpcresponse-status (grpc/grpc-call c "test.Echo" "Big" (echo-req "" 4096 "" 0) (map) 5000))
            (grpc/grpc-code 'resource-exhausted)))
+    (let ((r (grpc/grpc-call-stream c "test.Stream" "Huge" (echo-req "" 4096 "" 0) (map) 5000)))
+      (check "streamed message over max-send fails the RPC with RESOURCE_EXHAUSTED"
+        (and (fx= (grpc/grpcstreamresponse-status r) (grpc/grpc-code 'resource-exhausted))
+             (null (grpc/grpcstreamresponse-messages r)))))
+    (let ((r (grpc/grpc-call-stream c "test.Stream" "Huge" (echo-req "" 100 "" 0) (map) 5000)))
+      (check "streamed message under max-send OK"
+        (and (fx= (grpc/grpcstreamresponse-status r) 0) (equal (grpc/grpcstreamresponse-messages r) (list (repeat-str "h" 100 nil))))))
     (check "limits client close" (grpc/grpc-close c))
     (check "limits server stop" (grpc/grpc-server-stop srv))
     t))
@@ -1144,12 +1167,444 @@
   (print "  mTLS identity, 16-way multiplexing, KeyUpdate both ways, anonymous refusal, both suites: PASS")
   t)
 
+;; ============================================================================
+;; (e) Hardening regressions
+;; ============================================================================
+
+;; Client preface plus empty SETTINGS.
+(def- h2c-pre () -> str
+  (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)))
+
+;; Open n raw connections that each leave one request half-open (HEADERS without END_STREAM).
+(def- open-half ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (open-half port (fx- n 1)
+      (cons (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Size")))) acc))))
+
+;; Count connections that were closed with GOAWAY(NO_ERROR) followed by EOF, closing each socket.
+(def- count-evicted ((fds (list i64)) (ok i64)) -> i64 !io
+  (if (null fds)
+    ok
+    (let* ((fd (car fds))
+           (code (read-goaway fd "" 6))
+           (eof (and (fx= code 0) (equal (net/acr-tcp-read-opt fd 1 4000) ""))))
+      (net/acr-tcp-close fd)
+      (count-evicted (cdr fds) (if eof (fx+ ok 1) ok)))))
+
+;; Send a PING every 100 ms, n times, ignoring write failures once the server has closed.
+(def- ping-loop ((fd i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd (h2/acr-h2-frame-ping "keepidle" nil) 1000)
+      (sleep-ms 100)
+      (ping-loop fd (fx- n 1)))))
+
+;; HIGH-1: idle budget 400 ms. Half-open streams and PINGs never keep a connection alive, 256 of them
+;; (the whole connection cap) are evicted so legitimate clients get in, a stalled request on a busy
+;; connection is cancelled, and a connection whose handler runs past the budget is never evicted.
+(def- test-idle-evict () -> bool (!io !actors !dyn !try)
+  (let* ((opts (grpc/make-grpcserveropts 4194304 4194304 100 0 4 10000 400))
+         (srv (need "idle server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
+         (port (grpc/grpc-server-port srv))
+         (pinger (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Size"))))))
+    (ping-loop pinger 10)
+    (check "idle: PINGs do not keep a half-open connection alive" (fx= (count-evicted (list pinger) 0) 1))
+    ;; A busy connection: stream 1 runs a 1500 ms handler while stream 3 stalls without END_STREAM.
+    (let* ((t0 (sys-time-ns))
+           (busy (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Slow"))
+                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "busy" 1500 "" 0)))
+                                   (h2/acr-h2-encode-frame 1 4 3 (req-block "/test.Echo/Size")))))
+           (stall (need "stalled request cancelled" (await-frame busy "" 1 5 3 8)))
+           (rst (need "stalled request reset" (await-frame busy (cdr stall) 3 0 3 8)))
+           (data (need "busy handler answered" (await-frame busy (cdr rst) 0 0 1 8)))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check "idle: stalled request -> trailers-only CANCELLED" (equal (frame-status (car stall)) "1"))
+      (check "idle: stalled request then RST_STREAM(NO_ERROR)" (equal (h2/h2frame-payload (car rst)) (hex "00000000")))
+      (check "idle: running handler outlives the idle budget"
+        (and (equal (h2/h2frame-payload (car data)) (frame1 "slow:busy")) (fx>= ms 1400)))
+      (check "idle: connection evicted once its handler finished" (fx= (count-evicted (list busy) 0) 1)))
+    ;; Fill the whole 256-connection cap with half-open streams; every one is evicted.
+    (let* ((fds (open-half port 256 nil))
+           (evicted (count-evicted fds 0)))
+      (check (cat "idle: 256 half-open connections evicted (" (str evicted) ")") (fx= evicted 256)))
+    (let ((c (need "client after eviction" (grpc/grpc-connect "127.0.0.1" port))))
+      (check "idle: legitimate call after eviction"
+        (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Size" (echo-req "" 0 "abc" 0) (map) 5000)) "3"))
+      (check "idle: 900 ms handler on a 400 ms idle budget"
+        (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Slow" (echo-req "long" 900 "" 0) (map) 5000))
+               "slow:long"))
+      (grpc/grpc-close c))
+    (check "idle server stop" (grpc/grpc-server-stop srv))
+    (print "  idle half-open eviction (256 conns, PING-proof), stalled-request cancel, busy connections kept: PASS")
+    t))
+
+;; Open n silent TCP connections that never send a ClientHello.
+(def- open-silent ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (open-silent port (fx- n 1) (cons (need "silent connect" (net/acr-tcp-connect-opt "127.0.0.1" port 3000)) acc))))
+
+;; Close every socket in fds.
+(def- close-all ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; MEDIUM-2: the accept loop hands every socket to its own handshake actor, so 4 and then 24 silent
+;; sockets add no measurable delay to a legitimate TLS client (under twice an unloaded baseline plus
+;; 200 ms, robust to emulation noise; the drip pool took seconds and the original code timed out).
+(def- test-tls-silent ((pki Pki)) -> bool (!io !fs-ro !actors !dyn !try)
+  (let* ((srv (need "silent-socket TLS server"
+                (grpc/grpc-server-start-tls 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki) (map 'key-kind "p256"))))
+         (port (grpc/grpc-server-port srv))
+         (ms0 (silent-call pki port))
+         (silent4 (open-silent port 4 nil))
+         (ms4 (silent-call pki port))
+         (silent24 (open-silent port 20 silent4))
+         (ms24 (silent-call pki port)))
+    (check (cat "tls: 4 silent sockets add no delay (" (str ms4) " ms vs " (str ms0) " ms)") (fx< ms4 (fx+ (fx* 2 ms0) 200)))
+    (check (cat "tls: 24 silent sockets add no delay (" (str ms24) " ms vs " (str ms0) " ms)") (fx< ms24 (fx+ (fx* 2 ms0) 200)))
+    (close-all silent24)
+    (check "silent-socket TLS server stop" (grpc/grpc-server-stop srv))
+    (print (cat "  0 / 4 / 24 silent TCP sockets + legitimate TLS gRPC call in " (str ms0) " / " (str ms4) " / "
+                (str ms24) " ms: PASS"))
+    t))
+
+;; Connect a TLS client with a 3 s handshake budget and make one call, returning the elapsed ms.
+(def- silent-call ((pki Pki) (port i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (c (need "TLS client beside silent sockets"
+              (grpc/grpc-connect-tls "127.0.0.1" port "localhost" (put (cli-opts pki nil "") 'timeout-ms "3000"))))
+         (r (grpc/grpc-call c "test.Echo" "Lookup" (echo-req "k1" 0 "" 0) (map) 3000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check "tls: call succeeds beside silent sockets" (fx= (grpc/grpcresponse-status r) 0))
+    (check "tls: silent-socket client close" (grpc/grpc-close c))
+    ms))
+
+;; Count sockets the server closed (EOF within ms).
+(def- count-eof ((fds (list i64)) (ms i64) (acc i64)) -> i64 !io
+  (if (null fds) acc (count-eof (cdr fds) ms (if (equal (net/acr-tcp-read-opt (car fds) 1 ms) "") (fx+ acc 1) acc))))
+
+;; Keep the first n elements of xs.
+(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; MEDIUM-2/4: at most 256 handshakes run at once (sockets beyond the cap are closed at once), and
+;; grpc-server-stop closes in-flight handshake sockets, returning t promptly even though 'timeout-ms
+;; (5 s) exceeds the server's handshake-ms (1 s, which bounds stop's drain).
+(def- test-tls-hs-cap ((pki Pki)) -> bool (!io !fs-ro !actors !dyn !try)
+  (let* ((opts (grpc/make-grpcserveropts 4194304 4194304 100 0 4 1000 15000))
+         (srv (need "handshake-cap TLS server"
+                (grpc/grpc-server-start-tls-opts 0 (test-routes) (pki-srv-der pki) (pki-srv-key pki)
+                  (map 'key-kind "p256" 'timeout-ms "5000") opts)))
+         (port (grpc/grpc-server-port srv))
+         (held (open-silent port 256 nil))
+         (_settle (sleep-ms 300))
+         (extra (open-silent port 4 nil)))
+    (check "tls: sockets beyond the 256 handshake cap are closed" (fx= (count-eof extra 3000 0) 4))
+    (check "tls: in-flight handshakes stay open" (fx= (count-eof (take-n held 4 nil) 100 0) 0))
+    (let* ((t0 (sys-time-ns))
+           (ok (grpc/grpc-server-stop srv))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check (cat "tls: stop with 256 silent handshakes returns t promptly (" (str ms) " ms)") (and ok (fx< ms 3000)))
+      (check "tls: stop closed in-flight handshake sockets" (fx= (count-eof (take-n held 8 nil) 3000 0) 8)))
+    (close-all extra)
+    (close-all held)
+    (print "  256-handshake cap (excess closed), prompt stop with 5 s handshake timeout: PASS")
+    t))
+
+;; Per-stream results of a raw two-stream exchange.
+(struct Col (s3-bytes i64) (s1-status str) (s3-status str) (goaway bool) (dec h2/HpackCtx))
+
+;; Collect frames until both streams 1 and 3 carry a grpc-status, a GOAWAY or EOF arrives, or the budget ends.
+(def- col-loop ((fd i64) (buf str) (c Col) (budget i64)) -> Col !io
+  (if (and (fx> (len (col-s1-status c)) 0) (fx> (len (col-s3-status c)) 0))
+    c
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (let ((ft (h2/h2frame-ftype f))
+             (sid (h2/h2frame-stream-id f)))
+         (cond
+           ((and (fx= ft 0) (fx= sid 3))
+            (col-loop fd rest (col-with-s3-bytes c (fx+ (col-s3-bytes c) (len (h2/h2frame-payload f)))) budget))
+           ((fx= ft 1)
+            (match (h2/acr-h2-hpack-decode (col-dec c) (h2/h2frame-payload f))
+              ((h2/HpackOk pairs dec1)
+               (let* ((st (field-text pairs "grpc-status"))
+                      (c1 (col-with-dec c dec1))
+                      (c2 (cond
+                            ((equal st "") c1)
+                            ((fx= sid 1) (col-with-s1-status c1 st))
+                            ((fx= sid 3) (col-with-s3-status c1 st))
+                            (t c1))))
+                 (col-loop fd rest c2 budget)))
+              (_ c)))
+           ((fx= ft 7) (col-with-goaway c t))
+           (t (col-loop fd rest c budget)))))
+      ((h2/H2FrameNeedMore)
+       (let ((chunk (if (fx> budget 0) (net/acr-tcp-read-opt fd 65536 5000) nil)))
+         (if (or (null chunk) (equal chunk "")) c (col-loop fd (cat buf chunk) c (fx- budget 1)))))
+      (_ c))))
+
+;; MEDIUM-3: stream 1 has a 300 ms deadline while stream 3 streams a 16 MiB reply to a client that
+;; stops reading for 800 ms. Stream 1 alone ends with DEADLINE_EXCEEDED; stream 3 completes in full.
+(def- test-deadline-isolation () -> bool (!io !actors !dyn !try)
+  (let* ((opts (grpc/make-grpcserveropts 4194304 16777216 100 0 4 10000 15000))
+         (srv (need "isolation server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
+         (wire (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 2147483647)))
+                    (h2/acr-h2-frame-window-update 0 (fx- 2147483647 65535))
+                    (h2/acr-h2-encode-frame 1 4 1 (req-block-extra "/test.Echo/Slow" (list (cons "grpc-timeout" "300m"))))
+                    (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "s1" 3000 "" 0)))
+                    (h2/acr-h2-encode-frame 1 4 3 (req-block "/test.Echo/Big"))
+                    (h2/acr-h2-encode-frame 0 1 3 (frame1 (echo-req "" 16777216 "" 0)))))
+         (fd (raw-open (grpc/grpc-server-port srv) wire)))
+    (sleep-ms 800)
+    (let ((c (col-loop fd "" (make-col 0 "" "" nil (h2/acr-h2-hpack-new 4096)) 4000)))
+      (check "isolation: no GOAWAY" (not (col-goaway c)))
+      (check "isolation: stream 1 DEADLINE_EXCEEDED" (equal (col-s1-status c) "4"))
+      (check (cat "isolation: stream 3 full 16 MiB reply (" (str (col-s3-bytes c)) " B)") (fx= (col-s3-bytes c) 16777221))
+      (check "isolation: stream 3 OK" (equal (col-s3-status c) "0")))
+    (net/acr-tcp-close fd)
+    (check "isolation server stop" (grpc/grpc-server-stop srv))
+    (print "  300 ms deadline on stream 1 leaves sibling 16 MiB stream 3 intact: PASS")
+    t))
+
+;; MEDIUM-4: bounds above the 16 MiB framing limit are clamped, so an oversized unary reply or request
+;; fails with RESOURCE_EXHAUSTED instead of an empty grpc-status 0.
+(def- test-oversize () -> bool (!io !actors !dyn !try)
+  (let* ((opts (grpc/make-grpcserveropts 33554432 33554432 100 0 4 10000 15000))
+         (srv (need "oversize server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
+         (c (need "oversize client" (grpc/grpc-connect "127.0.0.1" (grpc/grpc-server-port srv)))))
+    (check "grpc-max-message is 16 MiB" (fx= (grpc/grpc-max-message) 16777216))
+    (let ((r (grpc/grpc-call c "test.Echo" "Big" (echo-req "" 16777232 "" 0) (map) 20000)))
+      (check "oversize: >16 MiB unary reply -> RESOURCE_EXHAUSTED"
+        (and (fx= (grpc/grpcresponse-status r) (grpc/grpc-code 'resource-exhausted)) (equal (grpc/grpcresponse-payload r) ""))))
+    (let* ((big (cat (hex "0001000001") (repeat-str "0123456789abcdef" 1048576 nil) "x"))
+           (r (grpc/grpc-call-raw c "/test.Echo/Size" big (map) 20000)))
+      (check "oversize: >16 MiB request -> RESOURCE_EXHAUSTED"
+        (fx= (grpc/grpcstreamresponse-status r) (grpc/grpc-code 'resource-exhausted))))
+    (check "oversize: connection healthy afterwards"
+      (equal (grpc/grpcresponse-payload (grpc/grpc-call c "test.Echo" "Size" (echo-req "" 0 "ab" 0) (map) 5000)) "2"))
+    (let ((r (grpc/grpc-call c "test.Echo" "Unary" (echo-req "ws" 1 "" 1) (map "x-trace" (cat " " (hex "09") "padded  ")) 5000)))
+      (check "metadata: surrounding SP/HTAB trimmed on the wire (RFC 9113 8.2.1)"
+        (and (fx= (grpc/grpcresponse-status r) 0) (equal (get-or (grpc/grpcresponse-trailers r) "x-echo" "") "padded"))))
+    (grpc/grpc-close c)
+    (check "oversize server stop" (grpc/grpc-server-stop srv))
+    (print "  >16 MiB unary reply/request -> RESOURCE_EXHAUSTED (bounds clamped to framing limit): PASS")
+    t))
+
+;; Messages to the rapid-reset concurrency probe.
+(data TCount
+  (TCountStart (who (pid TCount)))
+  (TCountAsk (reply-to (pid TMsg))))
+
+;; Track live handler actors via monitors, remembering the peak.
+(def- count-loop ((live i64) (peak i64)) -> sym !actors
+  (recv-match
+    ((TCountStart who) (monitor who) (count-loop (fx+ live 1) (if (fx>= live peak) (fx+ live 1) peak)))
+    ((list 'down _ _) (count-loop (fx- live 1) peak))
+    ((TCountAsk reply-to) (send reply-to (TRep 'count live peak)) (count-loop live peak))))
+
+;; Ask the probe for (live . peak), or (-1 . -1) on timeout.
+(def- ask-count ((counter (pid TCount)) (me (pid TMsg))) -> (pair i64 i64) !actors
+  (send counter (TCountAsk me))
+  (recv-match
+    ((TRep tag live peak) :when (eq tag 'count) (cons live peak))
+    ((:after 5000) (cons -1 -1))))
+
+;; Poll until the probe reports want live handlers (up to tries x 50 ms), returning the last live count.
+(def- await-live ((counter (pid TCount)) (me (pid TMsg)) (want i64) (tries i64)) -> i64 !actors
+  (let ((live (car (ask-count counter me))))
+    (if (or (fx= live want) (fx<= tries 0)) live (progn (sleep-ms 50) (await-live counter me want (fx- tries 1))))))
+
+;; HEADERS + DATA(END_STREAM) opening a Track call on sid.
+(def- track-open ((sid i64)) -> str
+  (cat (h2/acr-h2-encode-frame 1 4 sid (req-block "/test.Echo/Track")) (h2/acr-h2-encode-frame 0 1 sid (frame1 ""))))
+
+;; Open n Track calls from sid, each reset immediately when rst, as one wire string.
+(def- track-burst ((sid i64) (n i64) (rst bool) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse acc))
+    (track-burst (fx+ sid 2) (fx- n 1) rst
+      (cons (if rst (cat (track-open sid) (h2/acr-h2-frame-rst-stream sid 8)) (track-open sid)) acc))))
+
+;; LOW: with max-streams 4, four running handlers refuse a fifth stream (REFUSED_STREAM); resetting
+;; them plus a burst of 40 open-and-reset streams never runs more than four handler actors at once,
+;; and the freed slots admit a new call that completes.
+(def- test-rapid-reset () -> bool (!io !actors !dyn !try)
+  (let* (((counter (pid TCount)) (spawn (lambda () (count-loop 0 0)) nil))
+         ((handler grpc/GrpcUnaryFn) (lambda ((req str) (md (map str str))) -> grpc/GrpcReply
+                    (let (((me (pid TCount)) (self)))
+                      (send counter (TCountStart me))
+                      (sleep-ms 600)
+                      (grpc/grpc-ok "tracked"))))
+         (routes (grpc/grpc-route-unary (test-routes) "test.Echo" "Track" handler))
+         (opts (grpc/make-grpcserveropts 4194304 4194304 4 0 4 10000 15000))
+         (srv (need "rapid-reset server" (grpc/grpc-server-start-opts 0 routes opts)))
+         ((me (pid TMsg)) (self))
+         (fd (raw-open (grpc/grpc-server-port srv) (cat (h2c-pre) (track-burst 1 4 nil nil)))))
+    (check "rapid reset: four handlers running" (fx= (await-live counter me 4 60) 4))
+    (net/acr-tcp-write-opt fd (track-open 9) 3000)
+    (check "rapid reset: fifth stream refused while four handlers run"
+      (equal (h2/h2frame-payload (car (need "refused stream" (await-frame fd "" 3 0 9 8)))) (hex "00000007")))
+    (net/acr-tcp-write-opt fd (cat (h2/acr-h2-frame-rst-stream 1 8) (h2/acr-h2-frame-rst-stream 3 8)
+                                   (h2/acr-h2-frame-rst-stream 5 8) (h2/acr-h2-frame-rst-stream 7 8)
+                                   (track-burst 11 40 t nil))
+      3000)
+    (sleep-ms 300)
+    (let ((peak (cdr (ask-count counter me))))
+      (check (cat "rapid reset: live handlers stay within max-streams (peak " (str peak) ")") (fx= peak 4))
+      (print (cat "  rapid reset of 44 streams on max-streams 4: peak " (str peak) " live handlers")))
+    (check "rapid reset: reset handlers released" (fx= (await-live counter me 0 60) 0))
+    (net/acr-tcp-write-opt fd (track-open 91) 3000)
+    (check "rapid reset: freed slots admit a new call"
+      (equal (h2/h2frame-payload (car (need "post-reset reply" (await-frame fd "" 0 0 91 8)))) (frame1 "tracked")))
+    (net/acr-tcp-close fd)
+    (check "rapid-reset server stop" (grpc/grpc-server-stop srv))
+    t))
+
+;; LOW: zero-increment WINDOW_UPDATE on an idle stream is a connection error, and field values with
+;; leading or trailing SP/HTAB are malformed (RFC 9113 Sections 5.1, 6.9 and 8.2.1).
+(def- test-rfc-low ((port i64)) -> bool !io
+  (let ((fd (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 8 0 5 (hex "00000000"))))))
+    (check "raw: zero WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)" (fx= (read-goaway fd "" 5) 1))
+    (net/acr-tcp-close fd))
+  (let ((lead (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 5 1
+                                               (req-block-extra "/test.Echo/Size" (list (cons "x-pad" " lead")))))))
+        (trail (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 5 1
+                                                (req-block-extra "/test.Echo/Size" (list (cons "x-pad" (cat "trail" (hex "09")))))))))
+        (inner (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1
+                                                (req-block-extra "/test.Echo/Size" (list (cons "x-pad" "in ner"))))
+                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 0 "abc" 0)))))))
+    (check "raw: leading SP in field value -> RST_STREAM(PROTOCOL_ERROR)"
+      (equal (h2/h2frame-payload (car (need "lead rst" (await-frame lead "" 3 0 1 8)))) (hex "00000001")))
+    (check "raw: trailing HTAB in field value -> RST_STREAM(PROTOCOL_ERROR)"
+      (equal (h2/h2frame-payload (car (need "trail rst" (await-frame trail "" 3 0 1 8)))) (hex "00000001")))
+    (check "raw: inner SP in field value accepted"
+      (equal (h2/h2frame-payload (car (need "inner reply" (await-frame inner "" 0 0 1 8)))) (frame1 "3")))
+    (net/acr-tcp-close lead)
+    (net/acr-tcp-close trail)
+    (net/acr-tcp-close inner)
+    t))
+
+;; MEDIUM-3: a client whose preface and SETTINGS arrive after the idle budget (but before the 2 s
+;; preface deadline) still gets a fresh budget and completes its call.
+(def- test-late-preface () -> bool (!io !actors !dyn !try)
+  (let* ((opts (grpc/make-grpcserveropts 4194304 4194304 100 0 4 10000 400))
+         (srv (need "late-preface server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
+         (fd (need "late-preface connect" (net/acr-tcp-connect-opt "127.0.0.1" (grpc/grpc-server-port srv) 3000))))
+    (sleep-ms 500)
+    (net/acr-tcp-write-opt fd (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Size"))
+                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 0 "abc" 0))))
+      3000)
+    (check "late preface: call completes on a fresh idle budget"
+      (equal (h2/h2frame-payload (car (need "late-preface reply" (await-frame fd "" 0 0 1 8)))) (frame1 "3")))
+    (net/acr-tcp-close fd)
+    (check "late-preface server stop" (grpc/grpc-server-stop srv))
+    t))
+
+;; MEDIUM-5: even stream IDs are idle even below the highest client stream (RFC 9113 Section 5.1.1),
+;; so WINDOW_UPDATE, RST_STREAM or DATA on stream 2 after stream 5 is a connection error.
+(def- test-even-idle ((port i64)) -> bool !io
+  (let ((open5 (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 5 (req-block "/test.Echo/Size"))))
+        (frames (list (h2/acr-h2-frame-window-update 2 1) (h2/acr-h2-frame-rst-stream 2 8)
+                      (h2/acr-h2-encode-frame 0 1 2 "abc"))))
+    (check "raw: WINDOW_UPDATE/RST_STREAM/DATA on even idle stream 2 after stream 5 -> GOAWAY(PROTOCOL_ERROR)"
+      (fx= (even-idle-goaways port open5 frames 0) 3))
+    t))
+
+;; Count connections that answered stream 5 followed by one frame of frames with GOAWAY(PROTOCOL_ERROR).
+(def- even-idle-goaways ((port i64) (pre str) (frames (list str)) (acc i64)) -> i64 !io
+  (if (null frames)
+    acc
+    (let* ((fd (raw-open port (cat pre (car frames))))
+           (code (read-goaway fd "" 5)))
+      (net/acr-tcp-close fd)
+      (even-idle-goaways port pre (cdr frames) (if (fx= code 1) (fx+ acc 1) acc)))))
+
+;; Send an empty-bodied request (HEADERS with END_STREAM) on each of n stream IDs from sid, every 100 ms.
+(def- empty-req-loop ((fd i64) (sid i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd (h2/acr-h2-encode-frame 1 5 sid (req-block "/test.Echo/Size")) 1000)
+      (sleep-ms 100)
+      (empty-req-loop fd (fx+ sid 2) (fx- n 1)))))
+
+;; Find the largest DATA payload on stream 1 until its trailers (or EOF), accepting any frame size.
+(def- max-data-frame ((fd i64) (buf str) (mx i64) (budget i64)) -> i64 !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest)
+     (cond
+       ((and (fx= (h2/h2frame-ftype f) 0) (fx= (h2/h2frame-stream-id f) 1))
+        (max-data-frame fd rest (if (fx> (len (h2/h2frame-payload f)) mx) (len (h2/h2frame-payload f)) mx) budget))
+       ((and (fx= (h2/h2frame-ftype f) 1) (fx= (h2/h2frame-stream-id f) 1) (not (fx= (fxand (h2/h2frame-flags f) 1) 0))) mx)
+       (t (max-data-frame fd rest mx budget))))
+    ((h2/H2FrameNeedMore)
+     (let ((chunk (if (fx> budget 0) (net/acr-tcp-read-opt fd 65536 4000) nil)))
+       (if (or (null chunk) (equal chunk "")) -1 (max-data-frame fd (cat buf chunk) mx (fx- budget 1)))))
+    (_ -1)))
+
+;; LOWs: empty or malformed requests are not idle-budget progress, DATA frames stay at 16 KiB under a
+;; 16 MiB SETTINGS_MAX_FRAME_SIZE, and grpc-message edge spaces are percent-encoded.
+(def- test-low-hardening () -> bool (!io !actors !dyn !try)
+  (let* ((opts (grpc/make-grpcserveropts 4194304 4194304 100 0 4 10000 400))
+         (srv (need "low server" (grpc/grpc-server-start-opts 0 (test-routes) opts)))
+         (port (grpc/grpc-server-port srv))
+         (kp (raw-open port (h2c-pre))))
+    (empty-req-loop kp 1 12)
+    (let* ((t0 (sys-time-ns))
+           (gone (count-evicted (list kp) 0))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check (cat "idle: empty-bodied requests do not keep a connection alive (" (str ms) " ms)") (and (fx= gone 1) (fx< ms 150))))
+    (let ((fd (raw-open port (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 2147483647) (cons 5 16777215)))
+                                  (h2/acr-h2-frame-window-update 0 (fx- 2147483647 65535))
+                                  (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Big"))
+                                  (h2/acr-h2-encode-frame 0 1 1 (frame1 (echo-req "" 200000 "" 0)))))))
+      (let ((mx (max-data-frame fd "" 0 400)))
+        (check (cat "raw: DATA frames capped at 16 KiB despite 16 MiB max frame (" (str mx) ")") (and (fx> mx 0) (fx<= mx 16384))))
+      (net/acr-tcp-close fd))
+    (let* ((fd (raw-open port (cat (h2c-pre) (h2/acr-h2-encode-frame 1 4 1 (req-block "/test.Echo/Edge"))
+                                   (h2/acr-h2-encode-frame 0 1 1 (frame1 "")))))
+           (f (need "edge reply" (await-frame fd "" 1 5 1 8))))
+      (check "raw: grpc-message edge spaces percent-encoded on the wire"
+        (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (h2/h2frame-payload (car f)))
+          ((h2/HpackOk pairs _) (equal (field-text pairs "grpc-message") "%20edge%20"))
+          (_ nil)))
+      (net/acr-tcp-close fd))
+    (let ((c (need "edge client" (grpc/grpc-connect "127.0.0.1" port))))
+      (check "client: edge-space grpc-message decodes back"
+        (equal (grpc/grpcresponse-message (grpc/grpc-call c "test.Echo" "Edge" "" (map) 5000)) " edge "))
+      (grpc/grpc-close c))
+    (check "low server stop" (grpc/grpc-server-stop srv))
+    (print "  late preface, even idle stream IDs, empty-request keepalive, 16 KiB DATA cap, grpc-message edges: PASS")
+    t))
+
+;; All hardening regressions.
+(def- test-hardening ((pki Pki)) -> bool (!io !fs-ro !actors !dyn !try)
+  (print "[hardening regressions]")
+  (test-idle-evict)
+  (test-late-preface)
+  (test-low-hardening)
+  (test-tls-silent pki)
+  (test-tls-hs-cap pki)
+  (test-deadline-isolation)
+  (test-oversize)
+  (test-rapid-reset)
+  (let ((srv (need "rfc server" (grpc/grpc-server-start 0 (test-routes)))))
+    (test-rfc-low (grpc/grpc-server-port srv))
+    (test-even-idle (grpc/grpc-server-port srv))
+    (check "rfc server stop" (grpc/grpc-server-stop srv)))
+  (print "  rapid-reset handler bound, zero WINDOW_UPDATE on idle stream, field whitespace: PASS")
+  t)
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
   (test-pure)
   (let ((pki (build-pki)))
     (test-h2-tls pki)
     (test-h2c)
-    (test-tls-grpc pki))
-  (print "PASS t47_acr_grpc_h2_tls: h2-over-tls13=chacha20+aes128gcm alpn=fail-closed grpc=unary+stream+errors+deadline+mtls mux16=ok malformed=rejected")
+    (test-tls-grpc pki)
+    (test-hardening pki))
+  (print "PASS t47_acr_grpc_h2_tls: h2-over-tls13=chacha20+aes128gcm alpn=fail-closed grpc=unary+stream+errors+deadline+mtls mux16=ok malformed=rejected hardening=idle+late-preface+tls-silent+hs-cap+deadline-isolation+oversize+rapid-reset+rfc+even-idle+md-trim")
   0)

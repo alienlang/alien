@@ -2455,7 +2455,11 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "lib/exp/jsonrpc.aln",
     "lib/exp/fs_safe.aln",
     "lib/exp/path.aln",
-    "lib/exp/lsp.aln"
+    "lib/exp/lsp.aln",
+    "lib/exp/prop.aln",
+    "lib/exp/prop_json.aln",
+    "lib/exp/prop_try.aln",
+    "lib/exp/regex.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2474,7 +2478,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tools/scripts/update-bench-docs.aln",
     "tools/scripts/sync-doc-links.aln",
     "tools/scripts/alien-flamegraph.aln",
-    "tools/scripts/alien-lsp.aln"
+    "tools/scripts/alien-lsp.aln",
+    "tools/scripts/alien-prop.aln"
   ];
   const testFs = [
     "tests/tooling_harness_check.aln",
@@ -2508,7 +2513,11 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_jsonrpc_regress_test.aln",
     "tests/exp_lib_fastpaths_test.aln",
     "tests/exp_lsp_test.aln",
-    "tests/exp_lsp_e2e_test.aln"
+    "tests/exp_lsp_e2e_test.aln",
+    "tests/exp_prop_test.aln",
+    "tests/exp_prop_cli_test.aln",
+    "tests/exp_regex_test.aln",
+    "tests/exp_regex_redos_test.aln"
   ];
   return append(
     srcFs,
@@ -2573,6 +2582,8 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("exp-script-os-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["os"]), envS, wd, null),
     xrtCmdJob("exp-lib-fastpaths-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), envS, wd, null),
     xrtCmdJob("exp-lsp-e2e-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), envS, wd, null),
+    xrtCmdJob("exp-prop-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prop"]), envS, wd, null),
+    xrtCmdJob("exp-regex-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["regex"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
@@ -2666,7 +2677,7 @@ export function xrtDoTestBody(st: unknown, cfg: unknown, jobs: unknown, leanLog:
   }
 }
 
-/** Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1. */
+/** Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xrtRunExamplesWork(st: unknown, cfg: unknown, work: unknown, jobs: unknown): unknown {
   const repo = cfg.get("repo");
@@ -2677,6 +2688,16 @@ export function xrtRunExamplesWork(st: unknown, cfg: unknown, work: unknown, job
   const exJobs = [
     xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], envS, wd, null),
+    xrtCmdJob("example: traits_demo.aln", "", [
+      "build/alien",
+      "--strict-types",
+      "--caps",
+      "none",
+      "--file",
+      "examples/traits_demo.aln",
+      "--run",
+      "main"
+    ], envS, wd, null),
     xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null),
     xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath, work]),
     xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath, work])

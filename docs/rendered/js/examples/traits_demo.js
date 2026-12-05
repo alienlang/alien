@@ -1,0 +1,354 @@
+// [Alien pure view (js) | 26 fns, 1 structs | 2 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+
+/** Named record ordered by points first and tag second, showing traits over a user struct type. */
+class Score {
+  constructor(tag, pts) {
+    this.tag = tag;
+    this.pts = pts;
+    Object.freeze(this);
+  }
+}
+
+/** Total order over one type: cmp returns a negative, zero, or positive i64 like strcmp. */
+/**
+ * Alien trait Ord: statically monomorphized, zero runtime dispatch.
+ * @template A
+ * @typedef {Object} Ord
+ * @property {(x: A, y: A) => bigint} cmp
+ */
+
+/** Rendering of one type to a stable, human-readable string. */
+/**
+ * Alien trait Show: statically monomorphized, zero runtime dispatch.
+ * @template A
+ * @typedef {Object} Show
+ * @property {(x: A) => string} show
+ */
+
+/**
+ * Three-way integer comparison normalized to -1/0/1, contracted so callers may rely on the sign
+ * alone and never on a subtraction that could overflow the 61-bit fixnum range.
+ */
+// local
+/** @param {bigint} x @param {bigint} y @ensures ((result >= -1n) && (result <= 1n)) @returns {bigint} */
+function i64Cmp(x, y) {
+  if ((x < y)) {
+    return -1n;
+  } else if ((x > y)) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** @param {bigint} x @param {bigint} y @returns {bigint} */
+function ordI64Cmp(x, y) {
+  return i64Cmp(x, y);
+}
+
+/** Alien impl (Ord i64) @type {Ord<bigint>} */
+const Ord_i64 = Object.freeze({ cmp: ordI64Cmp });
+
+/** @param {bigint} x @returns {string} */
+function showI64Show(x) {
+  return String(x);
+}
+
+/** Alien impl (Show i64) @type {Show<bigint>} */
+const Show_i64 = Object.freeze({ show: showI64Show });
+
+/** Compares two strings byte by byte from index i, the loop behind the (Ord str) impl. */
+// local
+/** @param {string} x @param {string} y @param {bigint} i @requires ((i >= 0n) && (i <= al_len(x))) @returns {bigint} */
+function strCmpAt(x, y, i) {
+  // decreases: (al_len(x) - i)
+  if (((i >= al_len(x)) && (i >= al_len(y)))) {
+    return 0n;
+  } else if ((i >= al_len(x))) {
+    return -1n;
+  } else if ((i >= al_len(y))) {
+    return 1n;
+  } else if ((al_at(x, i) < al_at(y, i))) {
+    return -1n;
+  } else if ((al_at(x, i) > al_at(y, i))) {
+    return 1n;
+  } else {
+    return strCmpAt(x, y, (i + 1n));
+  }
+}
+
+/** @param {string} x @param {string} y @returns {bigint} */
+function ordStrCmp(x, y) {
+  return strCmpAt(x, y, 0n);
+}
+
+/** Alien impl (Ord str) @type {Ord<string>} */
+const Ord_str = Object.freeze({ cmp: ordStrCmp });
+
+/** @param {string} x @returns {string} */
+function showStrShow(x) {
+  return x;
+}
+
+/** Alien impl (Show str) @type {Show<string>} */
+const Show_str = Object.freeze({ show: showStrShow });
+
+/** @param {Score} x @param {Score} y @returns {bigint} */
+function ordScoreCmp(x, y) {
+  const d = cmp(scorePts(x), scorePts(y));
+  if ((d === 0n)) {
+    return cmp(scoreTag(x), scoreTag(y));
+  } else {
+    return d;
+  }
+}
+
+/** Alien impl (Ord score) @type {Ord<Score>} */
+const Ord_score = Object.freeze({ cmp: ordScoreCmp });
+
+// Alien resolves this trait method statically; this view forwards to the impls.
+function cmp(x, y) {
+  if (typeof x === "bigint") {
+    return ordI64Cmp(x, y);
+  }
+  if (typeof x === "string") {
+    return ordStrCmp(x, y);
+  }
+  return ordScoreCmp(x, y);
+}
+
+/** @param {Score} x @returns {string} */
+function showScoreShow(x) {
+  return (scoreTag(x) + ":" + String(scorePts(x)));
+}
+
+/** Alien impl (Show score) @type {Show<Score>} */
+const Show_score = Object.freeze({ show: showScoreShow });
+
+// Alien resolves this trait method statically; this view forwards to the impls.
+function show(x) {
+  if (typeof x === "bigint") {
+    return showI64Show(x);
+  }
+  if (typeof x === "string") {
+    return showStrShow(x);
+  }
+  return showScoreShow(x);
+}
+
+/** Reverses one element list onto acc in a single tail-recursive pass, the loop every worker shares. */
+// local
+/** @template A @param {readonly A[]} xs @param {readonly A[]} acc @returns {readonly A[]} */
+function revOnto(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return revOnto(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Reverses a list of runs, the same loop one level up, so each merge pass can rebuild in input order. */
+// local
+/** @template A @param {readonly (readonly A[])[]} runs @param {readonly (readonly A[])[]} acc @returns {readonly (readonly A[])[]} */
+function revRuns(runs, acc) {
+  if ((runs === null)) {
+    return acc;
+  } else {
+    return revRuns(tail(runs), cons(head(runs), acc));
+  }
+}
+
+/** Merges two Ord-sorted lists into one, accumulating in reverse to stay tail recursive and stable. */
+// local
+/** @requires A: Ord @template A @param {readonly A[]} xs @param {readonly A[]} ys @param {readonly A[]} acc @returns {readonly A[]} */
+function mergeOnto(xs, ys, acc) {
+  if ((xs === null)) {
+    return revOnto(acc, ys);
+  } else if ((ys === null)) {
+    return revOnto(acc, xs);
+  } else if ((cmp(head(xs), head(ys)) <= 0n)) {
+    return mergeOnto(tail(xs), ys, cons(head(xs), acc));
+  } else {
+    return mergeOnto(xs, tail(ys), cons(head(ys), acc));
+  }
+}
+
+/** Wraps one element as a one-element run, the base case every bottom-up merge starts from. */
+// local
+/** @template A @param {A} x @returns {readonly A[]} */
+function oneRun(x) {
+  return [x];
+}
+
+/** Seeds the bottom-up sort with one single-element run per input element, in input order. */
+// local
+/** @template A @param {readonly A[]} xs @param {readonly (readonly A[])[]} acc @returns {readonly (readonly A[])[]} */
+function singletons(xs, acc) {
+  if ((xs === null)) {
+    return revRuns(acc, null);
+  } else {
+    return singletons(tail(xs), cons(oneRun(head(xs)), acc));
+  }
+}
+
+/** Merges adjacent run pairs once, halving the run count while preserving stability. */
+// local
+/** @requires A: Ord @template A @param {readonly (readonly A[])[]} runs @param {readonly (readonly A[])[]} acc @returns {readonly (readonly A[])[]} */
+function mergePass(runs, acc) {
+  if ((runs === null)) {
+    return revRuns(acc, null);
+  } else if ((tail(runs) === null)) {
+    return mergePass(tail(runs), cons(mergeOnto(head(runs), null, null), acc));
+  } else {
+    return mergePass(tail(tail(runs)), cons(mergeOnto(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Repeats merge passes until a single run remains, giving O(n log n) merges in O(1) stack. */
+// local
+/** @requires A: Ord @template A @param {readonly (readonly A[])[]} runs @returns {readonly A[]} */
+function mergeRounds(runs) {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return mergeRounds(mergePass(runs, null));
+  }
+}
+
+/** Stable bottom-up merge sort for any Ord type, specialized per element type with no dispatch. */
+/** @requires A: Ord @template A @param {readonly A[]} xs @returns {readonly A[]} */
+function mergeSort(xs) {
+  return mergeRounds(singletons(xs, null));
+}
+
+/** Clamps x into the inclusive lo..hi window of any Ord type, returning one of its three arguments. */
+/** @requires A: Ord @template A @param {A} x @param {A} lo @param {A} hi @ensures (al_equal(result, x) || al_equal(result, lo) || al_equal(result, hi)) @returns {A} */
+function clamp(x, lo, hi) {
+  if ((cmp(x, lo) < 0n)) {
+    return lo;
+  } else if ((cmp(x, hi) > 0n)) {
+    return hi;
+  } else {
+    return x;
+  }
+}
+
+/** Applies an effect-annotated transform to every element, preserving order and the caller's effect. */
+// local
+/** @template A @param {((a0: A) => A)} f @param {readonly A[]} xs @param {readonly A[]} acc @caps !e @returns {readonly A[]} */
+function mapOnto(f, xs, acc) {
+  if ((xs === null)) {
+    return revOnto(acc, null);
+  } else {
+    return mapOnto(f, tail(xs), cons(f(head(xs)), acc));
+  }
+}
+
+/** Sorts first, then maps: one constrained generic that is generic in its element type and its effect. */
+/** @requires A: Ord @template A @param {((a0: A) => A)} f @param {readonly A[]} xs @caps !e @returns {readonly A[]} */
+function mapSorted(f, xs) {
+  return mapOnto(f, mergeSort(xs), null);
+}
+
+/** Joins shown elements with commas, the tail-recursive worker behind render. */
+// local
+/** @requires A: Show @template A @param {readonly A[]} xs @param {string} acc @returns {string} */
+function showOnto(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return showOnto(tail(xs), (al_equal(acc, "") ? show(head(xs)) : (acc + "," + show(head(xs)))));
+  }
+}
+
+/** Renders any Show list as a single comma-separated line, so every demo row prints identically. */
+/** @requires A: Show @template A @param {readonly A[]} xs @returns {string} */
+function render(xs) {
+  return showOnto(xs, "");
+}
+
+/** Doubles a score's points, the pure transform passed to map-sorted at the Score instance. */
+// local
+/** @param {Score} s @returns {Score} */
+function doublePts(s) {
+  return makeScore(scoreTag(s), (2n * scorePts(s)));
+}
+
+/** Integer sample carrying duplicates and negatives, declared so its element type is inferable. */
+// local
+/** @returns {readonly bigint[]} */
+function nums() {
+  return [42n, -7n, 13n, 0n, 13n, 99n, -7n];
+}
+
+/** String sample carrying a duplicate and a shared prefix, to exercise lexicographic byte order. */
+// local
+/** @returns {readonly string[]} */
+function fruits() {
+  return ["pear", "fig", "apple", "fig", "quince"];
+}
+
+/** Score roster whose ties on points are broken by tag, exercising both impls of the struct type. */
+// local
+/** @returns {readonly Score[]} */
+function roster() {
+  return [makeScore("mu", 30n), makeScore("alpha", 12n), makeScore("zeta", 30n), makeScore("beta", 7n)];
+}
+
+/** One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score. */
+/** @returns {readonly string[]} */
+function main() {
+  const clampedI64 = [clamp(42n, 0n, 10n), clamp(-7n, 0n, 10n), clamp(5n, 0n, 10n)];
+  const clampedStr = [clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")];
+  const clampedScore = [clamp(makeScore("mu", 30n), makeScore("beta", 7n), makeScore("alpha", 12n))];
+  const step = doublePts;
+  return [
+    render(mergeSort(nums())),
+    render(mergeSort(fruits())),
+    render(mergeSort(roster())),
+    render(clampedI64),
+    render(clampedStr),
+    render(clampedScore),
+    render(mapSorted(step, roster()))
+  ];
+}
+

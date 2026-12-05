@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 14 structs | 55 effectful]
+# [Alien pure view (python) | 114 fns, 14 structs | 56 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -340,7 +340,7 @@ class AcrRaft__RaftNodeRt:
     idle: int
     ticker: Pid[AcrRaft__RaftTickMsg] | None
 
-# Transport router state: replica pids, partition labels, liveness, discovery table, and chaos.
+# Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos.
 @dataclass(frozen=True)
 class AcrRaft__RaftRouterSt:
     n: int
@@ -349,6 +349,7 @@ class AcrRaft__RaftRouterSt:
     alive: dict[int, bool]
     terms: dict[int, int]
     roles: dict[int, str]
+    cached_leader: int
     next_ref: int
     drop_every: int
     dup_every: int
@@ -357,7 +358,10 @@ class AcrRaft__RaftRouterSt:
     held_from: int
     held_to: int
     held: AcrRaft__RaftRpc | None
-    stats: dict[int, int]
+    stat_fwd: int
+    stat_drop: int
+    stat_dup: int
+    stat_reord: int
 
 # Logical clock period in milliseconds: one heartbeat per tick on leaders.
 # local
@@ -425,6 +429,14 @@ def acr_raft__log_range(m: dict[int, AcrRaft__RaftLogEntry], from_: int, to: int
 # Return every retained entry of a replica as a chronological list (tests and inspection).
 def acr_raft__raft_log_entries(st: AcrRaft__RaftNodeState) -> list[AcrRaft__RaftLogEntry]:
     return acr_raft__log_range(acr_raft__raftnodestate_log(st), al_wrap((acr_raft__raftnodestate_snapshot_index(st) + 1)), acr_raft__raftnodestate_last_index(st), None)
+
+# Copy retained entries in [from, to] into a fresh indexed map (faster than dropping a large prefix).
+# local
+def acr_raft__log_copy_range(src: dict[int, AcrRaft__RaftLogEntry], from_: int, to: int, acc: dict[int, AcrRaft__RaftLogEntry]) -> dict[int, AcrRaft__RaftLogEntry]:
+    if (from_ > to):
+        return acc
+    else:
+        return acr_raft__log_copy_range(src, al_wrap((from_ + 1)), to, (map_put(acc, from_, src.get(from_)) if (from_ in src) else acc))
 
 # Remove every entry with index in [from, to] from the indexed log.
 # local
@@ -630,44 +642,38 @@ def acr_raft__raft_become_leader(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft_
     )
     return acr_raft__raft_client_append(st1, [sym("noop"), "", "", ""])
 
-# Merge AppendEntries entries: skip snapshot-covered or matching entries, truncate only at the
-# first term conflict, and refuse (nil) to overwrite a committed index or open a gap.
+# Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
+# or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
 # local
-def acr_raft__merge_entries(st: AcrRaft__RaftNodeState, entries: list[AcrRaft__RaftLogEntry]) -> AcrRaft__RaftNodeState | None:
+def acr_raft__merge_contiguous(st: AcrRaft__RaftNodeState, entries: list[AcrRaft__RaftLogEntry], expected_index: int) -> tuple[AcrRaft__RaftNodeState, int] | None:
     if (entries is None):
-        return st
+        return cons(st, al_wrap((expected_index - 1)))
     else:
         e = head(entries)
         i = acr_raft__raftlogentry_index(e)
-        snap = acr_raft__raftnodestate_snapshot_index(st)
-        last = acr_raft__raftnodestate_last_index(st)
-        if (i < snap):
-            return acr_raft__merge_entries(st, tail(entries))
-        elif al_num_eq(i, snap):
-            if al_num_eq(acr_raft__raftlogentry_term(e), acr_raft__raftnodestate_snapshot_term(st)):
-                return acr_raft__merge_entries(st, tail(entries))
-            else:
-                return None
-        elif (i > al_wrap((last + 1))):
-            return None
-        elif al_num_eq(i, al_wrap((last + 1))):
-            return acr_raft__merge_entries(acr_raft__st_append(st, e), tail(entries))
-        elif al_num_eq(acr_raft__raft_term_at(st, i), acr_raft__raftlogentry_term(e)):
-            return acr_raft__merge_entries(st, tail(entries))
-        elif (i <= acr_raft__raftnodestate_commit_index(st)):
+        if (not al_num_eq(i, expected_index)):
             return None
         else:
-            return acr_raft__merge_entries(acr_raft__st_append(acr_raft__st_truncate_after(st, al_wrap((i - 1))), e), tail(entries))
-
-# Verify incoming entries are strictly consecutive starting at expected-index.
-# local
-def acr_raft__entries_contiguous(entries: list[AcrRaft__RaftLogEntry], expected_index: int) -> bool:
-    if (entries is None):
-        return True
-    elif al_num_eq(acr_raft__raftlogentry_index(head(entries)), expected_index):
-        return acr_raft__entries_contiguous(tail(entries), al_wrap((expected_index + 1)))
-    else:
-        return None
+            snap = acr_raft__raftnodestate_snapshot_index(st)
+            last = acr_raft__raftnodestate_last_index(st)
+            next_exp = al_wrap((expected_index + 1))
+            if (i < snap):
+                return acr_raft__merge_contiguous(st, tail(entries), next_exp)
+            elif al_num_eq(i, snap):
+                if al_num_eq(acr_raft__raftlogentry_term(e), acr_raft__raftnodestate_snapshot_term(st)):
+                    return acr_raft__merge_contiguous(st, tail(entries), next_exp)
+                else:
+                    return None
+            elif (i > al_wrap((last + 1))):
+                return None
+            elif al_num_eq(i, al_wrap((last + 1))):
+                return acr_raft__merge_contiguous(acr_raft__st_append(st, e), tail(entries), next_exp)
+            elif al_num_eq(acr_raft__raft_term_at(st, i), acr_raft__raftlogentry_term(e)):
+                return acr_raft__merge_contiguous(st, tail(entries), next_exp)
+            elif (i <= acr_raft__raftnodestate_commit_index(st)):
+                return None
+            else:
+                return acr_raft__merge_contiguous(acr_raft__st_append(acr_raft__st_truncate_after(st, al_wrap((i - 1))), e), tail(entries), next_exp)
 
 # Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, conflict-only
 # truncation, and a monotonic commit-index bounded by the last new entry, then apply.
@@ -676,23 +682,50 @@ def acr_raft__raft_append_entries(st: AcrRaft__RaftNodeState, term: int, prev_in
         return cons(st, None)
     else:
         st1 = acr_raft__become_follower(acr_raft__step_down_if_higher(st, term))
-        if ((prev_index < 0) or
-            (not al_truthy(acr_raft__entries_contiguous(entries, al_wrap((prev_index + 1)))))):
+        if (prev_index < 0):
             return cons(st1, None)
         elif ((prev_index >= acr_raft__raftnodestate_snapshot_index(st1)) and
             (not al_num_eq(acr_raft__raft_term_at(st1, prev_index), prev_term))):
             return cons(st1, None)
+        elif (entries is None):
+            old_commit = acr_raft__raftnodestate_commit_index(st1)
+            cand = (leader_commit if (leader_commit < prev_index) else prev_index)
+            new_commit = (cand if (cand > old_commit) else old_commit)
+            if (new_commit > old_commit):
+                return cons(
+                    acr_raft__raft_apply_committed(acr_raft__raftnodestate_with_commit_index(st1, new_commit)),
+                    True
+                )
+            else:
+                return cons(
+                    (
+                        acr_raft__raft_apply_committed(st1)
+                        if (old_commit > acr_raft__raftnodestate_last_applied(st1))
+                        else st1
+                    ),
+                    True
+                )
         else:
-            merged = acr_raft__merge_entries(st1, entries)
-            if (merged is None):
+            res = acr_raft__merge_contiguous(st1, entries, al_wrap((prev_index + 1)))
+            if (res is None):
                 return cons(st1, None)
             else:
-                last_new = al_wrap((prev_index + al_len(entries)))
+                merged = head(res)
+                last_new = tail(res)
                 old_commit = acr_raft__raftnodestate_commit_index(merged)
                 cand = (leader_commit if (leader_commit < last_new) else last_new)
                 new_commit = (cand if (cand > old_commit) else old_commit)
+                st2 = (
+                    acr_raft__raftnodestate_with_commit_index(merged, new_commit)
+                    if (new_commit > old_commit)
+                    else merged
+                )
                 return cons(
-                    acr_raft__raft_apply_committed(acr_raft__raftnodestate_with_commit_index(merged, new_commit)),
+                    (
+                        acr_raft__raft_apply_committed(st2)
+                        if (new_commit > acr_raft__raftnodestate_last_applied(st2))
+                        else st2
+                    ),
                     True
                 )
 
@@ -705,8 +738,8 @@ def acr_raft__count_replicated(id: int, n: int, idx: int, leader_id: int, leader
         mi = (leader_last if al_num_eq(id, leader_id) else al_map_get_or(match_map, id, 0))
         return acr_raft__count_replicated(al_wrap((id + 1)), n, idx, leader_id, leader_last, match_map, (al_wrap((acc + 1)) if (mi >= idx) else acc))
 
-# Scan current-term entries downward for the highest majority-replicated index (Figure 8);
-# entries from older terms are never committed by counting replicas.
+# Scan current-term entries downward from start-idx for the highest majority-replicated index
+# (Figure 8); entries from older terms are never committed by counting replicas.
 # local
 def acr_raft__find_figure8_commit(st: AcrRaft__RaftNodeState, n: int, cur_term: int, cur_commit: int, idx: int) -> int:
     if (idx <= cur_commit):
@@ -718,18 +751,23 @@ def acr_raft__find_figure8_commit(st: AcrRaft__RaftNodeState, n: int, cur_term: 
     else:
         return acr_raft__find_figure8_commit(st, n, cur_term, cur_commit, al_wrap((idx - 1)))
 
-# Raise a leader's commit-index under the Figure 8 rule without applying entries.
+# Raise a leader's commit-index under Figure 8 scanning downward from start-idx.
 # local
-def acr_raft__advance_commit_index(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft__RaftNodeState:
-    if (not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))):
+def acr_raft__advance_commit_from(st: AcrRaft__RaftNodeState, n: int, start_idx: int) -> AcrRaft__RaftNodeState:
+    cur_commit = acr_raft__raftnodestate_commit_index(st)
+    if ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or (start_idx <= cur_commit)):
         return st
     else:
-        cur_commit = acr_raft__raftnodestate_commit_index(st)
-        best = acr_raft__find_figure8_commit(st, n, acr_raft__raftnodestate_term(st), cur_commit, acr_raft__raftnodestate_last_index(st))
+        best = acr_raft__find_figure8_commit(st, n, acr_raft__raftnodestate_term(st), cur_commit, start_idx)
         if (best > cur_commit):
             return acr_raft__raftnodestate_with_commit_index(st, best)
         else:
             return st
+
+# Raise a leader's commit-index under the Figure 8 rule without applying entries.
+# local
+def acr_raft__advance_commit_index(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft__RaftNodeState:
+    return acr_raft__advance_commit_from(st, n, acr_raft__raftnodestate_last_index(st))
 
 # Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
 def acr_raft__raft_advance_commit(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft__RaftNodeState:
@@ -752,13 +790,17 @@ def acr_raft__append_reply_core(st: AcrRaft__RaftNodeState, peer: int, reply_ter
             if (new_match > acr_raft__raftnodestate_last_index(st))
             else new_match
         )
-        return acr_raft__advance_commit_index(acr_raft__raftnodestate_with_match_index(
+        st1 = acr_raft__raftnodestate_with_match_index(
             acr_raft__raftnodestate_with_next_index(
                 st,
                 map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
             ),
             map_put(acr_raft__raftnodestate_match_index(st), peer, capped)
-        ), n)
+        )
+        if ((capped > old_match) and (capped > acr_raft__raftnodestate_commit_index(st1))):
+            return acr_raft__advance_commit_from(st1, n, capped)
+        else:
+            return st1
     else:
         old_next = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((acr_raft__raftnodestate_last_index(st) + 1)))
         floor = al_wrap((al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0) + 1))
@@ -789,7 +831,11 @@ def acr_raft__raft_install_snapshot(st: AcrRaft__RaftNodeState, term: int, last_
         else:
             same_entry = al_bool(al_num_eq(acr_raft__raft_term_at(st1, last_included_index), last_included_term))
             new_log = (
-                acr_raft__log_drop_range(acr_raft__raftnodestate_log(st1), al_wrap((acr_raft__raftnodestate_snapshot_index(st1) + 1)), last_included_index)
+                (
+                    {}
+                    if al_num_eq(last_included_index, acr_raft__raftnodestate_last_index(st1))
+                    else acr_raft__log_drop_range(acr_raft__raftnodestate_log(st1), al_wrap((acr_raft__raftnodestate_snapshot_index(st1) + 1)), last_included_index)
+                )
                 if al_truthy(same_entry)
                 else {}
             )
@@ -829,37 +875,44 @@ def acr_raft__snapshot_reply_core(st: AcrRaft__RaftNodeState, peer: int, reply_t
         return st
     else:
         old_match = al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0)
-        new_match = (snap_index if (snap_index > old_match) else old_match)
-        return acr_raft__advance_commit_index(acr_raft__raftnodestate_with_match_index(
+        last_idx = acr_raft__raftnodestate_last_index(st)
+        raw_match = (snap_index if (snap_index > old_match) else old_match)
+        capped = (raw_match if (raw_match < last_idx) else last_idx)
+        st1 = acr_raft__raftnodestate_with_match_index(
             acr_raft__raftnodestate_with_next_index(
                 st,
-                map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((new_match + 1)))
+                map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
             ),
-            map_put(acr_raft__raftnodestate_match_index(st), peer, new_match)
-        ), n)
+            map_put(acr_raft__raftnodestate_match_index(st), peer, capped)
+        )
+        if ((capped > old_match) and (capped > acr_raft__raftnodestate_commit_index(st1))):
+            return acr_raft__advance_commit_from(st1, n, capped)
+        else:
+            return st1
 
 # Handle InstallSnapshotReply on a leader, ignoring failed installs, and apply commits.
 def acr_raft__raft_handle_snapshot_reply(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, snap_index: int, cluster_size: int) -> AcrRaft__RaftNodeState:
     return acr_raft__raft_apply_committed(acr_raft__snapshot_reply_core(st, peer, reply_term, success, snap_index, cluster_size))
 
 # Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
+# O(1) when all retained entries are compacted, or O(min(prefix, suffix)) otherwise.
 def acr_raft__raft_compact_log(st: AcrRaft__RaftNodeState) -> AcrRaft__RaftNodeState:
-    st1 = acr_raft__raft_apply_committed(st)
+    st1 = (
+        acr_raft__raft_apply_committed(st)
+        if (acr_raft__raftnodestate_commit_index(st) > acr_raft__raftnodestate_last_applied(st))
+        else st
+    )
     idx = acr_raft__raftnodestate_last_applied(st1)
     snap = acr_raft__raftnodestate_snapshot_index(st1)
     tm = acr_raft__raft_term_at(st1, idx)
     if ((idx <= snap) or (tm < 0)):
         return st1
     else:
+        last = acr_raft__raftnodestate_last_index(st1)
+        new_log = ({} if al_num_eq(idx, last) else (acr_raft__log_copy_range(acr_raft__raftnodestate_log(st1), al_wrap((idx + 1)), last, {}) if (al_wrap((last - idx)) < al_wrap((idx - snap))) else acr_raft__log_drop_range(acr_raft__raftnodestate_log(st1), al_wrap((snap + 1)), idx)))
         return acr_raft__raftnodestate_with_snapshot_kv(
             acr_raft__raftnodestate_with_snapshot_term(
-                acr_raft__raftnodestate_with_snapshot_index(
-                    acr_raft__raftnodestate_with_log(
-                        st1,
-                        acr_raft__log_drop_range(acr_raft__raftnodestate_log(st1), al_wrap((snap + 1)), idx)
-                    ),
-                    idx
-                ),
+                acr_raft__raftnodestate_with_snapshot_index(acr_raft__raftnodestate_with_log(st1, new_log), idx),
                 tm
             ),
             acr_raft__raftnodestate_kv(st1)
@@ -933,18 +986,60 @@ def acr_raft__replicate_rpc(st: AcrRaft__RaftNodeState, peer: int, round: int) -
             round
         )
 
-# Send every peer the replication RPC it is owed in the current round.
+# Send every peer the replication RPC it is owed, sharing a prebuilt RPC for peers at fast-ni.
 # local
 # !caps: !actors
-def acr_raft__broadcast_append(rt: AcrRaft__RaftNodeRt, peer: int) -> bool:
+def acr_raft__broadcast_append_fast(rt: AcrRaft__RaftNodeRt, peer: int, fast_ni: int, fast_rpc: AcrRaft__RaftRpc | None) -> bool:
     st = acr_raft__raftnodert_st(rt)
     if (peer >= acr_raft__raftnodert_n(rt)):
         return True
     elif al_num_eq(peer, acr_raft__raftnodestate_id(st)):
-        return acr_raft__broadcast_append(rt, al_wrap((peer + 1)))
+        return acr_raft__broadcast_append_fast(rt, al_wrap((peer + 1)), fast_ni, fast_rpc)
     else:
-        acr_raft__rt_send(rt, peer, acr_raft__replicate_rpc(st, peer, acr_raft__raftnodert_round(rt)))
-        return acr_raft__broadcast_append(rt, al_wrap((peer + 1)))
+        last = acr_raft__raftnodestate_last_index(st)
+        raw_ni = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((last + 1)))
+        ni = (al_wrap((last + 1)) if (raw_ni > al_wrap((last + 1))) else raw_ni)
+        rpc = (
+            fast_rpc
+            if ((not (fast_rpc is None)) and al_num_eq(ni, fast_ni))
+            else acr_raft__replicate_rpc(st, peer, acr_raft__raftnodert_round(rt))
+        )
+        acr_raft__rt_send(rt, peer, rpc)
+        return acr_raft__broadcast_append_fast(rt, al_wrap((peer + 1)), fast_ni, fast_rpc)
+
+# Send every peer the replication RPC it is owed in the current round, prebuilding the common
+# caught-up RPC once (heartbeat or single new entry) to avoid per-peer log-range allocations.
+# local
+# !caps: !actors
+def acr_raft__broadcast_append(rt: AcrRaft__RaftNodeRt, peer: int) -> bool:
+    st = acr_raft__raftnodert_st(rt)
+    last = acr_raft__raftnodestate_last_index(st)
+    snap = acr_raft__raftnodestate_snapshot_index(st)
+    round = acr_raft__raftnodert_round(rt)
+    fast_ni = (last if (last > snap) else al_wrap((last + 1)))
+    fast_rpc = (
+        (
+            lambda prev:
+                AcrRaft__RpcAppendReq(
+                    acr_raft__raftnodestate_term(st),
+                    prev,
+                    acr_raft__raft_term_at(st, prev),
+                    (lambda m: ([m.get(last)] if (last in m) else None))(acr_raft__raftnodestate_log(st)),
+                    acr_raft__raftnodestate_commit_index(st),
+                    round
+                )
+        )(al_wrap((last - 1)))
+        if (last > snap)
+        else AcrRaft__RpcAppendReq(
+            acr_raft__raftnodestate_term(st),
+            last,
+            acr_raft__raftnodestate_last_term(st),
+            None,
+            acr_raft__raftnodestate_commit_index(st),
+            round
+        )
+    )
+    return acr_raft__broadcast_append_fast(rt, peer, fast_ni, fast_rpc)
 
 # Send RequestVote for the candidate's current term to every peer.
 # local
@@ -1232,20 +1327,24 @@ def acr_raft__announce(rt: AcrRaft__RaftNodeRt) -> bool:
     )
     return True
 
-# After each event: commit and apply, answer or fail pending client calls, auto-compact, and
-# announce term/role changes.
+# After each event: commit (for 1-node clusters), apply newly committed entries, answer or fail
+# pending client calls, auto-compact, and announce term/role changes.
 # local
 # !caps: !actors
 def acr_raft__node_progress(old: AcrRaft__RaftNodeState, rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
-    st = acr_raft__advance_commit_index(acr_raft__raftnodert_st(rt), acr_raft__raftnodert_n(rt))
-    ap = acr_raft__apply_collect(st, None)
-    rt1 = acr_raft__answer_writes(acr_raft__raftnodert_with_st(rt, head(ap)), tail(ap))
+    st0 = acr_raft__raftnodert_st(rt)
+    st = (acr_raft__advance_commit_index(st0, 1) if al_num_eq(acr_raft__raftnodert_n(rt), 1) else st0)
+    rt1 = ((
+        lambda ap:
+            acr_raft__answer_writes(acr_raft__raftnodert_with_st(rt, head(ap)), tail(ap))
+    )(acr_raft__apply_collect(st, None)) if (acr_raft__raftnodestate_commit_index(st) > acr_raft__raftnodestate_last_applied(st)) else (rt if al_eq(st, st0) else acr_raft__raftnodert_with_st(rt, st)))
     leader = al_eq(acr_raft__raftnodestate_role(acr_raft__raftnodert_st(rt1)), sym("leader"))
-    rt2 = (
-        acr_raft__answer_reads(rt1, acr_raft__raftnodert_pend_r(rt1), None)
-        if al_truthy(leader)
-        else (acr_raft__fail_writes(map_keys(acr_raft__raftnodert_pend_w(rt1)), acr_raft__raftnodert_pend_w(rt1)), acr_raft__fail_reads(acr_raft__raftnodert_pend_r(rt1)), acr_raft__raftnodert_with_pend_r(acr_raft__raftnodert_with_pend_w(rt1, {}), None))[-1]
-    )
+    rt2 = ((
+        rt1
+        if (acr_raft__raftnodert_pend_r(rt1) is None)
+        else acr_raft__answer_reads(rt1, acr_raft__raftnodert_pend_r(rt1), None)
+    ) if al_truthy(leader) else (rt1 if (al_num_eq(al_len(acr_raft__raftnodert_pend_w(rt1)), 0) and
+        (acr_raft__raftnodert_pend_r(rt1) is None)) else (acr_raft__fail_writes(map_keys(acr_raft__raftnodert_pend_w(rt1)), acr_raft__raftnodert_pend_w(rt1)), acr_raft__fail_reads(acr_raft__raftnodert_pend_r(rt1)), acr_raft__raftnodert_with_pend_r(acr_raft__raftnodert_with_pend_w(rt1, {}), None))[-1]))
     st2 = acr_raft__raftnodert_st(rt2)
     rt3 = (
         acr_raft__raftnodert_with_st(rt2, acr_raft__raft_compact_log(st2))
@@ -1501,6 +1600,11 @@ def acr_raft__router_best_leader(rs: AcrRaft__RaftRouterSt, id: int, best: int, 
         else:
             return acr_raft__router_best_leader(rs, al_wrap((id + 1)), best, best_term)
 
+# Recompute and cache the discovered majority-backed leader id after topology/role changes.
+# local
+def acr_raft__router_refresh_leader(rs: AcrRaft__RaftRouterSt) -> AcrRaft__RaftRouterSt:
+    return acr_raft__raftrouterst_with_cached_leader(rs, acr_raft__router_best_leader(rs, 0, -1, -1))
+
 # Deliver one RPC to a node when the link is currently up.
 # local
 # !caps: !actors
@@ -1510,12 +1614,6 @@ def acr_raft__router_deliver(rs: AcrRaft__RaftRouterSt, from_: int, to: int, rpc
         return True
     else:
         return None
-
-# Bump one chaos statistic slot (0 forwarded, 1 dropped, 2 duplicated, 3 reordered).
-# local
-def acr_raft__bump_stat(rs: AcrRaft__RaftRouterSt, slot: int) -> AcrRaft__RaftRouterSt:
-    s = acr_raft__raftrouterst_stats(rs)
-    return acr_raft__raftrouterst_with_stats(rs, map_put(s, slot, al_wrap((al_map_get_or(s, slot, 0) + 1))))
 
 # Return true when a chaos period is enabled and divides the message counter.
 # local
@@ -1534,32 +1632,48 @@ def acr_raft__release_held(rs: AcrRaft__RaftRouterSt) -> AcrRaft__RaftRouterSt:
         return acr_raft__raftrouterst_with_held(rs, None)
 
 # Forward one peer RPC, applying partitions, liveness, and deterministic drop/dup/reorder chaos.
+# Fast-paths the common zero-chaos case without modulo arithmetic or HAMT stat updates.
 # local
 # !caps: !actors
 def acr_raft__router_forward(rs: AcrRaft__RaftRouterSt, from_: int, to: int, rpc: AcrRaft__RaftRpc) -> AcrRaft__RaftRouterSt:
     if (not al_truthy(acr_raft__router_link_p(rs, from_, to))):
-        return acr_raft__bump_stat(rs, 1)
+        return acr_raft__raftrouterst_with_stat_drop(rs, al_wrap((acr_raft__raftrouterst_stat_drop(rs) + 1)))
+    elif (al_num_eq(acr_raft__raftrouterst_drop_every(rs), 0) and
+        al_num_eq(acr_raft__raftrouterst_dup_every(rs), 0) and
+        al_num_eq(acr_raft__raftrouterst_reorder_every(rs), 0) and
+        (acr_raft__raftrouterst_held(rs) is None)):
+        send(acr_raft__raftrouterst_nodes(rs).get(to), AcrRaft__NodeRpc(from_, rpc))
+        return acr_raft__raftrouterst_with_stat_fwd(
+            acr_raft__raftrouterst_with_counter(rs, al_wrap((acr_raft__raftrouterst_counter(rs) + 1))),
+            al_wrap((acr_raft__raftrouterst_stat_fwd(rs) + 1))
+        )
     else:
         c = al_wrap((acr_raft__raftrouterst_counter(rs) + 1))
         rs1 = acr_raft__raftrouterst_with_counter(rs, c)
         if al_truthy(acr_raft__chaos_hit(acr_raft__raftrouterst_drop_every(rs1), c)):
-            return acr_raft__bump_stat(rs1, 1)
+            return acr_raft__raftrouterst_with_stat_drop(rs1, al_wrap((acr_raft__raftrouterst_stat_drop(rs1) + 1)))
         elif al_truthy(acr_raft__chaos_hit(acr_raft__raftrouterst_dup_every(rs1), c)):
             acr_raft__router_deliver(rs1, from_, to, rpc)
             acr_raft__router_deliver(rs1, from_, to, rpc)
-            return acr_raft__release_held(acr_raft__bump_stat(acr_raft__bump_stat(rs1, 0), 2))
+            return acr_raft__release_held(acr_raft__raftrouterst_with_stat_dup(
+                acr_raft__raftrouterst_with_stat_fwd(rs1, al_wrap((acr_raft__raftrouterst_stat_fwd(rs1) + 1))),
+                al_wrap((acr_raft__raftrouterst_stat_dup(rs1) + 1))
+            ))
         elif (al_truthy(acr_raft__chaos_hit(acr_raft__raftrouterst_reorder_every(rs1), c)) and
             (acr_raft__raftrouterst_held(rs1) is None)):
             return acr_raft__raftrouterst_with_held(
                 acr_raft__raftrouterst_with_held_to(
-                    acr_raft__raftrouterst_with_held_from(acr_raft__bump_stat(rs1, 3), from_),
+                    acr_raft__raftrouterst_with_held_from(
+                        acr_raft__raftrouterst_with_stat_reord(rs1, al_wrap((acr_raft__raftrouterst_stat_reord(rs1) + 1))),
+                        from_
+                    ),
                     to
                 ),
                 rpc
             )
         else:
             acr_raft__router_deliver(rs1, from_, to, rpc)
-            return acr_raft__release_held(acr_raft__bump_stat(rs1, 0))
+            return acr_raft__release_held(acr_raft__raftrouterst_with_stat_fwd(rs1, al_wrap((acr_raft__raftrouterst_stat_fwd(rs1) + 1))))
 
 # Replace each listed in-range node's partition label.
 # local
@@ -1607,17 +1721,17 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
         case AcrRaft__RouterRpc(from_, to, rpc):
             return acr_raft__router_loop(acr_raft__router_forward(rs, from_, to, rpc))
         case AcrRaft__RouterRole(id, term, role):
-            return acr_raft__router_loop(acr_raft__raftrouterst_with_roles(
+            return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_roles(
                 acr_raft__raftrouterst_with_terms(rs, map_put(acr_raft__raftrouterst_terms(rs), id, term)),
                 map_put(acr_raft__raftrouterst_roles(rs), id, role)
-            ))
+            )))
         case AcrRaft__RouterAttach(nodes):
             return acr_raft__router_loop(acr_raft__raftrouterst_with_nodes(rs, nodes))
         case AcrRaft__RouterNewRef(reply_to):
             send(reply_to, AcrRaft__RaftRefReply(acr_raft__raftrouterst_next_ref(rs)))
             return acr_raft__router_loop(acr_raft__raftrouterst_with_next_ref(rs, al_wrap((acr_raft__raftrouterst_next_ref(rs) + 1))))
         case AcrRaft__RouterClient(reply_to, ref, target, req):
-            tgt = (target if (target >= 0) else acr_raft__router_best_leader(rs, 0, -1, -1))
+            tgt = (target if (target >= 0) else acr_raft__raftrouterst_cached_leader(rs))
             if al_truthy(acr_raft__router_alive_p(rs, tgt)):
                 acr_raft__router_to_node(rs, tgt, AcrRaft__NodeClient(reply_to, ref, req), reply_to, ref, AcrRaft__ResNotLeader(-1))
             else:
@@ -1630,20 +1744,20 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
         case AcrRaft__RouterLeader(reply_to, ref):
             send(
                 reply_to,
-                AcrRaft__RaftReply(ref, AcrRaft__ResLeader(acr_raft__router_best_leader(rs, 0, -1, -1)))
+                AcrRaft__RaftReply(ref, AcrRaft__ResLeader(acr_raft__raftrouterst_cached_leader(rs)))
             )
             return acr_raft__router_loop(rs)
         case AcrRaft__RouterPartition(reply_to, ref, a, b):
             n = acr_raft__raftrouterst_n(rs)
             g = acr_raft__label_group(b, 1, acr_raft__label_group(a, 0, acr_raft__fill_groups(0, n, 2, {}), n), n)
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
-            return acr_raft__router_loop(acr_raft__raftrouterst_with_groups(rs, g))
+            return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_groups(rs, g)))
         case AcrRaft__RouterHeal(reply_to, ref):
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
-            return acr_raft__router_loop(acr_raft__raftrouterst_with_groups(
+            return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_groups(
                 rs,
                 acr_raft__fill_groups(0, acr_raft__raftrouterst_n(rs), 0, {})
-            ))
+            )))
         case AcrRaft__RouterAlive(reply_to, ref, id, alive):
             if ((id >= 0) and (id < acr_raft__raftrouterst_n(rs)) and (id in acr_raft__raftrouterst_nodes(rs))):
                 send(
@@ -1651,12 +1765,12 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
                     (AcrRaft__NodeRestart() if al_truthy(alive) else AcrRaft__NodeCrash())
                 )
                 send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
-                return acr_raft__router_loop(acr_raft__raftrouterst_with_alive(rs, map_put(acr_raft__raftrouterst_alive(rs), id, alive)))
+                return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_alive(rs, map_put(acr_raft__raftrouterst_alive(rs), id, alive))))
             else:
                 send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(None)))
                 return acr_raft__router_loop(rs)
         case AcrRaft__RouterSnapshot(reply_to, ref):
-            lid = acr_raft__router_best_leader(rs, 0, -1, -1)
+            lid = acr_raft__raftrouterst_cached_leader(rs)
             acr_raft__router_to_node(rs, lid, AcrRaft__NodeCompact(reply_to, ref), reply_to, ref, AcrRaft__ResBool(None))
             return acr_raft__router_loop(rs)
         case AcrRaft__RouterChaos(reply_to, ref, drop_every, dup_every, reorder_every):
@@ -1671,16 +1785,15 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
             return acr_raft__router_loop(rs2)
         case AcrRaft__RouterStats(reply_to, ref):
-            s = acr_raft__raftrouterst_stats(rs)
             send(
                 reply_to,
                 AcrRaft__RaftReply(
                     ref,
                     AcrRaft__ResStats(
-                        al_map_get_or(s, 0, 0),
-                        al_map_get_or(s, 1, 0),
-                        al_map_get_or(s, 2, 0),
-                        al_map_get_or(s, 3, 0)
+                        acr_raft__raftrouterst_stat_fwd(rs),
+                        acr_raft__raftrouterst_stat_drop(rs),
+                        acr_raft__raftrouterst_stat_dup(rs),
+                        acr_raft__raftrouterst_stat_reord(rs)
                     )
                 )
             )
@@ -1700,6 +1813,7 @@ def acr_raft__initial_router_st(n: int) -> AcrRaft__RaftRouterSt:
         acr_raft__alive_all(0, n, {}),
         {},
         {},
+        -1,
         1,
         0,
         0,
@@ -1708,7 +1822,10 @@ def acr_raft__initial_router_st(n: int) -> AcrRaft__RaftRouterSt:
         -1,
         -1,
         None,
-        {}
+        0,
+        0,
+        0,
+        0
     )
 
 # Mark node ids [id, n) alive.

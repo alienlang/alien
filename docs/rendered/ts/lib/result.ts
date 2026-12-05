@@ -198,10 +198,14 @@ export namespace result {
     return null;
   }
 
-  /** Safe map lookup returning Some even when the stored value is nil, or None if absent. */
+  /**
+   * Safe map lookup returning Some even when the stored value is nil, or None if absent;
+   * uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
+   */
   export function mapGetOpt<K, V>(m: ReadonlyMap<K, V>, key: K): Option<V> {
-    if (m.has(key)) {
-      return Some(m.get(key));
+    const val = m.get(key);
+    if (((!(val === null)) || m.has(key))) {
+      return Some(val);
     } else {
       return None();
     }

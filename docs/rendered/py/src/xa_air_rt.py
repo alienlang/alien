@@ -1724,6 +1724,8 @@ def xa_air_rt_sys_pal_name(sname):
         return "rt_pal_munmap"
     elif al_equal(sname, "mprotect"):
         return "rt_pal_mprotect"
+    elif al_equal(sname, "madvise"):
+        return "rt_pal_madvise"
     elif al_equal(sname, "close"):
         return "rt_pal_close"
     elif al_equal(sname, "read"):

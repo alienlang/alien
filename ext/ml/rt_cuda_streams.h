@@ -702,13 +702,17 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id,
  * Async Bucketed Multi-Tensor Pack -> NCCL AllReduce -> Unpack
  * ------------------------------------------------------------------------- */
 
+/* Bucket verbs carry 1..RT_MAX_BUCKET_TENSORS handles; ERR_INVALID_ARG otherwise. */
+static bool rt_streams_bucket_count_ok(int n, char *errcode, char *errbuf, size_t errsz) {
+    if (n >= 1 && n <= RT_MAX_BUCKET_TENSORS) return true;
+    strcpy(errcode, "ERR_INVALID_ARG");
+    snprintf(errbuf, errsz, "bucket tensor count %d out of range 1..%d", n, RT_MAX_BUCKET_TENSORS);
+    return false;
+}
+
 static bool rt_streams_parse_handle_list(char **toks, int ntoks, int start_idx, int n, bool csv_single,
                                          uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (n < 1 || n > RT_MAX_BUCKET_TENSORS) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "bucket tensor count %d out of range 1..%d", n, RT_MAX_BUCKET_TENSORS);
-        return false;
-    }
+    if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return false;
     if (csv_single) {
         if (start_idx >= ntoks) {
             strcpy(errcode, "ERR_PARSE");
@@ -1394,6 +1398,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "NCCL_BUCKET_ALLREDUCE_ASYNC expects pg_id op wait_eid done_eid n h0...");
             return -1;
         }
+        /* Range-check n before the ntoks arithmetic below (8 + n overflows int for a huge n). */
+        if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return -1;
         bool csv_mode = (ntoks == 9 && (n == 1 || strchr(toks[8], ',') != NULL));
         if (!csv_mode && ntoks != 8 + n) {
             strcpy(errcode, "ERR_PARSE");
@@ -1415,6 +1421,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "NCCL_BUCKET_ALLREDUCE_OUT_ASYNC expects pg_id op wait_eid done_eid n in... out...");
             return -1;
         }
+        /* Range-check n before the ntoks arithmetic below (8 + 2 * n overflows int for a huge n). */
+        if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return -1;
         bool csv_mode = (ntoks == 10 && (n == 1 || (strchr(toks[8], ',') != NULL && strchr(toks[9], ',') != NULL)));
         if (!csv_mode && ntoks != 8 + 2 * n) {
             strcpy(errcode, "ERR_PARSE");

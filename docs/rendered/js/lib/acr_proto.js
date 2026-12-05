@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 83 fns, 4 structs | 0 effectful]
+// [Alien pure view (js) | 87 fns, 4 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -138,6 +138,13 @@ class AcrProto__GrpcFrame {
   }
 }
 
+/** Encode byte value b (0..255) as a 1-byte string. */
+// local
+/** @param {bigint} b @returns {string} */
+function acr_proto__byteStr(b) {
+  return bytesByte(b);
+}
+
 /** Mask an integer to its unsigned 32-bit representation (0 .. 4294967295). */
 // local
 /** @param {bigint} x @returns {bigint} */
@@ -145,18 +152,11 @@ function acr_proto__u32(x) {
   return (x & 4294967295n);
 }
 
-/** Encode an unsigned 32-bit integer as 4 big-endian bytes. */
+/** Encode an unsigned 32-bit integer as 4 big-endian bytes in one allocation via bytes-u32. */
 // local
 /** @param {bigint} v @returns {string} */
 function acr_proto__encodeU32Be(v) {
-  return bytesConcat(
-    [
-      bytesByte(((v >> 24n) & 255n)),
-      bytesByte(((v >> 16n) & 255n)),
-      bytesByte(((v >> 8n) & 255n)),
-      bytesByte((v & 255n))
-    ]
-  );
+  return bytesU32((((v >> 24n) & 255n) | (al_wrap((((v >> 16n) & 255n) << 8n)) | (al_wrap((((v >> 8n) & 255n) << 16n)) | al_wrap(((v & 255n) << 24n))))));
 }
 
 /** Decode an unsigned 32-bit big-endian integer starting at pos (caller ensures pos+4 <= len). */
@@ -170,7 +170,7 @@ function acr_proto__decodeU32Be(s, pos) {
 // local
 /** @param {string} s @param {bigint} pos @returns {bigint} */
 function acr_proto__decodeU32Le(s, pos) {
-  return (al_at(s, pos) | (al_wrap((al_at(s, al_wrap((pos + 1n))) << 8n)) | (al_wrap((al_at(s, al_wrap((pos + 2n))) << 16n)) | al_wrap((al_at(s, al_wrap((pos + 3n))) << 24n)))));
+  return bytesU32At(s, pos);
 }
 
 /** Convert a signed 61-bit Alien i64 into a full 64-bit two's-complement ProtoU64. */
@@ -194,34 +194,69 @@ function acr_proto__protoU64ToI64(v) {
   }
 }
 
-/** Shift a 64-bit unsigned (hi, lo) right logically by 7 bits. */
+/** Encode a non-negative 61-bit integer (> 34359738367) into base-128 varint bytes. */
 // local
-/** @param {bigint} hi @param {bigint} lo @returns {AcrProto__ProtoU64} */
-function acr_proto__u64Shr7(hi, lo) {
-  const newLo = acr_proto__u32(((lo >> 7n) | al_wrap(((hi & 127n) << 25n))));
-  const newHi = (hi >> 7n);
-  return acr_proto__makeProtou64(newHi, newLo);
+/** @param {bigint} n @param {readonly string[]} acc @returns {string} */
+function acr_proto__encodeVarintPosLoop(n, acc) {
+  if ((n < 128n)) {
+    return bytesConcat(reverse(cons(acr_proto__byteStr(n), acc)));
+  } else {
+    return acr_proto__encodeVarintPosLoop((n >> 7n), cons(acr_proto__byteStr(((n & 127n) | 128n)), acc));
+  }
 }
 
-/** Encode a 64-bit unsigned (hi, lo) into reversed base-128 varint byte chunks. */
+/** Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes). */
+// local
+/** @param {bigint} n @returns {string} */
+function acr_proto__encodeVarintPos(n) {
+  if ((n < 128n)) {
+    return bytesByte(n);
+  } else if ((n < 16384n)) {
+    return al_sub((bytesU32((((n & 127n) | 128n) | al_wrap(((n >> 7n) << 8n))))), 0n, 2n);
+  } else if ((n < 2097152n)) {
+    return al_sub((bytesU32((((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | al_wrap(((n >> 14n) << 16n)))))), 0n, 3n);
+  } else if ((n < 268435456n)) {
+    return bytesU32((((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 14n) & 127n) | 128n) << 16n)) | al_wrap(((n >> 21n) << 24n))))));
+  } else if ((n < 34359738368n)) {
+    return al_sub((bytesU64((((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 14n) & 127n) | 128n) << 16n)) | (al_wrap(((((n >> 21n) & 127n) | 128n) << 24n)) | al_wrap(((n >> 28n) << 32n)))))))), 0n, 5n);
+  } else {
+    return acr_proto__encodeVarintPosLoop(n, null);
+  }
+}
+
+/** Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint. */
+// local
+/** @param {bigint} n @returns {string} */
+function acr_proto__encodeVarintNeg(n) {
+  const w0 = (((n & 127n) | 128n) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 14n) & 127n) | 128n) << 16n)) | al_wrap(((((n >> 21n) & 127n) | 128n) << 24n)))));
+  const w1 = ((((n >> 28n) & 127n) | 128n) | (al_wrap(((((n >> 35n) & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 42n) & 127n) | 128n) << 16n)) | al_wrap(((((n >> 49n) & 127n) | 128n) << 24n)))));
+  return (bytesU32(w0) + bytesU32(w1) + bytesByte((((n >> 56n) & 127n) | 128n)) + bytesByte(1n));
+}
+
+/** Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs. */
 // local
 /** @param {bigint} hi @param {bigint} lo @param {readonly string[]} acc @returns {string} */
 function acr_proto__encodeVarintU64Loop(hi, lo, acc) {
   const chunk = (lo & 127n);
-  const next = acr_proto__u64Shr7(hi, lo);
-  const nhi = acr_proto__protou64Hi(next);
-  const nlo = acr_proto__protou64Lo(next);
+  const nlo = acr_proto__u32(((lo >> 7n) | al_wrap(((hi & 127n) << 25n))));
+  const nhi = (hi >> 7n);
   if (((nhi === 0n) && (nlo === 0n))) {
-    return bytesConcat(reverse(cons(bytesByte(chunk), acc)));
+    return bytesConcat(reverse(cons(acr_proto__byteStr(chunk), acc)));
   } else {
-    return acr_proto__encodeVarintU64Loop(nhi, nlo, cons(bytesByte((chunk | 128n)), acc));
+    return acr_proto__encodeVarintU64Loop(nhi, nlo, cons(acr_proto__byteStr((chunk | 128n)), acc));
   }
 }
 
 /** Encode a full 64-bit ProtoU64 as a canonical Protobuf base-128 varint (1 to 10 bytes). */
 /** @param {AcrProto__ProtoU64} v @returns {string} */
 function acr_proto__protoEncodeVarintU64(v) {
-  return acr_proto__encodeVarintU64Loop(acr_proto__u32(acr_proto__protou64Hi(v)), acr_proto__u32(acr_proto__protou64Lo(v)), null);
+  const hi = acr_proto__u32(acr_proto__protou64Hi(v));
+  const lo = acr_proto__u32(acr_proto__protou64Lo(v));
+  if ((hi === 0n)) {
+    return acr_proto__encodeVarintPos(lo);
+  } else {
+    return acr_proto__encodeVarintU64Loop(hi, lo, null);
+  }
 }
 
 /** Decode a base-128 varint into ProtoU64, enforcing the 10-byte and 64-bit overflow bounds. */
@@ -235,7 +270,7 @@ function acr_proto__decodeVarintU64Loop(buf, n, pos, idx, hi, lo) {
   } else {
     const b = al_at(buf, pos);
     const payload = (b & 127n);
-    const cont = al_bool((!((b & 128n) === 0n)));
+    const cont = al_bool((b >= 128n));
     if (((idx === 9n) && (payload > 1n))) {
       return err("varint: 10th byte overflows 64-bit unsigned range");
     } else {
@@ -254,37 +289,103 @@ function acr_proto__decodeVarintU64Loop(buf, n, pos, idx, hi, lo) {
 /** Decode a Protobuf base-128 varint starting at pos into (Ok (cons ProtoU64 next-pos)). */
 /** @param {string} buf @param {bigint} pos @returns {Result<[AcrProto__ProtoU64, bigint], string>} */
 function acr_proto__protoDecodeVarintU64(buf, pos) {
+  const n = al_len(buf);
   if ((pos < 0n)) {
     return err("varint: negative offset");
+  } else if ((pos >= n)) {
+    return err("varint: truncated input");
   } else {
-    return acr_proto__decodeVarintU64Loop(buf, al_len(buf), pos, 0n, 0n, 0n);
+    const b0 = al_at(buf, pos);
+    if ((b0 < 128n)) {
+      return ok(cons(acr_proto__makeProtou64(0n, b0), al_wrap((pos + 1n))));
+    } else {
+      const p1 = al_wrap((pos + 1n));
+      if ((p1 >= n)) {
+        return err("varint: truncated input");
+      } else {
+        const b1 = al_at(buf, p1);
+        if ((b1 < 128n)) {
+          return ok(cons(acr_proto__makeProtou64(0n, ((b0 & 127n) | al_wrap((b1 << 7n)))), al_wrap((pos + 2n))));
+        } else {
+          return acr_proto__decodeVarintU64Loop(buf, n, pos, 0n, 0n, 0n);
+        }
+      }
+    }
   }
 }
 
 /** Encode a signed 61-bit i64 as a Protobuf varint (negative values use 10-byte two's complement). */
 /** @param {bigint} n @returns {string} */
 function acr_proto__protoEncodeVarint(n) {
-  return acr_proto__protoEncodeVarintU64(acr_proto__protoI64ToU64(n));
+  if ((n >= 0n)) {
+    return acr_proto__encodeVarintPos(n);
+  } else {
+    return acr_proto__encodeVarintNeg(n);
+  }
+}
+
+/**
+ * Fast-path varint decoder for 3..8-byte non-negative values (up to 56 bits), falling back to
+ * proto-decode-varint-u64 on 9..10-byte varints.
+ */
+// local
+/** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} shift @param {bigint} acc @param {bigint} start @returns {Result<[bigint, bigint], string>} */
+function acr_proto__decodeVarintI64Loop(buf, n, pos, shift, acc, start) {
+  if ((pos >= n)) {
+    return err("varint: truncated input");
+  } else if ((shift >= 56n)) {
+    const __xar_m = acr_proto__protoDecodeVarintU64(buf, start);
+    if (false) {
+      return err(e);
+    }
+    if (false) {
+      const __xar_m_2 = acr_proto__protoU64ToI64(head(p));
+      if (false) {
+        return err(e);
+      }
+      if (false) {
+        return ok(cons(v, tail(p)));
+      }
+      return null;
+    }
+    return null;
+  } else {
+    const b = al_at(buf, pos);
+    const val = (acc | al_wrap(((b & 127n) << (shift & 63n))));
+    if ((b < 128n)) {
+      return ok(cons(val, al_wrap((pos + 1n))));
+    } else {
+      return acr_proto__decodeVarintI64Loop(buf, n, al_wrap((pos + 1n)), al_wrap((shift + 7n)), val, start);
+    }
+  }
 }
 
 /** Decode a Protobuf varint starting at pos into a signed 61-bit i64. */
 /** @param {string} buf @param {bigint} pos @returns {Result<[bigint, bigint], string>} */
 function acr_proto__protoDecodeVarint(buf, pos) {
-  const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    const __xar_m_2 = acr_proto__protoU64ToI64(head(p));
-    if (false) {
-      return err(e);
+  const n = al_len(buf);
+  if ((pos < 0n)) {
+    return err("varint: negative offset");
+  } else if ((pos >= n)) {
+    return err("varint: truncated input");
+  } else {
+    const b0 = al_at(buf, pos);
+    if ((b0 < 128n)) {
+      return ok(cons(b0, al_wrap((pos + 1n))));
+    } else {
+      const p1 = al_wrap((pos + 1n));
+      if ((p1 >= n)) {
+        return err("varint: truncated input");
+      } else {
+        const b1 = al_at(buf, p1);
+        if ((b1 < 128n)) {
+          return ok(cons(((b0 & 127n) | al_wrap((b1 << 7n))), al_wrap((pos + 2n))));
+        } else {
+          return acr_proto__decodeVarintI64Loop(buf, n, al_wrap((pos + 2n)), 14n, ((b0 & 127n) | al_wrap(((b1 & 127n) << 7n))), pos);
+        }
+      }
     }
-    if (false) {
-      return ok(cons(v, tail(p)));
-    }
-    return null;
   }
-  return null;
 }
 
 /** Apply Protobuf 64-bit ZigZag encoding to a two's-complement signed ProtoU64. */
@@ -312,27 +413,48 @@ function acr_proto__protoZigzagDecodeU64(v) {
 /** Encode a signed 61-bit integer using Protobuf sint64 ZigZag varint encoding. */
 /** @param {bigint} n @returns {string} */
 function acr_proto__protoEncodeSint64(n) {
-  return acr_proto__protoEncodeVarintU64(acr_proto__protoZigzagEncodeU64(acr_proto__protoI64ToU64(n)));
+  if (((n >= -288230376151711744n) && (n < 288230376151711744n))) {
+    return acr_proto__encodeVarintPos(((n < 0n) ? al_wrap((al_wrap((-2n * n)) - 1n)) : al_wrap((n << 1n))));
+  } else {
+    return acr_proto__protoEncodeVarintU64(acr_proto__protoZigzagEncodeU64(acr_proto__protoI64ToU64(n)));
+  }
 }
 
 /** Decode a Protobuf sint64 ZigZag varint starting at pos into a signed 61-bit i64. */
 /** @param {string} buf @param {bigint} pos @returns {Result<[bigint, bigint], string>} */
 function acr_proto__protoDecodeSint64(buf, pos) {
-  const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    const __xar_m_2 = acr_proto__protoU64ToI64(acr_proto__protoZigzagDecodeU64(head(p)));
-    if (false) {
-      return err(e);
+  const n = al_len(buf);
+  if ((pos < 0n)) {
+    return err("varint: negative offset");
+  } else if ((pos >= n)) {
+    return err("varint: truncated input");
+  } else {
+    const b0 = al_at(buf, pos);
+    if ((b0 < 128n)) {
+      return ok(
+        cons(
+          (((b0 & 1n) === 1n) ? al_wrap((0n - al_wrap(((b0 >> 1n) + 1n)))) : (b0 >> 1n)),
+          al_wrap((pos + 1n))
+        )
+      );
+    } else {
+      const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
+      if (false) {
+        return err(e);
+      }
+      if (false) {
+        const __xar_m_2 = acr_proto__protoU64ToI64(acr_proto__protoZigzagDecodeU64(head(p)));
+        if (false) {
+          return err(e);
+        }
+        if (false) {
+          return ok(cons(v, tail(p)));
+        }
+        return null;
+      }
+      return null;
     }
-    if (false) {
-      return ok(cons(v, tail(p)));
-    }
-    return null;
   }
-  return null;
 }
 
 /** Encode the low 32 bits of v as 4 little-endian bytes (Protobuf fixed32). */
@@ -402,7 +524,7 @@ function acr_proto__protoDecodeFixed64U64(buf, pos) {
 /** Encode a signed 61-bit i64 as 8 little-endian bytes (Protobuf fixed64/sfixed64). */
 /** @param {bigint} v @returns {string} */
 function acr_proto__protoEncodeFixed64(v) {
-  return acr_proto__protoEncodeFixed64U64(acr_proto__protoI64ToU64(v));
+  return bytesU64(v);
 }
 
 /** Decode 8 little-endian bytes starting at pos into a signed 61-bit i64. */
@@ -425,6 +547,13 @@ function acr_proto__protoDecodeFixed64(buf, pos) {
   return null;
 }
 
+/** Encode a validated field tag `(field-num << 3) | wire-type` directly without Result wrapping. */
+// local
+/** @param {bigint} fieldNum @param {bigint} wireType @returns {string} */
+function acr_proto__encodeTagRaw(fieldNum, wireType) {
+  return acr_proto__encodeVarintPos((al_wrap((fieldNum << 3n)) | wireType));
+}
+
 /**
  * Encode a Protobuf field tag `(field-num << 3) | wire-type` as a varint, failing closed on a field
  * number outside 1..PB-MAX-FIELD-NUM or a wire type other than 0, 1, 2, or 5 (groups are unsupported).
@@ -436,22 +565,19 @@ function acr_proto__protoEncodeTag(fieldNum, wireType) {
   } else if ((!((wireType === 0n) || (wireType === 1n) || (wireType === 2n) || (wireType === 5n)))) {
     return err("tag: wire type must be 0, 1, 2, or 5");
   } else {
-    return ok(acr_proto__protoEncodeVarint((al_wrap((fieldNum << 3n)) | wireType)));
+    return ok(acr_proto__encodeTagRaw(fieldNum, wireType));
   }
 }
 
-/** Prefix an encoded field value with a validated tag, propagating any tag error. */
+/** Prefix an encoded field value with a validated tag without intermediate Result allocation. */
 // local
 /** @param {bigint} num @param {bigint} wireType @param {string} payload @returns {Result<string, string>} */
 function acr_proto__tagged(num, wireType, payload) {
-  const __xar_m = acr_proto__protoEncodeTag(num, wireType);
-  if (false) {
-    return err(e);
+  if (((num < 1n) || (num > 536870911n))) {
+    return err("tag: field number out of valid range 1..536870911");
+  } else {
+    return ok((acr_proto__encodeTagRaw(num, wireType) + payload));
   }
-  if (false) {
-    return ok((tag + payload));
-  }
-  return null;
 }
 
 /** Concatenate encoded field parts in order, returning the first error if any part failed. */
@@ -508,10 +634,26 @@ function acr_proto__protoDecodeTag(buf, pos) {
   return null;
 }
 
-/** Encode a varint field (int32/int64/uint32/uint64/enum) with field number num. */
+/**
+ * Encode a varint field (int32/int64/uint32/uint64/enum) with field number num, packing
+ * 1-byte tag + 1..3-byte positive varints into a single bytes-u32 write.
+ */
 /** @param {bigint} num @param {bigint} n @returns {Result<string, string>} */
 function acr_proto__protoFieldVarint(num, n) {
-  return acr_proto__tagged(num, 0n, acr_proto__protoEncodeVarint(n));
+  if (((num < 1n) || (num > 536870911n))) {
+    return err("tag: field number out of valid range 1..536870911");
+  } else if (((num <= 15n) && (n >= 0n) && (n < 2097152n))) {
+    const tag = al_wrap((num << 3n));
+    if ((n < 128n)) {
+      return ok(al_sub((bytesU32((tag | al_wrap((n << 8n))))), 0n, 2n));
+    } else if ((n < 16384n)) {
+      return ok(al_sub((bytesU32((tag | (al_wrap((((n & 127n) | 128n) << 8n)) | al_wrap(((n >> 7n) << 16n)))))), 0n, 3n));
+    } else {
+      return ok(bytesU32((tag | (al_wrap((((n & 127n) | 128n) << 8n)) | (al_wrap(((((n >> 7n) & 127n) | 128n) << 16n)) | al_wrap(((n >> 14n) << 24n)))))));
+    }
+  } else {
+    return ok((acr_proto__encodeTagRaw(num, 0n) + acr_proto__protoEncodeVarint(n)));
+  }
 }
 
 /** Encode a full 64-bit unsigned varint field with field number num. */
@@ -529,19 +671,19 @@ function acr_proto__protoFieldSint64(num, n) {
 /** Encode a boolean field with field number num. */
 /** @param {bigint} num @param {boolean} b @returns {Result<string, string>} */
 function acr_proto__protoFieldBool(num, b) {
-  return acr_proto__tagged(num, 0n, acr_proto__protoEncodeVarint((al_truthy(b) ? 1n : 0n)));
+  return acr_proto__tagged(num, 0n, bytesByte((al_truthy(b) ? 1n : 0n)));
 }
 
 /** Encode a fixed32/sfixed32 field with field number num. */
 /** @param {bigint} num @param {bigint} n @returns {Result<string, string>} */
 function acr_proto__protoFieldFixed32(num, n) {
-  return acr_proto__tagged(num, 5n, acr_proto__protoEncodeFixed32(n));
+  return acr_proto__tagged(num, 5n, bytesU32(acr_proto__u32(n)));
 }
 
 /** Encode a fixed64/sfixed64 field from a 61-bit i64 with field number num. */
 /** @param {bigint} num @param {bigint} n @returns {Result<string, string>} */
 function acr_proto__protoFieldFixed64(num, n) {
-  return acr_proto__tagged(num, 1n, acr_proto__protoEncodeFixed64(n));
+  return acr_proto__tagged(num, 1n, bytesU64(n));
 }
 
 /** Encode a full 64-bit fixed64 field from ProtoU64 with field number num. */
@@ -553,10 +695,13 @@ function acr_proto__protoFieldFixed64U64(num, v) {
 /** Encode a length-delimited bytes field, failing closed above the 16 MiB PB-MAX-LEN decode bound. */
 /** @param {bigint} num @param {string} data @returns {Result<string, string>} */
 function acr_proto__protoFieldBytes(num, data) {
-  if ((al_len(data) > 16777216n)) {
+  const n = al_len(data);
+  if ((n > 16777216n)) {
     return err("proto: length-delimited field exceeds 16 MiB bound");
+  } else if (((num < 1n) || (num > 536870911n))) {
+    return err("tag: field number out of valid range 1..536870911");
   } else {
-    return acr_proto__tagged(num, 2n, (acr_proto__protoEncodeVarint(al_len(data)) + data));
+    return ok((acr_proto__encodeTagRaw(num, 2n) + acr_proto__encodeVarintPos(n) + data));
   }
 }
 
@@ -572,46 +717,42 @@ function acr_proto__protoFieldSubmsg(num, msgBytes) {
   return acr_proto__protoFieldBytes(num, msgBytes);
 }
 
-/** Encode a single ProtoField record back to Protobuf wire bytes. */
-// local
-/** @param {AcrProto__ProtoField} f @returns {Result<string, string>} */
-function acr_proto__encodeOneField(f) {
-  const num = acr_proto__protofieldNum(f);
-  const __xar_m = acr_proto__protofieldVal(f);
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbVarint")) {
-    const u = __xar_m.val;
-    return acr_proto__protoFieldVarintU64(num, u);
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFixed64")) {
-    const u = __xar_m.val;
-    return acr_proto__protoFieldFixed64U64(num, u);
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbBytes")) {
-    const bs = __xar_m.val;
-    return acr_proto__protoFieldBytes(num, bs);
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFixed32")) {
-    const v = __xar_m.val;
-    return acr_proto__protoFieldFixed32(num, v);
-  }
-  return null;
-}
-
-/** Encode a list of ProtoField records into a concatenated Protobuf message byte string. */
+/** Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat. */
 // local
 /** @param {readonly AcrProto__ProtoField[]} fs @param {readonly string[]} acc @returns {Result<string, string>} */
 function acr_proto__encodeFieldsLoop(fs, acc) {
   if ((fs === null)) {
     return ok(bytesConcat(reverse(acc)));
   } else {
-    const __xar_m = acr_proto__encodeOneField(head(fs));
-    if (false) {
-      return err(e);
+    const f = head(fs);
+    const num = acr_proto__protofieldNum(f);
+    if (((num < 1n) || (num > 536870911n))) {
+      return err("tag: field number out of valid range 1..536870911");
+    } else {
+      const __xar_m = acr_proto__protofieldVal(f);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbVarint")) {
+        const u = __xar_m.val;
+        return acr_proto__encodeFieldsLoop(tail(fs), cons(acr_proto__protoEncodeVarintU64(u), cons(acr_proto__encodeTagRaw(num, 0n), acc)));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFixed64")) {
+        const u = __xar_m.val;
+        return acr_proto__encodeFieldsLoop(tail(fs), cons(acr_proto__protoEncodeFixed64U64(u), cons(acr_proto__encodeTagRaw(num, 1n), acc)));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbBytes")) {
+        const bs = __xar_m.val;
+        const blen = al_len(bs);
+        if ((blen > 16777216n)) {
+          return err("proto: length-delimited field exceeds 16 MiB bound");
+        } else {
+          return acr_proto__encodeFieldsLoop(tail(fs), cons(bs, cons(acr_proto__encodeVarintPos(blen), cons(acr_proto__encodeTagRaw(num, 2n), acc))));
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFixed32")) {
+        const v = __xar_m.val;
+        return acr_proto__encodeFieldsLoop(tail(fs), cons(bytesU32(acr_proto__u32(v)), cons(acr_proto__encodeTagRaw(num, 5n), acc)));
+      }
+      return null;
     }
-    if (false) {
-      return acr_proto__encodeFieldsLoop(tail(fs), cons(s, acc));
-    }
-    return null;
   }
 }
 
@@ -642,7 +783,7 @@ function acr_proto__protoEncodePackedVarint(num, xs) {
   }
 }
 
-/** Decode packed repeated varints from a length-delimited byte slice. */
+/** Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path. */
 // local
 /** @param {string} data @param {bigint} n @param {bigint} pos @param {bigint} count @param {readonly bigint[]} acc @returns {Result<readonly bigint[], string>} */
 function acr_proto__unpackVarints(data, n, pos, count, acc) {
@@ -651,14 +792,29 @@ function acr_proto__unpackVarints(data, n, pos, count, acc) {
   } else if ((count >= 1048576n)) {
     return err("packed: exceeds maximum element count");
   } else {
-    const __xar_m = acr_proto__protoDecodeVarint(data, pos);
-    if (false) {
-      return err(e);
+    const b0 = al_at(data, pos);
+    if ((b0 < 128n)) {
+      return acr_proto__unpackVarints(data, n, al_wrap((pos + 1n)), al_wrap((count + 1n)), cons(b0, acc));
+    } else {
+      const p1 = al_wrap((pos + 1n));
+      if ((p1 >= n)) {
+        return err("varint: truncated input");
+      } else {
+        const b1 = al_at(data, p1);
+        if ((b1 < 128n)) {
+          return acr_proto__unpackVarints(data, n, al_wrap((pos + 2n)), al_wrap((count + 1n)), cons(((b0 & 127n) | al_wrap((b1 << 7n))), acc));
+        } else {
+          const __xar_m = acr_proto__protoDecodeVarint(data, pos);
+          if (false) {
+            return err(e);
+          }
+          if (false) {
+            return acr_proto__unpackVarints(data, n, tail(p), al_wrap((count + 1n)), cons(head(p), acc));
+          }
+          return null;
+        }
+      }
     }
-    if (false) {
-      return acr_proto__unpackVarints(data, n, tail(p), al_wrap((count + 1n)), cons(head(p), acc));
-    }
-    return null;
   }
 }
 
@@ -872,63 +1028,103 @@ function acr_proto__protoSkipField(buf, pos, wireType) {
   }
 }
 
-/** Decode one field value given field number and wire type starting at pos. */
+/** Decode one field value given validated field number and wire type and tail-continue msg loop. */
 // local
-/** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} fnum @param {bigint} wtype @returns {Result<[AcrProto__ProtoField, bigint], string>} */
-function acr_proto__decodeFieldVal(buf, n, pos, fnum, wtype) {
+/** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} fnum @param {bigint} wtype @param {bigint} count @param {readonly AcrProto__ProtoField[]} acc @returns {Result<readonly AcrProto__ProtoField[], string>} */
+function acr_proto__decodeFieldAndContinue(buf, n, pos, fnum, wtype, count, acc) {
   if ((wtype === 0n)) {
-    const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      return ok(cons(acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(head(p))), tail(p)));
-    }
-    return null;
-  } else if ((wtype === 1n)) {
-    const __xar_m = acr_proto__protoDecodeFixed64U64(buf, pos);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      return ok(cons(acr_proto__makeProtofield(fnum, 1n, AcrProto__PbFixed64(head(p))), tail(p)));
-    }
-    return null;
-  } else if ((wtype === 2n)) {
-    const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      const u = head(p);
-      const start = tail(p);
-      if (((!(acr_proto__protou64Hi(u) === 0n)) || (acr_proto__protou64Lo(u) > 16777216n))) {
-        return err("proto: length-delimited field exceeds 16 MiB bound");
+    if ((pos >= n)) {
+      return err("varint: truncated input");
+    } else {
+      const b0 = al_at(buf, pos);
+      if ((b0 < 128n)) {
+        return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 1n)), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(acr_proto__makeProtou64(0n, b0))), acc));
       } else {
-        const end = al_wrap((start + acr_proto__protou64Lo(u)));
-        if ((end > n)) {
-          return err("proto: truncated length-delimited field");
+        const p1 = al_wrap((pos + 1n));
+        if ((p1 >= n)) {
+          return err("varint: truncated input");
         } else {
-          return ok(cons(acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))), end));
+          const b1 = al_at(buf, p1);
+          if ((b1 < 128n)) {
+            return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 2n)), al_wrap((count + 1n)), cons(
+              acr_proto__makeProtofield(
+                fnum,
+                0n,
+                AcrProto__PbVarint(acr_proto__makeProtou64(0n, ((b0 & 127n) | al_wrap((b1 << 7n)))))
+              ),
+              acc
+            ));
+          } else {
+            const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
+            if (false) {
+              return err(e);
+            }
+            if (false) {
+              return acr_proto__decodeMsgLoop(buf, n, tail(p), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(head(p))), acc));
+            }
+            return null;
+          }
         }
       }
     }
-    return null;
+  } else if ((wtype === 1n)) {
+    if ((!(al_truthy(acr_proto__spanOk(pos, 8n, n))))) {
+      return err("fixed64: truncated input");
+    } else {
+      const lo = bytesU32At(buf, pos);
+      const hi = bytesU32At(buf, al_wrap((pos + 4n)));
+      return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 8n)), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 1n, AcrProto__PbFixed64(acr_proto__makeProtou64(hi, lo))), acc));
+    }
+  } else if ((wtype === 2n)) {
+    if ((pos >= n)) {
+      return err("varint: truncated input");
+    } else {
+      const b0 = al_at(buf, pos);
+      if ((b0 < 128n)) {
+        const start = al_wrap((pos + 1n));
+        const end = al_wrap((start + b0));
+        if ((end > n)) {
+          return err("proto: truncated length-delimited field");
+        } else {
+          return acr_proto__decodeMsgLoop(buf, n, end, al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))), acc));
+        }
+      } else {
+        const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
+        if (false) {
+          return err(e);
+        }
+        if (false) {
+          const u = head(p);
+          const start = tail(p);
+          if (((!(acr_proto__protou64Hi(u) === 0n)) || (acr_proto__protou64Lo(u) > 16777216n))) {
+            return err("proto: length-delimited field exceeds 16 MiB bound");
+          } else {
+            const end = al_wrap((start + acr_proto__protou64Lo(u)));
+            if ((end > n)) {
+              return err("proto: truncated length-delimited field");
+            } else {
+              return acr_proto__decodeMsgLoop(buf, n, end, al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))), acc));
+            }
+          }
+        }
+        return null;
+      }
+    }
   } else if ((wtype === 5n)) {
-    const __xar_m = acr_proto__protoDecodeFixed32(buf, pos);
-    if (false) {
-      return err(e);
+    if ((!(al_truthy(acr_proto__spanOk(pos, 4n, n))))) {
+      return err("fixed32: truncated input");
+    } else {
+      return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 4n)), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 5n, AcrProto__PbFixed32(bytesU32At(buf, pos))), acc));
     }
-    if (false) {
-      return ok(cons(acr_proto__makeProtofield(fnum, 5n, AcrProto__PbFixed32(head(p))), tail(p)));
-    }
-    return null;
   } else {
     return err("proto: unsupported wire type");
   }
 }
 
-/** Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS. */
+/**
+ * Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
+ * single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+ */
 // local
 /** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} count @param {readonly AcrProto__ProtoField[]} acc @returns {Result<readonly AcrProto__ProtoField[], string>} */
 function acr_proto__decodeMsgLoop(buf, n, pos, count, acc) {
@@ -937,24 +1133,29 @@ function acr_proto__decodeMsgLoop(buf, n, pos, count, acc) {
   } else if ((count >= 1048576n)) {
     return err("proto: exceeds maximum field count");
   } else {
-    const __xar_m = acr_proto__protoDecodeTag(buf, pos);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      const fnum = head(head(tp));
-      const wtype = tail(head(tp));
-      const vpos = tail(tp);
-      const __xar_m_2 = acr_proto__decodeFieldVal(buf, n, vpos, fnum, wtype);
+    const tb = al_at(buf, pos);
+    if ((tb < 128n)) {
+      const fnum = (tb >> 3n);
+      const wtype = (tb & 7n);
+      if ((fnum < 1n)) {
+        return err("tag: field number out of valid range 1..536870911");
+      } else if (((wtype === 3n) || (wtype === 4n))) {
+        return err("tag: deprecated group wire types 3 and 4 are unsupported");
+      } else if (((!(wtype === 0n)) && (!(wtype === 1n)) && (!(wtype === 2n)) && (!(wtype === 5n)))) {
+        return err("tag: invalid wire type");
+      } else {
+        return acr_proto__decodeFieldAndContinue(buf, n, al_wrap((pos + 1n)), fnum, wtype, count, acc);
+      }
+    } else {
+      const __xar_m = acr_proto__protoDecodeTag(buf, pos);
       if (false) {
         return err(e);
       }
       if (false) {
-        return acr_proto__decodeMsgLoop(buf, n, tail(fp), al_wrap((count + 1n)), cons(head(fp), acc));
+        return acr_proto__decodeFieldAndContinue(buf, n, tail(tp), head(head(tp)), tail(head(tp)), count, acc);
       }
       return null;
     }
-    return null;
   }
 }
 
@@ -1021,7 +1222,7 @@ function acr_proto__grpcEncodeFrame(compressed, payload) {
   if ((n > 16777216n)) {
     return err("grpc: payload exceeds 16 MiB bound");
   } else {
-    return ok(bytesConcat([bytesByte((al_truthy(compressed) ? 1n : 0n)), acr_proto__encodeU32Be(n), payload]));
+    return ok((bytesByte((al_truthy(compressed) ? 1n : 0n)) + acr_proto__encodeU32Be(n) + payload));
   }
 }
 

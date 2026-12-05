@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 87 fns, 7 structs | 14 effectful]
+# [Alien pure view (python) | 89 fns, 7 structs | 14 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -207,22 +207,20 @@ def acr_pg__u32_plus_(a: int, b: int) -> int:
 def acr_pg__u32_rotl(v: int, n: int) -> int:
     return acr_pg__u32((al_wrap((v << (n & 63))) | (acr_pg__u32(v) >> (al_wrap((32 - n)) & 63))))
 
-# Encode an integer as 2 big-endian bytes.
+# Encode an integer as 2 big-endian bytes via a single bytes-u32 slice.
 # local
 def acr_pg__encode_i16_be(v: int) -> str:
-    return (bytes_byte(((v >> 8) & 255)) + bytes_byte((v & 255)))
+    return al_sub((bytes_u32((((v >> 8) & 255) | al_wrap(((v & 255) << 8))))), 0, 2)
 
-# Encode an integer as 4 big-endian bytes.
+# Encode an integer as 4 big-endian bytes in one allocation via bytes-u32.
 # local
 def acr_pg__encode_i32_be(v: int) -> str:
-    return bytes_concat(
-        [
-            bytes_byte(((v >> 24) & 255)),
-            bytes_byte(((v >> 16) & 255)),
-            bytes_byte(((v >> 8) & 255)),
-            bytes_byte((v & 255))
-        ]
-    )
+    return bytes_u32((((v >> 24) & 255) | (al_wrap((((v >> 16) & 255) << 8)) | (al_wrap((((v >> 8) & 255) << 16)) | al_wrap(((v & 255) << 24))))))
+
+# Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64.
+# local
+def acr_pg__encode_msg_hdr(tag: int, mlen: int) -> str:
+    return al_sub((bytes_u64(((tag & 255) | (al_wrap((((mlen >> 24) & 255) << 8)) | (al_wrap((((mlen >> 16) & 255) << 16)) | (al_wrap((((mlen >> 8) & 255) << 24)) | al_wrap(((mlen & 255) << 32)))))))), 0, 5)
 
 # Decode an unsigned 16-bit big-endian integer at pos.
 # local
@@ -534,18 +532,22 @@ def acr_pg__pg_encode_startup(user: str, database: str, params: list[tuple[str, 
 # frame would exceed PG-MAX-MSG-LEN (so the 32-bit length can never wrap).
 # local
 def acr_pg__encode_tagged_msg(tag: int, body: str) -> Result[str, str]:
-    if (al_len(body) > 16777212):
+    blen = al_len(body)
+    if (blen > 16777212):
         return err("limit: Postgres message body exceeds 16 MiB")
     else:
-        return ok(bytes_concat([bytes_byte(tag), acr_pg__encode_i32_be(al_wrap((4 + al_len(body)))), body]))
+        return ok((acr_pg__encode_msg_hdr(tag, al_wrap((4 + blen))) + body))
 
-# Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs.
+# Encode a tagged message whose body is one NUL-terminated C-string in a single copy, rejecting embedded NULs.
 # local
 def acr_pg__encode_cstr_msg(tag: int, s: str, what: str) -> Result[str, str]:
+    slen = al_len(s)
     if al_truthy(acr_pg__has_nul(s)):
         return err(("protocol: NUL byte in Postgres " + what))
+    elif (slen > 16777211):
+        return err("limit: Postgres message body exceeds 16 MiB")
     else:
-        return acr_pg__encode_tagged_msg(tag, (s + bytes_byte(0)))
+        return ok((acr_pg__encode_msg_hdr(tag, al_wrap((5 + slen))) + s + bytes_byte(0)))
 
 # Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
 def acr_pg__pg_encode_password(secret: str) -> Result[str, str]:
@@ -557,7 +559,7 @@ def acr_pg__pg_encode_query(sql: str) -> Result[str, str]:
 
 # Encode a PostgreSQL Terminate ('X') message.
 def acr_pg__pg_encode_terminate() -> str:
-    return (bytes_byte(88) + acr_pg__encode_i32_be(4))
+    return acr_pg__encode_msg_hdr(88, 4)
 
 # Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
 def acr_pg__pg_encode_copy_fail(reason: str) -> Result[str, str]:
@@ -565,45 +567,50 @@ def acr_pg__pg_encode_copy_fail(reason: str) -> Result[str, str]:
 
 # Encode a backend AuthenticationOk ('R', code=0) message.
 def acr_pg__pg_encode_auth_ok() -> str:
-    return (bytes_byte(82) + acr_pg__encode_i32_be(8) + acr_pg__encode_i32_be(0))
+    return (acr_pg__encode_msg_hdr(82, 8) + bytes_u32(0))
 
 # Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
 def acr_pg__pg_encode_auth_cleartext() -> str:
-    return (bytes_byte(82) + acr_pg__encode_i32_be(8) + acr_pg__encode_i32_be(3))
+    return (acr_pg__encode_msg_hdr(82, 8) + acr_pg__encode_i32_be(3))
 
 # Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
 def acr_pg__pg_encode_auth_md5(salt: str) -> Result[str, str]:
     if (not al_num_eq(al_len(salt), 4)):
         return err("protocol: AuthenticationMD5Password salt must be 4 bytes")
     else:
-        return acr_pg__encode_tagged_msg(82, (acr_pg__encode_i32_be(5) + salt))
+        return ok((acr_pg__encode_msg_hdr(82, 12) + acr_pg__encode_i32_be(5) + salt))
 
 # Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
 def acr_pg__pg_encode_param_status(name: str, val: str) -> Result[str, str]:
+    blen = al_wrap((al_wrap((al_len(name) + al_len(val))) + 2))
     if (al_truthy(acr_pg__has_nul(name)) or al_truthy(acr_pg__has_nul(val))):
         return err("protocol: NUL byte in Postgres ParameterStatus")
+    elif (blen > 16777212):
+        return err("limit: Postgres message body exceeds 16 MiB")
     else:
-        return acr_pg__encode_tagged_msg(83, bytes_concat([name, bytes_byte(0), val, bytes_byte(0)]))
+        return ok((acr_pg__encode_msg_hdr(83, al_wrap((4 + blen))) + name + bytes_byte(0) + val + bytes_byte(0)))
 
 # Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
 def acr_pg__pg_encode_backend_key(pid: int, secret: int) -> Result[str, str]:
     if (al_truthy(acr_pg__i32_p(pid)) and al_truthy(acr_pg__i32_p(secret))):
-        return acr_pg__encode_tagged_msg(75, (acr_pg__encode_i32_be(pid) + acr_pg__encode_i32_be(secret)))
+        return ok((acr_pg__encode_msg_hdr(75, 12) + acr_pg__encode_i32_be(pid) + acr_pg__encode_i32_be(secret)))
     else:
         return err("protocol: BackendKeyData pid/secret outside signed 32-bit range")
 
 # Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
 def acr_pg__pg_encode_ready(status: int) -> Result[str, str]:
     if (al_num_eq(status, 73) or al_num_eq(status, 84) or al_num_eq(status, 69)):
-        return acr_pg__encode_tagged_msg(90, bytes_byte(status))
+        return ok(al_sub((bytes_u64((90 | (al_wrap((5 << 32)) | al_wrap((status << 40)))))), 0, 6))
     else:
         return err("protocol: ReadyForQuery status must be I, T, or E")
 
-# Return t iff every column descriptor has a NUL-free name and in-range wire fields.
+# Validate all column descriptors and compute total RowDescription body bytes (-1 on invalid column, -2 on > 4096 cols).
 # local
-def acr_pg__col_descs_ok_p(cols: list[AcrPg__PgColDesc]) -> bool:
-    if (cols is None):
-        return True
+def acr_pg__col_descs_measure(cols: list[AcrPg__PgColDesc], cnt: int, blen: int) -> tuple[int, int]:
+    if (cnt > 4096):
+        return cons(-2, 0)
+    elif (cols is None):
+        return cons(cnt, blen)
     else:
         c = head(cols)
         if ((not al_truthy(acr_pg__has_nul(acr_pg__pgcoldesc_name(c)))) and
@@ -613,56 +620,89 @@ def acr_pg__col_descs_ok_p(cols: list[AcrPg__PgColDesc]) -> bool:
             al_truthy(acr_pg__i16_p(acr_pg__pgcoldesc_type_size(c))) and
             al_truthy(acr_pg__i32_p(acr_pg__pgcoldesc_type_mod(c))) and
             al_truthy(acr_pg__i16_p(acr_pg__pgcoldesc_fmt_code(c)))):
-            return acr_pg__col_descs_ok_p(tail(cols))
+            return acr_pg__col_descs_measure(tail(cols), al_wrap((cnt + 1)), al_wrap((blen + al_wrap((al_len(acr_pg__pgcoldesc_name(c)) + 19)))))
         else:
-            return None
+            return cons(-1, 0)
 
-# Encode all PgColDesc entries for a RowDescription body.
+# Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat.
 # local
-def acr_pg__encode_col_descs(cols: list[AcrPg__PgColDesc], acc: list[str]) -> str:
+def acr_pg__push_col_descs(cols: list[AcrPg__PgColDesc], acc: list[str]) -> list[str]:
     if (cols is None):
-        return bytes_concat(reverse(acc))
+        return acc
     else:
         c = head(cols)
-        entry = bytes_concat(
-            [
-                acr_pg__pgcoldesc_name(c),
-                bytes_byte(0),
-                acr_pg__encode_i32_be(acr_pg__pgcoldesc_table_oid(c)),
-                acr_pg__encode_i16_be(acr_pg__pgcoldesc_attr_num(c)),
-                acr_pg__encode_i32_be(acr_pg__pgcoldesc_type_oid(c)),
-                acr_pg__encode_i16_be(acr_pg__pgcoldesc_type_size(c)),
-                acr_pg__encode_i32_be(acr_pg__pgcoldesc_type_mod(c)),
-                acr_pg__encode_i16_be(acr_pg__pgcoldesc_fmt_code(c))
-            ]
-        )
-        return acr_pg__encode_col_descs(tail(cols), cons(entry, acc))
+        toid = acr_pg__pgcoldesc_table_oid(c)
+        anum = acr_pg__pgcoldesc_attr_num(c)
+        tyoid = acr_pg__pgcoldesc_type_oid(c)
+        tsize = acr_pg__pgcoldesc_type_size(c)
+        tmod = acr_pg__pgcoldesc_type_mod(c)
+        fcode = acr_pg__pgcoldesc_fmt_code(c)
+        nul_b = bytes_byte(0)
+        return acr_pg__push_col_descs(tail(cols), cons(
+            acr_pg__encode_i16_be(fcode),
+            cons(
+                acr_pg__encode_i32_be(tmod),
+                cons(
+                    acr_pg__encode_i16_be(tsize),
+                    cons(
+                        acr_pg__encode_i32_be(tyoid),
+                        cons(
+                            acr_pg__encode_i16_be(anum),
+                            cons(acr_pg__encode_i32_be(toid), cons(nul_b, cons(acr_pg__pgcoldesc_name(c), acc)))
+                        )
+                    )
+                )
+            )
+        ))
 
-# Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
+# Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy.
 def acr_pg__pg_encode_row_desc(cols: list[AcrPg__PgColDesc]) -> Result[str, str]:
-    if (al_len(cols) > 4096):
+    m = acr_pg__col_descs_measure(cols, 0, 2)
+    cnt = head(m)
+    blen = tail(m)
+    if al_num_eq(cnt, -2):
         return err("limit: RowDescription exceeds 4096 columns")
-    elif (not al_truthy(acr_pg__col_descs_ok_p(cols))):
+    elif al_num_eq(cnt, -1):
         return err("protocol: invalid RowDescription column descriptor")
+    elif (blen > 16777212):
+        return err("limit: Postgres message body exceeds 16 MiB")
     else:
-        return acr_pg__encode_tagged_msg(84, (acr_pg__encode_i16_be(al_len(cols)) + acr_pg__encode_col_descs(cols, None)))
+        return ok(bytes_concat(reverse(acr_pg__push_col_descs(cols, cons(acr_pg__encode_i16_be(cnt), [acr_pg__encode_msg_hdr(84, al_wrap((4 + blen)))])))))
 
-# Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL).
+# Count DataRow fields and compute total body byte length in one pass.
 # local
-def acr_pg__encode_row_fields(fields: list[str | None], acc: list[str]) -> str:
-    if (fields is None):
-        return bytes_concat(reverse(acc))
+def acr_pg__data_row_measure(fields: list[str | None], cnt: int, blen: int) -> tuple[int, int]:
+    if (cnt > 4096):
+        return cons(-2, 0)
+    elif (fields is None):
+        return cons(cnt, blen)
     else:
         f = head(fields)
-        chunk = (acr_pg__encode_i32_be(-1) if (f is None) else (acr_pg__encode_i32_be(al_len(f)) + f))
-        return acr_pg__encode_row_fields(tail(fields), cons(chunk, acc))
+        return acr_pg__data_row_measure(tail(fields), al_wrap((cnt + 1)), al_wrap((blen + al_wrap((4 + (0 if (f is None) else al_len(f)))))))
 
-# Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields.
-def acr_pg__pg_encode_data_row(fields: list[str | None]) -> Result[str, str]:
-    if (al_len(fields) > 4096):
-        return err("limit: DataRow exceeds 4096 fields")
+# Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
+# local
+def acr_pg__push_row_fields(fields: list[str | None], acc: list[str]) -> list[str]:
+    if (fields is None):
+        return acc
     else:
-        return acr_pg__encode_tagged_msg(68, (acr_pg__encode_i16_be(al_len(fields)) + acr_pg__encode_row_fields(fields, None)))
+        f = head(fields)
+        if (f is None):
+            return acr_pg__push_row_fields(tail(fields), cons(bytes_u32(4294967295), acc))
+        else:
+            return acr_pg__push_row_fields(tail(fields), cons(f, cons(acr_pg__encode_i32_be(al_len(f)), acc)))
+
+# Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy.
+def acr_pg__pg_encode_data_row(fields: list[str | None]) -> Result[str, str]:
+    m = acr_pg__data_row_measure(fields, 0, 2)
+    cnt = head(m)
+    blen = tail(m)
+    if al_num_eq(cnt, -2):
+        return err("limit: DataRow exceeds 4096 fields")
+    elif (blen > 16777212):
+        return err("limit: Postgres message body exceeds 16 MiB")
+    else:
+        return ok(bytes_concat(reverse(acr_pg__push_row_fields(fields, cons(acr_pg__encode_i16_be(cnt), [acr_pg__encode_msg_hdr(68, al_wrap((4 + blen)))])))))
 
 # Encode a backend CommandComplete ('C') message.
 def acr_pg__pg_encode_cmd_complete(tag: str) -> Result[str, str]:
@@ -716,18 +756,19 @@ def acr_pg__decode_row_desc_cols(buf: str, pos: int, end: int, rem: int, acc: li
             return ok(reverse(acc))
         else:
             return err("protocol: trailing bytes in RowDescription")
+    elif (pos >= end):
+        return err("protocol: missing NUL terminator in Postgres string")
     else:
-        __xar_m = acr_pg__read_cstr(buf, pos, end)
-        if False:
-            return err(e)
-        elif False:
-            name = head(np)
-            p = tail(np)
+        nul = bytes_find_byte(buf, pos, 0)
+        if ((nul < 0) or (nul >= end)):
+            return err("protocol: unterminated C-string in Postgres message")
+        else:
+            p = al_wrap((nul + 1))
             if (al_wrap((p + 18)) > end):
                 return err("protocol: truncated RowDescription column metadata")
             else:
                 col = acr_pg__make_pgcoldesc(
-                    name,
+                    al_sub(buf, pos, nul),
                     acr_pg__decode_u32_be(buf, p),
                     acr_pg__decode_i16_be(buf, al_wrap((p + 4))),
                     acr_pg__decode_u32_be(buf, al_wrap((p + 6))),
@@ -736,8 +777,6 @@ def acr_pg__decode_row_desc_cols(buf: str, pos: int, end: int, rem: int, acc: li
                     acr_pg__decode_i16_be(buf, al_wrap((p + 16)))
                 )
                 return acr_pg__decode_row_desc_cols(buf, al_wrap((p + 18)), end, al_wrap((rem - 1)), cons(col, acc))
-        else:
-            return None
 
 # Decode rem column values from a DataRow body that must end exactly at end.
 # local
@@ -877,16 +916,16 @@ def acr_pg__decode_pg_body(tag: int, buf: str, bstart: int, bend: int) -> Result
                 else:
                     return None
     elif al_num_eq(tag, 67):
-        __xar_m = acr_pg__read_cstr(buf, bstart, bend)
-        if False:
-            return err(e)
-        elif False:
-            if al_num_eq(tail(tp), bend):
-                return ok(AcrPg__PgCmdComplete(head(tp)))
+        if (bstart >= bend):
+            return err("protocol: missing NUL terminator in Postgres string")
+        else:
+            nul = bytes_find_byte(buf, bstart, 0)
+            if ((nul < 0) or (nul >= bend)):
+                return err("protocol: unterminated C-string in Postgres message")
+            elif al_num_eq(al_wrap((nul + 1)), bend):
+                return ok(AcrPg__PgCmdComplete(al_sub(buf, bstart, nul)))
             else:
                 return err("protocol: trailing bytes in CommandComplete")
-        else:
-            return None
     elif al_num_eq(tag, 73):
         if al_num_eq(blen, 0):
             return ok(AcrPg__PgEmptyQuery())

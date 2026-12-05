@@ -4202,7 +4202,7 @@
 (def xa-air-v-known-sys-p (sname)
   (or (equal sname "read") (equal sname "write") (equal sname "open") (equal sname "close")
       (equal sname "stat") (equal sname "fstat") (equal sname "lstat") (equal sname "poll")
-      (equal sname "lseek") (equal sname "mmap") (equal sname "mprotect") (equal sname "munmap")
+      (equal sname "lseek") (equal sname "mmap") (equal sname "mprotect") (equal sname "munmap") (equal sname "madvise")
       (equal sname "brk") (equal sname "rt_sigaction") (equal sname "ioctl")
       (equal sname "pread64") (equal sname "pwrite64") (equal sname "pipe") (equal sname "sched_yield")
       (equal sname "dup") (equal sname "dup2") (equal sname "nanosleep") (equal sname "getpid")

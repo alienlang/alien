@@ -2118,7 +2118,11 @@ def xrt_fmt_check_files(repo_root):
         "lib/exp/jsonrpc.aln",
         "lib/exp/fs_safe.aln",
         "lib/exp/path.aln",
-        "lib/exp/lsp.aln"
+        "lib/exp/lsp.aln",
+        "lib/exp/prop.aln",
+        "lib/exp/prop_json.aln",
+        "lib/exp/prop_try.aln",
+        "lib/exp/regex.aln"
     ]
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = [
@@ -2137,7 +2141,8 @@ def xrt_fmt_check_files(repo_root):
         "tools/scripts/update-bench-docs.aln",
         "tools/scripts/sync-doc-links.aln",
         "tools/scripts/alien-flamegraph.aln",
-        "tools/scripts/alien-lsp.aln"
+        "tools/scripts/alien-lsp.aln",
+        "tools/scripts/alien-prop.aln"
     ]
     test_fs = [
         "tests/tooling_harness_check.aln",
@@ -2171,7 +2176,11 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_jsonrpc_regress_test.aln",
         "tests/exp_lib_fastpaths_test.aln",
         "tests/exp_lsp_test.aln",
-        "tests/exp_lsp_e2e_test.aln"
+        "tests/exp_lsp_e2e_test.aln",
+        "tests/exp_prop_test.aln",
+        "tests/exp_prop_cli_test.aln",
+        "tests/exp_regex_test.aln",
+        "tests/exp_regex_redos_test.aln"
     ]
     return append(
         src_fs,
@@ -2241,6 +2250,8 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-script-os-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["os"]), env_s, wd, None),
         xrt_cmd_job("exp-lib-fastpaths-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), env_s, wd, None),
         xrt_cmd_job("exp-lsp-e2e-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), env_s, wd, None),
+        xrt_cmd_job("exp-prop-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prop"]), env_s, wd, None),
+        xrt_cmd_job("exp-regex-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["regex"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
@@ -2338,7 +2349,7 @@ def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
         sh.rm_rf(test_config)
         return st2
 
-# Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+# Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 # !caps: (!io !fs !exec !actors !try)
 def xrt_run_examples_work(st, cfg, work, jobs):
     repo = cfg.get("repo")
@@ -2349,6 +2360,16 @@ def xrt_run_examples_work(st, cfg, work, jobs):
     ex_jobs = [
         xrt_cmd_job("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: traits_demo.aln", "", [
+            "build/alien",
+            "--strict-types",
+            "--caps",
+            "none",
+            "--file",
+            "examples/traits_demo.aln",
+            "--run",
+            "main"
+        ], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", ["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, need_cd, script_path, work])

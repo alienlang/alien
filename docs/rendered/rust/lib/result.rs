@@ -160,10 +160,12 @@ pub mod result {
         }
     }
 
-    /// Safe map lookup returning Some even when the stored value is nil, or None if absent.
+    /// Safe map lookup returning Some even when the stored value is nil, or None if absent;
+    /// uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
     pub fn map_get_opt<K, V>(m: HashMap<K, V>, key: K) -> Option<V> {
-        if m.contains_key(key) {
-            result::Option::Some(m.get(key))
+        let val = m.get(key);
+        if ((!val.is_none()) || m.contains_key(key)) {
+            result::Option::Some(val)
         } else {
             result::Option::None
         }
