@@ -6499,9 +6499,9 @@ function xaFeScanFormB(hd, hn, args, istop, rem, flags) {
     const f2 = xaFeFlagSet(f1, 1n, (al_equal((f1 & 1n), 0n) ? xaNvlHasVec(args) : null));
     return xaFeScanLoop(rem, f2);
   } else if ((al_truthy(istop) && al_equal(hn, "trait"))) {
-    const _dok = xaChkDeclLoop(xaChkPushList(args, null));
     const f1 = xaFeFlagSet(flags, 4n, true);
-    return xaFeScanLoop(rem, f1);
+    const f2 = xaFeFlagSet(f1, 1n, (al_equal((f1 & 1n), 0n) ? xaNvlHasVec(args) : null));
+    return xaFeScanLoop(xaChkTraitArgs(args, rem), f2);
   } else if ((al_truthy(istop) && al_equal(hn, "impl"))) {
     if (pairp(args)) {
       const _dok = xaChkDeclLoop([head(args)]);
