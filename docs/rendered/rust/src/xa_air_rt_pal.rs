@@ -649,6 +649,7 @@ pub fn xa_air_rt_pal_core_routines() -> Val {
             vec![
                 sym("impl"),
                 vec![sym("apple"), vec![sym("ret"), 0]],
+                vec![sym("windows"), vec![sym("ret"), 0]],
                 vec![
                     sym("portable"),
                     vec![sym("ret"), vec![sym("sys"), sym("madvise"), sym("addr"), sym("sz"), sym("advice")]]

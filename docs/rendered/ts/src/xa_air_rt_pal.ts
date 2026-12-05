@@ -679,6 +679,7 @@ export function xaAirRtPalCoreRoutines(): unknown {
       [
         sym("impl"),
         [sym("apple"), [sym("ret"), 0n]],
+        [sym("windows"), [sym("ret"), 0n]],
         [sym("portable"), [sym("ret"), [sym("sys"), sym("madvise"), sym("addr"), sym("sz"), sym("advice")]]]
       ]
     ],
