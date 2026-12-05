@@ -4396,7 +4396,7 @@ function xaAcrDioAbiRoutines(): unknown {
             [
               sym("let*"),
               [
-                [sym("out"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("rlen")]],
+                [sym("out"), sym("val"), [sym("call"), "rt_w1s_str_alloc_large", sym("rlen"), 0n]],
                 [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]]
               ],
               [sym("call-void"), "rt_acr_dio_memcpy", [sym("+"), sym("oo"), 16n], sym("rbuf"), sym("rlen")],
