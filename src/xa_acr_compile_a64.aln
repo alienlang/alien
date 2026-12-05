@@ -111,6 +111,11 @@
                (list 'ldp-post 29 30 31 2)
                (list 'ret))
          acc)))
+    ;; Darwin has no mremap: rt_acr_sys_mremap returns -EINVAL (-22), which both linear-send callers treat as "nothing
+    ;; moved or unmapped" and fall back to copying.
+    ((equal (car ir) (list 'lbl "rt_acr_sys_mremap"))
+     (xa-acr-a64-strip-svc-apple (xa-acr-a64-skip-to-ret (cdr ir))
+       (cons (list 'ret) (cons (list 'movn 0 21 0) (cons (list 'lbl "rt_acr_sys_mremap") acc)))))
     ;; Replace Linux SYS_exit_group (94) + svc 0 with public libSystem _exit(x0).
     ((and (equal (car ir) (list 'movz 8 94 0))
           (pairp (cdr ir))

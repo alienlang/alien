@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1003 fns, 0 structs | 111 effectful]
+// [Alien pure view (rust) | 1008 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -12205,14 +12205,15 @@ pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
 /// instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 // !caps: (!jit !try)
 pub fn xa_air_prep_cmod_tc(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, tc_mode: Val, pre_p: Val) -> Val {
-    xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, None)
+    xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, None, None)
 }
 
 /// AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
-/// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
+/// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only;
+/// `mt-opts` (xa-mt-opts-mk, or nil for a stock static ELF64) selects a multi-target object build.
 // !caps: (!jit !try)
-pub fn xa_air_prep_cmod_core(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, tc_mode: Val, pre_p: Val, allow_stash: Val) -> Val {
-    let hd = xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, allow_stash);
+pub fn xa_air_prep_cmod_core(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, tc_mode: Val, pre_p: Val, allow_stash: Val, mt_opts: Val) -> Val {
+    let hd = xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, allow_stash, mt_opts);
     xa_air_prep_cmod_canon_tail(al_at(hd, 0), al_at(hd, 1), o2)
 }
 
@@ -12226,9 +12227,11 @@ pub fn xa_air_prep_cmod_canon_tail(mod1c: Val, mres0: Val, o2: Val) -> Val {
 }
 
 /// Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
-/// the declared-type `-O2` precheck sits between the two halves so a caller may run it later.
+/// the declared-type `-O2` precheck sits between the two halves so a caller may run it later. A non-nil `mt-opts` records
+/// the object target (FFI validation, target capability denials) and roots export-c / ffi-callback functions like
+/// `xa-air-prep-cmod-mt`.
 // !caps: (!jit !try)
-pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, tc_mode: Val, pre_p: Val, allow_stash: Val) -> Val {
+pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, tc_mode: Val, pre_p: Val, allow_stash: Val, mt_opts: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
     let cflags0 = if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) {
@@ -12238,7 +12241,7 @@ pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
     };
     let strict_tc = al_eq(tc_mode, sym("strict"));
     let no_tc = ((!al_truthy(strict_tc)) && (!tc_mode.is_none()));
-    let cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc);
+    let cflags = xa_cflags_with_mt(xa_cflags_with_tc(cflags0, no_tc, strict_tc), mt_opts);
     let uforms = (if al_truthy(pre_p) { forms } else { xa_expand_user_macros_opts(forms, allow_stash) });
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
     let hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std);
@@ -12261,7 +12264,7 @@ pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
     let mod1r = xa_scan_top_loop_pre(pforms, mod0);
     let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
-    let mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std);
+    let mod1s = xa_air_shake_mod(mod1u, shk, xa_air_mt_std_roots(mt_opts, mod1, std_roots), has_user_std);
     let _dead = xa_air_check_dropped_user_fns(mod1u, mod1s);
     let mod1c = xa_check_caps_mod(
         if (shk.is_none() || xa_cmod_caps(mod1s).is_none()) {
@@ -12276,6 +12279,21 @@ pub fn xa_air_prep_cmod_head(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
         None
     };
     vec![mod1c, mres0]
+}
+
+/// Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
+/// non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
+pub fn xa_air_mt_std_roots(mt_opts: Val, mod_: Val, std_roots: Val) -> Val {
+    if mt_opts.is_none() {
+        std_roots
+    } else {
+        let ffi = xa_cmod_ffi(mod_);
+        let exps = (if pairp(ffi) { tail(ffi) } else { None });
+        let exp_roots = xa_obj_export_fn_names(exps, None);
+        let cb_roots = xa_obj_cb_fn_names(xa_ffi_collect_callbacks(mod_), None);
+        let ent_roots = (if (nth(2, mt_opts)).is_none() { vec!["xa-cli-main", "main"] } else { None });
+        xa_append_fast(ent_roots, xa_append_fast(cb_roots, xa_append_fast(exp_roots, std_roots)))
+    }
 }
 
 /// Frontend after the `-O2` declared-type precheck (`pre-done` tells whether it ran or is deferred): `-O2` precheck and
@@ -18178,7 +18196,17 @@ pub fn xa_air_m4b_par_vhl_chunk(task: Val) -> Val {
 /// M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
 // !caps: (!jit !io !try)
 pub fn xa_air_m4b_stage1_user(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
-    let cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true);
+    xa_air_m4b_stage1_user_mt(forms, caps_str, shk, pure, o2, None)
+}
+
+/// `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
+// !caps: (!jit !io !try)
+pub fn xa_air_m4b_stage1_user_mt(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, mt_opts: Val) -> Val {
+    let cmod0 = if mt_opts.is_none() {
+        xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true)
+    } else {
+        xa_air_prep_cmod_core(forms, caps_str, shk, None, pure, o2, None, None, true, xa_air_cli_tc_mode(), None, None, mt_opts)
+    };
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -18288,7 +18316,7 @@ pub fn xa_air_m4b_stage3_compile(lfuncs: Val, fn_lbl_map: Val, data_map: Val, cm
 /// pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
 // !caps: (!jit !io !try)
 pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
-    let hd = xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true, xa_air_cli_tc_mode(), None, None);
+    let hd = xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true, xa_air_cli_tc_mode(), None, None, None);
     let mod1c = al_at(hd, 0);
     let mres0 = al_at(hd, 1);
     let r = xa_try(
@@ -19372,7 +19400,7 @@ pub fn xa_compile_air_m4b_elf_contracts_o2(forms: Val) -> Val {
 // !caps: (!jit !io !try)
 pub fn xa_compile_air_m4b_elf_eval(forms: Val) -> Val {
     let tc_mode = (if al_truthy(xa_cli_no_typecheck_p()) { true } else { (if al_truthy(xa_cli_strict_types_p()) { sym("strict") } else { None }) });
-    xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_core(forms, "all", true, None, true, None, None, None, true, tc_mode, None, true), None)
+    xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_core(forms, "all", true, None, true, None, None, None, true, tc_mode, None, true, None), None)
 }
 
 /// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
@@ -19917,6 +19945,39 @@ pub fn xa_obj_a64_emit_tramps(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map
     xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, true, acc)
 }
 
+/// Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
+/// placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
+pub fn xa_obj_a64_has_fn_p(fns: Val, nm: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if (xa_air_fn_name(head(fns)) == nm) {
+        true
+    } else {
+        xa_obj_a64_has_fn_p(tail(fns), nm)
+    }
+}
+
+/// Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
+/// (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
+/// never start a thread keep their runtime list and get no extra IR.
+pub fn xa_obj_a64_apple_pthread_swap(apple_p: Val, fns: Val) -> Val {
+    if (al_truthy(apple_p) && al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))) {
+        cons(xa_air_rt_pal_drop_fallback_tramp(fns, None), xa_air_rt_pal_a64_pthread_tramp_ir())
+    } else {
+        cons(fns, None)
+    }
+}
+
+/// Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
+/// (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
+pub fn xa_obj_a64_darwin_main_roots(apple_p: Val, lib_p: Val, roots: Val) -> Val {
+    if (al_truthy(apple_p) && (!al_truthy(lib_p))) {
+        cons("rt_sigaction_ign_pipe", roots)
+    } else {
+        roots
+    }
+}
+
 /// Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
 pub fn xa_obj_a64_strip_clone_loop(ir: Val, acc: Val) -> Val {
     if ir.is_none() {
@@ -19933,10 +19994,11 @@ pub fn xa_obj_a64_strip_clone_loop(ir: Val, acc: Val) -> Val {
     }
 }
 
-/// Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
-/// try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
-pub fn xa_obj_a64_rt_tramps(apple_p: Val, ffi_p: Val) -> Val {
-    let core = if al_truthy(apple_p) {
+/// Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
+/// a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
+/// c-str FFI buffers when a try catches a trap.
+pub fn xa_obj_a64_rt_tramps(strip_clone_p: Val, ffi_p: Val) -> Val {
+    let core = if al_truthy(strip_clone_p) {
         xa_obj_a64_strip_clone_loop(xa_be_a64_tramp_core_ir(), None)
     } else {
         xa_be_a64_tramp_core_ir()
@@ -20157,7 +20219,7 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-    let extra_roots = xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls);
+    let extra_roots = xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls));
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -20169,14 +20231,18 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None);
     let cmod2 = head(ur);
     let u_irs = tail(ur);
-    let rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, None);
+    let pswap = xa_obj_a64_apple_pthread_swap(apple_p, xa_air_mod_funcs(rt_mod));
+    let rr = xa_obj_a64_compile_fns(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, None);
     let cmod3 = head(rr);
     let rt_irs = tail(rr);
     let ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map);
     let modf = head(ipr);
     let init_ir = tail(ipr);
     let bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
-    let tramp_ir = xa_obj_a64_rt_tramps(apple_p, (if al_truthy(lib_p) { lib_p } else { has_ffi }));
+    let tramp_ir = xa_append_fast(
+        xa_obj_a64_rt_tramps((if al_truthy(apple_p) { apple_p } else { xa_tgt_android_p(tgt_desc) }), (if al_truthy(lib_p) { lib_p } else { has_ffi })),
+        tail(pswap)
+    );
     let exp_ir = xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None);
     let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map);
     let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);

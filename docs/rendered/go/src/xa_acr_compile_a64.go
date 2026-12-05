@@ -261,6 +261,11 @@ func xaAcrA64StripSvcApple(ir any, acc any) any {
 				acc,
 			),
 		)
+	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_sys_mremap"}) {
+		return xaAcrA64StripSvcApple(
+			xaAcrA64SkipToRet(alTail(ir)),
+			alCons([]any{alSym("ret")}, alCons([]any{alSym("movn"), 0, 21, 0}, alCons([]any{alSym("lbl"), "rt_acr_sys_mremap"}, acc))),
+		)
 	} else if (alEqual(alHead(ir), []any{alSym("movz"), 8, 94, 0}) &&
 		pairp(alTail(ir)) &&
 		alEqual(alHead(alTail(ir)), []any{alSym("svc"), 0})) {
