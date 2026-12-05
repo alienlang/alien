@@ -2119,11 +2119,14 @@
     ;; Return 1 iff fd is a TCP socket (SO_PROTOCOL is IPPROTO_TCP), else 0.
     (routine "rt_acr_reactor_fd_tcp_p" ((fd i64)) -> (i64)
       (attrs noguard)
-      (let ((v ptr (alloca 8)) (vlen ptr (alloca 8)))
-        (store i64 v 0 0)
-        (store i64 vlen 0 4)
-        (if (< (sys getsockopt fd 1 38 (ptr->i64 v) (ptr->i64 vlen)) 0) (ret 0))
-        (ret (if (== (zext i64 (load i32 v 0)) 6) 1 0))))
+      (let ((v i64 (ptr->i64 (alloca 8))) (vlen i64 (ptr->i64 (alloca 8))) (rc i64 0))
+        (store i64 (i64->ptr v) 0 0)
+        (store i64 (i64->ptr vlen) 0 4)
+        (impl
+          (apple (set! rc (call "rt_pal_getsockopt" fd 1 38 v vlen)))
+          (portable (set! rc (sys getsockopt fd 1 38 v vlen))))
+        (if (< rc 0) (ret 0))
+        (ret (if (== (zext i64 (load i32 (i64->ptr v) 0)) 6) 1 0))))
 
     ;; Detach every waiter parked on fd (-EBADF), cancelling outstanding kernel polls as needed.
     (routine "rt_acr_reactor_del_fd" ((fd i64)) -> ()
