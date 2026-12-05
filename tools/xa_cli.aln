@@ -1888,9 +1888,14 @@
     "xa_air_lower.aln"
     "xa_ffi_abi.aln"
     "xa_air_rt.aln"
+    "xa_air_rt_expand.aln"
+    "xa_air_rt_core.aln"
+    "xa_air_rt_core_str.aln"
+    "xa_air_rt_link.aln"
     "xa_air_rt_pal.aln"
     "xa_air_rt_pal_win.aln"
     "xa_air_rt_w1_num.aln"
+    "xa_air_rt_w1_num_big.aln"
     "xa_air_rt_w1_data.aln"
     "xa_air_rt_w1_sys.aln"
     "xa_air_rt_w2_sb.aln"
@@ -3444,9 +3449,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
               (if tmp-bin (xac-safe-unlink bin-path) nil)
               nrc)))))))
 
-;; Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+;; Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
 (def xac-acr-obj-target-p ((opts xac-Opts)) -> bool
-  (or (xac-apple-target-p opts) (xac-android-target-p opts)))
+  (or (xac-apple-target-p opts) (xac-android-target-p opts)
+      (and (xac-effective-lib-p opts) (or (equal (xac-target-name opts) "x86-64-linux") (xac-a64-target-p opts)))))
 
 ;; Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
 (def xac-acr-obj-kind ((opts xac-Opts)) -> str
@@ -3456,7 +3462,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 ;; Apple, ELF64 with the Linux epoll reactor and Bionic pthreads on aarch64-linux-android) or the tc-r15 x86-64 ACR
 ;; object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 (def xac-apple-acr-obj-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
-  (let* ((entry (if (equal (xac-target-name opts) "x86-64-linux-android")
+  (let* ((entry (if (or (equal (xac-target-name opts) "x86-64-linux-android") (equal (xac-target-name opts) "x86-64-linux"))
                   "xa-acr-compile-x64-obj-cli"
                   "xa-acr-compile-a64-obj-cli"))
          (r0 (reverse (list compiler "--call" entry "--" "--target" (xac-target-name opts)
@@ -3464,7 +3470,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
-         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2a))
+         (r2b (xac-push-opt-kv r2a "--emit-header" (get opts "emit-header")))
+         (r2c (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
+         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2c))
          (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
     (reverse r4)))
 
@@ -9192,10 +9200,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
        ((get opts "no-actor-fastpath")
         (cons "cli" "--no-actor-fastpath requires --acr (or --runtime acr)"))
        (t nil)))
-    ;; Apple and Android targets: --acr builds an object (Mach-O with the kqueue reactor on Apple, ELF64 with the Linux
-    ;; epoll reactor and Bionic pthreads on Android) through xa-acr-compile-a64-obj-cli / xa-acr-compile-x64-obj-cli,
-    ;; which take one --file plus --lib/--lib-prefix/--gc-size/-O2; reject every flag they cannot honor instead of
-    ;; dropping it.
+    ;; Apple, Android and Linux --lib targets: --acr builds an object (Mach-O with the kqueue reactor on Apple, ELF64 with
+    ;; the epoll reactor and pthreads elsewhere) through xa-acr-compile-a64-obj-cli / xa-acr-compile-x64-obj-cli, which
+    ;; take one --file plus --lib/--lib-prefix/--emit-header/--emit-modulemap/--gc-size/-O2; reject every flag they
+    ;; cannot honor instead of dropping it.
     ((and (xac-acr-obj-target-p opts) (not (xac-obj-mode-p opts)))
      (cons "compile" (cat "--acr on " (get opts "target") " builds " (xac-acr-obj-kind opts)
                           " object: use --out-obj (or --link-*)")))
@@ -9204,12 +9212,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
     ((and (xac-acr-obj-target-p opts) (or (not (null (get opts "acr-workers"))) (get opts "no-actor-fastpath")))
      (cons "cli" "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"))
     ((and (xac-acr-obj-target-p opts)
-          (or (not (null (get opts "manifest"))) (not (null (get opts "emit-header")))
-              (not (null (get opts "emit-modulemap"))) (not (null (get opts "minos")))
+          (or (not (null (get opts "manifest"))) (not (null (get opts "minos")))
               (not (null (get opts "sdk-version")))))
      (cons "compile" (cat "--acr on " (get opts "target")
-                          " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock"
-                          " --out-obj build)")))
+                          " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and"
+                          " -O2")))
     ((and (xac-acr-obj-target-p opts) (or (get opts "strict-types") (get opts "no-typecheck")))
      (cons "compile" (cat "--acr on " (get opts "target") " does not support --strict-types or --no-typecheck")))
     ((and (not (xac-acr-obj-target-p opts)) (not (xac-elf-exe-target-p opts)))

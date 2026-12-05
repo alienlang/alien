@@ -352,7 +352,10 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 					xaAcrRtForms(),
 					xaAppendFast(
 						dioForms,
-						xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAcrParForms())),
+						xaAppendFast(
+							xaAcrReactorForms(),
+							xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAppendFast(xaAcrParForms(), xaAcrLibForms())),
+						),
 					),
 				),
 				xaAppendFast(
@@ -361,7 +364,10 @@ func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 						dioSigs,
 						xaAppendFast(
 							xaAcrReactorExpectedSigs(),
-							xaAppendFast(xaAcrReactorAppleSigsFor(td), xaAcrParExpectedSigs()),
+							xaAppendFast(
+								xaAcrReactorAppleSigsFor(td),
+								xaAppendFast(xaAcrParExpectedSigs(), xaAcrLibExpectedSigs()),
+							),
 						),
 					),
 				),
@@ -1357,8 +1363,8 @@ func xaAcrA64ObjCompileUser(funcs any, fnLblMap any, dataMap any, cmod any, pree
 	}
 }
 
-// Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
-// fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+// Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
+// which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
 func xaAcrLibShutdownGateA64(gateP any, ir any, acc any) any {
 	if (!alTruthy(gateP)) {
 		return ir
@@ -1396,7 +1402,8 @@ func xaAcrA64CheckObjTarget(td any) any {
 // nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
-	td1 := xaAcrA64CheckObjTarget(td)
+	td0 := xaAcrA64CheckObjTarget(td)
+	td1 := xaAcrLibTd(td0, alOr(libP, func() any { return xaTgtIosP(td0) }))
 	appleP := xaTgtAppleP(td1)
 	androidP := xaTgtAndroidP(td1)
 	pthreadP := alOr(appleP, func() any { return androidP })
@@ -1416,7 +1423,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 		passRes := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP)
 		lmod1 := nth(0, passRes)
 		bcloRefs1 := nth(1, passRes)
-		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
+		fnLblMap := xaAcrAllBcloFnLbls(fnLblMap0)
 		a64AsmIr := xaAcrA64FullAsmIrFor(td1)
 		man := xaAcrA64ManifestFor(a64AsmIr, td1)
 		manifest := xaAcrPrepareManifest(man)
@@ -1436,13 +1443,13 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			userLfuncs := xaAirModFuncs(lmod1)
 			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
 			optUserRefs0 := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
-			optUserRefs := func() any { if (alTruthy(androidP) && alTruthy(libP1)) { return alCons("rt_acr_lib_shutdown", optUserRefs0) }; return optUserRefs0 }()
+			optUserRefs := xaAcrLibUserRefs(libP1, optUserRefs0)
 			asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
 			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1)
 			optRforms := nth(0, shaken)
 			dataNorm := nth(1, shaken)
 			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
-			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
+			mergedLbls := xaAcrLibLbls(libP1, xaAcrMergeMap(optLbls, nth(3, stockRaw)))
 			lvPr := xaAcrA64LowerAndVerifyOpt(man, optData, optRforms, mergedSigs, td1)
 			optFns := alHead(lvPr)
 			optLmod := alTail(lvPr)
@@ -1471,7 +1478,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
-			rtFnLblMap := alTail(rtPr)
+			rtFnLblMap := xaAcrLibRtLbls(libP1, mergedLbls, alTail(rtPr))
 			bcloRefs3 := xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c))
 			rtModData := xaAirModData(rtMod)
 			rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
@@ -1508,7 +1515,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			}()
 			entryIr := func() any {
 				if alTruthy(libP1) {
-					return xaAcrLibShutdownGateA64(androidP, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
+					return xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
 				} else if alTruthy(saP) {
 					return xaObjA64SaAnchorMain(mainIr0)
 				} else {
@@ -1562,11 +1569,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, td1, opts)
 			acrExts := xaAirRtPalExtNamesLoop(optRforms0, []any{"madvise", "_exit"})
 			_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)))
-			if alTruthy(appleP) {
-				return xaObjMachoEmit(bundle)
-			} else {
-				return xaObjElfEmit(bundle)
-			}
+			return alCons(func() any { if alTruthy(appleP) { return xaObjMachoEmit(bundle) }; return xaObjElfEmit(bundle) }(), ffi)
 		}
 	}
 }
@@ -1588,10 +1591,10 @@ func xaAcrCompileA64ObjCli() any {
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
 	_chk3 := xaAcrA64CheckObjTarget(tgt)
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), _chk3)
-	bytes := xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, nurseryBytes)
-	xaObjWriteFile(outObj, bytes)
-	return outObj
+	__th_1 := _chk3
+	__th_2 := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), __th_1)
+	__th_3 := xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, __th_2)
+	return xaAcrObjWriteOutputs(opts, outObj, __th_3)
 }
 
 // Check that an AArch64 ASM IR list contains zero raw svc instructions.

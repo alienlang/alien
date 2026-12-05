@@ -15,7 +15,8 @@
        filter_commute_sound, index_seek_sound)
     5. TAO Social Graph Safety (tao_count_exact_add_new, tao_count_exact_overwrite,
        tao_count_exact_del, tao_inverse_symmetric_same_shard, tao_inverse_symmetric_self,
-       tao_follower_invalidation_fresh)
+       tao_follower_invalidation_fresh, tao_refill_fence_prevents_stale_cache,
+       tao_refill_fence_accepts_fresh, tao_flush_all_clears_cache)
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -591,6 +592,55 @@ theorem tao_follower_invalidation_fresh (leader cache : Nat → Option Nat) (k v
     followerRead (leaderWrite leader k v) (followerInvalidate cache k) k = some v := by
   simp [followerRead, followerInvalidate, leaderWrite]
 
+/-- Version-fenced follower cache state tracking cached `(ver, val)` and monotonic per-key `invVer`. -/
+structure FencedFollowerCache where
+  entries : Nat → Option (Nat × Nat)
+  invVer : Nat → Nat
+
+def fencedInvalidate (st : FencedFollowerCache) (k ver : Nat) : FencedFollowerCache :=
+  { entries := fun x => if x == k then none else st.entries x
+    invVer := fun x => if x == k then max (st.invVer k) ver else st.invVer x }
+
+def fencedRefill (st : FencedFollowerCache) (k ver payload : Nat) : FencedFollowerCache :=
+  if st.invVer k ≤ ver then
+    { st with entries := fun x => if x == k then some (ver, payload) else st.entries x }
+  else
+    st
+
+def fencedFlushAll (st : FencedFollowerCache) : FencedFollowerCache :=
+  { entries := fun _ => none, invVer := st.invVer }
+
+/-- Refill-Version Fencing Safety: any stale refill carrying `refillVer < invVer` is rejected and never poisons the cache. -/
+theorem tao_refill_fence_prevents_stale_cache (st : FencedFollowerCache)
+    (k invV refillV staleVal : Nat) (hlt : refillV < invV) :
+    (fencedRefill (fencedInvalidate st k invV) k refillV staleVal).entries k = none := by
+  unfold fencedRefill fencedInvalidate
+  have hle : invV ≤ max (st.invVer k) invV := Nat.le_max_right (st.invVer k) invV
+  have hnotle : ¬ (max (st.invVer k) invV ≤ refillV) := by omega
+  simp [hnotle]
+
+/-- Refill-Version Fencing Liveness: a fresh refill carrying `refillVer >= max(prevInv, invV)` populates the cache cleanly. -/
+theorem tao_refill_fence_accepts_fresh (st : FencedFollowerCache)
+    (k invV refillV freshVal : Nat) (hge : max (st.invVer k) invV ≤ refillV) :
+    (fencedRefill (fencedInvalidate st k invV) k refillV freshVal).entries k =
+    some (refillV, freshVal) := by
+  unfold fencedRefill fencedInvalidate
+  simp [hge]
+
+/-- Flush-All Determinism: `TaoFFlushAll` clears every cached key to `none` while preserving monotonic `invVer` fences. -/
+theorem tao_flush_all_clears_cache (st : FencedFollowerCache) (k : Nat) :
+    (fencedFlushAll st).entries k = none := by
+  rfl
+
+/-- Post-Flush Refill Safety: a stale in-flight refill arriving after `TaoFFlushAll` is still rejected by preserved `invVer`. -/
+theorem tao_post_flush_refill_fence_safe (st : FencedFollowerCache)
+    (k invV refillV staleVal : Nat) (hlt : refillV < invV) :
+    (fencedRefill (fencedFlushAll (fencedInvalidate st k invV)) k refillV staleVal).entries k = none := by
+  unfold fencedRefill fencedFlushAll fencedInvalidate
+  have hle : invV ≤ max (st.invVer k) invV := Nat.le_max_right (st.invVer k) invV
+  have hnotle : ¬ (max (st.invVer k) invV ≤ refillV) := by omega
+  simp [hnotle]
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -625,5 +675,9 @@ theorem tao_follower_invalidation_fresh (leader cache : Nat → Option Nat) (k v
 #print axioms tao_inverse_symmetric_same_shard
 #print axioms tao_inverse_symmetric_self
 #print axioms tao_follower_invalidation_fresh
+#print axioms tao_refill_fence_prevents_stale_cache
+#print axioms tao_refill_fence_accepts_fresh
+#print axioms tao_flush_all_clears_cache
+#print axioms tao_post_flush_refill_fence_safe
 
 end AlienDbSafety

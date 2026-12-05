@@ -29968,25 +29968,24 @@ def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
 def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
     l_catch_r = (".Ltramp_catr_" + c_sym)
     if al_truthy(tc_r15_p):
-        a1 = (
+        __th_1 = (
             lambda __th_1:
                 (
                     lambda __th_2:
                         (lambda __th_3: cons([71, 70040, 11], __th_3))(cons([11, 11, 1], __th_2))
                 )(cons([70, 11, 70040], __th_1))
         )(acc)
-        a2 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a1)
-        __th_1 = a2
-        __th_2 = cons([150, 63392, 0], __th_1)
-        __th_3 = cons([150, 320, 3], __th_2)
-        __th_4 = cons([150, 200, 0], __th_3)
-        __th_5 = cons([150, 224, 0], __th_4)
-        __th_6 = cons([150, 70048, 0], __th_5)
-        __th_7 = cons([71, 344, 5], __th_6)
-        __th_8 = cons([71, 352, 4], __th_7)
-        __th_9 = cons([15, 11, l_catch_r], __th_8)
-        __th_10 = cons([71, 360, 11], __th_9)
-        return xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_10)
+        __th_2 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, __th_1)
+        __th_3 = cons([150, 63392, 0], __th_2)
+        __th_4 = cons([150, 320, 3], __th_3)
+        __th_5 = cons([150, 200, 0], __th_4)
+        __th_6 = cons([150, 224, 0], __th_5)
+        __th_7 = cons([150, 70048, 0], __th_6)
+        __th_8 = cons([71, 344, 5], __th_7)
+        __th_9 = cons([71, 352, 4], __th_8)
+        __th_10 = cons([15, 11, l_catch_r], __th_9)
+        __th_11 = cons([71, 360, 11], __th_10)
+        return xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_11)
     else:
         l_reent_in = (".Ltramp_rin_" + c_sym)
         l_body = (".Ltramp_body_" + c_sym)
@@ -30117,7 +30116,7 @@ def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
 def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, acc):
     l_cln_r = (".Ltramp_clnr_" + c_sym)
     if al_truthy(tc_r15_p):
-        a1 = (
+        __th_1 = (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -30133,15 +30132,14 @@ def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams,
                         )(cons([70, 11, 70064], __th_2))
                 )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_1))
         )(acc)
-        a2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a1)
-        __th_1 = a2
-        __th_2 = cons([150, 70048, 0], __th_1)
-        __th_3 = cons([71, 70016, 12], __th_2)
-        __th_4 = cons([71, 70024, 13], __th_3)
-        __th_5 = cons([70, 11, 70040], __th_4)
-        __th_6 = cons([12, 11, 1], __th_5)
-        __th_7 = cons([71, 70040, 11], __th_6)
-        return cons([2, 10, 5, outer_off], __th_7)
+        __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+        __th_3 = cons([150, 70048, 0], __th_2)
+        __th_4 = cons([71, 70016, 12], __th_3)
+        __th_5 = cons([71, 70024, 13], __th_4)
+        __th_6 = cons([70, 11, 70040], __th_5)
+        __th_7 = cons([12, 11, 1], __th_6)
+        __th_8 = cons([71, 70040, 11], __th_7)
+        return cons([2, 10, 5, outer_off], __th_8)
     else:
         l_reent_ex = (".Ltramp_rex_" + c_sym)
         l_cln_f = (".Ltramp_clnf_" + c_sym)
@@ -30184,7 +30182,7 @@ def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams,
                 )(cons([2, 10, 5, outer_off], __th_1))
         )(acc)
         af1 = (cons([150, 200, 0], af0) if (nparams > 6) else af0)
-        ar0 = (
+        __th_1 = (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -30242,16 +30240,15 @@ def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams,
                         )(cons([71, 320, 11], __th_2))
                 )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_1))
         )(af1)
-        ar1 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, ar0)
-        __th_1 = ar1
-        __th_2 = xa_be_x64_tramp_clear_err_onto((".Ltramp_cexr_" + c_sym), __th_1)
-        __th_3 = cons([71, 70016, 12], __th_2)
-        __th_4 = cons([71, 70024, 13], __th_3)
-        __th_5 = cons([70, 11, 70040], __th_4)
-        __th_6 = cons([12, 11, 1], __th_5)
-        __th_7 = cons([71, 70040, 11], __th_6)
-        __th_8 = cons([2, 10, 5, outer_off], __th_7)
-        return cons([0, l_epi_ok], __th_8)
+        __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+        __th_3 = xa_be_x64_tramp_clear_err_onto((".Ltramp_cexr_" + c_sym), __th_2)
+        __th_4 = cons([71, 70016, 12], __th_3)
+        __th_5 = cons([71, 70024, 13], __th_4)
+        __th_6 = cons([70, 11, 70040], __th_5)
+        __th_7 = cons([12, 11, 1], __th_6)
+        __th_8 = cons([71, 70040, 11], __th_7)
+        __th_9 = cons([2, 10, 5, outer_off], __th_8)
+        return cons([0, l_epi_ok], __th_9)
 
 # Emit SysV FFI v2 nogc catch handler(s) (fast 4-slot catch on gs: plus reentrant/tc-r15 15-slot catch),
 # leaving outer_c_rsp loaded in r10 at l-epi-er.
@@ -30353,7 +30350,7 @@ def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_
             )(cons([0, l_catch_r], __th_1))
     )(af)
     ar1 = (ar0 if al_truthy(tc_r15_p) else cons([4, 15, 7], ar0))
-    ar2 = (
+    __th_1 = (
         lambda __th_1:
             (
                 lambda __th_2:
@@ -30375,16 +30372,15 @@ def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_
                     )(cons([9, "rt_ffi_set_last_err_val"], __th_2))
             )(cons([1, 7, 0], __th_1))
     )(ar1)
-    ar3 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, ar2)
-    __th_1 = ar3
-    __th_2 = cons([150, 70048, 1], __th_1)
-    __th_3 = cons([71, 70016, 12], __th_2)
-    __th_4 = cons([71, 70024, 13], __th_3)
-    __th_5 = cons([70, 11, 70040], __th_4)
-    __th_6 = cons([12, 11, 1], __th_5)
-    __th_7 = cons([71, 70040, 11], __th_6)
-    __th_8 = cons([2, 10, 5, outer_off], __th_7)
-    return cons([0, l_epi_er], __th_8)
+    __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+    __th_3 = cons([150, 70048, 1], __th_2)
+    __th_4 = cons([71, 70016, 12], __th_3)
+    __th_5 = cons([71, 70024, 13], __th_4)
+    __th_6 = cons([70, 11, 70040], __th_5)
+    __th_7 = cons([12, 11, 1], __th_6)
+    __th_8 = cons([71, 70040, 11], __th_7)
+    __th_9 = cons([2, 10, 5, outer_off], __th_8)
+    return cons([0, l_epi_er], __th_9)
 
 # Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
 # saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.

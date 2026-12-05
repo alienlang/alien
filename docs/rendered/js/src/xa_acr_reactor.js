@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 41 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7053,6 +7053,21 @@ function xaAcrReactorCoreRoutines() {
           sym("while"),
           [sym("=="), 1n, 1n],
           [
+            sym("impl"),
+            [
+              sym("acr-lib"),
+              [
+                sym("if"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n],
+                  0n
+                ],
+                [sym("break")]
+              ]
+            ]
+          ],
+          [
             sym("if"),
             [sym("!="), sym("need_drain"), 0n],
             [
@@ -8730,7 +8745,14 @@ function xaAcrReactorCoreRoutines() {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order). */
+// local
+function xaAcrReactorWaitRoutines() {
+  return [
     [
       sym("routine"),
       "rt_acr_reactor_wait_park",
@@ -13262,7 +13284,7 @@ function xaAcrReactorV6UdpRoutines() {
           ],
           [sym("set!"), sym("oct"), [sym("+"), sym("oct"), 1n]]
         ],
-        [sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+        [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
       ]
     ],
     [
@@ -13427,7 +13449,7 @@ function xaAcrReactorV6UdpRoutines() {
             ],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
           ],
-          [sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+          [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
         ]
       ]
     ],
@@ -15546,6 +15568,21 @@ function xaAcrReactorNodeRoutines() {
               [sym("=="), sym("job"), 0n],
               [
                 sym("progn"),
+                [
+                  sym("impl"),
+                  [
+                    sym("acr-lib"),
+                    [
+                      sym("if"),
+                      [
+                        sym("!="),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n],
+                        0n
+                      ],
+                      [sym("break")]
+                    ]
+                  ]
+                ],
                 [sym("sys-void"), sym("futex"), sym("qft"), 128n, sym("seq"), 0n, 0n, 0n],
                 [sym("continue")]
               ]
@@ -16139,6 +16176,7 @@ function xaAcrReactorNodeRoutines() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
       [
         sym("let*"),
         [
@@ -16358,6 +16396,7 @@ function xaAcrReactorNodeRoutines() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
       [
         sym("let"),
         [
@@ -16861,6 +16900,7 @@ function xaAcrReactorNodeRoutines() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
       [
         sym("let"),
         [
@@ -18373,7 +18413,7 @@ function xaAcrReactorAppleRoutines() {
           0n,
           sym("udata")
         ],
-        [sym("tailcall"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4n]
+        [sym("ret"), [sym("call"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4n]]
       ]
     ],
     [
@@ -18873,6 +18913,7 @@ function xaAcrReactorForms() {
     xaAcrReactorDataForms(),
     xaAcrReactorUringRoutines(),
     xaAcrReactorCoreRoutines(),
+    xaAcrReactorWaitRoutines(),
     xaAcrReactorUnixRoutines(),
     xaAcrReactorTcpRoutines(),
     xaAcrReactorV6UdpRoutines(),
