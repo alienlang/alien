@@ -34087,24 +34087,23 @@ export function xaBeX64EmitExportCTrampWin64(cSym: unknown, alienFn: unknown, pa
 export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, tcR15P: unknown, acc: unknown): unknown {
   const lCatchR = (".Ltramp_catr_" + cSym);
   if (al_truthy(tcR15P)) {
-    const a1 = (() => {
+    const __th_1 = (() => {
       const __th_1 = acc;
       const __th_2 = cons([70n, 11n, 70040n], __th_1);
       const __th_3 = cons([11n, 11n, 1n], __th_2);
       return cons([71n, 70040n, 11n], __th_3);
     })();
-    const a2 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a1);
-    const __th_1 = a2;
-    const __th_2 = cons([150n, 63392n, 0n], __th_1);
-    const __th_3 = cons([150n, 320n, 3n], __th_2);
-    const __th_4 = cons([150n, 200n, 0n], __th_3);
-    const __th_5 = cons([150n, 224n, 0n], __th_4);
-    const __th_6 = cons([150n, 70048n, 0n], __th_5);
-    const __th_7 = cons([71n, 344n, 5n], __th_6);
-    const __th_8 = cons([71n, 352n, 4n], __th_7);
-    const __th_9 = cons([15n, 11n, lCatchR], __th_8);
-    const __th_10 = cons([71n, 360n, 11n], __th_9);
-    return xaBeX64TrampCatchBarrierOnto(cSym, __th_10);
+    const __th_2 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, __th_1);
+    const __th_3 = cons([150n, 63392n, 0n], __th_2);
+    const __th_4 = cons([150n, 320n, 3n], __th_3);
+    const __th_5 = cons([150n, 200n, 0n], __th_4);
+    const __th_6 = cons([150n, 224n, 0n], __th_5);
+    const __th_7 = cons([150n, 70048n, 0n], __th_6);
+    const __th_8 = cons([71n, 344n, 5n], __th_7);
+    const __th_9 = cons([71n, 352n, 4n], __th_8);
+    const __th_10 = cons([15n, 11n, lCatchR], __th_9);
+    const __th_11 = cons([71n, 360n, 11n], __th_10);
+    return xaBeX64TrampCatchBarrierOnto(cSym, __th_11);
   } else {
     const lReentIn = (".Ltramp_rin_" + cSym);
     const lBody = (".Ltramp_body_" + cSym);
@@ -34175,7 +34174,7 @@ export function xaBeX64TrampSysvEntryOnto(cSym: unknown, tcOffs: unknown, baseOf
 export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff: unknown, outerOff: unknown, nparams: unknown, tcR15P: unknown, acc: unknown): unknown {
   const lClnR = (".Ltramp_clnr_" + cSym);
   if (al_truthy(tcR15P)) {
-    const a1 = (() => {
+    const __th_1 = (() => {
       const __th_1 = acc;
       const __th_2 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_1);
       const __th_3 = cons([70n, 11n, 70064n], __th_2);
@@ -34184,15 +34183,14 @@ export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff
       const __th_6 = cons([9n, "rt_ffi_cleanup_unwind"], __th_5);
       return cons([0n, lClnR], __th_6);
     })();
-    const a2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, a1);
-    const __th_1 = a2;
-    const __th_2 = cons([150n, 70048n, 0n], __th_1);
-    const __th_3 = cons([71n, 70016n, 12n], __th_2);
-    const __th_4 = cons([71n, 70024n, 13n], __th_3);
-    const __th_5 = cons([70n, 11n, 70040n], __th_4);
-    const __th_6 = cons([12n, 11n, 1n], __th_5);
-    const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    return cons([2n, 10n, 5n, outerOff], __th_7);
+    const __th_2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, __th_1);
+    const __th_3 = cons([150n, 70048n, 0n], __th_2);
+    const __th_4 = cons([71n, 70016n, 12n], __th_3);
+    const __th_5 = cons([71n, 70024n, 13n], __th_4);
+    const __th_6 = cons([70n, 11n, 70040n], __th_5);
+    const __th_7 = cons([12n, 11n, 1n], __th_6);
+    const __th_8 = cons([71n, 70040n, 11n], __th_7);
+    return cons([2n, 10n, 5n, outerOff], __th_8);
   } else {
     const lReentEx = (".Ltramp_rex_" + cSym);
     const lClnF = (".Ltramp_clnf_" + cSym);
@@ -34214,7 +34212,7 @@ export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff
       return cons([150n, 224n, 0n], __th_13);
     })();
     const af1 = ((nparams > 6n) ? cons([150n, 200n, 0n], af0) : af0);
-    const ar0 = (() => {
+    const __th_1 = (() => {
       const __th_1 = af1;
       const __th_2 = cons([2n, 11n, 5n, al_wrap((baseOff - 16n))], __th_1);
       const __th_3 = cons([71n, 320n, 11n], __th_2);
@@ -34237,16 +34235,15 @@ export function xaBeX64TrampSysvExitOnto(cSym: unknown, tcOffs: unknown, baseOff
       const __th_20 = cons([9n, "rt_ffi_cleanup_unwind"], __th_19);
       return cons([0n, lClnR], __th_20);
     })();
-    const ar1 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, ar0);
-    const __th_1 = ar1;
-    const __th_2 = xaBeX64TrampClearErrOnto((".Ltramp_cexr_" + cSym), __th_1);
-    const __th_3 = cons([71n, 70016n, 12n], __th_2);
-    const __th_4 = cons([71n, 70024n, 13n], __th_3);
-    const __th_5 = cons([70n, 11n, 70040n], __th_4);
-    const __th_6 = cons([12n, 11n, 1n], __th_5);
-    const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    const __th_8 = cons([2n, 10n, 5n, outerOff], __th_7);
-    return cons([0n, lEpiOk], __th_8);
+    const __th_2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, __th_1);
+    const __th_3 = xaBeX64TrampClearErrOnto((".Ltramp_cexr_" + cSym), __th_2);
+    const __th_4 = cons([71n, 70016n, 12n], __th_3);
+    const __th_5 = cons([71n, 70024n, 13n], __th_4);
+    const __th_6 = cons([70n, 11n, 70040n], __th_5);
+    const __th_7 = cons([12n, 11n, 1n], __th_6);
+    const __th_8 = cons([71n, 70040n, 11n], __th_7);
+    const __th_9 = cons([2n, 10n, 5n, outerOff], __th_8);
+    return cons([0n, lEpiOk], __th_9);
   }
 }
 
@@ -34300,7 +34297,7 @@ export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOf
     return cons([4n, 14n, 7n], __th_3);
   })();
   const ar1 = (al_truthy(tcR15P) ? ar0 : cons([4n, 15n, 7n], ar0));
-  const ar2 = (() => {
+  const __th_1 = (() => {
     const __th_1 = ar1;
     const __th_2 = cons([1n, 7n, 0n], __th_1);
     const __th_3 = cons([9n, "rt_ffi_set_last_err_val"], __th_2);
@@ -34310,16 +34307,15 @@ export function xaBeX64TrampSysvCatchOnto(cSym: unknown, tcOffs: unknown, baseOf
     const __th_7 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_6);
     return cons([9n, "rt_ffi_cleanup_unwind"], __th_7);
   })();
-  const ar3 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, ar2);
-  const __th_1 = ar3;
-  const __th_2 = cons([150n, 70048n, 1n], __th_1);
-  const __th_3 = cons([71n, 70016n, 12n], __th_2);
-  const __th_4 = cons([71n, 70024n, 13n], __th_3);
-  const __th_5 = cons([70n, 11n, 70040n], __th_4);
-  const __th_6 = cons([12n, 11n, 1n], __th_5);
-  const __th_7 = cons([71n, 70040n, 11n], __th_6);
-  const __th_8 = cons([2n, 10n, 5n, outerOff], __th_7);
-  return cons([0n, lEpiEr], __th_8);
+  const __th_2 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, __th_1);
+  const __th_3 = cons([150n, 70048n, 1n], __th_2);
+  const __th_4 = cons([71n, 70016n, 12n], __th_3);
+  const __th_5 = cons([71n, 70024n, 13n], __th_4);
+  const __th_6 = cons([70n, 11n, 70040n], __th_5);
+  const __th_7 = cons([12n, 11n, 1n], __th_6);
+  const __th_8 = cons([71n, 70040n, 11n], __th_7);
+  const __th_9 = cons([2n, 10n, 5n, outerOff], __th_8);
+  return cons([0n, lEpiEr], __th_9);
 }
 
 /**

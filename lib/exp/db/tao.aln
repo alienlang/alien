@@ -7,11 +7,16 @@
   (export
     TaoObj make-taoobj taoobj-p taoobj-id taoobj-otype taoobj-version taoobj-data
     TaoAssoc make-taoassoc taoassoc-p taoassoc-id1 taoassoc-atype taoassoc-id2 taoassoc-time taoassoc-data
+    TaoEdgeState make-taoedgestate taoedgestate-p taoedgestate-id1 taoedgestate-atype taoedgestate-id2
+    taoedgestate-ver taoedgestate-tombstone taoedgestate-time taoedgestate-data taoedgestate-canonical
     AssocList make-assoclist assoclist-by-id2 assoclist-by-time
     TaoStore make-taostore taostore-objs taostore-assocs taostore-inverses taostore-op-seq
+    taostore-obj-vers taostore-list-vers taostore-edge-states
     tao-empty tao-register-inverse tao-inverse-of
+    tao-obj-version tao-list-version tao-edge-state tao-all-edge-states
+    tao-canonical-owner-id tao-refill-fence-accept
     tao-obj-add tao-obj-get tao-obj-update tao-obj-delete
-    tao-assoc-add-single tao-assoc-del-single
+    tao-assoc-add-single tao-assoc-del-single tao-assoc-apply-versioned
     tao-assoc-add tao-assoc-delete tao-assoc-get tao-assoc-count
     tao-assoc-range tao-assoc-time-range tao-friends-of-friends
     tao-render-ddl tao-render-assoc-range-sql)
@@ -36,21 +41,35 @@
     (time i64)
     (data str))
 
+  ;; Canonical versioned edge state (monotonic version + tombstone) for idempotent cross-shard replication.
+  (struct TaoEdgeState
+    (id1 i64)
+    (atype sym)
+    (id2 i64)
+    (ver i64)
+    (tombstone bool)
+    (time i64)
+    (data str)
+    (canonical bool))
+
   ;; Per-(id1, atype) adjacency container pairing O(log32 D) id2 map with unboxed O(log D) time-ordered IntOrdTree.
   (struct AssocList
     (by-id2 (map i64 TaoAssoc))
     (by-time bt/IntOrdTree))
 
-  ;; Pure immutable TAO graph snapshot root holding objects, adjacency lists, and inverse-type registry.
+  ;; Pure immutable TAO graph snapshot root holding objects, adjacency lists, versions, and inverse-type registry.
   (struct TaoStore
     (objs (map i64 TaoObj))
     (assocs (map str AssocList))
     (inverses (map sym sym))
-    (op-seq i64))
+    (op-seq i64)
+    (obj-vers (map i64 i64))
+    (list-vers (map str i64))
+    (edge-states (map str TaoEdgeState)))
 
   ;; Construct an empty TAO graph store.
   (def tao-empty () -> TaoStore
-    (make-taostore (map) (map) (map) 0))
+    (make-taostore (map) (map) (map) 0 (map) (map) (map)))
 
   ;; Register bidirectional inverse association types, unlinking any prior mappings cleanly to preserve involution.
   (def tao-register-inverse ((st TaoStore) (atype sym) (inv-type sym)) -> TaoStore
@@ -58,7 +77,8 @@
            (m1 (if (has m0 atype) (del m0 (get m0 atype)) m0))
            (m2 (if (has m1 inv-type) (del m1 (get m1 inv-type)) m1))
            (m3 (put (put m2 atype inv-type) inv-type atype)))
-      (make-taostore (taostore-objs st) (taostore-assocs st) m3 (taostore-op-seq st))))
+      (make-taostore (taostore-objs st) (taostore-assocs st) m3 (taostore-op-seq st)
+                     (taostore-obj-vers st) (taostore-list-vers st) (taostore-edge-states st))))
 
   ;; Look up the registered inverse association type for atype, or nil if unidirectional.
   (def tao-inverse-of ((st TaoStore) (atype sym)) -> (? sym)
@@ -70,18 +90,59 @@
   (def- adj-key ((id1 i64) (atype sym)) -> str
     (cat (str id1) ":" (str atype)))
 
+  ;; Build the canonical directed edge key for (id1, atype, id2).
+  (def- edge-key ((id1 i64) (atype sym) (id2 i64)) -> str
+    (cat (str id1) ":" (str atype) ":" (str id2)))
+
+  ;; Return monotonic version counter for object id (0 if never written).
+  (def tao-obj-version ((st TaoStore) (id i64)) -> i64
+    (if (has (taostore-obj-vers st) id) (get (taostore-obj-vers st) id) 0))
+
+  ;; Return monotonic version counter for adjacency list (id1, atype) (0 if never written).
+  (def tao-list-version ((st TaoStore) (id1 i64) (atype sym)) -> i64
+    (let ((ak (adj-key id1 atype)))
+      (if (has (taostore-list-vers st) ak) (get (taostore-list-vers st) ak) 0)))
+
+  ;; Return tracked versioned edge state for (id1, atype, id2), or nil if never written.
+  (def tao-edge-state ((st TaoStore) (id1 i64) (atype sym) (id2 i64)) -> (? TaoEdgeState)
+    (let ((ek (edge-key id1 atype id2)))
+      (if (has (taostore-edge-states st) ek) (get (taostore-edge-states st) ek) nil)))
+
+  ;; Collect all edge-state values from a map for anti-entropy synchronization.
+  (def- collect-edge-states ((m (map str TaoEdgeState)) (ks (list str)) (acc (list TaoEdgeState)))
+      -> (list TaoEdgeState)
+    (if (null ks)
+      (reverse acc)
+      (collect-edge-states m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Return all versioned edge states tracked by store st.
+  (def tao-all-edge-states ((st TaoStore)) -> (list TaoEdgeState)
+    (let ((es (taostore-edge-states st)))
+      (collect-edge-states es (map-keys es) nil)))
+
+  ;; Return the canonical write-owner object id for a self-inverse pair (min of id1 and id2).
+  (def tao-canonical-owner-id ((id1 i64) (id2 i64)) -> i64
+    (if (fx<= id1 id2) id1 id2))
+
+  ;; Pure refill-fence predicate: accept a follower cache refill only when refill-ver >= inv-ver.
+  (def tao-refill-fence-accept ((refill-ver i64) (inv-ver i64)) -> bool
+    (fx>= refill-ver inv-ver))
+
   ;; ---------------------------------------------------------------------------
   ;; 1. Object CRUD (O(log32 N) HAMT, O(1) Snapshots)
   ;; ---------------------------------------------------------------------------
 
-  ;; Insert a new TAO object, failing closed if id already exists.
+  ;; Insert a new TAO object with a strictly monotonic object version, failing closed if id exists.
   (def tao-obj-add ((st TaoStore) (id i64) (otype sym) (data str)) -> (res/Result TaoStore dbt/DbErr)
     (if (has (taostore-objs st) id)
       (res/Err (dbt/DbErrConflict (cat "tao object already exists: " (str id))))
       (let* ((seq1 (fx+ (taostore-op-seq st) 1))
-             (obj (make-taoobj id otype 1 data)))
+             (ver1 (fx+ (tao-obj-version st id) 1))
+             (obj (make-taoobj id otype ver1 data)))
         (res/Ok (make-taostore (put (taostore-objs st) id obj)
-                               (taostore-assocs st) (taostore-inverses st) seq1)))))
+                               (taostore-assocs st) (taostore-inverses st) seq1
+                               (put (taostore-obj-vers st) id ver1)
+                               (taostore-list-vers st) (taostore-edge-states st))))))
 
   ;; Read a TAO object by id in O(log32 N), returning nil if absent.
   (def tao-obj-get ((st TaoStore) (id i64)) -> (? TaoObj)
@@ -93,55 +154,105 @@
       (res/Err (dbt/DbErrNotFound (cat "tao object not found: " (str id))))
       (let* ((old (get (taostore-objs st) id))
              (seq1 (fx+ (taostore-op-seq st) 1))
-             (upd (make-taoobj id (taoobj-otype old) (fx+ (taoobj-version old) 1) data)))
+             (ver1 (fx+ (tao-obj-version st id) 1))
+             (upd (make-taoobj id (taoobj-otype old) ver1 data)))
         (res/Ok (make-taostore (put (taostore-objs st) id upd)
-                               (taostore-assocs st) (taostore-inverses st) seq1)))))
+                               (taostore-assocs st) (taostore-inverses st) seq1
+                               (put (taostore-obj-vers st) id ver1)
+                               (taostore-list-vers st) (taostore-edge-states st))))))
 
-  ;; Delete a TAO object by id if present.
+  ;; Delete a TAO object by id if present, advancing its monotonic version for refill fencing.
   (def tao-obj-delete ((st TaoStore) (id i64)) -> TaoStore
     (if (not (has (taostore-objs st) id))
       st
-      (make-taostore (del (taostore-objs st) id) (taostore-assocs st)
-                     (taostore-inverses st) (fx+ (taostore-op-seq st) 1))))
+      (let ((ver1 (fx+ (tao-obj-version st id) 1)))
+        (make-taostore (del (taostore-objs st) id) (taostore-assocs st)
+                       (taostore-inverses st) (fx+ (taostore-op-seq st) 1)
+                       (put (taostore-obj-vers st) id ver1)
+                       (taostore-list-vers st) (taostore-edge-states st)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Association CRUD, Bidirectional Inverses, O(1) Count & Time-Ordered Ranges
   ;; ---------------------------------------------------------------------------
 
-  ;; Insert or overwrite one directed association (id1, atype, id2, time, data) maintaining exact O(1) count.
-  (def tao-assoc-add-single ((st TaoStore) (id1 i64) (atype sym) (id2 i64) (time i64) (data str)) -> TaoStore
+  ;; Insert or overwrite one directed association in the assocs map without touching edge-states.
+  (def- assoc-map-put ((assocs (map str AssocList)) (id1 i64) (atype sym) (id2 i64) (time i64) (data str))
+      -> (map str AssocList)
     (let* ((ak (adj-key id1 atype))
-           (al (if (has (taostore-assocs st) ak)
-                 (get (taostore-assocs st) ak)
-                 (make-assoclist (map) (bt/iord-empty))))
+           (al (if (has assocs ak) (get assocs ak) (make-assoclist (map) (bt/iord-empty))))
            (m0 (assoclist-by-id2 al))
            (t0 (assoclist-by-time al))
-           (t1 (if (has m0 id2)
-                 (let ((old (get m0 id2)))
-                   (bt/iord-delete t0 (taoassoc-time old) id2))
-                 t0))
+           (t1 (if (has m0 id2) (bt/iord-delete t0 (taoassoc-time (get m0 id2)) id2) t0))
            (edge (make-taoassoc id1 atype id2 time data))
            (al2 (make-assoclist (put m0 id2 edge) (bt/iord-insert t1 time id2))))
-      (make-taostore (taostore-objs st) (put (taostore-assocs st) ak al2)
-                     (taostore-inverses st) (fx+ (taostore-op-seq st) 1))))
+      (put assocs ak al2)))
 
-  ;; Delete one directed association (id1, atype, id2) if present, maintaining exact O(1) count.
-  (def tao-assoc-del-single ((st TaoStore) (id1 i64) (atype sym) (id2 i64)) -> TaoStore
+  ;; Delete one directed association from the assocs map if present.
+  (def- assoc-map-del ((assocs (map str AssocList)) (id1 i64) (atype sym) (id2 i64))
+      -> (map str AssocList)
     (let ((ak (adj-key id1 atype)))
-      (if (not (has (taostore-assocs st) ak))
-        st
-        (let* ((al (get (taostore-assocs st) ak))
+      (if (not (has assocs ak))
+        assocs
+        (let* ((al (get assocs ak))
                (m0 (assoclist-by-id2 al)))
           (if (not (has m0 id2))
-            st
+            assocs
             (let* ((old (get m0 id2))
                    (m1 (del m0 id2))
-                   (t1 (bt/iord-delete (assoclist-by-time al) (taoassoc-time old) id2))
-                   (assocs1 (if (fx= (len m1) 0)
-                              (del (taostore-assocs st) ak)
-                              (put (taostore-assocs st) ak (make-assoclist m1 t1)))))
-              (make-taostore (taostore-objs st) assocs1
-                             (taostore-inverses st) (fx+ (taostore-op-seq st) 1))))))))
+                   (t1 (bt/iord-delete (assoclist-by-time al) (taoassoc-time old) id2)))
+              (if (fx= (len m1) 0)
+                (del assocs ak)
+                (put assocs ak (make-assoclist m1 t1)))))))))
+
+  ;; Return next monotonic version for directed edge (id1, atype, id2).
+  (def- next-edge-ver ((st TaoStore) (ek str)) -> i64
+    (if (has (taostore-edge-states st) ek)
+      (fx+ (taoedgestate-ver (get (taostore-edge-states st) ek)) 1)
+      1))
+
+  ;; Insert or overwrite one directed association (id1, atype, id2, time, data) maintaining exact O(1) count and version.
+  (def tao-assoc-add-single ((st TaoStore) (id1 i64) (atype sym) (id2 i64) (time i64) (data str)) -> TaoStore
+    (let* ((ak (adj-key id1 atype))
+           (ek (edge-key id1 atype id2))
+           (ever (next-edge-ver st ek))
+           (lver (fx+ (tao-list-version st id1 atype) 1))
+           (assocs1 (assoc-map-put (taostore-assocs st) id1 atype id2 time data))
+           (es1 (put (taostore-edge-states st) ek (make-taoedgestate id1 atype id2 ever nil time data t))))
+      (make-taostore (taostore-objs st) assocs1 (taostore-inverses st) (fx+ (taostore-op-seq st) 1)
+                     (taostore-obj-vers st) (put (taostore-list-vers st) ak lver) es1)))
+
+  ;; Delete one directed association (id1, atype, id2), recording a monotonic tombstone and bumping list version.
+  (def tao-assoc-del-single ((st TaoStore) (id1 i64) (atype sym) (id2 i64)) -> TaoStore
+    (let* ((ak (adj-key id1 atype))
+           (ek (edge-key id1 atype id2))
+           (ever (next-edge-ver st ek))
+           (lver (fx+ (tao-list-version st id1 atype) 1))
+           (assocs1 (assoc-map-del (taostore-assocs st) id1 atype id2))
+           (es1 (put (taostore-edge-states st) ek (make-taoedgestate id1 atype id2 ever t 0 "" t))))
+      (make-taostore (taostore-objs st) assocs1 (taostore-inverses st) (fx+ (taostore-op-seq st) 1)
+                     (taostore-obj-vers st) (put (taostore-list-vers st) ak lver) es1)))
+
+  ;; Idempotently apply a versioned replicated edge (or tombstone), ignoring stale versions.
+  (def tao-assoc-apply-versioned ((st TaoStore) (id1 i64) (atype sym) (id2 i64) (ver i64)
+                                  (tombstone bool) (time i64) (data str)) -> TaoStore
+    (let* ((ek (edge-key id1 atype id2))
+           (es (taostore-edge-states st))
+           (stale (if (has es ek)
+                    (let* ((old (get es ek))
+                           (ov (taoedgestate-ver old)))
+                      (or (fx< ver ov)
+                          (and (fx= ver ov) (or (not tombstone) (taoedgestate-tombstone old)))))
+                    nil)))
+      (if stale
+        st
+        (let* ((ak (adj-key id1 atype))
+               (lver (fx+ (tao-list-version st id1 atype) 1))
+               (assocs1 (if tombstone
+                          (assoc-map-del (taostore-assocs st) id1 atype id2)
+                          (assoc-map-put (taostore-assocs st) id1 atype id2 time data)))
+               (es1 (put es ek (make-taoedgestate id1 atype id2 ver tombstone time data nil))))
+          (make-taostore (taostore-objs st) assocs1 (taostore-inverses st) (fx+ (taostore-op-seq st) 1)
+                         (taostore-obj-vers st) (put (taostore-list-vers st) ak lver) es1)))))
 
   ;; Atomically add association (id1, atype, id2) AND its registered inverse (id2, inv, id1) on same store.
   (def tao-assoc-add ((st TaoStore) (id1 i64) (atype sym) (id2 i64) (time i64) (data str)) -> TaoStore

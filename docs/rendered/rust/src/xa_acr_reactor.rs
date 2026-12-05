@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 41 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7675,6 +7675,26 @@ fn xa_acr_reactor_core_routines() -> Val {
                     sym("while"),
                     vec![sym("=="), 1, 1],
                     vec![
+                        sym("impl"),
+                        vec![
+                            sym("acr-lib"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("!="),
+                                    vec![
+                                        sym("load-acq"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_lib_stopping"]],
+                                        0
+                                    ],
+                                    0
+                                ],
+                                vec![sym("break")]
+                            ]
+                        ]
+                    ],
+                    vec![
                         sym("if"),
                         vec![sym("!="), sym("need_drain"), 0],
                         vec![
@@ -9530,7 +9550,14 @@ fn xa_acr_reactor_core_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
+// local
+fn xa_acr_reactor_wait_routines() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_reactor_wait_park",
@@ -14649,7 +14676,7 @@ fn xa_acr_reactor_v6_udp_routines() -> Val {
                     ],
                     vec![sym("set!"), sym("oct"), vec![sym("+"), sym("oct"), 1]]
                 ],
-                vec![sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+                vec![sym("ret"), vec![sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
             ]
         ],
         vec![
@@ -14846,7 +14873,7 @@ fn xa_acr_reactor_v6_udp_routines() -> Val {
                         ],
                         vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                     ],
-                    vec![sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+                    vec![sym("ret"), vec![sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
                 ]
             ]
         ],
@@ -17257,6 +17284,26 @@ fn xa_acr_reactor_node_routines() -> Val {
                             vec![sym("=="), sym("job"), 0],
                             vec![
                                 sym("progn"),
+                                vec![
+                                    sym("impl"),
+                                    vec![
+                                        sym("acr-lib"),
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("!="),
+                                                vec![
+                                                    sym("load-acq"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_lib_stopping"]],
+                                                    0
+                                                ],
+                                                0
+                                            ],
+                                            vec![sym("break")]
+                                        ]
+                                    ]
+                                ],
                                 vec![sym("sys-void"), sym("futex"), sym("qft"), 128, sym("seq"), 0, 0, 0],
                                 vec![sym("continue")]
                             ]
@@ -17923,6 +17970,7 @@ fn xa_acr_reactor_node_routines() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("impl"), vec![sym("acr-lib"), vec![sym("call-void"), "rt_acr_lib_thr_forget"]]],
             vec![
                 sym("let*"),
                 vec![
@@ -18185,6 +18233,7 @@ fn xa_acr_reactor_node_routines() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("impl"), vec![sym("acr-lib"), vec![sym("call-void"), "rt_acr_lib_thr_forget"]]],
             vec![
                 sym("let"),
                 vec![
@@ -18713,6 +18762,7 @@ fn xa_acr_reactor_node_routines() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("impl"), vec![sym("acr-lib"), vec![sym("call-void"), "rt_acr_lib_thr_forget"]]],
             vec![
                 sym("let"),
                 vec![
@@ -20379,7 +20429,7 @@ fn xa_acr_reactor_apple_routines() -> Val {
                     0,
                     sym("udata")
                 ],
-                vec![sym("tailcall"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4]
+                vec![sym("ret"), vec![sym("call"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4]]
             ]
         ],
         vec![
@@ -20910,6 +20960,7 @@ pub fn xa_acr_reactor_forms() -> Val {
         xa_acr_reactor_data_forms(),
         xa_acr_reactor_uring_routines(),
         xa_acr_reactor_core_routines(),
+        xa_acr_reactor_wait_routines(),
         xa_acr_reactor_unix_routines(),
         xa_acr_reactor_tcp_routines(),
         xa_acr_reactor_v6_udp_routines(),

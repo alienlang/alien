@@ -73,6 +73,158 @@
     tr
     (del-even-ord (bt/ord-delete tr (dbt/DbInt (fx* i 10)) i) (fx+ i 2) n)))
 
+;; Insert n ascending keys (i*3, i) into IntOrdTree for B+Tree split stress testing.
+(def- iord-fill-asc ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (iord-fill-asc (bt/iord-insert tr (fx* i 3) i) (fx+ i 1) n)))
+
+;; Insert n descending keys ((n-1-i)*3, n-1-i) into IntOrdTree for left-split stress testing.
+(def- iord-fill-desc ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (let ((v (fx- (fx- n 1) i)))
+      (iord-fill-desc (bt/iord-insert tr (fx* v 3) v) (fx+ i 1) n))))
+
+;; Delete keys with step 2 starting at start from IntOrdTree.
+(def- iord-del-step2 ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (iord-del-step2 (bt/iord-delete tr (fx* i 3) i) (fx+ i 2) n)))
+
+;; Check that xs equals the descending arithmetic sequence start, start-step, ... of length cnt.
+(def- check-desc-seq ((xs (list i64)) (expect i64) (step i64) (cnt i64)) -> bool
+  (cond
+    ((fx<= cnt 0) (null xs))
+    ((null xs) nil)
+    ((not (fx= (car xs) expect)) nil)
+    (t (check-desc-seq (cdr xs) (fx- expect step) step (fx- cnt 1)))))
+
+;; Insert n pseudo-random (key, pk) pairs with duplicate keys (5 PKs per key) into IntOrdTree.
+(def- iord-fill-rand ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (let* ((perm (fxmod (fx* i 3917) n))
+           (k (fx/ perm 5)))
+      (iord-fill-rand (bt/iord-insert tr k perm) (fx+ i 1) n))))
+
+;; Delete first half of pseudo-random entries (even i) from IntOrdTree.
+(def- iord-del-rand-half ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (let* ((perm (fxmod (fx* i 3917) n))
+           (k (fx/ perm 5)))
+      (iord-del-rand-half (bt/iord-delete tr k perm) (fx+ i 2) n))))
+
+;; Verify list of PKs is strictly descending in (pk/5, pk) and has exact length expect-len.
+(def- check-rand-desc ((xs (list i64)) (prev-k i64) (prev-pk i64) (has-prev bool) (cnt i64) (expect-len i64))
+    -> bool
+  (if (null xs)
+    (fx= cnt expect-len)
+    (let* ((pk (car xs))
+           (k (fx/ pk 5))
+           (ok (if (not has-prev)
+                 t
+                 (or (fx< k prev-k) (and (fx= k prev-k) (fx< pk prev-pk))))))
+      (if ok
+        (check-rand-desc (cdr xs) k pk t (fx+ cnt 1) expect-len)
+        nil))))
+
+;; Delete keys i..n-1 sequentially from the front to hammer idx=0 borrow-right and merge-right paths.
+(def- iord-del-front ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
+  (if (fx>= i n)
+    tr
+    (iord-del-front (bt/iord-delete tr (fx* i 3) i) (fx+ i 1) n)))
+
+;; Delete keys n-1..0 sequentially from the back to hammer idx=n-1 borrow-left and merge-left paths.
+(def- iord-del-back ((tr bt/IntOrdTree) (i i64)) -> bt/IntOrdTree
+  (if (fx< i 0)
+    tr
+    (iord-del-back (bt/iord-delete tr (fx* i 3) i) (fx- i 1))))
+
+;; 2b. Stress-test packed persistent IntOrdTree B+Tree across 5,000+ keys, deletes, ranges, and edge cases.
+(def- test-iord-btree-stress () -> bool !io
+  (let* (;; Edge cases: empty, negative keys, DB-I61-MIN / DB-I61-MAX, duplicate keys, invalid ranges
+         (e0 (bt/iord-empty))
+         (edge-empty (and (= (bt/iord-size e0) 0)
+                          (null (bt/iord-top-desc e0 10))
+                          (null (bt/iord-top-desc e0 0))
+                          (null (bt/iord-top-desc e0 -5))
+                          (null (bt/iord-range-desc e0 0 100 10))
+                          (= (bt/iord-size (bt/iord-delete e0 42 1)) 0)))
+         (imin (dbt/DB-I61-MIN))
+         (imax (dbt/DB-I61-MAX))
+         (e1 (bt/iord-insert (bt/iord-insert (bt/iord-insert (bt/iord-insert (bt/iord-insert e0 imin 1) imax 2) 0 3) -500 4) imin 5))
+         (e1-dup (bt/iord-insert e1 imin 5))
+         (e1-top (bt/iord-top-desc e1 10))
+         (e1-rng-bad (bt/iord-range-desc e1 100 -100 10))
+         (e1-rng-zero (bt/iord-range-desc e1 imin imax 0))
+         (e1-rng-neg (bt/iord-range-desc e1 imin -500 10))
+         (e1-del1 (bt/iord-delete e1 imin 1))
+         (edge-bounds (and (= (bt/iord-size e1) 5)
+                           (= (bt/iord-size e1-dup) 5)
+                           (equal e1-top (list 2 3 4 5 1))
+                           (null e1-rng-bad)
+                           (null e1-rng-zero)
+                           (equal e1-rng-neg (list 4 5 1))
+                           (= (bt/iord-size e1-del1) 4)
+                           (equal (bt/iord-top-desc e1-del1 10) (list 2 3 4 5))))
+         ;; Ascending 5,000 keys -> delete 2,500 even -> delete 2,500 odd -> empty
+         (ta1 (iord-fill-asc e0 0 5000))
+         (ta2 (iord-del-step2 ta1 0 5000))
+         (ta3 (iord-del-step2 ta2 1 5000))
+         (asc-ok (and (= (bt/iord-size ta1) 5000)
+                      (check-desc-seq (bt/iord-top-desc ta1 5000) 4999 1 5000)
+                      (check-desc-seq (bt/iord-top-desc ta1 6000) 4999 1 5000)
+                      (check-desc-seq (bt/iord-top-desc ta1 50) 4999 1 50)
+                      (check-desc-seq (bt/iord-range-desc ta1 300 600 50) 200 1 50)
+                      (= (bt/iord-size ta2) 2500)
+                      (check-desc-seq (bt/iord-top-desc ta2 2500) 4999 2 2500)
+                      (check-desc-seq (bt/iord-range-desc ta2 300 600 20) 199 2 20)
+                      ;; Persistence: ta1 is completely unaffected by deletes producing ta2/ta3!
+                      (= (bt/iord-size ta1) 5000)
+                      (= (bt/iord-size ta3) 0)
+                      (null (bt/iord-top-desc ta3 10))))
+         ;; Descending 5,000 keys -> delete 2,500 odd -> verify exact order
+         (td1 (iord-fill-desc e0 0 5000))
+         (td2 (iord-del-step2 td1 1 5000))
+         (desc-ok (and (= (bt/iord-size td1) 5000)
+                       (check-desc-seq (bt/iord-top-desc td1 5000) 4999 1 5000)
+                       (= (bt/iord-size td2) 2500)
+                       (check-desc-seq (bt/iord-top-desc td2 2500) 4998 2 2500)
+                       (check-desc-seq (bt/iord-range-desc td2 300 600 20) 200 2 20)))
+         ;; Pseudo-random 5,000 keys with duplicate keys (5 PKs/key) -> delete 2,500 -> verify order & range
+         (tr1 (iord-fill-rand e0 0 5000))
+         (tr2 (iord-del-rand-half tr1 0 5000))
+         (rr1 (bt/iord-range-desc tr1 200 299 1000))
+         (rr2 (bt/iord-range-desc tr2 200 299 1000))
+         (rand-ok (and (= (bt/iord-size tr1) 5000)
+                       (check-rand-desc (bt/iord-top-desc tr1 5000) 0 0 nil 0 5000)
+                       (= (len rr1) 500)
+                       (check-rand-desc rr1 0 0 nil 0 500)
+                       (= (bt/iord-size tr2) 2500)
+                       (check-rand-desc (bt/iord-top-desc tr2 2500) 0 0 nil 0 2500)
+                       (check-rand-desc rr2 0 0 nil 0 (len rr2))
+                       (> (len rr2) 0)
+                       (< (len rr2) 500)))
+         ;; Sequential front-to-back and back-to-front deletion of 1,500 keys (height 3 -> 0)
+         (tf0 (iord-fill-asc e0 0 1500))
+         (tf-mid (iord-del-front tf0 0 750))
+         (tf-end (iord-del-front tf-mid 750 1500))
+         (tb-mid (iord-del-back tf0 1499))
+         (edge-seq-del (and (= (bt/iord-size tf-mid) 750)
+                            (check-desc-seq (bt/iord-top-desc tf-mid 750) 1499 1 750)
+                            (= (bt/iord-size tf-end) 0)
+                            (null (bt/iord-top-desc tf-end 10))
+                            (= (bt/iord-size tb-mid) 0)
+                            (= (bt/iord-size tf0) 1500))))
+    (and (chk "iord-btree-edge-empty" edge-empty)
+         (chk "iord-btree-edge-i61-bounds" edge-bounds)
+         (chk "iord-btree-stress-asc-5000" asc-ok)
+         (chk "iord-btree-stress-desc-5000" desc-ok)
+         (chk "iord-btree-stress-rand-5000" rand-ok)
+         (chk "iord-btree-seq-del-front-back" edge-seq-del))))
+
 ;; 2. Test persistent AVL OrdTree insert, delete, ascending/descending range, and balance.
 (def- test-btree () -> bool !io
   (let* ((t1 (fill-ord-loop (bt/ord-empty) 0 500))
@@ -247,10 +399,14 @@
          (s1 (res/result-unwrap-or (st/db-snap-put s0 1 (account->dbrow (make-account 1 "a" 150 1))) s0))
          (s2 (res/result-unwrap-or (st/db-snap-put s1 1 (account->dbrow (make-account 2 "b" 350 2))) s1))
          (s3 (res/result-unwrap-or (st/db-snap-put s2 1 (account->dbrow (make-account 3 "c" 250 3))) s2))
-         (nat-sum (q-sum-rich (i64-vec-from-list (list 150 350 250)) 200))
-         (sql-sum (match (sc/db-sql-query s3 "SELECT SUM(balance) FROM account WHERE balance >= ?" (list (dbt/DbInt 200)))
+         (s4 (res/result-unwrap-or (st/db-snap-put s3 1 (account->dbrow (make-account 4 "d" 500 1))) s3))
+         (nat-sum (q-sum-rich (i64-vec-from-list (list 150 350 250 500)) 200))
+         (sql-sum (match (sc/db-sql-query s4 "SELECT SUM(balance) FROM account WHERE balance >= ?" (list (dbt/DbInt 200)))
                     ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt n) n) (_ -1)))
                     (_ -2)))
+         (quoted-sum (match (sc/db-sql-query s4 "SELECT SUM(\"balance\") FROM \"account\" WHERE \"balance\" >= 500" nil)
+                       ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt n) n) (_ -1)))
+                       (_ -2)))
          (exp-pk (sr/db-render-explain sc (q-get-account-ast 1))))
     (and (chk "ddl-pg-ok" (match ddl-pg ((res/Ok s) (>= (string-find s "CHECK (balance >= 0)" 0) 0)) (_ nil)))
          (chk "ddl-sqlite-ok" (match ddl-sq ((res/Ok s) (>= (string-find s "INTEGER PRIMARY KEY" 0) 0)) (_ nil)))
@@ -258,7 +414,8 @@
          (chk "query-sqlite-param" (match q-sq ((res/Ok r) (>= (string-find (sr/renderedsql-sql r) "?1" 0) 0)) (_ nil)))
          (chk "sqli-defense" ok-sqli)
          (chk "explain-pk-seek" (equal exp-pk "PkSeek(account)"))
-         (chk "native-vs-sql-parity" (and (= nat-sum 600) (= sql-sum 600))))))
+         (chk "quoted-table-sum-falls-back" (= quoted-sum 500))
+         (chk "native-vs-sql-parity" (and (= nat-sum 1100) (= sql-sum 1100))))))
 
 ;; 6. Test real host-disk Tier 1 persistence, auto-checkpointing, and torn-tail reopen rollover.
 (def- test-host-storage () -> bool (!io !fs !fs-ro !try)
@@ -317,12 +474,13 @@
 (def main () -> i64 (!io !fs !fs-ro !try)
   (let* ((t1 (test-types-and-codecs))
          (t2 (test-btree))
+         (t2b (test-iord-btree-stress))
          (t3 (test-mvcc-and-si))
          (t4 (test-chaos-100))
          (t5 (test-sql-render-and-compat))
          (t6 (test-host-storage))
          (t7 (test-crdt-merge))
-         (all (and t1 t2 t3 t4 t5 t6 t7)))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7)))
     (if all
       (progn (print "[PASS] AlienDB M0 core/btree/mvcc/si/chaos-100/sql-render/sql-compat/storage/crdt ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB M0 suite had failures") 1))))
