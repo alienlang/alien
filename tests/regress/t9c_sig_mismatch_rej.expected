@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: parameter y of method cmp of trait ord for i64 must have type i64

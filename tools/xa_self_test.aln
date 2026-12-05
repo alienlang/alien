@@ -698,47 +698,70 @@
                (equal suf "f32-vec") (equal suf "i32-vec") (equal suf "u8-vec"))))))
 
 ;; Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
-(def xat-tparams-valid-p (tps seen allow-eff)
+;; Validate a generic header's type-parameter list: plain names, `!eff` variables when enabled, and Wave-T9C
+;; `(a Trait ...)` trait-constraint entries when `allow-con` is set (never on struct/data/type headers).
+(def xat-tparams-valid-p (tps seen allow-eff allow-con)
   (cond
     ((null tps) t)
+    ((and (pairp tps) (pairp (car tps)) allow-con)
+     (let ((ent (car tps)))
+       (if (or (null (xat-proper-list-p ent)) (null (pairp (cdr ent)))
+               (null (xat-syms-nonempty-p ent)))
+         nil
+         (let ((nm (string-downcase (str (car ent)))))
+           (if (or (equal nm "t") (has seen nm) (fx= (at nm 0) 33))
+             nil
+             (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff allow-con))))))
     ((and (pairp tps) (not (null (car tps))) (symbolp (car tps)))
      (let ((nm (string-downcase (str (car tps)))))
        (cond
          ((or (equal nm "t") (has seen nm)) nil)
          ((and (fx> (len nm) 0) (fx= (at nm 0) 33))
           (if (and allow-eff (xat-eff-param-valid-p nm))
-            (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff)
+            (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff allow-con)
             nil))
-         (t (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff)))))
+         (t (xat-tparams-valid-p (cdr tps) (put seen nm t) allow-eff allow-con)))))
     (t nil)))
 
-;; Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
-(def xat-hdr-sym (hdr allow-eff)
+;; Check that every element of a list is a non-nil symbol (a trait-constraint entry carries only names).
+(def xat-syms-nonempty-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (not (null (car xs))) (symbolp (car xs))) (xat-syms-nonempty-p (cdr xs)))
+    (t nil)))
+
+;; Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars and
+;; trait constraints when enabled.
+(def xat-hdr-sym (hdr allow-eff allow-con)
   (cond
     ((and (not (null hdr)) (symbolp hdr) (not (equal (string-downcase (str hdr)) "t"))) hdr)
     ((and (pairp hdr) (not (null (car hdr))) (symbolp (car hdr))
           (not (equal (string-downcase (str (car hdr))) "t"))
-          (pairp (cdr hdr)) (xat-tparams-valid-p (cdr hdr) (map) allow-eff))
+          (pairp (cdr hdr)) (xat-tparams-valid-p (cdr hdr) (map) allow-eff allow-con))
      (car hdr))
     (t nil)))
 
-;; Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+;; Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters and
+;; Wave-T9C `(a Trait ...)` constrained type parameters.
 (def xat-def-hdr-sym (hdr)
-  (xat-hdr-sym hdr t))
+  (xat-hdr-sym hdr t t))
 
-;; Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
-;; (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
+;; Extract the defined symbol from a `type`/`struct`/`data`/`trait` header, allowing Wave-T9B `!e` effect parameters
+;; (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p; constraints are def-only).
 (def xat-type-hdr-sym (hdr)
-  (xat-hdr-sym hdr t))
+  (xat-hdr-sym hdr t nil))
 
 ;; Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 (def xat-hdr-tparams-map-loop (tps acc)
   (if (null (pairp tps))
     acc
     (xat-hdr-tparams-map-loop (cdr tps)
-      (if (and (not (null (car tps))) (symbolp (car tps)))
-        (put acc (string-downcase (str (car tps))) t)
-        acc))))
+      (cond
+        ((and (not (null (car tps))) (symbolp (car tps)))
+         (put acc (string-downcase (str (car tps))) t))
+        ((and (pairp (car tps)) (not (null (car (car tps)))) (symbolp (car (car tps))))
+         (put acc (string-downcase (str (car (car tps)))) t))
+        (t acc)))))
 
 ;; Build a lookup map of generic type parameters declared on a struct header, or an empty map for plain headers.
 (def xat-hdr-tparams-map (hdr)
@@ -914,6 +937,18 @@
                   rest)))
     (xat-strip-contracts (xat-strip-cap body0))))
 
+;; Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
+;; calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+(def xat-add-trait-methods (sigs arities names)
+  (if (null (pairp sigs))
+    (values arities names)
+    (let ((sg (car sigs)))
+      (if (and (pairp sg) (not (null (car sg))) (symbolp (car sg)) (pairp (cdr sg)))
+        (bind (ar _var) (xat-params-fixed-arity (cadr sg) 0)
+          (xat-add-trait-methods (cdr sigs) (put arities (str (car sg)) ar)
+            (cons (str (car sg)) names)))
+        (xat-add-trait-methods (cdr sigs) arities names)))))
+
 ;; Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
 (def xat-collect-arities-loop (forms arities names tdecls)
   (if (null (pairp forms))
@@ -930,6 +965,10 @@
                         (a2 (if is-var (put a1 (xat-varfn-key nm) t) a1)))
                    (xat-collect-arities-loop (cdr forms) a2 (cons nm names) tdecls)))
                (xat-collect-arities-loop (cdr forms) arities names tdecls))))
+          ((and (eq (car f) 'trait) (pairp (cdr f)) (pairp (cddr f))
+                (not (null (xat-type-hdr-sym (cadr f)))))
+           (bind (a1 n1) (xat-add-trait-methods (cddr f) arities names)
+             (xat-collect-arities-loop (cdr forms) a1 n1 tdecls)))
           ((and (xat-is-struct-head (car f)) (pairp (cdr f)))
            (let ((hsym (xat-type-hdr-sym (cadr f))))
              (if (not (null hsym))
@@ -959,6 +998,11 @@
                (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
                (xat-collect-type-names-loop (cdr forms) acc))))
           ((and (xat-is-struct-head (car f)) (pairp (cdr f)))
+           (let ((hsym (xat-type-hdr-sym (cadr f))))
+             (if (not (null hsym))
+               (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
+               (xat-collect-type-names-loop (cdr forms) acc))))
+          ((and (eq (car f) 'trait) (pairp (cdr f)))
            (let ((hsym (xat-type-hdr-sym (cadr f))))
              (if (not (null hsym))
                (xat-collect-type-names-loop (cdr forms) (cons (string-downcase (str hsym)) acc))
@@ -1310,9 +1354,54 @@
            (if (and (pairp (cdr f)) (not (null (xat-type-hdr-sym (cadr f)))))
              (xat-static-audit-loop (cdr forms) arities builtins specials issues)
              (xat-static-audit-loop (cdr forms) arities builtins specials (cons "data:bad_hdr" issues))))
+          ((eq (car f) 'trait)
+           (if (and (pairp (cdr f)) (pairp (cadr f)) (not (null (xat-type-hdr-sym (cadr f))))
+                    (pairp (cddr f)) (xat-trait-sigs-ok-p (cddr f)))
+             (xat-static-audit-loop (cdr forms) arities builtins specials issues)
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "trait:bad_hdr" issues))))
+          ((eq (car f) 'impl)
+           (if (and (pairp (cdr f)) (pairp (cadr f)) (fx= (xat-list-len (cadr f)) 2)
+                    (not (null (car (cadr f)))) (symbolp (car (cadr f)))
+                    (not (null (cadr (cadr f)))) (symbolp (cadr (cadr f)))
+                    (pairp (cddr f)))
+             (xat-static-audit-loop (cdr forms) arities builtins specials
+               (xat-audit-impl-clauses (cddr f) arities builtins specials issues))
+             (xat-static-audit-loop (cdr forms) arities builtins specials (cons "impl:bad_hdr" issues))))
           (t
            (xat-static-audit-loop (cdr forms) arities builtins specials issues)))
         (xat-static-audit-loop (cdr forms) arities builtins specials issues)))))
+
+;; Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
+;; body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
+(def xat-audit-impl-clauses (cls arities builtins specials issues)
+  (if (null (pairp cls))
+    issues
+    (let ((f (car cls)))
+      (if (and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f))
+               (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f)))
+               (not (null (xat-def-hdr-sym (cadr f)))))
+        (let ((fn (str (xat-def-hdr-sym (cadr f)))))
+          (bind (b0 iss0) (xat-audit-params (nth 2 f) (map) fn issues)
+            (let* ((body (xat-defun-body f))
+                   (iss0b (if (xat-proper-list-p body) iss0 (cons (cat fn ":bad_body") iss0)))
+                   (stk (xat-push-same-bound body b0 nil)))
+              (xat-audit-impl-clauses (cdr cls) arities builtins specials
+                (xat-audit-walk fn stk arities builtins specials iss0b)))))
+        (xat-audit-impl-clauses (cdr cls) arities builtins specials
+          (cons "impl:bad_method" issues))))))
+
+;; Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+(def xat-trait-sigs-ok-p (sigs)
+  (cond
+    ((null sigs) t)
+    ((not (pairp sigs)) nil)
+    (t
+     (let ((sg (car sigs)))
+       (and (pairp sg) (xat-proper-list-p sg)
+            (not (null (car sg))) (symbolp (car sg))
+            (pairp (cdr sg)) (xat-proper-list-p (cadr sg)) (pairp (cadr sg))
+            (fx>= (xat-list-len sg) 4)
+            (xat-trait-sigs-ok-p (cdr sigs)))))))
 
 ;; Entry point for the Phase 0 static-analysis audit over all parsed compiler forms.
 (def xat-static-audit (forms arities)
@@ -1432,21 +1521,38 @@
                 (t (xat-tr-walk fn (xat-tr-push-all args nil rem)))))))))))
 
 ;; Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant.
+;; Audit the method clauses of an impl declaration for direct non-tail self-recursion, like any top-level def.
+(def xat-tr-impl-clauses (cls bad)
+  (if (null (pairp cls))
+    bad
+    (let ((f (car cls)))
+      (if (and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f)) (pairp (cdr f))
+               (not (null (xat-def-hdr-sym (cadr f)))))
+        (let* ((fn (str (xat-def-hdr-sym (cadr f))))
+               (body (xat-defun-body f)))
+          (xat-tr-impl-clauses (cdr cls)
+            (if (xat-tr-walk fn (xat-tr-push-seq body t nil)) (cons fn bad) bad)))
+        (xat-tr-impl-clauses (cdr cls) bad)))))
+
+;; Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant, impl methods included.
 (def xat-audit-tail-rec-loop (forms bad)
   (if (null forms)
     (reverse bad)
     (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f)) (pairp (cdr f)))
-        (let ((hsym (xat-def-hdr-sym (cadr f))))
-          (if (null hsym)
-            (xat-audit-tail-rec-loop (cdr forms) bad)
-            (let* ((fn (str hsym))
-                   (body (xat-defun-body f))
-                   (stk (xat-tr-push-seq body t nil)))
-              (if (xat-tr-walk fn stk)
-                (xat-audit-tail-rec-loop (cdr forms) (cons fn bad))
-                (xat-audit-tail-rec-loop (cdr forms) bad)))))
-        (xat-audit-tail-rec-loop (cdr forms) bad)))))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (eq (car f) 'impl) (pairp (cdr f)) (pairp (cddr f)))
+         (xat-audit-tail-rec-loop (cdr forms) (xat-tr-impl-clauses (cddr f) bad)))
+        ((and (pairp f) (symbolp (car f)) (xat-is-defun-head (car f)) (pairp (cdr f)))
+         (let ((hsym (xat-def-hdr-sym (cadr f))))
+           (if (null hsym)
+             (xat-audit-tail-rec-loop (cdr forms) bad)
+             (let* ((fn (str hsym))
+                    (body (xat-defun-body f))
+                    (stk (xat-tr-push-seq body t nil)))
+               (if (xat-tr-walk fn stk)
+                 (xat-audit-tail-rec-loop (cdr forms) (cons fn bad))
+                 (xat-audit-tail-rec-loop (cdr forms) bad))))))
+        (t (xat-audit-tail-rec-loop (cdr forms) bad))))))
 
 ;; Entry point verifying zero non-tail direct self-recursion across the compiler source.
 (def xat-audit-tail-rec (forms)
@@ -1966,6 +2072,75 @@
              "t9b missed an unbound variable in a length-indexed vector def body")
             (t nil)))))))
 
+;; Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
+;; trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
+;; malformed trait/impl declarations.
+(def xat-phase0-t9c-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n"
+             "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n"
+             "(impl (xa-t9c-ord i64)\n"
+             "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n"
+             "(impl (xa-t9c-show sym)\n"
+             "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n"
+             "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n"
+             "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n"))
+         (ok-forms (xa-std-parse-lisp ok-src))
+         (ok-tnames (xat-collect-type-names-loop ok-forms nil))
+         (ok-tdecls (xat-map-put-list (map) ok-tnames))
+         (bad-body-forms
+           (xa-std-parse-lisp
+             (cat
+               "(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n"
+               "(impl (xa-t9c-ord i64)\n"
+               "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n"
+               "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n")))
+         (bad-tr-forms
+           (xa-std-parse-lisp
+             (cat
+               "(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n"
+               "(impl (xa-t9c-num i64)\n"
+               "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n")))
+         (bad-decl-forms
+           (xa-std-parse-lisp
+             (cat
+               "(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n"
+               "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"))))
+    (bind (ok-ar ok-names) (xat-collect-arities-loop ok-forms (map) nil ok-tdecls)
+      (bind (bad-ar _bn) (xat-collect-arities-loop bad-body-forms (map) nil (map))
+        (bind (bad-decl-ar _dn) (xat-collect-arities-loop bad-decl-forms (map) nil (map))
+          (let ((ok-iss (xat-static-audit ok-forms ok-ar))
+                (ok-tr (xat-audit-tail-rec ok-forms))
+                (ok-ns (xat-append-list (xat-check-ns-loop ok-names nil)
+                                        (xat-check-type-ns-loop ok-tnames nil)))
+                (bad-iss (xat-static-audit bad-body-forms bad-ar))
+                (bad-tr (xat-audit-tail-rec bad-tr-forms))
+                (bad-decl-iss (xat-static-audit bad-decl-forms bad-decl-ar)))
+            (cond
+              ((not (null ok-iss)) (cat "t9c positive static issues: " (string-join ok-iss ", ")))
+              ((not (null ok-tr)) (cat "t9c positive false non-tail: " (car ok-tr)))
+              ((not (null ok-ns)) (cat "t9c positive false ns: " (car ok-ns)))
+              ((null (member "xa-t9c-ord" ok-tnames))
+               "t9c dropped a trait declaration type name")
+              ((not (fx= (map-get-or ok-ar "xa-t9c-cmp" -1) 2))
+               "t9c miscounted the declared arity of a trait method")
+              ((not (fx= (map-get-or ok-ar "xa-t9c-max" -1) 3))
+               "t9c miscounted the arity of a trait-constrained generic def")
+              ((null (member "xa-t9c-cmp" ok-names))
+               "t9c dropped a trait method from the namespace audit")
+              ((null (member "xa-t9c-cmp:unbound:qq" bad-iss))
+               "t9c missed an unbound variable in an impl method body")
+              ((null (member "xa-t9c-call:arity:xa-t9c-cmp" bad-iss))
+               "t9c missed an under-applied call to a trait method")
+              ((null (member "xa-t9c-dbl" bad-tr))
+               "t9c missed non-tail direct self-recursion in an impl method body")
+              ((null (member "trait:bad_hdr" bad-decl-iss))
+               "t9c accepted a trait declaration without a (Name a) header")
+              ((null (member "impl:bad_hdr" bad-decl-iss))
+               "t9c accepted an impl declaration without a (Trait Type) header")
+              (t nil))))))))
+
 ;; Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec)
   (let* ((t0 (sys-time-ns))
@@ -2029,8 +2204,9 @@
                           (t7-sc (xat-phase0-t7-selfcheck))
                           (t9a-sc (xat-phase0-t9a-selfcheck))
                           (t9b-sc (xat-phase0-t9b-selfcheck))
-                          (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc) nil (xat-objdump-selfcheck)))
-                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (t9c-sc (xat-phase0-t9c-selfcheck))
+                          (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc) nil (xat-objdump-selfcheck)))
+                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc obj-err) nil (xat-check-std-embed-parity dir)))
                           (ms (xat-ms-since t0)))
                      (cond
                        ((not (null dups))
@@ -2043,6 +2219,8 @@
                         (cat "Phase 0 Wave T9A auditor self-check: " t9a-sc))
                        ((not (null t9b-sc))
                         (cat "Phase 0 Wave T9B auditor self-check: " t9b-sc))
+                       ((not (null t9c-sc))
+                        (cat "Phase 0 Wave T9C auditor self-check: " t9c-sc))
                        (obj-err
                         (cat "Phase 0 objdump sanity self-check: " obj-err))
                        (embed-err embed-err)

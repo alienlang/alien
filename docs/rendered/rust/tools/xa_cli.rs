@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 527 fns, 0 structs | 204 effectful]
+// [Alien pure view (rust) | 530 fns, 0 structs | 204 effectful]
 // effects: sys-exec=64, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8406,11 +8406,16 @@ pub fn xac_hdr_result_tparam_p(hdr: Val) -> bool {
     (if pairp(hdr) { xac_sym_list_has_result_p(tail(hdr)) } else { None })
 }
 
-/// Scan a (possibly improper) list for a symbol spelled `result` in any letter case.
+/// Scan a (possibly improper) list for a symbol spelled `result` in any letter case, looking inside Wave-T9C
+/// `(a Trait ...)` constraint entries so a constrained type parameter named `result` is still seen.
 pub fn xac_sym_list_has_result_p(xs: Val) -> bool {
     if (!pairp(xs)) {
         None
     } else if (symbolp(head(xs)) && (string_downcase(head(xs).to_string()) == "result")) {
+        true
+    } else if (pairp(head(xs)) &&
+        symbolp(head(head(xs))) &&
+        (string_downcase(head(head(xs)).to_string()) == "result")) {
         true
     } else {
         xac_sym_list_has_result_p(tail(xs))
@@ -8473,6 +8478,27 @@ pub fn xac_defun_has_ensures_p(f: Val) -> bool {
     xac_defun_has_ensures_with(f, HashMap::new())
 }
 
+/// Test whether a top-level form is a Wave-T9C `(impl (Trait Type) (def m ...) ...)` declaration whose method
+/// clauses hold ordinary def bodies the contract and spec scanners must still see.
+pub fn xac_is_impl_form_p(f: Val) -> bool {
+    (
+        pairp(f) &&
+        (
+            symbolp(head(f)) &&
+            ((string_downcase(head(f).to_string()) == "impl") && (pairp(tail(f)) && pairp(head(tail(f)))))
+        )
+    )
+}
+
+/// Method clauses of an impl declaration (its def forms), or nil for any other form.
+pub fn xac_impl_clauses(f: Val) -> Val {
+    if al_truthy(xac_is_impl_form_p(f)) {
+        tail(tail(f))
+    } else {
+        None
+    }
+}
+
 /// Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
 pub fn xac_count_contracts_loop(forms: Vec<Val>, acc: i64, cur_mod: Val, base_tmap: XacStrIntMap, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap) -> i64 {
     if forms.is_none() {
@@ -8497,6 +8523,9 @@ pub fn xac_count_contracts_loop(forms: Vec<Val>, acc: i64, cur_mod: Val, base_tm
         } else if (pairp(f) && al_eq(head(f), sym("import"))) {
             let nt = xac_apply_imp_types(f, cur_mod, tmap, mexps, mtyps);
             xac_count_contracts_loop(rem, acc, cur_mod, base_tmap, nt, mexps, mtyps)
+        } else if al_truthy(xac_is_impl_form_p(f)) {
+            let sub_cnt = xac_count_contracts_loop(xac_impl_clauses(f), 0, cur_mod, base_tmap, tmap, mexps, mtyps);
+            xac_count_contracts_loop(rem, (acc + sub_cnt), cur_mod, base_tmap, tmap, mexps, mtyps)
         } else {
             xac_count_contracts_loop(rem, (if al_truthy(xac_defun_has_ensures_with(f, tmap)) { (acc + 1) } else { acc }), cur_mod, base_tmap, tmap, mexps, mtyps)
         }
@@ -9051,6 +9080,9 @@ pub fn xac_count_native_loop(forms: Vec<Val>, s_acc: i64, l_acc: i64, cur_mod: V
             xac_count_native_loop(rem, s_acc, l_acc, cur_mod, base_tmap, nt, mexps, mtyps)
         } else if al_truthy(xac_is_law_form_p(f)) {
             xac_count_native_loop(rem, s_acc, (l_acc + 1), cur_mod, base_tmap, tmap, mexps, mtyps)
+        } else if al_truthy(xac_is_impl_form_p(f)) {
+            let sub = xac_count_native_loop(xac_impl_clauses(f), 0, 0, cur_mod, base_tmap, tmap, mexps, mtyps);
+            xac_count_native_loop(rem, (s_acc + head(sub)), (l_acc + tail(sub)), cur_mod, base_tmap, tmap, mexps, mtyps)
         } else {
             xac_count_native_loop(rem, (if al_truthy(xac_defun_has_any_contract_with(f, tmap)) { (s_acc + 1) } else { s_acc }), l_acc, cur_mod, base_tmap, tmap, mexps, mtyps)
         }
@@ -9353,7 +9385,16 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
     }
 }
 
-/// Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
+/// A `<fn>_spec` theorem name: the extracted proof of a declared user contract. Such a theorem is never a
+/// synthetic helper, whatever namespace its function lives in.
+pub fn xac_spec_suffix_p(tname: String) -> bool {
+    (if (tname.len() >= 6) { xac_str_ends_with_p(tname, "_spec") } else { None })
+}
+
+/// Identify built-in extracted Lean 4 prelude helper theorems, and the synthetic Wave-T9C `__xat_*`
+/// monomorphized trait helpers, excluded from user theorem counts. A `*_spec` theorem is excluded from that
+/// exclusion: `__xat_impl_<trait>_<ty>_<method>_spec` proves a contract the user declared on a trait impl
+/// method, so dropping it would let the proof-count gate pass a program whose contract was never proved.
 pub fn xac_prelude_thm_p(tname: String) -> bool {
     if (tname == "aTruth_aBool") {
         true
@@ -9363,31 +9404,38 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
         } else {
             al_or(
                 xac_str_starts_with_p(tname, "__xal_vlen_"),
-                || (
-                    (tname == "aMapGetList_remove_ne") ||
-                    (
-                        (tname == "aMapGetOrList_remove_ne") ||
+                || al_or(
+                    if al_truthy(xac_str_starts_with_p(tname, "__xat_")) {
+                        (!al_truthy(xac_spec_suffix_p(tname)))
+                    } else {
+                        None
+                    },
+                    || (
+                        (tname == "aMapGetList_remove_ne") ||
                         (
-                            (tname == "aMapAnyDataTagCmp_sym") ||
+                            (tname == "aMapGetOrList_remove_ne") ||
                             (
-                                (tname == "aMapAnyDataTagCmp_str") ||
+                                (tname == "aMapAnyDataTagCmp_sym") ||
                                 (
-                                    (tname == "aMapAnyDataTagCmp_nil") ||
+                                    (tname == "aMapAnyDataTagCmp_str") ||
                                     (
-                                        (tname == "aMapHasList_put_eq") ||
+                                        (tname == "aMapAnyDataTagCmp_nil") ||
                                         (
-                                            (tname == "aMapHasList_put_ne") ||
+                                            (tname == "aMapHasList_put_eq") ||
                                             (
-                                                (tname == "aMapHasList_remove_eq") ||
+                                                (tname == "aMapHasList_put_ne") ||
                                                 (
-                                                    (tname == "aMapHasList_remove_ne") ||
+                                                    (tname == "aMapHasList_remove_eq") ||
                                                     (
-                                                        (tname == "aI64VecLenTyped_set") ||
+                                                        (tname == "aMapHasList_remove_ne") ||
                                                         (
-                                                            (tname == "aI32VecLenTyped_set") ||
+                                                            (tname == "aI64VecLenTyped_set") ||
                                                             (
-                                                                (tname == "aU8VecLenTyped_set") ||
-                                                                ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                                                (tname == "aI32VecLenTyped_set") ||
+                                                                (
+                                                                    (tname == "aU8VecLenTyped_set") ||
+                                                                    ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -9407,14 +9455,11 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
 
 /// Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
 pub fn xac_spec_thm_p(tname: String) -> bool {
-    let n = tname.len();
-    (
-        (n >= 6) &&
-        (
-            (!al_truthy(xac_prelude_thm_p(tname))) &&
-            ((&tname[al_wrap((n - 5))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "_spec")
-        )
-    )
+    if al_truthy(xac_spec_suffix_p(tname)) {
+        (!al_truthy(xac_prelude_thm_p(tname)))
+    } else {
+        None
+    }
 }
 
 /// Count extracted user *_spec contract theorems in a scanned Lean 4 file.

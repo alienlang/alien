@@ -2515,6 +2515,8 @@
                 (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 1 0 "" 0 defuns ldefuns top-ord refs mst)))
              ((and (fx= depth (fx+ bdepth 1)) (fx= hst 2))
               (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 15 hkind "" 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
+             ((and (fx= depth (fx+ bdepth 2)) (fx= hst 16))
+              (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 18 hkind hname 0 defuns ldefuns top-ord refs mst))
              ((and (fx= depth (fx+ bdepth 1)) (fx= hst 3))
               (xal-scan-loop s (fx+ i 1) n (fx+ depth 1) nil 4 hkind hname 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
              ((and (fx= depth (fx+ bdepth 2)) (fx= hst 4))
@@ -2549,6 +2551,8 @@
                   (xal-scan-loop s (fx+ i 1) n 0 nil 0 0 "" 0 d2 ld2 to2 refs nmst))))
              ((and (fx= depth (fx+ bdepth 2)) (fx= hst 16))
               (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 3 hkind hname 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
+             ((and (fx= depth (fx+ bdepth 3)) (fx= hst 18))
+              (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 16 hkind hname 0 defuns ldefuns top-ord refs mst))
              ((and (fx= depth (fx+ bdepth 2)) (fx= hst 4))
               (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 9 hkind hname pc defuns ldefuns top-ord refs (put mst 10 0)))
              ((and (fx= depth (fx+ bdepth 1))
@@ -2612,6 +2616,8 @@
                        (equal tok "defstruct")
                        (equal tok "data")
                        (equal tok "type")
+                       (equal tok "trait")
+                       (equal tok "impl")
                        (equal tok "defmacro")
                        (equal tok "extern-c")
                        (equal tok "export-c"))
@@ -2712,6 +2718,10 @@
                   (if is-sym
                     (xal-scan-loop s e n depth nil 16 hkind hname 0 defuns ldefuns top-ord nrefs mst-tr)
                     (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))
+                 ((fx= hst 18)
+                  (if is-sym
+                    (xal-scan-loop s e n depth nil 18 hkind hname 0 defuns ldefuns top-ord nrefs mst-tr)
+                    (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))
                  ((fx= hst 17)
                   (bind (d2 ld2 to2 nmst) (xal-rec-form-def hkind hname pc (at mst-tr 7) (at mst-tr 10) mst-tr defuns ldefuns top-ord)
                     (xal-scan-loop s e n depth nil 0 0 "" 0 d2 ld2 to2 nrefs nmst)))
@@ -2773,7 +2783,7 @@
 ;;; Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
 ;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 ;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
-(def xal-sig-scanner-ver () -> str "xsg8-scan-v4")
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v5")
 
 ;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 (def xal-sig-entry-hash ((src-hash16 str)) -> str
@@ -5952,6 +5962,49 @@
          nil)))
     (t nil)))
 
+;; Check the parameter list of one Wave-T9C trait method: `(("<param>" <type>) ...)`, never dotted pairs, so a
+;; record stays readable by the one reader every tool shares.
+(def xal-xif-trait-params-p (ps) -> bool
+  (cond
+    ((null ps) t)
+    ((pairp ps)
+     (let ((p (car ps)))
+       (if (and (pairp p) (xal-xif-proper-list-p p) (fx= (xal-list-len p) 2)
+                (stringp (car p)) (fx> (len (car p)) 0))
+         (xal-xif-trait-params-p (cdr ps))
+         nil)))
+    (t nil)))
+
+;; Check the method list of a __xa_trait_meta record: each entry is
+;; `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+(def xal-xif-trait-methods-p (ms) -> bool
+  (cond
+    ((null ms) t)
+    ((pairp ms)
+     (let ((m (car ms)))
+       (if (and (pairp m) (xal-xif-proper-list-p m) (fx= (xal-list-len m) 4)
+                (stringp (nth 0 m)) (fx> (len (nth 0 m)) 0)
+                (xal-xif-trait-params-p (nth 1 m))
+                (not (null (nth 2 m)))
+                (xal-xif-str-list-p (nth 3 m)))
+         (xal-xif-trait-methods-p (cdr ms))
+         nil)))
+    (t nil)))
+
+;; Check the method list of a __xa_impl_meta record: each entry is `("<method>" "<mangled>")`, pairing a trait
+;; method with the impl helper name the shared mangling contract gives it.
+(def xal-xif-impl-methods-p (ms) -> bool
+  (cond
+    ((null ms) t)
+    ((pairp ms)
+     (let ((m (car ms)))
+       (if (and (pairp m) (xal-xif-proper-list-p m) (fx= (xal-list-len m) 2)
+                (stringp (nth 0 m)) (fx> (len (nth 0 m)) 0)
+                (stringp (nth 1 m)) (fx> (len (nth 1 m)) 0))
+         (xal-xif-impl-methods-p (cdr ms))
+         nil)))
+    (t nil)))
+
 ;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 ;; A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 ;; 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
@@ -5988,6 +6041,21 @@
                               (numberp (nth 2 f)) (not (f64p (nth 2 f))) (>= (nth 2 f) 0)
                               (xal-xif-str-list-p (nth 3 f))
                               (fx= (xal-list-len (nth 3 f)) (nth 2 f))))
+                        ((equal h "__xa_trait_meta")
+                         (and (fx= (xal-list-len f) 5)
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)
+                              (stringp (nth 3 f)) (fx> (len (nth 3 f)) 0)
+                              (xal-xif-proper-list-p (nth 4 f))
+                              (pairp (nth 4 f))
+                              (xal-xif-trait-methods-p (nth 4 f))))
+                        ((equal h "__xa_impl_meta")
+                         (and (fx= (xal-list-len f) 4)
+                              (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+                              (stringp (nth 2 f)) (fx> (len (nth 2 f)) 0)
+                              (xal-xif-proper-list-p (nth 3 f))
+                              (pairp (nth 3 f))
+                              (xal-xif-impl-methods-p (nth 3 f))))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -6003,6 +6071,19 @@
     ((null xs) t)
     ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))))
      (xal-xif-sym-list-p (cdr xs)))
+    (t nil)))
+
+;; Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+(def xal-xif-hdr-tparam-p (x) -> bool
+  (or (and (symbolp x) (not (null x)))
+      (and (pairp x) (xal-xif-proper-list-p x) (pairp (cdr x)) (xal-xif-sym-list-p x))))
+
+;; Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+(def xal-xif-hdr-tparam-list-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (xal-xif-hdr-tparam-p (car xs)))
+     (xal-xif-hdr-tparam-list-p (cdr xs)))
     (t nil)))
 
 ;; Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
@@ -6040,7 +6121,7 @@
                         ((and (symbolp hdr) (not (null hdr)))
                          (equal (string-downcase (str hdr)) (string-downcase name)))
                         ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))
-                              (pairp (cdr hdr)) (xal-xif-sym-list-p (cdr hdr)))
+                              (pairp (cdr hdr)) (xal-xif-hdr-tparam-list-p (cdr hdr)))
                          (equal (string-downcase (str (car hdr))) (string-downcase name)))
                         (t nil))))))))))
 
@@ -6132,6 +6213,7 @@
 (def xal-iface-head-kw-p ((tok str)) -> bool
   (or (equal tok "defmacro") (equal tok "module")
       (equal tok "struct") (equal tok "defstruct") (equal tok "data")
+      (equal tok "trait") (equal tok "impl")
       (equal tok "type") (equal tok "extern-c") (equal tok "export-c")))
 
 ;; Conservatively scan source text to test whether xa-xao-iface could emit any non-empty triggers, metas, or sigs.
@@ -6352,7 +6434,7 @@
               (let ((tok (string-downcase (sub s i e))))
                 (cond
                   ((equal tok "defmacro") (values nil t))
-                  ((or (equal tok "struct") (equal tok "defstruct") (equal tok "data") (equal tok "type") (equal tok "export") (equal tok "import") (equal tok "extern-c") (equal tok "export-c"))
+                  ((or (equal tok "struct") (equal tok "defstruct") (equal tok "data") (equal tok "type") (equal tok "export") (equal tok "import") (equal tok "extern-c") (equal tok "export-c") (equal tok "trait") (equal tok "impl"))
                    (xal-iface-hdr-loop s e n depth bdepth 2 t (xal-xif-push-tok (xal-xif-push-tok acc "(") tok)))
                   ((equal tok "module")
                    (if (fx> bdepth 0)
@@ -6794,20 +6876,47 @@
   (let ((q1 (string-find m "\"" 0)))
     (if (fx>= q1 0) (xal-xif-meta-name-loop m (fx+ q1 1) (len m) (fx+ q1 1) nil) nil)))
 
-;; Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
+;; Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
+;; name, or a (trait, type) impl pair, which two units must never both provide.
+(def xal-xif-meta-dup-key ((m str))
+  (if (string-eq-at m 0 "(__xa_impl_meta")
+    (let ((r (try-parse-lisp m)))
+      (if (not (eq (at r 0) 'ok))
+        nil
+        (let ((fs (at r 1)))
+          (if (not (pairp fs))
+            nil
+            (let ((f (car fs)))
+              (if (and (pairp f) (fx>= (xal-list-len f) 3)
+                       (stringp (nth 1 f)) (stringp (nth 2 f)))
+                (cons "impl" (cat (nth 1 f) " for " (nth 2 f)))
+                nil))))))
+    (let ((nm (xal-xif-meta-name m)))
+      (if (null nm)
+        nil
+        (cons (if (string-eq-at m 0 "(__xa_mod_meta") "mod" "typ") nm)))))
+
+;; Message prefix naming what a cross-unit metadata collision duplicates.
+(def xal-xif-dup-kind-msg ((kind str)) -> str
+  (cond
+    ((equal kind "mod") "Link error: duplicate module ")
+    ((equal kind "impl") "Link error: duplicate impl of trait ")
+    (t "Link error: duplicate struct/data type ")))
+
+;; Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
+;; reject cross-file module, type, or (trait, type) impl collisions.
 (def xal-xif-dup-metas ((ms xal-StrList) (idx i64) (paths xal-StrList) (seen xal-IntMap)) -> (pair any xal-IntMap)
   (if (null ms)
     (cons nil seen)
     (let* ((m (car ms))
-           (nm (xal-xif-meta-name m)))
-      (if (null nm)
+           (kn (xal-xif-meta-dup-key m)))
+      (if (null kn)
         (xal-xif-dup-metas (cdr ms) idx paths seen)
-        (let* ((is-mod (string-eq-at m 0 "(__xa_mod_meta"))
-               (key (cat (if is-mod "mod:" "typ:") nm))
+        (let* ((key (cat (car kn) ":" (cdr kn)))
                (prev (get seen key)))
           (if (and (not (null prev)) (not (fx= prev idx)))
-            (cons (cat (if is-mod "Link error: duplicate module " "Link error: duplicate struct/data type ")
-                       nm " defined in both " (nth prev paths) " and " (nth idx paths))
+            (cons (cat (xal-xif-dup-kind-msg (car kn))
+                       (cdr kn) " defined in both " (nth prev paths) " and " (nth idx paths))
                   seen)
             (xal-xif-dup-metas (cdr ms) idx paths (put seen key idx))))))))
 
@@ -6965,11 +7074,6 @@
 (def xal-xif-sort-fx ((xs xal-IntList)) -> xal-IntList
   (xal-xif-cars (xal-sort-by-car-fx (xal-xif-pairs xs nil)) nil))
 
-;; Lowercased symbol tokens of one XIF S-expression payload (strings and numbers ignored; nil if unparsable).
-(def xal-xif-text-syms ((txt str)) -> xal-StrList
-  (let ((r (try-parse-lisp txt)))
-    (if (eq (at r 0) 'ok) (xal-xif-syms-loop (list (at r 1)) nil) nil)))
-
 ;; Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
 (def xal-xif-syms-loop (stk (acc xal-StrList)) -> xal-StrList
   (if (null stk)
@@ -6979,6 +7083,30 @@
         ((pairp x) (xal-xif-syms-loop (cons (car x) (cons (cdr x) (cdr stk))) acc))
         ((and (symbolp x) (not (null x))) (xal-xif-syms-loop (cdr stk) (cons (string-downcase (str x)) acc)))
         (t (xal-xif-syms-loop (cdr stk) acc))))))
+
+;; The same walk, also taking string atoms as names. A Wave-T9C trait or impl record spells its trait, its
+;; target type and its methods as strings, and they are exactly the triggers of every unit that declares or
+;; implements that trait, so pulling one of those records must pull all of them: a unit that sees only some
+;; of the program's impls would dispatch differently depending on manifest order.
+(def xal-xif-syms-str-loop (stk (acc xal-StrList)) -> xal-StrList
+  (if (null stk)
+    acc
+    (let ((x (car stk)))
+      (cond
+        ((pairp x) (xal-xif-syms-str-loop (cons (car x) (cons (cdr x) (cdr stk))) acc))
+        ((and (symbolp x) (not (null x))) (xal-xif-syms-str-loop (cdr stk) (cons (string-downcase (str x)) acc)))
+        ((and (stringp x) (fx> (len x) 0)) (xal-xif-syms-str-loop (cdr stk) (cons (string-downcase x) acc)))
+        (t (xal-xif-syms-str-loop (cdr stk) acc))))))
+
+;; Trigger tokens of one pulled metadata or stub text: symbols everywhere, and the string-spelled names of a
+;; Wave-T9C trait or impl record as well.
+(def xal-xif-meta-trig-syms ((txt str)) -> xal-StrList
+  (let ((r (try-parse-lisp txt)))
+    (cond
+      ((not (eq (at r 0) 'ok)) nil)
+      ((or (string-eq-at txt 0 "(__xa_trait_meta") (string-eq-at txt 0 "(__xa_impl_meta"))
+       (xal-xif-syms-str-loop (list (at r 1)) nil))
+      (t (xal-xif-syms-loop (list (at r 1)) nil)))))
 
 ;; Seed the transitive meta closure with the stub text of every pulled sibling signature and the metas of
 ;; every sibling unit a direct trigger already pulled.
@@ -7011,7 +7139,7 @@
 (def xal-xif-meta-closure ((texts xal-StrList) (self i64) (ictx vec) (mods xal-IdxSet)) -> xal-IdxSet
   (if (null texts)
     mods
-    (let ((r (xal-xif-closure-add (xal-xif-text-syms (car texts)) self ictx mods (cdr texts))))
+    (let ((r (xal-xif-closure-add (xal-xif-meta-trig-syms (car texts)) self ictx mods (cdr texts))))
       (xal-xif-meta-closure (cdr r) self ictx (car r)))))
 
 ;; Collect the caller's external references that some user unit defines over a stdlib export (U4).
@@ -7027,15 +7155,65 @@
     acc
     (xal-xif-ustd-items (cdr names) (cons (bytes-concat (list "(xif-ustd " (format-sexp (car names)) ")\n")) acc))))
 
+;; Metadata texts of a set of pulled sibling units, in index order.
+(def xal-xif-mods-metas ((idxs xal-IntList) (imap xal-IdxVecMap) (acc xal-StrList)) -> xal-StrList
+  (if (null idxs)
+    acc
+    (xal-xif-mods-metas (cdr idxs) imap (append (at (get imap (car idxs)) 1) acc))))
+
+;; Add the mangled impl-helper names of one `__xa_impl_meta` text that some sibling unit actually defines.
+(def xal-xif-impl-names-of ((m str) (smap xal-VecMap) (acc xal-StrSet)) -> xal-StrSet
+  (let ((r (try-parse-lisp m)))
+    (if (not (eq (at r 0) 'ok))
+      acc
+      (let* ((fs (at r 1))
+             (f (if (pairp fs) (car fs) nil)))
+        (if (and (pairp f) (fx>= (xal-list-len f) 4))
+          (xal-xif-impl-names-loop (nth 3 f) smap acc)
+          acc)))))
+
+;; Collect each `("<method>" "<mangled>")` pair's mangled name that the manifest's signature map knows.
+(def xal-xif-impl-names-loop ((ps any) (smap xal-VecMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (not (pairp ps))
+    acc
+    (let* ((p (car ps))
+           (nm (if (and (pairp p) (pairp (cdr p)) (stringp (nth 1 p))) (nth 1 p) nil)))
+      (xal-xif-impl-names-loop (cdr ps) smap
+        (if (and nm (has smap nm)) (put acc nm t) acc)))))
+
+;; Fold every `__xa_impl_meta` of the pulled sibling units into the set of mangled impl-helper names.
+(def xal-xif-impl-names ((metas xal-StrList) (smap xal-VecMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (null metas)
+    acc
+    (xal-xif-impl-names (cdr metas) smap
+      (if (string-eq-at (car metas) 0 "(__xa_impl_meta")
+        (xal-xif-impl-names-of (car metas) smap acc)
+        acc))))
+
+;; Encode a sorted name list the way a unit's candidate-reference binary does (u32 length, then bytes).
+(def xal-xif-names-bin ((names xal-StrList) (acc xal-StrList)) -> str
+  (if (null names)
+    (bytes-concat (reverse acc))
+    (xal-xif-names-bin (cdr names) (cons (cat (bytes-u32 (len (car names))) (car names)) acc))))
+
 ;; Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-;; the transitive meta closure) plus the sorted sibling signature names it references: `(vec mods snames)`.
+;; the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+;; names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
+;; helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
+;; those names are added here or the direct dispatch would reach an undeclared symbol.
 (def xal-xif-mods-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> vec
   (let* ((r1 (xal-xif-scan-cands cbin 0 (len cbin) self ictx (map) (map)))
          (m1 (if (fx= (len pbin) 0) (at r1 0) (xal-xif-scan-meta-trigs pbin 0 (len pbin) self (at ictx 1) (at r1 0))))
          (r2 (if (fx= (len ibin) 0) (vec m1 (at r1 1)) (xal-xif-scan-imports ibin 0 (len ibin) self ictx m1 (at r1 1))))
          (snames (xal-sort-str-list (map-keys (at r2 1))))
-         (seed (xal-xif-closure-seed snames (at ictx 2) (map-keys (at r2 0)) (at ictx 0) nil)))
-    (vec (xal-xif-meta-closure seed self ictx (at r2 0)) snames)))
+         (seed (xal-xif-closure-seed snames (at ictx 2) (map-keys (at r2 0)) (at ictx 0) nil))
+         (mods (xal-xif-meta-closure seed self ictx (at r2 0)))
+         (impls (xal-sort-str-list
+                  (map-keys (xal-xif-impl-names
+                              (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)
+                              (at ictx 2) (map))))))
+    (vec mods (if (null impls) snames (xal-sort-str-list (append impls snames)))
+      (if (null impls) "" (xal-xif-names-bin impls nil)))))
 
 ;; Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
@@ -7049,8 +7227,12 @@
 
 ;;; Interface item text for module `self` (or "" when it references no sibling interface names)
 (def xal-xif-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
-  (let* ((ms (xal-xif-mods-for self cbin pbin ibin ictx))
-         (mods (at ms 0))
+  (xal-xif-text-of (xal-xif-mods-for self cbin pbin ibin ictx) cbin ictx))
+
+;; Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
+;; impl-helper names pays for the closure once.
+(def xal-xif-text-of ((ms vec) (cbin str) (ictx vec)) -> str
+  (let* ((mods (at ms 0))
          (snames (at ms 1))
          (ustd (xal-xif-ustd-scan cbin 0 (len cbin) (at ictx 4) (map))))
     (if (and (fx= (xal-list-len (map-keys mods)) 0) (null snames) (fx= (xal-list-len (map-keys ustd)) 0))
@@ -7445,16 +7627,20 @@
            (cbin (at sum 5))
            (pbin (at sum 10))
            (ibin (at sum 6))
+           (xms (xal-xif-mods-for idx cbin pbin ibin ictx))
+           ;; Wave-T9C: the mangled impl helpers a sibling publishes join this unit's candidate references, so
+           ;; the trait-method calls Pass B rewrites into direct calls resolve as ordinary externs.
+           (xcbin (if (fx= (len (at xms 2)) 0) cbin (cat cbin (at xms 2))))
            (exts-raw (if (fx= (len ibin) 0)
-                       (xal-collect-externs-bin cbin 0 (len cbin) gmap umap cmap nil)
+                       (xal-collect-externs-bin xcbin 0 (len xcbin) gmap umap cmap nil)
                        (let* ((self-sigs (xal-collect-tbin-set (at sum 4) 0 (len (at sum 4)) (map)))
-                              ((em0 xal-UniqAnyMap) (xal-collect-externs-map cbin 0 (len cbin) gmap umap cmap (map)))
+                              ((em0 xal-UniqAnyMap) (xal-collect-externs-map xcbin 0 (len xcbin) gmap umap cmap (map)))
                               (em1 (xal-collect-import-externs ibin 0 (len ibin) mod-sig-map self-sigs em0)))
                          (xal-map-to-alist (map-keys em1) em1 nil))))
            (selfrec (get (at ictx 0) idx))
            (exts (xal-sort-by-car-str (xal-xif-drop-self exts-raw (xal-xif-self-names (at selfrec 2) (map)) nil)))
            (ext-bytes (cat (xal-format-externs exts)
-                        (xal-xif-items-with-pins (xal-xif-text-for idx cbin pbin ibin ictx) (xal-xif-pin-for ictx idx))))
+                        (xal-xif-items-with-pins (xal-xif-text-of xms cbin ictx) (xal-xif-pin-for ictx idx))))
            (key-parts (if (fx= (len global-decls-h16) 0)
                         (list compiler-key "xif5" obj-id src-h16 ext-bytes)
                         (list compiler-key "xif5" obj-id src-h16 ext-bytes global-decls-h16)))
@@ -9326,7 +9512,76 @@
                           "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free")
                          ((or (not ms2) (equal ks1 ks2))
                           "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change")
-                         (t nil))))))))))))))
+                         (t (xal-run-self-test-t9c-types)))))))))))))))
+
+;; Verify Wave-T9C linking support: XIF1 validation of trait/impl metadata and trait-constrained generic stubs,
+;; cross-unit duplicate-impl detection that still allows one trait to be implemented for several types, and XSG8
+;; scanning that keeps impl method clauses out of a unit's top-level definition table.
+(def xal-run-self-test-t9c-types ()
+  (let* ((stub-con "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a nil)")
+         (stub-bad "(def (max-of (a Ord) 5) ((x a) (y a)) -> a nil)")
+         (meta-trait "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a) (\"y\" a)) i64 nil)))")
+         (meta-impl-i64 "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))")
+         (meta-impl-str "(__xa_impl_meta \"ord\" \"str\" ((\"cmp\" \"__xat_impl_ord_str_cmp\")))")
+         (meta-trait-bad "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ())")
+         (meta-impl-bad "(__xa_impl_meta \"ord\" 5 ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))")
+         ;; The pre-unification shapes: a 4-element trait record, a bare method-name list, a method tuple
+         ;; without a return type and a dotted `(method . mangled)` pair must all be rejected now.
+         (meta-trait-old "(__xa_trait_meta \"ord\" \"a\" ((\"cmp\" 2)))")
+         (meta-impl-old "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))")
+         (meta-trait-noret "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))")
+         (meta-impl-dotted "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))")
+         (src-t9c (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+                       "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n"
+                       "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"))
+         (src-t9c2 (cat "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n"
+                        "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))\n"
+                        "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (len (cmp x y)) 0) x y))\n"))
+         (sig-t9c (xal-scan-sigs src-t9c))
+         (df-t9c (at sig-t9c 0))
+         (paths (list "u0.aln" "u1.aln"))
+         (imap-dup (put (put (map) 0 (vec (list "ord") (list meta-trait meta-impl-i64) nil))
+                        1 (vec (list "ord") (list meta-impl-i64) nil)))
+         (imap-ok (put (put (map) 0 (vec (list "ord") (list meta-trait meta-impl-i64) nil))
+                       1 (vec (list "ord") (list meta-impl-str) nil)))
+         (xif-txt (cat "XIF1\nT ord cmp max-of\n"
+                       "M " meta-trait "\n"
+                       "M " meta-impl-i64 "\n"
+                       "S max-of 3 " stub-con "\n")))
+    (bind (rec perr) (xal-xif-parse xif-txt)
+      (cond
+        (perr (cat "Self-test failed: T9C interface parse: " perr))
+        ((not (and (xal-xif-valid-meta-p meta-trait)
+                   (xal-xif-valid-meta-p meta-impl-i64)
+                   (xal-xif-valid-stub-p "max-of" stub-con)))
+         "Self-test failed: XIF1 rejected a T9C trait/impl meta or trait-constrained generic stub")
+        ((or (xal-xif-valid-meta-p meta-trait-bad) (xal-xif-valid-meta-p meta-impl-bad)
+             (xal-xif-valid-meta-p meta-trait-old) (xal-xif-valid-meta-p meta-impl-old)
+             (xal-xif-valid-meta-p meta-trait-noret) (xal-xif-valid-meta-p meta-impl-dotted))
+         "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta")
+        ((xal-xif-valid-stub-p "max-of" stub-bad)
+         "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry")
+        ((not (and (fx= (xal-list-len (at rec 2)) 1)
+                   (equal (at (car (at rec 2)) 0) "max-of")
+                   (equal (at (car (at rec 2)) 2) stub-con)))
+         "Self-test failed: XIF1 did not round-trip the T9C trait-constrained generic stub")
+        ((not (fx= (map-get-or df-t9c "max-of" -1) 2))
+         "Self-test failed: XSG8 sig scan miscounted a trait-constrained generic def")
+        ((has df-t9c "cmp")
+         "Self-test failed: XSG8 sig scan exported an impl method clause as a top-level definition")
+        ((null (xal-xif-dup-check 0 2 imap-dup paths (map)))
+         "Self-test failed: linker accepted the same (trait, type) impl from two units")
+        ((not (null (xal-xif-dup-check 0 2 imap-ok paths (map))))
+         "Self-test failed: linker rejected one trait implemented for two different types")
+        (t
+         (bind (k1 m1) (xal-iface-header-key src-t9c "c1")
+           (bind (k2 m2) (xal-iface-header-key src-t9c2 "c2")
+             (cond
+               ((not m1)
+                "Self-test failed: xal-iface-header-key treated a (trait ...) unit as interface-free")
+               ((or (not m2) (equal k1 k2))
+                "Self-test failed: xal-iface-header-key missed a trait method signature change")
+               (t nil)))))))))
 
 ;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 ;; pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips
@@ -11286,6 +11541,42 @@
         "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))")
       "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)))
 
+;; Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
+;; `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
+;; constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
+;; implemented by two units, while the same trait implemented for two types stays legal.
+(def xal-st-xif-t9c-cross-unit ((comp str)) (!io !fs !exec !actors !try)
+  (let ((trait-u "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n")
+        (impl-i64 "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n")
+        (impl-str "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"))
+    (or
+      ;; Unit 1 has no trait syntax at all: its `(cmp 9 2)` and its own constrained generic both resolve
+      ;; through unit 0's published interface.
+      (xal-st-xif-build comp "cross-unit trait call and constrained generic"
+        (list (cat trait-u impl-i64)
+          (cat "(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"
+            "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n"))
+        "(7 8)" nil)
+      ;; An effect-polymorphic constrained generic keeps its `!e` parameter through monomorphization.
+      (xal-st-xif-build comp "cross-unit effect-polymorphic constrained generic"
+        (list (cat trait-u impl-i64)
+          (cat "(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n"
+            "(def main () -> i64 (mx 7 3))\n"))
+        "7" nil)
+      ;; One trait implemented for two types by two units is legal and dispatches per type.
+      (xal-st-xif-build comp "one trait implemented for two types across units"
+        (list trait-u impl-i64 impl-str
+          "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n")
+        "(7 2)" nil)
+      ;; Two units implementing (Ord i64) are incoherent: the linker rejects them instead of silently
+      ;; letting the manifest order pick a winner.
+      (xal-st-xif-build comp "duplicate cross-unit impl rejected"
+        (list trait-u
+          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n"
+          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n"
+          "(def main () -> i64 (cmp 1 2))\n")
+        "duplicate impl of trait" t))))
+
 ;; Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
 ;; taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
 ;; the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
@@ -11482,10 +11773,10 @@
                     ((and (not (equal comp "")) (null (xal-stat-quiet comp))) (cat "Compiler not found: " comp))
                     ((or (not (equal comp "")) (xal-stat-quiet "build/alien-compiler"))
                      (let* ((c (if (equal comp "") "build/alien-compiler" comp))
-                            (err (xal-st-xif-resolution c)))
+                            (err (or (xal-st-xif-resolution c) (xal-st-xif-t9c-cross-unit c))))
                        (if err
                          err
-                         (let* ((_p (print "[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"))
+                         (let* ((_p (print "[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)"))
                                 (qemu (xal-st-find-qemu))
                                 (aerr (xal-st-xif-adt-bases c qemu)))
                            (if aerr

@@ -222,14 +222,39 @@
                      (not (equal low "pure"))
                      (not (xao-type-fbip-base-p low))))))))
 
-;; Validate generic type and effect parameter symbols in a function header, rejecting empty, duplicate, and invalid ! names.
+;; Trait names name a Wave-T9C trait, never a builtin type, effect sigil or module-qualified symbol, so a constraint
+;; naming one of those is malformed and must fail closed rather than silently type-check.
+(def xao-trait-name-p (x) -> bool
+  (and (xao-non-nil-sym-p x)
+       (let ((low (string-downcase (str x))))
+         (and (fx> (len low) 0)
+              (not (fx= (at low 0) 33))
+              (not (xao-str-has-slash low))
+              (not (xao-reserved-type-alias-name-p low))))))
+
+;; Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
+;; a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+(def xao-fn-hdr-constraint-p (x) -> bool
+  (and (xao-list-len-eq x 2)
+       (xao-non-nil-sym-p (car x))
+       (xao-trait-name-p (cadr x))))
+
+;; Reduce a header-tail entry to the binder it introduces: the tyvar of a `(tyvar TraitName)` constraint, else itself.
+(def xao-fn-hdr-param-binder (p)
+  (if (pairp p) (car p) p))
+
+;; Validate generic type, constrained `(tyvar TraitName)`, and effect parameter symbols in a function header,
+;; rejecting empty, duplicate, and invalid ! names.
 (def xao-fn-hdr-params-valid-loop (xs seen) -> bool
   (cond
     ((null xs) t)
     ((not (pairp xs)) nil)
     (t
-     (let ((p (car xs)))
-       (if (not (xao-non-nil-sym-p p))
+     (let* ((p0 (car xs))
+            (cstr (pairp p0))
+            (p (xao-fn-hdr-param-binder p0)))
+       (if (or (and cstr (not (xao-fn-hdr-constraint-p p0)))
+               (not (xao-non-nil-sym-p p)))
          nil
          (let ((low (string-downcase (str p))))
            (cond
@@ -237,22 +262,24 @@
              ((xao-str-has-slash low) nil)
              ((has seen low) nil)
              ((fx= (at low 0) 33)
-              (if (xao-eparam-sym-p p)
+              (if (and (not cstr) (xao-eparam-sym-p p))
                 (xao-fn-hdr-params-valid-loop (cdr xs) (put seen low t))
                 nil))
              ((xao-reserved-type-alias-name-p low) nil)
              (t (xao-fn-hdr-params-valid-loop (cdr xs) (put seen low t))))))))))
 
-;; Tail-recursively extract either value type params (want-eff=nil) or effect params (want-eff=t) from a header tail.
+;; Tail-recursively extract either value type params (want-eff=nil) or effect params (want-eff=t) from a header tail,
+;; reporting a constrained `(tyvar TraitName)` binder as the plain value type param `tyvar`.
 (def xao-fn-hdr-filter-params-loop (xs (want-eff bool) acc)
   (if (null xs)
     (reverse acc)
-    (let* ((p (car xs))
-           (is-eff (xao-sym-bang-p p)))
+    (let* ((p0 (car xs))
+           (is-eff (and (not (pairp p0)) (xao-sym-bang-p p0))))
       (xao-fn-hdr-filter-params-loop (cdr xs) want-eff
-        (if (eq is-eff want-eff) (cons p acc) acc)))))
+        (if (eq is-eff want-eff) (cons (xao-fn-hdr-param-binder p0) acc) acc)))))
 
-;; Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type/effect params.
+;; Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
+;; `(tyvar TraitName)`, and effect params.
 (def xao-fn-hdr-valid-p (hdr)
   (cond
     ((and (xao-non-nil-sym-p hdr) (fx> (len (str hdr)) 0)) t)
@@ -268,7 +295,8 @@
     (if (pairp hdr) (car hdr) hdr)
     nil))
 
-;; Extract value type parameters (excluding !e effect params) from a parameterized function header, or nil.
+;; Extract value type parameters (excluding !e effect params, constrained binders reduced to their tyvar) from a
+;; parameterized function header, or nil.
 (def xao-fn-hdr-tparams (hdr)
   (if (and (pairp hdr) (xao-fn-hdr-valid-p hdr))
     (xao-fn-hdr-filter-params-loop (cdr hdr) nil nil)
@@ -6891,12 +6919,15 @@
                  (equal s "fn") (equal s "function"))))
       (and (pairp x) (not (xao-fl-form-p x)) (xao-proper-list-p x) (symbolp (car x)) (not (null (car x))))))
 
-;; Collect generic struct type parameter names into a lowercase set for field-list disambiguation.
+;; Collect generic struct and function type parameter names into a lowercase set for field-list disambiguation and
+;; typing; a constrained `(tyvar TraitName)` binder registers its tyvar, so it types exactly like a plain type param.
 (def xao-tparams-set ((tps (list any)) (acc xao-uniq-str-set)) -> xao-uniq-str-set
   (cond
     ((null tps) acc)
     ((symbolp (car tps))
      (xao-tparams-set (cdr tps) (put acc (string-downcase (str (car tps))) t)))
+    ((and (pairp (car tps)) (xao-non-nil-sym-p (car (car tps))))
+     (xao-tparams-set (cdr tps) (put acc (string-downcase (str (car (car tps)))) t)))
     (t (xao-tparams-set (cdr tps) acc))))
 
 ;; Collect function effect parameter names (!e) into a lowercase string set for cap and fn-effect validation.
@@ -6923,7 +6954,18 @@
 (def xao-extract-struct-fields (r2)
   (xao-extract-struct-fields-with r2 (map)))
 
-;; Collect all top-level definitions (defuns, defvars, structs, ADTs, and module-qualified names) that shadow builtins.
+;; A trait method name is callable wherever the trait is in scope and dispatches to an impl, so it shadows any
+;; same-named builtin for the whole file; bodyless member specs contribute only their head symbol.
+(def xao-shadow-trait-members ((ms (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
+  (if (null ms)
+    acc
+    (let ((m (car ms)))
+      (xao-shadow-trait-members (cdr ms)
+        (if (and (pairp m) (xao-non-nil-sym-p (car m)))
+          (xao-put-sym-both acc (car m))
+          acc)))))
+
+;; Collect all top-level definitions (defuns, defvars, structs, ADTs, traits, and module-qualified names) that shadow builtins.
 (def xao-collect-top-shadow ((forms (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null forms)
     acc
@@ -6964,6 +7006,15 @@
                     (sub (xao-collect-top-shadow (cddr f) (map)))
                     ((acc1 xao-uniq-shadow-set) (xao-shadow-prefix-all (map-keys sub) sub mpfx acc)))
                (xao-collect-top-shadow (cdr forms) acc1)))
+            ;; A trait contributes its type name and its dispatchable method names.
+            ((xao-opt-trait-form-p f)
+             (xao-collect-top-shadow (cdr forms)
+               (xao-shadow-trait-members (cddr f) (xao-put-sym-type acc (car (cadr f))))))
+            ;; An impl member is callable only through its trait method name (it lowers to a mangled
+            ;; `__xat_impl_<trait>_<type>_<method>` symbol), and alien-opt cannot resolve dispatch by type, so every
+            ;; implemented method name shadows a same-named builtin for the whole file.
+            ((xao-opt-impl-form-p f)
+             (xao-collect-top-shadow (cdr forms) (xao-collect-top-shadow (cddr f) acc)))
             (t (xao-collect-top-shadow (cdr forms) acc))))))))
 
 ;; Add module-qualified (mod/sym) shadow-only entries for every symbol defined inside a module.
@@ -7383,6 +7434,22 @@
 (def xao-opt-one-defun-form (f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
   (xao-opt-one-defun-form-a f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap nil))
 
+;; Optimize the `def` members of an `(impl (Trait Type) ...)` block with the per-defun optimizer, keeping every
+;; non-def member verbatim, and accumulate defun/rewrite/verified counts and Lean certificate records in source order.
+(def xao-opt-impl-members-loop (ms laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap aliases acc crecs dcnt rcnt vcnt)
+  (if (null ms)
+    (values (reverse acc) (vec dcnt rcnt vcnt) (reverse crecs))
+    (let ((m (car ms)))
+      (if (xao-opt-defun-form-p m)
+        (bind (nm dd dr dv mcrecs)
+          (xao-opt-one-defun-form-a m laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap aliases)
+          (xao-opt-impl-members-loop (cdr ms) laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap aliases
+                                     (cons nm acc)
+                                     (if (null mcrecs) crecs (xao-rev-append mcrecs crecs))
+                                     (fx+ dcnt dd) (fx+ rcnt dr) (fx+ vcnt dv)))
+        (xao-opt-impl-members-loop (cdr ms) laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap aliases
+                                   (cons m acc) crecs dcnt rcnt vcnt)))))
+
 ;; Pure per-form optimizer with alias map `aliases`, returning (values opt-form dcnt rcnt vcnt crecs-list).
 (def xao-opt-one-top-form-a (f laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap allow-par aliases)
   (cond
@@ -7396,12 +7463,18 @@
                                         require-lean-cert bmap allow-par (xao-pack-tdecls (at mar 1) (at mar 2)))
              (values (cons 'module (cons (cadr f) mobody))
                      (at mcnts 0) (at mcnts 1) (at mcnts 2) mcrecs))))))
-    ((and (pairp f)
-          (xao-defun-head-p (car f))
-          (fx>= (xao-proper-list-len f) 4)
-          (xao-fn-hdr-valid-p (cadr f))
-          (xao-proper-list-p (nth 2 f)))
+    ;; Impl members are ordinary defs: optimize each one, and let the sibling member names shadow same-named builtins
+    ;; inside the block the way a module body's own names do.
+    ((xao-opt-impl-form-p f)
+     (let ((impl-shadow (xao-shadow-merge top-shadow (xao-collect-top-shadow (cddr f) (map)))))
+       (bind (ibody icnts icrecs)
+         (xao-opt-impl-members-loop (cddr f) laws max-iters node-cap impure-fns impl-shadow
+                                    require-lean-cert bmap aliases nil nil 0 0 0)
+         (values (cons 'impl (cons (cadr f) ibody))
+                 (at icnts 0) (at icnts 1) (at icnts 2) icrecs))))
+    ((xao-opt-defun-form-p f)
      (xao-opt-one-defun-form-a f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap aliases))
+    ;; Everything else, `(trait ...)` declarations and malformed impls included, is returned byte-identical.
     (t
      (values f 0 0 0 nil))))
 
@@ -7482,10 +7555,10 @@
   (xao-opt-program-chunk-a pforms laws max-iters node-cap impure-fns mod-exps require-lean-cert bmap nil))
 
 ;; AST-weighted 4-chunk deterministic splitter for balanced 4-core pmap-vec dispatch
-;; Estimate optimization work weight for a top-level form using its AST size (defuns and modules weighted, others 1).
+;; Estimate optimization work weight for a top-level form using its AST size (defuns, modules and impls weighted, others 1).
 (def xao-form-opt-weight (f) -> i64
   (if (and (pairp f)
-           (or (xao-defun-head-p (car f)) (eq (car f) 'module)))
+           (or (xao-defun-head-p (car f)) (eq (car f) 'module) (eq (car f) 'impl)))
     (fx+ (xao-ast-size f) 1)
     1))
 
@@ -11728,6 +11801,151 @@
                       " f5=" (str f5-ok) " f6=" (str f6-ok) " f7=" (str f7-ok) " f8=" (str f8-ok))))))
     (and r1 r2 r3 r4 r5 r6)))
 
+;; Self-test Wave-T9C trait support: constrained generic `(tyvar TraitName)` headers, verbatim `(trait ...)` and impl
+;; wrapper preservation, impl member optimization, fail-closed malformed constraints, and sequential/parallel parity.
+(def xao-st-test-t9c (laws tmp-dir) (!io !fs-ro !try)
+  (let* ((empty-sym (sym ""))
+         ;; 1. Constrained generic headers: accepted shapes, binder extraction, and every malformed constraint class
+         (hdr-ok
+           (and (xao-fn-hdr-valid-p '(max-of (a Ord)))
+                (equal (xao-fn-hdr-name '(max-of (a Ord) (b Show) !e)) 'max-of)
+                (equal (xao-fn-hdr-tparams '(max-of (a Ord) (b Show) !e)) '(a b))
+                (equal (xao-fn-hdr-eparams '(max-of (a Ord) (b Show) !e)) '(!e))
+                (has (xao-tparams-set (xao-fn-hdr-tparams '(max-of (a Ord) (b Show) !e)) (map)) "a")
+                (has (xao-tparams-set (xao-fn-hdr-tparams '(max-of (a Ord) (b Show) !e)) (map)) "b")
+                (xao-fn-hdr-valid-p '(mix a (b Ord) !e))
+                (equal (xao-fn-hdr-tparams '(mix a (b Ord) !e)) '(a b))
+                (equal (xao-fn-hdr-eparams '(mix a (b Ord) !e)) '(!e))
+                ;; A builtin type name or type constructor in trait position is never a constraint
+                (null (xao-fn-hdr-valid-p '(f (a i64))))
+                (null (xao-fn-hdr-valid-p '(f (a str))))
+                (null (xao-fn-hdr-valid-p '(f (a bool))))
+                (null (xao-fn-hdr-valid-p '(f (a vec))))
+                (null (xao-fn-hdr-valid-p '(f (a map))))
+                (null (xao-fn-hdr-valid-p '(f (a fn))))
+                (null (xao-fn-hdr-valid-p '(f (a type))))
+                ;; Wrong arity, non-symbol members, and invalid binders all fail closed
+                (null (xao-fn-hdr-valid-p '(f (a))))
+                (null (xao-fn-hdr-valid-p '(f (a Ord Extra))))
+                (null (xao-fn-hdr-valid-p '(f ())))
+                (null (xao-fn-hdr-valid-p (list 'f (list 'a "Ord"))))
+                (null (xao-fn-hdr-valid-p (list 'f (list 'a 7))))
+                (null (xao-fn-hdr-valid-p '(f ((a) Ord))))
+                (null (xao-fn-hdr-valid-p '(f (!e Ord))))
+                (null (xao-fn-hdr-valid-p '(f (a !e))))
+                (null (xao-fn-hdr-valid-p '(f (t Ord))))
+                (null (xao-fn-hdr-valid-p '(f (i64 Ord))))
+                (null (xao-fn-hdr-valid-p (list 'f (list (sym "a/b") 'Ord))))
+                (null (xao-fn-hdr-valid-p (list 'f (list 'a (sym "m/Ord")))))
+                (null (xao-fn-hdr-valid-p (list 'f (list empty-sym 'Ord))))
+                (null (xao-fn-hdr-valid-p (list 'f (list 'a empty-sym))))
+                (null (xao-fn-hdr-valid-p '(f (a Ord) (a Show))))
+                (null (xao-fn-hdr-valid-p '(f (a Ord) A)))))
+         (r1 (xao-st-report "t9c-constrained-generic-headers" hdr-ok
+               "(tyvar TraitName) binders accepted and typed as value type params; builtin trait names, wrong arity, non-symbols, ! binders, '/' names and duplicates rejected"))
+         ;; 2. Trait declarations survive byte-identically next to an optimized def
+         (r2 (xao-st-check-prog "t9c-trait-roundtrip"
+               (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64 (ensures (fx>= 1 0))) (eqv ((x a) (y a)) -> bool))\n"
+                    "(def plain ((n i64)) -> i64 (fx+ n 0))\n")
+               '((trait (ord a) (cmp ((x a) (y a)) -> i64 (ensures (fx>= 1 0))) (eqv ((x a) (y a)) -> bool))
+                 (def plain ((n i64)) -> i64 n)) laws))
+         ;; 3. Impl member bodies are optimized while the wrapper and its (Trait Type) header survive
+         (r3 (xao-st-check-prog "t9c-impl-members-optimized"
+               (cat "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x 0))"
+                    " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n")
+               '((impl (ord i64) (def cmp ((x i64) (y i64)) -> i64 x)
+                       (def eqv ((x i64) (y i64)) -> bool (fx= x y)))) laws))
+         ;; 4. Non-def members and malformed impls are never touched, and a well-formed sibling still optimizes
+         (r4 (xao-st-check-prog "t9c-impl-malformed-passthrough"
+               (cat "(impl (Ord) (def c1 ((x i64)) -> i64 (fx+ x 0)))\n"
+                    "(impl (i64 i64) (def c2 ((x i64)) -> i64 (fx+ x 0)))\n"
+                    "(impl (Ord i64 Extra) (def c3 ((x i64)) -> i64 (fx+ x 0)))\n"
+                    "(impl (Ord i64) \"doc\" (def c4 ((x i64)) -> i64 (fx+ x 0)))\n")
+               '((impl (ord) (def c1 ((x i64)) -> i64 (fx+ x 0)))
+                 (impl (i64 i64) (def c2 ((x i64)) -> i64 (fx+ x 0)))
+                 (impl (ord i64 extra) (def c3 ((x i64)) -> i64 (fx+ x 0)))
+                 (impl (ord i64) "doc" (def c4 ((x i64)) -> i64 x))) laws))
+         ;; 5. A constrained generic header is reprinted verbatim while its body is optimized
+         (r5 (xao-st-check-prog "t9c-constrained-generic-body-optimized"
+               "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (n i64)) -> a (progn (fx* n 8) x))\n"
+               '((def (max-of (a ord) (b show) !e) ((x a) (y a) (n i64)) -> a (progn (fxshl n 3) x))) laws))
+         ;; 6. A malformed constraint keeps the whole def unoptimized and unmangled
+         (r6 (xao-st-check-prog "t9c-malformed-constraint-kept"
+               (cat "(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n"
+                    "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n"
+                    "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n")
+               '((def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))
+                 (def (bad-arity (a ord extra)) ((n i64)) -> i64 (fx+ n 0))
+                 (def (bad-dup (a ord) (a show)) ((n i64)) -> i64 (fx+ n 0))) laws))
+         ;; 7. Impl members count as defuns and a trait/impl file never falls back to strict macro-guard mode:
+         ;; the member calling a known macro is restored verbatim, its siblings still optimize
+         (mg-src (cat "(defmacro twice (e) (list 'fx+ e e))\n"
+                      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+                      "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))"
+                      " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n"
+                      "(def plain ((n i64)) -> i64 (fx+ n 0))\n"))
+         (mg-p (xao-parse-program mg-src))
+         (mg-ok
+           (and (car mg-p)
+                (bind (mg-of mg-sv _mg-cr) (xao-optimize-program-guarded (cdr mg-p) laws 4 250 nil tmp-dir)
+                  (and (equal mg-of
+                              '((defmacro twice (e) (list (quote fx+) e e))
+                                (trait (ord a) (cmp ((x a) (y a)) -> i64))
+                                (impl (ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))
+                                      (def eqv ((x i64) (y i64)) -> bool (fx= x y)))
+                                (def plain ((n i64)) -> i64 n)))
+                       (fx= (at mg-sv 0) 3)
+                       (fx= (at mg-sv 1) 2)))))
+         (r7 (xao-st-report "t9c-macro-guard-impl-member" mg-ok
+               "trait/impl keep the file out of strict mode; the macro-calling impl member is restored verbatim, defuns=3 rewritten=2"))
+         ;; 8. Sequential and pmap-vec parallel paths agree exactly on a trait/impl/constrained-generic program
+         (par-src (cat
+                    "(trait (Ord a) (cmp ((x a) (y a)) -> i64) (eqv ((x a) (y a)) -> bool))\n"
+                    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y))"
+                    " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n"
+                    "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (fx+ 1 2)))\n"
+                    "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (n i64)) -> a (progn (fx* n 8) x))\n"
+                    "(def q0 ((x i64)) -> i64 (fx+ x 0))\n"
+                    "(def q1 ((x i64)) -> i64 (fx* x 8))\n"
+                    "(def q2 ((x i64)) -> i64 (fx- x x))\n"
+                    "(def q3 ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n"
+                    "(def q4 ((x i64)) -> i64 (fx+ (fx* 3 4) (fx- 10 5)))\n"
+                    "(def q5 ((x i64)) -> i64 (if t (fx+ x 0) 9))\n"))
+         (par-p (xao-parse-lisp par-src))
+         (par-ok
+           (and (car par-p)
+                (let* ((pf (cdr par-p))
+                       (imp (xao-find-impure-defuns pf))
+                       (sh (xao-collect-top-shadow pf (map)))
+                       (bmap (xao-builtin-law-names-map)))
+                  (bind (par-of par-sv par-cr) (xao-optimize-program-cert pf laws 4 250)
+                    (bind (seq-of seq-cnt seq-cr)
+                      (xao-opt-program-seq-loop pf laws 4 250 imp sh t bmap nil nil nil 0 0 0)
+                      (bind (nc-of _nc-d nc-rc nc-vc nc-on nc-nn) (xao-optimize-program pf laws 4 250)
+                        (let ((lean-par (xao-emit-lean-proof-text par-cr laws))
+                              (lean-seq (xao-emit-lean-proof-text seq-cr laws)))
+                          (and (equal par-of seq-of)
+                               (fx= (at par-sv 0) (at seq-cnt 0))
+                               (fx= (at par-sv 1) (at seq-cnt 1))
+                               (fx= (at par-sv 2) (at seq-cnt 2))
+                               (equal lean-par lean-seq)
+                               (fx= (at par-sv 0) 10)
+                               (fx= (at par-sv 1) 9)
+                               (fx= (at par-sv 2) 9)
+                               ;; both impls define cmp: each certified member gets its own Lean theorem name
+                               (xao-str-contains-p lean-par "theorem opt_cmp_sound ")
+                               (xao-str-contains-p lean-par "theorem opt_cmp_sound_1 ")
+                               (xao-str-contains-p lean-par "theorem opt_eqv_sound ")
+                               ;; the trait declaration comes back as the identical object on both paths
+                               (equal (nth 0 par-of) (nth 0 pf))
+                               ;; with no certificate requirement every member, the constrained generic included, rewrites
+                               (fx= nc-rc 10) (fx= nc-vc 10) (fx< nc-nn nc-on)
+                               (equal (nth 3 nc-of)
+                                 '(def (max-of (a ord) (b show) !e) ((x a) (y a) (n i64)) -> a (progn (fxshl n 3) x)))))))))))
+         (r8 (xao-st-report "t9c-trait-impl-parallel-parity" par-ok
+               "10 top-forms (trait + 2 impls + constrained generic) pmap-vec AST, count & Lean4 cert exact parity, defuns=10 certified=9 uncertified-rewritten=10")))
+    (and r1 r2 r3 r4 r5 r6 r7 r8)))
+
 ;; R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
 (def xao-st-test-r29-soundness (laws tmp-dir) (!io !fs !try)
   (let* ((_wext (write-file (xao-path-join tmp-dir "r29ext.aln")
@@ -11836,6 +12054,7 @@
              (xao-st-test-w8-fixes laws tmp-dir)
              (xao-st-test-t9a laws tmp-dir)
              (xao-st-test-t9b laws tmp-dir rules-result)
+             (xao-st-test-t9c laws tmp-dir)
              (xao-st-test-r29-soundness laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
@@ -12193,6 +12412,27 @@
 (def xao-opt-module-form-p (f) -> bool
   (and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f))))
 
+;; Wave-T9C trait declaration shape `(trait (TraitName tyvar) member-spec ...)`: recognized only so the form is kept
+;; verbatim and its method names shadow same-named builtins; anything else is an ordinary opaque top-level form.
+(def xao-opt-trait-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'trait) (fx>= (xao-proper-list-len f) 2)
+       (xao-list-len-eq (cadr f) 2)
+       (xao-trait-name-p (car (cadr f)))
+       (xao-trait-name-p (cadr (cadr f)))))
+
+;; Wave-T9C impl shape `(impl (TraitName ConcreteType) def ...)` the optimizer recurses into (shared by the optimizer,
+;; defun counting, the protect pass and the restore pass); the concrete type may be any type name, builtins included.
+(def xao-opt-impl-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'impl) (fx>= (xao-proper-list-len f) 2)
+       (xao-list-len-eq (cadr f) 2)
+       (xao-trait-name-p (car (cadr f)))
+       (xao-non-nil-sym-p (cadr (cadr f)))))
+
+;; Defun form shape the per-defun optimizer accepts, shared by the top-level branch, impl members and defun counting.
+(def xao-opt-defun-form-p (f) -> bool
+  (and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
+       (xao-fn-hdr-valid-p (cadr f)) (xao-proper-list-p (nth 2 f))))
+
 ;; Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim.
 (def xao-mg-guarded-def-p (f (macros any)) -> bool
   (and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
@@ -12209,6 +12449,9 @@
         ((xao-opt-module-form-p f)
          (bind (sub n2) (xao-mg-protect-loop (cddr f) macros nil n)
            (xao-mg-protect-loop (cdr forms) macros (cons (cons 'module (cons (cadr f) sub)) acc) n2)))
+        ((xao-opt-impl-form-p f)
+         (bind (sub n2) (xao-mg-protect-loop (cddr f) macros nil n)
+           (xao-mg-protect-loop (cdr forms) macros (cons (cons 'impl (cons (cadr f) sub)) acc) n2)))
         ((xao-mg-guarded-def-p f macros)
          (xao-mg-protect-loop (cdr forms) macros (cons (list (car f) (cadr f) (nth 2 f) nil) acc) (fx+ n 1)))
         (t (xao-mg-protect-loop (cdr forms) macros (cons f acc) n))))))
@@ -12231,6 +12474,14 @@
                   (cons (cons 'module (cons (cadr f) (cdr sub))) acc))
                 sub))
             (cons nil nil)))
+         ((xao-opt-impl-form-p f)
+          (if (and (pairp of) (eq (car of) 'impl) (pairp (cdr of)) (equal (cadr of) (cadr f)))
+            (let ((sub (xao-mg-restore-loop (cddr f) (cddr of) macros nil)))
+              (if (car sub)
+                (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
+                  (cons (cons 'impl (cons (cadr f) (cdr sub))) acc))
+                sub))
+            (cons nil nil)))
          ((xao-mg-guarded-def-p f macros)
           (xao-mg-restore-loop (cdr forms) (cdr oforms) macros (cons f acc)))
          (t (xao-mg-restore-loop (cdr forms) (cdr oforms) macros (cons of acc))))))))
@@ -12240,7 +12491,8 @@
 ;; then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
 (def xao-mg-decl-head-p ((hd sym)) -> bool
   (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data)
-      (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)))
+      (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)
+      (eq hd 'trait) (eq hd 'impl)))
 
 ;; Test whether a form mentions a given symbol anywhere in its tree, vectors included (used to spot macro-generating
 ;; macros).
@@ -12277,13 +12529,16 @@
         ((and (symbolp (car f)) (eq (car f) 'module) (xao-proper-list-p f))
          (let ((r (xao-mg-scan-toplevel (cddr f) strict m)))
            (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
+        ((and (symbolp (car f)) (eq (car f) 'impl) (not (has m (car f))) (xao-proper-list-p f))
+         (let ((r (xao-mg-scan-toplevel (cddr f) strict m)))
+           (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
         ((and (symbolp (car f)) (xao-mg-decl-head-p (car f)) (not (has m (car f))))
          (xao-mg-scan-toplevel (cdr forms)
            (or strict (and (eq (car f) 'defmacro) (xao-mg-mentions-p (list (cdr f)) 'defmacro)))
            m))
         (t (xao-mg-scan-toplevel (cdr forms) t (xao-mg-add-atoms (list f) m)))))))
 
-;; Count valid defun forms at top level and inside modules (for fail-closed stats when imports are unresolved).
+;; Count valid defun forms at top level and inside modules and impls (for fail-closed stats when imports are unresolved).
 (def xao-count-defuns ((forms (list any)) (acc i64)) -> i64
   (if (null forms)
     acc
@@ -12291,8 +12546,9 @@
       (cond
         ((and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f)))
          (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
-        ((and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
-              (xao-fn-hdr-valid-p (cadr f)) (xao-proper-list-p (nth 2 f)))
+        ((xao-opt-impl-form-p f)
+         (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
+        ((xao-opt-defun-form-p f)
          (xao-count-defuns (cdr forms) (fx+ acc 1)))
         (t (xao-count-defuns (cdr forms) acc))))))
 
