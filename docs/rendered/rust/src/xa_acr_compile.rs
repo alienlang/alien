@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 31 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 38 fns, 0 structs | 10 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -450,6 +450,14 @@ fn xa_acr_c_legacy_epoll_wait_asm() -> Val {
 /// Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 fn xa_acr_c_full_manifest() -> Val {
+    xa_acr_c_full_manifest_r15(None)
+}
+
+/// Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
+/// touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
+/// epoll_pwait2 return -ENOSYS without a syscall).
+// local
+fn xa_acr_c_full_manifest_r15(r15_p: Val) -> Val {
     let dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None);
     let dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None);
     let all_forms = xa_append_fast(
@@ -461,8 +469,15 @@ fn xa_acr_c_full_manifest() -> Val {
         xa_append_fast(dio_sigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
     );
     let all_asm = xa_append_fast(
-        xa_acr_rt_asm_ir(),
-        xa_append_fast(xa_acr_reactor_x64_asm_ir(), xa_acr_c_legacy_epoll_wait_asm())
+        (if al_truthy(r15_p) { xa_acr_rt_asm_ir_r15() } else { xa_acr_rt_asm_ir() }),
+        xa_append_fast(
+            if al_truthy(r15_p) {
+                xa_acr_reactor_x64_asm_ir_android()
+            } else {
+                xa_acr_reactor_x64_asm_ir()
+            },
+            xa_acr_c_legacy_epoll_wait_asm()
+        )
     );
     let all_roots = xa_append_fast(
         xa_acr_rt_asm_roots(),
@@ -592,6 +607,275 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
     }
 }
 
+/// Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
+/// post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+// local
+fn xa_acr_x64_obj_compile_user(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, preempt_p: Val, ra_tgt: Val, td: Val, irs: Val, mf: Val) -> Val {
+    if funcs.is_none() {
+        vec![cmod, irs, mf]
+    } else {
+        let afn = head(funcs);
+        let old_data = xa_cmod_xcmdata(cmod);
+        let res = xa_be_x64_compile_fn_td(afn, fn_lbl_map, data_map, cmod, None, None, ra_tgt, td);
+        if al_truthy(xa_air_err_p(res)) {
+            panic!("{}", tail(res));
+        } else {
+            let payload = tail(res);
+            let new_cmod = nth(1, payload);
+            let ir = xa_peephole_for_mod(nth(0, payload), new_cmod);
+            let jtbl_map = if al_truthy(preempt_p) {
+                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
+            } else {
+                None
+            };
+            xa_acr_c_verify_user_ir(xa_air_fn_name(afn), ir, jtbl_map, preempt_p);
+            xa_acr_x64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), preempt_p, ra_tgt, td, cons(ir, irs), xa_acr_c_max_frame(mf, ir))
+        }
+    }
+}
+
+/// Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
+/// closed with -1 once detached ACR threads started.
+pub fn xa_acr_lib_shutdown_gate_x64(ir: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else if (head(ir) == vec![7, "rt_lib_shutdown"]) {
+        xa_acr_lib_shutdown_gate_x64(tail(ir), cons(vec![7, "rt_acr_lib_shutdown"], acc))
+    } else {
+        xa_acr_lib_shutdown_gate_x64(tail(ir), cons(head(ir), acc))
+    }
+}
+
+/// Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
+/// TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
+/// reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
+/// Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
+/// xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
+// !caps: (!jit !io !try)
+pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val) -> Val {
+    let td1 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
+    let _tchk = if td1.is_none() {
+        panic!("{}", concat("acr-compile-x64-obj: unknown target: ", td.to_string()))
+    } else {
+        true
+    };
+    let _achk = if (al_truthy(xa_tgt_x64_p(td1)) && al_truthy(xa_tgt_android_p(td1))) {
+        true
+    } else {
+        panic!("{}", concat("acr-compile-x64-obj: not an x86-64 Android target: ", td.to_string()))
+    };
+    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
+    let s1 = xa_air_m4b_stage1_user_mt(
+        forms,
+        "all",
+        true,
+        true,
+        o2_p,
+        xa_mt_opts_mk(td1, true, lib_p, pfx, None, None)
+    );
+    let top_fn = nth(0, s1);
+    let fn_lbl_map0 = nth(1, s1);
+    let cmod0b = nth(2, s1);
+    let data_map = nth(3, s1);
+    let lmod0 = nth(4, s1);
+    let uses_jit_p = nth(5, s1);
+    let bclo_refs0 = nth(6, s1);
+    if al_truthy(uses_jit_p) {
+        panic!("{}", "acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime");
+    } else {
+        let pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p);
+        let lmod1 = nth(0, pass_res);
+        let bclo_refs1 = nth(1, pass_res);
+        let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
+        let man = xa_acr_c_full_manifest_r15(true);
+        let manifest = xa_acr_prepare_manifest(man);
+        let stock_raw = tail(manifest);
+        let vr = head(manifest);
+        if (!al_truthy(xa_acr_ok_p(vr))) {
+            panic!("{}", tail(vr));
+        } else if (!xa_acr_man_bridge_map(man).is_none()) {
+            panic!("{}", "acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest");
+        } else {
+            let vv = tail(vr);
+            let opt_data = nth(0, vv);
+            let opt_rforms0 = nth(1, vv);
+            let opt_sigs = nth(2, vv);
+            let opt_lbls = nth(3, vv);
+            let asm_norm = nth(4, vv);
+            let data_norm0 = nth(5, vv);
+            let user_lfuncs = xa_air_mod_funcs(lmod1);
+            let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
+            let opt_user_refs0 = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+            let opt_user_refs = (if al_truthy(lib_p) { cons("rt_acr_lib_shutdown", opt_user_refs0) } else { opt_user_refs0 });
+            let asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None);
+            let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1);
+            let opt_rforms = nth(0, shaken);
+            let data_norm = nth(1, shaken);
+            let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
+            let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
+            let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, td1, merged_sigs);
+            let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
+            let _asm_ok = xa_acr_c_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));
+            let opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, vec!["privileged"]);
+            let ver = xa_acr_verify_mod_par(opt_lmod, true);
+            let _ver = if (nth(0, ver)).is_none() {
+                panic!("{}", concat("acr-compile-x64-obj: optional AIR verification failed: ", xa_be_x64_join_errs(nth(1, ver))))
+            } else {
+                true
+            };
+            let ra_tgt = xa_air_ra_target_for_x64_td(td1);
+            let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b);
+            let ur = xa_acr_x64_obj_compile_user(user_lfuncs, fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt, td1, None, 0);
+            let cmod0c = nth(0, ur);
+            let u_irs = reverse(nth(1, ur));
+            let mf = nth(2, ur);
+            let bclo_tbl = xa_air_rt_bclo_table();
+            let bclo_refs2 = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c));
+            let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None);
+            let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
+            let asm_refs = xa_acr_rt_stock_asm_refs();
+            let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
+            let ffi = xa_cmod_ffi(cmod0b);
+            let exts = (if pairp(ffi) { head(ffi) } else { None });
+            let exps = (if pairp(ffi) { tail(ffi) } else { None });
+            let cbs = xa_ffi_collect_callbacks(cmod0b);
+            let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
+            let extra_roots = xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls));
+            let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
+            let rt_mod = head(rt_pr);
+            let rt_lbl_map = tail(rt_pr);
+            let bclo_refs3 = xa_air_m4b_merge_bclos(bclo_refs2, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c));
+            let rt_mod_data = xa_air_mod_data(rt_mod);
+            let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
+            let cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c);
+            let pswap = xa_obj_x64_android_pthread_swap(true, xa_air_mod_funcs(rt_mod));
+            let rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod0r, ra_tgt, td1, None);
+            let cmod1 = head(rr);
+            let rt_irs = tail(rr);
+            let opt_dm = xa_air_build_data_map_loop(opt_data, HashMap::new());
+            let cmod1p = xa_air_preintern_data_loop(opt_data, cmod1);
+            let or1 = xa_obj_x64_compile_fns_td(opt_fns, merged_lbls, opt_dm, cmod1p, ra_tgt, td1, None);
+            let cmod2 = head(or1);
+            let opt_irs = tail(or1);
+            let ipr = xa_obj_x64_init_program_ir_opts(cmod2, top_fn, true);
+            let modf = head(ipr);
+            let init_ir = tail(ipr);
+            let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf));
+            let t0 = xa_air_m4b_tramp_clo_ir_opts(None, true);
+            let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, true, (if al_truthy(lib_p) { lib_p } else { has_ffi }));
+            let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, true, true);
+            let tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap));
+            let exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs);
+            let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map);
+            let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
+            let cb_enter_ir = (if al_truthy(sa_p) { xa_obj_x64_standalone_cb_enter_ir(true) } else { None });
+            let main_ir0 = if al_truthy(lib_p) {
+                None
+            } else {
+                xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes)
+            };
+            let entry_ir = (if al_truthy(lib_p) { xa_acr_lib_shutdown_gate_x64(xa_be_x64_emit_lib_lifecycle_wrappers_td(pfx, td1), None) } else { (if al_truthy(sa_p) { xa_obj_x64_sa_anchor_main(main_ir0) } else { main_ir0 }) });
+            let code_all = xa_obj_flatten_irs_rev(
+                vec![
+                    entry_ir,
+                    cb_enter_ir,
+                    exp_ir,
+                    cb_ir,
+                    tramp_ir,
+                    asm_norm,
+                    xa_obj_flatten_irs_rev(rt_irs, None),
+                    xa_obj_flatten_irs_rev(opt_irs, None),
+                    xa_obj_flatten_irs_rev(u_irs, None),
+                    init_ir
+                ],
+                None
+            );
+            let rt_split = xa_rt_bss_split(
+                xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal_for(td1)),
+                0,
+                49
+            );
+            let rt_bss_labels = tail(tail(rt_split));
+            let acr_data = cons(
+                vec![xa_op_id("align8")],
+                xa_acr_c_patch_max_frame(data_norm, (if (mf > 4096) { mf } else { 4096 }), None)
+            );
+            let udata0 = xa_build_user_data(modf);
+            let udata = (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
+            let ncode = xa_norm_insts(code_all);
+            let ndata = xa_norm_insts(xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata)));
+            let watch = xa_obj_str_set_loop(
+                (if al_truthy(lib_p) { xa_ffi_lifecycle_names(pfx) } else { vec!["main"] }),
+                xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new())
+            );
+            let _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, HashMap::new()));
+            let def_m = {
+                let __th_1 = map_put(HashMap::new(), "xa_bss_base", true);
+                let __th_2 = xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1);
+                let __th_3 = xa_obj_x64_collect_defs(ncode, __th_2);
+                xa_obj_x64_collect_defs(ndata, __th_3)
+            };
+            let _xcol = xa_obj_check_extern_collisions(exts, def_m);
+            let ext_syms = xa_obj_x64_collect_exts(ncode, def_m, HashMap::new(), None);
+            let acr_exts = xa_air_rt_pal_ext_names_loop(opt_rforms0, None);
+            let _xchk = xa_obj_check_exts(ext_syms, xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1)));
+            let exp_csyms = xa_obj_export_c_syms(exps, None);
+            let gdefs = if al_truthy(lib_p) {
+                xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms)
+            } else {
+                cons("main", exp_csyms)
+            };
+            xa_obj_elf_emit(
+                xa_emit_x64_obj_bundle_opts(
+                    ncode,
+                    ndata,
+                    head(tail(rt_split)),
+                    gdefs,
+                    ext_syms,
+                    vec![
+                        cons(sym("lib-p"), lib_p),
+                        cons(sym("lib-pfx"), pfx),
+                        cons(sym("rt-bss-labels"), rt_bss_labels),
+                        cons(sym("tc-r15"), true),
+                        cons(sym("win64"), None),
+                        cons(sym("target"), td1)
+                    ]
+                )
+            )
+        }
+    }
+}
+
+/// CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
+/// Bionic pthreads); --gc-size sets the executable's main nursery.
+// !caps: (!io !fs !try !jit)
+pub fn xa_acr_compile_x64_obj_cli() -> Val {
+    let av = xa_obj_cli_after_dd(sys_argv());
+    let defaults = map_put(map_put(HashMap::new(), "target", "x86-64-linux-android"), "lib-prefix", "");
+    let opts = xa_obj_cli_parse(av, defaults);
+    let tgt = opts.get("target");
+    let out_obj = opts.get("out-obj");
+    let file_path = opts.get("file");
+    let lib_p = (!opts.get("lib").is_none());
+    let lib_pfx = opts.get("lib-prefix");
+    let o2 = (!opts.get("o2").is_none());
+    let _chk1 = if (stringp(out_obj) && (out_obj.len() > 0)) {
+        true
+    } else {
+        panic!("{}", "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")
+    };
+    let _chk2 = if (stringp(file_path) && (file_path.len() > 0)) {
+        true
+    } else {
+        panic!("{}", "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
+    };
+    let forms = xa_obj_read_forms_loop(vec![file_path], None);
+    let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt));
+    let bytes = xa_acr_compile_x64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx, nursery_bytes);
+    xa_obj_write_file(out_obj, bytes);
+    out_obj
+}
+
 /// Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_elf_packed(forms: Val) -> Val {
@@ -677,8 +961,67 @@ pub fn xa_acr_selftest_frame_guard() -> Val {
     }
 }
 
+/// True when normalized x86-64 IR contains a raw byte run starting with the GS segment prefix (0x65, the GS poll) or
+/// FSGSBASE, or a `syscall` right after `mov eax, n` for n in nums.
+// local
+fn xa_acr_x64_ir_bad_android_p(ir: Val, nums: Val, prev: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if al_truthy({
+        let ins = head(ir);
+        (
+            (head(ins) == xa_op_id("ascii")) &&
+            (
+                stringp(nth(1, ins)) &&
+                (
+                    ((nth(1, ins)).len() > 0) &&
+                    (
+                        (al_at(nth(1, ins), 0) == 101) ||
+                        (
+                            ((nth(1, ins)).len() > 3) &&
+                            (
+                                (al_at(nth(1, ins), 0) == 243) &&
+                                ((al_at(nth(1, ins), 2) == 15) && (al_at(nth(1, ins), 3) == 174))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }) {
+        true
+    } else if ((head(head(ir)) == xa_op_id("syscall")) &&
+        pairp(prev) &&
+        (head(prev) == xa_op_id("mov-ri")) &&
+        (nth(1, prev) == 0) &&
+        (!(member(nth(2, prev), nums)).is_none())) {
+        true
+    } else {
+        xa_acr_x64_ir_bad_android_p(tail(ir), nums, head(ir))
+    }
+}
+
+/// Self-test the x86-64 Android (tc-r15) ACR manifest: it validates, its handwritten IR has zero %gs / FSGSBASE bytes
+/// and zero arch_prctl / clone / clone3 / io_uring / epoll_pwait2 syscalls, and the Linux manifest keeps the GS poll.
+// !caps: (!jit !io !try)
+pub fn xa_acr_selftest_x64_android() -> Val {
+    let man = xa_acr_c_full_manifest_r15(true);
+    let vr = xa_acr_validate_manifest(man);
+    let asm_r15 = xa_norm_insts(xa_acr_man_extra_asm_ir(man));
+    let asm_lnx = xa_norm_insts(xa_acr_man_extra_asm_ir(xa_acr_c_full_manifest()));
+    if (!al_truthy(xa_acr_ok_p(vr))) {
+        panic!("{}", concat("acr-x64-android-selftest: manifest failed: ", tail(vr)));
+    } else if al_truthy(xa_acr_x64_ir_bad_android_p(asm_r15, vec![158, 56, 435, 425, 426, 427, 441], None)) {
+        panic!("{}", "acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall");
+    } else if (!(al_truthy(xa_acr_x64_ir_bad_android_p(asm_lnx, vec![158], None)))) {
+        panic!("{}", "acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)");
+    } else {
+        "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"
+    }
+}
+
 /// Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-/// par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
+/// par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_all() -> Val {
     let r1 = xa_acr_selftest_manifest();
@@ -699,6 +1042,8 @@ pub fn xa_acr_selftest_all() -> Val {
     let _8 = xa_acr_c_show_selftest(r8);
     let r9 = xa_acr_selftest_rt_qos();
     let _9 = xa_acr_c_show_selftest(r9);
-    "acr-selftest-all ok (9/9)"
+    let r10 = xa_acr_selftest_x64_android();
+    let _10 = xa_acr_c_show_selftest(r10);
+    "acr-selftest-all ok (10/10)"
 }
 

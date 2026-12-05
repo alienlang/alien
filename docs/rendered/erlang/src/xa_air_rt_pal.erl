@@ -1600,7 +1600,34 @@ xa_air_rt_pal_sync_net_routines() ->
                         ]
                     ]
                 ],
-                [android, [ret, -38]],
+                [
+                    android,
+                    [
+                        'let*',
+                        [
+                            [hout_i, i64, ['ptr->i64', [alloca, 16]]],
+                            [
+                                lib_p,
+                                i64,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['!=', counted, 0],
+                                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [rc, i64, 0]
+                        ],
+                        [store, i64, ['i64->ptr', hout_i], 0, 0],
+                        ['set!', rc, [call, "rt_pal_thread_spawn_tc_opts", entry, arg, tc, hout_i, lib_p, lib_p]],
+                        ['if', ['<', rc, 0], [ret, rc]],
+                        [ret, [load, i64, ['i64->ptr', hout_i], 0]]
+                    ]
+                ],
                 [portable, [tailcall, "rt_clone_thread", entry, arg, ['+', sbase, ['-', ssz, 16]], tc]]
             ]
         ],
@@ -1617,6 +1644,15 @@ xa_air_rt_pal_sync_net_routines() ->
                 [linux, [ret, ['call-ext-raw', "pthread_self", 0]]],
                 [
                     apple,
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
+                        [ret, ['or', ['call-ext-raw', "pthread_self", 0], [shl, 1, 63]]]
+                    ],
+                    [ret, 0]
+                ],
+                [
+                    android,
                     [
                         'if',
                         ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
@@ -1660,7 +1696,16 @@ xa_air_rt_pal_sync_net_routines() ->
                 impl,
                 [static, [ret]],
                 [linux, ['if', ['!=', h, 0], ['call-ext-raw-void', "pthread_join", 0, h, 0]], [ret]],
-                [android, ['if', ['!=', h, 0], ['call-ext-raw-void', "pthread_join", 0, h, 0]], [ret]],
+                [
+                    android,
+                    [
+                        'if',
+                        ['<', h, 0],
+                        [progn, ['call-ext-raw-void', "pthread_join", 0, ['and', h, 9223372036854775807], 0], [ret]]
+                    ],
+                    ['if', ['!=', h, 0], ['call-ext-raw-void', "pthread_join", 0, h, 0]],
+                    [ret]
+                ],
                 [
                     apple,
                     ['if', ['<', h, 0], ['call-ext-raw-void', "pthread_join", 0, ['and', h, 9223372036854775807], 0]],
@@ -1945,7 +1990,7 @@ xa_air_rt_pal_sync_net_routines() ->
                             ],
                             [
                                 'if',
-                                ['!=', entry_fn, ['sym-addr', "rt_pool_worker_entry"]],
+                                ['and', ['==', joinable, 0], ['!=', entry_fn, ['sym-addr', "rt_pool_worker_entry"]]],
                                 ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 1]
                             ],
                             [
@@ -1967,6 +2012,7 @@ xa_air_rt_pal_sync_net_routines() ->
                                         [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc2]]]
                                     ]
                                 ],
+                                ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, 1]],
                                 [
                                     'let',
                                     [
@@ -1996,7 +2042,12 @@ xa_air_rt_pal_sync_net_routines() ->
                                     [
                                         'if',
                                         ['!=', rc3, 0],
-                                        [progn, ['call-ext-raw-void', "free", 0, pkt], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]]
+                                        [
+                                            progn,
+                                            ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
+                                            ['call-ext-raw-void', "free", 0, pkt],
+                                            [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]
+                                        ]
                                     ],
                                     [ret, 0]
                                 ]
@@ -6546,6 +6597,15 @@ xa_air_rt_pal_lib_routines() ->
                     ],
                     [ret]
                 ],
+                [
+                    android,
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
+                        ['call-void', "rt_fatal_str", [data, "rt_d_lib_stopping_msg"]]
+                    ],
+                    [ret]
+                ],
                 [portable, [ret]]
             ]
         ],
@@ -6561,6 +6621,36 @@ xa_air_rt_pal_lib_routines() ->
                 [static, [ret]],
                 [
                     linux,
+                    [
+                        'let',
+                        [
+                            [alp, i64, ['sym-addr', "rt_actor_lock"]],
+                            [bkts, i64, ['sym-addr', "rt_actor_buckets"]],
+                            [b, i64, 0]
+                        ],
+                        [while, ['!=', [xchg, i64, ['i64->ptr', alp], 0, 1], 0], ['spin-hint']],
+                        [
+                            while,
+                            ['<', b, 1024],
+                            [
+                                'let',
+                                [[cur, i64, ['load-acq', i64, ['i64->ptr', ['+', bkts, [shl, b, 3]]], 0]]],
+                                [
+                                    while,
+                                    ['!=', cur, 0],
+                                    [xadd, i64, ['i64->ptr', cur], 32, 2],
+                                    ['sys-void', futex, ['+', cur, 32], 129, 2147483647, 0, 0, 0],
+                                    ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 8]]
+                                ]
+                            ],
+                            ['set!', b, ['+', b, 1]]
+                        ],
+                        ['store-rel', i64, ['i64->ptr', alp], 0, 0]
+                    ],
+                    [ret]
+                ],
+                [
+                    android,
                     [
                         'let',
                         [
@@ -6634,6 +6724,41 @@ xa_air_rt_pal_lib_routines() ->
                 [static, [ret]],
                 [
                     linux,
+                    [
+                        'let',
+                        [[slots, i64, ['sym-addr', "rt_hs_slots"]], [e_bit, i64, [shl, 1, 40]], [i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, 32],
+                            [
+                                'let*',
+                                [[sp, i64, ['+', slots, [shl, i, 3]]], [cur, i64, ['load-acq', i64, ['i64->ptr', sp], 0]]],
+                                [
+                                    'if',
+                                    ['and', ['!=', cur, 0], ['u<', cur, e_bit]],
+                                    [
+                                        'let-mv',
+                                        [[old, i64], [ok, b1]],
+                                        [cas, i64, ['i64->ptr', sp], 0, cur, ['or', cur, e_bit]],
+                                        [
+                                            'if',
+                                            ok,
+                                            [
+                                                progn,
+                                                ['sys-void', shutdown, ['-', cur, 1], 2],
+                                                ['store-rel', i64, ['i64->ptr', sp], 0, ['or', cur, [shl, 1, 41]]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ],
+                    [ret]
+                ],
+                [
+                    android,
                     [
                         'let',
                         [[slots, i64, ['sym-addr', "rt_hs_slots"]], [e_bit, i64, [shl, 1, 40]], [i, i64, 0]],
@@ -6753,6 +6878,51 @@ xa_air_rt_pal_lib_routines() ->
                 ],
                 [
                     apple,
+                    [
+                        'let',
+                        [
+                            [lk, ptr, ['i64->ptr', ['sym-addr', "rt_dead_thr_lock"]]],
+                            [hd, ptr, ['i64->ptr', ['sym-addr', "rt_dead_thr_head"]]]
+                        ],
+                        [while, ['!=', [xchg, i64, lk, 0, 1], 0], ['spin-hint']],
+                        [
+                            'let',
+                            [[cur, i64, [load, i64, hd, 0]]],
+                            [store, i64, hd, 0, 0],
+                            ['store-rel', i64, lk, 0, 0],
+                            [
+                                while,
+                                ['!=', cur, 0],
+                                [
+                                    'let',
+                                    [
+                                        [nxt, i64, [load, i64, ['i64->ptr', cur], 32]],
+                                        [sb, i64, [load, i64, ['i64->ptr', cur], 0]],
+                                        [ssz, i64, [load, i64, ['i64->ptr', cur], 8]],
+                                        [tc, i64, [load, i64, ['i64->ptr', cur], 16]],
+                                        [h, i64, [load, i64, ['i64->ptr', cur], 24]]
+                                    ],
+                                    ['call-void', "rt_pal_thread_join", h],
+                                    [
+                                        'if',
+                                        ['and', ['>=', h, 0], ['!=', tc, 0]],
+                                        [
+                                            while,
+                                            ['==', ['load-acq', i64, ['i64->ptr', ['+', tc, 192]], 0], 0],
+                                            ['call-void', "rt_pal_sched_yield_raw"]
+                                        ]
+                                    ],
+                                    ['if', ['!=', tc, 0], ['call-void', "rt_lib_tc_free", tc]],
+                                    ['if', ['and', ['!=', sb, 0], ['>', ssz, 0]], ['call-void', "rt_pal_munmap_raw", sb, ssz]],
+                                    ['set!', cur, nxt]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [ret]
+                ],
+                [
+                    android,
                     [
                         'let',
                         [
@@ -7161,6 +7331,49 @@ xa_air_rt_pal_lib_routines() ->
                 [
                     android,
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 1],
+                    ['call-void', "rt_lib_wake_actors"],
+                    [
+                        'let',
+                        [[lfd, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]]],
+                        ['if', ['>=', lfd, 0], ['sys-void', shutdown, lfd, 2]]
+                    ],
+                    ['call-void', "rt_lib_evict_handshakes"],
+                    [
+                        'let',
+                        [[waited, i64, 0], [ts, i64, ['ptr->i64', [alloca, 16]]]],
+                        [store, i64, ['i64->ptr', ts], 0, 0],
+                        [store, i64, ['i64->ptr', ts], 8, 1000000],
+                        [
+                            while,
+                            ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0], 0],
+                            [
+                                'if',
+                                ['>=', waited, 5000],
+                                [progn, ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0], [ret, -1]]
+                            ],
+                            [
+                                'if',
+                                ['==', ['and', waited, 63], 0],
+                                [progn, ['call-void', "rt_lib_wake_actors"], ['call-void', "rt_lib_evict_handshakes"]]
+                            ],
+                            ['sys-void', nanosleep, ts, 0],
+                            ['set!', waited, ['+', waited, 1]]
+                        ]
+                    ],
+                    ['call-void', "rt_lib_reap_all"],
+                    [
+                        'let',
+                        [[lfd2, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]]],
+                        [
+                            'if',
+                            ['>=', lfd2, 0],
+                            [
+                                progn,
+                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, -1],
+                                ['sys-void', close, lfd2]
+                            ]
+                        ]
+                    ],
                     ['call-void', "rt_lib_stop_pool"],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
                     [ret, 0]
