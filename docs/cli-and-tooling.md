@@ -528,7 +528,7 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 
 Alien keeps repositories 100% pure S-expression AST while projecting code on demand into familiar languages for human review, or into canonical 1-token Alien.
 
-The renderer is built from the [`tools/render/`](../tools/render/) source shards, concatenated in order with the [`tools/xa_render.aln`](../tools/xa_render.aln) CLI driver (last, so every macro is defined before use) into the gitignored `build/xa_render_all.aln` that `make build/alien-render` compiles: `xa_render_core.aln` (macros, I/O, parser, identifier mangling, type hints), `xa_render_py_js_ts_rust_expr.aln` and `xa_render_py_js_ts_rust_forms.aln` (the four targets that share one renderer), `xa_render_compact.aln`, `xa_render_go.aln`, `xa_render_erl.aln`, `xa_render_cpp.aln`, and `xa_render_selftest.aln` (`--self-test`).
+`make build/alien-render` compiles the gitignored `build/xa_render_all.aln`. The Makefile's `RENDER_MODULES` lists the [`tools/render/`](../tools/render/) shards in order: shared core, Python/JS/TS/Rust, Compact, Go, Erlang, C++, and self-tests. The [`tools/xa_render.aln`](../tools/xa_render.aln) CLI driver comes last so macros are defined before use.
 
 ```bash
 # Render via the alien CLI
@@ -561,7 +561,7 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) prese
 
 - **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L487), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L492), [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L499))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
 
-- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L352) / [`alTruthy`](../tools/render/xa_render_go.aln#L2993))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L352) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1129))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
 - **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L512), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L521))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L437))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
