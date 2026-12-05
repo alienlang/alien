@@ -12,7 +12,7 @@
           t-relu t-silu t-gelu t-sin t-cos t-cast
           t-add t-sub t-mul t-div t-pow t-max t-min
           t-eq t-ne t-lt t-le t-gt t-ge t-where
-          t-matmul t-bmm t-linear
+          t-matmul t-bmm t-linear t-proj
           t-sum t-mean t-reduce-max
           t-embedding t-scatter-add t-concat t-tril-mask
           t-embedding-bag t-embedding-bag-bwd
@@ -355,6 +355,49 @@
             out))
         out)))
 
+  ;; Returns the input list of an op node with the given opcode, or nil for any other node.
+  (def- op-inputs-of ((y ten/Tensor) (op sym)) -> any
+    (let ((n (ten/tensor-node y)))
+      (if (and (pairp n) (eq (car n) 'op) (eq (cadr n) op)) (at n 2) nil)))
+
+  ;; True iff mm is the plain (x @ w) matmul node, or with trans-w (x @ transpose(w)), that
+  ;; t-matmul / t-linear build; a LoRA low-rank rewrite is not a matmul node and fails.
+  (def- plain-proj-matmul-p ((mm ten/Tensor) (x ten/Tensor) (w ten/Tensor) (trans-w bool)) -> bool
+    (let ((ins (op-inputs-of mm 'matmul)))
+      (and (pairp ins) (eq (car ins) x) (pairp (cdr ins)) (null (cddr ins))
+           (if trans-w
+             (let ((tins (op-inputs-of (cadr ins) 'transpose)))
+               (and (pairp tins) (eq (car tins) w)))
+             (eq (cadr ins) w)))))
+
+  ;; Projection with optional bias and residual: res + (x @ op(w) + bias), where op(w) is w (a
+  ;; Conv1D [in, out] weight) or, with trans-w, w^T (a Linear [out, in] weight). The primitive
+  ;; graph is exactly (t-add res (t-add (t-matmul x w) bias)), or t-linear for trans-w. f32
+  ;; rank-2 weights with a bias or residual also get a GEMM_EPI eager CPU plan, whose epilogue
+  ;; rounds exactly like that GEMM -> add bias -> add residual chain.
+  (def t-proj ((x ten/Tensor) (w ten/Tensor) (bias any) (res any) (trans-w bool)) -> ten/Tensor
+    (let* ((y (if trans-w (t-linear x w bias) (t-matmul x w)))
+           (yb (if (or trans-w (null bias)) y (t-add y bias)))
+           (out (if (null res) yb (t-add res yb)))
+           (ws (ten/tensor-shape w))
+           (rank2 (fx= (length ws) 2))
+           (k (if rank2 (if trans-w (cadr ws) (car ws)) 0))
+           (n (if rank2 (if trans-w (car ws) (cadr ws)) 0))
+           (m (if (fx> k 0) (fx/ (ten/tensor-numel x) k) 0))
+           (mm (if (null bias) yb (car (op-inputs-of yb 'add)))))
+      (if (and (or (not (null res)) (not (null bias)))
+               (not (and trans-w (null res)))
+               (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
+               (fx>= (ten/tensor-rank x) 2) (fx> k 0) (fx> n 0) (fx> m 0)
+               (not (null mm)) (plain-proj-matmul-p mm x w trans-w)
+               (or (null bias)
+                   (and (eq (ten/tensor-dtype bias) 'f32) (list-i64-eq (ten/tensor-shape bias) (list n))))
+               (or (null res)
+                   (and (eq (ten/tensor-dtype res) 'f32)
+                        (list-i64-eq (ten/tensor-shape res) (ten/tensor-shape yb)))))
+        (with-cpu-fusion out 'gemm-epi (list x w bias res) (list m n k nil trans-w))
+        out)))
+
   ;; ---------------------------------------------------------------------------
   ;; Reductions
   ;; ---------------------------------------------------------------------------
@@ -422,6 +465,10 @@
          (error "t-scatter-add: rows must be non-negative"))
         ((not (int-index-dtype-p (ten/tensor-dtype idx)))
          (error "t-scatter-add: idx must have integer dtype ('i32 or 'i64)"))
+        ;; The runtime SCATTER_ADD (CPU and CUDA atomics) only accumulates floats; an integer src would
+        ;; evaluate purely but fail on the daemon.
+        ((not (float-dtype-p (ten/tensor-dtype src)))
+         (error "t-scatter-add: src must have a floating-point dtype"))
         ((fx< src-rank idx-rank)
          (error "t-scatter-add: src rank must be >= idx rank"))
         ((not (list-i64-eq (take-i64 src-sh idx-rank) idx-sh))
@@ -1045,8 +1092,16 @@
          (error "t-jagged-to-padded: offsets must be 1D i32/i64 of length B+1 >= 2"))
         ((fx< max-len 0)
          (error "t-jagged-to-padded: max-len must be non-negative"))
+        ((fx< (nth-i64 vsh 1) 1)
+         (error "t-jagged-to-padded: values row width D must be positive"))
         ((and (or (eq dt 'i32) (eq dt 'i64)) (not (num/f64-finite-p pad-val)))
          (error "t-jagged-to-padded: pad-val must be finite for integer dtypes"))
+        ;; The pad truncates toward zero; it must land in the dtype's range or the pure path would hold an
+        ;; out-of-range element (i32) or raise in f64->int (i64) while the daemon rejects the scalar.
+        ((and (eq dt 'i32) (not (and (f64> pad-val -2147483649.0) (f64< pad-val 2147483648.0))))
+         (error "t-jagged-to-padded: pad-val is outside the i32 range"))
+        ((and (eq dt 'i64) (not (and (num/f64-ge pad-val -9223372036854775808.0) (f64< pad-val 9223372036854775808.0))))
+         (error "t-jagged-to-padded: pad-val is outside the i64 range"))
         (t
          (let ((b (fx- (car osh) 1))
                (d (nth-i64 vsh 1)))
@@ -1069,6 +1124,8 @@
          (error "t-padded-to-jagged: offsets must be 1D i32/i64 of length B+1"))
         ((fx< total-len 0)
          (error "t-padded-to-jagged: total-len must be non-negative"))
+        ((fx< (nth-i64 dsh 2) 1)
+         (error "t-padded-to-jagged: dense row width D must be positive"))
         (t
          (let ((d (nth-i64 dsh 2)))
            (ten/make-op-tensor 'padded-to-jagged dt (list total-len d)

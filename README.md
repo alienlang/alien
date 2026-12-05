@@ -534,7 +534,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
   ...)
 ```
 
-**Certifying Triton-Like Tile GPU Kernel -> Direct PTX 7.x** ([`tile-fused-rmsnorm-silu`](lib/exp/ml/triton.aln#L2636) in [`lib/exp/ml/triton.aln`](lib/exp/ml/triton.aln), `--caps none`, zero LLVM / `nvcc`; see [Track 2: GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers), [Certifying Tile GPU DSL](docs/ML-GUIDE.md#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile), and the explicit warp-shuffle + SMEM barrier kernel [`swish-gate-row-kernel`](examples/ml/guide/guide_03_custom_kernel.aln#L17) in [`guide_03_custom_kernel.aln`](examples/ml/guide/guide_03_custom_kernel.aln)):
+**Certifying Triton-Like Tile GPU Kernel -> Direct PTX 7.x** ([`tile-fused-rmsnorm-silu`](lib/exp/ml/triton.aln#L2534) in [`lib/exp/ml/triton.aln`](lib/exp/ml/triton.aln), `--caps none`, zero LLVM / `nvcc`; see [Track 2: GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers), [Certifying Tile GPU DSL](docs/ML-GUIDE.md#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile), and the explicit warp-shuffle + SMEM barrier kernel [`swish-gate-row-kernel`](examples/ml/guide/guide_03_custom_kernel.aln#L17) in [`guide_03_custom_kernel.aln`](examples/ml/guide/guide_03_custom_kernel.aln)):
 
 ```lisp
 ;; Fused row RMSNorm + SiLU gate lowered through 5 pure passes (SMEM bank-conflict padding,

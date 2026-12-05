@@ -777,6 +777,9 @@ CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUst
     return mock_memset_async(dstDevice, ui, 4u, N, stream);
 }
 
+/* Test hooks: -DALIEN_ML_MOCK_OMIT_DTOD / -DALIEN_ML_MOCK_OMIT_DTOD_ASYNC drop these optional
+ * driver exports so tests can cover the daemon's fallbacks for drivers that lack them. */
+#ifndef ALIEN_ML_MOCK_OMIT_DTOD
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount) {
     mock_log_call("cuMemcpyDtoD_v2");
     if (mock_legacy_conflict()) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_IMPLICIT);
@@ -789,7 +792,9 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
     memmove((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
     return CUDA_SUCCESS;
 }
+#endif
 
+#ifndef ALIEN_ML_MOCK_OMIT_DTOD_ASYNC
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
     mock_log_call("cuMemcpyDtoDAsync_v2");
     if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC")) {
@@ -808,6 +813,7 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size
     memmove((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
     return CUDA_SUCCESS;
 }
+#endif
 
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount, CUstream hStream) {
     mock_log_call("cuMemcpyHtoDAsync_v2");
@@ -1050,9 +1056,13 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
 
 CUresult cuStreamSynchronize(CUstream hStream) {
     mock_log_call("cuStreamSynchronize");
-    if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC")) {
+    if ((hStream && hStream != g_stream) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC")) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    /* NULL is the legacy default stream. Mock work completes synchronously, so draining it only
+     * needs the capture rule: legacy-stream work is invalid while a blocking stream captures. */
+    if (!hStream) return mock_legacy_conflict() ? mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_IMPLICIT)
+                                               : CUDA_SUCCESS;
     /* The driver forbids synchronizing a stream in capture mode, and it invalidates the capture. */
     if (mock_capturing(hStream)) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
     /* ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER=N lets the first N synchronizations
