@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 262 fns, 23 structs | 46 effectful]
+// [Alien pure view (ts) | 270 fns, 24 structs | 46 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1226,6 +1226,14 @@ export namespace acr_quic {
   }
 
   /**
+   * Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+   * tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+   */
+  export type ChunkTree = { tag: "CkTip" } | { tag: "CkNode"; l: ChunkTree; k: bigint; v: string; r: ChunkTree; h: bigint; n: bigint };
+  export function CkTip(): ChunkTree { return { tag: "CkTip" }; }
+  export function CkNode(l: ChunkTree, k: bigint, v: string, r: ChunkTree, h: bigint, n: bigint): ChunkTree { return { tag: "CkNode", l, k, v, r, h, n }; }
+
+  /**
    * One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
    * stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
    */
@@ -1239,7 +1247,7 @@ export namespace acr_quic {
     readonly sent: ReadonlyMap<bigint, QSent>;
     readonly pending: readonly QFrame[];
     readonly cryptoTx: bigint;
-    readonly cryptoRx: ReadonlyMap<bigint, string>;
+    readonly cryptoRx: ChunkTree;
     readonly cryptoRxOff: bigint;
     readonly cryptoBuf: string;
     readonly tx: QKeys;
@@ -1258,7 +1266,7 @@ export namespace acr_quic {
     readonly txFinSent: boolean;
     readonly txMax: bigint;
     readonly txReset: boolean;
-    readonly rxChunks: ReadonlyMap<bigint, string>;
+    readonly rxChunks: ChunkTree;
     readonly rxOff: bigint;
     readonly rxReady: readonly string[];
     readonly rxReadyLen: bigint;
@@ -1390,7 +1398,7 @@ export namespace acr_quic {
   /** Fresh packet number space with the given keys. */
   // local
   function newSpace(tx: QKeys, rx: QKeys): QSpace {
-    return makeQspace(0n, -1n, null, 0n, null, -1n, new Map(), null, 0n, new Map(), 0n, "", tx, rx);
+    return makeQspace(0n, -1n, null, 0n, null, -1n, new Map(), null, 0n, CkTip(), 0n, "", tx, rx);
   }
 
   /** Fresh stream with the given send and receive limits. */
@@ -1404,7 +1412,7 @@ export namespace acr_quic {
       null,
       txMax,
       null,
-      new Map(),
+      CkTip(),
       0n,
       null,
       0n,
@@ -1735,7 +1743,7 @@ export namespace acr_quic {
    * newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
    */
   export interface RxIns {
-    readonly chunks: ReadonlyMap<bigint, string>;
+    readonly chunks: ChunkTree;
     readonly off: bigint;
     readonly data: readonly string[];
     readonly ok: boolean;
@@ -1759,80 +1767,274 @@ export namespace acr_quic {
     return 256n;
   }
 
-  /** Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it. */
+  /** Height of a chunk tree (0 when empty). */
   // local
-  function cutPiece(a: bigint, d: string, k: bigint, e: bigint, acc: readonly [bigint, string][]): readonly [bigint, string][] {
-    const b = al_wrap((a + al_len(d)));
-    if (((b <= k) || (a >= e))) {
-      return cons(cons(a, d), acc);
+  function ckHeight(ck: ChunkTree): bigint {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const h = __xar_m.h;
+      return h;
+    }
+    return 0n;
+  }
+
+  /** Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1). */
+  // local
+  function ckCount(ck: ChunkTree): bigint {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const n = __xar_m.n;
+      return n;
+    }
+    return 0n;
+  }
+
+  /** Node over two subtrees with its cached height and chunk count. */
+  // local
+  function ckNode(l: ChunkTree, k: bigint, v: string, r: ChunkTree): ChunkTree {
+    return CkNode(
+      l,
+      k,
+      v,
+      r,
+      al_wrap((1n + imax(ckHeight(l), ckHeight(r)))),
+      al_wrap((1n + al_wrap((ckCount(l) + ckCount(r)))))
+    );
+  }
+
+  /** Node over subtrees whose heights differ by at most 2, rotated back into AVL balance. */
+  // local
+  function ckBalance(l: ChunkTree, k: bigint, v: string, r: ChunkTree): ChunkTree {
+    const hl = ckHeight(l);
+    const hr = ckHeight(r);
+    if ((hl > al_wrap((hr + 1n)))) {
+      const __xar_m = l;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+        const ll = __xar_m.l;
+        const lk = __xar_m.k;
+        const lv = __xar_m.v;
+        const lr = __xar_m.r;
+        if ((ckHeight(ll) >= ckHeight(lr))) {
+          return ckNode(ll, lk, lv, ckNode(lr, k, v, r));
+        } else {
+          const __xar_m_2 = lr;
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "CkNode")) {
+            const ml = __xar_m_2.l;
+            const mk = __xar_m_2.k;
+            const mv = __xar_m_2.v;
+            const mr = __xar_m_2.r;
+            return ckNode(ckNode(ll, lk, lv, ml), mk, mv, ckNode(mr, k, v, r));
+          }
+          return ckNode(l, k, v, r);
+        }
+      }
+      return ckNode(l, k, v, r);
+    } else if ((hr > al_wrap((hl + 1n)))) {
+      const __xar_m = r;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+        const rl = __xar_m.l;
+        const rk = __xar_m.k;
+        const rv = __xar_m.v;
+        const rr = __xar_m.r;
+        if ((ckHeight(rr) >= ckHeight(rl))) {
+          return ckNode(ckNode(l, k, v, rl), rk, rv, rr);
+        } else {
+          const __xar_m_2 = rl;
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "CkNode")) {
+            const ml = __xar_m_2.l;
+            const mk = __xar_m_2.k;
+            const mv = __xar_m_2.v;
+            const mr = __xar_m_2.r;
+            return ckNode(ckNode(l, k, v, ml), mk, mv, ckNode(mr, rk, rv, rr));
+          }
+          return ckNode(l, k, v, r);
+        }
+      }
+      return ckNode(l, k, v, r);
     } else {
-      const acc1 = ((a < k) ? cons(cons(a, al_sub(d, 0n, al_wrap((k - a)))), acc) : acc);
-      if ((b > e)) {
-        return cons(cons(e, al_sub(d, al_wrap((e - a)), al_len(d))), acc1);
+      return ckNode(l, k, v, r);
+    }
+  }
+
+  /** Insert the chunk v starting at k (replacing a chunk with an equal start). */
+  // local
+  function ckPut(ck: ChunkTree, k: bigint, v: string): ChunkTree {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const l = __xar_m.l;
+      const k0 = __xar_m.k;
+      const v0 = __xar_m.v;
+      const r = __xar_m.r;
+      if ((k < k0)) {
+        return ckBalance(ckPut(l, k, v), k0, v0, r);
+      } else if ((k > k0)) {
+        return ckBalance(l, k0, v0, ckPut(r, k, v));
       } else {
-        return acc1;
+        return ckNode(l, k, v, r);
       }
     }
+    return ckNode(CkTip(), k, v, CkTip());
   }
 
-  /** Cut every pending piece by the buffered range [k, e). */
+  /** Lowest chunk as (start . data), or nil when the tree is empty. */
   // local
-  function cutAll(ps: readonly [bigint, string][], k: bigint, e: bigint, acc: readonly [bigint, string][]): readonly [bigint, string][] {
-    if ((ps === null)) {
-      return acc;
-    } else {
-      return cutAll(tail(ps), k, e, cutPiece(head(head(ps)), tail(head(ps)), k, e, acc));
+  function ckMin(ck: ChunkTree): [bigint, string] | null {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const l = __xar_m.l;
+      const k = __xar_m.k;
+      const v = __xar_m.v;
+      if ((ckCount(l) === 0n)) {
+        return cons(k, v);
+      } else {
+        return ckMin(l);
+      }
     }
+    return null;
   }
 
-  /** Remove every already-buffered byte from the pieces so stored chunks never overlap. */
+  /** Tree without its lowest chunk. */
   // local
-  function trimPieces(ks: readonly bigint[], chunks: ReadonlyMap<bigint, string>, ps: readonly [bigint, string][]): readonly [bigint, string][] {
-    if (((ks === null) || (ps === null))) {
-      return ps;
-    } else {
-      return trimPieces(tail(ks), chunks, cutAll(ps, head(ks), al_wrap((head(ks) + al_len(chunks.get(head(ks))))), null));
+  function ckDropMin(ck: ChunkTree): ChunkTree {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const l = __xar_m.l;
+      const k = __xar_m.k;
+      const v = __xar_m.v;
+      const r = __xar_m.r;
+      if ((ckCount(l) === 0n)) {
+        return r;
+      } else {
+        return ckBalance(ckDropMin(l), k, v, r);
+      }
     }
+    return ck;
   }
 
-  /** Store disjoint pieces in the chunk map. */
+  /** Chunk with the greatest start at or below x as (start . data), else best. */
   // local
-  function putPieces(chunks: ReadonlyMap<bigint, string>, ps: readonly [bigint, string][]): ReadonlyMap<bigint, string> {
-    if ((ps === null)) {
-      return chunks;
+  function ckFloor(ck: ChunkTree, x: bigint, best: [bigint, string] | null): [bigint, string] | null {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const l = __xar_m.l;
+      const k = __xar_m.k;
+      const v = __xar_m.v;
+      const r = __xar_m.r;
+      if ((k === x)) {
+        return cons(k, v);
+      } else if ((k < x)) {
+        return ckFloor(r, x, cons(k, v));
+      } else {
+        return ckFloor(l, x, best);
+      }
+    }
+    return best;
+  }
+
+  /** Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc. */
+  // local
+  function ckRange(ck: ChunkTree, lo: bigint, hi: bigint, acc: readonly [bigint, string][]): readonly [bigint, string][] {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const l = __xar_m.l;
+      const k = __xar_m.k;
+      const v = __xar_m.v;
+      const r = __xar_m.r;
+      const acc1 = ((al_wrap((k + 1n)) < hi) ? ckRange(r, lo, hi, acc) : acc);
+      const acc2 = (((k >= lo) && (k < hi)) ? cons(cons(k, v), acc1) : acc1);
+      if ((k > lo)) {
+        return ckRange(l, lo, hi, acc2);
+      } else {
+        return acc2;
+      }
+    }
+    return acc;
+  }
+
+  /** Total bytes buffered in a chunk tree. */
+  // local
+  function ckBytes(ck: ChunkTree): bigint {
+    const __xar_m = ck;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
+      const l = __xar_m.l;
+      const v = __xar_m.v;
+      const r = __xar_m.r;
+      return al_wrap((al_len(v) + al_wrap((ckBytes(l) + ckBytes(r)))));
+    }
+    return 0n;
+  }
+
+  /**
+   * Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+   * uncovered from a onward, prepended to acc.
+   */
+  // local
+  function gapPieces(d: string, off: bigint, end: bigint, a: bigint, cs: readonly [bigint, string][], acc: readonly [bigint, string][]): readonly [bigint, string][] {
+    if ((cs === null)) {
+      if ((a < end)) {
+        return cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((end - off)))), acc);
+      } else {
+        return acc;
+      }
     } else {
-      return putPieces(mapPut(chunks, head(head(ps)), tail(head(ps))), tail(ps));
+      const k = head(head(cs));
+      const acc1 = ((a < k) ? cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((k - off)))), acc) : acc);
+      return gapPieces(d, off, end, imax(a, al_wrap((k + al_len(tail(head(cs)))))), tail(cs), acc1);
     }
   }
 
   /**
-   * Drop buffered chunks that start below end (newly covered by contiguous data), returning
+   * Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+   * chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
+   */
+  // local
+  function uncoveredPieces(ck: ChunkTree, off: bigint, d: string): readonly [bigint, string][] {
+    const end = al_wrap((off + al_len(d)));
+    const p = ckFloor(ck, off, null);
+    const a = ((p === null) ? off : imax(off, al_wrap((head(p) + al_len(tail(p))))));
+    return gapPieces(d, off, end, a, ckRange(ck, al_wrap((off + 1n)), end, null), null);
+  }
+
+  /** Store disjoint pieces in the chunk tree. */
+  // local
+  function putPieces(ck: ChunkTree, ps: readonly [bigint, string][]): ChunkTree {
+    if ((ps === null)) {
+      return ck;
+    } else {
+      return putPieces(ckPut(ck, head(head(ps)), tail(head(ps))), tail(ps));
+    }
+  }
+
+  /**
+   * Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
    * (chunks . tail) where tail is the part of the one chunk that may straddle end.
    */
   // local
-  function absorb(ks: readonly bigint[], chunks: ReadonlyMap<bigint, string>, end: bigint, tail_2: string): [ReadonlyMap<bigint, string>, string] {
-    if ((ks === null)) {
-      return cons(chunks, tail_2);
+  function absorb(ck: ChunkTree, end: bigint, tail_2: string): [ChunkTree, string] {
+    const m = ckMin(ck);
+    if ((m === null)) {
+      return cons(ck, tail_2);
     } else {
-      const k = head(ks);
+      const k = head(m);
+      const x = tail(m);
       if ((k >= end)) {
-        return absorb(tail(ks), chunks, end, tail_2);
+        return cons(ck, tail_2);
       } else {
-        const x = chunks.get(k);
-        const e = al_wrap((k + al_len(x)));
-        return absorb(tail(ks), mapDel(chunks, k), end, ((e > end) ? al_sub(x, al_wrap((end - k)), al_len(x)) : tail_2));
+        return absorb(ckDropMin(ck), end, ((al_wrap((k + al_len(x))) > end) ? al_sub(x, al_wrap((end - k)), al_len(x)) : tail_2));
       }
     }
   }
 
-  /** Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint). */
+  /** Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo). */
   // local
-  function reasmDrain(chunks: ReadonlyMap<bigint, string>, rxo: bigint, acc: readonly string[]): RxIns {
-    if ((!chunks.has(rxo))) {
-      return makeRxins(chunks, rxo, reverse(acc), true);
+  function reasmDrain(ck: ChunkTree, rxo: bigint, acc: readonly string[]): RxIns {
+    const m = ckMin(ck);
+    if ((m === null)) {
+      return makeRxins(ck, rxo, reverse(acc), true);
+    } else if ((!(head(m) === rxo))) {
+      return makeRxins(ck, rxo, reverse(acc), true);
     } else {
-      const d = chunks.get(rxo);
-      return reasmDrain(mapDel(chunks, rxo), al_wrap((rxo + al_len(d))), cons(d, acc));
+      return reasmDrain(ckDropMin(ck), al_wrap((rxo + al_len(tail(m)))), cons(tail(m), acc));
     }
   }
 
@@ -1840,23 +2042,24 @@ export namespace acr_quic {
    * Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
    * trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
    * held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-   * buffered chunk or spends the chunk cap.
+   * buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+   * included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
    */
   // local
-  function reasmInsert(chunks: ReadonlyMap<bigint, string>, rxo: bigint, off: bigint, d: string, cap: bigint): RxIns {
+  function reasmInsert(chunks: ChunkTree, rxo: bigint, off: bigint, d: string, cap: bigint): RxIns {
     const end = al_wrap((off + al_len(d)));
     if (((al_len(d) === 0n) || (end <= rxo))) {
       return makeRxins(chunks, rxo, null, true);
     } else if ((off <= rxo)) {
       const head_2 = al_sub(d, al_wrap((rxo - off)), al_len(d));
-      const ab = ((al_len(chunks) === 0n) ? cons(chunks, "") : absorb(mapKeys(chunks), chunks, end, ""));
+      const ab = absorb(chunks, end, "");
       const first = ((al_len(tail(ab)) === 0n) ? [head_2] : [tail(ab), head_2]);
       return reasmDrain(head(ab), al_wrap((end + al_len(tail(ab)))), first);
     } else {
-      const ps = trimPieces(mapKeys(chunks), chunks, [cons(off, d)]);
+      const ps = uncoveredPieces(chunks, off, d);
       if ((ps === null)) {
         return makeRxins(chunks, rxo, null, true);
-      } else if ((al_wrap((al_len(chunks) + al_len(ps))) > cap)) {
+      } else if ((al_wrap((ckCount(chunks) + al_len(ps))) > cap)) {
         return makeRxins(chunks, rxo, null, null);
       } else {
         return makeRxins(putPieces(chunks, ps), rxo, null, true);
@@ -2925,7 +3128,7 @@ export namespace acr_quic {
             qstreamWithRxReady(qstreamWithRxFin(qstreamWithRxReset(st, code), final), null),
             0n
           ),
-          new Map()
+          CkTip()
         );
         const c1 = qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd));
         const c2 = consumeCredit(c1, st2, imax(0n, al_wrap((final - qstreamRxRead(st)))));
@@ -3350,16 +3553,6 @@ export namespace acr_quic {
     }
   }
 
-  /** Total bytes buffered in a reassembly chunk map. */
-  // local
-  function mapBytes(m: ReadonlyMap<bigint, string>, ks: readonly bigint[], acc: bigint): bigint {
-    if ((ks === null)) {
-      return acc;
-    } else {
-      return mapBytes(m, tail(ks), al_wrap((acc + al_len(m.get(head(ks))))));
-    }
-  }
-
   /** Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks. */
   // local
   function streamTotals(c: QConn, ks: readonly bigint[], b: bigint, n: bigint, off: bigint): readonly bigint[] {
@@ -3368,7 +3561,7 @@ export namespace acr_quic {
     } else {
       const st = qconnStreams(c).get(head(ks));
       const ch = qstreamRxChunks(st);
-      return streamTotals(c, tail(ks), al_wrap((b + mapBytes(ch, mapKeys(ch), 0n))), al_wrap((n + al_len(ch))), al_wrap((off + qstreamRxOff(st))));
+      return streamTotals(c, tail(ks), al_wrap((b + ckBytes(ch))), al_wrap((n + ckCount(ch))), al_wrap((off + qstreamRxOff(st))));
     }
   }
 
@@ -3390,8 +3583,8 @@ export namespace acr_quic {
       closeSpace(c),
       al_len(qconnStreams(c)),
       qflowRxData(qconnFlow(c)),
-      al_wrap((nth(0n, tot) + mapBytes(cr, mapKeys(cr), 0n))),
-      al_wrap((nth(1n, tot) + al_len(cr))),
+      al_wrap((nth(0n, tot) + ckBytes(cr))),
+      al_wrap((nth(1n, tot) + ckCount(cr))),
       al_wrap((nth(2n, tot) + qspaceCryptoRxOff(sp))),
       al_len(qconnNewStreams(c)),
       al_len(qspacePending(qconnSp2(c)))
