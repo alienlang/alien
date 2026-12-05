@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 923 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 926 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4609,14 +4609,14 @@ pub fn xa_air_l_emit_ffi_cold_join(rt_name: Val, vnames: Val, b_cold: Val, b_joi
     cons(head(resr), xa_air_l_open_blk(b_join, vec![vec![head(resr), "val", None]], None, tail(resr)))
 }
 
-/// Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L
-/// fast paths with zero hot-path safepoints, falling back to `call.rt rt_ffi_*` on edge cases.
+/// Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+/// using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 pub fn xa_air_l_emit_ffi_scalar(rt_name: Val, vnames: Val, st: Val) -> Val {
     let bc = xa_air_l_fresh_blk("ffcl_", st);
     let bj = xa_air_l_fresh_blk("ffjn_", tail(bc));
     let b_cold = head(bc);
     let b_join = head(bj);
-    let st0 = tail(bj);
+    let st0 = (if (rt_name == "rt_ffi_ptr_add") { tail(bj) } else { xa_air_l_emit_sb2_br(b_cold, tail(bj)) });
     let pv = nth(0, vnames);
     let offv = nth(1, vnames);
     if (rt_name == "rt_ffi_ptr_add") {
@@ -4879,7 +4879,7 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         let rty = nth(2, data);
         let in_tail = nth(3, data);
         let want_mv = nth(4, data);
-        let st0 = xa_air_l_st_add_cap(st, 512);
+        let st0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(st, 512));
         let mr = xa_air_l_ext_marshal_args(vnames, params, None, 0, st0);
         let raw_ops = nth(0, mr);
         let cstr_cnt = nth(1, mr);
@@ -10192,8 +10192,8 @@ pub fn xa_air_l_ext_marshal_one(v: Val, ty: Val, st: Val) -> Val {
     }
 }
 
-/// Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
-/// (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+/// Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
+/// trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
 pub fn xa_air_l_lower_ffi_cb(expr: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
     if (!al_truthy(xa_ffi_cb_canon_p(expr))) {
         xa_air_l_cont(vec![sym("err"), "air-lower: malformed internal ffi-callback form"], kstk, st)
@@ -10203,7 +10203,7 @@ pub fn xa_air_l_lower_ffi_cb(expr: Val, in_tail: Val, want_mv: Val, kstk: Val, s
         if (!stringp(lbl)) {
             xa_air_l_cont(vec![sym("err"), concat("air-lower: ffi-callback trampoline label not registered for ", nth(1, cb))], kstk, st)
         } else {
-            let st0 = xa_air_l_st_add_cap(st, 512);
+            let st0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(st, 512));
             let ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", vec![vec![sym("imm-sym"), lbl]], st0);
             let rv = xa_air_l_emit1("cbv", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_u64_to_val"], vec![sym("var"), head(ra)]], tail(ra));
             xa_air_l_return(vec![sym("ok"), head(rv)], in_tail, want_mv, kstk, tail(rv))
@@ -21279,5 +21279,36 @@ pub fn xa_air_lower_to_l_text(mod_name: Val, src: Val) -> Val {
             xa_air_ok(xa_air_print_mod(tail(lr)))
         }
     }
+}
+
+/// Test TC `sandbox` == 2, the Tier-1 mode in which AOT code runs for a host closure handed to `xa-jit-sandbox`;
+/// no sandbox holds `ffi`, so foreign code must not run there. Returns `(b1-var . st)`.
+pub fn xa_air_l_emit_sb2_test(st: Val) -> Val {
+    let sr = xa_air_l_emit1("sbm", "i64", "l.tc.load", vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]], st);
+    xa_air_l_emit1("sbc", "b1", "l.eq", vec![vec![sym("var"), head(sr)], vec![sym("imm-i"), 2]], tail(sr))
+}
+
+/// Emit the Tier-1 gate ahead of an `extern-c` call or an `ffi-callback` address: under a Tier-1 sandbox a cold block
+/// traps "Capability violation" (trap kind `cap`). The normal path is one TC load, a compare and a not-taken branch;
+/// returns the state positioned in the passing block.
+pub fn xa_air_l_emit_ffi_sb_gate(st: Val) -> Val {
+    let cr = xa_air_l_emit_sb2_test(st);
+    let bt = xa_air_l_fresh_blk("sbt_", tail(cr));
+    let bo = xa_air_l_fresh_blk("sbo_", tail(bt));
+    let __th_1 = tail(bo);
+    let __th_2 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cr), head(bt), head(bo)), __th_1);
+    let __th_3 = xa_air_l_open_blk(head(bt), None, vec!["cold"], __th_2);
+    let __th_4 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "cap"]], None, None), __th_3);
+    xa_air_l_open_blk(head(bo), None, None, __th_4)
+}
+
+/// Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
+/// raises "Capability violation"); returns the state positioned in a fresh fall-through block.
+pub fn xa_air_l_emit_sb2_br(b_tier1: Val, st: Val) -> Val {
+    let cr = xa_air_l_emit_sb2_test(st);
+    let bo = xa_air_l_fresh_blk("sbo_", tail(cr));
+    let __th_1 = tail(bo);
+    let __th_2 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cr), b_tier1, head(bo)), __th_1);
+    xa_air_l_open_blk(head(bo), None, None, __th_2)
 }
 

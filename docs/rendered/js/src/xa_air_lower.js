@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 923 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 926 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4639,15 +4639,15 @@ function xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, st) {
 }
 
 /**
- * Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L
- * fast paths with zero hot-path safepoints, falling back to `call.rt rt_ffi_*` on edge cases.
+ * Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+ * using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
  */
 function xaAirLEmitFfiScalar(rtName, vnames, st) {
   const bc = xaAirLFreshBlk("ffcl_", st);
   const bj = xaAirLFreshBlk("ffjn_", tail(bc));
   const bCold = head(bc);
   const bJoin = head(bj);
-  const st0 = tail(bj);
+  const st0 = (al_equal(rtName, "rt_ffi_ptr_add") ? tail(bj) : xaAirLEmitSb2Br(bCold, tail(bj)));
   const pv = nth(0n, vnames);
   const offv = nth(1n, vnames);
   if (al_equal(rtName, "rt_ffi_ptr_add")) {
@@ -4873,7 +4873,7 @@ function xaAirLFinishArgs(tag, data, vnames, env, kstk, st) {
     const rty = nth(2n, data);
     const inTail = nth(3n, data);
     const wantMv = nth(4n, data);
-    const st0 = xaAirLStAddCap(st, 512n);
+    const st0 = xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512n));
     const mr = xaAirLExtMarshalArgs(vnames, params, null, 0n, st0);
     const rawOps = nth(0n, mr);
     const cstrCnt = nth(1n, mr);
@@ -10095,8 +10095,8 @@ function xaAirLExtMarshalOne(v, ty, st) {
 }
 
 /**
- * Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
- * (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+ * Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
+ * trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
  */
 function xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st) {
   if ((!al_truthy(xaFfiCbCanonP(expr)))) {
@@ -10107,7 +10107,7 @@ function xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st) {
     if ((!stringp(lbl))) {
       return xaAirLCont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1n, cb))], kstk, st);
     } else {
-      const st0 = xaAirLStAddCap(st, 512n);
+      const st0 = xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512n));
       const ra = xaAirLEmit1("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st0);
       const rv = xaAirLEmit1("cbv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(ra)]], tail(ra));
       return xaAirLReturn([sym("ok"), head(rv)], inTail, wantMv, kstk, tail(rv));
@@ -21431,5 +21431,42 @@ function xaAirLowerToLText(modName, src) {
       return xaAirOk(xaAirPrintMod(tail(lr)));
     }
   }
+}
+
+/**
+ * Test TC `sandbox` == 2, the Tier-1 mode in which AOT code runs for a host closure handed to `xa-jit-sandbox`;
+ * no sandbox holds `ffi`, so foreign code must not run there. Returns `(b1-var . st)`.
+ */
+function xaAirLEmitSb2Test(st) {
+  const sr = xaAirLEmit1("sbm", "i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], st);
+  return xaAirLEmit1("sbc", "b1", "l.eq", [[sym("var"), head(sr)], [sym("imm-i"), 2n]], tail(sr));
+}
+
+/**
+ * Emit the Tier-1 gate ahead of an `extern-c` call or an `ffi-callback` address: under a Tier-1 sandbox a cold block
+ * traps "Capability violation" (trap kind `cap`). The normal path is one TC load, a compare and a not-taken branch;
+ * returns the state positioned in the passing block.
+ */
+function xaAirLEmitFfiSbGate(st) {
+  const cr = xaAirLEmitSb2Test(st);
+  const bt = xaAirLFreshBlk("sbt_", tail(cr));
+  const bo = xaAirLFreshBlk("sbo_", tail(bt));
+  const __th_1 = tail(bo);
+  const __th_2 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cr), head(bt), head(bo)), __th_1);
+  const __th_3 = xaAirLOpenBlk(head(bt), null, ["cold"], __th_2);
+  const __th_4 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "cap"]], null, null), __th_3);
+  return xaAirLOpenBlk(head(bo), null, null, __th_4);
+}
+
+/**
+ * Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
+ * raises "Capability violation"); returns the state positioned in a fresh fall-through block.
+ */
+function xaAirLEmitSb2Br(bTier1, st) {
+  const cr = xaAirLEmitSb2Test(st);
+  const bo = xaAirLFreshBlk("sbo_", tail(cr));
+  const __th_1 = tail(bo);
+  const __th_2 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cr), bTier1, head(bo)), __th_1);
+  return xaAirLOpenBlk(head(bo), null, null, __th_2);
 }
 

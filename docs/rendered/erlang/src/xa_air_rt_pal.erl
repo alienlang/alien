@@ -3979,7 +3979,9 @@ xa_air_rt_pal_compat_routines() ->
 %% Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 %% reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 %% Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
-%% past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
+%% past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
+%% air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
+%% and the scalar marshalers only compute, compare or convert integers and floats.
 xa_air_rt_pal_ffi_routines() ->
     [
         [
@@ -3991,6 +3993,16 @@ xa_air_rt_pal_ffi_routines() ->
             [attrs, noguard, noreturn],
             ['call-void', "rt_sb_cap_err"],
             [ret, [nil]]
+        ],
+        [
+            routine,
+            "rt_ffi_sb_cap_i64",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_sb_cap_err"],
+            [ret, 0]
         ],
         [
             routine,
@@ -4159,6 +4171,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
             [
                 'if',
                 ['==', p, 0],
@@ -4197,6 +4210,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [i64],
             [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_i64"]],
             [
                 'let',
                 [[w, i64, ['val->i64', v]]],

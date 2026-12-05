@@ -8322,7 +8322,9 @@ func xaAirRtPalCompatRoutines() any {
 // Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 // reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 // Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
-// past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
+// past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
+// air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
+// and the scalar marshalers only compute, compare or convert integers and floats.
 func xaAirRtPalFfiRoutines() any {
 	return []any{
 		[]any{
@@ -8334,6 +8336,16 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
 			[]any{alSym("call-void"), "rt_sb_cap_err"},
 			[]any{alSym("ret"), []any{nil}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_sb_cap_i64",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_sb_cap_err"},
+			[]any{alSym("ret"), 0},
 		},
 		[]any{
 			alSym("routine"),
@@ -8593,6 +8605,11 @@ func xaAirRtPalFfiRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("if"),
 				[]any{alSym("=="), alSym("p"), 0},
 				[]any{
 					alSym("progn"),
@@ -8666,6 +8683,11 @@ func xaAirRtPalFfiRoutines() any {
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_i64"},
+			},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}},
