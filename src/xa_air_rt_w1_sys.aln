@@ -3311,13 +3311,11 @@
 
     (routine "rt_sigaction_ign_pipe" () -> ()
       (attrs noguard)
-      (impl
-        (apple (ret))
-        (portable
-          (let ((sa ptr (alloca 32)))
-            (memset sa 0 32)
-            (store i64 sa 0 1)
-            (sys-void rt_sigaction 13 (ptr->i64 sa) 0 8)))))
+      ;; Apple reaches libSystem sigaction through rt_pal_sys_sigaction (Linux layout and numbers translated).
+      (let ((sa ptr (alloca 32)))
+        (memset sa 0 32)
+        (store i64 sa 0 1)
+        (sys-void rt_sigaction 13 (ptr->i64 sa) 0 8)))
 
     ;; sys-exec child: execve keeps SIG_IGN dispositions, so restore SIGPIPE and SIGXFSZ to SIG_DFL before exec.
     (routine "rt_w1s_sig_dfl_child" () -> ()
@@ -3530,17 +3528,17 @@
       (if (== sb 2)
         (ret 526913))
       (impl
-        (linux (ret 524353))
+        (linux-kernel (ret 524353))
         (portable (ret 524865))))
 
     ;; Cut an output file rewritten without O_TRUNC (rt_b_write_elf_raw) to its new length n and return the final write
     ;; status: after a failed write (wrc != 0) the file is emptied best-effort, as O_TRUNC would have left it, and wrc is
     ;; returned; else 0, or -1 when a regular file cannot be cut. Pipes and devices take no truncation and need no cut.
-    ;; ftruncate is retried on EINTR. Linux only: other targets keep O_TRUNC (rt_w1s_out_oflags) and just get wrc back.
+    ;; ftruncate is retried on EINTR. Linux kernel only: other targets keep O_TRUNC (rt_w1s_out_oflags) and just get wrc back.
     (routine "rt_w1s_trunc_tail" ((fd i64) (n i64) (wrc i64)) -> (i64)
       (attrs noguard)
       (impl
-        (linux
+        (linux-kernel
           (if (!= wrc 0)
             (let ((zrc i64 -4))
               (while (== zrc -4)
@@ -4275,6 +4273,10 @@
     (routine "rt_b_sys_readdir" ((path val)) -> (val)
       (call-void "rt_w1s_chk_cap" 2)
       (call-void "rt_w1s_str_check_no_nul" path)
+      ;; Apple: one DIR* stream (opendir/readdir/closedir) instead of getdents64.
+      (impl
+        (apple (tailcall "rt_pal_dir_list" (+ (- (val->i64 path) 2) 16)))
+        (portable))
       (let* ((oflags i64 (if (== (arch-id) 1) 540672 589824))
              (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 0)))
         (if (< fd 0)
@@ -4381,6 +4383,12 @@
                  (err_rd i64 (sext i64 (load i32 (i64->ptr p3) 0)))
                  (err_wr i64 (sext i64 (load i32 (i64->ptr p3) 4)))
                  (pid i64 (sys clone 17 0 0 0 0)))
+            ;; macOS: clone is unavailable (-ENOSYS above); posix_spawn the child instead (never a pid of 0).
+            (impl
+              (darwin
+                (set! pid (call "rt_pal_spawn_exec_search" (load i64 (i64->ptr av_buf) 0) av_buf
+                            (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0) in_rd out_wr err_wr)))
+              (portable))
             (if (< pid 0)
               (progn
                 (sys-void close in_rd) (sys-void close in_wr)
@@ -6772,6 +6780,12 @@
                    (out_rd i64 (sext i64 (load i32 (i64->ptr p_out) 0)))
                    (out_wr i64 (sext i64 (load i32 (i64->ptr p_out) 4)))
                    (pid i64 (sys clone 17 0 0 0 0)))
+              ;; macOS: posix_spawn the child (stderr inherited) instead of clone.
+              (impl
+                (darwin
+                  (set! pid (call "rt_pal_spawn_exec_search" (load i64 (i64->ptr av_buf) 0) av_buf
+                              (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0) in_rd out_wr -1)))
+                (portable))
               (if (< pid 0)
                 (progn
                   (sys-void close in_rd)
