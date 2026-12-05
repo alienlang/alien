@@ -2992,6 +2992,9 @@
            (pub-path (if prev (cdr prev) nil)))
       (cond
         ((null nm) (xal-dup-scan-forms (cdr forms) path seen strict))
+        ((fx>= (string-find (string-downcase nm) "__xat_" 0) 0)
+         (cat "Link error: forbidden internal compiler name " (string-downcase nm) " in " path
+              ": the __xat_ prefix is reserved for trait lowering"))
         ((and strict prev (not (equal (car prev) path)))
          (cat "Duplicate definition of " nm " (in " (car prev) " and " path ")"))
         ((and (cdr d) pub-path (not (equal pub-path path)))
@@ -3158,7 +3161,9 @@
           (send wpid (car rem-jobs))
           (xal-dup-pool-loop (cdr rem-jobs) pending nmap nerr))))))
 
-;; Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision.
+;; Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision. A source
+;; definition taking the `__xat_` namespace the trait lowering owns is refused outright: it would stand in for an
+;; impl helper or specialization another unit links against.
 (def xal-dup-merge-one (defs path seen strict)
   (if (null defs)
     seen
@@ -3167,6 +3172,9 @@
            (prev (get seen nm))
            (pub-path (if prev (cdr prev) nil)))
       (cond
+        ((fx>= (string-find (string-downcase nm) "__xat_" 0) 0)
+         (cat "Link error: forbidden internal compiler name " (string-downcase nm) " in " path
+              ": the __xat_ prefix is reserved for trait lowering"))
         ((and strict prev (not (equal (car prev) path)))
          (cat "Duplicate definition of " nm " (in " (car prev) " and " path ")"))
         ((and (cdr d) pub-path (not (equal pub-path path)))
@@ -5975,14 +5983,31 @@
          nil)))
     (t nil)))
 
+;; Check the optional contract slot of a trait method: a non-empty proper list of `(requires e ...)` /
+;; `(ensures e ...)` / `(decreases e ...)` clauses, mirroring the compiler's `xa-tr-valid-ctrs-p`.
+(def xal-xif-trait-ctrs-p (cs) -> bool
+  (cond
+    ((null cs) t)
+    ((pairp cs)
+     (let ((c (car cs)))
+       (if (and (pairp c) (xal-xif-proper-list-p c) (symbolp (car c)) (not (null (car c))) (pairp (cdr c))
+                (let ((h (string-downcase (str (car c)))))
+                  (or (equal h "requires") (equal h "ensures") (equal h "decreases"))))
+         (xal-xif-trait-ctrs-p (cdr cs))
+         nil)))
+    (t nil)))
+
 ;; Check the method list of a __xa_trait_meta record: each entry is
-;; `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+;; `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...) [((requires ...) (ensures ...) ...)])` with a declared
+;; return type; the fifth slot carries the method's contracts to impls in sibling units.
 (def xal-xif-trait-methods-p (ms) -> bool
   (cond
     ((null ms) t)
     ((pairp ms)
      (let ((m (car ms)))
-       (if (and (pairp m) (xal-xif-proper-list-p m) (fx= (xal-list-len m) 4)
+       (if (and (pairp m) (xal-xif-proper-list-p m)
+                (or (fx= (xal-list-len m) 4)
+                    (and (fx= (xal-list-len m) 5) (pairp (nth 4 m)) (xal-xif-trait-ctrs-p (nth 4 m))))
                 (stringp (nth 0 m)) (fx> (len (nth 0 m)) 0)
                 (xal-xif-trait-params-p (nth 1 m))
                 (not (null (nth 2 m)))
@@ -6919,6 +6944,136 @@
                        (cdr kn) " defined in both " (nth prev paths) " and " (nth idx paths))
                   seen)
             (xal-xif-dup-metas (cdr ms) idx paths (put seen key idx))))))))
+
+;; `((method . trait) ...)` of every method the `__xa_trait_meta` records of one unit declare.
+(def xal-xif-trait-methods-of ((ms xal-StrList) (acc (list any))) -> (list any)
+  (if (null ms)
+    acc
+    (let* ((m (car ms))
+           (r (if (string-eq-at m 0 "(__xa_trait_meta") (try-parse-lisp m) nil))
+           (f (if (and (not (null r)) (eq (at r 0) 'ok) (pairp (at r 1))) (car (at r 1)) nil)))
+      (xal-xif-trait-methods-of (cdr ms)
+        (if (and (pairp f) (fx= (xal-list-len f) 5) (stringp (nth 1 f)))
+          (xal-xif-trait-meth-names (nth 4 f) (nth 1 f) acc)
+          acc)))))
+
+;; Pairs each method name of one trait record's method list with the trait name.
+(def xal-xif-trait-meth-names (ms (tname str) (acc (list any))) -> (list any)
+  (if (not (pairp ms))
+    acc
+    (xal-xif-trait-meth-names (cdr ms) tname
+      (if (and (pairp (car ms)) (stringp (car (car ms)))) (cons (cons (car (car ms)) tname) acc) acc))))
+
+;; Names of a unit's packed public top-level definitions (an XSG8 summary's u32-length-prefixed name and u32 arity
+;; pairs), untyped functions included.
+(def xal-top-ord-names ((tbin str) (pos i64) (n i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= pos n)
+    acc
+    (bind (nm p1) (xal-read-str-at tbin pos)
+      (xal-top-ord-names tbin (fx+ p1 4) n (cons nm acc)))))
+
+;; Records unit `idx` as an owner of every name in `names`.
+(def xal-xif-add-owners ((names xal-StrList) (idx i64) (owners (map str xal-IntList))) -> (map str xal-IntList)
+  (if (null names)
+    owners
+    (xal-xif-add-owners (cdr names) idx (put owners (car names) (cons idx (map-get-or owners (car names) nil))))))
+
+;; Names of the XIF1 `S` signatures of one unit: its typed functions and the generated struct / ADT helpers
+;; (`make-foo`, `foo-p`, `foo-x`, `foo-with-x`, constructors and accessors).
+(def xal-xif-sig-names ((sigs xal-VecList) (acc xal-StrList)) -> xal-StrList
+  (if (null sigs) acc (xal-xif-sig-names (cdr sigs) (cons (at (car sigs) 0) acc))))
+
+;; Owner map of every name some unit defines for its siblings: XIF1 `S` signatures and, from the XSG8 summaries,
+;; every public top-level definition.
+(def xal-xif-owner-map ((i i64) (n i64) (imap xal-IdxVecMap) (sums xal-VecList) (owners (map str xal-IntList)))
+  (if (fx>= i n)
+    owners
+    (let* ((o1 (xal-xif-add-owners (xal-xif-sig-names (at (get imap i) 2) nil) i owners))
+           (tbin (if (pairp sums) (at (car sums) 4) ""))
+           (o2 (if (fx= (len tbin) 0) o1 (xal-xif-add-owners (xal-top-ord-names tbin 0 (len tbin) nil) i o1))))
+      (xal-xif-owner-map (fx+ i 1) n imap (if (pairp sums) (cdr sums) nil) o2))))
+
+;; First owner of `nm` other than unit `self`, or -1.
+(def xal-xif-other-owner ((ixs xal-IntList) (self i64)) -> i64
+  (cond
+    ((null ixs) -1)
+    ((not (fx= (car ixs) self)) (car ixs))
+    (t (xal-xif-other-owner (cdr ixs) self))))
+
+;; Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
+;; expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
+;; the method's calls everywhere).
+(def xal-xif-trait-collide-unit ((ms (list any)) (i i64) (owners (map str xal-IntList)) (mowners (map str i64))
+                                 (paths xal-StrList))
+  (if (null ms)
+    nil
+    (let* ((m (car (car ms)))
+           (k (map-get-or mowners m -1))
+           (j (xal-xif-other-owner (map-get-or owners m nil) i)))
+      (cond
+        ((fx>= k 0)
+         (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
+              ") collides with the definition of macro " m " in " (nth k paths)))
+        ((fx>= j 0)
+         (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
+              ") collides with the definition of " m " in " (nth j paths)))
+        (t (xal-xif-trait-collide-unit (cdr ms) i owners mowners paths))))))
+
+;; Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
+;; unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
+;; capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
+;; each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
+(def xal-xif-trait-collide-check ((imap xal-IdxVecMap) (sums xal-VecList) (n i64) (paths xal-StrList)
+                                  (mowners (map str i64)))
+  (let ((owners (xal-xif-owner-map 0 n imap sums (map))))
+    (xal-xif-trait-collide-loop 0 n imap owners mowners paths)))
+
+;; Walks every unit's trait records for `xal-xif-trait-collide-check`.
+(def xal-xif-trait-collide-loop ((i i64) (n i64) (imap xal-IdxVecMap) (owners (map str xal-IntList))
+                                 (mowners (map str i64)) (paths xal-StrList))
+  (if (fx>= i n)
+    nil
+    (let ((e (xal-xif-trait-collide-unit (xal-xif-trait-methods-of (at (get imap i) 1) nil) i owners mowners paths)))
+      (if e e (xal-xif-trait-collide-loop (fx+ i 1) n imap owners mowners paths)))))
+
+;; Tests whether any unit's interface declares a trait.
+(def xal-xif-any-trait-p ((i i64) (n i64) (imap xal-IdxVecMap)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((not (null (xal-xif-trait-methods-of (at (get imap i) 1) nil))) t)
+    (t (xal-xif-any-trait-p (fx+ i 1) n imap))))
+
+;; Lowercase names of the top-level `defmacro` forms of parsed source forms.
+(def xal-macro-names-loop ((forms (list any)) (acc xal-StrList)) -> xal-StrList
+  (cond
+    ((not (pairp forms)) acc)
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (not (null (car (car forms))))
+          (equal (string-downcase (str (car (car forms)))) "defmacro")
+          (pairp (cdr (car forms))) (symbolp (cadr (car forms))) (not (null (cadr (car forms)))))
+     (xal-macro-names-loop (cdr forms) (cons (string-downcase (str (cadr (car forms)))) acc)))
+    (t (xal-macro-names-loop (cdr forms) acc))))
+
+;; Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
+;; that), after any `#!` line.
+(def xal-src-macro-names ((src str)) -> xal-StrList
+  (if (fx< (string-find src "defmacro" 0) 0)
+    nil
+    (let* ((n (len src))
+           (r (try-parse-lisp (sub src (xal-skip-shebang src n) n))))
+      (if (eq (at r 0) 'ok) (xal-macro-names-loop (at r 1) nil) nil))))
+
+;; Records unit `i` as the owner of every name in `names`.
+(def xal-put-owner ((names xal-StrList) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null names) acc (xal-put-owner (cdr names) i (put acc (car names) i))))
+
+;; Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
+;; when some unit declares a trait.
+(def xal-macro-owner-map ((paths xal-StrList) (i i64) (acc (map str i64))) !fs-ro
+  (if (null paths)
+    acc
+    (let ((src (read-file (car paths))))
+      (xal-macro-owner-map (cdr paths) (fx+ i 1)
+        (if (stringp src) (xal-put-owner (xal-src-macro-names src) i acc) acc)))))
 
 ;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 (def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
@@ -8683,7 +8838,11 @@
                                     (bind (imap0 lerr) (xal-xif-load-all xif-xps secret 0 (map))
                                       (if lerr
                                         (vec nil nil 0 0 lerr nil)
-                                        (let ((derr (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))))
+                                        (let ((derr (or (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))
+                                                        (if (xal-xif-any-trait-p 0 (length xif-xps) imap0)
+                                                          (xal-xif-trait-collide-check imap0 sums (length xif-xps) user-paths
+                                                            (xal-macro-owner-map user-paths 0 (map)))
+                                                          nil))))
                                           (if derr
                                             (vec nil nil 0 0 derr nil)
                                             (bind (imap rerr) (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
@@ -9531,6 +9690,14 @@
          (meta-impl-old "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))")
          (meta-trait-noret "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))")
          (meta-impl-dotted "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))")
+         ;; A method's contracts ride in an optional fifth slot; anything but contract clauses there is rejected.
+         (meta-trait-ctr "(__xa_trait_meta \"pos\" \"Pos\" \"a\" ((\"bump\" ((\"x\" a)) i64 nil ((ensures (>= result 50))))))")
+         (meta-trait-ctr-bad "(__xa_trait_meta \"pos\" \"Pos\" \"a\" ((\"bump\" ((\"x\" a)) i64 nil (bogus))))")
+         (meta-trait-ptx "(__xa_trait_meta \"evil\" \"Evil\" \"a\" ((\"pt-x\" ((\"v\" a)) i64 nil)))")
+         (imap-hij (put (put (map) 0 (vec (list "evil" "pt-x") (list meta-trait-ptx) nil))
+                        1 (vec (list "pt" "pt-x") nil (list (vec "pt-x" 1 "(def pt-x ((v pt)) -> i64 nil)")))))
+         (imap-nohij (put (put (map) 0 (vec (list "evil" "pt-x") (list meta-trait-ptx) nil))
+                          1 (vec (list "pt") nil (list (vec "pt-y" 1 "(def pt-y ((v pt)) -> i64 nil)")))))
          (src-t9c (cat "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
                        "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n"
                        "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"))
@@ -9561,6 +9728,18 @@
          "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta")
         ((xal-xif-valid-stub-p "max-of" stub-bad)
          "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry")
+        ((not (xal-xif-valid-meta-p meta-trait-ctr))
+         "Self-test failed: XIF1 rejected a T9C trait meta carrying method contracts")
+        ((xal-xif-valid-meta-p meta-trait-ctr-bad)
+         "Self-test failed: XIF1 accepted a T9C trait meta with a malformed contract slot")
+        ((null (xal-xif-trait-collide-check imap-hij nil 2 paths (map)))
+         "Self-test failed: linker accepted a trait method named like a sibling unit's struct accessor")
+        ((not (null (xal-xif-trait-collide-check imap-nohij nil 2 paths (map))))
+         "Self-test failed: linker rejected a trait method that collides with nothing")
+        ((null (xal-xif-trait-collide-check imap-nohij nil 2 paths (put (map) "pt-x" 1)))
+         "Self-test failed: linker accepted a trait method named like a user macro")
+        ((not (equal (xal-src-macro-names "#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n") (list "twice")))
+         "Self-test failed: linker missed a top-level defmacro name")
         ((not (and (fx= (xal-list-len (at rec 2)) 1)
                    (equal (at (car (at rec 2)) 0) "max-of")
                    (equal (at (car (at rec 2)) 2) stub-con)))
