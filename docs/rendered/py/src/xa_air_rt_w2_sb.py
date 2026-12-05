@@ -28,6 +28,7 @@ def xa_air_rt_w2s_data():
         [sym("data"), "rt_d_w2s_ok", "string", "ok"],
         [sym("data"), "rt_d_w2s_err", "string", "err"],
         [sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
+        [sym("data"), "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"],
         [sym("data"), "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"],
         [sym("data"), "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"],
         [sym("data"), "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"],
@@ -4045,7 +4046,6 @@ def xa_air_rt_w2s_jev_routines():
                                     [sym("=="), sym("sub"), 88],
                                     [sym("=="), sym("sub"), 136],
                                     [sym("=="), sym("sub"), 184],
-                                    [sym("=="), sym("sub"), 208],
                                     [sym("=="), sym("sub"), 216],
                                     [sym("=="), sym("sub"), 248]
                                 ],
@@ -5009,7 +5009,8 @@ def xa_air_rt_w2s_sb_routines():
                             8,
                             [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
-                    ]
+                    ],
+                    [sym("dem_clo"), sym("val"), [sym("i64->val"), 0]]
                 ],
                 [
                     sym("if"),
@@ -5018,6 +5019,20 @@ def xa_air_rt_w2s_sb_routines():
                         sym("progn"),
                         [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
                         [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("call_name_cstr"), 0],
+                    [
+                        sym("set!"),
+                        sym("dem_clo"),
+                        [
+                            sym("call"),
+                            "rt_find_export",
+                            [sym("sym-addr"), "xa_exports_table"],
+                            [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_dem"]], 2], 16]
+                        ]
                     ]
                 ],
                 [
@@ -5127,22 +5142,56 @@ def xa_air_rt_w2s_sb_routines():
                         sym("let*"),
                         [
                             [sym("symalist"), sym("val"), [sym("call"), "rt_build_jit_symalist"]],
+                            [sym("pkg"), sym("val"), [None]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("val->i64"), sym("dem_clo")], 0],
                             [
-                                sym("cargs"),
-                                sym("val"),
+                                sym("set!"),
+                                sym("pkg"),
                                 [
                                     sym("call"),
-                                    "rt_b_cons",
-                                    sym("forms"),
+                                    "rt_apply_list",
+                                    sym("dem_clo"),
                                     [
                                         sym("call"),
                                         "rt_b_cons",
-                                        sym("symalist"),
-                                        [sym("call"), "rt_b_cons", [sym("i64->val"), [sym("shl"), sym("jit_buf"), 3]], [None]]
+                                        sym("forms"),
+                                        [
+                                            sym("call"),
+                                            "rt_b_cons",
+                                            sym("symalist"),
+                                            [
+                                                sym("call"),
+                                                "rt_b_cons",
+                                                [sym("i64->val"), [sym("shl"), sym("jit_buf"), 3]],
+                                                [sym("call"), "rt_b_cons", [sym("call"), "rt_w1s_str_from_cstr", sym("call_name_cstr")], [None]]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ],
-                            [sym("pkg"), sym("val"), [sym("call"), "rt_apply_list", sym("comp_clo"), sym("cargs")]]
+                            [
+                                sym("set!"),
+                                sym("pkg"),
+                                [
+                                    sym("call"),
+                                    "rt_apply_list",
+                                    sym("comp_clo"),
+                                    [
+                                        sym("call"),
+                                        "rt_b_cons",
+                                        sym("forms"),
+                                        [
+                                            sym("call"),
+                                            "rt_b_cons",
+                                            sym("symalist"),
+                                            [sym("call"), "rt_b_cons", [sym("i64->val"), [sym("shl"), sym("jit_buf"), 3]], [None]]
+                                        ]
+                                    ]
+                                ]
+                            ]
                         ],
                         [
                             sym("let-mv"),
