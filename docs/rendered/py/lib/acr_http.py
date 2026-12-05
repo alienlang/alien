@@ -1,7 +1,10 @@
-# [Alien pure view (python) | 145 fns, 8 structs | 77 effectful]
+# [Alien pure view (python) | 150 fns, 9 structs | 82 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Generic, TypeVar
+V = TypeVar("V")
+W = TypeVar("W")
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -54,7 +57,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http
 
-# export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+# export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 import acr_net as net
 
@@ -1790,64 +1793,110 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
 def acr_http__route_method_ok_p(route_method: str, req_method: str) -> bool:
     return (al_equal(route_method, "*") or al_equal(route_method, req_method))
 
-# Normalizes trailing-star patterns at router construction, not on every request.
-# local
-def acr_http__normalize_routes[R](routes: list[R], acc: list[R]) -> list[R]:
-    if (routes is None):
-        return reverse(acc)
-    else:
-        route = (sym("route") if al_num_eq(0, 1) else head(routes))
-        if (pairp(route) and (not al_eq(head(route), sym("prefix")))):
-            pattern = nth(1, route)
-            n = (al_len(pattern) if stringp(pattern) else 0)
-            if ((n > 0) and al_num_eq(al_at(pattern, al_wrap((n - 1))), 42)):
-                normalized = (
-                    sym("route")
-                    if al_num_eq(0, 1)
-                    else [sym("prefix"), nth(0, route), al_sub(pattern, 0, al_wrap((n - 1))), nth(2, route)]
-                )
-                return acr_http__normalize_routes(tail(routes), cons(normalized, acc))
-            else:
-                return acr_http__normalize_routes(tail(routes), cons(head(routes), acc))
-        else:
-            return acr_http__normalize_routes(tail(routes), cons(head(routes), acc))
+# One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
+# The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
+@dataclass(frozen=True)
+class AcrHttp__Route(Generic[V, W]):
+    method: str
+    path: str
+    prefix: bool
+    handler: Callable[[dict[str, V]], dict[str, W]]
 
-# Dispatches exact and normalized prefix routes in original declaration order.
+# Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
+# !caps: !e
+def acr_http__acr_http_route[V, W](method: str, path: str, handler: Callable[[dict[str, V]], dict[str, W]]) -> AcrHttp__Route[V, W]:
+    return acr_http__make_route(method, path, None, handler)
+
+# Builds a prefix route matching every request path that starts with path.
+# !caps: !e
+def acr_http__acr_http_route_prefix[V, W](method: str, path: str, handler: Callable[[dict[str, V]], dict[str, W]]) -> AcrHttp__Route[V, W]:
+    return acr_http__make_route(method, path, True, handler)
+
+# Dispatches exact and prefix routes in original declaration order, 404 when none matches.
+# Each handler call is statically effect-checked through the route table's !e parameter.
 # local
-# !caps: (!io !actors !dyn)
-def acr_http__router_dispatch_loop[R, V, W](routes: list[R], req: dict[str, V], method: str, path: str) -> dict[str, W]:
+# !caps: (!io !actors !e)
+def acr_http__route_dispatch_loop[V, W](routes: list[AcrHttp__Route[V, W]], req: dict[str, V], method: str, path: str) -> dict[str, W]:
     if (routes is None):
         return acr_http__acr_http_text(404, "Not Found")
     else:
-        r0 = (sym("route") if al_num_eq(0, 1) else head(routes))
-        if (pairp(r0) and al_eq(head(r0), sym("prefix"))):
-            rm = nth(1, r0)
-            rp = nth(2, r0)
-            rfn = nth(3, r0)
-            if (al_truthy(acr_http__route_method_ok_p(rm, method)) and
-                al_truthy(acr_http__starts_with_p(path, rp))):
-                return rfn(req)
-            else:
-                return acr_http__router_dispatch_loop(tail(routes), req, method, path)
-        elif pairp(r0):
-            rm = nth(0, r0)
-            rp = nth(1, r0)
-            rfn = nth(2, r0)
-            if (al_truthy(acr_http__route_method_ok_p(rm, method)) and al_equal(path, rp)):
-                return rfn(req)
-            else:
-                return acr_http__router_dispatch_loop(tail(routes), req, method, path)
+        r0 = head(routes)
+        if (al_truthy(acr_http__route_method_ok_p(acr_http__route_method(r0), method)) and
+            al_truthy((
+                acr_http__starts_with_p(path, acr_http__route_path(r0))
+                if al_truthy(acr_http__route_prefix(r0))
+                else al_equal(path, acr_http__route_path(r0))
+            ))):
+            return acr_http__route_handler(r0)(req)
         else:
-            return acr_http__router_dispatch_loop(tail(routes), req, method, path)
+            return acr_http__route_dispatch_loop(tail(routes), req, method, path)
 
-# Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
-# !caps: (!io !actors !dyn)
-def acr_http__acr_http_router[R, V, W](routes: list[R]) -> Callable[[dict[str, V]], dict[str, W]]:
-    normalized = acr_http__normalize_routes(routes, None)
+# Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
+# !caps: (!io !actors !e)
+def acr_http__acr_http_router_typed[V, W](routes: list[AcrHttp__Route[V, W]]) -> Callable[[dict[str, V]], dict[str, W]]:
     return (lambda req: (
         lambda rq:
-            acr_http__router_dispatch_loop(normalized, req, rq.get(sym(":method")), rq.get(sym(":path")))
+            acr_http__route_dispatch_loop(routes, req, rq.get(sym(":method")), rq.get(sym(":path")))
     )((sym("req") if al_num_eq(0, 1) else req)))
+
+# Route table built from a legacy untyped route list: its handlers publish no effects, so the
+# table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
+type AcrHttp__LegacyRoute[V, W] = AcrHttp__Route[V, W]
+
+# Keeps a legacy route's method/path typed: a non-string field can never match a request.
+# local
+def acr_http__route_field_str[A](field0: A) -> str:
+    field = (sym("field") if al_num_eq(0, 1) else field0)
+    if stringp(field):
+        return field
+    else:
+        return ""
+
+# Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
+# normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+# local
+# !caps: !dyn
+def acr_http__legacy_route[R, V, W](route0: R) -> AcrHttp__LegacyRoute[V, W] | None:
+    route = (sym("route") if al_num_eq(0, 1) else route0)
+    if (not pairp(route)):
+        return None
+    elif al_eq(head(route), sym("prefix")):
+        return acr_http__make_route(
+            acr_http__route_field_str(nth(1, route)),
+            acr_http__route_field_str(nth(2, route)),
+            True,
+            nth(3, route)
+        )
+    else:
+        pattern = acr_http__route_field_str(nth(1, route))
+        n = al_len(pattern)
+        if ((n > 0) and al_num_eq(al_at(pattern, al_wrap((n - 1))), 42)):
+            return acr_http__make_route(
+                acr_http__route_field_str(nth(0, route)),
+                al_sub(pattern, 0, al_wrap((n - 1))),
+                True,
+                nth(2, route)
+            )
+        else:
+            return acr_http__make_route(acr_http__route_field_str(nth(0, route)), pattern, None, nth(2, route))
+
+# Builds the typed route table of a legacy route list, preserving declaration order and
+# skipping malformed entries exactly as the untyped dispatcher used to skip them.
+# local
+# !caps: !dyn
+def acr_http__legacy_routes[R, V, W](routes: list[R], acc: list[AcrHttp__LegacyRoute[V, W]]) -> list[AcrHttp__LegacyRoute[V, W]]:
+    if (routes is None):
+        return reverse(acc)
+    else:
+        rt = acr_http__legacy_route(head(routes))
+        return acr_http__legacy_routes(tail(routes), (acc if (rt is None) else cons(rt, acc)))
+
+# Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+# Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
+# takes the same tables statically.
+# !caps: (!io !actors !dyn)
+def acr_http__acr_http_router[R, V, W](routes: list[R]) -> Callable[[dict[str, V]], dict[str, W]]:
+    return acr_http__acr_http_router_typed(acr_http__legacy_routes(routes, None))
 
 # Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
 # or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
@@ -1963,7 +2012,7 @@ def acr_http__read_http_request[V](fd: int, buf: str, cfg: dict[str, int]) -> tu
 # Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
 # ends it, or the peer would take the answer to its next pipelined request as this one's final response.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_http__conn_serve_loop[V, W](fd: int, buf: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int) -> str:
     if (rem_reqs <= 0):
         return sym("max-requests")
@@ -2015,7 +2064,7 @@ def acr_http__conn_serve_loop[V, W](fd: int, buf: str, handler: Callable[[dict[s
 
 # Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_http__conn_actor[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpReaperMsg]) -> str:
     acr_http__conn_serve_loop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")))
     net.acr_tcp_close(fd)
@@ -2067,7 +2116,7 @@ def acr_http__reaper_await_downs(active: dict[Pid[AcrHttp__HttpConnMsg], int], d
 # Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 # and immediately closes any client fd whose connection actor crashed before normal cleanup.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid[AcrHttp__HttpReaperMsg], active: dict[Pid[AcrHttp__HttpConnMsg], int]) -> str:
     msg = recv()
     if (numberp(msg) and (not f64p(msg))):
@@ -2143,6 +2192,7 @@ def acr_http__http_shared_listeners(fd: int, n: int) -> list[int]:
         return cons(fd, acr_http__http_shared_listeners(fd, al_wrap((n - 1))))
 
 # Builds supervisor specs for all listeners so shutdown covers the entire group.
+# The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
 # local
 # !caps: (!io !actors !dyn)
 def acr_http__http_listener_specs[E](listeners: list[int], reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int, acc: list[E]) -> list[E]:
@@ -2158,7 +2208,7 @@ def acr_http__http_listener_specs[E](listeners: list[int], reaper: Pid[AcrHttp__
 
 # Acquires all listeners before starting actors, returning nil if any bind fails.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !dyn !e)
 def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str, V]], dict[str, W]], opts: dict[str, U] | None, n: int, reuseport: bool) -> dict[str, X] | None:
     lp = (
         net.acr_tcp_listen_reuseport_opt(port)
@@ -2209,7 +2259,7 @@ def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str
 
 # Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 # :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !dyn !e)
 def acr_http__acr_http_start[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], opts: dict[str, U] | None) -> R:
     n = acr_http__opt_i64(opts, sym(":acceptors"), (1 if (port < 0) else 4))
     reuseport = (
@@ -2224,12 +2274,12 @@ def acr_http__acr_http_start[U, V, W, R](port: int, handler: Callable[[dict[str,
     return srv
 
 # Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !dyn !e)
 def acr_http__acr_http_listen[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]]) -> R:
     return acr_http__acr_http_start(port, handler, {})
 
 # Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !dyn !e)
 def acr_http__acr_http_serve[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]]) -> R:
     return acr_http__acr_http_start(port, handler, {})
 
@@ -2408,7 +2458,7 @@ def acr_http__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, cfg: d
 # Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
 # Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int, reaper: Pid[AcrHttp__HttpsReaperMsg]) -> tls.Tlsconnection | None:
     if (rem_reqs <= 0):
         return conn
@@ -2461,7 +2511,7 @@ def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, han
 
 # Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_http__https_conn_actor[V, W](conn: tls.Tlsconnection, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpsReaperMsg]) -> str:
     final_conn = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper)
     if (not (final_conn is None)):
@@ -2497,7 +2547,7 @@ def acr_http__https_reaper_await_downs(active: dict[Pid[AcrHttp__HttpsTracked], 
 # Connection spawner & crash-cleanup reaper for HTTPS connections.
 # Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_http__https_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid[AcrHttp__HttpsReaperMsg], active: dict[Pid[AcrHttp__HttpsTracked], int]) -> str:
     msg = recv()
     if (pairp(msg) and al_eq(head(msg), sym("accept-tls"))):
@@ -2543,7 +2593,7 @@ def acr_http__https_accept_loop_actor(lfd: int, cert_der: str, priv_seed: str, r
 
 # Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 # local
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !dyn !e)
 def acr_http__https_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str, V]], dict[str, W]], cert_der: str, priv_seed: str, opts: dict[str, U] | None) -> dict[str, X] | None:
     lp = net.acr_tcp_listen_opt(port)
     if (lp is None):
@@ -2588,7 +2638,7 @@ def acr_http__https_start_impl[U, V, W, X](port: int, handler: Callable[[dict[st
 
 # Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 # Returned server handle works with acr-http-port and acr-http-stop.
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !dyn !e)
 def acr_http__acr_https_serve_opts[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], cert_der: str, priv_seed: str, opts: dict[str, U] | None) -> R:
     srv = (
         sym("server")
@@ -2598,7 +2648,7 @@ def acr_http__acr_https_serve_opts[U, V, W, R](port: int, handler: Callable[[dic
     return srv
 
 # Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-# !caps: (!io !fs-ro !actors !dyn)
+# !caps: (!io !fs-ro !actors !dyn !e)
 def acr_http__acr_https_serve[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], cert_der: str, priv_seed: str) -> R:
     return acr_http__acr_https_serve_opts(port, handler, cert_der, priv_seed, {})
 
@@ -3022,7 +3072,7 @@ def acr_http__acr_https_session_close(sess: AcrHttp__HttpsSession) -> bool:
     return tls.acr_tls_close(acr_http__httpssession_conn(sess))
 
 # Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !dyn !e)
 def acr_http__acr_http_serve_multi[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], n_acceptors: int, opts: dict[str, U] | None) -> R:
     srv = (
         sym("server")

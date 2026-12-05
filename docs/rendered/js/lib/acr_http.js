@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 145 fns, 8 structs | 77 effectful]
+// [Alien pure view (js) | 150 fns, 9 structs | 82 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -68,7 +68,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http
 
-// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 // import acr_net as net
 
@@ -2274,73 +2274,140 @@ function acr_http__routeMethodOkP(routeMethod, reqMethod) {
   return (al_equal(routeMethod, "*") || al_equal(routeMethod, reqMethod));
 }
 
-/** Normalizes trailing-star patterns at router construction, not on every request. */
-// local
-/** @template R @param {readonly R[]} routes @param {readonly R[]} acc @returns {readonly R[]} */
-function acr_http__normalizeRoutes(routes, acc) {
-  if ((routes === null)) {
-    return reverse(acc);
-  } else {
-    const route = ((0n === 1n) ? sym("route") : head(routes));
-    if ((pairp(route) && (!(al_eq(head(route), sym("prefix")))))) {
-      const pattern = nth(1n, route);
-      const n = (stringp(pattern) ? al_len(pattern) : 0n);
-      if (((n > 0n) && (al_at(pattern, al_wrap((n - 1n))) === 42n))) {
-        const normalized = (
-          (0n === 1n)
-            ? sym("route")
-            : [sym("prefix"), nth(0n, route), al_sub(pattern, 0n, al_wrap((n - 1n))), nth(2n, route)]
-        );
-        return acr_http__normalizeRoutes(tail(routes), cons(normalized, acc));
-      } else {
-        return acr_http__normalizeRoutes(tail(routes), cons(head(routes), acc));
-      }
-    } else {
-      return acr_http__normalizeRoutes(tail(routes), cons(head(routes), acc));
-    }
+/**
+ * One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
+ * The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
+ */
+/** @template V, W */
+class AcrHttp__Route {
+  constructor(method, path, prefix, handler) {
+    this.method = method;
+    this.path = path;
+    this.prefix = prefix;
+    this.handler = handler;
+    Object.freeze(this);
   }
 }
 
-/** Dispatches exact and normalized prefix routes in original declaration order. */
+/** Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method). */
+/** @template V, W @param {string} method @param {string} path @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps !e @returns {AcrHttp__Route<V, W>} */
+function acr_http__acrHttpRoute(method, path, handler) {
+  return acr_http__makeRoute(method, path, null, handler);
+}
+
+/** Builds a prefix route matching every request path that starts with path. */
+/** @template V, W @param {string} method @param {string} path @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps !e @returns {AcrHttp__Route<V, W>} */
+function acr_http__acrHttpRoutePrefix(method, path, handler) {
+  return acr_http__makeRoute(method, path, true, handler);
+}
+
+/**
+ * Dispatches exact and prefix routes in original declaration order, 404 when none matches.
+ * Each handler call is statically effect-checked through the route table's !e parameter.
+ */
 // local
-/** @template R, V, W @param {readonly R[]} routes @param {ReadonlyMap<string, V>} req @param {string} method @param {string} path @caps (!io !actors !dyn) @returns {ReadonlyMap<string, W>} */
-function acr_http__routerDispatchLoop(routes, req, method, path) {
+/** @template V, W @param {readonly AcrHttp__Route<V, W>[]} routes @param {ReadonlyMap<string, V>} req @param {string} method @param {string} path @caps (!io !actors !e) @returns {ReadonlyMap<string, W>} */
+function acr_http__routeDispatchLoop(routes, req, method, path) {
   if ((routes === null)) {
     return acr_http__acrHttpText(404n, "Not Found");
   } else {
-    const r0 = ((0n === 1n) ? sym("route") : head(routes));
-    if ((pairp(r0) && al_eq(head(r0), sym("prefix")))) {
-      const rm = nth(1n, r0);
-      const rp = nth(2n, r0);
-      const rfn = nth(3n, r0);
-      if ((al_truthy(acr_http__routeMethodOkP(rm, method)) && al_truthy(acr_http__startsWithP(path, rp)))) {
-        return rfn(req);
-      } else {
-        return acr_http__routerDispatchLoop(tail(routes), req, method, path);
-      }
-    } else if (pairp(r0)) {
-      const rm = nth(0n, r0);
-      const rp = nth(1n, r0);
-      const rfn = nth(2n, r0);
-      if ((al_truthy(acr_http__routeMethodOkP(rm, method)) && al_equal(path, rp))) {
-        return rfn(req);
-      } else {
-        return acr_http__routerDispatchLoop(tail(routes), req, method, path);
-      }
+    const r0 = head(routes);
+    if ((al_truthy(acr_http__routeMethodOkP(acr_http__routeMethod(r0), method)) &&
+      al_truthy((
+        al_truthy(acr_http__routePrefix(r0))
+          ? acr_http__startsWithP(path, acr_http__routePath(r0))
+          : al_equal(path, acr_http__routePath(r0))
+      )))) {
+      return acr_http__routeHandler(r0)(req);
     } else {
-      return acr_http__routerDispatchLoop(tail(routes), req, method, path);
+      return acr_http__routeDispatchLoop(tail(routes), req, method, path);
     }
   }
 }
 
-/** Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback. */
-/** @template R, V, W @param {readonly R[]} routes @caps (!io !actors !dyn) @returns {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} */
-function acr_http__acrHttpRouter(routes) {
-  const normalized = acr_http__normalizeRoutes(routes, null);
+/** Builds a request handler closure over a statically typed route table, with zero dynamic dispatch. */
+/** @template V, W @param {readonly AcrHttp__Route<V, W>[]} routes @caps (!io !actors !e) @returns {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} */
+function acr_http__acrHttpRouterTyped(routes) {
   return ((req) => {
     const rq = ((0n === 1n) ? sym("req") : req);
-    return acr_http__routerDispatchLoop(normalized, req, rq.get(sym(":method")), rq.get(sym(":path")));
+    return acr_http__routeDispatchLoop(routes, req, rq.get(sym(":method")), rq.get(sym(":path")));
   });
+}
+
+/**
+ * Route table built from a legacy untyped route list: its handlers publish no effects, so the
+ * table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
+ */
+/** @template V, W @typedef {AcrHttp__Route<V, W>} AcrHttp__LegacyRoute */
+
+/** Keeps a legacy route's method/path typed: a non-string field can never match a request. */
+// local
+/** @template A @param {A} field0 @returns {string} */
+function acr_http__routeFieldStr(field0) {
+  const field = ((0n === 1n) ? sym("field") : field0);
+  if (stringp(field)) {
+    return field;
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
+ * normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+ */
+// local
+/** @template R, V, W @param {R} route0 @caps !dyn @returns {(AcrHttp__LegacyRoute<V, W> | null)} */
+function acr_http__legacyRoute(route0) {
+  const route = ((0n === 1n) ? sym("route") : route0);
+  if ((!pairp(route))) {
+    return null;
+  } else if (al_eq(head(route), sym("prefix"))) {
+    return acr_http__makeRoute(
+      acr_http__routeFieldStr(nth(1n, route)),
+      acr_http__routeFieldStr(nth(2n, route)),
+      true,
+      nth(3n, route)
+    );
+  } else {
+    const pattern = acr_http__routeFieldStr(nth(1n, route));
+    const n = al_len(pattern);
+    if (((n > 0n) && (al_at(pattern, al_wrap((n - 1n))) === 42n))) {
+      return acr_http__makeRoute(
+        acr_http__routeFieldStr(nth(0n, route)),
+        al_sub(pattern, 0n, al_wrap((n - 1n))),
+        true,
+        nth(2n, route)
+      );
+    } else {
+      return acr_http__makeRoute(acr_http__routeFieldStr(nth(0n, route)), pattern, null, nth(2n, route));
+    }
+  }
+}
+
+/**
+ * Builds the typed route table of a legacy route list, preserving declaration order and
+ * skipping malformed entries exactly as the untyped dispatcher used to skip them.
+ */
+// local
+/** @template R, V, W @param {readonly R[]} routes @param {readonly AcrHttp__LegacyRoute<V, W>[]} acc @caps !dyn @returns {readonly AcrHttp__LegacyRoute<V, W>[]} */
+function acr_http__legacyRoutes(routes, acc) {
+  if ((routes === null)) {
+    return reverse(acc);
+  } else {
+    const rt = acr_http__legacyRoute(head(routes));
+    return acr_http__legacyRoutes(tail(routes), ((rt === null) ? acc : cons(rt, acc)));
+  }
+}
+
+/**
+ * Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+ * Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
+ * takes the same tables statically.
+ */
+/** @template R, V, W @param {readonly R[]} routes @caps (!io !actors !dyn) @returns {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} */
+function acr_http__acrHttpRouter(routes) {
+  return acr_http__acrHttpRouterTyped(acr_http__legacyRoutes(routes, null));
 }
 
 /**
@@ -2469,7 +2536,7 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
  * ends it, or the peer would take the answer to its next pipelined request as this one's final response.
  */
 // local
-/** @template V, W @param {bigint} fd @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @caps (!io !actors !dyn) @returns {string} */
+/** @template V, W @param {bigint} fd @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @caps (!io !actors !e) @returns {string} */
 function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
   if ((remReqs <= 0n)) {
     return sym("max-requests");
@@ -2528,7 +2595,7 @@ function acr_http__connServeLoop(fd, buf, handler, cfg, remReqs) {
 
 /** Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting. */
 // local
-/** @template V, W @param {bigint} fd @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpReaperMsg>} reaper @caps (!io !actors !dyn) @returns {string} */
+/** @template V, W @param {bigint} fd @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpReaperMsg>} reaper @caps (!io !actors !e) @returns {string} */
 function acr_http__connActor(fd, handler, cfg, reaper) {
   acr_http__connServeLoop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
   net.acrTcpClose(fd);
@@ -2591,7 +2658,7 @@ function acr_http__reaperAwaitDowns(active, deadlineNs) {
  * and immediately closes any client fd whose connection actor crashed before normal cleanup.
  */
 // local
-/** @template V, W @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrHttp__HttpConnMsg>, bigint>} active @caps (!io !actors !dyn) @returns {string} */
+/** @template V, W @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrHttp__HttpConnMsg>, bigint>} active @caps (!io !actors !e) @returns {string} */
 function acr_http__connReaperLoop(handler, cfg, reaperSelf, active) {
   const msg = recv();
   if ((numberp(msg) && (!f64p(msg)))) {
@@ -2690,7 +2757,10 @@ function acr_http__httpSharedListeners(fd, n) {
   }
 }
 
-/** Builds supervisor specs for all listeners so shutdown covers the entire group. */
+/**
+ * Builds supervisor specs for all listeners so shutdown covers the entire group.
+ * The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+ */
 // local
 /** @template E @param {readonly bigint[]} listeners @param {Pid<AcrHttp__HttpReaperMsg>} reaper @param {bigint} pollMs @param {readonly E[]} acc @caps (!io !actors !dyn) @returns {readonly E[]} */
 function acr_http__httpListenerSpecs(listeners, reaper, pollMs, acc) {
@@ -2708,7 +2778,7 @@ function acr_http__httpListenerSpecs(listeners, reaper, pollMs, acc) {
 
 /** Acquires all listeners before starting actors, returning nil if any bind fails. */
 // local
-/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @param {bigint} n @param {boolean} reuseport @caps (!io !actors !dyn) @returns {(ReadonlyMap<string, X> | null)} */
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @param {bigint} n @param {boolean} reuseport @caps (!io !actors !dyn !e) @returns {(ReadonlyMap<string, X> | null)} */
 function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
   const lp = (al_truthy(reuseport) ? net.acrTcpListenReuseportOpt(port) : net.acrTcpListenOpt(port));
   if ((lp === null)) {
@@ -2770,7 +2840,7 @@ function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
  * Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
  * :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
  */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn !e) @returns {R} */
 function acr_http__acrHttpStart(port, handler, opts) {
   const n = acr_http__optI64(opts, sym(":acceptors"), ((port < 0n) ? 1n : 4n));
   const reuseport = (
@@ -2786,13 +2856,13 @@ function acr_http__acrHttpStart(port, handler, opts) {
 }
 
 /** Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn !e) @returns {R} */
 function acr_http__acrHttpListen(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
 
 /** Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn !e) @returns {R} */
 function acr_http__acrHttpServe(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
@@ -3016,7 +3086,7 @@ function acr_http__tlsReadHttpRequest(conn, buf, cfg) {
  * Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
  */
 // local
-/** @template V, W @param {tls.Tlsconnection} conn @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @param {Pid<AcrHttp__HttpsReaperMsg>} reaper @caps (!io !actors !dyn) @returns {(tls.Tlsconnection | null)} */
+/** @template V, W @param {tls.Tlsconnection} conn @param {string} buf @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {bigint} remReqs @param {Pid<AcrHttp__HttpsReaperMsg>} reaper @caps (!io !actors !e) @returns {(tls.Tlsconnection | null)} */
 function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, reaper) {
   if ((remReqs <= 0n)) {
     return conn;
@@ -3076,7 +3146,7 @@ function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, reaper) 
 
 /** Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper. */
 // local
-/** @template V, W @param {tls.Tlsconnection} conn @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaper @caps (!io !actors !dyn) @returns {string} */
+/** @template V, W @param {tls.Tlsconnection} conn @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaper @caps (!io !actors !e) @returns {string} */
 function acr_http__httpsConnActor(conn, handler, cfg, reaper) {
   const finalConn = acr_http__httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
   if ((!(finalConn === null))) {
@@ -3121,7 +3191,7 @@ function acr_http__httpsReaperAwaitDowns(active, deadlineNs) {
  * Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
  */
 // local
-/** @template V, W @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrHttp__HttpsTracked>, bigint>} active @caps (!io !actors !dyn) @returns {string} */
+/** @template V, W @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<AcrHttp__HttpsTracked>, bigint>} active @caps (!io !actors !e) @returns {string} */
 function acr_http__httpsReaperLoop(handler, cfg, reaperSelf, active) {
   const msg = recv();
   if ((pairp(msg) && al_eq(head(msg), sym("accept-tls")))) {
@@ -3178,7 +3248,7 @@ function acr_http__httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo) {
 
 /** Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil. */
 // local
-/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn) @returns {(ReadonlyMap<string, X> | null)} */
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn !e) @returns {(ReadonlyMap<string, X> | null)} */
 function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
   const lp = net.acrTcpListenOpt(port);
   if ((lp === null)) {
@@ -3231,14 +3301,14 @@ function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
  * Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
  * Returned server handle works with acr-http-port and acr-http-stop.
  */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn !e) @returns {R} */
 function acr_http__acrHttpsServeOpts(port, handler, certDer, privSeed, opts) {
   const srv = ((0n === 1n) ? sym("server") : acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts));
   return srv;
 }
 
 /** Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn !e) @returns {R} */
 function acr_http__acrHttpsServe(port, handler, certDer, privSeed) {
   return acr_http__acrHttpsServeOpts(port, handler, certDer, privSeed, new Map());
 }
@@ -3735,7 +3805,7 @@ function acr_http__acrHttpsSessionClose(sess) {
 }
 
 /** Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address. */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {bigint} nAcceptors @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {bigint} nAcceptors @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn !e) @returns {R} */
 function acr_http__acrHttpServeMulti(port, handler, nAcceptors, opts) {
   const srv = (
     (0n === 1n)

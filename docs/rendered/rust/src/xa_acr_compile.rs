@@ -681,7 +681,7 @@ pub fn xa_acr_selftest_frame_guard() -> Val {
 }
 
 /// Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-/// par, and the green-stack frame-guard accounting).
+/// par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_all() -> Val {
     let r1 = xa_acr_selftest_manifest();
@@ -700,6 +700,8 @@ pub fn xa_acr_selftest_all() -> Val {
     let _7 = xa_acr_c_show_selftest(r7);
     let r8 = xa_acr_selftest_frame_guard();
     let _8 = xa_acr_c_show_selftest(r8);
-    "acr-selftest-all ok (8/8)"
+    let r9 = xa_acr_selftest_rt_qos();
+    let _9 = xa_acr_c_show_selftest(r9);
+    "acr-selftest-all ok (9/9)"
 }
 

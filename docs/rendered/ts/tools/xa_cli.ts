@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 526 fns, 0 structs | 204 effectful]
+// [Alien pure view (ts) | 527 fns, 0 structs | 204 effectful]
 // effects: sys-exec=64, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1743,6 +1743,7 @@ export function xacPrintHelp(): bigint {
   print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)");
   print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)");
   print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)");
+  print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)");
   print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
   print("  --target <triple>         Target OS/arch (default: x86-64-linux)");
@@ -2396,6 +2397,8 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacSetRuntime(al_sub(a, 10n, al_len(a)), rest, opts);
     } else if (al_equal(a, "--acr-coop")) {
       return xacParseArgsLoop(rest, mapPut(opts, "acr-coop", true));
+    } else if (al_equal(a, "--acr-rt-qos")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "acr-rt-qos", true));
     } else if (al_equal(a, "--acr-workers")) {
       return xacTakeAcrWorkers(rest, opts);
     } else if (al_truthy(xacStartsWithP(a, "--acr-workers="))) {
@@ -4336,7 +4339,8 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
     const cmd = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
       const coop = opts.get("acr-coop");
       const o2 = opts.get("o2");
-      const entry = ((al_truthy(isA64) && al_truthy(coop)) ? "xa-acr-compile-a64-elf-coop-packed" : ((al_truthy(isA64) && al_truthy(o2)) ? "xa-acr-compile-a64-elf-o2-packed" : (al_truthy(isA64) ? "xa-acr-compile-a64-elf-packed" : (al_truthy(coop) ? "xa-acr-compile-elf-coop-packed" : (al_truthy(o2) ? "xa-acr-compile-elf-o2-packed" : "xa-acr-compile-elf-packed")))));
+      const base = ((al_truthy(isA64) && al_truthy(coop)) ? "xa-acr-compile-a64-elf-coop-packed" : ((al_truthy(isA64) && al_truthy(o2)) ? "xa-acr-compile-a64-elf-o2-packed" : (al_truthy(isA64) ? "xa-acr-compile-a64-elf-packed" : (al_truthy(coop) ? "xa-acr-compile-elf-coop-packed" : (al_truthy(o2) ? "xa-acr-compile-elf-o2-packed" : "xa-acr-compile-elf-packed")))));
+      const entry = (al_truthy(opts.get("acr-rt-qos")) ? xacAcrRtQosEntry(base) : base);
       return append([compiler, "--call", entry], inFlags, tail_2);
     })() : (al_truthy(useFull) ? append(
       [
@@ -5295,10 +5299,14 @@ function xacDoCompileFileEx(opts: XacOpts, fileP: string, compiler: string, self
       ? (
         (opts.get("acr-coop") === null)
           ? (
-            (opts.get("acr-workers") === null)
+            (opts.get("acr-rt-qos") === null)
               ? (
-                (opts.get("no-actor-fastpath") === null)
-                  ? ((!al_truthy(xacA64TargetP(opts))) ? xacAcrSourceActorFreeP(fileP) : null)
+                (opts.get("acr-workers") === null)
+                  ? (
+                    (opts.get("no-actor-fastpath") === null)
+                      ? ((!al_truthy(xacA64TargetP(opts))) ? xacAcrSourceActorFreeP(fileP) : null)
+                      : null
+                  )
                   : null
               )
               : null
@@ -10875,11 +10883,35 @@ export function xacStrictTypesConflictErr(opts: XacOpts): unknown {
   }
 }
 
+/**
+ * Map a stock ACR compile entry onto its `--acr-rt-qos` variant (mirrors xa-acr-rt-qos-entry in
+ * src/xa_acr_driver.aln), so the flag swaps exactly the compiler `--call` target and nothing else.
+ */
+export function xacAcrRtQosEntry(base: string): string {
+  if (al_equal(base, "xa-acr-compile-elf-packed")) {
+    return "xa-acr-compile-elf-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-elf-o2-packed")) {
+    return "xa-acr-compile-elf-o2-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-elf-coop-packed")) {
+    return "xa-acr-compile-elf-coop-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-a64-elf-packed")) {
+    return "xa-acr-compile-a64-elf-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-a64-elf-o2-packed")) {
+    return "xa-acr-compile-a64-elf-o2-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-a64-elf-coop-packed")) {
+    return "xa-acr-compile-a64-elf-coop-rt-qos-packed";
+  } else {
+    throw new Error(("--acr-rt-qos: no rt-qos variant of " + base));
+  }
+}
+
 /** Reject invalid --acr option combinations and ACR-only flags used without --acr. */
 export function xacAcrConflictErr(opts: XacOpts): unknown {
   if ((opts.get("acr") === null)) {
     if (al_truthy(opts.get("acr-coop"))) {
       return cons("cli", "--acr-coop requires --acr (or --runtime acr)");
+    } else if (al_truthy(opts.get("acr-rt-qos"))) {
+      return cons("cli", "--acr-rt-qos requires --acr (or --runtime acr)");
     } else if ((!(opts.get("acr-workers") === null))) {
       return cons("cli", "--acr-workers requires --acr (or --runtime acr)");
     } else if (al_truthy(opts.get("no-actor-fastpath"))) {

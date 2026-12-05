@@ -740,7 +740,7 @@ xa_acr_selftest_frame_guard() ->
     end.
 
 %% Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-%% par, and the green-stack frame-guard accounting).
+%% par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
 % !caps: (!jit !io !try)
 xa_acr_selftest_all() ->
     R1 = xa_acr_selftest_manifest(),
@@ -759,7 +759,9 @@ xa_acr_selftest_all() ->
     _7 = xa_acr_c_show_selftest(R7),
     R8 = xa_acr_selftest_frame_guard(),
     _8 = xa_acr_c_show_selftest(R8),
-    "acr-selftest-all ok (8/8)".
+    R9 = xa_acr_selftest_rt_qos(),
+    _9 = xa_acr_c_show_selftest(R9),
+    "acr-selftest-all ok (9/9)".
 
 %% Alien semantics helpers
 

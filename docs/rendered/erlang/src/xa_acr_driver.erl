@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 65 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 82 fns, 0 structs | 9 effectful]
 -module(alien_mod).
--export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0]).
+-export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0]).
 
 %% Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
 %% bridges, handwritten assembly stubs, static data IR, declared data labels, and relocations.
@@ -1497,6 +1497,225 @@ xa_acr_selftest_asm_signature() ->
         (al_at(Res, 1) =:= "acr-adapter: ASM call signature mismatch: rt_acr_probe_stub")) of
         true -> "acr-asm-signature-selftest ok (wrong arity rejected)";
         false -> error(("acr-asm-signature-selftest: unexpected result " ++ format_sexp(Res)))
+    end.
+
+%% True iff an argv-style token list requests the opt-in soft-real-time QoS build (`--acr-rt-qos`).
+xa_acr_rt_qos_flag_p(Args) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case (al_car(Args) =:= "--acr-rt-qos") of
+            true -> true;
+            false -> xa_acr_rt_qos_flag_p(al_cdr(Args))
+        end
+    end.
+
+%% Remove every `--acr-rt-qos` token so the remaining argv reaches the stock ACR entry unchanged.
+xa_acr_rt_qos_strip_flag(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Args) =:= "--acr-rt-qos") of
+            true -> xa_acr_rt_qos_strip_flag(al_cdr(Args), Acc);
+            false -> xa_acr_rt_qos_strip_flag(al_cdr(Args), al_cons(al_car(Args), Acc))
+        end
+    end.
+
+%% Map a stock ACR compile entry onto its `--acr-rt-qos` variant, or nil for any other entry,
+%% so a driver that sees the flag swaps exactly one `--call` target and nothing else.
+xa_acr_rt_qos_entry(Base) ->
+    case (Base =:= "xa-acr-compile-elf-packed") of
+        true -> "xa-acr-compile-elf-rt-qos-packed";
+        false -> case (Base =:= "xa-acr-compile-elf-o2-packed") of
+            true -> "xa-acr-compile-elf-o2-rt-qos-packed";
+            false -> case (Base =:= "xa-acr-compile-elf-coop-packed") of
+                true -> "xa-acr-compile-elf-coop-rt-qos-packed";
+                false -> case (Base =:= "xa-acr-compile-a64-elf-packed") of
+                    true -> "xa-acr-compile-a64-elf-rt-qos-packed";
+                    false -> case (Base =:= "xa-acr-compile-a64-elf-o2-packed") of
+                        true -> "xa-acr-compile-a64-elf-o2-rt-qos-packed";
+                        false -> case (Base =:= "xa-acr-compile-a64-elf-coop-packed") of
+                            true -> "xa-acr-compile-a64-elf-coop-rt-qos-packed";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Runtime environment knobs read by lib/acr_qos.aln (ignored unless rt-qos is enabled).
+xa_acr_rt_qos_env_knobs() ->
+    ["ALIEN_ACR_RT_QOS", "ALIEN_ACR_PIN_WORKERS", "ALIEN_ACR_HEAP_QUOTA_KB", "ALIEN_ACR_MBOX_WATERMARK"].
+
+%% Linux affinity syscall numbers per target (x86-64 arch/x86/entry/syscalls/syscall_64.tbl,
+%% AArch64 include/uapi/asm-generic/unistd.h); -1 for unknown names or targets.
+xa_acr_rt_qos_syscall_nr(Target, Name) ->
+    case (Target =:= "x86-64") of
+        true -> case (Name =:= "sched_setaffinity") of
+            true -> 203;
+            false -> case (Name =:= "sched_getaffinity") of
+                true -> 204;
+                false -> case (Name =:= "getcpu") of
+                    true -> 309;
+                    false -> -1
+                end
+            end
+        end;
+        false -> case (Target =:= "aarch64") of
+            true -> case (Name =:= "sched_setaffinity") of
+                true -> 122;
+                false -> case (Name =:= "sched_getaffinity") of
+                    true -> 123;
+                    false -> case (Name =:= "getcpu") of
+                        true -> 168;
+                        false -> -1
+                    end
+                end
+            end;
+            false -> -1
+        end
+    end.
+
+%% True iff f is exactly lib/acr_qos.aln's compile-time stamp `(def- qos-build-flag-p () -> bool nil)`;
+%% a same-named definition with any other shape (another body, params, or return type) is left alone.
+% local
+xa_acr_rt_qos_flag_def_p(F) ->
+    (F =:= ['def-', 'qos-build-flag-p', nil, '->', bool, nil]).
+
+%% Replace the stamp definition inside one module body; returns (cons hit-count new-body).
+% local
+xa_acr_rt_qos_stamp_body(Body, Acc, Hits) ->
+    case (Body =:= nil orelse Body =:= []) of
+        true -> al_cons(Hits, lists:reverse(Acc));
+        false -> case al_truthy(xa_acr_rt_qos_flag_def_p(al_car(Body))) of
+            true -> xa_acr_rt_qos_stamp_body(
+                al_cdr(Body),
+                al_cons(['def-', 'qos-build-flag-p', nil, '->', bool, true], Acc),
+                (Hits + 1)
+            );
+            false -> xa_acr_rt_qos_stamp_body(al_cdr(Body), al_cons(al_car(Body), Acc), Hits)
+        end
+    end.
+
+%% True iff f is the `(module acr_qos ...)` form.
+% local
+xa_acr_rt_qos_module_p(F) ->
+    ((is_list(F) andalso F =/= []) andalso
+        (al_car(F) =:= module) andalso
+        al_pairp(al_cdr(F)) andalso
+        (al_nth(1, F) =:= acr_qos)).
+
+%% Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+% local
+xa_acr_rt_qos_stamp_loop(Forms, Acc, Hits) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_cons(Hits, lists:reverse(Acc));
+        false ->
+            F = al_car(Forms),
+            case al_truthy(xa_acr_rt_qos_module_p(F)) of
+                true ->
+                    R = xa_acr_rt_qos_stamp_body(al_cdr(al_cdr(F)), nil, 0),
+                    xa_acr_rt_qos_stamp_loop(
+                        al_cdr(Forms),
+                        al_cons([module | al_cons(acr_qos, al_cdr(R))], Acc),
+                        (Hits + al_car(R))
+                    );
+                false -> xa_acr_rt_qos_stamp_loop(al_cdr(Forms), al_cons(F, Acc), Hits)
+            end
+    end.
+
+%% Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
+%% that do not import acr_qos compile byte-identically to the stock ACR entry.
+xa_acr_rt_qos_stamp_forms(Forms) ->
+    al_cdr(xa_acr_rt_qos_stamp_loop(Forms, nil, 0)).
+
+%% `--acr-rt-qos` variant of xa-acr-compile-elf-packed (x86-64, -O1, preemptive).
+% !caps: (!jit !io !try)
+xa_acr_compile_elf_rt_qos_packed(Forms) ->
+    xa_acr_compile_elf_packed(xa_acr_rt_qos_stamp_forms(Forms)).
+
+%% `--acr-rt-qos` variant of xa-acr-compile-elf-o2-packed (x86-64, -O2, preemptive).
+% !caps: (!jit !io !try)
+xa_acr_compile_elf_o2_rt_qos_packed(Forms) ->
+    xa_acr_compile_elf_o2_packed(xa_acr_rt_qos_stamp_forms(Forms)).
+
+%% `--acr-rt-qos` variant of xa-acr-compile-elf-coop-packed (x86-64, -O1, cooperative).
+% !caps: (!jit !io !try)
+xa_acr_compile_elf_coop_rt_qos_packed(Forms) ->
+    xa_acr_compile_elf_coop_packed(xa_acr_rt_qos_stamp_forms(Forms)).
+
+%% `--acr-rt-qos` variant of xa-acr-compile-a64-elf-packed (AArch64, -O1, preemptive).
+% !caps: (!jit !io !try)
+xa_acr_compile_a64_elf_rt_qos_packed(Forms) ->
+    xa_acr_compile_a64_elf_packed(xa_acr_rt_qos_stamp_forms(Forms)).
+
+%% `--acr-rt-qos` variant of xa-acr-compile-a64-elf-o2-packed (AArch64, -O2, preemptive).
+% !caps: (!jit !io !try)
+xa_acr_compile_a64_elf_o2_rt_qos_packed(Forms) ->
+    xa_acr_compile_a64_elf_o2_packed(xa_acr_rt_qos_stamp_forms(Forms)).
+
+%% `--acr-rt-qos` variant of xa-acr-compile-a64-elf-coop-packed (AArch64, -O1, cooperative).
+% !caps: (!jit !io !try)
+xa_acr_compile_a64_elf_coop_rt_qos_packed(Forms) ->
+    xa_acr_compile_a64_elf_coop_packed(xa_acr_rt_qos_stamp_forms(Forms)).
+
+%% Self-test the rt-qos flag parser, entry mapping, verified syscall table, and source stamping.
+xa_acr_selftest_rt_qos() ->
+    Argv = ["--call", "x", "--acr-rt-qos", "--strict-types"],
+    Stripped = xa_acr_rt_qos_strip_flag(Argv, nil),
+    Forms = [
+        [def, keep, nil, 1],
+        [
+            module,
+            acr_qos,
+            [export, 'qos-build-flag-p'],
+            ['def-', 'qos-build-flag-p', nil, '->', bool, nil],
+            [def, other, nil, 2]
+        ],
+        [module, other_mod, ['def-', 'qos-build-flag-p', nil, '->', bool, nil]],
+        [module, acr_qos, ['def-', 'qos-build-flag-p', nil, '->', bool, ['user-hook']]]
+    ],
+    Res = xa_acr_rt_qos_stamp_loop(Forms, nil, 0),
+    Out = al_cdr(Res),
+    Qmod = al_nth(1, Out),
+    case (not al_truthy(xa_acr_rt_qos_flag_p(Argv))) of
+        true -> error("acr-rt-qos-selftest: flag not detected");
+        false -> case al_truthy(xa_acr_rt_qos_flag_p(Stripped)) of
+            true -> error("acr-rt-qos-selftest: flag not stripped");
+            false -> case (not (Stripped =:= ["--call", "x", "--strict-types"])) of
+                true -> error("acr-rt-qos-selftest: strip reordered argv");
+                false -> case (not (xa_acr_rt_qos_entry("xa-acr-compile-a64-elf-o2-packed") =:= "xa-acr-compile-a64-elf-o2-rt-qos-packed")) of
+                    true -> error("acr-rt-qos-selftest: entry mapping");
+                    false -> case (not al_null(xa_acr_rt_qos_entry("xa-compile-air-m4b-elf-packed"))) of
+                        true -> error("acr-rt-qos-selftest: stock entry mapped");
+                        false -> case (not ((xa_acr_rt_qos_syscall_nr("x86-64", "sched_setaffinity") == 203) andalso
+                            (xa_acr_rt_qos_syscall_nr("x86-64", "sched_getaffinity") == 204) andalso
+                            (xa_acr_rt_qos_syscall_nr("x86-64", "getcpu") == 309) andalso
+                            (xa_acr_rt_qos_syscall_nr("aarch64", "sched_setaffinity") == 122) andalso
+                            (xa_acr_rt_qos_syscall_nr("aarch64", "sched_getaffinity") == 123) andalso
+                            (xa_acr_rt_qos_syscall_nr("aarch64", "getcpu") == 168) andalso
+                            (xa_acr_rt_qos_syscall_nr("riscv64", "getcpu") == -1))) of
+                            true -> error("acr-rt-qos-selftest: syscall table");
+                            false -> case (not (al_car(Res) == 1)) of
+                                true -> error("acr-rt-qos-selftest: stamp count");
+                                false -> case (not (al_nth(0, Out) =:= [def, keep, nil, 1])) of
+                                    true -> error("acr-rt-qos-selftest: unrelated form changed");
+                                    false -> case (not (al_nth(3, Qmod) =:= ['def-', 'qos-build-flag-p', nil, '->', bool, true])) of
+                                        true -> error("acr-rt-qos-selftest: flag not stamped");
+                                        false -> case (not (al_nth(2, Out) =:= [module, other_mod, ['def-', 'qos-build-flag-p', nil, '->', bool, nil]])) of
+                                            true -> error("acr-rt-qos-selftest: foreign module stamped");
+                                            false -> case (not (al_nth(3, Out) =:= [module, acr_qos, ['def-', 'qos-build-flag-p', nil, '->', bool, ['user-hook']]])) of
+                                                true -> error("acr-rt-qos-selftest: non-canonical stamp definition rewritten");
+                                                false -> "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end.
 
 %% Alien semantics helpers
