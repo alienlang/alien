@@ -137,6 +137,11 @@ def compat_fixtures(root):
         "day": pa.array([1, 2], type=pa.date32()),
         "date": pa.array([0, 86400000], type=pa.date64()),
         "decimal": pa.array([Decimal("1.25"), Decimal("-2.50")], type=pa.decimal128(8, 2)),
+        "time32": pa.array([1, 2], type=pa.time32("ms")),
+        "time64": pa.array([1, None], type=pa.time64("us")),
+        "duration": pa.array([1, 2], type=pa.duration("ns")),
+        "fixed": pa.array([b"abc", None], type=pa.binary(3)),
+        "nothing": pa.nulls(2),
         "x": pa.array([2**60 + 2**36 + 1, -(2**60 + 2**36 + 1)], type=pa.int64()),
     })
     path = root / "types.parquet"
@@ -154,9 +159,15 @@ def compat_fixtures(root):
         return footer.replace(both32, logical32).replace(both64, converted64)
 
     edit_parquet_footer(path, path, independent_integer_annotations)
-    with ipc.new_file(root / "types.arrow", mixed.schema) as w:
-        w.write_table(mixed)
-    mixed["x"].to_numpy().astype("<f4").tofile(root / "want-dense-round")
+    # Arrow intervals have no PyArrow Parquet writer. Place them and a List<Null>
+    # before the supported column to exercise both FieldNode and buffer traversal.
+    x = mixed["x"]
+    arrow = mixed.drop(["x"]).append_column("interval", pa.array([(1, 2, 3), None], type=pa.month_day_nano_interval()))
+    arrow = arrow.append_column("null_list", pa.array([[None], []], type=pa.list_(pa.null())))
+    arrow = arrow.append_column("zero_fixed", pa.array([b"", b""], type=pa.binary(0))).append_column("x", x)
+    with ipc.new_file(root / "types.arrow", arrow.schema) as w:
+        w.write_table(arrow)
+    x.to_numpy().astype("<f4").tofile(root / "want-dense-round")
     nulls = pa.table({"x": pa.array([1, None], type=pa.int32())})
     pq.write_table(nulls, root / "null.parquet")
     with ipc.new_file(root / "null.arrow", nulls.schema) as w:
@@ -236,6 +247,45 @@ def large_fixtures(root):
         vals = [v or [] for v in lists["l"].slice(row, length).to_pylist()]
         np.asarray([x for v in vals for x in v], dtype="<i8").tofile(root / f"want-l{row}-l-val")
         np.asarray([0, *np.cumsum([len(v) for v in vals])], dtype="<i8").tofile(root / f"want-l{row}-l-off")
+
+
+def list_scan_fixture(root, name, rows, cols, items, batch):
+    """Write a single group and exact CSR bytes independently decoded by PyArrow."""
+    offsets = np.arange(rows + 1, dtype="<i4") * items
+    # Shift each column's view of one backing array to distinguish projections
+    # without allocating all their values at once. Every row has distinct IDs.
+    values = pa.array(np.arange(rows * items + cols, dtype="<i8"))
+    table = pa.table({f"l{i}": pa.ListArray.from_arrays(offsets + i, values) for i in range(cols)})
+    path = root / f"{name}.parquet"
+    pq.write_table(table, path, row_group_size=rows)
+    with pq.ParquetFile(path) as file:
+        assert file.metadata.num_row_groups == 1
+        row = 0
+        for record in file.iter_batches(batch_size=batch, use_threads=False):
+            for i, col in enumerate(record.columns):
+                off = col.offsets.to_numpy().astype("<i8")
+                prefix = root / f"want-{name}-{row}-l{i}"
+                col.values.slice(int(off[0]), int(off[-1] - off[0])).to_numpy().astype("<i8", copy=False).tofile(f"{prefix}-val")
+                (off - off[0]).tofile(f"{prefix}-off")
+            row += record.num_rows
+        assert row == rows
+
+
+def large_dictionary_fixture(root):
+    """Six real 40 MiB dictionaries must not crowd out a one-row read."""
+    rows = 5 << 20
+    values = np.arange(rows + 6, dtype="<i8")
+    table = pa.table({f"d{i}": values[i:i + rows] for i in range(6)})
+    path = root / "large-dicts.parquet"
+    pq.write_table(table, path, row_group_size=rows, compression="none", dictionary_pagesize_limit=48 << 20)
+    with pq.ParquetFile(path) as file:
+        group = file.metadata.row_group(0)
+        for i in range(6):
+            col = group.column(i)
+            assert (40 << 20) <= col.data_page_offset - col.dictionary_page_offset < (48 << 20)
+        for row, batch in zip((0, GROUP_ROWS), file.iter_batches(batch_size=GROUP_ROWS, use_threads=False)):
+            for i, col in enumerate(batch.columns):
+                col.slice(0, 1).to_numpy().astype("<i8", copy=False).tofile(root / f"want-dict-{row}-d{i}")
 
 
 def fixtures(root):
@@ -330,6 +380,12 @@ def fixtures(root):
         (root / f"fuzz-{j}.{key}").write_bytes(raw)
     compat_fixtures(root)
     large_fixtures(root)
+    # The full Parquet column is larger than the reader budget, but each
+    # requested batch fits. 256 and 8192 both divide the reader's row ceiling.
+    list_scan_fixture(root, "long-list", 66000, 1, 600, 256)
+    list_scan_fixture(root, "wide-list-1x", 140000, 6, 100, 8192)
+    list_scan_fixture(root, "wide-list-2x", 280000, 6, 100, 8192)
+    large_dictionary_fixture(root)
 
 
 def generate(root, rows):
