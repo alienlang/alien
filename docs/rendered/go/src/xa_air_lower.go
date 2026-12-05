@@ -1846,6 +1846,8 @@ func xaAirLInferCallRetcnt(hn any, env any, fnRetMap any) any {
 	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
+	} else if ((!alTruthy(lexicalP)) && alEqual(name, "ffi-f64-dot-norm-ptr")) {
+		return 2
 	} else if ((name == nil) || alTruthy(lexicalP) || alEqual(name, "funcall") || alEqual(name, "apply")) {
 		return -1
 	} else {
@@ -1866,6 +1868,8 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
+	} else if ((!alTruthy(lexicalP)) && alEqual(name, "ffi-f64-dot-norm-ptr")) {
+		return 2
 	} else if ((!alTruthy(lexicalP)) && (alEqual(name, "funcall") || alEqual(name, "apply"))) {
 		if (pairp(args) &&
 			symbolp(alHead(args)) &&
@@ -1880,6 +1884,8 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 				return -1
 			} else if ((!alTruthy(tAlias)) && alTruthy(xaAirLRetcntHasP(tBase, fnRetMap))) {
 				return xaAirLRetcntGet(tBase, fnRetMap)
+			} else if alEqual(tBase, "ffi-f64-dot-norm-ptr") {
+				return 2
 			} else if alTruthy(xaAirLBuiltinSymP(tBase)) {
 				return 1
 			} else {
@@ -3195,6 +3201,10 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_i64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-write-i64-vec") {
 		return []any{3, 3, "rt_ffi_write_i64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-f64-dot-ptr") {
+		return []any{3, 3, "rt_ffi_f64_dot_ptr", "ffi"}
+	} else if alEqual(hn, "ffi-f64-dot-norm-ptr") {
+		return []any{3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"}
 	} else if alEqual(hn, "cli-args") {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
@@ -5507,9 +5517,12 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		xattrs := xaAirLNthOrNil(data, 4)
 		attrs := func() any { if (cap_2 == nil) { return xattrs }; return alCons([]any{"cap", cap_2}, xattrs) }()
 		st1 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
-		mvRtP := (alEqual(rtName, "rt_b_apply") || alEqual(rtName, "rt_b_funcall"))
+		mvRtP := (alEqual(rtName, "rt_b_apply") ||
+			alEqual(rtName, "rt_b_funcall") ||
+			alEqual(rtName, "rt_ffi_f64_dot_norm_ptr"))
 		rcnt := xaAirLStRetcnt(st1)
-		effMv := func() any { if (alTruthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv)) { return xaAirLRetcntCapacity(rcnt) }; return wantMv }()
+		effMv0 := func() any { if (alTruthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv)) { return xaAirLRetcntCapacity(rcnt) }; return wantMv }()
+		effMv := func() any { if (alEqual(rtName, "rt_ffi_f64_dot_norm_ptr") && (effMv0 < 2)) { return 2 }; return effMv0 }()
 		callArgs := alCons([]any{alSym("imm-sym"), rtName}, xaAirLMapVars(vnames, nil))
 		tg := xaAirLTailRetguardKind(st1)
 		tgOk := ((tg == nil) || stringp(tg))

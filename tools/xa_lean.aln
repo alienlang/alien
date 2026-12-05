@@ -456,6 +456,7 @@
           (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
           (equal s "ffi-write-f64-vec")
           (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")
+          (equal s "ffi-f64-dot-ptr") (equal s "ffi-f64-dot-norm-ptr")
           (equal s "ffi-alloc-buf") (equal s "ffi-free-buf")
           (equal s "sys-fd-read-ptr") (equal s "sys-fd-read-exact-ptr")
           (equal s "sys-fd-write-ptr")

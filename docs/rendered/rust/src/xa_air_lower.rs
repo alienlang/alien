@@ -1685,6 +1685,8 @@ pub fn xa_air_l_infer_call_retcnt(hn: Val, env: Val, fn_ret_map: Val) -> Val {
     };
     if (!rc.is_none()) {
         rc
+    } else if ((!al_truthy(lexical_p)) && (name == "ffi-f64-dot-norm-ptr")) {
+        2
     } else if (name.is_none() || al_truthy(lexical_p) || (name == "funcall") || (name == "apply")) {
         -1
     } else {
@@ -1708,6 +1710,8 @@ pub fn xa_air_l_infer_call_retcnt_args(hn: Val, args: Val, env: Val, fn_ret_map:
     };
     if (!rc.is_none()) {
         rc
+    } else if ((!al_truthy(lexical_p)) && (name == "ffi-f64-dot-norm-ptr")) {
+        2
     } else if ((!al_truthy(lexical_p)) && ((name == "funcall") || (name == "apply"))) {
         if (pairp(args) && symbolp(head(args)) && (!head(args).is_none()) && (!(al_eq(head(args), true)))) {
             let tnm = symbol_to_string(head(args));
@@ -1719,6 +1723,8 @@ pub fn xa_air_l_infer_call_retcnt_args(hn: Val, args: Val, env: Val, fn_ret_map:
                 -1
             } else if ((!al_truthy(t_alias)) && al_truthy(xa_air_l_retcnt_has_p(t_base, fn_ret_map))) {
                 xa_air_l_retcnt_get(t_base, fn_ret_map)
+            } else if (t_base == "ffi-f64-dot-norm-ptr") {
+                2
             } else if al_truthy(xa_air_l_builtin_sym_p(t_base)) {
                 1
             } else {
@@ -2924,6 +2930,10 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![2, 2, "rt_ffi_read_i64_vec", "ffi"]
     } else if (hn == "ffi-write-i64-vec") {
         vec![3, 3, "rt_ffi_write_i64_vec", "ffi"]
+    } else if (hn == "ffi-f64-dot-ptr") {
+        vec![3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
+    } else if (hn == "ffi-f64-dot-norm-ptr") {
+        vec![3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     } else if (hn == "cli-args") {
         vec![0, 0, "rt_b_cli_args", "io"]
     } else if (hn == "append-file") {
@@ -4571,13 +4581,17 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         let xattrs = xa_air_l_nth_or_nil(data, 4);
         let attrs = (if cap.is_none() { xattrs } else { cons(vec!["cap", cap], xattrs) });
         let st1 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
-        let mv_rt_p = ((rt_name == "rt_b_apply") || (rt_name == "rt_b_funcall"));
+        let mv_rt_p = (
+            (rt_name == "rt_b_apply") ||
+            ((rt_name == "rt_b_funcall") || (rt_name == "rt_ffi_f64_dot_norm_ptr"))
+        );
         let rcnt = xa_air_l_st_retcnt(st1);
-        let eff_mv = if (al_truthy(in_tail) && (xa_air_l_retcnt_capacity(rcnt) > want_mv)) {
+        let eff_mv0 = if (al_truthy(in_tail) && (xa_air_l_retcnt_capacity(rcnt) > want_mv)) {
             xa_air_l_retcnt_capacity(rcnt)
         } else {
             want_mv
         };
+        let eff_mv = (if ((rt_name == "rt_ffi_f64_dot_norm_ptr") && (eff_mv0 < 2)) { 2 } else { eff_mv0 });
         let call_args = cons(vec![sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None));
         let tg = xa_air_l_tail_retguard_kind(st1);
         let tg_ok = (tg.is_none() || stringp(tg));

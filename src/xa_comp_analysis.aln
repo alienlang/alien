@@ -724,6 +724,8 @@
     ((equal name "ffi-write-f64-vec")      (list 3 "rt_ffi_write_f64_vec" "rt_clo_ffi_write_f64_vec"))
     ((equal name "ffi-read-i64-vec")       (list 2 "rt_ffi_read_i64_vec" "rt_clo_ffi_read_i64_vec"))
     ((equal name "ffi-write-i64-vec")      (list 3 "rt_ffi_write_i64_vec" "rt_clo_ffi_write_i64_vec"))
+    ((equal name "ffi-f64-dot-ptr")        (list 3 "rt_ffi_f64_dot_ptr" "rt_clo_ffi_f64_dot_ptr"))
+    ((equal name "ffi-f64-dot-norm-ptr")   (list 3 "rt_ffi_f64_dot_norm_ptr" "rt_clo_ffi_f64_dot_norm_ptr"))
     (t nil)))
 
 ;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
@@ -2334,7 +2336,8 @@
               ((or (and (equal argc 1) (xa-str-in hname "f64" "f64sqrt" "f64-vec-sum" "f32-vec-sum"))
                    (and (equal argc 2)
                         (xa-str-in hname "f64+" "f64-" "f64*" "f64/"
-                          "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot" "ffi-read-f64")))
+                          "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot" "ffi-read-f64"))
+                   (and (equal argc 3) (equal hname "ffi-f64-dot-ptr")))
                "f64")
               ((or (and (equal argc 1) (equal hname "f64-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "f64-vec-add" "f64-vec-mul" "f64-vec-scale"))
@@ -16704,7 +16707,8 @@
                  (equal nm "ffi-write-u8") (equal nm "ffi-memcpy")
                  (equal nm "ffi-memset") (equal nm "ffi-read-f64-vec")
                  (equal nm "ffi-read-f64-vec-into!") (equal nm "ffi-write-f64-vec")
-                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec"))
+                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec")
+                 (equal nm "ffi-f64-dot-ptr") (equal nm "ffi-f64-dot-norm-ptr"))
            "ffi"
            nil))
         (109
