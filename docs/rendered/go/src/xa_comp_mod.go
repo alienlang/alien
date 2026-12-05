@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1029 fns, 0 structs | 115 effectful]
+// [Alien pure view (go) | 1030 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21051,12 +21051,23 @@ func xaObjA64HasFnP(fns any, nm any) any {
 	}
 }
 
-// Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
-// (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
-// never start a thread keep their runtime list and get no extra IR.
-func xaObjA64ApplePthreadSwap(appleP any, fns any) any {
-	if (alTruthy(appleP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
+// Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+// machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
+// Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
+func xaObjA64ApplePthreadSwap(pthreadP any, fns any) any {
+	if (alTruthy(pthreadP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
 		return alCons(xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalA64PthreadTrampIr())
+	} else {
+		return alCons(fns, nil)
+	}
+}
+
+// x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+// machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
+// Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
+func xaObjX64AndroidPthreadSwap(androidP any, fns any) any {
+	if (alTruthy(androidP) && alTruthy(xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline"))) {
+		return alCons(xaAirRtPalDropFallbackTramp(fns, nil), xaAirRtPalX64PthreadTrampIr())
 	} else {
 		return alCons(fns, nil)
 	}
@@ -21235,7 +21246,11 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	ur := xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
-	rr := xaObjX64CompileFnsTd(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, nil)
+	pswap := xaObjX64AndroidPthreadSwap(
+		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
+		xaAirModFuncs(rtMod),
+	)
+	rr := xaObjX64CompileFnsTd(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, nil)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
 	ipr := xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P)
@@ -21245,7 +21260,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	t0 := xaAirM4bTrampCloIrOpts(nil, tcR15P)
 	t1 := xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, alOr(libP, func() any { return hasFfi }))
 	t2 := xaAirM4bTrampParSbIrOpts(t1, tcR15P)
-	trampIr := reverse(xaAirM4bTrampShaniIr(t2))
+	trampIr := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
 	expIr := xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, nil)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
 	saP := xaObjSaAnchorP(libP, exps, cbs)
@@ -21337,7 +21352,10 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
-	pswap := xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod))
+	pswap := xaObjA64ApplePthreadSwap(
+		alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
+		xaAirModFuncs(rtMod),
+	)
 	rr := xaObjA64CompileFns(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, nil)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
