@@ -47,10 +47,22 @@
     explicit
     (find-first-exec (list (sh/path-join "build" name)))))
 
-;; Truncate verbose command output for concise failure diagnostics.
+;; Keep the trailing max-len bytes of s so final failure/assertion lines remain visible.
+(def- tail-trunc ((s str) (max-len i64)) -> str
+  (let ((n (len s)))
+    (if (fx<= n max-len)
+      s
+      (cat "..." (sub s (fx- n (fx- max-len 3)) n)))))
+
+;; Truncate verbose command output for concise failure diagnostics, preserving stderr and stdout tail.
 (def- short-diag ((out str) (err str)) -> str
-  (let ((joined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err))))
-    (s/trunc joined 280 "...")))
+  (let ((o (s/trim out))
+        (e (s/trim err)))
+    (cond
+      ((and (fx> (len o) 0) (fx> (len e) 0))
+       (cat (tail-trunc o 160) " | " (s/trunc e 240 "...")))
+      ((fx> (len e) 0) (s/trunc e 280 "..."))
+      (t (tail-trunc o 280)))))
 
 ;; Compile one fixture with build/alien-compiler using entry (O1/O2/coop), returning #(rc out err ms).
 (def- acr-compile-fixture ((acr-comp str) (entry str) (src str) (out-elf str)) (!io !fs-ro !exec)
