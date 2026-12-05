@@ -3,6 +3,8 @@
 
 #include "rt_common.h"
 
+#include <float.h>
+
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #elif defined(__SSE__) || defined(__x86_64__) || defined(__i386__)
@@ -476,10 +478,23 @@ typedef struct {
     int64_t T;
     int64_t D;
     int mode;
+    int pf_dist;
 } RtTbeFwdCtx;
 
 static inline int64_t rt_tbe_idx_at(const int64_t *idx64, const int32_t *idx32, int64_t k) {
     return idx64 ? idx64[k] : (int64_t)idx32[k];
+}
+
+/* Only look ahead within validated indices for the current table. This can
+ * cross bag boundaries in a contiguous worker slice, including length-1 bags. */
+static inline void rt_tbe_fwd_prefetch(const RtTbeFwdCtx *c,
+                                      const int64_t *idx64, const int32_t *idx32,
+                                      int64_t row_base, int64_t k, int64_t pf_stop,
+                                      int64_t row_bytes) {
+    if (k < pf_stop) {
+        int64_t row = row_base + rt_tbe_idx_at(idx64, idx32, k + c->pf_dist);
+        rt_tbe_prefetch_row((const uint8_t *)c->weights + row * row_bytes, row_bytes);
+    }
 }
 
 /* Reduces one bag into dst[0..D-1] using non-FMA arithmetic so AVX-512F and
@@ -487,11 +502,13 @@ static inline int64_t rt_tbe_idx_at(const int64_t *idx64, const int32_t *idx32, 
 static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                                       const int64_t *idx64, const int32_t *idx32,
                                       int64_t row_base, int64_t s0, int64_t s1,
-                                      float *dst) {
+                                      int64_t pf_end, float *dst) {
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #endif
     int64_t D = c->D;
+    int64_t row_bytes = D * (c->w_dtype == DT_F32 ? 4 : 2);
+    int64_t pf_stop = c->pf_dist > 0 ? pf_end - c->pf_dist : 0;
     if (s0 >= s1) {
         if (D > 0) memset(dst, 0, (size_t)D * sizeof(float));
         return;
@@ -511,6 +528,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
         if (!c->psw) {
             if (c->w_dtype == DT_F32) {
                 for (int64_t k = s0; k < s1; ++k) {
+                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                     const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                     for (int v = 0; v < nvec; ++v) {
                         acc[v] = _mm512_add_ps(acc[v], _mm512_loadu_ps(src + v * 16));
@@ -518,6 +536,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                 }
             } else if (c->w_dtype == DT_BF16) {
                 for (int64_t k = s0; k < s1; ++k) {
+                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                     const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                     for (int v = 0; v < nvec; ++v) {
                         acc[v] = _mm512_add_ps(acc[v], rt_avx512_load_bf16_as_f32(src + v * 16));
@@ -525,6 +544,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                 }
             } else {
                 for (int64_t k = s0; k < s1; ++k) {
+                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                     const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                     for (int v = 0; v < nvec; ++v) {
                         acc[v] = _mm512_add_ps(acc[v], rt_avx512_load_f16_as_f32(src + v * 16));
@@ -534,6 +554,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
         } else {
             if (c->w_dtype == DT_F32) {
                 for (int64_t k = s0; k < s1; ++k) {
+                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                     const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                     __m512 vw = _mm512_set1_ps(c->psw[k]);
                     for (int v = 0; v < nvec; ++v) {
@@ -542,6 +563,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                 }
             } else if (c->w_dtype == DT_BF16) {
                 for (int64_t k = s0; k < s1; ++k) {
+                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                     const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                     __m512 vw = _mm512_set1_ps(c->psw[k]);
                     for (int v = 0; v < nvec; ++v) {
@@ -550,6 +572,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
                 }
             } else {
                 for (int64_t k = s0; k < s1; ++k) {
+                    rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                     const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                     __m512 vw = _mm512_set1_ps(c->psw[k]);
                     for (int v = 0; v < nvec; ++v) {
@@ -576,6 +599,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
     if (!c->psw) {
         if (c->w_dtype == DT_F32) {
             for (int64_t k = s0; k < s1; ++k) {
+                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                 const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                 int64_t d = 0;
 #if defined(__AVX512F__)
@@ -589,6 +613,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
             }
         } else if (c->w_dtype == DT_BF16) {
             for (int64_t k = s0; k < s1; ++k) {
+                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                 const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                 int64_t d = 0;
 #if defined(__AVX512F__)
@@ -602,6 +627,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
             }
         } else {
             for (int64_t k = s0; k < s1; ++k) {
+                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                 const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                 int64_t d = 0;
 #if defined(__AVX512F__)
@@ -617,6 +643,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
     } else {
         if (c->w_dtype == DT_F32) {
             for (int64_t k = s0; k < s1; ++k) {
+                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                 const float *src = wf32 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                 float w = c->psw[k];
                 int64_t d = 0;
@@ -632,6 +659,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
             }
         } else if (c->w_dtype == DT_BF16) {
             for (int64_t k = s0; k < s1; ++k) {
+                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                 const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                 float w = c->psw[k];
                 int64_t d = 0;
@@ -647,6 +675,7 @@ static inline void rt_tbe_fwd_one_bag(const RtTbeFwdCtx *c,
             }
         } else {
             for (int64_t k = s0; k < s1; ++k) {
+                rt_tbe_fwd_prefetch(c, idx64, idx32, row_base, k, pf_stop, row_bytes);
                 const uint16_t *src = w16 + (row_base + rt_tbe_idx_at(idx64, idx32, k)) * D;
                 float w = c->psw[k];
                 int64_t d = 0;
@@ -689,11 +718,12 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
         for (int64_t t = 0; t < T; ++t) {
             int64_t row_base = rt_read_idx_elem(c->row_offs, t);
             int64_t tb_base = t * B;
+            int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + b_end) : 0;
             for (int64_t b = b_start; b < b_end; ++b) {
                 int64_t tb_idx = tb_base + b;
                 int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
                 int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-                rt_tbe_fwd_one_bag(c, idx64, idx32, row_base, s0, s1,
+                rt_tbe_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, pf_end,
                                    c->out + (b * T + t) * D);
             }
         }
@@ -713,7 +743,7 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
         int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
         int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        rt_tbe_fwd_one_bag(c, idx64, idx32, row_base, s0, s1,
+        rt_tbe_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, s1,
                            c->out + out_idx * D);
     }
 }
@@ -758,6 +788,7 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
     ctx.T = T;
     ctx.D = D;
     ctx.mode = mode;
+    ctx.pf_dist = rt_tbe_prefetch_distance(weights->nbytes);
 
     int64_t work_elems = out_numel, nnz_d = 0;
     if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
@@ -1362,10 +1393,17 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     if (!weights || !row_acc || !dout ||
         !rt_tbe_is_weight_dtype(weights->dtype) || row_acc->dtype != DT_F32 || dout->dtype != DT_F32 ||
         D <= 0 || (mode != 0 && mode != 1) || (sr_mode != 0 && sr_mode != 1) ||
-        !isfinite(lr) || lr < 0.0 ||
-        !isfinite(eps) || eps <= 0.0 ||
-        !isfinite(wd) || wd < 0.0) {
+        !isfinite(lr) || lr < 0.0 || lr > FLT_MAX ||
+        !isfinite(eps) || eps <= 0.0 || eps > FLT_MAX ||
+        !isfinite(wd) || wd < 0.0 || wd > FLT_MAX) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
+    }
+    /* Check the values the f32 update will actually use, before even the
+     * empty-CSR fast path. A positive f64 epsilon can narrow to zero. */
+    float lrf = (float)lr, epsf = (float)eps, wdf = (float)wd;
+    if (!isfinite(lrf) || lrf < 0.0f || !isfinite(epsf) || epsf <= 0.0f ||
+        !isfinite(wdf) || wdf < 0.0f) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid narrowed TBE_BWD_ADAGRAD args");
     }
     if (in_place && (weights == row_acc || weights == dout || row_acc == dout)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_BWD_ADAGRAD in_place handles must not alias");
@@ -1402,9 +1440,6 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "TBE_BWD_ADAGRAD scratch arena OOM");
     }
 
-    float lrf = (float)lr;
-    float epsf = (float)eps;
-    float wdf = (float)wd;
     float inv_d = 1.0f / (float)D;
     const float *dout_p = (const float *)dout->host_ptr;
     const float *psw_p = psw ? (const float *)psw->host_ptr : NULL;
@@ -1836,10 +1871,11 @@ typedef struct {
     int64_t q_stride;
     int bits;
     int mode;
+    int pf_dist;
 } RtTbeQuantFwdCtx;
 
 static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c, int64_t t, int64_t b,
-                                            int64_t row_base, int64_t tb_idx) {
+                                            int64_t row_base, int64_t tb_idx, int64_t pf_end) {
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #endif
@@ -1848,8 +1884,14 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c, int64_t t
     int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
     if (s0 >= s1) return;
     float *dst = c->out + (b * T + t) * D;
+    int64_t pf_stop = c->pf_dist > 0 ? (pf_end < 0 ? s1 : pf_end) - c->pf_dist : 0;
 
     for (int64_t k = s0; k < s1; ++k) {
+        if (k < pf_stop) {
+            int64_t next = row_base + rt_read_idx_elem(c->indices, k + c->pf_dist);
+            rt_tbe_prefetch_row(c->q_data + next * c->q_stride, c->q_stride);
+            rt_tbe_prefetch_t0(c->q_params + 2 * next);
+        }
         int64_t row = row_base + rt_read_idx_elem(c->indices, k);
         const uint8_t *qrow = c->q_data + row * c->q_stride;
         float scale = c->q_params[2 * row];
@@ -1977,8 +2019,9 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
         for (int64_t t = 0; t < T; ++t) {
             int64_t row_base = rt_read_idx_elem(c->row_offs, t);
             int64_t tb_base = t * B;
+            int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + b_end) : 0;
             for (int64_t b = b_start; b < b_end; ++b) {
-                rt_tbe_quant_fwd_one_bag(c, t, b, row_base, tb_base + b);
+                rt_tbe_quant_fwd_one_bag(c, t, b, row_base, tb_base + b, pf_end);
             }
         }
         return;
@@ -1998,7 +2041,8 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t b = out_idx / T;
         int64_t t = out_idx % T;
         int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        rt_tbe_quant_fwd_one_bag(c, t, b, row_base, t * B + b);
+        /* Output order interleaves tables here, so look only within this bag. */
+        rt_tbe_quant_fwd_one_bag(c, t, b, row_base, t * B + b, -1);
     }
 }
 
@@ -2051,6 +2095,7 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
     ctx.q_stride = q_stride;
     ctx.bits = bits;
     ctx.mode = mode;
+    ctx.pf_dist = rt_tbe_prefetch_distance(q_data->nbytes);
 
     int64_t work_elems = out_numel, nnz_d = 0;
     if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
