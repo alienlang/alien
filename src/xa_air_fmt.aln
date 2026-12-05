@@ -1,0 +1,1634 @@
+
+;;; xa_air_fmt.aln: AIR S-expression parser and canonical printer (Stage-0)
+
+;;; ============================================================================
+;;; 5. Parser (S-expression -> AIR records)
+;;; ============================================================================
+
+;; Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation.
+(def xa-air-parse-type (form)
+  (cond
+    ((symbolp form)
+     (let ((s (symbol-to-string form)))
+       (if (xa-air-type-valid-p s) (xa-air-ok s) (xa-air-err (cat "air-parse: invalid type " s)))))
+    ((stringp form)
+     (if (xa-air-type-valid-p form) (xa-air-ok form) (xa-air-err (cat "air-parse: invalid type " form))))
+    ((and (pairp form) (xa-air-proper-list-p form) (equal (xa-list-len form) 3))
+     (let ((hd (xa-air-ident-str (car form)))
+           (el (xa-air-ident-str (nth 1 form)))
+           (lanes (nth 2 form)))
+       (if (and (or (equal hd "v") (equal hd "vec")) (stringp el))
+         (let ((vty (list 'vec el lanes)))
+           (if (xa-air-type-valid-p vty)
+             (xa-air-ok vty)
+             (xa-air-err "air-parse: invalid vector type")))
+         (xa-air-err "air-parse: invalid type form"))))
+    (t (xa-air-err "air-parse: invalid type form"))))
+
+;; Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation.
+(def xa-air-parse-fact (form)
+  (cond
+    ((symbolp form)
+     (let ((s (symbol-to-string form)))
+       (if (xa-air-fact-valid-p s) (xa-air-ok s) (xa-air-err (cat "air-parse: invalid fact " s)))))
+    ((stringp form)
+     (if (xa-air-fact-valid-p form) (xa-air-ok form) (xa-air-err (cat "air-parse: invalid fact " form))))
+    ((and (pairp form) (xa-air-proper-list-p form))
+     (let ((hd (xa-air-ident-str (car form)))
+           (n (xa-list-len form)))
+       (cond
+         ((and (equal hd "kind") (equal n 2))
+          (let ((k (xa-air-ident-str (nth 1 form))))
+            (if (and (stringp k) (not (null (xa-air-kind-info k))))
+              (xa-air-ok (list "kind" k))
+              (xa-air-err "air-parse: invalid kind in fact"))))
+         ((and (equal hd "tag") (equal n 2))
+          (let ((tg (nth 1 form)))
+            (if (and (numberp tg) (>= tg 0) (<= tg 7))
+              (xa-air-ok (list "tag" tg))
+              (xa-air-err "air-parse: invalid tag in fact"))))
+         ((and (equal hd "range") (equal n 3))
+          (let ((lo (nth 1 form))
+                (hi (nth 2 form)))
+            (if (and (numberp lo) (numberp hi) (<= lo hi))
+              (xa-air-ok (list "range" lo hi))
+              (xa-air-err "air-parse: invalid range in fact"))))
+         ((and (equal hd "len-of") (equal n 2))
+          (let ((vn (xa-air-val-ident-str (nth 1 form))))
+            (if (stringp vn)
+              (xa-air-ok (list "len-of" vn))
+              (xa-air-err "air-parse: invalid len-of in fact"))))
+         (t (xa-air-err "air-parse: invalid fact form")))))
+    (t (xa-air-err "air-parse: invalid fact form"))))
+
+;; Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
+(def xa-air-parse-facts-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((fr (xa-air-parse-fact (car xs))))
+      (if (xa-air-err-p fr)
+        fr
+        (xa-air-parse-facts-loop (cdr xs) (cons (cdr fr) acc))))))
+
+;; Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
+(def xa-air-parse-param (form)
+  (cond
+    ((symbolp form)
+     (let ((nm (xa-air-val-ident-str form)))
+       (if (null nm)
+         (xa-air-err "air-parse: invalid param name")
+         (xa-air-ok (list nm "val" nil)))))
+    ((and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 2))
+     (let ((nm (xa-air-val-ident-str (car form))))
+       (if (null nm)
+         (xa-air-err "air-parse: param name must be non-empty symbol or string (not t)")
+         (let ((tr (xa-air-parse-type (nth 1 form))))
+           (if (xa-air-err-p tr)
+             tr
+             (let ((rest (cdr (cdr form))))
+               (cond
+                 ((null rest) (xa-air-ok (list nm (cdr tr) nil)))
+                 ((null (cdr rest))
+                  (let ((f1 (car rest)))
+                    (if (null f1)
+                      (xa-air-ok (list nm (cdr tr) nil))
+                      (let ((sfr (xa-air-parse-fact f1)))
+                        (cond
+                          ((not (xa-air-err-p sfr))
+                           (xa-air-ok (list nm (cdr tr) (list (cdr sfr)))))
+                          ((and (pairp f1) (xa-air-proper-list-p f1))
+                           (let ((lfr (xa-air-parse-facts-loop f1 nil)))
+                             (if (xa-air-err-p lfr) lfr (xa-air-ok (list nm (cdr tr) (cdr lfr))))))
+                          (t sfr))))))
+                 (t
+                  (let ((fr (xa-air-parse-facts-loop rest nil)))
+                    (if (xa-air-err-p fr) fr (xa-air-ok (list nm (cdr tr) (cdr fr)))))))))))))
+    (t (xa-air-err "air-parse: malformed parameter"))))
+
+;; Tail-recursively parses a parameter list into canonical (name type facts) entries.
+(def xa-air-parse-params-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((pr (xa-air-parse-param (car xs))))
+      (if (xa-air-err-p pr)
+        pr
+        (xa-air-parse-params-loop (cdr xs) (cons (cdr pr) acc))))))
+
+;; Rejects duplicate SSA value names within a parameter list using a balanced string map.
+(def xa-air-check-dup-params-loop (ps seen)
+  (if (null ps)
+    (xa-air-ok t)
+    (let ((nm (nth 0 (car ps))))
+      (if (xa-sb-has-p nm seen)
+        (xa-air-err (cat "air-parse: duplicate SSA value " nm))
+        (xa-air-check-dup-params-loop (cdr ps) (xa-sb-put nm t seen))))))
+
+;; Tail-recursively parses a function's return type signature list.
+(def xa-air-parse-rets-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((tr (xa-air-parse-type (car xs))))
+      (if (xa-air-err-p tr)
+        tr
+        (xa-air-parse-rets-loop (cdr xs) (cons (cdr tr) acc))))))
+
+;; Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
+(def xa-air-parse-effs-loop (xs mask)
+  (if (null xs)
+    (xa-air-ok mask)
+    (let ((x (car xs)))
+      (if (numberp x)
+        (if (and (>= x 0) (<= x 511))
+          (xa-air-parse-effs-loop (cdr xs) (fxor mask x))
+          (xa-air-err "air-parse: effect mask out of range 0..511"))
+        (let ((s (xa-air-ident-str x)))
+          (if (null s)
+            (xa-air-err "air-parse: invalid effect entry")
+            (let ((b (xa-air-eff-bit s)))
+              (if (equal b 0)
+                (xa-air-err (cat "air-parse: unknown effect " s))
+                (xa-air-parse-effs-loop (cdr xs) (fxor mask b))))))))))
+
+;; Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
+(def xa-air-parse-caps-loop (xs mask)
+  (if (null xs)
+    (xa-air-ok mask)
+    (let ((x (car xs)))
+      (if (numberp x)
+        (if (and (>= x 0) (<= x 1023))
+          (xa-air-parse-caps-loop (cdr xs) (fxor mask x))
+          (xa-air-err "air-parse: cap mask out of range 0..1023"))
+        (let ((s (xa-air-ident-str x)))
+          (if (null s)
+            (xa-air-err "air-parse: invalid cap entry")
+            (let ((b (xa-air-cap-bit s)))
+              (if (equal b 0)
+                (xa-air-err (cat "air-parse: unknown cap " s))
+                (xa-air-parse-caps-loop (cdr xs) (fxor mask b))))))))))
+
+;; Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
+(def xa-air-special-float-str (s)
+  (let ((low (string-downcase s)))
+    (cond
+      ((or (equal low "inf") (equal low "+inf")) "inf")
+      ((equal low "-inf") "-inf")
+      ((equal low "nan") "nan")
+      (t nil))))
+
+;; Parses an (f ...) float immediate payload, accepting numbers, hex bit patterns, and special floats.
+(def xa-air-parse-operand-f (v)
+  (cond
+    ((f64p v) (xa-air-ok (list 'imm-f (f64->str v))))
+    ((numberp v) (xa-air-ok (list 'imm-f (f64->str (f64 v)))))
+    ((symbolp v)
+     (let ((s (symbol-to-string v)))
+       (if (xa-air-hex-imm-p s)
+         (xa-air-ok (list 'imm-f s))
+         (let ((sp (xa-air-special-float-str s)))
+           (if (stringp sp)
+             (xa-air-ok (list 'imm-f sp))
+             (xa-air-err (cat "air-parse: invalid (f ...) float literal " s)))))))
+    ((stringp v)
+     (cond
+       ((xa-air-hex-imm-p v) (xa-air-ok (list 'imm-f v)))
+       ((xa-std-fl-lit-p v) (xa-air-ok (list 'imm-f (f64->str (f64 v)))))
+       (t
+        (let ((sp (xa-air-special-float-str v)))
+          (if (stringp sp)
+            (xa-air-ok (list 'imm-f sp))
+            (xa-air-err (cat "air-parse: invalid (f ...) float literal " v)))))))
+    (t (xa-air-err "air-parse: invalid (f ...) operand"))))
+
+;; Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
+(def xa-air-parse-simple-operand (form)
+  (cond
+    ((null form) (xa-air-ok (list 'imm-nil)))
+    ((equal form t) (xa-air-ok (list 'imm-t)))
+    ((symbolp form)
+     (let ((s (symbol-to-string form)))
+       (if (fx> (len s) 0)
+         (xa-air-ok (list 'var s))
+         (xa-air-err "air-parse: empty var name"))))
+    ((numberp form) (xa-air-ok (list 'imm-i form)))
+    ((f64p form) (xa-air-ok (list 'imm-f (f64->str form))))
+    ((stringp form) (xa-air-ok (list 'imm-str form)))
+    ((and (pairp form) (xa-air-proper-list-p form))
+     (let ((hd (xa-air-ident-str (car form)))
+           (n (xa-list-len form)))
+       (cond
+         ((and (equal hd "i") (equal n 2) (numberp (nth 1 form)))
+          (xa-air-ok (list 'imm-i (nth 1 form))))
+         ((and (equal hd "f") (equal n 2))
+          (xa-air-parse-operand-f (nth 1 form)))
+         ((and (equal hd "sym") (equal n 2))
+          ;; Unlike identifiers, literal symbols may have an empty name (`||`).
+          (let ((v (nth 1 form)))
+            (cond
+              ((symbolp v) (xa-air-ok (list 'imm-sym (symbol-to-string v))))
+              ((stringp v) (xa-air-ok (list 'imm-sym (string-downcase v))))
+              (t (xa-air-err "air-parse: invalid (sym ...) operand")))))
+         ((and (equal hd "str") (equal n 2) (stringp (nth 1 form)))
+          (xa-air-ok (list 'imm-str (nth 1 form))))
+         ((and (equal hd "data") (equal n 2))
+          (let ((lbl (xa-air-ident-str (nth 1 form))))
+            (if (null lbl)
+              (xa-air-err "air-parse: invalid (data ...) operand")
+              (xa-air-ok (list 'imm-data lbl)))))
+         ((and (equal hd "type") (equal n 2))
+          (let ((tr (xa-air-parse-type (nth 1 form))))
+            (if (xa-air-err-p tr)
+              tr
+              (xa-air-ok (list 'imm-type (cdr tr))))))
+         ((and (equal hd "kind") (equal n 2))
+          (let ((k (xa-air-ident-str (nth 1 form))))
+            (if (xa-air-guard-kind-p k)
+              (xa-air-ok (list 'imm-kind k))
+              (xa-air-err "air-parse: unknown kind in (kind ...)"))))
+         ((and (equal hd "fact") (equal n 2))
+          (let ((fr (xa-air-parse-fact (nth 1 form))))
+            (if (xa-air-err-p fr)
+              fr
+              (xa-air-ok (list 'imm-fact (cdr fr))))))
+         ((equal hd "blk")
+          (xa-air-err "air-parse: nested (blk ...) not allowed inside block-ref args"))
+         ((or (equal hd "v") (equal hd "vec"))
+          (let ((tr (xa-air-parse-type form)))
+            (if (xa-air-err-p tr) tr (xa-air-ok (list 'imm-type (cdr tr))))))
+         (t (xa-air-err "air-parse: malformed operand form")))))
+    (t (xa-air-err "air-parse: malformed operand"))))
+
+;; Tail-recursively parses the argument operands passed to a block target reference.
+(def xa-air-parse-blk-ref-args (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((or1 (xa-air-parse-simple-operand (car xs))))
+      (if (xa-air-err-p or1)
+        or1
+        (xa-air-parse-blk-ref-args (cdr xs) (cons (cdr or1) acc))))))
+
+;; Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
+(def xa-air-parse-blk-ref (form)
+  (cond
+    ((or (symbolp form) (stringp form))
+     (let ((bn (xa-air-ident-str form)))
+       (if (null bn)
+         (xa-air-err "air-parse: block ref name must be non-empty symbol or string")
+         (xa-air-ok (list 'blk-ref bn nil)))))
+    ((and (pairp form) (xa-air-proper-list-p form))
+     (let ((bn (xa-air-ident-str (car form))))
+       (if (null bn)
+         (xa-air-err "air-parse: block ref name must be non-empty symbol or string")
+         (let ((ar (xa-air-parse-blk-ref-args (cdr form) nil)))
+           (if (xa-air-err-p ar)
+             ar
+             (xa-air-ok (list 'blk-ref bn (cdr ar))))))))
+    (t (xa-air-err "air-parse: malformed block ref"))))
+
+;; Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
+(def xa-air-parse-operand (form)
+  (if (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 2)
+           (equal (xa-air-ident-str (car form)) "blk"))
+    (xa-air-parse-blk-ref (cdr form))
+    (xa-air-parse-simple-operand form)))
+
+;; Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
+(def xa-air-clause-head-p (x)
+  (if (and (pairp x) (xa-air-proper-list-p x))
+    (let ((hd (xa-air-ident-str (car x))))
+      (or (equal hd "facts")
+          (equal hd "src")
+          (equal hd "ord")
+          (equal hd "reuse")
+          (equal hd "cap")
+          (equal hd "eff")
+          (equal hd "attr")))
+    nil))
+
+;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
+(def xa-air-reserved-attr-key-p (k)
+  (or (equal k "ord")
+      (equal k "reuse")
+      (equal k "cap")
+      (equal k "eff")
+      (equal k "facts")
+      (equal k "src")))
+
+;; Checks whether an attribute alist already contains a key to detect duplicate clauses.
+(def xa-air-attr-has-key-p (attrs k)
+  (cond
+    ((null attrs) nil)
+    ((equal (nth 0 (car attrs)) k) t)
+    (t (xa-air-attr-has-key-p (cdr attrs) k))))
+
+;; Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
+(def xa-air-split-tail-clauses-loop (rev-xs clauses)
+  (if (and (pairp rev-xs) (xa-air-clause-head-p (car rev-xs)))
+    (xa-air-split-tail-clauses-loop (cdr rev-xs) (cons (car rev-xs) clauses))
+    (cons (reverse rev-xs) clauses)))
+
+;; Parses trailing instruction/terminator clauses into (facts src attrs), enforcing uniqueness and domains.
+(def xa-air-parse-clauses-loop (xs facts src attrs)
+  (if (null xs)
+    (xa-air-ok (list facts src (reverse attrs)))
+    (let ((cl (car xs)))
+      (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
+        (xa-air-err "air-parse: malformed trailing clause")
+        (let ((hd (xa-air-ident-str (car cl)))
+              (n (xa-list-len cl)))
+          (cond
+            ((equal hd "facts")
+             (let ((fr (xa-air-parse-facts-loop (cdr cl) nil)))
+               (if (xa-air-err-p fr)
+                 fr
+                 (xa-air-parse-clauses-loop (cdr xs) (xa-append-fast facts (cdr fr)) src attrs))))
+            ((and (equal hd "src") (equal n 2))
+             (let ((v (nth 1 cl)))
+               (if (or (null v) (and (numberp v) (>= v 0) (<= v 2305843009213693951)))
+                 (xa-air-parse-clauses-loop (cdr xs) facts v attrs)
+                 (xa-air-err "air-parse: (src ...) expects non-negative fixnum or nil"))))
+            ((and (equal hd "ord") (equal n 2))
+             (let ((o (xa-air-ident-str (nth 1 cl))))
+               (cond
+                 ((or (not (stringp o)) (not (xa-air-ord-valid-p o)))
+                  (xa-air-err "air-parse: invalid (ord ...) clause"))
+                 ((xa-air-attr-has-key-p attrs "ord")
+                  (xa-air-err "air-parse: duplicate (ord ...) clause"))
+                 (t (xa-air-parse-clauses-loop (cdr xs) facts src (cons (list "ord" o) attrs))))))
+            ((and (equal hd "reuse") (fx<= n 2))
+             (let ((rv (if (fx= n 2) (nth 1 cl) t)))
+               (cond
+                 ((and (not (null rv)) (not (equal rv t)))
+                  (xa-air-err "air-parse: (reuse ...) expects boolean or no args"))
+                 ((xa-air-attr-has-key-p attrs "reuse")
+                  (xa-air-err "air-parse: duplicate (reuse ...) clause"))
+                 (t (xa-air-parse-clauses-loop (cdr xs) facts src (cons (list "reuse" (if (null rv) nil t)) attrs))))))
+            ((and (equal hd "cap") (equal n 2))
+             (let ((cp (xa-air-ident-str (nth 1 cl))))
+               (cond
+                 ((or (not (stringp cp)) (equal (xa-air-cap-bit cp) 0))
+                  (xa-air-err (cat "air-parse: invalid (cap ...) clause " (if (stringp cp) cp ""))))
+                 ((xa-air-attr-has-key-p attrs "cap")
+                  (xa-air-err "air-parse: duplicate (cap ...) clause"))
+                 (t (xa-air-parse-clauses-loop (cdr xs) facts src (cons (list "cap" cp) attrs))))))
+            ((and (equal hd "eff") (fx>= n 2))
+             (if (xa-air-attr-has-key-p attrs "eff")
+               (xa-air-err "air-parse: duplicate (eff ...) clause")
+               (let ((er (xa-air-parse-effs-loop (cdr cl) 0)))
+                 (if (xa-air-err-p er)
+                   er
+                   (xa-air-parse-clauses-loop (cdr xs) facts src (cons (list "eff" (cdr er)) attrs))))))
+            ((and (equal hd "attr") (equal n 3))
+             (let ((ak (xa-air-ident-str (nth 1 cl))))
+               (cond
+                 ((not (stringp ak)) (xa-air-err "air-parse: invalid (attr ...) key"))
+                 ((xa-air-reserved-attr-key-p ak)
+                  (xa-air-err (cat "air-parse: reserved attr key " ak)))
+                 (t (xa-air-parse-clauses-loop (cdr xs) facts src (cons (list ak (nth 2 cl)) attrs))))))
+            (t (xa-air-err (cat "air-parse: invalid or unknown clause " (if (stringp hd) hd ""))))))))))
+
+;; Tail-recursively parses a homogeneous list of general AIR operands.
+(def xa-air-parse-op-list-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((or1 (xa-air-parse-operand (car xs))))
+      (if (xa-air-err-p or1)
+        or1
+        (xa-air-parse-op-list-loop (cdr xs) (cons (cdr or1) acc))))))
+
+;; Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
+(def xa-air-op-takes-type0-p (op)
+  (or (equal op "l.load")
+      (equal op "l.load.imm")
+      (equal op "l.load.vol")
+      (equal op "l.store")
+      (equal op "l.loadx")
+      (equal op "l.storex")
+      (equal op "l.load.acq")
+      (equal op "l.load.sc")
+      (equal op "l.store.rel")
+      (equal op "l.store.sc")
+      (equal op "l.cas")
+      (equal op "l.xchg")
+      (equal op "l.xadd")
+      (equal op "v.load")
+      (equal op "v.store")))
+
+;; Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
+(def xa-air-op-takes-sym0-p (op)
+  (or (equal op "call")
+      (equal op "call.u")
+      (equal op "call.rt")
+      (equal op "call.ext")
+      (equal op "call.ext.raw")
+      (equal op "tailcall")
+      (equal op "tailcall.u")
+      (equal op "tailcall.rt")
+      (equal op "h.clo.new")
+      (equal op "l.cpu.has")
+      (equal op "l.sys")
+      (equal op "l.sym.addr")
+      (equal op "trap")))
+
+;; Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
+(def xa-air-op-takes-kind0-p (op)
+  (or (equal op "h.is") (equal op "h.check")))
+
+;; Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
+(def xa-air-type-form-p (x)
+  (or (and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "type"))
+      (not (xa-air-err-p (xa-air-parse-type x)))))
+
+;; Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
+(def xa-air-parse-type-arg0 (a0)
+  (if (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "type"))
+    (xa-air-parse-simple-operand a0)
+    (let ((tr (xa-air-parse-type a0)))
+      (if (xa-air-err-p tr) tr (xa-air-ok (list 'imm-type (cdr tr)))))))
+
+;; Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
+(def xa-air-parse-sym-arg0 (a0)
+  (cond
+    ((and (symbolp a0) (not (equal a0 t)))
+     (let ((s (symbol-to-string a0)))
+       (if (fx> (len s) 0) (xa-air-ok (list 'imm-sym s)) (xa-air-err "air-parse: empty symbol arg"))))
+    ((stringp a0)
+     (if (fx> (len a0) 0) (xa-air-ok (list 'imm-sym a0)) (xa-air-err "air-parse: empty string arg")))
+    (t (xa-air-parse-operand a0))))
+
+;; Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
+(def xa-air-guard-kind-p (k)
+  (and (stringp k)
+    (not (equal k "t"))
+    (or (equal k "fix")
+      (equal k "nil")
+      (equal k "number")
+      (equal k "list")
+      (not (null (xa-air-kind-info k))))))
+
+;; Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
+(def xa-air-parse-kind-arg0 (a0)
+  (if (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "kind"))
+    (xa-air-parse-simple-operand a0)
+    (let ((k (xa-air-ident-str a0)))
+      (if (xa-air-guard-kind-p k)
+        (xa-air-ok (list 'imm-kind k))
+        (xa-air-err (cat "air-parse: unknown kind " (if (stringp k) k "")))))))
+
+;; Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
+(def xa-air-parse-fact-arg (a1)
+  (if (and (pairp a1) (xa-air-proper-list-p a1) (equal (xa-air-ident-str (car a1)) "fact"))
+    (xa-air-parse-simple-operand a1)
+    (let ((fr (xa-air-parse-fact a1)))
+      (if (xa-air-err-p fr)
+        fr
+        (xa-air-ok (list 'imm-fact (cdr fr)))))))
+
+;; Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
+(def xa-air-parse-sw-key (k)
+  (cond
+    ((numberp k) (xa-air-ok k))
+    ((symbolp k)
+     (let ((s (symbol-to-string k)))
+       (if (fx> (len s) 0) (xa-air-ok s) (xa-air-err "air-parse: empty switch key"))))
+    ((stringp k)
+     (if (fx> (len k) 0) (xa-air-ok k) (xa-air-err "air-parse: empty switch key")))
+    ((and (pairp k) (xa-air-proper-list-p k) (equal (xa-air-ident-str (car k)) "sym") (equal (xa-list-len k) 2))
+     (let ((s (xa-air-ident-str (nth 1 k))))
+       (if (stringp s) (xa-air-ok s) (xa-air-err "air-parse: invalid switch key"))))
+    ((and (pairp k) (xa-air-proper-list-p k) (equal (xa-air-ident-str (car k)) "i") (equal (xa-list-len k) 2) (numberp (nth 1 k)))
+     (xa-air-ok (nth 1 k)))
+    (t (xa-air-err "air-parse: invalid switch key"))))
+
+;; Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
+(def xa-air-parse-sw-arm (arm)
+  (if (not (and (pairp arm) (xa-air-proper-list-p arm) (equal (xa-list-len arm) 2)))
+    (xa-air-err "air-parse: malformed switch arm")
+    (let ((kr (xa-air-parse-sw-key (car arm))))
+      (if (xa-air-err-p kr)
+        kr
+        (let ((br1 (xa-air-parse-blk-ref (nth 1 arm))))
+          (if (xa-air-err-p br1)
+            br1
+            (xa-air-ok (list 'sw-arm (cdr kr) (cdr br1)))))))))
+
+;; Tail-recursively parses a list of switch arms into sw-arm records.
+(def xa-air-parse-sw-arms-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((ar (xa-air-parse-sw-arm (car xs))))
+      (if (xa-air-err-p ar)
+        ar
+        (xa-air-parse-sw-arms-loop (cdr xs) (cons (cdr ar) acc))))))
+
+;; Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
+(def xa-air-grouped-sw-arm-elem-p (a)
+  (and (pairp a) (xa-air-proper-list-p a) (equal (xa-list-len a) 2)))
+
+;; Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
+(def xa-air-all-sw-arms-p (xs)
+  (cond
+    ((null xs) t)
+    ((xa-air-grouped-sw-arm-elem-p (car xs)) (xa-air-all-sw-arms-p (cdr xs)))
+    (t nil)))
+
+;; Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
+(def xa-air-grouped-sw-arms-p (r1)
+  (cond
+    ((null r1) t)
+    ((and (pairp r1) (xa-air-proper-list-p r1) (xa-air-all-sw-arms-p r1))
+     (let* ((a0 (car r1))
+            (hd (xa-air-ident-str (car a0))))
+       (or (and (not (equal hd "i")) (not (equal hd "sym")))
+           (pairp (nth 1 a0)))))
+    (t nil)))
+
+;; Recognizes a (default target) clause in switch and h.case forms.
+(def xa-air-default-clause-p (x)
+  (and (pairp x) (xa-air-proper-list-p x) (equal (xa-list-len x) 2)
+       (equal (xa-air-ident-str (car x)) "default")))
+
+;; Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
+(def xa-air-operand-tag-hd-p (hd)
+  (or (equal hd "i") (equal hd "f") (equal hd "sym") (equal hd "str")
+      (equal hd "data") (equal hd "type") (equal hd "kind") (equal hd "fact")
+      (equal hd "blk")))
+
+;; Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
+(def xa-air-parse-hcase-flat-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((x (car xs)))
+      (if (and (pairp x) (xa-air-proper-list-p x) (equal (xa-list-len x) 2))
+        (let ((hd (xa-air-ident-str (car x)))
+              (x1 (nth 1 x)))
+          (cond
+            ((equal hd "default")
+             (let ((dr (xa-air-parse-blk-ref x1)))
+               (if (xa-air-err-p dr) dr (xa-air-parse-hcase-flat-loop (cdr xs) (cons (cdr dr) acc)))))
+            ((and (xa-air-operand-tag-hd-p hd) (not (pairp x1)))
+             (let ((or1 (xa-air-parse-operand x)))
+               (if (xa-air-err-p or1) or1 (xa-air-parse-hcase-flat-loop (cdr xs) (cons (cdr or1) acc)))))
+            (t
+             (let ((ar (xa-air-parse-sw-arm x)))
+               (if (xa-air-err-p ar) ar (xa-air-parse-hcase-flat-loop (cdr xs) (cons (cdr ar) acc)))))))
+        (let ((or1 (xa-air-parse-operand x)))
+          (if (xa-air-err-p or1) or1 (xa-air-parse-hcase-flat-loop (cdr xs) (cons (cdr or1) acc))))))))
+
+;; Parses h.case arms and optional default target in either grouped or flat textual syntax.
+(def xa-air-parse-hcase-tail (rest)
+  (if (null rest)
+    (xa-air-ok nil)
+    (let ((r1 (car rest))
+          (tail (cdr rest)))
+      (if (and (xa-air-grouped-sw-arms-p r1)
+               (or (null tail) (xa-air-default-clause-p (car tail))))
+        (let ((ar (xa-air-parse-sw-arms-loop r1 nil)))
+          (cond
+            ((xa-air-err-p ar) ar)
+            ((null tail) (xa-air-ok (cdr ar)))
+            (t
+             (let ((dr (xa-air-parse-blk-ref (nth 1 (car tail))))
+                   (rr (xa-air-parse-op-list-loop (cdr tail) nil)))
+               (cond
+                 ((xa-air-err-p dr) dr)
+                 ((xa-air-err-p rr) rr)
+                 (t (xa-air-ok (xa-append-fast (cdr ar) (cons (cdr dr) (cdr rr))))))))))
+        (xa-air-parse-hcase-flat-loop rest nil)))))
+
+;; Parses a leading type argument followed by standard operands for typed memory and cast ops.
+(def xa-air-parse-typed0-and-rest (a0 rest)
+  (let ((r0 (xa-air-parse-type-arg0 a0)))
+    (if (xa-air-err-p r0)
+      r0
+      (let ((rr (xa-air-parse-op-list-loop rest nil)))
+        (if (xa-air-err-p rr) rr (xa-air-ok (cons (cdr r0) (cdr rr))))))))
+
+;; Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
+(def xa-air-parse-sym0-and-rest (a0 rest)
+  (let ((r0 (xa-air-parse-sym-arg0 a0)))
+    (if (xa-air-err-p r0)
+      r0
+      (let ((rr (xa-air-parse-op-list-loop rest nil)))
+        (if (xa-air-err-p rr) rr (xa-air-ok (cons (cdr r0) (cdr rr))))))))
+
+;; Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
+(def xa-air-parse-tc-args (op a0 rest n)
+  (if (or (and (equal op "l.tc.load") (or (equal n 2) (equal n 3)))
+          (and (equal op "l.tc.store") (or (equal n 3) (equal n 4))))
+    (if (xa-air-type-form-p a0)
+      (let ((r0 (xa-air-parse-type-arg0 a0))
+            (r1 (xa-air-parse-sym-arg0 (car rest)))
+            (rr (xa-air-parse-op-list-loop (cdr rest) nil)))
+        (cond
+          ((xa-air-err-p r0) r0)
+          ((xa-air-err-p r1) r1)
+          ((xa-air-err-p rr) rr)
+          (t (xa-air-ok (cons (cdr r0) (cons (cdr r1) (cdr rr)))))))
+      (xa-air-parse-sym0-and-rest a0 rest))
+    (xa-air-parse-sym0-and-rest a0 rest)))
+
+;; Identifies conversion and broadcast ops that accept an optional leading target-type argument.
+(def xa-air-parse-opt-width-op-p (op)
+  (or (equal op "l.zext")
+      (equal op "l.sext")
+      (equal op "l.trunc")
+      (equal op "l.bitcast")
+      (equal op "v.broadcast")
+      (equal op "v.movemask")
+      (equal op "v.widen")
+      (equal op "v.extract")))
+
+;; Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
+(def xa-air-parse-op-args (op raw-args)
+  (if (null raw-args)
+    (xa-air-ok nil)
+    (let ((a0 (car raw-args))
+          (rest (cdr raw-args))
+          (n (xa-list-len raw-args)))
+      (cond
+        ((xa-air-op-takes-type0-p op) (xa-air-parse-typed0-and-rest a0 rest))
+        ((or (equal op "l.tc.load") (equal op "l.tc.store"))
+         (xa-air-parse-tc-args op a0 rest n))
+        ((and (equal op "l.store.wb") (equal n 4) (xa-air-type-form-p a0))
+         (xa-air-parse-typed0-and-rest a0 rest))
+        ((and (xa-air-parse-opt-width-op-p op) (equal n 2) (xa-air-type-form-p a0))
+         (xa-air-parse-typed0-and-rest a0 rest))
+        ((xa-air-op-takes-sym0-p op) (xa-air-parse-sym0-and-rest a0 rest))
+        ((xa-air-op-takes-kind0-p op)
+         (let ((r0 (xa-air-parse-kind-arg0 a0)))
+           (if (xa-air-err-p r0)
+             r0
+             (let ((rr (xa-air-parse-op-list-loop rest nil)))
+               (if (xa-air-err-p rr) rr (xa-air-ok (cons (cdr r0) (cdr rr))))))))
+        ((and (equal op "h.refine") (equal n 2))
+         (let ((r0 (xa-air-parse-operand a0)))
+           (if (xa-air-err-p r0)
+             r0
+             (let ((r1 (xa-air-parse-fact-arg (nth 1 raw-args))))
+               (if (xa-air-err-p r1) r1 (xa-air-ok (list (cdr r0) (cdr r1))))))))
+        ((and (equal op "h.catch.enter") (equal n 1))
+         (let ((br1 (if (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "blk"))
+                      (xa-air-parse-blk-ref (cdr a0))
+                      (xa-air-parse-blk-ref a0))))
+           (if (xa-air-err-p br1) br1 (xa-air-ok (list (cdr br1))))))
+        ((and (equal op "l.fcmp") (equal n 3)
+              (or (symbolp a0) (stringp a0)
+                  (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "sym"))))
+         (xa-air-parse-sym0-and-rest a0 rest))
+        ((and (equal op "v.reduce") (or (equal n 2) (equal n 3))
+              (or (symbolp a0) (stringp a0)
+                  (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "sym"))))
+         (xa-air-parse-sym0-and-rest a0 rest))
+        ((and (equal op "l.fence") (equal n 1) (symbolp a0))
+         (let ((s (xa-air-ident-str a0)))
+           (if (null s)
+             (xa-air-err "air-parse: empty fence ordering")
+             (xa-air-ok (list (list 'imm-sym s))))))
+        ((equal op "h.struct.new")
+         (let ((k0 (xa-air-ident-str a0)))
+           (if (and (stringp k0) (not (null (xa-air-kind-info k0))))
+             (let ((rr (xa-air-parse-op-list-loop rest nil)))
+               (if (xa-air-err-p rr) rr (xa-air-ok (cons (list 'imm-kind k0) (cdr rr)))))
+             (xa-air-parse-op-list-loop raw-args nil))))
+        ((and (equal op "h.struct.get") (equal n 3))
+         (let ((k0 (xa-air-ident-str a0)))
+           (if (and (stringp k0) (not (null (xa-air-kind-info k0))))
+             (let ((rr (xa-air-parse-op-list-loop rest nil)))
+               (if (xa-air-err-p rr) rr (xa-air-ok (cons (list 'imm-kind k0) (cdr rr)))))
+             (xa-air-parse-op-list-loop raw-args nil))))
+        ((equal op "h.case")
+         (let ((r0 (xa-air-parse-operand a0)))
+           (if (xa-air-err-p r0)
+             r0
+             (let ((rr (xa-air-parse-hcase-tail rest)))
+               (if (xa-air-err-p rr) rr (xa-air-ok (cons (cdr r0) (cdr rr))))))))
+        (t (xa-air-parse-op-list-loop raw-args nil))))))
+
+;; Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
+(def xa-air-parse-dst-spec (spec)
+  (cond
+    ((symbolp spec)
+     (let ((nm (xa-air-val-ident-str spec)))
+       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok (list nm "val")))))
+    ((stringp spec)
+     (let ((nm (xa-air-val-ident-str spec)))
+       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok (list nm "val")))))
+    ((and (pairp spec) (xa-air-proper-list-p spec) (equal (xa-list-len spec) 2))
+     (let ((nm (xa-air-val-ident-str (car spec))))
+       (if (null nm)
+         (xa-air-err "air-parse: dst name must be non-empty symbol or string (not t)")
+         (let ((tr (xa-air-parse-type (nth 1 spec))))
+           (if (xa-air-err-p tr)
+             tr
+             (xa-air-ok (list nm (cdr tr))))))))
+    (t (xa-air-err "air-parse: malformed dst spec"))))
+
+;; Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
+(def xa-air-parse-dsts-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((dr (xa-air-parse-dst-spec (car xs))))
+      (if (xa-air-err-p dr) dr (xa-air-parse-dsts-loop (cdr xs) (cons (cdr dr) acc))))))
+
+;; Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
+(def xa-air-single-typed-dst-p (dst-form)
+  (if (and (pairp dst-form) (xa-air-proper-list-p dst-form) (equal (xa-list-len dst-form) 2))
+    (let ((nm (car dst-form))
+          (ty (nth 1 dst-form)))
+      (and (not (null (xa-air-val-ident-str nm)))
+           (not (xa-air-err-p (xa-air-parse-type ty)))))
+    nil))
+
+;; Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
+(def xa-air-parse-dsts (dst-form)
+  (cond
+    ((null dst-form) (xa-air-ok nil))
+    ((symbolp dst-form)
+     (let ((nm (xa-air-val-ident-str dst-form)))
+       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok (list (list nm "val"))))))
+    ((xa-air-single-typed-dst-p dst-form)
+     (let ((tr (xa-air-parse-type (nth 1 dst-form))))
+       (xa-air-ok (list (list (xa-air-val-ident-str (car dst-form)) (cdr tr))))))
+    ((and (pairp dst-form) (xa-air-proper-list-p dst-form))
+     (xa-air-parse-dsts-loop dst-form nil))
+    (t (xa-air-err "air-parse: malformed dst list"))))
+
+;; Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
+(def xa-air-parse-inst (form)
+  (if (not (and (pairp form) (xa-air-proper-list-p form)))
+    (xa-air-err "air-parse: malformed instruction")
+    (let ((hd (xa-air-ident-str (car form))))
+      (if (equal hd "=")
+        (if (fx< (xa-list-len form) 3)
+          (xa-air-err "air-parse: (= dst (op ...)) requires dst and op form")
+          (let ((dr (xa-air-parse-dsts (nth 1 form)))
+                (opform (nth 2 form))
+                (clauses (cdr (cdr (cdr form)))))
+            (cond
+              ((xa-air-err-p dr) dr)
+              ((null (cdr dr)) (xa-air-err "air-parse: = requires at least one destination"))
+              ((not (and (pairp opform) (xa-air-proper-list-p opform)))
+               (xa-air-err "air-parse: expected (op args...) in ="))
+              (t
+               (let ((op (xa-air-ident-str (car opform))))
+                 (if (null op)
+                   (xa-air-err "air-parse: op must be non-empty symbol or string")
+                   (let ((ar (xa-air-parse-op-args op (cdr opform)))
+                         (cr (xa-air-parse-clauses-loop clauses nil nil nil)))
+                     (cond
+                       ((xa-air-err-p ar) ar)
+                       ((xa-air-err-p cr) cr)
+                       (t (let ((cinfo (cdr cr)))
+                            (xa-air-ok
+                              (xa-air-mk-inst (cdr dr) op (cdr ar)
+                                (nth 0 cinfo) (nth 1 cinfo) (nth 2 cinfo)))))))))))))
+        (let* ((split (xa-air-split-tail-clauses-loop (reverse (cdr form)) nil))
+               (raw-args (car split))
+               (clauses (cdr split)))
+          (if (null hd)
+            (xa-air-err "air-parse: op must be non-empty symbol or string")
+            (let ((ar (xa-air-parse-op-args hd raw-args))
+                  (cr (xa-air-parse-clauses-loop clauses nil nil nil)))
+              (cond
+                ((xa-air-err-p ar) ar)
+                ((xa-air-err-p cr) cr)
+                (t (let ((cinfo (cdr cr)))
+                     (xa-air-ok
+                       (xa-air-mk-inst nil hd (cdr ar)
+                         (nth 0 cinfo) (nth 1 cinfo) (nth 2 cinfo)))))))))))))
+
+;; Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
+(def xa-air-parse-jump-term (raw-args)
+  (cond
+    ((null raw-args) (xa-air-err "air-parse: jump requires target block"))
+    ((and (equal (xa-list-len raw-args) 1) (pairp (car raw-args)))
+     (let ((br1 (xa-air-parse-blk-ref (car raw-args))))
+       (if (xa-air-err-p br1) br1 (xa-air-ok (list (cdr br1))))))
+    (t
+     (let ((bn (xa-air-ident-str (car raw-args))))
+       (if (null bn)
+         (xa-air-err "air-parse: jump target must be block name")
+         (let ((ar (xa-air-parse-blk-ref-args (cdr raw-args) nil)))
+           (if (xa-air-err-p ar) ar (xa-air-ok (list (list 'blk-ref bn (cdr ar)))))))))))
+
+;; Parses a conditional br terminator's condition operand and true/false block references.
+(def xa-air-parse-br-term (raw-args)
+  (if (not (equal (xa-list-len raw-args) 3))
+    (xa-air-err "air-parse: br requires cond and 2 branch targets")
+    (let ((cnd (xa-air-parse-operand (nth 0 raw-args)))
+          (b1 (xa-air-parse-blk-ref (nth 1 raw-args)))
+          (b2 (xa-air-parse-blk-ref (nth 2 raw-args))))
+      (cond
+        ((xa-air-err-p cnd) cnd)
+        ((xa-air-err-p b1) b1)
+        ((xa-air-err-p b2) b2)
+        (t (xa-air-ok (list (cdr cnd) (cdr b1) (cdr b2))))))))
+
+;; Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
+(def xa-air-split-switch-flat (xs acc)
+  (cond
+    ((null xs) (xa-air-err "air-parse: switch missing (default ...) clause"))
+    ((xa-air-default-clause-p (car xs))
+     (xa-air-ok (list (reverse acc) (car xs) (cdr xs))))
+    (t (xa-air-split-switch-flat (cdr xs) (cons (car xs) acc)))))
+
+;; Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
+(def xa-air-parse-switch-term (raw-args)
+  (if (fx< (xa-list-len raw-args) 2)
+    (xa-air-err "air-parse: switch requires value, arms, and default")
+    (let ((vr (xa-air-parse-operand (car raw-args)))
+          (rest (cdr raw-args)))
+      (if (xa-air-err-p vr)
+        vr
+        (let ((r1 (car rest)))
+          (if (and (xa-air-grouped-sw-arms-p r1)
+                   (fx>= (xa-list-len rest) 2)
+                   (xa-air-default-clause-p (nth 1 rest)))
+            (let ((ar (xa-air-parse-sw-arms-loop r1 nil))
+                  (dr (xa-air-parse-blk-ref (nth 1 (nth 1 rest))))
+                  (cr (xa-air-parse-clauses-loop (cdr (cdr rest)) nil nil nil)))
+              (cond
+                ((xa-air-err-p ar) ar)
+                ((xa-air-err-p dr) dr)
+                ((xa-air-err-p cr) cr)
+                (t (xa-air-ok (list (cons (cdr vr) (xa-append-fast (cdr ar) (list (cdr dr)))) (cdr cr))))))
+            (let ((sr (xa-air-split-switch-flat rest nil)))
+              (if (xa-air-err-p sr)
+                sr
+                (let* ((sinfo (cdr sr))
+                       (ar (xa-air-parse-sw-arms-loop (nth 0 sinfo) nil))
+                       (dr (xa-air-parse-blk-ref (nth 1 (nth 1 sinfo))))
+                       (cr (xa-air-parse-clauses-loop (nth 2 sinfo) nil nil nil)))
+                  (cond
+                    ((xa-air-err-p ar) ar)
+                    ((xa-air-err-p dr) dr)
+                    ((xa-air-err-p cr) cr)
+                    (t (xa-air-ok (list (cons (cdr vr) (xa-append-fast (cdr ar) (list (cdr dr)))) (cdr cr))))))))))))))
+
+;; Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
+(def xa-air-finish-term (op args ci)
+  (if (not (null (nth 0 ci)))
+    (xa-air-err "air-parse: terminators cannot have (facts ...) clause")
+    (xa-air-ok (xa-air-mk-term op args (nth 1 ci) (nth 2 ci)))))
+
+;; Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
+(def xa-air-parse-term (form)
+  (if (not (and (pairp form) (xa-air-proper-list-p form)))
+    (xa-air-err "air-parse: malformed terminator")
+    (let ((op (xa-air-ident-str (car form))))
+      (cond
+        ((null op) (xa-air-err "air-parse: terminator op must be symbol or string"))
+        ((equal op "=") (xa-air-err "air-parse: block cannot end with = instruction"))
+        ((equal op "br")
+         (let ((raw (cdr form)))
+           (if (fx< (xa-list-len raw) 3)
+             (xa-air-err "air-parse: br requires cond and 2 targets")
+             (let* ((fixed (list (nth 0 raw) (nth 1 raw) (nth 2 raw)))
+                    (clauses (cdr (cdr (cdr raw))))
+                    (brr (xa-air-parse-br-term fixed))
+                    (cr (xa-air-parse-clauses-loop clauses nil nil nil)))
+               (cond
+                 ((xa-air-err-p brr) brr)
+                 ((xa-air-err-p cr) cr)
+                 (t (xa-air-finish-term op (cdr brr) (cdr cr))))))))
+        ((equal op "switch")
+         (let ((swr (xa-air-parse-switch-term (cdr form))))
+           (if (xa-air-err-p swr)
+             swr
+             (let ((swi (cdr swr)))
+               (xa-air-finish-term op (nth 0 swi) (nth 1 swi))))))
+        ((equal op "jump")
+         (let ((raw (cdr form)))
+           (if (null raw)
+             (xa-air-err "air-parse: jump requires target block")
+             (let* ((split (xa-air-split-tail-clauses-loop (reverse (cdr raw)) nil))
+                    (raw-args (cons (car raw) (car split)))
+                    (clauses (cdr split))
+                    (ar (xa-air-parse-jump-term raw-args))
+                    (cr (xa-air-parse-clauses-loop clauses nil nil nil)))
+               (cond
+                 ((xa-air-err-p ar) ar)
+                 ((xa-air-err-p cr) cr)
+                 (t (xa-air-finish-term op (cdr ar) (cdr cr))))))))
+        (t
+         (let* ((split (xa-air-split-tail-clauses-loop (reverse (cdr form)) nil))
+                (raw-args (car split))
+                (clauses (cdr split))
+                (ar (xa-air-parse-op-args op raw-args))
+                (cr (xa-air-parse-clauses-loop clauses nil nil nil)))
+           (cond
+             ((xa-air-err-p ar) ar)
+             ((xa-air-err-p cr) cr)
+             (t (xa-air-finish-term op (cdr ar) (cdr cr))))))))))
+
+;; Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
+(def xa-air-term-op-p (op)
+  (let ((info (xa-air-op-info-term op)))
+    (not (null info))))
+
+;; Tail-recursively parses a list of non-empty symbol or string attribute tags.
+(def xa-air-parse-str-attrs-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let ((s (xa-air-ident-str (car xs))))
+      (if (stringp s)
+        (xa-air-parse-str-attrs-loop (cdr xs) (cons s acc))
+        (xa-air-err "air-parse: attr must be non-empty symbol or string")))))
+
+;; Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
+(def xa-air-parse-blk-insts-loop (xs acc)
+  (cond
+    ((null xs) (xa-air-err "air-parse: block missing terminator"))
+    ((null (cdr xs))
+     (let ((lastf (car xs)))
+       (if (not (and (pairp lastf) (xa-air-proper-list-p lastf)))
+         (xa-air-err "air-parse: malformed block terminator")
+         (let ((hd (xa-air-ident-str (car lastf))))
+           (cond
+             ((equal hd "=") (xa-air-err "air-parse: block cannot end with = instruction"))
+             ((and (stringp hd)
+                   (not (xa-air-term-op-p hd))
+                   (not (null (xa-air-op-info hd))))
+              (xa-air-err (cat "air-parse: block missing terminator after " hd)))
+             (t
+              (let ((tr (xa-air-parse-term lastf)))
+                (if (xa-air-err-p tr)
+                  tr
+                  (xa-air-ok (cons (reverse acc) (cdr tr)))))))))))
+    (t
+     (let ((ir (xa-air-parse-inst (car xs))))
+       (if (xa-air-err-p ir)
+         ir
+         (xa-air-parse-blk-insts-loop (cdr xs) (cons (cdr ir) acc)))))))
+
+;; Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
+(def xa-air-parse-block (form blk-id)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 4)))
+    (xa-air-err "air-parse: malformed block form")
+    (let ((hd (xa-air-ident-str (car form)))
+          (bname (xa-air-ident-str (nth 1 form)))
+          (pforms (nth 2 form))
+          (rest (cdr (cdr (cdr form)))))
+      (cond
+        ((not (equal hd "block")) (xa-air-err "air-parse: expected (block ...)"))
+        ((null bname) (xa-air-err "air-parse: block name must be non-empty symbol or string"))
+        ((not (xa-air-proper-list-p pforms)) (xa-air-err "air-parse: block params must be a proper list"))
+        (t
+         (let ((pr (xa-air-parse-params-loop pforms nil)))
+           (if (xa-air-err-p pr)
+             pr
+             (let* ((has-attrs (and (pairp rest) (pairp (car rest)) (xa-air-proper-list-p (car rest))
+                                    (equal (xa-air-ident-str (car (car rest))) "attrs")))
+                    (ar (if has-attrs (xa-air-parse-str-attrs-loop (cdr (car rest)) nil) (xa-air-ok nil)))
+                    (body (if has-attrs (cdr rest) rest)))
+               (if (xa-air-err-p ar)
+                 ar
+                 (let ((br1 (xa-air-parse-blk-insts-loop body nil)))
+                   (if (xa-air-err-p br1)
+                     br1
+                     (let ((ilist (car (cdr br1)))
+                           (term (cdr (cdr br1))))
+                       (xa-air-ok
+                         (xa-air-mk-blk blk-id bname (cdr pr)
+                           (xa-air-list-to-vec ilist) term (cdr ar)))))))))))))))
+
+;; Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
+(def xa-air-reg-params-valtbl (params blk-id valtbl valord-rev vid)
+  (if (null params)
+    (xa-air-ok (list valtbl valord-rev vid))
+    (let* ((p (car params))
+           (pname (nth 0 p))
+           (pty (nth 1 p))
+           (pfacts (nth 2 p)))
+      (if (xa-sb-has-p pname valtbl)
+        (xa-air-err (cat "air-parse: duplicate SSA value " pname))
+        (xa-air-reg-params-valtbl (cdr params) blk-id
+          (xa-sb-put pname (list vid pty pfacts blk-id -1 "param") valtbl)
+          (cons pname valord-rev)
+          (fx+ vid 1))))))
+
+;; Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
+(def xa-air-reg-dsts-valtbl (dsts op facts blk-id idx valtbl valord-rev vid)
+  (if (null dsts)
+    (xa-air-ok (list valtbl valord-rev vid))
+    (let* ((d (car dsts))
+           (dname (nth 0 d))
+           (dty (nth 1 d)))
+      (if (xa-sb-has-p dname valtbl)
+        (xa-air-err (cat "air-parse: duplicate SSA value " dname))
+        (xa-air-reg-dsts-valtbl (cdr dsts) op facts blk-id idx
+          (xa-sb-put dname (list vid dty facts blk-id idx op) valtbl)
+          (cons dname valord-rev)
+          (fx+ vid 1))))))
+
+;; Walks all instructions in a block to populate the function's SSA value table and definition order.
+(def xa-air-reg-insts-valtbl (insts i n blk-id valtbl valord-rev vid)
+  (if (fx>= i n)
+    (xa-air-ok (list valtbl valord-rev vid))
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins))
+           (op (xa-air-inst-op ins))
+           (facts (xa-air-inst-facts ins))
+           (str (xa-air-reg-dsts-valtbl dsts op facts blk-id i valtbl valord-rev vid)))
+      (if (xa-air-err-p str)
+        str
+        (let ((st (cdr str)))
+          (xa-air-reg-insts-valtbl insts (fx+ i 1) n blk-id (nth 0 st) (nth 1 st) (nth 2 st)))))))
+
+;; Parses all blocks in a function while building its value table, definition order, and block-name index.
+(def xa-air-parse-blocks-loop (bforms blk-id blk-acc valtbl valord-rev vid blkidx)
+  (if (null bforms)
+    (xa-air-ok (list (reverse blk-acc) valtbl (reverse valord-rev) blkidx))
+    (let ((br1 (xa-air-parse-block (car bforms) blk-id)))
+      (if (xa-air-err-p br1)
+        br1
+        (let* ((blk (cdr br1))
+               (bname (xa-air-blk-name blk))
+               (nblkidx (if (not (xa-sb-has-p bname blkidx)) (xa-sb-put bname blk-id blkidx) blkidx))
+               (stpr (xa-air-reg-params-valtbl (xa-air-blk-params blk) blk-id valtbl valord-rev vid)))
+          (if (xa-air-err-p stpr)
+            stpr
+            (let* ((stp (cdr stpr))
+                   (insts (xa-air-blk-insts blk))
+                   (stir (xa-air-reg-insts-valtbl insts 0 (vec-len insts) blk-id (nth 0 stp) (nth 1 stp) (nth 2 stp))))
+              (if (xa-air-err-p stir)
+                stir
+                (let ((sti (cdr stir)))
+                  (xa-air-parse-blocks-loop (cdr bforms) (fx+ blk-id 1) (cons blk blk-acc)
+                    (nth 0 sti) (nth 1 sti) (nth 2 sti) nblkidx))))))))))
+
+;; Validates that an (entry ...) function attribute lists at least one valid exported alias.
+(def xa-air-entry-attr-valid-p (xs)
+  (and (pairp xs) (xa-air-entry-aliases-ok-p xs)))
+
+;; Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
+(def xa-air-entry-aliases-ok-p (xs)
+  (if (null xs)
+    t
+    (let ((a (car xs)))
+      (if (or (and (stringp a) (fx> (len a) 0))
+              (and (symbolp a) (not (equal a t)) (fx> (len (symbol-to-string a)) 0)))
+        (xa-air-entry-aliases-ok-p (cdr xs))
+        nil))))
+
+;; Parses a function's (attrs ...) clause, folding effects/caps bitmasks and preserving extra attributes.
+(def xa-air-parse-fn-attrs-loop (xs effs caps attrs)
+  (if (null xs)
+    (xa-air-ok (list effs caps (reverse attrs)))
+    (let ((x (car xs)))
+      (cond
+        ((and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "effects"))
+         (let ((er (xa-air-parse-effs-loop (cdr x) effs)))
+           (if (xa-air-err-p er) er (xa-air-parse-fn-attrs-loop (cdr xs) (cdr er) caps attrs))))
+        ((and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "caps"))
+         (let ((cr (xa-air-parse-caps-loop (cdr x) caps)))
+           (if (xa-air-err-p cr) cr (xa-air-parse-fn-attrs-loop (cdr xs) effs (cdr cr) attrs))))
+        ((and (pairp x) (xa-air-proper-list-p x) (equal (xa-air-ident-str (car x)) "entry"))
+         (if (xa-air-entry-attr-valid-p (cdr x))
+           (xa-air-parse-fn-attrs-loop (cdr xs) effs caps (cons (cons 'entry (cdr x)) attrs))
+           (xa-air-err "air-parse: (entry ...) requires non-empty string or symbol aliases")))
+        ((or (symbolp x) (stringp x))
+         (let ((s (xa-air-ident-str x)))
+           (if (stringp s)
+             (xa-air-parse-fn-attrs-loop (cdr xs) effs caps (cons s attrs))
+             (xa-air-err "air-parse: empty function attr"))))
+        ((and (pairp x) (xa-air-proper-list-p x))
+         (xa-air-parse-fn-attrs-loop (cdr xs) effs caps (cons x attrs)))
+        (t (xa-air-err "air-parse: invalid function attr"))))))
+
+;; Parses a (func name (params) [-> (rets)] [(attrs ...)] blocks...) form into an air-fn record.
+(def xa-air-parse-func (form)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 4)))
+    (xa-air-err "air-parse: malformed func form")
+    (let ((hd (xa-air-ident-str (car form)))
+          (fname (xa-air-ident-str (nth 1 form)))
+          (pforms (nth 2 form))
+          (after-p (cdr (cdr (cdr form)))))
+      (cond
+        ((not (equal hd "func")) (xa-air-err "air-parse: expected (func ...)"))
+        ((null fname) (xa-air-err "air-parse: func name must be non-empty symbol or string"))
+        ((not (xa-air-proper-list-p pforms)) (xa-air-err "air-parse: func params must be a proper list"))
+        (t
+         (let ((pr (xa-air-parse-params-loop pforms nil)))
+           (if (xa-air-err-p pr)
+             pr
+             (let ((dpr (xa-air-check-dup-params-loop (cdr pr) nil)))
+               (if (xa-air-err-p dpr)
+                 dpr
+                 (let* ((has-arrow (and (pairp after-p) (equal (xa-air-ident-str (car after-p)) "->")))
+                        (rr (if has-arrow
+                              (if (and (pairp (cdr after-p)) (xa-air-proper-list-p (nth 1 after-p)))
+                                (xa-air-parse-rets-loop (nth 1 after-p) nil)
+                                (xa-air-err "air-parse: -> must be followed by proper return type list"))
+                              (xa-air-ok nil)))
+                        (body0 (if has-arrow (cdr (cdr after-p)) after-p)))
+                   (if (xa-air-err-p rr)
+                     rr
+                     (let* ((has-attrs (and (pairp body0) (pairp (car body0)) (xa-air-proper-list-p (car body0))
+                                            (equal (xa-air-ident-str (car (car body0))) "attrs")))
+                            (ar (if has-attrs (xa-air-parse-fn-attrs-loop (cdr (car body0)) 0 0 nil) (xa-air-ok (list 0 0 nil))))
+                            (bforms (if has-attrs (cdr body0) body0)))
+                       (cond
+                         ((xa-air-err-p ar) ar)
+                         ((null bforms) (xa-air-err "air-parse: func requires at least one block"))
+                         (t
+                          (let ((br1 (xa-air-parse-blocks-loop bforms 0 nil nil nil 0 nil)))
+                            (if (xa-air-err-p br1)
+                              br1
+                              (let ((ai (cdr ar))
+                                    (bi (cdr br1)))
+                                (xa-air-ok
+                                  (xa-air-mk-fn fname (cdr pr) (cdr rr)
+                                    (nth 0 ai) (nth 1 ai)
+                                    (xa-air-list-to-vec (nth 0 bi))
+                                    (nth 1 bi) (nth 2 bi) (nth 3 bi)
+                                    (nth 2 ai))))))))))))))))))))
+
+;; Tests whether a value is a non-float integer in the unsigned byte range 0..255.
+(def xa-air-v-byte-int-p (x)
+  (and (numberp x) (not (f64p x)) (>= x 0) (<= x 255)))
+
+;; Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
+(def xa-air-v-byte-list-ok-p (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (if (xa-air-v-byte-int-p (car xs))
+       (xa-air-v-byte-list-ok-p (cdr xs))
+       nil))
+    (t nil)))
+
+;; Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
+(def xa-air-v-byte-vec-ok-loop (v i n)
+  (cond
+    ((fx>= i n) t)
+    ((xa-air-v-byte-int-p (vec-ref v i))
+     (xa-air-v-byte-vec-ok-loop v (fx+ i 1) n))
+    (t nil)))
+
+;; Tests whether a value is a vector of valid unsigned bytes (0..255).
+(def xa-air-v-byte-vec-ok-p (v)
+  (and (vecp v) (xa-air-v-byte-vec-ok-loop v 0 (vec-len v))))
+
+;; Validates static (data ...) payload shapes for bytes (string/byte-list/byte-vec) and raw (plus integers).
+(def xa-air-v-data-payload-ok-p (kind payload)
+  (cond
+    ((equal kind "bytes")
+     (or (stringp payload)
+         (xa-air-v-byte-list-ok-p payload)
+         (xa-air-v-byte-vec-ok-p payload)))
+    ((equal kind "raw")
+     (or (and (numberp payload) (not (f64p payload)))
+         (stringp payload)
+         (xa-air-v-byte-list-ok-p payload)
+         (xa-air-v-byte-vec-ok-p payload)))
+    (t t)))
+
+;; Checks whether a static data kind is a known heap header kind, bytes, or raw.
+(def xa-air-data-kind-valid-p (k)
+  (or (not (null (xa-air-kind-info k)))
+      (equal k "bytes")
+      (equal k "raw")))
+
+;; Parses a module-level (data label kind payload) declaration after validating its kind and payload.
+(def xa-air-parse-data (form)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (equal (xa-list-len form) 4)))
+    (xa-air-err "air-parse: (data LABEL KIND PAYLOAD) expects 3 arguments")
+    (let ((lbl (xa-air-ident-str (nth 1 form)))
+          (kind (xa-air-ident-str (nth 2 form)))
+          (payload (nth 3 form)))
+      (cond
+        ((or (not (stringp lbl)) (not (stringp kind)))
+         (xa-air-err "air-parse: data label and kind must be non-empty symbols or strings"))
+        ((not (xa-air-data-kind-valid-p kind))
+         (xa-air-err (cat "air-parse: invalid data kind " kind)))
+        ((not (xa-air-v-data-payload-ok-p kind payload))
+         (xa-air-err (xa-cat4 "air-parse: invalid " kind " data payload on " lbl)))
+        (t (xa-air-ok (list lbl kind payload)))))))
+
+;; Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
+(def xa-air-parse-mod-items (items data-acc fn-acc attr-acc)
+  (if (null items)
+    (xa-air-ok (list (reverse data-acc) (reverse fn-acc) (reverse attr-acc)))
+    (let ((it (car items)))
+      (if (not (and (pairp it) (xa-air-proper-list-p it)))
+        (xa-air-err "air-parse: malformed module item")
+        (let ((hd (xa-air-ident-str (car it))))
+          (cond
+            ((equal hd "attrs")
+             (let ((ar (xa-air-parse-str-attrs-loop (cdr it) nil)))
+               (if (xa-air-err-p ar)
+                 ar
+                 (xa-air-parse-mod-items (cdr items) data-acc fn-acc (xa-rev-prepend (cdr ar) attr-acc)))))
+            ((equal hd "data")
+             (let ((dr (xa-air-parse-data it)))
+               (if (xa-air-err-p dr)
+                 dr
+                 (xa-air-parse-mod-items (cdr items) (cons (cdr dr) data-acc) fn-acc attr-acc))))
+            ((equal hd "func")
+             (let ((fr (xa-air-parse-func it)))
+               (if (xa-air-err-p fr)
+                 fr
+                 (xa-air-parse-mod-items (cdr items) data-acc (cons (cdr fr) fn-acc) attr-acc))))
+            (t (xa-air-err (cat "air-parse: unknown module item " (if (stringp hd) hd ""))))))))))
+
+;; Parses an (air-module name ...) S-expression into a complete air-mod record.
+(def xa-air-parse-mod (form)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 2)))
+    (xa-air-err "air-parse: expected (air-module NAME ...)")
+    (let ((hd (xa-air-ident-str (car form)))
+          (mname (xa-air-ident-str (nth 1 form))))
+      (cond
+        ((not (equal hd "air-module")) (xa-air-err "air-parse: expected air-module"))
+        ((null mname) (xa-air-err "air-parse: module name must be non-empty symbol or string"))
+        (t
+         (let ((ir (xa-air-parse-mod-items (cdr (cdr form)) nil nil nil)))
+           (if (xa-air-err-p ir)
+             ir
+             (let ((info (cdr ir)))
+               (xa-air-ok (xa-air-mk-mod mname (nth 0 info) (nth 1 info) (nth 2 info)))))))))))
+
+;; Reads textual AIR source via xa-std-parse-lisp and parses its single top-level air-module.
+(def xa-air-parse-str (src)
+  (if (not (stringp src))
+    (xa-air-err "air-parse: expected string source")
+    (let ((forms (xa-std-parse-lisp src)))
+      (cond
+        ((null forms) (xa-air-err "air-parse: empty input"))
+        ((not (xa-air-proper-list-p forms)) (xa-air-err "air-parse: malformed top-level forms"))
+        ((pairp (cdr forms)) (xa-air-err "air-parse: expected single air-module form"))
+        (t (xa-air-parse-mod (car forms)))))))
+
+;;; ============================================================================
+;;; 6. Canonical Printer (AIR records -> S-expression string)
+;;; ============================================================================
+
+;; Renders a normalized scalar or SIMD vector AIR type to its canonical S-expression string.
+(def xa-air-fmt-type (ty) -> str
+  (cond
+    ((stringp ty) (xa-air-sym-repr ty))
+    ((and (pairp ty) (equal (car ty) 'vec))
+     (xa-cat5 "(v " (xa-air-sym-repr (nth 1 ty)) " " (number-to-string (nth 2 ty)) ")"))
+    (t "val")))
+
+;; Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
+(def xa-air-fmt-fact (f) -> str
+  (cond
+    ((stringp f) (xa-air-sym-repr f))
+    ((pairp f)
+     (let ((hd (car f)))
+       (cond
+         ((equal hd "kind") (cat "(kind " (cat (xa-air-sym-repr (nth 1 f)) ")")))
+         ((equal hd "tag") (cat "(tag " (cat (number-to-string (nth 1 f)) ")")))
+         ((equal hd "range")
+          (xa-cat5 "(range " (number-to-string (nth 1 f)) " " (number-to-string (nth 2 f)) ")"))
+         ((equal hd "len-of") (cat "(len-of " (cat (xa-air-sym-repr (nth 1 f)) ")")))
+         (t (xa-std-format-sexp f)))))
+    (t (xa-std-format-sexp f))))
+
+;; Tail-recursively formats a list of refinement facts into printable strings.
+(def xa-air-fmt-facts-loop ((fs list) (acc xa-air-str-list)) -> xa-air-str-list
+  (xa-air-map-list-loop xa-air-fmt-fact fs acc))
+
+;; Formats a function or block parameter as (name type) or (name type (facts...)).
+(def xa-air-fmt-param ((p list)) -> str
+  (let* ((nm (xa-air-sym-repr (nth 0 p)))
+         (ty (xa-air-fmt-type (nth 1 p)))
+         (fs (nth 2 p)))
+    (if (null fs)
+      (xa-cat5 "(" nm " " ty ")")
+      (xa-cat5 "(" nm " " ty (xa-cat3 " (" (xa-air-join-sp (xa-air-fmt-facts-loop fs nil)) "))")))))
+
+;; Formats a parameter list as a parenthesized, space-separated sequence.
+(def xa-air-fmt-params-loop ((ps list) (acc xa-air-str-list)) -> str
+  (if (null ps)
+    (xa-cat3 "(" (xa-air-join-sp (reverse acc)) ")")
+    (xa-air-fmt-params-loop (cdr ps) (cons (xa-air-fmt-param (car ps)) acc))))
+
+;; Formats a function's return type list as a parenthesized, space-separated sequence.
+(def xa-air-fmt-rets-loop ((rs list) (acc xa-air-str-list)) -> str
+  (if (null rs)
+    (xa-cat3 "(" (xa-air-join-sp (reverse acc)) ")")
+    (xa-air-fmt-rets-loop (cdr rs) (cons (xa-air-fmt-type (car rs)) acc))))
+
+;; Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
+(def xa-air-fmt-imm-f ((s str)) -> str
+  (cond
+    ((or (xa-air-hex-imm-p s) (xa-std-fl-lit-p s)) (xa-cat3 "(f " s ")"))
+    (t (xa-cat3 "(f " (xa-std-escape-str s) ")"))))
+
+;; Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
+(def xa-air-fmt-simple-operand (opnd) -> str
+  (if (not (pairp opnd))
+    (xa-std-format-sexp opnd)
+    (let ((tag (car opnd)))
+      (cond
+        ((equal tag 'var) (xa-air-sym-repr (nth 1 opnd)))
+        ((equal tag 'imm-i) (xa-cat3 "(i " (number-to-string (nth 1 opnd)) ")"))
+        ((equal tag 'imm-f) (xa-air-fmt-imm-f (nth 1 opnd)))
+        ((equal tag 'imm-nil) "nil")
+        ((equal tag 'imm-t) "t")
+        ((equal tag 'imm-sym) (xa-cat3 "(sym " (xa-air-sym-repr (nth 1 opnd)) ")"))
+        ((equal tag 'imm-str) (xa-cat3 "(str " (xa-std-escape-str (nth 1 opnd)) ")"))
+        ((equal tag 'imm-data) (xa-cat3 "(data " (xa-air-sym-repr (nth 1 opnd)) ")"))
+        ((equal tag 'imm-type) (xa-cat3 "(type " (xa-air-fmt-type (nth 1 opnd)) ")"))
+        ((equal tag 'imm-kind) (xa-cat3 "(kind " (xa-air-sym-repr (nth 1 opnd)) ")"))
+        ((equal tag 'imm-fact) (xa-cat3 "(fact " (xa-air-fmt-fact (nth 1 opnd)) ")"))
+        ((equal tag 'blk-ref) (error "air-print: nested blk-ref not allowed in block-ref args"))
+        (t (xa-std-format-sexp opnd))))))
+
+;; Tail-recursively formats a list of simple operands into canonical text fragments.
+(def xa-air-fmt-simple-op-list-loop ((xs list) (acc xa-air-str-list)) -> xa-air-str-list
+  (xa-air-map-list-loop xa-air-fmt-simple-operand xs acc))
+
+;; Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
+(def xa-air-fmt-blk-ref-list ((br1 list)) -> str
+  (let ((bn (xa-air-sym-repr (nth 1 br1)))
+        (args (nth 2 br1)))
+    (if (null args)
+      (xa-cat3 "(" bn ")")
+      (xa-cat4 "(" bn " " (cat (xa-air-join-sp (xa-air-fmt-simple-op-list-loop args nil)) ")")))))
+
+;; Renders a br target as bare label when nullary or (label args...) when passing block arguments.
+(def xa-air-fmt-blk-ref-br ((br1 list)) -> str
+  (let ((bn (xa-air-sym-repr (nth 1 br1)))
+        (args (nth 2 br1)))
+    (if (null args)
+      bn
+      (xa-cat4 "(" bn " " (cat (xa-air-join-sp (xa-air-fmt-simple-op-list-loop args nil)) ")")))))
+
+;; Renders a switch arm key as a decimal integer or canonical AIR symbol.
+(def xa-air-fmt-sw-key (k) -> str
+  (if (numberp k) (number-to-string k) (xa-air-sym-repr k)))
+
+;; Renders a (sw-arm key blk-ref) entry as (key (label args...)).
+(def xa-air-fmt-sw-arm ((arm list)) -> str
+  (let ((k (xa-air-fmt-sw-key (nth 1 arm)))
+        (br1 (xa-air-fmt-blk-ref-list (nth 2 arm))))
+    (xa-cat5 "(" k " " br1 ")")))
+
+;; Renders any instruction operand, including (blk label args...) references and sw-arm entries.
+(def xa-air-fmt-operand (opnd) -> str
+  (if (not (pairp opnd))
+    (xa-std-format-sexp opnd)
+    (let ((tag (car opnd)))
+      (cond
+        ((equal tag 'blk-ref)
+         (let ((bn (xa-air-sym-repr (nth 1 opnd)))
+               (args (nth 2 opnd)))
+           (if (null args)
+             (xa-cat3 "(blk " bn ")")
+             (xa-cat3 "(blk " bn (cat " " (cat (xa-air-join-sp (xa-air-fmt-simple-op-list-loop args nil)) ")"))))))
+        ((equal tag 'sw-arm) (xa-air-fmt-sw-arm opnd))
+        (t (xa-air-fmt-simple-operand opnd))))))
+
+;; Tail-recursively formats a list of general AIR operands into canonical strings.
+(def xa-air-fmt-op-list-loop ((xs list) (acc xa-air-str-list)) -> xa-air-str-list
+  (xa-air-map-list-loop xa-air-fmt-operand xs acc))
+
+;; Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
+(def xa-air-fmt-attr (kv)
+  (if (not (and (pairp kv) (pairp (cdr kv))))
+    (xa-cat3 "(attr unknown " (xa-std-format-sexp kv) ")")
+    (let ((k (nth 0 kv))
+          (v (nth 1 kv)))
+      (cond
+        ((equal k "ord")
+         (xa-cat3 "(ord " (if (stringp v) (xa-air-sym-repr v) (xa-std-format-sexp v)) ")"))
+        ((equal k "reuse") (if (null v) "(reuse nil)" "(reuse t)"))
+        ((equal k "cap")
+         (xa-cat3 "(cap " (if (stringp v) (xa-air-sym-repr v) (xa-std-format-sexp v)) ")"))
+        ((equal k "eff")
+         (if (numberp v)
+           (let ((names (xa-air-eff-names v)))
+             (if (null names)
+               "(eff 0)"
+               (xa-cat3 "(eff " (xa-air-join-sp names) ")")))
+           (xa-cat3 "(eff " (if (stringp v) (xa-air-sym-repr v) (xa-std-format-sexp v)) ")")))
+        (t
+         (xa-cat5 "(attr " (if (stringp k) (xa-air-sym-repr k) (xa-std-format-sexp k))
+           " " (xa-std-format-sexp v) ")"))))))
+
+;; Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
+(def xa-air-fmt-attrs-clauses (attrs acc)
+  (if (null attrs)
+    (reverse acc)
+    (xa-air-fmt-attrs-clauses (cdr attrs) (cons (xa-air-fmt-attr (car attrs)) acc))))
+
+;; Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
+(def xa-air-fmt-tail-clauses (facts src attrs)
+  (let* ((c1 (if (null facts) nil (list (xa-cat3 "(facts " (xa-air-join-sp (xa-air-fmt-facts-loop facts nil)) ")"))))
+         (c2 (if (null src) c1 (xa-append-fast c1 (list (xa-cat3 "(src " (number-to-string src) ")")))))
+         (c3 (if (null attrs) c2 (xa-append-fast c2 (xa-air-fmt-attrs-clauses attrs nil)))))
+    c3))
+
+;; Formats a single SSA destination binding as (name type).
+(def xa-air-fmt-dst (d)
+  (xa-cat5 "(" (xa-air-sym-repr (nth 0 d)) " " (xa-air-fmt-type (nth 1 d)) ")"))
+
+;; Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
+(def xa-air-fmt-dsts-loop (ds acc)
+  (if (null ds)
+    (xa-cat3 "(" (xa-air-join-sp (reverse acc)) ")")
+    (xa-air-fmt-dsts-loop (cdr ds) (cons (xa-air-fmt-dst (car ds)) acc))))
+
+;; Formats an instruction's destination list, omitting outer parens for single-result bindings.
+(def xa-air-fmt-dsts (ds)
+  (if (null (cdr ds))
+    (xa-air-fmt-dst (car ds))
+    (xa-air-fmt-dsts-loop ds nil)))
+
+;; Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
+(def xa-air-split-hcase-args (xs arms-acc def-blk extra-acc)
+  (if (null xs)
+    (list (reverse arms-acc) def-blk (reverse extra-acc))
+    (let ((x (car xs)))
+      (cond
+        ((and (pairp x) (equal (car x) 'sw-arm) (null def-blk) (null extra-acc))
+         (xa-air-split-hcase-args (cdr xs) (cons (xa-air-fmt-sw-arm x) arms-acc) def-blk extra-acc))
+        ((and (pairp x) (equal (car x) 'blk-ref) (null def-blk) (null extra-acc))
+         (xa-air-split-hcase-args (cdr xs) arms-acc x extra-acc))
+        (t (xa-air-split-hcase-args (cdr xs) arms-acc def-blk (cons (xa-air-fmt-operand x) extra-acc)))))))
+
+;; Formats h.case into its canonical grouped-arms and (default ...) token sequence.
+(def xa-air-fmt-hcase-parts (args)
+  (if (null args)
+    (list "h.case")
+    (let* ((vstr (xa-air-fmt-operand (car args)))
+           (hc (xa-air-split-hcase-args (cdr args) nil nil nil))
+           (arms (nth 0 hc))
+           (def-blk (nth 1 hc))
+           (extras (nth 2 hc))
+           (arms-str (xa-cat3 "(" (xa-air-join-sp arms) ")"))
+           (p1 (list "h.case" vstr arms-str))
+           (p2 (if (null def-blk) p1 (xa-append-fast p1 (list (xa-cat3 "(default " (xa-air-fmt-blk-ref-list def-blk) ")"))))))
+      (xa-append-fast p2 extras))))
+
+;; Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
+(def xa-air-fmt-call-str (op args)
+  (if (equal op "h.case")
+    (xa-cat3 "(" (xa-air-join-sp (xa-air-fmt-hcase-parts args)) ")")
+    (let ((sop (xa-air-sym-repr op)))
+      (if (null args)
+        (xa-cat3 "(" sop ")")
+        (xa-cat5 "(" sop " " (xa-air-join-sp (xa-air-fmt-op-list-loop args nil)) ")")))))
+
+;; Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
+(def xa-air-fmt-inst (ins)
+  (let* ((dsts (xa-air-inst-dsts ins))
+         (op (xa-air-inst-op ins))
+         (args (xa-air-inst-args ins))
+         (facts (xa-air-inst-facts ins))
+         (src (xa-air-inst-src ins))
+         (attrs (xa-air-inst-attrs ins))
+         (clauses (xa-air-fmt-tail-clauses facts src attrs)))
+    (if (null dsts)
+      (let* ((base-parts (if (equal op "h.case")
+                           (xa-air-fmt-hcase-parts args)
+                           (cons (xa-air-sym-repr op) (xa-air-fmt-op-list-loop args nil))))
+             (parts (xa-append-fast base-parts clauses)))
+        (xa-cat3 "      (" (xa-air-join-sp parts) ")"))
+      (let ((dstr (xa-air-fmt-dsts dsts))
+            (cstr (xa-air-fmt-call-str op args)))
+        (if (null clauses)
+          (xa-cat5 "      (= " dstr " " cstr ")")
+          (xa-cat5 "      (= " dstr (cat " " cstr) (cat " " (xa-air-join-sp clauses)) ")"))))))
+
+;; Splits a switch terminator's argument tail into formatted arms and the final default block ref.
+(def xa-air-fmt-switch-arms (xs arms-acc)
+  (cond
+    ((null xs) (cons (reverse arms-acc) nil))
+    ((null (cdr xs)) (cons (reverse arms-acc) (car xs)))
+    (t (xa-air-fmt-switch-arms (cdr xs) (cons (xa-air-fmt-sw-arm (car xs)) arms-acc)))))
+
+;; Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
+(def xa-air-fmt-term (tm)
+  (let* ((op (xa-air-term-op tm))
+         (args (xa-air-term-args tm))
+         (src (xa-air-term-src tm))
+         (attrs (xa-air-term-attrs tm))
+         (clauses (xa-air-fmt-tail-clauses nil src attrs))
+         (core
+           (cond
+             ((and (equal op "jump") (pairp args) (pairp (car args)) (equal (car (car args)) 'blk-ref))
+              (let* ((br1 (car args))
+                     (bn (xa-air-sym-repr (nth 1 br1)))
+                     (bargs (nth 2 br1)))
+                (cons "jump" (cons bn (xa-air-fmt-simple-op-list-loop bargs nil)))))
+             ((and (equal op "br") (equal (xa-list-len args) 3))
+              (list "br"
+                (xa-air-fmt-operand (nth 0 args))
+                (xa-air-fmt-blk-ref-br (nth 1 args))
+                (xa-air-fmt-blk-ref-br (nth 2 args))))
+             ((and (equal op "switch") (fx>= (xa-list-len args) 2))
+              (let* ((vstr (xa-air-fmt-operand (car args)))
+                     (sa (xa-air-fmt-switch-arms (cdr args) nil))
+                     (arms-str (xa-cat3 "(" (xa-air-join-sp (car sa)) ")"))
+                     (def-str (xa-cat3 "(default " (xa-air-fmt-blk-ref-list (cdr sa)) ")")))
+                (list "switch" vstr arms-str def-str)))
+             (t (cons (xa-air-sym-repr op) (xa-air-fmt-op-list-loop args nil))))))
+    (xa-cat3 "      (" (xa-air-join-sp (xa-append-fast core clauses)) ")")))
+
+;; Tail-recursively formats a list of attribute symbol names using canonical escaping.
+(def xa-air-fmt-sym-list (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-fmt-sym-list (cdr xs) (cons (xa-air-sym-repr (car xs)) acc))))
+
+;; Appends all formatted instructions of a basic block onto a reversed string accumulator.
+(def xa-air-fmt-blk-insts (insts i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-fmt-blk-insts insts (fx+ i 1) n
+      (cons "\n" (cons (xa-air-fmt-inst (vec-ref insts i)) acc)))))
+
+;; Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
+(def xa-air-fmt-block (blk acc)
+  (let* ((bname (xa-air-sym-repr (xa-air-blk-name blk)))
+         (pstr (xa-air-fmt-params-loop (xa-air-blk-params blk) nil))
+         (attrs (xa-air-blk-attrs blk))
+         (insts (xa-air-blk-insts blk))
+         (term (xa-air-blk-term blk))
+         (acc1 (cons "\n" (cons (xa-cat4 "    (block " bname " " pstr) acc)))
+         (acc2 (if (null attrs)
+                 acc1
+                 (cons "\n" (cons (xa-cat3 "      (attrs " (xa-air-join-sp (xa-air-fmt-sym-list attrs nil)) ")") acc1))))
+         (acc3 (xa-air-fmt-blk-insts insts 0 (vec-len insts) acc2))
+         (acc4 (cons ")" (cons (xa-air-fmt-term term) acc3))))
+    acc4))
+
+;; Appends all formatted basic blocks of a function onto a reversed string accumulator.
+(def xa-air-fmt-fn-blocks (blocks i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-fmt-fn-blocks blocks (fx+ i 1) n
+      (xa-air-fmt-block (vec-ref blocks i) (cons "\n" acc)))))
+
+;; Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
+(def xa-air-fmt-fn-extra-attrs (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (xa-air-fmt-fn-extra-attrs (cdr xs)
+        (cons (if (stringp x) (xa-air-sym-repr x) (xa-std-format-sexp x)) acc)))))
+
+;; Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
+(def xa-air-fmt-fn-attrs (fn)
+  (let* ((effs (xa-air-fn-effects fn))
+         (caps (xa-air-fn-caps fn))
+         (extra (xa-air-fn-attrs fn))
+         (p1 (if (equal effs 0) nil (list (xa-cat3 "(effects " (xa-air-join-sp (xa-air-eff-names effs)) ")"))))
+         (p2 (if (equal caps 0) p1 (xa-append-fast p1 (list (xa-cat3 "(caps " (xa-air-join-sp (xa-air-cap-names caps)) ")")))))
+         (p3 (if (null extra) p2 (xa-append-fast p2 (xa-air-fmt-fn-extra-attrs extra nil)))))
+    p3))
+
+;; Appends a complete formatted (func ...) definition onto a reversed string accumulator.
+(def xa-air-fmt-fn-into (fn acc)
+  (let* ((fname (xa-air-sym-repr (xa-air-fn-name fn)))
+         (pstr (xa-air-fmt-params-loop (xa-air-fn-params fn) nil))
+         (rstr (xa-air-fmt-rets-loop (xa-air-fn-rets fn) nil))
+         (fattrs (xa-air-fmt-fn-attrs fn))
+         (blocks (xa-air-fn-blocks fn))
+         (hdr (xa-cat5 "  (func " fname " " pstr (cat " -> " rstr)))
+         (acc1 (cons hdr acc)))
+    (->>
+      (if (null fattrs)
+        acc1
+        (cons (xa-cat3 "    (attrs " (xa-air-join-sp fattrs) ")") (cons "\n" acc1)))
+      (xa-air-fmt-fn-blocks blocks 0 (vec-len blocks))
+      (cons ")"))))
+
+;; Renders a single air-fn record to a canonical S-expression string.
+(def xa-air-print-fn (fn)
+  (xa-join-rev (xa-air-fmt-fn-into fn nil)))
+
+;; Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
+(def xa-air-fmt-mod-data (ds acc)
+  (if (null ds)
+    acc
+    (let* ((d (car ds))
+           (line (xa-cat5 "  (data " (xa-air-sym-repr (nth 0 d)) " " (xa-air-sym-repr (nth 1 d))
+                   (cat " " (cat (xa-std-format-sexp (nth 2 d)) ")")))))
+      (xa-air-fmt-mod-data (cdr ds) (cons line (cons "\n" acc))))))
+
+;; Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
+(def xa-air-fmt-mod-funcs (fns acc)
+  (if (null fns)
+    acc
+    (xa-air-fmt-mod-funcs (cdr fns) (xa-air-fmt-fn-into (car fns) (cons "\n" acc)))))
+
+;; Renders a complete air-mod record to a canonical round-trippable S-expression string.
+(def xa-air-print-mod (mod)
+  (let* ((mname (xa-air-sym-repr (xa-air-mod-name mod)))
+         (attrs (xa-air-mod-attrs mod))
+         (data (xa-air-mod-data mod))
+         (funcs (xa-air-mod-funcs mod))
+         (acc0 (list (cat "(air-module " mname))))
+    (->>
+      (if (null attrs)
+        acc0
+        (cons (xa-cat3 "  (attrs " (xa-air-join-sp (xa-air-fmt-sym-list attrs nil)) ")") (cons "\n" acc0)))
+      (xa-air-fmt-mod-data data)
+      (xa-air-fmt-mod-funcs funcs)
+      (cons ")")
+      xa-join-rev)))
