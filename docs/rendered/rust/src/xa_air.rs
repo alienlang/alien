@@ -10667,7 +10667,7 @@ pub fn xa_air_v_hdr_kind_tag(kind: Val) -> Val {
     }
 }
 
-/// Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+/// Validates that an allocation header's low kind byte matches a defined heap object kind.
 pub fn xa_air_v_hdr_kind_valid_p(kind: Val) -> Val {
     (
         (kind == 8) ||
@@ -10699,7 +10699,10 @@ pub fn xa_air_v_hdr_kind_valid_p(kind: Val) -> Val {
                                                             (kind == 168) ||
                                                             (
                                                                 (kind == 176) ||
-                                                                ((kind == 184) || ((kind == 200) || ((kind == 216) || ((kind == 232) || (kind == 248)))))
+                                                                (
+                                                                    (kind == 184) ||
+                                                                    ((kind == 200) || ((kind == 216) || ((kind == 208) || ((kind == 232) || (kind == 248)))))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -10754,6 +10757,8 @@ pub fn xa_air_v_hdr_kind_size_ok_p(kind: Val, sz: Val) -> Val {
         (sz >= 24)
     } else if (kind == 32) {
         (sz >= 40)
+    } else if (kind == 208) {
+        (sz >= 56)
     } else if ((kind == 16) ||
         (kind == 56) ||
         (kind == 88) ||
@@ -10774,7 +10779,10 @@ pub fn xa_air_v_hdr_kind_size_ok_p(kind: Val, sz: Val) -> Val {
 pub fn xa_air_v_hdr_kind_priv_alloc_p(kind: Val) -> Val {
     (
         (kind == 24) ||
-        ((kind == 32) || ((kind == 168) || ((kind == 176) || ((kind == 200) || (kind == 232)))))
+        (
+            (kind == 32) ||
+            ((kind == 168) || ((kind == 176) || ((kind == 200) || ((kind == 208) || (kind == 232)))))
+        )
     )
 }
 

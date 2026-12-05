@@ -12114,7 +12114,7 @@ func xaAirVHdrKindTag(kind any) any {
 	}
 }
 
-// Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+// Validates that an allocation header's low kind byte matches a defined heap object kind.
 func xaAirVHdrKindValidP(kind any) any {
 	return ((kind == 8) ||
 		(kind == 16) ||
@@ -12134,6 +12134,7 @@ func xaAirVHdrKindValidP(kind any) any {
 		(kind == 184) ||
 		(kind == 200) ||
 		(kind == 216) ||
+		(kind == 208) ||
 		(kind == 232) ||
 		(kind == 248))
 }
@@ -12167,6 +12168,8 @@ func xaAirVHdrKindSizeOkP(kind any, sz any) any {
 		return (sz >= 24)
 	} else if (kind == 32) {
 		return (sz >= 40)
+	} else if (kind == 208) {
+		return (sz >= 56)
 	} else if ((kind == 16) ||
 		(kind == 56) ||
 		(kind == 88) ||
@@ -12190,6 +12193,7 @@ func xaAirVHdrKindPrivAllocP(kind any) any {
 		(kind == 168) ||
 		(kind == 176) ||
 		(kind == 200) ||
+		(kind == 208) ||
 		(kind == 232))
 }
 

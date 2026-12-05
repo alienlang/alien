@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 474 fns, 0 structs | 33 effectful]
+// [Alien pure view (rust) | 475 fns, 0 structs | 33 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2596,6 +2596,8 @@ pub fn xaire_kind_info(name: String) -> XaaeIntList {
         vec![184, 5]
     } else if (name == "slice") {
         vec![200, 5]
+    } else if (name == "strbuf") {
+        vec![208, 5]
     } else if (name == "f64") {
         vec![216, 5]
     } else if (name == "hnode") {
@@ -2756,6 +2758,7 @@ pub fn xaire_val_tag(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
             i32_vecp(dv) ||
             u8_vecp(dv) ||
             al_truthy(slicep(dv)) ||
+            al_truthy(strbufp(dv)) ||
             al_truthy(pidp(dv)) ||
             al_truthy(futurep(dv))) { 5 } else { -1 }) }) }) }) }) }) }) }) }) }) }) }) }))
     }
@@ -2836,7 +2839,7 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
             (nth(1, dv) == "raw-i64-struct")
         } else {
             None
-        } } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { al_or(futurep(dv), || xaire_tag_head_p(dv, sym("xaire-fut"))) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        } } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { al_or(futurep(dv), || xaire_tag_head_p(dv, sym("xaire-fut"))) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "strbuf") { strbufp(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
             (nth(1, dv) == "cell")
         } else {
             None
@@ -2844,7 +2847,7 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
             (nth(1, dv) == "hnode")
         } else {
             None
-        } } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
+        } } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
     }
 }
 
@@ -5808,7 +5811,7 @@ pub fn xaire_rt_f64_to_int(fv: f64, astk: XaaeArenaStack) -> Val {
     }
 }
 
-/// Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+/// Resolve packed-vector, slice and builder entries to the trusted host builtins and their arities.
 pub fn xaire_packed_rt_spec(rname: String) -> Val {
     match rname {
         "rt_b_i64_vec_from_list" => {
@@ -5967,6 +5970,30 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_slice_eq" => {
             cons(2, slice_eq)
         }
+        "rt_b_strbuf_new" => {
+            cons(1, strbuf_new)
+        }
+        "rt_b_strbuf_len" => {
+            cons(1, strbuf_len)
+        }
+        "rt_b_strbuf_to_str" => {
+            cons(1, strbuf_to_str)
+        }
+        "rt_b_strbuf_push_byte" | "rt_fbip_strbuf_push_byte" => {
+            cons(2, strbuf_push_byte_bang)
+        }
+        "rt_b_strbuf_push_str" | "rt_fbip_strbuf_push_str" => {
+            cons(2, strbuf_push_str_bang)
+        }
+        "rt_b_strbuf_push_slice" | "rt_fbip_strbuf_push_slice" => {
+            cons(4, strbuf_push_slice_bang)
+        }
+        "rt_b_strbuf_push_i64" | "rt_fbip_strbuf_push_i64" => {
+            cons(2, strbuf_push_i64_bang)
+        }
+        "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear" => {
+            cons(1, strbuf_clear_bang)
+        }
         _ => {
             None
         }
@@ -6011,9 +6038,91 @@ pub fn xaire_packed_args(xs: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, me
     }
 }
 
+/// Recover the native error type name for a virtual value passed to the host as a wrapper.
+// local
+fn xaire_virtual_type_name(v: Val, mem: XaaeMemMap) -> Option<String> {
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))) {
+        "function"
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))) {
+        if (nth(1, v) == "vec") {
+            "vec"
+        } else {
+            "struct"
+        }
+    } else if (al_truthy(xaire_tag_head_p(v, sym("xaire-fut"))) ||
+        al_truthy(xaire_tag_head_p(v, sym("xaire-hamt-fallback")))) {
+        "object"
+    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+        match nth(2, v) {
+            1 => {
+                "pair"
+            }
+            2 => {
+                "string"
+            }
+            3 => {
+                "symbol"
+            }
+            4 => {
+                "function"
+            }
+            6 => {
+                "integer"
+            }
+            5 => {
+                match xaire_href_hdr_kind(nth(1, v), mem) {
+                    56 => {
+                        "f64-vec"
+                    }
+                    72 => {
+                        "pid"
+                    }
+                    88 => {
+                        "f32-vec"
+                    }
+                    104 => {
+                        "vec"
+                    }
+                    120 | 152 => {
+                        "struct"
+                    }
+                    136 => {
+                        "i64-vec"
+                    }
+                    168 => {
+                        "map"
+                    }
+                    184 => {
+                        "i32-vec"
+                    }
+                    200 => {
+                        "slice"
+                    }
+                    216 => {
+                        "f64"
+                    }
+                    248 => {
+                        "u8-vec"
+                    }
+                    _ => {
+                        "object"
+                    }
+                }
+            }
+            _ => {
+                "object"
+            }
+        }
+    } else if al_truthy(else_) {
+        None
+    } else {
+        None
+    }
+}
+
 /// Run a checked host builtin and translate its native error into a catchable interpreter trap.
 // !caps: !try
-pub fn xaire_packed_apply(f: Val, args: XaaeAnyList, astk: XaaeArenaStack) -> Val {
+pub fn xaire_packed_apply(rname: String, f: Val, args: XaaeAnyList, astk: XaaeArenaStack, mem: XaaeMemMap) -> Val {
     let r = xa_try(
         (|| {
             apply(f, args)
@@ -6040,7 +6149,18 @@ pub fn xaire_packed_apply(f: Val, args: XaaeAnyList, astk: XaaeArenaStack) -> Va
             (stringp(msg) &&
                 (msg.len() >= 24) &&
                 ((&msg[0..24] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "Vector size out of range"))) { "bounds" } else { (if (msg == "Expected pair") { "pair" } else { "type" }) });
-        (None, vec![sym("trap"), kind, msg])
+        let strbuf_op = al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), || string_eq_at(rname, 0, "rt_fbip_strbuf_"));
+        let prefix = "strbuf: expected builder, got ";
+        let virtual_type = if (al_truthy(strbuf_op) && stringp(msg) && al_truthy(string_eq_at(msg, 0, prefix))) {
+            xaire_virtual_type_name(head(args), mem)
+        } else {
+            None
+        };
+        (None, vec![
+            sym("trap"),
+            kind,
+            (if al_truthy(virtual_type) { concat(prefix, virtual_type, "\n") } else { (if al_truthy(strbuf_op) { raw } else { (if al_truthy(else_) { msg } else { None }) }) })
+        ])
     }
 }
 
@@ -6065,7 +6185,7 @@ pub fn xaire_call_packed_rt(rname: String, spec: Val, vals: XaaeAnyList, st: Xaa
             if ok2.is_none() {
                 (None, elems)
             } else {
-                xaire_packed_apply(f, vec![elems], astk)
+                xaire_packed_apply(rname, f, vec![elems], astk, mem)
             }
         }
     } else {
@@ -6073,7 +6193,7 @@ pub fn xaire_call_packed_rt(rname: String, spec: Val, vals: XaaeAnyList, st: Xaa
         if ok.is_none() {
             (None, args)
         } else {
-            xaire_packed_apply(f, args, astk)
+            xaire_packed_apply(rname, f, args, astk, mem)
         }
     }
 }
@@ -6463,6 +6583,8 @@ pub fn xaire_rt_type_name(v: Val, mem: XaaeMemMap) -> String {
         "symbol"
     } else if mapp(v) {
         "map"
+    } else if al_truthy(strbufp(v)) {
+        "strbuf"
     } else if al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))) {
         "function"
     } else if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
@@ -6477,6 +6599,8 @@ pub fn xaire_rt_type_name(v: Val, mem: XaaeMemMap) -> String {
                 "f64"
             } else if (hk == 168) {
                 "map"
+            } else if (hk == 208) {
+                "strbuf"
             } else {
                 "object"
             }
@@ -7186,16 +7310,17 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
         } else {
             (None, vec![sym("trap"), "arity", "rt_b_future expects 1 arg"])
         }
-    } else if (rname == "rt_b_futurep") {
+    } else if ((rname == "rt_b_futurep") || (rname == "rt_b_strbufp")) {
         if (xaire_list_len(vals) == 1) {
-            let (okk, res) = xaire_val_is_kind_p(nth(0, vals), "future", dgen, mem);
+            let kind = (if (rname == "rt_b_strbufp") { "strbuf" } else { "future" });
+            let (okk, res) = xaire_val_is_kind_p(head(vals), kind, dgen, mem);
             if okk.is_none() {
                 (None, res)
             } else {
                 (true, vec![(if al_truthy(res) { true } else { None })])
             }
         } else {
-            (None, vec![sym("trap"), "arity", "rt_b_futurep expects 1 arg"])
+            (None, vec![sym("trap"), "arity", concat(rname, " expects 1 arg")])
         }
     } else if ((rname == "rt_cons_slow") || (rname == "rt_b_cons")) {
         if (xaire_list_len(vals) == 2) {
@@ -8252,6 +8377,8 @@ pub fn xaire_host_tag5_subtag(dv: Val) -> Val {
         216
     } else if al_truthy(slicep(dv)) {
         200
+    } else if al_truthy(strbufp(dv)) {
+        208
     } else if f64_vecp(dv) {
         56
     } else if f32_vecp(dv) {
@@ -10322,6 +10449,18 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
         }
     } else if (bname == "numberp") {
         xaire_call_rt("rt_b_numberp", vals, st)
+    } else if (bname == "strbufp") {
+        xaire_call_rt("rt_b_strbufp", vals, st)
+    } else if (bname == "strbuf-push-byte!") {
+        xaire_call_rt("rt_b_strbuf_push_byte", vals, st)
+    } else if (bname == "strbuf-push-str!") {
+        xaire_call_rt("rt_b_strbuf_push_str", vals, st)
+    } else if (bname == "strbuf-push-slice!") {
+        xaire_call_rt("rt_b_strbuf_push_slice", vals, st)
+    } else if (bname == "strbuf-push-i64!") {
+        xaire_call_rt("rt_b_strbuf_push_i64", vals, st)
+    } else if (bname == "strbuf-clear!") {
+        xaire_call_rt("rt_b_strbuf_clear", vals, st)
     } else if ((bname == "pairp") ||
         (bname == "stringp") ||
         (bname == "symbolp") ||

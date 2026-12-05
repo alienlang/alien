@@ -6622,6 +6622,7 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     case 160n:
     case 163n:
     case 168n:
+    case 179n:
     {
       return xaLeanPushRegreg(op, nth(1n, ins), nth(2n, ins), acc);
     }
