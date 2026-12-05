@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R37 (Wave-T10 audit): distinct multi-parameter trait specializations whose concrete type arguments
+;; sanitize to the same `<fn>__xat_...` name (`(A_B, C)` vs `(A, B_C)` -> `combine__xat_a_b_c`) must fail closed
+;; even when every individual `__xat_impl_` name is distinct.
+(trait (T1 x) (m1 ((v x)) -> i64))
+
+(trait (T2 y) (m2 ((v y)) -> i64))
+
+(struct A_B (v i64))
+
+(struct C (v i64))
+
+(struct A (v i64))
+
+(struct B_C (v i64))
+
+(impl (T1 A_B) (def m1 ((v A_B)) -> i64 (+ 1000 (A_B-v v))))
+
+(impl (T1 A) (def m1 ((v A)) -> i64 (+ 2000 (A-v v))))
+
+(impl (T2 C) (def m2 ((v C)) -> i64 (+ 100 (C-v v))))
+
+(impl (T2 B_C) (def m2 ((v B_C)) -> i64 (+ 200 (B_C-v v))))
+
+;; Constrained generic over two traits whose two instantiations below collide on `combine__xat_a_b_c`.
+(def (combine (x T1) (y T2)) ((a x) (b y)) -> i64 (+ (m1 a) (m2 b)))
+
+(def main () -> (list i64)
+  (list (combine (make-A_B 1) (make-C 2))
+        (combine (make-A 3) (make-B_C 4))))

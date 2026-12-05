@@ -355,6 +355,29 @@
     (run-checks (list (list "JIT shared strbuf append fuel" argv 'eq
                        "(err \"Sandbox fuel limit exceeded\" ok 1)")) pass)))
 
+;; Verify sys-fd-read-bytes unmaps its >4 KiB temporary mmap via TC+88/TC+312 when rt_alloc hits sandbox mem limit.
+(def- sec-sys-fd-read-oom-no-leak (ctx pass) (!fs !exec)
+  (let* ((src (write-src ctx "sys_fd_oom_noleak.aln"
+"(def count-nl ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (count-nl s (fx+ i 1) (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+(def spin ((n i64) (forms any)) -> i64 !jit
+  (if (fx<= n 0) 0
+    (let ((_r (xa-jit-sandbox forms \"f\" nil \"io\" 131072 100000)))
+      (spin (fx- n 1) forms))))
+(def main () -> (list any) (!jit !fs-ro)
+  (let* ((forms '((def f () !io (sys-fd-read-bytes 3 1048576))))
+         (r0 (xa-jit-sandbox forms \"f\" nil \"io\" 131072 100000))
+         (m0 (count-nl (read-file \"/proc/self/maps\") 0 0))
+         (_ (spin 20 forms))
+         (m1 (count-nl (read-file \"/proc/self/maps\") 0 0)))
+    (list (at r0 0) (at r0 1) (fx= m1 m0))))
+"))
+         (argv (list "sh" "-c" "\"$1\" --compiler \"$2\" -O2 --jit-aln \"$3\" --run main 3< /dev/zero"
+                     "sh" (ctx-alien ctx) (ctx-comp ctx) src)))
+    (run-checks (list (list "JIT sys-fd-read-bytes OOM no mmap leak" argv 'eq
+                       "(err \"Sandbox memory limit exceeded\" t)")) pass)))
+
 ;; Runs a single argv check n consecutive times to catch intermittent exit-time munmap races (R3-01).
 (def- repeat-check (label argv kind expected n) !exec
   (if (fx<= n 0)
@@ -716,6 +739,7 @@
          (st (if (car st) (sec-2d-closure-names ctx (cdr st)) st))
          (st (if (car st) (sec-2e-skip-ws-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-strbuf-fuel ctx (cdr st)) st))
+         (st (if (car st) (sec-sys-fd-read-oom-no-leak ctx (cdr st)) st))
          (st (if (car st) (sec-2f-jit-lifetime ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))
          (st (if (car st) (sec-4-note-spoof ctx (cdr st)) st))

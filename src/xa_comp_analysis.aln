@@ -1372,6 +1372,7 @@
                (cond
                  ((or (equal (len ename) 0)
                     (equal ename "pure")
+                    (equal ename "unique")
                     (xa-cap-name-valid-p ename)
                     (xa-type-fbip-base-p ename))
                   (error (cat "Type error: invalid effect parameter " (cat raw (cat " in " nstr)))))
@@ -1452,6 +1453,7 @@
                (cond
                  ((or (equal (len ename) 0)
                     (equal ename "pure")
+                    (equal ename "unique")
                     (xa-cap-name-valid-p ename)
                     (xa-type-fbip-base-p ename))
                   (error (cat "Type error: invalid effect parameter " (cat raw (cat " in " nstr)))))
@@ -2981,12 +2983,13 @@
                  (mut1 (xa-cc-mut-mark-call pvals pu mut)))
             (xa-cc-mut-cont nil mut1 kstk state))
           (let ((tidx (xa-uq-upd-target-idx bhn (xa-list-len pvals))))
-            (if (>= tidx 0)
-              (let ((tp (nth tidx pvals)))
-                (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
-              (if (and (equal bhn "send") (equal (xa-list-len pvals) 2))
-                (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state)
-                (xa-cc-mut-cont nil mut kstk state)))))))))
+            (cond
+              ((>= tidx 0)
+               (let ((tp (nth tidx pvals)))
+                 (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state)))
+              ((and (equal bhn "send") (equal (xa-list-len pvals) 2))
+               (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state))
+              (t (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
 (def xa-cc-mut-eval (expr env mut kstk state)
@@ -13222,16 +13225,30 @@
                 p)
           acc)))))
 
-;; Queues one monomorphized instance, failing closed past the specialization depth cap.
-(def xa-tr-enqueue (fnlow spec tyargs st)
-  (if (xa-sb-has-p (cat "s:" spec) (nth 0 st))
-    st
-    (let ((d (+ (nth 2 st) 1)))
-      (if (> d (xa-tr-depth-cap))
-        (error (cat "Type error: trait specialization depth exceeded while instantiating " fnlow))
-        (list (xa-avl-put (cat "s:" spec) t (nth 0 st))
-          (cons (list fnlow spec tyargs d) (nth 1 st))
-          (nth 2 st))))))
+;; Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
+;; type-argument tuples that sanitize to the same `<fn>__xat_...` symbol are detected instead of colliding.
+(def xa-tr-spec-owner-loop (names acc)
+  (if (null names)
+    acc
+    (xa-tr-spec-owner-loop (cdr names) (cat acc (cat "|" (car names))))))
+
+;; Queues one monomorphized instance, rejecting non-injective specialization name collisions and depth cap overflow.
+(def xa-tr-enqueue (fnlow spec names tyargs st)
+  (let* ((owner (xa-tr-spec-owner-loop names fnlow))
+         (prev (xa-avl-get (cat "s:" spec) (nth 0 st))))
+    (cond
+      ((and (not (null prev)) (equal (cdr prev) owner)) st)
+      ((not (null prev))
+       (error (cat "Impl error: trait specializations "
+         (cat (cdr prev) (cat " and " (cat owner (cat " both generate "
+           (cat spec "; rename one so the generated names stay distinct"))))))))
+      (t
+       (let ((d (+ (nth 2 st) 1)))
+         (if (> d (xa-tr-depth-cap))
+           (error (cat "Type error: trait specialization depth exceeded while instantiating " fnlow))
+           (list (xa-avl-put (cat "s:" spec) owner (nth 0 st))
+             (cons (list fnlow spec tyargs d) (nth 1 st))
+             (nth 2 st))))))))
 
 ;;; ---- the rewriter ---------------------------------------------------------
 
@@ -13363,7 +13380,7 @@
          (names (xa-tr-cp-names tyargs cps hn nil))
          (_im (xa-tr-chk-impls cps names ctx))
          (spec (xa-tr-spec-name hn names))
-         (st1 (xa-tr-enqueue hn spec tyargs st))
+         (st1 (xa-tr-enqueue hn spec names tyargs st))
          (rty (if (nth 3 g) (xa-tr-subst-env (nth 4 g) tyenv) nil)))
     (list (cons (sym spec) args)
       (if (xa-tr-ty-open-p rty tpset) nil rty)
@@ -15334,7 +15351,8 @@
 (def xa-cmod-declared-retcnt (fname mod)
   (xa-sb-get-val fname (xa-nth-safe 5 (xa-cmod-cflags mod))))
 
-;; Explicit-stack validator checking that every `(fn (A ...) R eff)` inside `stk` only references effect variables declared in `effset`.
+;; Explicit-stack validator checking that every `(fn (A ...) R eff)` and effect-list type argument inside `stk`
+;; only references effect variables declared in `effset`.
 (def xa-validate-fn-type-effs (stk effset)
   (if (null stk)
     t
@@ -15343,10 +15361,14 @@
       (if (and (pairp x) (xa-proper-list-p x) (symbolp (car x)))
         (let ((hs (string-downcase (str (car x))))
               (args (cdr x)))
-          (if (and (equal hs "fn") (equal (xa-list-len args) 3) (xa-proper-list-p (car args)))
-            (let ((_eok (xa-parse-fn-type-eff (nth 2 args) effset t)))
-              (xa-validate-fn-type-effs (xa-rev-prepend (car args) (cons (nth 1 args) rem)) effset))
-            (xa-validate-fn-type-effs (xa-rev-prepend args rem) effset)))
+          (cond
+            ((and (equal hs "fn") (equal (xa-list-len args) 3) (xa-proper-list-p (car args)))
+             (let ((_eok (xa-parse-fn-type-eff (nth 2 args) effset t)))
+               (xa-validate-fn-type-effs (xa-rev-prepend (car args) (cons (nth 1 args) rem)) effset)))
+            ((xa-eff-list-targ-p x)
+             (let ((_eok (xa-parse-fn-type-eff x effset t)))
+               (xa-validate-fn-type-effs rem effset)))
+            (t (xa-validate-fn-type-effs (xa-rev-prepend args rem) effset))))
         (let ((ev (xa-eff-token-name x)))
           (if (and (stringp ev) (or (null effset) (null (xa-sb-has-p ev effset))))
             (error (cat "Capability error: undeclared effect variable !" ev))
@@ -17030,7 +17052,7 @@
     ((null (stringp tp)) nil)
     ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp)) t)
     (t
-     (xa-str-in tp "f64" "str" "sym" "slice" "pid" "vec" "pvec" "map" "pair" "fn" "future"
+     (xa-str-in tp "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
        "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))))
 
 ;; Tests whether every member of a closed-union descriptor never holds `nil` at runtime.
@@ -18373,11 +18395,12 @@
      t)
     (t (xa-gtyp-or-non-vec-p (cdr ms)))))
 
-;; Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, a function
+;; Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, `strbuf`, a function
 ;; value), so `len` / `vec-len` / `at` never silently report `i64` for a value that traps at runtime.
 (def xa-gtyp-no-len-p (t0)
   (or (equal t0 "pid")
     (equal t0 "future")
+    (equal t0 "strbuf")
     (and (pairp t0) (equal (car t0) "fn"))
     (and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))
       (xa-str-in (nth 1 t0) "pid" "future"))))
@@ -18455,7 +18478,9 @@
 ;; effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 (def xa-gtyp-eff-term (x tmap)
   (if (xa-eff-list-targ-p x)
-    (xa-gtyp-subst-eff (xa-parse-fn-type-eff x nil nil) tmap)
+    (let* ((eff (xa-parse-fn-type-eff x nil nil))
+           (_chk (xa-gtyp-chk-eff-var-names (nth 2 eff))))
+      (xa-gtyp-subst-eff eff tmap))
     (let ((nm (xa-eff-token-name x)))
       (if (eq nm 'cap)
         (xa-parse-fn-type-eff x nil nil)
@@ -18463,6 +18488,20 @@
           (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
             (cdr hit)
             (list "eff" 0 (list nm))))))))
+
+;; Tests whether an effect variable token (string or `("euv" id)`) already appears in `xs`.
+(def xa-gtyp-eff-var-mem-p (v xs)
+  (cond
+    ((null xs) nil)
+    ((equal v (car xs)) t)
+    (t (xa-gtyp-eff-var-mem-p v (cdr xs)))))
+
+;; Prepends each effect variable of `xs` not already present in `acc`, keeping substituted effect sets duplicate-free.
+(def xa-gtyp-eff-add-uniq (xs acc)
+  (cond
+    ((null xs) acc)
+    ((xa-gtyp-eff-var-mem-p (car xs) acc) (xa-gtyp-eff-add-uniq (cdr xs) acc))
+    (t (xa-gtyp-eff-add-uniq (cdr xs) (cons (car xs) acc)))))
 
 ;; Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 ;; `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
@@ -18472,7 +18511,7 @@
     (xa-gtyp-subst-eff-loop (nth 2 eff) tmap (nth 1 eff) nil)))
 
 ;; Tail-recursive worker of `xa-gtyp-subst-eff` folding each formal effect variable into the substituted
-;; capability mask and residual effect-variable list.
+;; capability mask and deduplicated residual effect-variable list.
 (def xa-gtyp-subst-eff-loop (evs tmap mask acc)
   (if (null evs)
     (list "eff" mask (reverse acc))
@@ -18480,8 +18519,9 @@
            (hit (if (stringp ev) (xa-avl-get (cat "!" ev) tmap) nil)))
       (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
         (xa-gtyp-subst-eff-loop (cdr evs) tmap (fxor mask (nth 1 (cdr hit)))
-          (xa-rev-prepend (nth 2 (cdr hit)) acc))
-        (xa-gtyp-subst-eff-loop (cdr evs) tmap mask (cons ev acc))))))
+          (xa-gtyp-eff-add-uniq (nth 2 (cdr hit)) acc))
+        (xa-gtyp-subst-eff-loop (cdr evs) tmap mask
+          (if (xa-gtyp-eff-var-mem-p ev acc) acc (cons ev acc)))))))
 
 ;; Rejects `!unique` and any other reserved word used as an effect VARIABLE. `!unique` reads as a
 ;; uniqueness annotation everywhere else in the surface syntax, so binding it as an effect parameter
@@ -18490,6 +18530,13 @@
   (if (equal nm "unique")
     (error "Type error: !unique is not a valid effect variable")
     t))
+
+;; Validates every effect variable name in an effect-list type argument against `xa-gtyp-chk-eff-var-name`.
+(def xa-gtyp-chk-eff-var-names (evs)
+  (if (null evs)
+    t
+    (let ((_c (xa-gtyp-chk-eff-var-name (car evs))))
+      (xa-gtyp-chk-eff-var-names (cdr evs)))))
 
 ;; Raises the kind mismatch between a declared type parameter and the argument written at a use site:
 ;; an effect parameter (`!e`) demands an effect argument (`!io`, `!pure`, `!e2`) and a type parameter
@@ -19710,17 +19757,27 @@
       ((xa-gtyp-or-p db) nil)
       (t t))))
 
-;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
-;; variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-;; narrower expected element stays rejected.
+;; Element-position guard for the covariant containers `(list T)`, `(vec T)`, `(pvec T)` and `(map K V)` values:
+;; a narrower actual element may flow into a wider closed union, `any`, or nullable `(? T)` whose inner type accepts
+;; it, and an open type variable binds to an actual union element, while narrowing into a smaller union or concrete
+;; non-union element stays rejected.
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
+      ((or (null db) (equal db "__err__")) t)
+      ((and (pairp db) (equal (car db) "?")) (xa-gtyp-cov-arg-ok-p da (nth 1 db) subst))
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))
+
+;; Order-insensitive equality of two optional effect terms (`nil` or `("eff" mask evars)`), used by invariant
+;; container comparison (`(pid ...)`) so `(!e1 !e2)` and `(!e2 !e1)` denote the same effect set.
+(def xa-gtyp-eff-eq-p (e1 e2)
+  (cond
+    ((and (null e1) (null e2)) t)
+    ((or (null e1) (null e2)) nil)
+    (t (and (xa-gtyp-eff-sub-p e1 e2) (xa-gtyp-eff-sub-p e2 e1)))))
 
 ;; Explicit-stack structural equality for invariant container arguments: `(pid M)` admits exactly one `M`,
 ;; so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
@@ -19753,9 +19810,11 @@
            (cons (cons (nth 1 a) (nth 1 b)) (cons (cons (nth 2 a) (nth 2 b)) rem)) subst))
         ((equal (car a) "tp")
          (if (equal (nth 1 a) (nth 1 b)) (xa-gtyp-inv-eq-loop rem subst) nil))
+        ((equal (car a) "eff")
+         (if (xa-gtyp-eff-eq-p a b) (xa-gtyp-inv-eq-loop rem subst) nil))
         ((equal (car a) "fn")
          (if (and (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))
-               (equal (xa-gtyp-fmt-eff (xa-gtyp-fn-eff a)) (xa-gtyp-fmt-eff (xa-gtyp-fn-eff b))))
+               (xa-gtyp-eff-eq-p (xa-gtyp-fn-eff a) (xa-gtyp-fn-eff b)))
            (xa-gtyp-inv-eq-loop
              (xa-gtyp-push-pairs (nth 1 a) (nth 1 b) (cons (cons (nth 2 a) (nth 2 b)) rem)) subst)
            nil))
@@ -21178,7 +21237,7 @@
 ;; Tests whether a base type string names a non-container scalar type rejected by `vec-set`/`put`.
 (def xa-gtyp-scalar-str-p (t0)
   (and (stringp t0)
-    (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "pid" "fn" "future" "nil")))
+    (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "pid" "fn" "future" "nil")))
 
 ;; Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
 ;; `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
@@ -21359,7 +21418,7 @@
 (def xa-gtyp-nolen-known-p (t0)
   (cond
     ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-nolen-known-p (nth 1 t0)))
-    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "pid" "fn" "future"))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "pid" "fn" "future"))
     ((and (pairp t0) (equal (car t0) "fn")) t)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "future" "pid"))
     ((xa-gtyp-or-p t0) (xa-gtyp-or-non-len-p (nth 1 t0)))
@@ -21370,7 +21429,7 @@
 ;; vectors stay legal.
 (def xa-gtyp-noidx-known-p (t0)
   (cond
-    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "pid" "fn" "future" "map"))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "pid" "fn" "future" "map"))
     ((and (pairp t0) (equal (car t0) "fn")) t)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "map" "future" "pid"))
     ((xa-gtyp-or-p t0) (xa-gtyp-or-non-idx-p (nth 1 t0)))
@@ -23439,6 +23498,8 @@
                  (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))))
             ((and (equal hs "fn") (equal (xa-list-len as) 2) (xa-proper-list-p (nth 0 as)))
              (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))
+            ((xa-eff-list-targ-p t0)
+             (xa-gtyp-rawt-has-evar-p (xa-rev-prepend t0 rem) efdecl))
             (t (xa-gtyp-rawt-has-evar-p (xa-rev-prepend as rem) efdecl))))
         (let ((ev (xa-eff-token-name t0)))
           (if (and (stringp ev) (xa-str-in-list-p ev efdecl))
@@ -23479,7 +23540,7 @@
          (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
         ((and (pairp vt) (equal (car vt) "u"))
          (xa-gtyp-lam-eff-ty-fold (cons (cons rawp (nth 1 vt)) (cons (cons rawp (nth 2 vt)) rem)) efdecl subst mask evs))
-        ((not (null (xa-eff-token-name rawp)))
+        ((or (not (null (xa-eff-token-name rawp))) (xa-eff-list-targ-p rawp))
          (if (and (pairp vt) (equal (car vt) "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 vt))))
            (xa-gtyp-lam-eff-ty-fold rem efdecl subst (fxor mask (nth 1 vt)) (xa-fncap-union-caps (nth 2 vt) evs))
            nil))
@@ -24953,7 +25014,7 @@
   (cond
     ((stringp tp)
      (or (xa-typ-is-struct-p tp)
-       (xa-str-in tp "i64" "f64" "str" "sym" "slice" "pid" "vec" "pvec" "map" "pair" "fn" "future"
+       (xa-str-in tp "i64" "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
          "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))
     ((null (pairp tp)) nil)
     ((equal (car tp) "fn") t)
@@ -35959,14 +36020,14 @@
              ((xa-fncap-rawt-scalar-p hs) (xa-fncap-rawt-calls-eff-p rem))
              (t nil))))))))
 
-;; Base type names whose values are never callable (numbers, strings, symbols, actor handles, packed vectors).
+;; Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
 (def xa-fncap-rawt-scalar-p (s)
-  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "pid")
+  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "strbuf" "pid")
     (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))
 
 ;; Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
-;; `(r (Router !e))`). A function type's own effect slot is skipped: the typed-effect argument checks already
-;; cover a callback passed there, while nothing outside the type checker sees a nominal argument.
+;; `(r (Router !e))` or `(r (Router (!e !io)))`). A function type's own effect slot is skipped: the typed-effect
+;; argument checks already cover a callback passed there, while nothing outside the type checker sees a nominal arg.
 (def xa-fncap-rawt-nom-evars (stk acc)
   (if (null stk)
     acc
@@ -35981,6 +36042,8 @@
          (let ((ps (xa-nth-safe 1 x))
                (r1 (cons (xa-nth-safe 2 x) rem)))
            (xa-fncap-rawt-nom-evars (if (xa-proper-list-p ps) (xa-rev-prepend ps r1) r1) acc)))
+        ((xa-eff-list-targ-p x)
+         (xa-fncap-rawt-nom-evars (xa-rev-prepend x rem) acc))
         (t (xa-fncap-rawt-nom-evars (xa-rev-prepend (cdr x) rem) acc))))))
 
 ;; True when module function `fn` declares an effect variable that one of its parameters takes as a nominal
@@ -38185,11 +38248,11 @@
     ((and (equal argc 1) (equal hn "strbuf-new")) "strbuf")
     ((xa-str-in hn "vec" "__xa_par_vec") "vec")
     ((and (xa-str-in hn "make-map" "map") (equal argc 0)) "map")
-    ((or (and (equal argc 2) (equal hn "i64-vec-make"))
+    ((or (and (equal argc 2) (xa-str-in hn "i64-vec-make" "ffi-read-i64-vec"))
          (and (equal argc 1) (equal hn "i64-vec-from-list")))
      "i64-vec")
     ((or (and (equal argc 1) (equal hn "f64-vec-from-list"))
-         (and (equal argc 2) (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale")))
+         (and (equal argc 2) (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale" "ffi-read-f64-vec")))
      "f64-vec")
     ((or (and (equal argc 1) (equal hn "f32-vec-from-list"))
          (and (equal argc 2) (xa-str-in hn "f32-vec-make" "f32-vec-add" "f32-vec-scale")))
@@ -38198,7 +38261,7 @@
          (and (equal argc 2) (xa-str-in hn "i32-vec-make" "i32-vec-add")))
      "i32-vec")
     ((or (and (equal argc 1) (equal hn "u8-vec-from-list"))
-         (and (equal argc 2) (equal hn "u8-vec-make")))
+         (and (equal argc 2) (xa-str-in hn "u8-vec-make" "ffi-read-bytes" "sys-fd-read-bytes")))
      "u8-vec")
     (t nil)))
 

@@ -1,0 +1,54 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R37 (Wave-T10 audit): pins (1) effect-polymorphic lambda capturing `(ChildSpec (!e !io))` without
+;; `!dyn`, (2) order-insensitive `(pid (ChildSpec (!e1 !e2)))` / `(pid (fn ... (!e1 !e2)))` equality and
+;; deduplicated effect-var substitution, and (3) covariant closed-union containers flowing into `any` and `(? ...)`.
+(struct (ChildSpec !e) (start (fn (i64) i64 !e)))
+
+;; Invokes a callback inside an effect-list-parameterized struct.
+(def (run-spec !e) ((c (ChildSpec (!e !io))) (x i64)) -> i64 (!e !io)
+  (funcall (ChildSpec-start c) x))
+
+;; Effect-polymorphic higher-order caller.
+(def (call-ho !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+
+;; Lambda capturing `(ChildSpec (!actors !io))` stays effect-tracked without `!dyn`.
+(def go-ho ((c (ChildSpec (!actors !io))) (x i64)) -> i64 (!actors !io)
+  (call-ho (lambda (n) (run-spec c n)) x))
+
+;; Order-insensitive strict `(pid ...)` equality over multi-effect nominal args and fn effects.
+(def (swap-pid-spec !e1 !e2) ((p (pid (ChildSpec (!e1 !e2))))) -> (pid (ChildSpec (!e2 !e1))) p)
+
+;; Order-insensitive strict `(pid ...)` equality over multi-effect function types.
+(def (swap-pid-fn !e1 !e2) ((p (pid (fn (i64) i64 (!e1 !e2))))) -> (pid (fn (i64) i64 (!e2 !e1))) p)
+
+;; Covariant map/pvec/list union elements flow into `any` and nullable `(? (or ...))`.
+(def map-any-len ((m (map str any))) -> i64 (len (map-keys m)))
+
+;; Nullable union value map accepts a non-nullable union value map.
+(def map-opt-len ((m (map str (? (or i64 str))))) -> i64 (len (map-keys m)))
+
+;; Covariant `pvec` union element flows into `(pvec any)` and `(pvec (? (or i64 str)))`.
+(def pv-any-len ((p (pvec any))) -> i64 (pvec-len p))
+
+;; Nullable union `pvec` accepts a non-nullable union `pvec`.
+(def pv-opt-len ((p (pvec (? (or i64 str))))) -> i64 (pvec-len p))
+
+;; Covariant `list` union element flows into `(list any)` and `(list (? (or i64 str)))`.
+(def ls-any-len ((xs (list any))) -> i64 (len xs))
+
+;; Nullable union `list` accepts a non-nullable union `list`.
+(def ls-opt-len ((xs (list (? (or i64 str))))) -> i64 (len xs))
+
+;; Handler exercising both `!actors` and `!io`.
+(def handler ((n i64)) -> i64 (!actors !io)
+  (+ n (if (null (self)) 1 0) (if (> (sys-time-ns) 0) 0 1)))
+
+;; Exercises covariant widening from explicit closed-union containers.
+(def check-cov ((m (map str (or i64 str))) (p (pvec (or i64 str))) (xs (list (or i64 str)))) -> (list i64)
+  (list (map-any-len m) (map-opt-len m) (pv-any-len p) (pv-opt-len p) (ls-any-len xs) (ls-opt-len xs)))
+
+(def main () -> (list i64) (!actors !io)
+  (let ((m (put (make-map) "k" 7))
+        (p (pvec-push (pvec-empty) 5))
+        (xs (list 1 "a")))
+    (cons (go-ho (make-ChildSpec handler) 41) (check-cov m p xs))))

@@ -343,7 +343,16 @@
            (a64-obj (cat tmp "/ft_full_a64.o"))
            (_wf (write-file full-src (ft-lib-src)))
            (ra64 (ft-run "compile full a64" (list alien "--target" "aarch64-linux" "--out-obj" a64-obj "--lib" "--file" full-src)))
-           (st5 (ft-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
+           (st5a (ft-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
+           ;; Neon-4 R37: verify x86-64-linux-android (tc-r15) compiles bytes-find-json-special (op 179 paddb-xx)
+           ;; without colliding with Win64 stack probe (op 180).
+           (p179-src (cat tmp "/op179_android.aln"))
+           (p179-obj (cat tmp "/op179_android.o"))
+           (_w179 (write-file p179-src
+                    "(def scan-js ((s str)) -> i64 (bytes-find-json-special s 0 (len s)))\n(export-c \"scan_js\" scan-js ((s c-str)) -> i64)\n"))
+           (r179 (ft-run "compile op179 android-x64"
+                   (list alien "--target" "x86-64-linux-android" "--out-obj" p179-obj "--lib" "--file" p179-src)))
+           (st5 (ft-check st5a "S6-x86-64-android-paddb-op179-compiles" (fx= (nth 0 r179) 0)))
            ;; Live x86-64 C host checks for scenarios 1-4
            (st6 (if (null (sh/which "gcc"))
                   (ft-skip st5 "S1-4-live-x86-64-host-checks" "gcc")
