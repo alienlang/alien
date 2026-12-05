@@ -1555,6 +1555,10 @@ static bool rt_sampling_rep_penalty(RtState *st, RtSlot *x, RtSlot *hist, int32_
     RtCudaSamplingCtx *cx = rt_cuda_ensure_sampling(st, errcode, errbuf, errsz);
     int dti = 0;
     if (!cx || !rt_smp_check_logits(x, B, V, &dti, errcode, errbuf, errsz)) return false;
+    /* Each active lane increments its signed PTX history index by 256 before testing again. */
+    if (H > INT32_MAX - 255) {
+        return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "history width exceeds the CUDA index range");
+    }
     if (H < 0 || (H > 0 && (!rt_smp_slot_ok(hist, (int64_t)B * H) || (hist->dtype != DT_I32 && hist->dtype != DT_U32)))) {
         return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "history must be a CUDA i32 slot with numel >= B*H");
     }
