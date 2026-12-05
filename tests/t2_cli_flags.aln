@@ -933,9 +933,15 @@
          (f4b (chk (and (fx= (at r4b 0) 1) (s/contains (at r4b 2) cdiag)
                         (fx= (at r4c 0) 1) (s/contains (at r4c 2) cdiag))
                 "update-bench-docs rejects missing and non-regular explicit concurrency files" f4))
+         (r4d (sh/exec-env env-base (append bench (list "--check" "--ml-results" missing)) ""))
+         (r4e (sh/exec-env env-base (append bench (list "--check" "--ml-results" tdir)) ""))
+         (mdiag "ML results not found or not a regular file")
+         (f4c (chk (and (fx= (at r4d 0) 1) (s/contains (at r4d 2) mdiag)
+                        (fx= (at r4e 0) 1) (s/contains (at r4e 2) mdiag))
+                "update-bench-docs rejects missing and non-regular explicit ML files" f4b))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "9 benchmark output files"))
-         "update-bench-docs counts charts plus Markdown files, not nine SVGs" f4b)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "11 benchmark output files"))
+         "update-bench-docs counts 7 SVG charts plus 4 Markdown files (11 outputs)" f4c)))
 
 ;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
 (def count-occurrences (txt needle pos acc)
@@ -948,10 +954,11 @@
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
-                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\"; "
-                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md \"$d/docs/\"; "
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\"; "
+                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ML-GUIDE.md \"$d/docs/\"; "
                         "cp docs/assets/bench-*.svg \"$d/docs/assets/\"; cp bench/results.json \"$d/bench/\"; "
-                        "cp bench/verify/verif_results.json \"$d/bench/verify/\"")
+                        "cp bench/verify/verif_results.json \"$d/bench/verify/\"; "
+                        "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi")
                    "sh" dir)
              "")))
     (fx= (at r 0) 0)))
@@ -1008,7 +1015,7 @@
          (u-ffff (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 191))))
          (f1 (chk (and made (fx= (at r1 0) 0)
                        (fx= (count-occurrences md end-tag 0 0) 1)
-                       (s/contains md "| **Alien ACR** | Go | Erlang | C (")
+                       (s/contains md "| **Alien ACR** | Go | Erlang | Node.js | C (")
                        (not (s/contains md "go1|x")) (not (s/contains md "abc1234"))
                        (not (s/contains svg u-ffff)))
                "update-bench-docs drops unsafe metadata instead of injecting markers, pipes, or non-XML characters" fail))

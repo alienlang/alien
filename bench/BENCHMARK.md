@@ -1,6 +1,6 @@
 # Mini-Alien Benchmark Methodology
 
-Head-to-head benchmark implementing the **exact same 4-workload Mini-Alien core** (S-expression parser and static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and 20-function dynamic live codegen) plus **Workload 5: Formal Verifiability with Lean 4**, across **6 languages and 9 execution arms**: Alien (`-O1` / `-O2`), C11 (`gcc -O0` / `-O2`), Rust (`rustc -O0` / `-O`), Go, Erlang/OTP, and Python.
+Head-to-head benchmark implementing the **exact same 4-workload Mini-Alien core** (S-expression parser and static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and 20-function dynamic live codegen) plus **Workload 5: Formal Verifiability with Lean 4**, across **7 languages and 10 execution arms**: Alien (`-O1` / `-O2`), C11 (`gcc -O0` / `-O2`), Rust (`rustc -O0` / `-O`), Go, Erlang/OTP, Node.js (V8), and Python.
 
 Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/benchmarks.md)**, generated from the machine-readable results of the latest full run ([`results.json`](results.json), [`verify/verif_results.json`](verify/verif_results.json)). The exact workload contract (CLI, output formats, node-counting rules) is in [`SPEC.md`](SPEC.md).
 
@@ -19,7 +19,7 @@ Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/b
 ## Execution Arms & Fairness
 
 - **Alien**: `-O1` and `-O2` builds from `build/alien-compiler`, emitted as static zero-libc ELF64 binaries through the AIR pipeline, using 1-token defaults with gradual type hints, 32-way HAMT maps, `pmap`, scoped `with-arena`, and the in-process W^X JIT (`xa-jit-call`) for `live-codegen`.
-- **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, a persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses a symbol interner, a rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`.
+- **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, a persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses a symbol interner, a rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Node.js uses flat typed-array arenas, FNV-1a byte interning, a persistent 32-way HAMT, `worker_threads` with `SharedArrayBuffer`/`Atomics`, and `new Function` (running the resolved `process.execPath` binary directly to avoid shell wrapper overhead); Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`.
 - **Bit-for-bit output parity**: every arm must print exactly the same stdout as the first arm on every workload, or the run fails with `PARITY MISMATCH`.
 
 ## Measurement Protocol (`bench/run_bench.aln`)
@@ -27,10 +27,10 @@ Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/b
 - **Cold compile**: median and minimum of 3 cold builds per compiled arm, plus binary size and `ldd` dependency classification (`static (0 libc)` vs dynamic).
 - **Steady-state runtime**: median of 5 runs for `parse-audit`, `eval-symbolic`, and `parallel-batch`, and of 3 runs for `live-codegen`.
 - **Code footprint**: comments are stripped before measuring non-comment LOC, code bytes, estimated LLM tokens (`chars/4`), lexical tokens, and `gzip -9` entropy.
-- **Verifiability** (`make verify`, `bench/verify/run_verify.aln`): a static verification-surface audit of all 6 implementations (mutable globals, mutation sites, raw pointer operations, `unsafe`/FFI, signed-overflow UB sites, dynamic `eval`) and live Lean 4 kernel proofs of the same 7 universally quantified theorems for mechanically extracted Alien versus a handwritten C11 machine model.
+- **Verifiability** (`make verify`, `bench/verify/run_verify.aln`): a static verification-surface audit of all 7 implementations (mutable globals, mutation sites, raw pointer operations, `unsafe`/FFI, signed-overflow UB sites, dynamic `eval`) and live Lean 4 kernel proofs of the same 7 universally quantified theorems for mechanically extracted Alien versus a handwritten C11 machine model.
 - **Results**: full runs write `bench/results.json` and regenerate the charts and tables in `README.md` and `docs/benchmarks.md` (`scripts/update-bench-docs.aln`, skipped with `UPDATE_BENCH_DOCS=0`); runs with skipped optional arms write `bench/results.partial.json` instead. Missing optional toolchains are reported as `[SKIP]`.
 
-> **`live-codegen` methodology (read before quoting the speedup):** the Alien arm is an in-process W^X JIT: the 20 generated functions are compiled and executed inside one already-running Alien process, and the figure excludes Alien's own compiler start-up/compile time (`1-shot` = the single `--jit-aln` invocation). Erlang compiles forms in-VM, Python uses `exec`, and the C, Rust, and Go arms fork a compiler (`cc`/`rustc`/`go build`) for the generated functions and then load the result. The ratio therefore measures *dynamic code generation latency* (JIT vs. fork+exec of an AOT compiler), not compiler speed or generated-code quality, and should not be read as "Alien is Nx faster than C/Rust" in general. Python has no compile step (`n/a`).
+> **`live-codegen` methodology (read before quoting the speedup):** the Alien arm is an in-process W^X JIT: the 20 generated functions are compiled and executed inside one already-running Alien process, and the figure excludes Alien's own compiler start-up/compile time (`1-shot` = the single `--jit-aln` invocation). Erlang compiles forms in-VM, Node.js compiles functions in-process via V8 (`new Function`), Python uses `exec`, and the C, Rust, and Go arms fork a compiler (`cc`/`rustc`/`go build`) for the generated functions and then load the result. The ratio therefore measures *dynamic code generation latency* (JIT vs. fork+exec of an AOT compiler), not compiler speed or generated-code quality, and should not be read as "Alien is Nx faster than C/Rust" in general. Node.js and Python have no AOT compile step (`n/a`).
 
 ---
 
@@ -50,6 +50,6 @@ Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/b
 
 ```bash
 make all
-make bench    # Workloads 1-4 (6 languages: Alien vs C vs Rust vs Go vs Erlang vs Python)
+make bench    # Workloads 1-4 (7 languages: Alien vs C vs Rust vs Go vs Erlang vs Node.js vs Python)
 make verify   # Workload 5 (alien-lean extraction + Lean 4 kernel proofs + audit)
 ```
