@@ -474,6 +474,7 @@
       "tests/mobile/test_wave1c_verify.aln"
       "tests/mobile/test_wave2a_fe_bc.aln"
       "tests/mobile/test_wave2_aot_reload.aln"
+      "tests/mobile/test_r48_identity_regress.aln"
       "tests/mobile/r15_textfield.aln"
       "bench/mobile/native_bench.aln"
       "bench/mobile/run_mobile_bench.aln"
@@ -622,6 +623,15 @@
                     1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 f11))))))))))))))
 
+;; Build and run the Round 48 presentation screen-id and nested lazy-row regressions
+;; (tests/mobile/test_r48_identity_regress.aln) under strict types.
+(def- r48-suite ((dir str)) -> i64 (!io !exec)
+  (let* ((bin (cat dir "/r48-identity"))
+         (f1 (run "R48 identity regressions compile"
+               (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
+                     "--file" "tests/mobile/test_r48_identity_regress.aln" "--bin" bin))))
+    (+ f1 (if (= f1 0) (run "R48 identity regressions" (list bin "--call" "main")) 1))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -633,8 +643,10 @@
          (android (cat root "/android"))
          (pure (cat root "/pure"))
          (r15 (cat root "/r15"))
+         (r48 (cat root "/r48"))
          (_ (sh/mkdir-p root))
          (_ (sh/mkdir-p r15))
+         (_ (sh/mkdir-p r48))
          (_ (sh/mkdir-p wave1))
          (_ (sh/mkdir-p phase0-dir))
          (_ (sh/mkdir-p wave2a))
@@ -661,8 +673,9 @@
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
          (f12 (run "Mobile CLI integration"
-                (list "build/alien-run" "--no-cache" "tests/mobile/test_mobile_cli.aln" (cat root "/cli")))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
+                (list "build/alien-run" "--no-cache" "tests/mobile/test_mobile_cli.aln" (cat root "/cli"))))
+         (f13 (r48-suite r48)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 f13))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
