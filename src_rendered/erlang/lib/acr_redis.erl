@@ -1,0 +1,1729 @@
+% [Alien pure view (erlang) | 90 fns, 12 structs | 43 effectful]
+% effects: spawn=3
+-module(acr_redis).
+-export([resp_max_depth/0, resp_max_bulk_len/0, resp_max_elems/0, resp_max_line_len/0, resp_max_push_skip/0, redis_max_timeout_ms/0, redis_pool_checkout_ms/0, resp_encode/1, resp_encode_cmd/1, resp_decode_at/2, resp_decode/1, redis_connect/3, redis_cmd/2, redis_get/2, redis_set/3, redis_del/2, redis_incr/2, redis_pipeline/2, redis_close/1, redis_pool_start/4, redis_pool_checkout/2, redis_pool_checkin/2, redis_pool_drop/2, redis_pool_cmd_opts/3, redis_pool_cmd/2, redis_pool_stats/1, redis_pool_stop/1]).
+
+%% Handle wrapping a live Redis TCP connection actor and its per-request timeout.
+-record(redisconn, {actor, timeout_ms}).
+
+%% Snapshot of pool accounting: idle and leased connections, open slots (idle + leased + pending
+%% connects), queued waiters, in-flight background connects, and whether the pool is stopping.
+-record(redispoolstats, {idle, leased, open, waiters, pending, stopping}).
+
+%% Handle wrapping a running Redis connection pool manager actor.
+-record(redispool, {actor}).
+
+%% Static pool configuration used by background connector actors.
+-record(poolcfg, {host, port, timeout_ms, size}).
+
+%% Queued pool checkout request: the caller pid and its per-request correlation ref.
+-record(poolwaiter, {reply, ref}).
+
+%% Active lease: the monitored caller holding conn under checkout ref.
+-record(poollease, {holder, ref, conn}).
+
+%% Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
+%% waiters are newest-first; mons lists callers already monitored for crash cleanup.
+-record(poolst, {idle, waiters, leases, open, pending, mons, stopping}).
+
+%% Unified RESP3 and RESP2 value AST supporting all wire types.
+%% -type respval() :: {respsimple, string()} | {resperror, string()} | {respint, integer()} | {respbulk, string()} | {respnull} | {respbool, boolean()} | {respdouble, float()} | {respbignum, string()} | {respbloberror, string()} | {respverbatim, string(), string()} | {resparray, list(respval())} | {respmap, list({respval(), respval()})} | {respset, list(respval())} | {resppush, list(respval())}.
+
+%% Typed request protocol sent to a Redis connection actor (RConnShutdown closes without a reply).
+%% -type redisconnmsg() :: {rconncmd, pid(), integer(), list(string())} | {rconnpipeline, pid(), integer(), list(list(string()))} | {rconnclose, pid(), integer()} | {rconnshutdown}.
+
+%% Typed response protocol returned by a Redis connection actor.
+%% -type redisconnreply() :: {rconnvalreply, integer(), result(respval(), string())} | {rconnpipereply, integer(), result(list(respval()), string())} | {rconnclosereply, integer(), boolean()}.
+
+%% Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
+%% only by the pool's own background connector actors.
+%% -type redispoolmsg() :: {rpoolcheckout, pid(), integer()} | {rpoolcheckin, redisconn()} | {rpooldrop, redisconn()} | {rpoolcancel, pid(), integer()} | {rpoolconnected, result(redisconn(), string())} | {rpoolstats, pid(), integer()} | {rpoolstop, pid(), integer()}.
+
+%% Typed response protocol returned by a Redis connection pool manager actor.
+%% -type redispoolreply() :: {rpoolconnreply, integer(), result(redisconn(), string())} | {rpoolcancelack, integer()} | {rpoolstatsreply, integer(), redispoolstats()} | {rpoolstopreply, integer(), boolean()}.
+
+% module acr_redis
+
+%% Maximum aggregate nesting depth allowed during RESP3/RESP2 encoding and decoding.
+% -spec resp_max_depth() -> integer().
+resp_max_depth() ->
+    64.
+
+%% Maximum bulk string, blob error, or verbatim string payload length (16 MiB).
+% -spec resp_max_bulk_len() -> integer().
+resp_max_bulk_len() ->
+    16777216.
+
+%% Maximum element count allowed in a single RESP3 array, map, set, or push.
+% -spec resp_max_elems() -> integer().
+resp_max_elems() ->
+    65536.
+
+%% Maximum single RESP header/simple line length before CRLF (64 KiB).
+% -spec resp_max_line_len() -> integer().
+resp_max_line_len() ->
+    65536.
+
+%% Maximum consecutive out-of-band RESP3 Push frames skipped while awaiting one command reply.
+% -spec resp_max_push_skip() -> integer().
+resp_max_push_skip() ->
+    4096.
+
+%% Largest accepted per-request timeout-ms for Redis connections (1 hour); timeouts must be >= 1.
+% -spec redis_max_timeout_ms() -> integer().
+redis_max_timeout_ms() ->
+    3600000.
+
+%% Default time redis-pool-cmd waits for a pool checkout before cancelling its queued request.
+% -spec redis_pool_checkout_ms() -> integer().
+redis_pool_checkout_ms() ->
+    30000.
+
+make_redisconn(Actor, TimeoutMs) -> #redisconn{actor = Actor, timeout_ms = TimeoutMs}.
+redisconn_p(X) -> is_record(X, redisconn).
+redisconn_actor(#redisconn{actor = Val}) -> Val.
+redisconn_with_actor(Rec, Val) -> Rec#redisconn{actor = Val}.
+redisconn_timeout_ms(#redisconn{timeout_ms = Val}) -> Val.
+redisconn_with_timeout_ms(Rec, Val) -> Rec#redisconn{timeout_ms = Val}.
+
+make_redispoolstats(Idle, Leased, Open, Waiters, Pending, Stopping) -> #redispoolstats{idle = Idle, leased = Leased, open = Open, waiters = Waiters, pending = Pending, stopping = Stopping}.
+redispoolstats_p(X) -> is_record(X, redispoolstats).
+redispoolstats_idle(#redispoolstats{idle = Val}) -> Val.
+redispoolstats_with_idle(Rec, Val) -> Rec#redispoolstats{idle = Val}.
+redispoolstats_leased(#redispoolstats{leased = Val}) -> Val.
+redispoolstats_with_leased(Rec, Val) -> Rec#redispoolstats{leased = Val}.
+redispoolstats_open(#redispoolstats{open = Val}) -> Val.
+redispoolstats_with_open(Rec, Val) -> Rec#redispoolstats{open = Val}.
+redispoolstats_waiters(#redispoolstats{waiters = Val}) -> Val.
+redispoolstats_with_waiters(Rec, Val) -> Rec#redispoolstats{waiters = Val}.
+redispoolstats_pending(#redispoolstats{pending = Val}) -> Val.
+redispoolstats_with_pending(Rec, Val) -> Rec#redispoolstats{pending = Val}.
+redispoolstats_stopping(#redispoolstats{stopping = Val}) -> Val.
+redispoolstats_with_stopping(Rec, Val) -> Rec#redispoolstats{stopping = Val}.
+
+make_redispool(Actor) -> #redispool{actor = Actor}.
+redispool_p(X) -> is_record(X, redispool).
+redispool_actor(#redispool{actor = Val}) -> Val.
+redispool_with_actor(Rec, Val) -> Rec#redispool{actor = Val}.
+
+%% Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+%% before each request, so a late reply to a timed-out request can never match a later one.
+% local
+% !caps: !io
+% -spec fresh_ref() -> integer().
+fresh_ref() ->
+    sys_time_ns().
+
+%% Return t iff s can be framed as a RESP line: no CR or LF bytes and at most RESP-MAX-LINE-LEN bytes.
+% local
+% -spec line_safe_p(string()) -> boolean().
+line_safe_p(S) ->
+    ((al_len(S) =< 65536) andalso
+        (bytes_find_byte(S, 0, 13) < 0) andalso
+        (bytes_find_byte(S, 0, 10) < 0)).
+
+%% Encode a list of RespVal items at depth into the reversed chunk accumulator, failing on any item.
+% local
+% -spec encode_items(list(respval()), integer(), list(string())) -> result(string(), string()).
+encode_items(Xs, Depth, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> ok(bytes_concat(lists:reverse(Acc)));
+        false ->
+            case encode_depth(al_car(Xs), Depth) of
+                _ -> err(e);
+                _ -> encode_items(al_cdr(Xs), Depth, al_cons(s, Acc));
+                _ -> nil
+            end
+    end.
+
+%% Encode a list of key-value RespVal pairs at depth into the reversed chunk accumulator.
+% local
+% -spec encode_pairs(list({respval(), respval()}), integer(), list(string())) -> result(string(), string()).
+encode_pairs(Xs, Depth, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> ok(bytes_concat(lists:reverse(Acc)));
+        false ->
+            Kv = al_car(Xs),
+            case encode_depth(al_car(Kv), Depth) of
+                _ -> err(e);
+                _ -> case encode_depth(al_cdr(Kv), Depth) of
+                    _ -> err(e);
+                    _ -> encode_pairs(al_cdr(Xs), Depth, [vs | al_cons(ks, Acc)]);
+                    _ -> nil
+                end;
+                _ -> nil
+            end
+    end.
+
+%% Encode an aggregate header (prefix + count) followed by its encoded items, bounding the count.
+% local
+% -spec encode_aggregate(string(), list(respval()), integer()) -> result(string(), string()).
+encode_aggregate(Prefix, Items, Depth) ->
+    case (al_len(Items) > 65536) of
+        true -> err("limit: RESP aggregate exceeds 65536 elements");
+        false -> encode_items(Items, al_wrap((Depth + 1)), [(Prefix ++ al_str(al_len(Items)) ++ "\r\n")])
+    end.
+
+%% Encode a length-prefixed blob (bulk string or blob error) bounded by RESP-MAX-BULK-LEN.
+% local
+% -spec encode_blob(string(), string()) -> result(string(), string()).
+encode_blob(Prefix, S) ->
+    case (al_len(S) > 16777216) of
+        true -> err("limit: RESP bulk payload exceeds 16 MiB");
+        false -> ok((Prefix ++ al_str(al_len(S)) ++ "\r\n" ++ S ++ "\r\n"))
+    end.
+
+%% Encode one RespVal at nesting depth, failing closed on CR/LF in line types, invalid bignums,
+%% non-3-byte verbatim encodings, oversized payloads, or nesting deeper than RESP-MAX-DEPTH.
+% local
+% -spec encode_depth(respval(), integer()) -> result(string(), string()).
+encode_depth(V, Depth) ->
+    case (Depth > 64) of
+        true -> err("limit: RESP nesting depth exceeds 64");
+        false ->
+            case V of
+                {respsimple, S} -> case al_truthy(line_safe_p(S)) of
+                    true -> ok(("+" ++ S ++ "\r\n"));
+                    false -> err("protocol: CR/LF in RESP simple string")
+                end;
+                {resperror, S_1} -> case al_truthy(line_safe_p(S_1)) of
+                    true -> ok(("-" ++ S_1 ++ "\r\n"));
+                    false -> err("protocol: CR/LF in RESP simple error")
+                end;
+                {respint, N} -> ok((":" ++ al_str(N) ++ "\r\n"));
+                {respbulk, S_2} -> encode_blob("$", S_2);
+                {respnull} -> ok("_\r\n");
+                {respbool, B} -> ok(
+                    case al_truthy(B) of
+                        true -> "#t\r\n";
+                        false -> "#f\r\n"
+                    end
+                );
+                {respdouble, D} -> S_3 = al_str(D),
+                case parse_resp_double(S_3) of
+                    _ -> err("protocol: RESP3 double has no valid wire form");
+                    _ -> ok(("," ++ S_3 ++ "\r\n"));
+                    _ -> nil
+                end;
+                {respbignum, S_4} -> case (al_truthy(line_safe_p(S_4)) andalso al_truthy(valid_bignum_p(S_4))) of
+                    true -> ok(("(" ++ S_4 ++ "\r\n"));
+                    false -> err("protocol: invalid RESP3 bignum")
+                end;
+                {respbloberror, S_5} -> encode_blob("!", S_5);
+                {respverbatim, Enc, S_6} -> case (not (al_len(Enc) =:= 3)) of
+                    true -> err("protocol: RESP3 verbatim encoding must be 3 bytes");
+                    false -> encode_blob("=", (Enc ++ ":" ++ S_6))
+                end;
+                {resparray, Items} -> encode_aggregate("*", Items, Depth);
+                {respmap, Entries} -> case (al_len(Entries) > 65536) of
+                    true -> err("limit: RESP aggregate exceeds 65536 elements");
+                    false -> encode_pairs(Entries, al_wrap((Depth + 1)), [("%" ++ al_str(al_len(Entries)) ++ "\r\n")])
+                end;
+                {respset, Items_1} -> encode_aggregate("~", Items_1, Depth);
+                {resppush, Items_2} -> encode_aggregate(">", Items_2, Depth);
+                _ -> nil
+            end
+    end.
+
+%% Encode any RespVal into canonical RESP3 wire bytes, or (Err msg) when it cannot be framed safely.
+% -spec resp_encode(respval()) -> result(string(), string()).
+resp_encode(V) ->
+    encode_depth(V, 0).
+
+%% Encode a list of bulk string arguments as a RESP command array.
+% local
+% -spec encode_cmd_args(list(string()), list(string())) -> string().
+encode_cmd_args(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            A = al_car(Args),
+            encode_cmd_args(al_cdr(Args), al_cons(("$" ++ al_str(al_len(A)) ++ "\r\n" ++ A ++ "\r\n"), Acc))
+    end.
+
+%% Encode a Redis command (list of argument strings) as a RESP array of length-prefixed bulk strings,
+%% which is binary-safe and therefore immune to CRLF frame injection.
+% -spec resp_encode_cmd(list(string())) -> string().
+resp_encode_cmd(Args) ->
+    ("*" ++ al_str(al_len(Args)) ++ "\r\n" ++ encode_cmd_args(Args, nil)).
+
+%% Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
+%% Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+% local
+% -spec find_crlf(string(), integer(), integer(), integer()) -> integer().
+find_crlf(Buf, N, Pos, Limit) ->
+    Cr = bytes_find_byte(Buf, Pos, 13),
+    case (Cr < 0) of
+        true -> case (al_wrap((N - Pos)) > Limit) of
+            true -> -2;
+            false -> -1
+        end;
+        false -> case (al_wrap((Cr - Pos)) > Limit) of
+            true -> -2;
+            false -> case (al_wrap((Cr + 1)) >= N) of
+                true -> -1;
+                false -> case (al_at(Buf, al_wrap((Cr + 1))) =:= 10) of
+                    true -> Cr;
+                    false -> find_crlf(Buf, N, al_wrap((Cr + 1)), al_wrap((Limit - al_wrap((al_wrap((Cr + 1)) - Pos)))))
+                end
+            end
+        end
+    end.
+
+%% Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds.
+% local
+% -spec parse_strict_int_loop(string(), integer(), integer(), boolean(), integer()) -> result(integer(), string()).
+parse_strict_int_loop(S, Pos, End, Neg, Acc) ->
+    case (Pos =:= End) of
+        true ->
+            ok(
+                case al_truthy(Neg) of
+                    true -> al_wrap((0 - Acc));
+                    false -> Acc
+                end
+            );
+        false ->
+            C = al_at(S, Pos),
+            case ((C < 48) orelse (C > 57)) of
+                true -> err("protocol: invalid integer digit in RESP frame");
+                false ->
+                    D = al_wrap((C - 48)),
+                    case (Acc > 115292150460684697) of
+                        true -> err("limit: RESP integer overflows 61-bit i64");
+                        false ->
+                            Next = al_wrap((al_wrap((Acc * 10)) + D)),
+                            case (Next < 0) of
+                                true -> err("limit: RESP integer overflows 61-bit i64");
+                                false -> parse_strict_int_loop(S, al_wrap((Pos + 1)), End, Neg, Next)
+                            end
+                    end
+            end
+    end.
+
+%% Strictly parse an exact signed decimal integer from s (non-empty, optional leading '-').
+% local
+% -spec parse_strict_int(string()) -> result(integer(), string()).
+parse_strict_int(S) ->
+    N = al_len(S),
+    case (N =:= 0) of
+        true -> err("protocol: empty integer in RESP frame");
+        false -> case (al_at(S, 0) =:= 45) of
+            true -> case (N =:= 1) of
+                true -> err("protocol: lone minus sign in RESP integer");
+                false -> parse_strict_int_loop(S, 1, N, true, 0)
+            end;
+            false -> parse_strict_int_loop(S, 0, N, nil, 0)
+        end
+    end.
+
+%% Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
+% local
+% -spec valid_bignum_loop(string(), integer(), integer()) -> boolean().
+valid_bignum_loop(S, Pos, N) ->
+    case (Pos =:= N) of
+        true -> true;
+        false ->
+            C = al_at(S, Pos),
+            case ((C >= 48) andalso (C =< 57)) of
+                true -> valid_bignum_loop(S, al_wrap((Pos + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Validate a RESP3 BigNumber payload string.
+% local
+% -spec valid_bignum_p(string()) -> boolean().
+valid_bignum_p(S) ->
+    N = al_len(S),
+    case (N =:= 0) of
+        true -> nil;
+        false -> case (al_at(S, 0) =:= 45) of
+            true -> case (N > 1) of true -> valid_bignum_loop(S, 1, N); false -> nil end;
+            false -> valid_bignum_loop(S, 0, N)
+        end
+    end.
+
+%% Return the index of the first non-digit byte in s at or after pos (n when all digits).
+% local
+% -spec skip_digits(string(), integer(), integer()) -> integer().
+skip_digits(S, Pos, N) ->
+    case ((Pos < N) andalso (al_at(S, Pos) >= 48) andalso (al_at(S, Pos) =< 57)) of
+        true -> skip_digits(S, al_wrap((Pos + 1)), N);
+        false -> Pos
+    end.
+
+%% Validate the exponent tail `[eE][+-]?digit+` (or nothing) of a RESP3 double starting at pos.
+% local
+% -spec valid_double_exp(string(), integer(), integer()) -> boolean().
+valid_double_exp(S, Pos, N) ->
+    case (Pos =:= N) of
+        true -> true;
+        false -> case (not ((al_at(S, Pos) =:= 101) orelse (al_at(S, Pos) =:= 69))) of
+            true -> nil;
+            false -> P1 = al_wrap((Pos + 1)),
+            P2 = case ((P1 < N) andalso ((al_at(S, P1) =:= 43) orelse (al_at(S, P1) =:= 45))) of
+                true -> al_wrap((P1 + 1));
+                false -> P1
+            end,
+            P3 = skip_digits(S, P2, N),
+            ((P3 > P2) andalso (P3 =:= N))
+        end
+    end.
+
+%% Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser.
+% local
+% -spec valid_double_p(string()) -> boolean().
+valid_double_p(S) ->
+    N = al_len(S),
+    P0 = case ((N > 0) andalso (al_at(S, 0) =:= 45)) of
+        true -> 1;
+        false -> 0
+    end,
+    P1 = skip_digits(S, P0, N),
+    case (P1 =:= P0) of
+        true -> nil;
+        false -> case ((P1 < N) andalso (al_at(S, P1) =:= 46)) of
+            true -> P2 = skip_digits(S, al_wrap((P1 + 1)), N),
+            case (P2 > al_wrap((P1 + 1))) of true -> valid_double_exp(S, P2, N); false -> nil end;
+            false -> valid_double_exp(S, P1, N)
+        end
+    end.
+
+%% Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms).
+% local
+% -spec parse_resp_double(string()) -> result(float(), string()).
+parse_resp_double(S) ->
+    case (S =:= "inf") of
+        true -> ok(al_f64("inf"));
+        false -> case (S =:= "-inf") of
+            true -> ok(al_f64("-inf"));
+            false -> case (S =:= "nan") of
+                true -> ok(al_f64("nan"));
+                false -> case al_truthy(valid_double_p(S)) of
+                    true -> ok(al_f64(S));
+                    false -> err("protocol: invalid RESP3 double literal")
+                end
+            end
+        end
+    end.
+
+%% Decode a length-prefixed bulk payload starting after the header CRLF.
+% local
+% -spec decode_bulk_payload(string(), integer(), integer(), integer()) -> result({string(), integer()}, string()).
+decode_bulk_payload(Buf, N, BodyStart, Blen) ->
+    case (Blen > 16777216) of
+        true -> err("limit: RESP bulk length exceeds 16 MiB");
+        false -> case (Blen < 0) of
+            true -> err("protocol: invalid negative RESP bulk length");
+            false -> case (al_wrap((al_wrap((BodyStart + Blen)) + 2)) > N) of
+                true -> err("incomplete: bulk payload truncated");
+                false -> End = al_wrap((BodyStart + Blen)),
+                case ((al_at(Buf, End) =:= 13) andalso (al_at(Buf, al_wrap((End + 1))) =:= 10)) of
+                    true -> ok(al_cons(al_sub(Buf, BodyStart, End), al_wrap((End + 2))));
+                    false -> err("protocol: missing CRLF after RESP bulk payload")
+                end
+            end
+        end
+    end.
+
+%% Decode count consecutive RESP values at depth+1 into a list.
+% local
+% -spec decode_n_items(string(), integer(), integer(), integer(), integer(), list(respval())) -> result({list(respval()), integer()}, string()).
+decode_n_items(Buf, N, Pos, Rem, Depth, Acc) ->
+    case (Rem =:= 0) of
+        true -> ok(al_cons(lists:reverse(Acc), Pos));
+        false ->
+            case decode_resp_depth(Buf, N, Pos, Depth) of
+                _ -> err(e);
+                _ -> decode_n_items(Buf, N, al_cdr(p), al_wrap((Rem - 1)), Depth, al_cons(al_car(p), Acc));
+                _ -> nil
+            end
+    end.
+
+%% Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs.
+% local
+% -spec decode_n_pairs(string(), integer(), integer(), integer(), integer(), list({respval(), respval()})) -> result({list({respval(), respval()}), integer()}, string()).
+decode_n_pairs(Buf, N, Pos, Rem, Depth, Acc) ->
+    case (Rem =:= 0) of
+        true -> ok(al_cons(lists:reverse(Acc), Pos));
+        false ->
+            case decode_resp_depth(Buf, N, Pos, Depth) of
+                _ -> err(e);
+                _ -> case decode_resp_depth(Buf, N, al_cdr(kp), Depth) of
+                    _ -> err(e);
+                    _ -> decode_n_pairs(
+                        Buf,
+                        N,
+                        al_cdr(vp),
+                        al_wrap((Rem - 1)),
+                        Depth,
+                        al_cons(al_cons(al_car(kp), al_car(vp)), Acc)
+                    );
+                    _ -> nil
+                end;
+                _ -> nil
+            end
+    end.
+
+%% Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard.
+% local
+% -spec decode_resp_depth(string(), integer(), integer(), integer()) -> result({respval(), integer()}, string()).
+decode_resp_depth(Buf, N, Pos, Depth) ->
+    case (Depth > 64) of
+        true -> err("limit: RESP nesting depth exceeds 64");
+        false -> case (Pos >= N) of
+            true -> err("incomplete: empty buffer");
+            false -> Prefix = al_at(Buf, Pos),
+            Cr = find_crlf(Buf, N, al_wrap((Pos + 1)), 65536),
+            case (Cr =:= -1) of
+                true -> err("incomplete: header line awaiting CRLF");
+                false -> case (Cr =:= -2) of
+                    true -> err("limit: RESP header line exceeds 64 KiB");
+                    false -> Line = al_sub(Buf, al_wrap((Pos + 1)), Cr),
+                    Next = al_wrap((Cr + 2)),
+                    case (Prefix =:= 43) of
+                        true -> ok(al_cons({respsimple, Line}, Next));
+                        false -> case (Prefix =:= 45) of
+                            true -> ok(al_cons({resperror, Line}, Next));
+                            false -> case (Prefix =:= 58) of
+                                true -> case parse_strict_int(Line) of
+                                    _ -> err(e);
+                                    _ -> ok(al_cons({respint, v}, Next));
+                                    _ -> nil
+                                end;
+                                false -> case (Prefix =:= 95) of
+                                    true -> case (al_len(Line) =:= 0) of
+                                        true -> ok(al_cons({respnull}, Next));
+                                        false -> err("protocol: non-empty RESP3 null frame")
+                                    end;
+                                    false -> case (Prefix =:= 35) of
+                                        true -> case (Line =:= "t") of
+                                            true -> ok(al_cons({respbool, true}, Next));
+                                            false -> case (Line =:= "f") of
+                                                true -> ok(al_cons({respbool, nil}, Next));
+                                                false -> err("protocol: invalid RESP3 boolean (expected t or f)")
+                                            end
+                                        end;
+                                        false -> case (Prefix =:= 44) of
+                                            true -> case parse_resp_double(Line) of
+                                                _ -> err(e);
+                                                _ -> ok(al_cons({respdouble, d}, Next));
+                                                _ -> nil
+                                            end;
+                                            false -> case (Prefix =:= 40) of
+                                                true -> case al_truthy(valid_bignum_p(Line)) of
+                                                    true -> ok(al_cons({respbignum, Line}, Next));
+                                                    false -> err("protocol: invalid RESP3 bignum")
+                                                end;
+                                                false -> case (Prefix =:= 36) of
+                                                    true -> case parse_strict_int(Line) of
+                                                        _ -> err(e);
+                                                        _ -> case (blen =:= -1) of
+                                                            true -> ok(al_cons({respnull}, Next));
+                                                            false ->
+                                                                case decode_bulk_payload(Buf, N, Next, blen) of
+                                                                    _ -> err(e);
+                                                                    _ -> ok(al_cons({respbulk, al_car(p)}, al_cdr(p)));
+                                                                    _ -> nil
+                                                                end
+                                                        end;
+                                                        _ -> nil
+                                                    end;
+                                                    false -> case (Prefix =:= 33) of
+                                                        true -> case parse_strict_int(Line) of
+                                                            _ -> err(e);
+                                                            _ -> case decode_bulk_payload(Buf, N, Next, blen) of
+                                                                _ -> err(e);
+                                                                _ -> ok(al_cons({respbloberror, al_car(p)}, al_cdr(p)));
+                                                                _ -> nil
+                                                            end;
+                                                            _ -> nil
+                                                        end;
+                                                        false -> case (Prefix =:= 61) of
+                                                            true -> case parse_strict_int(Line) of
+                                                                _ -> err(e);
+                                                                _ -> case (blen < 4) of
+                                                                    true -> err("protocol: RESP3 verbatim length < 4");
+                                                                    false ->
+                                                                        case decode_bulk_payload(Buf, N, Next, blen) of
+                                                                            _ -> err(e);
+                                                                            _ -> Body = al_car(p),
+                                                                            case (not (al_at(Body, 3) =:= 58)) of
+                                                                                true -> err("protocol: RESP3 verbatim missing ':' separator");
+                                                                                false -> ok(al_cons({respverbatim, al_sub(Body, 0, 3), al_sub(Body, 4, al_len(Body))}, al_cdr(p)))
+                                                                            end;
+                                                                            _ -> nil
+                                                                        end
+                                                                end;
+                                                                _ -> nil
+                                                            end;
+                                                            false -> case (Prefix =:= 42) of
+                                                                true -> case parse_strict_int(Line) of
+                                                                    _ -> err(e);
+                                                                    _ -> case (cnt =:= -1) of
+                                                                        true -> ok(al_cons({respnull}, Next));
+                                                                        false -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                            true -> err("limit: RESP array length out of bounds");
+                                                                            false -> case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                _ -> err(e);
+                                                                                _ -> ok(al_cons({resparray, al_car(p)}, al_cdr(p)));
+                                                                                _ -> nil
+                                                                            end
+                                                                        end
+                                                                    end;
+                                                                    _ -> nil
+                                                                end;
+                                                                false -> case (Prefix =:= 126) of
+                                                                    true -> case parse_strict_int(Line) of
+                                                                        _ -> err(e);
+                                                                        _ -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                            true -> err("limit: RESP3 set length out of bounds");
+                                                                            false ->
+                                                                                case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                    _ -> err(e);
+                                                                                    _ -> ok(al_cons({respset, al_car(p)}, al_cdr(p)));
+                                                                                    _ -> nil
+                                                                                end
+                                                                        end;
+                                                                        _ -> nil
+                                                                    end;
+                                                                    false -> case (Prefix =:= 62) of
+                                                                        true -> case parse_strict_int(Line) of
+                                                                            _ -> err(e);
+                                                                            _ -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                                true -> err("limit: RESP3 push length out of bounds");
+                                                                                false ->
+                                                                                    case decode_n_items(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                        _ -> err(e);
+                                                                                        _ -> ok(al_cons({resppush, al_car(p)}, al_cdr(p)));
+                                                                                        _ -> nil
+                                                                                    end
+                                                                            end;
+                                                                            _ -> nil
+                                                                        end;
+                                                                        false -> case (Prefix =:= 124) of
+                                                                            true -> case parse_strict_int(Line) of
+                                                                                _ -> err(e);
+                                                                                _ -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                                    true -> err("limit: RESP3 attribute length out of bounds");
+                                                                                    false ->
+                                                                                        case decode_n_pairs(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                            _ -> err(e);
+                                                                                            _ -> decode_resp_depth(Buf, N, al_cdr(p), al_wrap((Depth + 1)));
+                                                                                            _ -> nil
+                                                                                        end
+                                                                                end;
+                                                                                _ -> nil
+                                                                            end;
+                                                                            false -> case (Prefix =:= 37) of
+                                                                                true -> case parse_strict_int(Line) of
+                                                                                    _ -> err(e);
+                                                                                    _ -> case ((cnt < 0) orelse (cnt > 65536)) of
+                                                                                        true -> err("limit: RESP3 map length out of bounds");
+                                                                                        false ->
+                                                                                            case decode_n_pairs(Buf, N, Next, cnt, al_wrap((Depth + 1)), nil) of
+                                                                                                _ -> err(e);
+                                                                                                _ -> ok(al_cons({respmap, al_car(p)}, al_cdr(p)));
+                                                                                                _ -> nil
+                                                                                            end
+                                                                                    end;
+                                                                                    _ -> nil
+                                                                                end;
+                                                                                false -> err("protocol: unknown RESP prefix byte")
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
+% -spec resp_decode_at(string(), integer()) -> result({respval(), integer()}, string()).
+resp_decode_at(Buf, Pos) ->
+    case (Pos < 0) of
+        true -> err("protocol: negative decode offset");
+        false -> decode_resp_depth(Buf, al_len(Buf), Pos, 0)
+    end.
+
+%% Decode a single RESP3/RESP2 frame from buf starting at offset 0.
+% -spec resp_decode(string()) -> result(respval(), string()).
+resp_decode(Buf) ->
+    case resp_decode_at(Buf, 0) of
+        _ -> err(e);
+        _ -> ok(al_car(p));
+        _ -> nil
+    end.
+
+%% Return t iff err starts with "incomplete:" (meaning more TCP bytes are required).
+% local
+% -spec err_incomplete_p(string()) -> boolean().
+err_incomplete_p(Err) ->
+    string_eq_at(Err, 0, "incomplete:").
+
+%% Monotonic deadline in nanoseconds timeout-ms from now.
+% local
+% !caps: !io
+% -spec deadline_after(integer()) -> integer().
+deadline_after(TimeoutMs) ->
+    al_wrap((sys_time_ns() + al_wrap((TimeoutMs * 1000000)))).
+
+%% Milliseconds left before deadline (rounded up), or 0 once it has passed.
+% local
+% !caps: !io
+% -spec remaining_ms(integer()) -> integer().
+remaining_ms(Deadline) ->
+    Left = al_wrap((Deadline - sys_time_ns())),
+    case (Left =< 0) of
+        true -> 0;
+        false -> al_wrap((al_wrap(al_div(Left, 1000000)) + 1))
+    end.
+
+%% Write all bytes of data to fd before deadline, returning t on full write.
+% local
+% !caps: !io
+% -spec tcp_write_all(integer(), string(), integer()) -> boolean().
+tcp_write_all(Fd, Data, Deadline) ->
+    Tmo = remaining_ms(Deadline),
+    case (Tmo =< 0) of
+        true -> nil;
+        false ->
+            W = acr_net:acr_tcp_write_opt(Fd, Data, Tmo),
+            ((not (W =:= nil orelse W =:= [])) andalso (W =:= al_len(Data)))
+    end.
+
+%% Join a newest-first chunk list into one buffer with a single copy.
+% local
+% -spec join_chunks(list(string())) -> string().
+join_chunks(Chunks) ->
+    case al_null(al_cdr(Chunks)) of
+        true -> al_car(Chunks);
+        false -> bytes_concat(lists:reverse(Chunks))
+    end.
+
+%% Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
+%% top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+% local
+% -spec resp_need(string()) -> integer().
+resp_need(Buf) ->
+    N = al_len(Buf),
+    case (N =:= 0) of
+        true -> 1;
+        false ->
+            Prefix = al_at(Buf, 0),
+            case ((Prefix =:= 36) orelse (Prefix =:= 33) orelse (Prefix =:= 61)) of
+                true ->
+                    Cr = find_crlf(Buf, N, 1, 65536),
+                    case (Cr < 0) of
+                        true -> al_wrap((N + 1));
+                        false ->
+                            case parse_strict_int(al_sub(Buf, 1, Cr)) of
+                                _ -> al_wrap((N + 1));
+                                _ -> case ((blen < 0) orelse (blen > 16777216)) of
+                                    true -> al_wrap((N + 1));
+                                    false ->
+                                        Full = al_wrap((al_wrap((Cr + 4)) + blen)),
+                                        case (Full > N) of
+                                            true -> Full;
+                                            false -> al_wrap((N + 1))
+                                        end
+                                end;
+                                _ -> nil
+                            end
+                    end;
+                false -> al_wrap((N + 1))
+            end
+    end.
+
+%% Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
+%% is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
+%% Success returns the frame plus a (buffer . offset) cursor just past it.
+% local
+% !caps: !io
+% -spec resp_attempt(integer(), list(string()), integer(), integer(), integer(), integer(), boolean()) -> result({respval(), {string(), integer()}}, string()).
+resp_attempt(Fd, Chunks, Total, Last, Need, Deadline, Drained) ->
+    case ((Total >= Need) andalso (al_truthy(Drained) orelse (Total >= al_wrap((2 * Last))))) of
+        true ->
+            Joined = join_chunks(Chunks),
+            case resp_decode_at(Joined, 0) of
+                _ -> ok([al_car(p) | al_cons(Joined, al_cdr(p))]);
+                _ -> case al_truthy(err_incomplete_p(e)) of
+                    true -> resp_fill(Fd, [Joined], Total, Total, resp_need(Joined), Deadline, true);
+                    false -> err(e)
+                end;
+                _ -> nil
+            end;
+        false -> resp_fill(Fd, Chunks, Total, Last, Need, Deadline, Drained)
+    end.
+
+%% Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
+%% that detects a drained socket so a complete frame is always parsed before the next blocking read.
+% local
+% !caps: !io
+% -spec resp_fill(integer(), list(string()), integer(), integer(), integer(), integer(), boolean()) -> result({respval(), {string(), integer()}}, string()).
+resp_fill(Fd, Chunks, Total, Last, Need, Deadline, Blocking) ->
+    Tmo = case al_truthy(Blocking) of
+        true -> remaining_ms(Deadline);
+        false -> 0
+    end,
+    case (al_truthy(Blocking) andalso (Tmo =< 0)) of
+        true -> err("io: Redis request deadline exceeded");
+        false ->
+            Chunk = acr_net:acr_tcp_read_opt(Fd, 65536, Tmo),
+            case (Chunk =:= nil orelse Chunk =:= []) of
+                true -> case al_truthy(Blocking) of
+                    true -> err("io: TCP read timeout or error");
+                    false -> resp_attempt(Fd, Chunks, Total, Last, Need, Deadline, true)
+                end;
+                false -> case (al_len(Chunk) =:= 0) of
+                    true -> Joined = join_chunks(Chunks),
+                    case resp_decode_at(Joined, 0) of
+                        _ -> ok([al_car(p) | al_cons(Joined, al_cdr(p))]);
+                        _ -> case al_truthy(err_incomplete_p(e)) of
+                            true -> err("io: unexpected EOF from Redis server");
+                            false -> err(e)
+                        end;
+                        _ -> nil
+                    end;
+                    false -> Nt = al_wrap((Total + al_len(Chunk))),
+                    case (Nt > 16842752) of
+                        true -> err("limit: RESP frame buffer exceeded 16 MiB");
+                        false -> resp_attempt(Fd, al_cons(Chunk, Chunks), Nt, Last, Need, Deadline, nil)
+                    end
+                end
+            end
+    end.
+
+%% Read one complete RESP frame at cursor cur (buffer . offset). Frames already buffered decode in
+%% place without copying; otherwise the unread tail is compacted once and more bytes are read.
+% local
+% !caps: !io
+% -spec read_one_resp(integer(), {string(), integer()}, integer()) -> result({respval(), {string(), integer()}}, string()).
+read_one_resp(Fd, Cur, Deadline) ->
+    Buf = al_car(Cur),
+    Pos = al_cdr(Cur),
+    case resp_decode_at(Buf, Pos) of
+        _ -> ok([al_car(p) | al_cons(Buf, al_cdr(p))]);
+        _ -> case al_truthy(err_incomplete_p(e)) of
+            true ->
+                Rest = case (Pos =:= 0) of
+                    true -> Buf;
+                    false -> al_sub(Buf, Pos, al_len(Buf))
+                end,
+                resp_fill(Fd, [Rest], al_len(Rest), al_len(Rest), resp_need(Rest), Deadline, true);
+            false -> err(e)
+        end;
+        _ -> nil
+    end.
+
+%% Read the reply to one command, skipping (at most RESP-MAX-PUSH-SKIP) out-of-band RESP3 Push frames
+%% so unsolicited pushes never shift command/reply correlation.
+% local
+% !caps: !io
+% -spec read_reply(integer(), {string(), integer()}, integer(), integer()) -> result({respval(), {string(), integer()}}, string()).
+read_reply(Fd, Cur, Deadline, Skipped) ->
+    case read_one_resp(Fd, Cur, Deadline) of
+        _ -> err(e);
+        _ -> case al_car(p) of
+            {resppush, _} -> case (Skipped >= 4096) of
+                true -> err("limit: too many out-of-band RESP3 push frames");
+                false -> read_reply(Fd, al_cdr(p), Deadline, al_wrap((Skipped + 1)))
+            end;
+            _ -> ok(p)
+        end;
+        _ -> nil
+    end.
+
+%% Read rem consecutive command replies for a pipelined batch, returning the replies and the cursor.
+% local
+% !caps: !io
+% -spec read_n_resps(integer(), {string(), integer()}, integer(), integer(), list(respval())) -> result({list(respval()), {string(), integer()}}, string()).
+read_n_resps(Fd, Cur, Deadline, Rem, Acc) ->
+    case (Rem =:= 0) of
+        true -> ok(al_cons(lists:reverse(Acc), Cur));
+        false ->
+            case read_reply(Fd, Cur, Deadline, 0) of
+                _ -> err(e);
+                _ -> read_n_resps(Fd, al_cdr(p), Deadline, al_wrap((Rem - 1)), al_cons(al_car(p), Acc));
+                _ -> nil
+            end
+    end.
+
+%% Compact a cursor to its unread tail, copying at most once per request.
+% local
+% -spec cur_rest({string(), integer()}) -> string().
+cur_rest(Cur) ->
+    Buf = al_car(Cur),
+    Pos = al_cdr(Cur),
+    case (Pos =:= 0) of
+        true -> Buf;
+        false -> case (Pos >= al_len(Buf)) of
+            true -> "";
+            false -> al_sub(Buf, Pos, al_len(Buf))
+        end
+    end.
+
+%% Encode a list of Redis commands into one contiguous pipelined byte buffer.
+% local
+% -spec encode_pipeline(list(list(string())), list(string())) -> string().
+encode_pipeline(Cmds, Acc) ->
+    case (Cmds =:= nil orelse Cmds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> encode_pipeline(al_cdr(Cmds), al_cons(resp_encode_cmd(al_car(Cmds)), Acc))
+    end.
+
+%% Tail-recursive Wave-T9A connection actor owning the TCP socket fd and leftover read buffer.
+%% Each request runs against one monotonic deadline of timeout-ms covering its write and all reads.
+% local
+% !caps: (!io !actors)
+% -spec redis_conn_loop(integer(), string(), integer(), boolean()) -> atom().
+redis_conn_loop(Fd, Buf, TimeoutMs, Closed) ->
+    receive
+        {rconncmd, Reply, Ref, Args} -> case al_truthy(Closed) of
+            true ->
+                (Reply ! {rconnvalreply, Ref, err("io: connection closed")}),
+                redis_conn_loop(Fd, Buf, TimeoutMs, true);
+            false ->
+                Wire = resp_encode_cmd(Args),
+                Deadline = deadline_after(TimeoutMs),
+                case (not al_truthy(tcp_write_all(Fd, Wire, Deadline))) of
+                    true ->
+                        acr_net:acr_tcp_close(Fd),
+                        (Reply ! {rconnvalreply, Ref, err("io: TCP write failed")}),
+                        redis_conn_loop(Fd, "", TimeoutMs, true);
+                    false ->
+                        case read_reply(Fd, al_cons(Buf, 0), Deadline, 0) of
+                            _ -> (Reply ! {rconnvalreply, Ref, ok(al_car(p))}),
+                            redis_conn_loop(Fd, cur_rest(al_cdr(p)), TimeoutMs, nil);
+                            _ -> acr_net:acr_tcp_close(Fd),
+                            (Reply ! {rconnvalreply, Ref, err(e)}),
+                            redis_conn_loop(Fd, "", TimeoutMs, true);
+                            _ -> nil
+                        end
+                end
+        end;
+        {rconnpipeline, Reply_1, Ref_1, Cmds} -> case al_truthy(Closed) of
+            true -> (Reply_1 ! {rconnpipereply, Ref_1, err("io: connection closed")}),
+            redis_conn_loop(Fd, Buf, TimeoutMs, true);
+            false -> case (Cmds =:= nil orelse Cmds =:= []) of
+                true -> (Reply_1 ! {rconnpipereply, Ref_1, ok(nil)}),
+                redis_conn_loop(Fd, Buf, TimeoutMs, nil);
+                false -> Wire_1 = encode_pipeline(Cmds, nil),
+                Deadline_1 = deadline_after(TimeoutMs),
+                case (not al_truthy(tcp_write_all(Fd, Wire_1, Deadline_1))) of
+                    true ->
+                        acr_net:acr_tcp_close(Fd),
+                        (Reply_1 ! {rconnpipereply, Ref_1, err("io: TCP pipeline write failed")}),
+                        redis_conn_loop(Fd, "", TimeoutMs, true);
+                    false ->
+                        case read_n_resps(Fd, al_cons(Buf, 0), Deadline_1, al_len(Cmds), nil) of
+                            _ -> (Reply_1 ! {rconnpipereply, Ref_1, ok(al_car(p))}),
+                            redis_conn_loop(Fd, cur_rest(al_cdr(p)), TimeoutMs, nil);
+                            _ -> acr_net:acr_tcp_close(Fd),
+                            (Reply_1 ! {rconnpipereply, Ref_1, err(e)}),
+                            redis_conn_loop(Fd, "", TimeoutMs, true);
+                            _ -> nil
+                        end
+                end
+            end
+        end;
+        {rconnclose, Reply_2, Ref_2} -> case (not al_truthy(Closed)) of
+            true -> acr_net:acr_tcp_close(Fd);
+            false -> nil
+        end,
+        (Reply_2 ! {rconnclosereply, Ref_2, true}),
+        closed;
+        {rconnshutdown} -> case (not al_truthy(Closed)) of
+            true -> acr_net:acr_tcp_close(Fd);
+            false -> nil
+        end,
+        closed
+    end.
+
+%% Open a non-blocking ACR TCP connection to a Redis server at host:port and spawn its actor.
+%% timeout-ms (1..REDIS-MAX-TIMEOUT-MS) bounds the connect and every later request end to end.
+% !caps: (!io !actors)
+% -spec redis_connect(string(), integer(), integer()) -> result(redisconn(), string()).
+redis_connect(Host, Port, TimeoutMs) ->
+    case ((TimeoutMs < 1) orelse (TimeoutMs > 3600000)) of
+        true -> err("io: Redis timeout-ms must be in 1..3600000");
+        false ->
+            Fd = acr_net:acr_tcp_connect_opt(Host, Port, TimeoutMs),
+            case (Fd =:= nil orelse Fd =:= []) of
+                true -> err("io: failed to connect to Redis server");
+                false ->
+                    Actor = spawn(fun() -> al_apply(fun() -> redis_conn_loop(Fd, "", TimeoutMs, nil) end, nil) end),
+                    ok(make_redisconn(Actor, TimeoutMs))
+            end
+    end.
+
+%% Caller-side reply wait: the actor's own request deadline plus queueing and scheduling slack.
+% local
+% -spec reply_wait_ms(redisconn()) -> integer().
+reply_wait_ms(Conn) ->
+    al_wrap((al_wrap((2 * redisconn_timeout_ms(Conn))) + 1000)).
+
+%% Discard stale connection replies left by earlier timed-out requests of this (synchronous) caller.
+% local
+% !caps: !actors
+% -spec drain_conn_replies() -> boolean().
+drain_conn_replies() ->
+    Got = receive
+        {rconnvalreply, _, _} -> true;
+        {rconnpipereply, _, _} -> true;
+        {rconnclosereply, _, _} -> true
+    after 0 ->
+        nil
+    end,
+    case al_truthy(Got) of
+        true -> drain_conn_replies();
+        false -> true
+    end.
+
+%% Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
+% !caps: (!io !actors)
+% -spec redis_cmd(redisconn(), list(string())) -> result(respval(), string()).
+redis_cmd(Conn, Args) ->
+    drain_conn_replies(),
+    Actor = redisconn_actor(Conn),
+    Ref = fresh_ref(),
+    Wait = reply_wait_ms(Conn),
+    (Actor ! {rconncmd, self(), Ref, Args}),
+    receive
+        {rconnvalreply, R, Res} when (R =:= Ref) -> Res
+    after Wait ->
+        err("io: redis-cmd actor reply timeout")
+    end.
+
+%% Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
+% !caps: (!io !actors)
+% -spec redis_get(redisconn(), string()) -> result(string() | nil, string()).
+redis_get(Conn, Key) ->
+    case redis_cmd(Conn, ["GET", Key]) of
+        _ -> err(e);
+        _ -> case v of
+            {respnull} -> ok(nil);
+            {respbulk, S} -> ok(S);
+            {respsimple, S_1} -> ok(S_1);
+            {resperror, Msg} -> err(Msg);
+            {respbloberror, Msg_1} -> err(Msg_1);
+            _ -> err("protocol: unexpected RESP type for GET")
+        end;
+        _ -> nil
+    end.
+
+%% Execute SET key val, returning (Ok t) on success or (Err msg) on error.
+% !caps: (!io !actors)
+% -spec redis_set(redisconn(), string(), string()) -> result(boolean(), string()).
+redis_set(Conn, Key, Val) ->
+    case redis_cmd(Conn, ["SET", Key, Val]) of
+        _ -> err(e);
+        _ -> case v of
+            {respsimple, S} -> case (S =:= "OK") of
+                true -> ok(true);
+                false -> err(S)
+            end;
+            {respbulk, S_1} -> case (S_1 =:= "OK") of
+                true -> ok(true);
+                false -> err(S_1)
+            end;
+            {resperror, Msg} -> err(Msg);
+            {respbloberror, Msg_1} -> err(Msg_1);
+            _ -> err("protocol: unexpected RESP type for SET")
+        end;
+        _ -> nil
+    end.
+
+%% Execute DEL key, returning the integer count of removed keys.
+% !caps: (!io !actors)
+% -spec redis_del(redisconn(), string()) -> result(integer(), string()).
+redis_del(Conn, Key) ->
+    case redis_cmd(Conn, ["DEL", Key]) of
+        _ -> err(e);
+        _ -> case v of
+            {respint, N} -> ok(N);
+            {resperror, Msg} -> err(Msg);
+            {respbloberror, Msg_1} -> err(Msg_1);
+            _ -> err("protocol: unexpected RESP type for DEL")
+        end;
+        _ -> nil
+    end.
+
+%% Execute INCR key, returning the incremented integer value.
+% !caps: (!io !actors)
+% -spec redis_incr(redisconn(), string()) -> result(integer(), string()).
+redis_incr(Conn, Key) ->
+    case redis_cmd(Conn, ["INCR", Key]) of
+        _ -> err(e);
+        _ -> case v of
+            {respint, N} -> ok(N);
+            {resperror, Msg} -> err(Msg);
+            {respbloberror, Msg_1} -> err(Msg_1);
+            _ -> err("protocol: unexpected RESP type for INCR")
+        end;
+        _ -> nil
+    end.
+
+%% Send a batch of Redis commands in a single TCP write and return all RespVal replies in order.
+% !caps: (!io !actors)
+% -spec redis_pipeline(redisconn(), list(list(string()))) -> result(list(respval()), string()).
+redis_pipeline(Conn, Cmds) ->
+    drain_conn_replies(),
+    Actor = redisconn_actor(Conn),
+    Ref = fresh_ref(),
+    Wait = reply_wait_ms(Conn),
+    (Actor ! {rconnpipeline, self(), Ref, Cmds}),
+    receive
+        {rconnpipereply, R, Res} when (R =:= Ref) -> Res
+    after Wait ->
+        err("io: redis-pipeline actor reply timeout")
+    end.
+
+%% Close the underlying Redis TCP connection and stop its connection actor.
+% !caps: (!io !actors)
+% -spec redis_close(redisconn()) -> boolean().
+redis_close(Conn) ->
+    drain_conn_replies(),
+    Actor = redisconn_actor(Conn),
+    Ref = fresh_ref(),
+    Wait = reply_wait_ms(Conn),
+    (Actor ! {rconnclose, self(), Ref}),
+    receive
+        {rconnclosereply, R, Ok} when (R =:= Ref) -> Ok
+    after Wait ->
+        nil
+    end.
+
+make_poolcfg(Host, Port, TimeoutMs, Size) -> #poolcfg{host = Host, port = Port, timeout_ms = TimeoutMs, size = Size}.
+poolcfg_p(X) -> is_record(X, poolcfg).
+poolcfg_host(#poolcfg{host = Val}) -> Val.
+poolcfg_with_host(Rec, Val) -> Rec#poolcfg{host = Val}.
+poolcfg_port(#poolcfg{port = Val}) -> Val.
+poolcfg_with_port(Rec, Val) -> Rec#poolcfg{port = Val}.
+poolcfg_timeout_ms(#poolcfg{timeout_ms = Val}) -> Val.
+poolcfg_with_timeout_ms(Rec, Val) -> Rec#poolcfg{timeout_ms = Val}.
+poolcfg_size(#poolcfg{size = Val}) -> Val.
+poolcfg_with_size(Rec, Val) -> Rec#poolcfg{size = Val}.
+
+make_poolwaiter(Reply, Ref) -> #poolwaiter{reply = Reply, ref = Ref}.
+poolwaiter_p(X) -> is_record(X, poolwaiter).
+poolwaiter_reply(#poolwaiter{reply = Val}) -> Val.
+poolwaiter_with_reply(Rec, Val) -> Rec#poolwaiter{reply = Val}.
+poolwaiter_ref(#poolwaiter{ref = Val}) -> Val.
+poolwaiter_with_ref(Rec, Val) -> Rec#poolwaiter{ref = Val}.
+
+make_poollease(Holder, Ref, Conn) -> #poollease{holder = Holder, ref = Ref, conn = Conn}.
+poollease_p(X) -> is_record(X, poollease).
+poollease_holder(#poollease{holder = Val}) -> Val.
+poollease_with_holder(Rec, Val) -> Rec#poollease{holder = Val}.
+poollease_ref(#poollease{ref = Val}) -> Val.
+poollease_with_ref(Rec, Val) -> Rec#poollease{ref = Val}.
+poollease_conn(#poollease{conn = Val}) -> Val.
+poollease_with_conn(Rec, Val) -> Rec#poollease{conn = Val}.
+
+make_poolst(Idle, Waiters, Leases, Open, Pending, Mons, Stopping) -> #poolst{idle = Idle, waiters = Waiters, leases = Leases, open = Open, pending = Pending, mons = Mons, stopping = Stopping}.
+poolst_p(X) -> is_record(X, poolst).
+poolst_idle(#poolst{idle = Val}) -> Val.
+poolst_with_idle(Rec, Val) -> Rec#poolst{idle = Val}.
+poolst_waiters(#poolst{waiters = Val}) -> Val.
+poolst_with_waiters(Rec, Val) -> Rec#poolst{waiters = Val}.
+poolst_leases(#poolst{leases = Val}) -> Val.
+poolst_with_leases(Rec, Val) -> Rec#poolst{leases = Val}.
+poolst_open(#poolst{open = Val}) -> Val.
+poolst_with_open(Rec, Val) -> Rec#poolst{open = Val}.
+poolst_pending(#poolst{pending = Val}) -> Val.
+poolst_with_pending(Rec, Val) -> Rec#poolst{pending = Val}.
+poolst_mons(#poolst{mons = Val}) -> Val.
+poolst_with_mons(Rec, Val) -> Rec#poolst{mons = Val}.
+poolst_stopping(#poolst{stopping = Val}) -> Val.
+poolst_with_stopping(Rec, Val) -> Rec#poolst{stopping = Val}.
+
+%% Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
+% local
+% !caps: !actors
+% -spec shutdown_conn(redisconn()) -> boolean().
+shutdown_conn(C) ->
+    (redisconn_actor(C) ! {rconnshutdown}),
+    true.
+
+%% Shut down every RedisConn in a list without waiting.
+% local
+% !caps: !actors
+% -spec shutdown_conn_list(list(redisconn())) -> boolean().
+shutdown_conn_list(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            shutdown_conn(al_car(Xs)),
+            shutdown_conn_list(al_cdr(Xs))
+    end.
+
+%% Open count Redis connections upfront for a pool, shutting down partial connections on failure.
+% local
+% !caps: (!io !actors)
+% -spec open_pool_conns(string(), integer(), integer(), integer(), list(redisconn())) -> result(list(redisconn()), string()).
+open_pool_conns(Host, Port, TimeoutMs, Rem, Acc) ->
+    case (Rem =< 0) of
+        true -> ok(lists:reverse(Acc));
+        false ->
+            case redis_connect(Host, Port, TimeoutMs) of
+                _ -> open_pool_conns(Host, Port, TimeoutMs, al_wrap((Rem - 1)), al_cons(c, Acc));
+                _ -> shutdown_conn_list(Acc),
+                err(e);
+                _ -> nil
+            end
+    end.
+
+%% Return t iff connections a and b share the same connection actor.
+% local
+% -spec same_conn_p(redisconn(), redisconn()) -> boolean().
+same_conn_p(A, B) ->
+    (redisconn_actor(A) =:= redisconn_actor(B)).
+
+%% Return t iff pid p appears in xs.
+% local
+% -spec pid_member_p(list(pid()), pid()) -> boolean().
+pid_member_p(Xs, P) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= P) of
+            true -> true;
+            false -> pid_member_p(al_cdr(Xs), P)
+        end
+    end.
+
+%% Remove every occurrence of pid p from xs.
+% local
+% -spec pid_remove(list(pid()), pid(), list(pid())) -> list(pid()).
+pid_remove(Xs, P, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Xs) =:= P) of
+            true -> pid_remove(al_cdr(Xs), P, Acc);
+            false -> pid_remove(al_cdr(Xs), P, al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
+% local
+% -spec find_lease_conn(list(poollease()), redisconn()) -> poollease() | nil.
+find_lease_conn(Ls, Conn) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> nil;
+        false -> case al_truthy(same_conn_p(poollease_conn(al_car(Ls)), Conn)) of
+            true -> al_car(Ls);
+            false -> find_lease_conn(al_cdr(Ls), Conn)
+        end
+    end.
+
+%% Remove the lease holding conn.
+% local
+% -spec remove_lease_conn(list(poollease()), redisconn(), list(poollease())) -> list(poollease()).
+remove_lease_conn(Ls, Conn, Acc) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(same_conn_p(poollease_conn(al_car(Ls)), Conn)) of
+            true -> remove_lease_conn(al_cdr(Ls), Conn, Acc);
+            false -> remove_lease_conn(al_cdr(Ls), Conn, al_cons(al_car(Ls), Acc))
+        end
+    end.
+
+%% Find the lease granted to holder under checkout ref, or nil.
+% local
+% -spec find_lease_ref(list(poollease()), pid(), integer()) -> poollease() | nil.
+find_lease_ref(Ls, Holder, Ref) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> nil;
+        false -> case ((poollease_ref(al_car(Ls)) =:= Ref) andalso (poollease_holder(al_car(Ls)) =:= Holder)) of
+            true -> al_car(Ls);
+            false -> find_lease_ref(al_cdr(Ls), Holder, Ref)
+        end
+    end.
+
+%% Return t iff a waiter (reply, ref) is queued.
+% local
+% -spec waiter_member_p(list(poolwaiter()), pid(), integer()) -> boolean().
+waiter_member_p(Ws, Reply, Ref) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> nil;
+        false -> case ((poolwaiter_ref(al_car(Ws)) =:= Ref) andalso (poolwaiter_reply(al_car(Ws)) =:= Reply)) of
+            true -> true;
+            false -> waiter_member_p(al_cdr(Ws), Reply, Ref)
+        end
+    end.
+
+%% Remove the queued waiter (reply, ref), preserving queue order.
+% local
+% -spec waiter_remove(list(poolwaiter()), pid(), integer(), list(poolwaiter())) -> list(poolwaiter()).
+waiter_remove(Ws, Reply, Ref, Acc) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((poolwaiter_ref(al_car(Ws)) =:= Ref) andalso (poolwaiter_reply(al_car(Ws)) =:= Reply)) of
+            true -> waiter_remove(al_cdr(Ws), Reply, Ref, Acc);
+            false -> waiter_remove(al_cdr(Ws), Reply, Ref, al_cons(al_car(Ws), Acc))
+        end
+    end.
+
+%% Remove every queued waiter belonging to caller p (used when p exits).
+% local
+% -spec waiters_without(list(poolwaiter()), pid(), list(poolwaiter())) -> list(poolwaiter()).
+waiters_without(Ws, P, Acc) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (poolwaiter_reply(al_car(Ws)) =:= P) of
+            true -> waiters_without(al_cdr(Ws), P, Acc);
+            false -> waiters_without(al_cdr(Ws), P, al_cons(al_car(Ws), Acc))
+        end
+    end.
+
+%% Split leases into those held by p (shut down, returning the count) and the rest.
+% local
+% !caps: !actors
+% -spec reap_holder(list(poollease()), pid(), list(poollease()), integer()) -> {list(poollease()), integer()}.
+reap_holder(Ls, P, Keep, N) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> al_cons(lists:reverse(Keep), N);
+        false -> case (poollease_holder(al_car(Ls)) =:= P) of
+            true -> shutdown_conn(poollease_conn(al_car(Ls))),
+            reap_holder(al_cdr(Ls), P, Keep, al_wrap((N + 1)));
+            false -> reap_holder(al_cdr(Ls), P, al_cons(al_car(Ls), Keep), N)
+        end
+    end.
+
+%% Notify all queued checkout waiters (oldest first) of failure why.
+% local
+% !caps: !actors
+% -spec fail_waiters(list(poolwaiter()), string()) -> boolean().
+fail_waiters(Ws, Why) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> true;
+        false ->
+            W = al_car(Ws),
+            (poolwaiter_reply(W) ! {rpoolconnreply, poolwaiter_ref(W), err(Why)}),
+            fail_waiters(al_cdr(Ws), Why)
+    end.
+
+%% Lease conn to waiter w and record the lease.
+% local
+% !caps: !actors
+% -spec pool_grant(poolst(), poolwaiter(), redisconn()) -> poolst().
+pool_grant(St, W, Conn) ->
+    (poolwaiter_reply(W) ! {rpoolconnreply, poolwaiter_ref(W), ok(Conn)}),
+    poolst_with_leases(
+        St,
+        al_cons(make_poollease(poolwaiter_reply(W), poolwaiter_ref(W), Conn), poolst_leases(St))
+    ).
+
+%% Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
+%% waiter, or park it idle.
+% local
+% !caps: !actors
+% -spec pool_release(poolst(), redisconn()) -> poolst().
+pool_release(St, Conn) ->
+    case al_truthy(poolst_stopping(St)) of
+        true -> shutdown_conn(Conn),
+        poolst_with_open(St, al_wrap((poolst_open(St) - 1)));
+        false -> case (not al_null(poolst_waiters(St))) of
+            true -> Rev = lists:reverse(poolst_waiters(St)),
+            pool_grant(poolst_with_waiters(St, lists:reverse(al_cdr(Rev))), al_car(Rev), Conn);
+            false -> poolst_with_idle(St, al_cons(Conn, poolst_idle(St)))
+        end
+    end.
+
+%% Start background connects (off the pool loop) while waiters outnumber in-flight connects and
+%% open capacity remains, so a transient failure never permanently shrinks the pool.
+% local
+% !caps: (!io !actors)
+% -spec pool_ensure_connects(poolcfg(), poolst(), pid()) -> poolst().
+pool_ensure_connects(Cfg, St, Pself) ->
+    case ((not al_truthy(poolst_stopping(St))) andalso
+        (poolst_pending(St) < al_len(poolst_waiters(St))) andalso
+        (poolst_open(St) < poolcfg_size(Cfg))) of
+        true ->
+            Host = poolcfg_host(Cfg),
+            Port = poolcfg_port(Cfg),
+            Tmo = poolcfg_timeout_ms(Cfg),
+            spawn(fun() -> al_apply(fun() -> (Pself ! {rpoolconnected, redis_connect(Host, Port, Tmo)}) end, nil) end),
+            pool_ensure_connects(
+                Cfg,
+                poolst_with_open(
+                    poolst_with_pending(St, al_wrap((poolst_pending(St) + 1))),
+                    al_wrap((poolst_open(St) + 1))
+                ),
+                Pself
+            );
+        false -> St
+    end.
+
+%% Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
+% local
+% !caps: !actors
+% -spec pool_monitor(poolst(), pid()) -> poolst().
+pool_monitor(St, P) ->
+    case al_truthy(pid_member_p(poolst_mons(St), P)) of
+        true -> St;
+        false ->
+            erlang:monitor(process, P),
+            poolst_with_mons(St, al_cons(P, poolst_mons(St)))
+    end.
+
+%% Snapshot pool accounting for redis-pool-stats.
+% local
+% -spec pool_stats_of(poolst()) -> redispoolstats().
+pool_stats_of(St) ->
+    make_redispoolstats(
+        al_len(poolst_idle(St)),
+        al_len(poolst_leases(St)),
+        poolst_open(St),
+        al_len(poolst_waiters(St)),
+        poolst_pending(St),
+        poolst_stopping(St)
+    ).
+
+%% Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+% local
+% !caps: (!io !actors)
+% -spec pool_on_checkout(poolcfg(), poolst(), pid(), pid(), integer()) -> poolst().
+pool_on_checkout(Cfg, St, Pself, Reply, Ref) ->
+    case al_truthy(poolst_stopping(St)) of
+        true ->
+            (Reply ! {rpoolconnreply, Ref, err("pool: stopped")}),
+            St;
+        false ->
+            St1 = pool_monitor(St, Reply),
+            W = make_poolwaiter(Reply, Ref),
+            case (not al_null(poolst_idle(St1))) of
+                true -> pool_grant(poolst_with_idle(St1, al_cdr(poolst_idle(St1))), W, al_car(poolst_idle(St1)));
+                false -> pool_ensure_connects(Cfg, poolst_with_waiters(St1, al_cons(W, poolst_waiters(St1))), Pself)
+            end
+    end.
+
+%% Handle a background connect result; on failure with nothing left to serve waiters, fail them.
+% local
+% !caps: (!io !actors)
+% -spec pool_on_connected(poolcfg(), poolst(), pid(), result(redisconn(), string())) -> poolst().
+pool_on_connected(Cfg, St, Pself, Res) ->
+    St1 = poolst_with_pending(St, al_wrap((poolst_pending(St) - 1))),
+    case Res of
+        _ -> pool_ensure_connects(Cfg, pool_release(St1, c), Pself);
+        _ -> St2 = poolst_with_open(St1, al_wrap((poolst_open(St1) - 1))),
+        case (al_null(poolst_leases(St2)) andalso (poolst_pending(St2) =:= 0)) of
+            true ->
+                fail_waiters(lists:reverse(poolst_waiters(St2)), ("pool: reconnect failed: " ++ e)),
+                poolst_with_waiters(St2, nil);
+            false -> St2
+        end;
+        _ -> nil
+    end.
+
+%% Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+% local
+% !caps: (!io !actors)
+% -spec pool_on_down(poolcfg(), poolst(), pid(), pid()) -> poolst().
+pool_on_down(Cfg, St, Pself, P) ->
+    Reaped = reap_holder(poolst_leases(St), P, nil, 0),
+    St1 = make_poolst(
+        poolst_idle(St),
+        waiters_without(poolst_waiters(St), P, nil),
+        al_car(Reaped),
+        al_wrap((poolst_open(St) - al_cdr(Reaped))),
+        poolst_pending(St),
+        pid_remove(poolst_mons(St), P, nil),
+        poolst_stopping(St)
+    ),
+    pool_ensure_connects(Cfg, St1, Pself).
+
+%% Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+% local
+% !caps: !actors
+% -spec pool_on_cancel(poolst(), pid(), integer()) -> poolst().
+pool_on_cancel(St, Reply, Ref) ->
+    St1 = case al_truthy(waiter_member_p(poolst_waiters(St), Reply, Ref)) of
+        true -> poolst_with_waiters(St, waiter_remove(poolst_waiters(St), Reply, Ref, nil));
+        false ->
+            L = find_lease_ref(poolst_leases(St), Reply, Ref),
+            case (L =:= nil orelse L =:= []) of
+                true -> St;
+                false ->
+                    pool_release(
+                        poolst_with_leases(St, remove_lease_conn(poolst_leases(St), poollease_conn(L), nil)),
+                        poollease_conn(L)
+                    )
+            end
+    end,
+    (Reply ! {rpoolcancelack, Ref}),
+    St1.
+
+%% Dispatch one pool manager message and return the next state.
+% local
+% !caps: (!io !actors)
+% -spec pool_step(poolcfg(), poolst(), pid()) -> poolst().
+pool_step(Cfg, St, Pself) ->
+    receive
+        {rpoolcheckout, Reply, Ref} -> pool_on_checkout(Cfg, St, Pself, Reply, Ref);
+        {rpoolcheckin, Conn} -> case al_null(find_lease_conn(poolst_leases(St), Conn)) of
+            true -> St;
+            false -> pool_release(poolst_with_leases(St, remove_lease_conn(poolst_leases(St), Conn, nil)), Conn)
+        end;
+        {rpooldrop, Conn_1} -> case al_null(find_lease_conn(poolst_leases(St), Conn_1)) of
+            true -> St;
+            false ->
+                shutdown_conn(Conn_1),
+                pool_ensure_connects(
+                    Cfg,
+                    poolst_with_open(
+                        poolst_with_leases(St, remove_lease_conn(poolst_leases(St), Conn_1, nil)),
+                        al_wrap((poolst_open(St) - 1))
+                    ),
+                    Pself
+                )
+        end;
+        {rpoolcancel, Reply_1, Ref_1} -> pool_on_cancel(St, Reply_1, Ref_1);
+        {rpoolconnected, Res} -> pool_on_connected(Cfg, St, Pself, Res);
+        {rpoolstats, Reply_2, Ref_2} -> (Reply_2 ! {rpoolstatsreply, Ref_2, pool_stats_of(St)}),
+        St;
+        {rpoolstop, Reply_3, Ref_3} -> shutdown_conn_list(poolst_idle(St)),
+        fail_waiters(lists:reverse(poolst_waiters(St)), "pool: stopped"),
+        (Reply_3 ! {rpoolstopreply, Ref_3, true}),
+        make_poolst(
+            nil,
+            nil,
+            poolst_leases(St),
+            al_wrap((poolst_open(St) - al_len(poolst_idle(St)))),
+            poolst_pending(St),
+            poolst_mons(St),
+            true
+        );
+        [down, P, _] -> pool_on_down(Cfg, St, Pself, P);
+        _ -> St
+    end.
+
+%% Tail-recursive Wave-T9A pool manager actor. It never blocks on network I/O: connects run in
+%% background actors and closes are fire-and-forget. After RPoolStop it keeps running until every
+%% leased conn is returned (and shut down) or its holder exits, then stops.
+% local
+% !caps: (!io !actors)
+% -spec redis_pool_loop(poolcfg(), poolst()) -> atom().
+redis_pool_loop(Cfg, St) ->
+    St2 = pool_step(Cfg, St, self()),
+    case (al_truthy(poolst_stopping(St2)) andalso (poolst_open(St2) =< 0)) of
+        true -> stopped;
+        false -> redis_pool_loop(Cfg, St2)
+    end.
+
+%% Start an ACR Redis connection pool with pool-size pre-connected sockets.
+% !caps: (!io !actors)
+% -spec redis_pool_start(string(), integer(), integer(), integer()) -> result(redispool(), string()).
+redis_pool_start(Host, Port, PoolSize, TimeoutMs) ->
+    case ((PoolSize < 1) orelse (PoolSize > 256)) of
+        true -> err("pool: pool-size must be in 1..256");
+        false ->
+            case open_pool_conns(Host, Port, TimeoutMs, PoolSize, nil) of
+                _ -> err(e);
+                _ -> Cfg = make_poolcfg(Host, Port, TimeoutMs, PoolSize),
+                St = make_poolst(conns, nil, nil, PoolSize, 0, nil, nil),
+                Actor = spawn(fun() -> al_apply(fun() -> redis_pool_loop(Cfg, St) end, nil) end),
+                ok(make_redispool(Actor));
+                _ -> nil
+            end
+    end.
+
+%% Discard stale pool replies left by this caller's earlier timed-out requests. Any stale lease was
+%% already reclaimed by the pool when it processed the matching RPoolCancel.
+% local
+% !caps: !actors
+% -spec drain_pool_replies() -> boolean().
+drain_pool_replies() ->
+    Got = receive
+        {rpoolconnreply, _, _} -> true;
+        {rpoolcancelack, _} -> true;
+        {rpoolstatsreply, _, _} -> true;
+        {rpoolstopreply, _, _} -> true
+    after 0 ->
+        nil
+    end,
+    case al_truthy(Got) of
+        true -> drain_pool_replies();
+        false -> true
+    end.
+
+%% Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
+%% pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
+% !caps: (!io !actors)
+% -spec redis_pool_checkout(redispool(), integer()) -> result(redisconn(), string()).
+redis_pool_checkout(Pool, TimeoutMs) ->
+    drain_pool_replies(),
+    Pactor = redispool_actor(Pool),
+    Ref = fresh_ref(),
+    Me = self(),
+    (Pactor ! {rpoolcheckout, Me, Ref}),
+    receive
+        {rpoolconnreply, R, Res} when (R =:= Ref) -> Res
+    after TimeoutMs ->
+        (Pactor ! {rpoolcancel, Me, Ref}),
+        receive
+            {rpoolcancelack, R_1} when (R_1 =:= Ref) -> true
+        after 5000 ->
+            nil
+        end,
+        drain_pool_replies(),
+        err("pool: checkout timeout")
+    end.
+
+%% Return a healthy checked-out connection to the pool.
+% !caps: !actors
+% -spec redis_pool_checkin(redispool(), redisconn()) -> boolean().
+redis_pool_checkin(Pool, Conn) ->
+    (redispool_actor(Pool) ! {rpoolcheckin, Conn}),
+    true.
+
+%% Return a broken checked-out connection; the pool shuts it down and reconnects lazily on demand.
+% !caps: !actors
+% -spec redis_pool_drop(redispool(), redisconn()) -> boolean().
+redis_pool_drop(Pool, Conn) ->
+    (redispool_actor(Pool) ! {rpooldrop, Conn}),
+    true.
+
+%% Execute a Redis command on a connection checked out within checkout-ms, returning it to the pool
+%% (or dropping it on an I/O or protocol error).
+% !caps: (!io !actors)
+% -spec redis_pool_cmd_opts(redispool(), list(string()), integer()) -> result(respval(), string()).
+redis_pool_cmd_opts(Pool, Args, CheckoutMs) ->
+    case redis_pool_checkout(Pool, CheckoutMs) of
+        _ -> err(e);
+        _ -> Res = redis_cmd(conn, Args),
+        case Res of
+            _ -> redis_pool_checkin(Pool, conn),
+            ok(v);
+            _ -> redis_pool_drop(Pool, conn),
+            err(e);
+            _ -> nil
+        end;
+        _ -> nil
+    end.
+
+%% Execute a Redis command on a pooled connection with the default REDIS-POOL-CHECKOUT-MS checkout wait.
+% !caps: (!io !actors)
+% -spec redis_pool_cmd(redispool(), list(string())) -> result(respval(), string()).
+redis_pool_cmd(Pool, Args) ->
+    redis_pool_cmd_opts(Pool, Args, 30000).
+
+%% Query pool accounting, returning nil if the pool does not answer within 5 seconds.
+% !caps: (!io !actors)
+% -spec redis_pool_stats(redispool()) -> redispoolstats() | nil.
+redis_pool_stats(Pool) ->
+    drain_pool_replies(),
+    Ref = fresh_ref(),
+    (redispool_actor(Pool) ! {rpoolstats, self(), Ref}),
+    receive
+        {rpoolstatsreply, R, S} when (R =:= Ref) -> S
+    after 5000 ->
+        nil
+    end.
+
+%% Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
+%% and shut down leased conns as they are returned or their holders exit.
+% !caps: (!io !actors)
+% -spec redis_pool_stop(redispool()) -> boolean().
+redis_pool_stop(Pool) ->
+    drain_pool_replies(),
+    Pactor = redispool_actor(Pool),
+    Ref = fresh_ref(),
+    (Pactor ! {rpoolstop, self(), Ref}),
+    receive
+        {rpoolstopreply, R, Ok} when (R =:= Ref) -> Ok
+    after 10000 ->
+        nil
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
+
+al_f64(X) when is_float(X) -> X;
+al_f64(X) when is_integer(X) ->
+    try float(X)
+    catch
+        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;
+        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end
+    end;
+al_f64(S) when is_list(S) ->
+    case string:to_float(S) of
+        {F, _} when is_float(F) -> F;
+        _ -> al_f64(al_int(S))
+    end.
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+
