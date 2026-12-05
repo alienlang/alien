@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/win64_coff_test.aln -- W4 Windows x64 COFF, tc-r15, Win32 PAL & x64 FFI v2 Test Suite
 ;;; Validates PE/COFF AMD64 .obj + .pdata/.xdata SEH unwind via llvm-readobj/llvm-objdump/llvm-nm & clang reference,
-;;; proves tc-r15 2-root GC model LIVE on Linux (-O1 == -O2 == --gc-size 65536), and exercises SysV FFI v2 LIVE
+;;; proves tc-r15 2-root GC + xa-try LIVE on Linux (-O1 == -O2 with counted collections), and exercises SysV FFI v2 LIVE
 ;;; with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror (16-arg extern-c/export-c, callbacks, reentrant GC).
 
 (import exp.sh :as sh)
@@ -39,17 +39,26 @@
 (def w4-compiler-call ((fn str) (argstr str)) -> (list any) !exec
   (sys-exec (list "build/alien-compiler" "--call" fn "--args" argstr) ""))
 
-;; Run fail-closed encoder assertions (rdgsbase/wrgsbase under tc-r15, syscall under win64).
+;; Run fail-closed encoder assertions on real numeric IR (op 177 rdgsbase, 178 wrgsbase, 53 syscall), each
+;; asserting the specific rejection message, plus positive controls that the same harness accepts benign IR.
 (def w4-test-fail-closed ((st (list i64))) -> (list i64) (!io !exec)
-  (let* ((r1 (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
-               "(((label \"f\") (rdgsbase 0) (ret)) () 0 (\"f\") () ((tc-r15 . t)))"))
-         (st1 (w4-check st "fail-closed: rdgsbase rejected in tc-r15 mode" (not (fx= (nth 0 r1) 0))))
-         (r2 (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
-               "(((label \"f\") (wrgsbase 0) (ret)) () 0 (\"f\") () ((tc-r15 . t)))"))
-         (st2 (w4-check st1 "fail-closed: wrgsbase rejected in tc-r15 mode" (not (fx= (nth 0 r2) 0))))
+  (let* ((r0 (w4-compiler-call "xa-emit-x64-obj-bundle-opts" "(((0 \"f\") (21)) () 0 (\"f\") () ((tc-r15 . t)))"))
+         (st0 (w4-check st "fail-closed control: benign numeric IR accepted in tc-r15 mode"
+                (and (fx= (nth 0 r0) 0) (w4-contains-p (nth 1 r0) "\"android\""))))
+         (r0w (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
+                "(((0 \"f\") (21)) () 0 (\"f\") () ((tc-r15 . t) (win64 . t)))"))
+         (st0w (w4-check st0 "fail-closed control: benign numeric IR accepted on Windows x64"
+                 (and (fx= (nth 0 r0w) 0) (w4-contains-p (nth 1 r0w) "\"coff64\""))))
+         (r1 (w4-compiler-call "xa-emit-x64-obj-bundle-opts" "(((0 \"f\") (177 0) (21)) () 0 (\"f\") () ((tc-r15 . t)))"))
+         (st1 (w4-check st0w "fail-closed: rdgsbase (op 177) rejected in tc-r15 mode"
+                (and (not (fx= (nth 0 r1) 0)) (w4-contains-p (nth 2 r1) "forbidden in tc-r15 mode"))))
+         (r2 (w4-compiler-call "xa-emit-x64-obj-bundle-opts" "(((0 \"f\") (178 0) (21)) () 0 (\"f\") () ((tc-r15 . t)))"))
+         (st2 (w4-check st1 "fail-closed: wrgsbase (op 178) rejected in tc-r15 mode"
+                (and (not (fx= (nth 0 r2) 0)) (w4-contains-p (nth 2 r2) "forbidden in tc-r15 mode"))))
          (r3 (w4-compiler-call "xa-emit-x64-obj-bundle-opts"
-               "(((label \"f\") (syscall) (ret)) () 0 (\"f\") () ((tc-r15 . t) (win64 . t)))"))
-         (st3 (w4-check st2 "fail-closed: syscall rejected on Windows x64" (not (fx= (nth 0 r3) 0)))))
+               "(((0 \"f\") (53) (21)) () 0 (\"f\") () ((tc-r15 . t) (win64 . t)))"))
+         (st3 (w4-check st2 "fail-closed: syscall (op 53) rejected on Windows x64"
+                (and (not (fx= (nth 0 r3) 0)) (w4-contains-p (nth 2 r3) "forbidden on Windows x64")))))
     st3))
 
 ;; Compile Windows x64 COFF objects (standalone, --lib 4/5/8/14-arg mixed + GC, and direct 16-arg + callback)
@@ -172,16 +181,52 @@
                   (w4-check st6 "win64 COFF: matches clang --target=x86_64-pc-windows-msvc reloc/unwind format" ok-ref)))))
     st7))
 
-;; Prove tc-r15 2-root GC model LIVE on Linux using x86-64-linux-android objects linked with gcc:
-;; -O1 == -O2 == --gc-size 65536 output parity + zero %gs:/rdgsbase/wrgsbase.
+;; Parse the decimal digits of s starting at i into acc (stops at the first non-digit).
+(def w4-digits-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (char-code-at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (w4-digits-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Return the hit count gdb reports for a breakpoint on rt_gc_run while running argv, or -1 when it never fired.
+(def w4-gdb-gc-hits ((argv (list str))) -> i64 !exec
+  (let* ((r (w4-exec (append (list "/usr/local/bin/gdb" "-nx" "-batch" "-ex" "break rt_gc_run" "-ex" "ignore 1 100000000"
+                                   "-ex" "run" "-ex" "info breakpoints" "--args")
+                             argv)))
+         (out (nth 1 r))
+         (needle "breakpoint already hit ")
+         (at (string-find out needle 0)))
+    (if (fx< at 0) -1 (w4-digits-loop out (fx+ at (len needle)) (len out) 0))))
+
+;; Shared Alien source for the tc-r15 standalone check: xa-try ok/err/nested with heap values live across GC.
+(def w4-trygc-src () -> str
+  (cat "((def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons (str n) acc)))) "
+       "(def sum-len (xs acc) (if (null xs) acc (sum-len (cdr xs) (+ acc (len (car xs)))))) "
+       "(def tree (d) (if (= d 0) nil (cons (tree (- d 1)) (tree (- d 1))))) "
+       "(def count (t) (if (null t) 1 (+ (count (car t)) (count (cdr t))))) "
+       "(def adder (k) (lambda (x) (+ x k))) "
+       "(def thrower (n) (if (= n 0) (error \"boom\") (cons (str n) (thrower (- n 1))))) "
+       "(def churn (n) (let* ((a (mk-list n nil)) (t (tree 10))) (+ (sum-len a 0) (count t)))) "
+       "(def try-ok (n) !try (xa-try (lambda () (churn n)))) "
+       "(def try-err (n) !try (xa-try (lambda () (let ((x (churn n))) (thrower (- 3 3)))))) "
+       "(def try-nest (n) !try (xa-try (lambda () (let* ((f (adder n)) "
+       "  (inner (xa-try (lambda () (churn n) (thrower 0))))) (list (funcall f (churn n)) inner))))) "
+       "(def loop (i acc) !try (if (= i 0) acc (let* ((a (try-ok 300)) (b (try-err 200)) (c (try-nest i))) "
+       "  (loop (- i 1) (+ acc (+ (len (str a)) (+ (len (str b)) (+ (len (str c)) 1)))))))) "
+       "(def main () (!io !try) (print (try-ok 1000)) (print (try-err 1000)) (print (try-nest 7)) "
+       "  (print (loop 1000 0)) 0))"))
+
+;; Prove the tc-r15 2-root GC model LIVE on Linux using x86-64-linux-android objects linked with gcc:
+;; -O1 == -O2 over forced collections (counted with gdb), xa-try/nested-try unwinding, and zero %gs:/FSGSBASE.
+;; The gcc-linked object C main always uses the default 4 MiB nursery (it ignores --gc-size), so no GC64K claim.
 (def w4-test-tc-r15-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
   (let* ((o1-obj (cat dir "/and_o1.o"))
          (o2-obj (cat dir "/and_o2.o"))
-         (std-obj (cat dir "/and_std.o"))
          (drv-c (cat dir "/and_drv.c"))
          (o1-bin (cat dir "/and_o1_bin"))
          (o2-bin (cat dir "/and_o2_bin"))
-         (std-bin (cat dir "/and_std_bin"))
          (lib-src
            (cat "(((def fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) "
                 "(def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc)))) "
@@ -193,15 +238,11 @@
                (cat lib-src o1-obj "\" t \"\" \"\" 0 0 \"all\" t nil nil \"auto\")")))
          (r2 (w4-compiler-call "xa-compile-air-obj"
                (cat lib-src o2-obj "\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
-         (r3 (w4-compiler-call "xa-compile-air-obj"
-               (cat "(((def mk-list (n acc) (if (<= n 0) acc (mk-list (- n 1) (cons n acc)))) "
-                    "(def sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs))))) "
-                    "(def main () (let ((s (sum-list (mk-list 30000 nil) 0))) (if (= s 450015000) 42 1)))) "
-                    "\"x86-64-linux-android\" \"" std-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
-         (st1 (w4-check st "tc-r15 live: compile Android-x64 -O1, -O2, and standalone .o"
-                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0))))
+         (st1 (w4-check st "tc-r15 live: compile Android-x64 --lib -O1 and -O2 .o"
+                (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))))
          (has-objdump (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))
          (has-gcc (w4-tool-exists-p "/usr/bin/gcc"))
+         (has-gdb (w4-tool-exists-p "/usr/local/bin/gdb"))
          (st2 (if (not has-objdump)
                 (w4-skip st1 "tc-r15 live: zero %gs:/rdgsbase/wrgsbase audit" "/opt/llvm/bin/llvm-objdump")
                 (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" o2-obj)))
@@ -213,7 +254,7 @@
                                 (w4-contains-p out "(%r15)"))))
                   (w4-check st1 "tc-r15 live: Android-x64 has zero %gs:/FSGSBASE and uses (%r15)" ok)))))
     (if (not has-gcc)
-      (w4-skip st2 "tc-r15 live: gcc link + -O1 == -O2 == --gc-size 65536 execution" "/usr/bin/gcc")
+      (w4-skip st2 "tc-r15 live: gcc link + -O1 == -O2 execution" "/usr/bin/gcc")
       (let* ((_ (write-file drv-c
                   (cat "#include <stdio.h>\n"
                        "#include <stdint.h>\n"
@@ -224,24 +265,72 @@
                        "int main(void) {\n"
                        "  if (alien_lib_init() != 0) return 1;\n"
                        "  int64_t a = and_gc_stress(5000);\n"
-                       "  int64_t b = and_gc_stress(20000);\n"
+                       "  int64_t b = 0;\n"
+                       "  for (int i = 0; i < 40; i++) {\n"
+                       "    int64_t r = and_gc_stress(100000);\n"
+                       "    if (r != 5000050610LL) return 5;\n"
+                       "    b += r;\n"
+                       "  }\n"
                        "  printf(\"%lld,%lld\\n\", (long long)a, (long long)b);\n"
                        "  if (alien_lib_thread_detach() != 0) return 2;\n"
                        "  if (alien_lib_shutdown() != 0) return 3;\n"
-                       "  return (a == 12503110 && b == 200010610) ? 0 : 4;\n"
+                       "  return (a == 12503110 && b == 200002024400LL) ? 0 : 4;\n"
                        "}\n")))
              (g1 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o1-obj "-lpthread" "-o" o1-bin)))
              (g2 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" "-Wall" "-Wextra" "-Werror" drv-c o2-obj "-lpthread" "-o" o2-bin)))
-             (g3 (w4-exec (list "/usr/bin/gcc" "-O2" "-fomit-frame-pointer" std-obj "-o" std-bin)))
              (e1 (if (fx= (nth 0 g1) 0) (w4-exec (list o1-bin)) (list 99 "" "")))
              (e2 (if (fx= (nth 0 g2) 0) (w4-exec (list o2-bin)) (list 99 "" "")))
-             (e3 (if (fx= (nth 0 g3) 0) (w4-exec (list std-bin)) (list 99 "" "")))
-             (e4 (if (fx= (nth 0 g3) 0) (w4-exec (list std-bin "--gc-size" "65536")) (list 99 "" "")))
-             (st3 (w4-check st2 "tc-r15 live: -O1 == -O2 parity on 2-root GC stress"
+             (st3 (w4-check st2 "tc-r15 live: -O1 == -O2 parity on 2-root GC stress (--lib)"
                     (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (equal (nth 1 e1) (nth 1 e2))
-                         (w4-contains-p (nth 1 e1) "12503110,200010610")))))
-        (w4-check st3 "tc-r15 live: standalone default GC == --gc-size 65536 parity"
-          (and (fx= (nth 0 e3) 42) (fx= (nth 0 e4) 42)))))))
+                         (w4-contains-p (nth 1 e1) "12503110,200002024400"))))
+             (st4 (if (not has-gdb)
+                    (w4-skip st3 "tc-r15 live: --lib GC stress really collects (gdb rt_gc_run count)" "/usr/local/bin/gdb")
+                    (let ((h1 (w4-gdb-gc-hits (list o1-bin)))
+                          (h2 (w4-gdb-gc-hits (list o2-bin))))
+                      (w4-check st3 (cat "tc-r15 live: --lib GC stress ran >= 8 collections at -O1 and -O2 ("
+                                         (cat (str h1) (cat ", " (cat (str h2) ")"))))
+                        (and (fx>= h1 8) (fx>= h2 8)))))))
+        (w4-test-tc-r15-try st4 dir has-gdb)))))
+
+;; Run the xa-try/nested-try GC program as a standalone tc-r15 object at -O1 and -O2 and compare it against the
+;; x86-64-linux (gs:) build: catches the reversed try/unwind trampoline and proves the try frame survives GC.
+(def w4-test-tc-r15-try ((st (list i64)) (dir str) (has-gdb bool)) -> (list i64) (!io !fs !exec)
+  (let* ((src (w4-trygc-src))
+         (ref-o (cat dir "/try_ref.o"))
+         (a1-o (cat dir "/try_a1.o"))
+         (a2-o (cat dir "/try_a2.o"))
+         (ref-b (cat dir "/try_ref_bin"))
+         (a1-b (cat dir "/try_a1_bin"))
+         (a2-b (cat dir "/try_a2_bin"))
+         (c-ref (w4-compiler-call "xa-compile-air-obj"
+                  (cat "(" (cat src (cat " \"x86-64-linux\" \"" (cat ref-o "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")"))))))
+         (c-a1 (w4-compiler-call "xa-compile-air-obj"
+                 (cat "(" (cat src (cat " \"x86-64-linux-android\" \"" (cat a1-o "\" nil \"\" \"\" 0 0 \"all\" t nil nil \"auto\")"))))))
+         (c-a2 (w4-compiler-call "xa-compile-air-obj"
+                 (cat "(" (cat src (cat " \"x86-64-linux-android\" \"" (cat a2-o "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")"))))))
+         (g-ref (w4-exec (list "/usr/bin/gcc" ref-o "-o" ref-b)))
+         (g-a1 (w4-exec (list "/usr/bin/gcc" a1-o "-o" a1-b)))
+         (g-a2 (w4-exec (list "/usr/bin/gcc" a2-o "-o" a2-b)))
+         (built (and (fx= (nth 0 c-ref) 0) (fx= (nth 0 c-a1) 0) (fx= (nth 0 c-a2) 0)
+                     (fx= (nth 0 g-ref) 0) (fx= (nth 0 g-a1) 0) (fx= (nth 0 g-a2) 0)))
+         (st1 (w4-check st "tc-r15 try: compile + link x86-64-linux reference and Android-x64 -O1/-O2 xa-try programs" built))
+         (e-ref (if built (w4-exec (list ref-b)) (list 99 "" "")))
+         (e-a1 (if built (w4-exec (list a1-b)) (list 99 "" "")))
+         (e-a2 (if built (w4-exec (list a2-b)) (list 99 "" "")))
+         (want "#(ok 3917)\n#(err \"boom\")\n#(ok (1038 #(err \"boom\")))\n50000\n")
+         (st2 (w4-check st1 "tc-r15 try: reference x86-64-linux output is the expected xa-try result"
+                (and (fx= (nth 0 e-ref) 0) (equal (nth 1 e-ref) want))))
+         (st3 (w4-check st2 "tc-r15 try: Android-x64 -O1 xa-try/nested-try output == x86-64-linux"
+                (and (fx= (nth 0 e-a1) 0) (equal (nth 1 e-a1) want))))
+         (st4 (w4-check st3 "tc-r15 try: Android-x64 -O2 xa-try/nested-try output == x86-64-linux"
+                (and (fx= (nth 0 e-a2) 0) (equal (nth 1 e-a2) want)))))
+    (if (not has-gdb)
+      (w4-skip st4 "tc-r15 try: collections happen inside xa-try (gdb rt_gc_run count)" "/usr/local/bin/gdb")
+      (let ((h1 (if built (w4-gdb-gc-hits (list a1-b)) -1))
+            (h2 (if built (w4-gdb-gc-hits (list a2-b)) -1)))
+        (w4-check st4 (cat "tc-r15 try: >= 20 collections inside xa-try frames at -O1 and -O2 ("
+                           (cat (str h1) (cat ", " (cat (str h2) ")"))))
+          (and (fx>= h1 20) (fx>= h2 20)))))))
 
 ;; Prove SysV FFI v2 LIVE E2E with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror:
 ;; 14-arg mixed extern-c/export-c + reentrant C->Alien->C->Alien with GC + 16-arg GPR/FPR stack-spill export-c
