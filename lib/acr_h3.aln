@@ -55,7 +55,7 @@
 
   ;; Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
   (def qpack-decode-int ((s str) (off i64) (n i64)) -> (? (pair i64 i64))
-    (if (fx>= off (len s)) nil
+    (if (or (fx< off 0) (fx>= off (len s)) (fx< n 1) (fx> n 8)) nil
       (let* ((maxp (fx- (fxshl 1 n) 1))
              (v (fxand (byte s off) maxp)))
         (if (fx< v maxp) (cons v (fx+ off 1)) (qint-loop s (fx+ off 1) maxp 0)))))
@@ -65,9 +65,9 @@
 
   ;; Decode a string literal whose H bit is bit n of the first byte; Huffman strings are rejected.
   (def- qstr-dec ((s str) (off i64) (n i64)) -> (? (pair str i64))
-    (if (or (fx>= off (len s)) (fx= (fxand (byte s off) (fxshl 1 n)) (fxshl 1 n))) nil
+    (if (or (fx< off 0) (fx>= off (len s)) (fx= (fxand (byte s off) (fxshl 1 n)) (fxshl 1 n))) nil
       (let ((r (qpack-decode-int s off n)))
-        (if (or (null r) (fx< (car r) 0) (fx> (fx+ (cdr r) (car r)) (len s))) nil
+        (if (or (null r) (fx< (car r) 0) (fx> (car r) (fx- (len s) (cdr r)))) nil
           (cons (sub s (cdr r) (fx+ (cdr r) (car r))) (fx+ (cdr r) (car r)))))))
 
   ;; ==========================================================================
@@ -146,6 +146,9 @@
   (def qpack-encode-field-section ((fields (list (pair str str)))) -> str
     (cat (bytes-byte 0) (bytes-byte 0) (enc-fields (st-names) (st-values) fields nil)))
 
+  ;; Largest decoded field section size permitted (RFC 9114 Section 4.2.2, matching our SETTINGS).
+  (def- max-field-section () -> i64 65536)
+
   ;; Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors.
   (def- dec-field ((ns (vec str)) (vs (vec str)) (s str) (off i64)) -> (? (pair (pair str str) i64))
     (let ((b (byte s off)))
@@ -153,7 +156,7 @@
         ((fx= (fxand b 192) 192)
          (let ((r (qpack-decode-int s off 6)))
            (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil (cons (cons (at ns (car r)) (at vs (car r))) (cdr r)))))
-        ((fx= (fxand b 240) 80)
+        ((fx= (fxand b 208) 80)
          (let ((r (qpack-decode-int s off 4)))
            (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
              (let ((v (qstr-dec s (cdr r) 7)))
@@ -165,19 +168,23 @@
                (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))
         (t nil))))
 
-  ;; Decode field lines until the end of the section.
-  (def- dec-fields ((ns (vec str)) (vs (vec str)) (s str) (off i64) (acc (list (pair str str)))) -> (? (list (pair str str)))
+  ;; Decode field lines until the end of the section, bounding RFC 9114 Section 4.2.2 field section size.
+  (def- dec-fields ((ns (vec str)) (vs (vec str)) (s str) (off i64) (sz i64) (acc (list (pair str str))))
+    -> (? (list (pair str str)))
     (if (fx>= off (len s)) (reverse acc)
       (let ((r (dec-field ns vs s off)))
-        (if (null r) nil (dec-fields ns vs s (cdr r) (cons (car r) acc))))))
+        (if (null r) nil
+          (let* ((kv (car r))
+                 (nsz (fx+ sz (fx+ 32 (fx+ (len (car kv)) (len (cdr kv)))))))
+            (if (fx> nsz (max-field-section)) nil (dec-fields ns vs s (cdr r) nsz (cons kv acc))))))))
 
-  ;; Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, and an
-  ;; empty section decodes to the empty list (callers require at least one pseudo-header).
+  ;; Decode a field section; a nonzero Required Insert Count or negative Base (S=1 with RIC=0) is
+  ;; rejected, and an empty section decodes to the empty list (callers require pseudo-headers).
   (def qpack-decode-field-section ((s str)) -> (? (list (pair str str)))
     (let ((ric (qpack-decode-int s 0 8)))
-      (if (or (null ric) (not (fx= (car ric) 0))) nil
+      (if (or (null ric) (not (fx= (car ric) 0)) (fx>= (cdr ric) (len s)) (fx>= (byte s (cdr ric)) 128)) nil
         (let ((base (qpack-decode-int s (cdr ric) 7)))
-          (if (null base) nil (dec-fields (st-names) (st-values) s (cdr base) nil))))))
+          (if (null base) nil (dec-fields (st-names) (st-values) s (cdr base) 0 nil))))))
 
   ;; Value of the first field named name, or "".
   (def h3-header-get ((fs (list (pair str str))) (name str)) -> str
@@ -243,7 +250,7 @@
           (let ((v (q/quic-vlq-decode s (cdr k))))
             (cond
               ((null v) nil)
-              ((and (fx>= (car k) 2) (fx<= (car k) 5)) nil)
+              ((or (fx= (car k) 0) (and (fx>= (car k) 2) (fx<= (car k) 5))) nil)
               ((has seen (car k)) nil)
               (t (settings-valid s (cdr v) (put seen (car k) t)))))))))
 
@@ -270,14 +277,18 @@
       ((or (fx= ft 2) (fx= ft 5) (fx= ft 6) (fx= ft 8) (fx= ft 9)) nil)
       (t (H3Unknown ft p))))
 
+  ;; True when a varint at off failed decoding because it is oversized rather than truncated.
+  (def- vlq-oversized ((s str) (off i64)) -> bool
+    (and (fx< off (len s)) (or (fx<= (fx+ off 8) (len s)) (fx>= (byte s off) 208))))
+
   ;; Status of the frame at off: 1 complete, 0 incomplete, -1 malformed.
   (def- frame-status ((s str) (off i64)) -> i64
     (let ((t1 (q/quic-vlq-decode s off)))
-      (if (null t1) (if (fx< (fx+ off 8) (len s)) -1 0)
+      (if (null t1) (if (vlq-oversized s off) -1 0)
         (let ((l1 (q/quic-vlq-decode s (cdr t1))))
           (cond
-            ((null l1) (if (fx< (fx+ (cdr t1) 8) (len s)) -1 0))
-            ((fx> (fx+ (cdr l1) (car l1)) (len s)) 0)
+            ((null l1) (if (vlq-oversized s (cdr t1)) -1 0))
+            ((fx> (car l1) (fx- (len s) (cdr l1))) 0)
             (t 1))))))
 
   ;; Decode the complete frame at off as (frame . next).
@@ -285,10 +296,12 @@
     (let* ((t1 (q/quic-vlq-decode s off))
            (l1 (if (null t1) nil (q/quic-vlq-decode s (cdr t1)))))
       (if (or (null t1) (null l1)) nil
-        (let* ((p0 (cdr l1))
-               (p1 (fx+ p0 (car l1)))
-               (f (if (fx> p1 (len s)) nil (make-frame (car t1) (sub s p0 p1)))))
-          (if (null f) nil (cons f p1))))))
+        (let ((p0 (cdr l1))
+              (plen (car l1)))
+          (if (fx> plen (fx- (len s) p0)) nil
+            (let* ((p1 (fx+ p0 plen))
+                   (f (make-frame (car t1) (sub s p0 p1))))
+              (if (null f) nil (cons f p1))))))))
 
   ;; Decode every frame in a complete buffer.
   (def- dec-frames ((s str) (off i64) (acc (list H3Frame))) -> (? (list H3Frame))
@@ -357,22 +370,67 @@
       ((tchar-lower (byte s i)) (token-lower s (fx+ i 1)))
       (t nil)))
 
+  ;; True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
+  (def- tchar ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (tchar-lower c)))
+
+  ;; True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+  (def- token-ok ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) (fx> i 0))
+      ((tchar (byte s i)) (token-ok s (fx+ i 1)))
+      (t nil)))
+
+  ;; True for an ASCII letter (A-Z or a-z).
+  (def- alpha-p ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / ".").
+  (def- scheme-tail ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((c (byte s i)))
+        (if (or (alpha-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46))
+          (scheme-tail s (fx+ i 1))
+          nil))))
+
+  ;; True when s is a valid RFC 3986 URI scheme.
+  (def- scheme-ok ((s str)) -> bool (and (fx> (len s) 0) (alpha-p (byte s 0)) (scheme-tail s 1)))
+
+  ;; True when s contains ASCII space or horizontal tab.
+  (def- has-ws ((s str)) -> bool
+    (or (fx>= (bytes-find-byte s 0 32) 0) (fx>= (bytes-find-byte s 0 9) 0)))
+
+  ;; True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+  (def- authority-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (not (has-ws s))
+         (fx< (bytes-find-byte s 0 64) 0) (fx< (bytes-find-byte s 0 47) 0)
+         (fx< (bytes-find-byte s 0 63) 0) (fx< (bytes-find-byte s 0 35) 0)))
+
+  ;; True when s[i..] contains only valid HTTP field value bytes (HTAB, SP..0x7e, or 0x80..0xff).
+  (def- val-bytes-ok ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((c (byte s i)))
+        (if (or (fx= c 9) (and (fx>= c 32) (not (fx= c 127)))) (val-bytes-ok s (fx+ i 1)) nil))))
+
+  ;; True when s is a well-formed HTTP/3 field value: no NUL/CR/LF/CTL bytes and no leading or
+  ;; trailing SP/HTAB (RFC 9110 Section 5.5, RFC 9114 Section 4.2).
+  (def- val-ok ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0) t
+        (let ((a (byte s 0))
+              (z (byte s (fx- n 1))))
+          (and (not (fx= a 32)) (not (fx= a 9)) (not (fx= z 32)) (not (fx= z 9)) (val-bytes-ok s 0))))))
+
   ;; True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
   (def- name-ok ((n str)) -> bool
     (if (pseudo-p n) (and (fx> (len n) 1) (token-lower (sub n 1 (len n)) 0)) (token-lower n 0)))
 
-  ;; True when s contains NUL, CR or LF, which make a field malformed (RFC 9114 Section 4.2).
-  (def- has-ctl ((s str)) -> bool
-    (or (fx>= (bytes-find-byte s 0 0) 0) (fx>= (bytes-find-byte s 0 10) 0) (fx>= (bytes-find-byte s 0 13) 0)))
-
-  ;; True when field names are lowercase RFC 9110 tokens, no value contains NUL/CR/LF and every
+  ;; True when field names are lowercase RFC 9110 tokens, values satisfy val-ok and every
   ;; pseudo-header precedes the regular fields.
   (def- fields-valid ((fs (list (pair str str))) (seen-regular bool)) -> bool
     (if (null fs) t
       (let* ((n (car (car fs)))
              (pseudo (pseudo-p n)))
         (cond
-          ((or (not (name-ok n)) (has-ctl (cdr (car fs)))) nil)
+          ((or (not (name-ok n)) (not (val-ok (cdr (car fs))))) nil)
           ((and pseudo seen-regular) nil)
           (t (fields-valid (cdr fs) (or seen-regular (not pseudo))))))))
 
@@ -401,16 +459,37 @@
   (def- count-field ((fs (list (pair str str))) (name str) (acc i64)) -> i64
     (if (null fs) acc (count-field (cdr fs) name (if (equal (car (car fs)) name) (fx+ acc 1) acc))))
 
-  ;; True for a well-formed request header section: valid names, only request pseudo-headers, each at
-  ;; most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+  ;; True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
+  (def- host-authority-ok ((fs (list (pair str str)))) -> bool
+    (let ((ac (count-field fs ":authority" 0))
+          (hc (count-field fs "host" 0))
+          (au (h3-header-get fs ":authority"))
+          (ho (h3-header-get fs "host")))
+      (and (fx<= hc 1)
+           (or (fx= ac 0) (authority-ok au))
+           (or (fx= hc 0) (and (authority-ok ho)
+                               (or (fx= ac 0) (equal (lower-loop au 0 nil) (lower-loop ho 0 nil))))))))
+
+  ;; True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
+  (def- path-ok ((m str) (sc str) (p str)) -> bool
+    (let ((sl (lower-loop sc 0 nil)))
+      (and (fx> (len p) 0) (not (has-ws p))
+           (or (not (or (equal sl "http") (equal sl "https")))
+               (fx= (byte p 0) 47)
+               (and (equal m "OPTIONS") (equal p "*"))))))
+
+  ;; True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+  ;; most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
   (def- request-fields-ok ((fs (list (pair str str)))) -> bool
-    (let ((m (h3-header-get fs ":method")))
+    (let ((m (h3-header-get fs ":method"))
+          (sc (h3-header-get fs ":scheme"))
+          (p (h3-header-get fs ":path")))
       (and (fields-valid fs nil) (fields-allowed fs (list ":method" ":scheme" ":authority" ":path") nil)
-           (not (equal m ""))
+           (token-ok m 0) (host-authority-ok fs)
            (if (equal m "CONNECT")
              (and (fx= (count-field fs ":scheme" 0) 0) (fx= (count-field fs ":path" 0) 0)
-                  (not (equal (h3-header-get fs ":authority") "")))
-             (and (not (equal (h3-header-get fs ":scheme") "")) (not (equal (h3-header-get fs ":path") "")))))))
+                  (fx= (count-field fs ":authority" 0) 1))
+             (and (scheme-ok sc) (path-ok m sc p))))))
 
   ;; True for a well-formed response header section: valid names and exactly one :status pseudo-header.
   (def- response-fields-ok ((fs (list (pair str str)))) -> bool
@@ -507,8 +586,9 @@
                    (t (cons fields (cdr fs1))))))))
           (_ nil)))))
 
-  ;; Parse a complete response stream (interim 1xx blocks skipped; head suppresses the content-length
-  ;; body comparison) into an H3Response, or nil when malformed.
+  ;; Parse a complete response stream (interim 1xx blocks skipped; head and 304 suppress the content-length
+  ;; body comparison while requiring an empty body, and 204 forbids both content-length and body) into an
+  ;; H3Response, or nil when malformed.
   (def h3-parse-response ((wire str) (head bool)) -> (? H3Response)
     (let ((fs (h3-decode-frames wire)))
       (if (null fs) nil
@@ -517,8 +597,16 @@
             (let* ((fields (car fr))
                    (body (data-body (cdr fr) nil nil))
                    (status (parse-status (h3-header-get fields ":status"))))
-              (if (or (null body) (fx< status 0) (not (length-ok fields (len body) (not head)))) nil
-                (make-h3response status (regular-fields fields nil) body))))))))
+              (cond
+                ((or (null body) (fx< status 0)) nil)
+                ((fx= status 204)
+                 (if (or (fx> (len body) 0) (fx> (count-field fields "content-length" 0) 0)) nil
+                   (make-h3response status (regular-fields fields nil) body)))
+                ((or head (fx= status 304))
+                 (if (or (fx> (len body) 0) (not (length-ok fields 0 nil))) nil
+                   (make-h3response status (regular-fields fields nil) body)))
+                ((not (length-ok fields (len body) t)) nil)
+                (t (make-h3response status (regular-fields fields nil) body)))))))))
 
   ;; Drop pseudo-headers, content-length and connection-specific fields from application headers so
   ;; the library-generated message stays well formed.
@@ -528,13 +616,16 @@
         (user-headers (cdr hs)
           (if (or (pseudo-p n) (equal n "content-length") (equal n "te") (conn-specific n (cdr (car hs)))) acc (cons (car hs) acc))))))
 
-  ;; Wire form of a response: HEADERS (with :status and content-length) and DATA frames.
+  ;; Wire form of a response: HEADERS (with :status, and content-length unless 1xx/204) and DATA frames.
   (def- response-wire ((r H3Response) (head bool)) -> str
-    (let* ((body (h3response-body r))
-           (fields (append (list (cons ":status" (str (h3response-status r))))
+    (let* ((status (h3response-status r))
+           (body (h3response-body r))
+           (no-cl (or (fx< status 200) (fx= status 204)))
+           (no-body (or head no-cl (fx= status 304)))
+           (fields (append (list (cons ":status" (str status)))
                            (user-headers (lower-headers (h3response-headers r) nil) nil)
-                           (list (cons "content-length" (str (len body)))))))
-      (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (if head nil (data-frames body 0 nil))))))
+                           (if no-cl nil (list (cons "content-length" (str (len body))))))))
+      (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (if no-body nil (data-frames body 0 nil))))))
 
   ;; ==========================================================================
   ;; 6. Stream helpers
@@ -578,36 +669,48 @@
       (if (null l1) -1 (car l1))))
 
   ;; Apply the control stream rules (RFC 9114 Section 6.2.1, 7.2) to the first frame in buf: SETTINGS
-  ;; must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame payload
-  ;; over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded, however the bytes were delivered.
-  (def- control-next ((buf str) (got bool)) -> H3CtlStep
+  ;; must come first and only once, DATA/HEADERS are unexpected, clients reject MAX_PUSH_ID and
+  ;; non-client-bidi GOAWAY ids, and declared frame payloads over 64 KiB are H3_EXCESSIVE_LOAD.
+  (def- control-next ((buf str) (got bool) (client bool)) -> H3CtlStep
     (let ((st (frame-status buf 0)))
       (cond
         ((fx< st 0) (make-h3ctlstep 262 0 -1 nil))
-        ((or (fx> (len buf) (ctl-buf-max)) (fx> (declared-len buf) (ctl-buf-max))) (make-h3ctlstep 263 0 -1 nil))
-        ((fx= st 0) (make-h3ctlstep 0 0 -1 nil))
+        ((fx> (declared-len buf) (ctl-buf-max)) (make-h3ctlstep 263 0 -1 nil))
+        ((fx= st 0)
+         (if (fx> (len buf) (fx+ (ctl-buf-max) 16)) (make-h3ctlstep 263 0 -1 nil) (make-h3ctlstep 0 0 -1 nil)))
         (t
          (let ((r (frame-at buf 0)))
            (if (null r) (make-h3ctlstep (bad-ctl-code buf got) 0 -1 nil)
              (let ((nx (cdr r)))
                (match (car r)
                  ((H3Settings _) (if got (make-h3ctlstep 261 0 -1 nil) (make-h3ctlstep 1 nx -1 t)))
-                 ((H3Goaway id) (if got (make-h3ctlstep 1 nx id nil) (make-h3ctlstep 266 0 -1 nil)))
+                 ((H3Goaway id)
+                  (cond
+                    ((not got) (make-h3ctlstep 266 0 -1 nil))
+                    ((and client (not (fx= (fxand id 3) 0))) (make-h3ctlstep 264 0 -1 nil))
+                    (t (make-h3ctlstep 1 nx id nil))))
                  ((H3Unknown _ _) (if got (make-h3ctlstep 1 nx -1 nil) (make-h3ctlstep 266 0 -1 nil)))
-                 ((H3MaxPushId _) (if got (make-h3ctlstep 1 nx -1 nil) (make-h3ctlstep 266 0 -1 nil)))
+                 ((H3MaxPushId _)
+                  (cond
+                    ((not got) (make-h3ctlstep 266 0 -1 nil))
+                    (client (make-h3ctlstep 261 0 -1 nil))
+                    (t (make-h3ctlstep 1 nx -1 nil))))
                  ((H3CancelPush _) (if got (make-h3ctlstep 1 nx -1 nil) (make-h3ctlstep 266 0 -1 nil)))
                  (_ (make-h3ctlstep (if got 261 266) 0 -1 nil))))))))))
 
-  ;; Fold control-next over a whole buffer, returning the first H3 error code or 0.
-  (def- ctl-check ((buf str) (got bool)) -> i64
-    (let ((s (control-next buf got)))
+  ;; Fold control-next over a whole buffer, rejecting increasing GOAWAY ids and returning the first H3 error or 0.
+  (def- ctl-check ((buf str) (got bool) (last-ga i64)) -> i64
+    (let ((s (control-next buf got nil)))
       (if (fx= (h3ctlstep-code s) 1)
-        (ctl-check (sub buf (h3ctlstep-next s) (len buf)) (or got (h3ctlstep-settings s)))
+        (let ((ga (h3ctlstep-goaway s)))
+          (if (and (fx>= ga 0) (fx>= last-ga 0) (fx> ga last-ga)) 264
+            (ctl-check (sub buf (h3ctlstep-next s) (len buf)) (or got (h3ctlstep-settings s))
+              (if (fx>= ga 0) ga last-ga))))
         (h3ctlstep-code s))))
 
   ;; Test hook: run the control stream rules over bytes received after the stream type; returns the
   ;; H3 error code the connection would close with, or 0 when the bytes are acceptable so far.
-  (def h3-control-check ((buf str)) -> i64 (ctl-check buf nil))
+  (def h3-control-check ((buf str)) -> i64 (ctl-check buf nil -1))
 
   ;; H3 error for a new peer unidirectional stream of type ty given the critical types already seen:
   ;; push streams and duplicate control/QPACK streams are H3_STREAM_CREATION_ERROR (259), else 0.
@@ -626,23 +729,28 @@
   (def- critical-closed ((c q/QuicConn)) -> sym (!io !actors)
     (if (conn-open c) (progn (q/quic-close c 260 "critical stream closed") 'error) 'closed))
 
-  ;; Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; violations close
-  ;; the connection with the H3 error from control-next, and the stream ending closes it with 260.
-  (def- control-loop ((c q/QuicConn) (sid i64) (buf str) (got-settings bool) (owner (pid H3Ctl))) -> sym (!io !actors)
-    (let* ((s (control-next buf got-settings))
+  ;; Read and act on a peer control stream: SETTINGS first, monotonic GOAWAY reported to owner; violations
+  ;; close the connection with the H3 error from control-next, and the stream ending closes it with 260.
+  (def- control-loop ((c q/QuicConn) (sid i64) (buf str) (got-settings bool) (last-ga i64) (owner (pid H3Ctl)))
+    -> sym (!io !actors)
+    (let* ((s (control-next buf got-settings (q/quicconn-client c)))
            (code (h3ctlstep-code s)))
       (cond
         ((fx>= code 256) (progn (q/quic-close c code "control stream error") 'error))
         ((fx= code 1)
-         (progn
-           (if (fx>= (h3ctlstep-goaway s) 0) (send owner (H3GoawaySeen (h3ctlstep-goaway s))) nil)
-           (control-loop c sid (sub buf (h3ctlstep-next s) (len buf)) (or got-settings (h3ctlstep-settings s)) owner)))
+         (let ((ga (h3ctlstep-goaway s)))
+           (if (and (fx>= ga 0) (fx>= last-ga 0) (fx> ga last-ga))
+             (progn (q/quic-close c 264 "GOAWAY id increased") 'error)
+             (progn
+               (if (fx>= ga 0) (send owner (H3GoawaySeen ga)) nil)
+               (control-loop c sid (sub buf (h3ctlstep-next s) (len buf)) (or got-settings (h3ctlstep-settings s))
+                 (if (fx>= ga 0) ga last-ga) owner)))))
         (t
          (let ((r (q/quic-stream-recv c sid 30000)))
            (cond
              ((null r) (critical-closed c))
              ((cdr r) (critical-closed c))
-             (t (control-loop c sid (cat buf (car r)) got-settings owner))))))))
+             (t (control-loop c sid (cat buf (car r)) got-settings last-ga owner))))))))
 
   ;; Discard the rest of an unknown unidirectional stream.
   (def- drain-loop ((c q/QuicConn) (sid i64)) -> sym (!io !actors)
@@ -680,7 +788,7 @@
            (cond
              ((fx< code 0) 'closed)
              ((fx> code 0) (progn (q/quic-close c code "unidirectional stream not allowed") 'error))
-             ((fx= (car ty) 0) (control-loop c sid rest nil owner))
+             ((fx= (car ty) 0) (control-loop c sid rest nil -1 owner))
              (t (critical-drain c sid))))))))
 
   ;; ==========================================================================
@@ -834,19 +942,23 @@
     (recv-match
       ((list 'down p _) :when (equal p (q/quicconn-pid c)) (client-ctl-closed goaway))
       ((q/QRInt tg sid) :when (fx= tg tag)
-       (if (and (fx< sid 0) (not (conn-open c))) (client-ctl-closed goaway)
-         (let ((ntag (sys-time-ns))
-               (me (self)))
-           (if (fx>= sid 0) (spawn (lambda () (uni-stream c sid me "")) nil) nil)
-           (q/quic-accept-stream-async c ntag 1000)
-           (client-ctl c ntag goaway claimed))))
+       (cond
+         ((and (fx< sid 0) (not (conn-open c))) (client-ctl-closed goaway))
+         ((and (fx>= sid 0) (fx= (fxand sid 2) 0))
+          (progn (q/quic-close c 259 "server initiated bidirectional stream") (client-ctl-closed goaway)))
+         (t
+          (let ((ntag (sys-time-ns))
+                (me (self)))
+            (if (fx>= sid 0) (spawn (lambda () (uni-stream c sid me "")) nil) nil)
+            (q/quic-accept-stream-async c ntag 1000)
+            (client-ctl c ntag goaway claimed)))))
       ((H3Claim reply rtag ty)
        (let ((code (h3-uni-check claimed ty)))
          (send reply (H3Ok rtag code))
          (client-ctl c tag goaway (if (fx= code 0) (cons ty claimed) claimed))))
       ((H3GoawaySeen id)
-       (if (and (fx>= goaway 0) (fx> id goaway))
-         (progn (q/quic-close c 264 "GOAWAY id increased") (client-ctl c tag goaway claimed))
+       (if (or (not (fx= (fxand id 3) 0)) (and (fx>= goaway 0) (fx> id goaway)))
+         (progn (q/quic-close c 264 "invalid GOAWAY id") (client-ctl-closed goaway))
          (client-ctl c tag id claimed)))
       ((H3Query reply rtag)
        (send reply (H3Ok rtag goaway))
