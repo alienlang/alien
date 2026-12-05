@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
@@ -38,23 +46,23 @@ pub fn xa_air_rt_w1n_ryu_bsp_list() -> Val {
         1925929944387235853,
         7910200175544436838,
         1244603055572228341,
-        bigint("16941905809032713930"),
+        16941905809032713930i128,
         1608611746708759036,
-        bigint("13024893955298202172"),
+        13024893955298202172i128,
         2079081953128979843,
         6607496772837067824,
         1343575221513417750,
-        bigint("17332926989895652603"),
+        17332926989895652603i128,
         1736530273035216783,
-        bigint("13037379183483547984"),
+        13037379183483547984i128,
         2244412773384604712,
         1605989338741628675,
         1450417759929778918,
-        bigint("9630225068416591280"),
+        9630225068416591280i128,
         1874621017369538693,
         665883850346957067,
         1211445438634777304,
-        bigint("14931890668723713708"),
+        14931890668723713708i128,
         1565756531257009982
     ]
 }
@@ -72,25 +80,25 @@ pub fn xa_air_rt_w1n_ryu_binv_list() -> Val {
         2135987035920910082,
         7005857020398200553,
         1652639921975621497,
-        bigint("17965325103354776697"),
+        17965325103354776697i128,
         1278668206209430417,
         8928596168509315048,
         1978643211784836272,
-        bigint("10075671573058298858"),
+        10075671573058298858i128,
         1530901034580419511,
         597001226353042382,
         1184477304306571148,
         1527430471115325346,
         1832889850782397517,
-        bigint("12533209867169019542"),
+        12533209867169019542i128,
         1418129833677084982,
         5577825024675947042,
         2194449627517475473,
-        bigint("11006974540203867551"),
+        11006974540203867551i128,
         1697873161311732311,
-        bigint("10313493231639821582"),
+        10313493231639821582i128,
         1313665730009899186,
-        bigint("12701016819766672773"),
+        12701016819766672773i128,
         2032799256770390445
     ]
 }
@@ -144,12 +152,12 @@ pub fn xa_air_rt_w1n_ryu_hot(q: Val, p: Val, e: Val, inv: Val, acc: Val) -> Val 
     if (q >= 64) {
         reverse(acc)
     } else {
-        let v = if al_truthy(inv) {
-            (al_div((e * bigint("42535295865117307932921825928971026432")), p) + 1)
+        let v = if al_truthy(&(inv)) {
+            (al_div((e * 42535295865117307932921825928971026432i128), p) + 1)
         } else {
-            al_div((p * bigint("21267647932558653966460912964485513216")), e)
+            al_div((p * 21267647932558653966460912964485513216i128), e)
         };
-        let u = bigint("18446744073709551616");
+        let u = 18446744073709551616i128;
         let next = (p * 5);
         let e4 = (e * 4);
         xa_air_rt_w1n_ryu_hot((q + 1), next, (if (next >= (e4 * 2)) { (e4 * 2) } else { e4 }), inv, cons(al_div(v, u), cons(al_mod(v, u), acc)))
@@ -162,7 +170,7 @@ pub fn xa_air_rt_w1n_p5div_list(p: Val, inv: Val, p5: Val, acc: Val) -> Val {
     if (p > 23) {
         reverse(acc)
     } else {
-        xa_air_rt_w1n_p5div_list((p + 1), al_mod((inv * bigint("14757395258967641293")), bigint("18446744073709551616")), (p5 * 5), cons(al_div(bigint("18446744073709551615"), p5), cons(inv, acc)))
+        xa_air_rt_w1n_p5div_list((p + 1), al_mod((inv * 14757395258967641293i128), 18446744073709551616i128), (p5 * 5), cons(al_div(18446744073709551615i128, p5), cons(inv, acc)))
     }
 }
 
@@ -218,7 +226,7 @@ pub fn xa_air_rt_w1n_pow10_u64_list() -> Val {
         10000000000000000,
         100000000000000000,
         1000000000000000000,
-        bigint("10000000000000000000")
+        10000000000000000000i128
     ]
 }
 
@@ -229,10 +237,10 @@ pub fn xa_air_rt_w1n_i100_strs_rev(n: Val, acc: Val) -> Val {
         acc
     } else {
         let two = (n >= 10);
-        let q = (if al_truthy(two) { al_div(n, 10) } else { 0 });
-        let b0 = ((if al_truthy(two) { q } else { n }) + 48);
-        let b1 = (if al_truthy(two) { ((n - (q * 10)) + 48) } else { 0 });
-        let slen = (if al_truthy(two) { 2 } else { 1 });
+        let q = (if al_truthy(&(two)) { al_div(n, 10) } else { 0 });
+        let b0 = ((if al_truthy(&(two)) { q } else { n }) + 48);
+        let b1 = (if al_truthy(&(two)) { ((n - (q * 10)) + 48) } else { 0 });
+        let slen = (if al_truthy(&(two)) { 2 } else { 1 });
         let __th_1 = acc;
         let __th_2 = cons(0, __th_1);
         let __th_3 = cons(0, __th_2);
@@ -640,7 +648,7 @@ pub fn xa_air_rt_w1n_ryu_format_routine(hdr: Val, hot: Val) -> Val {
                 sym("let*"),
                 cons(
                     append(
-                        if al_truthy(hot) {
+                        if al_truthy(&(hot)) {
                             vec![
                                 vec![sym("ieee_exp"), sym("i64"), vec![sym("shr"), sym("abs_bits"), 52]],
                                 vec![sym("ieee_mant"), sym("i64"), vec![sym("and"), sym("abs_bits"), 4503599627370495]],
@@ -696,7 +704,7 @@ pub fn xa_air_rt_w1n_ryu_format_routine(hdr: Val, hot: Val) -> Val {
                         ]
                     ),
                     append(
-                        if al_truthy(hot) {
+                        if al_truthy(&(hot)) {
                             vec![
                                 vec![
                                     sym("if"),
@@ -849,7 +857,7 @@ pub fn xa_air_rt_w1n_ryu_format_routine(hdr: Val, hot: Val) -> Val {
                                     ]
                                 ]
                             ],
-                            if al_truthy(hot) {
+                            if al_truthy(&(hot)) {
                                 vec![
                                     vec![
                                         sym("if"),
@@ -1185,7 +1193,7 @@ pub fn xa_air_rt_w1n_ryu_emit_routine(hdr: Val) -> Val {
 /// Emit one binary f64 operation. The common fixnum/boxed-f64 pair needs no calls
 /// to the coercer; cold cases still perform the original left-to-right coercions.
 pub fn xa_air_rt_w1n_f64_binop(name: Val, slow_name: Val, op: Val, pred: Val) -> Val {
-    let apply_op = if al_truthy(pred) {
+    let apply_op = if al_truthy(&(pred)) {
         vec![sym("ret"), vec![sym("if"), vec![op, sym("fa"), sym("fb")], vec![sym("true")], vec![None]]]
     } else {
         vec![sym("tailcall"), "rt_f64_box", vec![op, sym("fa"), sym("fb")]]

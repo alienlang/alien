@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 pub mod macros {
     // export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
@@ -49,11 +57,11 @@ pub mod macros {
                 None
             } else if (low == "unquote-splicing") {
                 None
-            } else if al_truthy(string_eq_at(low, 0, "__xa_")) {
+            } else if al_truthy(&(string_eq_at(low, 0, "__xa_"))) {
                 None
-            } else if al_truthy(string_eq_at(low, 0, "__xam_")) {
+            } else if al_truthy(&(string_eq_at(low, 0, "__xam_"))) {
                 None
-            } else if al_truthy(string_eq_at(low, 0, "xa-std-")) {
+            } else if al_truthy(&(string_eq_at(low, 0, "xa-std-"))) {
                 None
             } else {
                 true
@@ -64,7 +72,7 @@ pub mod macros {
     /// Restricts valid-sym-p to unqualified local variable names by forbidding module-qualified '/'.
     // local
     fn valid_binder_p(s: Val) -> Val {
-        (if al_truthy(valid_sym_p(s)) { (string_find(s.to_string(), "/", 0) < 0) } else { None })
+        (if al_truthy(&(valid_sym_p(s))) { (string_find(s.to_string(), "/", 0) < 0) } else { None })
     }
 
     /// Lowers a macro body list into nil, a bare single form, or (progn ...) to keep expansions minimal.
@@ -85,7 +93,7 @@ pub mod macros {
         if (pairp(bnd) &&
             pairp(tail(bnd)) &&
             tail(tail(bnd)).is_none() &&
-            al_truthy(valid_binder_p(head(bnd)))) {
+            al_truthy(&(valid_binder_p(head(bnd))))) {
             true
         } else {
             panic!("{}", concat(who, ": expected binding (var expr) with a valid variable symbol"));
@@ -102,14 +110,14 @@ pub mod macros {
     // local
     fn thread_step(acc: Val, step: Val, who: Val) -> Val {
         if symbolp(step) {
-            if al_truthy(valid_step_head_sym_p(step)) {
+            if al_truthy(&(valid_step_head_sym_p(step))) {
                 vec![step, acc]
             } else {
                 panic!("{}", concat(who, concat(": invalid step ", format_sexp(step))));
             }
-        } else if (pairp(step) && al_truthy(proper_list_p(step))) {
+        } else if (pairp(step) && al_truthy(&(proper_list_p(step)))) {
             let hd = head(step);
-            if (pairp(hd) || al_truthy(valid_step_head_sym_p(hd))) {
+            if (pairp(hd) || al_truthy(&(valid_step_head_sym_p(hd)))) {
                 cons(hd, cons(acc, tail(step)))
             } else {
                 panic!("{}", concat(who, concat(": invalid step head in ", format_sexp(step))));
@@ -312,9 +320,9 @@ pub mod macros {
                 (pairp(tail(arg1)) && (symbolp(nth(1, arg1)) && tail(tail(arg1)).is_none()))
             )
         );
-        let c1 = (if al_truthy(hc) { head(arg1) } else { string_to_symbol(def_c1) });
-        let c2 = (if al_truthy(hc) { nth(1, arg1) } else { string_to_symbol(def_c2) });
-        let bnds = if al_truthy(hc) {
+        let c1 = (if al_truthy(&(hc)) { head(arg1) } else { string_to_symbol(def_c1) });
+        let c2 = (if al_truthy(&(hc)) { nth(1, arg1) } else { string_to_symbol(def_c2) });
+        let bnds = if al_truthy(&(hc)) {
             if pairp(rest) {
                 head(rest)
             } else {
@@ -323,10 +331,10 @@ pub mod macros {
         } else {
             arg1
         };
-        let body = (if al_truthy(hc) { tail(rest) } else { rest });
-        if (al_truthy(hc) && (!(al_truthy(valid_fn_sym_p(c1)) && al_truthy(valid_fn_sym_p(c2))))) {
+        let body = (if al_truthy(&(hc)) { tail(rest) } else { rest });
+        if (al_truthy(&(hc)) && (!(al_truthy(&(valid_fn_sym_p(c1))) && al_truthy(&(valid_fn_sym_p(c2)))))) {
             panic!("{}", concat(who, ": invalid constructor pair ", format_sexp(arg1)));
-        } else if (al_truthy(hc) && (string_downcase(c1.to_string()) == string_downcase(c2.to_string()))) {
+        } else if (al_truthy(&(hc)) && (string_downcase(c1.to_string()) == string_downcase(c2.to_string()))) {
             panic!("{}", concat(who, ": constructor pair must be distinct ", format_sexp(arg1)));
         } else if proper_list_p(bnds).is_none() {
             panic!("{}", concat(who, ": bindings must be a proper list"));
@@ -413,7 +421,7 @@ pub mod macros {
     /// Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
     // local
     fn valid_type_ident_p(s: Val) -> Val {
-        if al_truthy(valid_binder_p(s)) {
+        if al_truthy(&(valid_binder_p(s))) {
             {
                 let low = string_downcase(s.to_string());
                 (
@@ -437,12 +445,12 @@ pub mod macros {
             true
         } else {
             let tp = head(ps);
-            let low = if al_truthy(valid_type_ident_p(tp)) {
+            let low = if al_truthy(&(valid_type_ident_p(tp))) {
                 string_downcase(tp.to_string())
             } else {
                 panic!("{}", concat("newtype: invalid type parameter ", format_sexp(tp)))
             };
-            if al_truthy(member(low, seen)) {
+            if al_truthy(&(member(low, seen))) {
                 panic!("{}", concat("newtype: duplicate type parameter ", format_sexp(tp)));
             } else {
                 check_newtype_tparams(tail(ps), cons(low, seen))
@@ -454,12 +462,12 @@ pub mod macros {
     // local
     fn check_newtype_hdr(hdr: Val) -> Val {
         if symbolp(hdr) {
-            if al_truthy(valid_type_ident_p(hdr)) {
+            if al_truthy(&(valid_type_ident_p(hdr))) {
                 true
             } else {
                 panic!("{}", concat("newtype: invalid type name ", format_sexp(hdr)));
             }
-        } else if (pairp(hdr) && al_truthy(proper_list_p(hdr)) && al_truthy(valid_type_ident_p(head(hdr)))) {
+        } else if (pairp(hdr) && al_truthy(&(proper_list_p(hdr))) && al_truthy(&(valid_type_ident_p(head(hdr))))) {
             if pairp(tail(hdr)) {
                 check_newtype_tparams(tail(hdr), vec![string_downcase(head(hdr).to_string())])
             } else {
@@ -711,10 +719,10 @@ pub mod macros {
     // macro
     pub fn newtype(hdr: Val, base_type: Val, rest: Val) -> Val {
         let _h = check_newtype_hdr(hdr);
-        let _t = if (al_truthy(valid_type_sym_p(base_type)) ||
+        let _t = if (al_truthy(&(valid_type_sym_p(base_type))) ||
                 (pairp(base_type) &&
-                    al_truthy(proper_list_p(base_type)) &&
-                    al_truthy(valid_type_sym_p(head(base_type))) &&
+                    al_truthy(&(proper_list_p(base_type))) &&
+                    al_truthy(&(valid_type_sym_p(head(base_type)))) &&
                     pairp(tail(base_type)))) {
             true
         } else {
@@ -722,7 +730,7 @@ pub mod macros {
         };
         let field = (if rest.is_none() { sym("val") } else { (if (pairp(rest) && tail(rest).is_none()) { {
             let f = head(rest);
-            if (al_truthy(valid_binder_p(f)) &&
+            if (al_truthy(&(valid_binder_p(f))) &&
                 (!(f.to_string() == "_")) &&
                 (!(string_downcase(f.to_string()) == "p"))) {
                 f
@@ -737,7 +745,8 @@ pub mod macros {
     /// direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
     // macro
     pub fn do_with(bind_fn: Val, bindings: Val, body: Val) -> Val {
-        if (!(al_truthy(valid_fn_sym_p(bind_fn)) || (pairp(bind_fn) && al_truthy(proper_list_p(bind_fn))))) {
+        if (!(al_truthy(&(valid_fn_sym_p(bind_fn))) ||
+            (pairp(bind_fn) && al_truthy(&(proper_list_p(bind_fn)))))) {
             panic!("{}", concat("do-with: invalid bind function ", format_sexp(bind_fn)));
         } else if proper_list_p(bindings).is_none() {
             panic!("{}", "do-with: bindings must be a proper list");

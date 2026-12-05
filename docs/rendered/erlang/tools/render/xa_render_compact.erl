@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_compact_rename_builtin/1, xar_compact_bind_sym/2, xar_compact_bind_lhs/2, xar_compact_bind_params/2, xar_compact_params_list_ctx/5, xar_compact_bind_var_list/2, xar_compact_pat_bind_list/2, xar_compact_pat_bind/2, xar_compact_expr_list_ctx/5, xar_compact_let_bnds_ctx/6, xar_compact_letstar_bnds_ctx/5, xar_compact_cond_clauses_ctx/5, xar_compact_case_clauses_ctx/5, xar_compact_match_clauses_ctx/5, xar_compact_recv_clauses_ctx/5, xar_compact_ret_rest_tp_ev/6, xar_compact_ret_rest_tp/5, xar_compact_ret_rest_ctx/4, xar_compact_qq_ctx/5, xar_compact_expr_ctx/4, xar_compact_top_form_ctx_b/4, xar_compact_top_form_ctx/3, xar_compact_forms_ctx_loop/5, xar_compact_forms_ctx/4, xar_fmt_collect_list/2, xar_fmt_push_rev_elems/2, xar_fmt_compact_flat_loop/2, xar_fmt_compact_flat/1, xar_fmt_compact_has_empty_bindlist_p/1, xar_fmt_compact_params/1, xar_fmt_compact_items/4, xar_fmt_compact_binding/2, xar_fmt_compact_bindings/4, xar_fmt_compact_clause/2, xar_fmt_compact_clauses/4, xar_fmt_compact_defun/3, xar_fmt_compact_let/3, xar_fmt_compact_bind/3, xar_fmt_compact_if/2, xar_fmt_compact_node/2, xar_fmt_compact_top_loop/4, xar_render_compact/3, xar_cs_rename_builtin/1, xar_cs_add_struct_fields/3, xar_cs_add_data_fields/3, xar_cs_add_data_variants/2, xar_cs_add_sym_list/2, xar_cs_add_trait_methods/2, xar_cs_add_impl_members/2, xar_cs_collect_topfns_loop/2, xar_cs_collect_topfns/1, xar_cs_skip_str_esc/3, xar_cs_skip_str/3, xar_cs_bar_name_loop/4, xar_cs_bar_tok_p/3, xar_cs_decode_sym/3, xar_cs_bindable_sym/3, xar_cs_apply_pending_loop/3, xar_cs_apply_pending/3, xar_cs_bump/1, xar_cs_close_frame/1, xar_cs_push_open/2, xar_cs_emit/5, xar_cs_handle_atom/9, xar_cs_loop_ann/10, xar_compact_src_rewrite_opts/3, xar_compact_src_rewrite/2, xar_render_compact_src/3, xar_mnorm_variants/2, xar_mnorm_variant_names/2, xar_mnorm_alt_vars/3, xar_mnorm_alt_vars_list/3, xar_mnorm_check_pat/2, xar_mnorm_check_pats/2, xar_mnorm_check_alts/3, xar_mnorm_ctor/2, xar_mnorm_disjoint_p/3, xar_mnorm_seq_kind_p/2, xar_mnorm_disjoint_list_p/3, xar_mnorm_alts_disjoint_p/2, xar_mnorm_disjoint_all_p/3, xar_mnorm_bad_or_p/4, xar_mnorm_bad_or_list_p/4, xar_mnorm_clauses/4, xar_mnorm_match_form/3, xar_mnorm_forms/2, xar_py_ident_span_p/3, xar_py_has_param_ann_loop/3, xar_py_needs_future_ann_p/2, xar_render_program_with_cases/5, xar_render_program_dispatch/5, xar_render_program_src/4, xar_render_program/3]).
+-export([xar_compact_rename_builtin/1, xar_compact_bind_sym/2, xar_compact_bind_lhs/2, xar_compact_bind_params/2, xar_compact_params_list_ctx/5, xar_compact_bind_var_list/2, xar_compact_pat_bind_list/2, xar_compact_pat_bind/2, xar_compact_expr_list_ctx/5, xar_compact_let_bnds_ctx/6, xar_compact_letstar_bnds_ctx/5, xar_compact_cond_clauses_ctx/5, xar_compact_case_clauses_ctx/5, xar_compact_match_clauses_ctx/5, xar_compact_recv_clauses_ctx/5, xar_compact_ret_rest_tp_ev/6, xar_compact_ret_rest_tp/5, xar_compact_ret_rest_ctx/4, xar_compact_qq_ctx/5, xar_compact_expr_ctx/4, xar_compact_top_form_ctx_b/4, xar_compact_top_form_ctx/3, xar_compact_forms_ctx_loop/5, xar_compact_forms_ctx/4, xar_fmt_collect_list/2, xar_fmt_push_rev_elems/2, xar_fmt_compact_flat_loop/2, xar_fmt_compact_flat/1, xar_fmt_compact_has_empty_bindlist_p/1, xar_fmt_compact_params/1, xar_fmt_compact_items/4, xar_fmt_compact_binding/2, xar_fmt_compact_bindings/4, xar_fmt_compact_clause/2, xar_fmt_compact_clauses/4, xar_fmt_compact_defun/3, xar_fmt_compact_let/3, xar_fmt_compact_bind/3, xar_fmt_compact_if/2, xar_fmt_compact_trait_impl/2, xar_fmt_compact_node/2, xar_fmt_compact_top_loop/4, xar_render_compact/3, xar_cs_rename_builtin/1, xar_cs_add_struct_fields/3, xar_cs_add_data_fields/3, xar_cs_add_data_variants/2, xar_cs_add_sym_list/2, xar_cs_add_trait_methods/2, xar_cs_add_impl_members/2, xar_cs_collect_topfns_loop/2, xar_cs_collect_topfns/1, xar_cs_skip_str_esc/3, xar_cs_skip_str/3, xar_cs_bar_name_loop/4, xar_cs_bar_tok_p/3, xar_cs_decode_sym/3, xar_cs_bindable_sym/3, xar_cs_apply_pending_loop/3, xar_cs_apply_pending/3, xar_cs_bump/1, xar_cs_close_frame/1, xar_cs_push_open/2, xar_cs_emit/5, xar_cs_handle_atom/9, xar_cs_loop_ann/10, xar_compact_src_rewrite_opts/3, xar_compact_src_rewrite/2, xar_render_compact_src/3, xar_mnorm_variants/2, xar_mnorm_variant_names/2, xar_mnorm_alt_vars/3, xar_mnorm_alt_vars_list/3, xar_mnorm_check_pat/2, xar_mnorm_check_pats/2, xar_mnorm_check_alts/3, xar_mnorm_ctor/2, xar_mnorm_disjoint_p/3, xar_mnorm_seq_kind_p/2, xar_mnorm_disjoint_list_p/3, xar_mnorm_alts_disjoint_p/2, xar_mnorm_disjoint_all_p/3, xar_mnorm_bad_or_p/4, xar_mnorm_bad_or_list_p/4, xar_mnorm_clauses/4, xar_mnorm_match_form/3, xar_mnorm_forms/2, xar_py_ident_span_p/3, xar_py_has_param_ann_loop/3, xar_py_needs_future_ann_p/2, xar_render_program_with_cases/5, xar_render_program_dispatch/5, xar_render_program_src/4, xar_render_program/3]).
 
 %% Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
 % @macro
@@ -477,34 +477,43 @@ xar_compact_top_form_ctx_b(F, TopBound, Stbl, ModCtx) ->
                 [Nhd | [Fname | al_cons(Params2, Rest2)]];
                 false -> case al_truthy(xar_trait_form_p(F)) of
                     true -> F;
-                    false -> case al_truthy(xar_impl_form_p(F)) of
-                        true -> [al_car(F) | al_cons(al_car(al_cdr(F)), xar_map_list(al_cdr(al_cdr(F)), fun(D) -> xar_compact_top_form_ctx_b(D, TopBound, Stbl, ModCtx) end))];
-                        false -> case ((Hn =:= "defmacro") andalso (Flen >= 4) andalso is_atom(al_car(al_cdr(F)))) of
-                            true -> Params_1 = al_car(al_cdr(al_cdr(F))),
-                            Body = al_cdr(al_cdr(al_cdr(F))),
-                            Bound_1 = xar_compact_bind_params(Params_1, TopBound),
-                            [al_car(F) | [al_car(al_cdr(F)) | al_cons(Params_1, xar_compact_expr_list_ctx(Body, Bound_1, Stbl, ModCtx, nil))]];
-                            false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
-                                (Flen >= 2) andalso
-                                (is_atom(al_car(al_cdr(F))) orelse
-                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                true -> al_cons(struct, al_cdr(F));
-                                false -> case ((Hn =:= "data") andalso
+                    false -> case (al_truthy(xar_impl_form_p(F)) andalso al_truthy(xar_impl_param_p(F))) of
+                        true -> [al_car(F) | [al_car(al_cdr(F)) | al_cons(al_car(al_cdr(al_cdr(F))), xar_map_list(
+    al_cdr(al_cdr(al_cdr(F))),
+    fun(D) -> xar_compact_top_form_ctx_b(D, TopBound, Stbl, ModCtx) end
+))]];
+                        false -> case al_truthy(xar_impl_form_p(F)) of
+                            true -> [al_car(F) | al_cons(al_car(al_cdr(F)), xar_map_list(
+    al_cdr(al_cdr(F)),
+    fun(D_1) -> xar_compact_top_form_ctx_b(D_1, TopBound, Stbl, ModCtx) end
+))];
+                            false -> case ((Hn =:= "defmacro") andalso (Flen >= 4) andalso is_atom(al_car(al_cdr(F)))) of
+                                true -> Params_1 = al_car(al_cdr(al_cdr(F))),
+                                Body = al_cdr(al_cdr(al_cdr(F))),
+                                Bound_1 = xar_compact_bind_params(Params_1, TopBound),
+                                [al_car(F) | [al_car(al_cdr(F)) | al_cons(Params_1, xar_compact_expr_list_ctx(Body, Bound_1, Stbl, ModCtx, nil))]];
+                                false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
                                     (Flen >= 2) andalso
                                     (is_atom(al_car(al_cdr(F))) orelse
                                         (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                    true -> F;
-                                    false -> case ((Hn =:= "type") andalso
-                                        (Flen >= 3) andalso
+                                    true -> al_cons(struct, al_cdr(F));
+                                    false -> case ((Hn =:= "data") andalso
+                                        (Flen >= 2) andalso
                                         (is_atom(al_car(al_cdr(F))) orelse
                                             (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                                         true -> F;
-                                        false -> case al_truthy(xar_str_eq2(Hn, "export", "import")) of
+                                        false -> case ((Hn =:= "type") andalso
+                                            (Flen >= 3) andalso
+                                            (is_atom(al_car(al_cdr(F))) orelse
+                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                                             true -> F;
-                                            false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                                true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                                [module | al_cons(al_car(al_cdr(F)), xar_compact_forms_ctx_loop(al_cdr(al_cdr(F)), TopBound, Stbl, xar_mod_ctx_empty(Mpfx), nil))];
-                                                false -> xar_compact_expr_ctx(F, TopBound, Stbl, ModCtx)
+                                            false -> case al_truthy(xar_str_eq2(Hn, "export", "import")) of
+                                                true -> F;
+                                                false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                    true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                                    [module | al_cons(al_car(al_cdr(F)), xar_compact_forms_ctx_loop(al_cdr(al_cdr(F)), TopBound, Stbl, xar_mod_ctx_empty(Mpfx), nil))];
+                                                    false -> xar_compact_expr_ctx(F, TopBound, Stbl, ModCtx)
+                                                end
                                             end
                                         end
                                     end
@@ -881,6 +890,44 @@ xar_fmt_compact_if(Node, Col) ->
     end,
     ("(if " ++ TstS ++ ThnS ++ ElsS ++ ")").
 
+%% Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
+%% header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
+% -spec xar_fmt_compact_trait_impl(any(), any()) -> string().
+xar_fmt_compact_trait_impl(Node, Col) ->
+    IsTrait = (al_str(al_car(Node)) =:= "trait"),
+    Nhead = case (al_truthy(IsTrait) andalso
+        al_pairp(al_cdr(al_cdr(Node))) andalso
+        is_atom(al_car(al_cdr(al_cdr(Node)))) andalso
+        (string:lowercase(al_str(al_car(al_cdr(al_cdr(Node))))) =:= ":super") andalso
+        al_pairp(al_cdr(al_cdr(al_cdr(Node))))) of
+        true -> 4;
+        false -> case ((not al_truthy(IsTrait)) andalso al_truthy(xar_impl_param_p(Node))) of
+            true -> 3;
+            false -> 2
+        end
+    end,
+    Bcol = al_wrap((Col + 2)),
+    Sep = ("\n" ++ xar_spaces_loop(Bcol, nil)),
+    ("(" ++ string_join(xar_map_list(xar_take_n(Node, Nhead, nil), fun(X) -> xar_fmt_compact_flat(X) end), " ") ++ xar_fmt_compact_items(xar_drop_n(Node, Nhead), Bcol, Sep, nil) ++ ")").
+
+%% List remaining after dropping the first `n` elements.
+% local
+% -spec xar_drop_n(any(), integer()) -> any().
+xar_drop_n(Xs, N) ->
+    case ((N =< 0) orelse (not (is_list(Xs) andalso Xs =/= []))) of
+        true -> Xs;
+        false -> xar_drop_n(al_cdr(Xs), al_wrap((N - 1)))
+    end.
+
+%% First `n` elements of a list, in order.
+% local
+% -spec xar_take_n(any(), integer(), any()) -> any().
+xar_take_n(Xs, N, Acc) ->
+    case ((N =< 0) orelse (not (is_list(Xs) andalso Xs =/= []))) of
+        true -> lists:reverse(Acc);
+        false -> xar_take_n(al_cdr(Xs), al_wrap((N - 1)), al_cons(al_car(Xs), Acc))
+    end.
+
 %% Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
 %% breaking special forms idiomatically.
 xar_fmt_compact_node(Node, Col) ->
@@ -913,79 +960,83 @@ xar_fmt_compact_node(Node, Col) ->
                                         true -> Bcol = al_wrap((Col + 2)),
                                         Sep = ("\n" ++ xar_spaces_loop(Bcol, nil)),
                                         ("(" ++ Hn ++ " " ++ xar_fmt_compact_flat(al_car(al_cdr(Node))) ++ xar_fmt_compact_items(al_cdr(al_cdr(Node)), Bcol, Sep, nil) ++ ")");
-                                        false -> case (al_truthy(xar_str_eq2(Hn, "fn", "function")) andalso
-                                            (((Len =:= 3) andalso al_null(al_car(al_cdr(Node)))) orelse
-                                                ((Len =:= 4) andalso
-                                                    al_truthy(xar_eff_spec_valid_p(al_nth(3, Node))) andalso
-                                                    (al_null(al_car(al_cdr(Node))) orelse al_null(al_nth(3, Node)))))) of
-                                            true -> Bcol_1 = al_wrap((Col + 2)),
-                                            Sep_1 = ("\n" ++ xar_spaces_loop(Bcol_1, nil)),
-                                            PS = case al_null(al_car(al_cdr(Node))) of
-                                                true -> " ()";
-                                                false -> (Sep_1 ++ xar_fmt_compact_node(al_car(al_cdr(Node)), Bcol_1))
-                                            end,
-                                            RS = xar_fmt_compact_node(al_nth(2, Node), Bcol_1),
-                                            ES = case (Len =:= 4) of
-                                                true ->
-                                                    (Sep_1 ++ case al_null(al_nth(3, Node)) of
+                                        false -> case (((Hn =:= "trait") andalso al_truthy(xar_trait_form_p(Node))) orelse
+                                            ((Hn =:= "impl") andalso al_truthy(xar_impl_form_p(Node)))) of
+                                            true -> xar_fmt_compact_trait_impl(Node, Col);
+                                            false -> case (al_truthy(xar_str_eq2(Hn, "fn", "function")) andalso
+                                                (((Len =:= 3) andalso al_null(al_car(al_cdr(Node)))) orelse
+                                                    ((Len =:= 4) andalso
+                                                        al_truthy(xar_eff_spec_valid_p(al_nth(3, Node))) andalso
+                                                        (al_null(al_car(al_cdr(Node))) orelse al_null(al_nth(3, Node)))))) of
+                                                true -> Bcol_1 = al_wrap((Col + 2)),
+                                                Sep_1 = ("\n" ++ xar_spaces_loop(Bcol_1, nil)),
+                                                PS = case al_null(al_car(al_cdr(Node))) of
+                                                    true -> " ()";
+                                                    false -> (Sep_1 ++ xar_fmt_compact_node(al_car(al_cdr(Node)), Bcol_1))
+                                                end,
+                                                RS = xar_fmt_compact_node(al_nth(2, Node), Bcol_1),
+                                                ES = case (Len =:= 4) of
+                                                    true ->
+                                                        (Sep_1 ++ case al_null(al_nth(3, Node)) of
     true -> "()";
     false -> xar_fmt_compact_node(al_nth(3, Node), Bcol_1)
 end);
-                                                false -> ""
-                                            end,
-                                            ("(" ++ Hn ++ PS ++ Sep_1 ++ RS ++ ES ++ ")");
-                                            false -> case (((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) andalso
-                                                (Len >= 2) andalso
-                                                al_truthy(xar_proper_list_p(al_car(al_cdr(Node))))) of
-                                                true -> xar_fmt_compact_let(Hn, Node, Col);
-                                                false -> case (al_truthy(xar_str_eq2(Hn, "bind", "mv-let")) andalso (Len >= 3)) of
-                                                    true -> xar_fmt_compact_bind(Hn, Node, Col);
-                                                    false -> case ((Hn =:= "if") andalso ((Len =:= 3) orelse (Len =:= 4))) of
-                                                        true -> xar_fmt_compact_if(Node, Col);
-                                                        false -> case (Hn =:= "cond") of
-                                                            true -> Bcol_2 = al_wrap((Col + 2)),
-                                                            Sep_2 = ("\n" ++ xar_spaces_loop(Bcol_2, nil)),
-                                                            ("(cond" ++ xar_fmt_compact_clauses(al_cdr(Node), Bcol_2, Sep_2, nil) ++ ")");
-                                                            false -> case (al_truthy(xar_str_eq2(Hn, "case", "match")) andalso (Len >= 2)) of
-                                                                true -> Scrut = al_car(al_cdr(Node)),
-                                                                Sflat = xar_fmt_compact_flat(Scrut),
-                                                                Scol = al_wrap((Col + al_wrap((al_len(Hn) + 2)))),
-                                                                ScrutS = case (al_wrap((Scol + al_len(Sflat))) =< 88) of
-                                                                    true -> Sflat;
-                                                                    false -> xar_fmt_compact_node(Scrut, Scol)
-                                                                end,
-                                                                Bcol_3 = al_wrap((Col + 2)),
-                                                                Sep_3 = ("\n" ++ xar_spaces_loop(Bcol_3, nil)),
-                                                                ("(" ++ Hn ++ " " ++ ScrutS ++ xar_fmt_compact_clauses(al_cdr(al_cdr(Node)), Bcol_3, Sep_3, nil) ++ ")");
-                                                                false -> case (Hn =:= "progn") of
-                                                                    true -> Bcol_4 = al_wrap((Col + 2)),
-                                                                    Sep_4 = ("\n" ++ xar_spaces_loop(Bcol_4, nil)),
-                                                                    ("(progn" ++ xar_fmt_compact_items(al_cdr(Node), Bcol_4, Sep_4, nil) ++ ")");
-                                                                    false -> case (Hn =:= "with-arena") of
-                                                                        true -> Bcol_5 = al_wrap((Col + 2)),
-                                                                        Sep_5 = ("\n" ++ xar_spaces_loop(Bcol_5, nil)),
-                                                                        ("(with-arena" ++ xar_fmt_compact_items(al_cdr(Node), Bcol_5, Sep_5, nil) ++ ")");
-                                                                        false -> case ((Hn =:= "recv-match") andalso (Len >= 1)) of
-                                                                            true -> Bcol_6 = al_wrap((Col + 2)),
-                                                                            Sep_6 = ("\n" ++ xar_spaces_loop(Bcol_6, nil)),
-                                                                            ("(recv-match" ++ xar_fmt_compact_clauses(al_cdr(Node), Bcol_6, Sep_6, nil) ++ ")");
-                                                                            false -> case ((Hn =:= "module") andalso (Len >= 2)) of
-                                                                                true -> Bcol_7 = al_wrap((Col + 2)),
-                                                                                Sep_7 = ("\n" ++ xar_spaces_loop(Bcol_7, nil)),
-                                                                                ("(module " ++ xar_fmt_compact_flat(al_car(al_cdr(Node))) ++ xar_fmt_compact_items(al_cdr(al_cdr(Node)), Bcol_7, Sep_7, nil) ++ ")");
-                                                                                false -> Args = al_cdr(Node),
-                                                                                Bcol_8 = al_wrap((Col + 2)),
-                                                                                Sep_8 = ("\n" ++ xar_spaces_loop(Bcol_8, nil)),
-                                                                                case (Args =:= nil orelse Args =:= []) of
-                                                                                    true -> ("(" ++ Hn ++ ")");
-                                                                                    false ->
-                                                                                        A0flat = xar_fmt_compact_flat(al_car(Args)),
-                                                                                        case (al_pairp(al_cdr(Args)) andalso
-                                                                                            (al_len(A0flat) =< 44) andalso
-                                                                                            (al_wrap((Col + al_wrap((al_len(Hn) + al_wrap((2 + al_len(A0flat))))))) =< 76)) of
-                                                                                            true -> ("(" ++ Hn ++ " " ++ A0flat ++ xar_fmt_compact_items(al_cdr(Args), Bcol_8, Sep_8, nil) ++ ")");
-                                                                                            false -> ("(" ++ Hn ++ xar_fmt_compact_items(Args, Bcol_8, Sep_8, nil) ++ ")")
-                                                                                        end
+                                                    false -> ""
+                                                end,
+                                                ("(" ++ Hn ++ PS ++ Sep_1 ++ RS ++ ES ++ ")");
+                                                false -> case (((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) andalso
+                                                    (Len >= 2) andalso
+                                                    al_truthy(xar_proper_list_p(al_car(al_cdr(Node))))) of
+                                                    true -> xar_fmt_compact_let(Hn, Node, Col);
+                                                    false -> case (al_truthy(xar_str_eq2(Hn, "bind", "mv-let")) andalso (Len >= 3)) of
+                                                        true -> xar_fmt_compact_bind(Hn, Node, Col);
+                                                        false -> case ((Hn =:= "if") andalso ((Len =:= 3) orelse (Len =:= 4))) of
+                                                            true -> xar_fmt_compact_if(Node, Col);
+                                                            false -> case (Hn =:= "cond") of
+                                                                true -> Bcol_2 = al_wrap((Col + 2)),
+                                                                Sep_2 = ("\n" ++ xar_spaces_loop(Bcol_2, nil)),
+                                                                ("(cond" ++ xar_fmt_compact_clauses(al_cdr(Node), Bcol_2, Sep_2, nil) ++ ")");
+                                                                false -> case (al_truthy(xar_str_eq2(Hn, "case", "match")) andalso (Len >= 2)) of
+                                                                    true -> Scrut = al_car(al_cdr(Node)),
+                                                                    Sflat = xar_fmt_compact_flat(Scrut),
+                                                                    Scol = al_wrap((Col + al_wrap((al_len(Hn) + 2)))),
+                                                                    ScrutS = case (al_wrap((Scol + al_len(Sflat))) =< 88) of
+                                                                        true -> Sflat;
+                                                                        false -> xar_fmt_compact_node(Scrut, Scol)
+                                                                    end,
+                                                                    Bcol_3 = al_wrap((Col + 2)),
+                                                                    Sep_3 = ("\n" ++ xar_spaces_loop(Bcol_3, nil)),
+                                                                    ("(" ++ Hn ++ " " ++ ScrutS ++ xar_fmt_compact_clauses(al_cdr(al_cdr(Node)), Bcol_3, Sep_3, nil) ++ ")");
+                                                                    false -> case (Hn =:= "progn") of
+                                                                        true -> Bcol_4 = al_wrap((Col + 2)),
+                                                                        Sep_4 = ("\n" ++ xar_spaces_loop(Bcol_4, nil)),
+                                                                        ("(progn" ++ xar_fmt_compact_items(al_cdr(Node), Bcol_4, Sep_4, nil) ++ ")");
+                                                                        false -> case (Hn =:= "with-arena") of
+                                                                            true -> Bcol_5 = al_wrap((Col + 2)),
+                                                                            Sep_5 = ("\n" ++ xar_spaces_loop(Bcol_5, nil)),
+                                                                            ("(with-arena" ++ xar_fmt_compact_items(al_cdr(Node), Bcol_5, Sep_5, nil) ++ ")");
+                                                                            false -> case ((Hn =:= "recv-match") andalso (Len >= 1)) of
+                                                                                true -> Bcol_6 = al_wrap((Col + 2)),
+                                                                                Sep_6 = ("\n" ++ xar_spaces_loop(Bcol_6, nil)),
+                                                                                ("(recv-match" ++ xar_fmt_compact_clauses(al_cdr(Node), Bcol_6, Sep_6, nil) ++ ")");
+                                                                                false -> case ((Hn =:= "module") andalso (Len >= 2)) of
+                                                                                    true -> Bcol_7 = al_wrap((Col + 2)),
+                                                                                    Sep_7 = ("\n" ++ xar_spaces_loop(Bcol_7, nil)),
+                                                                                    ("(module " ++ xar_fmt_compact_flat(al_car(al_cdr(Node))) ++ xar_fmt_compact_items(al_cdr(al_cdr(Node)), Bcol_7, Sep_7, nil) ++ ")");
+                                                                                    false -> Args = al_cdr(Node),
+                                                                                    Bcol_8 = al_wrap((Col + 2)),
+                                                                                    Sep_8 = ("\n" ++ xar_spaces_loop(Bcol_8, nil)),
+                                                                                    case (Args =:= nil orelse Args =:= []) of
+                                                                                        true -> ("(" ++ Hn ++ ")");
+                                                                                        false ->
+                                                                                            A0flat = xar_fmt_compact_flat(al_car(Args)),
+                                                                                            case (al_pairp(al_cdr(Args)) andalso
+                                                                                                (al_len(A0flat) =< 44) andalso
+                                                                                                (al_wrap((Col + al_wrap((al_len(Hn) + al_wrap((2 + al_len(A0flat))))))) =< 76)) of
+                                                                                                true -> ("(" ++ Hn ++ " " ++ A0flat ++ xar_fmt_compact_items(al_cdr(Args), Bcol_8, Sep_8, nil) ++ ")");
+                                                                                                false -> ("(" ++ Hn ++ xar_fmt_compact_items(Args, Bcol_8, Sep_8, nil) ++ ")")
+                                                                                            end
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -2489,8 +2540,9 @@ xar_py_needs_future_ann_p(Body, Stbl) ->
             end
     end.
 
-%% Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
-%% fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
+%% Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
+%% injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
+%% `al_*` prelude, and UTF-8 byte escaping.
 xar_render_program_with_cases(Forms0, Lang, Annotate, Cases, Docmap) ->
     Forms = case (Lang =:= "compact") of
         true -> Forms0;
@@ -2517,19 +2569,21 @@ xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
                     true -> xar_render_cpp_program_full(Forms, Annotate, Cases, Docmap);
                     false -> R = begin
                         % with-arena
-                        Stats = xar_prescan_with_cases(Forms, Cases),
-                        Stbl0 = xar_fix_pascal_collisions(al_put(al_at(Stats, 7), ("__kw_" ++ Lang), xar_build_mangle(Forms, Lang, al_at(Stats, 7)))),
+                        {values, Forms_1, Info} = xar_t11_prepare(Forms, Lang),
+                        Stats = xar_prescan_with_cases(Forms_1, Cases),
+                        Stbl00 = xar_fix_pascal_collisions(al_put(al_at(Stats, 7), ("__kw_" ++ Lang), xar_build_mangle(Forms_1, Lang, al_at(Stats, 7)))),
+                        Stbl0 = xar_t11_stbl(Stbl00, Info, Lang),
                         Stbl = case (Lang =:= "ts") of
-                            true -> xar_ts_prescan_imports(Forms, Stbl0);
+                            true -> xar_ts_prescan_imports(Forms_1, Stbl0);
                             false -> Stbl0
                         end,
                         Banner0 = xar_render_banner(Stats, Lang),
                         Body = xar_render_top_loop_env(
-                            Forms,
+                            Forms_1,
                             Stbl,
                             Lang,
                             Annotate,
-                            xar_env_seed_top_defs_in(Forms, xar_env_empty_s(Lang, Stbl), Stbl, Lang),
+                            xar_env_seed_top_defs_in(Forms_1, xar_env_empty_s(Lang, Stbl), Stbl, Lang),
                             Docmap,
                             "t:",
                             0,
@@ -2541,7 +2595,7 @@ xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
                             true -> (Banner0 ++ "from __future__ import annotations\n");
                             false -> Banner0
                         end,
-                        Prelude = xar_render_prelude(Body, Lang),
+                        Prelude = (xar_t11_num_prelude(Lang, Stbl) ++ xar_render_prelude(Body, Lang)),
                         Out = xar_fix_bytes(
                             case (al_len(Body) =:= 0) of
                                 true -> Banner;

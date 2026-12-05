@@ -11,7 +11,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -630,22 +629,10 @@ func ipv6LitLoop(s string, pos int64, end int64, ng int64, hasDc bool) bool {
 		if (npos < 0) {
 			return nil
 		} else if ((npos < end) && (alAt(s, npos) == 46)) {
-			return alAnd(
-				alOr((ng > 0), func() any { return hasDc }),
-				func() any {
-					return alAnd(
-						(ng <= 6),
-						func() any {
-							return alAnd(
-								ipv4LitRangeP(s, pos, end),
-								func() any {
-									return func() any { if alTruthy(hasDc) { return (alWrap((ng + 2)) < 8) }; return (alWrap((ng + 2)) == 8) }()
-								},
-							)
-						},
-					)
-				},
-			)
+			return (((ng > 0) || alTruthy(hasDc)) &&
+				(ng <= 6) &&
+				alTruthy(ipv4LitRangeP(s, pos, end)) &&
+				alTruthy(func() any { if alTruthy(hasDc) { return (alWrap((ng + 2)) < 8) }; return (alWrap((ng + 2)) == 8) }()))
 		} else if (npos == end) {
 			if alTruthy(hasDc) {
 				return (alWrap((ng + 1)) < 8)

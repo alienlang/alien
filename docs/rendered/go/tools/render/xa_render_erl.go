@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -980,9 +980,13 @@ func xarErlNumLit(x any) any {
 
 // Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
 func xarErlAnnotateLine(form any) any {
-	raw := formatSexp(form)
-	cmp := xarCompactStrLoop(raw, 0, alLen(raw), 0, nil, nil)
-	return alCat("% Alien: ", cmp, "\n")
+	if alTruthy(xarT11SynthDefP(form)) {
+		return ""
+	} else {
+		raw := formatSexp(xarT11SrcView(form))
+		cmp := xarCompactStrLoop(raw, 0, alLen(raw), 0, nil, nil)
+		return alCat("% Alien: ", cmp, "\n")
+	}
 }
 
 // Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms.
@@ -1179,6 +1183,8 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 			return xarErlTvarName(nm)
 		} else if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
 			return "integer()"
+		} else if alTruthy(xarStrEq2(nm, "num", "number")) {
+			return "number()"
 		} else if alTruthy(xarStrEq2(nm, "f64", "float")) {
 			return "float()"
 		} else if alTruthy(xarStrEq2(nm, "bool", "boolean")) {
@@ -3814,6 +3820,7 @@ func xarErlPrimTypeP(nm any) any {
 	return (alEqual(nm, "i64") ||
 		alEqual(nm, "int") ||
 		alEqual(nm, "fixnum") ||
+		alEqual(nm, "num") ||
 		alEqual(nm, "f64") ||
 		alEqual(nm, "float") ||
 		alEqual(nm, "bool") ||
@@ -4787,8 +4794,8 @@ func xarErlTraitCallbacks(ms any, env any, stbl any, kw any, tpset any, acc XarS
 	}
 }
 
-// Render a Wave-T9C trait in Erlang: a commented callback block, since the dispatch itself is
-// resolved before any Erlang code exists.
+// Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
+// since the dispatch itself is resolved before any Erlang code exists.
 func xarErlRenderTrait(f any, env any, stbl any, doc any, annotate any) any {
 	traw, tyvar := xarTraitHdr(f)
 	kw := xarErlEnvKw(env)
@@ -4799,7 +4806,55 @@ func xarErlRenderTrait(f any, env any, stbl any, doc any, annotate any) any {
 	tpset := func() any { if alEqual(tyvar, "") { return nil }; return xarTparamStrsToSet([]any{tyvar}, map[any]any{}) }()
 	stblTp := xarStblWithTpset(stbl, tpset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
-	return alCat(doc, ann, "% ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, nil), "\n")
+	return alCat(doc, ann, "% ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarErlTraitSupersNote(f, tname, stbl), xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, nil), xarErlTraitDefaultsNote(f, kw, stbl), "\n")
+}
+
+// Comment recording a trait's supertraits: every impl of the trait also implements each of them.
+func xarErlTraitSupersNote(f any, tname string, stbl any) string {
+	sups := xarMapList(
+		xarTraitSuperRaws(f),
+		func(r any) any {
+			return alMapGetOr(stbl, alCat("__trait_pascal_", stringDowncase(r)), r)
+		},
+	)
+	if (sups == nil) {
+		return ""
+	} else {
+		return alCat("% Supertraits: ", stringJoin(sups, ", "), " (every ", tname, " impl also implements each).\n")
+	}
+}
+
+// Comment marking a trait's default methods as optional callbacks and naming the shared default
+// function an impl that omits one falls back to.
+func xarErlTraitDefaultsNote(f any, kw any, stbl any) string {
+	ds := xarTraitDefaults(f)
+	if (ds == nil) {
+		return ""
+	} else {
+		traw, _tv := xarTraitHdr(f)
+		tlow := stringDowncase(traw)
+		arity := func(d any) any {
+			return alStr(xarProperListLen(xarStripRestMarker(alHead(alTail(alTail(d))), nil)))
+		}
+		opts := xarMapList(
+			ds,
+			func(d any) any {
+				return alCat(xarErlFlatFnName(alStr(alHead(alTail(d))), nil, kw, stbl), "/", arity(d))
+			},
+		)
+		dfl := xarMapList(
+			ds,
+			func(d any) any {
+				return alCat(xarErlFlatFnName(
+					alStr(xarTraitDefaultRef(f, stringDowncase(alStr(alHead(alTail(d)))))),
+					nil,
+					kw,
+					stbl,
+				), "/", arity(d))
+			},
+		)
+		return alCat("% -optional_callbacks([", stringJoin(opts, ", "), "]).\n", "% Defaults: an impl omitting a method falls back to ", stringJoin(dfl, ", "), ".\n")
+	}
 }
 
 // Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
@@ -4891,8 +4946,10 @@ func xarErlTypeGuard(ty any, vn string, env any, stbl any) string {
 	tkey := xarErlImplResolveTkey(tlab, env, stbl)
 	vraws := func() any { if (tkey == nil) { return nil }; return alGet(stbl, alCat("__adt_vraws_", tkey)) }()
 	isStruct := ((!(tkey == nil)) && alHas(stbl, alCat("__is_struct_", tkey)))
-	if alEqual(tlab, "i64") {
+	if alTruthy(xarStrEq2(tlab, "i64", "int")) {
 		return alCat("is_integer(", vn, ")")
+	} else if alTruthy(xarStrEq2(tlab, "num", "number")) {
+		return alCat("is_number(", vn, ")")
 	} else if alEqual(tlab, "f64") {
 		return alCat("is_float(", vn, ")")
 	} else if alEqual(tlab, "bool") {
@@ -4949,13 +5006,21 @@ func xarErlSplitGuarded(recs any, vn string, env any, stbl any, accG any, accU a
 	}
 }
 
-// Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+// Order Erlang dispatch impl records: every guarded clause first (a `num` impl after the `int`/`i64`/`f64`
+// impls it subsumes), then the single catch-all clause.
 func xarErlOrderImpls(recs any, vn string, env any, stbl any) any {
 	g, u := xarErlSplitGuarded(recs, vn, env, stbl, nil, nil)
+	g2 := xarNumImplsLast(
+		g,
+		func(r any) any {
+			_tr, ty := xarImplHdr(xarImplRecForm(r))
+			return xarTyHeadLabel(ty)
+		},
+	)
 	if (u == nil) {
-		return g
+		return g2
 	} else {
-		return xarAppendFast(g, []any{alHead(u)})
+		return xarAppendFast(g2, []any{alHead(u)})
 	}
 }
 
@@ -5054,9 +5119,24 @@ func xarErlRenderImplDefs(ds any, env any, stbl any, annotate any, acc XarStrlis
 			env,
 			stbl,
 			annotate,
-			alCons(xarErlRenderDefun(alHead(ds), nil, nil, env, stbl, "", annotate), acc),
+			alCons(xarErlRenderDefun(
+				alHead(ds),
+				nil,
+				nil,
+				env,
+				stbl,
+				"",
+				alAnd(annotate, func() any { return (!(alTruthy(xarErlStubDefP(alHead(ds), stbl)))) }),
+			), acc),
 		)
 	}
+}
+
+// True when an expanded impl member is a synthesized default stub (named after one of its impl's
+// inherited defaults), which `--annotate` must not present as user source.
+func xarErlStubDefP(d any, stbl any) bool {
+	nm := stringDowncase(xarImplMemberName(d))
+	return alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), alCat("__stub_def_", nm), nil)
 }
 
 // Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
@@ -5093,11 +5173,12 @@ func xarErlRenderImpl(f any, env any, stbl any, doc any, annotate any) any {
 	return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(mems, env, stbl, annotate, nil), xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, nil), disp)
 }
 
-// Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
-// records, functions, `al_toplevel/0`, and selective helpers.
-func xarRenderErlProgramDocs(forms any, annotate any, cases any, docs any) (any, any, any, any, any) {
+// Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
+// single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.
+func xarRenderErlProgramDocs(forms0 any, annotate any, cases any, docs any) (any, any, any, any, any) {
 	r := func() any {
 		// with-arena
+		forms, info := xarT11Prepare(forms0, "erl")
 		stats := xarPrescanWithCases(forms, cases)
 		df := alAt(stats, 0)
 		st := alAt(stats, 1)
@@ -5150,7 +5231,7 @@ func xarRenderErlProgramDocs(forms any, annotate any, cases any, docs any) (any,
 		recStr := bytesConcat(reverse(recAcc))
 		typeStr := bytesConcat(reverse(typeAcc))
 		fnStr := alCat(bytesConcat(reverse(fnAcc)), topFn)
-		helperStr := xarErlRenderHelpers(fnStr)
+		helperStr := alCat(xarErlRenderHelpers(fnStr), xarT11ErlNumHelpers(info))
 		out := xarGoFixUtf8(alCat(banner, modHdr, recStr, typeStr, fnStr, helperStr))
 		return []any{out, df, st, ef, xarCountLines(out)}
 	}()
