@@ -816,7 +816,9 @@
 
   ;; Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
   ;; appear on a request stream closes the connection with its H3 error code.
-  (def- request-actor ((c q/QuicConn) (sid i64) (handler (fn (H3Request) H3Response))) -> sym (!io !actors !dyn)
+  ;; The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
+  (def- (request-actor !e) ((c q/QuicConn) (sid i64) (handler (fn (H3Request) H3Response !e))) -> sym
+                           (!io !actors !e)
     (let* ((wire (read-to-fin c sid nil 0 16777216 (fx+ (sys-time-ns) 30000000000)))
            (code (if (null wire) 0 (request-frame-code wire 0 nil)))
            (req (if (or (null wire) (fx> code 0)) nil (h3-parse-request wire))))
@@ -843,8 +845,9 @@
 
   ;; Per-connection server actor: control stream, request dispatch, critical unidirectional stream
   ;; registration (claimed types) and graceful GOAWAY shutdown.
-  (def- server-conn ((c q/QuicConn) (handler (fn (H3Request) H3Response)) (ctl-sid i64) (tag i64)
-                     (active (map (pid H3Ctl) i64)) (max-bidi i64) (claimed (list i64))) -> sym (!io !actors !dyn)
+  (def- (server-conn !e) ((c q/QuicConn) (handler (fn (H3Request) H3Response !e)) (ctl-sid i64) (tag i64)
+                          (active (map (pid H3Ctl) i64)) (max-bidi i64) (claimed (list i64))) -> sym
+                         (!io !actors !e)
     (recv-match
       ((q/QRInt tg sid) :when (fx= tg tag)
        (cond
@@ -880,7 +883,8 @@
       ((:after 60000) (server-conn c handler ctl-sid tag active max-bidi claimed))))
 
   ;; Per-connection actor entry: open the control stream, then serve.
-  (def- server-conn-start ((c q/QuicConn) (handler (fn (H3Request) H3Response))) -> sym (!io !actors !dyn)
+  (def- (server-conn-start !e) ((c q/QuicConn) (handler (fn (H3Request) H3Response !e))) -> sym
+                               (!io !actors !e)
     (let ((ctl (q/quic-open-stream c nil))
           (tag (sys-time-ns)))
       (if (fx< ctl 0) (progn (q/quic-close c 259 "cannot open control stream") 'error)
@@ -910,7 +914,8 @@
     (cond ((null ps) (reverse acc)) ((equal (car ps) p) (remove-pid (cdr ps) p acc)) (t (remove-pid (cdr ps) p (cons (car ps) acc)))))
 
   ;; Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
-  (def- acceptor ((l q/QuicListener) (handler (fn (H3Request) H3Response)) (tag i64) (conns (list (pid H3Ctl)))) -> sym (!io !actors !dyn)
+  (def- (acceptor !e) ((l q/QuicListener) (handler (fn (H3Request) H3Response !e)) (tag i64)
+                       (conns (list (pid H3Ctl)))) -> sym (!io !actors !e)
     (recv-match
       ((q/QRConn tg p) :when (fx= tg tag)
        (let ((ntag (sys-time-ns)))
@@ -932,8 +937,9 @@
       ((:after 60000) (acceptor l handler tag conns))))
 
   ;; Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
-  (def acr-h3-start ((host str) (port i64) (cfg q/QuicConfig) (handler (fn (H3Request) H3Response))) -> (? H3Server)
-    (!io !actors !fs-ro !dyn)
+  (def (acr-h3-start !e) ((host str) (port i64) (cfg q/QuicConfig)
+                          (handler (fn (H3Request) H3Response !e))) -> (? H3Server)
+    (!io !actors !fs-ro !e)
     (let ((l (q/quic-listen host port cfg)))
       (if (null l) nil
         (let ((p (spawn (lambda ()

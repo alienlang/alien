@@ -36,8 +36,16 @@ public final class AlienLayoutViewGroup extends ViewGroup {
 
     /** Configure bounded physical surface size and rebase anchors for LAZY_LIST / SCROLL_VIEW. */
     public void setSurfaceBounds(int widthPx, int heightPx, long logicalBaseYQ4, long windowOriginYQ4) {
-        this.surfaceWidthPx = Math.max(0, widthPx);
-        this.surfaceHeightPx = Math.max(0, heightPx);
+        int clampedW = Math.max(0, widthPx);
+        int clampedH = Math.max(0, heightPx);
+        if (this.surfaceWidthPx == clampedW
+                && this.surfaceHeightPx == clampedH
+                && this.logicalBaseYQ4 == logicalBaseYQ4
+                && this.windowOriginYQ4 == windowOriginYQ4) {
+            return;
+        }
+        this.surfaceWidthPx = clampedW;
+        this.surfaceHeightPx = clampedH;
         this.logicalBaseYQ4 = logicalBaseYQ4;
         this.windowOriginYQ4 = windowOriginYQ4;
         requestLayout();
@@ -57,19 +65,21 @@ public final class AlienLayoutViewGroup extends ViewGroup {
 
     /** Assign exact child pixel bounds computed from Alien q4 coordinates. */
     public static void setChildFrame(View child, int xPx, int yPx, int wPx, int hPx) {
+        int clampedW = Math.max(0, wPx);
+        int clampedH = Math.max(0, hPx);
         ViewGroup.LayoutParams existing = child.getLayoutParams();
         if (existing instanceof AlienLayoutParams) {
             AlienLayoutParams lp = (AlienLayoutParams) existing;
-            if (lp.xPx == xPx && lp.yPx == yPx && lp.width == wPx && lp.height == hPx) {
+            if (lp.xPx == xPx && lp.yPx == yPx && lp.width == clampedW && lp.height == clampedH) {
                 return;
             }
             lp.xPx = xPx;
             lp.yPx = yPx;
-            lp.width = Math.max(0, wPx);
-            lp.height = Math.max(0, hPx);
+            lp.width = clampedW;
+            lp.height = clampedH;
             child.setLayoutParams(lp);
         } else {
-            child.setLayoutParams(new AlienLayoutParams(xPx, yPx, wPx, hPx));
+            child.setLayoutParams(new AlienLayoutParams(xPx, yPx, clampedW, clampedH));
         }
     }
 

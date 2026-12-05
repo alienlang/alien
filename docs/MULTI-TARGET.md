@@ -124,7 +124,7 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 | `(ffi-memcpy dst src n)` | `int int i64 -> i64` | `!ffi` | Raw NON-OVERLAPPING `memcpy` of `n` bytes (`0 <= n <= 256 MiB`); null-checked. Overlapping `dst`/`src` is undefined (not `memmove`). Returns `n`. |
 | `(ffi-memset dst byte n)` | `int int i64 -> i64` | `!ffi` | Raw `memset` of `n` bytes to `byte` (`0..255`, `0 <= n <= 256 MiB`); null-checked. Returns `n`. |
 | `(ffi-read-f64-vec ptr n)` | `int i64 -> f64-vec` | `!ffi` | Bulk `memcpy` of `n` `f64`s into a fresh immutable `f64-vec` (`0 <= n <= 32 Mi`); null-checked. |
-| `(ffi-read-f64-vec-into! dst ptr n)` | `!f64-vec int i64 -> !f64-vec` | `!ffi` | Zero-alloc bulk `memcpy` of `n` doubles into unique `!f64-vec` `dst` (`n == (len dst)`); rejects shared `f64-vec` statically. Runtime ownership guard: if sandboxed or `dst` lives outside the owned nursery/arena/old-gen, falls back to allocating a fresh `f64-vec` via `ffi-read-f64-vec` so frozen/cross-actor memory is never mutated in place. |
+| `(ffi-read-f64-vec-into! dst ptr n)` | `f64-vec int i64 -> f64-vec` | `!ffi` | Bulk `memcpy` of `n` doubles (`n == (len dst)`). Zero-alloc in-place via FBIP when `dst` is statically proven unique (`!f64-vec`) and passes the runtime ownership guard (not sandboxed and inside owned nursery/arena/old-gen); for shared/aliased `f64-vec` or first-class calls, validates `dst` and `n == (len dst)` and returns a fresh immutable `f64-vec` copy via `ffi-read-f64-vec` without mutating `dst`. |
 | `(ffi-write-f64-vec ptr cap v)` | `int i64 f64-vec -> i64` | `!ffi` | Bulk `memcpy` from `f64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`. |
 | `(ffi-read-i64-vec ptr n)` | `int i64 -> i64-vec` | `!ffi` | Bulk `memcpy` of `n` `i64`s into a fresh immutable `i64-vec` (`0 <= n <= 32 Mi`); null-checked. |
 | `(ffi-write-i64-vec ptr cap v)` | `int i64 i64-vec -> i64` | `!ffi` | Bulk `memcpy` from `i64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`. |
@@ -190,6 +190,18 @@ build/alien-run --lib-dir lib tools/scripts/build-xcframework.aln \
 ```
 
 The script archives each slice and emits its header, modulemap, and a deterministic `xcframework-plan.json`. It runs `xcodebuild` when available. Use `--plan-only` to build artifacts without requiring Xcode.
+
+To generate a SwiftPM package for the ExactMarkdown demo, run the following on an Apple Silicon Mac with the Alien tools and Xcode installed:
+
+```bash
+build/alien-run --lib-dir lib tools/scripts/build-xcframework.aln \
+  --file tests/multi_target/exact_markdown_poc/exact_md.aln \
+  --name ExactMarkdown --lib-prefix exact_ --out build/exact-swift \
+  --emit-swift-package build/exact-swift -O2
+swift test --package-path build/exact-swift
+```
+
+`--name` sets the Clang module and XCFramework names. `--swift-module` optionally overrides the Swift naming stem (the default is `ExactMarkdown`, yielding `ExactMarkdownSwift` and `ExactMarkdownRuntime`). The generated smoke test calls the library's C lifecycle through the Swift wrapper. Use `--dry-run` on Linux to generate and print `Package.swift`, compile the three slice objects and headers, and write an `xcframework-preview/Info.plist`. Dry-run never invokes `xcodebuild` or creates a placeholder binary target. It also archives the slices if `llvm-ar` is available. Complete the binary target on macOS using the `xcodebuild` command from `xcframework-plan.json`, resolving its relative paths from `--out`.
 
 **Apple platform invariants:**
 - **100% public `libSystem` ABI**: Every OS operation lowers through `src/xa_air_rt_pal.aln` to public `libSystem` C symbols (`_mmap`, `_pthread_*`, `_clock_gettime`, `_arc4random_buf`, `___error`, etc.). Zero raw `svc #0x80` syscalls and zero private SPIs (futex parking uses a 64-bucket `pthread_mutex_t`/`pthread_cond_t` table).

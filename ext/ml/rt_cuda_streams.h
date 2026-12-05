@@ -72,6 +72,7 @@ typedef struct {
     bool meta_in_flight[RT_BUCKET_RING];
     int meta_ring_idx;
     bool meta_ready;
+    bool meta_needs_drain; /* an accepted HtoD could not be fenced */
 } RtCudaStreamsState;
 
 /* -------------------------------------------------------------------------
@@ -295,39 +296,44 @@ static bool rt_streams_sync_handle(RtState *st, CUstream s, char *errcode, char 
     return true;
 }
 
-/* Drains the async-collective comm stream before DIST_DESTROY / shutdown, bounded like every
- * other NCCL wait: a dead or mismatched peer would otherwise wedge the daemon here before S7's
- * ncclCommAbort teardown is reached. On expiry every NCCL group is aborted (its kernels exit) and
- * the stream is drained once more (bounded); a stream that still does not drain poisons. */
-static void rt_cuda_streams_sync_comm(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned || !st->streams_state) return;
+/* Waits for the comm stream; only teardown may abort every group to make progress.
+ * In an ordinary RPC, timeout leaves the work and communicator intact for a later retry. */
+static bool rt_streams_wait_comm(RtState *st, bool teardown) {
+    if (!st || !st->is_cuda || !st->cu.loaded || !st->streams_state) return true;
+    if (st->poisoned) return false;
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
-    if (!ss->has_comm_stream || !ss->comm_stream || !st->cu.cuStreamSynchronize) return;
+    if (!ss->has_comm_stream || !ss->comm_stream || !st->cu.cuStreamSynchronize) return true;
     rt_nccl_p2p_resolve(st);
-    if (!g_nccl_p2p.cuStreamQuery) {
-        (void)rt_streams_sync_handle(st, ss->comm_stream, NULL, NULL, 0);
-        return;
-    }
     int64_t timeout = 5000;
+    bool has_nccl = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].active && g_dist_groups[i].timeout_ms > timeout) timeout = g_dist_groups[i].timeout_ms;
+        const RtDistGroup *pg = &g_dist_groups[i];
+        if (!pg->active || !pg->is_nccl || !pg->nccl_comm) continue;
+        has_nccl = true;
+        if (pg->timeout_ms > timeout) timeout = pg->timeout_ms;
+    }
+    if (!g_nccl_p2p.cuStreamQuery || (!teardown && !has_nccl)) {
+        return rt_streams_sync_handle(st, ss->comm_stream, NULL, NULL, 0);
     }
     const char *ov = getenv("ALIEN_ML_NCCL_TIMEOUT_MS");
     if (ov && ov[0] != '\0') {
         char *end = NULL;
+        errno = 0;
         long long v = strtoll(ov, &end, 10);
-        if (end && *end == '\0' && v > 0) timeout = (int64_t)v;
+        if (errno == 0 && end != ov && *end == '\0' && v >= 0 && (!teardown || v > 0)) timeout = (int64_t)v;
     }
     for (int phase = 0; phase < 2; ++phase) {
-        int64_t deadline = dist_now_ms() + (phase == 0 ? timeout : 10000);
+        int64_t max_wait = phase == 0 ? timeout : 10000;
+        int64_t started = dist_now_ms();
         for (;;) {
             CUresult q = g_nccl_p2p.cuStreamQuery(ss->comm_stream);
-            if (q == CUDA_SUCCESS) return;
-            if (q != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return; }
-            if (dist_now_ms() >= deadline) break;
+            if (q == CUDA_SUCCESS) return true;
+            if (q != RT_CUDA_ERROR_NOT_READY) { st->poisoned = true; return false; }
+            if (max_wait > 0 && dist_now_ms() - started >= max_wait) break;
             struct timespec sl = { 0, 100000L };
             nanosleep(&sl, NULL);
         }
+        if (!teardown) return false;
         if (phase == 0) {
             for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
                 if (g_dist_groups[i].active && g_dist_groups[i].is_nccl) rt_nccl_abort_comm(&g_dist_groups[i]);
@@ -335,19 +341,26 @@ static void rt_cuda_streams_sync_comm(RtState *st) {
         }
     }
     st->poisoned = true;
+    return false;
 }
 
-/* Drains every S11 stream (comm with the bounded wait above, user streams plainly) without
- * destroying any of them; used before CUDA Graph teardown. */
-static void rt_streams_drain_all(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->poisoned || !st->streams_state) return;
-    rt_cuda_streams_sync_comm(st);
+/* Drains async collectives before a group or session is destroyed, with bounded abort recovery. */
+static void rt_cuda_streams_sync_comm(RtState *st) {
+    (void)rt_streams_wait_comm(st, true);
+}
+
+/* Drains every stream before a graph changes ownership of buffers. Check the bounded
+ * NCCL stream first: the default or a user stream may depend on its events. */
+static bool rt_streams_drain_all(RtState *st, bool teardown) {
+    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_streams_wait_comm(st, teardown)) return false;
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
-    for (int i = 1; i < RT_MAX_STREAMS; ++i) {
-        if (!st->poisoned && ss->stream_used[i] && ss->streams[i] && st->cu.cuStreamSynchronize) {
-            (void)st->cu.cuStreamSynchronize(ss->streams[i]);
+    if (!rt_streams_sync_handle(st, ss ? ss->default_stream : st->cu.stream, NULL, NULL, 0)) return false;
+    if (ss) {
+        for (int i = 1; i < RT_MAX_STREAMS; ++i) {
+            if (ss->stream_used[i] && !rt_streams_sync_handle(st, ss->streams[i], NULL, NULL, 0)) return false;
         }
     }
+    return true;
 }
 
 static void rt_cuda_streams_shutdown(RtState *st) {
@@ -476,9 +489,12 @@ static bool rt_streams_ensure_meta_ring(RtState *st, RtCudaStreamsState *ss,
     if (ss->meta_ready) return true;
     const size_t slot_bytes = (size_t)(3 * RT_MAX_BUCKET_TENSORS + 1) * sizeof(uint64_t);
     for (int i = 0; i < RT_BUCKET_RING; ++i) {
+        /* Completed slots remain owned by the ring if a later slot fails. */
+        if (ss->pinned_meta[i]) continue;
         void *hp = NULL;
         bool is_pinned = false;
-        if (ss->cuMemHostAlloc && ss->cuMemHostAlloc(&hp, slot_bytes, 0) == CUDA_SUCCESS && hp) {
+        if (ss->cuMemHostAlloc && ss->cuMemFreeHost &&
+            ss->cuMemHostAlloc(&hp, slot_bytes, 0) == CUDA_SUCCESS && hp) {
             is_pinned = true;
         } else {
             hp = malloc(slot_bytes);
@@ -883,6 +899,14 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
     if (!st->cu.is_mock) {
         if (!rt_streams_ensure_bucket_ptx(st, ss, errcode, errbuf, errsz)) return false;
         if (!rt_streams_ensure_meta_ring(st, ss, errcode, errbuf, errsz)) return false;
+        if (ss->meta_needs_drain) {
+            if (!rt_streams_wait_comm(st, false)) {
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
+                snprintf(errbuf, errsz, "cannot drain unfenced bucket metadata upload");
+                return false;
+            }
+            ss->meta_needs_drain = false;
+        }
 
         int ridx = ss->meta_ring_idx;
         ss->meta_ring_idx = (ridx + 1) % RT_BUCKET_RING;
@@ -943,16 +967,43 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             meta_bytes = (size_t)(3 * m + 1) * sizeof(uint64_t);
         }
 
-        CUresult hr;
-        if (ss->meta_is_pinned[ridx] && st->cu.cuMemcpyHtoDAsync_v2) {
-            hr = st->cu.cuMemcpyHtoDAsync_v2(ss->dev_meta[ridx], mhost, meta_bytes, ss->comm_stream);
-        } else {
-            hr = st->cu.cuMemcpyHtoD_v2(ss->dev_meta[ridx], mhost, meta_bytes);
+        bool async_meta = ss->meta_is_pinned[ridx] && st->cu.cuMemcpyHtoDAsync_v2;
+        if (!async_meta && !rt_streams_wait_comm(st, false)) {
+            /* The legacy-stream copy would race earlier comm-stream metadata reads. */
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
+            snprintf(errbuf, errsz, "cannot drain comm stream before bucket metadata HtoD");
+            return false;
         }
+        CUresult hr = async_meta
+            ? st->cu.cuMemcpyHtoDAsync_v2(ss->dev_meta[ridx], mhost, meta_bytes, ss->comm_stream)
+            : st->cu.cuMemcpyHtoD_v2(ss->dev_meta[ridx], mhost, meta_bytes);
         if (hr != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "bucket metadata HtoD failed: %d", hr);
             return false;
+        }
+        if (async_meta) {
+            /* Protect the host source even if pack/NCCL/unpack fails later. Device metadata
+             * is only accessed on comm_stream, so its reuse is already stream ordered. */
+            CUresult er = st->cu.cuEventRecord(ss->meta_ev[ridx], ss->comm_stream);
+            if (er != CUDA_SUCCESS) {
+                /* A timeout leaves the copy queued. Do not reuse ring storage until it drains. */
+                ss->meta_needs_drain = !rt_streams_wait_comm(st, false);
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
+                snprintf(errbuf, errsz, "bucket metadata event record failed: %d", er);
+                return false;
+            }
+            ss->meta_in_flight[ridx] = true;
+        } else {
+            /* Pageable HtoD may return after staging, before the legacy-stream copy finishes. */
+            CUresult sr = st->cu.cuStreamSynchronize(NULL);
+            if (sr != CUDA_SUCCESS) {
+                st->poisoned = true;
+                strcpy(errcode, "ERR_SESSION_POISONED");
+                snprintf(errbuf, errsz, "bucket metadata HtoD sync failed: %d", sr);
+                return false;
+            }
+            st->cuda_syncs++;
         }
 
         int32_t m32 = (int32_t)m;
@@ -984,10 +1035,6 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             return false;
         }
         st->cuda_launches++;
-
-        if (st->cu.cuEventRecord(ss->meta_ev[ridx], ss->comm_stream) == CUDA_SUCCESS) {
-            ss->meta_in_flight[ridx] = true;
-        }
     } else {
         /* Mock CUDA fallback using async/sync D2D scatter/gather */
         size_t off = 0;
@@ -1085,15 +1132,15 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (!ss) return -1;
         CUstream target = NULL;
         if (!rt_streams_resolve(st, ss, sid, &target, errcode, errbuf, errsz)) return -1;
-        st->cu.stream = target;
-        ss->active_sid = (sid == -2) ? ss->active_sid : sid;
         if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
-            if (rt_cublas_set_stream(st, st->cu.stream) != CUBLAS_STATUS_SUCCESS) {
+            if (rt_cublas_set_stream(st, target) != CUBLAS_STATUS_SUCCESS) {
                 strcpy(errcode, "ERR_CUDA");
                 snprintf(errbuf, errsz, "cublasSetStream_v2 failed");
                 return -1;
             }
         }
+        st->cu.stream = target;
+        if (sid != -2) ss->active_sid = sid;
         return 1;
     }
 

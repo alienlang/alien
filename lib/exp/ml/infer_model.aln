@@ -14,6 +14,8 @@
   (import exp.ml.bin_codec :as bc)
   (import exp.ml.runtime :as rt)
   (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.exec_rt :as ex)
   (import exp.ml.quant :as quant)
   (import exp.ml.lora :as lora)
   (import exp.ml.ckpt :as ckpt)
@@ -36,6 +38,7 @@
           infer-parse-hf-config
           infer-bind-weights! infer-load-hf-weights!
           infer-bind-lora! infer-free-weights! infer-free-lora!
+          infer-weight-owned-handles infer-lora-owned-handles infer-fwd-plan-owned-handles
           infer-proj-dims infer-ragged-forward!
           FwdPlan fwdplan-p fwdplan-n-pos fwdplan-cos-h infer-greedy-argmax-ok-p
           infer-fwd-plan infer-fwd-plan! infer-free-fwd-plan! infer-ragged-forward-plan!)
@@ -48,14 +51,16 @@
     (bos-id i64) (eos-ids (list i64)) (tie-embeddings bool))
 
   ;; Bound model weights with optional quantized projections and runtime handle ownership.
-  ;; uploaded holds the fp handles this binding created from host tensors: the engine always owns
-  ;; those, while owns-handles only decides the fate of caller-provided runtime-resident handles.
+  ;; uploaded holds the fp handles this binding created (host uploads and copies of resident views or
+  ;; non-f32 buffers): the engine always owns those, while owns-handles only decides the fate of the
+  ;; caller's whole f32 runtime-resident buffers, which are bound as-is.
   (struct ModelWeights
     (arch sym) (cfg InferModelConfig) (quant-mode sym)
     (fp-handles (map str i64)) (q-weights (map str quant/QuantWeight))
     (owns-handles bool) (uploaded (map i64 bool)))
 
-  ;; Bound LoRA adapter A/B handles with ownership tracking (uploaded: handles created from host tensors).
+  ;; Bound LoRA adapter A/B handles with ownership tracking (uploaded: handles the binding created, i.e.
+  ;; host uploads and copies of resident views or non-f32 buffers).
   (struct LoraAdapterWeights
     (lora-cfg lora/LoraConfig) (handles (map str i64)) (owns-handles bool) (uploaded (map i64 bool)))
 
@@ -290,34 +295,91 @@
   ;; Tensor upload helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the rt handle of an already-resident tensor, or uploads it as f32.
-  (def- ensure-f32-handle! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
-    (if (ten/tensor-is-rt-p t)
-      (ok (ten/tensor-rt-handle t))
-      (let* ((realized (if (ten/tensor-is-pure-p t) t (ten/ml-eval-pure t)))
-             (vals (ten/tensor-to-list realized))
-             (fv (f32-vec-from-list vals)))
-        (rt/rt-upload-f32 sess fv))))
+  ;; Returns t iff x is a whole f32 daemon buffer (an f32 resident leaf, node '(const) or nil, at offset
+  ;; 0 with contiguous strides), the only resident form whose handle can be bound as-is. A view (slice,
+  ;; transpose, reshape, expand) shares its parent's handle but describes only part of it.
+  (def- full-f32-rt-handle-p ((x ten/Tensor)) -> bool
+    (let ((node (ten/tensor-node x)))
+      (and (ten/tensor-is-rt-p x) (eq (ten/tensor-dtype x) 'f32) (ten/tensor-contiguous-p x)
+           (fx= (ten/tensor-offset x) 0) (or (null node) (equal node '(const))))))
+
+  ;; Returns t iff the lazy DAG on the work list reaches a daemon-resident leaf, which ml-eval-pure
+  ;; cannot evaluate, so the tensor must be materialized on the daemon instead.
+  (def- reaches-rt-leaf-p ((work (list ten/Tensor)) (seen (map any bool))) -> bool
+    (if (null work)
+      nil
+      (let* ((x (car work))
+             (key (ten/tensor-id x))
+             (node (ten/tensor-node x)))
+        (cond
+          ((has seen key) (reaches-rt-leaf-p (cdr work) seen))
+          ((ten/tensor-is-rt-p x) t)
+          ((ten/tensor-is-pure-p x) (reaches-rt-leaf-p (cdr work) (put seen key t)))
+          ((and (pairp node) (eq (car node) 'op))
+           (reaches-rt-leaf-p (append (car (cdr (cdr node))) (cdr work)) (put seen key t)))
+          ((and (pairp node) (eq (car node) 'tag-leaf))
+           (reaches-rt-leaf-p (cons (car (cdr node)) (cdr work)) (put seen key t)))
+          (t (reaches-rt-leaf-p (cdr work) (put seen key t)))))))
+
+  ;; Returns t iff x must be materialized on the daemon: a resident tensor that is not a whole f32
+  ;; buffer, or a lazy tensor over resident inputs.
+  (def- needs-rt-materialize-p ((x ten/Tensor)) -> bool
+    (cond
+      ((full-f32-rt-handle-p x) nil)
+      ((ten/tensor-is-rt-p x) t)
+      ((ten/tensor-is-pure-p x) nil)
+      (t (reaches-rt-leaf-p (list x) (map)))))
+
+  ;; Copies x (a resident view, a non-f32 resident buffer, or a lazy op over resident inputs) into a
+  ;; fresh contiguous f32 daemon buffer of exactly its elements, returning (ok . handle).
+  (def- materialize-f32-handle! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (ex/ml-run! sess (list (ops/t-cast (ten/t-contiguous x) 'f32)) nil)))
+      (cond
+        ((not (ok-p r)) r)
+        ((and (ten/tensor-is-rt-p x) (fx= (ten/tensor-rt-handle (car (cdr r))) (ten/tensor-rt-handle x)))
+         (err "infer-model: materializing a resident tensor returned its parent handle"))
+        (t (ok (ten/tensor-rt-handle (car (cdr r))))))))
+
+  ;; Resolves x to an f32 daemon handle, returning (ok . (handle . fresh-p)). A whole f32 resident
+  ;; buffer is borrowed (fresh-p nil); host tensors are uploaded and resident views, non-f32 resident
+  ;; buffers and lazy ops over resident inputs are copied, and the binding owns those (fresh-p t).
+  (def- ensure-f32-handle! ((sess rt/RtSession) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((full-f32-rt-handle-p x) (ok (cons (ten/tensor-rt-handle x) nil)))
+      ((needs-rt-materialize-p x)
+       (let ((r (materialize-f32-handle! sess x)))
+         (if (ok-p r) (ok (cons (cdr r) t)) r)))
+      (t
+       (let* ((realized (if (ten/tensor-is-pure-p x) x (ten/ml-eval-pure x)))
+              (vals (ten/tensor-to-list realized))
+              (fv (f32-vec-from-list vals))
+              (r (rt/rt-upload-f32 sess fv)))
+         (if (ok-p r) (ok (cons (cdr r) t)) r)))))
 
   ;; ---------------------------------------------------------------------------
   ;; GPT-2 Conv1D normalization
   ;; ---------------------------------------------------------------------------
 
-  ;; Transposes a 2D tensor [in, out] to [out, in] returning the pure Tensor.
-  (def- transpose-2d ((t ten/Tensor)) -> ten/Tensor
-    (ten/ml-eval-pure (ten/t-contiguous (ten/t-transpose t 0 1))))
+  ;; Evaluates a host tensor now, but leaves one over daemon-resident inputs lazy (ml-eval-pure cannot
+  ;; read a resident buffer), so ensure-f32-handle! copies exactly its elements on the daemon.
+  (def- realize-host ((x ten/Tensor)) -> ten/Tensor
+    (if (reaches-rt-leaf-p (list x) (map)) x (ten/ml-eval-pure x)))
+
+  ;; Transposes a 2D tensor [in, out] to [out, in] (realized when host-backed).
+  (def- transpose-2d ((x ten/Tensor)) -> ten/Tensor
+    (realize-host (ten/t-contiguous (ten/t-transpose x 0 1))))
 
   ;; Splits a fused [3*d, in] weight into q/k/v projection weights of [d, in].
   (def- split-qkv-weight ((w ten/Tensor) (d i64)) -> (list ten/Tensor)
-    (list (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice w 0 0 d)))
-          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice w 0 d (fx* 2 d))))
-          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice w 0 (fx* 2 d) (fx* 3 d))))))
+    (list (realize-host (ten/t-contiguous (ten/t-slice w 0 0 d)))
+          (realize-host (ten/t-contiguous (ten/t-slice w 0 d (fx* 2 d))))
+          (realize-host (ten/t-contiguous (ten/t-slice w 0 (fx* 2 d) (fx* 3 d))))))
 
   ;; Splits a fused [3*d] bias into q/k/v projection biases of [d].
   (def- split-qkv-bias ((b ten/Tensor) (d i64)) -> (list ten/Tensor)
-    (list (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice b 0 0 d)))
-          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice b 0 d (fx* 2 d))))
-          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice b 0 (fx* 2 d) (fx* 3 d))))))
+    (list (realize-host (ten/t-contiguous (ten/t-slice b 0 0 d)))
+          (realize-host (ten/t-contiguous (ten/t-slice b 0 d (fx* 2 d))))
+          (realize-host (ten/t-contiguous (ten/t-slice b 0 (fx* 2 d) (fx* 3 d))))))
 
   ;; Normalizes GPT-2 params: transposes Conv1D weights and splits fused c_attn.
   (def- normalize-gpt2-params ((params (map str ten/Tensor)) (cfg InferModelConfig)) -> (map str ten/Tensor)
@@ -514,8 +576,10 @@
           (t (check-param-shapes params (cdr specs)))))))
 
   ;; Iterates parameter keys to upload/quantize and collect fp-handles and q-weights. created holds every handle
-  ;; this binding made (host uploads and quantized weight/scale pairs); any upload, quantize or epoch-keep failure
-  ;; frees all of them before returning the error, while caller-owned runtime-resident inputs are left alone.
+  ;; this binding made (host uploads, copies of resident views or non-f32 buffers, and quantized weight/scale
+  ;; pairs); any upload, copy, quantize or epoch-keep failure frees all of them before returning the error, while
+  ;; caller-owned runtime-resident inputs are left alone. owns-handles transfers only the whole f32 buffers bound
+  ;; as-is: the parent of a copied view or non-f32 buffer stays with the caller.
   (def- bind-weights-loop ((sess rt/RtSession) (cfg InferModelConfig)
                            (ks (list str)) (params (map str ten/Tensor))
                            (quant-mode sym) (owns-handles bool)
@@ -524,14 +588,14 @@
                            (created (map i64 bool))) -> (pair sym any) (!io !fs !net !try)
     (if (null ks)
       (ok (make-modelweights (infermodelconfig-arch cfg) cfg quant-mode fp-acc q-acc owns-handles
-                             (uploaded-handles (map-keys params) params fp-acc (map))))
+                             (uploaded-handles (map-keys fp-acc) fp-acc created (map))))
       (let* ((k (car ks))
              (tv (get params k))
              (rh (ensure-f32-handle! sess tv)))
         (if (not (ok-p rh))
           (rollback-handles! sess created rh)
-          (let* ((h (cdr rh))
-                 (created2 (if (ten/tensor-is-rt-p tv) created (put created h t)))
+          (let* ((h (car (cdr rh)))
+                 (created2 (if (cdr (cdr rh)) (put created h t) created))
                  (sh (ten/tensor-shape tv))
                  (rank (ten/tensor-rank tv)))
             (if (and (fx= rank 2) (not (eq quant-mode 'none)))
@@ -652,15 +716,41 @@
                (err (cat "infer-bind-lora!: tensor shapes do not match lora rank " (str rank) " for " base)))))
           (t (validate-bind-lora-params (cdr ks) params rank))))))
 
-  ;; Uploads a host tensor as f32 after checking every element is finite in f32, or returns an existing rt handle.
-  (def- ensure-finite-f32-handle! ((sess rt/RtSession) (k str) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
-    (if (ten/tensor-is-rt-p t)
-      (ok (ten/tensor-rt-handle t))
-      (let* ((realized (if (ten/tensor-is-pure-p t) t (ten/ml-eval-pure t)))
-             (vals (ten/tensor-to-list realized)))
-        (if (not (all-f32-finite-p vals))
-          (err (cat "infer-bind-lora!: non-finite or f32-overflowing weight in " k))
-          (rt/rt-upload-f32 sess (f32-vec-from-list vals))))))
+  ;; Returns t iff every element of fv (an f32 download) is finite.
+  (def- f32-vec-finite-p ((fv f32-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i (f32-vec-len fv)) t)
+      ((not (num/f64-finite-p (f32-vec-ref fv i))) nil)
+      (t (f32-vec-finite-p fv (fx+ i 1)))))
+
+  ;; Checks that a fresh f32 copy cast from a non-f32 resident buffer stayed finite (an f64 weight may
+  ;; overflow f32), freeing the copy and returning an error otherwise; returns (ok . (h . t)).
+  (def- check-cast-finite! ((sess rt/RtSession) (k str) (h i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((rd (rt/rt-download-f32 sess h)))
+      (if (and (ok-p rd) (f32-vec-finite-p (cdr rd) 0))
+        (ok (cons h t))
+        (let ((_f (rt/rt-free sess h)))
+          (if (ok-p rd) (err (cat "infer-bind-lora!: non-finite or f32-overflowing weight in " k)) rd)))))
+
+  ;; Resolves a LoRA tensor to an f32 handle, returning (ok . (handle . fresh-p)) like ensure-f32-handle!.
+  ;; Host values must be finite in f32 before upload, and a non-f32 resident tensor's f32 copy is checked
+  ;; the same way; a whole f32 resident buffer is borrowed unchecked.
+  (def- ensure-finite-f32-handle! ((sess rt/RtSession) (k str) (x ten/Tensor)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (cond
+      ((full-f32-rt-handle-p x) (ok (cons (ten/tensor-rt-handle x) nil)))
+      ((needs-rt-materialize-p x)
+       (let ((r (materialize-f32-handle! sess x)))
+         (cond
+           ((not (ok-p r)) r)
+           ((eq (ten/tensor-dtype x) 'f32) (ok (cons (cdr r) t)))
+           (t (check-cast-finite! sess k (cdr r))))))
+      (t
+       (let* ((realized (if (ten/tensor-is-pure-p x) x (ten/ml-eval-pure x)))
+              (vals (ten/tensor-to-list realized)))
+         (if (not (all-f32-finite-p vals))
+           (err (cat "infer-bind-lora!: non-finite or f32-overflowing weight in " k))
+           (let ((r (rt/rt-upload-f32 sess (f32-vec-from-list vals))))
+             (if (ok-p r) (ok (cons (cdr r) t)) r)))))))
 
   ;; Binds LoRA adapter A/B tensors to runtime handles with epoch pinning. Rejects rank < 1, non-finite/negative
   ;; or f32-overflowing alpha / rank, malformed/unpaired/rank-mismatched 2D shapes, and non-finite host weights
@@ -687,12 +777,11 @@
       (ok (make-loraadapterweights lora-cfg acc owns-handles uploaded))
       (let* ((k (car ks))
              (t0 (get params k))
-             (is-rt (ten/tensor-is-rt-p t0))
              (rh (ensure-finite-f32-handle! sess k t0)))
         (if (not (ok-p rh))
           (rollback-handles! sess uploaded rh)
-          (let* ((h (cdr rh))
-                 (up2 (if is-rt uploaded (put uploaded h t)))
+          (let* ((h (car (cdr rh)))
+                 (up2 (if (cdr (cdr rh)) (put uploaded h t) uploaded))
                  (rk (rt/rt-epoch-keep! sess h)))
             (if (not (ok-p rk))
               (rollback-handles! sess up2 rk)
@@ -702,14 +791,14 @@
   ;; Deduplicated handle freeing
   ;; ---------------------------------------------------------------------------
 
-  ;; Collects the bound handles of every host (non runtime-resident) tensor: uploads the binding owns.
-  (def- uploaded-handles ((ks (list str)) (params (map str ten/Tensor)) (bound (map str i64))
+  ;; Collects the bound fp handles this binding created (host uploads and copies of resident views or
+  ;; non-f32 buffers): the uploads the binding always owns. Quantized pairs are never fp handles.
+  (def- uploaded-handles ((ks (list str)) (bound (map str i64)) (created (map i64 bool))
                           (acc (map i64 bool))) -> (map i64 bool)
     (if (null ks) acc
-      (uploaded-handles (cdr ks) params bound
-        (if (and (not (ten/tensor-is-rt-p (get params (car ks)))) (has bound (car ks)))
-          (put acc (get bound (car ks)) t)
-          acc))))
+      (uploaded-handles (cdr ks) bound created
+        (let ((h (get bound (car ks))))
+          (if (has created h) (put acc h t) acc)))))
 
   ;; Collects all unique handle IDs from an fp-handles map into a set.
   (def- collect-fp-handles ((ks (list str)) (m (map str i64)) (seen (map i64 bool))) -> (map i64 bool)
@@ -734,6 +823,27 @@
     (if (null hs) acc
       (let ((r (rt/rt-free sess (car hs))))
         (free-handle-set-loop sess (cdr hs) (if (and (ok-p acc) (not (ok-p r))) r acc)))))
+
+  ;; Inserts every handle ID in hs into seen.
+  (def- insert-handle-ids ((hs (list i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null hs) seen (insert-handle-ids (cdr hs) (put seen (car hs) t))))
+
+  ;; Returns the deduplicated daemon handle IDs owned (freed on teardown) by mw.
+  (def infer-weight-owned-handles ((mw ModelWeights)) -> (list i64)
+    (let* ((q-set (collect-q-handles (map-keys (modelweights-q-weights mw))
+                                     (modelweights-q-weights mw) (map)))
+           (all (if (modelweights-owns-handles mw)
+                  (collect-fp-handles (map-keys (modelweights-fp-handles mw))
+                                      (modelweights-fp-handles mw) q-set)
+                  (insert-handle-ids (map-keys (modelweights-uploaded mw)) q-set))))
+      (map-keys all)))
+
+  ;; Returns the deduplicated daemon handle IDs owned (freed on teardown) by lw.
+  (def infer-lora-owned-handles ((lw LoraAdapterWeights)) -> (list i64)
+    (if (loraadapterweights-owns-handles lw)
+      (map-keys (collect-fp-handles (map-keys (loraadapterweights-handles lw))
+                                    (loraadapterweights-handles lw) (map)))
+      (map-keys (loraadapterweights-uploaded lw))))
 
   ;; Frees all handles owned by ModelWeights, deduplicating tied embed/lm_head aliases.
   (def infer-free-weights! ((sess rt/RtSession) (mw ModelWeights)) -> (pair sym any) (!io !fs !net !try)
@@ -1198,6 +1308,12 @@
                   (ok (list cos-h sin-h))
                   (let ((_f1 (rt/rt-free sess cos-h)) (_f2 (rt/rt-free sess sin-h)))
                     (if (ok-p rk1) rk2 rk1))))))))))
+
+  ;; Returns the daemon handle IDs owned (freed on teardown) by plan (nil for nil or host-only plans).
+  (def infer-fwd-plan-owned-handles ((plan (? FwdPlan))) -> (list i64)
+    (if (or (null plan) (fx= (fwdplan-cos-h plan) 0))
+      nil
+      (cons (fwdplan-cos-h plan) (cons (fwdplan-sin-h plan) (fwdplan-consts plan)))))
 
   ;; Frees a plan's resident RoPE tables and constants (no-op for nil or a host-only plan).
   (def infer-free-fwd-plan! ((sess rt/RtSession) (plan (? FwdPlan))) -> (pair sym any) (!io !fs !net !try)

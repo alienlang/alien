@@ -5487,6 +5487,20 @@ def xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState):
             return (None, text)
         else:
             return (True, [xaire_wrap_arena(text, astk)])
+    elif al_eq(op, sym("find-in")):
+        ok_byte, n = xaire_deref_mem(nth(3, args), dgen, mem)
+        if (ok_byte is None):
+            return (None, n)
+        elif (not al_truthy(xaire_fixnum_p(n))):
+            return (None, [sym("trap"), "bounds", "Index out of bounds"])
+        else:
+            ok, v = xaire_deref_mem(head(args), dgen, mem)
+            if (ok is None):
+                return (None, v)
+            elif (not stringp(v)):
+                return (None, [sym("trap"), "type", "Expected string"])
+            else:
+                return xaire_byte_indexed(op, nth(3, spec), v, tail(args), dgen, astk, mem)
     else:
         ok, v = xaire_deref_mem(head(args), dgen, mem)
         if (ok is None):
