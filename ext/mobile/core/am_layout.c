@@ -314,9 +314,11 @@ static bool mk_entry_eq(const AmApp *app, const AmMEntry *e, const AmMKey *k, ui
 static uint32_t mcache_lookup_h(AmApp *app, const AmMKey *k, uint64_t hs,
                                 int32_t *w, int32_t *h) {
     if (app->mcache_count == 0U) return 0;
-    uint32_t s = (uint32_t)(hs & (AM_MCACHE_SLOTS - 1U));
-    for (uint32_t probe = 0; probe < AM_MCACHE_SLOTS; ++probe) {
-        AmMEntry *e = &app->mcache[(s + probe) & (AM_MCACHE_SLOTS - 1U)];
+    uint32_t mask = app->mcache_mask;
+    uint32_t slots = app->cfg.mcache_slots;
+    uint32_t s = (uint32_t)(hs & mask);
+    for (uint32_t probe = 0; probe < slots; ++probe) {
+        AmMEntry *e = &app->mcache[(s + probe) & mask];
         if (!e->used) return 0;
         if (mk_entry_eq(app, e, k, hs)) {
             *w = e->w_q4;
@@ -329,7 +331,8 @@ static uint32_t mcache_lookup_h(AmApp *app, const AmMKey *k, uint64_t hs,
 
 void am_mcache_flush(AmApp *app, uint32_t env_gen) {
     if (app->mcache_count != 0U) {
-        for (uint32_t i = 0; i < AM_MCACHE_SLOTS; ++i) app->mcache[i].used = 0;
+        uint32_t slots = app->cfg.mcache_slots;
+        for (uint32_t i = 0; i < slots; ++i) app->mcache[i].used = 0;
     }
     app->mcache_count = 0;
     app->mcache_pool_used = 0;
@@ -342,16 +345,19 @@ uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h) {
 }
 
 int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
+    if ((uint32_t)k->text_len > app->cfg.mcache_pool_bytes) return AM_ERR_OOM;
     int32_t ow, oh;
     if (am_mcache_lookup(app, k, &ow, &oh)) return AM_OK;
-    if (app->mcache_count >= AM_MCACHE_MAX_ENTRIES ||
-        (uint32_t)k->text_len > AM_MCACHE_POOL_BYTES - app->mcache_pool_used) {
+    if (app->mcache_count >= app->cfg.mcache_max_entries ||
+        (uint32_t)k->text_len > app->cfg.mcache_pool_bytes - app->mcache_pool_used) {
         am_mcache_flush(app, app->mcache_env_gen);
     }
     uint64_t hs = mk_hash(k);
-    uint32_t s = (uint32_t)(hs & (AM_MCACHE_SLOTS - 1U));
-    for (uint32_t probe = 0; probe < AM_MCACHE_SLOTS; ++probe) {
-        AmMEntry *e = &app->mcache[(s + probe) & (AM_MCACHE_SLOTS - 1U)];
+    uint32_t mask = app->mcache_mask;
+    uint32_t slots = app->cfg.mcache_slots;
+    uint32_t s = (uint32_t)(hs & mask);
+    for (uint32_t probe = 0; probe < slots; ++probe) {
+        AmMEntry *e = &app->mcache[(s + probe) & mask];
         if (e->used) continue;
         e->used = 1;
         e->hash = hs;
@@ -636,7 +642,7 @@ static bool lay_measure(Lay *L, const AmMKey *k, int32_t *w, int32_t *h) {
         }
     }
     uint32_t need = 20U + k->text_len;
-    if (app->mreq_count >= AM_MAX_MEASURE_BATCH || need > AM_MMQ_BUF_BYTES - L->mmq_pos) {
+    if (app->mreq_count >= AM_MAX_MEASURE_BATCH || need > app->cfg.mmq_buf_bytes - L->mmq_pos) {
         L->batch_full = true;
         return false;
     }
@@ -1255,8 +1261,9 @@ int am_layout_run(AmApp *app) {
     L.tb = app->tree_buf[1U - app->tree_active];
     L.th = am_tree_hdr(L.tb);
     am_memset(L.th, 0, sizeof(*L.th));
+    uint32_t tree_cap = app->cfg.tree_snapshot_bytes & ~7U;
     L.th->magic = AM_TREE_MAGIC;
-    L.th->cap = AM_TREE_SNAPSHOT_BYTES;
+    L.th->cap = tree_cap;
     L.th->measure_env_gen = t->measure_env_gen;
     L.th->vp_w = t->vp.w;
     L.th->vp_h = t->vp.h;
@@ -1264,7 +1271,7 @@ int am_layout_run(AmApp *app) {
     L.th->vp_safe_bot = t->vp.safe_bot;
     L.th->display_scale = t->vp.scale;
     L.nodes = am_tree_nodes(L.tb);
-    L.max_nodes = (AM_TREE_SNAPSHOT_BYTES - 64U) / (uint32_t)sizeof(AmTNode);
+    L.max_nodes = (tree_cap - 64U) / (uint32_t)sizeof(AmTNode);
     L.aux = (LAux *)am_arena_alloc_raw(&app->scratch, sizeof(LAux) * (size_t)L.max_nodes);
     if (L.aux == NULL) return AM_ERR_OOM;
     L.ob = (t->has_old_tree) ? app->tree_buf[app->tree_active] : NULL;
@@ -1306,6 +1313,7 @@ int am_layout_run(AmApp *app) {
     }
     if (rc == AM_STATUS_MEASURE_PENDING) {
         uint32_t count = app->mreq_count;
+        if (count == 0U) return AM_ERR_OOM;
         if (t->measure_misses + count > AM_MAX_MEASURE_FRAME) return AM_ERR_MEASURE_LIMIT;
         t->measure_misses += count;
         t->measure_round = L.round;

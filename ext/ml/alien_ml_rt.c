@@ -4267,8 +4267,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
-        rt_cuda_streams_sync_comm(st);
-        if (!rt_dist_destroy(pg_id, errcode, errbuf, sizeof(errbuf))) {
+        if (!dist_reject_capture(st, errcode, errbuf, sizeof(errbuf))) rt_cuda_streams_sync_comm(st);
+        if (!rt_dist_destroy(st, pg_id, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }

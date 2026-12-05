@@ -1,0 +1,99 @@
+;;; lib/exp/sql_scope.aln -- Name-resolution scope entries (Source) and their column/alias lookups for exp.sql
+;;; Macro-free internal helper sub-module imported by lib/exp/sql.aln (not a public API).
+
+(module exp.sql_scope
+  (export Source find-unqual find-source source-cols count-alias table-source common-cols hide-cols dup-alias
+          ref-name)
+  (import exp.sql_util)
+
+  ;; Name-resolution source: alias, column lookup names, display names, affinities, offset in the joined row and
+  ;; the USING columns hidden from unqualified lookup and *.
+  (data Source (Source (alias str) (cols (list str)) (names (list str)) (affs (list i64)) (base i64) (hidden (list str))))
+
+  ;; Matches of an unqualified column in a scope level: (base + position . affinity) pairs.
+  (def find-unqual ((srcs (list Source)) (col str) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null srcs)
+      acc
+      (match (car srcs)
+        ((Source _al cols _nm affs base hidden)
+         (let ((k (str-pos cols col 0)))
+           (find-unqual (cdr srcs) col
+                        (if (and (fx>= k 0) (fx< (str-pos hidden col 0) 0)) (cons (cons (fx+ base k) (nth k affs)) acc) acc)))))))
+
+  ;; Source with the given alias in a scope level, or nil.
+  (def find-source ((srcs (list Source)) (alias str)) -> (? Source)
+    (cond
+      ((null srcs) nil)
+      ((match (car srcs) ((Source al _c _n _a _b _h) (equal al alias))) (car srcs))
+      (t (find-source (cdr srcs) alias))))
+
+  ;; Lookup names of a source's columns.
+  (def source-cols ((s Source)) -> (list str)
+    (match s
+      ((Source _al cols _n _a _b _h) cols)))
+
+  ;; Number of sources with the given alias.
+  (def count-alias ((srcs (list Source)) (alias str) (n i64)) -> i64
+    (if (null srcs)
+      n
+      (count-alias (cdr srcs) alias (if (match (car srcs) ((Source al _c _n _a _b _h) (equal al alias))) (fx+ n 1) n))))
+
+  ;; Source of a named relation (CTE or table) at row offset base.
+  (def table-source ((alias str) (cols (list str)) (affs (list i64)) (base i64)) -> Source
+    (Source alias (lower-all cols nil) cols affs base nil))
+
+  ;; Visible column names of the left sources that the right sources also have (NATURAL JOIN).
+  (def common-cols ((ls (list Source)) (rs (list Source)) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (match (car ls)
+        ((Source _al cols _n _a _b hidden)
+         (common-cols (cdr ls) rs (common-cols-1 cols hidden rs acc))))))
+
+  ;; Names from cols (not hidden) present in some right source, appended to acc without duplicates.
+  (def- common-cols-1 ((cols (list str)) (hidden (list str)) (rs (list Source)) (acc (list str))) -> (list str)
+    (cond
+      ((null cols) acc)
+      ((and (fx< (str-pos hidden (car cols) 0) 0) (pairp (find-unqual rs (car cols) nil)) (not (member (car cols) acc)))
+       (common-cols-1 (cdr cols) hidden rs (cons (car cols) acc)))
+      (t (common-cols-1 (cdr cols) hidden rs acc))))
+
+  ;; Sources with the given names hidden from unqualified lookup.
+  (def hide-cols ((srcs (list Source)) (names (list str)) (acc (list Source))) -> (list Source)
+    (if (null srcs)
+      (reverse acc)
+      (match (car srcs)
+        ((Source al cols nm affs base hidden)
+         (hide-cols (cdr srcs) names (cons (Source al cols nm affs base (append hidden names)) acc))))))
+
+  ;; True when two sources that both show columns to * share a non-empty alias (unaliased subqueries never clash,
+  ;; and a source whose columns USING or NATURAL hides adds nothing, as in SQLite).
+  (def dup-alias ((srcs (list Source))) -> bool
+    (cond
+      ((null srcs) nil)
+      ((match (car srcs)
+         ((Source al cols _n _a _b hidden) (and (not (equal al "")) (shows-cols cols hidden) (fx> (count-showing srcs al 0) 1))))
+       t)
+      (t (dup-alias (cdr srcs)))))
+
+  ;; Number of sources named alias that show at least one column to *.
+  (def- count-showing ((srcs (list Source)) (alias str) (n i64)) -> i64
+    (if (null srcs)
+      n
+      (count-showing (cdr srcs) alias
+                     (match (car srcs) ((Source al cols _n _a _b hidden) (if (and (equal al alias) (shows-cols cols hidden)) (fx+ n 1) n))))))
+
+  ;; True when some column is not hidden.
+  (def- shows-cols ((cols (list str)) (hidden (list str))) -> bool
+    (cond
+      ((null cols) nil)
+      ((fx< (str-pos hidden (car cols) 0) 0) t)
+      (t (shows-cols (cdr cols) hidden))))
+
+  ;; Display name of a column reference resolved in the current sources, or "".
+  (def ref-name ((srcs (list Source)) (tbl str) (col str)) -> str
+    (cond
+      ((null srcs) "")
+      ((match (car srcs) ((Source al cols _n _a _b _h) (and (or (equal tbl "") (equal tbl al)) (fx>= (str-pos cols col 0) 0))))
+       (match (car srcs) ((Source _al cols names _a _b _h) (nth (str-pos cols col 0) names))))
+      (t (ref-name (cdr srcs) tbl col)))))

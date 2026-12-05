@@ -24,6 +24,14 @@
  *     live; create again after alien_ml_ffi_destroy.
  *   - Every entry point is serialized by one process-wide mutex, so any thread may call any function.
  *     The runtime's own worker pool still parallelizes each kernel.
+ *   - fork(): a child inherits none of the runtime's worker threads, so it abandons the inherited runtime:
+ *     every call with that handle returns RT_FFI_E_CLOSED (nothing of it is freed or unlinked; its session
+ *     directory still belongs to the parent) and the child may create its own runtime, except when another
+ *     thread held the runtime at fork() time, inside a call or across its own concurrent fork()
+ *     (alien_ml_ffi_create then fails with RT_FFI_E_INIT there). The parent is unaffected, whichever threads
+ *     fork() and however many fork() at once.
+ *   - dlclose() the library only after alien_ml_ffi_destroy; unloading restores the SIGBUS disposition the
+ *     mmap-table guard replaced.
  *   - Return codes are RT_FFI_OK (0) or a negative RT_FFI_E_*; alien_ml_ffi_last_error() then returns this
  *     thread's message (for daemon-reported failures, "<ERR_CODE> <message>" exactly as on the wire).
  *   - alien_ml_ffi_rpc speaks the frozen V1 ASCII line protocol and reports protocol errors as "ERR ..." text
@@ -32,7 +40,12 @@
  *     they stay valid until the handle is freed (FREE, EPOCH_POP, donation to BATCH/PLAN_RUN), the session
  *     is destroyed, or a SHUTDOWN is processed. Using them afterwards is a caller bug (as with
  *     torch.from_blob). They must be treated as read-only unless the caller owns the handle; use
- *     alien_ml_ffi_write to update a tensor in place.
+ *     alien_ml_ffi_write to update a tensor in place. Reads through a pointer into an mmap-backed table
+ *     (TBE_MMAP_OPEN) are the caller's own, including passing one as the src of alien_ml_ffi_upload* or
+ *     alien_ml_ffi_write: after the table's backing file shrinks they raise SIGBUS in the caller.
+ *   - The library's own copies of mmap-backed tables (alien_ml_ffi_download*, alien_ml_ffi_write) run under
+ *     the runtime's SIGBUS guard: a truncated backing file (or, for a write, a full disk) makes them return
+ *     RT_FFI_E_RPC with "ERR_IO ..." as the wire DOWNLOAD reports it, instead of killing the process.
  */
 
 #include <stddef.h>
@@ -188,7 +201,9 @@ RT_FFI_API int32_t alien_ml_ffi_tensor_view(RtFfiState *st, uint64_t h, RtFfiTen
 RT_FFI_API const void *alien_ml_ffi_tensor_ptr(RtFfiState *st, uint64_t h, int32_t *out_dtype, int64_t *out_numel);
 
 /* Exports tensor h zero-copy as a legacy DLPack DLManagedTensor of the given shape (ndim 0..8;
- * the product of shape must equal numel; NULL shape with ndim == 1 means [numel], ndim == 0 is a scalar
+ * the product of shape must equal numel, and every compact row-major byte stride, computed with max(dim, 1) as
+ * PyTorch and NumPy do, must fit in int64_t, which only a shape with a zero dimension can violate; NULL shape
+ * with ndim == 1 means [numel], ndim == 0 is a scalar
  * with dl_tensor.shape == NULL). Read-only mappings are refused (RT_FFI_E_UNSUPPORTED): the legacy
  * struct cannot carry a read-only flag. The consumer calls
  * deleter exactly once; the deleter frees only the descriptor (never the tensor) and is safe after
