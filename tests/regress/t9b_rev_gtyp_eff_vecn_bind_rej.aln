@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review C5: a length-indexed vector argument must still bind the effect variable of an
+;; unindexed (vec (fn ... !e)) parameter.
+(def (run1 !e) ((fs (vec (fn (i64) i64 !e)))) -> i64 !e (funcall (vec-ref fs 0) 1))
+
+(def go ((fs (vec (fn (i64) i64 !io) 2))) -> i64 (run1 fs))
+
+(def main () -> i64 0)

@@ -1608,6 +1608,18 @@
     stbl
     (put (if (null stbl) (map) stbl) "__cur_tpset" tpset)))
 
+;; Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
+;; application on an imported or otherwise unresolved constructor (`(ExtRouter !e)`) still erases its effect
+;; argument instead of leaking an undeclared target type parameter.
+(def xar-stbl-with-evset (stbl evset)
+  (if (null evset)
+    stbl
+    (put (if (null stbl) (map) stbl) "__cur_evset" evset)))
+
+;; Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
+(def xar-cur-evset (stbl)
+  (if (null stbl) nil (get stbl "__cur_evset")))
+
 ;; Resolve the active generic type-parameter set from an explicit argument or the symbol table's scoped slot.
 (def xar-eff-tpset (tpset stbl)
   (cond
@@ -1655,6 +1667,138 @@
 ;; Split a generic header parameter list into `(values value-tparams effect-vars)` preserving declaration order.
 (def xar-partition-tparams (tps)
   (xar-partition-tparams-loop tps nil nil))
+
+;; Value (non-effect) parameters of a declared type header, the arity a target type application carries.
+(def xar-value-tparams (tps)
+  (bind (vtps _evs) (xar-partition-tparams tps)
+    vtps))
+
+;; Recognize a `!`-prefixed symbol in a type-argument position (a static capability `!io`, a declared
+;; `!e` effect variable, or a `!Type` uniqueness sigil), which is the only shape an effect argument takes.
+(def xar-bang-sym-p (x) -> bool
+  (and (symbolp x)
+       (let ((s (str x)))
+         (and (fx> (len s) 1) (fx= (at s 0) 33)))))
+
+;; Lowercased name of a `!`-prefixed symbol with the sigil removed (`!fs-ro` -> `fs-ro`).
+(def xar-bang-sym-name (x) -> str
+  (let ((s (str x)))
+    (string-downcase (sub s 1 (len s)))))
+
+;; Recognize a static capability argument (`!io`, `!fs-ro`, ...) applied to an effect-parameterized type.
+(def xar-cap-type-arg-p (x) -> bool
+  (and (xar-bang-sym-p x) (xar-cap-name-valid-p (xar-bang-sym-name x))))
+
+;; Recognize an effect argument filling a slot the applied header does not resolve: when the type constructor is
+;; imported or otherwise unknown, a `!`-symbol naming one of the enclosing function's declared effect variables is
+;; an effect argument, never a value type (a `!Node` uniqueness sigil names no effect variable and stays a value).
+(def xar-evset-eff-arg-p (a tp evset) -> bool
+  (and (equal tp "") (not (null evset)) (xar-bang-sym-p a)
+       (has evset (string-downcase (str a)))))
+
+;; Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
+;; (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
+;; or a declared effect variable applied to an unresolved (imported or external) constructor.
+(def xar-eff-type-arg-p (a tp evset) -> bool
+  (let ((tp-eff (and (stringp tp) (xar-eff-var-str-p tp))))
+    (cond
+      ((xar-bang-sym-p a)
+       (or (xar-cap-type-arg-p a) tp-eff (xar-evset-eff-arg-p a tp evset)))
+      ((null a) tp-eff)
+      ((and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p)) t)
+      (t nil))))
+
+;; Walk a type application's arguments against the applied declaration's header parameters in
+;; lockstep, dropping every argument that fills an `!e` effect slot (or names a capability directly).
+(def xar-strip-eff-args-loop (args tps evset acc)
+  (if (null args)
+    (reverse acc)
+    (let ((a (car args))
+          (tp (if (pairp tps) (car tps) ""))
+          (rem-tps (if (pairp tps) (cdr tps) nil)))
+      (if (xar-eff-type-arg-p a tp evset)
+        (xar-strip-eff-args-loop (cdr args) rem-tps evset acc)
+        (xar-strip-eff-args-loop (cdr args) rem-tps evset (cons a acc))))))
+
+;; Cheap guard: could any argument be an effect spec at all (so the applied header is resolved only
+;; for the rare effect-parameterized application)?
+(def xar-any-eff-shaped-arg-p (args) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((or (null (car args))
+         (xar-bang-sym-p (car args))
+         (and (pairp (car args)) (xar-proper-list-p (car args))
+              (xar-all-p (car args) xar-eff-sym-valid-p)))
+     t)
+    (t (xar-any-eff-shaped-arg-p (cdr args)))))
+
+;; Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
+;; type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
+;; view are untouched.
+(def xar-strip-eff-type-args (args hn stbl mod-ctx)
+  (if (not (xar-any-eff-shaped-arg-p args))
+    args
+    (xar-strip-eff-args-loop args (xar-resolve-type-tparams hn stbl mod-ctx)
+      (xar-cur-evset stbl) nil)))
+
+;; Literal natural-number length of a length-indexed vector annotation, or -1 when the argument is
+;; missing, is not an integer literal, is negative, or exceeds i64 (`(vec T n)` with a symbolic `n`
+;; stays unindexed).
+(def xar-vec-len-lit (x) -> i64
+  (if (and (numberp x) (not (f64p x)) (>= x 0) (<= x 9223372036854775807)) x -1))
+
+;; Declared length of `(vec T N)` / `(pvec T N)`, or -1 for a plain one-argument vector annotation.
+(def xar-vec-tail-len (args) -> i64
+  (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
+    (xar-vec-len-lit (cadr args))
+    -1))
+
+;; Declared length of a primitive `(f64-vec N)`-style annotation, or -1 when it carries no literal length.
+(def xar-prim-vec-len (args) -> i64
+  (if (and (pairp args) (null (cdr args)))
+    (xar-vec-len-lit (car args))
+    -1))
+
+;; Recognize the five length-indexable primitive vector heads (`f64-vec`, `i64-vec`, `f32-vec`, `i32-vec`, `u8-vec`).
+(def xar-prim-vec-head-p ((nm str)) -> bool
+  (or (equal nm "f64-vec") (equal nm "i64-vec") (equal nm "f32-vec")
+      (equal nm "i32-vec") (equal nm "u8-vec")))
+
+;; `/* len=N */` provenance comment appended to targets whose type system cannot carry the length itself.
+(def xar-len-cmt ((n i64)) -> str
+  (cat " /* len=" (str n) " */"))
+
+;; Element type of a primitive length-indexed vector in Python, JS/TS, or Rust (Rust uses it to build `[T; N]`).
+(def xar-prim-vec-elem ((nm str) (lang str)) -> str
+  (cond
+    ((equal nm "f64-vec") (xar-lang-case lang "float" "number" "f64"))
+    ((equal nm "f32-vec") (xar-lang-case lang "float" "number" "f32"))
+    ((equal nm "i64-vec") (xar-lang-case lang "int" "bigint" "i64"))
+    ((equal nm "i32-vec") (xar-lang-case lang "int" "number" "i32"))
+    (t (xar-lang-case lang "int" "number" "u8"))))
+
+;; Go element type of a primitive length-indexed vector, used to build `[]T /* len=N */`.
+(def xar-go-prim-vec-elem ((nm str)) -> str
+  (cond
+    ((equal nm "f64-vec") "float64")
+    ((equal nm "f32-vec") "float32")
+    ((equal nm "i64-vec") "int64")
+    ((equal nm "i32-vec") "int32")
+    (t "uint8")))
+
+;; C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> /* len=N */`.
+(def xar-cpp-prim-vec-elem ((nm str)) -> str
+  (cond
+    ((equal nm "f64-vec") "double")
+    ((equal nm "f32-vec") "float")
+    ((equal nm "i64-vec") "int64_t")
+    ((equal nm "i32-vec") "int32_t")
+    (t "uint8_t")))
+
+;; Erlang element type of a primitive length-indexed vector: Erlang lists carry no length, so
+;; `(f64-vec N)` is the same `list(float())` its unindexed spelling renders as.
+(def xar-erl-prim-vec-elem ((nm str)) -> str
+  (if (or (equal nm "f64-vec") (equal nm "f32-vec")) "float()" "integer()"))
 
 ;; Convert a declaration's generic type parameters (excluding `!`-prefixed effect variables) into collision-free target identifiers and a scoped lookup map.
 (def xar-disambig-tparams (tps kw is-go)
@@ -1772,11 +1916,17 @@
               (n (xar-proper-list-len args)))
          (cond
            ((and isb (equal hn "vec"))
-            (and (fx= n 1) (xar-is-type-expr-ctx-p (car args) stbl tpset mod-ctx)))
+            (and (or (fx= n 1) (and (fx= n 2) (fx>= (xar-vec-tail-len args) 0)))
+                 (xar-is-type-expr-ctx-p (car args) stbl tpset mod-ctx)))
            ((and isb (equal hn "map"))
             (and (fx= n 2) (xar-is-type-expr-list-ctx-p args stbl tpset mod-ctx)))
+           ((xar-prim-vec-head-p hn)
+            (and (fx= n 1) (fx>= (xar-prim-vec-len args) 0)))
            (isb nil)
-           ((or (equal hn "list") (equal hn "vec") (equal hn "pvec") (equal hn "?") (equal hn "future"))
+           ((or (equal hn "vec") (equal hn "pvec"))
+            (and (or (fx= n 1) (and (fx= n 2) (fx>= (xar-vec-tail-len args) 0)))
+                 (xar-is-type-expr-ctx-p (car args) stbl tpset mod-ctx)))
+           ((or (equal hn "list") (equal hn "?") (equal hn "future"))
             (and (fx= n 1) (xar-is-type-expr-ctx-p (car args) stbl tpset mod-ctx)))
            ((xar-str-eq2 hn "map" "pair")
             (and (fx= n 2) (xar-is-type-expr-list-ctx-p args stbl tpset mod-ctx)))
@@ -1795,10 +1945,13 @@
                  (xar-is-type-expr-list-ctx-p (car args) stbl tpset mod-ctx)
                  (xar-is-type-expr-ctx-p (cadr args) stbl tpset mod-ctx)))
            (t
-            (let ((tps (xar-resolve-type-tparams (string-downcase (str (car ty))) stbl mod-ctx)))
+            (let* ((lowhd (string-downcase (str (car ty))))
+                   (tps (xar-resolve-type-tparams lowhd stbl mod-ctx))
+                   (vargs (xar-strip-eff-type-args args lowhd stbl mod-ctx)))
               (and (not (null tps))
-                   (fx= n (xar-proper-list-len tps))
-                   (xar-is-type-expr-list-ctx-p args stbl tpset mod-ctx))))))))
+                   (fx= (xar-proper-list-len vargs)
+                        (xar-proper-list-len (xar-value-tparams tps)))
+                   (xar-is-type-expr-list-ctx-p vargs stbl tpset mod-ctx))))))))
     (t nil)))
 
 ;; Convenience wrapper validating a type expression with local type parameters and no module context.
@@ -2042,7 +2195,7 @@
              (t (xar-lookup-pascal-in raw-sym env stbl kw lang))))))
       ((and (pairp ty) (symbolp (car ty)))
        (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
-         (let ((args (cdr ty))
+         (let ((args (xar-strip-eff-type-args (cdr ty) hn stbl (xar-env-to-mod-ctx env)))
                (stbl-sub (xar-stbl-rust-dyn stbl lang)))
            (cond
              ((equal hn "?")
@@ -2076,16 +2229,31 @@
                   (cat "Promise<" elem ">")
                   (cat "Future<" elem ">"))))
              ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
-              (let ((elem (if (pairp args) (xar-render-type-in (car args) lang kw env stbl-sub) (xar-render-type-in 'any lang kw env stbl-sub))))
-                (xar-lang-case lang
-                  (cat "list[" elem "]")
-                  (if (and (or (xar-str-contains-p elem "=>")
-                               (xar-str-contains-p elem " | ")
-                               (and (fx>= (len elem) 9) (equal (sub elem 0 9) "readonly ")))
-                           (not (xar-paren-wrapped-p elem)))
-                    (cat "readonly (" elem ")[]")
-                    (cat "readonly " elem "[]"))
-                  (cat "Vec<" elem ">"))))
+              (let* ((elem (if (pairp args) (xar-render-type-in (car args) lang kw env stbl-sub) (xar-render-type-in 'any lang kw env stbl-sub)))
+                     (vlen (if (equal hn "list") -1 (xar-vec-tail-len args)))
+                     (ts-arr (if (and (or (xar-str-contains-p elem "=>")
+                                          (xar-str-contains-p elem " | ")
+                                          (xar-str-contains-p elem "/*")
+                                          (and (fx>= (len elem) 9) (equal (sub elem 0 9) "readonly ")))
+                                      (not (xar-paren-wrapped-p elem)))
+                               (cat "readonly (" elem ")[]")
+                               (cat "readonly " elem "[]"))))
+                (cond
+                  ((fx< vlen 0)
+                   (xar-lang-case lang (cat "list[" elem "]") ts-arr (cat "Vec<" elem ">")))
+                  ((equal lang "py") (cat "Annotated[list[" elem "], " (str vlen) "]"))
+                  ((equal lang "js") (cat "Array<" elem ">"))
+                  ((equal lang "ts") (cat ts-arr (xar-len-cmt vlen)))
+                  (t (cat "[" elem "; " (str vlen) "]")))))
+             ((xar-prim-vec-head-p hn)
+              (let ((vlen (xar-prim-vec-len args))
+                    (base (xar-render-type-in (car ty) lang kw env stbl)))
+                (cond
+                  ((fx< vlen 0) base)
+                  ((equal lang "py") (cat "Annotated[" base ", " (str vlen) "]"))
+                  ((equal lang "js") base)
+                  ((equal lang "ts") (cat base (xar-len-cmt vlen)))
+                  (t (cat "[" (xar-prim-vec-elem hn lang) "; " (str vlen) "]")))))
              ((equal hn "map")
               (let* ((kt (if (pairp args) (xar-render-type-in (car args) lang kw env stbl-sub) (xar-render-type-in 'any lang kw env stbl-sub)))
                      (vt (if (and (pairp args) (pairp (cdr args))) (xar-render-type-in (cadr args) lang kw env stbl-sub) (xar-render-type-in 'any lang kw env stbl-sub))))
@@ -3180,6 +3348,35 @@
       (t (let ((hit (get stbl (cat "__lamvar_" (string-downcase (str callee))))))
            (if (null hit) -1 hit))))))
 
+;; Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
+(def xar-sized-vec-push (f stk)
+  (if (not (pairp f))
+    stk
+    (xar-sized-vec-push (cdr f) (cons (car f) stk))))
+
+;; Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
+;; the element type to reject value forms such as the `(vec 1 2)` vector literal.
+(def xar-sized-vec-form-p (f stbl)
+  (and (pairp f) (symbolp (car f)) (not (null (car f))) (not (eq (car f) t))
+       (xar-proper-list-p f)
+       (bind (_isb hn) (xar-strip-bang (string-downcase (str (car f))))
+         (let ((args (cdr f)))
+           (cond
+             ((xar-prim-vec-head-p hn) (fx>= (xar-prim-vec-len args) 0))
+             ((or (equal hn "vec") (equal hn "pvec"))
+              (and (fx>= (xar-vec-tail-len args) 0)
+                   (xar-is-type-expr-p (car args) stbl)))
+             (t nil))))))
+
+;; Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
+;; `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
+(def xar-prescan-sized-vec-loop (stk stbl)
+  (cond
+    ((not (pairp stk)) stbl)
+    ((not (pairp (car stk))) (xar-prescan-sized-vec-loop (cdr stk) stbl))
+    ((xar-sized-vec-form-p (car stk) stbl) (put stbl "__has_sized_vec" t))
+    (t (xar-prescan-sized-vec-loop (xar-sized-vec-push (car stk) (cdr stk)) stbl))))
+
 ;; Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 ;; and return the summary stats vector.
 (def xar-prescan-top-loop (forms df st ef sx jt sp pm io stbl cases)
@@ -3187,8 +3384,9 @@
          (s1b (if (has s1 "__has_adt") s1 (put s1 "__no_adt" t)))
          (s2 (xar-prescan-type-fields-loop forms s1b (map) nil))
          (s3 (xar-prescan-varfns-loop forms s2 nil))
-         (s4 (xar-prescan-lamvars-loop forms s3)))
-    (xar-prescan-top-loop-mod forms df st ef sx jt sp pm io s4 cases (map) nil)))
+         (s4 (xar-prescan-lamvars-loop forms s3))
+         (s5 (xar-prescan-sized-vec-loop (list forms) s4)))
+    (xar-prescan-top-loop-mod forms df st ef sx jt sp pm io s5 cases (map) nil)))
 
 ;; Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
 (def xar-prescan-with-cases (forms cases)
@@ -3258,8 +3456,12 @@
                      (cat (if (fx> st 0) "" "from __future__ import annotations\n")
                           "from typing import Generic, TypeVar\n"
                           (xar-render-py-tvar-names vs nil)))
+                   ""))
+         (py-ann (if (and (equal lang "py") (not (null stbl)) (has stbl "__has_sized_vec"))
+                   (cat (if (or (fx> st 0) has-gen) "" "from __future__ import annotations\n")
+                        "from typing import Annotated\n")
                    "")))
-    (cat head eff-line int-line py-dc py-gen)))
+    (cat head eff-line int-line py-dc py-gen py-ann)))
 
 ;;; ============================================================================
 ;;; Section 5: Idiomatic Expression Renderer (100% Syntax-Valid Single Exprs)
@@ -7513,8 +7715,8 @@
                  base-fn))
              (mod-ctx (xar-env-to-mod-ctx env0)))
         (bind (tvars tpset) (xar-disambig-tparams tparams kw nil)
-          (let* ((stbl-tp (xar-stbl-with-tpset stbl tpset))
-                 (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
+          (let* ((evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
+                 (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
                  (tgen-py (if (null tvars) "" (cat "[" (string-join tvars ", ") "]")))
                  (tgen-br (if (null tvars) "" (cat "<" (string-join tvars ", ") ">")))
                  (tmpl-acc (if (null tvars) nil (list (cat "@template " (string-join tvars ", "))))))
@@ -10943,7 +11145,7 @@
            (t (xar-go-lookup-pascal raw-sym env stbl kw))))))
     ((and (pairp ty) (symbolp (car ty)))
      (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
-       (let ((args (cdr ty)))
+       (let ((args (xar-strip-eff-type-args (cdr ty) hn stbl (xar-env-to-mod-ctx env))))
          (cond
            ((equal hn "?")
             (let ((inner (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any")))
@@ -10955,8 +11157,18 @@
            ((equal hn "tuple") "[]any")
            ((equal hn "future") "any")
            ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
-            (let ((elem (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any")))
-              (cat "[]" elem)))
+            (let ((elem (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any"))
+                  (vlen (if (equal hn "list") -1 (xar-vec-tail-len args))))
+              (cond
+                ((fx< vlen 0) (cat "[]" elem))
+                ;; Go writes both slice prefixes on the left, so a nested length rides with its own `[]`.
+                ((xar-str-contains-p elem "/* len=") (cat "[]" (xar-len-cmt vlen) " " elem))
+                (t (cat "[]" elem (xar-len-cmt vlen))))))
+           ((xar-prim-vec-head-p hn)
+            (let ((vlen (xar-prim-vec-len args)))
+              (if (fx< vlen 0)
+                (xar-go-render-type-tp (car ty) kw env stbl tpset)
+                (cat "[]" (xar-go-prim-vec-elem hn) (xar-len-cmt vlen)))))
            ((equal hn "map")
             (let ((kt (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any"))
                   (vt (if (and (pairp args) (pairp (cdr args))) (xar-go-render-type-tp (cadr args) kw env stbl tpset) "any")))
@@ -12640,7 +12852,7 @@
         (bind (tvars tpset) (xar-disambig-tparams tparams kw t)
           (let* ((tdecl (xar-go-fmt-tparams-decl tvars nil))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
-                 (stbl-tp (xar-stbl-with-tpset stbl tpset)))
+                 (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
             (if (not (or (null params) (pairp params) (symbolp params)))
               (cat "var " fn-name " = " (xar-go-render-expr params env0 stbl) "\n\n")
               (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
@@ -14013,7 +14225,7 @@
                 (cat tatom "()")))))))
       ((and (pairp ty) (symbolp (car ty)))
        (bind (isb hn) (xar-strip-bang (string-downcase (str (car ty))))
-         (let ((args (cdr ty))
+         (let ((args (xar-strip-eff-type-args (cdr ty) hn stbl (xar-env-to-mod-ctx env)))
                (raw-hd (if isb (sub (str (car ty)) 1 (len (str (car ty)))) (str (car ty)))))
            (cond
              ((equal hn "?")
@@ -14026,6 +14238,10 @@
              ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
               (let ((el (if (pairp args) (xar-erl-render-type (car args) env stbl eff-tp) "any()")))
                 (cat "list(" el ")")))
+             ((xar-prim-vec-head-p hn)
+              (if (fx< (xar-prim-vec-len args) 0)
+                (xar-erl-render-type (car ty) env stbl eff-tp)
+                (cat "list(" (xar-erl-prim-vec-elem hn) ")")))
              ((equal hn "map")
               (let ((kt (if (pairp args) (xar-erl-render-type (car args) env stbl eff-tp) "any()"))
                     (vt (if (and (pairp args) (pairp (cdr args))) (xar-erl-render-type (cadr args) env stbl eff-tp) "any()")))
@@ -15656,7 +15872,7 @@
              (mod-ctx (xar-env-to-mod-ctx (xar-env-with-mod (xar-env-empty "py") cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0))))
              (tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))))
              (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
-             (stbl-tp (xar-stbl-with-tpset stbl tpset))
+             (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
              (ann (if annotate (xar-erl-annotate-line form) "")))
         (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
             (xar-split-defun-parts-ev rest evset)
@@ -15982,13 +16198,16 @@
            ((equal hn "or")
             (and (xar-proper-list-p args) (xar-erl-type-safe-list-p args env stbl tpset safe-set)))
            ((equal hn "pid") t)
+           ((xar-prim-vec-head-p hn) (fx>= (xar-prim-vec-len args) 0))
            (t
             (bind (tatom is-rem) (xar-erl-resolve-type-atom raw-hd env stbl)
-              (let ((n (xar-proper-list-len args)))
+              (let* ((vargs (xar-strip-eff-type-args args (string-downcase (str (car ty)))
+                              stbl (xar-env-to-mod-ctx env)))
+                     (n (xar-proper-list-len vargs)))
                 (and (not is-rem)
                      (fx>= n 0)
                      (has safe-set (cat tatom "/" (str n)))
-                     (xar-erl-type-safe-list-p args env stbl tpset safe-set)))))))))
+                     (xar-erl-type-safe-list-p vargs env stbl tpset safe-set)))))))))
     (t t)))
 
 ;; Collect all `(type ...)` alias declarations across top-level and module forms, skipping duplicates and built-in Erlang type keys.
@@ -17096,7 +17315,7 @@
                   res)))))))
       ((and (pairp ty) (symbolp (car ty)))
        (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
-         (let ((args (cdr ty))
+         (let ((args (xar-strip-eff-type-args (cdr ty) hn stbl (xar-env-to-mod-ctx env)))
                (stbl-nobox (if (null box-set) stbl (put stbl "__cpp_box_types" nil))))
            (cond
              ((equal hn "?")
@@ -17107,8 +17326,16 @@
                 (if (null ts) "std::vector<AlVal>" (cat "std::tuple<" (string-join ts ", ") ">"))))
              ((equal hn "future") "AlVal")
              ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
-              (let ((elem (if (pairp args) (xar-cpp-render-type-tp (car args) kw env stbl-nobox tpset) "AlVal")))
-                (cat "std::vector<" elem ">")))
+              (let ((elem (if (pairp args) (xar-cpp-render-type-tp (car args) kw env stbl-nobox tpset) "AlVal"))
+                    (vlen (if (equal hn "list") -1 (xar-vec-tail-len args))))
+                (if (fx< vlen 0)
+                  (cat "std::vector<" elem ">")
+                  (cat "std::vector<" elem ">" (xar-len-cmt vlen)))))
+             ((xar-prim-vec-head-p hn)
+              (let ((vlen (xar-prim-vec-len args)))
+                (if (fx< vlen 0)
+                  (xar-cpp-render-type-tp (car ty) kw env stbl tpset)
+                  (cat "std::vector<" (xar-cpp-prim-vec-elem hn) ">" (xar-len-cmt vlen)))))
              ((equal hn "map")
               (let ((kt (if (pairp args) (xar-cpp-render-type-tp (car args) kw env stbl-nobox tpset) "AlVal"))
                     (vt (if (and (pairp args) (pairp (cdr args))) (xar-cpp-render-type-tp (cadr args) kw env stbl-nobox tpset) "AlVal")))
@@ -19921,7 +20148,7 @@
           (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
             (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil))
                    (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
-                   (stbl-tp (xar-stbl-with-tpset stbl tpset)))
+                   (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
               (bind (has-ret raw-ret _hc _cs _rq _en _dc body)
                 (xar-split-defun-parts-ev rest evset)
                 (bind (ret-ty-expr _hrp _rpred)
@@ -20097,7 +20324,7 @@
         (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
           (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil))
                  (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
-                 (stbl-tp (xar-stbl-with-tpset stbl tpset)))
+                 (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset)))
             (if (not (or (null params) (pairp params) (symbolp params)))
               (cat "inline const auto " fn-name " = " (xar-cpp-render-expr params env0 stbl) ";\n\n")
               (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
@@ -27024,7 +27251,454 @@
                        " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
                        " ge=" g-err " ce=" c-err))))))))))
 
-;; Dispatch one numbered self-test case (1..41) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
+;; declarations and their `!io` applications, plus all six length-indexed vector annotations.
+(def xar-st-t9b-src ()
+  (cat
+    "(struct (Router !e) (id i64))\n"
+    "(struct (Route v w !e) (k v) (val w))\n"
+    "(data (Res a !e) (Ok (v a)) (Err (m str)))\n"
+    "(type RouterIo (Router !io))\n"
+    "(type RouterPure (Router ()))\n"
+    "(type RouteIo (Route str i64 !io))\n"
+    "(type RouteFs (Route str i64 (!io !fs)))\n"
+    "(type ResIo (Res i64 !io))\n"
+    "(type Cells (f64-vec 4))\n"
+    "(type Tags (vec str 3))\n"
+    "(type Mask (u8-vec 8))\n"
+    "(type Counts (i64-vec 5))\n"
+    "(type Mixf (f32-vec 6))\n"
+    "(type Idx (i32-vec 7))\n"
+    "(type Grid (vec (vec i64 2) 3))\n"
+    "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n"
+    "(def t9b-router-id ((r (Router !io))) -> i64 (Router-id r))\n"
+    "(def t9b-route-key ((r (Route str i64 !io))) -> str (Route-k r))\n"
+    "(def t9b-board-cells ((b Board)) -> (f64-vec 4) (Board-cells b))\n"
+    "(def t9b-tag-count ((ts (vec str 3))) -> i64 (len ts))\n"
+    "(def t9b-cells-len ((cs (f64-vec 4))) -> i64 (len cs))\n"
+    "(def t9b-mask-len ((m (u8-vec 8))) -> i64 (len m))\n"
+    "(def t9b-grid-rows ((g (vec (vec i64 2) 3))) -> i64 (len g))\n"
+    "(def t9b-demo () -> i64\n"
+    "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n"
+    "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n"))
+
+;; Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
+;; effect parameters and the `[T; N]` length-indexed arrays for real.
+(def xar-st-t9b-rs-src ()
+  (cat
+    "(struct (Router !e) (id i64))\n"
+    "(struct (Route v w !e) (k v) (val w))\n"
+    "(data (Res a !e) (Ok (v a)) (Err (m str)))\n"
+    "(type RouterIo (Router !io))\n"
+    "(type RouterPure (Router ()))\n"
+    "(type RouteIo (Route str i64 !io))\n"
+    "(type RouteFs (Route str i64 (!io !fs)))\n"
+    "(type ResIo (Res i64 !io))\n"
+    "(type Cells (f64-vec 4))\n"
+    "(type Mask (u8-vec 8))\n"
+    "(type Counts (i64-vec 5))\n"
+    "(type Mixf (f32-vec 6))\n"
+    "(type Idx (i32-vec 7))\n"
+    "(type Tags (vec str 3))\n"
+    "(type Grid (vec (vec i64 2) 3))\n"
+    "(def t9b-rs-cells ((c (f64-vec 4))) -> (f64-vec 4) c)\n"
+    "(def t9b-rs-mask ((m (u8-vec 8))) -> (u8-vec 8) m)\n"
+    "(def t9b-rs-counts ((c (i64-vec 5))) -> (i64-vec 5) c)\n"
+    "(def t9b-rs-mix ((m (f32-vec 6))) -> (f32-vec 6) m)\n"
+    "(def t9b-rs-idx ((i (i32-vec 7))) -> (i32-vec 7) i)\n"
+    "(def t9b-rs-tags ((ts (vec str 3))) -> (vec str 3) ts)\n"
+    "(def t9b-rs-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3) g)\n"
+    "(def t9b-rs-router ((r (Router !io))) -> (Router !io) r)\n"
+    "(def t9b-rs-route ((r (Route str i64 !io))) -> (Route str i64 !io) r)\n"
+    "(def t9b-rs-res ((r (Res i64 !io))) -> (Res i64 !io) r)\n"))
+
+;; Python tail invoking the rendered demo so the length-indexed view runs end to end under python3.
+(def xar-st-t9b-py-tail ()
+  "print(t9b_demo())\n")
+
+;; Node tail invoking the rendered demo so the JSDoc view runs end to end under node.
+(def xar-st-t9b-js-tail ()
+  "console.log(String(t9bDemo()));\n")
+
+;; Assert the Python view erases `!e`/`!io` from class and alias type parameters and spells every
+;; length-indexed vector as an imported `Annotated[list[T], N]`.
+(def xar-st-t9b-py-ok (py)
+  (and (not (xar-str-contains-p py "Io]"))
+       (not (xar-str-contains-p py "class Router(Generic"))
+       (xar-has-all py
+         "from typing import Annotated"
+         "class Route(Generic[V, W]):"
+         "type RouterIo = Router"
+         "type RouterPure = Router"
+         "type RouteIo = Route[str, int]"
+         "type RouteFs = Route[str, int]"
+         "type ResIo = Res[int]"
+         "type Cells = Annotated[list[float], 4]"
+         "type Tags = Annotated[list[str], 3]"
+         "type Mask = Annotated[list[int], 8]"
+         "type Counts = Annotated[list[int], 5]"
+         "type Mixf = Annotated[list[float], 6]"
+         "type Idx = Annotated[list[int], 7]"
+         "type Grid = Annotated[list[Annotated[list[int], 2]], 3]"
+         "    cells: Annotated[list[float], 4]"
+         "    tags: Annotated[list[str], 3]"
+         "def t9b_router_id(r: Router) -> int:"
+         "def t9b_route_key(r: Route[str, int]) -> str:"
+         "def t9b_board_cells(b: Board) -> Annotated[list[float], 4]:"
+         "def t9b_grid_rows(g: Annotated[list[Annotated[list[int], 2]], 3]) -> int:")))
+
+;; Assert the JSDoc view drops effect arguments from `@typedef` applications and spells a
+;; length-indexed `(vec T N)` as `Array<T>` (JSDoc types carry no comments) with typed arrays intact.
+(def xar-st-t9b-js-ok (js)
+  (and (not (xar-str-contains-p js "<Io>"))
+       (not (xar-str-contains-p js "Io>"))
+       (xar-has-all js
+         "/** @typedef {Router} RouterIo */"
+         "/** @typedef {Route<string, bigint>} RouteIo */"
+         "/** @typedef {Res<bigint>} ResIo */"
+         "/** @typedef {Float64Array} Cells */"
+         "/** @typedef {Array<string>} Tags */"
+         "/** @typedef {Uint8Array} Mask */"
+         "/** @typedef {bigint[]} Counts */"
+         "/** @typedef {Float32Array} Mixf */"
+         "/** @typedef {Int32Array} Idx */"
+         "/** @typedef {Array<Array<bigint>>} Grid */"
+         "@param {Router} r"
+         "@param {Route<string, bigint>} r")))
+
+;; Assert the TypeScript view erases effect arguments and carries every vector length in a
+;; `/* len=N */` comment, parenthesizing a commented element before the array suffix.
+(def xar-st-t9b-ts-ok (ts)
+  (and (not (xar-str-contains-p ts "<Io>"))
+       (xar-has-all ts
+         "export interface Route<V, W> {"
+         "export type RouterIo = Router;"
+         "export type RouterPure = Router;"
+         "export type RouteIo = Route<string, bigint>;"
+         "export type RouteFs = Route<string, bigint>;"
+         "export type ResIo = Res<bigint>;"
+         "export type Cells = Float64Array /* len=4 */;"
+         "export type Tags = readonly string[] /* len=3 */;"
+         "export type Mask = Uint8Array /* len=8 */;"
+         "export type Counts = bigint[] /* len=5 */;"
+         "export type Mixf = Float32Array /* len=6 */;"
+         "export type Idx = Int32Array /* len=7 */;"
+         "export type Grid = readonly (readonly bigint[] /* len=2 */)[] /* len=3 */;"
+         "  readonly cells: Float64Array /* len=4 */;"
+         "  readonly tags: readonly string[] /* len=3 */;"
+         "export function t9bRouterId(r: Router): bigint {"
+         "export function t9bTagCount(ts: readonly string[] /* len=3 */): bigint {")))
+
+;; Assert the Rust view erases effect parameters from struct and alias generics and lowers every
+;; length-indexed vector to a native fixed-size array `[T; N]`.
+(def xar-st-t9b-rs-ok (rs rs-live)
+  (and (not (xar-str-contains-p rs "<Io>"))
+       (xar-has-all rs
+         "pub struct Route<V, W> {"
+         "pub type RouterIo = Router;"
+         "pub type RouteIo = Route<String, i64>;"
+         "pub type ResIo = Res<i64>;"
+         "pub type Cells = [f64; 4];"
+         "pub type Tags = [String; 3];"
+         "pub type Grid = [[i64; 2]; 3];"
+         "    pub cells: [f64; 4],")
+       (xar-has-all rs-live
+         "pub type RouterPure = Router;"
+         "pub type RouteFs = Route<String, i64>;"
+         "pub type Mask = [u8; 8];"
+         "pub type Counts = [i64; 5];"
+         "pub type Mixf = [f32; 6];"
+         "pub type Idx = [i32; 7];"
+         "pub fn t9b_rs_cells(c: [f64; 4]) -> [f64; 4] {"
+         "pub fn t9b_rs_mask(m: [u8; 8]) -> [u8; 8] {"
+         "pub fn t9b_rs_grid(g: [[i64; 2]; 3]) -> [[i64; 2]; 3] {"
+         "pub fn t9b_rs_router(r: Router) -> Router {"
+         "pub fn t9b_rs_route(r: Route<String, i64>) -> Route<String, i64> {"
+         "pub fn t9b_rs_res(r: Res<i64>) -> Res<i64> {")))
+
+;; Assert the Go view erases effect arguments from instantiations and documents each slice length in
+;; a `/* len=N */` comment, keeping a nested length with its own `[]`.
+(def xar-st-t9b-go-ok (go-out)
+  (and (not (xar-str-contains-p go-out "[Io]"))
+       (xar-has-all go-out
+         "type Route[V any, W any] struct {"
+         "type RouterIo = Router"
+         "type RouterPure = Router"
+         "type RouteIo = Route[string, int64]"
+         "type RouteFs = Route[string, int64]"
+         "type ResIo = Res[int64]"
+         "type Cells = []float64 /* len=4 */"
+         "type Tags = []string /* len=3 */"
+         "type Mask = []uint8 /* len=8 */"
+         "type Counts = []int64 /* len=5 */"
+         "type Mixf = []float32 /* len=6 */"
+         "type Idx = []int32 /* len=7 */"
+         "type Grid = [] /* len=3 */ []int64 /* len=2 */"
+         "\tCells []float64 /* len=4 */"
+         "func t9bRouterId(r Router) int64 {"
+         "func t9bCellsLen(cs []float64 /* len=4 */) int64 {")))
+
+;; Assert the Erlang view erases the effect argument of a record-backed type and emits real `-type`
+;; attributes for the length-indexed vectors, whose lists carry no length.
+(def xar-st-t9b-erl-ok (erl-out)
+  (and (not (xar-str-contains-p erl-out "router(io())"))
+       (not (xar-str-contains-p erl-out "f64_vec("))
+       (not (xar-str-contains-p erl-out "%% -type cells"))
+       (xar-has-all erl-out
+         "-export_type([cells/0, tags/0, mask/0, counts/0, mixf/0, idx/0, grid/0])."
+         "-type cells() :: list(float())."
+         "-type tags() :: list(string())."
+         "-type mask() :: list(integer())."
+         "-type counts() :: list(integer())."
+         "-type mixf() :: list(float())."
+         "-type idx() :: list(integer())."
+         "-type grid() :: list(list(integer()))."
+         "%% -type routerio() :: router()."
+         "%% -type routerpure() :: router()."
+         "%% -type routeio() :: route(string(), integer())."
+         "%% -type routefs() :: route(string(), integer())."
+         "%% -type resio() :: res(integer())."
+         "% -spec t9b_router_id(router()) -> integer()."
+         "% -spec t9b_cells_len(list(float())) -> integer().")))
+
+;; Assert the C++20 view erases effect arguments from alias templates and documents each
+;; `std::vector` length in a non-nesting `/* len=N */` comment.
+(def xar-st-t9b-cpp-ok (cpp-out)
+  (and (not (xar-str-contains-p cpp-out "Router<"))
+       (xar-has-all cpp-out
+         "using RouterIo = Router;"
+         "using RouterPure = Router;"
+         "using RouteIo = Route<std::string, int64_t>;"
+         "using RouteFs = Route<std::string, int64_t>;"
+         "using ResIo = Res<int64_t>;"
+         "using Cells = std::vector<double> /* len=4 */;"
+         "using Tags = std::vector<std::string> /* len=3 */;"
+         "using Mask = std::vector<uint8_t> /* len=8 */;"
+         "using Counts = std::vector<int64_t> /* len=5 */;"
+         "using Mixf = std::vector<float> /* len=6 */;"
+         "using Idx = std::vector<int32_t> /* len=7 */;"
+         "using Grid = std::vector<std::vector<int64_t> /* len=2 */> /* len=3 */;"
+         "  std::vector<double> /* len=4 */ cells;"
+         "[[nodiscard]] int64_t t9b_router_id(Router r) {")))
+
+;; Assert both compact rewriters round-trip every Wave-T9B form verbatim (effect parameters and
+;; vector lengths preserved) and still re-read as Alien.
+(def xar-st-t9b-cmp-ok (cmp-src cmp-ast)
+  (and (not (null (car (xar-parse-lisp cmp-src))))
+       (not (null (car (xar-parse-lisp cmp-ast))))
+       (xar-has-all cmp-src
+         "(struct (Router !e) (id i64))"
+         "(struct (Route v w !e) (k v) (val w))"
+         "(data (Res a !e) (Ok (v a)) (Err (m str)))"
+         "(type RouterIo (Router !io))"
+         "(type RouterPure (Router ()))"
+         "(type RouteIo (Route str i64 !io))"
+         "(type RouteFs (Route str i64 (!io !fs)))"
+         "(type Cells (f64-vec 4))"
+         "(type Grid (vec (vec i64 2) 3))"
+         "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))"
+         "(def t9b-tag-count ((ts (vec str 3))) -> i64")
+       (xar-has-all cmp-ast
+         "(struct (router !e) (id i64))"
+         "(struct (route v w !e) (k v) (val w))"
+         "(type routerio (router !io))"
+         "(type routerpure (router nil))"
+         "(type routeio (route str i64 !io))"
+         "(type routefs (route str i64 (!io !fs)))"
+         "(type cells (f64-vec 4))"
+         "(type grid (vec (vec i64 2) 3))"
+         "(def t9b-tag-count ((ts (vec str 3))) -> i64")))
+
+;; Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
+;; their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
+;; `!Node` uniqueness argument and a real value type parameter.
+(def xar-st-t9b-ext-src ()
+  (cat
+    "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n"
+    "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n"
+    "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n"
+    "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n"
+    "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n"
+    "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n"))
+
+;; Render the external-constructor fixture into one target view, so the erasure assertions cover all 8 targets
+;; with no external toolchain and therefore no optional-tool skips.
+(def xar-st-t9b-ext-view (src forms lang)
+  (cond
+    ((equal lang "go") (bind (o _a _b _c _d) (xar-render-go-program-src src forms nil) o))
+    ((equal lang "compact") (bind (o _a _b _c _d) (xar-render-compact-src src forms (map)) o))
+    (t (bind (o _a _b _c _d) (xar-render-program-src src forms lang nil) o))))
+
+;; Assert that an imported or external type constructor erases its effect argument on every target, so no view
+;; can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+(def xar-st-t9b-ext-ok ()
+  (let* ((src (xar-st-t9b-ext-src))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      nil
+      (let* ((forms (cdr pres))
+             (py (xar-st-t9b-ext-view src forms "py"))
+             (js (xar-st-t9b-ext-view src forms "js"))
+             (ts (xar-st-t9b-ext-view src forms "ts"))
+             (rs (xar-st-t9b-ext-view src forms "rust"))
+             (go-out (xar-st-t9b-ext-view src forms "go"))
+             (erl-out (xar-st-t9b-ext-view src forms "erl"))
+             (cpp-out (xar-st-t9b-ext-view src forms "cpp"))
+             (cmp (xar-st-t9b-ext-view src forms "compact")))
+        (and (not (xar-str-contains-p py "Extrouter[E]"))
+             (not (xar-str-contains-p py "Extbox[A, E]"))
+             (not (xar-str-contains-p js "Extrouter<E>"))
+             (not (xar-str-contains-p js "Extbox<A, E>"))
+             (not (xar-str-contains-p ts "Extrouter<E>"))
+             (not (xar-str-contains-p ts "<A, E>"))
+             (not (xar-str-contains-p rs "Extrouter<E>"))
+             (not (xar-str-contains-p rs "<A, E>"))
+             (not (xar-str-contains-p go-out "Extrouter[E]"))
+             (not (xar-str-contains-p go-out "[A any, E any]"))
+             (not (xar-str-contains-p erl-out "extrouter(e())"))
+             (not (xar-str-contains-p cpp-out "Extrouter<E>"))
+             (not (xar-str-contains-p cpp-out "typename A, typename E"))
+             (xar-has-all py
+               "def t9b_ext_var(r: Extrouter) -> int:"
+               "def t9b_ext_io(r: Extrouter) -> int:"
+               "def t9b_ext_pure(r: Extrouter) -> int:"
+               "def t9b_ext_ret(r: Extrouter) -> Extrouter:"
+               "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:"
+               "def t9b_ext_uniq(r: Extrouter[Node]) -> int:")
+             (xar-has-all js
+               "/** @param {Extrouter} r @caps !e @returns {bigint} */"
+               "/** @param {Extrouter} r @caps !io @returns {bigint} */"
+               "/** @param {Extrouter} r @returns {bigint} */"
+               "/** @param {Extrouter} r @caps !e @returns {Extrouter} */"
+               "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */"
+               "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */")
+             (xar-has-all ts
+               "export function t9bExtVar(r: Extrouter): bigint {"
+               "export function t9bExtIo(r: Extrouter): bigint {"
+               "export function t9bExtPure(r: Extrouter): bigint {"
+               "export function t9bExtRet(r: Extrouter): Extrouter {"
+               "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {"
+               "export function t9bExtUniq(r: Extrouter<Node>): bigint {")
+             (xar-has-all rs
+               "pub fn t9b_ext_var(r: Extrouter) -> i64 {"
+               "pub fn t9b_ext_io(r: Extrouter) -> i64 {"
+               "pub fn t9b_ext_pure(r: Extrouter) -> i64 {"
+               "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {"
+               "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {"
+               "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {")
+             (xar-has-all go-out
+               "func t9bExtVar(r Extrouter) int64 {"
+               "func t9bExtIo(r Extrouter) int64 {"
+               "func t9bExtPure(r Extrouter) int64 {"
+               "func t9bExtRet(r Extrouter) Extrouter {"
+               "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {"
+               "func t9bExtUniq(r Extrouter[Node]) int64 {")
+             (xar-has-all erl-out
+               "% -spec t9b_ext_var(extrouter()) -> integer()."
+               "% -spec t9b_ext_io(extrouter()) -> integer()."
+               "% -spec t9b_ext_pure(extrouter()) -> integer()."
+               "% -spec t9b_ext_ret(extrouter()) -> extrouter()."
+               "% -spec t9b_ext_val(extbox(A)) -> extbox(A)."
+               "% -spec t9b_ext_uniq(extrouter(node())) -> integer().")
+             (xar-has-all cpp-out
+               "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {"
+               "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {"
+               "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {"
+               "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {"
+               "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {"
+               "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {")
+             (xar-has-all cmp
+               "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))"
+               "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))"
+               "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))"
+               "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)"
+               "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)"
+               "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"))))))
+
+;; Wave-T9B typing parity: effect-parameterized `struct`/`data`/`type` (`!e` erased in every target
+;; type parameter list, preserved in compact), imported or external constructors (`(ExtRouter !e)`),
+;; and length-indexed vectors `(vec T N)` / `(f64-vec N)` .. `(u8-vec N)` rendered idiomatically across
+;; all 8 targets, with live python3 and node runs (`15`), Node TS stripping, `rustc`, `gofmt`, `erlc`
+;; and `g++ -std=c++20` checks.
+(def xar-st-t9b-types-all-langs (td) (!io !fs !exec)
+  (let* ((src (xar-st-t9b-src))
+         (rs-src (xar-st-t9b-rs-src))
+         (pres (xar-parse-lisp src))
+         (rs-pres (xar-parse-lisp rs-src)))
+    (if (or (null (car pres)) (null (car rs-pres)))
+      (xar-st-report "t9b-types-all-langs" nil "parse error in t9b-types-all-langs fixtures")
+      (let ((forms (cdr pres))
+            (rs-forms (cdr rs-pres)))
+        (bind (py _a1 _b1 _c1 _d1) (xar-render-program-src src forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program-src src forms "js" nil)
+            (bind (ts _a3 _b3 _c3 _d3) (xar-render-program-src src forms "ts" nil)
+              (bind (rs _a4 _b4 _c4 _d4) (xar-render-program-src src forms "rust" nil)
+                (bind (go-out _a5 _b5 _c5 _d5) (xar-render-go-program-src src forms nil)
+                  (bind (erl-out _a6 _b6 _c6 _d6) (xar-render-program-src src forms "erl" nil)
+                    (bind (cmp-src _a7 _b7 _c7 _d7) (xar-render-compact-src src forms (map))
+                      (bind (cmp-ast _a8 _b8 _c8 _d8) (xar-render-compact forms "" (map))
+                        (bind (rs-live _a9 _b9 _c9 _d9) (xar-render-program-src rs-src rs-forms "rust" nil)
+                          (bind (cpp-out _a10 _b10 _c10 _d10) (xar-render-program-src src forms "cpp" nil)
+                            (xar-with-py-js-check td "t9bty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
+                              (let* ((tsp (xar-path-join td "t9b_typing.ts"))
+                                     (gp (xar-path-join td "t9b_typing.go"))
+                                     (rsp (xar-path-join td "t9b_typing.rs"))
+                                     (ep (xar-path-join td "alien_mod.erl")))
+                                (write-file tsp ts)
+                                (write-file gp go-out)
+                                (write-file rsp rs-live)
+                                (write-file ep erl-out)
+                                (bind (ts-ok ts-err) (xar-validate-ts tsp)
+                                  (bind (go-ok go-err) (xar-validate-go gp)
+                                    (bind (rs-ok rs-err) (xar-validate-rust rsp td)
+                                      (bind (erl-ok erl-err) (xar-validate-erl ep td)
+                                        (bind (cpp-ok cpp-err) (xar-st-cpp-check-one td "t9b_cpp" cpp-out)
+                                          (xar-safe-unlink tsp)
+                                          (xar-safe-unlink gp)
+                                          (xar-safe-unlink rsp)
+                                          (xar-safe-unlink ep)
+                                          (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
+                                          (let* ((nodeb (xar-which-cached "node" td))
+                                                 (jr (if (equal nodeb "")
+                                                       (progn (xar-skip "node" "t9b-types node" (cat td "/x")) (list 0 "15" ""))
+                                                       (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9b-js-tail)))))
+                                                 (py-run (xar-st-run-py td "t9b-types python" py (xar-st-t9b-py-tail) "15"))
+                                                 (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "15")))
+                                                 (py-chk (xar-st-t9b-py-ok py))
+                                                 (js-chk (xar-st-t9b-js-ok js))
+                                                 (ts-chk (xar-st-t9b-ts-ok ts))
+                                                 (rs-chk (xar-st-t9b-rs-ok rs rs-live))
+                                                 (go-chk (xar-st-t9b-go-ok go-out))
+                                                 (erl-chk (xar-st-t9b-erl-ok erl-out))
+                                                 (cpp-chk (xar-st-t9b-cpp-ok cpp-out))
+                                                 (cmp-ok (xar-st-t9b-cmp-ok cmp-src cmp-ast))
+                                                 (ext-ok (xar-st-t9b-ext-ok))
+                                                 (ok (and py-syn-ok js-syn-ok ts-ok go-ok rs-ok erl-ok cpp-ok
+                                                          py-run js-run py-chk js-chk ts-chk rs-chk
+                                                          go-chk erl-chk cpp-chk cmp-ok ext-ok)))
+                                            (xar-st-report "t9b-types-all-langs" ok
+                                              (if ok
+                                                "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+                                                (cat "py-syn=" (xar-okstr py-syn-ok py-syn-err)
+                                                     " js-syn=" (xar-okstr js-syn-ok js-syn-err)
+                                                     " ts=" (xar-okstr ts-ok ts-err)
+                                                     " go=" (xar-okstr go-ok go-err)
+                                                     " rs=" (xar-okstr rs-ok rs-err)
+                                                     " erl=" (xar-okstr erl-ok erl-err)
+                                                     " cpp=" (xar-okstr cpp-ok cpp-err)
+                                                     " py-run=" (if py-run "t" "nil")
+                                                     " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
+                                                     " py=" (if py-chk "t" "nil")
+                                                     " js=" (if js-chk "t" "nil")
+                                                     " ts-c=" (if ts-chk "t" "nil")
+                                                     " rs-c=" (if rs-chk "t" "nil")
+                                                     " go-c=" (if go-chk "t" "nil")
+                                                     " erl-c=" (if erl-chk "t" "nil")
+                                                     " cpp-c=" (if cpp-chk "t" "nil")
+                                                     " ext=" (if ext-ok "t" "nil")
+                                                     " cmp=" (if cmp-ok "t" "nil"))))))))))))))))))))))))))
+
+;; Dispatch one numbered self-test case (1..42) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -27068,6 +27742,7 @@
     (39 (xar-st-t9a-types-all-langs td))
     (40 (xar-st-t9a-fixes td))
     (41 (xar-st-cpp-regress td))
+    (42 (xar-st-t9b-types-all-langs td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -27154,7 +27829,7 @@
             nil)
           (xar-st-collect (fx+ i 1) n td rmap (and all-ok (fx= rc 0)) (fx+ nskip skp)))))))
 
-;; Orchestrate all 41 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+;; Orchestrate all 42 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 ;; time, clean up the temp dir, and return exit code 0 or 1.
 (def xar-run-self-test () (!io !fs !exec !actors !try)
   (let ((td (xar-make-temp-dir)))
@@ -27168,11 +27843,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 15 41 40 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 41 40 42 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 41 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 42 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -27344,8 +28019,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 41))
-                (xar-err (cat "invalid --st-case index (expected 1..41): " sidx)))
+               ((or (fx< idx 1) (fx> idx 42))
+                (xar-err (cat "invalid --st-case index (expected 1..42): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

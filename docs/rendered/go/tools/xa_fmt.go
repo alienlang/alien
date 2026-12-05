@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 439 fns, 0 structs | 24 effectful]
+// [Alien pure view (go) | 443 fns, 0 structs | 25 effectful]
 // effects: sys-exec=24, pmap=2
 package alien
 
@@ -1784,6 +1784,59 @@ func xafBuildModTypeMaps(items any, topRaw any, rawMtypes any, mexports any, acc
 	}
 }
 
+// Collect the `!`-prefixed effect-variable names of one parameterized header `(Name !e ...)`.
+func xafCollectHdrEvars(pitems any, acc any) any {
+	if (pitems == nil) {
+		return acc
+	} else {
+		pn := xafItemNode(alHead(pitems))
+		if (alTruthy(xafIsSymNode(pn)) &&
+			alTruthy(func() any {
+				s := alAt(pn, 2)
+				return ((alLen(s) > 1) && (alAt(s, 0) == 33))
+			}())) {
+			return xafCollectHdrEvars(alTail(pitems), alPut(acc, alAt(pn, 2), true))
+		} else {
+			return xafCollectHdrEvars(alTail(pitems), acc)
+		}
+	}
+}
+
+// Scan a scope's `type`/`struct`/`data`/`def` headers (descending into inline modules) for declared
+// effect variables, so `!e` in a type argument is never mistaken for a unique `!Type` marker.
+func xafCollectEvarsItems(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		nd := xafItemNode(alHead(items))
+		if (!(alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1)))) {
+			return xafCollectEvarsItems(alTail(items), acc)
+		} else {
+			xs := alAt(nd, 1)
+			hn := xafSymLow(xafItemNode(alHead(xs)))
+			if (alEqual(hn, "module") && pairp(alTail(xs))) {
+				return xafCollectEvarsItems(alTail(items), xafCollectEvarsItems(alTail(alTail(xs)), acc))
+			} else if ((alEqual(hn, "type") ||
+					alEqual(hn, "struct") ||
+					alEqual(hn, "defstruct") ||
+					alEqual(hn, "data") ||
+					alEqual(hn, "def") ||
+					alEqual(hn, "def-") ||
+					alEqual(hn, "defun") ||
+					alEqual(hn, "defun-local")) &&
+				pairp(alTail(xs))) {
+				hdr := xafItemNode(alHead(alTail(xs)))
+				return xafCollectEvarsItems(
+					alTail(items),
+					func() any { if (alEq(alAt(hdr, 0), alSym("list")) && pairp(alAt(hdr, 1))) { return xafCollectHdrEvars(alTail(alAt(hdr, 1)), acc) }; return acc }(),
+				)
+			} else {
+				return xafCollectEvarsItems(alTail(items), acc)
+			}
+		}
+	}
+}
+
 // Attach top-level and per-module type-alias maps onto the scope map when any type declarations exist.
 func xafAttachTypeMaps(items any, mexports any, bmap any) any {
 	topRaw := xafCollectScopeTypes(items, "", map[any]any{})
@@ -1801,7 +1854,9 @@ func xafAttachTypeMaps(items any, mexports any, bmap any) any {
 func xafCollectMacrosWithMods(items any, acc any) (any, any, any) {
 	b1, mmods, mexports := xafCollectTopPass1(items, acc, map[any]any{}, map[any]any{})
 	b2 := xafCollectImportsPass2(items, mmods, b1)
-	b3 := xafAttachTypeMaps(items, mexports, b2)
+	evars := xafCollectEvarsItems(items, map[any]any{})
+	b2e := func() any { if (alLen(evars) == 0) { return b2 }; return alPut(b2, "__xaf_evars__", evars) }()
+	b3 := xafAttachTypeMaps(items, mexports, b2e)
 	return b3, mmods, mexports
 }
 
@@ -2313,9 +2368,15 @@ func xafTypeAliasArgTopP(ebody any, etps any, ntmap any) any {
 	}
 }
 
+// True when a `!`-prefixed type argument names an effect variable declared by a header in this file
+// (`(struct (Router !e) ...)`) rather than a linear/unique `!Type` ownership marker.
+func xafEvarSymP(s any, evars any) bool {
+	return ((!(evars == nil)) && alHas(evars, s))
+}
+
 // Search a type annotation AST (resolving local and module-scoped `(type ...)` aliases safely
 // with cycle/DAG memoization) for any linear/unique `!Type` ownership marker.
-func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, seen any) any {
+func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, evars any, seen any) any {
 	if (stk == nil) {
 		return nil
 	} else {
@@ -2329,24 +2390,29 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, seen any) any 
 		if alTruthy(xafIsSymNode(nd)) {
 			s := alAt(nd, 2)
 			if alTruthy(xafBangTypeSymP(s)) {
-				return true
+				if alTruthy(xafEvarSymP(s, evars)) {
+					return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
+				} else {
+					return true
+				}
 			} else if ((!(tps == nil)) && alHas(tps, s)) {
-				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 			} else if ((!(tmap == nil)) && alHas(tmap, s)) {
 				ent := alGet(tmap, s)
 				if (alEq(ent, alSym("nominal")) || (alLen(alAt(ent, 0)) > 0)) {
-					return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+					return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 				} else {
 					eowner := alAt(ent, 2)
 					ckey := alCat(alStr(alLen(eowner)), ":", eowner, ":", alAt(ent, 3))
 					if alHas(seen, ckey) {
-						return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+						return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 					} else {
 						ntmap := func() any { if (allTmaps == nil) { return tmap }; return alMapGetOr(allTmaps, eowner, tmap) }()
 						return xafNodeHasBangTypeLoop(
 							alCons([]any{alAt(ent, 1), ntmap, alAt(ent, 0), topP}, rem),
 							allTmaps,
 							hasExtImp,
+							evars,
 							alPut(seen, ckey, true),
 						)
 					}
@@ -2354,27 +2420,39 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, seen any) any 
 			} else if (alTruthy(topP) && alTruthy(hasExtImp) && (!alTruthy(xafIsBuiltinTypeNameP(s)))) {
 				return true
 			} else {
-				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 			}
 		} else if alEq(k, alSym("list")) {
 			items := alAt(nd, 1)
 			if (items == nil) {
-				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 			} else {
 				hdNd := xafItemNode(alHead(items))
 				args := alTail(items)
 				if (!alTruthy(xafIsSymNode(hdNd))) {
-					return xafNodeHasBangTypeLoop(xafPushTypeItems(items, tmap, tps, nil, rem), allTmaps, hasExtImp, seen)
+					return xafNodeHasBangTypeLoop(
+						xafPushTypeItems(items, tmap, tps, nil, rem),
+						allTmaps,
+						hasExtImp,
+						evars,
+						seen,
+					)
 				} else {
 					hs := alAt(hdNd, 2)
 					if alTruthy(xafBangTypeSymP(hs)) {
 						return true
 					} else if (alEqual(hs, "struct") || alEqual(hs, "fn") || alEqual(hs, "function")) {
-						return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+						return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 					} else if ((!((!(tps == nil)) && alHas(tps, hs))) && (!(tmap == nil)) && alHas(tmap, hs)) {
 						ent := alGet(tmap, hs)
 						if alEq(ent, alSym("nominal")) {
-							return xafNodeHasBangTypeLoop(xafPushTypeItems(args, tmap, tps, nil, rem), allTmaps, hasExtImp, seen)
+							return xafNodeHasBangTypeLoop(
+								xafPushTypeItems(args, tmap, tps, nil, rem),
+								allTmaps,
+								hasExtImp,
+								evars,
+								seen,
+							)
 						} else {
 							etps := alAt(ent, 0)
 							ebody := alAt(ent, 1)
@@ -2384,12 +2462,13 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, seen any) any 
 							rem1 := xafPushTypeItems(args, tmap, tps, argTop, rem)
 							ckey := alCat(alStr(alLen(eowner)), ":", eowner, ":", alAt(ent, 3))
 							if alHas(seen, ckey) {
-								return xafNodeHasBangTypeLoop(rem1, allTmaps, hasExtImp, seen)
+								return xafNodeHasBangTypeLoop(rem1, allTmaps, hasExtImp, evars, seen)
 							} else {
 								return xafNodeHasBangTypeLoop(
 									alCons([]any{ebody, ntmap, etps, topP}, rem1),
 									allTmaps,
 									hasExtImp,
+									evars,
 									alPut(seen, ckey, true),
 								)
 							}
@@ -2410,13 +2489,14 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, seen any) any 
 							),
 							allTmaps,
 							hasExtImp,
+							evars,
 							seen,
 						)
 					}
 				}
 			}
 		} else {
-			return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, seen)
+			return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 		}
 	}
 }
@@ -2470,11 +2550,13 @@ func xafLhsIsUniqP(lhsNd any, bmap any) any {
 								tmap := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_types__") }()
 								allTmaps := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_mtypes__") }()
 								fnTps := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_fn_tparams__") }()
+								evars := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_evars__") }()
 								hasExt := ((!(bmap == nil)) && alHas(bmap, "__xaf_ext_imp__"))
 								return xafNodeHasBangTypeLoop(
 									[]any{[]any{xafItemNode(alHead(alTail(alAt(lhsNd, 1)))), tmap, fnTps, true}},
 									allTmaps,
 									hasExt,
+									evars,
 									map[any]any{},
 								)
 							}()
@@ -12061,6 +12143,71 @@ func xafRunWaveT9aSelfTests() any {
 	)
 }
 
+// Self-test suite covering Wave-T9B typing features: effect-parameterized `struct`/`data`/`type`
+// headers and their `!io` applications, plus length-indexed vectors `(vec T N)` and
+// `(f64-vec N)`..`(u8-vec N)`, across idempotent formatting, folding, discovery, and Tier-2 safety.
+// !caps: (!io !fs !exec)
+func xafRunWaveT9bSelfTests() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	foldDisc := []any{nil, nil, nil, nil, true, true}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	dcfgHo := []any{true, "auto-mac-", 1, 15, true}
+	return xafAllPass(
+		xafStCmtOk(
+			"t9b-idempotent-effect-params-sized-vecs",
+			alCat(";; Effect-parameterized router and its length-indexed buffers.\n", "(struct (Router !e) (id i64)) ; eol on struct\n", "(struct (Route v w !e) ; eol on generic header\n", "  (k v)\n", "  (val w))\n", "(data (Res a !e) (Ok (v a)) (Err (m str)))\n", "(type (RouteOf a !e) (Route a i64 !e))\n", "(type RouterIo (Router !io))\n", "(type Cells (f64-vec 4)) ; four doubles\n", ";; grid of pairs\n", "(type Grid (vec (vec i64 2) 3))\n", "(type Mask (u8-vec 8))\n", "(type Counts (i64-vec 5))\n", "(type Mixf (f32-vec 6))\n", "(type Idx (i32-vec 7))\n", "(struct Board\n", "  ;; lead on field\n", "  (cells (f64-vec 4))\n", "  (tags (vec str 3))) ; eol on last field\n", "(def t9b-sum\n", "  ((b Board) ; the board\n", "   (r (Router !io))\n", "   &rest ; eol on rest\n", "   (cs (list (f64-vec 4)))) ; eol on rest param\n", "  ;; lead before arrow\n", "  -> (vec str 3)\n", "  (let (((xs (vec str 3)) (Board-tags b)))\n", "    xs))\n", "(defmacro with-cells (b &rest body)\n", "  `(let (((cs (f64-vec 4)) (Board-cells ,b))) ,@body))\n"),
+			all,
+		),
+		xafStCase(
+			"t9b-sized-vec-types-preserved-vs-values-flattened",
+			alCat("(struct (Router !e) (id i64))\n", "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n", "(def f ((b Board) (r (Router !io)) (g (vec (vec i64 2) 3))) -> i64\n", "  (let (((cs (f64-vec 4)) (Board-cells b)))\n", "    (let (((n (i64-vec 5)) (make-counts cs)))\n", "      (or (len n) (or (len g) 0)))))\n"),
+			alCat("(struct (Router !e) (id i64))\n", "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n", "(def f ((b Board) (r (Router !io)) (g (vec (vec i64 2) 3))) -> i64\n", "  (let* (((cs (f64-vec 4)) (Board-cells b))\n", "         ((n (i64-vec 5)) (make-counts cs)))\n", "    (or (len n) (len g) 0)))\n"),
+			all,
+		),
+		xafStCase(
+			"t9b-no-false-fold-macros",
+			alCat("(defmacro wrap-cells (x) `(vec ,x 3))\n", "(defmacro mk-sized (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n", "(type Cells (f64-vec 4))\n", "(type Tags (vec str 3))\n", "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n", "  (let (((a (f64-vec 4)) cs))\n", "    (bind ((b (f64-vec 4)) (q (vec str 3))) (values a ts)\n", "      (funcall\n", "        (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n", "        b))))\n"),
+			alCat("(defmacro wrap-cells (x) `(vec ,x 3))\n", "(defmacro mk-sized (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n", "(type Cells (f64-vec 4))\n", "(type Tags (vec str 3))\n", "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n", "  (let (((a (f64-vec 4)) cs))\n", "    (bind ((b (f64-vec 4)) (q (vec str 3))) (values a ts)\n", "      (funcall (mk-sized 9) b))))\n"),
+			allFold,
+		),
+		xafStUnchanged(
+			"t9b-no-false-fold-discovered",
+			alCat("(defmacro wrap-cells (x) `(vec ,x 3))\n", "(defmacro wrap-f64 (n) `(f64-vec ,n))\n", "(defmacro wrap-eff (e) `(Router ,e))\n", "(struct (Router !e) (id i64))\n", "(type Cells (f64-vec 4))\n", "(type Tags (vec str 3))\n", "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n", "  (let (((a (f64-vec 4)) cs))\n", "    (+ (len a) (len ts))))\n"),
+			foldDisc,
+		),
+		func() any {
+			sDisc := alCat("(struct (Router !e) (id i64))\n", "(type (RouteOf a !e) (Route a i64 !e))\n", "(type U1 (vec (f64-vec 4) 3))\n", "(type U2 (vec (f64-vec 4) 3))\n", "(type U3 (vec (f64-vec 4) 3))\n", "(type U4 (vec (f64-vec 4) 3))\n", "(def f1 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n", "(def f2 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n", "(def f3 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n", "(def f4 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n", "(def g (p)\n", "  (list\n", "    (lambda ((a (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at a 0))\n", "    (lambda ((b (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at b 0))\n", "    (lambda ((c (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at c 0))\n", "    (lambda ((d (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at d 0))))\n")
+			ok1, out1, top1 := xafDiscoverSources([]any{alCons("t9b.aln", sDisc)}, dcfgLow)
+			ok2, out2, top2 := xafDiscoverSources([]any{alCons("t9b.aln", sDisc)}, dcfgHo)
+			if (alTruthy(ok1) && (top1 == nil) && alTruthy(ok2) && (top2 == nil)) {
+				print("  [PASS] t9b-no-false-discover-macros-and-ho")
+				return true
+			} else {
+				print(alCat("[FAIL] t9b-no-false-discover-macros-and-ho:\n", out1, "\n", out2))
+				return nil
+			}
+		}(),
+		xafStCase(
+			"t9b-t2-allow-valid-static-sized-vec-effect-arg",
+			alCat("(struct (Router !e) (id i64))\n", "(struct Board (cells (f64-vec 4)))\n", "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n", "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n", "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n", "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n", "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n", "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n", "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n", "(def f (b q)\n", "  (list\n", "    (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n", "    (lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts q))\n", "    (lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ 9 2)))\n", "    (let (((cs (f64-vec 4)) (Board-cells b))) (len cs))\n", "    (lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ 9 2)))\n", "    (lambda ((r (Router !io))) -> (Router !io) (if q r r))\n", "    (lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ 9 2)))))\n"),
+			alCat("(struct (Router !e) (id i64))\n", "(struct Board (cells (f64-vec 4)))\n", "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n", "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n", "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n", "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n", "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n", "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n", "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n", "(def f (b q)\n", "  (list (mk-cells 9)\n", "    (mk-tags q)\n", "    (mk-grid 9)\n", "    (mk-let b)\n", "    (mk-rest 9)\n", "    (mk-eff q)\n", "    (mk-evar 9)))\n"),
+			allFold,
+		),
+		xafStUnchanged(
+			"t9b-t2-reject-unquoted-length-and-modlocal",
+			alCat("(module m\n", "  (export run)\n", "  (type MyTy str)\n", "  (defmacro m-unq-len (n v) `(lambda ((xs (vec i64 ,n))) (+ (+ (len xs) 1) (+ ,v 2))))\n", "  (defmacro m-unq-elem (ty v) `(lambda ((xs (vec ,ty 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n", "  (defmacro m-mod-vec (v) `(lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n", "  (defmacro m-mod-cells (v) `(let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ ,v 2))))\n", "  (def (run MyTy) ((p MyTy)) -> i64\n", "    (list\n", "      (lambda ((xs (vec i64 3))) (+ (+ (len xs) 1) (+ 9 2)))\n", "      (lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ 9 2)))\n", "      (let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ 9 2))))))\n"),
+			allFold,
+		),
+		xafStCase(
+			"t9b-effect-var-arg-not-unique-thread",
+			alCat("(struct (Router !e) (id i64))\n", "(type (RouteOf a !e) (Route a i64 !e))\n", "(struct (Route v w !e) (k v) (val w))\n", "(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n", "  (let* ((a (step1 c)) (b (step2 a))) (step3 b)))\n", "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n", "  (let* ((a (step1 g)) (b (step2 a))) (step3 b)))\n", "(def f-router ((r (Router !io))) -> (Router !io)\n", "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n", "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n", "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n", "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n", "  (let* ((a (step1 v)) (b (step2 a))) (step3 b)))\n"),
+			alCat("(struct (Router !e) (id i64))\n", "(type (RouteOf a !e) (Route a i64 !e))\n", "(struct (Route v w !e) (k v) (val w))\n", "(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n", "  (->> c\n", "    step1\n", "    step2\n", "    step3))\n", "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n", "  (->> g\n", "    step1\n", "    step2\n", "    step3))\n", "(def f-router ((r (Router !io))) -> (Router !io)\n", "  (->> r\n", "    step1\n", "    step2\n", "    step3))\n", "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n", "  (->> r\n", "    step1\n", "    step2\n", "    step3))\n", "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n", "  (->> (step1 v)\n", "    step2\n", "    step3))\n"),
+			all,
+		),
+	)
+}
+
 // Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 func xafRunSelfTest() any {
@@ -12494,9 +12641,10 @@ func xafRunSelfTest() any {
 		xafRunN08N09SelfTests(),
 		xafRunWaveT7SelfTests(),
 		xafRunWaveT9aSelfTests(),
+		xafRunWaveT9bSelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 191/191 cases passed")
+		print("[PASS] alien-fmt self-test: 199/199 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

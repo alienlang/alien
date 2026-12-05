@@ -1,0 +1,28 @@
+;; regress: modes=o1,o2,gc64k
+;; Merge-review M1: generated accessors and predicates of an effect-parameterized struct or ADT are PURE.
+;; The `!e` stays in the generated header so the field type may name it, but reading the field pays nothing;
+;; only CALLING the callback read back out of it is charged.
+(struct (Router !e) (name str) (routes (list (fn (map) map !e))))
+
+(struct (Phantom !e) (n i64))
+
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+
+(def io-handler ((m map)) -> map !io (print "never") m)
+
+(def io-inc ((x i64)) -> i64 !io (print "never") (+ x 1))
+
+(def get-name ((r (Router !io))) -> str (Router-name r))
+
+(def route-count ((r (Router !io))) -> i64 (len (Router-routes r)))
+
+(def get-n ((p (Phantom !io))) -> i64 (Phantom-n p))
+
+(def boxed-p ((b (Box !io))) -> bool (HBox-p b))
+
+(def main () -> (list i64) !io
+  (let ((r (make-Router "ok" (list io-handler))))
+    (list (len (get-name r))
+          (route-count r)
+          (get-n (make-Phantom 7))
+          (if (boxed-p (HBox io-inc)) 1 0))))
