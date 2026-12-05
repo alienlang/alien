@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2283 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2285 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9231,7 +9231,7 @@ pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val 
 
 /// Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 pub fn xa_internal_op_name_p(hn: Val) -> Val {
-    xa_str_in(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref")
+    xa_str_in(hn, "__xa_raw_f64_struct", "__xa_raw_f64_ref", "__xa_raw_i64_struct", "__xa_raw_i64_ref", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p", "__xa_plain_vec_p", "__xa_lam_ret", "__xa_recv_stash_take", "__xa_recv_stash_put", "__xa_recv_deadline", "__xa_recv_mbox_raw", "__xa_uniq", "__xa_while", "__xa_setq", "__xa_str_range_to_sym", "__xa_map_get_str_range", "__xa_mod_priv_meta", "__xa_mod_meta", "__xa_mod_top", "__xa_contract_fail", "__xa_contract_nonnegative", "__xa_str_range_eq", "__xa_str_range_to_str", "__xa_slice_chk", "__xa_struct_meta", "__xa_data_meta", "__xa_type_meta", "__xa_par_run", "__xa_future", "__xa_par_vec", "__xa_par_ref", "__xa_ffi_cb")
 }
 
 /// Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
@@ -19331,37 +19331,83 @@ pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
         };
         xa_scan_finish_pending_contracts(mod1)
     } else {
-        let f = head(forms);
-        let rem = tail(forms);
-        if (pairp(f) &&
-            ((head(f) == sym("__xa_struct_meta")) ||
-                (head(f) == sym("__xa_type_meta")) ||
-                (head(f) == sym("__xa_mod_priv_meta")) ||
-                (head(f) == sym("__xa_std_begin")) ||
-                (head(f) == sym("__xa_std_end")))) {
-            xa_scan_top_raw(rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("__xa_data_meta"))) {
-            xa_scan_top_raw(rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("__xa_mod_top"))) {
-            xa_scan_top_raw(cons(nth(2, f), rem), mod_)
-        } else if (pairp(f) && (head(f) == sym("defun"))) {
-            xa_scan_defun(f, None, rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("defun-local"))) {
-            xa_scan_defun(f, true, rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("export"))) {
-            xa_scan_export(tail(f), rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("extern-c"))) {
-            xa_scan_extern_c(f, rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("export-c"))) {
-            xa_scan_export_c(f, rem, mod_)
-        } else if (pairp(f) && (head(f) == sym("defvar"))) {
-            xa_scan_defvar(f, rem, mod_)
+        let rw = xa_scan_cb_rewrite_top(head(forms));
+        if (!tail(rw).is_none()) {
+            xa_scan_top_raw(cons(head(rw), tail(forms)), xa_scan_cb_note(tail(rw), mod_))
         } else {
-            let v = tail(tail(tail(mod_)));
-            let mod2 = xa_cmod_with_v(mod_, map_put(v, 4, cons(f, al_at(v, 4))));
-            xa_scan_top_raw(rem, mod2)
+            let f = head(forms);
+            let rem = tail(forms);
+            if (pairp(f) &&
+                ((head(f) == sym("__xa_struct_meta")) ||
+                    (head(f) == sym("__xa_type_meta")) ||
+                    (head(f) == sym("__xa_mod_priv_meta")) ||
+                    (head(f) == sym("__xa_std_begin")) ||
+                    (head(f) == sym("__xa_std_end")))) {
+                xa_scan_top_raw(rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("__xa_data_meta"))) {
+                xa_scan_top_raw(rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("__xa_mod_top"))) {
+                xa_scan_top_raw(cons(nth(2, f), rem), mod_)
+            } else if (pairp(f) && (head(f) == sym("defun"))) {
+                xa_scan_defun(f, None, rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("defun-local"))) {
+                xa_scan_defun(f, true, rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("export"))) {
+                xa_scan_export(tail(f), rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("extern-c"))) {
+                xa_scan_extern_c(f, rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("export-c"))) {
+                xa_scan_export_c(f, rem, mod_)
+            } else if (pairp(f) && (head(f) == sym("defvar"))) {
+                xa_scan_defvar(f, rem, mod_)
+            } else {
+                let v = tail(tail(tail(mod_)));
+                let mod2 = xa_cmod_with_v(mod_, map_put(v, 4, cons(f, al_at(v, 4))));
+                xa_scan_top_raw(rem, mod2)
+            }
         }
     }
+}
+
+/// Rewrites raw `(ffi-callback ...)` forms in the code of top-level form `f` into opaque `__xa_ffi_cb` forms,
+/// returning `(new-form . callback-target-names)` (names nil when nothing was rewritten).
+pub fn xa_scan_cb_rewrite_top(f: Val) -> Val {
+    if pairp(f).is_none() {
+        cons(f, None)
+    } else if ((al_eq(head(f), sym("defun")) || al_eq(head(f), sym("defun-local"))) &&
+        pairp(tail(f)) &&
+        pairp(tail(tail(f)))) {
+        let r = xa_ffi_cb_rewrite_body(tail(tail(tail(f))));
+        if tail(r).is_none() {
+            cons(f, None)
+        } else {
+            cons(cons(head(f), cons(nth(1, f), cons(nth(2, f), head(r)))), tail(r))
+        }
+    } else if (al_eq(head(f), sym("extern-c")) ||
+        al_eq(head(f), sym("export-c")) ||
+        al_eq(head(f), sym("export"))) {
+        cons(f, None)
+    } else if al_eq(head(f), sym("__xa_mod_top")) {
+        cons(f, None)
+    } else {
+        let r = xa_ffi_cb_rewrite_body(vec![f]);
+        if tail(r).is_none() {
+            cons(f, None)
+        } else {
+            cons(head(head(r)), tail(r))
+        }
+    }
+}
+
+/// Records callback target functions as export roots (kept by tree shaking, excluded from closed-world rewrites)
+/// and sets the `" ?ffi_cb_used"` marker in `stypes` so callback collection can skip callback-free modules.
+pub fn xa_scan_cb_note(afns: Val, mod_: Val) -> Val {
+    let v = tail(tail(tail(mod_)));
+    let mod1 = xa_cmod_with_v(mod_, map_put(v, 16, xa_rev_prepend(afns, al_at(v, 16))));
+    let tt = xa_cmod_typtbl(mod1);
+    let ft = (if tt.is_none() { None } else { head(tt) });
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    xa_cmod_set_typtbl(mod1, vec![ft, xa_sb_put(" ?ffi_cb_used", true, st)])
 }
 
 /// Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
@@ -19889,13 +19935,17 @@ pub fn xa_scan_record_raw_i64_fn(fname: Val, body: Val, rtype: Val, mod_: Val) -
     }
 }
 
-/// Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-/// checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+/// Register a function after validating its name, parameters, contracts, and capabilities.
 pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
     let hinfo = (if al_truthy(isgenfn) { xa_parse_fn_hdr(hdr, "Function error") } else { None });
     let fname = (if al_truthy(isgenfn) { head(hdr).to_string() } else { hdr.to_string() });
+    let _fok = if (string_downcase(fname) == "ffi-callback") {
+        panic!("{}", "Cannot define ffi-callback: it is a reserved form")
+    } else {
+        true
+    };
     let fntparams = (if al_truthy(isgenfn) { nth(2, hinfo) } else { None });
     let fneffparams = (if al_truthy(isgenfn) { nth(3, hinfo) } else { None });
     let fntpset = (if fntparams.is_none() { None } else { xa_str_list_to_avl(fntparams, None) });
@@ -20484,6 +20534,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "__xa_recv_deadline") ||
                     (nm == "__xa_recv_mbox_raw")) {
                     "actors"
+                } else if (nm == "__xa_ffi_cb") {
+                    "ffi"
                 } else {
                     None
                 }
@@ -21056,6 +21108,8 @@ pub fn xa_ref_scan_loop(stk: Val, funs: Val, vis: Val, work: Val) -> Val {
                 let hname = hd.to_string();
                 if ((hname == "quote") || (hname == "__xa_vec_lit")) {
                     xa_ref_scan_loop(rem, funs, vis, work)
+                } else if ((hname == "__xa_ffi_cb") && pairp(args) && stringp(head(args))) {
+                    xa_ref_scan_sym(head(args), rem, funs, vis, work)
                 } else if (hname == "__xa_uniq") {
                     xa_ref_scan_loop((if pairp(tail(args)) { cons(nth(1, args), rem) } else { rem }), funs, vis, work)
                 } else if (hname == "case") {
@@ -45882,8 +45936,12 @@ pub fn xa_o2_pre_check_call(hn: Val, args: Val, argc: Val, lex: Val, rem: Val, f
     if ((hn == "__xa_par_vec") ||
         (hn == "__xa_par_ref") ||
         (hn == "__xa_par_run") ||
-        (hn == "__xa_future")) {
-        let _ac = (if (hn == "__xa_par_vec") { true } else { (if (hn == "__xa_par_ref") { xa_arity_check(hn, cons(2, 2), argc) } else { xa_arity_check(hn, cons(1, 1), argc) }) });
+        (hn == "__xa_future") ||
+        (hn == "__xa_ffi_cb")) {
+        let _ac = (if (hn == "__xa_par_vec") { true } else { (if (hn == "__xa_par_ref") { xa_arity_check(hn, cons(2, 2), argc) } else { (if (hn == "__xa_ffi_cb") { {
+            xa_o2_pre_cap_guard(hn, cspec);
+            xa_arity_check(hn, cons(3, 3), argc)
+        } } else { xa_arity_check(hn, cons(1, 1), argc) }) }) });
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
     } else if (!(xa_sb_has_p(hn, lex)).is_none()) {
         xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
@@ -50638,6 +50696,7 @@ pub fn xa_fncap_mark_all_clo_ok(names: Val, info: Val, globs: Val, acc: Val) -> 
 /// bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
 pub fn xa_check_fn_caps_mod(mod_: Val, check_mod_p: Val) -> Val {
     "Enforce pure-by-default functions, effect-checked closures, !dyn, and cross-XAO2 caps across module.";
+    let _cbv = xa_ffi_check_callbacks_early(mod_);
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
     let globs0 = xa_cmod_xcmglobs(mod_);

@@ -8356,6 +8356,8 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         } else {
             xae_raise("quote expects 1 arg")
         }
+    } else if __xar_case_k == sym("ffi-callback") {
+        xae_raise(concat("FFI error: cannot execute ffi-callback '", (if (pairp(args) && symbolp(head(args))) { head(args).to_string() } else { "?" }), "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"))
     } else if __xar_case_k == sym("let") {
         if ((!pairp(args)) || (!pairp(tail(args)))) {
             xae_raise("Malformed let")

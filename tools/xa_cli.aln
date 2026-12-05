@@ -1131,19 +1131,29 @@
     (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     (print "  --target <triple>         Target OS/arch (default: x86-64-linux)")
-    (print "                            Supported: x86-64-linux (x86_64-linux), aarch64-linux (arm64-linux),")
+    (print "                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     (print "                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
-    (print "                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim)")
-    (print "  --bin, --out-elf <path>   Output ELF64 path (Linux targets; default: temp file cleaned up after run)")
-    (print "  --out-obj <path>          Emit standard relocatable .o file (ELF64 or Mach-O; zero external tools)")
-    (print "  --lib                     Library mode (valid with --out-obj; implied on iOS targets)")
+    (print "                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
+    (print "                            aarch64-linux-android (arm64-android, android-arm64),")
+    (print "                            x86-64-linux-android (x86_64-linux-android, android-x64),")
+    (print "                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
+    (print "                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+    (print "  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
+    (print "  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
+    (print "                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
+    (print "  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
     (print "  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
     (print "  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
+    (print "  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
+    (print "  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)")
     (print "  --minos <ver>             Apple LC_BUILD_VERSION minos (major.minor[.patch], Apple targets only)")
     (print "  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (major.minor[.patch], Apple targets only)")
     (print "  --link-exe <path>         Emit temp .o and link native executable via host cc")
     (print "  --link-shared <path>      Emit temp .o (--lib) and link shared library (.so/.dylib) via host cc")
-    (print "  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a) via host ar")
+    (print "                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe")
+    (print "                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)")
+    (print "  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar")
+    (print "                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)")
     (print "  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
     (print "  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
@@ -1311,29 +1321,83 @@
       (not (null (get opts "link-shared")))
       (not (null (get opts "link-staticlib")))))
 
+;; Canonical --target triples paired with their accepted aliases (mirrors the compiler's xa-tgt-lookup table).
+(def xac-target-table () -> any
+  (list (list "x86-64-linux" "x86_64-linux" "x86-64")
+        (list "aarch64-linux" "arm64-linux" "aarch64")
+        (list "aarch64-apple-darwin" "arm64-apple-darwin" "arm64-macos")
+        (list "aarch64-apple-ios" "arm64-ios")
+        (list "aarch64-apple-ios-sim" "arm64-ios-sim")
+        (list "aarch64-linux-android" "arm64-android" "android-arm64")
+        (list "x86-64-linux-android" "x86_64-linux-android" "android-x64")
+        (list "x86-64-pc-windows-msvc" "x86_64-pc-windows-msvc" "x86-64-windows" "win64")
+        (list "wasm32-unknown-unknown" "wasm32" "wasm32-web")
+        (list "wasm32-wasi" "wasm32-wasip1")))
+
+;; Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil.
+(def xac-normalize-target-loop ((rows any) (tgt str)) -> any
+  (cond
+    ((null rows) nil)
+    ((xac-list-contains-p (car rows) tgt) (car (car rows)))
+    (t (xac-normalize-target-loop (cdr rows) tgt))))
+
 ;; Normalize a --target triple or accepted alias to its canonical triple, or nil if unsupported.
 (def xac-normalize-target ((tgt str)) -> any
-  (cond
-    ((or (equal tgt "x86-64-linux") (equal tgt "x86_64-linux")) "x86-64-linux")
-    ((or (equal tgt "aarch64-linux") (equal tgt "arm64-linux")) "aarch64-linux")
-    ((or (equal tgt "aarch64-apple-darwin")
-         (equal tgt "arm64-apple-darwin")
-         (equal tgt "arm64-macos"))
-     "aarch64-apple-darwin")
-    ((or (equal tgt "aarch64-apple-ios") (equal tgt "arm64-ios")) "aarch64-apple-ios")
-    ((or (equal tgt "aarch64-apple-ios-sim") (equal tgt "arm64-ios-sim")) "aarch64-apple-ios-sim")
-    (t nil)))
+  (xac-normalize-target-loop (xac-target-table) tgt))
+
+;; Human-readable list of the 10 canonical --target triples for diagnostics.
+(def xac-target-expected-msg () -> str
+  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi")
 
 ;; Consume and normalize the --target flag against all supported canonical triples and aliases.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (if (null rest)
-    (cons nil "missing value for --target (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)")
+    (cons nil (cat "missing value for --target (" (xac-target-expected-msg) ")"))
     (let* ((tgt (car rest))
            (canon (xac-normalize-target tgt)))
       (if (null canon)
-        (cons nil (cat "invalid --target value: " tgt
-                       " (expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, or aarch64-apple-ios-sim)"))
+        (cons nil (cat "invalid --target value: " tgt " (" (xac-target-expected-msg) ")"))
         (xac-parse-args-loop (cdr rest) (put (put opts "target" canon) "target-set" t))))))
+
+;; Consume and validate --android-api <N> (Android API level 21..99; 64-bit NDK targets start at API 21).
+(def xac-take-android-api ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil "missing value for --android-api (expected an integer API level 21..99)")
+    (let ((n (xac-parse-uint (car rest))))
+      (if (and (not (null n)) (>= n 21) (<= n 99) (fx<= (len (car rest)) 2))
+        (xac-parse-args-loop (cdr rest) (put opts "android-api" (car rest)))
+        (cons nil (cat "invalid --android-api value: " (car rest) " (expected an integer API level 21..99)"))))))
+
+;; Return the selected Android API level string (default 26, Android 8.0).
+(def xac-android-api ((opts xac-Opts)) -> str
+  (map-get-or opts "android-api" "26"))
+
+;; Check whether the parsed CLI options target Android (aarch64-linux-android or x86-64-linux-android).
+(def xac-android-target-p ((opts xac-Opts)) -> bool
+  (or (equal (get opts "target") "aarch64-linux-android")
+      (equal (get opts "target") "x86-64-linux-android")))
+
+;; Check whether the parsed CLI options target Windows x64 (x86-64-pc-windows-msvc).
+(def xac-windows-target-p ((opts xac-Opts)) -> bool
+  (equal (get opts "target") "x86-64-pc-windows-msvc"))
+
+;; Check whether the parsed CLI options target WebAssembly (wasm32-unknown-unknown or wasm32-wasi).
+(def xac-wasm-target-p ((opts xac-Opts)) -> bool
+  (or (equal (get opts "target") "wasm32-unknown-unknown")
+      (equal (get opts "target") "wasm32-wasi")))
+
+;; Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
+(def xac-elf-exe-target-p ((opts xac-Opts)) -> bool
+  (let ((tgt (xac-target-name opts)))
+    (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux"))))
+
+;; Return the object-only artifact hint used when a target cannot emit --out-elf executables.
+(def xac-obj-only-hint ((opts xac-Opts)) -> str
+  (cond
+    ((xac-wasm-target-p opts) "use --out-obj <path.wasm>")
+    ((xac-windows-target-p opts) "use --out-obj <path.obj>, --link-exe, --link-shared, or --link-staticlib")
+    ((xac-android-target-p opts) "use --out-obj <path.o>, --link-shared, --link-exe, or --link-staticlib")
+    (t "use --out-obj <path.o>")))
 
 ;; Return true if byte cc is an ASCII letter or underscore ([A-Za-z_]).
 (def xac-c-ident-head-p ((cc i64)) -> bool
@@ -1604,6 +1668,10 @@
          (xac-take-lib-prefix rest opts))
         ((equal a "--emit-header")
          (xac-take-str a rest opts "emit-header"))
+        ((equal a "--emit-modulemap")
+         (xac-take-str a rest opts "emit-modulemap"))
+        ((equal a "--android-api")
+         (xac-take-android-api rest opts))
         ((equal a "--minos")
          (xac-take-apple-ver a rest opts "minos"))
         ((equal a "--sdk-version")
@@ -1761,6 +1829,8 @@
     "xa_ir_asm.aln"
     "xa_obj_elf.aln"
     "xa_obj_macho.aln"
+    "xa_obj_coff.aln"
+    "xa_obj_wasm.aln"
     "xa_stdlib.aln"
     "xa_stdlib_embed.aln"
     "xa_air.aln"
@@ -1768,6 +1838,7 @@
     "xa_ffi_abi.aln"
     "xa_air_rt.aln"
     "xa_air_rt_pal.aln"
+    "xa_air_rt_pal_win.aln"
     "xa_air_rt_w1_num.aln"
     "xa_air_rt_w1_data.aln"
     "xa_air_rt_w1_sys.aln"
@@ -1785,6 +1856,7 @@
     "xa_air_ra.aln"
     "xa_be_x64.aln"
     "xa_be_a64.aln"
+    "xa_be_wasm.aln"
     "xa_comp_analysis.aln"
     "xa_comp_mod.aln"
     "xa_acr_driver.aln"
@@ -3269,7 +3341,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
-         (r3 (xac-push-opt-kv r2 "--emit-header" (get opts "emit-header")))
+         (r3a (xac-push-opt-kv r2 "--emit-header" (get opts "emit-header")))
+         (r3 (xac-push-opt-kv r3a "--emit-modulemap" (get opts "emit-modulemap")))
          (r4 (xac-push-opt-kv r3 "--minos" (get opts "minos")))
          (r5 (xac-push-opt-kv r4 "--sdk-version" (get opts "sdk-version")))
          (r6 (cons (if (get opts "o2") "-O2" "-O1") r5))
@@ -3296,44 +3369,159 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-find-host-bin ((name str)) -> any (!fs-ro !exec !try)
   (xac-jit-find-qemu-one name))
 
-;; Check that the host linker/archiver required by --link-exe/--link-shared/--link-staticlib exists.
-(def xac-preflight-link-tool ((opts xac-Opts)) -> (xac-Result any) (!fs-ro !exec !try)
-  (cond
-    ((not (null (get opts "link-staticlib")))
-     (let ((ar (xac-find-host-bin "ar")))
-       (if (null ar)
-         (cons nil "--link-staticlib requires host archiver 'ar' (not found on PATH)")
-         (cons t ar))))
-    ((not (null (get opts "link-shared")))
-     (let ((cc (xac-find-host-bin "cc")))
-       (if (null cc)
-         (cons nil "--link-shared requires host C compiler 'cc' (not found on PATH)")
-         (cons t cc))))
-    ((not (null (get opts "link-exe")))
-     (let ((cc (xac-find-host-bin "cc")))
-       (if (null cc)
-         (cons nil "--link-exe requires host C compiler 'cc' (not found on PATH)")
-         (cons t cc))))
-    (t (cons t nil))))
+;; Return the Android NDK clang driver name for the selected target and --android-api (e.g. aarch64-linux-android26-clang).
+(def xac-android-clang-name ((opts xac-Opts)) -> str
+  (let ((arch (if (equal (get opts "target") "x86-64-linux-android") "x86_64" "aarch64")))
+    (cat arch "-linux-android" (xac-android-api opts) "-clang")))
 
-;; Build host linker argv for --link-exe, --link-shared, or --link-staticlib against a staged .o file.
+;; Probe one NDK root env var for toolchains/llvm/prebuilt/linux-x86_64/bin/<name>, returning a vetted path or nil.
+(def xac-ndk-env-probe ((var str) (name str)) -> any (!fs-ro !exec !try)
+  (let ((root (xac-getenv var)))
+    (if (or (null root) (fx= (len root) 0) (not (xac-abs-path-p root)))
+      nil
+      (let ((p (xac-path-join root (cat "toolchains/llvm/prebuilt/linux-x86_64/bin/" name))))
+        (if (and (xac-regular-file-p p) (xac-executable-p p)) p nil)))))
+
+;; Locate the Android NDK clang driver via ANDROID_NDK_HOME/ANDROID_NDK_ROOT/ANDROID_NDK or vetted PATH dirs.
+(def xac-find-android-clang ((opts xac-Opts)) -> any (!fs-ro !exec !try)
+  (let* ((name (xac-android-clang-name opts))
+         (p1 (xac-ndk-env-probe "ANDROID_NDK_HOME" name))
+         (p2 (if (null p1) (xac-ndk-env-probe "ANDROID_NDK_ROOT" name) p1))
+         (p3 (if (null p2) (xac-ndk-env-probe "ANDROID_NDK" name) p2)))
+    (if (null p3) (xac-find-host-bin name) p3)))
+
+;; Locate a Windows COFF linker (lld-link preferred, then link.exe), returning its path or nil.
+(def xac-find-win-linker () -> any (!fs-ro !exec !try)
+  (let ((l1 (xac-find-host-bin "lld-link")))
+    (if (null l1) (xac-find-host-bin "link.exe") l1)))
+
+;; Return t when an archiver path names llvm-ar (so Apple archives get `--format=darwin` and a symbol table).
+(def xac-llvm-ar-path-p ((p str)) -> bool
+  (fx>= (string-find p "llvm-ar" 0) 0))
+
+;; Locate an archiver that writes a Darwin-format symbol table for Apple --link-staticlib: $LLVM_AR (absolute llvm-ar),
+;; llvm-ar in vetted dirs, else the host BSD ar only on a macOS host; nil when none qualifies (GNU ar cannot index Mach-O).
+(def xac-find-apple-ar () -> any (!fs-ro !exec !try)
+  (let* ((ev (xac-getenv "LLVM_AR"))
+         (p1 (if (and (stringp ev) (xac-abs-path-p ev) (xac-llvm-ar-path-p ev) (xac-regular-file-p ev) (xac-executable-p ev)) ev nil))
+         (p2 (if (null p1) (xac-find-host-bin "llvm-ar") p1)))
+    (if (and (null p2) (xac-host-darwin-p)) (xac-find-host-bin "ar") p2)))
+
+;; Return the active link mode label (link-staticlib, link-shared, link-exe) or nil.
+(def xac-link-mode ((opts xac-Opts)) -> any
+  (cond
+    ((not (null (get opts "link-staticlib"))) "link-staticlib")
+    ((not (null (get opts "link-shared"))) "link-shared")
+    ((not (null (get opts "link-exe"))) "link-exe")
+    (t nil)))
+
+;; Shell-quote each argv entry in order for a copy-pasteable diagnostic command line.
+(def xac-argv-quote-loop ((argv xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null argv)
+    (reverse acc)
+    (xac-argv-quote-loop (cdr argv) (cons (xac-sh-quote (car argv)) acc))))
+
+;; Render an argv list as a single shell-quoted command line for diagnostics.
+(def xac-argv-to-cmdline ((argv xac-StrList)) -> str
+  (string-join (xac-argv-quote-loop argv nil) " "))
+
+;; Check that the host or cross linker/archiver required by --link-exe/--link-shared/--link-staticlib exists.
+;; Android needs the NDK clang driver and Windows needs lld-link/link.exe; missing tools fail with the exact command.
+(def xac-preflight-link-tool ((opts xac-Opts)) -> (xac-Result any) (!fs-ro !exec !try)
+  (let* ((mode (xac-link-mode opts))
+         (tgt (xac-target-name opts))
+         (dest (or (get opts "link-exe") (get opts "link-shared") (get opts "link-staticlib"))))
+    (cond
+      ((null mode) (cons t nil))
+      ((and (equal mode "link-staticlib") (xac-apple-target-p opts))
+       (let ((ar (xac-find-apple-ar)))
+         (if (null ar)
+           (cons nil (cat "--link-staticlib for " tgt " requires llvm-ar (Darwin-format archive symbol table; GNU ar cannot index Mach-O):"
+                          " set LLVM_AR=/abs/path/llvm-ar or install llvm-ar on PATH; exact command: "
+                          (xac-argv-to-cmdline (xac-build-host-link-argv opts "llvm-ar" "<staged>/out.o" dest))))
+           (cons t ar))))
+      ((equal mode "link-staticlib")
+       (let ((ar (xac-find-host-bin "ar")))
+         (if (null ar)
+           (cons nil "--link-staticlib requires host archiver 'ar' (not found on PATH)")
+           (cons t ar))))
+      ((xac-android-target-p opts)
+       (let* ((name (xac-android-clang-name opts))
+              (cl (xac-find-android-clang opts)))
+         (if (null cl)
+           (cons nil (cat "--" mode " for " tgt " requires Android NDK clang '" name
+                          "' (not found on PATH or under $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin);"
+                          " exact command: " (xac-argv-to-cmdline (xac-build-host-link-argv opts name "<staged>/out.o" dest))))
+           (cons t cl))))
+      ((xac-windows-target-p opts)
+       (let ((ln (xac-find-win-linker)))
+         (if (null ln)
+           (cons nil (cat "--" mode " for " tgt " requires lld-link or link.exe (not found on PATH);"
+                          " exact command: " (xac-argv-to-cmdline (xac-build-host-link-argv opts "lld-link" "<staged>/out.obj" dest))))
+           (cons t ln))))
+      (t
+       (let ((cc (xac-find-host-bin "cc")))
+         (if (null cc)
+           (cons nil (cat "--" mode " requires host C compiler 'cc' (not found on PATH)"))
+           (cons t cc)))))))
+
+;; Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib).
+(def xac-wrap-link-args-loop ((items xac-StrList) (pfx str) (sfx str) (acc xac-StrList)) -> xac-StrList
+  (if (null items)
+    acc
+    (xac-wrap-link-args-loop (cdr items) pfx sfx (cons (cat pfx (car items) sfx) acc))))
+
+;; Build Windows lld-link/link.exe argv for a DLL (/dll /noentry) or console EXE against the staged COFF object.
+(def xac-build-win-link-argv ((opts xac-Opts) (tool str) (obj-path str) (out-path str)) -> xac-StrList
+  (let* ((dir-args (xac-wrap-link-args-loop (map-get-or opts "link-dirs-rev" nil) "/libpath:" "" nil))
+         (lib-args (xac-wrap-link-args-loop (map-get-or opts "link-libs-rev" nil) "" ".lib" nil))
+         (sys-libs (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib"))
+         (head (if (not (null (get opts "link-shared")))
+                 (list tool "/nologo" "/dll" "/noentry" (cat "/out:" out-path) obj-path)
+                 (list tool "/nologo" "/subsystem:console" (cat "/out:" out-path) obj-path))))
+    (append head dir-args lib-args sys-libs
+            (if (not (null (get opts "link-shared"))) nil (list "libcmt.lib")))))
+
+;; Build linker argv for --link-exe, --link-shared, or --link-staticlib against a staged object file
+;; (host cc on Linux/Apple, NDK clang on Android, lld-link/link.exe on Windows, ar for static archives).
 (def xac-build-host-link-argv ((opts xac-Opts) (tool str) (obj-path str) (out-path str)) -> xac-StrList
   (let* ((dir-args (xac-prefix-link-args-loop (map-get-or opts "link-dirs-rev" nil) "-L" nil))
          (lib-args (xac-prefix-link-args-loop (map-get-or opts "link-libs-rev" nil) "-l" nil))
-         (apple (xac-apple-target-p opts)))
+         (apple (xac-apple-target-p opts))
+         (android (xac-android-target-p opts)))
     (cond
+      ((and (not (null (get opts "link-staticlib"))) apple (xac-llvm-ar-path-p tool))
+       (list tool "rcsD" "--format=darwin" out-path obj-path))
       ((not (null (get opts "link-staticlib")))
        (list tool "rcs" out-path obj-path))
+      ((xac-windows-target-p opts)
+       (xac-build-win-link-argv opts tool obj-path out-path))
       ((not (null (get opts "link-shared")))
-       (let ((head (if apple
-                     (list tool "-dynamiclib" obj-path)
-                     (list tool "-shared" obj-path "-pthread"))))
-         (append head dir-args lib-args (list "-o" out-path))))
+       (let ((head (cond
+                     (apple (list tool "-dynamiclib" obj-path))
+                     (android (list tool "-shared" obj-path))
+                     (t (list tool "-shared" obj-path "-pthread")))))
+         (append head dir-args lib-args (if android (list "-llog" "-o" out-path) (list "-o" out-path)))))
       (t
-       (let ((head (if apple
+       (let ((head (if (or apple android)
                      (list tool obj-path)
                      (list tool obj-path "-pthread"))))
          (append head dir-args lib-args (list "-o" out-path)))))))
+
+;; Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
+(def xac-staged-obj-name ((opts xac-Opts)) -> str
+  (cond
+    ((xac-windows-target-p opts) "out.obj")
+    ((xac-wasm-target-p opts) "out.wasm")
+    (t "out.o")))
+
+;; Print the exact Android NDK / Windows cross-link command line to stderr before running it (skipped under --json).
+(def xac-echo-cross-link-cmd ((opts xac-Opts) (argv xac-StrList)) -> any (!io !fs)
+  (if (and (null (get opts "json"))
+           (null (get opts "link-staticlib"))
+           (or (xac-android-target-p opts) (xac-windows-target-p opts)))
+    (xac-write-stderr (cat "xa_cli: link: " (xac-argv-to-cmdline argv) "\n"))
+    nil))
 
 ;; Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
 (def xac-do-compile-obj ((opts xac-Opts) (compiler str) (t0 i64)) -> i64 (!io !fs !exec !try)
@@ -3348,7 +3536,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (emit-ok (if (get opts "json") (not will-run) t)))
       (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
         ((tmp-dir (xac-build-staging-dir dest)))
-        (let* ((staged-obj (xac-path-join tmp-dir "out.o"))
+        (let* ((staged-obj (xac-path-join tmp-dir (xac-staged-obj-name opts)))
                (cmd (xac-obj-compile-argv opts compiler staged-obj))
                (ex (sys-exec cmd ""))
                (rc (nth 0 ex))
@@ -3376,6 +3564,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
             (t
              (let* ((staged-link (xac-path-join tmp-dir "out_linked"))
                     (lcmd (xac-build-host-link-argv opts link-tool staged-obj staged-link))
+                    (_echo (xac-echo-cross-link-cmd opts lcmd))
                     (lex (sys-exec lcmd ""))
                     (lrc (nth 0 lex))
                     (lout (nth 1 lex))
@@ -4051,12 +4240,20 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (e2 (if e1 e1 (xac-validate-out-path opts "--link-exe" link-exe compiler)))
          (e3 (if e2 e2 (xac-validate-out-path opts "--link-shared" link-shared compiler)))
          (e4 (if e3 e3 (xac-validate-out-path opts "--link-staticlib" link-static compiler)))
-         (e5 (if e4 e4 (xac-validate-out-path opts "--emit-header" hdr compiler))))
+         (mm (get opts "emit-modulemap"))
+         (e5 (if e4 e4 (xac-validate-out-path opts "--emit-header" hdr compiler)))
+         (e6 (if e5 e5 (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
     (cond
-      ((not (null e5)) e5)
+      ((not (null e6)) e6)
       ((and (not (null hdr)) (not (null primary))
             (or (equal hdr primary) (xac-output-alias-p hdr primary)))
        "--emit-header path aliases the primary build output")
+      ((and (not (null mm)) (not (null primary))
+            (or (equal mm primary) (xac-output-alias-p mm primary)))
+       "--emit-modulemap path aliases the primary build output")
+      ((and (not (null mm)) (not (null hdr))
+            (or (equal mm hdr) (xac-output-alias-p mm hdr)))
+       "--emit-modulemap path aliases the --emit-header path")
       (t nil))))
 
 ;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
@@ -7506,6 +7703,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (t nil)))
     ((xac-apple-target-p opts)
      (cons "compile" (cat "--acr is not supported on " (get opts "target") " (deferred to Phase 2B)")))
+    ((not (xac-elf-exe-target-p opts))
+     (cons "compile" (cat "--acr is not supported on " (get opts "target") " (ACR targets: x86-64-linux, aarch64-linux)")))
     ((or (xac-obj-mode-p opts) (get opts "lib"))
      (cons "compile" "--acr can only be used with ELF compilation (--file or --aln-manifest)"))
     ((and (get opts "acr-coop") (get opts "o2"))
@@ -7627,6 +7826,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((get opts "lib") "--lib")
     ((not (null (get opts "lib-prefix"))) "--lib-prefix")
     ((not (null (get opts "emit-header"))) "--emit-header")
+    ((not (null (get opts "emit-modulemap"))) "--emit-modulemap")
+    ((not (null (get opts "android-api"))) "--android-api")
     ((not (null (get opts "minos"))) "--minos")
     ((not (null (get opts "sdk-version"))) "--sdk-version")
     ((not (null (get opts "link-libs-rev"))) "--link-lib")
@@ -7660,7 +7861,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (ios (xac-ios-target-p opts))
          (tgt (xac-target-name opts))
          (nc-flag (xac-active-non-compile-flag opts))
-         (mt-flag (xac-first-mt-flag opts)))
+         (mt-flag (xac-first-mt-flag opts))
+         (wasm (xac-wasm-target-p opts))
+         (xtgt (or (xac-android-target-p opts) (xac-windows-target-p opts) wasm)))
     (cond
       ((and apple (get opts "safe-jit"))
        (cons "jit" (cat "--safe-jit is not supported on " tgt)))
@@ -7668,10 +7871,25 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (cons "jit" (cat "--sandbox is not supported on " tgt)))
       ((and apple (not (null (get opts "jit-aln"))))
        (cons "jit" (cat "--jit-aln is not supported on " tgt)))
+      ((and xtgt (get opts "safe-jit"))
+       (cons "jit" (cat "--safe-jit is not supported on " tgt)))
+      ((and xtgt (get opts "sandbox"))
+       (cons "jit" (cat "--sandbox is not supported on " tgt)))
+      ((and xtgt (not (null (get opts "jit-aln"))))
+       (cons "jit" (cat "--jit-aln is not supported on " tgt)))
       ((and (not (null nc-flag)) (not (null mt-flag)))
        (cons "cli" (cat mt-flag " cannot be combined with " nc-flag)))
-      ((and apple (not (null (get opts "bin"))))
-       (cons "compile" (cat "--out-elf is not supported on " tgt " (use --out-obj <path.o>)")))
+      ((and (not (xac-elf-exe-target-p opts)) (not (null (get opts "bin"))))
+       (cons "compile" (cat "--out-elf is not supported on " tgt " (" (xac-obj-only-hint opts) ")")))
+      ((and wasm (not (null (xac-link-mode opts))))
+       (cons "compile" (cat "--" (xac-link-mode opts) " is not supported on " tgt
+                            " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)")))
+      ((and xtgt (not ios) (not (null (get opts "run"))))
+       (cons "run" (cat "--run is not supported on " tgt " (cross-compiled artifact; run it on the target host)")))
+      ((and (not (null (get opts "android-api"))) (not (xac-android-target-p opts)))
+       (cons "cli" (cat "--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " tgt)))
+      ((and (not (null (get opts "emit-modulemap"))) (null (get opts "emit-header")))
+       (cons "cli" "--emit-modulemap requires --emit-header <path>"))
       ((and ios (not (null (get opts "link-exe"))))
        (cons "compile" (cat "--link-exe is not supported on " tgt " (iOS targets are library-only; use --out-obj or --link-staticlib)")))
       ((and ios (not (null (get opts "run"))))
@@ -7707,11 +7925,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 (get opts "lib")))
        (cons "cli" "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib"))
       ((and (or (not (null (get opts "xao-cache"))) (get opts "auto-xao"))
-            (or (xac-obj-mode-p opts) apple))
-       (cons "compile" "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple targets)"))
-      ((and apple (null nc-flag) (not (xac-obj-mode-p opts))
+            (or (xac-obj-mode-p opts) (not (xac-elf-exe-target-p opts))))
+       (cons "compile" "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)"))
+      ((and (not (xac-elf-exe-target-p opts)) (null nc-flag) (not (xac-obj-mode-p opts))
             (or (not (null (get opts "file"))) (not (null (get opts "manifest")))))
-       (cons "compile" (cat "--out-elf is not supported on " tgt " (use --out-obj <path.o>)")))
+       (cons "compile" (cat "--out-elf is not supported on " tgt " (" (xac-obj-only-hint opts) ")")))
       (t nil))))
 
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.

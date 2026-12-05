@@ -1824,6 +1824,11 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     None,
                     concat("purity violation in ", ctx, ": pure code cannot call effectful function ", hd.to_string(), " (", effects.get(hd), ")")
                 )
+            } else if (al_eq(hd, sym("ffi-callback")) && (!bnd.contains_key(hd))) {
+                cons(
+                    None,
+                    concat("purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi")
+                )
             } else if (al_truthy(xal_proper_list_p(tail(expr))) &&
                 al_truthy(xal_pure_builtin_p(hd)) &&
                 (!bnd.contains_key(hd)) &&

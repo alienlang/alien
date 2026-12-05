@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 309 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 313 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1692,9 +1692,9 @@ def xa_air_rt_target_chain(target):
     if (pairp(target) and (xa_list_len(target) >= 8)):
         return xa_tgt_impl_chain(target)
     elif al_equal(target, "x86-64"):
-        return ["static", "x86-64-linux", "linux", "x86-64", "portable"]
+        return ["static", "x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"]
     elif al_equal(target, "aarch64"):
-        return ["static", "aarch64-linux", "linux", "aarch64", "portable"]
+        return ["static", "aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
     elif stringp(target):
         td = xa_tgt_lookup(target)
         if (not (td is None)):
@@ -1708,8 +1708,16 @@ def xa_air_rt_target_chain(target):
 def xa_air_rt_target_apple_p(target):
     return al_bool((not (xa_air_rt_in_list_p("apple", xa_air_rt_target_chain(target)) is None)))
 
-# Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
-def xa_air_rt_apple_sys_pal_name(sname):
+# Reports whether a target string or descriptor belongs to the Windows target family.
+def xa_air_rt_target_windows_p(target):
+    return al_bool((not (xa_air_rt_in_list_p("windows", xa_air_rt_target_chain(target)) is None)))
+
+# Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows).
+def xa_air_rt_target_pal_sys_p(target):
+    return al_or(xa_air_rt_target_apple_p(target), lambda: xa_air_rt_target_windows_p(target))
+
+# Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
+def xa_air_rt_sys_pal_name(sname):
     if al_equal(sname, "mmap"):
         return "rt_pal_sys_mmap"
     elif al_equal(sname, "munmap"):
@@ -1785,11 +1793,11 @@ def xa_air_rt_apple_sys_pal_name(sname):
     elif al_equal(sname, "ioctl"):
         return "rt_pal_sys_ioctl"
     elif al_equal(sname, "rt_sigaction"):
-        return "rt_pal_sys_enosys4"
+        return "rt_pal_sys_sigaction"
     elif al_equal(sname, "prlimit64"):
-        return "rt_pal_sys_enosys4"
+        return "rt_pal_sys_prlimit64"
     elif al_equal(sname, "getrlimit"):
-        return "rt_pal_sys_enosys2"
+        return "rt_pal_sys_getrlimit"
     elif al_equal(sname, "prctl"):
         return "rt_pal_sys_enosys5"
     elif al_equal(sname, "seccomp"):
@@ -1801,13 +1809,17 @@ def xa_air_rt_apple_sys_pal_name(sname):
     elif al_equal(sname, "execve"):
         return "rt_pal_sys_enosys3"
     elif al_equal(sname, "statx"):
-        return "rt_pal_sys_enosys5"
+        return "rt_pal_sys_statx"
     elif al_equal(sname, "newfstatat"):
-        return "rt_pal_sys_enosys4"
+        return "rt_pal_sys_fstatat"
     elif al_equal(sname, "getdents64"):
         return "rt_pal_sys_enosys3"
     else:
         return "rt_pal_sys_enosys0"
+
+# Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets.
+def xa_air_rt_apple_sys_pal_name(sname):
+    return xa_air_rt_sys_pal_name(sname)
 
 # Searches (impl ...) arms for the exact key string and returns its body list or nil.
 def xa_air_rt_find_impl_arm(arms, key):
@@ -2402,8 +2414,8 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_emit1("cr_", rty, "call.ext.raw", cons([sym("imm-sym"), csym], cons([sym("imm-i"), nfixed], ops)), st)
     elif al_equal(kind, sym("sys-expr")):
         ops = xa_air_rt_collect_ops(vals, None)
-        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))):
-            return xa_air_rt_emit1("sy_", "i64", "call", cons([sym("imm-sym"), xa_air_rt_apple_sys_pal_name(extra)], ops), st)
+        if al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(st))):
+            return xa_air_rt_emit1("sy_", "i64", "call", cons([sym("imm-sym"), xa_air_rt_sys_pal_name(extra)], ops), st)
         else:
             return xa_air_rt_emit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st)
     elif al_equal(kind, sym("vload")):
@@ -2509,8 +2521,8 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_bind_list_slots(vars, st1)
     elif al_equal(kind, sym("sys-void")):
         ops = xa_air_rt_collect_ops(vals, None)
-        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))):
-            pnm = xa_air_rt_apple_sys_pal_name(extra)
+        if al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(st))):
+            pnm = xa_air_rt_sys_pal_name(extra)
             h = xa_sb_get(pnm, xa_air_rt_st_sigs(st))
             rets = (None if (h is None) else tail(h))
             if pairp(rets):
@@ -13005,13 +13017,42 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_11 = xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10)
     return xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
 
+# Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+def xa_air_rt_full_merged_forms_for(target):
+    if al_truthy(xa_air_rt_target_windows_p(target)):
+        data_list = [
+            xa_air_rt_core_data(),
+            xa_air_rt_w1n_data(),
+            xa_air_rt_w1d_data(),
+            xa_air_rt_w1s_data(),
+            xa_air_rt_w2s_data(),
+            xa_air_rt_w2p_data(),
+            xa_air_rt_pal_data(),
+            xa_air_rt_pal_win_data()
+        ]
+        routine_lists = [
+            xa_air_rt_core_routines(),
+            xa_air_rt_w1n_routines(),
+            xa_air_rt_w1d_routines(),
+            xa_air_rt_w1s_routines(),
+            xa_air_rt_w2s_routines(),
+            xa_air_rt_w2p_routines(),
+            xa_air_rt_pal_routines(),
+            xa_air_rt_pal_win_routines()
+        ]
+        dlist = xa_air_rt_flatten_data(data_list, None)
+        routines = xa_air_rt_merge_routine_groups(routine_lists, None)
+        return xa_append_fast(dlist, routines)
+    else:
+        return xa_air_rt_full_merged_forms()
+
 # Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 def xa_air_rt_full_mod(target):
-    return xa_air_rt_lower_mod("xa_rt_full", xa_air_rt_full_merged_forms(), target)
+    return xa_air_rt_lower_mod("xa_rt_full", xa_air_rt_full_merged_forms_for(target), target)
 
 # Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
 def xa_air_rt_full_mod_and_lbl_map(target):
-    rt_mod = xa_air_rt_lower_mod_opts("xa_rt_full", xa_air_rt_full_merged_forms(), target, None)
+    rt_mod = xa_air_rt_lower_mod_opts("xa_rt_full", xa_air_rt_full_merged_forms_for(target), target, None)
     lbl_map = xa_air_rt_add_tramp_lbls(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(rt_mod), {}))
     return cons(rt_mod, lbl_map)
 
@@ -13705,8 +13746,8 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(tail(form)))), rem), target, bclo_tbl, acc)
             elif (al_equal(hd, "sys") or al_equal(hd, "sys-void")):
                 stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem)
-                if al_truthy(xa_air_rt_target_apple_p(target)):
-                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_apple_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
+                if al_truthy(xa_air_rt_target_pal_sys_p(target)):
+                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
                 else:
                     return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, acc)
             elif (al_equal(hd, "sym-addr") or al_equal(hd, "data") or al_equal(hd, "sym")):
@@ -13820,7 +13861,7 @@ def xa_air_rt_drop_pal_data(forms, pal_m, acc):
 # Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
 # data on static targets), keeping complete signatures and function label map for lowering and lookup.
 def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, index):
-    forms = xa_air_rt_full_merged_forms()
+    forms = xa_air_rt_full_merged_forms_for(target)
     maps = xa_air_rt_raw_build_maps_and_lbls(forms, {}, {}, xa_air_rt_default_sigs(), None, {})
     body_m = nth(0, maps)
     alias_m = nth(1, maps)
