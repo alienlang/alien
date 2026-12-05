@@ -5425,7 +5425,8 @@
     ((and (fx= argc 3) (equal bn "f64-vec-axpy")) 2)
     ((and (fx= argc 3)
           (or (equal bn "put") (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set")
-              (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "map-put")))
+              (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "u8-vec-copy-str")
+              (equal bn "map-put")))
      0)
     (t -1)))
 
@@ -5468,6 +5469,8 @@
            (t nil))))
       ((equal bn "f64-vec-axpy")
        (if (null (xa-air-l-uniq-expr-base (nth 2 args) env st)) nil "rt_fbip_f64_vec_axpy"))
+      ((equal bn "u8-vec-copy-str")
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str" nil))
       ((not (or (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set") (equal bn "f32-vec-set")
                 (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "map-put")))
        nil)
@@ -11564,6 +11567,53 @@
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) (car bri) nil fail-blk nil src))
       (xa-air-h2l-open-blk (car bri) nil nil))))
 
+;; Continue in a fresh block after a successful runtime guard, or branch to the shared fallback.
+(def- xa-air-h2l-guard (cmp args fail src st)
+  (let* ((test (xa-air-h2l-emit-fresh "b1" cmp args st))
+         (next (xa-air-h2l-fresh-blk (cdr test))))
+    (->> (cdr next)
+      (xa-air-h2l-close-blk (xa-air-h2l-br-term (car test) (car next) nil fail nil src))
+      (xa-air-h2l-open-blk (car next) nil nil))))
+
+;; Inline only already-certified affine packed setters. Non-nursery objects and unusual inputs use the full
+;; FBIP routine, which owns the old-space, negative-index, large-value, and error cases.
+(def- xa-air-h2l-emit-packed-set (rtn args dst st)
+  (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
+         (u8 (equal rtn "rt_fbip_u8_vec_set"))
+         (ty (if u8 "i8" "i64"))
+         (src (xa-air-h2l-st-src st))
+         (slow (xa-air-h2l-fresh-blk st))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sb (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (s0 (xa-air-h2l-guard "l.ne" (list (list 'var (car sb)) (list 'imm-i 2)) fail src (cdr sb)))
+         (s1 (xa-air-h2l-emit-subtag-guard v (if u8 248 136) fail src s0))
+         (vw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list v) s1))
+         (obj (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car vw)) (list 'imm-i 5)) (cdr vw)))
+         (owner (xa-air-h2l-emit-fresh "i64" "call.rt"
+                  (list (list 'imm-sym "rt_w1d_in_nursery") (list 'var (car obj))) (cdr obj)))
+         (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
+         (s4 (xa-air-h2l-emit-fix-guard idx fail src s3))
+         (iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) s4))
+         (i (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw)))
+         (lenr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i 3)) (cdr i)))
+         (s5 (xa-air-h2l-guard "l.ult" (list (list 'var (car i)) (list 'var (car lenr))) fail src (cdr lenr)))
+         (s6 (xa-air-h2l-emit-fix-guard x fail src s5))
+         (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
+         (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
+         (lane (if u8
+                 (let ((ok (xa-air-h2l-guard "l.ule" (list (list 'var (car raw)) (list 'imm-i 255)) fail src (cdr raw))))
+                   (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car raw))) ok))
+                 raw))
+         (s7 (xa-air-h2l-emit-facts nil "l.storex"
+               (list (list 'imm-type ty) v (list 'var (car i)) (list 'imm-i (if u8 1 8)) (list 'imm-i 11)
+                 (list 'var (car lane))) nil nil (cdr lane)))
+         (s8 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 v)) src) s7))
+         (s9 (xa-air-h2l-open-blk fail nil (list "cold") s8))
+         (ret (xa-air-h2l-emit-fresh "val" "call.rt" args s9))
+         (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
+    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
+
 ;; Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
 ;; `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
 ;; length, so the fact holds for every later read of the same value.
@@ -12057,9 +12107,12 @@
            (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
       (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st5))))
 
-;; Lower `h.str.byte` into inline tag-2/fixnum/bounds checks and byte `l.load`/`l.loadx` at offset 14,
-;; with cold `rt_b_char_code_at` fallback.
+;; Inline a checked byte read, preserving char-code-at as the cold fallback.
 (def xa-air-h2l-emit-str-byte (s-op idx-op is-i64-idx known-str known-fix-idx const-k dst st)
+  (xa-air-h2l-emit-str-word s-op idx-op is-i64-idx known-str known-fix-idx const-k "i8" "rt_b_char_code_at" dst st))
+
+;; Share tag and index guards between byte reads and unaligned little-endian u32 reads.
+(def xa-air-h2l-emit-str-word (s-op idx-op is-i64-idx known-str known-fix-idx const-k ty rtn dst st)
   (let* ((src (xa-air-h2l-st-src st))
          (has-const-k (not (null const-k)))
          (idx-known (or is-i64-idx known-fix-idx has-const-k))
@@ -12106,14 +12159,23 @@
                    (cons (list 'var (car sr)) (cdr sr))))))
          (ui-op (car uir))
          (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") s-op (list 'imm-i 6)) (cdr uir)))
-         (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
+         (bndr (if (equal ty "i8")
+                 (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr))
+                 ;; After the unsigned index check, adding 3 cannot wrap (a nonnegative fixnum is at most 2^60-1).
+                 (let* ((first (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
+                        (more (xa-air-h2l-fresh-blk (cdr first)))
+                        (sb (->> (cdr more)
+                              (xa-air-h2l-close-blk (xa-air-h2l-br-term (car first) (car more) nil sblk nil src))
+                              (xa-air-h2l-open-blk (car more) nil nil)))
+                        (last (xa-air-h2l-emit-fresh "i64" "l.add" (list ui-op (list 'imm-i 3)) sb)))
+                   (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car last)) (list 'var (car lr))) (cdr last)))))
          (st5 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) fblk nil sblk nil src) (cdr bndr)))
          (st6 (xa-air-h2l-open-blk fblk nil nil st5))
          (b8r (if has-const-k
-                (xa-air-h2l-emit-fresh "i8" "l.load"
-                  (list (list 'imm-type "i8") s-op (list 'imm-i (+ 14 const-k))) st6)
-                (xa-air-h2l-emit-fresh "i8" "l.loadx"
-                  (list (list 'imm-type "i8") s-op ui-op (list 'imm-i 1) (list 'imm-i 14)) st6)))
+                (xa-air-h2l-emit-fresh ty "l.load"
+                  (list (list 'imm-type ty) s-op (list 'imm-i (+ 14 const-k))) st6)
+                (xa-air-h2l-emit-fresh ty "l.loadx"
+                  (list (list 'imm-type ty) s-op ui-op (list 'imm-i 1) (list 'imm-i 14)) st6)))
          (zr (xa-air-h2l-emit-fresh "i64" "l.zext"
                (list (list 'imm-type "i64") (list 'var (car b8r))) (cdr b8r)))
          (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr)))
@@ -12123,7 +12185,7 @@
          (boxr (if is-i64-idx
                  (xa-air-h2l-box-i64-idx idx-op st8)
                  (cons idx-op st8)))
-         (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_char_code_at") s-op (car boxr)) (cdr boxr)))
+         (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) s-op (car boxr)) (cdr boxr)))
          (st9 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
     (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st9)))
 
@@ -13003,6 +13065,22 @@
                       (xa-air-h2l-op-may-be-kind-p a0 kmap valtbl blocks "vec"))
                  (xa-air-h2l-emit-at-fast a0 a1 ck kf2 dst st0))
                 (t (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
+           ((and (or (equal cname "rt_fbip_u8_vec_set") (equal cname "rt_fbip_i64_vec_set"))
+                 (fx= (xa-list-len args) 4)
+                 (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                 (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+                 (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+                 (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
+            (xa-air-h2l-emit-packed-set cname args dst st0))
+           ((and (equal cname "rt_b_bytes_u32_at") (fx= (xa-list-len args) 3)
+                 (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+                 (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+                 (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "string"))
+            (let* ((idx (nth 2 args))
+                   (c (xa-air-h2l-const-fixnum idx valtbl blocks))
+                   (ck (xa-air-h2l-const-nonneg-idx idx nil c 268435450))
+                   (kf (or (equal ak2 "fix") (xa-air-h2l-op-known-fix-p idx valtbl blocks))))
+              (xa-air-h2l-emit-str-word (nth 1 args) idx nil t kf ck "i32" cname dst st0)))
            ((and (equal cname "rt_b_bytes_skip_ws") (fx= (xa-list-len args) 3)
                  (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")

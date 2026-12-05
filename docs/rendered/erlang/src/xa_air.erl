@@ -1391,25 +1391,28 @@ xa_air_tc_slot_info_lo(Name) ->
                                                                 true -> [70032, nil];
                                                                 false -> case (Name =:= "ffi-last-err") of
                                                                     true -> [70048, nil];
-                                                                    false -> case (Name =:= "ffi-saved-fp") of
-                                                                        true -> [70056, nil];
-                                                                        false -> case (Name =:= "ffi-saved-hl") of
-                                                                            true -> [70024, nil];
-                                                                            false -> case (Name =:= "ffi-saved-hp") of
-                                                                                true -> [70016, nil];
-                                                                                false -> case (Name =:= "ffi-tramp-prev") of
-                                                                                    true -> [70072, nil];
-                                                                                    false -> case (Name =:= "fmt-depth") of
-                                                                                        true -> [448, nil];
-                                                                                        false -> case (Name =:= "gc-bytes-alloc") of
-                                                                                            true -> [160, nil];
-                                                                                            false -> case (Name =:= "gc-bytes-live") of
-                                                                                                true -> [168, nil];
-                                                                                                false -> case (Name =:= "gc-major-cnt") of
-                                                                                                    true -> [152, nil];
-                                                                                                    false -> case (Name =:= "gc-minor-cnt") of
-                                                                                                        true -> [144, nil];
-                                                                                                        false -> nil
+                                                                    false -> case (Name =:= "ffi-nursery-reserve-end") of
+                                                                        true -> [70088, nil];
+                                                                        false -> case (Name =:= "ffi-saved-fp") of
+                                                                            true -> [70056, nil];
+                                                                            false -> case (Name =:= "ffi-saved-hl") of
+                                                                                true -> [70024, nil];
+                                                                                false -> case (Name =:= "ffi-saved-hp") of
+                                                                                    true -> [70016, nil];
+                                                                                    false -> case (Name =:= "ffi-tramp-prev") of
+                                                                                        true -> [70072, nil];
+                                                                                        false -> case (Name =:= "fmt-depth") of
+                                                                                            true -> [448, nil];
+                                                                                            false -> case (Name =:= "gc-bytes-alloc") of
+                                                                                                true -> [160, nil];
+                                                                                                false -> case (Name =:= "gc-bytes-live") of
+                                                                                                    true -> [168, nil];
+                                                                                                    false -> case (Name =:= "gc-major-cnt") of
+                                                                                                        true -> [152, nil];
+                                                                                                        false -> case (Name =:= "gc-minor-cnt") of
+                                                                                                            true -> [144, nil];
+                                                                                                            false -> nil
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end

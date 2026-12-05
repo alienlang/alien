@@ -14027,6 +14027,15 @@
     (if (and (numberp i) (xae-fix61p i) (numberp b) (xae-fix61p b))
       (bytes-find-byte s i b)
       (xae-raise "Index out of bounds"))))
+;; Mirror the runtime's checked start offset and end-of-string sentinel.
+(def xae-b-bytes-find-non-ascii (args genv)
+  (xae-arity2 args "bytes-find-non-ascii")
+  (let* ((s (xae-expect-str (car args) "bytes-find-non-ascii"))
+         (i (xae-expect-cidx (cadr args) "bytes-find-non-ascii")))
+    (if (or (< i 0) (> i (len s)))
+      (xae-raise "Index out of bounds")
+      (bytes-find-non-ascii s i))))
+
 (xae-def-b-bytes-at xae-b-bytes-i64-at "bytes-i64-at" 8 bytes-i64-at)
 
 ;; Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
@@ -14363,6 +14372,16 @@
 (xae-def-b-ref xae-b-u8-vec-ref "u8-vec-ref" u8vec cidx u8-vec-len u8-vec-ref)
 (xae-def-b-set xae-b-u8-vec-set "u8-vec-set" u8vec u8 u8-vec-len u8-vec-set)
 
+;; Copy string bytes with the same bounds and persistent semantics as compiled code.
+(def xae-b-u8-vec-copy-str (args genv)
+  (xae-arity3 args "u8-vec-copy-str")
+  (let* ((v (xae-expect-u8vec (car args) "u8-vec-copy-str"))
+         (s (xae-expect-str (nth 2 args) "u8-vec-copy-str"))
+         (i (xae-expect-cidx (cadr args) "u8-vec-copy-str")))
+    (if (or (< i 0) (> i (- (u8-vec-len v) (len s))))
+      (xae-raise "Index out of bounds")
+      (u8-vec-copy-str v i s))))
+
 ;; Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 (def xae-b-u8-vec-find (args genv)
   (xae-arity3 args "u8-vec-find")
@@ -14646,6 +14665,7 @@
     (bytes-skip-ws (xae-b-bytes-skip-ws arg-vals genv))
     (bytes-scan-atom (xae-b-bytes-scan-atom arg-vals genv))
     (bytes-find-byte (xae-b-bytes-find-byte arg-vals genv))
+    (bytes-find-non-ascii (xae-b-bytes-find-non-ascii arg-vals genv))
     (bytes-i64-at (xae-b-bytes-i64-at arg-vals genv))
     (slice (xae-b-slice arg-vals genv))
     (slicep (xae-b-slicep arg-vals genv))
@@ -14699,6 +14719,7 @@
     (u8-vec-len (xae-b-u8-vec-len arg-vals genv))
     (u8-vec-ref (xae-b-u8-vec-ref arg-vals genv))
     (u8-vec-set (xae-b-u8-vec-set arg-vals genv))
+    (u8-vec-copy-str (xae-b-u8-vec-copy-str arg-vals genv))
     (u8-vec-find (xae-b-u8-vec-find arg-vals genv))
     (u8-vec-sum (xae-b-u8-vec-sum arg-vals genv))
     (f64 (xae-b-f64 arg-vals genv))
@@ -14964,7 +14985,7 @@
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
                  pmap pmap-vec pfold force futurep
-                 bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-i64-at
+                 bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-find-non-ascii bytes-i64-at
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
                  map-from-pairs map-merge
                  f64-vec-from-list f64-vec-len f64-vec-ref f64-vec-set f64-vec-dot
@@ -14976,7 +14997,7 @@
                  i32-vec-make i32-vec-from-list i32-vecp i32-vec-len i32-vec-ref
                  i32-vec-set i32-vec-add i32-vec-dot i32-vec-sum
                  u8-vec-make u8-vec-from-list u8-vecp u8-vec-len u8-vec-ref
-                 u8-vec-set u8-vec-find u8-vec-sum
+                 u8-vec-set u8-vec-copy-str u8-vec-find u8-vec-sum
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64< f64> f64=
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try

@@ -13732,7 +13732,8 @@ xa_be_a64_rt_nogc_p(RtName) ->
         17 -> ((RtName =:= "rt_b_char_code_at") orelse
             (RtName =:= "rt_b_string_eq_at") orelse
             (RtName =:= "rt_b_bytes_u32_at") orelse
-            (RtName =:= "rt_val_to_raw_i64"));
+            (RtName =:= "rt_val_to_raw_i64") orelse
+            (RtName =:= "rt_w1d_in_nursery"));
         18 -> ((RtName =:= "rt_b_string_length") orelse
             (RtName =:= "rt_b_bytes_skip_ws") orelse
             (RtName =:= "rt_arena_unwind_to") orelse
@@ -13746,6 +13747,7 @@ xa_be_a64_rt_nogc_p(RtName) ->
             (RtName =:= "rt_b_shm_ring_attach"));
         22 -> (RtName =:= "rt_sha256_blocks_shani");
         24 -> (RtName =:= "rt_arena_unwind_to_depth");
+        25 -> (RtName =:= "rt_b_bytes_find_non_ascii");
         _ -> nil
     end.
 
@@ -14045,6 +14047,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
             false -> case ((RtName =:= "rt_b_bytes_i64_at") orelse
                 (RtName =:= "rt_b_bytes_u32_at") orelse
                 (RtName =:= "rt_b_bytes_u64_at") orelse
+                (RtName =:= "rt_b_bytes_find_non_ascii") orelse
                 (RtName =:= "rt_b_char_code_at") orelse
                 (RtName =:= "rt_b_f32_vec_make") orelse
                 (RtName =:= "rt_b_i32_vec_make") orelse

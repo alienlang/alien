@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1210 fns, 0 structs | 147 effectful]
+// [Alien pure view (rust) | 1212 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -21157,6 +21157,18 @@ pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
     }
 }
 
+/// Mirror the runtime's checked start offset and end-of-string sentinel.
+pub fn xae_b_bytes_find_non_ascii(args: Val, genv: Val) -> Val {
+    xae_arity2(args, "bytes-find-non-ascii");
+    let s = xae_expect_str(head(args), "bytes-find-non-ascii");
+    let i = xae_expect_cidx(head(tail(args)), "bytes-find-non-ascii");
+    if ((i < 0) || (i > s.len())) {
+        xae_raise("Index out of bounds")
+    } else {
+        bytes_find_non_ascii(s, i)
+    }
+}
+
 /// Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
 /// in compiled code's order.
 pub fn xae_b_slice(args: Val, genv: Val) -> Val {
@@ -21527,6 +21539,19 @@ pub fn xae_b_u8_vec_from_list(args: Val, genv: Val) -> Val {
     let xs = xae_arity1(args, "u8-vec-from-list");
     xae_check_u8_list(xs, "u8-vec-from-list", 0);
     xs.clone()
+}
+
+/// Copy string bytes with the same bounds and persistent semantics as compiled code.
+pub fn xae_b_u8_vec_copy_str(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "u8-vec-copy-str");
+    let v = xae_expect_u8vec(head(args), "u8-vec-copy-str");
+    let s = xae_expect_str(nth(2, args), "u8-vec-copy-str");
+    let i = xae_expect_cidx(head(tail(args)), "u8-vec-copy-str");
+    if ((i < 0) || (i > (v.len() - s.len()))) {
+        xae_raise("Index out of bounds")
+    } else {
+        u8_vec_copy_str(v, i, s)
+    }
 }
 
 /// Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
@@ -21916,6 +21941,8 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_bytes_scan_atom(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-find-byte") {
         xae_b_bytes_find_byte(arg_vals, genv)
+    } else if __xar_case_k == sym("bytes-find-non-ascii") {
+        xae_b_bytes_find_non_ascii(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-i64-at") {
         xae_b_bytes_i64_at(arg_vals, genv)
     } else if __xar_case_k == sym("slice") {
@@ -22022,6 +22049,8 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_u8_vec_ref(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-set") {
         xae_b_u8_vec_set(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-copy-str") {
+        xae_b_u8_vec_copy_str(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-find") {
         xae_b_u8_vec_find(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-sum") {
@@ -22595,6 +22624,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("bytes-skip-ws"),
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
+        sym("bytes-find-non-ascii"),
         sym("bytes-i64-at"),
         sym("slice"),
         sym("slicep"),
@@ -22648,6 +22678,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("u8-vec-len"),
         sym("u8-vec-ref"),
         sym("u8-vec-set"),
+        sym("u8-vec-copy-str"),
         sym("u8-vec-find"),
         sym("u8-vec-sum"),
         sym("f64"),
