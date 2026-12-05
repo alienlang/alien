@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 34 fns, 1 structs | 25 effectful]
+# [Alien pure view (python) | 37 fns, 1 structs | 25 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -476,6 +476,32 @@ def acr_supervisor__sup_start[I, R](parent: Pid[AcrSupervisor__SupNotice], strat
         None
     )
 
+# Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+# make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+# local
+def acr_supervisor__sup_typed_spec_p[A](spec0: A) -> bool:
+    spec = (sym("spec") if al_num_eq(0, 1) else spec0)
+    return acr_supervisor__childspec_p(spec)
+
+# Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously.
+# local
+def acr_supervisor__sup_check_typed_specs_loop[A](specs0: A) -> bool:
+    specs = (sym("specs") if al_num_eq(0, 1) else specs0)
+    if (specs is None):
+        return True
+    elif (not pairp(specs)):
+        raise RuntimeError("supervisor: typed child specs must be a proper list")
+    elif al_truthy(acr_supervisor__sup_typed_spec_p(head(specs))):
+        return acr_supervisor__sup_check_typed_specs_loop(tail(specs))
+    else:
+        raise RuntimeError("supervisor: typed child spec must be a ChildSpec created by acr-child-spec")
+
+# Reject a malformed typed child-spec list in the caller before spawning the supervisor or children.
+# local
+# !caps: !e
+def acr_supervisor__sup_check_typed_specs[I, R](specs: list[AcrSupervisor__ChildSpec[I, R]]) -> bool:
+    return acr_supervisor__sup_check_typed_specs_loop(specs)
+
 # Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
 # Taking !e here is what stops a pure caller from smuggling in an effectful child.
 # !caps: !e
@@ -487,6 +513,7 @@ def acr_supervisor__acr_child_spec[I, R](id: I, start: Callable[[], R]) -> AcrSu
 # !caps: (!io !actors !e)
 def acr_supervisor__start_supervisor_typed_opts[I, R](strategy: str, child_specs: list[AcrSupervisor__ChildSpec[I, R]], max_restarts: int, max_seconds: int) -> Pid[AcrSupervisor__SupCtl]:
     acr_supervisor__sup_check_intensity(max_restarts, max_seconds)
+    acr_supervisor__sup_check_typed_specs(child_specs)
     acr_supervisor__sup_check_typed_ids(child_specs, None)
     return acr_supervisor__sup_start(self(), acr_supervisor__sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
 

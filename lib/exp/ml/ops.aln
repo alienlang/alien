@@ -1174,6 +1174,44 @@
                                (list scale norm-mode causal-p max-s bias-h)))))))
 
   ;; CR1-W2 begin
+  ;; Computes D + T*(T+1)/2 with 61-bit fixnum overflow checks, aborting with ctx on overflow.
+  (def- interact-dot-out-dim ((t-cnt i64) (d i64) (ctx str)) -> i64
+    (let ((fx-max 1152921504606846975))
+      (if (or (fx< t-cnt 0) (fx< d 0) (fx>= t-cnt fx-max))
+        (error (cat ctx ": dimensions out of 61-bit fixnum range"))
+        (let* ((m (fx+ t-cnt 1))
+               (half-a (if (fx= (fxand t-cnt 1) 1) t-cnt (fx/ t-cnt 2)))
+               (half-b (if (fx= (fxand t-cnt 1) 1) (fx/ m 2) m)))
+          (if (and (fx> half-b 0) (fx> half-a (fx/ fx-max half-b)))
+            (error (cat ctx ": T*(T+1)/2 overflows 61-bit fixnum"))
+            (let ((p (fx* half-a half-b)))
+              (if (fx> d (fx- fx-max p))
+                (error (cat ctx ": D + T*(T+1)/2 overflows 61-bit fixnum"))
+                (fx+ d p))))))))
+
+  ;; Computes B * (T+1) * D with 61-bit fixnum overflow checks, aborting with ctx on overflow.
+  (def- interact-dot-packed-numel ((b i64) (t-cnt i64) (d i64) (ctx str)) -> i64
+    (let ((fx-max 1152921504606846975))
+      (if (or (fx< b 0) (fx< t-cnt 0) (fx< d 0) (fx>= t-cnt fx-max))
+        (error (cat ctx ": dimensions out of 61-bit fixnum range"))
+        (let ((m (fx+ t-cnt 1)))
+          (cond
+            ((or (fx= b 0) (fx= d 0)) 0)
+            ((fx> b (fx/ fx-max m))
+             (error (cat ctx ": B*(T+1)*D overflows 61-bit fixnum")))
+            (t
+             (let ((bm (fx* b m)))
+               (if (fx> bm (fx/ fx-max d))
+                 (error (cat ctx ": B*(T+1)*D overflows 61-bit fixnum"))
+                 (fx* bm d)))))))))
+
+  ;; Returns an interaction output shape unchanged, or aborts with ctx when it breaks the 2^50
+  ;; per-dimension and element-count bound that sh/shape-valid-p enforces for every other tensor.
+  (def- interact-dot-checked-shape ((shape (list i64)) (ctx str)) -> (list i64)
+    (if (sh/shape-valid-p shape)
+      shape
+      (error (cat ctx ": output shape exceeds the 2^50 tensor shape bound"))))
+
   ;; Fused DLRM dot interaction: dense (B, D) and sparse (B, T, D) -> (B, D + T*(T+1)/2) f32.
   (def t-dot-interact ((dense ten/Tensor) (sparse ten/Tensor)) -> ten/Tensor
     (let* ((dsh (ten/tensor-shape dense))
@@ -1193,9 +1231,10 @@
          (let* ((b (car dsh))
                 (t-cnt (nth-i64 ssh 1))
                 (d (nth-i64 dsh 1))
-                (p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
-                (out-dim (fx+ d p)))
-           (ten/make-op-tensor 'dot-interact-fwd 'f32 (list b out-dim) (list dense sparse) '()))))))
+                (out-dim (interact-dot-out-dim t-cnt d "t-dot-interact")))
+           (ten/make-op-tensor 'dot-interact-fwd 'f32
+                               (interact-dot-checked-shape (list b out-dim) "t-dot-interact")
+                               (list dense sparse) '()))))))
 
   ;; Fused DLRM dot-interaction backward returning packed 1D f32 [d_dense (B*D) | d_sparse (B*T*D)].
   (def t-dot-interact-bwd ((dout ten/Tensor) (dense ten/Tensor) (sparse ten/Tensor)) -> ten/Tensor
@@ -1219,12 +1258,12 @@
          (let* ((b (car dsh))
                 (t-cnt (nth-i64 ssh 1))
                 (d (nth-i64 dsh 1))
-                (p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
-                (exp-out (fx+ d p)))
+                (exp-out (interact-dot-out-dim t-cnt d "t-dot-interact-bwd")))
            (if (not (fx= (nth-i64 gsh 1) exp-out))
              (error "t-dot-interact-bwd: dout width must equal D + T*(T+1)/2")
-             (let ((total-out (fx* (fx* b (fx+ t-cnt 1)) d)))
-               (ten/make-op-tensor 'dot-interact-bwd 'f32 (list total-out)
+             (let ((total-out (interact-dot-packed-numel b t-cnt d "t-dot-interact-bwd")))
+               (ten/make-op-tensor 'dot-interact-bwd 'f32
+                                   (interact-dot-checked-shape (list total-out) "t-dot-interact-bwd")
                                    (list dout dense sparse) '()))))))))
 
   ;; Fused multi-table batched embedding forward (f32/bf16/f16 weights -> [B, T, D] f32).
