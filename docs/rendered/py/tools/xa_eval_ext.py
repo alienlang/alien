@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1275 fns, 0 structs | 149 effectful]
+# [Alien pure view (python) | 1280 fns, 0 structs | 149 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7529,8 +7529,103 @@ def xae_tcall_walk_cond(cls, pmap, smap):
             True
         return xae_tcall_walk_cond(tail(cls), pmap, smap)
 
-# Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
-# auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
+# Walks `case` clause bodies without mistaking datum keys for calls.
+def xae_tcall_walk_case(cls, pmap, smap):
+    if (not pairp(cls)):
+        return True
+    else:
+        if pairp(head(cls)):
+            xae_tcall_walk(tail(head(cls)), pmap, smap)
+        else:
+            True
+        return xae_tcall_walk_case(tail(cls), pmap, smap)
+
+# Removes every pattern-bound variable (skipping quoted data, wildcards, and ADT constructors) from `pmap`.
+def xae_tcall_drop_pat_loop(pat, pmap, smap):
+    if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
+        return pmap
+    elif symbolp(pat):
+        s = string_downcase(str(pat))
+        if (al_equal(s, "_") or
+            al_equal(s, "nil") or
+            al_equal(s, "t") or
+            (not (xae_dvar_lookup(pat, smap) is None))):
+            return pmap
+        else:
+            return map_del(pmap, s)
+    elif pairp(pat):
+        if (symbolp(head(pat)) and
+            (not (head(pat) is None)) and
+            al_truthy((
+                lambda h:
+                    (al_equal(h, "quote") or (al_equal(h, "quasiquote") or al_equal(h, "__xa_vec_lit")))
+            )(string_downcase(str(head(pat)))))):
+            return pmap
+        else:
+            return xae_tcall_drop_pat_loop(tail(pat), xae_tcall_drop_pat_loop(head(pat), pmap, smap), smap)
+    else:
+        return pmap
+
+# Drops pattern-bound names of a match/recv-match arm (`else` catch-all binds nothing).
+def xae_tcall_drop_pat(pat, pmap, smap):
+    if (symbolp(pat) and (not (pat is None)) and al_equal(string_downcase(str(pat)), "else")):
+        return pmap
+    else:
+        return xae_tcall_drop_pat_loop(pat, pmap, smap)
+
+# Audits `match` / `recv-match` arms, dropping each clause's pattern binders for its guard and body.
+def xae_tcall_walk_match_cls(cls, is_recv: bool, pmap, smap):
+    if (not pairp(cls)):
+        return True
+    else:
+        c = head(cls)
+        if pairp(c):
+            pat = head(c)
+            crem = tail(c)
+            if (al_truthy(is_recv) and
+                pairp(pat) and
+                symbolp(head(pat)) and
+                (not (head(pat) is None)) and
+                al_equal(string_downcase(str(head(pat))), ":after")):
+                xae_tcall_walk(tail(pat), pmap, smap)
+                xae_tcall_walk(crem, pmap, smap)
+            else:
+                pm2 = xae_tcall_drop_pat(pat, pmap, smap)
+                if (pairp(crem) and
+                    symbolp(head(crem)) and
+                    (not (head(crem) is None)) and
+                    al_equal(string_downcase(str(head(crem))), ":when") and
+                    pairp(tail(crem))):
+                    xae_tcall_walk_one(head(tail(crem)), pm2, smap)
+                    xae_tcall_walk(tail(tail(crem)), pm2, smap)
+                else:
+                    xae_tcall_walk(crem, pm2, smap)
+        else:
+            True
+        return xae_tcall_walk_match_cls(tail(cls), is_recv, pmap, smap)
+
+# Audits depth-0 unquote holes inside a quasiquote template for unconstrained trait-method calls.
+def xae_tcall_walk_qq(q, depth: int, pmap, smap):
+    if (not pairp(q)):
+        return True
+    elif (symbolp(head(q)) and (not (head(q) is None)) and pairp(tail(q)) and (tail(tail(q)) is None)):
+        hn = string_downcase(str(head(q)))
+        if (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")):
+            if al_num_eq(depth, 0):
+                return xae_tcall_walk_one(head(tail(q)), pmap, smap)
+            else:
+                return xae_tcall_walk_qq(head(tail(q)), al_wrap((depth - 1)), pmap, smap)
+        elif al_equal(hn, "quasiquote"):
+            return xae_tcall_walk_qq(head(tail(q)), al_wrap((depth + 1)), pmap, smap)
+        else:
+            xae_tcall_walk_qq(head(q), depth, pmap, smap)
+            return xae_tcall_walk_qq(tail(q), depth, pmap, smap)
+    else:
+        xae_tcall_walk_qq(head(q), depth, pmap, smap)
+        return xae_tcall_walk_qq(tail(q), depth, pmap, smap)
+
+# Walks one body form, auditing initializers, RHSes, scrutinees, and unquoted quasiquote holes in their true
+# lexical scope and dropping names rebound by let/let*/par-let/lambda/bind/mv-let/match/recv-match.
 def xae_tcall_walk_one(f, pmap, smap):
     if al_num_eq(al_len(pmap), 0):
         return True
@@ -7543,11 +7638,27 @@ def xae_tcall_walk_one(f, pmap, smap):
     else:
         hn = string_downcase(str(head(f)))
         rest = tail(f)
-        if (al_equal(hn, "quote") or
-            al_equal(hn, "quasiquote") or
-            al_equal(hn, "match") or
-            al_equal(hn, "recv-match")):
+        if al_equal(hn, "quote"):
             return True
+        elif al_equal(hn, "quasiquote"):
+            if pairp(rest):
+                return xae_tcall_walk_qq(head(rest), 0, pmap, smap)
+            else:
+                return True
+        elif al_equal(hn, "match"):
+            if pairp(rest):
+                xae_tcall_walk_one(head(rest), pmap, smap)
+                return xae_tcall_walk_match_cls(tail(rest), None, pmap, smap)
+            else:
+                return True
+        elif al_equal(hn, "recv-match"):
+            return xae_tcall_walk_match_cls(rest, True, pmap, smap)
+        elif al_equal(hn, "case"):
+            if pairp(rest):
+                xae_tcall_walk_one(head(rest), pmap, smap)
+                return xae_tcall_walk_case(tail(rest), pmap, smap)
+            else:
+                return True
         elif al_equal(hn, "cond"):
             return xae_tcall_walk_cond(rest, pmap, smap)
         elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
@@ -22549,7 +22660,39 @@ def xae_test_t9c_xat():
                                                                                                                                                                                 (
                                                                                                                                                                                     (
                                                                                                                                                                                         (
-                                                                                                                                                                                            xae_assert_run("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1, xae_make_env())
+                                                                                                                                                                                            (
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            xae_assert_run("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1, xae_make_env())
+                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9c-quasiquote-unquote-arity-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                                                                                                                                                            else None
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9c-tcall-quasiquote-unquote-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (if nil (car `(,(cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env()))
+                                                                                                                                                                                                                        else None
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9c-tcall-recv-after-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 !actors (recv-match ((cons (quote go) n) n) ((:after 1) (cmp y y))))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env()))
+                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9c-tcall-match-scrut-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match (cmp y y) (_ 0)))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env()))
+                                                                                                                                                                                                                else None
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9c-tcall-match-body-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match x (_ (cmp y y))))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env()))
+                                                                                                                                                                                                            else None
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9c-tcall-bind-rhs-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (bind (y z) (values (cmp y y) 1) z))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env()))
+                                                                                                                                                                                                        else None
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9c-tcall-let-init-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (let ((y (cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env()))
+                                                                                                                                                                                                    else None
+                                                                                                                                                                                                )
+                                                                                                                                                                                                if al_truthy(xae_assert_run("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1, xae_make_env()))
+                                                                                                                                                                                                else None
+                                                                                                                                                                                            )
                                                                                                                                                                                             if al_truthy(xae_assert_run("t10-mb-user-def-shadows-builtin-before", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def sub (a b) (- a b))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (go)", -1, xae_make_env()))
                                                                                                                                                                                             else None
                                                                                                                                                                                         )

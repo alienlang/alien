@@ -20179,7 +20179,7 @@ pub fn xa_tr_rw_lambda(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val
 }
 
 /// Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
-/// binder in scope at its declared type (instantiated inside a specialization).
+/// binder in scope at its declared type (instantiated inside a specialization); the form takes the body's type.
 pub fn xa_tr_rw_bind(hd: Val, args: Val, e: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
     if (pairp(args) && pairp(tail(args))).is_none() {
         vec![e, None, st]
@@ -20192,7 +20192,7 @@ pub fn xa_tr_rw_bind(hd: Val, args: Val, e: Val, env: Val, tps: Val, ctx: Val, s
             xa_tr_pat_env(vec![bnds], env)
         };
         let r = xa_tr_rw_body(tail(tail(args)), benv, tps, ctx, nth(2, rp), None);
-        vec![cons(hd, cons(bnds, cons(nth(0, rp), nth(0, r)))), None, nth(2, r)]
+        vec![cons(hd, cons(bnds, cons(nth(0, rp), nth(0, r)))), nth(1, r), nth(2, r)]
     }
 }
 
