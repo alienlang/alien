@@ -17393,7 +17393,7 @@ def xa_tr_rw_lambda(hd, args, env, tps, ctx, st):
     return [xa_append_fast(pfx, nth(0, r)), None, nth(2, r)]
 
 # Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
-# binder in scope at its declared type (instantiated inside a specialization).
+# binder in scope at its declared type (instantiated inside a specialization); the form takes the body's type.
 def xa_tr_rw_bind(hd, args, e, env, tps, ctx, st):
     if ((pairp(args) and pairp(tail(args))) is None):
         return [e, None, st]
@@ -17406,7 +17406,7 @@ def xa_tr_rw_bind(hd, args, e, env, tps, ctx, st):
             else xa_tr_pat_env([bnds], env)
         )
         r = xa_tr_rw_body(tail(tail(args)), benv, tps, ctx, nth(2, rp), None)
-        return [cons(hd, cons(bnds, cons(nth(0, rp), nth(0, r)))), None, nth(2, r)]
+        return [cons(hd, cons(bnds, cons(nth(0, rp), nth(0, r)))), nth(1, r), nth(2, r)]
 
 # Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization.
 def xa_tr_rw_uniq(hd, args, env, tps, ctx, st):

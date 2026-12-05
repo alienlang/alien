@@ -2451,8 +2451,8 @@ xa_be_wasm_emit_tc_store(Ins, Fx, Mc, Acc) ->
     ),
     al_cons(xa_be_wasm_store_ty(Mty, al_car(R1)), al_cdr(R1)).
 
-%% Lower l.memcpy dst src n / l.memset dst byte n: a zero count is a no-op, and a count or range outside linear memory
-%% raises the recoverable memory-fault error before memory.copy/fill could trap uncatchably.
+%% Lower l.memcpy dst src n / l.memset dst byte n: a non-positive count is a no-op (as on x86-64 and AArch64), and a
+%% positive count or range outside linear memory raises the recoverable memory fault before memory.copy/fill can trap.
 xa_be_wasm_emit_mem_bulk(Ins, CopyP, Fx, Mc, Acc) ->
     Args = xa_air_inst_args(Ins),
     Tc = maps:get("tc", Fx, nil),
@@ -2460,16 +2460,16 @@ xa_be_wasm_emit_mem_bulk(Ins, CopyP, Fx, Mc, Acc) ->
     A0 = begin
         _Th1 = al_car(R0),
         _Th2 = xa_obj_wasm_local_tee(Tc, _Th1),
-        _Th3 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), _Th2),
-        _Th4 = xa_obj_wasm_op(86, _Th3),
+        _Th3 = xa_obj_wasm_i64_const(0, _Th2),
+        _Th4 = xa_obj_wasm_op(85, _Th3),
         _Th5 = xa_obj_wasm_if(64, _Th4),
-        _Th6 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", Mc), _Th5),
-        _Th7 = xa_obj_wasm_unreachable(_Th6),
-        _Th8 = xa_obj_wasm_end(_Th7),
-        _Th9 = xa_obj_wasm_local_get(Tc, _Th8),
-        _Th10 = xa_obj_wasm_op(80, _Th9),
-        _Th11 = xa_obj_wasm_op(69, _Th10),
-        xa_obj_wasm_if(64, _Th11)
+        _Th6 = xa_obj_wasm_local_get(Tc, _Th5),
+        _Th7 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), _Th6),
+        _Th8 = xa_obj_wasm_op(86, _Th7),
+        _Th9 = xa_obj_wasm_if(64, _Th8),
+        _Th10 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", Mc), _Th9),
+        _Th11 = xa_obj_wasm_unreachable(_Th10),
+        xa_obj_wasm_end(_Th11)
     end,
     R1 = xa_be_wasm_op(al_nth(0, Args), 126, nil, Fx, al_cdr(R0), A0),
     A1 = xa_be_wasm_chk_range(Tc, Fx, al_cdr(R1), xa_be_wasm_chk_addr(1, Fx, al_cdr(R1), al_car(R1))),
@@ -2514,7 +2514,7 @@ xa_be_wasm_emit_atomic(Ins, Kind, Fx, Mc, Acc) ->
     case (Kind =:= "cas") of
         true -> R1 = xa_be_wasm_op(al_nth(2, Rem), 126, nil, Fx, al_cdr(R0), xa_obj_wasm_local_get(Tb, A1)),
         A2 = begin
-            _Th1 = al_car(R1),
+            _Th1 = xa_be_wasm_wrap(Mty, al_car(R1)),
             _Th2 = xa_obj_wasm_op(81, _Th1),
             _Th3 = xa_obj_wasm_local_tee(maps:get("ti2", Fx, nil), _Th2),
             _Th4 = xa_obj_wasm_if(64, _Th3),
