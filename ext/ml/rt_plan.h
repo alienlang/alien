@@ -147,6 +147,17 @@ typedef struct {
     size_t alloc_bytes;
 } RtPlanCgBuf;
 
+typedef struct {
+    uint8_t *k, *v, *saved;
+    size_t heads, head_bytes, head_stride;
+} RtPlanKvUndo;
+
+typedef struct {
+    RtPlanKvUndo *entries;
+    uint8_t *next;
+    size_t used;
+} RtPlanKvTxn;
+
 struct RtCompiledPlan {
     int id;
     int n_inputs;
@@ -157,6 +168,9 @@ struct RtCompiledPlan {
     int *expire_next;
     RtPlanOp *ops;
     bool has_paged_append;
+    /* Sized once from validated CPU pools; records are live only within PLAN_RUN. */
+    RtPlanKvUndo *kv_undo;
+    uint8_t *kv_undo_data;
     /* CUDA Graph auto-capture/replay state (torch.compile reduce-overhead parallel).
      * cgraph_enable is set at PLAN_CREATE when the plan is CUDA-safe and
      * ALIEN_ML_PLAN_CGRAPH != "0"; cg_disabled is sticky-set on any capture failure
@@ -471,6 +485,7 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
     free(pl->out_regs);
     free(pl->expire_head);
     free(pl->expire_next);
+    free(pl->kv_undo);
     free(pl);
 }
 
@@ -1434,7 +1449,9 @@ static bool rt_plan_check_resident_refs(RtState *st, char **toks, int ntoks,
 }
 
 static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
-                               int *out_plan_id, char *errcode, char *errbuf, size_t errsz) {
+                               int *out_plan_id, int *failed_at,
+                               char *errcode, char *errbuf, size_t errsz) {
+    *failed_at = 0;
     if (!raw || raw_len == 0 || raw_len > RT_MAX_BLOB_READ_BYTES) {
         strcpy(errcode, "ERR_PARSE");
         snprintf(errbuf, errsz, "invalid plan buffer length");
@@ -1556,6 +1573,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             return false;
         }
         if (!rt_plan_check_resident_refs(st, toks, ont, errcode, errbuf, errsz)) {
+            *failed_at = (int)i;
             free(last_use); free(is_out); free(copy); rt_plan_free_struct(pl);
             return false;
         }
@@ -1942,9 +1960,24 @@ static bool rt_plan_cpu_fused(RtState *st, const RtCpuFused *p, RtSlot *const *i
     return true;
 }
 
+/* A token consists of one head row per KV head, strided by block_size in each pool. */
+static void rt_plan_kv_copy(const RtPlanKvUndo *u, bool restore) {
+    for (size_t h = 0; h < u->heads; ++h) {
+        uint8_t *k = u->k + h * u->head_stride, *v = u->v + h * u->head_stride;
+        uint8_t *saved = u->saved + 2 * h * u->head_bytes;
+        if (restore) {
+            memcpy(k, saved, u->head_bytes);
+            memcpy(v, saved + u->head_bytes, u->head_bytes);
+        } else {
+            memcpy(saved, k, u->head_bytes);
+            memcpy(saved + u->head_bytes, v, u->head_bytes);
+        }
+    }
+}
+
 static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                             const uint64_t *reg_h, RtSlot *const *in_slots,
-                            uint64_t *out_h, bool *mutated_ext,
+                            uint64_t *out_h, bool *mutated_ext, RtPlanKvTxn *kv_txn,
                             char *errcode, char *errbuf, size_t errsz) {
     switch (op->kind) {
         case POP_CPU_FUSED:
@@ -2321,10 +2354,18 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             uint64_t h[4];
             for (int i = 0; i < 4; ++i) h[i] = rt_make_handle((int)(s[i + 1] - st->slots), s[i + 1]->gen);
             uint64_t slot_h = rt_make_handle((int)(sm - st->slots), sm->gen);
+            if (!kv_txn || !kv_txn->entries)
+                return rt_op_err(errcode, errbuf, errsz, "ERR_INTERNAL", "missing paged KV undo buffer");
+            /* Pool geometry and the physical page/offset have already been checked. */
+            size_t head_bytes = (size_t)hd * sizeof(float), stride = (size_t)bs * head_bytes;
+            size_t off = (size_t)slot[0] * (size_t)nk * stride + (size_t)slot[1] * head_bytes;
+            RtPlanKvUndo *u = &kv_txn->entries[kv_txn->used++];
+            *u = (RtPlanKvUndo){(uint8_t *)kp->host_ptr + off, (uint8_t *)vp->host_ptr + off,
+                                kv_txn->next, (size_t)nk, head_bytes, stride};
+            kv_txn->next += 2 * (size_t)nk * head_bytes;
+            rt_plan_kv_copy(u, false);
             if (!rt_op_kv_pool_apply(st, h[2], h[3], 0, 0, h[0], h[1], slot_h, 1, errcode, errbuf, errsz))
                 return false;
-            /* On a later failure PLAN_RUN must not silently report an unmodified KV cache. */
-            if (mutated_ext) *mutated_ext = true;
             int32_t one = 1;
             RtSlot ql = {.dtype = DT_I32, .numel = 1, .host_ptr = &one};
             return rt_op_paged_attn(st, s[0], kp, vp, bt, &ql, sl, 1, nh, nk, width, 1,
@@ -2512,6 +2553,8 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
             return;
         }
     }
+    size_t undo_count = 0, undo_bytes = 0;
+    uint64_t paged_slots[(RT_MAX_SLOTS + 63) / 64];
     /* Reject stale weights and incompatible pools before any layer can write KV. */
     if (pl->has_paged_append) {
         if (!rt_plan_ref_handles_live(st, pl)) {
@@ -2520,7 +2563,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         }
         /* One page address space per decode plan, with disjoint layer storage. */
         int64_t blocks = 0;
-        uint64_t seen[(RT_MAX_SLOTS + 63) / 64] = {0};
+        memset(paged_slots, 0, sizeof(paged_slots));
         for (int i = 0; i < pl->n_ops; ++i) {
             RtPlanOp *op = &pl->ops[i];
             if (op->kind != POP_PAGED_ATTN_APPEND) continue;
@@ -2538,12 +2581,21 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
             blocks = kp->kv_meta.num_blocks;
             size_t k = (size_t)(kp - st->slots), v = (size_t)(vp - st->slots);
             uint64_t kb = UINT64_C(1) << (k % 64), vb = UINT64_C(1) << (v % 64);
-            if ((seen[k / 64] & kb) || (seen[v / 64] & vb)) {
+            if ((paged_slots[k / 64] & kb) || (paged_slots[v / 64] & vb)) {
                 send_err(fd, req_id, i, "BAD_SHAPE", "paged decode pools cannot alias other layers");
                 return;
             }
-            seen[k / 64] |= kb;
-            seen[v / 64] |= vb;
+            paged_slots[k / 64] |= kb;
+            paged_slots[v / 64] |= vb;
+            if (!pl->kv_undo) {
+                size_t row_bytes = (size_t)op->dims[1] * (size_t)op->dims[4] * sizeof(float);
+                if (__builtin_add_overflow(undo_bytes, row_bytes, &undo_bytes) ||
+                    __builtin_add_overflow(undo_bytes, row_bytes, &undo_bytes)) {
+                    send_err(fd, req_id, i, "OVERFLOW", "paged KV undo size overflow");
+                    return;
+                }
+                undo_count++;
+            }
         }
     }
     uint64_t nd = 0;
@@ -2563,6 +2615,10 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         }
         int slot = rt_handle_slot(h);
         uint64_t bit = UINT64_C(1) << (slot % 64);
+        if (pl->has_paged_append && (paged_slots[slot / 64] & bit)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "cannot donate a paged decode pool");
+            return;
+        }
         if (donate_bits[slot / 64] & bit) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
             return;
@@ -2571,6 +2627,16 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         donate_slots[i] = slot;
     }
 
+    if (undo_count) {
+        size_t alloc_bytes;
+        if (__builtin_add_overflow(undo_count * sizeof(RtPlanKvUndo), undo_bytes, &alloc_bytes) ||
+            !(pl->kv_undo = (RtPlanKvUndo *)malloc(alloc_bytes))) {
+            send_err(fd, req_id, 0, "OOM", "could not allocate paged KV undo buffer");
+            return;
+        }
+        pl->kv_undo_data = (uint8_t *)(pl->kv_undo + undo_count);
+    }
+    RtPlanKvTxn kv_txn = {.entries = pl->kv_undo, .next = pl->kv_undo_data};
     char errcode[64] = {0}, errbuf[256] = {0};
 
     /* ------------------------------------------------------------------
@@ -2720,7 +2786,7 @@ cg_replay_fail:
                 uint64_t woh = 0;
                 wec[0] = '\0'; web[0] = '\0';
                 if (!rt_plan_exec_op(st, &pl->ops[i], warm_reg_h, in_slots,
-                                     &woh, NULL, wec, web, sizeof(web))) {
+                                     &woh, NULL, NULL, wec, web, sizeof(web))) {
                     warm_ok = false; break;
                 }
                 warm_reg_h[i] = woh;
@@ -2825,7 +2891,8 @@ plan_exec:
             st->arena_bind_nbytes = 0;
         }
         /* CR1-W3 end */
-        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
+        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, &out_h, &mutated_ext, &kv_txn,
+                                  errcode, errbuf, sizeof(errbuf));
         /* CR1-W3 begin */
         st->arena_bind_ptr = NULL;
         st->arena_bind_nbytes = 0;
@@ -3110,6 +3177,8 @@ plan_exec:
     return;
 
 plan_failed:
+    /* CPU scatter is synchronous. Pools survive expiry and cannot be donated. */
+    while (kv_txn.used) rt_plan_kv_copy(&kv_txn.entries[--kv_txn.used], true);
     st->pool.plan_entry_parked = 0;
     /* CR1-W3 begin */
     st->arena_bind_ptr = NULL;
