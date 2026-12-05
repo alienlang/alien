@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 8 structs | 77 effectful]
+// [Alien pure view (go) | 150 fns, 9 structs | 82 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -157,7 +157,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_http
 
-// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 // import acr_net as net
 
@@ -2359,68 +2359,116 @@ func routeMethodOkP(routeMethod string, reqMethod string) bool {
 	return (alEqual(routeMethod, "*") || alEqual(routeMethod, reqMethod))
 }
 
-// Normalizes trailing-star patterns at router construction, not on every request.
+// One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
+// The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
+type Route[V any, W any] struct {
+	Method string
+	Path string
+	Prefix bool
+	Handler func(map[AlSym]V) map[AlSym]W
+}
+
+func makeRoute[V any, W any](method string, path string, prefix bool, handler func(map[AlSym]V) map[AlSym]W) Route[V, W] {
+	return Route[V, W]{Method: method, Path: path, Prefix: prefix, Handler: handler}
+}
+
+// Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
+// !caps: !e
+func acrHttpRoute[V any, W any](method string, path string, handler func(map[AlSym]V) map[AlSym]W) Route[V, W] {
+	return makeRoute(method, path, nil, handler)
+}
+
+// Builds a prefix route matching every request path that starts with path.
+// !caps: !e
+func acrHttpRoutePrefix[V any, W any](method string, path string, handler func(map[AlSym]V) map[AlSym]W) Route[V, W] {
+	return makeRoute(method, path, true, handler)
+}
+
+// Dispatches exact and prefix routes in original declaration order, 404 when none matches.
+// Each handler call is statically effect-checked through the route table's !e parameter.
 // local
-func normalizeRoutes[R any](routes []R, acc []R) []R {
+// !caps: (!io !actors !e)
+func routeDispatchLoop[V any, W any](routes []Route[V, W], req map[AlSym]V, method string, path string) map[AlSym]W {
 	if (routes == nil) {
-		return reverse(acc)
+		return acrHttpText(404, "Not Found")
 	} else {
-		route := func() any { if (0 == 1) { return alSym("route") }; return alHead(routes) }()
-		if (pairp(route) && (!(alEq(alHead(route), alSym("prefix"))))) {
-			pattern := nth(1, route)
-			n := func() any { if stringp(pattern) { return alLen(pattern) }; return 0 }()
-			if ((n > 0) && (alAt(pattern, alWrap((n - 1))) == 42)) {
-				normalized := func() any { if (0 == 1) { return alSym("route") }; return []any{alSym("prefix"), nth(0, route), alSub(pattern, 0, alWrap((n - 1))), nth(2, route)} }()
-				return normalizeRoutes(alTail(routes), alCons(normalized, acc))
-			} else {
-				return normalizeRoutes(alTail(routes), alCons(alHead(routes), acc))
-			}
+		r0 := alHead(routes)
+		if (alTruthy(routeMethodOkP(routeMethod(r0), method)) &&
+			alTruthy(func() any { if alTruthy(routePrefix(r0)) { return startsWithP(path, routePath(r0)) }; return alEqual(path, routePath(r0)) }())) {
+			return routeHandler(r0)(req)
 		} else {
-			return normalizeRoutes(alTail(routes), alCons(alHead(routes), acc))
+			return routeDispatchLoop(alTail(routes), req, method, path)
 		}
 	}
 }
 
-// Dispatches exact and normalized prefix routes in original declaration order.
+// Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
+// !caps: (!io !actors !e)
+func acrHttpRouterTyped[V any, W any](routes []Route[V, W]) func(map[AlSym]V) map[AlSym]W {
+	return func(req map[AlSym]V) map[AlSym]W {
+		rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
+		return routeDispatchLoop(routes, req, alGet(rq, alSym(":method")), alGet(rq, alSym(":path")))
+	}
+}
+
+// Route table built from a legacy untyped route list: its handlers publish no effects, so the
+// table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
+type LegacyRoute[V any, W any] = Route[V, W]
+
+// Keeps a legacy route's method/path typed: a non-string field can never match a request.
 // local
-// !caps: (!io !actors !dyn)
-func routerDispatchLoop[R any, V any, W any](routes []R, req map[AlSym]V, method string, path string) map[AlSym]W {
-	if (routes == nil) {
-		return acrHttpText(404, "Not Found")
+func routeFieldStr[A any](field0 A) string {
+	field := func() any { if (0 == 1) { return alSym("field") }; return field0 }()
+	if stringp(field) {
+		return field
 	} else {
-		r0 := func() any { if (0 == 1) { return alSym("route") }; return alHead(routes) }()
-		if (pairp(r0) && alEq(alHead(r0), alSym("prefix"))) {
-			rm := nth(1, r0)
-			rp := nth(2, r0)
-			rfn := nth(3, r0)
-			if (alTruthy(routeMethodOkP(rm, method)) && alTruthy(startsWithP(path, rp))) {
-				return rfn(req)
-			} else {
-				return routerDispatchLoop(alTail(routes), req, method, path)
-			}
-		} else if pairp(r0) {
-			rm := nth(0, r0)
-			rp := nth(1, r0)
-			rfn := nth(2, r0)
-			if (alTruthy(routeMethodOkP(rm, method)) && alEqual(path, rp)) {
-				return rfn(req)
-			} else {
-				return routerDispatchLoop(alTail(routes), req, method, path)
-			}
+		return ""
+	}
+}
+
+// Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
+// normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+// local
+// !caps: !dyn
+func legacyRoute[R any, V any, W any](route0 R) *LegacyRoute[V, W] {
+	route := func() any { if (0 == 1) { return alSym("route") }; return route0 }()
+	if (!pairp(route)) {
+		return nil
+	} else if alEq(alHead(route), alSym("prefix")) {
+		return makeRoute(routeFieldStr(nth(1, route)), routeFieldStr(nth(2, route)), true, nth(3, route))
+	} else {
+		pattern := routeFieldStr(nth(1, route))
+		n := alLen(pattern)
+		if ((n > 0) && (alAt(pattern, alWrap((n - 1))) == 42)) {
+			return makeRoute(routeFieldStr(nth(0, route)), alSub(pattern, 0, alWrap((n - 1))), true, nth(2, route))
 		} else {
-			return routerDispatchLoop(alTail(routes), req, method, path)
+			return makeRoute(routeFieldStr(nth(0, route)), pattern, nil, nth(2, route))
 		}
+	}
+}
+
+// Builds the typed route table of a legacy route list, preserving declaration order and
+// skipping malformed entries exactly as the untyped dispatcher used to skip them.
+// local
+// !caps: !dyn
+func legacyRoutes[R any, V any, W any](routes []R, acc []LegacyRoute[V, W]) []LegacyRoute[V, W] {
+	if (routes == nil) {
+		return reverse(acc)
+	} else {
+		rt := legacyRoute(alHead(routes))
+		return legacyRoutes(
+			alTail(routes),
+			func() any { if (rt == nil) { return acc }; return alCons(rt, acc) }(),
+		)
 	}
 }
 
 // Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+// Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
+// takes the same tables statically.
 // !caps: (!io !actors !dyn)
 func acrHttpRouter[R any, V any, W any](routes []R) func(map[AlSym]V) map[AlSym]W {
-	normalized := normalizeRoutes(routes, nil)
-	return func(req map[AlSym]V) map[AlSym]W {
-		rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
-		return routerDispatchLoop(normalized, req, alGet(rq, alSym(":method")), alGet(rq, alSym(":path")))
-	}
+	return acrHttpRouterTyped(legacyRoutes(routes, nil))
 }
 
 // Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
@@ -2547,7 +2595,7 @@ func readHttpRequest[V any](fd int64, buf string, cfg map[AlSym]int64) []any {
 // Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
 // ends it, or the peer would take the answer to its next pipelined request as this one's final response.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func connServeLoop[V any, W any](fd int64, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64) AlSym {
 	if (remReqs <= 0) {
 		return alSym("max-requests")
@@ -2605,7 +2653,7 @@ func connServeLoop[V any, W any](fd int64, buf string, handler func(map[AlSym]V)
 
 // Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpReaperMsg]) AlSym {
 	connServeLoop(fd, "", handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
 	net.acrTcpClose(fd)
@@ -2669,7 +2717,7 @@ func reaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64) boo
 // Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 // and immediately closes any client fd whose connection actor crashed before normal cleanup.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
 	msg := recv()
 	if (numberp(msg) && (!f64p(msg))) {
@@ -2768,6 +2816,7 @@ func httpSharedListeners(fd int64, n int64) []int64 {
 }
 
 // Builds supervisor specs for all listeners so shutdown covers the entire group.
+// The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
 // local
 // !caps: (!io !actors !dyn)
 func httpListenerSpecs[E any](listeners []int64, reaper AlPid[HttpReaperMsg], pollMs int64, acc []E) []E {
@@ -2781,7 +2830,7 @@ func httpListenerSpecs[E any](listeners []int64, reaper AlPid[HttpReaperMsg], po
 
 // Acquires all listeners before starting actors, returning nil if any bind fails.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !dyn !e)
 func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, opts *map[AlSym]U, n int64, reuseport bool) *map[AlSym]X {
 	lp := func() any { if alTruthy(reuseport) { return net.acrTcpListenReuseportOpt(port) }; return net.acrTcpListenOpt(port) }()
 	if (lp == nil) {
@@ -2853,7 +2902,7 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 
 // Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 // :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !dyn !e)
 func acrHttpStart[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, opts *map[AlSym]U) R {
 	n := optI64(opts, alSym(":acceptors"), func() any { if (port < 0) { return 1 }; return 4 }())
 	reuseport := (mapp(opts) && alHas(opts, alSym(":reuseport")) && (!(alGet(opts, alSym(":reuseport")) == nil)))
@@ -2874,13 +2923,13 @@ func acrHttpStart[U any, V any, W any, R any](port int64, handler func(map[AlSym
 }
 
 // Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !dyn !e)
 func acrHttpListen[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W) R {
 	return acrHttpStart(port, handler, map[any]any{})
 }
 
 // Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !dyn !e)
 func acrHttpServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W) R {
 	return acrHttpStart(port, handler, map[any]any{})
 }
@@ -3123,7 +3172,7 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 // Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
 // Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, reaper AlPid[HttpsReaperMsg]) *tls.Tlsconnection {
 	if (remReqs <= 0) {
 		return conn
@@ -3182,7 +3231,7 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 
 // Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func httpsConnActor[V any, W any](conn tls.Tlsconnection, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpsReaperMsg]) AlSym {
 	finalConn := httpsConnServeLoop(
 		conn,
@@ -3235,7 +3284,7 @@ func httpsReaperAwaitDowns(active map[AlPid[HttpsTracked]]int64, deadlineNs int6
 // Connection spawner & crash-cleanup reaper for HTTPS connections.
 // Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func httpsReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpsTracked]]int64) AlSym {
 	msg := recv()
 	if (pairp(msg) && alEq(alHead(msg), alSym("accept-tls"))) {
@@ -3292,7 +3341,7 @@ func httpsAcceptLoopActor(lfd int64, certDer string, privSeed string, reaper AlP
 
 // Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 // local
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !dyn !e)
 func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) *map[AlSym]X {
 	lp := net.acrTcpListenOpt(port)
 	if (lp == nil) {
@@ -3355,14 +3404,14 @@ func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlS
 
 // Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 // Returned server handle works with acr-http-port and acr-http-stop.
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !dyn !e)
 func acrHttpsServeOpts[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) R {
 	srv := func() any { if (0 == 1) { return alSym("server") }; return httpsStartImpl(port, handler, certDer, privSeed, opts) }()
 	return srv
 }
 
 // Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !dyn !e)
 func acrHttpsServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string) R {
 	return acrHttpsServeOpts(port, handler, certDer, privSeed, map[any]any{})
 }
@@ -3857,7 +3906,7 @@ func acrHttpsSessionClose(sess HttpsSession) bool {
 }
 
 // Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !dyn !e)
 func acrHttpServeMulti[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, nAcceptors int64, opts *map[AlSym]U) R {
 	srv := func() any {
 		if (0 == 1) {

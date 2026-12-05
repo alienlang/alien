@@ -722,7 +722,7 @@ function xaAcrSelftestFrameGuard() {
 
 /**
  * Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
- * par, and the green-stack frame-guard accounting).
+ * par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
  */
 /** @caps (!jit !io !try) */
 function xaAcrSelftestAll() {
@@ -742,6 +742,8 @@ function xaAcrSelftestAll() {
   const _7 = xaAcrCShowSelftest(r7);
   const r8 = xaAcrSelftestFrameGuard();
   const _8 = xaAcrCShowSelftest(r8);
-  return "acr-selftest-all ok (8/8)";
+  const r9 = xaAcrSelftestRtQos();
+  const _9 = xaAcrCShowSelftest(r9);
+  return "acr-selftest-all ok (9/9)";
 }
 

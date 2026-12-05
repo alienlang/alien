@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1667,6 +1667,262 @@ func xaAcrSelftestAsmSignature() any {
 		return "acr-asm-signature-selftest ok (wrong arity rejected)"
 	} else {
 		panic(alCat("acr-asm-signature-selftest: unexpected result ", formatSexp(res)))
+	}
+}
+
+// True iff an argv-style token list requests the opt-in soft-real-time QoS build (`--acr-rt-qos`).
+func xaAcrRtQosFlagP(args any) any {
+	if (args == nil) {
+		return nil
+	} else if alEqual(alHead(args), "--acr-rt-qos") {
+		return true
+	} else {
+		return xaAcrRtQosFlagP(alTail(args))
+	}
+}
+
+// Remove every `--acr-rt-qos` token so the remaining argv reaches the stock ACR entry unchanged.
+func xaAcrRtQosStripFlag(args any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(args), "--acr-rt-qos") {
+		return xaAcrRtQosStripFlag(alTail(args), acc)
+	} else {
+		return xaAcrRtQosStripFlag(alTail(args), alCons(alHead(args), acc))
+	}
+}
+
+// Map a stock ACR compile entry onto its `--acr-rt-qos` variant, or nil for any other entry,
+// so a driver that sees the flag swaps exactly one `--call` target and nothing else.
+func xaAcrRtQosEntry(base any) any {
+	if alEqual(base, "xa-acr-compile-elf-packed") {
+		return "xa-acr-compile-elf-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-elf-o2-packed") {
+		return "xa-acr-compile-elf-o2-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-elf-coop-packed") {
+		return "xa-acr-compile-elf-coop-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-a64-elf-packed") {
+		return "xa-acr-compile-a64-elf-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-a64-elf-o2-packed") {
+		return "xa-acr-compile-a64-elf-o2-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-a64-elf-coop-packed") {
+		return "xa-acr-compile-a64-elf-coop-rt-qos-packed"
+	} else {
+		return nil
+	}
+}
+
+// Runtime environment knobs read by lib/acr_qos.aln (ignored unless rt-qos is enabled).
+func xaAcrRtQosEnvKnobs() any {
+	return []any{
+		"ALIEN_ACR_RT_QOS",
+		"ALIEN_ACR_PIN_WORKERS",
+		"ALIEN_ACR_HEAP_QUOTA_KB",
+		"ALIEN_ACR_MBOX_WATERMARK",
+	}
+}
+
+// Linux affinity syscall numbers per target (x86-64 arch/x86/entry/syscalls/syscall_64.tbl,
+// AArch64 include/uapi/asm-generic/unistd.h); -1 for unknown names or targets.
+func xaAcrRtQosSyscallNr(target any, name any) any {
+	if alEqual(target, "x86-64") {
+		if alEqual(name, "sched_setaffinity") {
+			return 203
+		} else if alEqual(name, "sched_getaffinity") {
+			return 204
+		} else if alEqual(name, "getcpu") {
+			return 309
+		} else {
+			return -1
+		}
+	} else if alEqual(target, "aarch64") {
+		if alEqual(name, "sched_setaffinity") {
+			return 122
+		} else if alEqual(name, "sched_getaffinity") {
+			return 123
+		} else if alEqual(name, "getcpu") {
+			return 168
+		} else {
+			return -1
+		}
+	} else {
+		return -1
+	}
+}
+
+// True iff f is exactly lib/acr_qos.aln's compile-time stamp `(def- qos-build-flag-p () -> bool nil)`;
+// a same-named definition with any other shape (another body, params, or return type) is left alone.
+// local
+func xaAcrRtQosFlagDefP(f any) any {
+	return alEqual(f, []any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil})
+}
+
+// Replace the stamp definition inside one module body; returns (cons hit-count new-body).
+// local
+func xaAcrRtQosStampBody(body any, acc any, hits any) any {
+	if (body == nil) {
+		return alCons(hits, reverse(acc))
+	} else if alTruthy(xaAcrRtQosFlagDefP(alHead(body))) {
+		return xaAcrRtQosStampBody(
+			alTail(body),
+			alCons([]any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), true}, acc),
+			(hits + 1),
+		)
+	} else {
+		return xaAcrRtQosStampBody(alTail(body), alCons(alHead(body), acc), hits)
+	}
+}
+
+// True iff f is the `(module acr_qos ...)` form.
+// local
+func xaAcrRtQosModuleP(f any) any {
+	return (pairp(f) &&
+		alEq(alHead(f), alSym("module")) &&
+		pairp(alTail(f)) &&
+		alEq(nth(1, f), alSym("acr_qos")))
+}
+
+// Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+// local
+func xaAcrRtQosStampLoop(forms any, acc any, hits any) any {
+	if (forms == nil) {
+		return alCons(hits, reverse(acc))
+	} else {
+		f := alHead(forms)
+		if alTruthy(xaAcrRtQosModuleP(f)) {
+			r := xaAcrRtQosStampBody(alTail(alTail(f)), nil, 0)
+			return xaAcrRtQosStampLoop(
+				alTail(forms),
+				alCons(alCons(alSym("module"), alCons(alSym("acr_qos"), alTail(r))), acc),
+				(hits + alHead(r)),
+			)
+		} else {
+			return xaAcrRtQosStampLoop(alTail(forms), alCons(f, acc), hits)
+		}
+	}
+}
+
+// Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
+// that do not import acr_qos compile byte-identically to the stock ACR entry.
+func xaAcrRtQosStampForms(forms any) any {
+	return alTail(xaAcrRtQosStampLoop(forms, nil, 0))
+}
+
+// `--acr-rt-qos` variant of xa-acr-compile-elf-packed (x86-64, -O1, preemptive).
+// !caps: (!jit !io !try)
+func xaAcrCompileElfRtQosPacked(forms any) any {
+	return xaAcrCompileElfPacked(xaAcrRtQosStampForms(forms))
+}
+
+// `--acr-rt-qos` variant of xa-acr-compile-elf-o2-packed (x86-64, -O2, preemptive).
+// !caps: (!jit !io !try)
+func xaAcrCompileElfO2RtQosPacked(forms any) any {
+	return xaAcrCompileElfO2Packed(xaAcrRtQosStampForms(forms))
+}
+
+// `--acr-rt-qos` variant of xa-acr-compile-elf-coop-packed (x86-64, -O1, cooperative).
+// !caps: (!jit !io !try)
+func xaAcrCompileElfCoopRtQosPacked(forms any) any {
+	return xaAcrCompileElfCoopPacked(xaAcrRtQosStampForms(forms))
+}
+
+// `--acr-rt-qos` variant of xa-acr-compile-a64-elf-packed (AArch64, -O1, preemptive).
+// !caps: (!jit !io !try)
+func xaAcrCompileA64ElfRtQosPacked(forms any) any {
+	return xaAcrCompileA64ElfPacked(xaAcrRtQosStampForms(forms))
+}
+
+// `--acr-rt-qos` variant of xa-acr-compile-a64-elf-o2-packed (AArch64, -O2, preemptive).
+// !caps: (!jit !io !try)
+func xaAcrCompileA64ElfO2RtQosPacked(forms any) any {
+	return xaAcrCompileA64ElfO2Packed(xaAcrRtQosStampForms(forms))
+}
+
+// `--acr-rt-qos` variant of xa-acr-compile-a64-elf-coop-packed (AArch64, -O1, cooperative).
+// !caps: (!jit !io !try)
+func xaAcrCompileA64ElfCoopRtQosPacked(forms any) any {
+	return xaAcrCompileA64ElfCoopPacked(xaAcrRtQosStampForms(forms))
+}
+
+// Self-test the rt-qos flag parser, entry mapping, verified syscall table, and source stamping.
+func xaAcrSelftestRtQos() any {
+	argv := []any{"--call", "x", "--acr-rt-qos", "--strict-types"}
+	stripped := xaAcrRtQosStripFlag(argv, nil)
+	forms := []any{
+		[]any{alSym("def"), alSym("keep"), nil, 1},
+		[]any{
+			alSym("module"),
+			alSym("acr_qos"),
+			[]any{alSym("export"), alSym("qos-build-flag-p")},
+			[]any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil},
+			[]any{alSym("def"), alSym("other"), nil, 2},
+		},
+		[]any{
+			alSym("module"),
+			alSym("other_mod"),
+			[]any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil},
+		},
+		[]any{
+			alSym("module"),
+			alSym("acr_qos"),
+			[]any{
+				alSym("def-"),
+				alSym("qos-build-flag-p"),
+				nil,
+				alSym("->"),
+				alSym("bool"),
+				[]any{alSym("user-hook")},
+			},
+		},
+	}
+	res := xaAcrRtQosStampLoop(forms, nil, 0)
+	out := alTail(res)
+	qmod := nth(1, out)
+	if (!alTruthy(xaAcrRtQosFlagP(argv))) {
+		panic("acr-rt-qos-selftest: flag not detected")
+	} else if alTruthy(xaAcrRtQosFlagP(stripped)) {
+		panic("acr-rt-qos-selftest: flag not stripped")
+	} else if (!(alEqual(stripped, []any{"--call", "x", "--strict-types"}))) {
+		panic("acr-rt-qos-selftest: strip reordered argv")
+	} else if (!(alEqual(xaAcrRtQosEntry("xa-acr-compile-a64-elf-o2-packed"), "xa-acr-compile-a64-elf-o2-rt-qos-packed"))) {
+		panic("acr-rt-qos-selftest: entry mapping")
+	} else if (!(xaAcrRtQosEntry("xa-compile-air-m4b-elf-packed") == nil)) {
+		panic("acr-rt-qos-selftest: stock entry mapped")
+	} else if (!((xaAcrRtQosSyscallNr("x86-64", "sched_setaffinity") == 203) &&
+		(xaAcrRtQosSyscallNr("x86-64", "sched_getaffinity") == 204) &&
+		(xaAcrRtQosSyscallNr("x86-64", "getcpu") == 309) &&
+		(xaAcrRtQosSyscallNr("aarch64", "sched_setaffinity") == 122) &&
+		(xaAcrRtQosSyscallNr("aarch64", "sched_getaffinity") == 123) &&
+		(xaAcrRtQosSyscallNr("aarch64", "getcpu") == 168) &&
+		(xaAcrRtQosSyscallNr("riscv64", "getcpu") == -1))) {
+		panic("acr-rt-qos-selftest: syscall table")
+	} else if (!(alHead(res) == 1)) {
+		panic("acr-rt-qos-selftest: stamp count")
+	} else if (!(alEqual(nth(0, out), []any{alSym("def"), alSym("keep"), nil, 1}))) {
+		panic("acr-rt-qos-selftest: unrelated form changed")
+	} else if (!(alEqual(nth(3, qmod), []any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), true}))) {
+		panic("acr-rt-qos-selftest: flag not stamped")
+	} else if (!(alEqual(nth(2, out), []any{
+		alSym("module"),
+		alSym("other_mod"),
+		[]any{alSym("def-"), alSym("qos-build-flag-p"), nil, alSym("->"), alSym("bool"), nil},
+	}))) {
+		panic("acr-rt-qos-selftest: foreign module stamped")
+	} else if (!(alEqual(nth(3, out), []any{
+		alSym("module"),
+		alSym("acr_qos"),
+		[]any{
+			alSym("def-"),
+			alSym("qos-build-flag-p"),
+			nil,
+			alSym("->"),
+			alSym("bool"),
+			[]any{alSym("user-hook")},
+		},
+	}))) {
+		panic("acr-rt-qos-selftest: non-canonical stamp definition rewritten")
+	} else {
+		return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
 	}
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 526 fns, 0 structs | 204 effectful]
+# [Alien pure view (python) | 527 fns, 0 structs | 204 effectful]
 # effects: sys-exec=64, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1437,6 +1437,7 @@ def xac_print_help() -> int:
     print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
     print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
     print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
+    print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
@@ -2025,6 +2026,8 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_set_runtime(al_sub(a, 10, al_len(a)), rest, opts)
         elif al_equal(a, "--acr-coop"):
             return xac_parse_args_loop(rest, map_put(opts, "acr-coop", True))
+        elif al_equal(a, "--acr-rt-qos"):
+            return xac_parse_args_loop(rest, map_put(opts, "acr-rt-qos", True))
         elif al_equal(a, "--acr-workers"):
             return xac_take_acr_workers(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--acr-workers=")):
@@ -3927,8 +3930,11 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
                 (
                     lambda o2:
                         (
-                            lambda entry:
-                                append([compiler, "--call", entry], in_flags, tail_2)
+                            lambda base:
+                                (
+                                    lambda entry:
+                                        append([compiler, "--call", entry], in_flags, tail_2)
+                                )((xac_acr_rt_qos_entry(base) if al_truthy(opts.get("acr-rt-qos")) else base))
                         )(("xa-acr-compile-a64-elf-coop-packed" if (al_truthy(is_a64) and al_truthy(coop)) else ("xa-acr-compile-a64-elf-o2-packed" if (al_truthy(is_a64) and al_truthy(o2)) else ("xa-acr-compile-a64-elf-packed" if al_truthy(is_a64) else ("xa-acr-compile-elf-coop-packed" if al_truthy(coop) else ("xa-acr-compile-elf-o2-packed" if al_truthy(o2) else "xa-acr-compile-elf-packed"))))))
                 )(opts.get("o2"))
         )(opts.get("acr-coop")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (append(
@@ -4868,11 +4874,15 @@ def xac_do_compile_file_ex(opts: XacOpts, file_p: str, compiler: str, self_dir: 
         (
             (
                 (
-                    (xac_acr_source_actor_free_p(file_p) if (not al_truthy(xac_a64_target_p(opts))) else None)
-                    if (opts.get("no-actor-fastpath") is None)
+                    (
+                        (xac_acr_source_actor_free_p(file_p) if (not al_truthy(xac_a64_target_p(opts))) else None)
+                        if (opts.get("no-actor-fastpath") is None)
+                        else None
+                    )
+                    if (opts.get("acr-workers") is None)
                     else None
                 )
-                if (opts.get("acr-workers") is None)
+                if (opts.get("acr-rt-qos") is None)
                 else None
             )
             if (opts.get("acr-coop") is None)
@@ -9860,11 +9870,31 @@ def xac_strict_types_conflict_err(opts: XacOpts) -> Any:
     else:
         return None
 
+# Map a stock ACR compile entry onto its `--acr-rt-qos` variant (mirrors xa-acr-rt-qos-entry in
+# src/xa_acr_driver.aln), so the flag swaps exactly the compiler `--call` target and nothing else.
+def xac_acr_rt_qos_entry(base: str) -> str:
+    if al_equal(base, "xa-acr-compile-elf-packed"):
+        return "xa-acr-compile-elf-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-elf-o2-packed"):
+        return "xa-acr-compile-elf-o2-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-elf-coop-packed"):
+        return "xa-acr-compile-elf-coop-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-a64-elf-packed"):
+        return "xa-acr-compile-a64-elf-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-a64-elf-o2-packed"):
+        return "xa-acr-compile-a64-elf-o2-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-a64-elf-coop-packed"):
+        return "xa-acr-compile-a64-elf-coop-rt-qos-packed"
+    else:
+        raise RuntimeError(("--acr-rt-qos: no rt-qos variant of " + base))
+
 # Reject invalid --acr option combinations and ACR-only flags used without --acr.
 def xac_acr_conflict_err(opts: XacOpts) -> Any:
     if (opts.get("acr") is None):
         if al_truthy(opts.get("acr-coop")):
             return cons("cli", "--acr-coop requires --acr (or --runtime acr)")
+        elif al_truthy(opts.get("acr-rt-qos")):
+            return cons("cli", "--acr-rt-qos requires --acr (or --runtime acr)")
         elif (not (opts.get("acr-workers") is None)):
             return cons("cli", "--acr-workers requires --acr (or --runtime acr)")
         elif al_truthy(opts.get("no-actor-fastpath")):

@@ -616,7 +616,7 @@ def xa_acr_selftest_frame_guard():
         return "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"
 
 # Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-# par, and the green-stack frame-guard accounting).
+# par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
 # !caps: (!jit !io !try)
 def xa_acr_selftest_all():
     r1 = xa_acr_selftest_manifest()
@@ -635,5 +635,7 @@ def xa_acr_selftest_all():
     _7 = xa_acr_c_show_selftest(r7)
     r8 = xa_acr_selftest_frame_guard()
     _8 = xa_acr_c_show_selftest(r8)
-    return "acr-selftest-all ok (8/8)"
+    r9 = xa_acr_selftest_rt_qos()
+    _9 = xa_acr_c_show_selftest(r9)
+    return "acr-selftest-all ok (9/9)"
 

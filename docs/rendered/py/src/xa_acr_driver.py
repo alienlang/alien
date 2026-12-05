@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1193,4 +1193,206 @@ def xa_acr_selftest_asm_signature():
         return "acr-asm-signature-selftest ok (wrong arity rejected)"
     else:
         raise RuntimeError(("acr-asm-signature-selftest: unexpected result " + format_sexp(res)))
+
+# True iff an argv-style token list requests the opt-in soft-real-time QoS build (`--acr-rt-qos`).
+def xa_acr_rt_qos_flag_p(args):
+    if (args is None):
+        return None
+    elif al_equal(head(args), "--acr-rt-qos"):
+        return True
+    else:
+        return xa_acr_rt_qos_flag_p(tail(args))
+
+# Remove every `--acr-rt-qos` token so the remaining argv reaches the stock ACR entry unchanged.
+def xa_acr_rt_qos_strip_flag(args, acc):
+    if (args is None):
+        return reverse(acc)
+    elif al_equal(head(args), "--acr-rt-qos"):
+        return xa_acr_rt_qos_strip_flag(tail(args), acc)
+    else:
+        return xa_acr_rt_qos_strip_flag(tail(args), cons(head(args), acc))
+
+# Map a stock ACR compile entry onto its `--acr-rt-qos` variant, or nil for any other entry,
+# so a driver that sees the flag swaps exactly one `--call` target and nothing else.
+def xa_acr_rt_qos_entry(base):
+    if al_equal(base, "xa-acr-compile-elf-packed"):
+        return "xa-acr-compile-elf-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-elf-o2-packed"):
+        return "xa-acr-compile-elf-o2-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-elf-coop-packed"):
+        return "xa-acr-compile-elf-coop-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-a64-elf-packed"):
+        return "xa-acr-compile-a64-elf-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-a64-elf-o2-packed"):
+        return "xa-acr-compile-a64-elf-o2-rt-qos-packed"
+    elif al_equal(base, "xa-acr-compile-a64-elf-coop-packed"):
+        return "xa-acr-compile-a64-elf-coop-rt-qos-packed"
+    else:
+        return None
+
+# Runtime environment knobs read by lib/acr_qos.aln (ignored unless rt-qos is enabled).
+def xa_acr_rt_qos_env_knobs():
+    return ["ALIEN_ACR_RT_QOS", "ALIEN_ACR_PIN_WORKERS", "ALIEN_ACR_HEAP_QUOTA_KB", "ALIEN_ACR_MBOX_WATERMARK"]
+
+# Linux affinity syscall numbers per target (x86-64 arch/x86/entry/syscalls/syscall_64.tbl,
+# AArch64 include/uapi/asm-generic/unistd.h); -1 for unknown names or targets.
+def xa_acr_rt_qos_syscall_nr(target, name):
+    if al_equal(target, "x86-64"):
+        if al_equal(name, "sched_setaffinity"):
+            return 203
+        elif al_equal(name, "sched_getaffinity"):
+            return 204
+        elif al_equal(name, "getcpu"):
+            return 309
+        else:
+            return -1
+    elif al_equal(target, "aarch64"):
+        if al_equal(name, "sched_setaffinity"):
+            return 122
+        elif al_equal(name, "sched_getaffinity"):
+            return 123
+        elif al_equal(name, "getcpu"):
+            return 168
+        else:
+            return -1
+    else:
+        return -1
+
+# True iff f is exactly lib/acr_qos.aln's compile-time stamp `(def- qos-build-flag-p () -> bool nil)`;
+# a same-named definition with any other shape (another body, params, or return type) is left alone.
+# local
+def xa_acr_rt_qos_flag_def_p(f):
+    return al_equal(f, [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+
+# Replace the stamp definition inside one module body; returns (cons hit-count new-body).
+# local
+def xa_acr_rt_qos_stamp_body(body, acc, hits):
+    if (body is None):
+        return cons(hits, reverse(acc))
+    elif al_truthy(xa_acr_rt_qos_flag_def_p(head(body))):
+        return xa_acr_rt_qos_stamp_body(tail(body), cons([sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), True], acc), (hits + 1))
+    else:
+        return xa_acr_rt_qos_stamp_body(tail(body), cons(head(body), acc), hits)
+
+# True iff f is the `(module acr_qos ...)` form.
+# local
+def xa_acr_rt_qos_module_p(f):
+    return (
+        pairp(f) and
+        (al_eq(head(f), sym("module")) and (pairp(tail(f)) and al_eq(nth(1, f), sym("acr_qos"))))
+    )
+
+# Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+# local
+def xa_acr_rt_qos_stamp_loop(forms, acc, hits):
+    if (forms is None):
+        return cons(hits, reverse(acc))
+    else:
+        f = head(forms)
+        if al_truthy(xa_acr_rt_qos_module_p(f)):
+            r = xa_acr_rt_qos_stamp_body(tail(tail(f)), None, 0)
+            return xa_acr_rt_qos_stamp_loop(tail(forms), cons(cons(sym("module"), cons(sym("acr_qos"), tail(r))), acc), (hits + head(r)))
+        else:
+            return xa_acr_rt_qos_stamp_loop(tail(forms), cons(f, acc), hits)
+
+# Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
+# that do not import acr_qos compile byte-identically to the stock ACR entry.
+def xa_acr_rt_qos_stamp_forms(forms):
+    return tail(xa_acr_rt_qos_stamp_loop(forms, None, 0))
+
+# `--acr-rt-qos` variant of xa-acr-compile-elf-packed (x86-64, -O1, preemptive).
+# !caps: (!jit !io !try)
+def xa_acr_compile_elf_rt_qos_packed(forms):
+    return xa_acr_compile_elf_packed(xa_acr_rt_qos_stamp_forms(forms))
+
+# `--acr-rt-qos` variant of xa-acr-compile-elf-o2-packed (x86-64, -O2, preemptive).
+# !caps: (!jit !io !try)
+def xa_acr_compile_elf_o2_rt_qos_packed(forms):
+    return xa_acr_compile_elf_o2_packed(xa_acr_rt_qos_stamp_forms(forms))
+
+# `--acr-rt-qos` variant of xa-acr-compile-elf-coop-packed (x86-64, -O1, cooperative).
+# !caps: (!jit !io !try)
+def xa_acr_compile_elf_coop_rt_qos_packed(forms):
+    return xa_acr_compile_elf_coop_packed(xa_acr_rt_qos_stamp_forms(forms))
+
+# `--acr-rt-qos` variant of xa-acr-compile-a64-elf-packed (AArch64, -O1, preemptive).
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_elf_rt_qos_packed(forms):
+    return xa_acr_compile_a64_elf_packed(xa_acr_rt_qos_stamp_forms(forms))
+
+# `--acr-rt-qos` variant of xa-acr-compile-a64-elf-o2-packed (AArch64, -O2, preemptive).
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_elf_o2_rt_qos_packed(forms):
+    return xa_acr_compile_a64_elf_o2_packed(xa_acr_rt_qos_stamp_forms(forms))
+
+# `--acr-rt-qos` variant of xa-acr-compile-a64-elf-coop-packed (AArch64, -O1, cooperative).
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_elf_coop_rt_qos_packed(forms):
+    return xa_acr_compile_a64_elf_coop_packed(xa_acr_rt_qos_stamp_forms(forms))
+
+# Self-test the rt-qos flag parser, entry mapping, verified syscall table, and source stamping.
+def xa_acr_selftest_rt_qos():
+    argv = ["--call", "x", "--acr-rt-qos", "--strict-types"]
+    stripped = xa_acr_rt_qos_strip_flag(argv, None)
+    forms = [
+        [sym("def"), sym("keep"), None, 1],
+        [
+            sym("module"),
+            sym("acr_qos"),
+            [sym("export"), sym("qos-build-flag-p")],
+            [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None],
+            [sym("def"), sym("other"), None, 2]
+        ],
+        [
+            sym("module"),
+            sym("other_mod"),
+            [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None]
+        ],
+        [
+            sym("module"),
+            sym("acr_qos"),
+            [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), [sym("user-hook")]]
+        ]
+    ]
+    res = xa_acr_rt_qos_stamp_loop(forms, None, 0)
+    out = tail(res)
+    qmod = nth(1, out)
+    if (not al_truthy(xa_acr_rt_qos_flag_p(argv))):
+        raise RuntimeError("acr-rt-qos-selftest: flag not detected")
+    elif al_truthy(xa_acr_rt_qos_flag_p(stripped)):
+        raise RuntimeError("acr-rt-qos-selftest: flag not stripped")
+    elif (not al_equal(stripped, ["--call", "x", "--strict-types"])):
+        raise RuntimeError("acr-rt-qos-selftest: strip reordered argv")
+    elif (not al_equal(xa_acr_rt_qos_entry("xa-acr-compile-a64-elf-o2-packed"), "xa-acr-compile-a64-elf-o2-rt-qos-packed")):
+        raise RuntimeError("acr-rt-qos-selftest: entry mapping")
+    elif (not (xa_acr_rt_qos_entry("xa-compile-air-m4b-elf-packed") is None)):
+        raise RuntimeError("acr-rt-qos-selftest: stock entry mapped")
+    elif (not (al_num_eq(xa_acr_rt_qos_syscall_nr("x86-64", "sched_setaffinity"), 203) and
+        al_num_eq(xa_acr_rt_qos_syscall_nr("x86-64", "sched_getaffinity"), 204) and
+        al_num_eq(xa_acr_rt_qos_syscall_nr("x86-64", "getcpu"), 309) and
+        al_num_eq(xa_acr_rt_qos_syscall_nr("aarch64", "sched_setaffinity"), 122) and
+        al_num_eq(xa_acr_rt_qos_syscall_nr("aarch64", "sched_getaffinity"), 123) and
+        al_num_eq(xa_acr_rt_qos_syscall_nr("aarch64", "getcpu"), 168) and
+        al_num_eq(xa_acr_rt_qos_syscall_nr("riscv64", "getcpu"), -1))):
+        raise RuntimeError("acr-rt-qos-selftest: syscall table")
+    elif (not al_num_eq(head(res), 1)):
+        raise RuntimeError("acr-rt-qos-selftest: stamp count")
+    elif (not al_equal(nth(0, out), [sym("def"), sym("keep"), None, 1])):
+        raise RuntimeError("acr-rt-qos-selftest: unrelated form changed")
+    elif (not al_equal(nth(3, qmod), [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), True])):
+        raise RuntimeError("acr-rt-qos-selftest: flag not stamped")
+    elif (not al_equal(nth(2, out), [
+        sym("module"),
+        sym("other_mod"),
+        [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None]
+    ])):
+        raise RuntimeError("acr-rt-qos-selftest: foreign module stamped")
+    elif (not al_equal(nth(3, out), [
+        sym("module"),
+        sym("acr_qos"),
+        [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), [sym("user-hook")]]
+    ])):
+        raise RuntimeError("acr-rt-qos-selftest: non-canonical stamp definition rewritten")
+    else:
+        return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
 

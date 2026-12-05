@@ -1,11 +1,15 @@
-% [Alien pure view (erlang) | 145 fns, 8 structs | 77 effectful]
+% [Alien pure view (erlang) | 150 fns, 9 structs | 82 effectful]
 % effects: spawn=7
 -module(acr_http).
--export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
+-export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
 -export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0, httpresponsevalue/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
+
+%% One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
+%% The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
+-record(route, {method, path, prefix, handler}).
 
 %% Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 %% detail), and rest the bytes already buffered past them.
@@ -58,6 +62,10 @@
 
 %% Replies are correlated with the pool PID so independent pools can share a caller mailbox.
 %% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
+
+%% Route table built from a legacy untyped route list: its handlers publish no effects, so the
+%% table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
+%% -type legacyroute(V, W) :: route(V, W).
 
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
@@ -1952,80 +1960,132 @@ end}),
 route_method_ok_p(RouteMethod, ReqMethod) ->
     ((RouteMethod =:= "*") orelse (RouteMethod =:= ReqMethod)).
 
-%% Normalizes trailing-star patterns at router construction, not on every request.
-% local
-% -spec normalize_routes(list(R), list(R)) -> list(R).
-normalize_routes(Routes, Acc) ->
-    case (Routes =:= nil orelse Routes =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Route = case (0 =:= 1) of
-                true -> route;
-                false -> al_car(Routes)
-            end,
-            case ((is_list(Route) andalso Route =/= []) andalso (not (al_car(Route) =:= prefix))) of
-                true ->
-                    Pattern = al_nth(1, Route),
-                    N = case is_list(Pattern) of
-                        true -> al_len(Pattern);
-                        false -> 0
-                    end,
-                    case ((N > 0) andalso (al_at(Pattern, al_wrap((N - 1))) =:= 42)) of
-                        true ->
-                            Normalized = case (0 =:= 1) of
-                                true -> route;
-                                false -> [prefix, al_nth(0, Route), al_sub(Pattern, 0, al_wrap((N - 1))), al_nth(2, Route)]
-                            end,
-                            normalize_routes(al_cdr(Routes), al_cons(Normalized, Acc));
-                        false -> normalize_routes(al_cdr(Routes), al_cons(al_car(Routes), Acc))
-                    end;
-                false -> normalize_routes(al_cdr(Routes), al_cons(al_car(Routes), Acc))
-            end
-    end.
+make_route(Method, Path, Prefix, Handler) -> #route{method = Method, path = Path, prefix = Prefix, handler = Handler}.
+route_p(X) -> is_record(X, route).
+route_method(#route{method = Val}) -> Val.
+route_with_method(Rec, Val) -> Rec#route{method = Val}.
+route_path(#route{path = Val}) -> Val.
+route_with_path(Rec, Val) -> Rec#route{path = Val}.
+route_prefix(#route{prefix = Val}) -> Val.
+route_with_prefix(Rec, Val) -> Rec#route{prefix = Val}.
+route_handler(#route{handler = Val}) -> Val.
+route_with_handler(Rec, Val) -> Rec#route{handler = Val}.
 
-%% Dispatches exact and normalized prefix routes in original declaration order.
+%% Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
+% !caps: !e
+% -spec acr_http_route(string(), string(), fun((#{atom() => V}) -> #{atom() => W})) -> route(V, W).
+acr_http_route(Method, Path, Handler) ->
+    make_route(Method, Path, nil, Handler).
+
+%% Builds a prefix route matching every request path that starts with path.
+% !caps: !e
+% -spec acr_http_route_prefix(string(), string(), fun((#{atom() => V}) -> #{atom() => W})) -> route(V, W).
+acr_http_route_prefix(Method, Path, Handler) ->
+    make_route(Method, Path, true, Handler).
+
+%% Dispatches exact and prefix routes in original declaration order, 404 when none matches.
+%% Each handler call is statically effect-checked through the route table's !e parameter.
 % local
-% !caps: (!io !actors !dyn)
-% -spec router_dispatch_loop(list(R), #{atom() => V}, string(), string()) -> #{atom() => W}.
-router_dispatch_loop(Routes, Req, Method, Path) ->
+% !caps: (!io !actors !e)
+% -spec route_dispatch_loop(list(route(V, W)), #{atom() => V}, string(), string()) -> #{atom() => W}.
+route_dispatch_loop(Routes, Req, Method, Path) ->
     case (Routes =:= nil orelse Routes =:= []) of
         true -> acr_http_text(404, "Not Found");
         false ->
-            R0 = case (0 =:= 1) of
-                true -> route;
-                false -> al_car(Routes)
-            end,
-            case ((is_list(R0) andalso R0 =/= []) andalso (al_car(R0) =:= prefix)) of
-                true -> Rm = al_nth(1, R0),
-                Rp = al_nth(2, R0),
-                Rfn = al_nth(3, R0),
-                case (al_truthy(route_method_ok_p(Rm, Method)) andalso al_truthy(starts_with_p(Path, Rp))) of
-                    true -> Rfn(Req);
-                    false -> router_dispatch_loop(al_cdr(Routes), Req, Method, Path)
-                end;
-                false -> case (is_list(R0) andalso R0 =/= []) of
-                    true -> Rm_1 = al_nth(0, R0),
-                    Rp_1 = al_nth(1, R0),
-                    Rfn_1 = al_nth(2, R0),
-                    case (al_truthy(route_method_ok_p(Rm_1, Method)) andalso (Path =:= Rp_1)) of
-                        true -> Rfn_1(Req);
-                        false -> router_dispatch_loop(al_cdr(Routes), Req, Method, Path)
-                    end;
-                    false -> router_dispatch_loop(al_cdr(Routes), Req, Method, Path)
-                end
+            R0 = al_car(Routes),
+            case (al_truthy(route_method_ok_p(route_method(R0), Method)) andalso
+                al_truthy(case al_truthy(route_prefix(R0)) of
+                    true -> starts_with_p(Path, route_path(R0));
+                    false -> (Path =:= route_path(R0))
+                end)) of
+                true -> (route_handler(R0))(Req);
+                false -> route_dispatch_loop(al_cdr(Routes), Req, Method, Path)
             end
     end.
 
-%% Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
-% !caps: (!io !actors !dyn)
-% -spec acr_http_router(list(R)) -> fun((#{atom() => V}) -> #{atom() => W}).
-acr_http_router(Routes) ->
-    Normalized = normalize_routes(Routes, nil),
+%% Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
+% !caps: (!io !actors !e)
+% -spec acr_http_router_typed(list(route(V, W))) -> fun((#{atom() => V}) -> #{atom() => W}).
+acr_http_router_typed(Routes) ->
     fun(Req) -> Rq = case (0 =:= 1) of
             true -> req;
             false -> Req
         end,
-        router_dispatch_loop(Normalized, Req, maps:get(':method', Rq, nil), maps:get(':path', Rq, nil)) end.
+        route_dispatch_loop(Routes, Req, maps:get(':method', Rq, nil), maps:get(':path', Rq, nil)) end.
+
+%% Keeps a legacy route's method/path typed: a non-string field can never match a request.
+% local
+% -spec route_field_str(A) -> string().
+route_field_str(Field0) ->
+    Field = case (0 =:= 1) of
+        true -> field;
+        false -> Field0
+    end,
+    case is_list(Field) of
+        true -> Field;
+        false -> ""
+    end.
+
+%% Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
+%% normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+% local
+% !caps: !dyn
+% -spec legacy_route(R) -> legacyroute(V, W) | nil.
+legacy_route(Route0) ->
+    Route = case (0 =:= 1) of
+        true -> route;
+        false -> Route0
+    end,
+    case (not (is_list(Route) andalso Route =/= [])) of
+        true -> nil;
+        false -> case (al_car(Route) =:= prefix) of
+            true -> make_route(
+                route_field_str(al_nth(1, Route)),
+                route_field_str(al_nth(2, Route)),
+                true,
+                al_nth(3, Route)
+            );
+            false -> Pattern = route_field_str(al_nth(1, Route)),
+            N = al_len(Pattern),
+            case ((N > 0) andalso (al_at(Pattern, al_wrap((N - 1))) =:= 42)) of
+                true ->
+                    make_route(
+                        route_field_str(al_nth(0, Route)),
+                        al_sub(Pattern, 0, al_wrap((N - 1))),
+                        true,
+                        al_nth(2, Route)
+                    );
+                false -> make_route(route_field_str(al_nth(0, Route)), Pattern, nil, al_nth(2, Route))
+            end
+        end
+    end.
+
+%% Builds the typed route table of a legacy route list, preserving declaration order and
+%% skipping malformed entries exactly as the untyped dispatcher used to skip them.
+% local
+% !caps: !dyn
+% -spec legacy_routes(list(R), list(legacyroute(V, W))) -> list(legacyroute(V, W)).
+legacy_routes(Routes, Acc) ->
+    case (Routes =:= nil orelse Routes =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Rt = legacy_route(al_car(Routes)),
+            legacy_routes(
+                al_cdr(Routes),
+                case (Rt =:= nil orelse Rt =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Rt, Acc)
+                end
+            )
+    end.
+
+%% Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+%% Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
+%% takes the same tables statically.
+% !caps: (!io !actors !dyn)
+% -spec acr_http_router(list(R)) -> fun((#{atom() => V}) -> #{atom() => W}).
+acr_http_router(Routes) ->
+    acr_http_router_typed(legacy_routes(Routes, nil)).
 
 %% Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
 %% or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
@@ -2122,7 +2182,7 @@ read_http_request(Fd, Buf, Cfg) ->
 %% Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
 %% ends it, or the peer would take the answer to its next pipelined request as this one's final response.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec conn_serve_loop(integer(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer()) -> atom().
 conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
     case (RemReqs =< 0) of
@@ -2188,7 +2248,7 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
 
 %% Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec conn_actor(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
 conn_actor(Fd, Handler, Cfg, Reaper) ->
     conn_serve_loop(Fd, "", Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
@@ -2257,7 +2317,7 @@ reaper_await_downs(Active, DeadlineNs) ->
 %% Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 %% and immediately closes any client fd whose connection actor crashed before normal cleanup.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec conn_reaper_loop(fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
 conn_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
@@ -2353,6 +2413,7 @@ http_shared_listeners(Fd, N) ->
     end.
 
 %% Builds supervisor specs for all listeners so shutdown covers the entire group.
+%% The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
 % local
 % !caps: (!io !actors !dyn)
 % -spec http_listener_specs(list(integer()), pid(), integer(), list(E)) -> list(E).
@@ -2369,7 +2430,7 @@ http_listener_specs(Listeners, Reaper, PollMs, Acc) ->
 
 %% Acquires all listeners before starting actors, returning nil if any bind fails.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !dyn !e)
 % -spec http_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil, integer(), boolean()) -> #{atom() => X} | nil.
 http_start_impl(Port, Handler, Opts, N, Reuseport) ->
     Lp = case al_truthy(Reuseport) of
@@ -2417,7 +2478,7 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
 
 %% Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 %% :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !dyn !e)
 % -spec acr_http_start(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil) -> R.
 acr_http_start(Port, Handler, Opts) ->
     N = opt_i64(
@@ -2452,13 +2513,13 @@ acr_http_start(Port, Handler, Opts) ->
     Srv.
 
 %% Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !dyn !e)
 % -spec acr_http_listen(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
 acr_http_listen(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
 
 %% Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !dyn !e)
 % -spec acr_http_serve(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
 acr_http_serve(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
@@ -2604,7 +2665,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
 %% Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
 %% Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec https_conn_serve_loop(acr_tls:tlsconnection(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), pid()) -> acr_tls:tlsconnection() | nil.
 https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
     case (RemReqs =< 0) of
@@ -2677,7 +2738,7 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
 
 %% Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec https_conn_actor(acr_tls:tlsconnection(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
 https_conn_actor(Conn, Handler, Cfg, Reaper) ->
     FinalConn = https_conn_serve_loop(
@@ -2734,7 +2795,7 @@ https_reaper_await_downs(Active, DeadlineNs) ->
 %% Connection spawner & crash-cleanup reaper for HTTPS connections.
 %% Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec https_reaper_loop(fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
 https_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
@@ -2794,7 +2855,7 @@ https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) ->
 
 %% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 % local
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !dyn !e)
 % -spec https_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> #{atom() => X} | nil.
 https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -2819,7 +2880,7 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 %% Returned server handle works with acr-http-port and acr-http-stop.
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !dyn !e)
 % -spec acr_https_serve_opts(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> R.
 acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Srv = case (0 =:= 1) of
@@ -2829,7 +2890,7 @@ acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Srv.
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !dyn !e)
 % -spec acr_https_serve(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string()) -> R.
 acr_https_serve(Port, Handler, CertDer, PrivSeed) ->
     acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, #{}).
@@ -3286,7 +3347,7 @@ acr_https_session_close(Sess) ->
     acr_tls:acr_tls_close(httpssession_conn(Sess)).
 
 %% Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !dyn !e)
 % -spec acr_http_serve_multi(integer(), fun((#{atom() => V}) -> #{atom() => W}), integer(), #{atom() => U} | nil) -> R.
 acr_http_serve_multi(Port, Handler, NAcceptors, Opts) ->
     Srv = case (0 =:= 1) of
