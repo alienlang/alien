@@ -1,0 +1,292 @@
+;;; tests/mobile/test_wave2a_fe_bc.aln -- Frontend (fe.aln) & AMBC v1 Bytecode (bc_emit.aln) tests.
+;;; Verifies positive/negative profile checks, schema hashes, and live C am_bc_verify + am_vm_exec.
+
+(import exp.mobile.proto_ids :as p)
+(import exp.mobile.fe :as fe)
+(import exp.mobile.bc_emit :as bc)
+(import result :as res)
+
+;; Assert boolean condition and print failure diagnostic on mismatch.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok
+    0
+    (progn
+      (print (cat "[FAIL] " label))
+      1)))
+
+;; Assert that fe-compile rejects source src fail-closed.
+(def- check-reject ((label str) (src str)) -> i64 !io
+  (let ((r (fe/fe-compile src)))
+    (if (fe/fe-err? r)
+      0
+      (progn
+        (print (cat "[FAIL] expected reject: " label))
+        1))))
+
+;; Compile source to AMBC v1 bytes and write to path, returning 0 on success.
+(def- emit-to-file ((label str) (src str) (path str)) -> i64 (!io !fs)
+  (match (bc/bc-compile-src src)
+    ((bc/BcErr code msg)
+     (progn
+       (print (cat "[FAIL] " label ": bc-compile-src failed (" (str code) "): " msg))
+       1))
+    ((bc/BcOk bs)
+     (progn
+       (write-file path bs)
+       0))))
+
+;; Counter app with struct State, ->> threading, case, and VNode UI tree.
+(def- src-counter () -> str
+  (cat
+    "(struct State (count i64) (label str))\n"
+    "(def- bump ((x i64)) -> i64 (->> x (+ 1) (* 2) (- 1)))\n"
+    "(def init () -> State (make-State 0 \"ready\"))\n"
+    "(def update ((s State) (ev Event))\n"
+    "  (let* ((hid (ev-handler-id ev))\n"
+    "         (c (State-count s))\n"
+    "         (nc (case hid (1 (+ c 1)) (2 (- c 1)) (3 (bump c)) (t c))))\n"
+    "    (cons (make-State nc (str-cat \"n=\" (int->str nc))) nil)))\n"
+    "(def view ((s State))\n"
+    "  (let ((st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 16 0 1 -1 3 0 255)))\n"
+    "    (v-vstack 1 st\n"
+    "      (vec (v-text 2 (default-style) (State-label s))\n"
+    "           (v-button 3 (default-style) \"Inc\" 1)))))\n"))
+
+;; Embedded-NUL UTF-8 string app testing byte len, codepoints, slice, cat, and eq.
+(def- src-nul-str () -> str
+  (let ((nul (bytes-byte 0)))
+    (cat
+      "(struct State (s str) (blen i64) (cps i64) (same bool))\n"
+      "(def init () -> State\n"
+      "  (let* ((a \"" "a" nul "b" "\")\n"
+      "         (b (str-cat \"a\" (str-slice-bytes a 1 3))))\n"
+      "    (make-State b (str-byte-len b) (str-codepoints b) (str-eq a b))))\n"
+      "(def update ((s State) (ev Event)) (cons s nil))\n"
+      "(def view ((s State)) (v-text 1 (default-style) (State-s s)))\n")))
+
+;; LazyList app with v-lazy-list and checked render-row/3 entrypoint.
+(def- src-lazylist () -> str
+  (cat
+    "(struct State (items i64))\n"
+    "(def init () -> State (make-State 1000))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State))\n"
+    "  (v-lazy-list 1 (default-style) 42 (State-items s) 640 2 4 0 0 10))\n"
+    "(def render-row ((s State) (list-id i64) (idx i64))\n"
+    "  (v-text idx (default-style) (str-cat \"row-\" (int->str (+ list-id idx)))))\n"))
+
+;; Migrate app matching AmstVal ADT on hot-reload migration.
+(def- src-migrate () -> str
+  (cat
+    "(struct State (ver i64) (val i64))\n"
+    "(def init () -> State (make-State 2 10))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State)) (v-text 1 (default-style) (int->str (State-val s))))\n"
+    "(def migrate ((old AmstVal) (hex str)) -> State\n"
+    "  (match old\n"
+    "    ((AmstI59 n) (make-State 2 (+ n 100)))\n"
+    "    (_ (make-State 2 0))))\n"))
+
+;; Recursive fib + ADT match + vectors + checked bitwise/shift ops app.
+(def- src-fib () -> str
+  (cat
+    "(data Step (Add (d i64)) (Reset))\n"
+    "(struct State (ans i64) (vec-sum i64))\n"
+    "(def- fib ((n i64)) -> i64\n"
+    "  (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2)))))\n"
+    "(def- apply-step ((st Step) (x i64)) -> i64\n"
+    "  (match st ((Add d) (+ x d)) ((Reset) 0)))\n"
+    "(def init () -> State\n"
+    "  (let* ((v0 (vec 10 20 30))\n"
+    "         (v1 (vec-set v0 1 25))\n"
+    "         (v2 (vec-push v1 5))\n"
+    "         (sum (+ (vec-get v2 0) (vec-get v2 1) (vec-get v2 2) (vec-get v2 3)))\n"
+    "         (f10 (apply-step (Add 0) (fib 10)))\n"
+    "         (sh (mob-shr-arith (mob-shl 3 2) 2)))\n"
+    "    (make-State (+ f10 (- sh 3)) (+ sum (vec-len v2)))))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State)) (v-text 1 (default-style) (int->str (State-ans s))))\n"))
+
+;; Infinite self-tail-recursive loop app verifying TAIL_CALL traps AM_ERR_FUEL not STACK.
+(def- src-inftail () -> str
+  (cat
+    "(def- spin ((n i64)) -> i64 (spin (+ n 1)))\n"
+    "(def init () -> i64 (spin 0))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; C11 verification harness source calling real am_bc_verify and am_vm_invoke.
+(def- c-driver-src () -> str
+  (cat
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include \"am_runtime.h\"\n"
+    "static uint8_t *read_all(const char *p, size_t *out_len) {\n"
+    "  FILE *f = fopen(p, \"rb\");\n"
+    "  if (!f) { fprintf(stderr, \"open failed: %s\\n\", p); return NULL; }\n"
+    "  fseek(f, 0, SEEK_END);\n"
+    "  long sz = ftell(f);\n"
+    "  fseek(f, 0, SEEK_SET);\n"
+    "  uint8_t *b = (uint8_t *)malloc((size_t)sz);\n"
+    "  if (!b || fread(b, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(b); return NULL; }\n"
+    "  fclose(f); *out_len = (size_t)sz; return b;\n"
+    "}\n"
+    "static int load_mod(AmApp *app, const char *p) {\n"
+    "  size_t n = 0; uint8_t *b = read_all(p, &n);\n"
+    "  if (!b) return -999;\n"
+    "  AmBcView v;\n"
+    "  int rc = am_bc_verify(b, n, 0, app->verify_scratch, &v);\n"
+    "  if (rc != AM_OK) { fprintf(stderr, \"verify failed %s: %d\\n\", p, rc); free(b); return rc; }\n"
+    "  rc = am_vm_load_slot(app, &app->code[0], b, n);\n"
+    "  free(b);\n"
+    "  if (rc != AM_OK) { fprintf(stderr, \"load_slot failed %s: %d\\n\", p, rc); return rc; }\n"
+    "  am_ctx_setup(app, &app->ctx, &app->code[0]);\n"
+    "  app->ctx.fuel = 500000; app->ctx.work = 1000000; app->ctx.trap = 0; app->ctx.depth = 0;\n"
+    "  am_arena_reset(&app->frame);\n"
+    "  return AM_OK;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  if (argc != 2) return 2;\n"
+    "  char path[512];\n"
+    "  AmApp *app = am_app_create(0);\n"
+    "  if (!app) return 3;\n"
+    "  int err = 0;\n"
+    "  /* 1. Counter app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_counter.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 10;\n"
+    "  AmVal st = AM_NIL, upd = AM_NIL, vw = AM_NIL;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 11;\n"
+    "  if (am_state_conforms(&app->ctx, st, app->code[0].desc, app->code[0].desc_len) != AM_OK) return 12;\n"
+    "  AmVal evf[8] = { am_val_from_i59(3), am_val_from_i59(1), am_val_from_i59(0), am_val_from_i59(0), am_val_from_i59(0), am_val_from_i59(0), am_val_from_i59(0), AM_NIL };\n"
+    "  AmVal ev = am_rt_mk_struct(&app->ctx, am_struct_tag(AM_EVENT_TYPE_ID, AM_EV_TAP), evf, 8, &err);\n"
+    "  if (am_engine_update(app, &app->code[0], st, ev, &upd) != AM_OK) return 13;\n"
+    "  AmVal st1 = am_rt_car(&app->ctx, upd, &err);\n"
+    "  int64_t c1 = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st1, 0, &err), &c1) || c1 != 1) return 14;\n"
+    "  /* Test ->> bump via handler 3: (- 1 (* 2 (+ 1 1))) = -3 */\n"
+    "  evf[1] = am_val_from_i59(3);\n"
+    "  ev = am_rt_mk_struct(&app->ctx, am_struct_tag(AM_EVENT_TYPE_ID, AM_EV_TAP), evf, 8, &err);\n"
+    "  if (am_engine_update(app, &app->code[0], st1, ev, &upd) != AM_OK) return 15;\n"
+    "  AmVal st2 = am_rt_car(&app->ctx, upd, &err);\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st2, 0, &err), &c1) || c1 != -3) return 16;\n"
+    "  if (am_engine_view(app, &app->code[0], st2, &vw) != AM_OK) return 17;\n"
+    "  if (am_val_tag(vw) != AM_TAG_VNODE) return 18;\n"
+    "  /* 2. Embedded-NUL UTF-8 string app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_nul_str.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 20;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 21;\n"
+    "  int64_t blen = 0, cps = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 1, &err), &blen) || blen != 3) return 22;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 2, &err), &cps) || cps != 3) return 23;\n"
+    "  if (am_rt_struct_get(&app->ctx, st, 3, &err) != AM_TRUE) return 24;\n"
+    "  const uint8_t *sb = NULL; uint32_t sl = 0;\n"
+    "  if (!am_val_get_str(&app->ctx, am_rt_struct_get(&app->ctx, st, 0, &err), &sb, &sl) || sl != 3 || sb[0] != 'a' || sb[1] != 0 || sb[2] != 'b') return 25;\n"
+    "  /* 3. LazyList + render-row app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_lazylist.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 30;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 31;\n"
+    "  if (am_engine_view(app, &app->code[0], st, &vw) != AM_OK || am_val_tag(vw) != AM_TAG_VNODE) return 32;\n"
+    "  AmVal row = AM_NIL;\n"
+    "  if (am_engine_render_row(app, &app->code[0], st, 42, 7, &row) != AM_OK || am_val_tag(row) != AM_TAG_VNODE) return 33;\n"
+    "  /* 4. Migrate app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_migrate.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 40;\n"
+    "  AmVal amst_f[1] = { am_val_from_i59(23) };\n"
+    "  AmVal old_v = am_rt_mk_struct(&app->ctx, am_struct_tag(AM_AMST_TYPE_ID, AM_AMST_CTOR_I59), amst_f, 1, &err);\n"
+    "  AmVal hex_v = am_rt_mk_str(&app->ctx, (const uint8_t *)\"0123456789abcdef\", 16, &err);\n"
+    "  if (am_engine_migrate(app, &app->code[0], old_v, hex_v, &st) != AM_OK) return 41;\n"
+    "  int64_t mv = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 1, &err), &mv) || mv != 123) return 42;\n"
+    "  /* 5. Recursive fib + ADT + vec + shifts app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_fib.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 50;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 51;\n"
+    "  int64_t ans = 0, vsum = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 0, &err), &ans) || ans != 55) return 52;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 1, &err), &vsum) || vsum != 74) return 53;\n"
+    "  /* 6. Infinite tail-loop traps AM_ERR_FUEL (not AM_ERR_STACK) */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_inftail.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 60;\n"
+    "  app->ctx.fuel = 5000;\n"
+    "  int rc_inf = am_engine_init(app, &app->code[0], &st);\n"
+    "  if (rc_inf != AM_ERR_FUEL) { fprintf(stderr, \"inftail rc=%d\\n\", rc_inf); return 61; }\n"
+    "  am_app_destroy(app);\n"
+    "  printf(\"C_VM_ALL_PASS\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Run all frontend positive/negative checks and live C AMBC verifier + VM execution checks.
+(def- test-fe-bc ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((fails 0)
+         ;; Negative fail-closed profile rejections.
+         (fails (+ fails (check-reject "lambda"
+                           "(def init () (lambda (x) x)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "fn-closure"
+                           "(def init () (fn (x) x)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "float-lit"
+                           "(def init () 3.14) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "float-op"
+                           "(def init () (f64+ 1 2)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "unordered-map"
+                           "(def init () (make-map)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "io-effect-tag"
+                           "(def init () -> i64 !io 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "print-effect"
+                           "(def init () (progn (print \"hi\") 0)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "defmacro"
+                           "(defmacro m (x) x) (def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "missing-view"
+                           "(def init () 0) (def update (s e) (cons s nil))")))
+         (fails (+ fails (check-reject "bad-arity-init"
+                           "(def init (x) x) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "bad-arity-render-row"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style))) (def render-row (s i) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "non-serializable-state-vnode"
+                           "(struct State (v VNode)) (def init () -> State (make-State (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "int-overflow-i-mob"
+                           "(def init () 288230376151711744) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         ;; Positive frontend + native Alien emission + schema hash check.
+         (fe-ctr (fe/fe-compile (src-counter)))
+         (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
+         (fails (+ fails (check "fe-schema-hex-16" (= (len (fe/fe-schema-hash-hex (fe/fe-ok-mir fe-ctr))) 16))))
+         (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fe/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
+         ;; Emit all 6 AMBC v1 modules to scratch dir.
+         (fails (+ fails (emit-to-file "counter" (src-counter) (cat dir "/app_counter.ambc"))))
+         (fails (+ fails (emit-to-file "nul_str" (src-nul-str) (cat dir "/app_nul_str.ambc"))))
+         (fails (+ fails (emit-to-file "lazylist" (src-lazylist) (cat dir "/app_lazylist.ambc"))))
+         (fails (+ fails (emit-to-file "migrate" (src-migrate) (cat dir "/app_migrate.ambc"))))
+         (fails (+ fails (emit-to-file "fib" (src-fib) (cat dir "/app_fib.ambc"))))
+         (fails (+ fails (emit-to-file "inftail" (src-inftail) (cat dir "/app_inftail.ambc"))))
+         ;; Compile and run C verifier + VM execution driver.
+         (c-path (cat dir "/verify_bc.c"))
+         (bin-path (cat dir "/verify_bc"))
+         (_ (write-file c-path (c-driver-src)))
+         (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                 "-Iext/mobile/core"
+                                 c-path
+                                 "ext/mobile/core/am_codec.c"
+                                 "ext/mobile/core/am_layout.c"
+                                 "ext/mobile/core/am_reconcile.c"
+                                 "ext/mobile/core/am_reload.c"
+                                 "ext/mobile/core/am_runtime.c"
+                                 "ext/mobile/core/am_vm.c"
+                                 "-o" bin-path)
+                           ""))
+         (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))
+         (run-res (if (= (car cc-res) 0)
+                    (sys-exec (list bin-path dir) "")
+                    (cons 1 "skip")))
+         (fails (+ fails (check "c-driver-run" (= (car run-res) 0)))))
+    (if (= fails 0)
+      (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
+      (progn
+        (print (cat "[FAIL] test_wave2a_fe_bc: " (str fails) " failure(s)"))
+        (print (cat "cc-rc: " (str (car cc-res))))
+        (print (cat "run-rc: " (str (car run-res))))
+        1))))
+
+;; Keep generated AMBC and temporary driver files in the caller's scratch directory.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (= (len args) 1) (test-fe-bc (car args))
+      (progn (print "usage: test_wave2a_fe_bc.aln SCRATCH_DIR") 2))))
