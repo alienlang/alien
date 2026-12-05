@@ -27677,30 +27677,37 @@
 ;; Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 ;; every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
 (def xa-air-l-cw-ret-kind (nm ctx)
-  (let* ((sig (xa-sb-get-val nm (vec-ref ctx 1)))
-         (rg (if (and (pairp sig) (fx>= (xa-list-len sig) 4)) (nth 3 sig) nil)))
+  (xa-air-l-cw-ret-kind-rk (xa-sb-get-val nm (vec-ref ctx 1)) (xa-sb-get-val nm (vec-ref ctx 4))))
+
+;; xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
+;; already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+(def xa-air-l-cw-ret-kind-rk (sig rk)
+  (let ((rg (if (and (pairp sig) (pairp (cdr sig)) (pairp (cdr (cdr sig))) (pairp (cdr (cdr (cdr sig)))))
+              (car (cdr (cdr (cdr sig))))
+              nil)))
     (cond
       ((pairp rg)
        (cond
          ((not (and (null (cdr rg)) (equal (nth 1 sig) 1))) 'none)
          ((stringp (car rg)) (car rg))
          (t (xa-air-l-cw-desc-kind (car rg)))))
-      ((xa-sb-has-p nm (vec-ref ctx 4)) (xa-sb-get-val nm (vec-ref ctx 4)))
-      (t 'none))))
+      ((null rk) 'none)
+      (t rk))))
 
-;; Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log)`, where
-;; `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`.
+;; Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+;; where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
+;; `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 (def xa-air-l-cw-ctx-set (ctx i v)
   (vec (if (fx= i 0) v (vec-ref ctx 0)) (if (fx= i 1) v (vec-ref ctx 1)) (if (fx= i 2) v (vec-ref ctx 2))
        (if (fx= i 3) v (vec-ref ctx 3)) (if (fx= i 4) v (vec-ref ctx 4)) (if (fx= i 5) v (vec-ref ctx 5))
-       (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7))))
+       (if (fx= i 6) v (vec-ref ctx 6)) (if (fx= i 7) v (vec-ref ctx 7)) (if (fx= i 8) v (vec-ref ctx 8))))
 
 ;; Replace slot `i` (2 or 3) of the closed-world context with `v`, appending event `ev` to its event log when one is
 ;; being recorded.
 (def xa-air-l-cw-ctx-set-logged (ctx i v ev)
   (let ((lg (vec-ref ctx 7)))
     (vec (vec-ref ctx 0) (vec-ref ctx 1) (if (fx= i 2) v (vec-ref ctx 2)) (if (fx= i 3) v (vec-ref ctx 3)) (vec-ref ctx 4)
-         (vec-ref ctx 5) (vec-ref ctx 6) (if (null lg) nil (cons 'log (cons ev (cdr lg)))))))
+         (vec-ref ctx 5) (vec-ref ctx 6) (if (null lg) nil (cons 'log (cons ev (cdr lg)))) (vec-ref ctx 8))))
 
 ;; Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
 (def xa-air-l-cw-escape (nm ctx)
@@ -27711,8 +27718,12 @@
 ;; While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 ;; inferred kind re-queues it.
 (def xa-air-l-cw-note-call (nm ctx)
+  (xa-air-l-cw-note-call-rk nm (xa-sb-has-p nm (vec-ref ctx 4)) ctx))
+
+;; xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
+(def xa-air-l-cw-note-call-rk (nm in-rk ctx)
   (let ((cur (vec-ref ctx 6)))
-    (if (or (not (stringp cur)) (not (xa-sb-has-p nm (vec-ref ctx 4))))
+    (if (or (not (stringp cur)) (not in-rk))
       ctx
       (let ((cs (xa-sb-get-val nm (vec-ref ctx 5))))
         (if (and (not (null cs)) (xa-sb-has-p cur cs))
@@ -27774,12 +27785,14 @@
     (t (xa-air-l-cw-forget (cdr names) vm))))
 
 ;; Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
+;; Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 (def xa-air-l-cw-sym-kind (e env ctx)
   (let* ((nm (symbol-to-string e))
-         (vm (car env)))
+         (alias (xa-bi-alias-p nm))
+         (vk (if alias nil (xa-sb-get-val nm (car env)))))
     (cond
-      ((xa-bi-alias-p nm) (cons "closure" ctx))
-      ((xa-sb-has-p nm vm) (cons (xa-sb-get-val nm vm) ctx))
+      (alias (cons "closure" ctx))
+      ((not (null vk)) (cons vk ctx))
       ((eq e t) (cons "symbol" ctx))
       ((xa-sb-has-p nm (vec-ref ctx 0)) (cons "closure" (xa-air-l-cw-escape nm ctx)))
       ((xa-sb-has-p nm (vec-ref ctx 1)) (cons "closure" ctx))
@@ -27787,15 +27800,10 @@
       ((equal nm "t") (cons "symbol" ctx))
       (t (cons 'none ctx)))))
 
-;; Prepend frames evaluating `exprs` left to right, leaving one kind per expression on the kind stack.
+;; Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
+;; re-queues the rest), leaving one kind per expression on the kind stack.
 (def xa-air-l-cw-push-args (exprs env ks)
-  (xa-air-l-cw-push-args-rev (reverse exprs) env ks))
-
-;; Prepend `ev` frames for reversed expressions `rexprs`, so the first expression ends up on top.
-(def xa-air-l-cw-push-args-rev (rexprs env ks)
-  (if (null rexprs)
-    ks
-    (xa-air-l-cw-push-args-rev (cdr rexprs) env (cons (list 'ev (car rexprs) env) ks))))
+  (if (pairp exprs) (cons (cons 'evs (cons exprs env)) ks) ks))
 
 ;; Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 ;; body yields `nil`.
@@ -28041,13 +28049,17 @@
      (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'bi (xa-bi-name hn) argc) ks)) vs ctx))
     ((xa-sb-has-p hn (car env))
      (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
-    ((xa-sb-has-p hn (vec-ref ctx 1))
-     (if (fx= argc (nth 0 (xa-sb-get-val hn (vec-ref ctx 1))))
-       (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'call hn argc) ks)) vs ctx)
-       (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs
-         (xa-air-l-cw-escape hn ctx))))
     (t
-     (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'bi hn argc) ks)) vs ctx))))
+     ;; Signatures are lists, so one lookup both finds a user function and reads its arity.
+     (let ((sig (xa-sb-get-val hn (vec-ref ctx 1))))
+       (cond
+         ((null sig)
+          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'bi hn argc) ks)) vs ctx))
+         ((fx= argc (nth 0 sig))
+          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'call hn argc sig) ks)) vs ctx))
+         (t
+          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs
+            (xa-air-l-cw-escape hn ctx))))))))
 
 ;; True when leading byte `c0` can begin a special form dispatched by `xa-air-l-cw-ev-list`.
 (def xa-air-l-cw-special-c0-p (c0)
@@ -28055,14 +28067,24 @@
       (and (fx>= c0 95) (fx<= c0 119)
            (fx= (fxand (fxshr 26174589 (fx- c0 95)) 1) 1))))
 
+;; Element count of a proper list, or -1 for an improper one (xa-air-proper-list-p and xa-list-len in one pass).
+(def xa-air-l-cw-plen (xs (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((pairp xs) (xa-air-l-cw-plen (cdr xs) (fx+ n 1)))
+    (t -1)))
+
 ;; Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
-;; lowering rejects it anyway).
+;; lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
 (def xa-air-l-cw-ev-list (e env ks vs ctx)
-  (if (not (xa-air-proper-list-p e))
+  (xa-air-l-cw-ev-form e (xa-air-l-cw-plen (cdr e) 0) env ks vs ctx))
+
+;; xa-air-l-cw-ev-list for a form with argument count `argc` (-1 for an improper list).
+(def xa-air-l-cw-ev-form (e argc env ks vs ctx)
+  (if (fx< argc 0)
     (xa-air-l-cw-run ks (cons 'none vs) ctx)
     (let* ((hd (car e))
            (args (cdr e))
-           (argc (xa-list-len args))
            (hn (if (symbolp hd) (symbol-to-string hd) ""))
            (c0 (if (fx> (len hn) 0) (char-code-at hn 0) 0)))
       (cond
@@ -28181,8 +28203,13 @@
   (cond
     ((null e) (xa-air-l-cw-run ks (cons "nil" vs) ctx))
     ((symbolp e)
-     (let ((r (xa-air-l-cw-sym-kind e env ctx)))
-       (xa-air-l-cw-run ks (cons (car r) vs) (cdr r))))
+     ;; A bound local (the common case) is read directly, exactly as xa-air-l-cw-sym-kind would.
+     (let* ((nm (symbol-to-string e))
+            (vk (if (xa-bi-alias-p nm) nil (xa-sb-get-val nm (car env)))))
+       (if (not (null vk))
+         (xa-air-l-cw-run ks (cons vk vs) ctx)
+         (let ((r (xa-air-l-cw-sym-kind e env ctx)))
+           (xa-air-l-cw-run ks (cons (car r) vs) (cdr r))))))
     ((pairp e) (xa-air-l-cw-ev-list e env ks vs ctx))
     (t (xa-air-l-cw-run ks (cons (xa-air-l-cw-datum-kind e) vs) ctx))))
 
@@ -28211,8 +28238,22 @@
 (def xa-air-l-cw-k1-all (ks acc)
   (if (null ks) (reverse acc) (xa-air-l-cw-k1-all (cdr ks) (cons (xa-air-l-cw-k1 (car ks)) acc))))
 
+;; True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
+;; (`list`, `vec`); every other builtin's result kind depends on its name alone.
+(def xa-air-l-cw-bi-dep-p (bn)
+  (or (equal bn "put") (equal bn "at") (equal bn "list") (equal bn "vec") (equal bn "vec-set")))
+
+;; Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
+;; nil, so a nil read is a miss). Returns `(kind . ctx)`.
+(def xa-air-l-cw-bi-memo (bn ctx)
+  (let ((hit (xa-sb-get-val bn (vec-ref ctx 8))))
+    (if (not (null hit))
+      (cons hit ctx)
+      (let ((k (xa-air-l-cw-bi-kind bn 0 nil)))
+        (cons k (xa-air-l-cw-ctx-set ctx 8 (xa-sb-put bn k (vec-ref ctx 8))))))))
+
 ;; Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
-;; `(vs . ctx)`; `ctx` is `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+;; `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
 (def xa-air-l-cw-run (ks vs ctx)
   (if (null ks)
     (cons vs ctx)
@@ -28220,30 +28261,52 @@
            (rem (cdr ks))
            (tag (car fr)))
       (cond
-        ((eq tag 'ev) (xa-air-l-cw-ev (nth 1 fr) (nth 2 fr) rem vs ctx))
+        ((eq tag 'ev)
+         (let ((d (cdr fr)))
+           (xa-air-l-cw-ev (car d) (car (cdr d)) rem vs ctx)))
+        ((eq tag 'evs)
+         (let* ((d (cdr fr))
+                (xs (car d))
+                (env (cdr d)))
+           (xa-air-l-cw-ev (car xs) env (if (pairp (cdr xs)) (cons (cons 'evs (cons (cdr xs) env)) rem) rem) vs ctx)))
         ((eq tag 'pop) (xa-air-l-cw-run rem (cdr vs) ctx))
-        ((eq tag 'push) (xa-air-l-cw-run rem (cons (nth 1 fr) vs) ctx))
+        ((eq tag 'push) (xa-air-l-cw-run rem (cons (car (cdr fr)) vs) ctx))
         ((eq tag 'one) (xa-air-l-cw-run rem (cons (xa-air-l-cw-k1 (car vs)) (cdr vs)) ctx))
         ((eq tag 'one-nonnil) (xa-air-l-cw-run rem (cons (xa-air-l-cw-nonnil (car vs)) (cdr vs)) ctx))
-        ((eq tag 'popn) (xa-air-l-cw-run rem (cons (nth 2 fr) (xa-air-l-cw-drop vs (nth 1 fr))) ctx))
+        ((eq tag 'popn)
+         (let ((d (cdr fr)))
+           (xa-air-l-cw-run rem (cons (car (cdr d)) (xa-air-l-cw-drop vs (car d))) ctx)))
         ((eq tag 'join)
-         (let ((pr (xa-air-l-cw-pop-join vs (nth 1 fr) 'bot)))
+         (let ((pr (xa-air-l-cw-pop-join vs (car (cdr fr)) 'bot)))
            (xa-air-l-cw-run rem (cons (car pr) (cdr pr)) ctx)))
         ((eq tag 'bi)
-         (let ((pr (xa-air-l-cw-take vs (nth 2 fr) nil)))
-           (xa-air-l-cw-run rem (cons (xa-air-l-cw-bi-kind (nth 1 fr) (nth 2 fr) (xa-air-l-cw-k1-all (car pr) nil)) (cdr pr))
-             ctx)))
+         (let* ((d (cdr fr))
+                (bn (car d))
+                (n (car (cdr d))))
+           (if (xa-air-l-cw-bi-dep-p bn)
+             (let ((pr (xa-air-l-cw-take vs n nil)))
+               (xa-air-l-cw-run rem (cons (xa-air-l-cw-bi-kind bn n (xa-air-l-cw-k1-all (car pr) nil)) (cdr pr)) ctx))
+             (let ((mk (xa-air-l-cw-bi-memo bn ctx)))
+               (xa-air-l-cw-run rem (cons (car mk) (xa-air-l-cw-drop vs n)) (cdr mk))))))
         ((eq tag 'bit)
-         (let* ((pr (xa-air-l-cw-take vs (fx- (nth 2 fr) 1) nil))
-                (prev (if (pairp (cdr pr)) (car (cdr pr)) 'none)))
-           (xa-air-l-cw-run rem
-             (cons (xa-air-l-cw-bi-kind (nth 1 fr) (nth 2 fr) (xa-air-l-cw-k1-all (xa-append-fast (car pr) (list prev)) nil))
-               (xa-air-l-cw-drop (cdr pr) 1))
-             ctx)))
+         (if (xa-air-l-cw-bi-dep-p (nth 1 fr))
+           (let* ((pr (xa-air-l-cw-take vs (fx- (nth 2 fr) 1) nil))
+                  (prev (if (pairp (cdr pr)) (car (cdr pr)) 'none)))
+             (xa-air-l-cw-run rem
+               (cons (xa-air-l-cw-bi-kind (nth 1 fr) (nth 2 fr) (xa-air-l-cw-k1-all (xa-append-fast (car pr) (list prev)) nil))
+                 (xa-air-l-cw-drop (cdr pr) 1))
+               ctx))
+           (let ((mk (xa-air-l-cw-bi-memo (nth 1 fr) ctx)))
+             (xa-air-l-cw-run rem (cons (car mk) (xa-air-l-cw-drop vs (nth 2 fr))) (cdr mk)))))
         ((eq tag 'call)
-         (let ((pr (xa-air-l-cw-take vs (nth 2 fr) nil)))
-           (xa-air-l-cw-run rem (cons (xa-air-l-cw-ret-kind (nth 1 fr) ctx) (cdr pr))
-             (xa-air-l-cw-note-call (nth 1 fr) (xa-air-l-cw-record (nth 1 fr) (car pr) ctx)))))
+         ;; One read of the callee's inferred kind serves both its result kind and the caller-set update (recording
+         ;; proofs never changes `ret-kinds`).
+         (let* ((d (cdr fr))
+                (nm (car d))
+                (pr (xa-air-l-cw-take vs (car (cdr d)) nil))
+                (rk (xa-sb-get-val nm (vec-ref ctx 4))))
+           (xa-air-l-cw-run rem (cons (xa-air-l-cw-ret-kind-rk (car (cdr (cdr d))) rk) (cdr pr))
+             (xa-air-l-cw-note-call-rk nm (not (null rk)) (xa-air-l-cw-record nm (car pr) ctx)))))
         ((eq tag 'callt)
          (let* ((pr (xa-air-l-cw-take vs (fx- (nth 2 fr) 1) nil))
                 (prev (if (pairp (cdr pr)) (car (cdr pr)) 'none)))
@@ -28342,6 +28405,107 @@
 (def xa-air-l-cw-bot-kinds (names acc)
   (if (null names) acc (xa-air-l-cw-bot-kinds (cdr names) (xa-sb-put (car names) 'bot acc))))
 
+;; Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
+;; with flag `tl`, every other element (an improper tail atom included) non-tail.
+(def xa-air-l-cw-tself-seq (forms tl stk)
+  (cond
+    ((null forms) stk)
+    ((not (pairp forms)) (cons (cons forms nil) stk))
+    ((null (cdr forms)) (cons (cons (car forms) tl) stk))
+    (t (xa-air-l-cw-tself-seq (cdr forms) tl (cons (cons (car forms) nil) stk)))))
+
+;; Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
+(def xa-air-l-cw-tself-all (xs stk)
+  (cond
+    ((null xs) stk)
+    ((not (pairp xs)) (cons (cons xs nil) stk))
+    (t (xa-air-l-cw-tself-all (cdr xs) (cons (cons (car xs) nil) stk)))))
+
+;; Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
+(def xa-air-l-cw-tself-cond (cls tl stk)
+  (cond
+    ((not (pairp cls)) (xa-air-l-cw-tself-all cls stk))
+    (t
+     (let ((cl (car cls)))
+       (xa-air-l-cw-tself-cond (cdr cls) tl
+         (if (and (pairp cl) (xa-air-proper-list-p cl) (pairp (cdr cl)))
+           (cons (cons (car cl) nil) (xa-air-l-cw-tself-seq (cdr cl) tl stk))
+           (cons (cons cl nil) stk)))))))
+
+;; Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
+(def xa-air-l-cw-tself-case (cls tl stk)
+  (cond
+    ((not (pairp cls)) (xa-air-l-cw-tself-all cls stk))
+    (t
+     (let ((cl (car cls)))
+       (xa-air-l-cw-tself-case (cdr cls) tl
+         (if (and (pairp cl) (xa-air-proper-list-p cl))
+           (xa-air-l-cw-tself-seq (cdr cl) tl stk)
+           (cons (cons cl nil) stk)))))))
+
+;; Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
+;; of a tail-position call.
+(def xa-air-l-cw-tself-loop (stk self)
+  (if (null stk)
+    t
+    (let* ((it (car stk))
+           (e (car it))
+           (tl (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((eq e self) nil)
+        ((not (pairp e)) (xa-air-l-cw-tself-loop rem self))
+        ((not (xa-air-proper-list-p e)) (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-all e rem) self))
+        (t
+         (let ((hd (car e))
+               (args (cdr e))
+               (argc (xa-list-len (cdr e))))
+           (cond
+             ((eq hd self) (if tl (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-all args rem) self) nil))
+             ((eq hd 'quote) (xa-air-l-cw-tself-loop rem self))
+             ((and (eq hd 'if) (or (fx= argc 2) (fx= argc 3)))
+              (xa-air-l-cw-tself-loop (cons (cons (car args) nil) (xa-air-l-cw-tself-seq-all (cdr args) tl rem)) self))
+             ((eq hd 'cond) (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-cond args tl rem) self))
+             ((and (eq hd 'case) (fx>= argc 1))
+              (xa-air-l-cw-tself-loop (cons (cons (car args) nil) (xa-air-l-cw-tself-case (cdr args) tl rem)) self))
+             ((and (or (eq hd 'let) (eq hd 'let*)) (fx>= argc 1))
+              (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-binds (car args) (xa-air-l-cw-tself-seq (cdr args) tl rem)) self))
+             ((and (or (eq hd 'mv-let) (eq hd 'bind)) (fx>= argc 2))
+              (xa-air-l-cw-tself-loop
+                (xa-air-l-cw-tself-all (car args) (cons (cons (nth 1 args) nil) (xa-air-l-cw-tself-seq (cdr (cdr args)) tl rem)))
+                self))
+             ((or (eq hd 'progn) (eq hd 'with-arena) (eq hd 'and) (eq hd 'or))
+              (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-seq args tl rem) self))
+             ;; Any other form, its head included (a non-symbol head is an expression, a binding or a clause).
+             (t (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-all e rem) self)))))))))
+
+;; Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
+;; non-tail, so a binding is never mistaken for a form headed by its name.
+(def xa-air-l-cw-tself-binds (bs stk)
+  (cond
+    ((not (pairp bs)) (if (null bs) stk (cons (cons bs nil) stk)))
+    ((pairp (car bs)) (xa-air-l-cw-tself-binds (cdr bs) (xa-air-l-cw-tself-all (car bs) stk)))
+    (t (xa-air-l-cw-tself-binds (cdr bs) (cons (cons (car bs) nil) stk)))))
+
+;; Push every element of a list onto the tail-self worklist with flag `tl` (both `if` branches).
+(def xa-air-l-cw-tself-seq-all (xs tl stk)
+  (if (pairp xs) (xa-air-l-cw-tself-seq-all (cdr xs) tl (cons (cons (car xs) tl) stk)) stk))
+
+;; True when every occurrence of definition `nm`'s name in its body heads a call in tail position. The walk then joins
+;; the definition's own kind into the body kind and nowhere else (no argument, binding or test sees it), so when the
+;; new kind `nk` is single-valued (every joined kind then is: an `mv` operand keeps a join `mv` unless `'none` absorbs
+;; it) the semilattice laws give `F(nk) = F(old) = nk`: a re-walk caused only by that change logs the same body kind
+;; and events and changes nothing, so xa-air-l-cw-fix skips it.
+(def xa-air-l-cw-tail-self-p (nm body)
+  (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-seq body t nil) (string-to-symbol nm)))
+
+;; Copy of a name list without `nm`.
+(def xa-air-l-cw-drop-name (names nm acc)
+  (cond
+    ((null names) (reverse acc))
+    ((equal (car names) nm) (xa-air-l-cw-drop-name (cdr names) nm acc))
+    (t (xa-air-l-cw-drop-name (cdr names) nm (cons (car names) acc)))))
+
 ;; Queue each caller in a caller set that is not already queued; returns `(queue . queued-set)`.
 (def xa-air-l-cw-enqueue (names q qs)
   (cond
@@ -28371,7 +28535,13 @@
          (xa-air-l-cw-fix (cdr q) qs1 dm ctx1 (fx- fuel 1) nlogs)
          (let* ((ctx2 (xa-air-l-cw-ctx-set ctx1 4 (xa-sb-put nm nk (vec-ref ctx1 4))))
                 (cs (xa-sb-get-val nm (vec-ref ctx2 5)))
-                (eq1 (xa-air-l-cw-enqueue (if (null cs) nil (map-keys cs)) (cdr q) qs1)))
+                (ks (if (null cs) nil (map-keys cs)))
+                ;; A tail-self-only definition with a single-value kind skips re-queuing itself (xa-air-l-cw-tail-self-p).
+                (eq1 (xa-air-l-cw-enqueue
+                       (if (and (xa-sb-has-p nm cs) (not (xa-air-l-cw-mv-p nk)) (xa-air-l-cw-tail-self-p nm (nth 4 (car de))))
+                         (xa-air-l-cw-drop-name ks nm nil)
+                         ks)
+                       (cdr q) qs1)))
            (xa-air-l-cw-fix (car eq1) (cdr eq1) dm ctx2 (fx- fuel 1) nlogs)))))))
 
 ;; Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
@@ -29033,12 +29203,12 @@
                  (ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
                  (names (cdr ir))
                  (bottoms (xa-air-l-cw-bot-kinds names (map)))
-                 (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil))
+                 (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map)))
                  (fx (xa-air-l-cw-fix names bottoms (car ir) ctx0
                        (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
                  (ctx1 (car fx))
                  (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
-                            (map) nil nil))
+                            (map) nil nil (vec-ref ctx1 8)))
                  (sr (if (null (cdr fx))
                        (xa-air-l-cw-scan-defs defs sqs sctx (map))
                        (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
