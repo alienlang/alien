@@ -2706,9 +2706,10 @@ pub fn xa_air_l_quote_eval(qval: Val, st: Val) -> Val {
     }
 }
 
-/// Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
-/// `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
-/// deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+/// Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+/// direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+/// a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+/// Phase 19 builtin parity work without adding a runtime template entry.
 pub fn xa_air_l_inline_only_builtin_p(bnm: Val) -> Val {
     (bnm == "fixnump")
 }
@@ -8431,10 +8432,12 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
             let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st0);
             xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         } else if (al_truthy(&(xa_air_l_builtin_sym_p(bnm))) && al_truthy(&(xa_air_l_inline_only_builtin_p(bnm)))) {
-            xa_air_l_cont(vec![
-                sym("err"),
-                concat("Builtin ", concat(bnm, concat(" has no first-class value; call it directly, as (", concat(bnm, " x)"))))
-            ], kstk, st)
+            let lr = xa_air_l_lower_lambda(vec![sym("__xa_fp_x")], vec![vec![string_to_symbol(concat("__xa_b_", bnm)), sym("__xa_fp_x")]], None, st);
+            if al_truthy(&(xa_air_err_p(head(lr)))) {
+                xa_air_l_cont(vec![sym("err"), tail(head(lr))], kstk, tail(lr))
+            } else {
+                xa_air_l_return(vec![sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
+            }
         } else if al_truthy(&(xa_air_l_builtin_sym_p(bnm))) {
             let bi = xa_air_l_rt_builtin(bnm);
             let cap0 = (if bi.is_none() { xa_op_required_cap(bnm) } else { nth(3, bi) });

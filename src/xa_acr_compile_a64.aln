@@ -175,11 +175,13 @@
               (xa-append-fast (xa-acr-rt-forms)
                 (xa-append-fast dio-forms
                   (xa-append-fast (xa-acr-reactor-forms)
-                    (xa-append-fast (xa-acr-reactor-apple-forms-for td) (xa-acr-par-forms)))))
+                    (xa-append-fast (xa-acr-reactor-apple-forms-for td)
+                      (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
               (xa-append-fast (xa-acr-rt-expected-sigs)
                 (xa-append-fast dio-sigs
                   (xa-append-fast (xa-acr-reactor-expected-sigs)
-                    (xa-append-fast (xa-acr-reactor-apple-sigs-for td) (xa-acr-par-expected-sigs)))))
+                    (xa-append-fast (xa-acr-reactor-apple-sigs-for td)
+                      (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))
               nil
               (cdr lsr)
               asm-roots
@@ -849,8 +851,8 @@
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p ra-tgt sv-m
             (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)))))))
 
-;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
-;; fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
+;; which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
 (def xa-acr-lib-shutdown-gate-a64 (gate-p ir acc)
   (cond
     ((not gate-p) ir)
@@ -877,7 +879,8 @@
 ;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 ;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 (def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
-  (let* ((td1 (xa-acr-a64-check-obj-target td))
+  (let* ((td0 (xa-acr-a64-check-obj-target td))
+         (td1 (xa-acr-lib-td td0 (or lib-p (xa-tgt-ios-p td0))))
          (apple-p (xa-tgt-apple-p td1))
          (android-p (xa-tgt-android-p td1))
          ;; Apple and Android start every runtime thread with pthread_create through the machine-level trampoline.
@@ -899,9 +902,7 @@
       (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
              (lmod1 (nth 0 pass-res))
              (bclo-refs1 (nth 1 pass-res))
-             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
-                           (xa-acr-reactor-bclo-fn-lbls
-                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
+             (fn-lbl-map (xa-acr-all-bclo-fn-lbls fn-lbl-map0))
              (a64-asm-ir (xa-acr-a64-full-asm-ir-for td1))
              (man (xa-acr-a64-manifest-for a64-asm-ir td1))
              (manifest (xa-acr-prepare-manifest man))
@@ -921,14 +922,14 @@
                   (user-lfuncs (xa-air-mod-funcs lmod1))
                   (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
                   (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
-                  ;; Android libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
-                  (opt-user-refs (if (and android-p lib-p1) (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
+                  ;; Libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
+                  (opt-user-refs (xa-acr-lib-user-refs lib-p1 opt-user-refs0))
                   (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
                   (opt-rforms (nth 0 shaken))
                   (data-norm (nth 1 shaken))
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
-                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+                  (merged-lbls (xa-acr-lib-lbls lib-p1 (xa-acr-merge-map opt-lbls (nth 3 stock-raw))))
                   (lv-pr (xa-acr-a64-lower-and-verify-opt man opt-data opt-rforms merged-sigs td1))
                   (opt-fns (car lv-pr))
                   (opt-lmod (cdr lv-pr))
@@ -955,7 +956,7 @@
                                  (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
-                  (rt-fn-lbl-map (cdr rt-pr))
+                  (rt-fn-lbl-map (xa-acr-lib-rt-lbls lib-p1 merged-lbls (cdr rt-pr)))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
@@ -989,8 +990,7 @@
                                          nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
                   (entry-ir (cond
-                              (lib-p1 (xa-acr-lib-shutdown-gate-a64 android-p (xa-be-a64-emit-lib-lifecycle-wrappers pfx)
-                                        nil))
+                              (lib-p1 (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                               (t main-ir0)))
                   (code-all (xa-obj-flatten-irs-rev
@@ -1027,9 +1027,7 @@
                   (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 (list "madvise" "_exit")))
                   (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle)
                            (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1)))))
-             (if apple-p
-               (xa-obj-macho-emit bundle)
-               (xa-obj-elf-emit bundle)))))))))
+             (cons (if apple-p (xa-obj-macho-emit bundle) (xa-obj-elf-emit bundle)) ffi))))))))
 
 ;; CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
 ;; --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
@@ -1048,11 +1046,11 @@
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
          (_chk3 (xa-acr-a64-check-obj-target tgt))
-         (forms (xa-obj-read-forms-loop (list file-path) nil))
-         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3))
-         (bytes (xa-acr-compile-a64-obj-td forms _chk3 o2 t lib-p lib-pfx nursery-bytes)))
-    (xa-obj-write-file out-obj bytes)
-    out-obj))
+         (forms (xa-obj-read-forms-loop (list file-path) nil)))
+    (->> _chk3
+      (xa-obj-main-nursery-bytes-td (get opts "gc-size"))
+      (xa-acr-compile-a64-obj-td forms _chk3 o2 t lib-p lib-pfx)
+      (xa-acr-obj-write-outputs opts out-obj))))
 
 ;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
 (def- xa-acr-a64-ir-has-svc-p (ir)
