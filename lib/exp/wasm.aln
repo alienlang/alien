@@ -74,11 +74,14 @@
   (struct WCustom (name str) (start i64) (end i64))
 
   ;; Compiled code: instruction words, per-function entry/param/local/need/result slots and canonical type ids,
-  ;; exception regions and handlers, global slot offsets, tag payload slots and the hidden catch record size.
+  ;; exception regions and handlers, global slot offsets, tag payload slots and the hidden catch record size, plus the
+  ;; dispatch indexes: each function's region boundary table (bcount (pc region) pairs from pair bfirst of bnd) and the
+  ;; first handler of each region for each tag (hmap, keyed region * 2^32 + tag).
   (struct WComp (code i64-vec) (fentry i64-vec) (fnps i64-vec) (fnls i64-vec) (fneed i64-vec) (fnrs i64-vec)
     (fcanon i64-vec) (rfirst i64-vec) (rcount i64-vec) (rstart i64-vec) (rend i64-vec) (rkind i64-vec)
     (rnext i64-vec) (rheight i64-vec) (hfirst i64-vec) (hcount i64-vec) (htag i64-vec) (hpc i64-vec)
-    (gslot i64-vec) (ngslots i64) (tagslots i64-vec) (hid i64))
+    (gslot i64-vec) (ngslots i64) (tagslots i64-vec) (hid i64) (bfirst i64-vec) (bcount i64-vec) (bnd i64-vec)
+    (hmap (map i64 i64)))
 
   ;; Decoded module: binary, config, sections and (after wasm-validate) compiled code.
   (struct WasmModule (bytes str) (cfg WasmConfig) (types (vec FType)) (canon i64-vec) (imports (vec WImport))
@@ -1986,6 +1989,44 @@
       (reverse acc)
       (func-canon m (fx+ i 1) (cons (at (wasmmodule-canon m) (at (wasmmodule-ftypes m) i)) acc))))
 
+  ;; Boundary table of one function's exception regions r..hi-1 (opening order, so an enclosing region comes first):
+  ;; prepends (pc region) pairs to acc, newest first, where region is the innermost one covering pc up to the next
+  ;; boundary (-1 for none). Regions nest or are disjoint, so a stack of the open ones yields every boundary in pc order
+  ;; in linear time (an empty region covers nothing and adds none).
+  (def- region-bounds ((rstart i64-vec) (rend i64-vec) (r i64) (hi i64) (stack (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((and (pairp stack) (or (fx>= r hi) (fx<= (at rend (car stack)) (at rstart r))))
+       (region-bounds rstart rend r hi (cdr stack) (cons (if (pairp (cdr stack)) (car (cdr stack)) -1) (cons (at rend (car stack)) acc))))
+      ((fx>= r hi) acc)
+      ((fx>= (at rstart r) (at rend r)) (region-bounds rstart rend (fx+ r 1) hi stack acc))
+      (t (region-bounds rstart rend (fx+ r 1) hi (cons r stack) (cons r (cons (at rstart r) acc))))))
+
+  ;; Boundary tables of functions f..n-1: their first pair indexes and pair counts, with every pair (reversed) in acc.
+  (def- all-bounds ((rstart i64-vec) (rend i64-vec) (rfirst i64-vec) (rcount i64-vec) (f i64) (n i64) (nb i64)
+                    (firsts (list i64)) (counts (list i64)) (acc (list i64))) -> (values (list i64) (list i64) (list i64))
+    (if (fx>= f n)
+      (values (reverse firsts) (reverse counts) acc)
+      (let* ((lo (at rfirst f))
+             (bs (region-bounds rstart rend lo (fx+ lo (at rcount f)) nil nil))
+             (k (fxshr (length bs) 1)))
+        (all-bounds rstart rend rfirst rcount (fx+ f 1) n (fx+ nb k) (cons nb firsts) (cons k counts) (append bs acc)))))
+
+  ;; Adds the catch clauses i..end-1 of region r to the handler index (catch_all is left out; the first clause naming
+  ;; a tag wins, as in textual dispatch order).
+  (def- index-handlers ((htag i64-vec) (r i64) (i i64) (end i64) (hm (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i end)
+      hm
+      (let* ((tg (at htag i))
+             (k (fx+ (fxshl r 32) tg)))
+        (index-handlers htag r (fx+ i 1) end (if (or (fx< tg 0) (has hm k)) hm (put hm k i))))))
+
+  ;; Handler index of regions r..nreg-1.
+  (def- handler-index ((htag i64-vec) (hfirst i64-vec) (hcount i64-vec) (r i64) (nreg i64) (hm (map i64 i64))) -> (map i64 i64)
+    (if (fx>= r nreg)
+      hm
+      (handler-index htag hfirst hcount (fx+ r 1) nreg
+        (index-handlers htag r (at hfirst r) (fx+ (at hfirst r) (at hcount r)) hm))))
+
   ;; Validates and compiles all function bodies into one code vector with region and handler tables.
   (def- compile-module ((m WasmModule)) -> (r/Result WComp str)
     (let* ((gs (wasmmodule-globals m))
@@ -2008,15 +2049,21 @@
                  (hs (reverse (acc-hnds ac)))
                  (hcount (handler-counts (i64-vec-make (fx+ nreg 1) 0) hs))
                  (hfirst (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0))
-                 (nh (fx+ 1 (fx/ (length hs) 3))))
-            (r/Ok (make-wcomp code (func-vec m infos 0) (func-vec m infos 1) (func-vec m infos 2) (func-vec m infos 3)
-                    (func-vec m infos 4) (i64-vec-from-list (func-canon m 0 nil)) (func-vec m infos 5) (func-vec m infos 6)
-                    (region-field (i64-vec-make (fx+ nreg 1) 0) regs 1) (region-field (i64-vec-make (fx+ nreg 1) 0) regs 2)
-                    (region-field (i64-vec-make (fx+ nreg 1) 0) regs 3) (region-field (i64-vec-make (fx+ nreg 1) -1) regs 4)
-                    (region-field (i64-vec-make (fx+ nreg 1) 0) regs 5) hfirst hcount
-                    (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 1)
-                    (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 2)
-                    (mv-gslot mv) (tl-slots gvts 0) (mv-tagslots mv) hid)))))))
+                 (nh (fx+ 1 (fx/ (length hs) 3)))
+                 (rfirst (func-vec m infos 5))
+                 (rcount (func-vec m infos 6))
+                 (rstart (region-field (i64-vec-make (fx+ nreg 1) 0) regs 1))
+                 (rend (region-field (i64-vec-make (fx+ nreg 1) 0) regs 2))
+                 (htag (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 1)))
+            (bind ((bfirst (list i64)) (bcount (list i64)) (bnd (list i64)))
+                  (all-bounds rstart rend rfirst rcount 0 (nfuncs m) 0 nil nil nil)
+              (r/Ok (make-wcomp code (func-vec m infos 0) (func-vec m infos 1) (func-vec m infos 2) (func-vec m infos 3)
+                      (func-vec m infos 4) (i64-vec-from-list (func-canon m 0 nil)) rfirst rcount rstart rend
+                      (region-field (i64-vec-make (fx+ nreg 1) 0) regs 3) (region-field (i64-vec-make (fx+ nreg 1) -1) regs 4)
+                      (region-field (i64-vec-make (fx+ nreg 1) 0) regs 5) hfirst hcount htag
+                      (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 2)
+                      (mv-gslot mv) (tl-slots gvts 0) (mv-tagslots mv) hid (i64-vec-from-list bfirst) (i64-vec-from-list bcount)
+                      (i64-vec-from-list (reverse bnd)) (handler-index htag hfirst hcount 0 nreg (map))))))))))
 
   ;; Validates a decoded module and compiles its functions (a module already validated is returned as is).
   (def wasm-validate ((m WasmModule)) -> (r/Result WasmModule str)
@@ -2623,13 +2670,18 @@
           (2 (run px code (at code (fx+ pc 1)) st sp fp mem msz f1 depth))
           (3 (let ((dst (fx+ fp (at code (fx+ pc 3))))
                    (keep (at code (fx+ pc 2))))
-               (run px code (at code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) fp mem msz f1 depth)))
+               (if (fx< f1 (fxshr keep 6))
+                 (trap st mem msz f1 "wasm: out of fuel")
+                 (run px code (at code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) fp mem msz
+                   (fx- f1 (fxshr keep 6)) depth))))
           (4 (if (fx= (at st (fx- sp 1)) 0)
                (run px code (fx+ pc 4) st (fx- sp 1) fp mem msz f1 depth)
                (let ((dst (fx+ fp (at code (fx+ pc 3))))
                      (keep (at code (fx+ pc 2))))
-                 (run px code (at code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) fp mem msz
-                   f1 depth))))
+                 (if (fx< f1 (fxshr keep 6))
+                   (trap st mem msz f1 "wasm: out of fuel")
+                   (run px code (at code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) fp mem msz
+                     (fx- f1 (fxshr keep 6)) depth)))))
           (5 (if (fx= (at st (fx- sp 1)) 0)
                (run px code (fx+ pc 2) st (fx- sp 1) fp mem msz f1 depth)
                (run px code (at code (fx+ pc 1)) st (fx- sp 1) fp mem msz f1 depth)))
@@ -2965,38 +3017,49 @@
              depth)))
         (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op)))))))
 
-  ;; Returns from the frame at fp: the nres result slots move to fp and execution resumes at the saved pc (a
-  ;; negative pc ends the invocation).
+  ;; Returns from the frame at fp: the nres result slots move to fp, for one more unit of fuel per 64 slots, and
+  ;; execution resumes at the saved pc (a negative pc ends the invocation).
   (def- do-return ((px Px) (code i64-vec) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
                    (nres i64) (nls i64)) -> RunOut
     (let ((ret (at st (fx+ fp nls)))
-          (cfp (at st (fx+ fp (fx+ nls 1)))))
-      (if (fx< ret 0)
-        (halt (move-slots st (fx- sp nres) fp nres) mem msz fuel 0 "" fp nres)
-        (run px code ret (move-slots st (fx- sp nres) fp nres) (fx+ fp nres) cfp mem msz fuel (fx- depth 1)))))
+          (cfp (at st (fx+ fp (fx+ nls 1))))
+          (cost (fxshr nres 6)))
+      (cond
+        ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+        ((fx< ret 0) (halt (move-slots st (fx- sp nres) fp nres) mem msz (fx- fuel cost) 0 "" fp nres))
+        (t (run px code ret (move-slots st (fx- sp nres) fp nres) (fx+ fp nres) cfp mem msz (fx- fuel cost) (fx- depth 1))))))
 
-  ;; Calls function f whose arguments end at sp, returning to ret (a host import runs immediately).
+  ;; Calls function f whose arguments end at sp, returning to ret (a host import runs immediately). Zeroing a defined
+  ;; callee's declared locals, or passing a host import its argument and result slots, costs one more unit of fuel per
+  ;; 64 slots, so a call cannot zero a huge frame or marshal a huge signature for one unit.
   (def- do-call ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (f i64) (tail bool)) -> RunOut
     (let ((c (px-c px)))
       (if (fx< (at (wcomp-fentry c) f) 0)
-        (host-args px code ret st sp fp mem msz fuel depth f tail (ftype-params (func-type (px-m px) f)) (fx- sp (at (wcomp-fnps c) f))
-          nil)
+        (let ((hcost (host-cost c f)))
+          (if (fx< fuel hcost)
+            (trap st mem msz fuel "wasm: out of fuel")
+            (host-args px code ret st sp fp mem msz (fx- fuel hcost) depth f tail (ftype-params (func-type (px-m px) f))
+              (fx- sp (at (wcomp-fnps c) f)) nil)))
         (let* ((nps (at (wcomp-fnps c) f))
                (nls (at (wcomp-fnls c) f))
                (nfp (fx- sp nps))
-               (top (fx+ nfp (at (wcomp-fneed c) f))))
+               (top (fx+ nfp (at (wcomp-fneed c) f)))
+               (zcost (fxshr (fx- nls nps) 6)))
           (cond
             ((fx>= depth (px-maxdepth px)) (trap st mem msz fuel "wasm: call stack exhausted"))
+            ((fx< fuel zcost) (trap st mem msz fuel "wasm: out of fuel"))
             ((fx> top (len st))
              (if (fx> top (px-maxslots px))
                (trap st mem msz fuel "wasm: call stack exhausted")
                (do-call px code ret (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f tail)))
-            (t (run px code (at (wcomp-fentry c) f) (frame-init st nfp nps nls ret fp) (fx+ nfp (fx+ nls 2)) nfp mem msz fuel
-                 (fx+ depth 1))))))))
+            (t (run px code (at (wcomp-fentry c) f) (frame-init st nfp nps nls ret fp) (fx+ nfp (fx+ nls 2)) nfp mem msz
+                 (fx- fuel zcost) (fx+ depth 1))))))))
 
   ;; Tail call of f from the frame at fp (cur-nls local slots): the arguments replace the frame, which keeps its
-  ;; return pc and caller; a host callee's results (not counted by validation) get stack room first.
+  ;; return pc and caller; a host callee's results (not counted by validation) get stack room first. Moving the
+  ;; arguments and zeroing a defined callee's locals costs one more unit of fuel per 64 slots of its frame, and a host
+  ;; callee costs what a call to it does.
   (def- do-tail ((px Px) (code i64-vec) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
                  (f i64) (cur-nls i64)) -> RunOut
     (let* ((c (px-c px))
@@ -3004,26 +3067,35 @@
            (cfp (at st (fx+ fp (fx+ cur-nls 1)))))
       (if (fx< (at (wcomp-fentry c) f) 0)
         (let* ((base (fx- sp (at (wcomp-fnps c) f)))
-               (top (fx+ base (at (wcomp-fnrs c) f))))
+               (top (fx+ base (at (wcomp-fnrs c) f)))
+               (hcost (host-cost c f)))
           (cond
             ((fx> top (px-maxslots px)) (trap st mem msz fuel "wasm: call stack exhausted"))
+            ((fx< fuel hcost) (trap st mem msz fuel "wasm: out of fuel"))
             ((fx> top (len st)) (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls))
-            (t (host-args px code (fxor (fxshl cur-nls 1) 1) st sp fp mem msz fuel depth f t (ftype-params (func-type (px-m px) f))
-                 base nil))))
+            (t (host-args px code (fxor (fxshl cur-nls 1) 1) st sp fp mem msz (fx- fuel hcost) depth f t
+                 (ftype-params (func-type (px-m px) f)) base nil))))
         (let* ((nps (at (wcomp-fnps c) f))
                (nls (at (wcomp-fnls c) f))
-               (top (fx+ fp (at (wcomp-fneed c) f))))
+               (top (fx+ fp (at (wcomp-fneed c) f)))
+               (zcost (fxshr nls 6)))
           (cond
+            ((fx< fuel zcost) (trap st mem msz fuel "wasm: out of fuel"))
             ((fx> top (len st))
              (if (fx> top (px-maxslots px))
                (trap st mem msz fuel "wasm: call stack exhausted")
                (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls)))
             (t (run px code (at (wcomp-fentry c) f) (frame-init (move-slots st (fx- sp nps) fp nps) fp nps nls ret cfp)
-                 (fx+ fp (fx+ nls 2)) fp mem msz fuel depth)))))))
+                 (fx+ fp (fx+ nls 2)) fp mem msz (fx- fuel zcost) depth)))))))
 
   ;; Wasm value of up to four slot words (words past the type's slot count are ignored).
   (def- slot-val ((t i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> WasmVal
     (case t (127 (WI32 (s32 w0))) (126 (WI64 w0 w1)) (125 (WF32 w0)) (124 (WF64 w0 w1)) (else (WV128 w0 w1 w2 w3))))
+
+  ;; Extra fuel of a call to host import f: one unit per 64 of the argument and result slots it reads into values and
+  ;; writes back.
+  (def- host-cost ((c WComp) (f i64)) -> i64
+    (fxshr (fx+ (at (wcomp-fnps c) f) (at (wcomp-fnrs c) f)) 6))
 
   ;; Reads host-call arguments of types ts from slot pos, then invokes import f (tail: ret encodes 2*nls+1); results
   ;; that would pass the end of the value stack trap.
@@ -3091,30 +3163,42 @@
       (let ((mid (fxshr (fx+ lo hi) 1)))
         (if (fx> (at (wcomp-fentry c) mid) p) (func-of-pc c p lo mid) (func-of-pc c p mid hi)))))
 
-  ;; Innermost exception region of function f containing p (scanning regions from the last), or -1.
-  (def- region-at ((c WComp) (p i64) (r i64) (first i64)) -> i64
-    (cond
-      ((fx< r first) -1)
-      ((and (fx<= (at (wcomp-rstart c) r) p) (fx< p (at (wcomp-rend c) r))) r)
-      (t (region-at c p (fx- r 1) first))))
+  ;; Innermost exception region of function f containing p, or -1: a binary search of the function's boundary table for
+  ;; the last boundary at or before p (O(log n) however many regions the function holds).
+  (def- region-at ((c WComp) (f i64) (p i64)) -> i64
+    (let ((lo (at (wcomp-bfirst c) f)))
+      (bound-search (wcomp-bnd c) p lo (fx+ lo (at (wcomp-bcount c) f)) -1)))
 
-  ;; First handler of region r catching tag (catch_all matches any tag), or -1.
-  (def- find-handler ((c WComp) (h i64) (n i64) (tag i64)) -> i64
-    (cond
-      ((fx<= n 0) -1)
-      ((or (fx= (at (wcomp-htag c) h) tag) (fx< (at (wcomp-htag c) h) 0)) h)
-      (t (find-handler c (fx+ h 1) (fx- n 1) tag))))
+  ;; Region of the last boundary pair in [lo, hi) whose pc is at most p (best: the answer found so far).
+  (def- bound-search ((bnd i64-vec) (p i64) (lo i64) (hi i64) (best i64)) -> i64
+    (if (fx>= lo hi)
+      best
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx<= (at bnd (fxshl mid 1)) p)
+          (bound-search bnd p (fx+ mid 1) hi (at bnd (fx+ (fxshl mid 1) 1)))
+          (bound-search bnd p lo mid best)))))
+
+  ;; Handler of region r for tag: its first catch clause naming tag, else its catch_all (always the last clause), else
+  ;; -1. An index lookup, so a try with many catch clauses costs a throw no scan.
+  (def- find-handler ((c WComp) (r i64) (tag i64)) -> i64
+    (let ((h (get-or (wcomp-hmap c) (fx+ (fxshl r 32) tag) -1))
+          (last (fx- (fx+ (at (wcomp-hfirst c) r) (at (wcomp-hcount c) r)) 1)))
+      (cond
+        ((fx>= h 0) h)
+        ((and (fx> (at (wcomp-hcount c) r) 0) (fx< (at (wcomp-htag c) last) 0)) last)
+        (t -1))))
 
   ;; Searches for a handler of an exception thrown at p in the frame at fp (payload of np slots at src).
   (def- exn-throw ((px Px) (code i64-vec) (st !i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
                    (tag i64) (src i64) (np i64) (p i64)) -> RunOut
     (let* ((c (px-c px))
-           (f (func-of-pc c p (wasmmodule-nfimp (px-m px)) (len (wcomp-fentry c))))
-           (first (at (wcomp-rfirst c) f)))
-      (exn-region px code st fp mem msz fuel depth tag src np f (region-at c p (fx- (fx+ first (at (wcomp-rcount c) f)) 1) first))))
+           (f (func-of-pc c p (wasmmodule-nfimp (px-m px)) (len (wcomp-fentry c)))))
+      (exn-region px code st fp mem msz fuel depth tag src np f (region-at c f p))))
 
-  ;; Tries region r of function f, then its successor; with no region left the exception unwinds to the caller. A
-  ;; handler record that would pass the end of the value stack traps instead of writing out of bounds.
+  ;; Tries region r of function f, then its successor; with no region left the exception unwinds to the caller. Each
+  ;; region passed without a handler and each frame unwound costs one unit of fuel, and a handler pays one unit per 64
+  ;; payload slots it copies, so a throw through deep try nests or a rethrow loop stays bounded. A handler record that
+  ;; would pass the end of the value stack traps instead of writing out of bounds.
   (def- exn-region ((px Px) (code i64-vec) (st !i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64) (tag i64)
                     (src i64) (np i64) (f i64) (r i64)) -> RunOut
     (let ((c (px-c px)))
@@ -3122,21 +3206,27 @@
         (let* ((nls (at (wcomp-fnls c) f))
                (ret (at st (fx+ fp nls)))
                (cfp (at st (fx+ fp (fx+ nls 1)))))
-          (if (fx< ret 0)
-            (trap st mem msz fuel "wasm: uncaught exception")
-            (exn-throw px code st cfp mem msz fuel (fx- depth 1) tag src np (fx- ret 1))))
-        (let ((h (if (fx= (at (wcomp-rkind c) r) 1) -1 (find-handler c (at (wcomp-hfirst c) r) (at (wcomp-hcount c) r) tag))))
-          (if (fx< h 0)
-            (exn-region px code st fp mem msz fuel depth tag src np f (at (wcomp-rnext c) r))
-            (let ((dst (fx+ fp (at (wcomp-rheight c) r)))
-                  (hid (wcomp-hid c)))
-              (if (fx> (fx+ (fx+ dst hid) np) (len st))
-                (trap st mem msz fuel "wasm: call stack exhausted")
-                (let* (((st1 !i64-vec) (move-slots st src (fx+ dst 1) np))
-                       (catch-tag (fx>= (at (wcomp-htag c) h) 0))
-                       ((st2 !i64-vec) (if catch-tag (move-slots st1 (fx+ dst 1) (fx+ dst hid) np) st1)))
-                  (run px code (at (wcomp-hpc c) h) (put st2 dst tag) (fx+ (fx+ dst hid) (if catch-tag np 0)) fp mem msz fuel
-                    depth)))))))))
+          (cond
+            ((fx< ret 0) (trap st mem msz fuel "wasm: uncaught exception"))
+            ((fx<= fuel 0) (trap st mem msz fuel "wasm: out of fuel"))
+            (t (exn-throw px code st cfp mem msz (fx- fuel 1) (fx- depth 1) tag src np (fx- ret 1)))))
+        (let ((h (if (fx= (at (wcomp-rkind c) r) 1) -1 (find-handler c r tag))))
+          (cond
+            ((and (fx< h 0) (fx<= fuel 0)) (trap st mem msz fuel "wasm: out of fuel"))
+            ((fx< h 0) (exn-region px code st fp mem msz (fx- fuel 1) depth tag src np f (at (wcomp-rnext c) r)))
+            (t
+             (let* ((dst (fx+ fp (at (wcomp-rheight c) r)))
+                    (hid (wcomp-hid c))
+                    (catch-tag (fx>= (at (wcomp-htag c) h) 0))
+                    (mcost (fxshr (if catch-tag (fx* 2 np) np) 6)))
+               (cond
+                 ((fx> (fx+ (fx+ dst hid) (if catch-tag np 0)) (len st)) (trap st mem msz fuel "wasm: call stack exhausted"))
+                 ((fx< fuel mcost) (trap st mem msz fuel "wasm: out of fuel"))
+                 (t
+                  (let* (((st1 !i64-vec) (move-slots st src (fx+ dst 1) np))
+                         ((st2 !i64-vec) (if catch-tag (move-slots st1 (fx+ dst 1) (fx+ dst hid) np) st1)))
+                    (run px code (at (wcomp-hpc c) h) (put st2 dst tag) (fx+ (fx+ dst hid) (if catch-tag np 0)) fp mem msz
+                      (fx- fuel mcost) depth)))))))))))
 
   ;; Byte at address a.
   (def- mem-byte ((l i64) (a i64)) -> i64
@@ -3200,9 +3290,11 @@
                 (tgt (at code e))
                 (keep (at code (fx+ e 1)))
                 (dst (fx+ fp (at code (fx+ e 2)))))
-           (if (fx< tgt 0)
-             (do-return px code st (fx- sp 1) fp mem msz fuel depth (at code (fx+ pc 2)) (at code (fx+ pc 3)))
-             (run px code tgt (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) fp mem msz fuel depth))))
+           (cond
+             ((fx< tgt 0) (do-return px code st (fx- sp 1) fp mem msz fuel depth (at code (fx+ pc 2)) (at code (fx+ pc 3))))
+             ((fx< fuel (fxshr keep 6)) (trap st mem msz fuel "wasm: out of fuel"))
+             (t (run px code tgt (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) fp mem msz (fx- fuel (fxshr keep 6))
+                  depth)))))
       (8
         (let* ((tag (at code (fx+ pc 1)))
                (np (at (wcomp-tagslots (px-c px)) tag)))
@@ -3236,7 +3328,10 @@
                      depth))))))
       (17 (let ((dst (fx+ fp (at code (fx+ pc 2))))
                 (keep (at code (fx+ pc 1))))
-            (run px code (fx+ pc 3) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) fp mem msz fuel depth)))
+            (if (fx< fuel (fxshr keep 6))
+              (trap st mem msz fuel "wasm: out of fuel")
+              (run px code (fx+ pc 3) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) fp mem msz (fx- fuel (fxshr keep 6))
+                depth))))
       (18 (if (fx= (at st (fx- sp 1)) 0)
             (run px code (fx+ pc 3) st (fx- sp 1) fp mem msz fuel depth)
             (do-return px code st (fx- sp 1) fp mem msz fuel depth (at code (fx+ pc 1)) (at code (fx+ pc 2)))))
@@ -3527,7 +3622,8 @@
   (def- slot-list ((st i64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n) (reverse acc) (slot-list st (fx+ i 1) n (cons (at st i) acc))))
 
-  ;; Runs function f of inst with args under a fuel budget.
+  ;; Runs function f of inst with args under a fuel budget; its frame (parameters included) must fit max-slots above
+  ;; the global slots.
   (def- invoke-func ((inst WasmInstance) (f i64) (args (list WasmVal)) (fuel i64)) -> (r/Result WasmOutcome str)
     (let* ((px (wasminstance-px inst))
            (m (px-m px))
@@ -3542,8 +3638,7 @@
         (t
          (let* ((gs (wasminstance-globals inst))
                 (base (len gs))
-                (nps (at (wcomp-fnps c) f))
-                (need (fx+ (fx+ base nps) (at (wcomp-fneed c) f))))
+                (need (fx+ base (at (wcomp-fneed c) f))))
            (if (fx> need (px-maxslots px))
              (r/Err "wasm: call stack exhausted")
              (invoke-defined inst f ft args fuel need)))))))
