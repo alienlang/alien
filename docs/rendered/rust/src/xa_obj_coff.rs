@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -64,49 +64,12 @@ pub fn xa_obj_coff_push_payload_patched(payload: Val, patch_m: Val, acc: Val) ->
     }
 }
 
-/// Push a little-endian 16-bit field onto COFF's reversed byte list.
-pub fn xa_obj_coff_push_u16(v: Val, acc: Val) -> Val {
-    cons(((v >> 8) & 255), cons((v & 255), acc))
-}
-
-/// Push a little-endian 32-bit field onto COFF's reversed byte list.
-pub fn xa_obj_coff_push_u32(v: Val, acc: Val) -> Val {
-    xa_obj_coff_push_u16((v >> 16), xa_obj_coff_push_u16(v, acc))
-}
-
-/// Push file padding onto COFF's reversed byte list.
-pub fn xa_obj_coff_push_zeros(n: Val, acc: Val) -> Val {
-    if (n <= 0) {
-        acc
-    } else {
-        xa_obj_coff_push_zeros(al_wrap((n - 1)), cons(0, acc))
-    }
-}
-
-/// Push raw name bytes onto COFF's reversed byte list.
-pub fn xa_obj_coff_push_str_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        acc
-    } else {
-        xa_obj_coff_push_str_loop(s, al_wrap((i + 1)), n, cons(al_at(s, i), acc))
-    }
-}
-
-/// Push a section or table byte list onto COFF's reversed byte list.
-pub fn xa_obj_coff_push_bytes_list(xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        acc
-    } else {
-        xa_obj_coff_push_bytes_list(tail(xs), cons((head(xs) & 255), acc))
-    }
-}
-
 /// Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator.
 pub fn xa_obj_coff_push_name8(s: Val, acc: Val) -> Val {
     let n = s.len();
     let k = (if (n > 8) { 8 } else { n });
-    let a1 = xa_obj_coff_push_str_loop(s, 0, k, acc);
-    xa_obj_coff_push_zeros(al_wrap((8 - k)), a1)
+    let a1 = xa_obj_elf_push_str_loop(s, 0, k, acc);
+    xa_obj_elf_push_zeros(al_wrap((8 - k)), a1)
 }
 
 /// Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off).
@@ -115,7 +78,7 @@ pub fn xa_obj_coff_intern_str(name: Val, str_rev: Val, str_off: Val) -> Val {
         vec![true, 0, str_rev, str_off]
     } else {
         let n = name.len();
-        let s1 = cons(0, xa_obj_coff_push_str_loop(name, 0, n, str_rev));
+        let s1 = cons(0, xa_obj_elf_push_str_loop(name, 0, n, str_rev));
         vec![None, str_off, s1, al_wrap((str_off + al_wrap((n + 1))))]
     }
 }
@@ -130,11 +93,11 @@ pub fn xa_obj_coff_push_sym(name: Val, val: Val, sec_num: Val, sym_type: Val, sc
     let a1 = if al_truthy(inline_p) {
         xa_obj_coff_push_name8(name, acc)
     } else {
-        xa_obj_coff_push_u32(soff, xa_obj_coff_push_u32(0, acc))
+        xa_obj_elf_push_u32(soff, xa_obj_elf_push_u32(0, acc))
     };
-    let a2 = xa_obj_coff_push_u32(val, a1);
-    let a3 = xa_obj_coff_push_u16((sec_num & 65535), a2);
-    let a4 = xa_obj_coff_push_u16(sym_type, a3);
+    let a2 = xa_obj_elf_push_u32(val, a1);
+    let a3 = xa_obj_elf_push_u16((sec_num & 65535), a2);
+    let a4 = xa_obj_elf_push_u16(sym_type, a3);
     let a5 = cons((naux & 255), cons((sclass & 255), a4));
     vec![a5, nstr_rev, nstr_off]
 }
@@ -143,29 +106,29 @@ pub fn xa_obj_coff_push_sym(name: Val, val: Val, sec_num: Val, sym_type: Val, sc
 pub fn xa_obj_coff_push_aux_sec(sec_len: Val, nrelocs: Val, sec_num: Val, acc: Val) -> Val {
     let nr16 = (if (nrelocs >= 65535) { 65535 } else { nrelocs });
     let __th_1 = acc;
-    let __th_2 = xa_obj_coff_push_u32(sec_len, __th_1);
-    let __th_3 = xa_obj_coff_push_u16(nr16, __th_2);
-    let __th_4 = xa_obj_coff_push_u16(0, __th_3);
-    let __th_5 = xa_obj_coff_push_u32(0, __th_4);
-    let __th_6 = xa_obj_coff_push_u16(sec_num, __th_5);
-    xa_obj_coff_push_zeros(4, __th_6)
+    let __th_2 = xa_obj_elf_push_u32(sec_len, __th_1);
+    let __th_3 = xa_obj_elf_push_u16(nr16, __th_2);
+    let __th_4 = xa_obj_elf_push_u16(0, __th_3);
+    let __th_5 = xa_obj_elf_push_u32(0, __th_4);
+    let __th_6 = xa_obj_elf_push_u16(sec_num, __th_5);
+    xa_obj_elf_push_zeros(4, __th_6)
 }
 
 /// Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
 pub fn xa_obj_coff_push_reloc(vaddr: Val, sym_idx: Val, rtype: Val, acc: Val) -> Val {
-    xa_obj_coff_push_u16(rtype, xa_obj_coff_push_u32(sym_idx, xa_obj_coff_push_u32(vaddr, acc)))
+    xa_obj_elf_push_u16(rtype, xa_obj_elf_push_u32(sym_idx, xa_obj_elf_push_u32(vaddr, acc)))
 }
 
 /// Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0).
 pub fn xa_obj_coff_push_fhdr(nsec: Val, sym_off: Val, nsyms: Val, acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = xa_obj_coff_push_u16(34404, __th_1);
-    let __th_3 = xa_obj_coff_push_u16(nsec, __th_2);
-    let __th_4 = xa_obj_coff_push_u32(0, __th_3);
-    let __th_5 = xa_obj_coff_push_u32(sym_off, __th_4);
-    let __th_6 = xa_obj_coff_push_u32(nsyms, __th_5);
-    let __th_7 = xa_obj_coff_push_u16(0, __th_6);
-    xa_obj_coff_push_u16(0, __th_7)
+    let __th_2 = xa_obj_elf_push_u16(34404, __th_1);
+    let __th_3 = xa_obj_elf_push_u16(nsec, __th_2);
+    let __th_4 = xa_obj_elf_push_u32(0, __th_3);
+    let __th_5 = xa_obj_elf_push_u32(sym_off, __th_4);
+    let __th_6 = xa_obj_elf_push_u32(nsyms, __th_5);
+    let __th_7 = xa_obj_elf_push_u16(0, __th_6);
+    xa_obj_elf_push_u16(0, __th_7)
 }
 
 /// Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
@@ -175,15 +138,15 @@ pub fn xa_obj_coff_push_shdr(name: Val, raw_sz: Val, raw_ptr: Val, rel_ptr: Val,
     let ch = (if al_truthy(ovfl_p) { (chars + 16777216) } else { chars });
     let __th_1 = acc;
     let __th_2 = xa_obj_coff_push_name8(name, __th_1);
-    let __th_3 = xa_obj_coff_push_u32(0, __th_2);
-    let __th_4 = xa_obj_coff_push_u32(0, __th_3);
-    let __th_5 = xa_obj_coff_push_u32(raw_sz, __th_4);
-    let __th_6 = xa_obj_coff_push_u32(raw_ptr, __th_5);
-    let __th_7 = xa_obj_coff_push_u32(rel_ptr, __th_6);
-    let __th_8 = xa_obj_coff_push_u32(0, __th_7);
-    let __th_9 = xa_obj_coff_push_u16(nr16, __th_8);
-    let __th_10 = xa_obj_coff_push_u16(0, __th_9);
-    xa_obj_coff_push_u32(ch, __th_10)
+    let __th_3 = xa_obj_elf_push_u32(0, __th_2);
+    let __th_4 = xa_obj_elf_push_u32(0, __th_3);
+    let __th_5 = xa_obj_elf_push_u32(raw_sz, __th_4);
+    let __th_6 = xa_obj_elf_push_u32(raw_ptr, __th_5);
+    let __th_7 = xa_obj_elf_push_u32(rel_ptr, __th_6);
+    let __th_8 = xa_obj_elf_push_u32(0, __th_7);
+    let __th_9 = xa_obj_elf_push_u16(nr16, __th_8);
+    let __th_10 = xa_obj_elf_push_u16(0, __th_9);
+    xa_obj_elf_push_u32(ch, __th_10)
 }
 
 /// Return true if ops-asc has any push-nonvol or alloc after a set-fpreg (making FrameRegister unsafe).
@@ -285,7 +248,7 @@ pub fn xa_obj_coff_push_u16_list(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
-        xa_obj_coff_push_u16_list(tail(xs), xa_obj_coff_push_u16(head(xs), acc))
+        xa_obj_coff_push_u16_list(tail(xs), xa_obj_elf_push_u16(head(xs), acc))
     }
 }
 
@@ -316,12 +279,12 @@ pub fn xa_obj_coff_build_unwind_loop(entries: Val, xrev: Val, xoff: Val, prev: V
             let __th_5 = cons(((freg & 15) | al_wrap(((foff & 15) << 4))), __th_4);
             xa_obj_coff_push_u16_list(slots, __th_5)
         };
-        let x2 = (if al_truthy(odd_p) { xa_obj_coff_push_u16(0, x1) } else { x1 });
+        let x2 = (if al_truthy(odd_p) { xa_obj_elf_push_u16(0, x1) } else { x1 });
         let p1 = {
             let __th_1 = prev;
-            let __th_2 = xa_obj_coff_push_u32(fn_start, __th_1);
-            let __th_3 = xa_obj_coff_push_u32(fn_end, __th_2);
-            xa_obj_coff_push_u32(xoff, __th_3)
+            let __th_2 = xa_obj_elf_push_u32(fn_start, __th_1);
+            let __th_3 = xa_obj_elf_push_u32(fn_end, __th_2);
+            xa_obj_elf_push_u32(xoff, __th_3)
         };
         let __th_1 = prel_rev;
         let __th_2 = cons(vec![poff, 0, 3], __th_1);
@@ -613,17 +576,17 @@ pub fn xa_obj_coff_emit(bundle: Val) -> Val {
         let __th_8 = xa_obj_coff_push_shdr(".pdata", pdata_sz, pdata_ptr, prel_ptr, np_rels, 1076887616, __th_7);
         let __th_9 = xa_obj_coff_push_payload_patched(text_payload, tpatch_m, __th_8);
         let __th_10 = xa_obj_coff_push_reloc_tbl(trelocs, nt_rels, __th_9);
-        let __th_11 = xa_obj_coff_push_zeros(pad_data, __th_10);
+        let __th_11 = xa_obj_elf_push_zeros(pad_data, __th_10);
         let __th_12 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, __th_11);
         let __th_13 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, __th_12);
-        let __th_14 = xa_obj_coff_push_zeros(pad_xdata, __th_13);
-        let __th_15 = xa_obj_coff_push_bytes_list(xdata_bytes, __th_14);
-        let __th_16 = xa_obj_coff_push_zeros(pad_pdata, __th_15);
-        let __th_17 = xa_obj_coff_push_bytes_list(pdata_bytes, __th_16);
+        let __th_14 = xa_obj_elf_push_zeros(pad_xdata, __th_13);
+        let __th_15 = xa_obj_elf_push_bytes_list(xdata_bytes, __th_14);
+        let __th_16 = xa_obj_elf_push_zeros(pad_pdata, __th_15);
+        let __th_17 = xa_obj_elf_push_bytes_list(pdata_bytes, __th_16);
         let __th_18 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, __th_17);
-        let __th_19 = xa_obj_coff_push_bytes_list(sym_bytes, __th_18);
-        let __th_20 = xa_obj_coff_push_u32(str_sz, __th_19);
-        xa_obj_coff_push_bytes_list(reverse(str_rev), __th_20)
+        let __th_19 = xa_obj_elf_push_bytes_list(sym_bytes, __th_18);
+        let __th_20 = xa_obj_elf_push_u32(str_sz, __th_19);
+        xa_obj_elf_push_bytes_list(reverse(str_rev), __th_20)
     };
     reverse(out_rev)
 }
