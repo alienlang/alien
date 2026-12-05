@@ -962,7 +962,8 @@
     (let* ((l (s/trim-right (car ls)))
            (sp (string-find l " " 0))
            (pid (if (fx> sp 0) (sub l 0 sp) ""))
-           (body (if (fx> sp 0) (sub l (fx+ sp 1) (len l)) l)))
+           ;; strace -f -o pads PIDs under 5 digits with extra spaces ("%-5d "), so trim all spaces before body.
+           (body (if (fx> sp 0) (s/trim-left (sub l (fx+ sp 1) (len l))) l)))
       (cond
         ((s/ends-with body " <unfinished ...>")
          (and-st-join (cdr ls) (put pend pid (sub body 0 (fx- (len body) 17))) acc))
