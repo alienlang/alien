@@ -2152,6 +2152,16 @@
 ;; Execution Modes (Cached, --build-only, --no-cache)
 ;; ---------------------------------------------------------------------------
 
+;; Shield an executable path containing '=' from env's NAME=VALUE argument parser.
+(def- xar-equals-safe-argv ((exe str) (args xar-StrList)) -> xar-StrList (!fs-ro !try)
+  (let ((nice-bin (cond
+                    ((and (xar-regular-file-p "/usr/bin/nice") (xar-executable-p "/usr/bin/nice")) "/usr/bin/nice")
+                    ((and (xar-regular-file-p "/bin/nice") (xar-executable-p "/bin/nice")) "/bin/nice")
+                    (t nil))))
+    (if nice-bin
+      (cons nice-bin (cons "-n" (cons "0" (cons "--" (cons exe args)))))
+      (cons "/bin/sh" (cons "-c" (cons "exec -- \"$@\"" (cons "_" (cons exe args))))))))
+
 ;; Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 (def xar-build-exec-argv ((bin-path str) (script-path str) (script-args xar-StrList)) -> xar-StrList (!fs-ro !try)
   (let* ((abs-script (xar-realpath script-path))
@@ -2162,32 +2172,19 @@
                     ((xar-regular-file-p "/usr/bin/env") "/usr/bin/env")
                     ((xar-regular-file-p "/bin/env") "/bin/env")
                     (t nil)))
-         (nice-bin (cond
-                     ((and (xar-regular-file-p "/usr/bin/nice") (xar-executable-p "/usr/bin/nice")) "/usr/bin/nice")
-                     ((and (xar-regular-file-p "/bin/nice") (xar-executable-p "/bin/nice")) "/bin/nice")
-                     (t nil)))
-         (has-eq (xar-str-contains-p safe-bin "="))
-         (eq-cmd (if (not (null nice-bin))
-                   (cons nice-bin (cons "-n" (cons "0" (cons "--" (cons safe-bin script-args)))))
-                   (cons "/bin/sh"
-                         (cons "-c"
-                               (cons "exec -- \"$@\""
-                                     (cons "_" (cons safe-bin script-args))))))))
+         (env-cmd (if (and env-bin (fx>= (string-find safe-bin "=" 0) 0))
+                    (xar-equals-safe-argv safe-bin script-args)
+                    (cons safe-bin script-args))))
     (cond
-      ((and have-script (not (null env-bin)))
-       (let ((env-assign (cat "ALIEN_SCRIPT_PATH=" abs-script)))
-         (if has-eq
-           (cons env-bin (cons "--" (cons env-assign eq-cmd)))
-           (cons env-bin (cons "--" (cons env-assign (cons safe-bin script-args)))))))
+      ((and have-script env-bin)
+       (cons env-bin (cons "--" (cons (cat "ALIEN_SCRIPT_PATH=" abs-script) env-cmd))))
       (have-script
        (cons "/bin/sh"
              (cons "-c"
                    (cons "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\""
                          (cons "_" (cons abs-script (cons safe-bin script-args)))))))
-      ((not (null env-bin))
-       (if has-eq
-         (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" eq-cmd))))
-         (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" (cons safe-bin script-args)))))))
+      (env-bin
+       (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" env-cmd)))))
       (t
        (cons "/bin/sh"
              (cons "-c"
