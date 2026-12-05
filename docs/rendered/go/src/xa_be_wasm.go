@@ -1686,8 +1686,7 @@ func xaBeWasmDataConst(lbl any, boxed any, fx_2 any, mc any, acc any) any {
 		} else if (alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec")) {
 			return xaBeWasmTvecConst(kind, payload, mc, acc)
 		} else if (alEqual(kind, "pair") || alEqual(kind, "vec") || alEqual(kind, "map")) {
-			qv := xaBeA64NormQval(payload)
-			pr := xaCmodAddQuote(qv, alGet(mc, "cmod"))
+			pr := xaBeA64DataQuote(kind, lbl, payload, alGet(mc, "cmod"))
 			cm := alTail(pr)
 			return alCons(xaBeWasmLoadCell(xaObjSym("xq_", alHead(pr), cm), acc), alPut(mc, "cmod", cm))
 		} else {

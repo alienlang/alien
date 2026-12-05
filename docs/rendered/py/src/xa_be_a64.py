@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1186 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1187 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -11727,8 +11727,8 @@ def xa_be_a64_load_const_reg(op, reg, box_int_p, data_map, st):
                 __th_2 = [nth(0, st1), nth(1, st1), __th_1]
                 return xa_be_a64_emit([sym("adr-lbl-add"), reg, lbl, 5], __th_2)
             elif (al_equal(kind, "pair") or al_equal(kind, "vec") or al_equal(kind, "map")):
-                qv = xa_be_a64_norm_qval(payload)
-                pair = xa_cmod_add_quote(qv, nth(2, st))
+                cm = nth(2, st)
+                pair = xa_be_a64_data_quote(kind, a1, payload, cm)
                 lbl = xa_obj_sym("xq_", head(pair), tail(pair))
                 st1 = [nth(0, st), nth(1, st), tail(pair)]
                 return xa_be_a64_emit([sym("adr-ldr-x"), reg, lbl], st1)
@@ -26804,9 +26804,10 @@ def xa_be_a64_par_merge_res(res_vec, idx, nchunks, cmod, new_id, irs_rev, syms, 
             cdata = xa_cmod_xcmdata(cm)
             return xa_be_a64_par_merge_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, xa_rev_prepend(cirs, irs_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
 
-# Compile an AIR-L function list using 8 parallel `pmap-vec` workers when `nfuncs >= 32`, else sequentially.
-def xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p):
+# Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
+def xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmod0, fast_ra_p, check_p):
     nfuncs = xa_list_len(funcs)
+    cmod = (cmod0 if (nfuncs < 32) else xa_cmod_prereg_quote_dm(data_map, cmod0))
     if (nfuncs < 32):
         return xa_be_a64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, None)
     else:
@@ -31485,6 +31486,18 @@ def xa_be_a64_emit_jit(code_forms, data_forms, ext_tbl, jitvbase):
     chunks = reverse(r3)
     totbytes = (dataoff + datasz)
     return [totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
+
+# `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+# reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+def xa_be_a64_data_quote(kind, lbl, payload, cm):
+    if al_equal(kind, "vec"):
+        hit = xa_cmod_quote_lbl_get(lbl, payload, cm)
+        if (hit is None):
+            return xa_cmod_add_quote_lbl(lbl, payload, xa_be_a64_norm_qval(payload), cm)
+        else:
+            return cons(hit, cm)
+    else:
+        return xa_cmod_add_quote(xa_be_a64_norm_qval(payload), cm)
 
 # Lower a prepared `cmod` through AIR to AArch64 IR and emit a relocated in-process W^X JIT image.
 def xa_be_a64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
