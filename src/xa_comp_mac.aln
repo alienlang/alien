@@ -640,22 +640,14 @@
 ;; Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 (def xa-builtin-info-f64 (name)
   (cond
-    ((equal name "f64-vec-from-list")
-     (list 1 "rt_b_f64_vec_from_list" "rt_clo_f64_vec_from_list"))
-    ((equal name "f64-vec-len")
-     (list 1 "rt_b_f64_vec_len" "rt_clo_f64_vec_len"))
-    ((equal name "f64-vec-ref")
-     (list 2 "rt_b_f64_vec_ref" "rt_clo_f64_vec_ref"))
-    ((equal name "f64-vec-dot")
-     (list 2 "rt_b_f64_vec_dot" "rt_clo_f64_vec_dot"))
-    ((equal name "f64-vec-add")
-     (list 2 "rt_b_f64_vec_add" "rt_clo_f64_vec_add"))
-    ((equal name "f64-vec-mul")
-     (list 2 "rt_b_f64_vec_mul" "rt_clo_f64_vec_mul"))
-    ((equal name "f64-vec-scale")
-     (list 2 "rt_b_f64_vec_scale" "rt_clo_f64_vec_scale"))
-    ((equal name "f64-vec-sum")
-     (list 1 "rt_b_f64_vec_sum" "rt_clo_f64_vec_sum"))
+    ((equal name "f64-vec-from-list") (list 1 "rt_b_f64_vec_from_list" "rt_clo_f64_vec_from_list"))
+    ((equal name "f64-vec-len") (list 1 "rt_b_f64_vec_len" "rt_clo_f64_vec_len"))
+    ((equal name "f64-vec-ref") (list 2 "rt_b_f64_vec_ref" "rt_clo_f64_vec_ref"))
+    ((equal name "f64-vec-dot") (list 2 "rt_b_f64_vec_dot" "rt_clo_f64_vec_dot"))
+    ((equal name "f64-vec-add") (list 2 "rt_b_f64_vec_add" "rt_clo_f64_vec_add"))
+    ((equal name "f64-vec-mul") (list 2 "rt_b_f64_vec_mul" "rt_clo_f64_vec_mul"))
+    ((equal name "f64-vec-scale") (list 2 "rt_b_f64_vec_scale" "rt_clo_f64_vec_scale"))
+    ((equal name "f64-vec-sum") (list 1 "rt_b_f64_vec_sum" "rt_clo_f64_vec_sum"))
     ((equal name "f64") (list 1 "rt_b_f64" "rt_clo_f64"))
     ((equal name "f64->int") (list 1 "rt_b_f64_to_int" "rt_clo_f64_to_int"))
     ((equal name "f64->str") (list 1 "rt_b_f64_to_str" "rt_clo_f64_to_str"))
@@ -668,35 +660,24 @@
     ((equal name "f64<") (list 2 "rt_b_f64_lt" "rt_clo_f64_lt"))
     ((equal name "f64>") (list 2 "rt_b_f64_gt" "rt_clo_f64_gt"))
     ((equal name "f64=") (list 2 "rt_b_f64_eq" "rt_clo_f64_eq"))
-    ((equal name "f64-vec-axpy")
-     (list 3 "rt_b_f64_vec_axpy" "rt_clo_f64_vec_axpy"))
-    ((equal name "f64-vec-set")
-     (list 3 "rt_b_f64_vec_set" "rt_clo_f64_vec_set"))
+    ((equal name "f64-vec-axpy") (list 3 "rt_b_f64_vec_axpy" "rt_clo_f64_vec_axpy"))
+    ((equal name "f64-vec-set") (list 3 "rt_b_f64_vec_set" "rt_clo_f64_vec_set"))
     ((equal name "f64-vecp") (list 1 "rt_b_f64_vecp" "rt_clo_f64_vecp"))
     (t nil)))
 
 ;; Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
 (def xa-builtin-info-f32 (name)
   (cond
-    ((equal name "f32-vec-make")
-     (list 2 "rt_b_f32_vec_make" "rt_clo_f32_vec_make"))
-    ((equal name "f32-vec-from-list")
-     (list 1 "rt_b_f32_vec_from_list" "rt_clo_f32_vec_from_list"))
+    ((equal name "f32-vec-make") (list 2 "rt_b_f32_vec_make" "rt_clo_f32_vec_make"))
+    ((equal name "f32-vec-from-list") (list 1 "rt_b_f32_vec_from_list" "rt_clo_f32_vec_from_list"))
     ((equal name "f32-vecp") (list 1 "rt_b_f32_vecp" "rt_clo_f32_vecp"))
-    ((equal name "f32-vec-len")
-     (list 1 "rt_b_f32_vec_len" "rt_clo_f32_vec_len"))
-    ((equal name "f32-vec-ref")
-     (list 2 "rt_b_f32_vec_ref" "rt_clo_f32_vec_ref"))
-    ((equal name "f32-vec-set")
-     (list 3 "rt_b_f32_vec_set" "rt_clo_f32_vec_set"))
-    ((equal name "f32-vec-dot")
-     (list 2 "rt_b_f32_vec_dot" "rt_clo_f32_vec_dot"))
-    ((equal name "f32-vec-add")
-     (list 2 "rt_b_f32_vec_add" "rt_clo_f32_vec_add"))
-    ((equal name "f32-vec-scale")
-     (list 2 "rt_b_f32_vec_scale" "rt_clo_f32_vec_scale"))
-    ((equal name "f32-vec-sum")
-     (list 1 "rt_b_f32_vec_sum" "rt_clo_f32_vec_sum"))
+    ((equal name "f32-vec-len") (list 1 "rt_b_f32_vec_len" "rt_clo_f32_vec_len"))
+    ((equal name "f32-vec-ref") (list 2 "rt_b_f32_vec_ref" "rt_clo_f32_vec_ref"))
+    ((equal name "f32-vec-set") (list 3 "rt_b_f32_vec_set" "rt_clo_f32_vec_set"))
+    ((equal name "f32-vec-dot") (list 2 "rt_b_f32_vec_dot" "rt_clo_f32_vec_dot"))
+    ((equal name "f32-vec-add") (list 2 "rt_b_f32_vec_add" "rt_clo_f32_vec_add"))
+    ((equal name "f32-vec-scale") (list 2 "rt_b_f32_vec_scale" "rt_clo_f32_vec_scale"))
+    ((equal name "f32-vec-sum") (list 1 "rt_b_f32_vec_sum" "rt_clo_f32_vec_sum"))
     (t nil)))
 
 ;; Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
@@ -717,8 +698,8 @@
     ((equal name "ffi-free-buf")    (list 2 "rt_ffi_free_buf" "rt_clo_ffi_free_buf"))
     ((equal name "ffi-read-u8")     (list 2 "rt_ffi_read_u8" "rt_clo_ffi_read_u8"))
     ((equal name "ffi-write-u8")    (list 3 "rt_ffi_write_u8" "rt_clo_ffi_write_u8"))
-    ((equal name "ffi-memcpy")      (list 3 "rt_ffi_memcpy" "rt_clo_ffi_memcpy"))
-    ((equal name "ffi-memset")      (list 3 "rt_ffi_memset" "rt_clo_ffi_memset"))
+    ((equal name "ffi-memcpy")      (list 3 "rt_ffi_memcpy" "rt_clo_ffi_memcpy")) ((equal name "ffi-find-json-special") (list 3 "rt_ffi_find_json_special" "rt_clo_ffi_find_json_special")) ((equal name "ffi-skip-json-ws") (list 3 "rt_ffi_skip_json_ws" "rt_clo_ffi_skip_json_ws"))
+    ((equal name "ffi-memset")      (list 3 "rt_ffi_memset" "rt_clo_ffi_memset")) ((equal name "ffi-span-eq") (list 3 "rt_ffi_span_eq" "rt_clo_ffi_span_eq")) ((equal name "ffi-copy-at") (list 5 "rt_ffi_copy_at" "rt_clo_ffi_copy_at"))
     ((equal name "ffi-read-f64-vec")       (list 2 "rt_ffi_read_f64_vec" "rt_clo_ffi_read_f64_vec"))
     ((equal name "ffi-read-f64-vec-into!") (list 3 "rt_ffi_read_f64_vec_into" "rt_clo_ffi_read_f64_vec_into"))
     ((equal name "ffi-write-f64-vec")      (list 3 "rt_ffi_write_f64_vec" "rt_clo_ffi_write_f64_vec"))
@@ -744,19 +725,33 @@
           ((equal name "funcall") (list -1 "rt_b_funcall" "rt_clo_funcall"))
           ((equal name "futurep") (list 1 "rt_b_futurep" "rt_clo_futurep"))
           (t nil)))
-      ;; `fixnump` is pure, takes 1 argument and returns `bool`. It has no runtime routine of its own: every
-      ;; call lowers inline to the single-op `h.is fix` tag test (`xa-air-l-pred-kind`), on x86-64 and on
-      ;; AArch64 alike, so the runtime template table is untouched.
+      ;; `fixnump` lowers inline to `h.is fix` tag test; no runtime routine needed.
+      (100 (xa-builtin-info-fd name))
       (105 (if (equal name "fixnump") (list 1 "rt_b_fixnump" "rt_clo_fixnump") nil))
       (111
         (cond
-          ((equal name "format-sexp")
-           (list 1 "rt_b_format_sexp" "rt_clo_format_sexp"))
-          ((equal name "format-program")
-           (list 1 "rt_b_format_program" "rt_clo_format_program"))
+          ((equal name "format-sexp") (list 1 "rt_b_format_sexp" "rt_clo_format_sexp"))
+          ((equal name "format-program") (list 1 "rt_b_format_program" "rt_clo_format_program"))
           ((equal name "force") (list 1 "rt_b_force" "rt_clo_force"))
           (t nil)))
       (else nil))))
+
+;; Builtin table partition for `fd-*` file descriptor I/O builtins.
+(def xa-builtin-info-fd (name)
+  (cond
+    ((equal name "fd-open") (list 3 "rt_b_fd_open" "rt_clo_fd_open"))
+    ((equal name "fd-close") (list 1 "rt_b_fd_close" "rt_clo_fd_close"))
+    ((equal name "fd-size") (list 1 "rt_b_fd_size" "rt_clo_fd_size"))
+    ((equal name "fd-pread") (list 3 "rt_b_fd_pread" "rt_clo_fd_pread"))
+    ((equal name "fd-pwrite") (list 3 "rt_b_fd_pwrite" "rt_clo_fd_pwrite"))
+    ((equal name "fd-write-append") (list 2 "rt_b_fd_write_append" "rt_clo_fd_write_append"))
+    ((equal name "fd-pread-u8") (list 3 "rt_b_fd_pread_u8" "rt_clo_fd_pread_u8"))
+    ((equal name "fd-pwrite-u8") (list 5 "rt_b_fd_pwrite_u8" "rt_clo_fd_pwrite_u8"))
+    ((equal name "fd-fdatasync") (list 1 "rt_b_fd_fdatasync" "rt_clo_fd_fdatasync"))
+    ((equal name "fd-ftruncate") (list 2 "rt_b_fd_ftruncate" "rt_clo_fd_ftruncate"))
+    ((equal name "fd-fsync-dir") (list 1 "rt_b_fd_fsync_dir" "rt_clo_fd_fsync_dir"))
+    ((equal name "fd-flock") (list 2 "rt_b_fd_flock" "rt_clo_fd_flock"))
+    (t nil)))
 
 ;; Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
 (def xa-builtin-info-m (name)
@@ -2361,17 +2356,17 @@
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes"
-                   "bytes-find-json-special" "bytes-skip-json-ws"
+                   "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
-    ((equal argc 4)
-     (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes") 1 0))
+    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes") 1 0))
+    ((and (equal argc 5) (equal hname "ffi-copy-at")) 1)
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 (def xa-typ-builtin-ret-bool (hname argc)
   (cond
-    ((and (equal argc 3) (equal hname "bytes-span-eq")) "bool")
+    ((and (equal argc 3) (xa-str-in hname "bytes-span-eq" "ffi-span-eq")) "bool")
     ((equal argc 1)
      (if (xa-str-in hname "null" "not" "pairp" "numberp" "integerp" "fixnump" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"

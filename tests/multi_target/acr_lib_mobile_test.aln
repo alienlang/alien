@@ -59,9 +59,16 @@
 (def m4t-file-p ((path str)) -> bool !fs-ro
   (not (null (sys-stat path))))
 
-;; Run argv under a 300 s timeout, returning (rc stdout stderr).
+;; Run argv under a 300 s timeout when GNU timeout (or Homebrew gtimeout) is installed; on stock macOS without
+;; timeout, resolve bare argv[0] via sh/which and run directly via sh/exec-cmd. Returns (rc stdout stderr).
 (def m4t-run ((argv (list str))) -> (list any) (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 300 nil argv "")))
+  (let* ((tb (sh/sys-which "timeout"))
+         (gt (if (null tb) (or (sh/which "timeout") (sh/which "gtimeout")) nil))
+         (r (cond
+              ((not (null tb)) (sh/exec-timeout 300 nil argv ""))
+              ((not (null gt)) (sh/exec-cmd (cons gt (cons "-k" (cons "2" (cons "--" (cons "300" argv))))) ""))
+              (t (let ((w (if (and (pairp argv) (fx< (string-find (car argv) "/" 0) 0)) (sh/which (car argv)) nil)))
+                   (sh/exec-cmd (if (null w) argv (cons w (cdr argv))) ""))))))
     (list (at r 0) (at r 1) (at r 2))))
 
 ;; Run argv, returning t on exit status 0 (printing the command and its stderr otherwise).
@@ -99,6 +106,8 @@
     ((not (stringp (car roots))) (m4t-ndk-bin-of (cdr roots)))
     ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"))
      (cat (car roots) "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
+    ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/darwin-arm64/bin/clang"))
+     (cat (car roots) "/toolchains/llvm/prebuilt/darwin-arm64/bin"))
     ((sh/exec-p (cat (car roots) "/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"))
      (cat (car roots) "/toolchains/llvm/prebuilt/darwin-x86_64/bin"))
     (t (m4t-ndk-bin-of (cdr roots)))))
@@ -504,10 +513,14 @@
 ;;; ------------------------------------------------------------------------------------------------
 
 ;; examples/hello_pure.aln -O2 (stock runtime) still prints its certified result and links zero ACR code.
+;; Append xa-cli-main calling (demo) so the executable prints the result uniformly on both Linux ELF and macOS Mach-O
+;; (object-linked Mach-O executables invoke xa-cli-main directly rather than carrying the packed-ELF --call dispatcher).
 (def m4t-stock ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
-  (let* ((bin (cat dir "/hello_pure"))
-         (b (m4t-ok (list "build/alien" "--file" "examples/hello_pure.aln" "-O2" "--bin" bin)))
-         (r (if b (m4t-run (list bin "--call" "demo")) (list 1 "" "")))
+  (let* ((src (cat dir "/hello_pure_run.aln"))
+         (_w (write-file src (cat (read-file "examples/hello_pure.aln") "\n(def xa-cli-main () !io (print (demo)) 0)\n")))
+         (bin (cat dir "/hello_pure"))
+         (b (m4t-ok (list "build/alien" "--file" src "-O2" "--bin" bin)))
+         (r (if b (m4t-run (list bin)) (list 1 "" "")))
          (g (if b (m4t-run (list "grep" "-c" "-a" "-e" "rt_acr_" "-e" "acr_lib" bin)) (list 0 "1" ""))))
     (m4t-check st "stock invariance: examples/hello_pure.aln -O2 prints its result and carries zero ACR code"
       (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "#(pure-ok #(42 2 42 1764) #(42 7) #(88 44 2 333) #(\"ALIEN\" 2 42))")

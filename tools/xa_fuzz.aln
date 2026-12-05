@@ -819,8 +819,8 @@
 ;;; Section 7: Curated Regression Cases for --self-test
 ;;; ============================================================================
 
-;; Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-(def xaf-curated-cases () -> xafz-curated-list
+;; Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps.
+(def- xaf-curated-cases-core () -> xafz-curated-list
   (list
     ;; Curated 0: Boundary fixnum + BigInt arithmetic (with Lean 4 & AIR-eval oracles)
     (vec 0 "curated-int-boundary"
@@ -895,7 +895,11 @@
           "    (adv-err-p (xa-try (lambda () (substring (adv-dyn 0) 0 1))))"
           "    (adv-err-p (xa-try (lambda () (char-code-at \"abc\" 99))))"
           "    (adv-err-p (xa-try (lambda () (vec-ref (vec 1 2) 9))))))")
-        "\n"))
+        "\n"))))
+
+;; Return curated regression case 4 covering closures, builtin shadowing, HAMT maps, multi-value returns, and GC64K TCO.
+(def- xaf-curated-cases-jit () -> xafz-curated-list
+  (list
     ;; Curated 4: Closure, builtin-shadowing, HAMT, multi-value, f64->int BigInt & GC64K TCO
     (vec 4 "curated-jit-shadow-hamt-mv"
       (string-join
@@ -950,7 +954,11 @@
           "              (list mv-a mv-b mv-s mv-p mv-t)"
           "              (list fc1 fc2) m-res"
           "              (list fi-sm ii-sm) bi-res tco-res)))))")
-        "\n"))
+        "\n"))))
+
+;; Return curated regression case 5 covering Wave-2 modules, generics, !unique, contracts, macros, packed vecs, and actors.
+(def- xaf-curated-cases-wave2 () -> xafz-curated-list
+  (list
     ;; Curated 5: Wave-2 features (module/import, generic data/struct, !unique, contracts, match :when/or, defmacro, packed vecs, f64 NaN/Inf, catch-return, !actors)
     (vec 5 "curated-wave2"
       (string-join
@@ -1012,6 +1020,12 @@
           "          (i64-vec-sum uv) (vec-ref pv1 0) (f64->int (f32-vec-dot fv fv))"
           "          (i32-vec-dot iv32 iv32) (u8-vec-sum uv8) fp-chk cr ar)))")
         "\n"))))
+
+;; Return the 6 deterministic curated regression programs run under --self-test across all generator families.
+(def xaf-curated-cases () -> xafz-curated-list
+  (append (xaf-curated-cases-core)
+          (append (xaf-curated-cases-jit)
+                  (xaf-curated-cases-wave2))))
 
 ;;; ============================================================================
 ;;; Section 8: Subprocess, Lean 4 Oracle & Differential Execution Engine

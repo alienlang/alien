@@ -1,12 +1,13 @@
-// [Alien pure view (rust) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
 
 /// Return static (data ...) forms for the Win32 PAL (all Win32 PAL state lives inside rt_pal_futex_table).
 pub fn xa_air_rt_pal_win_data() -> Val {
     None
 }
 
-/// Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
-pub fn xa_air_rt_pal_win_routines() -> Val {
+/// Normalize Win32 errors and provide virtual memory wrappers.
+// local
+fn xa_air_rt_pal_win_core() -> Val {
     vec![
         vec![
             sym("routine"),
@@ -311,7 +312,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
             None,
             vec![sym("attrs"), sym("noguard")],
             vec![sym("ret")]
-        ],
+        ]
+    ]
+}
+
+/// Store native handles and sockets behind PAL descriptors.
+// local
+fn xa_air_rt_pal_win_fd_table() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_win_fdt",
@@ -544,7 +552,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                 ],
                 vec![sym("ret")]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Open, close, read, write, and stat Win32 files and console handles.
+// local
+fn xa_air_rt_pal_win_fd_io() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_pal_open",
@@ -1063,7 +1078,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Wrap Windows path operations and descriptor flags; stub unsupported calls.
+// local
+fn xa_air_rt_pal_win_paths_and_flags() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_pal_mkdir",
@@ -1318,7 +1340,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Provide clocks, RNG, process operations, and thread stack bounds.
+// local
+fn xa_air_rt_pal_win_process_and_threads() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_pal_clock_ns",
@@ -1591,7 +1620,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     vec![sym("trunc"), sym("i32"), vec![sym("call-ext-raw"), "GetCurrentThreadId", 0]]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Provide Win32 futex waits and wakes using SRW locks and condition variables.
+// local
+fn xa_air_rt_pal_win_futex() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_pal_futex_table_init",
@@ -1809,7 +1845,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Initialize Winsock and translate PAL socket handles, addresses, and flags.
+// local
+fn xa_air_rt_pal_win_socket_helpers() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_win_wsa_ensure",
@@ -2032,7 +2075,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                 ]
             ],
             vec![sym("ret")]
-        ],
+        ]
+    ]
+}
+
+/// Provide Winsock connection setup and datagram I/O.
+// local
+fn xa_air_rt_pal_win_socket_io() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_pal_socket",
@@ -2382,7 +2432,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     vec![sym("ret"), sym("rc")]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Translate socket options and provide option access and shutdown.
+// local
+fn xa_air_rt_pal_win_socket_options() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_win_sol_opt",
@@ -2696,7 +2753,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Translate poll event masks and poll Win32 sockets.
+// local
+fn xa_air_rt_pal_win_poll() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_win_poll_rev",
@@ -2958,7 +3022,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     vec![sym("ret"), sym("nready")]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Bridge the legacy Linux syscall surface or report unsupported calls.
+// local
+fn xa_air_rt_pal_win_compat() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_pal_sys_mmap",
@@ -3496,7 +3567,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![sym("ret"), -38]
-        ],
+        ]
+    ]
+}
+
+/// Initialize library TLS and attach caller threads under the lifecycle lock.
+// local
+fn xa_air_rt_pal_win_init_and_attach() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_lib_ensure_init_locked",
@@ -3920,7 +3998,14 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                     vec![sym("ret"), sym("tc")]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Detach threads, tear down library TLS, and report the last error.
+// local
+fn xa_air_rt_pal_win_shutdown_and_error() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_lib_thread_detach",
@@ -4202,6 +4287,23 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
             ]
         ]
     ]
+}
+
+/// Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
+pub fn xa_air_rt_pal_win_routines() -> Val {
+    let __th_1 = xa_air_rt_pal_win_shutdown_and_error();
+    let __th_2 = xa_append_fast(xa_air_rt_pal_win_init_and_attach(), __th_1);
+    let __th_3 = xa_append_fast(xa_air_rt_pal_win_compat(), __th_2);
+    let __th_4 = xa_append_fast(xa_air_rt_pal_win_poll(), __th_3);
+    let __th_5 = xa_append_fast(xa_air_rt_pal_win_socket_options(), __th_4);
+    let __th_6 = xa_append_fast(xa_air_rt_pal_win_socket_io(), __th_5);
+    let __th_7 = xa_append_fast(xa_air_rt_pal_win_socket_helpers(), __th_6);
+    let __th_8 = xa_append_fast(xa_air_rt_pal_win_futex(), __th_7);
+    let __th_9 = xa_append_fast(xa_air_rt_pal_win_process_and_threads(), __th_8);
+    let __th_10 = xa_append_fast(xa_air_rt_pal_win_paths_and_flags(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_pal_win_fd_io(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_pal_win_fd_table(), __th_11);
+    xa_append_fast(xa_air_rt_pal_win_core(), __th_12)
 }
 
 /// Return the deduplicated Win32 symbols the Windows PAL overrides import (every call-ext target): the extra legitimate

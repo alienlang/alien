@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 890 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1146,8 +1146,16 @@ function xaBuiltinInfoFfi(name) {
     return [3n, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
   } else if (al_equal(name, "ffi-memcpy")) {
     return [3n, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
+  } else if (al_equal(name, "ffi-find-json-special")) {
+    return [3n, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"];
+  } else if (al_equal(name, "ffi-skip-json-ws")) {
+    return [3n, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"];
   } else if (al_equal(name, "ffi-memset")) {
     return [3n, "rt_ffi_memset", "rt_clo_ffi_memset"];
+  } else if (al_equal(name, "ffi-span-eq")) {
+    return [3n, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
+  } else if (al_equal(name, "ffi-copy-at")) {
+    return [5n, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
   } else if (al_equal(name, "ffi-read-f64-vec")) {
     return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
   } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
@@ -1201,6 +1209,10 @@ function xaBuiltinInfoF(name) {
           return null;
         }
       }
+      case 100n:
+      {
+        return xaBuiltinInfoFd(name);
+      }
       case 105n:
       {
         if (al_equal(name, "fixnump")) {
@@ -1226,6 +1238,37 @@ function xaBuiltinInfoF(name) {
         return null;
       }
     }
+  }
+}
+
+/** Builtin table partition for `fd-*` file descriptor I/O builtins. */
+function xaBuiltinInfoFd(name) {
+  if (al_equal(name, "fd-open")) {
+    return [3n, "rt_b_fd_open", "rt_clo_fd_open"];
+  } else if (al_equal(name, "fd-close")) {
+    return [1n, "rt_b_fd_close", "rt_clo_fd_close"];
+  } else if (al_equal(name, "fd-size")) {
+    return [1n, "rt_b_fd_size", "rt_clo_fd_size"];
+  } else if (al_equal(name, "fd-pread")) {
+    return [3n, "rt_b_fd_pread", "rt_clo_fd_pread"];
+  } else if (al_equal(name, "fd-pwrite")) {
+    return [3n, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"];
+  } else if (al_equal(name, "fd-write-append")) {
+    return [2n, "rt_b_fd_write_append", "rt_clo_fd_write_append"];
+  } else if (al_equal(name, "fd-pread-u8")) {
+    return [3n, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"];
+  } else if (al_equal(name, "fd-pwrite-u8")) {
+    return [5n, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"];
+  } else if (al_equal(name, "fd-fdatasync")) {
+    return [1n, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"];
+  } else if (al_equal(name, "fd-ftruncate")) {
+    return [2n, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"];
+  } else if (al_equal(name, "fd-fsync-dir")) {
+    return [1n, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
+  } else if (al_equal(name, "fd-flock")) {
+    return [2n, "rt_b_fd_flock", "rt_clo_fd_flock"];
+  } else {
+    return null;
   }
 }
 
@@ -3721,7 +3764,7 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
       return 1n;
     } else {
       return 0n;
@@ -3732,6 +3775,8 @@ function xaTypBuiltinRetFix(hname, argc) {
     } else {
       return 0n;
     }
+  } else if ((al_equal(argc, 5n) && al_equal(hname, "ffi-copy-at"))) {
+    return 1n;
   } else {
     return 0n;
   }
@@ -3739,7 +3784,7 @@ function xaTypBuiltinRetFix(hname, argc) {
 
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 function xaTypBuiltinRetBool(hname, argc) {
-  if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
+  if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq")))) {
     return "bool";
   } else if (al_equal(argc, 1n)) {
     if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {

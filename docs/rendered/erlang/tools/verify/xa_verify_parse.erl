@@ -975,6 +975,10 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-write-u8") orelse
                 (S =:= "ffi-memcpy") orelse
                 (S =:= "ffi-memset") orelse
+                (S =:= "ffi-find-json-special") orelse
+                (S =:= "ffi-skip-json-ws") orelse
+                (S =:= "ffi-span-eq") orelse
+                (S =:= "ffi-copy-at") orelse
                 (S =:= "ffi-read-f64-vec") orelse
                 (S =:= "ffi-read-f64-vec-into!") orelse
                 (S =:= "ffi-write-f64-vec") orelse

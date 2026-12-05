@@ -28118,7 +28118,7 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         0;
         'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
         (P == 0);
-        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
+        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-find-json-special'; AlCase_1 =:= 'ffi-skip-json-ws'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-span-eq'; AlCase_1 =:= 'ffi-copy-at'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         AlCase_2 when AlCase_2 =:= 'sys-fd-read-ptr'; AlCase_2 =:= 'sys-fd-read-exact-ptr'; AlCase_2 =:= 'sys-fd-write-ptr'; AlCase_2 =:= 'sys-fd-read-bytes'; AlCase_2 =:= 'sys-fd-write-bytes' -> xae_raise(("IO error: cannot execute raw-fd I/O builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
@@ -28610,12 +28610,16 @@ xae_make_env_ex(IsChild) ->
             'ffi-ptr-add',
             'ffi-read-bytes',
             'ffi-write-bytes',
+            'ffi-find-json-special',
+            'ffi-skip-json-ws',
             'ffi-read-str',
             'ffi-read-cstr',
             'ffi-read-i64',
             'ffi-write-i64',
             'ffi-read-f64',
             'ffi-write-f64',
+            'ffi-span-eq',
+            'ffi-copy-at',
             'ffi-read-u8',
             'ffi-write-u8',
             'ffi-memcpy',
@@ -28713,10 +28717,14 @@ xae_make_pure_env() ->
             'ffi-write-bytes',
             'ffi-read-str',
             'ffi-read-cstr',
+            'ffi-find-json-special',
+            'ffi-skip-json-ws',
             'ffi-read-i64',
             'ffi-write-i64',
             'ffi-read-f64',
             'ffi-write-f64',
+            'ffi-span-eq',
+            'ffi-copy-at',
             'ffi-read-u8',
             'ffi-write-u8',
             'ffi-memcpy',
