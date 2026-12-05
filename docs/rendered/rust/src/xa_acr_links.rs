@@ -789,6 +789,82 @@ pub fn xa_acr_links_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_acr_pid_alive",
+            vec![vec![sym("target_pid_val"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 32],
+            vec![
+                sym("let"),
+                vec![vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("target_pid_val")]]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("and"), sym("wp"), 7], 5],
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("and"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wp"), 5]], 0],
+                                248
+                            ],
+                            72
+                        ]
+                    ],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_not_pid"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![
+                            sym("raw_pid"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wp"), 5]], 8]
+                        ],
+                        vec![sym("dst_node"), sym("i64"), vec![sym("shr"), sym("raw_pid"), 32]],
+                        vec![sym("dst_local"), sym("i64"), vec![sym("and"), sym("raw_pid"), 4294967295]],
+                        vec![
+                            sym("my_node"),
+                            sym("i64"),
+                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_node_id"]], 0]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("dst_node"), sym("my_node")],
+                            vec![sym("!="), sym("dst_node"), 0]
+                        ],
+                        vec![sym("ret"), vec![sym("true")]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
+                        vec![sym("if"), vec![sym("=="), sym("target"), 0], vec![sym("ret"), vec![None]]],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("live"),
+                                    sym("i64"),
+                                    vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 88]
+                                ]
+                            ],
+                            vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
+                            vec![sym("ret"), vec![sym("if"), vec![sym("!="), sym("live"), 0], vec![sym("true")], vec![None]]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_acr_trap_exit",
             vec![vec![sym("flag_val"), sym("val")]],
             sym("->"),
@@ -2473,6 +2549,7 @@ pub fn xa_acr_links_expected_sigs() -> Val {
         vec!["rt_acr_otp_deliver_exit_sym", vec!["i64", "i64", "i64"], None],
         vec!["rt_acr_link", vec!["val"], vec!["val"]],
         vec!["rt_acr_unlink", vec!["val"], vec!["val"]],
+        vec!["rt_acr_pid_alive", vec!["val"], vec!["val"]],
         vec!["rt_acr_trap_exit", vec!["val"], vec!["val"]],
         vec!["rt_acr_exit_signal", vec!["val", "val"], vec!["val"]],
         vec!["rt_acr_propagate_links", vec!["i64", "i64"], None],

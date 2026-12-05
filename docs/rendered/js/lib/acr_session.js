@@ -1,9 +1,10 @@
-// [Alien pure view (js) | 34 fns, 13 structs | 24 effectful]
+// [Alien pure view (js) | 36 fns, 13 structs | 26 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -562,7 +563,7 @@ function AcrSession__BoundedAbort(reason) { return { tag: "AcrSession__BoundedAb
 /** @param {bigint} count @template A @returns {AcrSession__BoundedFrame<A>} */
 function AcrSession__BoundedPending(count) { return { tag: "AcrSession__BoundedPending", count }; }
 
-/** Single-shot acknowledgement from the coordinator to the producer. */
+/** Single-shot acknowledgement from the coordinator to the producer, also used once as its start-up notice. */
 /** @typedef {{ tag: "AcrSession__ChanAck", from: Pid<string>, result: (boolean | AcrSession__SessionClosed) }} AcrSession__ChanReply */
 /** @param {Pid<string>} from @param {(boolean | AcrSession__SessionClosed)} result @returns {AcrSession__ChanReply} */
 function AcrSession__ChanAck(from, result) { return { tag: "AcrSession__ChanAck", from, result }; }
@@ -575,9 +576,7 @@ function AcrSession__NoPendingSend() { return { tag: "AcrSession__NoPendingSend"
 function AcrSession__HasPendingSend(value) { return { tag: "AcrSession__HasPendingSend", value }; }
 
 /** Messages delivered to the per-channel credit and atomic handoff coordinator. */
-/** @template A @typedef {{ tag: "AcrSession__ChanBind", worker: Pid<AcrSession__BoundedFrame<A>> } | { tag: "AcrSession__ChanSendReq", reply: Pid<AcrSession__ChanReply>, value: A } | { tag: "AcrSession__ChanCloseReq", reply: Pid<AcrSession__ChanReply> } | { tag: "AcrSession__ChanCredit", from: Pid<string>, count: bigint } | { tag: "AcrSession__ChanDrained", from: Pid<string> }} AcrSession__ChanCtrlMsg */
-/** @param {Pid<AcrSession__BoundedFrame<A>>} worker @template A @returns {AcrSession__ChanCtrlMsg<A>} */
-function AcrSession__ChanBind(worker) { return { tag: "AcrSession__ChanBind", worker }; }
+/** @template A @typedef {{ tag: "AcrSession__ChanSendReq", reply: Pid<AcrSession__ChanReply>, value: A } | { tag: "AcrSession__ChanCloseReq", reply: Pid<AcrSession__ChanReply> } | { tag: "AcrSession__ChanCredit", from: Pid<string>, count: bigint } | { tag: "AcrSession__ChanDrained", from: Pid<string> }} AcrSession__ChanCtrlMsg */
 /** @param {Pid<AcrSession__ChanReply>} reply @param {A} value @template A @returns {AcrSession__ChanCtrlMsg<A>} */
 function AcrSession__ChanSendReq(reply, value) { return { tag: "AcrSession__ChanSendReq", reply, value }; }
 /** @param {Pid<AcrSession__ChanReply>} reply @template A @returns {AcrSession__ChanCtrlMsg<A>} */
@@ -658,28 +657,28 @@ function acr_session__chanCtrlOwnerDead(worker, reason, sent) {
 }
 
 /**
- * After the consumer dies or close completes, keep answering further sends and closes
- * immediately with SessionClosed and exit once the producer terminates.
+ * After the consumer dies before close, answer further sends immediately with SessionClosed;
+ * answer the producer's close the same way and exit, or exit once the producer terminates.
  */
 // local
 /** @param {Pid<AcrSession__ChanReply>} owner @param {string} reason @caps !actors @returns {boolean} */
-function acr_session__chanCtrlClosed(owner, reason) {
+function acr_session__chanCtrlDead(owner, reason) {
   const __xar_msg = recv(); // recv-match
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanSendReq")) {
     const reply = __xar_msg.reply;
     send(reply, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-    return acr_session__chanCtrlClosed(owner, reason);
+    return acr_session__chanCtrlDead(owner, reason);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCloseReq")) {
     const reply = __xar_msg.reply;
     send(reply, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-    return acr_session__chanCtrlClosed(owner, reason);
+    return true;
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanCredit")) {
-    return acr_session__chanCtrlClosed(owner, reason);
+    return acr_session__chanCtrlDead(owner, reason);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanDrained")) {
-    return acr_session__chanCtrlClosed(owner, reason);
+    return acr_session__chanCtrlDead(owner, reason);
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
     const from = head(tail(__xar_msg));
@@ -691,8 +690,8 @@ function acr_session__chanCtrlClosed(owner, reason) {
 }
 
 /**
- * Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
- * If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
+ * Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator, then
+ * answer the close and exit. If the producer dies first, the consumer already has BoundedEnd and exits cleanly.
  */
 // local
 /** @template A @param {Pid<AcrSession__ChanReply>} owner @param {Pid<AcrSession__BoundedFrame<A>>} worker @param {boolean} drained @caps !actors @returns {boolean} */
@@ -716,11 +715,10 @@ function acr_session__chanCtrlJoining(owner, worker, drained) {
     if (al_equal(from, worker)) {
       if ((al_truthy(drained) && al_eq(reason, sym("normal")))) {
         send(owner, AcrSession__ChanAck(self(), true));
-        return acr_session__chanCtrlClosed(owner, sym("closed"));
       } else {
         send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
-        return acr_session__chanCtrlClosed(owner, reason);
       }
+      return true;
     }
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -768,10 +766,15 @@ function acr_session__chanCtrlRecv(owner, worker, credits, pendingSend, waitingC
     const from = head(tail(__xar_msg));
     const reason = head(tail(tail(__xar_msg)));
     if (al_equal(from, worker)) {
-      if ((al_truthy(waitingClose) || al_truthy(acr_session__pendingSendP(pendingSend)))) {
+      if (al_truthy(waitingClose)) {
         send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
+        return true;
+      } else if (al_truthy(acr_session__pendingSendP(pendingSend))) {
+        send(owner, AcrSession__ChanAck(self(), acr_session__makeSessionclosed(reason)));
+        return acr_session__chanCtrlDead(owner, reason);
+      } else {
+        return acr_session__chanCtrlDead(owner, reason);
       }
-      return acr_session__chanCtrlClosed(owner, reason);
     }
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -819,9 +822,11 @@ function acr_session__chanCtrlLoop(owner, worker, credits, pendingSend, waitingC
 }
 
 /**
- * Start a private consumer and credit coordinator. Consumer credit returns are
- * batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
- * preserving mailbox headroom for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
+ * Start a credit coordinator that spawns and monitors the private consumer itself and then reports ready, so
+ * neither actor can be orphaned: a producer that dies at any point leaves the coordinator to abort the consumer,
+ * and a failed consumer spawn ends the coordinator, which this call raises as an error. Consumer credit returns
+ * are batched at ceil(capacity/2) so at most 2 credit messages can be in flight, preserving mailbox headroom
+ * for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
  */
 /** @template A, Ignored @param {bigint} capacity @param {((a0: AcrSession__BoundedReceiver<A>) => Ignored)} consume @caps (!actors !e) @returns {AcrSession__BoundedChan<A>} */
 function acr_session__boundedChanNew(capacity, consume) {
@@ -833,39 +838,81 @@ function acr_session__boundedChanNew(capacity, consume) {
     const ctrl = spawn(
       (() => {
         monitor(owner);
-        const __xar_msg = recv(); // recv-match
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanBind")) {
-          const worker = __xar_msg.worker;
-          monitor(worker);
-          return acr_session__chanCtrlLoop(owner, worker, capacity, AcrSession__NoPendingSend(), null);
-        }
-        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-          const from = head(tail(__xar_msg));
-          if (al_equal(from, owner)) {
-            return true;
-          }
-        }
-        return null;
+        const me = self();
+        const rawWorker = spawn(
+          (() => {
+            const reader = self();
+            return consume(acr_session__makeBoundedreceiver(reader, me, batch));
+          }),
+          null
+        );
+        const worker = rawWorker;
+        monitor(worker);
+        send(owner, AcrSession__ChanAck(self(), true));
+        return acr_session__chanCtrlLoop(owner, worker, capacity, AcrSession__NoPendingSend(), null);
       }),
       null
     );
-    const worker = spawn(
-      (() => {
-        const reader = self();
-        return consume(acr_session__makeBoundedreceiver(reader, ctrl, batch));
-      }),
-      null
-    );
-    const peer = worker;
     monitor(ctrl);
-    send(ctrl, AcrSession__ChanBind(peer));
-    return acr_session__makeBoundedchan(owner, ctrl, capacity);
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrSession__ChanAck")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, ctrl)) {
+        return acr_session__makeBoundedchan(owner, ctrl, capacity);
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(from, ctrl)) {
+        throw new Error(("bounded-chan-new: coordinator exited before start: " + al_str(reason)));
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p).
+ * Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
+function acr_session____acr_rt_pid_alive(p) {
+  const _s = self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return pidp(p);
+  }
+}
+
+/**
+ * Answer an operation on a coordinator that has exited. A finished close already consumed its DOWN; the DOWN
+ * of a coordinator that crashed or was killed is consumed here once it has arrived, reporting its reason.
+ */
+// local
+/** @template M @param {Pid<M>} ctrl @caps !actors @returns {AcrSession__SessionClosed} */
+function acr_session__chanExitedResult(ctrl) {
+  const __xar_msg = recvTimeout(0n); // recv-match
+  if (__xar_msg === null) {
+    return acr_session__makeSessionclosed(sym("closed"));
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const from = head(tail(__xar_m));
+      const reason = head(tail(tail(__xar_m)));
+      if (al_equal(from, ctrl)) {
+        return acr_session__makeSessionclosed(reason);
+      }
+    }
+    return null;
   }
 }
 
 /**
  * Atomically enqueue an item through the coordinator, blocking only when no credit is available.
- * Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
+ * Sends after SessionClosed or after close return SessionClosed immediately without blocking.
  */
 /** @template A @param {AcrSession__BoundedChan<A>} ch @param {A} value @caps !actors @returns {(boolean | AcrSession__SessionClosed)} */
 function acr_session__boundedChanSend(ch, value) {
@@ -873,6 +920,8 @@ function acr_session__boundedChanSend(ch, value) {
   const ctrl = acr_session__boundedchanCtrl(ch);
   if ((!(al_equal(self(), owner)))) {
     return acr_session__makeSessionclosed(sym("not-owner"));
+  } else if ((!al_truthy(acr_session____acr_rt_pid_alive(ctrl)))) {
+    return acr_session__chanExitedResult(ctrl);
   } else {
     send(ctrl, AcrSession__ChanSendReq(owner, value));
     const __xar_msg = recv(); // recv-match
@@ -953,9 +1002,9 @@ function acr_session__boundedChanRecv(receiver) {
 }
 
 /**
- * Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
- * or sends after close or SessionClosed return SessionClosed immediately without blocking;
- * the coordinator exits automatically once the owner terminates.
+ * Atomically send credited EOF through the coordinator, join the consumer, and consume the coordinator's
+ * DOWN, so a finished close leaves no actor behind even in a long-lived producer. Closes or sends after
+ * close or SessionClosed return SessionClosed immediately without blocking.
  */
 /** @template A @param {AcrSession__BoundedChan<A>} ch @caps !actors @returns {(boolean | AcrSession__SessionClosed)} */
 function acr_session__boundedChanClose(ch) {
@@ -963,6 +1012,8 @@ function acr_session__boundedChanClose(ch) {
   const ctrl = acr_session__boundedchanCtrl(ch);
   if ((!(al_equal(self(), owner)))) {
     return acr_session__makeSessionclosed(sym("not-owner"));
+  } else if ((!al_truthy(acr_session____acr_rt_pid_alive(ctrl)))) {
+    return acr_session__chanExitedResult(ctrl);
   } else {
     send(ctrl, AcrSession__ChanCloseReq(owner));
     const __xar_msg = recv(); // recv-match
@@ -970,6 +1021,7 @@ function acr_session__boundedChanClose(ch) {
       const from = __xar_msg.from;
       const res = __xar_msg.result;
       if (al_equal(from, ctrl)) {
+        acr_session__awaitDown(ctrl);
         return res;
       }
     }

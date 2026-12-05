@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 222 fns, 0 structs | 92 effectful]
-% effects: sys-exec=35, io=6
+% [Alien pure view (erlang) | 221 fns, 0 structs | 90 effectful]
+% effects: sys-exec=33, io=6
 -module(alien_mod).
--export([xar_shell_argv/1, xar_write_stdout/1, xar_safe_sh_argv/2, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/4, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_host_is_macos_p/0, xar_apple_os_symlink_target/1, xar_sh_portable_fns/0, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_entry_diagnostic/4, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/9, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_entry_checks/4, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
+-export([xar_shell_argv/1, xar_write_stdout/1, xar_safe_sh_argv/2, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/4, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_entry_diagnostic/4, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/9, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_entry_checks/4, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
 -export_type([xar_strlist/0, xar_opts/0, xar_strset/0, xar_result/0, xar_tagresult/0, xar_vecres/0]).
 
 %% List of strings (CLI arguments, path segments, module names).
@@ -67,6 +67,49 @@ xar_let_err_with(ErrSpec, Bnds, Body) ->
             Ebody = al_car(al_cdr(ErrSpec)),
             ['let', [['res#', al_nth(1, B)]], ['if', [eq, [car, 'res#'], [quote, err]], ['let', [[Evar, [cdr, 'res#']]], Ebody], ['let', [[al_car(B), [cdr, 'res#']]], (['xar-let-err-with'] ++ [ErrSpec] ++ [al_cdr(Bnds)] ++ Body)]]]
     end.
+
+%% Run a child alien-run with the shared BASE command prefix followed by the given arguments.
+% @macro
+xar_m_st_run(Base, Args) ->
+    ['xar-st-exec', [append, Base, ([list] ++ Args)]].
+
+%% True when a child run exited 0.
+% @macro
+xar_m_rc0(R) ->
+    ['fx=', ['vec-get-or', R, 0, 1], 0].
+
+%% True when a child run exited 0 and printed exactly OUT on stdout.
+% @macro
+xar_m_ok_out(R, Out) ->
+    ['and', ['fx=', ['vec-get-or', R, 0, 1], 0], [equal, ['vec-get-or', R, 1, ""], Out]].
+
+%% True when a child run failed with a nonzero exit and its stderr mentions SUB.
+% @macro
+xar_m_fail_has(R, Sub) ->
+    ['and', ['not', ['fx=', ['vec-get-or', R, 0, 0], 0]], ['xar-str-contains-p', ['vec-get-or', R, 2, ""], Sub]].
+
+%% Run a child alien-run like `xar-m-st-run`, but from working directory DIR (with CDPATH cleared).
+% @macro
+xar_m_st_run_in(Dir, Base, Args) ->
+    ['xar-st-exec', [append, [list, "/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", Dir], Base, ([list] ++ Args)]].
+
+%% A child run's stdout with one trailing newline stripped (e.g. a `--build-only` binary path).
+% @macro
+xar_m_out1(R) ->
+    ['xar-strip-one-nl', ['vec-get-or', R, 1, ""]].
+
+%% True when every listed child run failed with a nonzero exit and mentions SUB on stderr.
+% @macro
+xar_m_all_fail_has(Sub, Rs) ->
+    case al_null(al_cdr(Rs)) of
+        true -> ['xar-m-fail-has', al_car(Rs), Sub];
+        false -> ['and', ['xar-m-fail-has', al_car(Rs), Sub], (['xar-m-all-fail-has'] ++ [Sub] ++ al_cdr(Rs))]
+    end.
+
+%% Render a child run's exit code (-1 when absent) for failure diagnostics.
+% @macro
+xar_m_rc_str(R) ->
+    [str, ['vec-get-or', R, 0, -1]].
 
 %% Build an internal shell command without inherited Bash options.
 % -spec xar_shell_argv(xar_strlist()) -> xar_strlist().
@@ -1217,15 +1260,7 @@ xar_walk_abs_symlink_stack(Segs, Stk) ->
                     end,
                     St = xar_try_lstat(Next),
                     case al_truthy(xar_symlink_stat_p(St)) of
-                        true ->
-                            Os = case (Stk =:= nil orelse Stk =:= []) of
-                                true -> xar_apple_os_symlink_target(Next);
-                                false -> nil
-                            end,
-                            case (Os =:= nil orelse Os =:= []) of
-                                true -> Next;
-                                false -> xar_walk_abs_symlink_stack(Rem, [Os, "/private"])
-                            end;
+                        true -> Next;
                         false -> xar_walk_abs_symlink_stack(Rem, al_cons(Next, Stk))
                     end
                 end
@@ -1315,8 +1350,7 @@ xar_path_symlink_hit(Path, ProcEnv) ->
         end
     end.
 
-%% Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe; without /proc
-%% (macOS) fall back to argv0 when absolute or containing '/' (`build/alien-run`, canonicalized against the CWD).
+%% Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe, falling back to argv0.
 % !caps: (!fs-ro !try)
 % -spec xar_real_self_exe(string()) -> string().
 xar_real_self_exe(Argv0) ->
@@ -1331,59 +1365,9 @@ xar_real_self_exe(Argv0) ->
                 true -> Rp;
                 false -> Argv0
             end;
-            false -> case ((al_len(Argv0) > 0) andalso (string_find(Argv0, "/", 0) >= 0)) of
-                true -> Rp_1 = xar_realpath(Argv0),
-                case (is_list(Rp_1) andalso al_truthy(xar_abs_path_p(Rp_1))) of
-                    true -> Rp_1;
-                    false -> ""
-                end;
-                false -> ""
-            end
+            false -> ""
         end
     end.
-
-%% Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
-%% every macOS install ships is a regular file, so every Linux code path stays unchanged.
-% !caps: (!fs-ro !try)
-% -spec xar_host_is_macos_p() -> boolean().
-xar_host_is_macos_p() ->
-    case al_null(xar_try_lstat("/proc/self")) of
-        true ->
-            xar_regular_file_p("/System/Library/CoreServices/SystemVersion.plist");
-        false -> nil
-    end.
-
-%% Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
-%% on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
-% !caps: (!fs-ro !try)
-% -spec xar_apple_os_symlink_target(string()) -> any().
-xar_apple_os_symlink_target(P) ->
-    case (((P =:= "/tmp") orelse (P =:= "/var")) andalso al_truthy(xar_host_is_macos_p())) of
-        true ->
-            R = al_try(fun() -> sys_readlink(P) end),
-            Tg = case (al_at(R, 0) =:= ok) of
-                true -> al_at(R, 1);
-                false -> nil
-            end,
-            Phys = ("/private" ++ P),
-            case (is_list(Tg) andalso
-                ((Tg =:= ("private" ++ P)) orelse (Tg =:= Phys)) andalso
-                (not al_truthy(xar_symlink_stat_p(xar_try_lstat("/private")))) andalso
-                (not al_truthy(xar_symlink_stat_p(xar_try_lstat(Phys)))) andalso
-                al_truthy(xar_dir_p(Phys))) of
-                true -> Phys;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% POSIX shell prelude for macOS-reachable scripts (GNU coreutils on Linux, BSD userland on macOS): `st FMT ARGS`
-%% runs GNU `stat -c FMT` or the BSD `stat -f` translation (%a %h %Y %Z %s %f %A), `cm_d` applies a directory mode
-%% clearing setgid (GNU 5-digit form), `mv_t` replaces a non-directory (`mv -fT` / `mv -fh`), `cp_mode` copies a
-%% mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
-% -spec xar_sh_portable_fns() -> string().
-xar_sh_portable_fns() ->
-    "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod -- \"0$1\" \"$2\" 2>/dev/null || chmod -- \"$1\" \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod -- \"$_cm\" \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; ".
 
 %% Return the canonical directory containing the running executable, or "" when unknown.
 % !caps: (!fs-ro !try)
@@ -1578,7 +1562,7 @@ xar_resolve_lib_dir(Explicit, RepoRoot) ->
 xar_mktemp_dir(Pfx) ->
     Ex = sys_exec(
         xar_safe_sh_argv(
-            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && (chmod -- 00700 \"$d\" 2>/dev/null || chmod -- 0700 \"$d\") && printf '%s' \"$d\"",
+            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
             ["_", Pfx]
         ),
         ""
@@ -1596,7 +1580,7 @@ xar_mktemp_dir(Pfx) ->
 xar_mktemp_dir_in(Parent, Pfx) ->
     Ex = sys_exec(
         xar_safe_sh_argv(
-            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && (chmod -- 00700 \"$d\" 2>/dev/null || chmod -- 0700 \"$d\") && printf '%s' \"$d\"",
+            "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
             ["_", Parent, Pfx]
         ),
         ""
@@ -1736,25 +1720,14 @@ xar_parse_stat_lines_loop(Lines, Acc) ->
     end.
 
 %% Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell).
-%% macOS BSD stat prints the same ten fields via `stat [-L] -f` (%Xp hex mode, %l nlink, %z size, %m/%c and %Sm/%Sc).
-% !caps: (!fs-ro !exec !try)
+% !caps: !exec
 % -spec xar_stat_batch(boolean(), xar_strlist()) -> xar_result().
 xar_stat_batch(FollowP, Paths) ->
-    Bsd = xar_host_is_macos_p(),
-    Flags = case al_truthy(Bsd) of
-        true -> case al_truthy(FollowP) of
-            true -> ["-L", "-f", "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc"];
-            false -> ["-f", "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc"]
-        end;
-        false -> [
-            case al_truthy(FollowP) of
-                true -> "-Lc";
-                false -> "-c"
-            end,
-            "%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z"
-        ]
+    Flag = case al_truthy(FollowP) of
+        true -> "-Lc";
+        false -> "-c"
     end,
-    Cmd = al_cons("stat", (Flags ++ al_cons("--", Paths))),
+    Cmd = ["stat" | [Flag | ["%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z" | al_cons("--", Paths)]]],
     Ex = sys_exec(Cmd, ""),
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
@@ -2406,6 +2379,24 @@ xar_parse_one_sym(S, Start, End) ->
         false -> nil
     end.
 
+%% Finish one module-body child form whose head ends at HEND: validate it when it is an `(import ...)`, then
+%% resume the child scan after it.
+% local
+% -spec xar_m_scan_mod_form(string(), integer(), integer(), boolean(), integer(), any(), xar_strset(), xar_strlist()) -> any().
+xar_m_scan_mod_form(Txt, P, Hend, IsImp, N, CurMod, SeenImps, ImpsRev) ->
+    End = xar_raw_skip_balanced(Txt, Hend, N, 1, nil),
+    case (End < 0) of
+        true -> {values, fallback, N, SeenImps, ImpsRev};
+        false -> case al_truthy(IsImp) of
+            true -> {values, St, A, B} = xar_check_raw_import(Txt, P, End, CurMod, SeenImps, ImpsRev),
+            case (St =:= ok) of
+                true -> xar_fast_scan_mod_children(Txt, End, N, CurMod, A, B);
+                false -> {values, St, A, B, nil}
+            end;
+            false -> xar_fast_scan_mod_children(Txt, End, N, CurMod, SeenImps, ImpsRev)
+        end
+    end.
+
 %% Scan direct child forms inside a top-level `(module ...)` body, parsing only `(import ...)` forms and skipping all other forms.
 % local
 % -spec xar_fast_scan_mod_children(string(), integer(), integer(), any(), xar_strset(), xar_strlist()) -> any().
@@ -2430,18 +2421,16 @@ xar_fast_scan_mod_children(Txt, I, N, CurMod, SeenImps, ImpsRev) ->
                                     case (Hend < 0) of
                                         true -> {values, fallback, N, SeenImps, ImpsRev};
                                         false ->
-                                            End = xar_raw_skip_balanced(Txt, Hend, N, 1, nil),
-                                            case (End < 0) of
-                                                true -> {values, fallback, N, SeenImps, ImpsRev};
-                                                false -> case (xar_parse_one_sym(Txt, Hp, Hend) =:= import) of
-                                                    true -> {values, St, A, B} = xar_check_raw_import(Txt, P, End, CurMod, SeenImps, ImpsRev),
-                                                    case (St =:= ok) of
-                                                        true -> xar_fast_scan_mod_children(Txt, End, N, CurMod, A, B);
-                                                        false -> {values, St, A, B, nil}
-                                                    end;
-                                                    false -> xar_fast_scan_mod_children(Txt, End, N, CurMod, SeenImps, ImpsRev)
-                                                end
-                                            end
+                                            xar_m_scan_mod_form(
+                                                Txt,
+                                                P,
+                                                Hend,
+                                                (xar_parse_one_sym(Txt, Hp, Hend) =:= import),
+                                                N,
+                                                CurMod,
+                                                SeenImps,
+                                                ImpsRev
+                                            )
                                     end;
                                     false -> case ((Hc =:= 40) orelse
                                         (Hc =:= 34) orelse
@@ -2449,39 +2438,91 @@ xar_fast_scan_mod_children(Txt, I, N, CurMod, SeenImps, ImpsRev) ->
                                         (Hc =:= 96) orelse
                                         (Hc =:= 44) orelse
                                         ((Hc =:= 35) andalso (al_wrap((Hp + 1)) < N) andalso (al_at(Txt, al_wrap((Hp + 1))) =:= 40))) of
-                                        true -> End_1 = xar_raw_skip_balanced(Txt, Hp, N, 1, nil),
-                                        case (End_1 < 0) of
+                                        true -> End = xar_raw_skip_balanced(Txt, Hp, N, 1, nil),
+                                        case (End < 0) of
                                             true -> {values, fallback, N, SeenImps, ImpsRev};
-                                            false -> xar_fast_scan_mod_children(Txt, End_1, N, CurMod, SeenImps, ImpsRev)
+                                            false -> xar_fast_scan_mod_children(Txt, End, N, CurMod, SeenImps, ImpsRev)
                                         end;
                                         false -> Hend_1 = bytes_scan_atom(Txt, Hp),
-                                        IsImp = case (al_wrap((Hend_1 - Hp)) =:= 6) of true -> xar_import_at_p(Txt, Hp, N); false -> nil end,
-                                        End_2 = xar_raw_skip_balanced(Txt, Hend_1, N, 1, nil),
-                                        case (End_2 < 0) of
-                                            true -> {values, fallback, N, SeenImps, ImpsRev};
-                                            false -> case al_truthy(IsImp) of
-                                                true -> {values, St_1, A_1, B_1} = xar_check_raw_import(Txt, P, End_2, CurMod, SeenImps, ImpsRev),
-                                                case (St_1 =:= ok) of
-                                                    true -> xar_fast_scan_mod_children(Txt, End_2, N, CurMod, A_1, B_1);
-                                                    false -> {values, St_1, A_1, B_1, nil}
-                                                end;
-                                                false -> xar_fast_scan_mod_children(Txt, End_2, N, CurMod, SeenImps, ImpsRev)
-                                            end
-                                        end
+                                        xar_m_scan_mod_form(
+                                            Txt,
+                                            P,
+                                            Hend_1,
+                                            case (al_wrap((Hend_1 - Hp)) =:= 6) of true -> xar_import_at_p(Txt, Hp, N); false -> nil end,
+                                            N,
+                                            CurMod,
+                                            SeenImps,
+                                            ImpsRev
+                                        )
                                     end
                                 end
                             end
                     end;
-                    false -> End_3 = xar_raw_skip_datum(Txt, P, N),
-                    case (End_3 < 0) of
+                    false -> End_1 = xar_raw_skip_datum(Txt, P, N),
+                    case (End_1 < 0) of
                         true -> {values, fallback, N, SeenImps, ImpsRev};
-                        false -> case ((al_wrap((End_3 - P)) =:= 1) andalso (C =:= 46)) of
+                        false -> case ((al_wrap((End_1 - P)) =:= 1) andalso (C =:= 46)) of
                             true -> {values, fallback, N, SeenImps, ImpsRev};
-                            false -> xar_fast_scan_mod_children(Txt, End_3, N, CurMod, SeenImps, ImpsRev)
+                            false -> xar_fast_scan_mod_children(Txt, End_1, N, CurMod, SeenImps, ImpsRev)
                         end
                     end
                 end
             end
+    end.
+
+%% Finish one top-level form whose head symbol ends at HEND: validate an `import` head, descend into a
+%% `module` body, or skip any other form, then resume the top-level scan after it.
+% local
+% -spec xar_m_scan_top_form(string(), integer(), integer(), any(), integer(), xar_strset(), xar_strset(), xar_strlist()) -> any().
+xar_m_scan_top_form(Txt, P, Hend, Kind, N, Inlines, SeenImps, ImpsRev) ->
+    case (Kind =:= import) of
+        true -> End = xar_raw_skip_balanced(Txt, Hend, N, 1, nil),
+        case (End < 0) of
+            true -> {values, fallback, nil, nil};
+            false ->
+                {values, St, A, B} = xar_check_raw_import(Txt, P, End, nil, SeenImps, ImpsRev),
+                case (St =:= ok) of
+                    true -> xar_fast_scan_top(Txt, End, N, Inlines, A, B);
+                    false -> {values, St, A, nil}
+                end
+        end;
+        false -> case (Kind =:= module) of
+            true -> Np = xar_raw_skip_ws(Txt, Hend, N),
+            case (Np >= N) of
+                true -> {values, fallback, nil, nil};
+                false -> case (al_at(Txt, Np) =:= 41) of
+                    true -> xar_fast_scan_top(Txt, al_wrap((Np + 1)), N, Inlines, SeenImps, ImpsRev);
+                    false -> Nend = xar_raw_skip_datum(Txt, Np, N),
+                    Nc = al_at(Txt, Np),
+                    case ((Nend < 0) orelse ((al_wrap((Nend - Np)) =:= 1) andalso (Nc =:= 46))) of
+                        true -> {values, fallback, nil, nil};
+                        false ->
+                            Msym = case ((Nc =:= 40) orelse (Nc =:= 34) orelse (Nc =:= 39) orelse (Nc =:= 96) orelse (Nc =:= 44)) of
+                                true -> nil;
+                                false -> xar_parse_one_sym(Txt, Np, Nend)
+                            end,
+                            Mname = case (Msym =:= nil orelse Msym =:= []) of
+                                true -> nil;
+                                false -> al_str(Msym)
+                            end,
+                            In2 = case (Mname =:= nil orelse Mname =:= []) of
+                                true -> Inlines;
+                                false -> al_put(Inlines, Mname, true)
+                            end,
+                            {values, St_1, Mend, S2, Ir2} = xar_fast_scan_mod_children(Txt, Nend, N, Mname, SeenImps, ImpsRev),
+                            case (St_1 =:= ok) of
+                                true -> xar_fast_scan_top(Txt, Mend, N, In2, S2, Ir2);
+                                false -> {values, St_1, Mend, nil}
+                            end
+                    end
+                end
+            end;
+            false -> End_1 = xar_raw_skip_balanced(Txt, Hend, N, 1, nil),
+            case (End_1 < 0) of
+                true -> {values, fallback, nil, nil};
+                false -> xar_fast_scan_top(Txt, End_1, N, Inlines, SeenImps, ImpsRev)
+            end
+        end
     end.
 
 %% Scan top-level forms in raw source bytes without building a full AST, parsing only `(import ...)` and `(module <name> ...)` headers.
@@ -2507,57 +2548,7 @@ xar_fast_scan_top(Txt, I, N, Inlines, SeenImps, ImpsRev) ->
                                     true -> Hend = xar_raw_skip_lit(Txt, al_wrap((Hp + 1)), N, 124),
                                     case (Hend < 0) of
                                         true -> {values, fallback, nil, nil};
-                                        false ->
-                                            Hsym = xar_parse_one_sym(Txt, Hp, Hend),
-                                            case (Hsym =:= import) of
-                                                true -> End = xar_raw_skip_balanced(Txt, Hend, N, 1, nil),
-                                                case (End < 0) of
-                                                    true -> {values, fallback, nil, nil};
-                                                    false ->
-                                                        {values, St, A, B} = xar_check_raw_import(Txt, P, End, nil, SeenImps, ImpsRev),
-                                                        case (St =:= ok) of
-                                                            true -> xar_fast_scan_top(Txt, End, N, Inlines, A, B);
-                                                            false -> {values, St, A, nil}
-                                                        end
-                                                end;
-                                                false -> case (Hsym =:= module) of
-                                                    true -> Np = xar_raw_skip_ws(Txt, Hend, N),
-                                                    case (Np >= N) of
-                                                        true -> {values, fallback, nil, nil};
-                                                        false -> case (al_at(Txt, Np) =:= 41) of
-                                                            true -> xar_fast_scan_top(Txt, al_wrap((Np + 1)), N, Inlines, SeenImps, ImpsRev);
-                                                            false -> Nend = xar_raw_skip_datum(Txt, Np, N),
-                                                            Nc = al_at(Txt, Np),
-                                                            case ((Nend < 0) orelse ((al_wrap((Nend - Np)) =:= 1) andalso (Nc =:= 46))) of
-                                                                true -> {values, fallback, nil, nil};
-                                                                false ->
-                                                                    Msym = case ((Nc =:= 40) orelse (Nc =:= 34) orelse (Nc =:= 39) orelse (Nc =:= 96) orelse (Nc =:= 44)) of
-                                                                        true -> nil;
-                                                                        false -> xar_parse_one_sym(Txt, Np, Nend)
-                                                                    end,
-                                                                    Mname = case (Msym =:= nil orelse Msym =:= []) of
-                                                                        true -> nil;
-                                                                        false -> al_str(Msym)
-                                                                    end,
-                                                                    In2 = case (Mname =:= nil orelse Mname =:= []) of
-                                                                        true -> Inlines;
-                                                                        false -> al_put(Inlines, Mname, true)
-                                                                    end,
-                                                                    {values, St_1, Mend, S2, Ir2} = xar_fast_scan_mod_children(Txt, Nend, N, Mname, SeenImps, ImpsRev),
-                                                                    case (St_1 =:= ok) of
-                                                                        true -> xar_fast_scan_top(Txt, Mend, N, In2, S2, Ir2);
-                                                                        false -> {values, St_1, Mend, nil}
-                                                                    end
-                                                            end
-                                                        end
-                                                    end;
-                                                    false -> End_1 = xar_raw_skip_balanced(Txt, Hend, N, 1, nil),
-                                                    case (End_1 < 0) of
-                                                        true -> {values, fallback, nil, nil};
-                                                        false -> xar_fast_scan_top(Txt, End_1, N, Inlines, SeenImps, ImpsRev)
-                                                    end
-                                                end
-                                            end
+                                        false -> xar_m_scan_top_form(Txt, P, Hend, xar_parse_one_sym(Txt, Hp, Hend), N, Inlines, SeenImps, ImpsRev)
                                     end;
                                     false -> case ((Hc =:= 40) orelse
                                         (Hc =:= 34) orelse
@@ -2565,74 +2556,29 @@ xar_fast_scan_top(Txt, I, N, Inlines, SeenImps, ImpsRev) ->
                                         (Hc =:= 96) orelse
                                         (Hc =:= 44) orelse
                                         ((Hc =:= 35) andalso (al_wrap((Hp + 1)) < N) andalso (al_at(Txt, al_wrap((Hp + 1))) =:= 40))) of
-                                        true -> End_2 = xar_raw_skip_balanced(Txt, Hp, N, 1, nil),
-                                        case (End_2 < 0) of
+                                        true -> End = xar_raw_skip_balanced(Txt, Hp, N, 1, nil),
+                                        case (End < 0) of
                                             true -> {values, fallback, nil, nil};
-                                            false -> xar_fast_scan_top(Txt, End_2, N, Inlines, SeenImps, ImpsRev)
+                                            false -> xar_fast_scan_top(Txt, End, N, Inlines, SeenImps, ImpsRev)
                                         end;
                                         false -> Hend_1 = bytes_scan_atom(Txt, Hp),
                                         Hlen = al_wrap((Hend_1 - Hp)),
-                                        case ((Hlen =:= 6) andalso al_truthy(xar_import_at_p(Txt, Hp, N))) of
-                                            true -> End_3 = xar_raw_skip_balanced(Txt, Hend_1, N, 1, nil),
-                                            case (End_3 < 0) of
-                                                true -> {values, fallback, nil, nil};
-                                                false ->
-                                                    {values, St_2, A_1, B_1} = xar_check_raw_import(Txt, P, End_3, nil, SeenImps, ImpsRev),
-                                                    case (St_2 =:= ok) of
-                                                        true -> xar_fast_scan_top(Txt, End_3, N, Inlines, A_1, B_1);
-                                                        false -> {values, St_2, A_1, nil}
-                                                    end
-                                            end;
+                                        Kind = case ((Hlen =:= 6) andalso al_truthy(xar_import_at_p(Txt, Hp, N))) of
+                                            true -> import;
                                             false -> case ((Hlen =:= 6) andalso al_truthy(xar_module_at_p(Txt, Hp, N))) of
-                                                true -> Np_1 = xar_raw_skip_ws(Txt, Hend_1, N),
-                                                case (Np_1 >= N) of
-                                                    true -> {values, fallback, nil, nil};
-                                                    false -> case (al_at(Txt, Np_1) =:= 41) of
-                                                        true -> xar_fast_scan_top(Txt, al_wrap((Np_1 + 1)), N, Inlines, SeenImps, ImpsRev);
-                                                        false -> Nend_1 = xar_raw_skip_datum(Txt, Np_1, N),
-                                                        Nc_1 = al_at(Txt, Np_1),
-                                                        case ((Nend_1 < 0) orelse ((al_wrap((Nend_1 - Np_1)) =:= 1) andalso (Nc_1 =:= 46))) of
-                                                            true -> {values, fallback, nil, nil};
-                                                            false ->
-                                                                Msym_1 = case ((Nc_1 =:= 40) orelse
-                                                                    (Nc_1 =:= 34) orelse
-                                                                    (Nc_1 =:= 39) orelse
-                                                                    (Nc_1 =:= 96) orelse
-                                                                    (Nc_1 =:= 44)) of
-                                                                    true -> nil;
-                                                                    false -> xar_parse_one_sym(Txt, Np_1, Nend_1)
-                                                                end,
-                                                                Mname_1 = case (Msym_1 =:= nil orelse Msym_1 =:= []) of
-                                                                    true -> nil;
-                                                                    false -> al_str(Msym_1)
-                                                                end,
-                                                                In2_1 = case (Mname_1 =:= nil orelse Mname_1 =:= []) of
-                                                                    true -> Inlines;
-                                                                    false -> al_put(Inlines, Mname_1, true)
-                                                                end,
-                                                                {values, St_3, Mend_1, S2_1, Ir2_1} = xar_fast_scan_mod_children(Txt, Nend_1, N, Mname_1, SeenImps, ImpsRev),
-                                                                case (St_3 =:= ok) of
-                                                                    true -> xar_fast_scan_top(Txt, Mend_1, N, In2_1, S2_1, Ir2_1);
-                                                                    false -> {values, St_3, Mend_1, nil}
-                                                                end
-                                                        end
-                                                    end
-                                                end;
-                                                false -> End_4 = xar_raw_skip_balanced(Txt, Hend_1, N, 1, nil),
-                                                case (End_4 < 0) of
-                                                    true -> {values, fallback, nil, nil};
-                                                    false -> xar_fast_scan_top(Txt, End_4, N, Inlines, SeenImps, ImpsRev)
-                                                end
+                                                true -> module;
+                                                false -> nil
                                             end
-                                        end
+                                        end,
+                                        xar_m_scan_top_form(Txt, P, Hend_1, Kind, N, Inlines, SeenImps, ImpsRev)
                                     end
                                 end
                             end
                     end;
-                    false -> End_5 = xar_raw_skip_datum(Txt, P, N),
-                    case ((End_5 < 0) orelse ((al_wrap((End_5 - P)) =:= 1) andalso (C =:= 46))) of
+                    false -> End_1 = xar_raw_skip_datum(Txt, P, N),
+                    case ((End_1 < 0) orelse ((al_wrap((End_1 - P)) =:= 1) andalso (C =:= 46))) of
                         true -> {values, fallback, nil, nil};
-                        false -> xar_fast_scan_top(Txt, End_5, N, Inlines, SeenImps, ImpsRev)
+                        false -> xar_fast_scan_top(Txt, End_1, N, Inlines, SeenImps, ImpsRev)
                     end
                 end
             end
@@ -3216,7 +3162,7 @@ xar_compute_cache_key(Opts, ToolFp, Src, Mods) ->
 % !caps: !exec
 % -spec xar_ensure_cache_dir_slow(string()) -> xar_result().
 xar_ensure_cache_dir_slow(Dir) ->
-    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " ++ "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " ++ xar_sh_portable_fns() ++ "chk_pfx() { " ++ "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " ++ "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " ++ "cur=\"/\"; p=\"${p#/}\"; " ++ "while [ -n \"$p\" ]; do " ++ "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " ++ "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " ++ "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " ++ "if [ -L \"$cur\" ]; then if os_lnk \"$cur\"; then cur=\"/private$cur\"; else printf '%s' \"$cur\"; return 2; fi; fi; " ++ "done; return 0; }; " ++ "chk_pfx \"$d\" || exit 2; " ++ "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " ++ "need_purge=0; me=$(id -u) || exit 1; " ++ "if [ -e \"$d\" ]; then " ++ "[ -d \"$d\" ] || exit 3; " ++ "ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; " ++ "[ \"$ow\" = \"$me\" ] || exit 4; " ++ "if [ \"$(st '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " ++ "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " ++ "else " ++ "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "cm_d 0700 \"$d\" 2>/dev/null || exit 5; " ++ "need_purge=1; " ++ "fi; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "[ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " ++ "sent=\"$d/.alien-run-v2-owner\"; " ++ "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(st '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " ++ "if [ \"$need_purge\" = 1 ]; then " ++ "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " ++ "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " ++ "if [ -L \"$f\" ] || [ \"$(st '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " ++ "done; set -f; " ++ "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " ++ "chmod -- 0600 \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " ++ "fi; " ++ "readlink -f -- \"$d\""),
+    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test true pwd umask id stat chmod mkdir rm mktemp printf mv readlink 2>/dev/null; " ++ "unset GLOBIGNORE; PATH=/usr/bin:/bin; d=\"$1\"; " ++ "chk_pfx() { " ++ "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " ++ "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " ++ "cur=\"/\"; p=\"${p#/}\"; " ++ "while [ -n \"$p\" ]; do " ++ "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " ++ "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " ++ "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " ++ "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " ++ "done; return 0; }; " ++ "chk_pfx \"$d\" || exit 2; " ++ "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " ++ "need_purge=0; me=$(id -u) || exit 1; " ++ "if [ -e \"$d\" ]; then " ++ "[ -d \"$d\" ] || exit 3; " ++ "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " ++ "[ \"$ow\" = \"$me\" ] || exit 4; " ++ "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " ++ "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " ++ "else " ++ "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " ++ "need_purge=1; " ++ "fi; " ++ "chk_pfx \"$d\" || exit 2; " ++ "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " ++ "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " ++ "sent=\"$d/.alien-run-v2-owner\"; " ++ "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " ++ "if [ \"$need_purge\" = 1 ]; then " ++ "set +f; for f in \"$d\"/script-* \"$d\"/.hint-*; do set -f; " ++ "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " ++ "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " ++ "done; set -f; " ++ "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " ++ "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " ++ "fi; " ++ "readlink -f -- \"$d\""),
     Ex = sys_exec(xar_safe_sh_argv(ShCmd, ["_", Dir]), ""),
     Rc = al_nth(0, Ex),
     Out = xar_strip_one_nl(al_nth(1, Ex)),
@@ -3366,7 +3312,7 @@ xar_resolve_cache_dir(Explicit, RepoRoot, ProcEnv, ProcSt, Mnts) ->
 % !caps: !exec
 % -spec xar_cache_check_owners_slow(string(), string(), string()) -> boolean().
 xar_cache_check_owners_slow(CacheDir, Entry, Sidecar) ->
-    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; " ++ xar_sh_portable_fns() ++ "me=$(id -u) || exit 1; " ++ "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(st '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " ++ "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(st '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " ++ "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(st '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"),
+    ShCmd = ("IFS=' \t\n'; set -f; unset -f '[' test id stat 2>/dev/null; PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " ++ "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " ++ "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " ++ "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"),
     Ex = sys_exec(xar_safe_sh_argv(ShCmd, ["_", CacheDir, Entry, Sidecar]), ""),
     (al_nth(0, Ex) =:= 0).
 
@@ -3498,7 +3444,7 @@ xar_ensure_file_mode(Path, WantMode, OctStr) ->
         true -> nil;
         false -> case ((al_nth(2, St) band 4095) =:= WantMode) of
             true -> true;
-            false -> case (not (al_nth(0, sys_exec(["chmod", "--", OctStr, Path], "")) =:= 0)) of
+            false -> case (not (al_nth(0, sys_exec(["chmod", OctStr, "--", Path], "")) =:= 0)) of
                 true -> nil;
                 false -> St2 = sys_lstat(Path),
                 case al_truthy(xar_reg_stat_p(St2)) of
@@ -3672,7 +3618,7 @@ xar_cache_publish_staged(StageDir, StagedBin, StagedSha, Entry, Sidecar, CacheDi
     case (not al_truthy(xar_regular_file_p(StagedBin))) of
         true -> xar_rm_temp_dir(StageDir),
         al_vec(['sys-err', "compiler succeeded but produced no binary"]);
-        false -> case (not al_truthy(xar_ensure_file_mode(StagedBin, 448, "0700"))) of
+        false -> case (not al_truthy(xar_ensure_file_mode(StagedBin, 448, "00700"))) of
             true -> xar_rm_temp_dir(StageDir),
             al_vec(['sys-err', "failed to chmod 0700 staged script binary"]);
             false -> Br = xar_try_mmap_file(StagedBin),
@@ -3686,7 +3632,7 @@ xar_cache_publish_staged(StageDir, StagedBin, StagedSha, Entry, Sidecar, CacheDi
                     case (not (al_vec_get_or(Wr, 0, err) =:= ok)) of
                         true -> xar_rm_temp_dir(StageDir),
                         al_vec(['sys-err', "failed to write cache sha256 sidecar"]);
-                        false -> case (not al_truthy(xar_ensure_file_mode(StagedSha, 384, "0600"))) of
+                        false -> case (not al_truthy(xar_ensure_file_mode(StagedSha, 384, "00600"))) of
                             true -> xar_rm_temp_dir(StageDir),
                             al_vec(['sys-err', "failed to chmod 0600 cache sha256 sidecar"]);
                             false -> case (not al_truthy(sys_rename(StagedSha, Sidecar))) of
@@ -4384,27 +4330,21 @@ xar_st_exec(Cmd) ->
 % !caps: (!io !exec)
 % -spec xar_st_exec_tmpdir(string(), xar_strlist()) -> xar_vecres().
 xar_st_exec_tmpdir(Tmpdir, Cmd) ->
-    ShCmd = (["/bin/sh", "-c", "TMPDIR=\"$1\"; export TMPDIR; shift; exec -- \"$@\"", "_", Tmpdir] ++ Cmd),
-    T0 = sys_time_ns(),
-    Ex = sys_exec(ShCmd, ""),
-    T1 = sys_time_ns(),
-    al_vec([xar_norm_rc(al_nth(0, Ex)), al_nth(1, Ex), al_nth(2, Ex), (T1 - T0)]).
+    xar_st_exec((["/bin/sh", "-c", "TMPDIR=\"$1\"; export TMPDIR; shift; exec -- \"$@\"", "_", Tmpdir] ++ Cmd)).
 
 %% Run a child alien-run invocation with custom TMPDIR and ALIEN_SCRIPT_NO_CACHE=1 for env bypass tests.
 % !caps: (!io !exec)
 % -spec xar_st_exec_env_nocache(string(), xar_strlist()) -> xar_vecres().
 xar_st_exec_env_nocache(Tmpdir, Cmd) ->
-    ShCmd = ([
-    "/bin/sh",
-    "-c",
-    "TMPDIR=\"$1\"; ALIEN_SCRIPT_NO_CACHE=1; export TMPDIR ALIEN_SCRIPT_NO_CACHE; shift; exec -- \"$@\"",
-    "_",
-    Tmpdir
-] ++ Cmd),
-    T0 = sys_time_ns(),
-    Ex = sys_exec(ShCmd, ""),
-    T1 = sys_time_ns(),
-    al_vec([xar_norm_rc(al_nth(0, Ex)), al_nth(1, Ex), al_nth(2, Ex), (T1 - T0)]).
+    xar_st_exec(
+        ([
+            "/bin/sh",
+            "-c",
+            "TMPDIR=\"$1\"; ALIEN_SCRIPT_NO_CACHE=1; export TMPDIR ALIEN_SCRIPT_NO_CACHE; shift; exec -- \"$@\"",
+            "_",
+            Tmpdir
+        ] ++ Cmd)
+    ).
 
 %% Return t iff string s ends with exact suffix sfx.
 % -spec xar_ends_with_p(string(), string()) -> boolean().
@@ -4462,54 +4402,42 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     HlScript = xar_path_join(Work, "hl_s.aln"),
     _Mhl = sys_mkdir(HlOther),
     _Whl = write_file(HlScript, "(def xa-cli-main () !io (print \"hl-ok\") 0)\n"),
-    R160 = xar_st_exec((Base ++ ["--cache-dir", HlCache, "--build-only", HlScript])),
+    R160 = xar_m_st_run(Base, ["--cache-dir", HlCache, "--build-only", HlScript]),
     HlBin = xar_trim(al_vec_get_or(R160, 1, "")),
     HlSha = (HlBin ++ ".sha256"),
     HlSent = xar_path_join(HlCache, ".alien-run-v2-owner"),
     In1 = xar_st_ino_nlink(HlBin),
     _L1 = sys_exec(["ln", "--", HlBin, xar_path_join(HlOther, "b1")], ""),
     _L2 = sys_exec(["ln", "--", HlSent, xar_path_join(HlOther, "s1")], ""),
-    R161 = xar_st_exec((Base ++ ["--cache-dir", HlCache, HlScript])),
+    R161 = xar_m_st_run(Base, ["--cache-dir", HlCache, HlScript]),
     In2 = xar_st_ino_nlink(HlBin),
     Sn2 = xar_st_ino_nlink(HlSent),
     _L3 = sys_exec(["ln", "--", HlBin, xar_path_join(HlOther, "b2")], ""),
-    R162 = xar_st_exec((Base ++ ["--cache-dir", HlCache, HlScript])),
+    R162 = xar_m_st_run(Base, ["--cache-dir", HlCache, HlScript]),
     In3 = xar_st_ino_nlink(HlBin),
     Sh3 = xar_st_ino_nlink(HlSha),
     _L4 = sys_exec(["ln", "--", HlSha, xar_path_join(HlOther, "h4")], ""),
-    R163 = xar_st_exec((Base ++ ["--cache-dir", HlCache, HlScript])),
+    R163 = xar_m_st_run(Base, ["--cache-dir", HlCache, HlScript]),
     Sh4 = xar_st_ino_nlink(HlSha),
-    Ok16 = case (al_vec_get_or(R160, 0, 1) =:= 0) of
+    Ok16 = case al_truthy(xar_m_rc0(R160)) of
         true ->
-            case (al_vec_get_or(R161, 0, 1) =:= 0) of
+            case al_truthy(xar_m_ok_out(R161, "hl-ok\n")) of
                 true ->
-                    case (al_vec_get_or(R161, 1, "") =:= "hl-ok\n") of
+                    case (not (In1 =:= In2)) of
                         true ->
-                            case (not (In1 =:= In2)) of
+                            case al_truthy(xar_ends_with_p(In2, ":1")) of
                                 true ->
-                                    case al_truthy(xar_ends_with_p(In2, ":1")) of
+                                    case al_truthy(xar_ends_with_p(Sn2, ":1")) of
                                         true ->
-                                            case al_truthy(xar_ends_with_p(Sn2, ":1")) of
+                                            case al_truthy(xar_m_ok_out(R162, "hl-ok\n")) of
                                                 true ->
-                                                    case (al_vec_get_or(R162, 0, 1) =:= 0) of
+                                                    case (not (In2 =:= In3)) of
                                                         true ->
-                                                            case (al_vec_get_or(R162, 1, "") =:= "hl-ok\n") of
+                                                            case al_truthy(xar_ends_with_p(In3, ":1")) of
                                                                 true ->
-                                                                    case (not (In2 =:= In3)) of
+                                                                    case al_truthy(xar_m_ok_out(R163, "hl-ok\n")) of
                                                                         true ->
-                                                                            case al_truthy(xar_ends_with_p(In3, ":1")) of
-                                                                                true ->
-                                                                                    case (al_vec_get_or(R163, 0, 1) =:= 0) of
-                                                                                        true ->
-                                                                                            case (al_vec_get_or(R163, 1, "") =:= "hl-ok\n") of
-                                                                                                true ->
-                                                                                                    case (not (Sh3 =:= Sh4)) of true -> xar_ends_with_p(Sh4, ":1"); false -> nil end;
-                                                                                                false -> nil
-                                                                                            end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
+                                                                            case (not (Sh3 =:= Sh4)) of true -> xar_ends_with_p(Sh4, ":1"); false -> nil end;
                                                                         false -> nil
                                                                     end;
                                                                 false -> nil
@@ -4568,63 +4496,63 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         end,
         St16
     ),
-    F3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " ++ "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " ++ "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " ++ "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " ++ "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "chmod -- 755 \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " ++ "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " ++ "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " ++ "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " ++ "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " ++ "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " ++ "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " ++ "exit 0"),
+    F3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " ++ "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " ++ "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " ++ "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " ++ "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " ++ "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " ++ "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " ++ "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " ++ "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " ++ "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " ++ "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " ++ "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " ++ "exit 0"),
     R18 = xar_st_exec(["/bin/sh", "-c", F3Sh, "_", Work, SelfExe, Cli, Compiler, FastScript, CacheDir]),
-    Ok18 = (al_vec_get_or(R18, 0, 1) =:= 0),
+    Ok18 = xar_m_rc0(R18),
     St18 = xar_st_record(
         Ok18,
         "no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
         case al_truthy(Ok18) of
             true -> "CWD hijack & lib injection blocked";
-            false -> ("rc=" ++ al_str(al_vec_get_or(R18, 0, -1)) ++ " " ++ al_vec_get_or(R18, 2, ""))
+            false -> ("rc=" ++ xar_m_rc_str(R18) ++ " " ++ al_vec_get_or(R18, 2, ""))
         end,
         St17
     ),
-    F4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " ++ "mkdir -p \"$w/fp/build\"; " ++ "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " ++ "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " ++ "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " ++ "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " ++ "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod -- 755 \"$w/fp/build/c.new\"; " ++ "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " ++ "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " ++ "exit 0"),
+    F4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " ++ "mkdir -p \"$w/fp/build\"; " ++ "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " ++ "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " ++ "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " ++ "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " ++ "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; " ++ "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " ++ "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " ++ "exit 0"),
     R19 = xar_st_exec(["/bin/sh", "-c", F4Sh, "_", Work, SelfExe, Cli, Compiler]),
-    Ok19 = (al_vec_get_or(R19, 0, 1) =:= 0),
+    Ok19 = xar_m_rc0(R19),
     St19 = xar_st_record(
         Ok19,
         "compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
         case al_truthy(Ok19) of
             true -> "same-size/mtime swap caused cache miss";
-            false -> ("rc=" ++ al_str(al_vec_get_or(R19, 0, -1)))
+            false -> ("rc=" ++ xar_m_rc_str(R19))
         end,
         St18
     ),
     F11Sh = ("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; " ++ "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; " ++ "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; " ++ "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); " ++ "[ \"$out\" = \"UNSET\" ]"),
     R20 = xar_st_exec((["/bin/sh", "-c", F11Sh, "_", Work, CacheDir] ++ Base)),
-    Ok20 = (al_vec_get_or(R20, 0, 1) =:= 0),
+    Ok20 = xar_m_rc0(R20),
     St20 = xar_st_record(
         Ok20,
         "stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
         case al_truthy(Ok20) of
             true -> "ALIEN_SCRIPT_PATH=UNSET";
-            false -> ("rc=" ++ al_str(al_vec_get_or(R20, 0, -1)) ++ " " ++ al_vec_get_or(R20, 2, ""))
+            false -> ("rc=" ++ xar_m_rc_str(R20) ++ " " ++ al_vec_get_or(R20, 2, ""))
         end,
         St19
     ),
-    BfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " ++ "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod -- 777 \"$c0777\"; " ++ "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " ++ "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " ++ "chmod -- 700 \"$pbin/alien\" \"$pbin/alien-compiler\"; " ++ "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " ++ "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " ++ "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " ++ "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " ++ "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " ++ "[ \"$out3\" = \"fast-ok\" ]"),
+    BfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " ++ "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; " ++ "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " ++ "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " ++ "chmod 700 -- \"$pbin/alien\" \"$pbin/alien-compiler\"; " ++ "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " ++ "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " ++ "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " ++ "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " ++ "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " ++ "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " ++ "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " ++ "[ \"$out3\" = \"fast-ok\" ]"),
     R21 = xar_st_exec(["/bin/sh", "-c", BfSh, "_", Work, SelfExe, Cli, Compiler, FastScript]),
-    Ok21 = (al_vec_get_or(R21, 0, 1) =:= 0),
+    Ok21 = xar_m_rc0(R21),
     St21 = xar_st_record(
         Ok21,
         "BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]",
         case al_truthy(Ok21) of
             true -> "mktemp/0700/exec-ok hardened";
-            false -> ("rc=" ++ al_str(al_vec_get_or(R21, 0, -1)) ++ " " ++ al_vec_get_or(R21, 2, ""))
+            false -> ("rc=" ++ xar_m_rc_str(R21) ++ " " ++ al_vec_get_or(R21, 2, ""))
         end,
         St20
     ),
     EqSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " ++ "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; " ++ "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); " ++ "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]"),
     R22 = xar_st_exec(["/bin/sh", "-c", EqSh, "_", Work, SelfExe, Cli, Compiler, FastScript]),
-    Ok22 = (al_vec_get_or(R22, 0, 1) =:= 0),
+    Ok22 = xar_m_rc0(R22),
     St22 = xar_st_record(
         Ok22,
         "SHELLOPTS=xtrace does not pollute stderr on '=' cache paths",
         case al_truthy(Ok22) of
             true -> "stderr clean on '=' cache path";
-            false -> ("rc=" ++ al_str(al_vec_get_or(R22, 0, -1)) ++ " " ++ al_vec_get_or(R22, 2, ""))
+            false -> ("rc=" ++ xar_m_rc_str(R22) ++ " " ++ al_vec_get_or(R22, 2, ""))
         end,
         St21
     ),
@@ -4715,14 +4643,18 @@ xar_st_run_entry_checks(Cli, Base, Work, St0) ->
     end,
     Ok24 = case al_truthy(RejOk) of
         true ->
-            ((al_vec_get_or(RTop, 0, 1) =:= 0) andalso
-                (al_vec_get_or(RTop, 1, "") =:= "top-ran\n") andalso
-                (al_vec_get_or(RCall, 0, 1) =:= 0) andalso
-                (al_vec_get_or(RCall, 1, "") =:= "called-ran\n") andalso
-                (al_vec_get_or(RMac, 0, 1) =:= 5) andalso
-                (al_vec_get_or(RMac, 1, "") =:= "macro-ran\n") andalso
-                (al_vec_get_or(RGen, 0, 1) =:= 6) andalso
-                (al_vec_get_or(RGen, 1, "") =:= "generic-ran\n"));
+            case al_truthy(xar_m_ok_out(RTop, "top-ran\n")) of
+                true ->
+                    case al_truthy(xar_m_ok_out(RCall, "called-ran\n")) of
+                        true ->
+                            ((al_vec_get_or(RMac, 0, 1) =:= 5) andalso
+                                (al_vec_get_or(RMac, 1, "") =:= "macro-ran\n") andalso
+                                (al_vec_get_or(RGen, 0, 1) =:= 6) andalso
+                                (al_vec_get_or(RGen, 1, "") =:= "generic-ran\n"));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
     end,
     St24 = xar_st_record(
@@ -4734,7 +4666,7 @@ xar_st_run_entry_checks(Cli, Base, Work, St0) ->
                 ("rejected=" ++ case al_truthy(RejOk) of
             true -> "ok";
             false -> "FAIL"
-        end ++ " top=" ++ al_str(al_vec_get_or(RTop, 0, -1)) ++ " call=" ++ al_str(al_vec_get_or(RCall, 0, -1)) ++ " macro=" ++ al_str(al_vec_get_or(RMac, 0, -1)) ++ " generic=" ++ al_str(al_vec_get_or(RGen, 0, -1)) ++ " cache-entries=" ++ al_str(Left))
+        end ++ " top=" ++ xar_m_rc_str(RTop) ++ " call=" ++ xar_m_rc_str(RCall) ++ " macro=" ++ xar_m_rc_str(RMac) ++ " generic=" ++ xar_m_rc_str(RGen) ++ " cache-entries=" ++ al_str(Left))
         end,
         St0
     ),
@@ -4749,50 +4681,47 @@ xar_st_run_entry_checks(Cli, Base, Work, St0) ->
         TtCli,
         ("#!/bin/sh\n" ++ "if [ ! -e \"$XAR_TT_DIR/marker\" ]; then : > \"$XAR_TT_DIR/marker\"; " ++ "printf '%s\\n' '(def xa-cli-main () -> i64 !io (print \"v2\") 0)' > \"$XAR_TT_DIR/s.aln\"; fi\n" ++ "exec \"$XAR_TT_CLI\" \"$@\"\n")
     ),
-    _Cfc = sys_exec(["chmod", "--", "755", TtCli], ""),
+    _Cfc = sys_exec(["chmod", "755", "--", TtCli], ""),
     TtEnv = ["/usr/bin/env", ("XAR_TT_DIR=" ++ TtDir), ("XAR_TT_CLI=" ++ Cli)],
     TtCmd = (TtEnv ++ (Base ++ ["--cli", TtCli, "--cache-dir", TtCache, TtScript])),
     R25a = xar_st_exec(TtCmd),
     _Wv2 = write_file(TtScript, V1Src),
     R25b = xar_st_exec(TtCmd),
-    Ok25 = ((al_vec_get_or(R25a, 0, 1) =:= 0) andalso
-        (al_vec_get_or(R25a, 1, "") =:= "v2\n") andalso
-        (al_vec_get_or(R25b, 0, 1) =:= 0) andalso
-        (al_vec_get_or(R25b, 1, "") =:= "v1\n")),
+    Ok25 = case al_truthy(xar_m_ok_out(R25a, "v2\n")) of
+        true ->
+            xar_m_ok_out(R25b, "v1\n");
+        false -> nil
+    end,
     St25 = xar_st_record(
         Ok25,
         "source edited mid-compile is never cached under the pre-edit key",
         case al_truthy(Ok25) of
             true -> "edit re-hashed & recompiled; restored source recompiled";
-            false -> ("run1=" ++ xar_strip_one_nl(al_vec_get_or(R25a, 1, "")) ++ " run2=" ++ xar_strip_one_nl(al_vec_get_or(R25b, 1, "")) ++ " " ++ al_vec_get_or(R25a, 2, "") ++ al_vec_get_or(R25b, 2, ""))
+            false -> ("run1=" ++ xar_m_out1(R25a) ++ " run2=" ++ xar_m_out1(R25b) ++ " " ++ al_vec_get_or(R25a, 2, "") ++ al_vec_get_or(R25b, 2, ""))
         end,
         St24
     ),
     SwCache = xar_path_join(Work, "sweep_cache"),
     SwScript = xar_path_join(Work, "sweep_s.aln"),
     _Ws1 = write_file(SwScript, "(def xa-cli-main () -> i64 !io (print \"sw1\") 0)\n"),
-    R26a = xar_st_exec((Base ++ ["--cache-dir", SwCache, SwScript])),
+    R26a = xar_m_st_run(Base, ["--cache-dir", SwCache, SwScript]),
     SwSh = ("set -eu; c=\"$1\"; mkdir -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.stage.NEWX\"; : > \"$c/.tmp.stage.OLDX/script\"; " ++ ": > \"$c/.tmp.hint-1\"; : > \"$c/.tmp.keep\"; " ++ "touch -d '2 days ago' -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.hint-1\" \"$c/.tmp.keep\""),
     R26s = xar_st_exec(["/bin/sh", "-c", SwSh, "_", SwCache]),
     _Ws2 = write_file(SwScript, "(def xa-cli-main () -> i64 !io (print \"sw2\") 0)\n"),
-    R26b = xar_st_exec((Base ++ ["--cache-dir", SwCache, SwScript])),
-    Ok26 = case (al_vec_get_or(R26a, 0, 1) =:= 0) of
+    R26b = xar_m_st_run(Base, ["--cache-dir", SwCache, SwScript]),
+    Ok26 = case al_truthy(xar_m_rc0(R26a)) of
         true ->
-            case (al_vec_get_or(R26s, 0, 1) =:= 0) of
+            case al_truthy(xar_m_rc0(R26s)) of
                 true ->
-                    case (al_vec_get_or(R26b, 0, 1) =:= 0) of
+                    case al_truthy(xar_m_ok_out(R26b, "sw2\n")) of
                         true ->
-                            case (al_vec_get_or(R26b, 1, "") =:= "sw2\n") of
+                            case al_null(xar_try_lstat(xar_path_join(SwCache, ".tmp.stage.OLDX"))) of
                                 true ->
-                                    case al_null(xar_try_lstat(xar_path_join(SwCache, ".tmp.stage.OLDX"))) of
+                                    case al_null(xar_try_lstat(xar_path_join(SwCache, ".tmp.hint-1"))) of
                                         true ->
-                                            case al_null(xar_try_lstat(xar_path_join(SwCache, ".tmp.hint-1"))) of
+                                            case al_truthy(xar_dir_p(xar_path_join(SwCache, ".tmp.stage.NEWX"))) of
                                                 true ->
-                                                    case al_truthy(xar_dir_p(xar_path_join(SwCache, ".tmp.stage.NEWX"))) of
-                                                        true ->
-                                                            (not al_null(xar_try_lstat(xar_path_join(SwCache, ".tmp.keep"))));
-                                                        false -> nil
-                                                    end;
+                                                    (not al_null(xar_try_lstat(xar_path_join(SwCache, ".tmp.keep"))));
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -4810,7 +4739,7 @@ xar_st_run_entry_checks(Cli, Base, Work, St0) ->
         "day-old staging dirs/temps of killed runs are swept on the next cold compile",
         case al_truthy(Ok26) of
             true -> "stale stage dir & hint temp removed; fresh stage dir kept";
-            false -> ("rc=" ++ al_str(al_vec_get_or(R26a, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R26s, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R26b, 0, -1)) ++ " " ++ al_vec_get_or(R26s, 2, ""))
+            false -> ("rc=" ++ xar_m_rc_str(R26a) ++ "/" ++ xar_m_rc_str(R26s) ++ "/" ++ xar_m_rc_str(R26b) ++ " " ++ al_vec_get_or(R26s, 2, ""))
         end,
         St25
     ),
@@ -4831,18 +4760,14 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
         ("(def pos-inc (x)\n" ++ "  (requires (> x 0))\n" ++ "  (ensures (> result 0))\n" ++ "  (+ x 1))\n" ++ "(def bad-ens (x)\n" ++ "  (requires (> x 0))\n" ++ "  (ensures (> result 100))\n" ++ "  (+ x 1))\n" ++ "(def xa-cli-main () !io\n" ++ "  (let ((a (cdr (sys-argv))))\n" ++ "    (cond\n" ++ "      ((and (not (null a)) (equal (car a) \"ens\")) (print (bad-ens 5)) 0)\n" ++ "      ((and (not (null a)) (equal (car a) \"req\")) (print (pos-inc -2)) 0)\n" ++ "      (t (print (pos-inc 5)) 0))))\n")
     ),
     write_file(FastScript, "(def xa-cli-main () !io\n  (print \"fast-ok\")\n  0)\n"),
-    R10Pure = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--caps", "none", PureScript])),
-    R10Io = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--caps", "none", IoScript])),
-    R10IoOk = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--caps", "io", IoScript])),
-    Ok10 = case (al_vec_get_or(R10Pure, 0, 1) =:= 0) of
+    R10Pure = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--caps", "none", PureScript]),
+    R10Io = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--caps", "none", IoScript]),
+    R10IoOk = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--caps", "io", IoScript]),
+    Ok10 = case al_truthy(xar_m_rc0(R10Pure)) of
         true ->
-            case (not (al_vec_get_or(R10Io, 0, 0) =:= 0)) of
+            case al_truthy(xar_m_fail_has(R10Io, "Capability error")) of
                 true ->
-                    case al_truthy(xar_str_contains_p(al_vec_get_or(R10Io, 2, ""), "Capability error")) of
-                        true ->
-                            ((al_vec_get_or(R10IoOk, 0, 1) =:= 0) andalso (al_vec_get_or(R10IoOk, 1, "") =:= "io-ok\n"));
-                        false -> nil
-                    end;
+                    xar_m_ok_out(R10IoOk, "io-ok\n");
                 false -> nil
             end;
         false -> nil
@@ -4850,29 +4775,17 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
     St10 = xar_st_record(
         Ok10,
         "--caps static isolation (pure ok, !io rejected under none)",
-        ("pure=" ++ al_str(al_vec_get_or(R10Pure, 0, -1)) ++ ", io/none=" ++ al_str(al_vec_get_or(R10Io, 0, -1)) ++ ", io/io=" ++ al_str(al_vec_get_or(R10IoOk, 0, -1))),
+        ("pure=" ++ xar_m_rc_str(R10Pure) ++ ", io/none=" ++ xar_m_rc_str(R10Io) ++ ", io/io=" ++ xar_m_rc_str(R10IoOk)),
         St0
     ),
-    R11Ok = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--check-contracts", CcScript])),
-    R11Req = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--check-contracts", CcScript, "req"])),
-    R11Ens = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--check-contracts", CcScript, "ens"])),
-    Ok11 = case (al_vec_get_or(R11Ok, 0, 1) =:= 0) of
+    R11Ok = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--check-contracts", CcScript]),
+    R11Req = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--check-contracts", CcScript, "req"]),
+    R11Ens = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--check-contracts", CcScript, "ens"]),
+    Ok11 = case al_truthy(xar_m_ok_out(R11Ok, "6\n")) of
         true ->
-            case (al_vec_get_or(R11Ok, 1, "") =:= "6\n") of
+            case al_truthy(xar_m_fail_has(R11Req, "Contract violation")) of
                 true ->
-                    case (not (al_vec_get_or(R11Req, 0, 0) =:= 0)) of
-                        true ->
-                            case al_truthy(xar_str_contains_p(al_vec_get_or(R11Req, 2, ""), "Contract violation")) of
-                                true ->
-                                    case (not (al_vec_get_or(R11Ens, 0, 0) =:= 0)) of
-                                        true ->
-                                            xar_str_contains_p(al_vec_get_or(R11Ens, 2, ""), "Contract violation");
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
+                    xar_m_fail_has(R11Ens, "Contract violation");
                 false -> nil
             end;
         false -> nil
@@ -4880,36 +4793,36 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
     St11 = xar_st_record(
         Ok11,
         "--check-contracts catches requires & ensures violations",
-        ("ok=" ++ al_str(al_vec_get_or(R11Ok, 0, -1)) ++ ", req=" ++ al_str(al_vec_get_or(R11Req, 0, -1)) ++ ", ens=" ++ al_str(al_vec_get_or(R11Ens, 0, -1))),
+        ("ok=" ++ xar_m_rc_str(R11Ok) ++ ", req=" ++ xar_m_rc_str(R11Req) ++ ", ens=" ++ xar_m_rc_str(R11Ens)),
         St10
     ),
-    BBase = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--build-only", IoScript])),
-    BO2 = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "-O2", "--build-only", IoScript])),
-    BCaps = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--caps", "io", "--build-only", IoScript])),
-    BCc = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--check-contracts", "--build-only", IoScript])),
-    BShk = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--shake", "--build-only", IoScript])),
-    BFst = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--fast", "--build-only", IoScript])),
+    BBase = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--build-only", IoScript]),
+    BO2 = xar_m_st_run(Base, ["--cache-dir", CacheDir, "-O2", "--build-only", IoScript]),
+    BCaps = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--caps", "io", "--build-only", IoScript]),
+    BCc = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--check-contracts", "--build-only", IoScript]),
+    BShk = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--shake", "--build-only", IoScript]),
+    BFst = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--fast", "--build-only", IoScript]),
     Paths12 = [
-        xar_strip_one_nl(al_vec_get_or(BBase, 1, "")),
-        xar_strip_one_nl(al_vec_get_or(BO2, 1, "")),
-        xar_strip_one_nl(al_vec_get_or(BCaps, 1, "")),
-        xar_strip_one_nl(al_vec_get_or(BCc, 1, "")),
-        xar_strip_one_nl(al_vec_get_or(BShk, 1, "")),
-        xar_strip_one_nl(al_vec_get_or(BFst, 1, ""))
+        xar_m_out1(BBase),
+        xar_m_out1(BO2),
+        xar_m_out1(BCaps),
+        xar_m_out1(BCc),
+        xar_m_out1(BShk),
+        xar_m_out1(BFst)
     ],
     StB0 = sys_lstat(al_car(Paths12)),
     StS0 = sys_lstat((al_car(Paths12) ++ ".sha256")),
-    Ok12 = case (al_vec_get_or(BBase, 0, 1) =:= 0) of
+    Ok12 = case al_truthy(xar_m_rc0(BBase)) of
         true ->
-            case (al_vec_get_or(BO2, 0, 1) =:= 0) of
+            case al_truthy(xar_m_rc0(BO2)) of
                 true ->
-                    case (al_vec_get_or(BCaps, 0, 1) =:= 0) of
+                    case al_truthy(xar_m_rc0(BCaps)) of
                         true ->
-                            case (al_vec_get_or(BCc, 0, 1) =:= 0) of
+                            case al_truthy(xar_m_rc0(BCc)) of
                                 true ->
-                                    case (al_vec_get_or(BShk, 0, 1) =:= 0) of
+                                    case al_truthy(xar_m_rc0(BShk)) of
                                         true ->
-                                            case (al_vec_get_or(BFst, 0, 1) =:= 0) of
+                                            case al_truthy(xar_m_rc0(BFst)) of
                                                 true ->
                                                     case al_truthy(xar_st_all_distinct_p(Paths12)) of
                                                         true ->
@@ -4954,19 +4867,32 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
         SpScript,
         "(def xa-cli-main () (!io !exec)\n  (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf '%s' \\\"$ALIEN_SCRIPT_PATH\\\"\") \"\")))\n    (print (nth 1 ex))\n    0))\n"
     ),
-    R13Sp = xar_st_exec((Base ++ ["--cache-dir", CacheDir, SpScript])),
+    R13Sp = xar_m_st_run(Base, ["--cache-dir", CacheDir, SpScript]),
     WantSp = xar_realpath(SpScript),
-    R13Cold = xar_st_exec((Base ++ ["--cache-dir", CacheDir, FastScript])),
-    R13Warm = xar_st_exec((Base ++ ["--cache-dir", CacheDir, FastScript])),
-    Ok13 = ((al_vec_get_or(R13Sp, 0, 1) =:= 0) andalso
-        (not (WantSp =:= nil orelse WantSp =:= [])) andalso
-        (xar_strip_one_nl(al_vec_get_or(R13Sp, 1, "")) =:= WantSp) andalso
-        (al_vec_get_or(R13Cold, 0, 1) =:= 0) andalso
-        (al_vec_get_or(R13Cold, 1, "") =:= "fast-ok\n") andalso
-        (al_vec_get_or(R13Warm, 0, 1) =:= 0) andalso
-        (al_vec_get_or(R13Warm, 1, "") =:= "fast-ok\n") andalso
-        (al_vec_get_or(R13Warm, 3, 0) < al_vec_get_or(R13Cold, 3, 0)) andalso
-        (al_vec_get_or(R13Warm, 3, 0) < 50000000)),
+    R13Cold = xar_m_st_run(Base, ["--cache-dir", CacheDir, FastScript]),
+    R13Warm = xar_m_st_run(Base, ["--cache-dir", CacheDir, FastScript]),
+    Ok13 = case al_truthy(xar_m_rc0(R13Sp)) of
+        true ->
+            case (not (WantSp =:= nil orelse WantSp =:= [])) of
+                true ->
+                    case (xar_m_out1(R13Sp) =:= WantSp) of
+                        true ->
+                            case al_truthy(xar_m_ok_out(R13Cold, "fast-ok\n")) of
+                                true ->
+                                    case al_truthy(xar_m_ok_out(R13Warm, "fast-ok\n")) of
+                                        true ->
+                                            ((al_vec_get_or(R13Warm, 3, 0) < al_vec_get_or(R13Cold, 3, 0)) andalso
+                                                (al_vec_get_or(R13Warm, 3, 0) < 50000000));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     St13 = xar_st_record(
         Ok13,
         "fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH",
@@ -5051,20 +4977,16 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             ),
             CmdApp = (Base ++ ["--lib-dir", LibDir, "--cache-dir", CacheDir, AppScript]),
             R1 = xar_st_exec(CmdApp),
-            B1 = xar_st_exec((Base ++ ["--lib-dir", LibDir, "--cache-dir", CacheDir, "--build-only", AppScript])),
+            B1 = xar_m_st_run(Base, ["--lib-dir", LibDir, "--cache-dir", CacheDir, "--build-only", AppScript]),
             Bin1 = xar_trim(al_vec_get_or(B1, 1, "")),
             Stamp1 = xar_st_inode_stamp(Bin1),
-            Ok1 = case (al_vec_get_or(R1, 0, 1) =:= 0) of
+            Ok1 = case al_truthy(xar_m_ok_out(R1, "val=15\n")) of
                 true ->
-                    case (al_vec_get_or(R1, 1, "") =:= "val=15\n") of
+                    case al_truthy(xar_m_rc0(B1)) of
                         true ->
-                            case (al_vec_get_or(B1, 0, 1) =:= 0) of
+                            case al_truthy(xar_regular_file_p(Bin1)) of
                                 true ->
-                                    case al_truthy(xar_regular_file_p(Bin1)) of
-                                        true ->
-                                            xar_regular_file_p((Bin1 ++ ".sha256"));
-                                        false -> nil
-                                    end;
+                                    xar_regular_file_p((Bin1 ++ ".sha256"));
                                 false -> nil
                             end;
                         false -> nil
@@ -5079,11 +5001,13 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             ),
             R2 = xar_st_exec(CmdApp),
             Stamp2 = xar_st_inode_stamp(Bin1),
-            Ok2 = ((al_vec_get_or(R2, 0, 1) =:= 0) andalso
-                (al_vec_get_or(R2, 1, "") =:= "val=15\n") andalso
-                (al_len(Stamp1) > 0) andalso
-                (Stamp1 =:= Stamp2) andalso
-                (al_vec_get_or(R2, 3, 0) < al_vec_get_or(R1, 3, 0))),
+            Ok2 = case al_truthy(xar_m_ok_out(R2, "val=15\n")) of
+                true ->
+                    ((al_len(Stamp1) > 0) andalso
+                        (Stamp1 =:= Stamp2) andalso
+                        (al_vec_get_or(R2, 3, 0) < al_vec_get_or(R1, 3, 0)));
+                false -> nil
+            end,
             St2 = xar_st_record(
                 Ok2,
                 "warm cache hit (reused + faster)",
@@ -5095,11 +5019,9 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n"
             ),
             R3 = xar_st_exec(CmdApp),
-            B3 = xar_st_exec((Base ++ ["--lib-dir", LibDir, "--cache-dir", CacheDir, "--build-only", AppScript])),
+            B3 = xar_m_st_run(Base, ["--lib-dir", LibDir, "--cache-dir", CacheDir, "--build-only", AppScript]),
             Bin3 = xar_trim(al_vec_get_or(B3, 1, "")),
-            Ok3 = ((al_vec_get_or(R3, 0, 1) =:= 0) andalso
-                (al_vec_get_or(R3, 1, "") =:= "val2=15\n") andalso
-                (not (Bin3 =:= Bin1))),
+            Ok3 = case al_truthy(xar_m_ok_out(R3, "val2=15\n")) of true -> (not (Bin3 =:= Bin1)); false -> nil end,
             St3 = xar_st_record(
                 Ok3,
                 "cache invalidation on script change",
@@ -5111,11 +5033,9 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             ),
             write_file(ModLeaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n"),
             R4 = xar_st_exec(CmdApp),
-            B4 = xar_st_exec((Base ++ ["--lib-dir", LibDir, "--cache-dir", CacheDir, "--build-only", AppScript])),
+            B4 = xar_m_st_run(Base, ["--lib-dir", LibDir, "--cache-dir", CacheDir, "--build-only", AppScript]),
             Bin4 = xar_trim(al_vec_get_or(B4, 1, "")),
-            Ok4 = ((al_vec_get_or(R4, 0, 1) =:= 0) andalso
-                (al_vec_get_or(R4, 1, "") =:= "val2=42\n") andalso
-                (not (Bin4 =:= Bin3))),
+            Ok4 = case al_truthy(xar_m_ok_out(R4, "val2=42\n")) of true -> (not (Bin4 =:= Bin3)); false -> nil end,
             St4 = xar_st_record(
                 Ok4,
                 "cache invalidation on transitive module change",
@@ -5125,12 +5045,16 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 end,
                 St3
             ),
-            R5a = xar_st_exec((Base ++ ["--cache-dir", CacheDir, ArgsScript, "--help", "--unknown", "-h", "--", "-j", "4"])),
-            R5b = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--", ArgsScript, "--help"])),
-            Ok5 = ((al_vec_get_or(R5a, 0, 1) =:= 0) andalso
-                (al_vec_get_or(R5a, 1, "") =:= "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") andalso
-                (al_vec_get_or(R5b, 0, 1) =:= 0) andalso
-                (al_vec_get_or(R5b, 1, "") =:= "(\"--help\")\n")),
+            R5a = xar_m_st_run(
+                Base,
+                ["--cache-dir", CacheDir, ArgsScript, "--help", "--unknown", "-h", "--", "-j", "4"]
+            ),
+            R5b = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--", ArgsScript, "--help"]),
+            Ok5 = case al_truthy(xar_m_ok_out(R5a, "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n")) of
+                true ->
+                    xar_m_ok_out(R5b, "(\"--help\")\n");
+                false -> nil
+            end,
             St5 = xar_st_record(
                 Ok5,
                 "verbatim argument forwarding (--help/--unknown/--)",
@@ -5140,39 +5064,47 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 end,
                 St4
             ),
-            E0 = xar_st_exec((Base ++ ["--cache-dir", CacheDir, ExitScript, "0"])),
-            E1 = xar_st_exec((Base ++ ["--cache-dir", CacheDir, ExitScript, "1"])),
-            E2 = xar_st_exec((Base ++ ["--cache-dir", CacheDir, ExitScript, "2"])),
-            E42 = xar_st_exec((Base ++ ["--cache-dir", CacheDir, ExitScript, "42"])),
-            Ok6 = ((al_vec_get_or(E0, 0, 1) =:= 0) andalso
-                (al_vec_get_or(E1, 0, 0) =:= 1) andalso
-                (al_vec_get_or(E2, 0, 0) =:= 2) andalso
-                (al_vec_get_or(E42, 0, 0) =:= 42)),
+            E0 = xar_m_st_run(Base, ["--cache-dir", CacheDir, ExitScript, "0"]),
+            E1 = xar_m_st_run(Base, ["--cache-dir", CacheDir, ExitScript, "1"]),
+            E2 = xar_m_st_run(Base, ["--cache-dir", CacheDir, ExitScript, "2"]),
+            E42 = xar_m_st_run(Base, ["--cache-dir", CacheDir, ExitScript, "42"]),
+            Ok6 = case al_truthy(xar_m_rc0(E0)) of
+                true ->
+                    ((al_vec_get_or(E1, 0, 0) =:= 1) andalso
+                        (al_vec_get_or(E2, 0, 0) =:= 2) andalso
+                        (al_vec_get_or(E42, 0, 0) =:= 42));
+                false -> nil
+            end,
             St6 = xar_st_record(
                 Ok6,
                 "exact exit code propagation (0, 1, 2, 42)",
-                (al_str(al_vec_get_or(E0, 0, -1)) ++ "," ++ al_str(al_vec_get_or(E1, 0, -1)) ++ "," ++ al_str(al_vec_get_or(E2, 0, -1)) ++ "," ++ al_str(al_vec_get_or(E42, 0, -1))),
+                (xar_m_rc_str(E0) ++ "," ++ xar_m_rc_str(E1) ++ "," ++ xar_m_rc_str(E2) ++ "," ++ xar_m_rc_str(E42)),
                 St5
             ),
-            B7 = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--build-only", ArgsScript])),
-            Bin7 = xar_strip_one_nl(al_vec_get_or(B7, 1, "")),
-            D7 = case ((al_vec_get_or(B7, 0, 1) =:= 0) andalso
+            B7 = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--build-only", ArgsScript]),
+            Bin7 = xar_m_out1(B7),
+            D7 = case (al_truthy(xar_m_rc0(B7)) andalso
                 al_truthy(xar_abs_path_p(Bin7)) andalso
                 al_truthy(xar_executable_p(Bin7))) of
                 true -> xar_st_exec([Bin7, "direct", "--ok"]);
                 false -> al_vec([1, "", "", 0])
             end,
-            Bad7 = xar_st_exec((Base ++ ["--build-only", "--no-cache", ArgsScript])),
-            Ok7 = ((al_vec_get_or(B7, 0, 1) =:= 0) andalso
-                (al_vec_get_or(D7, 0, 1) =:= 0) andalso
-                (al_vec_get_or(D7, 1, "") =:= "(\"direct\" \"--ok\")\n") andalso
-                (al_vec_get_or(Bad7, 0, 0) =:= 2)),
+            Bad7 = xar_m_st_run(Base, ["--build-only", "--no-cache", ArgsScript]),
+            Ok7 = case al_truthy(xar_m_rc0(B7)) of
+                true ->
+                    case al_truthy(xar_m_ok_out(D7, "(\"direct\" \"--ok\")\n")) of
+                        true ->
+                            (al_vec_get_or(Bad7, 0, 0) =:= 2);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
             St7 = xar_st_record(
                 Ok7,
                 "--build-only direct exec + --no-cache conflict (rc=2)",
                 case al_truthy(Ok7) of
                     true -> "verified";
-                    false -> ("rc=" ++ al_str(al_vec_get_or(B7, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(D7, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(Bad7, 0, -1)))
+                    false -> ("rc=" ++ xar_m_rc_str(B7) ++ "/" ++ xar_m_rc_str(D7) ++ "/" ++ xar_m_rc_str(Bad7))
                 end,
                 St6
             ),
@@ -5186,33 +5118,21 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             ),
             Left8c = xar_st_dir_entry_count(TmpRoot),
             R8d = xar_st_exec_env_nocache(TmpRoot, (RawBase ++ ["--cache-dir", CacheDir, "--build-only", ArgsScript])),
-            Ok8 = case (al_vec_get_or(R8a, 0, 1) =:= 0) of
+            Ok8 = case al_truthy(xar_m_ok_out(R8a, "(\"nocache\")\n")) of
                 true ->
-                    case (al_vec_get_or(R8a, 1, "") =:= "(\"nocache\")\n") of
+                    case (Left8a =:= 0) of
                         true ->
-                            case (Left8a =:= 0) of
+                            case (al_vec_get_or(R8b, 0, 0) =:= 42) of
                                 true ->
-                                    case (al_vec_get_or(R8b, 0, 0) =:= 42) of
+                                    case (Left8b =:= 0) of
                                         true ->
-                                            case (Left8b =:= 0) of
+                                            case al_truthy(xar_m_ok_out(R8c, "(\"env-nocache\")\n")) of
                                                 true ->
-                                                    case (al_vec_get_or(R8c, 0, 1) =:= 0) of
+                                                    case (Left8c =:= 0) of
                                                         true ->
-                                                            case (al_vec_get_or(R8c, 1, "") =:= "(\"env-nocache\")\n") of
+                                                            case (not al_truthy(xar_dir_p(UnusedCache))) of
                                                                 true ->
-                                                                    case (Left8c =:= 0) of
-                                                                        true ->
-                                                                            case (not al_truthy(xar_dir_p(UnusedCache))) of
-                                                                                true ->
-                                                                                    case (al_vec_get_or(R8d, 0, 1) =:= 0) of
-                                                                                        true ->
-                                                                                            xar_regular_file_p(xar_strip_one_nl(al_vec_get_or(R8d, 1, "")));
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
+                                                                    case al_truthy(xar_m_rc0(R8d)) of true -> xar_regular_file_p(xar_m_out1(R8d)); false -> nil end;
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -5233,25 +5153,19 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 ("leftover=" ++ al_str(Left8a) ++ "," ++ al_str(Left8b) ++ "," ++ al_str(Left8c)),
                 St7
             ),
-            R9a = xar_st_exec((Base ++ ["--cache-dir", SymCache, ArgsScript])),
-            R9b = xar_st_exec((Base ++ ["--cache-dir", (SymCache ++ " "), ArgsScript])),
-            R9c = xar_st_exec(
-                append(
-                    ["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", SymCache],
-                    Base,
-                    ["--cache-dir", "relcache", ArgsScript]
-                )
-            ),
-            R9e = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/sub"), ArgsScript])),
+            R9a = xar_m_st_run(Base, ["--cache-dir", SymCache, ArgsScript]),
+            R9b = xar_m_st_run(Base, ["--cache-dir", (SymCache ++ " "), ArgsScript]),
+            R9c = xar_m_st_run_in(SymCache, Base, ["--cache-dir", "relcache", ArgsScript]),
+            R9e = xar_m_st_run(Base, ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/sub"), ArgsScript]),
             DangSym = xar_path_join(work, "dang_sym"),
             _Ds9 = sys_exec(["ln", "-s", xar_path_join(RealSymTgt, "nonexistent"), DangSym], ""),
-            R9j = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/.."), ArgsScript])),
-            R9k = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/.."), ArgsScript])),
-            R9l = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/../sub"), ArgsScript])),
+            R9j = xar_m_st_run(Base, ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/.."), ArgsScript]),
+            R9k = xar_m_st_run(Base, ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/.."), ArgsScript]),
+            R9l = xar_m_st_run(Base, ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/../sub"), ArgsScript]),
             SgidParent = xar_path_join(work, "sgid_parent"),
             _Sg1 = sys_mkdir(SgidParent),
-            _Sg2 = sys_exec(["chmod", "--", "2755", SgidParent], ""),
-            R9d = xar_st_exec((Base ++ ["--cache-dir", xar_path_join(SgidParent, "subcache"), ArgsScript, "sgid-ok"])),
+            _Sg2 = sys_exec(["chmod", "2755", "--", SgidParent], ""),
+            R9d = xar_m_st_run(Base, ["--cache-dir", xar_path_join(SgidParent, "subcache"), ArgsScript, "sgid-ok"]),
             RealCwd9 = xar_path_join(work, "real_cwd9"),
             DangPwd9 = xar_path_join(work, "dangling_pwd9"),
             _Rc9 = sys_mkdir(RealCwd9),
@@ -5270,126 +5184,26 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                     ["--cache-dir", "okcache", ArgsScript, "dpwd-ok"]
                 )
             ),
-            R9g = xar_st_exec(
-                append(
-                    ["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", SymWork],
-                    Base,
-                    ["--lib-dir", "lib", "--cache-dir", CacheDir, "./app.aln"]
-                )
-            ),
-            R9h = xar_st_exec(
-                append(
-                    ["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work],
-                    Base,
-                    ["--lib-dir", "sym_lib", "--cache-dir", CacheDir, "./app.aln"]
-                )
-            ),
-            R9i = xar_st_exec(
-                append(
-                    ["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work],
-                    Base,
-                    ["--lib-dir", "ghost/../sym_lib", "--cache-dir", CacheDir, "./app.aln"]
-                )
-            ),
-            R9m = xar_st_exec(
-                append(
-                    ["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work],
-                    Base,
-                    ["--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", CacheDir, "./app.aln"]
-                )
+            R9g = xar_m_st_run_in(SymWork, Base, ["--lib-dir", "lib", "--cache-dir", CacheDir, "./app.aln"]),
+            R9h = xar_m_st_run_in(work, Base, ["--lib-dir", "sym_lib", "--cache-dir", CacheDir, "./app.aln"]),
+            R9i = xar_m_st_run_in(work, Base, ["--lib-dir", "ghost/../sym_lib", "--cache-dir", CacheDir, "./app.aln"]),
+            R9m = xar_m_st_run_in(
+                work,
+                Base,
+                ["--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", CacheDir, "./app.aln"]
             ),
             TgtCnt = xar_st_dir_entry_count(RealSymTgt),
-            Ok9 = case (not (al_vec_get_or(R9a, 0, 0) =:= 0)) of
+            Ok9 = case al_truthy(xar_m_all_fail_has("symlink", [R9a, R9c, R9e, R9j, R9k, R9l, R9h, R9i, R9m])) of
                 true ->
-                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9a, 2, ""), "symlink")) of
+                    case al_truthy(xar_m_rc0(R9b)) of
                         true ->
-                            case (al_vec_get_or(R9b, 0, 1) =:= 0) of
+                            case (TgtCnt =:= 0) of
                                 true ->
-                                    case (TgtCnt =:= 0) of
+                                    case al_truthy(xar_m_ok_out(R9d, "(\"sgid-ok\")\n")) of
                                         true ->
-                                            case (not (al_vec_get_or(R9c, 0, 0) =:= 0)) of
+                                            case al_truthy(xar_m_ok_out(R9f, "(\"dpwd-ok\")\n")) of
                                                 true ->
-                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9c, 2, ""), "symlink")) of
-                                                        true ->
-                                                            case (not (al_vec_get_or(R9e, 0, 0) =:= 0)) of
-                                                                true ->
-                                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9e, 2, ""), "symlink")) of
-                                                                        true ->
-                                                                            case (not (al_vec_get_or(R9j, 0, 0) =:= 0)) of
-                                                                                true ->
-                                                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9j, 2, ""), "symlink")) of
-                                                                                        true ->
-                                                                                            case (not (al_vec_get_or(R9k, 0, 0) =:= 0)) of
-                                                                                                true ->
-                                                                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9k, 2, ""), "symlink")) of
-                                                                                                        true ->
-                                                                                                            case (not (al_vec_get_or(R9l, 0, 0) =:= 0)) of
-                                                                                                                true ->
-                                                                                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9l, 2, ""), "symlink")) of
-                                                                                                                        true ->
-                                                                                                                            case (al_vec_get_or(R9d, 0, 1) =:= 0) of
-                                                                                                                                true ->
-                                                                                                                                    case (al_vec_get_or(R9d, 1, "") =:= "(\"sgid-ok\")\n") of
-                                                                                                                                        true ->
-                                                                                                                                            case (al_vec_get_or(R9f, 0, 1) =:= 0) of
-                                                                                                                                                true ->
-                                                                                                                                                    case (al_vec_get_or(R9f, 1, "") =:= "(\"dpwd-ok\")\n") of
-                                                                                                                                                        true ->
-                                                                                                                                                            case (al_vec_get_or(R9g, 0, 1) =:= 0) of
-                                                                                                                                                                true ->
-                                                                                                                                                                    case (al_vec_get_or(R9g, 1, "") =:= "val2=42\n") of
-                                                                                                                                                                        true ->
-                                                                                                                                                                            case (not (al_vec_get_or(R9h, 0, 0) =:= 0)) of
-                                                                                                                                                                                true ->
-                                                                                                                                                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9h, 2, ""), "symlink")) of
-                                                                                                                                                                                        true ->
-                                                                                                                                                                                            case (not (al_vec_get_or(R9i, 0, 0) =:= 0)) of
-                                                                                                                                                                                                true ->
-                                                                                                                                                                                                    case al_truthy(xar_str_contains_p(al_vec_get_or(R9i, 2, ""), "symlink")) of
-                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                            case (not (al_vec_get_or(R9m, 0, 0) =:= 0)) of
-                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                    xar_str_contains_p(al_vec_get_or(R9m, 2, ""), "symlink");
-                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                            end;
-                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                            end;
-                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                    end;
-                                                                                                                                                                                false -> nil
-                                                                                                                                                                            end;
-                                                                                                                                                                        false -> nil
-                                                                                                                                                                    end;
-                                                                                                                                                                false -> nil
-                                                                                                                                                            end;
-                                                                                                                                                        false -> nil
-                                                                                                                                                    end;
-                                                                                                                                                false -> nil
-                                                                                                                                            end;
-                                                                                                                                        false -> nil
-                                                                                                                                    end;
-                                                                                                                                false -> nil
-                                                                                                                            end;
-                                                                                                                        false -> nil
-                                                                                                                    end;
-                                                                                                                false -> nil
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end;
-                                                                                                false -> nil
-                                                                                            end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
+                                                    xar_m_ok_out(R9g, "val2=42\n");
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -5403,43 +5217,35 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             St9 = xar_st_record(
                 Ok9,
                 "cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
-                ("rc=" ++ al_str(al_vec_get_or(R9a, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9c, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9e, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9g, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9h, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9i, 0, -1)) ++ ", target-entries=" ++ al_str(TgtCnt)),
+                ("rc=" ++ xar_m_rc_str(R9a) ++ "/" ++ xar_m_rc_str(R9c) ++ "/" ++ xar_m_rc_str(R9e) ++ "/" ++ xar_m_rc_str(R9g) ++ "/" ++ xar_m_rc_str(R9h) ++ "/" ++ xar_m_rc_str(R9i) ++ ", target-entries=" ++ al_str(TgtCnt)),
                 St8
             ),
             St13 = xar_st_run_safety_and_speed(Base, work, CacheDir, St9),
-            R14a = xar_st_exec((Base ++ ["--cache-dir", CacheDir, NotcScript])),
-            R14b = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--no-typecheck", NotcScript])),
+            R14a = xar_m_st_run(Base, ["--cache-dir", CacheDir, NotcScript]),
+            R14b = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--no-typecheck", NotcScript]),
             R14c = xar_st_exec_tmpdir(TmpRoot, (Base ++ ["--no-cache", "--no-typecheck", NotcScript])),
-            B14a = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--build-only", ArgsScript])),
-            B14b = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--no-typecheck", "--build-only", ArgsScript])),
-            Bin14a = xar_strip_one_nl(al_vec_get_or(B14a, 1, "")),
-            Bin14b = xar_strip_one_nl(al_vec_get_or(B14b, 1, "")),
+            B14a = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--build-only", ArgsScript]),
+            B14b = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--no-typecheck", "--build-only", ArgsScript]),
+            Bin14a = xar_m_out1(B14a),
+            Bin14b = xar_m_out1(B14b),
             Ok14 = case (not (al_vec_get_or(R14a, 0, 0) =:= 0)) of
                 true ->
                     case (al_truthy(xar_str_contains_p(al_vec_get_or(R14a, 2, ""), "Type error")) orelse
                         al_truthy(xar_str_contains_p(al_vec_get_or(R14a, 1, ""), "Type error"))) of
                         true ->
-                            case (al_vec_get_or(R14b, 0, 1) =:= 0) of
+                            case al_truthy(xar_m_ok_out(R14b, "2\n")) of
                                 true ->
-                                    case (al_vec_get_or(R14b, 1, "") =:= "2\n") of
+                                    case al_truthy(xar_m_ok_out(R14c, "2\n")) of
                                         true ->
-                                            case (al_vec_get_or(R14c, 0, 1) =:= 0) of
+                                            case al_truthy(xar_m_rc0(B14a)) of
                                                 true ->
-                                                    case (al_vec_get_or(R14c, 1, "") =:= "2\n") of
+                                                    case al_truthy(xar_m_rc0(B14b)) of
                                                         true ->
-                                                            case (al_vec_get_or(B14a, 0, 1) =:= 0) of
+                                                            case al_truthy(xar_regular_file_p(Bin14a)) of
                                                                 true ->
-                                                                    case (al_vec_get_or(B14b, 0, 1) =:= 0) of
+                                                                    case al_truthy(xar_regular_file_p(Bin14b)) of
                                                                         true ->
-                                                                            case al_truthy(xar_regular_file_p(Bin14a)) of
-                                                                                true ->
-                                                                                    case al_truthy(xar_regular_file_p(Bin14b)) of
-                                                                                        true ->
-                                                                                            (not (Bin14a =:= Bin14b));
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
+                                                                            (not (Bin14a =:= Bin14b));
                                                                         false -> nil
                                                                     end;
                                                                 false -> nil
@@ -5461,48 +5267,37 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 "--no-typecheck bypass + cache key separation",
                 case al_truthy(Ok14) of
                     true -> "distinct cache keys";
-                    false -> ("rc=" ++ al_str(al_vec_get_or(R14a, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R14b, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R14c, 0, -1)))
+                    false -> ("rc=" ++ xar_m_rc_str(R14a) ++ "/" ++ xar_m_rc_str(R14b) ++ "/" ++ xar_m_rc_str(R14c))
                 end,
                 St13
             ),
             StrictScript = xar_path_join(work, "strict_ok.aln"),
             _W15 = write_file(StrictScript, "(def xa-cli-main () -> i64 !io (print \"strict-ok\") 0)\n"),
-            R15Cf = xar_st_exec((Base ++ ["--strict-types", "--no-typecheck", StrictScript])),
-            R15Run = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--strict-types", StrictScript])),
-            B15d = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--build-only", StrictScript])),
-            B15n = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--no-typecheck", "--build-only", StrictScript])),
-            B15s = xar_st_exec((Base ++ ["--cache-dir", CacheDir, "--strict-types", "--build-only", StrictScript])),
-            Bin15d = xar_strip_one_nl(al_vec_get_or(B15d, 1, "")),
-            Bin15n = xar_strip_one_nl(al_vec_get_or(B15n, 1, "")),
-            Bin15s = xar_strip_one_nl(al_vec_get_or(B15s, 1, "")),
-            Ok15s = case (not (al_vec_get_or(R15Cf, 0, 0) =:= 0)) of
+            R15Cf = xar_m_st_run(Base, ["--strict-types", "--no-typecheck", StrictScript]),
+            R15Run = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--strict-types", StrictScript]),
+            B15d = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--build-only", StrictScript]),
+            B15n = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--no-typecheck", "--build-only", StrictScript]),
+            B15s = xar_m_st_run(Base, ["--cache-dir", CacheDir, "--strict-types", "--build-only", StrictScript]),
+            Bin15d = xar_m_out1(B15d),
+            Bin15n = xar_m_out1(B15n),
+            Bin15s = xar_m_out1(B15s),
+            Ok15s = case al_truthy(xar_m_fail_has(R15Cf, "--strict-types cannot be combined with --no-typecheck")) of
                 true ->
-                    case al_truthy(xar_str_contains_p(
-                        al_vec_get_or(R15Cf, 2, ""),
-                        "--strict-types cannot be combined with --no-typecheck"
-                    )) of
+                    case al_truthy(xar_m_ok_out(R15Run, "strict-ok\n")) of
                         true ->
-                            case (al_vec_get_or(R15Run, 0, 1) =:= 0) of
+                            case al_truthy(xar_m_rc0(B15d)) of
                                 true ->
-                                    case (al_vec_get_or(R15Run, 1, "") =:= "strict-ok\n") of
+                                    case al_truthy(xar_m_rc0(B15n)) of
                                         true ->
-                                            case (al_vec_get_or(B15d, 0, 1) =:= 0) of
+                                            case al_truthy(xar_m_rc0(B15s)) of
                                                 true ->
-                                                    case (al_vec_get_or(B15n, 0, 1) =:= 0) of
+                                                    case al_truthy(xar_regular_file_p(Bin15d)) of
                                                         true ->
-                                                            case (al_vec_get_or(B15s, 0, 1) =:= 0) of
+                                                            case al_truthy(xar_regular_file_p(Bin15n)) of
                                                                 true ->
-                                                                    case al_truthy(xar_regular_file_p(Bin15d)) of
+                                                                    case al_truthy(xar_regular_file_p(Bin15s)) of
                                                                         true ->
-                                                                            case al_truthy(xar_regular_file_p(Bin15n)) of
-                                                                                true ->
-                                                                                    case al_truthy(xar_regular_file_p(Bin15s)) of
-                                                                                        true ->
-                                                                                            ((not (Bin15s =:= Bin15d)) andalso (not (Bin15s =:= Bin15n)));
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
+                                                                            ((not (Bin15s =:= Bin15d)) andalso (not (Bin15s =:= Bin15n)));
                                                                         false -> nil
                                                                     end;
                                                                 false -> nil
@@ -5524,7 +5319,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 "--strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
                 case al_truthy(Ok15s) of
                     true -> "3 distinct tc/no-tc/strict cache keys";
-                    false -> ("cf=" ++ al_str(al_vec_get_or(R15Cf, 0, -1)) ++ " run=" ++ al_str(al_vec_get_or(R15Run, 0, -1)))
+                    false -> ("cf=" ++ xar_m_rc_str(R15Cf) ++ " run=" ++ xar_m_rc_str(R15Run))
                 end,
                 St14
             ),

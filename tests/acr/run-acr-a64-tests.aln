@@ -452,8 +452,8 @@
                        (list "--strict-types"))
                      t69))
               (t71 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t70 acr-comp alien-cli "t42_acr_sessions" "4" 120 verbose
-                       (list "--strict-types"))
+                     (run-a64-lib-case-flags-env t70 acr-comp alien-cli "t42_acr_sessions" "4" 120 verbose
+                       (list "--strict-types") (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256")
                      t70))
               (t72 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t71 acr-comp alien-cli "t38_acr_quic_h3" "4" 180 verbose
