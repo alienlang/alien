@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1010 fns, 0 structs | 74 effectful]
+# [Alien pure view (python) | 1015 fns, 0 structs | 75 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -19243,23 +19243,90 @@ def xal_st_purity_reject():
         else "FAILED strict purity/validation check"
     ))
 
-# Reject any sorryAx dependency or declaration-uses-sorry diagnostic on either stream.
+# Test whether an axiom name reported by `#print axioms` is one of the 3 standard Lean 4 kernel axioms.
+def xal_st_allowed_axiom_p(a: str) -> bool:
+    return (al_equal(a, "propext") or (al_equal(a, "Classical.choice") or al_equal(a, "Quot.sound")))
+
+# Check one comma-separated `#print axioms` list against the allowlist, item by item.
+def xal_st_ax_items_ok_p(s: str, i: int, n: int) -> bool:
+    if (i > n):
+        return True
+    else:
+        comma = string_find(s, ",", i)
+        inside = (al_bool((comma >= 0)) and al_bool((comma < n)))
+        end = (comma if al_truthy(inside) else n)
+        item = xal_trim_right(xal_trim_left_ws(s, i, end))
+        nxt = (al_wrap((comma + 1)) if al_truthy(inside) else al_wrap((n + 1)))
+        if ((al_len(item) > 0) and (not al_truthy(xal_st_allowed_axiom_p(item)))):
+            return None
+        else:
+            return xal_st_ax_items_ok_p(s, nxt, n)
+
+# Drop leading ASCII whitespace from s[i..end) so a wrapped axiom list item compares cleanly.
+def xal_trim_left_ws(s: str, i: int, end: int) -> str:
+    if ((i < end) and
+        (al_num_eq(al_at(s, i), 32) or
+            al_num_eq(al_at(s, i), 10) or
+            al_num_eq(al_at(s, i), 13) or
+            al_num_eq(al_at(s, i), 9))):
+        return xal_trim_left_ws(s, al_wrap((i + 1)), end)
+    else:
+        return al_sub(s, i, end)
+
+# Walk every `depends on axioms: [...]` report in Lean output, enforcing the 3-axiom allowlist on each.
+def xal_st_axioms_allowed_loop(s: str, i: int) -> bool:
+    hit = string_find(s, "depends on axioms: [", i)
+    if (hit < 0):
+        return True
+    else:
+        lb = al_wrap((hit + 20))
+        rb = bytes_find_byte(s, lb, 93)
+        if (rb < 0):
+            return None
+        elif (not al_truthy(xal_st_ax_items_ok_p(s, lb, rb))):
+            return None
+        else:
+            return xal_st_axioms_allowed_loop(s, al_wrap((rb + 1)))
+
+# Reject any sorryAx dependency, declaration-uses-sorry diagnostic, or compiler-trust escape hatch on either
+# stream, and hold every reported axiom to the same 3-axiom allowlist the proof harness enforces. `decide
+# +native` / `native_decide` discharge a goal by running compiled code and record it as a `<thm>._native.*`
+# axiom resting on `Lean.ofReduceBool` / `Lean.ofReduceNat`, and `Lean.trustCompiler` asks the kernel for the
+# same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 def xal_st_no_sorry_ax_p(out, err):
+    both = (out + "\n" + err)
     return (
-        al_bool((not al_truthy(xal_str_contains_p(out, "sorryAx")))) and
         (
-            al_bool((not al_truthy(xal_str_contains_p(err, "sorryAx")))) and
             (
-                al_bool((not al_truthy(xal_str_contains_p(out, "uses 'sorry'")))) and
                 (
-                    al_bool((not al_truthy(xal_str_contains_p(err, "uses 'sorry'")))) and
                     (
-                        al_bool((not al_truthy(xal_str_contains_p(out, "uses `sorry`")))) and
-                        al_bool((not al_truthy(xal_str_contains_p(err, "uses `sorry`"))))
+                        (
+                            (
+                                (
+                                    xal_st_axioms_allowed_loop(both, 0)
+                                    if (not al_truthy(xal_str_contains_p(both, "trustCompiler")))
+                                    else None
+                                )
+                                if (not al_truthy(xal_str_contains_p(both, "ofReduceNat")))
+                                else None
+                            )
+                            if (not al_truthy(xal_str_contains_p(both, "ofReduceBool")))
+                            else None
+                        )
+                        if (not al_truthy(xal_str_contains_p(both, "_native.")))
+                        else None
                     )
+                    if (not al_truthy(xal_str_contains_p(both, "native_decide")))
+                    else None
                 )
+                if (not al_truthy(xal_str_contains_p(both, "uses `sorry`")))
+                else None
             )
+            if (not al_truthy(xal_str_contains_p(both, "uses 'sorry'")))
+            else None
         )
+        if (not al_truthy(xal_str_contains_p(both, "sorryAx")))
+        else None
     )
 
 # Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
@@ -20671,6 +20738,44 @@ def xal_st_reader_parity():
         ("corpus=" + str(xal_proper_list_len(xal_st_reader_corpus())) + " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected")
         if al_truthy(pass_)
         else ("agree=" + ("t" if al_truthy(agree) else "nil") + " bad_rej=" + ("t" if al_truthy(bad_rej) else "nil") + " two_args=" + ("t" if al_truthy(two_args) else "nil") + " sym=" + ("t" if al_truthy(sym_ok) else "nil") + " esc=" + ("t" if al_truthy(esc_ok) else "nil") + " lean=" + ("t" if al_truthy(lean_ok) else "nil"))
+    ))
+
+# Offline self-test confirming the Lean kernel-output gate rejects every compiler-trust escape hatch, not only sorry.
+# !caps: !io
+def xal_st_kernel_trust_reject():
+    clean = xal_st_no_sorry_ax_p("'st_ok' does not depend on any axioms\n", "")
+    sorry_rej = al_bool((not al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [sorryAx]\n", ""))))
+    nat_rej = al_bool((not al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", ""))))
+    nd_rej = al_bool((not al_truthy(xal_st_no_sorry_ax_p("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n"))))
+    orb_rej = al_bool((not al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", ""))))
+    tc_rej = al_bool((not al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.trustCompiler]\n", ""))))
+    allow_ok = xal_st_no_sorry_ax_p("'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n", "")
+    other_rej = al_bool((not al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [propext, Evil.ax]\n", ""))))
+    pass_ = (
+        (
+            (
+                (
+                    (
+                        ((other_rej if al_truthy(allow_ok) else None) if al_truthy(tc_rej) else None)
+                        if al_truthy(orb_rej)
+                        else None
+                    )
+                    if al_truthy(nd_rej)
+                    else None
+                )
+                if al_truthy(nat_rej)
+                else None
+            )
+            if al_truthy(sorry_rej)
+            else None
+        )
+        if al_truthy(clean)
+        else None
+    )
+    return xal_st_report("kernel-trust-axioms-rejected", pass_, (
+        "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed"
+        if al_truthy(pass_)
+        else ("clean=" + ("t" if al_truthy(clean) else "nil") + " sorry=" + ("t" if al_truthy(sorry_rej) else "nil") + " native=" + ("t" if al_truthy(nat_rej) else "nil") + " native_decide=" + ("t" if al_truthy(nd_rej) else "nil") + " ofReduceBool=" + ("t" if al_truthy(orb_rej) else "nil") + " trustCompiler=" + ("t" if al_truthy(tc_rej) else "nil") + " allowlist=" + ("t" if al_truthy(allow_ok) else "nil") + " other_axiom=" + ("t" if al_truthy(other_rej) else "nil"))
     ))
 
 # Offline self-test confirming bare nullary ADT constructors fail closed in expression position while `(None)` works.
@@ -22716,6 +22821,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k19 = xal_st_finish_w8(lean_bin, tmp_dir, xal_st_prep_w8(lean_bin, tmp_dir, use_pre), None, use_pre)
         k20 = xal_st_finish_t9a_types(lean_bin, tmp_dir, xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre), None, use_pre)
         k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, xal_st_prep_t9b_types(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k22 = xal_st_kernel_trust_reject()
         return (
             (
                 (
@@ -22734,7 +22840,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                     (
                                                                         (
                                                                             (
-                                                                                (((k21 if al_truthy(k20) else None) if al_truthy(k19) else None) if al_truthy(k18) else None)
+                                                                                (
+                                                                                    (((k22 if al_truthy(k21) else None) if al_truthy(k20) else None) if al_truthy(k19) else None)
+                                                                                    if al_truthy(k18)
+                                                                                    else None
+                                                                                )
                                                                                 if al_truthy(k17)
                                                                                 else None
                                                                             )
@@ -22854,6 +22964,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k19 = xal_st_finish_w8(lean_bin, tmp_dir, p19, res_map, True)
         k20 = xal_st_finish_t9a_types(lean_bin, tmp_dir, p20, res_map, True)
         k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, p21, res_map, True)
+        k22 = xal_st_kernel_trust_reject()
         return (
             (
                 (
@@ -22872,7 +22983,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                     (
                                                                         (
                                                                             (
-                                                                                (((k21 if al_truthy(k20) else None) if al_truthy(k19) else None) if al_truthy(k18) else None)
+                                                                                (
+                                                                                    (((k22 if al_truthy(k21) else None) if al_truthy(k20) else None) if al_truthy(k19) else None)
+                                                                                    if al_truthy(k18)
+                                                                                    else None
+                                                                                )
                                                                                 if al_truthy(k17)
                                                                                 else None
                                                                             )

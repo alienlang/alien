@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1010 fns, 0 structs | 74 effectful]
+// [Alien pure view (go) | 1015 fns, 0 structs | 75 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -23257,14 +23257,105 @@ func xalStPurityReject() any {
 	)
 }
 
-// Reject any sorryAx dependency or declaration-uses-sorry diagnostic on either stream.
+// Test whether an axiom name reported by `#print axioms` is one of the 3 standard Lean 4 kernel axioms.
+func xalStAllowedAxiomP(a string) bool {
+	return (alEqual(a, "propext") || alEqual(a, "Classical.choice") || alEqual(a, "Quot.sound"))
+}
+
+// Check one comma-separated `#print axioms` list against the allowlist, item by item.
+func xalStAxItemsOkP(s string, i int64, n int64) bool {
+	if (i > n) {
+		return true
+	} else {
+		comma := stringFind(s, ",", i)
+		inside := ((comma >= 0) && (comma < n))
+		end := func() any { if alTruthy(inside) { return comma }; return n }()
+		item := xalTrimRight(xalTrimLeftWs(s, i, end))
+		nxt := func() any { if alTruthy(inside) { return alWrap((comma + 1)) }; return alWrap((n + 1)) }()
+		if ((alLen(item) > 0) && (!alTruthy(xalStAllowedAxiomP(item)))) {
+			return nil
+		} else {
+			return xalStAxItemsOkP(s, nxt, n)
+		}
+	}
+}
+
+// Drop leading ASCII whitespace from s[i..end) so a wrapped axiom list item compares cleanly.
+func xalTrimLeftWs(s string, i int64, end int64) string {
+	if ((i < end) &&
+		((alAt(s, i) == 32) || (alAt(s, i) == 10) || (alAt(s, i) == 13) || (alAt(s, i) == 9))) {
+		return xalTrimLeftWs(s, alWrap((i + 1)), end)
+	} else {
+		return alSub(s, i, end)
+	}
+}
+
+// Walk every `depends on axioms: [...]` report in Lean output, enforcing the 3-axiom allowlist on each.
+func xalStAxiomsAllowedLoop(s string, i int64) bool {
+	hit := stringFind(s, "depends on axioms: [", i)
+	if (hit < 0) {
+		return true
+	} else {
+		lb := alWrap((hit + 20))
+		rb := bytesFindByte(s, lb, 93)
+		if (rb < 0) {
+			return nil
+		} else if (!(alTruthy(xalStAxItemsOkP(s, lb, rb)))) {
+			return nil
+		} else {
+			return xalStAxiomsAllowedLoop(s, alWrap((rb + 1)))
+		}
+	}
+}
+
+// Reject any sorryAx dependency, declaration-uses-sorry diagnostic, or compiler-trust escape hatch on either
+// stream, and hold every reported axiom to the same 3-axiom allowlist the proof harness enforces. `decide
+// +native` / `native_decide` discharge a goal by running compiled code and record it as a `<thm>._native.*`
+// axiom resting on `Lean.ofReduceBool` / `Lean.ofReduceNat`, and `Lean.trustCompiler` asks the kernel for the
+// same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 func xalStNoSorryAxP(out any, err any) any {
-	return ((!(alTruthy(xalStrContainsP(out, "sorryAx")))) &&
-		(!(alTruthy(xalStrContainsP(err, "sorryAx")))) &&
-		(!(alTruthy(xalStrContainsP(out, "uses 'sorry'")))) &&
-		(!(alTruthy(xalStrContainsP(err, "uses 'sorry'")))) &&
-		(!(alTruthy(xalStrContainsP(out, "uses `sorry`")))) &&
-		(!(alTruthy(xalStrContainsP(err, "uses `sorry`")))))
+	both := alCat(out, "\n", err)
+	return alAnd(
+		(!(alTruthy(xalStrContainsP(both, "sorryAx")))),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xalStrContainsP(both, "uses 'sorry'")))),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xalStrContainsP(both, "uses `sorry`")))),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xalStrContainsP(both, "native_decide")))),
+								func() any {
+									return alAnd(
+										(!(alTruthy(xalStrContainsP(both, "_native.")))),
+										func() any {
+											return alAnd(
+												(!(alTruthy(xalStrContainsP(both, "ofReduceBool")))),
+												func() any {
+													return alAnd(
+														(!(alTruthy(xalStrContainsP(both, "ofReduceNat")))),
+														func() any {
+															return alAnd(
+																(!(alTruthy(xalStrContainsP(both, "trustCompiler")))),
+																func() any {
+																	return xalStAxiomsAllowedLoop(both, 0)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
@@ -24888,6 +24979,50 @@ func xalStReaderParity() any {
 		"reader-parity-parse-lisp",
 		pass,
 		func() any { if alTruthy(pass) { return alCat("corpus=", alStr(xalProperListLen(xalStReaderCorpus())), " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected") }; return alCat("agree=", func() any { if alTruthy(agree) { return "t" }; return "nil" }(), " bad_rej=", func() any { if alTruthy(badRej) { return "t" }; return "nil" }(), " two_args=", func() any { if alTruthy(twoArgs) { return "t" }; return "nil" }(), " sym=", func() any { if alTruthy(symOk) { return "t" }; return "nil" }(), " esc=", func() any { if alTruthy(escOk) { return "t" }; return "nil" }(), " lean=", func() any { if alTruthy(leanOk) { return "t" }; return "nil" }()) }(),
+	)
+}
+
+// Offline self-test confirming the Lean kernel-output gate rejects every compiler-trust escape hatch, not only sorry.
+// !caps: !io
+func xalStKernelTrustReject() any {
+	clean := xalStNoSorryAxP("'st_ok' does not depend on any axioms\n", "")
+	sorryRej := (!(alTruthy(xalStNoSorryAxP("'st_bad' depends on axioms: [sorryAx]\n", ""))))
+	natRej := (!(alTruthy(xalStNoSorryAxP("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", ""))))
+	ndRej := (!(alTruthy(xalStNoSorryAxP("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n"))))
+	orbRej := (!(alTruthy(xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", ""))))
+	tcRej := (!(alTruthy(xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.trustCompiler]\n", ""))))
+	allowOk := xalStNoSorryAxP("'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n", "")
+	otherRej := (!(alTruthy(xalStNoSorryAxP("'st_bad' depends on axioms: [propext, Evil.ax]\n", ""))))
+	pass := alAnd(
+		clean,
+		func() any {
+			return alAnd(
+				sorryRej,
+				func() any {
+					return alAnd(
+						natRej,
+						func() any {
+							return alAnd(
+								ndRej,
+								func() any {
+									return alAnd(
+										orbRej,
+										func() any {
+											return alAnd(tcRej, func() any { return alAnd(allowOk, func() any { return otherRej }) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	return xalStReport(
+		"kernel-trust-axioms-rejected",
+		pass,
+		func() any { if alTruthy(pass) { return "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed" }; return alCat("clean=", func() any { if alTruthy(clean) { return "t" }; return "nil" }(), " sorry=", func() any { if alTruthy(sorryRej) { return "t" }; return "nil" }(), " native=", func() any { if alTruthy(natRej) { return "t" }; return "nil" }(), " native_decide=", func() any { if alTruthy(ndRej) { return "t" }; return "nil" }(), " ofReduceBool=", func() any { if alTruthy(orbRej) { return "t" }; return "nil" }(), " trustCompiler=", func() any { if alTruthy(tcRej) { return "t" }; return "nil" }(), " allowlist=", func() any { if alTruthy(allowOk) { return "t" }; return "nil" }(), " other_axiom=", func() any { if alTruthy(otherRej) { return "t" }; return "nil" }()) }(),
 	)
 }
 
@@ -27312,6 +27447,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k19 := xalStFinishW8(leanBin, tmpDir, xalStPrepW8(leanBin, tmpDir, usePre), nil, usePre)
 		k20 := xalStFinishT9aTypes(leanBin, tmpDir, xalStPrepT9aTypes(leanBin, tmpDir, usePre), nil, usePre)
 		k21 := xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), nil, usePre)
+		k22 := xalStKernelTrustReject()
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -27369,7 +27505,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																						return alAnd(
 																																							k18,
 																																							func() any {
-																																								return alAnd(k19, func() any { return alAnd(k20, func() any { return k21 }) })
+																																								return alAnd(
+																																									k19,
+																																									func() any {
+																																										return alAnd(k20, func() any { return alAnd(k21, func() any { return k22 }) })
+																																									},
+																																								)
 																																							},
 																																						)
 																																					},
@@ -27481,6 +27622,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k19 := xalStFinishW8(leanBin, tmpDir, p19, resMap, true)
 		k20 := xalStFinishT9aTypes(leanBin, tmpDir, p20, resMap, true)
 		k21 := xalStFinishT9bTypes(leanBin, tmpDir, p21, resMap, true)
+		k22 := xalStKernelTrustReject()
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -27538,7 +27680,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																						return alAnd(
 																																							k18,
 																																							func() any {
-																																								return alAnd(k19, func() any { return alAnd(k20, func() any { return k21 }) })
+																																								return alAnd(
+																																									k19,
+																																									func() any {
+																																										return alAnd(k20, func() any { return alAnd(k21, func() any { return k22 }) })
+																																									},
+																																								)
 																																							},
 																																						)
 																																					},
