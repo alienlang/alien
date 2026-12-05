@@ -7,8 +7,8 @@
 ;;;     dispatch, HTTP 429 backpressure, periodic health checks, and automatic crashed-worker restart
 ;;;     (in-flight requests fail promptly with HTTP 503, never hang)
 ;;;   - Two-phase atomic /v1/reload barrier across all workers (stage -> drain -> commit, zero version skew)
-;;;   - Quantized serving (--quant none|int8|int4): fused TBE_FWD PLAN_RUN (FP32) or
-;;;     TBE_QUANT_PACK + QUANT_PACK_W -> TBE_QUANT_FWD + QGEMM q8_vnni (INT8/INT4)
+;;;   - CPU serving: fused TBE_FWD PLAN_RUN (FP32) or TBE_QUANT_FWD + QGEMM (INT8/INT4)
+;;;   - CUDA FP32 serving: per-table EMBEDDING_BAG followed by the original GEMM PLAN_RUN
 ;;;   - Dual wire format on POST /v1/predict: JSON (default) and binary application/x-alien-recsys
 ;;;   - Single-file and sharded SHA-256 verified bundle support via chunked blob streaming
 ;;;
@@ -17,8 +17,12 @@
 ;;; Run:
 ;;;   /tmp/serve_recsys --port 8080 --bundle /path/to/bundle --workers 4 --quant int8
 
-;;; AF_UNIX stalls retain their outstanding reply; new work fails closed until the link recovers.
+;;; AF_UNIX stalls hold in-flight batches up to the HTTP deadline; new work requires a healthy link.
 ;;; SHM has no wait-only API, so a timed-out ring is retired and its daemon restarted.
+;;; /readyz waits up to 5 s behind reloads before reporting live runtime counts.
+;;; CUDA inference requires daemon support for all ops in the original DLRM plan.
+;;; Size CPU workers for the live model plus up to two FP32 sparse table copies per worker
+;;; while staging a reload: bounded uploads limit temporary files, not daemon CONCAT2 memory.
 
 (import acr_http :as http)
 (import acr_net :as net)
@@ -761,6 +765,7 @@
   (dense-hs (list i64))
   (dense-w-hs (map str (pair i64 i64)))
   (dense-b-hs (map str i64))
+  (sparse-hs (list i64))
   (plan-cache (map i64 i64)))
 
 ;; Routes a reply to one HTTP request, not merely to its keep-alive connection actor.
@@ -825,7 +830,13 @@
       (append (list (activemodel-tbe-w-h mdl) (activemodel-q-data-h mdl)
                     (activemodel-q-params-h mdl) (activemodel-row-offs-h mdl)
                     (activemodel-triu-h mdl))
-              (append (activemodel-dense-hs mdl) (append qw-hs qb-hs))))))
+              (append (activemodel-sparse-hs mdl)
+                      (append (activemodel-dense-hs mdl) (append qw-hs qb-hs)))))))
+
+;; Checks that a verified shard does not re-declare an already loaded tensor.
+(def- duplicate-shard-key-p ((keys (list str)) (loaded (map str (list i64)))) -> bool
+  (and (not (null keys))
+       (or (has loaded (car keys)) (duplicate-shard-key-p (cdr keys) loaded))))
 
 ;; Merges all keys from src map into dst map.
 (def- merge-map-loop ((src map) (ks (list str)) (dst map)) -> map
@@ -850,9 +861,11 @@
             rd
             (let* ((s-map (car (cdr rd)))
                    (r-map (cdr (cdr rd)))
-                   (sh1 (merge-map-loop s-map (map-keys s-map) sh-acc))
-                   (r1 (merge-map-loop r-map (map-keys r-map) r-acc)))
-              (read-shards-loop! bundle-dir (cdr shards) sh1 r1))))))))
+                   (keys (map-keys s-map)))
+              (if (duplicate-shard-key-p keys sh-acc)
+                (cons 'err "duplicate tensor across shards")
+                (read-shards-loop! bundle-dir (cdr shards) (merge-map-loop s-map keys sh-acc)
+                                   (merge-map-loop r-map keys r-acc))))))))))
 
 ;; Collects raw sparse table byte slices in table-names order.
 (def- collect-sparse-chunks ((raw-m (map str str)) (names (list str)) (acc (list str))) -> (list str)
@@ -975,7 +988,7 @@
             (cons 'ok (make-activemodel
                         ver digest cfg 'none (car mem-pair) (cdr measurement)
                         tbe-f32-h 0 0 row-offs-h triu-h
-                        dense-ks (cdr udn) (map) (map) (map)))))))
+                        dense-ks (cdr udn) (map) (map) nil (map)))))))
     (let* ((bits (if (eq quant-mode 'int4) 4 8))
            (rp (rts-tbe-quant-pack! sess tbe-f32-h total-rows d bits))
            (_fr-f32 (rts-free! sess tbe-f32-h)))
@@ -995,10 +1008,41 @@
                             ver digest cfg quant-mode (car mem-pair) (cdr measurement)
                             0 qh ph row-offs-h triu-h
                             dense-ks nil (car (cdr udq)) (cdr (cdr udq))
-                            (map)))))))))))
+                            nil (map)))))))))))
+
+;; Uploads one buffer per CUDA embedding table in config order, not one concatenated CPU TBE buffer.
+(def- upload-legacy-tables! ((sess RtSess) (raw-m (map str str)) (names (list str))
+                             (sizes (list i64)) (d i64) (acc (list i64)))
+  -> (pair sym any) (!io !fs !net !actors !try)
+  (if (null names) (cons 'ok (reverse acc))
+    (let ((r (rts-upload-bytes! sess "f32" (* (car sizes) d) (get raw-m (cat "sparse." (car names))))))
+      (if (eq (car r) 'err)
+        (progn (free-handles-best-effort! sess acc) r)
+        (upload-legacy-tables! sess raw-m (cdr names) (cdr sizes) d (cons (cdr r) acc))))))
+
+;; Loads the original per-table FP32 model and verifies its bucket-one CUDA plan before publishing it.
+(def- load-legacy-fp32! ((sess RtSess) (ver i64) (digest str) (cfg rec/DlrmCfg)
+                         (fp32-bytes i64) (bytes-before i64) (triu-h i64)
+                         (dense-ks (list str)) (shapes (map str (list i64))) (raw-m (map str str)))
+  -> (pair sym any) (!io !fs !net !actors !try)
+  (let ((rs (upload-legacy-tables! sess raw-m (rec/dlrmcfg-table-names cfg)
+                                     (rec/dlrmcfg-table-sizes cfg) (rec/dlrmcfg-embedding-dim cfg) nil)))
+    (if (eq (car rs) 'err)
+      (progn (rts-free! sess triu-h) rs)
+      (let ((rd (upload-dense-fp32-loop! sess shapes raw-m dense-ks nil)))
+        (if (eq (car rd) 'err)
+          (progn (free-handles-best-effort! sess (cons triu-h (cdr rs))) rd)
+          (let ((m (rts-measure-upload! sess bytes-before fp32-bytes)))
+            (if (eq (car m) 'err) m
+              (let* ((mdl (make-activemodel ver digest cfg 'legacy-fp32 fp32-bytes (cdr m)
+                                           0 0 0 0 triu-h dense-ks (cdr rd) (map) (map) (cdr rs) (map)))
+                     (r (get-or-compile-plan! sess mdl 1)))
+                (if (eq (car r) 'err)
+                  (progn (free-active-model! sess mdl) r)
+                  (cons 'ok (cdr (cdr r))))))))))))
 
 ;; Loads, SHA-256 verifies, validates, and uploads (or quantizes) a DLRM bundle without touching active model.
-;; Sharded bundles stream one at a time and join bounded pieces on the daemon.
+;; Sharded CPU bundles stream one shard at a time and join bounded pieces on the daemon.
 (def- load-model-bundle! ((sess RtSess) (bundle-dir str)
                           (quant-mode sym)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
   (let* ((m-path (sh/path-join bundle-dir "manifest.json"))
@@ -1018,12 +1062,13 @@
                  (d (rec/dlrmcfg-embedding-dim cfg))
                  (row-offs (rs/table-row-offsets tsizes))
                  (total-rows (nth (len tsizes) row-offs))
-                 (mem-pair (rs/dlrm-param-memory-bytes cfg quant-mode))
+                 (legacy (eq quant-mode 'legacy-fp32))
+                 (mem-pair (rs/dlrm-param-memory-bytes cfg (if legacy 'none quant-mode)))
                  (info (rts-info-active-bytes! sess))
                  (bytes-before (cdr info)))
             (cond
               ((eq (car info) 'err) info)
-              ((fx> (len shards) 1)
+              ((and (not legacy) (fx> (len shards) 1))
                (let ((rst (stream-all-shards-loop! sess bundle-dir shards d tnames tsizes nil (map) (map))))
                  (if (eq (car rst) 'err) rst
                    (let* ((parts (cdr rst)) (stack (nth 0 parts)) (shapes (nth 1 parts))
@@ -1042,7 +1087,7 @@
                                    (finish-model-upload! sess ver digest cfg quant-mode mem-pair bytes-before
                                                          total-rows d triu-h (cdr rro) tbe-f32-h
                                                          (cdr rv) shapes dn-raw))))))))))))
-              ;; Single-file bundle path.
+              ;; Single-file bundles and the per-table CUDA upload path.
               (t
                (let ((rsd (read-shards-loop! bundle-dir shards (map) (map))))
                 (if (eq (car rsd) 'err)
@@ -1057,48 +1102,105 @@
                              (rtriu (rts-upload-i64-list! sess triu-vals)))
                         (if (eq (car rtriu) 'err)
                           rtriu
-                          (let* ((triu-h (cdr rtriu))
-                                 (rro (rts-upload-i64-list! sess row-offs)))
-                            (if (eq (car rro) 'err)
-                              (progn (free-handles-best-effort! sess (list triu-h)) rro)
-                              (let* ((row-offs-h (cdr rro))
-                                     (sp-chunks (collect-sparse-chunks raw-m tnames nil))
-                                     (rw-f32 (rts-upload-chunks! sess (* total-rows d) sp-chunks)))
-                                (if (eq (car rw-f32) 'err)
-                                  (progn (free-handles-best-effort! sess (list triu-h row-offs-h)) rw-f32)
-                                  (finish-model-upload! sess ver digest cfg quant-mode mem-pair bytes-before
-                                                        total-rows d triu-h row-offs-h (cdr rw-f32)
-                                                        dense-ks shapes raw-m)))))))))))))))))))
+                          (let ((triu-h (cdr rtriu)))
+                            (if legacy
+                              (load-legacy-fp32! sess ver digest cfg (car mem-pair) bytes-before triu-h
+                                                 dense-ks shapes raw-m)
+                              (let ((rro (rts-upload-i64-list! sess row-offs)))
+                                (if (eq (car rro) 'err)
+                                  (progn (free-handles-best-effort! sess (list triu-h)) rro)
+                                  (let* ((row-offs-h (cdr rro))
+                                         (sp-chunks (collect-sparse-chunks raw-m tnames nil))
+                                         (rw-f32 (rts-upload-chunks! sess (* total-rows d) sp-chunks)))
+                                    (if (eq (car rw-f32) 'err)
+                                      (progn (free-handles-best-effort! sess (list triu-h row-offs-h)) rw-f32)
+                                      (finish-model-upload! sess ver digest cfg quant-mode mem-pair bytes-before
+                                                            total-rows d triu-h row-offs-h (cdr rw-f32)
+                                                            dense-ks shapes raw-m)))))))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fused TBE PLAN_RUN (FP32) and TBE_QUANT_FWD + QGEMM (INT8/INT4) Execution
 ;; ---------------------------------------------------------------------------
 
-;; Looks up or lazily compiles and caches the fused TBE_FWD PLAN_RUN plan-id for bucket-b.
+;; Looks up or compiles the bucketed FP32 plan (fused CPU TBE or CUDA's per-table inputs).
 (def- get-or-compile-plan! ((sess RtSess) (mdl ActiveModel)
                             (bucket-b i64)) -> (pair sym any) (!io !net !actors !try)
   (let ((pc (activemodel-plan-cache mdl)))
     (if (has pc bucket-b)
       (cons 'ok (cons (get pc bucket-b) mdl))
-      (let* ((spec (rs/compile-dlrm-tbe-plan-spec (activemodel-cfg mdl) (activemodel-dense-ks mdl) bucket-b))
+      (let* ((cfg (activemodel-cfg mdl))
+             (keys (activemodel-dense-ks mdl))
+             (spec (if (eq (activemodel-quant-mode mdl) 'legacy-fp32)
+                     (rs/compile-dlrm-plan-spec cfg keys bucket-b)
+                     (rs/compile-dlrm-tbe-plan-spec cfg keys bucket-b)))
              (rp (rts-plan-create! sess (nth 0 spec) (nth 1 spec) (nth 2 spec))))
-        (if (eq (car rp) 'err)
-          rp
-          (let* ((pid-plan (cdr rp))
-                 (mdl2 (make-activemodel
-                         (activemodel-version mdl) (activemodel-digest mdl) (activemodel-cfg mdl)
-                         (activemodel-quant-mode mdl) (activemodel-fp32-bytes mdl)
-                         (activemodel-active-bytes mdl) (activemodel-tbe-w-h mdl)
-                         (activemodel-q-data-h mdl) (activemodel-q-params-h mdl)
-                         (activemodel-row-offs-h mdl) (activemodel-triu-h mdl)
-                         (activemodel-dense-ks mdl) (activemodel-dense-hs mdl)
-                         (activemodel-dense-w-hs mdl) (activemodel-dense-b-hs mdl)
-                         (put pc bucket-b pid-plan))))
-            (cons 'ok (cons pid-plan mdl2))))))))
+        (if (eq (car rp) 'err) rp
+          (let ((id (cdr rp)))
+            (cons 'ok (cons id (activemodel-with-plan-cache mdl (put pc bucket-b id))))))))))
 
-;; Executes one coalesced micro-batch in 6 RPCs (FP32 TBE PLAN_RUN or INT8/INT4 TBE_QUANT_FWD + QGEMM).
+;; Evaluates one CUDA embedding bag with the original padded CSR and empty-value sentinel.
+(def- eval-legacy-table! ((sess RtSess) (table i64) (vocab i64) (bag rec/CsrBag) (d i64)
+                          (mode i64) (actual-b i64) (bucket-b i64)) -> (pair sym any) (!io !fs !net !actors !try)
+  (let* ((values (ten/tensor-to-list (rec/csrbag-values bag)))
+         (offs (rs/pad-csr-offsets (ten/tensor-to-list (rec/csrbag-offsets bag)) actual-b bucket-b))
+         (rv (rts-upload-i64-list! sess (if (null values) (list 0) values))))
+    (if (eq (car rv) 'err) rv
+      (let ((ro (rts-upload-i64-list! sess offs)))
+        (if (eq (car ro) 'err)
+          (progn (rts-free! sess (cdr rv)) ro)
+          (let ((r (rts-rpc-i64! sess
+                     (cat "EMBEDDING_BAG " (str table) " " (str (cdr rv)) " " (str (cdr ro)) " none "
+                          (str vocab) " " (str bucket-b) " " (str d) " " (str mode)) "rts-embedding-bag")))
+            (free-handles-best-effort! sess (list (cdr rv) (cdr ro)))
+            r))))))
+
+;; Evaluates CUDA's per-table embeddings in plan input order, rolling back on a failed table.
+(def- eval-legacy-tables! ((sess RtSess) (tables (list i64)) (sizes (list i64)) (bags (list rec/CsrBag))
+                           (d i64) (mode i64) (actual-b i64) (bucket-b i64) (acc (list i64)))
+  -> (pair sym any) (!io !fs !net !actors !try)
+  (if (null tables) (cons 'ok (reverse acc))
+    (let ((r (eval-legacy-table! sess (car tables) (car sizes) (car bags) d mode actual-b bucket-b)))
+      (if (eq (car r) 'err)
+        (progn (free-handles-best-effort! sess acc) r)
+        (eval-legacy-tables! sess (cdr tables) (cdr sizes) (cdr bags) d mode actual-b bucket-b
+                             (cons (cdr r) acc))))))
+
+;; Runs main's original CUDA GEMM plan with separately pooled sparse embeddings, without donations.
+(def- execute-legacy-batch! ((sess RtSess) (mdl ActiveModel) (batch rs/CoalescedBatch) (max-batch i64))
+  -> (pair sym any) (!io !fs !net !actors !try)
+  (let* ((cfg (activemodel-cfg mdl))
+         (b (rs/coalescedbatch-batch-size batch))
+         (bucket (rs/bucket-batch-size b max-batch))
+         (dense (rs/pad-dense-f32 (rs/coalescedbatch-dense-f32 batch) b bucket (rec/dlrmcfg-num-dense-features cfg)))
+         (rd (rts-upload-f32! sess dense)))
+    (if (eq (car rd) 'err) rd
+      (let ((re (eval-legacy-tables! sess (activemodel-sparse-hs mdl) (rec/dlrmcfg-table-sizes cfg)
+                                     (rs/coalescedbatch-csr-bags batch) (rec/dlrmcfg-embedding-dim cfg)
+                                     (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0) b bucket nil)))
+        (if (eq (car re) 'err)
+          (progn (rts-free! sess (cdr rd)) re)
+          (let* ((temps (cons (cdr rd) (cdr re)))
+                 (cached (has (activemodel-plan-cache mdl) bucket))
+                 (rp (get-or-compile-plan! sess mdl bucket)))
+            (if (eq (car rp) 'err)
+              (progn (free-handles-best-effort! sess temps) rp)
+              (let* ((id (car (cdr rp)))
+                     (next (cdr (cdr rp)))
+                     (ins (append temps (cons (activemodel-triu-h mdl) (activemodel-dense-hs mdl))))
+                     (rx (rts-plan-run-donate! sess id ins nil)))
+                (free-handles-best-effort! sess temps)
+                (if (eq (car rx) 'err) (rollback-new-plan! sess cached id rx)
+                  (let ((r (rts-download-bytes! sess (cdr rx))))
+                    (rts-free! sess (cdr rx))
+                    (cond
+                      ((eq (car r) 'err) (rollback-new-plan! sess cached id r))
+                      ((fx< (len (cdr r)) (fx* b 4))
+                       (rts-link-dead! sess "output buffer shorter than batch size"))
+                      (t (cons 'ok (cons (unpack-f32-prefix-loop (cdr r) (fx- b 1) nil) next))))))))))))))
+
+;; Executes a CPU micro-batch via fused TBE PLAN_RUN or TBE_QUANT_FWD + QGEMM.
 ;; Returns (ok . (flat-logits . updated-mdl)) or (err . msg).
-(def- execute-micro-batch! ((sess RtSess) (mdl ActiveModel)
+(def- execute-fused-batch! ((sess RtSess) (mdl ActiveModel)
                             (batch rs/CoalescedBatch) (max-batch i64)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
   (let* ((cfg (activemodel-cfg mdl))
          (qm (activemodel-quant-mode mdl))
@@ -1170,6 +1272,13 @@
 ;; ---------------------------------------------------------------------------
 ;; Dedicated Daemon Worker Actor (1 actor = 1 daemon = 1 SPSC SHM/AF_UNIX channel)
 ;; ---------------------------------------------------------------------------
+
+;; Chooses the backend-specific execution path without bypassing the worker's correlated RPC link.
+(def- execute-micro-batch! ((sess RtSess) (mdl ActiveModel) (batch rs/CoalescedBatch) (max-batch i64))
+  -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
+  (if (eq (activemodel-quant-mode mdl) 'legacy-fp32)
+    (execute-legacy-batch! sess mdl batch max-batch)
+    (execute-fused-batch! sess mdl batch max-batch)))
 
 ;; Static configuration shared across all daemon worker actors.
 (struct WorkerCfg
@@ -1606,11 +1715,11 @@
   (probe-wid i64)
   (probe-ref i64)
   (probe-waiters (list HttpReply))
+  (deferred-probes (list HttpReply))
   (active-digest str)
   (staged-digest str)
   (generations (pvec i64))
   (batch-ids (pvec i64))
-  (stalled-batch-ids (pvec i64))
   (control-wids (list i64))
   (control-ids (pvec i64))
   (bench-wid i64))
@@ -2114,7 +2223,7 @@
 ;; Holds raw requests until all pending reloads resolve, then applies the resulting schema in FIFO order.
 (def- advance-coord! ((st CoordState)) -> CoordState (!io !actors !try)
   (let* ((dispatched (dispatch-ready-batches! st))
-         (next (maybe-start-reload! dispatched)))
+         (next (maybe-start-probe! (maybe-start-reload! dispatched))))
     (if (and (null (coordstate-reload-txn next)) (null (coordstate-reload-queue next))
              (not (null (coordstate-held-raw next))))
       (replay-held-raw-loop! (coordstate-with-held-reqs (coordstate-with-held-raw next nil) 0)
@@ -2124,18 +2233,6 @@
 ;; A late job completion cannot release a replacement worker's new batch.
 (def- current-batch-p ((st CoordState) (wid i64) (id i64)) -> bool
   (fx= (pvec-ref (coordstate-batch-ids st) wid) id))
-
-;; Identifies the in-flight batch failed by an earlier soft stall on this same worker.
-(def- stalled-batch-p ((st CoordState) (wid i64) (id i64)) -> bool
-  (and (fx> id 0) (fx= (pvec-ref (coordstate-stalled-batch-ids st) wid) id)))
-
-;; Fails this in-flight batch now, but keeps the slot reserved until the matched RPC and its cleanup finish.
-(def- fail-stalled-batch! ((st CoordState) (wid i64)) -> CoordState (!io !actors)
-  (let ((id (pvec-ref (coordstate-batch-ids st) wid)))
-    (if (or (fx<= id 0) (stalled-batch-p st wid id)) st
-      (progn
-        (reply-batch-unavailable-loop (pvec-ref (coordstate-inflight st) wid) "inference runtime stalled")
-        (coordstate-with-stalled-batch-ids st (pvec-set (coordstate-stalled-batch-ids st) wid id))))))
 
 ;; Finishes accounting for one dispatched job, even if a transport failure preceded the batch result.
 (def- release-job ((st CoordState) (wid i64) (n-ok i64) (items i64) (lats (list i64)) (us i64)) -> CoordState
@@ -2192,26 +2289,44 @@
              (list 'sync-bundle (coordstate-active-dir st1) (coordstate-active-ver st1) (coordstate-active-digest st1)))
        (coordstate-with-pool st1 (sp/pool-mark-syncing ps wid tr ver))))))
 
-;; Reuses one live INFO request for concurrent readiness checks, never stale cached counts.
+;; Drops readiness waiters whose HTTP handlers have reached the five-second deadline.
+(def- live-probe-waiters ((xs (list HttpReply)) (cutoff i64) (acc (list HttpReply))) -> (list HttpReply)
+  (if (null xs) acc
+    (live-probe-waiters (cdr xs) cutoff
+      (if (fx> (httpreply-nonce (car xs)) cutoff) (cons (car xs) acc) acc))))
+
+;; Starts one fresh INFO probe after the reload barrier, never at a partly staged version.
+(def- maybe-start-probe! ((st CoordState)) -> CoordState (!io !actors)
+  (if (or (and (null (coordstate-probe-waiters st)) (null (coordstate-deferred-probes st)))
+          (fx>= (coordstate-probe-wid st) 0)
+          (not (null (coordstate-reload-txn st))) (not (null (coordstate-reload-queue st))))
+    st
+    (let* ((now (net/acr-monotonic-ns))
+           (all (append (coordstate-deferred-probes st) (coordstate-probe-waiters st)))
+           (waiters (live-probe-waiters all (fx- now 5000000000) nil))
+           (st1 (coordstate-with-probe-waiters (coordstate-with-deferred-probes st nil) waiters))
+           (ps (coordstate-pool st))
+           (wid (first-control-worker ps (coordstate-control-wids st) 0 nil)))
+      (cond
+        ((null waiters) st1)
+        ((fx< wid 0)
+         (finish-probe! st1 (list 'unavailable
+           (if (fx= (sp/pool-healthy-count ps) 0) (pool-unavailable-reason ps) "readiness probe pending"))))
+        (t
+         (send (pvec-ref (coordstate-worker-pids st) wid)
+               (list 'probe now (pvec-ref (coordstate-generations st) wid)))
+         (coordstate-with-probe-ref (coordstate-with-probe-wid (reserve-control st1 wid now) wid) now))))))
+
+;; Probes admitted after a reload cannot join an INFO RPC queued before that reload.
 (def- coord-probe! ((st CoordState) (reply HttpReply)) -> CoordState (!io !actors)
-  (let* ((ps (coordstate-pool st))
-         (current (coordstate-probe-wid st))
-         (wid (if (fx>= current 0) current (first-control-worker ps (coordstate-control-wids st) 0 nil))))
+  (let* ((defer (or (not (null (coordstate-reload-txn st))) (not (null (coordstate-reload-queue st)))))
+         (qs (if defer (coordstate-deferred-probes st) (coordstate-probe-waiters st)))
+         (waiters (live-probe-waiters qs (fx- (net/acr-monotonic-ns) 5000000000) nil)))
     (cond
-      ((fx< wid 0)
-       (send-http-reply! reply (list 'unavailable
-         (if (fx= (sp/pool-healthy-count ps) 0) (pool-unavailable-reason ps) "readiness probe pending"))) st)
-      ((not (null (coordstate-reload-txn st)))
-       (send-http-reply! reply (list 'unavailable "reload in progress")) st)
-      ((fx>= (len (coordstate-probe-waiters st)) 128)
+      ((fx>= (len waiters) 128)
        (send-http-reply! reply (list 'unavailable "readiness probe overloaded")) st)
-      (t
-       (let ((st1 (coordstate-with-probe-waiters st (cons reply (coordstate-probe-waiters st)))))
-         (if (fx>= (coordstate-probe-wid st) 0) st1
-           (let ((ref (net/acr-monotonic-ns)))
-             (send (pvec-ref (coordstate-worker-pids st) wid)
-                   (list 'probe ref (pvec-ref (coordstate-generations st) wid)))
-             (coordstate-with-probe-ref (coordstate-with-probe-wid (reserve-control st1 wid ref) wid) ref))))))))
+      (defer (coordstate-with-deferred-probes st (cons reply waiters)))
+      (t (coordstate-with-probe-waiters st (cons reply waiters))))))
 
 ;; Processes one coordinator message, preserving FIFO admission and per-worker link state.
 (def- coord-dispatch ((st CoordState) (msg any)) -> sym (!io !actors !try)
@@ -2223,6 +2338,7 @@
       ((eq tag 'shutdown)
        (fail-queued! st "server unavailable")
        (finish-probe! st (list 'unavailable "server unavailable"))
+       (reply-probe-loop! (coordstate-deferred-probes st) (list 'unavailable "server unavailable"))
        (send-to-all-workers-loop (coordstate-worker-pids st) 0 n (list 'shutdown (self)))
        (let ((counts (await-workers-stopped n (+ (sys-time-ns) 9000000000) 0 0)))
          (send (nth 1 msg) (list 'shutdown-done (car counts) (cdr counts))))
@@ -2250,15 +2366,13 @@
            ((eq tag 'cancel) (cancel-predict! st (nth 1 msg)))
            ((eq tag 'worker-reply)
             (let ((wid (nth 1 msg)) (id (nth 2 msg)))
-              (if (and (current-batch-p st wid id) (not (stalled-batch-p st wid id)))
+              (if (current-batch-p st wid id)
                 (send (nth 3 msg) (cons (nth 4 msg) (nth 5 msg))) nil)
               st))
            ((eq tag 'worker-done)
             (let ((wid (nth 1 msg)) (id (nth 2 msg)))
-              (cond
-                ((not (current-batch-p st wid id)) st)
-                ((stalled-batch-p st wid id) (release-job st wid 0 0 nil 0))
-                (t (release-job st wid (nth 3 msg) (nth 4 msg) (nth 5 msg) (nth 6 msg))))))
+              (if (current-batch-p st wid id)
+                (release-job st wid (nth 3 msg) (nth 4 msg) (nth 5 msg) (nth 6 msg)) st)))
            ((eq tag 'worker-failed)
             (if (current-batch-p st (nth 1 msg) (nth 2 msg)) (release-job st (nth 1 msg) 0 0 nil 0) st))
            ((eq tag 'worker-crashed) (coord-crash! st (nth 1 msg)))
@@ -2269,10 +2383,9 @@
                    (link (nth 2 msg))
                    (pool (sp/pool-link-state ps wid link))
                    (next (coordstate-with-pool st pool))
-                   (st1 (if (eq link 'stalled) (fail-stalled-batch! next wid) next))
                    (why (pool-unavailable-reason pool))
-                   (st2 (if (and (not (eq link 'ok)) (fx= wid (coordstate-probe-wid st1)))
-                          (finish-probe! st1 (list 'unavailable why)) st1)))
+                   (st1 (if (and (not (eq link 'ok)) (fx= wid (coordstate-probe-wid next)))
+                          (finish-probe! next (list 'unavailable why)) next)))
               ;; Best-effort cleanup or an INFO probe can discover death outside the batch error path.
               (if (and (eq link 'dead)
                        (not (eq (sp/workerslot-status (sp/pool-get-worker ps wid)) 'dead))
@@ -2280,7 +2393,7 @@
                 (send (pvec-ref (coordstate-worker-pids st) wid)
                       (list 'health-ping 0 (pvec-ref (coordstate-generations st) wid))) nil)
               (if (and (not (eq link 'ok)) (fx= (sp/pool-healthy-count pool) 0))
-                (fail-queued! st2 why) st2)))
+                (fail-queued! st1 why) st1)))
            ((eq tag 'reload)
             (let ((job (make-reloadjob (nth 1 msg) (nth 2 msg) (nth 3 msg))))
               (cond
@@ -2611,12 +2724,12 @@
     (list "max-batch" 'pos-int nil 32 "Maximum items per dynamic micro-batch")
     (list "max-wait-ms" 'int nil 2 "Maximum micro-batch coalescing window in milliseconds")
     (list "max-queue" 'pos-int nil 128 "Maximum pending requests before HTTP 429")
-    (list "backend" 'str nil "cpu" "Compute backend: cpu or cuda")
+    (list "backend" 'str nil "cpu" "Compute backend: cpu or cuda (FP32 only, unfused embeddings)")
     (list "workers" 'pos-int "-w" 1 "Number of alien-ml-rt daemon worker instances")
     (list "threads-per-worker" 'int nil 0 "ALIEN_ML_THREADS per daemon worker (0 inherits env)")
-    (list "quant" 'str nil "none" "Quantization mode: none (FP32 TBE), int8, or int4")
+    (list "quant" 'str nil "none" "Quantization mode: none (FP32), int8 or int4 (CPU only)")
     (list "transport" 'str nil "auto" "Daemon IPC transport: auto, shm, or unix")
-    (list "rpc-timeout-ms" 'pos-int nil 30000 "Daemon RPC stall threshold in ms (1..60000)")
+    (list "rpc-timeout-ms" 'pos-int nil 30000 "RPC stall threshold in ms (1..60000); AF_UNIX drains, SHM restarts")
     (list "reload-timeout-ms" 'pos-int nil 60000 "Reload cancellation deadline in ms (1..600000)")
     (list "health-interval-ms" 'int nil 2000 "Periodic worker health ping interval in ms (0 disables)")
     (list "port-file" 'str nil "" "Optional file path where bound TCP port is written")))
@@ -2820,8 +2933,8 @@
               ((null quant-sym)
                (print-err "serve_recsys: --quant must be none, int8, or int4")
                1)
-              ((equal backend "cuda")
-               (print-err "serve_recsys: the fused serving path requires --backend cpu")
+              ((and (equal backend "cuda") (not (eq quant-sym 'none)))
+               (print-err "serve_recsys: --backend cuda requires --quant none (FP32); int8 and int4 are CPU-only")
                1)
               ((not (or (equal transport-mode "auto") (equal transport-mode "shm") (equal transport-mode "unix")))
                (print-err "serve_recsys: --transport must be auto, shm, or unix")
@@ -2838,7 +2951,8 @@
                    (progn (print-err (cat "serve_recsys: " (str (cdr rbin)))) 1)
                    (let* ((want-shm (should-use-shm! transport-mode num-workers))
                           (wcfg (make-workercfg (cdr rbin) backend threads-per-worker
-                                                quant-sym want-shm rpc-timeout-ms max-batch))
+                                                (if (equal backend "cuda") 'legacy-fp32 quant-sym)
+                                                want-shm rpc-timeout-ms max-batch))
                           (rinit (init-daemons-loop! 0 num-workers wcfg bundle-dir nil)))
                      (if (eq (car rinit) 'err)
                        (progn
@@ -2866,9 +2980,9 @@
                                                             quant-sym transport-mode fp0 act0
                                                             telem0 start-ns max-batch max-wait-ms max-queue
                                                             nil 0 0 0 nil 0 nil 0 nil nil nil 1 nil 0 0 0 0
-                                                            (inflight-init num-workers (pvec-empty)) -1 0 nil
+                                                            (inflight-init num-workers (pvec-empty)) -1 0 nil nil
                                                             (activemodel-digest mdl0) "" generations (make-batch-ids num-workers (pvec-empty))
-                                                            (make-batch-ids num-workers (pvec-empty)) nil (make-batch-ids num-workers (pvec-empty)) -1)))
+                                                            nil (make-batch-ids num-workers (pvec-empty)) -1)))
                                                 (coord-loop st0)))
                                             nil))
                               (spawned (spawn-worker-actors-loop 0 pairs coord wcfg bundle-dir

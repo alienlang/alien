@@ -9,6 +9,7 @@
 ;;;   5. Two-phase atomic /v1/reload across 4 workers under concurrent load (zero mixed versions)
 ;;;   6. Crashed daemon detection (HTTP 503, never hangs) and automatic worker restart recovery
 ;;;   7. Live --quant int8 and --quant int4 server E2E (JSON + binary) and clean shutdown
+;;;   8-13. Fault recovery, HTTP reply correlation, bounded startup, readiness during reload, and mock CUDA
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_v2_test.aln --run main
@@ -151,6 +152,22 @@
       "      (progn (print (str (get r1 ':status))) (print (get r1 ':body))\n"
       "             (print (str (get r2 ':status))) (print (get r2 ':body)) 0)\n"
       "      3)))\n"
+      ";; Reuses the socket only after the test has let the first worker reply arrive late.\n"
+      "(def- keepalive-late-bench ((port i64) (body str)) -> i64 (!io !actors)\n"
+      "  (let* ((pool (http/acr-http-pool-start 1 60000))\n"
+      "         (r1 (http/acr-http-pool-request pool \"127.0.0.1\" port \"GET\" \"/v1/bench-rpc?iters=1\" (map) \"\" 40000)))\n"
+      "    (if (null r1) (progn (http/acr-http-pool-stop pool) 2)\n"
+      "      (progn\n"
+      "        (print (str (get r1 ':status)))\n"
+      "        (print (get r1 ':body))\n"
+      "        (read-line)\n"
+      "        (let* ((r2 (http/acr-http-pool-request pool \"127.0.0.1\" port \"POST\" \"/v1/predict\"\n"
+      "                      (map \"content-type\" \"application/json\") body 10000))\n"
+      "               (stats (http/acr-http-pool-stats pool)))\n"
+      "          (http/acr-http-pool-stop pool)\n"
+      "          (if (and (not (null r2)) (fx= (get stats 'hits) 1) (fx= (get stats 'misses) 1))\n"
+      "            (progn (print (str (get r2 ':status))) (print (get r2 ':body)) 0)\n"
+      "            3))))))\n"
       "(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors)\n"
       "  (let* ((args (cdr (sys-argv)))\n"
       "         (port (strx/parse-int-strict (nth 0 args)))\n"
@@ -197,6 +214,7 @@
       "         (collect-burst 241)))\n"
       "      ((equal mode \"KEEPALIVE_PAIR\")\n"
       "       (keepalive-pair port (read-file (nth 2 args)) (read-file (nth 3 args))))\n"
+      "      ((equal mode \"LATE_BENCH\") (keepalive-late-bench port (nth 2 args)))\n"
       "      ((equal mode \"POISON_PAIR\")\n"
       "       (let* ((good-body (read-file (nth 2 args)))\n"
       "              (bad-body (read-file (nth 3 args)))\n"
@@ -1014,19 +1032,23 @@
          (_st (stop-server! probe (car sv) port)))
     (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 H1 failed: " (str (at tr 1)))))))
 
-;; Polls until the original runtime link drains its outstanding reply and returns to rotation.
-(def- wait-worker0-healthy! ((probe str) (port i64) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+;; Polls worker 0 until a link transition becomes visible to admission.
+(def- wait-worker0-status! ((probe str) (port i64) (status str) (tries i64)) -> (map str any) (!fs-ro !exec !try)
   (if (fx<= tries 0)
-    (error "timed out waiting for worker 0 to leave stalled state")
+    (error (cat "timed out waiting for worker 0 status: " status))
     (let* ((r (http-req! probe port "GET" "/v1/workers" ""))
            (m (assert-ok "worker diagnostic" (sjson/decode (cdr r))))
            (w (at (get m "workers") 0)))
-      (if (equal (get w "status") "healthy") w
+      (if (equal (get w "status") status) w
         (progn
           (sh/exec-cmd (list "sleep" "0.1") "")
-          (wait-worker0-healthy! probe port (fx- tries 1)))))))
+          (wait-worker0-status! probe port status (fx- tries 1)))))))
 
-;; H2 regression: a paused AF_UNIX link fails in-flight and new requests, then resumes on the same daemon.
+;; Signals only the daemon child identified by the server's worker diagnostics.
+(def- signal-daemon! ((sig str) (dpid i64)) -> bool (!exec)
+  (assert-eq (cat "send " sig " to daemon") 0 (at (sh/exec-cmd (list "kill" sig (str dpid)) "") 0)))
+
+;; P1 and H2: reject new work while stalled; after resume, deliver the held request's own reply.
 (def- test-gate8-h2-sigstop-unix! ((srv-bin str) (probe str) (rt-bin str)
                                    (b1 str) (cfg rec/DlrmCfg) (t1 (map str any))
                                    (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -1042,34 +1064,65 @@
                         (pbody (small-sample-json s0))
                         (wm0 (assert-ok "h2 w0" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
                         (old-dpid (get (at (get wm0 "workers") 0) "daemon_pid"))
-                        (_st (assert-eq "SIGSTOP daemon" 0 (at (sh/exec-cmd (list "kill" "-STOP" (str old-dpid)) "") 0)))
+                        (_st (signal-daemon! "-STOP" old-dpid))
+                        (held (proc-spawn (list probe (str port) "POST" "/v1/predict" pbody)))
                         (stalled (xa-try
                                    (lambda ()
-                                     (let* ((batch (http-req! probe port "POST" "/v1/predict" pbody))
-                                            (rz (http-req! probe port "GET" "/readyz" ""))
-                                            (r (http-req! probe port "POST" "/v1/predict" pbody)))
-                                       (assert-eq "h2 dispatched batch gets 503 before resume" 503 (car batch))
-                                       (assert-true "h2 dispatched batch reports a soft stall"
-                                         (strx/contains (cdr batch) "inference runtime stalled"))
+                                     (wait-worker0-status! probe port "stalled" 60)
+                                     (let* ((rz (http-req! probe port "GET" "/readyz" ""))
+                                            (r (http-req! probe port "POST" "/v1/predict" (small-sample-json (make-small-sample 9)))))
                                        (assert-eq "h2 stopped daemon readiness 503" 503 (car rz))
                                        (assert-eq "h2 stopped daemon admission 503" 503 (car r))
                                        (assert-true "h2 503 identifies a stalled link without RPC internals"
                                          (strx/contains (cdr r) "inference runtime stalled"))))))
-                        (_ct (assert-eq "SIGCONT daemon" 0 (at (sh/exec-cmd (list "kill" "-CONT" (str old-dpid)) "") 0)))
+                        (_ct (signal-daemon! "-CONT" old-dpid))
+                        (status (proc-read-line held))
+                        (body (proc-read-line held))
+                        (_rc (assert-eq "held predict probe exit" 0 (proc-wait held)))
                         (_stalled (assert-eq "h2 fail-closed probe" 'ok (at stalled 0)))
-                        (w0 (wait-worker0-healthy! probe port 60))
-                        (_nd (assert-eq "h2 same daemon_pid after draining reply" old-dpid (get w0 "daemon_pid")))
-                        (ok-r (http-req! probe port "POST" "/v1/predict" pbody))
-                        (_c200 (assert-eq "h2 recovered predict 200" 200 (car ok-r)))
-                        (ok-m (assert-ok "h2 recovered json" (sjson/decode (cdr ok-r))))
-                        (_lg (assert-close "h2 recovered logit exact" ref1 (json-num-f64 (at (get ok-m "logits") 0)) 1e-5)))
-                   t))))
+                        (w0 (wait-worker0-status! probe port "healthy" 60)))
+                   (assert-eq "h2 same daemon_pid after draining reply" old-dpid (get w0 "daemon_pid"))
+                   (assert-eq "P1 held in-flight predict gets 200 after resume" "200" status)
+                   (let ((m (assert-ok "P1 held predict json" (sjson/decode body))))
+                     (assert-close "P1 held predict gets its own logit" ref1 (json-num-f64 (at (get m "logits") 0)) 1e-5))
+                   (assert-all-predicts-ver-loop! probe port pbody 1 ref1 3)))))
          ;; Verify graceful /v1/shutdown succeeds cleanly without hanging.
          (sh-r (http-req! probe port "POST" "/v1/shutdown" ""))
          (wt-st (proc-wait (car sv))))
     (assert-eq "h2 graceful shutdown HTTP 200" 200 (car sh-r))
     (assert-eq "h2 server exited 0" 0 wt-st)
     (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 H2 failed: " (str (at tr 1)))))))
+
+;; P2: a timed-out SHM ring is retired, unlike the recoverable AF_UNIX stall above.
+(def- test-gate8-h2-sigstop-shm! ((srv-bin str) (probe str) (rt-bin str)
+                                  (b1 str) (cfg rec/DlrmCfg) (tree (map str any)) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_h2_shm.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "1"
+                                  "--transport" "shm" "--health-interval-ms" "0"
+                                  "--max-batch" "1" "--rpc-timeout-ms" "500")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (wait-worker0-status! probe port "healthy" 1))
+                        (dpid (get w "daemon_pid"))
+                        (sample (make-small-sample 4))
+                        (body (small-sample-json sample)))
+                   (assert-eq "P2 ring is live" "shm" (get w "transport"))
+                   (signal-daemon! "-STOP" dpid)
+                   (let ((r (xa-try (lambda () (http-req! probe port "POST" "/v1/predict" body)))))
+                     ;; Best-effort cleanup even if the ring failed to retire the child.
+                     (sh/exec-cmd (list "kill" "-CONT" (str dpid)) "")
+                     (let ((next (wait-worker0-ver! probe port 1 60)))
+                       (assert-eq "P2 failed batch answered" 'ok (at r 0))
+                       (assert-eq "P2 timed-out SHM batch gets 503" 503 (car (at r 1)))
+                       (assert-true "P2 worker got a new daemon" (not (fx= dpid (get next "daemon_pid"))))
+                       (assert-all-predicts-ver-loop! probe port body 1 (offline-logit cfg tree sample) 3)))))))
+         (sh-r (http-req! probe port "POST" "/v1/shutdown" ""))
+         (rc (proc-wait (car sv))))
+    (assert-eq "P2 graceful shutdown HTTP 200" 200 (car sh-r))
+    (assert-eq "P2 clean shutdown exit code" 0 rc)
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 H2 SHM failed: " (str (at tr 1)))))))
 
 ;; M1 regression: huge dense inputs (3.4e38) rejected with 400 and runtime NON_FINITE isolated per request.
 (def- test-gate8-m1-poison-isolation! ((srv-bin str) (probe str) (rt-bin str)
@@ -1190,9 +1243,10 @@
                                        (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (test-gate8-h1-restart-reload! srv-bin probe rt-bin b1 b2 cfg t2 tmpdir)
   (test-gate8-h2-sigstop-unix! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+  (test-gate8-h2-sigstop-shm! srv-bin probe rt-bin b1 cfg t1 tmpdir)
   (test-gate8-m1-poison-isolation! srv-bin probe rt-bin b1 cfg t1 tmpdir)
   (test-gate8-l1-l4! probe rt-bin b1 cfg t1 tmpdir)
-  (print "  [OK] Gate 8: Review regressions verified (H1 restart+reload, H2 SIGSTOP/CONT AF_UNIX, M1 poison+NON_FINITE isolation, L1 config-change reload, L4 -O2 server)")
+  (print "  [OK] Gate 8: Review regressions verified (H1 restart+reload, H2 SIGSTOP AF_UNIX and SHM, M1 poison+NON_FINITE isolation, L1 config-change reload, L4 -O2 server)")
   t)
 
 ;; Forces A to time out before dispatch, then checks the pool drops its connection and B returns its own logits.
@@ -1260,6 +1314,164 @@
     (print "  [OK] Gate 10: malformed and silent READY handshakes fail boundedly and reap the child")
     t))
 
+;; Waits for bench admission to reopen, proving the held worker reply has already been sent.
+(def- wait-bench-slot! ((probe str) (port i64) (tries i64)) -> bool (!fs-ro !exec !try)
+  (let ((r (http-req! probe port "GET" "/v1/bench-rpc?iters=1" "")))
+    (cond
+      ((fx= (car r) 200) t)
+      ((fx<= tries 0) (error "bench reservation did not clear after SIGCONT"))
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-bench-slot! probe port (fx- tries 1))))))
+
+;; P3: a timed-out bench request keeps its socket; enqueue the stale bench reply before predict.
+(def- test-gate11-late-bench! ((srv-bin str) (probe str) (rt-bin str) (bdir str)
+                               (cfg rec/DlrmCfg) (tree (map str any)) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_late_bench.txt") nil
+                            (list "--bundle" bdir "--rt-bin" rt-bin "--transport" "unix"
+                                  "--rpc-timeout-ms" "500" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (wait-worker0-status! probe port "healthy" 1))
+                        (dpid (get w "daemon_pid"))
+                        (sample (make-small-sample 9))
+                        (_st (signal-daemon! "-STOP" dpid))
+                        (ph (proc-spawn (list probe (str port) "LATE_BENCH" (small-sample-json sample)))))
+                   (let* ((first (xa-try (lambda () (cons (proc-read-line ph) (proc-read-line ph)))))
+                          (drained (xa-try (lambda () (signal-daemon! "-CONT" dpid) (wait-bench-slot! probe port 40))))
+                          (_go (proc-write ph "go\n"))
+                          (status (proc-read-line ph))
+                          (body (proc-read-line ph))
+                          (rc (proc-wait ph)))
+                     (assert-eq "bench response received" 'ok (at first 0))
+                     (assert-eq "bench HTTP deadline returns 503" "503" (car (at first 1)))
+                     (assert-true "bench response is from the handler deadline"
+                       (strx/contains (cdr (at first 1)) "bench-rpc timed out"))
+                     (assert-eq "worker sent the late bench reply before predict" 'ok (at drained 0))
+                     (assert-eq "same connection reused (one hit and one miss)" 0 rc)
+                     (assert-eq "P3 reused connection predict status" "200" status)
+                     (let ((m (assert-ok "P3 reused connection predict JSON" (sjson/decode body))))
+                       (assert-close "P3 nonce matcher discards stale bench reply" (offline-logit cfg tree sample)
+                         (json-num-f64 (at (get m "logits") 0)) 1e-5)))))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn (print "  [OK] Gate 11: A late bench reply is discarded on the reused HTTP connection") t)
+      (error (cat "Gate 11 failed: " (str (at tr 1)))))))
+
+;; P4: probes wait behind reload, time out after five seconds, or return fresh counts for the new version.
+(def- test-gate12-reload-readiness! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_reload_ready.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--transport" "unix"
+                                  "--rpc-timeout-ms" "500" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (wait-worker0-status! probe port "healthy" 1))
+                        (dpid (get w "daemon_pid"))
+                        (_st (signal-daemon! "-STOP" dpid))
+                        (rel (proc-spawn (list probe (str port) "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}"))))
+                        (checks (xa-try
+                                  (lambda ()
+                                    (wait-worker0-status! probe port "stalled" 60)
+                                    (let* ((start (sys-time-ns))
+                                           (r (http-req! probe port "GET" "/readyz" ""))
+                                           (ms (/ (- (sys-time-ns) start) 1000000)))
+                                      (assert-eq "P4 long reload readiness 503" 503 (car r))
+                                      (assert-true "P4 readiness waited for its 5 s deadline"
+                                        (and (fx>= ms 4900) (fx< ms 8000)
+                                             (strx/contains (cdr r) "readiness probe timed out")))))))
+                        (ready (proc-spawn (list probe (str port) "GET" "/readyz")))
+                        (_wait (sh/exec-cmd (list "sleep" "0.5") ""))
+                        (_ct (signal-daemon! "-CONT" dpid))
+                        (rstatus (proc-read-line rel))
+                        (rcode (proc-wait rel))
+                        (zstatus (proc-read-line ready))
+                        (zbody (proc-read-line ready))
+                        (zcode (proc-wait ready)))
+                   (assert-eq (cat "P4 timeout checks: " (str (at checks 1))) 'ok (at checks 0))
+                   (assert-eq "reload probe exits zero" 0 rcode)
+                   (assert-eq "reload succeeds after SIGCONT" "200" rstatus)
+                   (assert-eq "readiness probe exits zero" 0 zcode)
+                   (assert-eq "P4 readiness waits and succeeds after reload" "200" zstatus)
+                   (let ((m (assert-ok "post-reload readiness JSON" (sjson/decode zbody))))
+                     (assert-eq "readiness reports the committed version" 2 (get m "version"))
+                     (assert-eq "readiness reports live handles (no staged model)" 11 (get m "active_handles"))
+                     (assert-eq "readiness reports no residual blobs" 0 (get m "active_blobs")))))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn (print "  [OK] Gate 12: Readiness waits behind reload, expires at 5 s, and reports live version 2 counts") t)
+      (error (cat "Gate 12 failed: " (str (at tr 1)))))))
+
+;; Compiles the repository's CUDA or cuBLAS test library with the same flags as the GPU plan suite.
+(def- build-mock-lib! ((cc str) (tmpdir str) (name str)) -> str (!fs-ro !exec !try)
+  (let* ((so (sh/path-join tmpdir (cat name ".so")))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
+                               "-Iext/ml" "-o" so (cat "ext/ml/" name ".c")) "")))
+    (assert-eq (cat "build " name ": " (at r 2)) 0 (at r 0))
+    so))
+
+;; Exercises the legacy bundle layout and reload, and checks logits when executing it on CPU.
+(def- check-legacy-server! ((srv-bin str) (probe str) (rt-bin str) (env (list str)) (port-file str)
+                             (b1 str) (b2 str) (cfg rec/DlrmCfg) (t1 (map str any)) (t2 (map str any))
+                             (predict bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin port-file env
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--backend" "cuda" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((rz (http-req! probe port "GET" "/readyz" ""))
+                        (m (assert-ok "legacy readiness JSON" (sjson/decode (cdr rz))))
+                        (sample (make-small-sample 3))
+                        (body (small-sample-json sample)))
+                   (assert-eq "legacy startup readiness" 200 (car rz))
+                   (assert-eq "separate FP32 table handles" 12 (get m "active_handles"))
+                   (if predict (assert-all-predicts-ver-loop! probe port body 1 (offline-logit cfg t1 sample) 2) nil)
+                   (let ((rel (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}"))))
+                     (assert-eq "legacy sharded reload" 200 (car rel)))
+                   (let* ((r (http-req! probe port "GET" "/readyz" ""))
+                          (m2 (assert-ok "legacy reload readiness JSON" (sjson/decode (cdr r)))))
+                     (assert-eq "legacy reload readiness" 200 (car r))
+                     (assert-eq "legacy model version after reload" 2 (get m2 "version"))
+                     (assert-eq "legacy reload retained only one model" 12 (get m2 "active_handles"))
+                     (assert-eq "legacy reload left no blobs" 0 (get m2 "active_blobs")))
+                   (if predict (assert-all-predicts-ver-loop! probe port body 2 (offline-logit cfg t2 sample) 2) t)))))
+         (sh-r (http-req! probe port "POST" "/v1/shutdown" ""))
+         (rc (proc-wait (car sv))))
+    (assert-eq "legacy shutdown response" 200 (car sh-r))
+    (assert-eq "legacy shutdown has no leaked handles" 0 rc)
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 13 failed: " (str (at tr 1)))))))
+
+;; P5: require CUDA startup and reload under the mock; check the legacy plan's numerical path on CPU.
+;; The base daemon rejects CPU-only plan ops (e.g. EW_BINARY) on CUDA, even with cuBLAS loaded.
+(def- test-gate13-cuda! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str)
+                         (cfg rec/DlrmCfg) (t1 (map str any)) (t2 (map str any)) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((args (list "--bundle" b1 "--rt-bin" rt-bin "--backend" "cuda"))
+         (r8 (sh/exec-timeout 10 nil (cons srv-bin (append args (list "--quant" "int8"))) ""))
+         (r4 (sh/exec-timeout 10 nil (cons srv-bin (append args (list "--quant" "int4"))) ""))
+         (cc (sh/sys-which "cc")))
+    (assert-eq "CUDA rejects INT8 at startup" 1 (at r8 0))
+    (assert-eq "CUDA rejects INT4 at startup" 1 (at r4 0))
+    (assert-true "CUDA INT8/INT4 errors explain FP32 requirement"
+      (and (strx/contains (at r8 2) "requires --quant none") (strx/contains (at r4 2) "requires --quant none")))
+    (if (null cc)
+      (print "[SKIP] Gate 13 mock CUDA startup: cc not found")
+      (let ((env (list "ALIEN_ML_ALLOW_MOCK=1" "ALIEN_ML_PLAN_CGRAPH=0"
+                       (cat "ALIEN_ML_CUDA_LIB=" (build-mock-lib! cc tmpdir "mock_libcuda"))
+                       (cat "ALIEN_ML_CUBLAS_LIB=" (build-mock-lib! cc tmpdir "mock_libcublas")))))
+        (check-legacy-server! srv-bin probe rt-bin env (sh/path-join tmpdir "p_cuda.txt") b1 b2 cfg t1 t2 nil)
+        (print "  [OK] Gate 13a: Mock CUDA FP32 startup, sharded reload, live counts, and clean teardown")))
+    (let ((launcher (sh/path-join tmpdir "legacy-cpu")))
+      (write-file launcher
+        (cat "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = --backend ] && [ \"$2\" = cuda ] || exit 9\n"
+             "exec \"$M11_LEGACY_CPU_RT\" --backend cpu\n"))
+      (assert-eq "chmod CPU plan launcher" 0 (at (sh/exec-cmd (list "chmod" "+x" launcher) "") 0))
+      (check-legacy-server! srv-bin probe launcher (list (cat "M11_LEGACY_CPU_RT=" rt-bin))
+                            (sh/path-join tmpdir "p_legacy_cpu.txt") b1 b2 cfg t1 t2 t)
+      (print "  [OK] Gate 13b: Legacy per-table FP32 PLAN_RUN matches reference logits on CPU")
+      t)))
+
 ;; Runs all M11 RecSys Serving v2 verification gates and prints M11_SERVE_V2_ALL_PASSED.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== M11 RecSys Serving v2 Test Suite ===")
@@ -1296,6 +1508,9 @@
                     (test-gate8-review-regressions! srv-bin probe rt-bin b1 b2 cfg t1 t2 tmpdir)
                     (test-gate9-keepalive-timeout! srv-bin probe rt-bin b1 cfg t1 tmpdir)
                     (test-gate10-startup! srv-bin b1 tmpdir)
+                    (test-gate11-late-bench! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate12-reload-readiness! srv-bin probe rt-bin b1 b2 tmpdir)
+                    (test-gate13-cuda! srv-bin probe rt-bin b1 b2 cfg t1 t2 tmpdir)
                     t))))
          (_rm (sh/rm-rf tmpdir)))
     (if (eq (at res 0) 'ok)

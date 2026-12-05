@@ -571,9 +571,8 @@
     (print "  [OK] Gate 15: Timed-out in-flight + queued reloads -> 504 and fenced (v1 kept, 11 handles, no late swap)")
     t))
 
-;; Gate 16: a daemon paused past --rpc-timeout-ms fails the dispatched batch and new work with 503.
-;; Its matching RPC reply remains outstanding; after SIGCONT the same daemon serves correct predictions
-;; and /readyz reports fresh live counts.
+;; Gate 16: a paused AF_UNIX daemon rejects new work with 503 but holds its dispatched batch.
+;; After SIGCONT, the held request gets its own reply and /readyz reports fresh live counts.
 (def- gate-stalled-daemon! ((probe-bin str) (port i64) (rt-pid str) (v2-dir str) (body0 str)
                             (ref0-v1 (pair f64 f64))) -> bool (!io !fs-ro !exec !try)
   (assert-eq "SIGSTOP daemon (stall)" 0 (sh-run! (cat "kill -STOP " rt-pid)))
@@ -584,9 +583,9 @@
          (rl (xa-try (lambda () (http-request! probe-bin port "POST" "/v1/reload"
                                   (cat "{\"bundle_dir\":\"" v2-dir "\"}")))))
          (mz (xa-try (lambda () (http-request! probe-bin port "GET" "/metrics" ""))))
+         (_c (sh-run! (cat "kill -CONT " rt-pid)))
          (h-status (xa-try (lambda () (proc-read-line held))))
          (h-body (xa-try (lambda () (proc-read-line held))))
-         (_c (sh-run! (cat "kill -CONT " rt-pid)))
          (h-rc (proc-wait held)))
     (assert-true "stalled readyz answered" (eq (at rz 0) 'ok))
     (assert-eq "stalled daemon -> readyz 503" 503 (car (at rz 1)))
@@ -599,8 +598,10 @@
     (assert-true "stalled metrics answered" (eq (at mz 0) 'ok))
     (assert-eq "stalled daemon -> /metrics still 200" 200 (car (at mz 1)))
     (assert-eq "held predict probe exit" 0 h-rc)
-    (assert-eq "in-flight predict fails before SIGCONT" "503" (at h-status 1))
-    (assert-true "in-flight response identifies soft stall" (strx/contains (at h-body 1) "inference runtime stalled"))
+    (assert-eq "held in-flight predict completes after SIGCONT" "200" (at h-status 1))
+    (let ((hj (assert-ok "held predict json" (sjson/decode (at h-body 1)))))
+      (assert-close "held predict logit (own reply, no desync)" (car ref0-v1)
+        (json-num-f64 (at (get hj "logits") 0)) 0.00001))
     (let ((rz2 (wait-ready! probe-bin port 100)))
       (assert-eq "recovered readyz version" 1 (get rz2 "version"))
       (assert-eq "recovered readyz live active_handles == 11" 11 (get rz2 "active_handles"))
@@ -608,7 +609,7 @@
     (assert-predict-parity! "recovered predict 1" probe-bin port body0 1 ref0-v1)
     (assert-predict-parity! "recovered predict 2" probe-bin port body0 1 ref0-v1)
     (assert-predict-parity! "recovered predict 3" probe-bin port body0 1 ref0-v1)
-    (print "  [OK] Gate 16: In-flight and new work return 503 on stall; retained RPC reply lets the daemon resume in sync")
+    (print "  [OK] Gate 16: New work returns 503 on stall; the held request and the same daemon recover in sync")
     t))
 
 ;; Gate 17 (LOW-1): a killed daemon is reported honestly: /readyz 503 "unavailable" (never stale ready:true with old
