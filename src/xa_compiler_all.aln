@@ -225402,10 +225402,16 @@ WE U2 ^ !WE0 xA8w
 ;;; +232 holds its private mailbox batch (an immediate page taken off the queue in one locked step) and +224 its unread count.
 ;;; Link nodes +176 and lookups hold refs at +208; the scheduler owns one ref until reap.
 ;;; Wake token +216 is consumed once per park; each waiter loops on its own completion word. A timed park keeps its
-;;; deadline at +128 and, while in its worker's timer heap, its heap index at +136 and membership flag +144.
+;;; deadline at +128 (-1 once its timer fires, -2 while a relative recv deadline waits in its worker's queue) and,
+;;; while in its worker's timer heap, its heap index at +136 and membership flag +144.
 ;;; +248 is the compact parked block of a recv-parked actor whose heap (and possibly stack, then +40 = 0) moved out.
 ;;; AcrWorker (192 B): +0 protects runqueue +8/+16 (length +152), timer min-heap +24, and runnext +80; +120 caps handoff
 ;;; streaks; +144 is the timer-scan tick, +160 the runq drain epoch; +176 is the atomic sleep intent.
+;;; Scheduler TC (128 KiB; every TC keeps its ACR fields at +122880..+123007): +123008 steal snapshots (64 x 16 B),
+;;; +124032/+124048/+124064 desc/sarg/slot magazines, +124080 linger, +124088 TC magazine, +124104 emergency TC,
+;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
+;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
+;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511); the rest is free.
 ;;; ============================================================================
 
 ;;; ============================================================================
@@ -225726,42 +225732,33 @@ WE U2 ^ !WE0 xA8w
       (syscall)
       (ret))))
 
-;; Clear a retired descriptor or the control/root regions of an off-stack TC before reuse.
+;; Prepend n qword stores of rax ([rdi+off], [rdi+off+8], ...) onto the reverse x86-64 IR accumulator acc.
+(def- xa-acr-x64-zero-qwords (off n acc)
+  (if (fx<= n 0)
+    acc
+    (xa-acr-x64-zero-qwords (fx+ off 8) (fx- n 1) (xa-op3 "mov-mr" 7 off 0 acc))))
+
+;; Clear a retired descriptor (32 qwords) or the five control/root regions of an off-stack TC (as xa-acr-a64-clear-ir
+;; does) with straight-line stores of a zeroed rax, clobbering only rax: short rep stosq runs pay microcode startup.
 (def- xa-acr-x64-clear-ir ()
   (reverse
     (xa-asm nil
       (label "rt_acr_clear_desc")
-      (mov-ri 1 32)
       (xor-rr 0 0)
-      ;; rep stosq: clear RCX qwords at RDI. The SysV ABI keeps DF clear.
-      (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
+      (xa-acr-x64-zero-qwords 0 32)
       (ret)
       (label "rt_acr_clear_tc")
-      (mov-rr 6 7)
       (xor-rr 0 0)
       ;; [0..512): fixed TC slots (64 qwords)
-      (mov-ri 1 64)
-      (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
+      (xa-acr-x64-zero-qwords 0 64)
       ;; [63392..63424): actor hook, sort-keys, try stop ptr, hash budget (4 qwords)
-      (mov-rr 7 6)
-      (add-ri 7 63392)
-      (mov-ri 1 4)
-      (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
+      (xa-acr-x64-zero-qwords 63392 4)
       ;; [65472..65536): sandbox stack limit, root-stash, arena/fd slots (8 qwords)
-      (mov-rr 7 6)
-      (add-ri 7 65472)
-      (mov-ri 1 8)
-      (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
+      (xa-acr-x64-zero-qwords 65472 8)
       ;; [69632..69800): jev/sbin/pool/weak-fut/reader-sym cache slots (21 qwords)
-      (mov-rr 7 6)
-      (add-ri 7 69632)
-      (mov-ri 1 21)
-      (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
+      (xa-acr-x64-zero-qwords 69632 21)
       ;; [122880..123008): ACR scheduler & pool fields (16 qwords, matches AArch64 xa-acr-a64-clear-ir)
-      (mov-rr 7 6)
-      (add-ri 7 122880)
-      (mov-ri 1 16)
-      (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
+      (xa-acr-x64-zero-qwords 122880 16)
       (ret))))
 
 ;; Combine the context switch, scheduler fast paths, and the off-stack reset helper.
@@ -227303,7 +227300,7 @@ WE U2 ^ !WE0 xA8w
                       (if (!= vrn_h 0) (set! seen (or seen 2))))
                     ;; Same drain epoch (or no dispatch since a runnext sighting) as the last probe: stamp that
                     ;; sighting and rob once it has persisted for 200 us.
-                    (let ((now i64 (call "rt_w1s_now_ns"))
+                    (let ((now i64 (call "rt_acr_clock_now" stc))
                           (t0 i64 (load i64 (i64->ptr snap) 8)))
                       (set! seen (or seen 1))
                       (if (== t0 0)
@@ -227743,7 +227740,7 @@ WE U2 ^ !WE0 xA8w
           ;;     cur_w+80 != 0 and stay probing instead of sleeping unboundedly.
           (if (and (== immediate 1) (== mlen 0) (== plen 0) (> mcap 1)
                    (== (load-acq i64 (i64->ptr act) 16) 4)
-                   (== (load i64 (i64->ptr act) 144) 0))
+                   (== (load i64 (i64->ptr act) 144) 0) (!= (load i64 (i64->ptr act) 128) -2))
             (let* ((cur_tc i64 (tc-load base))
                    (cur_act i64 (load i64 (i64->ptr (+ cur_tc 122888)) 0))
                    (cur_w i64 (load i64 (i64->ptr (+ cur_tc 122896)) 0)))
@@ -227855,6 +227852,7 @@ WE U2 ^ !WE0 xA8w
           (if (and (!= cur_act 0) (!= cur_w 0)
                    (== widx (load i64 (i64->ptr cur_w) 72))
                    (== (load i64 (i64->ptr act) 144) 0)
+                   (!= (load i64 (i64->ptr act) 128) -2)
                    (== (load i64 (i64->ptr cur_w) 80) 0)
                    (== (load-acq i64 (i64->ptr cur_w) 8) 0)
                    (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
@@ -227888,10 +227886,11 @@ WE U2 ^ !WE0 xA8w
             (call-void "rt_spin_lock" w)
             (let ((widx2 i64 (load i64 (i64->ptr act) 8)))
               (if (== widx2 widx)
-                (let ((timed i64 (load i64 (i64->ptr act) 144)))
-                  ;; Unlink exactly, but keep timed recipients on the owner's FIFO. Immediate handoff
-                  ;; can repeatedly resume a timed collector between a sender's reply and exit notice,
-                  ;; starving queued senders and rebuilding a timer for every message.
+                (let ((timed i64 (if (or (!= (load i64 (i64->ptr act) 144) 0)
+                                         (== (load i64 (i64->ptr act) 128) -2)) 1 0)))
+                  ;; Unlink exactly, but keep timed recipients (heap members, or unarmed relative recv deadlines with
+                  ;; act+128 = -2) on the owner's FIFO: immediate handoff can resume a timed collector between each
+                  ;; sender's reply and exit notice, starving queued senders and rebuilding a timer per message.
                   (if (and (!= timed 0) (== (load i64 (i64->ptr act) 16) 4))
                     (call-void "rt_acr_timer_remove_locked" w act))
                   (if (== (load i64 (i64->ptr act) 16) 4)
@@ -228024,8 +228023,8 @@ WE U2 ^ !WE0 xA8w
                 (ret 0)))
             (let ((ntc i64 (load i64 (i64->ptr next) 32)))
               (store i64 (i64->ptr (+ ntc 122896)) 0 w)
-              (store-rel i64 (i64->ptr act) 16 4)
               (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+              (store-rel i64 (i64->ptr act) 16 4)
               (store i64 (i64->ptr act) 128 0)
               (store i64 (i64->ptr next) 16 1)
               (store i64 (i64->ptr (+ ntc 122912)) 0 0)
@@ -228290,32 +228289,42 @@ WE U2 ^ !WE0 xA8w
             ;; one descriptor reference (taken at insert, act+144 0 -> 1) dropped at pop or exact removal.
             (let ((tk i64 (+ (load i64 (i64->ptr w) 144) 1)))
               (store i64 (i64->ptr w) 144 tk)
-              (let ((th i64 (load i64 (i64->ptr w) 24)))
+              (let ((th i64 (load i64 (i64->ptr w) 24))
+                    (now i64 0))
+                ;; Arm queued recv deadlines 2 ticks after the oldest parked (its tick at +126480), or at a scan.
+                (if (!= (load i64 (i64->ptr (+ tc 126472)) 0) 0)
+                  (let ((all_p i64 (if (or (== (and tk 15) 0) (and (== (load i64 (i64->ptr w) 80) 0)
+                                                                    (== (load i64 (i64->ptr w) 8) 0))) 1 0)))
+                    (if (or (!= all_p 0) (>= (- tk (load i64 (i64->ptr (+ tc 126480)) 0)) 2))
+                      (let-mv ((rq i64) (anow i64)) (call "rt_acr_arm_pending_locked" w tc tk all_p)
+                        (if (!= rq 0) (set! pushed_timer 1))
+                        (set! now anow)
+                        (set! th (load i64 (i64->ptr w) 24))))))
                 (if (and (!= th 0) (!= (load i64 (i64->ptr th) 0) 0)
                          (or (== (and tk 15) 0)
                              (and (== (load i64 (i64->ptr w) 80) 0) (== (load i64 (i64->ptr w) 8) 0))))
-                  (let ((now i64 (call "rt_w1s_now_ns"))
-                        (fired i64 0))
-                    (while (and (!= (load i64 (i64->ptr th) 0) 0) (< fired 1024)
+                  (let ((fired i64 0))
+                    (if (== now 0) (set! now (call "rt_acr_clock_now" tc)))
+                    (while (and (!= th 0) (!= (load i64 (i64->ptr th) 0) 0) (< fired 1024)
                                 (or (< now 0) (>= now (load i64 (i64->ptr th) 16))))
                       (let ((cur i64 (load i64 (i64->ptr th) 24))
                             (dl i64 (load i64 (i64->ptr th) 16)))
                         (call-void "rt_acr_theap_delete" th 0)
                         (store i64 (i64->ptr cur) 136 0)
                         (store i64 (i64->ptr cur) 144 0)
-                        ;; Every wake path unlinks its actor exactly, so a member is parked on this deadline;
-                        ;; atomic CAS 4 -> 0 ensures at most one wake ever pushes cur.
+                        ;; Every wake path unlinks its actor exactly, so a member is parked on this deadline; atomic
+                        ;; CAS 4 -> 0 ensures at most one wake ever pushes cur, which finds act+128 = -1 (timed out).
                         (if (and (== (load i64 (i64->ptr cur) 16) 4) (== (load i64 (i64->ptr cur) 128) dl))
                           (let-mv ((_old_tm i64) (tm_ok b1)) (cas i64 (i64->ptr cur) 16 4 0)
                             (if tm_ok
                               (progn
-                                (store i64 (i64->ptr cur) 128 0)
+                                (store i64 (i64->ptr cur) 128 -1)
                                 (call-void "rt_acr_runq_push_locked" w cur)
                                 (set! pushed_timer 1)))))
                         ;; Lock order w.lock -> acr_desc_lock when this is the last reference.
                         (call-void "rt_acr_desc_release" cur)
                         (set! fired (+ fired 1))))
-                    (if (!= (load i64 (i64->ptr th) 0) 0)
+                    (if (and (!= th 0) (!= (load i64 (i64->ptr th) 0) 0))
                       (set! min_dl (load i64 (i64->ptr th) 16))))))
               (if (!= sim 0)
                 ;; Seeded simulator: start only after native main's deterministic batch, then pick a seeded FIFO slot.
@@ -228484,7 +228493,7 @@ WE U2 ^ !WE0 xA8w
                         ;; Bound both futex and epoll sleep when tracking a peer backlog/stalled runnext (250 us)
                         ;; or probing an awake peer (2 ms).
                         (if (or (!= short 0) (!= watch 0))
-                          (let ((bd i64 (+ (call "rt_w1s_now_ns") (if (!= short 0) 250000 2000000))))
+                          (let ((bd i64 (+ (call "rt_acr_clock_now" tc) (if (!= short 0) 250000 2000000))))
                             ;; Napping, this worker re-probes every peer before long: count it as a prober first.
                             (if (== probing 0)
                               (progn
@@ -228666,24 +228675,15 @@ WE U2 ^ !WE0 xA8w
                             (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
                               (set! wake_p 1)))
                           (progn
-                            (store-rel i64 (i64->ptr act) 16 4)
                             (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
-                            (if (> park_dl 0)
+                            (store-rel i64 (i64->ptr act) 16 4)
+                            ;; rt_acr_park_timer_locked keys an absolute deadline in the heap or queues a relative one
+                            ;; unarmed; 0 = no heap memory: requeue instead, so recv rechecks it and never oversleeps.
+                            (if (== (call "rt_acr_park_timer_locked" w act park_dl) 0)
                               (progn
-                                (store i64 (i64->ptr act) 128 park_dl)
-                                ;; Every wake unlinks exactly, so a member here is only defensive: re-key it in place.
-                                (if (== (load i64 (i64->ptr act) 144) 0)
-                                  (if (== (call "rt_acr_timer_insert_locked" w act park_dl) 0)
-                                    (progn
-                                      ;; No heap memory: requeue instead, so recv re-checks its deadline and never
-                                      ;; sleeps past it.
-                                      (store i64 (i64->ptr act) 16 0)
-                                      (store i64 (i64->ptr act) 128 0)
-                                      (call-void "rt_acr_runq_push_locked" w act)))
-                                  (call-void "rt_acr_timer_update_locked" w act park_dl)))
-                              (progn
-                                (call-void "rt_acr_timer_remove_locked" w act)
-                                (store i64 (i64->ptr act) 128 0)))))
+                                (store i64 (i64->ptr act) 16 0)
+                                (store i64 (i64->ptr act) 128 0)
+                                (call-void "rt_acr_runq_push_locked" w act)))))
                         (call-void "rt_spin_unlock" w)
                         (call-void "rt_spin_unlock" mlk)
                         (if (!= detach 0) (call-void "rt_acr_tc_put" atc))
@@ -229504,8 +229504,120 @@ WE U2 ^ !WE0 xA8w
             (store i64 (i64->ptr act) 248 0)
             (call-void "rt_acr_cblk_free" blk)))))
 
-    ;; Pop one decoded message from current actor's FIFO mailbox (dl_ns: -1=inf, >0=deadline_ns, 0=nonblock).
-    ;; Green actors park cooperatively via YIELD_PARK; native main blocks via futex on act.wake_seq.
+    ;; Read CLOCK_MONOTONIC and record it as scheduler TC stc's last observed time (stc+126464) when it is newer.
+    ;; Only code on stc's own worker thread (its loop or an actor it runs) writes the slot, so it is a monotonic lower
+    ;; bound of the current time that proves a deadline has passed without another clock_gettime.
+    (routine "rt_acr_clock_now" ((stc i64)) -> (i64)
+      (attrs noguard)
+      (let ((now i64 (call "rt_w1s_now_ns")))
+        (if (> now (load i64 (i64->ptr (+ stc 126464)) 0))
+          (store i64 (i64->ptr (+ stc 126464)) 0 now))
+        (ret now)))
+
+    ;; Absolute deadline now + rel_ns, saturating at INT64_MAX. A failed clock read (now < 0) yields the expired
+    ;; deadline 1, as every deadline check treats a negative now as expiry, and never overflows INT64_MAX - now.
+    (routine "rt_acr_dl_after" ((now i64) (rel_ns i64)) -> (i64)
+      (attrs noguard)
+      (if (< now 0) (ret 1))
+      (if (> rel_ns (- 9223372036854775807 now)) (ret 9223372036854775807))
+      (ret (+ now rel_ns)))
+
+    ;; Commit the timer of a parking actor (caller holds act.mbox_lock and w.lock). An absolute deadline (park_dl > 0)
+    ;; keys w's min-heap; a relative recv deadline (park_dl <= -2 encodes -(rel_ns + 2), see rt_acr_recv_timeout) joins
+    ;; w's unarmed queue (sched TC +126472 count, +126480 oldest entry's tick, +126488 entries of [act, lid << 32 | park
+    ;; count, rel_ns, w tick]) so a wake within two scheduler ticks never reads the clock; anything else drops a stale
+    ;; timer. A full queue arms at once from a fresh clock read. Returns 0 when the heap cannot grow (the caller
+    ;; requeues the actor), else 1.
+    (routine "rt_acr_park_timer_locked" ((w i64) (act i64) (park_dl i64)) -> (i64)
+      (attrs noguard)
+      (if (> park_dl 0)
+        (progn
+          (store i64 (i64->ptr act) 128 park_dl)
+          ;; Every wake unlinks exactly, so a member here is only defensive: re-key it in place.
+          (if (== (load i64 (i64->ptr act) 144) 0)
+            (ret (call "rt_acr_timer_insert_locked" w act park_dl)))
+          (call-void "rt_acr_timer_update_locked" w act park_dl)
+          (ret 1)))
+      (call-void "rt_acr_timer_remove_locked" w act)
+      (store i64 (i64->ptr act) 128 0)
+      (if (> park_dl -2) (ret 1))
+      (let* ((stc i64 (load i64 (i64->ptr w) 48))
+             (n i64 (load i64 (i64->ptr (+ stc 126472)) 0))
+             (rel i64 (- -2 park_dl))
+             (tk i64 (load i64 (i64->ptr w) 144)))
+        (if (>= n 32)
+          (let ((dl i64 (call "rt_acr_dl_after" (call "rt_acr_clock_now" stc) rel)))
+            (store i64 (i64->ptr act) 128 dl)
+            (ret (call "rt_acr_timer_insert_locked" w act dl))))
+        (let ((e i64 (+ (+ stc 126488) (shl n 5))))
+          ;; act+128 = -2 marks the deadline as queued but unarmed: deliveries still treat the actor as timed.
+          (store i64 (i64->ptr act) 128 -2)
+          (if (== n 0) (store i64 (i64->ptr (+ stc 126480)) 0 tk))
+          (store i64 (i64->ptr e) 0 act)
+          (store i64 (i64->ptr e) 8 (call "rt_acr_park_key" act))
+          (store i64 (i64->ptr e) 16 rel)
+          (store i64 (i64->ptr e) 24 tk)
+          (store i64 (i64->ptr (+ stc 126472)) 0 (+ n 1))
+          (ret 1))))
+
+    ;; Identity of act's current park for the unarmed queue: its lid (never reused) and the low 32 bits of its park
+    ;; count, so an entry outlives neither a wake nor a recycled descriptor. Both park commits bump the count before
+    ;; their release store of state 4, so a reader that load-acquires state 4 sees this park's count.
+    (routine "rt_acr_park_key" ((act i64)) -> (i64)
+      (attrs noguard)
+      (ret (or (shl (load i64 (i64->ptr act) 0) 32) (and (load i64 (i64->ptr act) 120) 4294967295))))
+
+    ;; Arm worker w's unarmed relative recv deadlines (sched TC stc, caller holds w.lock) at now + rel once they are two
+    ;; ticks old at tick tk, or all of them when all_p (a timer scan). An entry is live only while its actor is still
+    ;; parked on w in the same park: state 4 (read first, with acquire), the recorded park key and worker, and the
+    ;; unarmed marker; every wake, kill or exit in between makes it stale and it is dropped. Younger live entries stay
+    ;; queued. The queue holds no reference: descriptors are never unmapped and lids are never reused, so a stale read
+    ;; is harmless. The clock is read once, and only for an entry being armed. Returns (requeued now): requeued is 1
+    ;; when an actor had to be requeued because the heap could not grow, now is the time used (0 when none was read).
+    (routine "rt_acr_arm_pending_locked" ((w i64) (stc i64) (tk i64) (all_p i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((n i64 (load i64 (i64->ptr (+ stc 126472)) 0))
+            (i i64 0)
+            (kept i64 0)
+            (now i64 0)
+            (requeued i64 0))
+        (while (< i n)
+          (let* ((e i64 (+ (+ stc 126488) (shl i 5)))
+                 (act i64 (load i64 (i64->ptr e) 0)))
+            (if (and (== (load-acq i64 (i64->ptr act) 16) 4)
+                     (== (call "rt_acr_park_key" act) (load i64 (i64->ptr e) 8))
+                     (== (load i64 (i64->ptr act) 8) (load i64 (i64->ptr w) 72))
+                     (== (load i64 (i64->ptr act) 128) -2)
+                     (== (load i64 (i64->ptr act) 144) 0))
+              (if (or (!= all_p 0) (>= (- tk (load i64 (i64->ptr (+ e 24)) 0)) 2))
+                (progn
+                  (if (== now 0) (set! now (call "rt_acr_clock_now" stc)))
+                  (let ((dl i64 (call "rt_acr_dl_after" now (load i64 (i64->ptr e) 16))))
+                    (store i64 (i64->ptr act) 128 dl)
+                    (if (== (call "rt_acr_timer_insert_locked" w act dl) 0)
+                      (progn
+                        (store i64 (i64->ptr act) 16 0)
+                        (store i64 (i64->ptr act) 128 0)
+                        (call-void "rt_acr_runq_push_locked" w act)
+                        (set! requeued 1)))))
+                (let ((ke i64 (+ (+ stc 126488) (shl kept 5))))
+                  (if (!= ke e)
+                    (progn
+                      (store i64 (i64->ptr ke) 0 act)
+                      (store i64 (i64->ptr ke) 8 (load i64 (i64->ptr e) 8))
+                      (store i64 (i64->ptr ke) 16 (load i64 (i64->ptr e) 16))
+                      (store i64 (i64->ptr ke) 24 (load i64 (i64->ptr e) 24))))
+                  (set! kept (+ kept 1))))))
+          (set! i (+ i 1)))
+        (store i64 (i64->ptr (+ stc 126472)) 0 kept)
+        (if (!= kept 0) (store i64 (i64->ptr (+ stc 126480)) 0 (load i64 (i64->ptr (+ stc 126512)) 0)))
+        (ret requeued now)))
+
+    ;; Pop one decoded message from current actor's FIFO mailbox (dl_ns: -1=inf, >0=absolute deadline_ns, 0=nonblock,
+    ;; <= -2 a green actor's relative timeout -(rel_ns + 2) armed lazily by its worker, see rt_acr_park_timer_locked).
+    ;; Green actors park cooperatively via YIELD_PARK; native main blocks via futex on act.wake_seq. A woken green
+    ;; receiver learns a timeout from its fired timer (act+128 = -1); an absolute wait otherwise trusts its worker's
+    ;; last observed time when it already proves expiry and reads the clock only when it does not.
     (routine "rt_acr_recv_mbox_impl" ((dl_ns i64)) -> (val i64)
       (let ((tc0 i64 (tc-load base)))
         (let* ((act0 i64 (load i64 (i64->ptr (+ tc0 122888)) 0))
@@ -229621,16 +229733,33 @@ WE U2 ^ !WE0 xA8w
                 (set! mseq (load i64 (i64->ptr act) 152)))
               (if (== m 0)
                 (progn
-                  (if (and (!= is_green 0) (< dl_ns 0))
+                  (if (and (!= is_green 0) (== dl_ns -1))
                     (if (!= (call "rt_acr_try_recv_handoff" act) 0)
                       (continue))
                     (call-void "rt_spin_unlock" mlk))
                   (if (== dl_ns 0) (ret (nil) 0))
                   (let ((now i64 0))
-                    (if (> dl_ns 0)
-                      (progn
-                        (set! now (call "rt_w1s_now_ns"))
-                        (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0))))
+                    (if (!= is_green 0)
+                      (if (!= dl_ns -1)
+                        (let ((stc i64 (load i64 (i64->ptr (+ (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 48))
+                                         0)))
+                          ;; This wait's own timer fired: every park commit resets act+128, so -1 is this park's.
+                          (if (and (== is_green 2) (== (load i64 (i64->ptr act) 128) -1))
+                            (progn
+                              (store i64 (i64->ptr act) 128 0)
+                              (ret (nil) 0)))
+                          (if (< dl_ns -1)
+                            ;; Woken without mail or a fired timer: keep waiting on an absolute deadline from now on.
+                            (if (== is_green 2)
+                              (set! dl_ns (call "rt_acr_dl_after" (call "rt_acr_clock_now" stc) (- -2 dl_ns))))
+                            (progn
+                              (if (>= (load i64 (i64->ptr (+ stc 126464)) 0) dl_ns) (ret (nil) 0))
+                              (set! now (call "rt_acr_clock_now" stc))
+                              (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0))))))
+                      (if (> dl_ns 0)
+                        (progn
+                          (set! now (call "rt_w1s_now_ns"))
+                          (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0)))))
                     (if (!= is_green 0)
                       (let* ((tc i64 (tc-load base))
                              (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
@@ -229650,7 +229779,8 @@ WE U2 ^ !WE0 xA8w
                         (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
                         (call-void "rt_acr_finish_handoff")
                         (if (!= (load i64 (i64->ptr act) 248) 0) (call-void "rt_acr_park_restore"))
-                        (set! tc0 (tc-load base)))
+                        (set! tc0 (tc-load base))
+                        (set! is_green 2))
                       (progn
                         ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
                         ;; wait releases the sole scheduler worker after the whole ready set exists.
@@ -230387,45 +230517,43 @@ WE U2 ^ !WE0 xA8w
               (let* ((hd val (load val (i64->ptr (- (val->i64 env) 1)) 8))
                      (ok_s val (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
                 (ret (call "rt_b_cons" ok_s hd))))))
-        ;; Poll the mailbox before reading the clock: a recv-timeout that finds mail costs no clock_gettime.
-        (let-mv ((mv0 val) (ok0 i64)) (call "rt_acr_recv_mbox_impl" 0)
-          (if (!= ok0 0)
-            (let ((mv0_keep val mv0)
-                  (ok_w i64 (load-acq i64 (i64->ptr (sym-addr "acr_sym_ok")) 0)))
-              (if (== ok_w 0)
-                (progn
-                  (set! ok_w (val->i64 (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
-                  (if (== (and ok_w 7) 3)
-                    (store-rel i64 (i64->ptr (sym-addr "acr_sym_ok")) 0 ok_w))))
-              (ret (call "rt_b_cons" (i64->val ok_w) mv0_keep)))))
         (let* ((m i64 (sar wm 3))
+               (mc i64 (if (> m 4611686018427) 4611686018427 m))
                (dl i64 0))
+          ;; A green receiver hands its timeout over relative (-(ns + 2)) in a single mailbox pass: its worker arms
+          ;; the deadline at its next timer scan, after this call, so mail arriving first costs no clock read and the
+          ;; wait never ends early. Native main polls first, so a waiting message costs it no clock_gettime.
           (if (> m 0)
-            (let ((mc i64 (if (> m 4611686018427) 4611686018427 m))
-                  (now i64 (call "rt_w1s_now_ns")))
-              (if (>= now 0)
-                (let ((delta i64 (* mc 1000000)))
-                  (if (> delta (- 9223372036854775807 now))
-                    (set! dl 9223372036854775807)
-                    (set! dl (+ now delta)))))))
+            (if (!= (load i64 (i64->ptr (+ (tc-load base) 122888)) 0) 0)
+              (set! dl (- -2 (* mc 1000000)))
+              (let-mv ((mv0 val) (ok0 i64)) (call "rt_acr_recv_mbox_impl" 0)
+                (if (!= ok0 0) (tailcall "rt_acr_ok_cons" mv0))
+                (let ((now i64 (call "rt_w1s_now_ns")))
+                  (if (>= now 0)
+                    (set! dl (call "rt_acr_dl_after" now (* mc 1000000))))))))
           (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" dl)
             (if (== ok 0) (ret (nil)))
-            (let ((mv_keep val mv)
-                  (ok_w i64 (load-acq i64 (i64->ptr (sym-addr "acr_sym_ok")) 0)))
-              (if (== ok_w 0)
-                (progn
-                  (set! ok_w (val->i64 (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
-                  (if (== (and ok_w 7) 3)
-                    (store-rel i64 (i64->ptr (sym-addr "acr_sym_ok")) 0 ok_w))))
-              (ret (call "rt_b_cons" (i64->val ok_w) mv_keep)))))))
+            (tailcall "rt_acr_ok_cons" mv)))))
 
-    ;; (__xa_recv_mbox_raw dl) -> (cons 'ok msg) or nil, used by recv-match selective receive.
+    ;; (cons 'ok msg) for a received message, interning the permanent 'ok symbol once into acr_sym_ok.
+    (routine "rt_acr_ok_cons" ((msg val)) -> (val)
+      (let ((msg_keep val msg)
+            (ok_w i64 (load-acq i64 (i64->ptr (sym-addr "acr_sym_ok")) 0)))
+        (if (== ok_w 0)
+          (progn
+            (set! ok_w (val->i64 (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
+            (if (== (and ok_w 7) 3)
+              (store-rel i64 (i64->ptr (sym-addr "acr_sym_ok")) 0 ok_w))))
+        (ret (call "rt_b_cons" (i64->val ok_w) msg_keep))))
+
+    ;; (__xa_recv_mbox_raw dl) -> (cons 'ok msg) or nil, used by recv-match selective receive. Any negative
+    ;; deadline means wait forever (the relative encoding is private to rt_acr_recv_timeout).
     (routine "rt_acr_recv_mbox_raw" ((dl val)) -> (val)
       (call-void "rt_w1s_chk_cap" 32)
       (let ((wd i64 (val->i64 dl)))
         (if (!= (and wd 7) 0)
           (progn (call-void "rt_err_not_num") (ret (nil))))
-        (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" (sar wd 3))
+        (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" (if (< wd 0) -1 (sar wd 3)))
           (if (== ok 0) (ret (nil)))
           (let ((mv_keep val mv)
                 (ok_s val (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))))
@@ -230646,6 +230774,11 @@ WE U2 ^ !WE0 xA8w
       (list "rt_acr_poll_slow" nil nil)
       (list "rt_acr_park_evac" nil nil)
       (list "rt_acr_park_restore" nil nil)
+      (list "rt_acr_clock_now" (list "i64") (list "i64"))
+      (list "rt_acr_dl_after" (list "i64" "i64") (list "i64"))
+      (list "rt_acr_park_timer_locked" (list "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_park_key" (list "i64") (list "i64"))
+      (list "rt_acr_arm_pending_locked" (list "i64" "i64" "i64" "i64") (list "i64" "i64"))
       (list "rt_acr_recv_mbox_impl" (list "i64") (list "val" "i64"))
       (list "rt_acr_self" nil (list "val"))
       (list "rt_acr_spawn" (list "val" "val") (list "val"))
@@ -230663,6 +230796,7 @@ WE U2 ^ !WE0 xA8w
       (list "rt_acr_recv_slow" nil (list "val"))
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
+      (list "rt_acr_ok_cons" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
       (list "rt_acr_monitor" (list "val") (list "val"))
       (list "rt_acr_lib_shutdown" nil (list "i64")))
