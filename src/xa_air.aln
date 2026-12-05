@@ -6849,12 +6849,12 @@
     ((= kind 48) 6)
     (t 5)))
 
-;; Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+;; Validates that an allocation header's low kind byte matches a defined heap object kind.
 (def xa-air-v-hdr-kind-valid-p (kind)
   (or (= kind 8) (= kind 16) (= kind 24) (= kind 32) (= kind 40) (= kind 48)
       (= kind 56) (= kind 72) (= kind 88) (= kind 104) (= kind 120) (= kind 136)
       (= kind 152) (= kind 168) (= kind 176) (= kind 184) (= kind 200) (= kind 216)
-      (= kind 232) (= kind 248)))
+      (= kind 208) (= kind 232) (= kind 248)))
 
 ;; Identifies heap object header kinds that contain at least one GC-traced `val` field.
 (def xa-air-v-hdr-kind-has-val-p (kind)
@@ -6870,6 +6870,7 @@
     ((or (= kind 24) (= kind 200)) (= sz 32))
     ((= kind 48) (>= sz 24))
     ((= kind 32) (>= sz 40))
+    ((= kind 208) (>= sz 56))
     ((or (= kind 16) (= kind 56) (= kind 88) (= kind 104) (= kind 120)
          (= kind 136) (= kind 152) (= kind 184) (= kind 232) (= kind 248))
      (>= sz 16))
@@ -6877,7 +6878,7 @@
 
 ;; Identifies internal runtime header kinds whose allocation is restricted to privileged modules.
 (def xa-air-v-hdr-kind-priv-alloc-p (kind)
-  (or (= kind 24) (= kind 32) (= kind 168) (= kind 176) (= kind 200) (= kind 232)))
+  (or (= kind 24) (= kind 32) (= kind 168) (= kind 176) (= kind 200) (= kind 208) (= kind 232)))
 
 ;; Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.
 (def xa-air-v-hdr-kind-no-fill-p (kind)
