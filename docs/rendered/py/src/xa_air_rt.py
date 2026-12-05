@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 310 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 309 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13287,7 +13287,27 @@ def xa_air_rt_bclo_table():
         ["hmac_sha256", 2],
         ["xa_jit_sandbox_isolated", -1]
     ], m0)
-    return m1
+    m2 = xa_air_rt_bclo_add_specs([
+        ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
+        ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
+        ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
+        ["ffi_read_str", 2, "rt_ffi_read_str"],
+        ["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
+        ["ffi_read_i64", 2, "rt_ffi_read_i64"],
+        ["ffi_write_i64", 3, "rt_ffi_write_i64"],
+        ["ffi_read_f64", 2, "rt_ffi_read_f64"],
+        ["ffi_write_f64", 3, "rt_ffi_write_f64"],
+        ["ffi_read_u8", 2, "rt_ffi_read_u8"],
+        ["ffi_write_u8", 3, "rt_ffi_write_u8"],
+        ["ffi_memcpy", 3, "rt_ffi_memcpy"],
+        ["ffi_memset", 3, "rt_ffi_memset"],
+        ["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
+        ["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
+        ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
+        ["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
+        ["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"]
+    ], m1)
+    return m2
 
 # Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 # starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
@@ -13799,25 +13819,21 @@ def xa_air_rt_pal_data_label_set(ds, m):
     else:
         return xa_air_rt_pal_data_label_set(tail(ds), xa_sb_put(nth(1, head(ds)), True, m))
 
-# Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
-def xa_air_rt_pal_ffi_str_p(nm):
-    return (al_bool((al_len(nm) >= 9)) and al_equal(al_sub(nm, 0, 9), "rt_d_ffi_"))
-
-# Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
-# targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
-def xa_air_rt_drop_pal_data(forms, pal_m, keep_ffi, acc):
+# Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+# strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+# references them, so they never enter a static binary.
+def xa_air_rt_drop_pal_data(forms, pal_m, acc):
     if (forms is None):
         return reverse(acc)
     else:
         f = head(forms)
-        return xa_air_rt_drop_pal_data(tail(forms), pal_m, keep_ffi, (
+        return xa_air_rt_drop_pal_data(tail(forms), pal_m, (
             acc
             if (pairp(f) and
                 al_equal(xa_air_rt_kw_str(head(f)), "data") and
                 pairp(tail(f)) and
                 stringp(nth(1, f)) and
-                al_truthy(xa_sb_has_p(nth(1, f), pal_m)) and
-                (not (al_truthy(keep_ffi) and al_truthy(xa_air_rt_pal_ffi_str_p(nth(1, f))))))
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m)))
             else cons(f, acc)
         ))
 
@@ -13870,7 +13886,7 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
     kept_forms = (
-        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), al_bool((not (xa_sb_get("rt_ffi_trap_msg", visited) is None))), None)
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), None)
         if al_truthy(xa_air_rt_static_target_p(target))
         else kept_forms0
     )

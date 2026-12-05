@@ -1065,11 +1065,32 @@ xa_builtin_info_ffi(Name) ->
                                             true -> [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
                                             false -> case (Name =:= "ffi-write-f64") of
                                                 true -> [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
-                                                false -> case (Name =:= "ffi-alloc-buf") of
-                                                    true -> [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
-                                                    false -> case (Name =:= "ffi-free-buf") of
-                                                        true -> [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
-                                                        false -> nil
+                                                false -> case (Name =:= "ffi-read-u8") of
+                                                    true -> [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
+                                                    false -> case (Name =:= "ffi-write-u8") of
+                                                        true -> [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
+                                                        false -> case (Name =:= "ffi-memcpy") of
+                                                            true -> [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
+                                                            false -> case (Name =:= "ffi-memset") of
+                                                                true -> [3, "rt_ffi_memset", "rt_clo_ffi_memset"];
+                                                                false -> case (Name =:= "ffi-read-f64-vec") of
+                                                                    true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
+                                                                    false -> case (Name =:= "ffi-read-f64-vec-into!") of
+                                                                        true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
+                                                                        false -> case (Name =:= "ffi-write-f64-vec") of
+                                                                            true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
+                                                                            false -> case (Name =:= "ffi-read-i64-vec") of
+                                                                                true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
+                                                                                false -> case (Name =:= "ffi-write-i64-vec") of
+                                                                                    true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
+                                                                                    false -> nil
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1324,22 +1345,7 @@ xa_builtin_info_sy(Name) ->
                                                         true -> [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
                                                         false -> case (Name =:= "sys-exec") of
                                                             true -> [2, "rt_b_sys_exec", "rt_clo_sys_exec"];
-                                                            false -> case (Name =:= "sys-fd-read-ptr") of
-                                                                true -> [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
-                                                                false -> case (Name =:= "sys-fd-read-exact-ptr") of
-                                                                    true -> [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
-                                                                    false -> case (Name =:= "sys-fd-write-ptr") of
-                                                                        true -> [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
-                                                                        false -> case (Name =:= "sys-fd-read-bytes") of
-                                                                            true -> [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
-                                                                            false -> case (Name =:= "sys-fd-write-bytes") of
-                                                                                true -> [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
-                                                                                false -> nil
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
+                                                            false -> nil
                                                         end
                                                     end
                                                 end
@@ -3622,7 +3628,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
         false -> case (Argc =:= 1) of
             true -> case al_truthy(xa_str_in(
                 Hname,
-                ["fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "ffi-alloc-buf"]
+                ["fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"]
             )) of
                 true -> 1;
                 false -> 0
@@ -3630,7 +3636,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
             false -> case (Argc =:= 2) of
                 true -> case al_truthy(xa_str_in(
                     Hname,
-                    ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64"]
+                    ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
                 )) of
                     true -> 1;
                     false -> 0
@@ -3638,18 +3644,12 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 false -> case (Argc =:= 3) of
                     true -> case al_truthy(xa_str_in(
                         Hname,
-                        ["string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr"]
+                        ["string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"]
                     )) of
                         true -> 1;
                         false -> 0
                     end;
-                    false -> case (Argc =:= 4) of
-                        true -> case (Hname =:= "sys-fd-write-bytes") of
-                            true -> 1;
-                            false -> 0
-                        end;
-                        false -> 0
-                    end
+                    false -> 0
                 end
             end
         end
@@ -3729,7 +3729,9 @@ xa_typ_builtin_ret(Hname, Argc) ->
                             false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
                                 ((Argc =:= 2) andalso
                                     al_truthy(xa_str_in(Hname, ["f64-vec-add", "f64-vec-mul", "f64-vec-scale"]))) orelse
-                                ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["f64-vec-axpy", "f64-vec-set"])))) of
+                                ((Argc =:= 2) andalso (Hname =:= "ffi-read-f64-vec")) orelse
+                                ((Argc =:= 3) andalso
+                                    al_truthy(xa_str_in(Hname, ["f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"])))) of
                                 true -> "f64-vec";
                                 false -> case (((Argc =:= 1) andalso (Hname =:= "f32-vec-from-list")) orelse
                                     ((Argc =:= 2) andalso
@@ -3738,6 +3740,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                     true -> "f32-vec";
                                     false -> case (((Argc =:= 2) andalso (Hname =:= "i64-vec-make")) orelse
                                         ((Argc =:= 1) andalso (Hname =:= "i64-vec-from-list")) orelse
+                                        ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
                                         ((Argc =:= 3) andalso (Hname =:= "i64-vec-set"))) of
                                         true -> "i64-vec";
                                         false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
@@ -3745,8 +3748,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                             ((Argc =:= 3) andalso (Hname =:= "i32-vec-set"))) of
                                             true -> "i32-vec";
                                             false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
-                                                ((Argc =:= 2) andalso
-                                                    al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
+                                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes"]))) orelse
                                                 ((Argc =:= 3) andalso (Hname =:= "u8-vec-set"))) of
                                                 true -> "u8-vec";
                                                 false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-cstr")) of
@@ -22737,8 +22739,15 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-write-i64") orelse
                     (Nm =:= "ffi-read-f64") orelse
                     (Nm =:= "ffi-write-f64") orelse
-                    (Nm =:= "ffi-alloc-buf") orelse
-                    (Nm =:= "ffi-free-buf")) of
+                    (Nm =:= "ffi-read-u8") orelse
+                    (Nm =:= "ffi-write-u8") orelse
+                    (Nm =:= "ffi-memcpy") orelse
+                    (Nm =:= "ffi-memset") orelse
+                    (Nm =:= "ffi-read-f64-vec") orelse
+                    (Nm =:= "ffi-read-f64-vec-into!") orelse
+                    (Nm =:= "ffi-write-f64-vec") orelse
+                    (Nm =:= "ffi-read-i64-vec") orelse
+                    (Nm =:= "ffi-write-i64-vec")) of
                     true -> "ffi";
                     false -> nil
                 end;
@@ -22779,31 +22788,23 @@ xa_op_required_cap(Hname0) ->
                         end
                     end
                 end;
-                115 -> case ((Nm =:= "sys-argv") orelse
-                    (Nm =:= "sys-time-ns") orelse
-                    (Nm =:= "sys-fd-read-bytes") orelse
-                    (Nm =:= "sys-fd-write-bytes")) of
+                115 -> case ((Nm =:= "sys-argv") orelse (Nm =:= "sys-time-ns")) of
                     true -> "io";
-                    false -> case ((Nm =:= "sys-fd-read-ptr") orelse
-                        (Nm =:= "sys-fd-read-exact-ptr") orelse
-                        (Nm =:= "sys-fd-write-ptr")) of
-                        true -> "io+ffi";
-                        false -> case ((Nm =:= "sys-stat") orelse
-                            (Nm =:= "sys-readdir") orelse
-                            (Nm =:= "sys-lstat") orelse
-                            (Nm =:= "sys-readlink") orelse
-                            (Nm =:= "sys-getcwd")) of
-                            true -> "fs-ro";
-                            false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
-                                true -> "fs-rw";
-                                false -> case (Nm =:= "sys-exec") of
-                                    true -> "exec";
-                                    false -> case ((Nm =:= "spawn") orelse (Nm =:= "self") orelse (Nm =:= "send")) of
-                                        true -> "actors";
-                                        false -> case ((Nm =:= "shm-ring-attach") orelse (Nm =:= "shm-ring-call") orelse (Nm =:= "shm-ring-close")) of
-                                            true -> "net";
-                                            false -> nil
-                                        end
+                    false -> case ((Nm =:= "sys-stat") orelse
+                        (Nm =:= "sys-readdir") orelse
+                        (Nm =:= "sys-lstat") orelse
+                        (Nm =:= "sys-readlink") orelse
+                        (Nm =:= "sys-getcwd")) of
+                        true -> "fs-ro";
+                        false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
+                            true -> "fs-rw";
+                            false -> case (Nm =:= "sys-exec") of
+                                true -> "exec";
+                                false -> case ((Nm =:= "spawn") orelse (Nm =:= "self") orelse (Nm =:= "send")) of
+                                    true -> "actors";
+                                    false -> case ((Nm =:= "shm-ring-attach") orelse (Nm =:= "shm-ring-call") orelse (Nm =:= "shm-ring-close")) of
+                                        true -> "net";
+                                        false -> nil
                                     end
                                 end
                             end
@@ -22870,21 +22871,14 @@ xa_cap_allowed_p(Reqcap, AllowedList) ->
             end;
             false -> case (Reqcap =:= "fs-rw") of
                 true -> xa_str_in_list_p("fs", AllowedList);
-                false -> case (Reqcap =:= "io+ffi") of
-                    true -> case al_truthy(xa_str_in_list_p("io", AllowedList)) of
-                        true ->
-                            xa_str_in_list_p("ffi", AllowedList);
-                        false -> nil
-                    end;
-                    false -> case (Reqcap =:= "fs") of
-                        true ->
-                            case al_truthy(xa_str_in_list_p("fs-ro", AllowedList)) of
-                                true ->
-                                    xa_str_in_list_p("fs-rw", AllowedList);
-                                false -> nil
-                            end;
-                        false -> nil
-                    end
+                false -> case (Reqcap =:= "fs") of
+                    true ->
+                        case al_truthy(xa_str_in_list_p("fs-ro", AllowedList)) of
+                            true ->
+                                xa_str_in_list_p("fs-rw", AllowedList);
+                            false -> nil
+                        end;
+                    false -> nil
                 end
             end
         end
@@ -23189,10 +23183,15 @@ xa_cap_check_funs(Names, Funs, Allowed, Exts) ->
 xa_caps_from_deny_mask(DenyMask) ->
     xa_mask_to_caps((1023 band (1023 bxor DenyMask))).
 
-%% Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
-%% `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
+%% Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+%% not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+%% (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
 xa_caps_eff_deny_mask(Mod) ->
-    xa_tgt_caps_deny(xa_cmod_target_desc(Mod)).
+    DenyMask = xa_tgt_caps_deny(xa_cmod_target_desc(Mod)),
+    case al_truthy(xa_cmod_out_obj_p(Mod)) of
+        true -> DenyMask;
+        false -> (DenyMask bor 512)
+    end.
 
 %% Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
 %% body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
@@ -55863,7 +55862,7 @@ xa_o2_function_single_ret_p(Callee, Funs, Globs, Retcnts) ->
 xa_cap_one_mask(C) ->
     xa_str_case(
         C,
-        [("io")(1), ("fs-ro")(2), ("fs-rw")(4), ("fs")(6), ("net")(8), ("exec")(16), ("actors")(32), ("jit")(64), ("try")(128), ("dyn")(256), ("ffi")(512), ("io+ffi")(513), t(0)]
+        [("io")(1), ("fs-ro")(2), ("fs-rw")(4), ("fs")(6), ("net")(8), ("exec")(16), ("actors")(32), ("jit")(64), ("try")(128), ("dyn")(256), ("ffi")(512), t(0)]
     ).
 
 %% Folds a list of capability names into a combined capability bitmask.
@@ -60453,7 +60452,7 @@ xa_uq_fresh_ro_p(Hn, Argc) ->
 xa_uq_upd_result_base(Hn, Vbase) ->
     case (Hn =:= "i64-vec-set") of
         true -> "i64-vec";
-        false -> case ((Hn =:= "f64-vec-set") orelse (Hn =:= "f64-vec-axpy")) of
+        false -> case ((Hn =:= "f64-vec-set") orelse (Hn =:= "f64-vec-axpy") orelse (Hn =:= "ffi-read-f64-vec-into!")) of
             true -> "f64-vec";
             false -> case (Hn =:= "f32-vec-set") of
                 true -> "f32-vec";
@@ -60487,7 +60486,8 @@ xa_uq_upd_target_idx(Hn, Argc) ->
                     (Hn =:= "f32-vec-set") orelse
                     (Hn =:= "i32-vec-set") orelse
                     (Hn =:= "u8-vec-set") orelse
-                    (Hn =:= "map-put"))) orelse
+                    (Hn =:= "map-put") orelse
+                    (Hn =:= "ffi-read-f64-vec-into!"))) orelse
             ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of
             true -> 0;
             false -> -1

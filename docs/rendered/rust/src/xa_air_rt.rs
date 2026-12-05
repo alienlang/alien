@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 310 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 309 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15119,7 +15119,27 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["hmac_sha256", 2],
         vec!["xa_jit_sandbox_isolated", -1]
     ], m0);
-    m1
+    let m2 = xa_air_rt_bclo_add_specs(vec![
+        vec!["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
+        vec!["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
+        vec!["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
+        vec!["ffi_read_str", 2, "rt_ffi_read_str"],
+        vec!["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
+        vec!["ffi_read_i64", 2, "rt_ffi_read_i64"],
+        vec!["ffi_write_i64", 3, "rt_ffi_write_i64"],
+        vec!["ffi_read_f64", 2, "rt_ffi_read_f64"],
+        vec!["ffi_write_f64", 3, "rt_ffi_write_f64"],
+        vec!["ffi_read_u8", 2, "rt_ffi_read_u8"],
+        vec!["ffi_write_u8", 3, "rt_ffi_write_u8"],
+        vec!["ffi_memcpy", 3, "rt_ffi_memcpy"],
+        vec!["ffi_memset", 3, "rt_ffi_memset"],
+        vec!["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
+        vec!["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
+        vec!["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
+        vec!["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
+        vec!["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"]
+    ], m1);
+    m2
 }
 
 /// Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
@@ -15711,27 +15731,19 @@ pub fn xa_air_rt_pal_data_label_set(ds: Val, m: Val) -> Val {
     }
 }
 
-/// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
-pub fn xa_air_rt_pal_ffi_str_p(nm: Val) -> Val {
-    (
-        (nm.len() >= 9) &&
-        ((&nm[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_d_ffi_")
-    )
-}
-
-/// Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
-/// targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
-pub fn xa_air_rt_drop_pal_data(forms: Val, pal_m: Val, keep_ffi: Val, acc: Val) -> Val {
+/// Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+/// strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+/// references them, so they never enter a static binary.
+pub fn xa_air_rt_drop_pal_data(forms: Val, pal_m: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
         let f = head(forms);
-        xa_air_rt_drop_pal_data(tail(forms), pal_m, keep_ffi, if (pairp(f) &&
+        xa_air_rt_drop_pal_data(tail(forms), pal_m, if (pairp(f) &&
                 (xa_air_rt_kw_str(head(f)) == "data") &&
                 pairp(tail(f)) &&
                 stringp(nth(1, f)) &&
-                al_truthy(xa_sb_has_p(nth(1, f), pal_m)) &&
-                (!(al_truthy(keep_ffi) && al_truthy(xa_air_rt_pal_ffi_str_p(nth(1, f)))))) {
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m))) {
             acc
         } else {
             cons(f, acc)
@@ -15788,7 +15800,7 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
     };
     let kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None);
     let kept_forms = if al_truthy(xa_air_rt_static_target_p(target)) {
-        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), HashMap::new()), (!(xa_sb_get("rt_ffi_trap_msg", visited)).is_none()), None)
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), HashMap::new()), None)
     } else {
         kept_forms0
     };
