@@ -11,6 +11,14 @@
   ;; Ordered list of strings for tool names, commands, and diagnostic messages.
   (type StrList (list str))
 
+  ;; sys-stat metadata list (size, mtime, mode, is-dir), read positionally by the readability probe.
+  (type StatList (list i64))
+
+  ;; One value under assertion, or one captured process result. Gradual by design: the expect-* helpers and
+  ;; skip-scan accept whatever a caller captured (exec vectors, lists, bare statuses, non-strings) and report
+  ;; a diagnostic instead of letting a parameter guard raise.
+  (type CheckValue any)
+
   ;; Subprocess compilation result tuple carrying exit code, stdout, and stderr.
   (type CompileRes (tuple i64 str str))
 
@@ -20,7 +28,12 @@
   ;; Tagged file-read result pair: `(t . content)` on success, `(nil . err-msg)` on failure.
   (type ReadResult (pair bool str))
 
-  ;; Tagged assembly-check result pair: `(t . module-count)` on success, `(nil . err-msg)` on failure.
+  ;; Module read result: `(nil . pieces)` on success, `(err-msg . pieces-so-far)` on the first unreadable module.
+  (type ModulesResult (pair (? str) StrList))
+
+  ;; Tagged assembly-check result pair: `(t . nil)` on success, `(nil . err-msg)` on failure. The payload stays
+  ;; gradual rather than `(? str)`: callers splice it straight into `(cat "FAIL: " (cdr result) ...)`, which a
+  ;; nullable payload would reject until every one of them narrows first.
   (type AsmCheckResult (pair bool any))
 
   ;; -------------------------------------------------------------------------
@@ -40,21 +53,23 @@
     (fx>= (bytes-find-byte s 0 0) 0))
 
   ;; Check that a value is a non-empty NUL-free string.
-  (def- valid-nonempty-str-p (s) -> bool
+  (def- valid-nonempty-str-p ((s (? str))) -> bool
     (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
 
   ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
   (def- norm-rc ((rc i64)) -> i64
     (if (fx< rc 0) (fx+ 128 (fx- 0 rc)) rc))
 
-  ;; Join two path segments cleanly.
-  (def- path-join (a b) -> str
-    (cond
-      ((or (null a) (fx= (len a) 0)) b)
-      ((or (null b) (fx= (len b) 0)) a)
-      ((fx= (at b 0) 47) b)
-      ((fx= (at a (fx- (len a) 1)) 47) (cat a b))
-      (t (cat a "/" b))))
+  ;; Join two path segments cleanly, treating a nil segment as empty.
+  (def- path-join ((a (? str)) (b (? str))) -> str
+    (let ((pa (if (null a) "" a))
+          (pb (if (null b) "" b)))
+      (cond
+        ((fx= (len pa) 0) pb)
+        ((fx= (len pb) 0) pa)
+        ((fx= (at pb 0) 47) pb)
+        ((fx= (at pa (fx- (len pa) 1)) 47) (cat pa pb))
+        (t (cat pa "/" pb)))))
 
   ;; Advance index past leading ASCII whitespace.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -169,10 +184,10 @@
 
   ;; Check via sys-stat that path is a readable regular file before invoking read-file; the stat runs under xa-try
   ;; because sys-stat raises on ELOOP/EACCES, which check-assembled must report as unreadable instead.
-  (def- readable-file-p (path) -> bool (!fs-ro !try)
+  (def- readable-file-p ((path (? str))) -> bool (!fs-ro !try)
     (if (not (valid-nonempty-str-p path))
       nil
-      (let* ((r (xa-try (lambda () -> (? list) (sys-stat path))))
+      (let* ((r (xa-try (lambda () -> (? StatList) (sys-stat path))))
              (st (if (eq (at r 0) 'ok) (at r 1) nil)))
         (and (not (null st))
              (not (nth 3 st))
@@ -260,22 +275,23 @@
           nil))
       (split-words-loop rhs 0 (len rhs) nil)))
 
-  ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list.
-  (def- read-modules-loop ((repo-root str) (mods StrList) (first-p bool) (acc StrList)) -> (pair bool any) (!fs-ro !try)
+  ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list,
+  ;; returning `(nil . pieces)` or the first failure as `(err-msg . nil)`.
+  (def- read-modules-loop ((repo-root (? str)) (mods StrList) (first-p bool) (acc StrList)) -> ModulesResult (!fs-ro !try)
     (if (null mods)
-      (cons t (reverse acc))
+      (cons nil (reverse acc))
       (let* ((rel (car mods))
              (full (path-join repo-root rel)))
         (if (not (readable-file-p full))
-          (cons nil (cat "check-assembled: missing or unreadable module: " full))
+          (cons (cat "check-assembled: missing or unreadable module: " full) nil)
           (let ((rd (try-read-file full)))
             (if (not (car rd))
-              (cons nil (cat "check-assembled: cannot read module " full ": " (cdr rd)))
+              (cons (cat "check-assembled: cannot read module " full ": " (cdr rd)) nil)
               (let ((acc1 (if first-p acc (cons "\n" acc))))
                 (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
 
   ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
-  (def check-assembled (repo-root) -> AsmCheckResult (!fs-ro !try)
+  (def check-assembled ((repo-root (? str))) -> AsmCheckResult (!fs-ro !try)
     (if (not (valid-nonempty-str-p repo-root))
       (cons nil "check-assembled: invalid repo-root")
       (let ((mk-path (path-join repo-root "Makefile"))
@@ -298,8 +314,8 @@
                      (if (null mods)
                        (cons nil "check-assembled: empty or malformed COMPILER_MODULES in Makefile")
                        (let ((rd (read-modules-loop repo-root mods t nil)))
-                         (if (not (car rd))
-                           rd
+                         (if (not (null (car rd)))
+                           (cons nil (car rd))
                            (let* ((raw (bytes-concat (cdr rd)))
                                   (rn (len raw))
                                   (expected (if (and (fx> rn 0) (fx= (at raw (fx- rn 1)) 10))
@@ -319,7 +335,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Map a target name ("x86-64" or "aarch64") and o2-p flag to its AIR compiler entrypoint, or nil.
-  (def backend-entry (backend o2-p) -> (? str)
+  (def backend-entry ((backend (? str)) (o2-p bool)) -> (? str)
     (cond
       ((equal backend "x86-64")
        (if o2-p "xa-compile-air-m4b-elf-o2" "xa-compile-air-m4b-elf-packed"))
@@ -328,7 +344,7 @@
       (t nil)))
 
   ;; Compile src-path to out-elf with the given compiler binary, target, and -O2 flag, returning #(rc stdout stderr).
-  (def compile-aln (compiler backend o2-p src-path out-elf) -> CompileRes !exec
+  (def compile-aln ((compiler (? str)) (backend (? str)) (o2-p bool) (src-path (? str)) (out-elf (? str))) -> CompileRes !exec
     (let ((entry (backend-entry backend o2-p)))
       (cond
         ((null entry)
@@ -420,7 +436,7 @@
 
   ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting.
   ;; Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
-  (def skip-scan (text) -> StrList
+  (def skip-scan ((text CheckValue)) -> StrList
     (if (not (stringp text))
       (error "exp.testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
       (let ((explicit (collect-explicit-skips text 0 (len text) "" (map) nil)))
@@ -457,7 +473,7 @@
           (extract-tool-from-line-loop s end next-hit)))))
 
   ;; Collect missing tool names from every `[SKIP]` line matching `[: ](<tool>) not found`.
-  (def- collect-skip-tools-loop ((lines (list any)) (acc StrList)) -> StrList
+  (def- collect-skip-tools-loop ((lines StrList) (acc StrList)) -> StrList
     (if (null lines)
       acc
       (let* ((ln (car lines))
@@ -465,7 +481,7 @@
         (collect-skip-tools-loop (cdr lines) (if (null hit) acc (cons hit acc))))))
 
   ;; Extract sorted unique missing tool names matching `<tool> not found` joined by ", ".
-  (def skip-tools ((skip-lines (list any))) -> str
+  (def skip-tools ((skip-lines StrList)) -> str
     (if (null skip-lines)
       ""
       (let ((tools (sort-uniq-strs (collect-skip-tools-loop skip-lines nil))))
@@ -476,21 +492,21 @@
   ;; -------------------------------------------------------------------------
 
   ;; Assert deep equality (equal actual expected), returning #(t label "") or #(nil label diagnostic).
-  (def expect-eq ((label str) actual expected) -> CheckRes
+  (def expect-eq ((label str) (actual CheckValue) (expected CheckValue)) -> CheckRes
     (if (equal actual expected)
       (vec t label "")
       (vec nil label (cat label ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
 
   ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic); an empty
   ;; needle fails, since it would match any output (e.g. an unset expected-banner variable).
-  (def expect-contains ((label str) haystack needle) -> CheckRes
+  (def expect-contains ((label str) (haystack CheckValue) (needle CheckValue)) -> CheckRes
     (if (and (stringp haystack) (stringp needle) (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0))
       (vec t label "")
       (vec nil label (cat label ": expected output containing " (format-sexp needle)
                           ", got " (if (stringp haystack) (format-sexp (trunc-str haystack 160)) (format-sexp haystack))))))
 
   ;; Extracts a numeric status from a process record with stdout and stderr, or from a bare status.
-  (def- process-status (res)
+  (def- process-status ((res CheckValue)) -> CheckValue
     (cond
       ((vecp res)
        (if (fx>= (vec-len res) 3) (vec-ref res 0) nil))
@@ -499,7 +515,7 @@
       (t res)))
 
   ;; Asserts an integer exit status from a result vector #(rc out err ...), list (rc out err), or bare integer.
-  (def expect-rc ((label str) res expected-rc) -> CheckRes
+  (def expect-rc ((label str) (res CheckValue) (expected-rc CheckValue)) -> CheckRes
     (let* ((rc (process-status res))
            (out (cond
                   ((vecp res) (vec-get-or res 1 ""))
