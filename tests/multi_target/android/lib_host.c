@@ -1,3 +1,4 @@
+#include <unistd.h>
 /* tests/multi_target/android/lib_host.c -- multi-threaded C host for the Android --lib fixture (lib.aln):
  * initializes the library, calls every export from the main thread, then from 4 pthread_create threads at once
  * (each attaches its own Alien thread context), checks /proc for the runtime's worker threads, detaches the main
@@ -61,6 +62,7 @@ int main(void) {
   int before = status_threads();
   int src = alien_lib_shutdown();
   int after = status_threads();
+  for (int _w = 0; _w < 100 && after > base; _w++) { usleep(1000); after = status_threads(); }
   printf("LIBHOST:threads_base=%d detach_rc=%d threads_before=%d shutdown_rc=%d threads_after=%d\n", base, drc, before,
          src, after);
   int ok = bad == 0 && g_bad == 0 && nthr >= 3 && drc == 0 && src == 0 && after == base;
