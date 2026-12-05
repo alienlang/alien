@@ -591,15 +591,16 @@
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
              (slab i64 (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0)))
         (if (== slab 0)
-          (let* ((slot_sz i64 (+ (+ ssz 135168) nsz))
+          (let* ((slot_sz i64 (+ (+ ssz (if (== (arch-id) 1) 147456 135168)) nsz))
                  (m i64 (sys mmap 0 slot_sz 3 34 -1 0)))
             (if (or (<= m 0) (u> m -4096)) (ret 0 0 0 0))
-            (if (< (sys mprotect m 4096 0) 0)
+            (if (< (sys mprotect m (if (== (arch-id) 1) 16384 4096) 0) 0)
               (progn (sys-void munmap m slot_sz) (ret 0 0 0 0)))
             (let* ((tc i64 (+ m ssz))
                    (ns i64 (+ tc 123008)))
               (ret m tc ns (+ ns nsz)))))
-        (let* ((slot_sz i64 (+ (+ ssz nsz) 12288))
+        ;; 16 KiB slot padding on AArch64 so every slab slot is 16 KiB aligned for MADV_FREE/MADV_DONTNEED.
+        (let* ((slot_sz i64 (+ (+ ssz nsz) (if (== (arch-id) 1) 16384 12288)))
                (lk i64 (sym-addr "acr_slab_lock"))
                (fp i64 (sym-addr "acr_slab_free"))
                (stk i64 0))
@@ -672,7 +673,7 @@
             (ret)))
         ;; A legacy region is one [guarded stack | TC | nursery | remset] mapping with no holes; it goes back whole.
         (if (== tc (+ stk ssz))
-          (sys-void munmap stk (+ (+ ssz 135168) nsz))
+          (sys-void munmap stk (+ (+ ssz (if (== (arch-id) 1) 147456 135168)) nsz))
           (progn
             (sys-void munmap tc 131072)
             (sys-void munmap stk ssz)))))
@@ -743,7 +744,7 @@
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0) (ret))
       (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
-             (slot_sz i64 (+ (+ ssz nsz) 12288))
+             (slot_sz i64 (+ (+ ssz nsz) (if (== (arch-id) 1) 16384 12288)))
              (pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
              (keep i64 (if (<= pcap 16) 0 64))
              (warm i64 (sym-addr "acr_slab_warm_count"))
@@ -2189,6 +2190,37 @@
         (if (!= pushed_w 0) (call-void "rt_acr_wake_sleeping_peer_io" w))
         (ret first_act)))
 
+    ;; Disable future MADV_HUGEPAGE on native main (TC+123000 = 1) and clear MADV_NOHUGEPAGE (15 on Linux) from its
+    ;; pre-existing nursery reservation and old-gen/ring mappings once it joins the ACR actor system: linear-send
+    ;; mremap detaches/adopts write sparse metadata around 4 KiB-aligned ranges, which would otherwise fault and split
+    ;; 2 MiB THPs or hit EFAULT across the +2 MiB VMA split.
+    (routine "rt_acr_no_thp_main" () -> ()
+      (attrs noguard)
+      (impl
+        (linux-kernel
+          (store i64 (i64->ptr (+ (tc-load base) 123000)) 0 1)
+          (if (and (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+                   (!= (tc-load sandbox) 2))
+            (let* ((ns i64 (tc-load nursery-start))
+                   (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+                   (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
+                   (os i64 (tc-load old-start))
+                   (oe i64 (tc-load old-end))
+                   (as i64 (tc-load old-alt-start))
+                   (ae i64 (tc-load old-alt-end)))
+              (if (and (!= rb 0) (== rb ns) (u> re rb))
+                (sys-void madvise rb (- re rb) 15))
+              (if (!= (and as 1) 0)
+                (let* ((sb i64 (and as -2))
+                       (rr i64 (- ae sb)))
+                  (if (and (!= os 0) (u> rr 0))
+                    (sys-void madvise os rr 15))
+                  (if (and (!= sb 0) (u> rr 0))
+                    (sys-void madvise sb rr 15)))
+                (if (and (!= os 0) (u> oe os))
+                  (sys-void madvise os (- oe os) 15))))))
+        (portable (ret))))
+
     ;; Lazily create the permanent ST_NATIVE_MAIN actor descriptor (id=1, worker_idx=-1).
     ;; Leaves TC+122888 == 0 on main so main is NEVER preempted by rt_acr_poll.
     (routine "rt_acr_ensure_main" () -> (i64)
@@ -2221,6 +2253,7 @@
             (call-void "rt_acr_tbl_insert" act)
             (store-rel i64 (i64->ptr mp) 0 act)
             (call-void "rt_spin_unlock" lk)
+            (call-void "rt_acr_no_thp_main")
             (ret act)))))
 
     ;; Return current AcrActor* (TC+122888 for green actors, lazy main descriptor for native main).
@@ -3519,8 +3552,13 @@
                ;; user function claims (acr_max_frame), so no guarded entry can step over the guard page. The usable
                ;; stack above the limit stays ALIEN_ACR_STACK_KB; the mapping grows by the margin (demand-paged).
                (mframe i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_frame")) 0))
-               (guard_bytes i64 (+ 266240 (and (+ mframe 4095) -4096)))
-               (stk_bytes i64 (+ (and (+ (* stk_kb 1024) 4095) -4096) guard_bytes))
+               (guard_bytes i64 (if (== (arch-id) 1)
+                                  (+ 278528 (and (+ mframe 16383) -16384))
+                                  (+ 266240 (and (+ mframe 4095) -4096))))
+               (stk_bytes i64 (+ (if (== (arch-id) 1)
+                                   (and (+ (* stk_kb 1024) 16383) -16384)
+                                   (and (+ (* stk_kb 1024) 4095) -4096))
+                                 guard_bytes))
                (max_live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
                (max_mbox i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_mbox")) 19 1000000 1 100000000))
                (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 256 0 256))
@@ -3532,7 +3570,9 @@
                (slab_en i64 (if (!= guard_pg 0) 0
                               (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_slab")) 15 1 0 1)))
                (nur_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_kb")) 21 16 16 256))
-               (nur_bytes i64 (and (+ (* nur_kb 1024) 4095) -4096))
+               (nur_bytes i64 (if (== (arch-id) 1)
+                                (and (+ (* nur_kb 1024) 16383) -16384)
+                                (and (+ (* nur_kb 1024) 4095) -4096)))
                ;; Attached-TC cache: up to this many slab actors keep a pooled TC while parked in recv; beyond it a
                ;; recv park detaches the TC into the actor's compact in-slot block (0 = always detach).
                (tc_cache i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_tc_cache")) 19 1024 0 1000000))
@@ -4738,8 +4778,9 @@
             (if (not (or (and (!= ns 0) (u>= obj ns) (u<= (+ obj totb) ne))
                          (and (!= os 0) (u>= obj os) (u<= (+ obj totb) ob))))
               (ret 0)))
-          (let* ((a i64 (and (+ obj 4111) -4096))
-                 (b i64 (and (+ obj totb) -4096))
+          ;; Align interior page range [a, b) to 16 KiB on AArch64 so MADV_FREE/DONTNEED never touches adjacent objects.
+          (let* ((a i64 (if (== (arch-id) 1) (and (+ obj 16399) -16384) (and (+ obj 4111) -4096)))
+                 (b i64 (if (== (arch-id) 1) (and (+ obj totb) -16384) (and (+ obj totb) -4096)))
                  (len i64 (- b a))
                  (h i64 (- a obj))
                  (tl i64 (- (+ obj totb) b))
@@ -4799,17 +4840,6 @@
       (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_mv_pin_budget")) 0) 0) (ret 0))
       (ret (if (> (xadd i64 (i64->ptr (sym-addr "acr_mv_pin_budget")) 0 -1) 0) 1 0)))
 
-    ;; Clear MADV_HUGEPAGE (MADV_NOHUGEPAGE = 15) on an old generation used by rt_acr_mv_adopt: its gap/head/tail
-    ;; fillers write 8-byte headers around the mremap destination, which on a THP-hinted VMA faults 2 MiB pages
-    ;; (split immediately by mremap) and inflates peak RSS. Linux-kernel only; skipped in --sandbox-worker.
-    (routine "rt_acr_mv_nohuge" ((base i64) (end i64)) -> ()
-      (attrs noguard)
-      (impl
-        (linux-kernel
-          (if (and (!= base 0) (u> end base) (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
-            (sys-void madvise base (- end base) 15)))
-        (portable (ret))))
-
     ;; Reserve sz bytes of this heap's old generation without the ring-region zero fill (the caller writes every
     ;; word it exposes). A full old generation first takes the same sized major collection rt_old_alloc uses.
     (routine "rt_acr_mv_old_bump" ((sz0 i64)) -> (i64)
@@ -4832,8 +4862,7 @@
                    (need_sz i64 (and (+ sz 4095) -4096))
                    (isz i64 (if (u< base_sz need_sz) need_sz base_sz)))
               (if (== (call "rt_w1s_old_try_init" isz) 0)
-                (ret 0))
-              (store i64 (i64->ptr (+ (tc-load base) 123000)) 0 0))))
+                (ret 0)))))
         (let ((ob i64 (tc-load old-bump))
               (oe i64 (tc-load old-end)))
           (if (u> (+ ob sz) oe)
@@ -4882,13 +4911,6 @@
               (set! oe (tc-load old-end))
               (if (or (== (tc-load old-start) 0) (u> (+ ob sz) oe))
                 (ret 0))))
-          (let* ((tc1 i64 (tc-load base))
-                 (cur_os i64 (tc-load old-start))
-                 (nohuge_tag i64 (xor cur_os (or (shl (tc-load gc-major-cnt) 1) 1))))
-            (if (!= (load i64 (i64->ptr (+ tc1 123000)) 0) nohuge_tag)
-              (progn
-                (call-void "rt_acr_mv_nohuge" cur_os (tc-load old-end))
-                (store i64 (i64->ptr (+ tc1 123000)) 0 nohuge_tag))))
           (tc-store old-bump (+ ob sz))
           (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
           (ret ob))))
@@ -4908,7 +4930,7 @@
              (h i64 (load i64 (i64->ptr m) 40))
              (tl i64 (load i64 (i64->ptr m) 48))
              (totb i64 (load i64 (i64->ptr m) 56))
-             (al i64 (if (u>= totb 4194304) 2097152 4096))
+             (al i64 (if (u>= totb 4194304) 2097152 (if (== (arch-id) 1) 16384 4096)))
              (sz i64 (+ totb al)))
         ;; Arm TC transient-mmap unwind slots so OOM inside rt_acr_mv_old_bump's rt_gc_entry never leaks pg or m.
         (store i64 (i64->ptr (+ tc 88)) 0 pg)
@@ -5352,6 +5374,7 @@
       (list "rt_acr_peer_runnext_locked" (list "i64") (list "i64"))
       (list "rt_acr_rn_tag" (list "i64") (list "i64"))
       (list "rt_acr_try_steal" (list "i64") (list "i64"))
+      (list "rt_acr_no_thp_main" nil nil)
       (list "rt_acr_ensure_main" nil (list "i64"))
       (list "rt_acr_current_actor" nil (list "i64"))
       (list "rt_acr_claim_worker_wake_ex" (list "i64") (list "i64"))
@@ -5397,7 +5420,6 @@
       (list "rt_acr_mv_detach" (list "val") (list "i64"))
       (list "rt_acr_mv_drop" (list "i64") nil)
       (list "rt_acr_mv_pin_ok" (list "i64") (list "i64"))
-      (list "rt_acr_mv_nohuge" (list "i64" "i64") nil)
       (list "rt_acr_mv_old_bump" (list "i64") (list "i64"))
       (list "rt_acr_mv_adopt" (list "i64") (list "val"))
       (list "rt_acr_send_move" (list "val" "val") (list "val"))
