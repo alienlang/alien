@@ -28,12 +28,15 @@ enum { FAKE_INVALID_VALUE = 1, FAKE_OUT_OF_MEMORY = 2, FAKE_BLAS_INVALID_VALUE =
 static bool primary_pending, side_pending, comm_pending;
 static bool fail_primary_sync, fail_side_sync, fail_blas, fail_next_alloc, fail_group_end, fail_init_rank;
 static bool legacy_htod_used, blas_destroyed, side_destroyed, abort_requested;
+static bool streams_wait_comm; /* default/user streams wait on a comm-stream event */
 static int device_live, stream_destroys, comm_aborts, comm_live, query_calls;
 static int primary_busy_queries; /* NOT_READY answers left for PRIMARY when not aborted */
 static CUstream blas_bound;
 static ncclComm_t split_comm;
 
 static CUresult fake_sync(CUstream s) {
+    /* Syncing a stream that waits on busy comm work would block on the peer forever. */
+    if ((s == PRIMARY || s == SIDE) && streams_wait_comm) CHECK(!comm_pending);
     if (s == PRIMARY) {
         if (fail_primary_sync) return FAKE_INVALID_VALUE;
         primary_pending = false;
@@ -347,34 +350,88 @@ static void test_free_pool_full(RtState *st) {
     st->cu_pool_len = 0;
 }
 
-/* A busy comm stream parks pool-full frees (no stall, no poison); they are released once it
- * is idle. A full parked list waits for the comm stream, bounded, and on timeout keeps the
- * block without poisoning; every later free is still safe (Rev-BH12 finding 1). */
-static void test_free_pool_full_comm(RtState *st, bool overflow) {
+/* A busy comm stream parks pool-full frees (no stall, no poison, no comm wait); the parked
+ * list grows past any fixed size and is released once the comm stream is idle. */
+static void test_free_pool_full_comm(RtState *st, int n) {
     RtCudaStreamsState *ss = st->streams_state;
     setup_comm_group(st);
     st->cu_pool_len = RT_MAX_POOL;
     comm_pending = true;
-    int n = overflow ? RT_STREAMS_MAX_PARKED + 2 : 3;
-    CUdeviceptr blocks[RT_STREAMS_MAX_PARKED + 2];
     for (int i = 0; i < n; ++i) {
-        CHECK(fake_alloc(&blocks[i], 256) == CUDA_SUCCESS);
-        rt_cuda_free_dev(st, blocks[i], 256);
+        CUdeviceptr b = 0;
+        CHECK(fake_alloc(&b, 256) == CUDA_SUCCESS);
+        int q0 = query_calls;
+        rt_cuda_free_dev(st, b, 256);
+        /* One non-blocking query per free: never the bounded wait loop. */
+        CHECK(query_calls == q0 + 1);
         CHECK(!st->poisoned && device_live == i + 1 && comm_aborts == 0);
     }
-    CHECK(ss->n_parked == (overflow ? RT_STREAMS_MAX_PARKED : n));
+    CHECK(ss->n_parked == n);
     comm_pending = false;
     CUdeviceptr last = 0;
     CHECK(fake_alloc(&last, 256) == CUDA_SUCCESS);
     rt_cuda_free_dev(st, last, 256);
-    CHECK(!st->poisoned && ss->n_parked == 0);
-    /* The overflow blocks were kept: release them here so teardown accounting balances. */
-    CHECK(device_live == (overflow ? 2 : 0));
-    if (overflow) {
-        fake_free(blocks[RT_STREAMS_MAX_PARKED]);
-        fake_free(blocks[RT_STREAMS_MAX_PARKED + 1]);
-    }
+    CHECK(!st->poisoned && ss->n_parked == 0 && device_live == 0);
     st->cu_pool_len = 0;
+    memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
+}
+
+/* The comm stream is queried before any default/user stream sync: those streams may wait on
+ * its events, so syncing them first would hang on a dead peer instead of parking. */
+static void test_free_pool_full_event_wait(RtState *st) {
+    setup_comm_group(st);
+    st->cu_pool_len = RT_MAX_POOL;
+    comm_pending = streams_wait_comm = true;
+    side_pending = true;
+    CUdeviceptr p = 0;
+    CHECK(fake_alloc(&p, 256) == CUDA_SUCCESS);
+    rt_cuda_free_dev(st, p, 256);
+    CHECK(!st->poisoned && device_live == 1 && ((RtCudaStreamsState *)st->streams_state)->n_parked == 1);
+    comm_pending = false;
+    CUdeviceptr q = 0;
+    CHECK(fake_alloc(&q, 256) == CUDA_SUCCESS);
+    rt_cuda_free_dev(st, q, 256);
+    CHECK(!side_pending && device_live == 0);
+    streams_wait_comm = false;
+    st->cu_pool_len = 0;
+    memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
+}
+
+/* OOM recovery reclaims parked blocks even when the pool itself is empty. */
+static void test_alloc_oom_parked(RtState *st) {
+    setup_comm_group(st);
+    st->cu_pool_len = RT_MAX_POOL;
+    comm_pending = true;
+    CUdeviceptr p = 0;
+    CHECK(fake_alloc(&p, 256) == CUDA_SUCCESS);
+    rt_cuda_free_dev(st, p, 256);
+    CHECK(device_live == 1 && rt_streams_has_parked(st));
+    st->cu_pool_len = 0;
+    comm_pending = false;
+    fail_next_alloc = true;
+    int slot = rt_alloc_slot(st, DT_F32, 64, NULL, message, sizeof(message));
+    CHECK(slot > 0 && !rt_streams_has_parked(st) && device_live == 1);
+    rt_free_slot_idx(st, slot);
+    memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
+}
+
+/* A failed stream sync during shutdown poisons, so parked blocks are kept, not freed. */
+static void test_shutdown_sync_error(RtState *st, bool side) {
+    setup_comm_group(st);
+    st->cu_pool_len = RT_MAX_POOL;
+    comm_pending = true;
+    CUdeviceptr p = 0;
+    CHECK(fake_alloc(&p, 256) == CUDA_SUCCESS);
+    rt_cuda_free_dev(st, p, 256);
+    CHECK(device_live == 1);
+    st->cu_pool_len = 0;
+    comm_pending = false;
+    if (side) fail_side_sync = true;
+    else fail_primary_sync = true;
+    rt_cuda_streams_shutdown(st);
+    CHECK(st->poisoned && device_live == 1);
+    fail_side_sync = fail_primary_sync = false;
+    fake_free(p);
     memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
 }
 
@@ -510,8 +567,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(t, "shutdown-blas")) test_shutdown_blas(st);
     else if (!strcmp(t, "alloc-oom-drain")) test_alloc_oom_drain(st);
     else if (!strcmp(t, "free-pool-full")) test_free_pool_full(st);
-    else if (!strcmp(t, "free-pool-full-comm-busy")) test_free_pool_full_comm(st, false);
-    else if (!strcmp(t, "free-pool-full-parked-overflow")) test_free_pool_full_comm(st, true);
+    else if (!strcmp(t, "free-pool-full-comm-busy")) test_free_pool_full_comm(st, 3);
+    else if (!strcmp(t, "free-pool-full-parked-grows")) test_free_pool_full_comm(st, 300);
+    else if (!strcmp(t, "free-pool-full-event-wait")) test_free_pool_full_event_wait(st);
+    else if (!strcmp(t, "alloc-oom-parked")) test_alloc_oom_parked(st);
+    else if (!strcmp(t, "shutdown-side-sync-error")) test_shutdown_sync_error(st, true);
+    else if (!strcmp(t, "shutdown-default-sync-error")) test_shutdown_sync_error(st, false);
     else if (!strcmp(t, "free-pool-full-poisoned")) test_free_pool_full_poisoned(st);
     else if (!strcmp(t, "parked-shutdown")) test_parked_shutdown(st);
     else if (!strcmp(t, "nccl-group-end-drain")) test_group_end_drain(st);
