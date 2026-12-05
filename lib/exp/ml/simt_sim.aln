@@ -257,11 +257,13 @@
                    ((num/f64-ge ta lim) (cons (cons 4294967295 4294967295) t))
                    (t (cons (f64-nonneg-to-u64 ta) nil)))))))))
       ((and (ir/int-ty-p src-ty) (ir/float-ty-p dst-ty))
-        (let ((fv (cond
-                    ((or (eq src-ty 'i32) (eq src-ty 'u32)) (f64 a))
-                    ((eq src-ty 'i64) (i64-to-f64 a))
-                    (t (u64-to-f64 a)))))
-          (cons (if (eq dst-ty 'f32) (num/f32-round fv) fv) nil)))
+        ;; 64-bit sources round straight to f32 (cvt.rn.f32.s64/u64): an f64 detour double-rounds.
+        (cons (cond
+                ((or (eq src-ty 'i32) (eq src-ty 'u32))
+                 (if (eq dst-ty 'f32) (num/f32-round (f64 a)) (f64 a)))
+                ((eq src-ty 'i64) (if (eq dst-ty 'f32) (num/i64-to-f32 a) (i64-to-f64 a)))
+                (t (if (eq dst-ty 'f32) (num/u64-to-f32 a) (u64-to-f64 a))))
+              nil))
       ((and (ir/float-ty-p src-ty) (ir/float-ty-p dst-ty))
         (cons (if (eq dst-ty 'f32) (num/f32-round a) a) nil))
       ((eq src-ty 'bool)
