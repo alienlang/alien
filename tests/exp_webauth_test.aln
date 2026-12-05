@@ -76,11 +76,25 @@
 (def- reject-uris ((cases (list str))) -> bool
   (or (null cases) (and (check (bad-p (w/url-parse (car cases))) (format-sexp (car cases))) (reject-uris (cdr cases)))))
 
+;; Reject hosts that WHATWG, inet_aton, or curl read as IPv4 addresses unless they are canonical dotted quads.
+(def- t-numeric-hosts () -> bool
+  (and (accept-uris (list "http://1e1/" "http://0x7g/" "http://cafe/" "http://deadbeef.c0ffee/" "http://example.com./"
+                          "http://a1.b2/" "http://exa%C3%A9mple.com/" "http://%31%32%37.0.0.1/" "http://xn--p1ai/"
+                          "http://na%C3%AFve/" "http://1.2.3.4x/" "http://a..1x/"))
+       (reject-uris
+         (list "http://2130706433/" "http://0x7f000001/" "http://0x7f.0.0.1/" "http://0X7F.1/" "http://017700000001/"
+               "http://0/" "http://0x/" "http://4294967295/" "http://example.123/" "http://a.0x10./" "http://+127.0.0.1/"
+               "http://u@2130706433:80/" "http://%32130706433/" "http://%30x7f.1/" "http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/"
+               "http://127%E3%80%820%E3%80%820%E3%80%821/" "http://127.0.0.%C2%B9/" "http://1.1.1.0%EF%BD%98%EF%BC%91/"
+               "http://%FF/" "http://a%C0%AEb.com/" "http://a%ED%A0%80b.com/"))
+       (check (bad-p (w/url-format (w/make-url "http" nil "0x7f.1" nil "/" nil nil))) "numeric host on format")
+       (check (bad-p (w/url-resolve "http://a/b" "//2130706433/c")) "numeric host on resolve")))
+
 ;; Exercise URI authority boundaries, both IPv6 grammars, and percent/query byte behavior.
 (def- t-url () -> bool
   (let ((q (list (cons "a" "1") (cons "a" "2") (cons "bare" nil) (cons "empty" "")
                  (cons "pl+us" "a b&=+") (cons "x" "a=b") (cons "" nil))))
-    (and (t-resolve) (t-url-record)
+    (and (t-resolve) (t-url-record) (t-numeric-hosts)
          (accept-uris (list "http://127.0.0.1:65535" "http://[::1]:80/" "http://[::]/"
                             "http://[1:2:3:4:5:6:7:ABCD]/" "http://[1:2:3:4:5:6:192.0.2.1]"
                             "custom://[vF.a:b]" "https://%65xample.org/" "//" "" "?" "#"
