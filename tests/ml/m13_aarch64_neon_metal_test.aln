@@ -17,7 +17,7 @@
     t
     (error (cat "Missing expected marker in " label ": " needle))))
 
-;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL audit driver.
+;; Compiles and executes the standalone C11 NEON parity, guard-page, and MSL structure driver.
 (def- run-native-driver! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
   (let ((exe (sh/path-join dir "m13-neon-parity")))
     (checked! timer "60"
@@ -26,7 +26,7 @@
         "tests/ml/fixtures/m13_neon_parity_driver.c" "-o" exe "-lm"))
     (let ((out (checked! timer "60" (list exe))))
       (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
-      (print "[PASS] Native C11 NEON parity + guard-page + MSL audit driver")
+      (print "[PASS] Native C11 NEON parity + guard-page + MSL source structure check")
       t)))
 
 ;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
@@ -59,7 +59,7 @@
         (print "[PASS] clang -O2 -Werror ext/ml/alien_ml_rt.c")))
     t))
 
-;; Validates Apple Silicon Objective-C guards, ARC/MRC hygiene, and MSL kernel markers.
+;; Validates standalone Apple Silicon Objective-C guards, SIMD/TG checks, and MSL structure.
 (def- verify-metal-sources! () -> bool (!io !fs-ro)
   (let ((hdr (read-file "ext/ml/rt_metal_ops.h"))
         (imp (read-file "ext/ml/rt_metal_ops.m")))
@@ -73,13 +73,38 @@
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_rmsnorm_f32(")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_rope_f32(")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_softmax_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "threadgroup float ssum[256];")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_causal_sdpa_f32(")
     (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_swiglu_f32(")
     (expect-contains! "rt_metal_ops.m" imp "#ifdef __APPLE__")
     (expect-contains! "rt_metal_ops.m" imp "__has_feature(objc_arc)")
+    (expect-contains! "rt_metal_ops.m" imp "threadExecutionWidth != 32u")
+    (expect-contains! "rt_metal_ops.m" imp "maxTotalThreadsPerThreadgroup < 256u")
     (expect-contains! "rt_metal_ops.m" imp "active_handles")
     (expect-contains! "rt_metal_ops.m" imp "rt_metal_pool_trim")
-    (print "[PASS] Metal header, Objective-C ARC/MRC guards, and 11 MSL kernels verified")
+    (print "[PASS] Standalone Metal header, ARC/MRC/SIMD guards, and MSL source structure check (11 kernels)")
+    t))
+
+;; Compiles and executes the live Objective-C Metal GPU probe on macOS hosts, skipping on Linux.
+(def- verify-metal-live! ((dir str) (clang-bin any) (timer str)) -> bool (!io !fs-ro !exec)
+  (let* ((uname-bin (sh/which "uname"))
+         (os (if (null uname-bin) "" (checked! timer "10" (list (str uname-bin) "-s")))))
+    (cond
+      ((fx< (string-find os "Darwin" 0) 0)
+       (print "[SKIP] Live Apple Metal GPU probe: non-Apple host"))
+      ((null clang-bin)
+       (print "[SKIP] Live Apple Metal GPU probe: clang not found"))
+      (t
+       (let ((clang (str clang-bin))
+             (exe (sh/path-join dir "m13-metal-live")))
+         (checked! timer "120"
+           (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
+             "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+             "tests/ml/fixtures/m13_neon_parity_driver.c" "ext/ml/rt_metal_ops.m"
+             "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe))
+         (let ((out (checked! timer "60" (list exe))))
+           (expect-contains! "live Metal driver" out "M13_NEON_PARITY_DRIVER_PASSED")
+           (print "[PASS] Live Apple Metal GPU probe (ARC + MSL compile + softmax D=255/256/511)")))))
     t))
 
 ;; Cross-compiles NEON kernels for ARMv8-A and ARMv8.2-A+dotprod and runs under QEMU if present.
@@ -153,6 +178,7 @@
          (lambda ((dir str))
            (run-native-driver! dir cc timer)
            (verify-daemon-builds! dir gcc clang timer)
+           (verify-metal-live! dir clang timer)
            (verify-aarch64-cross! dir arm-gcc clang qemu timer)))
        (print "M13_AARCH64_NEON_METAL_PASSED")))
     0))
