@@ -3,11 +3,27 @@
 
 #include "rt_common.h"
 
+static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz);
+static void rt_lt_warm_graph_workspace(RtState *st);
+static CUdeviceptr rt_cublaslt_classic_graph_workspace(RtState *st);
+static void rt_cgraph_mark_failed(RtState *st);
+static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
+                           int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc,
+                           char *errbuf, size_t errsz);
+
 static bool rt_cublas_load_sym(void *h, const char *name, void *dst) {
     void *sym = dlsym(h, name);
     if (!sym) return false;
     memcpy(dst, &sym, sizeof(sym));
     return true;
+}
+
+/* Returns the eager workspace needed to restore the handle after recording a graph node. */
+static CUdeviceptr rt_cublas_stream_workspace(const CublasApi *cb, CUstream stream) {
+    for (int i = 0; i < cb->n_ws; ++i) {
+        if (cb->ws[i].stream == stream) return cb->ws[i].ptr;
+    }
+    return 0;
 }
 
 /* (Re)attaches stream's persistent 32 MiB workspace (allocating it on first use, outside
@@ -17,10 +33,7 @@ static bool rt_cublas_load_sym(void *h, const char *name, void *dst) {
 static void rt_cublas_attach_workspace(RtState *st, CUstream stream) {
     CublasApi *cb = &st->cublas;
     if (!cb->handle || !cb->cublasSetWorkspace_v2) return;
-    CUdeviceptr ws = 0;
-    for (int i = 0; i < cb->n_ws; ++i) {
-        if (cb->ws[i].stream == stream) { ws = cb->ws[i].ptr; break; }
-    }
+    CUdeviceptr ws = rt_cublas_stream_workspace(cb, stream);
     if (!ws) {
         if (cb->n_ws >= RT_CUBLAS_MAX_WORKSPACES || st->cu.is_capturing || !st->cu.cuMemAlloc_v2) return;
         if (st->cu.cuMemAlloc_v2(&ws, RT_CUBLAS_WORKSPACE_BYTES) != CUDA_SUCCESS) return;
@@ -63,8 +76,8 @@ static bool rt_cublas_init(RtState *st) {
         return false;
     } else {
         static const char *const CANDIDATES[] = {
-            "libcublas.so.12",
             "libcublas.so.13",
+            "libcublas.so.12",
             "libcublas.so.11",
             "libcublas.so"
         };
@@ -128,6 +141,13 @@ static bool rt_cublas_init(RtState *st) {
     cb.loaded = true;
     st->cublas = cb;
     rt_cublas_attach_workspace(st, st->cu.stream);
+    /* Resolve optional Lt once, before capture is possible. The classic path
+     * shares graph lease management even if plain Lt GEMMs are disabled. */
+    if (!is_mock_mode && !st->cu.is_mock && !st->cublaslt) {
+        char err[256];
+        (void)rt_cublaslt_init(st, err, sizeof(err));
+        rt_lt_warm_graph_workspace(st);
+    }
     return true;
 }
 
@@ -162,6 +182,29 @@ static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, size_t zero_bytes,
     return true;
 }
 
+/* Launches a validated GEMM via classic cuBLAS, also used as the autotune baseline. */
+static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
+                                             int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
+    /* Row-major C[M,N] = op(A) @ op(B) is column-major C[N,M] = op(B) @ op(A). */
+    cublasOperation_t opb = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t opa = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const void *ap = (const void *)(uintptr_t)a->dev_ptr, *bp = (const void *)(uintptr_t)b->dev_ptr;
+    void *cp = (void *)(uintptr_t)c->dev_ptr;
+    const float alpha = 1.0f, beta = 0.0f;
+    if (a->dtype == DT_F32)
+        return st->cublas.cublasSgemm_v2(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, ldb, ap, lda,
+                                         &beta, cp, ldc);
+    if (a->dtype == DT_F64) {
+        const double d_alpha = 1.0, d_beta = 0.0;
+        return st->cublas.cublasDgemm_v2(st->cublas.handle, opb, opa, n, m, k, &d_alpha, bp, ldb, ap, lda,
+                                         &d_beta, cp, ldc);
+    }
+    if (!st->cublas.cublasGemmEx) return (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
+    cudaDataType_t dt = a->dtype == DT_F16 ? CUDA_R_16F : CUDA_R_16BF;
+    return st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb, ap, dt, lda,
+                                   &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+
 static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
                            int64_t M, int64_t N, int64_t K, bool ta, bool tb,
                            char *errbuf, size_t errsz) {
@@ -176,10 +219,6 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     if (A->dtype != B->dtype || A->dtype != C->dtype ||
         (A->dtype != DT_F32 && A->dtype != DT_F64 && A->dtype != DT_F16 && A->dtype != DT_BF16)) {
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM requires matching f32, f64, f16, or bf16 dtypes");
-        return false;
-    }
-    if ((A->dtype == DT_F16 || A->dtype == DT_BF16) && !st->cublas.cublasGemmEx) {
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cublasGemmEx not available for f16/bf16 GEMM");
         return false;
     }
     if (M < 0 || N < 0 || K < 0 ||
@@ -212,54 +251,48 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
         return rt_cublas_zero_slot(st, C, zero_bytes, errbuf, errsz);
     }
 
-    /* Row-major C[M, N] = op(A)[M, K] @ op(B)[K, N]
-     * Equivalent column-major: C_col[N, M] = opB(B_col) @ opA(A_col) */
-    cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
-    cublasOperation_t opA = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
-    int m = (int)N;
-    int n = (int)M;
-    int k = (int)K;
     int ldb = (int)(tb ? K : N);
     int lda = (int)(ta ? M : K);
     int ldc = (int)N;
 
-    cublasStatus_t status;
-    if (A->dtype == DT_F32) {
-        float alpha = 1.0f;
-        float beta = 0.0f;
-        status = st->cublas.cublasSgemm_v2(
-            st->cublas.handle, opB, opA, m, n, k,
-            &alpha,
-            (const float *)(uintptr_t)B->dev_ptr, ldb,
-            (const float *)(uintptr_t)A->dev_ptr, lda,
-            &beta,
-            (float *)(uintptr_t)C->dev_ptr, ldc);
-    } else if (A->dtype == DT_F64) {
-        double alpha = 1.0;
-        double beta = 0.0;
-        status = st->cublas.cublasDgemm_v2(
-            st->cublas.handle, opB, opA, m, n, k,
-            &alpha,
-            (const double *)(uintptr_t)B->dev_ptr, ldb,
-            (const double *)(uintptr_t)A->dev_ptr, lda,
-            &beta,
-            (double *)(uintptr_t)C->dev_ptr, ldc);
-    } else {
-        cudaDataType_t dt_cu = (A->dtype == DT_F16) ? CUDA_R_16F : CUDA_R_16BF;
-        float alpha = 1.0f;
-        float beta = 0.0f;
-        status = st->cublas.cublasGemmEx(
-            st->cublas.handle, opB, opA, m, n, k,
-            &alpha,
-            (const void *)(uintptr_t)B->dev_ptr, dt_cu, ldb,
-            (const void *)(uintptr_t)A->dev_ptr, dt_cu, lda,
-            &beta,
-            (void *)(uintptr_t)C->dev_ptr, dt_cu, ldc,
-            CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (A->dtype != DT_F64) {
+        int lt = rt_cublaslt_gemm(st, A, B, C, (int)M, (int)N, (int)K,
+                                 ta, tb, lda, ldb, ldc, errbuf, errsz);
+        if (lt != 0) return lt > 0;
     }
-
+    if ((A->dtype == DT_F16 || A->dtype == DT_BF16) && !st->cublas.cublasGemmEx) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cublasGemmEx not available for f16/bf16 GEMM");
+        return false;
+    }
+    /* A captured classic GEMM may use split-K, even on a cold shape. Never
+     * record it against the eager pool; replay may overlap that stream. */
+    CUdeviceptr original = 0, graph_ws = 0;
+    CublasApi *cb = &st->cublas;
+    if (st->cu.is_capturing && !st->cu.is_mock) {
+        graph_ws = rt_cublaslt_classic_graph_workspace(st);
+        if (!graph_ws) {
+            rt_cgraph_mark_failed(st);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM capture needs a private workspace; warm it first");
+            return false;
+        }
+        original = rt_cublas_stream_workspace(cb, st->cu.stream);
+    } else if (!st->cu.is_mock) {
+        rt_lt_warm_graph_workspace(st);
+    }
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    if (graph_ws)
+        status = cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)graph_ws, RT_CUBLAS_WORKSPACE_BYTES);
+    if (status == CUBLAS_STATUS_SUCCESS)
+        status = rt_cublas_classic_gemm(st, A, B, C, (int)M, (int)N, (int)K, ta, tb, lda, ldb, ldc);
+    if (graph_ws && cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)original,
+                                              RT_CUBLAS_WORKSPACE_BYTES) != CUBLAS_STATUS_SUCCESS) {
+        st->poisoned = true;
+        rt_cgraph_mark_failed(st);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM could not restore stream workspace");
+        return false;
+    }
     if (status != CUBLAS_STATUS_SUCCESS) {
+        rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM failed: status=%d", status);
         return false;
     }
