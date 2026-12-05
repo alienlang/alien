@@ -9,6 +9,9 @@
 ;;; and verify_gpu/bank-hist-degree), while also checking cp.async and barrier uniformity invariants.
 ;;; Interval and lane arithmetic is exact (BigInt-safe, never 61-bit fx ops): any value that could
 ;;; leave its IR type's range (i32/u32/i64/u64 wraparound) or pass through a float cast is unknown.
+;;; Conflict degrees are upper bounds, never optimistic: block ids and grid dims are unknown lane
+;;; values, loop induction variables and short-interval locals are enumerated, and any index whose
+;;; lanes stay unknown gets the interval bound ceil(span_words / 32), or the full warp width.
 
 (module exp.ml.gpu_bank_check
   (import exp.ml.gpu_ir :as ir)
@@ -51,7 +54,9 @@
     (accesses (list SmemAccessReport))
     (oob-count i64)
     (max-conflict i64)
-    (div-returned bool))
+    (div-returned bool)
+    (uvals any)
+    (uvar-next i64))
 
   ;; ---------------------------------------------------------------------------
   ;; Arithmetic and interval helpers
@@ -259,7 +264,8 @@
         ((eq tag 'e-lit) (lit-to-int (ir/expr-ty e) (nth 2 e)))
         ((eq tag 'e-var)
          (let ((lv (map-get-or (bankstate-lanes st) (nth 2 e) nil)))
-           (if (null lv) nil (i64-vec-ref lv l))))
+           ;; A uniform-loop marker (a list) has no single value until materialize-lanes resolves it.
+           (if (or (null lv) (pairp lv)) nil (i64-vec-ref lv l))))
         ((eq tag 'e-coord)
          (let ((w (nth 2 e))
                (bx (bankstate-bx st))
@@ -274,8 +280,8 @@
              ((eq w 'bdim-z) bz)
              ((eq w 'lane-id) (fxand l 31))
              ((eq w 'warp-id) (fx/ l 32))
-             ((or (eq w 'bid-x) (eq w 'bid-y) (eq w 'bid-z)) 0)
-             ((or (eq w 'gdim-x) (eq w 'gdim-y) (eq w 'gdim-z)) 1)
+             ;; Block ids and grid dims are unknown here: fixing them to 0 and 1 hid conflicts such as
+             ;; (* (tid-x) (bid-x)) being a 32-way stride in block 32.
              (t nil))))
         ((eq tag 'e-cast)
          (let ((src-ty (nth 2 e))
@@ -346,6 +352,162 @@
       (eval-all-lanes-loop st e 0 n v)))
 
   ;; ---------------------------------------------------------------------------
+  ;; Loop induction variables: a variable entering with known lanes and stepping by one constant is kept as a
+  ;; marker (uvar id base) whose lanes are base plus a uniform offset from a short exact list, instead of being
+  ;; forgotten, and locals computed from it as (utable ids table) of per-assignment lane vectors, so accesses
+  ;; in loop bodies get the maximum degree over every trip. Ids >= 0 are such uniform offsets. A variable with
+  ;; unknown lanes but a short known interval becomes a free marker (id < 0, zero base): each lane may hold any
+  ;; value of the interval, so an access takes the union of its words over every free value.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most values one uniform induction variable may enumerate.
+  (def- uvar-max-values () -> i64 64)
+
+  ;; Most joint assignments enumerated for one access or local.
+  (def- uvar-max-combos () -> i64 4096)
+
+  ;; Most lane evaluations (assignments times active lanes) spent on one access or local.
+  (def- uvar-max-work () -> i64 262144)
+
+  ;; Union of uniform-marker ids that e's lane value depends on, or the symbol unknown when some operand
+  ;; has no lane facts at all (then enumeration cannot help).
+  (def- uvar-deps ((st BankState) (e any) (acc any)) -> any
+    (if (eq acc 'unknown)
+      acc
+      (let ((tag (ir/expr-tag e)))
+        (cond
+          ((or (eq tag 'e-lit) (eq tag 'e-coord)) acc)
+          ((eq tag 'e-var)
+           (let ((lv (map-get-or (bankstate-lanes st) (nth 2 e) nil)))
+             (cond
+               ((null lv) 'unknown)
+               ((not (pairp lv)) acc)
+               ((eq (car lv) 'uvar) (put acc (nth 1 lv) t))
+               (t (uvar-add-ids (nth 1 lv) acc)))))
+          ((or (eq tag 'e-cast) (eq tag 'e-unop)) (uvar-deps st (nth 3 e) acc))
+          ((eq tag 'e-binop) (uvar-deps st (nth 4 e) (uvar-deps st (nth 3 e) acc)))
+          ((eq tag 'e-select) (uvar-deps st (nth 4 e) (uvar-deps st (nth 3 e) (uvar-deps st (nth 2 e) acc))))
+          (t 'unknown)))))
+
+  ;; Adds every id of ids to the id set acc.
+  (def- uvar-add-ids ((ids (list any)) (acc any)) -> any
+    (if (null ids) acc (uvar-add-ids (cdr ids) (put acc (car ids) t))))
+
+  ;; Number of joint assignments of ids, saturated just above the combo cap.
+  (def- uvar-combos ((st BankState) (ids (list any)) (acc i64)) -> i64
+    (cond
+      ((null ids) acc)
+      ((fx> acc (uvar-max-combos)) acc)
+      (t (uvar-combos st (cdr ids) (fx* acc (length (get (bankstate-uvals st) (car ids))))))))
+
+  ;; Every joint assignment of ids as a list of id-to-value maps, starting from the partial assignment env.
+  (def- uvar-assignments ((st BankState) (ids (list any)) (env any)) -> (list any)
+    (if (null ids)
+      (list env)
+      (uvar-assign-vals st (cdr ids) env (car ids) (get (bankstate-uvals st) (car ids)) nil)))
+
+  ;; Extends env with id bound to each of vals in turn, appending the completed assignments to acc.
+  (def- uvar-assign-vals ((st BankState) (ids (list any)) (env any) (id any) (vals (list any))
+                          (acc (list any))) -> (list any)
+    (if (null vals)
+      acc
+      (uvar-assign-vals st ids env id (cdr vals)
+                        (append (uvar-assignments st ids (put env id (car vals))) acc))))
+
+  ;; Canonical table key of the values that env gives to ids.
+  (def- uvar-key ((ids (list any)) (env any)) -> str
+    (if (null ids) "" (cat (str (get-or env (car ids) 0)) "," (uvar-key (cdr ids) env))))
+
+  ;; Lanes map with every uniform marker replaced by its concrete vector under assignment env (markers whose
+  ;; table lacks this assignment are dropped, so they read as unknown).
+  (def- materialize-lanes ((lanes any) (ks (list any)) (env any) (n i64)) -> any
+    (if (null ks)
+      lanes
+      (let* ((k (car ks))
+             (lv (get lanes k)))
+        (cond
+          ((not (pairp lv)) (materialize-lanes lanes (cdr ks) env n))
+          ((eq (car lv) 'uvar)
+           (let* ((id (nth 1 lv)))
+             (if (has env id)
+               (let (((cv !i64-vec) (i64-vec-make n 0)))
+                 (materialize-lanes (put lanes k (offset-lanes (nth 2 lv) (get env id) 0 n cv)) (cdr ks) env n))
+               (materialize-lanes (map-del lanes k) (cdr ks) env n))))
+          (t
+           (let* ((ids (nth 1 lv))
+                  (tv (if (env-has-all-p env ids) (map-get-or (nth 2 lv) (uvar-key ids env) nil) nil)))
+             (materialize-lanes (if (null tv) (map-del lanes k) (put lanes k tv)) (cdr ks) env n)))))))
+
+  ;; True when assignment env binds every id of ids.
+  (def- env-has-all-p ((env any) (ids (list any))) -> bool
+    (or (null ids) (and (has env (car ids)) (env-has-all-p env (cdr ids)))))
+
+  ;; Fills out[l] = base[l] + off for lanes l..n-1.
+  (def- offset-lanes ((base i64-vec) (off i64) (l i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= l n)
+      out
+      (offset-lanes base off (fx+ l 1) n (put out l (fx+ (i64-vec-ref base l) off)))))
+
+  ;; Free-marker conversion: every variable of e with unknown lanes, an integer interval of at most
+  ;; uvar-max-values values and no marker yet gets a fresh free marker (persisted until it is reassigned).
+  (def- resolve-free ((st BankState) (e any)) -> BankState
+    (let ((tag (ir/expr-tag e)))
+      (cond
+        ((eq tag 'e-var)
+         (let* ((name (nth 2 e))
+                (iv (map-get-or (bankstate-intervals st) name nil))
+                (n (bankstate-active-lanes st)))
+           (if (or (has (bankstate-lanes st) name) (null iv) (fx<= n 0)
+                   (> (- (cdr iv) (car iv)) (- (uvar-max-values) 1))
+                   (< (car iv) -1152921504606846976) (> (cdr iv) 1152921504606846975))
+             st
+             (let* ((id (- -1 (bankstate-uvar-next st)))
+                    ((z !i64-vec) (i64-vec-make n 0)))
+               (bankstate-with-uvar-next
+                 (bankstate-with-uvals
+                   (bankstate-with-lanes st (put (bankstate-lanes st) name (list 'uvar id z)))
+                   (put (bankstate-uvals st) id (step-values (car iv) 1 (+ 1 (- (cdr iv) (car iv))) nil)))
+                 (fx+ (bankstate-uvar-next st) 1))))))
+        ((or (eq tag 'e-cast) (eq tag 'e-unop)) (resolve-free st (nth 3 e)))
+        ((eq tag 'e-binop) (resolve-free (resolve-free st (nth 3 e)) (nth 4 e)))
+        ((eq tag 'e-select) (resolve-free (resolve-free (resolve-free st (nth 2 e)) (nth 3 e)) (nth 4 e)))
+        (t st))))
+
+  ;; State whose lanes are materialized for assignment env.
+  (def- with-assignment ((st BankState) (env any)) -> BankState
+    (let ((lanes (bankstate-lanes st)))
+      (bankstate-with-lanes st (materialize-lanes lanes (map-keys lanes) env (bankstate-active-lanes st)))))
+
+  ;; Marker ids e depends on when enumerating them fits the caps, else nil.
+  (def- uvar-enum-ids ((st BankState) (e any)) -> any
+    (let ((deps (uvar-deps st e (map))))
+      (if (or (eq deps 'unknown) (fx= (length (map-keys deps)) 0))
+        nil
+        (let* ((ids (map-keys deps))
+               (c (uvar-combos st ids 1)))
+          (if (or (fx> c (uvar-max-combos)) (fx> (fx* c (max2 1 (bankstate-active-lanes st))) (uvar-max-work)))
+            nil
+            ids)))))
+
+  ;; Table entries (key . lane vector) of e for each assignment where every lane is known.
+  (def- utable-loop ((st BankState) (e any) (ids (list any)) (envs (list any)) (tbl any)) -> any
+    (if (null envs)
+      tbl
+      (let ((lv (eval-all-lanes (with-assignment st (car envs)) e)))
+        (utable-loop st e ids (cdr envs)
+                     (if (null lv) tbl (put tbl (uvar-key ids (car envs)) lv))))))
+
+  ;; Lane facts for a local bound to e: a concrete vector, a (utable ids table) over uniform markers, or nil.
+  (def- eval-lanes-or-table ((st BankState) (e any)) -> any
+    (let ((lv (eval-all-lanes st e)))
+      (if (not (null lv))
+        lv
+        (let ((ids (if (null (int-ty-range (ir/expr-ty e))) nil (uvar-enum-ids st e))))
+          (if (null ids)
+            nil
+            (list 'utable ids (utable-loop st e ids (uvar-assignments st ids (map)) (map))))))))
+
+  ;; ---------------------------------------------------------------------------
   ;; 32-bank conflict histogram computation using verify_gpu verified contracts
   ;; ---------------------------------------------------------------------------
 
@@ -405,6 +567,100 @@
           (warp-bank-loop lane-idxs (fx+ w 1) n elem-bytes
                           (max2 deg wdeg) (and bcast wsame) (max2 rmax wraw))))))
 
+  ;; Sound (max-degree all-broadcast max-raw-hits) bound for an access with unknown per-lane indices, such as
+  ;; a loop-mutated or data-dependent index: a warp of up to 32 lanes whose words span W words puts at most
+  ;; ceil(W / 32) distinct words in one bank, and an unknown index interval gives the full warp width.
+  (def- unknown-lanes-bank-bound ((iv any) (elem-bytes i64) (n i64)) -> (list any)
+    (let ((wl (min2 32 n)))
+      (if (null iv)
+        (list wl nil wl)
+        (let* ((lo-w (/ (* (car iv) elem-bytes) 4))
+               (hi-w (/ (+ (* (cdr iv) elem-bytes) (- elem-bytes 1)) 4))
+               (per-bank (/ (+ (- hi-w lo-w) 32) 32)))
+          (list (max2 1 (min2 wl per-bank)) nil wl)))))
+
+  ;; Folds the warp analysis over each uniform-marker assignment env: (max-degree all-broadcast max-raw), or nil
+  ;; as soon as one assignment leaves some lane unknown.
+  (def- enum-bank-loop ((st BankState) (idx-e any) (envs (list any)) (eb i64) (n i64) (acc any)) -> any
+    (if (or (null envs) (null acc))
+      acc
+      (let ((lv (eval-all-lanes (with-assignment st (car envs)) idx-e)))
+        (if (null lv)
+          nil
+          (let ((r (warp-bank-loop lv 0 n eb 1 t 1)))
+            (enum-bank-loop st idx-e (cdr envs) eb n
+                            (list (max2 (nth 0 acc) (nth 0 r)) (and (nth 1 acc) (nth 1 r))
+                                  (max2 (nth 2 acc) (nth 2 r)))))))))
+
+  ;; Lane vectors of e under each assignment env, or nil when one leaves some lane unknown.
+  (def- lanes-per-env ((st BankState) (e any) (envs (list any)) (acc (list any))) -> any
+    (if (null envs)
+      acc
+      (let ((lv (eval-all-lanes (with-assignment st (car envs)) e)))
+        (if (null lv) nil (lanes-per-env st e (cdr envs) (cons lv acc))))))
+
+  ;; Adds the words of lanes l..l1-1 of every vector in lvs to the per-bank distinct-word histogram.
+  (def- union-words-loop ((lvs (list any)) (rest (list any)) (l i64) (l0 i64) (l1 i64) (eb i64)
+                          (seen any) (hist (!i64-vec 32))) -> (list any)
+    (cond
+      ((null rest) (list seen hist))
+      ((fx>= l l1) (union-words-loop lvs (cdr rest) l0 l0 l1 eb seen hist))
+      (t
+       (let* ((byte-addr (fx* (i64-vec-ref (car rest) l) eb))
+              (wkey (str (signed-word-addr byte-addr)))
+              (bank (byte-addr-bank byte-addr)))
+         (if (has seen wkey)
+           (union-words-loop lvs rest (fx+ l 1) l0 l1 eb seen hist)
+           (union-words-loop lvs rest (fx+ l 1) l0 l1 eb (put seen wkey t)
+                             (put hist bank (fx+ (i64-vec-ref hist bank) 1))))))))
+
+  ;; Folds every warp of the union of the word sets of lvs: (max-degree all-broadcast); a warp's degree is
+  ;; its largest per-bank count of possible words, at most its lane count.
+  (def- union-warp-loop ((lvs (list any)) (w i64) (n i64) (eb i64) (deg i64) (bcast bool)) -> (list any)
+    (let ((l0 (fx* w 32)))
+      (if (fx>= l0 n)
+        (list deg bcast)
+        (let* ((l1 (min2 n (fx+ l0 32)))
+               ((h0 (!i64-vec 32)) (i64-vec-make 32 0))
+               (r (union-words-loop lvs lvs l0 l0 l1 eb (map) h0))
+               (wdeg (min2 (fx- l1 l0) (vgpu/bank-hist-degree (nth 1 r))))
+               (wsame (and (fx= (length (map-keys (nth 0 r))) 1) (fx> (fx- l1 l0) 1))))
+          (union-warp-loop lvs (fx+ w 1) n eb (max2 deg wdeg) (and bcast wsame))))))
+
+  ;; Folds the bank analysis over each uniform assignment env, taking for each the union over the free ids
+  ;; fids: (max-degree all-broadcast max-raw), or nil when some lane stays unknown.
+  (def- enum-union-loop ((st BankState) (idx-e any) (envs (list any)) (fids (list any)) (eb i64) (n i64)
+                         (acc any)) -> any
+    (if (or (null envs) (null acc))
+      acc
+      (let ((lvs (lanes-per-env st idx-e (uvar-assignments st fids (car envs)) nil)))
+        (if (null lvs)
+          nil
+          (let ((r (union-warp-loop lvs 0 n eb 1 t)))
+            (enum-union-loop st idx-e (cdr envs) fids eb n
+                             (list (max2 (nth 0 acc) (nth 0 r)) (and (nth 1 acc) (nth 1 r)) (nth 2 acc))))))))
+
+  ;; Splits marker ids into (uniform-ids . free-ids).
+  (def- split-ids ((ids (list any)) (us (list any)) (fs (list any))) -> (pair (list any) (list any))
+    (cond
+      ((null ids) (cons us fs))
+      ((< (car ids) 0) (split-ids (cdr ids) us (cons (car ids) fs)))
+      (t (split-ids (cdr ids) (cons (car ids) us) fs))))
+
+  ;; Bank analysis of an access whose index depends on markers: exact (the maximum over every uniform
+  ;; assignment) without free ids, else the union bound per uniform assignment, falling back to
+  ;; unknown-lanes-bank-bound.
+  (def- enum-bank-bound ((st BankState) (idx-e any) (iv any) (eb i64) (n i64)) -> (list any)
+    (let ((ids (uvar-enum-ids st idx-e)))
+      (if (null ids)
+        (unknown-lanes-bank-bound iv eb n)
+        (let* ((sp (split-ids ids nil nil))
+               (uenvs (uvar-assignments st (car sp) (map)))
+               (r (if (null (cdr sp))
+                    (enum-bank-loop st idx-e uenvs eb n (list 1 t 1))
+                    (enum-union-loop st idx-e uenvs (cdr sp) eb n (list 1 t (min2 32 n))))))
+          (if (null r) (unknown-lanes-bank-bound iv eb n) r)))))
+
   ;; Clamp an exact integer into the signed 61-bit fixnum range so i64 report fields never receive a BigInt.
   (def- fixnum-clamp ((v any)) -> any
     (cond
@@ -413,13 +669,15 @@
       (t v)))
 
   ;; Record one shared-memory access (bounds via verify_gpu/smem-addr-in-bounds-p, conflicts via verify_gpu/bank-hist-degree).
-  (def- record-smem-access ((st BankState) (aname str) (op sym) (idx-e any)) -> BankState
-    (let* ((sm (map-get-or (bankstate-smem-map st) aname nil))
+  (def- record-smem-access ((st0 BankState) (aname str) (op sym) (idx-e any)) -> BankState
+    (let* ((lvec0 (if (eq (ir/expr-ty idx-e) 'i32) (eval-all-lanes st0 idx-e) nil))
+           (st (if (and (null lvec0) (eq (ir/expr-ty idx-e) 'i32)) (resolve-free st0 idx-e) st0))
+           (sm (map-get-or (bankstate-smem-map st) aname nil))
            (raw-eb (if (null sm) 4 (ir/ty-bytes (ir/girsmem-elem-ty sm))))
            (eb (if (fx<= raw-eb 0) 4 raw-eb))
            (cnt (if (null sm) 0 (ir/girsmem-count sm)))
            (iv (eval-interval st idx-e))
-           (lvec (if (eq (ir/expr-ty idx-e) 'i32) (eval-all-lanes st idx-e) nil))
+           (lvec lvec0)
            (n (bankstate-active-lanes st))
            (lmm (if (or (null lvec) (fx<= n 0))
                   nil
@@ -443,9 +701,11 @@
                            lanes-ok
                            (fx= (vgpu/smem-addr-in-bounds-p min-i cnt) 1)
                            (fx= (vgpu/smem-addr-in-bounds-p max-i cnt) 1)))
-           (bank-res (if (or (null lvec) (fx<= n 0))
-                       (list 1 nil 1)
-                       (warp-bank-loop lvec 0 n eb 1 t 1)))
+           (bank-res (cond
+                       ((fx<= n 0) (list 1 nil 1))
+                       ((not (null lvec)) (warp-bank-loop lvec 0 n eb 1 t 1))
+                       ((eq (ir/expr-ty idx-e) 'i32) (enum-bank-bound st idx-e iv eb n))
+                       (t (unknown-lanes-bank-bound iv eb n))))
            (deg (nth 0 bank-res))
            (bcast (nth 1 bank-res))
            (rmax (nth 2 bank-res))
@@ -489,9 +749,12 @@
       (scan-exprs (scan-expr st (car es)) (cdr es))))
 
   ;; Bind local variable name with interval and lane vector computed from init-e.
-  (def- bind-var ((st BankState) (name str) (init-e any)) -> BankState
-    (let* ((iv (eval-interval st init-e))
-           (lv (eval-all-lanes st init-e))
+  (def- bind-var ((st0 BankState) (name str) (init-e any)) -> BankState
+    (let* ((iv (eval-interval st0 init-e))
+           (st (if (or (null (int-ty-range (ir/expr-ty init-e))) (not (null (eval-all-lanes st0 init-e))))
+                 st0
+                 (resolve-free st0 init-e)))
+           (lv (eval-lanes-or-table st init-e))
            (ivs (bankstate-intervals st))
            (lns (bankstate-lanes st))
            (ivs1 (if (null iv) (map-del ivs name) (put ivs name iv)))
@@ -605,6 +868,62 @@
                st)))
           (t st)))
       st))
+
+  ;; Minimum and maximum (lo . hi) of the concrete lane vector lv over lanes l..n-1.
+  (def- lanes-range ((lv any) (l i64) (n i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx>= l n)
+      (cons lo hi)
+      (let ((x (i64-vec-ref lv l)))
+        (lanes-range lv (fx+ l 1) n (min2 lo x) (max2 hi x)))))
+
+  ;; Ascending arithmetic sequence v, v + step, ... of cnt values.
+  (def- step-values ((v i64) (step i64) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (fx<= cnt 0)
+      (reverse acc)
+      (step-values (fx+ v step) step (fx- cnt 1) (cons v acc))))
+
+  ;; (base . offsets) for a (< var end) loop whose only write is a final nonwrapping (set! var (+ var step))
+  ;; with constant step > 0, entered with known lanes base: on trip k every running lane holds base + k * step,
+  ;; and offsets lists k * step for every trip on which some lane can still pass the guard. Lanes that already
+  ;; left still count, which can only add bank hits. Nil when not that shape or longer than uvar-max-values.
+  (def- loop-uniform-values ((st BankState) (entry BankState) (cond-e any) (body (list any)) (muts any)) -> any
+    (if (not (lt-guard-p cond-e))
+      nil
+      (let* ((v (nth 3 cond-e))
+             (name (nth 2 v))
+             (n (bankstate-active-lanes entry))
+             (lv (map-get-or (bankstate-lanes entry) name nil))
+             (end (eval-interval st (nth 4 cond-e)))
+             (last-s (car (reverse body)))
+             (ty-range (int-ty-range (ir/expr-ty v))))
+        (if (and (fx= (get-or muts name 0) 1) (fx> n 0) (not (null lv)) (not (pairp lv))
+                 (not (null end)) (not (null ty-range))
+                 (eq (ir/stmt-tag last-s) 's-set) (equal (nth 1 last-s) name))
+          (let ((e (nth 3 last-s))
+                (br (lanes-range lv 1 n (i64-vec-ref lv 0) (i64-vec-ref lv 0))))
+            (if (and (eq (ir/expr-tag e) 'e-binop) (eq (nth 2 e) 'add)
+                     (eq (ir/expr-ty e) (ir/expr-ty v)) (equal (nth 3 e) v))
+              (let* ((step (eval-interval st (nth 4 e)))
+                     (hi (- (cdr end) 1)))
+                (if (and (not (null step)) (= (car step) (cdr step)) (> (car step) 0) (<= (car br) hi)
+                         (<= (+ (- hi (car br)) (cdr br) (car step)) (min2 (cdr ty-range) 1152921504606846975)))
+                  (let ((cnt (+ 1 (/ (- hi (car br)) (car step)))))
+                    (if (<= cnt (uvar-max-values)) (cons lv (step-values 0 (car step) cnt nil)) nil))
+                  nil))
+              nil))
+          nil))))
+
+  ;; Binds the induction variable of an enumerable loop to a fresh marker for its body analysis.
+  (def- bind-loop-uvar ((st BankState) (entry BankState) (cond-e any) (body (list any)) (muts any)) -> BankState
+    (let ((bv (loop-uniform-values st entry cond-e body muts)))
+      (if (null bv)
+        st
+        (let ((id (bankstate-uvar-next st)))
+          (bankstate-with-uvar-next
+            (bankstate-with-uvals
+              (bankstate-with-lanes st (put (bankstate-lanes st) (nth 2 (nth 3 cond-e)) (list 'uvar id (car bv))))
+              (put (bankstate-uvals st) id (cdr bv)))
+            (fx+ id 1))))))
 
   ;; Saturate a cp.async count to 0 or 1: issue, commit, wait, and the drain check depend only on whether a count is zero.
   (def- cp-sat ((n i64)) -> i64
@@ -879,7 +1198,8 @@
                 (widened-lns (forget-locals (bankstate-lanes st) mut-ks))
                 (st-w (bankstate-with-lanes (bankstate-with-intervals st widened-ivs) widened-lns))
                 (st0 (scan-expr st-w cond-e))
-                (st-b0 (refine-loop-body (bankstate-with-div-depth st0 div-in) st cond-e b-ss muts))
+                (st-b0 (bind-loop-uvar (refine-loop-body (bankstate-with-div-depth st0 div-in) st cond-e b-ss muts)
+                                       st cond-e b-ss muts))
                 (st-b1 (analyze-stmts st-b0 b-ss))
                 (fix (loop-sync-code (sync-encode st-b0) (sync-encode st-b1) nil b-ss div-in))
                 (div-out (if unif-p div0 (vgpu/bar-exit-div div-in))))
@@ -918,7 +1238,7 @@
            (bsize (ir/gir-block-size k))
            (al (max2 1 bsize))
            (smap (build-smem-map (ir/girkernel-smem k) (map)))
-           (st0 (make-bankstate bx by bz al smap (map) (map) 0 0 0 t t nil 0 1 nil))
+           (st0 (make-bankstate bx by bz al smap (map) (map) 0 0 0 t t nil 0 1 nil (map) 0))
            (st1 (analyze-stmts st0 (ir/girkernel-body k)))
            (exit-cp-ok (and (bankstate-cp-async-ok st1)
                             (fx= (vgpu/cp-async-outstanding-safe
