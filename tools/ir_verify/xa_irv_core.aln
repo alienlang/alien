@@ -1,0 +1,1132 @@
+;;; alien-ir-verify (tools/ir_verify/ shards + tools/xa_ir_verify.aln) -- Pure Native Alien Live AIR/MIR CFG Verifier
+;;;                      + Exhaustive 0..179 (177-Opcode) x86-64 Encoder Cross-Checker
+;;;
+;;; Strictly pure-by-default: ZERO defvar, ZERO setq, ZERO while, ZERO Python.
+;;; Disjoint xav-* namespace + exported (xa-cli-main) returning 0 on pass / 1 on fail.
+;;; IR_VERIFY_MODULES concatenates the shards in order (this one first) and then the CLI driver.
+
+;;; ============================================================================
+;;; Section 1: Type Aliases, Pure Macros, I/O, String, List, Map & Process Utils
+;;; ============================================================================
+
+;; Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
+(type xai-str-list (list str))
+(type xai-int-list (list i64))
+(type xai-str-set (map str bool))
+(type xai-int-set (map i64 bool))
+(type xai-str-int-map (map str i64))
+(type xai-blk-meta-map (map str (pair bool bool)))
+(type xai-int-int-map (map i64 i64))
+(type xai-int-list-map (map i64 xai-int-list))
+(type xai-jtbl-map (map str xai-int-list))
+(type xai-fp-map (map i64 any))
+(type xai-dom-map (map i64 xai-int-set))
+(type xai-str-str-map (map str str))
+(type xai-str-pair (pair str str))
+(type xai-str-pair-list (list xai-str-pair))
+(type xai-int-pair (pair i64 i64))
+(type xai-int-pair-list (list xai-int-pair))
+(type xai-rslots-map (map i64 any))
+(type xai-inst-map (map i64 list))
+(type xai-inst-vec (vec any))
+(type xai-state-map (map i64 list))
+(type xai-cfg-map (map str any))
+(type xai-sym-cache (map slice sym))
+(type xai-p1-state (list xai-str-set))
+(type xai-p1-state-map (map i64 xai-p1-state))
+(type xai-rpo-frame (pair i64 xai-int-list))
+(type xai-edge (pair i64 list))
+(type xai-edge-list (list xai-edge))
+(type (xai-pred a) (fn (a) bool))
+(type xai-neg-checker (fn (any) (pair bool str)))
+(type xai-neg-case-list (list (pair str any)))
+
+;; Hygienic multi-value error-chain binder.
+;; Each step is:
+;;   ((ok-var ... err-var) expr [custom-err-expr])
+;;   (let ((var expr) ...))
+;;   (guard pred-expr err-expr)
+(defmacro xav-bind-ok (fail-fn steps &rest body)
+  (if (null steps)
+    (if (null body) nil (if (null (cdr body)) (car body) `(progn ,@body)))
+    (let ((st (car steps)))
+      (if (eq (car st) 'let)
+        `(let* ,(cadr st)
+           (xav-bind-ok ,fail-fn ,(cdr steps) ,@body))
+        (if (eq (car st) 'guard)
+          `(if (not ,(cadr st))
+             (,fail-fn ,(nth 2 st))
+             (xav-bind-ok ,fail-fn ,(cdr steps) ,@body))
+          (let* ((vars (car st))
+                 (expr (cadr st))
+                 (okv (car vars))
+                 (err-expr (if (pairp (cddr st)) (nth 2 st) (car (reverse vars)))))
+            `(bind ,vars ,expr
+               (if (null ,okv)
+                 (,fail-fn ,err-expr)
+                 (xav-bind-ok ,fail-fn ,(cdr steps) ,@body)))))))))
+
+;; Prepend multiple (list ...) instruction specs onto acc in order.
+(defmacro xav-push-insts (acc &rest specs)
+  (if (null specs)
+    acc
+    `(cons (list ,@(car specs)) (xav-push-insts ,acc ,@(cdr specs)))))
+
+;; Negative fault-injection test builders (unframed / framed with canonical prologue & epilogue).
+(defmacro xav-neg-case (name noalloc &rest insts)
+  `(cons ,name (list (list 'xa-ir-dump ,noalloc nil (list ,@insts)))))
+
+;; Build a negative IR fault-injection test wrapped in canonical framed prologue/epilogue.
+(defmacro xav-neg-framed (name noalloc fn-name nslots &rest body)
+  `(xav-neg-case ,name ,noalloc
+     (list 0 ,fn-name)
+     (list 18 5) (list 1 5 4) (list 20 ,nslots) (list 18 3) (list 18 14) (list 18 15)
+     ,@body
+     (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16)
+     (list 1 4 5) (list 19 5) (list 21)))
+
+;; Return a 3-value failure tuple for xav-bind-ok error-chaining.
+(def xav-fail3 ((msg str)) -> (values bool any str) (values nil nil msg))
+
+;; Write text to stdout without duplicating a trailing newline.
+(def xav-write-stdout ((s str)) !io
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) nil)
+      ((fx= (at s (fx- n 1)) 10) (print (sub s 0 (fx- n 1))))
+      (t (print s)))))
+
+;; Write text to stderr (falling back to stdout when /dev/stderr is absent).
+(def xav-write-stderr ((s str)) (!io !fs-ro)
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) nil)
+      ((not (null (sys-stat "/dev/stderr")))
+       (if (fx= (at s -1) 10)
+         (print-err (sub s 0 (fx- n 1)))
+         (print-err s)))
+      (t (xav-write-stdout s)))))
+
+;; Print a formatted CLI error to stderr and return failure exit code 1.
+(def xav-err ((msg str)) -> i64 (!io !fs-ro)
+  (progn
+    (xav-write-stderr (cat "alien-ir-verify: error: " msg "\n"))
+    1))
+
+;; Tail-recursively prepend reversed list elements onto a tail without stack growth.
+(def (xav-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
+  (if (null rxs)
+    tail
+    (xav-rev-append (cdr rxs) (cons (car rxs) tail))))
+
+;; Concatenate two lists in O(n) via tail-recursive reverse-append for large IR streams.
+(def (xav-append-fast a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xav-rev-append (reverse xs) ys))
+
+;; Return true if every element of a list satisfies an effect-polymorphic predicate.
+(def (xav-list-all-p a !e) ((pred (fn (a) bool !e)) (xs (list a))) -> bool !e
+  (cond
+    ((null xs) t)
+    ((pred (car xs)) (xav-list-all-p pred (cdr xs)))
+    (t nil)))
+
+;; Return true if any element of a list satisfies an effect-polymorphic predicate.
+(def (xav-list-any-p a !e) ((pred (fn (a) bool !e)) (xs (list a))) -> bool !e
+  (cond
+    ((null xs) nil)
+    ((pred (car xs)) t)
+    (t (xav-list-any-p pred (cdr xs)))))
+
+;; Left-fold a list using an effect-polymorphic accumulator step function.
+(def (xav-list-fold a b !e) ((f (fn (b a) b !e)) (acc b) (xs (list a))) -> b !e
+  (if (null xs)
+    acc
+    (xav-list-fold f (f acc (car xs)) (cdr xs))))
+
+;; Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+(def xav-list-len-loop (xs (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((pairp xs) (xav-list-len-loop (cdr xs) (fx+ acc 1)))
+    (t -1)))
+
+;; Return proper list length or -1 for dotted lists during strict instruction arity checks.
+(def xav-list-len (xs) -> i64
+  (xav-list-len-loop xs 0))
+
+;; Compute clamped non-negative elapsed milliseconds since a sys-time-ns timestamp.
+(def xav-ms-since (t0) -> i64 !io
+  (let ((dt (- (sys-time-ns) t0)))
+    (if (< dt 0) 0 (/ dt 1000000))))
+
+;; Return true if a byte is ASCII space, tab, LF, or CR.
+(def xav-is-ws ((cc i64)) -> bool
+  (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
+
+;; Scan forward past leading ASCII whitespace and return the first non-whitespace index.
+(def xav-trim-left ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((xav-is-ws (at s i)) (xav-trim-left s (fx+ i 1) n))
+    (t i)))
+
+;; Scan backward past trailing ASCII whitespace and return the trimmed end index.
+(def xav-trim-right ((s str) (end i64) (lo i64)) -> i64
+  (cond
+    ((fx<= end lo) lo)
+    ((xav-is-ws (at s (fx- end 1))) (xav-trim-right s (fx- end 1) lo))
+    (t end)))
+
+;; Strip leading and trailing ASCII whitespace from a string.
+(def xav-trim ((s str)) -> str
+  (let* ((n (len s))
+         (lo (xav-trim-left s 0 n))
+         (hi (xav-trim-right s n lo)))
+    (if (fx>= lo hi) "" (sub s lo hi))))
+
+;; Tail-recursively trim trailing CR/LF bytes from command output.
+(def xav-rstrip-nl-loop ((s str) (end i64)) -> str
+  (if (fx<= end 0)
+    ""
+    (let ((cc (at s (fx- end 1))))
+      (if (or (fx= cc 10) (fx= cc 13))
+        (xav-rstrip-nl-loop s (fx- end 1))
+        (sub s 0 end)))))
+
+;; Strip trailing CR/LF characters from a string.
+(def xav-rstrip-nl ((s str)) -> str
+  (xav-rstrip-nl-loop s (len s)))
+
+;; Cap diagnostic stdout/stderr snippets to a maximum byte length.
+(def xav-trunc ((s str) (maxn i64)) -> str
+  (if (fx<= (len s) maxn) s (sub s 0 maxn)))
+
+;; Match a literal prefix without an interpreted per-byte loop.
+(def xav-str-starts-with-p ((s str) (pfx str)) -> bool
+  (string-eq-at s 0 pfx))
+
+;; Match a literal suffix, rejecting shorter strings before computing the offset.
+(def xav-str-ends-with-p ((s str) (sfx str)) -> bool
+  (let ((start (fx- (len s) (len sfx))))
+    (and (fx>= start 0) (string-eq-at s start sfx))))
+
+;; Return true if haystack contains the literal substring.
+(def xav-str-contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Verify that every byte in a string slice is an ASCII decimal digit (0-9).
+(def xav-all-digits-p ((s str) (i i64) (end i64)) -> bool
+  (if (fx>= i end)
+    t
+    (let ((cc (at s i)))
+      (if (and (fx>= cc 48) (fx<= cc 57))
+        (xav-all-digits-p s (fx+ i 1) end)
+        nil))))
+
+;; Return true if a byte is an ASCII hexadecimal digit.
+(def xav-is-hex-char-p ((cc i64)) -> bool
+  (or (and (fx>= cc 48) (fx<= cc 57))
+    (and (fx>= cc 97) (fx<= cc 102))
+    (and (fx>= cc 65) (fx<= cc 70))))
+
+;; Tail-recursive hex-character check over a string range.
+(def xav-all-hex-loop ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((xav-is-hex-char-p (at s i)) (xav-all-hex-loop s (fx+ i 1) end))
+    (t nil)))
+
+;; Return true if a non-empty string consists solely of hexadecimal digits.
+(def xav-all-hex-p ((s str)) -> bool
+  (let ((n (len s)))
+    (if (fx= n 0) nil (xav-all-hex-loop s 0 n))))
+
+;; Decode a single ASCII hex digit byte to 0..15, or -1 if invalid.
+(def xav-hex-val ((cc i64)) -> i64
+  (cond
+    ((and (fx>= cc 48) (fx<= cc 57)) (fx- cc 48))
+    ((and (fx>= cc 97) (fx<= cc 102)) (fx- cc 87))
+    ((and (fx>= cc 65) (fx<= cc 70)) (fx- cc 55))
+    (t -1)))
+
+;; Accumulate an unsigned hexadecimal integer from ASCII bytes, returning nil on invalid bytes.
+(def xav-parse-hex-loop ((s str) (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let ((d (xav-hex-val (at s i))))
+      (if (fx< d 0)
+        nil
+        (xav-parse-hex-loop s (fx+ i 1) n (+ (* acc 16) d))))))
+
+;; Parse an optional-0x hexadecimal string (used for objdump addresses and immediates).
+(def xav-parse-hex ((s str))
+  (let* ((s1 (if (xav-str-starts-with-p s "0x") (sub s 2 (len s)) s))
+         (n (len s1)))
+    (if (fx= n 0) nil (xav-parse-hex-loop s1 0 n 0))))
+
+;; Join a directory path and filename with a single slash separator.
+(def xav-path-join ((dir str) (name str)) -> str
+  (let ((n (len dir)))
+    (cond
+      ((fx= n 0) name)
+      ((fx= (at dir (fx- n 1)) 47) (cat dir name))
+      (t (cat dir "/" name)))))
+
+;; Return true if a filesystem path exists according to sys-stat.
+(def xav-file-exists-p ((path str)) -> bool !fs-ro
+  (not (null (sys-stat path))))
+
+;; Return true if path is an existing non-directory file with any execute bit set.
+(def xav-executable-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st))
+         (not (nth 3 st))
+         (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
+(def xav-resolve-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((xav-executable-p (cat "/usr/bin/" name)) (cat "/usr/bin/" name))
+    ((xav-executable-p (cat "/bin/" name)) (cat "/bin/" name))
+    ((xav-executable-p (cat "/usr/local/bin/" name)) (cat "/usr/local/bin/" name))
+    (t
+     (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac; p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) printf '%s' \"$p\" ;; esac")
+            (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) ""))
+            (found (if (fx= (nth 0 ex) 0) (xav-trim (nth 1 ex)) "")))
+       (if (and (fx> (len found) 0) (xav-executable-p found)) found nil)))))
+
+;; Create a umask-077 private scratch directory for temporary IR, ELF, and GAS artifacts.
+(def xav-mktemp-dir () -> (pair bool str) !exec
+  (let* ((ex (sys-exec
+               (list "/bin/sh" "-c"
+                     "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_irv.XXXXXXXX\"")
+               ""))
+         (rc (nth 0 ex))
+         (td (xav-rstrip-nl (nth 1 ex))))
+    (if (and (fx= rc 0) (fx> (len td) 0) (fx= (at td 0) 47))
+      (cons t td)
+      (cons nil "failed to create private temporary directory"))))
+
+;; Recursively delete an absolute scratch directory after verification completes.
+(def xav-rm-rf ((td (? str))) !exec
+  (if (and (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
+    (sys-exec (list "/bin/rm" "-rf" "--" td) "")
+    nil))
+
+;; Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
+(def xav-run-cmd ((argv xai-str-list) (label str)) -> (values bool str) !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (nth 0 res))
+         (out (nth 1 res))
+         (err (nth 2 res)))
+    (cond
+      ((or (fx< rc 0) (fx>= rc 128))
+       (values nil (cat label " SIGNAL CRASH rc=" (str rc)
+                              " out=" (xav-trunc out 180)
+                              " err=" (xav-trunc err 180))))
+      ((not (fx= rc 0))
+       (values nil (cat label " failed rc=" (str rc)
+                              " out=" (xav-trunc out 180)
+                              " err=" (xav-trunc err 180))))
+      (t (values t out)))))
+
+;; Tail-recursively split a buffer on LF bytes using bytes-find-byte.
+(def xav-split-lines-loop ((s str) (i i64) (n i64) (acc xai-str-list)) -> xai-str-list
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((nl (bytes-find-byte s i 10)))
+      (if (fx< nl 0)
+        (reverse (cons (sub s i n) acc))
+        (xav-split-lines-loop s (fx+ nl 1) n (cons (sub s i nl) acc))))))
+
+;; Split subprocess output into a list of newline-delimited lines.
+(def xav-split-lines ((s str)) -> xai-str-list
+  (xav-split-lines-loop s 0 (len s) nil))
+
+;; Insert keys from a source map into a destination map when not already present.
+(def (xav-map-union-keys k v) ((ks (list k)) (src (map k v)) (dst (map k v))) -> (map k v)
+  (if (null ks)
+    dst
+    (let ((key (car ks)))
+      (xav-map-union-keys (cdr ks) src
+        (if (has dst key) dst (put dst key (get src key)))))))
+
+;; Union the P1 sets, retaining either input unchanged when they already agree.
+(def xav-map-union ((a xai-str-set) (b xai-str-set)) -> xai-str-set
+  (cond
+    ((eq a b) a)
+    ((fx= (map-len a) 0) b)
+    ((fx= (map-len b) 0) a)
+    ((fx< (map-len a) (map-len b)) (xav-map-union-keys (map-keys a) a b))
+    (t (xav-map-union-keys (map-keys b) b a))))
+
+;; Compare boolean sets without materializing and sorting their keys.
+(def (xav-set-eq-p k) ((a (map k bool)) (b (map k bool))) -> bool
+  (equal a b))
+
+;; Join stack-slot taints. An allocation pointer survives only when both paths agree.
+(def xav-rslots-merge-val (va vb)
+  (cond
+    ((or (eq va t) (eq vb t)) t)
+    ((and (eq va 'alloc) (eq vb 'alloc)) 'alloc)
+    ((or (eq va 'alloc) (eq vb 'alloc)) t)
+    ((or (eq va 'uninit) (eq vb 'uninit)) 'uninit)
+    ((or (eq va 'nfx) (eq vb 'nfx)) 'nfx)
+    ((and (eq va 'fx) (eq vb 'fx)) 'fx)
+    (t nil)))
+
+;; Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
+;; reader treats a present key with an unknown tag as raw.
+(def xav-rslots-merge-left ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
+  (if (null ks)
+    a
+    (let* ((k (car ks))
+           (old (get a k))
+           (v (xav-rslots-merge-val old (get b k))))
+      (xav-rslots-merge-left (cdr ks) (cond ((eq v old) a) ((null v) (del a k)) (t (put a k v))) b))))
+
+;; Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
+(def xav-rslots-merge-right ((ks xai-int-list) (acc xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (v (if (has acc k) nil (xav-rslots-merge-val nil (get b k)))))
+      (xav-rslots-merge-right (cdr ks) (if (null v) acc (put acc k v)) b))))
+
+;; Reuse an equal slot map, or update a persistent input only at changed slots.
+(def xav-rslots-merge ((a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
+  (cond
+    ((equal a b) a)
+    ((fx< (map-len a) (map-len b)) (xav-rslots-merge b a))
+    (t (xav-rslots-merge-right (map-keys b) (xav-rslots-merge-left (map-keys a) a b) b))))
+
+;; Test whether GPR `r` is marked non-fixnum-tagged in the 16-bit `nfx` mask.
+(def xav-nfx-p ((nfx i64) (r i64)) -> bool
+  (not (fx= (fxand nfx (xav-bit r)) 0)))
+
+;; Set GPR `r`'s non-fixnum bit in the 16-bit `nfx` mask.
+(def xav-nfx-set ((nfx i64) (r i64)) -> i64
+  (fxor nfx (xav-bit r)))
+
+;; Clear GPR `r`'s non-fixnum bit in the 16-bit `nfx` mask.
+(def xav-nfx-clr ((nfx i64) (r i64)) -> i64
+  (fxand nfx (fxand (fxxor (xav-bit r) 65535) 65535)))
+
+;; Set or clear GPR `r`'s non-fixnum bit in `nfx` according to `flag`.
+(def xav-nfx-put ((nfx i64) (r i64) flag) -> i64
+  (if flag (xav-nfx-set nfx r) (xav-nfx-clr nfx r)))
+
+;; Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
+(def xav-collect-code-lbls-insts ((insts any) (m xai-str-set)) -> xai-str-set
+  (if (not (pairp insts))
+    m
+    (let ((ins (car insts)))
+      (xav-collect-code-lbls-insts (cdr insts)
+        (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)))
+          (put m (xav-lbl-key (nth 1 ins)) t)
+          m)))))
+
+;; Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
+;; function label and every label defined in any function's instruction stream, with or without jump-table metadata.
+(def xav-amir-collect-code-lbls ((fents any) (m xai-str-set)) -> xai-str-set
+  (if (not (pairp fents))
+    m
+    (let* ((fe (car fents))
+           (m1 (if (and (pairp fe) (not (null (nth 0 fe))))
+                 (put m (xav-lbl-key (str (nth 0 fe))) t)
+                 m))
+           (m2 (if (and (pairp fe) (or (fx= (xav-list-len fe) 5) (fx= (xav-list-len fe) 6)))
+                 (xav-collect-code-lbls-insts (nth 4 fe) m1)
+                 m1)))
+      (xav-amir-collect-code-lbls (cdr fents) m2))))
+
+;;; ============================================================================
+;;; Section 2: Runtime Tables, Register Names & Opcode Classification
+;;; ============================================================================
+
+;; Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
+(def xav-reg-name ((r i64)) -> str
+  (case r
+    (0 "rax") (1 "rcx") (2 "rdx") (3 "rbx")
+    (4 "rsp") (5 "rbp") (6 "rsi") (7 "rdi")
+    (8 "r8")  (9 "r9")  (10 "r10") (11 "r11")
+    (12 "r12") (13 "r13") (14 "r14") (15 "r15")
+    (else (cat "r?" (str r)))))
+
+;; Normalize numeric or string IR labels into a unified map key.
+(def xav-lbl-key (lbl)
+  (if (numberp lbl) (cat ".L#" (str lbl)) lbl))
+
+;; Validate that a conditional jump/cmov mnemonic suffix is one of the 14 supported x86-64 codes.
+(def xav-valid-cc-p (cc) -> bool
+  (if (not (stringp cc))
+    nil
+    (or (equal cc "e") (equal cc "ne")
+        (equal cc "l") (equal cc "le") (equal cc "g") (equal cc "ge")
+        (equal cc "b") (equal cc "be") (equal cc "a") (equal cc "ae")
+        (equal cc "o") (equal cc "no") (equal cc "s") (equal cc "ns"))))
+
+;; Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
+;; NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!)
+(def xav-trap-label-p (lbl) -> bool
+  (if (not (stringp lbl))
+    nil
+    (or (xav-str-starts-with-p lbl "rt_err_")
+        (xav-str-starts-with-p lbl "rt_sb_unwind")
+        (equal lbl "rt_fatal")
+        (equal lbl "rt_b_error")
+        (equal lbl "rt_b_error_sb")
+        (equal lbl "rt_prim_oob")
+        (equal lbl "rt_bytes_notstr")
+        (equal lbl "rt_io_err")
+        (equal lbl "rt_bad_ret")
+        (equal lbl "rt_unwind_return")
+        (equal lbl "rt_cap_err")
+        (equal lbl "rt_contract_err")
+        (equal lbl "rt_fx_ovf")
+        (equal lbl "rt_div_zero")
+        (equal lbl "rt_oom")
+        (equal lbl "rt_gc_oom")
+        (equal lbl "rt_oob_err")
+        (equal lbl "rt_type_err")
+        (equal lbl "rt_sandbox_fuel_err")
+        (equal lbl "rt_sandbox_mem_err")
+        (equal lbl "rt_sandbox_stack_err")
+        (equal lbl "rt_sb_stack_err")
+        (equal lbl "rt_sb_cap_err")
+        (equal lbl "rt_sb_bad_lim")
+        (equal lbl "rt_sb_bad_arity")
+        (equal lbl "rt_sb_fn_notstr")
+        (equal lbl "rt_sb_nested_err")
+        (equal lbl "rt_sb_nested_sb_err")
+        (equal lbl "rt_sb_nested_try_err")
+        (equal lbl "rt_sb_do_longjmp"))))
+
+;; Populate a HAMT membership set from a list of keys via checked higher-order fold.
+(def (xav-build-set-loop k) ((xs (list k)) (m (map k bool))) -> (map k bool)
+  (xav-list-fold (lambda ((acc (map k bool)) (x k)) -> (map k bool) (put acc x t)) m xs))
+
+;; Map a list of keys to a shared value via checked higher-order fold.
+(def (xav-build-mask-map-loop k v) ((xs (list k)) (mask v) (m (map k v))) -> (map k v)
+  (xav-list-fold (lambda ((acc (map k v)) (x k)) -> (map k v) (put acc x mask)) m xs))
+
+;; Identifies the checked signed integer unboxers whose result stays raw in rax.
+(def xav-rt-i64-unbox-p (tgt)
+  (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")))
+
+;; Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
+(def xav-rt-strict-noalloc-set () -> xai-str-set
+  (xav-build-set-loop
+    (list
+      "rt_b_car" "rt_b_cdr" "rt_b_cadr" "rt_b_cddr" "rt_b_caar" "rt_b_cdar"
+      "rt_b_null" "rt_b_not" "rt_b_pairp" "rt_b_symbolp" "rt_b_stringp" "rt_b_numberp"
+      "rt_b_vecp" "rt_b_mapp" "rt_b_slicep" "rt_b_pidp" "rt_b_f64p"
+      "rt_b_i64_vecp" "rt_b_f64_vecp" "rt_b_f32_vecp" "rt_b_i32_vecp" "rt_b_u8_vecp" "rt_b_functionp" "rt_b_futurep"
+      "rt_b_string_length" "rt_b_vec_len" "rt_b_map_len" "rt_b_slice_len"
+      "rt_b_i64_vec_len" "rt_b_f64_vec_len" "rt_b_f32_vec_len" "rt_b_i32_vec_len" "rt_b_u8_vec_len"
+      "rt_b_len" "rt_b_length"
+      "rt_b_char_code" "rt_b_char_code_at" "rt_b_string_ref"
+      "rt_b_eq" "rt_b_equal" "rt_equal_bool" "rt_cmp" "rt_cmp_i"
+      "rt_b_fx_add" "rt_b_fx_sub" "rt_b_fx_sub_v" "rt_b_fx_mul" "rt_b_fx_div" "rt_b_fx_mod"
+      "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge" "rt_b_fx_eq"
+      "rt_b_fxand" "rt_b_fxor" "rt_b_fxxor" "rt_b_fxshl" "rt_b_fxshr"
+      "rt_b_bytes_skip_ws" "rt_b_bytes_scan_atom" "rt_b_bytes_find_byte" "rt_b_bytes_u32_at"
+      "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"
+      "rt_b_u8_vec_find" "rt_b_u8_vec_sum" "rt_b_nth" "rt_b_assoc" "rt_b_member"
+      "rt_b_map_get_raw" "rt_b_map_has_raw" "rt_b_map_has_sym_raw" "rt_map_get_str_range"
+      "rt_b_string_eq_at" "rt_b_string_find" "rt_b_slice_eq" "rt_str_range_eq"
+      "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
+      "rt_val_to_i64" "rt_val_to_raw_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap"
+      "rt_tail_guard_chk" "rt_arena_unwind_to" "rt_arena_unwind_to_depth")
+    (map)))
+
+;; Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
+(def xav-rt-rax-only-set () -> xai-str-set
+  (xav-build-set-loop
+    (list
+      "rt_b_car" "rt_b_cdr" "rt_b_vec_len" "rt_b_map_len" "rt_b_slice_len"
+      "rt_b_string_length" "rt_b_i64_vec_len" "rt_b_f64_vec_len" "rt_b_char_code"
+      "rt_sandbox_tick" "rt_sb_chk_cap")
+    (map)))
+
+;; rt_* helpers proven to clobber only (rax, rcx, rdx, rsi) and preserve r8..r11 + XMM0..15
+;; (rt_cmp / rt_cmp_i: the O1 branch codegen keeps chained-compare operands in r8..r11 across the call; the integer,
+;; BigInt and dynamic boxed-f64 slow paths touch only rax/rcx/rdx and the f64 wrappers save and restore the rest.)
+(def xav-rt-cca-preserve-set () -> xai-str-set
+  (xav-build-set-loop (list "rt_b_char_code_at" "rt_b_string_ref" "rt_cmp" "rt_cmp_i") (map)))
+
+;; Audited allowlist of rt_* helpers proven XMM-preserving (xmm_clob == 0 across all returning
+;; paths in src/xa_rt_*.aln). Any rt_* helper NOT listed here or in xav-rt-xmm-partial-map
+;; fails closed and clobbers ALL xmm0..15 (65535)!
+(def xav-rt-xmm-preserve-set () -> xai-str-set
+  (xav-build-set-loop
+    (list
+      ;; Allocator / GC / runtime internals / sandbox leaf guards
+      "rt_alloc" "rt_gc" "rt_alloc_cell" "rt_alloc_clo" "rt_cons_slow"
+      "rt_f64_box_slow" "rt_f64_xmm0_to_int" "rt_rem_slot" "rt_cell_set"
+      "rt_val_to_i64" "rt_val_to_raw_i64" "rt_i64_to_val" "rt_intern_buf" "rt_cstr_to_num"
+      "rt_slice_chk" "rt_sandbox_tick" "rt_sb_chk_cap"
+      ;; Integer / exact arithmetic & comparisons
+      "rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2" "rt_neg" "rt_cmp" "rt_cmp_i"
+      "rt_b_add" "rt_b_sub" "rt_b_mul"
+      "rt_b_fx_add" "rt_b_fx_sub" "rt_b_fx_sub_v" "rt_b_fx_mul" "rt_b_fx_div" "rt_b_fx_mod"
+      "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge" "rt_b_fx_eq"
+      "rt_b_fxand" "rt_b_fxor" "rt_b_fxxor" "rt_b_fxshl" "rt_b_fxshr"
+      "rt_b_eq" "rt_b_lt" "rt_b_gt" "rt_b_le" "rt_b_ge" "rt_b_num_eq"
+      ;; Lists / pairs / predicates
+      "rt_b_cons" "rt_b_car" "rt_b_cdr" "rt_b_cadr" "rt_b_cddr" "rt_b_caar" "rt_b_cdar"
+      "rt_b_list" "rt_b_append" "rt_b_reverse" "rt_fbip_reverse" "rt_b_nth"
+      "rt_b_null" "rt_b_not" "rt_b_pairp" "rt_b_symbolp" "rt_b_stringp" "rt_b_numberp"
+      "rt_b_vecp" "rt_b_mapp" "rt_b_slicep" "rt_b_pidp" "rt_b_f64p"
+      "rt_b_i64_vecp" "rt_b_f64_vecp" "rt_b_f32_vecp" "rt_b_i32_vecp" "rt_b_u8_vecp" "rt_b_functionp" "rt_b_futurep"
+      ;; Lengths / vectors (non-XMM paths; rt_b_at dispatches f32-vec to xmm0 -> partial-map!)
+      "rt_b_len" "rt_b_length" "rt_b_elt"
+      "rt_b_string_length" "rt_b_vec_len" "rt_b_map_len" "rt_b_slice_len"
+      "rt_b_i64_vec_len" "rt_b_f64_vec_len" "rt_b_f32_vec_len" "rt_b_i32_vec_len" "rt_b_u8_vec_len"
+      "rt_b_vec" "rt_b_vec_ref" "rt_b_vec_set" "rt_fbip_vec_set"
+      "rt_b_i64_vec_make" "rt_b_i64_vec_from_list" "rt_b_i64_vec_ref"
+      "rt_b_i64_vec_set" "rt_fbip_i64_vec_set" "rt_b_i64_vec_sum"
+      "rt_b_i32_vec_make" "rt_b_i32_vec_from_list" "rt_b_i32_vec_ref"
+      "rt_b_i32_vec_set" "rt_fbip_i32_vec_set" "rt_b_i32_vec_sum"
+      "rt_b_u8_vec_make" "rt_b_u8_vec_from_list" "rt_b_u8_vec_ref"
+      "rt_b_u8_vec_set" "rt_fbip_u8_vec_set" "rt_b_u8_vec_sum"
+      "rt_b_f64_vec_ref"
+      ;; Strings / slices / bytes / symbols (excluding SSE2 skip_ws & find_byte)
+      "rt_b_char_code" "rt_b_char_code_at" "rt_b_string_ref"
+      "rt_b_string_append" "rt_str_append2" "rt_b_string_downcase" "rt_b_string_join"
+      "rt_b_string_eq_at" "rt_b_string_find" "rt_str_range_eq"
+      "rt_b_substring" "rt_b_sub" "rt_b_slice" "rt_b_slice_eq" "rt_b_slice_ref"
+      "rt_b_slice_to_string" "rt_b_slice_to_symbol" "rt_str_range_to_str" "rt_str_range_to_sym"
+      "rt_b_string_to_number" "rt_b_number_to_string" "rt_b_string_to_symbol"
+      "rt_b_symbol_to_string" "rt_b_sym"
+      "rt_b_bytes_byte" "rt_b_bytes_concat" "rt_b_bytes_scan_atom"
+      "rt_b_bytes_u32" "rt_b_bytes_u32_at" "rt_b_bytes_u64" "rt_b_bytes_u64_at"
+      "rt_b_bytes_i64_at" "rt_b_bytes_patch_u32" "rt_b_bytes_write_file"
+      ;; Symbol-only / non-equal map helpers (rt_b_map_keys tail-calls stdlib sort/format -> clobbers XMM)
+      "rt_b_make_map" "rt_b_map_get_sym_raw"
+      "rt_b_map_has_sym_raw" "rt_map_get_str_range"
+      ;; I/O / OS / Crypto / Actor helpers proven XMM-clean
+      "rt_b_read_file" "rt_b_read_line" "rt_b_write_file" "rt_b_write_stdout" "rt_b_append_file" "rt_b_write_elf_raw" "rt_b_mmap_file"
+      "rt_b_sys_argv" "rt_b_cli_args" "rt_b_sys_mkdir" "rt_b_sys_readdir" "rt_b_sys_rename"
+      "rt_b_sys_stat" "rt_b_sys_lstat" "rt_b_sys_readlink" "rt_b_sys_getcwd" "rt_b_sys_time_ns" "rt_b_sys_unlink"
+      "rt_b_self" "rt_b_send" "rt_b_make_pid" "rt_b_monitor"
+      "rt_b_node_listen"
+      "rt_b_unix_accept" "rt_b_unix_close" "rt_b_unix_connect" "rt_b_unix_listen"
+      "rt_b_unix_read_line" "rt_b_unix_read_line_bounded"
+      "rt_b_unix_write" "rt_b_unix_write_bounded"
+      "rt_b_proc_spawn" "rt_b_proc_write" "rt_b_proc_read_line" "rt_b_proc_wait")
+    (map)))
+
+;; Audited partial XMM clobber masks for rt_* helpers that touch a bounded subset of XMM/YMMs
+;; (verified via fixed-point CFG audit of src/xa_rt_*.aln; axpy clobbers xmm0..8 = 511!)
+(def xav-rt-xmm-partial-map () -> xai-str-int-map
+  (let* ((m0 (map))
+         ;; xmm0..1 (mask = 3): equal-based map/list helpers & SSE2/AVX2 find_byte / u8_vec_find
+         (m1 (xav-build-mask-map-loop
+               (list "rt_equal_bool" "rt_b_equal" "rt_b_assoc" "rt_b_member"
+                     "rt_b_bytes_find_byte" "rt_b_u8_vec_find"
+                     "rt_b_map_get" "rt_b_map_get_raw" "rt_b_map_has" "rt_b_map_has_raw"
+                     "rt_b_map_put" "rt_b_map_del" "rt_b_map_merge" "rt_b_map_from_pairs"
+                     "rt_fbip_map_put" "rt_b_recv" "rt_b_recv_timeout")
+               3 m0))
+         ;; xmm0..3 (mask = 15): scalar f64 ops, print/str/format, f64-vec add/mul/scale/set
+         (m2 (xav-build-mask-map-loop
+               (list "rt_b_f64" "rt_b_f64_add" "rt_b_f64_sub" "rt_b_f64_mul" "rt_b_f64_div"
+                     "rt_b_f64_sqrt" "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
+                     "rt_b_f64_to_int" "rt_b_f64_to_str" "rt_b_int"
+                     "rt_b_f64_vec_add" "rt_b_f64_vec_mul" "rt_b_f64_vec_set"
+                     "rt_fbip_f64_vec_set" "rt_b_f64_vec_scale" "rt_b_f64_vec_from_list"
+                     "rt_b_print" "rt_b_print_err" "rt_b_at" "rt_b_put" "rt_b_str" "rt_b_format_sexp")
+               15 m1))
+         ;; xmm0..4 (mask = 31)
+         (m3 (put m2 "rt_b_f64_vec_sum" 31))
+         ;; xmm0..5 (mask = 63)
+         (m4 (put m3 "rt_b_f64_vec_dot" 63))
+         ;; xmm0..7 (mask = 255)
+         (m5 (put m4 "rt_b_bytes_skip_ws" 255))
+         ;; xmm0..8 (mask = 511): AVX2/FMA3 axpy uses ymm8!
+         (m6 (put m5 "rt_b_f64_vec_axpy" 511))
+         (m7 (put m6 "rt_fbip_f64_vec_axpy" 511)))
+    ;; xmm0..10 (mask = 2047): SHA-NI SHA-256 block compressor uses xmm0..10
+    (xav-build-mask-map-loop
+      (list "rt_b_sha256" "rt_b_hmac_sha256" "rt_b_node_connect")
+      2047 m7)))
+
+;; Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
+(def xav-make-rt-tables () -> list
+  (list (xav-rt-strict-noalloc-set)
+        (xav-rt-rax-only-set)
+        (xav-rt-cca-preserve-set)
+        (xav-rt-xmm-preserve-set)
+        (xav-rt-xmm-partial-map)))
+
+;; Convert a register index 0..15 into its single-bit 16-bit mask.
+(def xav-bit ((r i64)) -> i64 (fxshl 1 r))
+
+;; Bitmasks for GPR clobbers:
+;; caller-saved-all = rcx(1), rdx(2), rsi(6), rdi(7), r8(8), r9(9), r10(10), r11(11) = 4038
+;; cca-clob         = rcx(1), rdx(2), rsi(6) = 70
+
+;; Normalize a callee label: strip "$u" suffix so xfn_12$u resolves to xfn_12
+(def xav-norm-callee-fn (lbl)
+  (if (and (stringp lbl) (xav-str-ends-with-p lbl "$u"))
+    (sub lbl 0 (fx- (len lbl) 2))
+    lbl))
+
+;; True for an indirect call, a direct user-function call, or a closure dispatcher that runs the callee and
+;; forwards its multi-value return registers (rt_b_funcall tail-jumps into rt_call_clo; rt_b_apply into its apply loop).
+(def xav-mv-user-call-p (lbl) -> bool
+  (or (null lbl)
+      (equal lbl "rt_call_clo")
+      (equal lbl "rt_b_apply")
+      (equal lbl "rt_b_funcall")
+      (not (xav-str-starts-with-p lbl "rt_"))))
+
+;; Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
+(def xav-call-clobber-masks (lbl (rt-tbls list) (fn-mv-min xai-str-int-map)) -> (values i64 i64 i64 i64)
+  (let ((rax-only (nth 1 rt-tbls))
+        (cca-set (nth 2 rt-tbls))
+        (xmm-pres (nth 3 rt-tbls))
+        (xmm-part (nth 4 rt-tbls)))
+    (cond
+      ((xav-mv-user-call-p lbl)
+       ;; User function / closure dispatch / indirect call:
+       ;; $f64 ABI callees return unboxed f64 in xmm0 (clear xmm0 bit 0, clobber xmm1..15 = 65534).
+       ;; Only clear MV regs (rdx/rcx/r8) when callee is statically proven to ALWAYS return >= 2/3/4 values!
+       ;; Otherwise rdx/rcx/r8 are marked clobbered (4038) and only readable via mv-let's guarded cmovge.
+       (let* ((is-f64abi (and (stringp lbl) (xav-str-ends-with-p lbl "$f64")))
+              (mvn (if (and (not (null lbl)) (not (xav-str-starts-with-p lbl "rt_")))
+                     (get-or fn-mv-min (xav-norm-callee-fn lbl) 1)
+                     1))
+              (gclr (cond ((fx>= mvn 4) 263)
+                          ((fx= mvn 3) 7)
+                          ((fx= mvn 2) 5)
+                          (t 1)))
+              (gset (fxand 4038 (fxxor gclr 65535))))
+         (if is-f64abi
+           (values 4039 0 65534 1)
+           (values gset gclr 65535 0))))
+      ((equal lbl "rt_apply_tp")
+       ;; Tail-apply staging: returns rax (0/1) with the callee closure left in r10 (bit 10 stays defined) and the
+       ;; call's argument registers loaded; every other caller-saved GPR and all xmm are clobbered.
+       (values 3014 1025 65535 0))
+      ((has rax-only lbl)
+       (values 0 1 0 0))
+      ((has cca-set lbl)
+       (values 70 1 0 0))
+      ((has xmm-pres lbl)
+       ;; Audited XMM-preserving runtime helper
+       (values 4038 1 0 0))
+      ((has xmm-part lbl)
+       ;; Audited partial-XMM clobbering helper (e.g. axpy -> 511, f64_* -> 15, map_* -> 3)
+       (values 4038 1 (get xmm-part lbl) 0))
+      (t
+       ;; FAIL-CLOSED DEFAULT: any unaudited/higher-order rt_* helper clobbers ALL xmm0..15!
+       (values 4038 1 65535 0)))))
+
+;;; ============================================================================
+;;; Section 3: Analysis 1 -- x86-64 IR Opcode Structural & Encoding Bounds Check
+;;; ============================================================================
+
+;; Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+(def xav-reg-ok-p (x) -> bool
+  (and (numberp x) (>= x 0) (<= x 15)))
+
+;; Check that a displacement or immediate fits in a signed 32-bit integer.
+(def xav-i32-ok-p (x) -> bool
+  (and (numberp x) (>= x -2147483648) (<= x 2147483647)))
+
+;; Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+(def xav-i64-ok-p (x) -> bool
+  (and (numberp x) (>= x -9223372036854775808) (<= x 18446744073709551615)))
+
+;; Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
+(def xav-lbl-operand-ok-p (x) -> bool
+  (or (and (stringp x) (fx> (len x) 0))
+      (numberp x)))
+
+;; Analysis 1: validate opcode range 0..139, arity, register/immediate bounds, SIB rsp-index ban, and label targets.
+(def (xav-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set))
+  (if (not (pairp ins))
+    (cat fn-name "@" (str idx) ": instruction is not a list")
+    (let ((op (car ins))
+          (alen (xav-list-len ins)))
+      (if (or (not (numberp op)) (< op 0) (and (> op 139) (not (fx= op 142))))
+        (cat fn-name "@" (str idx) ": opcode out of range 0..139 (or 142): " (str op))
+        (case op
+          ;; 0: (0 lbl) -- forbid rt_* definitions and foreign sublabels inside user/std IR!
+          (0
+           (if (not (and (fx= alen 2) (xav-lbl-operand-ok-p (nth 1 ins))))
+             (cat fn-name "@" (str idx) ": malformed label inst")
+             (let ((lbl (nth 1 ins)))
+               (cond
+                 ((and (stringp lbl) (xav-str-starts-with-p lbl "rt_"))
+                  (cat fn-name "@" (str idx) ": forbidden rt_* label definition in user/std IR: " lbl))
+                 ((and (stringp lbl)
+                       (or (xav-str-ends-with-p lbl "$u")
+                           (xav-str-ends-with-p lbl "_body")
+                           (xav-str-ends-with-p lbl "_ret")
+                           (xav-is-tg-sublabel-p lbl))
+                       (not (or (equal lbl (cat fn-name "$u"))
+                                (equal lbl (cat fn-name "_body"))
+                                (equal lbl (cat fn-name "_ret"))
+                                (xav-str-starts-with-p lbl (cat fn-name "_tg")))))
+                  (cat fn-name "@" (str idx) ": foreign sublabel inside " fn-name ": " lbl))
+                 (t nil)))))
+          ;; 1,22..30,37,56,69,78..80,82..94,99..102,116..119,132,133: (op r1 r2)
+          ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 79 80
+            82 83 84 85 86 87 88 89 90 91 92 93 94 99 100 101 102
+            116 117 118 119 132 133 139)
+           (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
+             nil
+             (cat fn-name "@" (str idx) ": invalid reg-reg operand in op " (str op))))
+          ;; 2,14,38,81,95,97,106,111,114,121,126,127,134,135: (op dst base disp)
+          ((2 14 38 81 95 97 106 111 114 121 126 127 134 135)
+           (if (and (fx= alen 4)
+                    (xav-reg-ok-p (nth 1 ins))
+                    (xav-reg-ok-p (nth 2 ins))
+                    (xav-i32-ok-p (nth 3 ins)))
+             nil
+             (cat fn-name "@" (str idx) ": invalid reg-mem operand/disp in op " (str op))))
+          ;; 3,39,72,73,74,96,98,107,115,122,128,136: (op base disp src)
+          ((3 39 72 73 74 96 98 107 115 122 128 136)
+           (if (and (fx= alen 4)
+                    (xav-reg-ok-p (nth 1 ins))
+                    (xav-i32-ok-p (nth 2 ins))
+                    (xav-reg-ok-p (nth 3 ins)))
+             nil
+             (cat fn-name "@" (str idx) ": invalid mem-reg operand/disp in op " (str op))))
+          ;; 4: (4 dst imm64)
+          (4
+           (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-i64-ok-p (nth 2 ins)))
+             nil
+             (cat fn-name "@" (str idx) ": invalid mov-ri operand/imm64")))
+          ;; 5, 6: (5/6 cc lbl)
+          ((5 6)
+           (if (not (and (fx= alen 3) (xav-valid-cc-p (nth 1 ins)) (xav-lbl-operand-ok-p (nth 2 ins))))
+             (cat fn-name "@" (str idx) ": invalid jcc condition/label in op " (str op))
+             (let* ((tgt (nth 2 ins))
+                    (k (xav-lbl-key tgt)))
+               (if (or (has local-lbls k) (xav-trap-label-p tgt))
+                 nil
+                 (cat fn-name "@" (str idx) ": jcc target neither local nor known trap: " (str tgt))))))
+          ;; 7, 8: (7/8 lbl) -- must be local label, valid function entry, or rt_* helper
+          ((7 8)
+           (if (not (and (fx= alen 2) (xav-lbl-operand-ok-p (nth 1 ins))))
+             (cat fn-name "@" (str idx) ": invalid jmp label in op " (str op))
+             (let* ((tgt (nth 1 ins))
+                    (k (xav-lbl-key tgt)))
+               (if (or (has local-lbls k)
+                       (has fn-entries k)
+                       (and (stringp tgt) (xav-str-starts-with-p tgt "rt_")))
+                 nil
+                 (cat fn-name "@" (str idx) ": jmp target neither local nor valid fn entry/rt_*: " (str tgt))))))
+          ;; 9: (9 lbl) -- must be valid function entry or rt_* helper (never local non-entry label!)
+          (9
+           (if (not (and (fx= alen 2) (xav-lbl-operand-ok-p (nth 1 ins))))
+             (cat fn-name "@" (str idx) ": invalid call label")
+             (let* ((tgt (nth 1 ins))
+                    (k (xav-lbl-key tgt)))
+               (if (or (has fn-entries k)
+                       (and (stringp tgt) (xav-str-starts-with-p tgt "rt_")))
+                 nil
+                 (cat fn-name "@" (str idx) ": call target not a valid fn entry or rt_* helper: " (str tgt))))))
+          (else
+           (xav-check-inst-operands ins fn-name idx op alen)))))))
+
+;; Analysis 1 operand checks for immediate ALU, rip-relative, push/pop, shift/rotate and SIB opcodes.
+(def- xav-check-inst-operands (ins (fn-name str) (idx i64) op (alen i64))
+  (case op
+    ;; 10,11,12,13,31,32,33,70: (op dst imm32)
+    ((10 11 12 13 31 32 33 70)
+     (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-i32-ok-p (nth 2 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid alu/gs imm32 operand in op " (str op))))
+    ;; 15, 16: (op dst lbl)
+    ((15 16)
+     (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-lbl-operand-ok-p (nth 2 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid rip-load operand in op " (str op))))
+    ;; 17: (17 lbl src)
+    (17
+     (if (and (fx= alen 3) (xav-lbl-operand-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid mov-ripr operand")))
+    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138: (op r)
+    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138)
+     (if (and (fx= alen 2) (xav-reg-ok-p (nth 1 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))
+    ;; 20: (20 imm32)
+    (20
+     (if (and (fx= alen 2) (xav-i32-ok-p (nth 1 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid push-i imm32")))
+    ;; 21,50,51,52,53,54,55,68,75,103,104,105: (op)
+    ((21 50 51 52 53 54 55 68 75 103 104 105)
+     (if (fx= alen 1)
+       nil
+       (cat fn-name "@" (str idx) ": unexpected operands on 0-arg op " (str op))))
+    ;; 34,35,36: (op dst shift0..63)
+    ((34 35 36)
+     (if (and (fx= alen 3)
+              (xav-reg-ok-p (nth 1 ins))
+              (numberp (nth 2 ins))
+              (>= (nth 2 ins) 0)
+              (<= (nth 2 ins) 63))
+       nil
+       (cat fn-name "@" (str idx) ": shift immediate out of 0..63 in op " (str op))))
+    ;; 137: (137 dst rotate0..31) -- ror r32, imm8
+    (137
+     (if (and (fx= alen 3)
+              (xav-reg-ok-p (nth 1 ins))
+              (numberp (nth 2 ins))
+              (>= (nth 2 ins) 0)
+              (<= (nth 2 ins) 31))
+       nil
+       (cat fn-name "@" (str idx) ": rotate immediate out of 0..31 in op 137")))
+    ;; 40,42,44,120: (op dst base idx) -- idx != 4 (rsp forbidden as SIB index!)
+    ((40 42 44 120)
+      (cond
+        ((not (and (fx= alen 4)
+                   (xav-reg-ok-p (nth 1 ins))
+                   (xav-reg-ok-p (nth 2 ins))
+                   (xav-reg-ok-p (nth 3 ins))))
+         (cat fn-name "@" (str idx) ": invalid SIB load regs in op " (str op)))
+        ((fx= (nth 3 ins) 4)
+         (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
+        (t nil)))
+    ;; 41,43,45: (op base idx src) -- idx != 4 (rsp forbidden as SIB index!)
+    ((41 43 45)
+      (cond
+        ((not (and (fx= alen 4)
+                   (xav-reg-ok-p (nth 1 ins))
+                   (xav-reg-ok-p (nth 2 ins))
+                   (xav-reg-ok-p (nth 3 ins))))
+         (cat fn-name "@" (str idx) ": invalid SIB store regs in op " (str op)))
+        ((fx= (nth 2 ins) 4)
+         (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
+        (t nil)))
+    (else
+     (xav-check-inst-operands-b ins fn-name idx op alen))))
+
+;; Analysis 1 operand checks for mov-mi64, data pseudo-ops, gs:/cmov/imul-rri and VEX opcodes; others are unhandled.
+(def- xav-check-inst-operands-b (ins (fn-name str) (idx i64) op (alen i64))
+  (case op
+    ;; 142: (142 base disp32 imm32) -- mov qword [base+disp], imm32 (running GC slot count / nil fills)
+    (142
+     (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-i32-ok-p (nth 2 ins)) (xav-i32-ok-p (nth 3 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid mov-mi64 operand")))
+    ;; 46: (46 qval)
+    (46
+     (if (and (fx= alen 2) (numberp (nth 1 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid quad-data")))
+    ;; 47: (47 lbl)
+    (47
+     (if (and (fx= alen 2) (xav-lbl-operand-ok-p (nth 1 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid quad-label")))
+    ;; 48: (48 str-or-len)
+    (48
+     (if (and (fx= alen 2) (or (stringp (nth 1 ins)) (and (numberp (nth 1 ins)) (>= (nth 1 ins) 0))))
+       nil
+       (cat fn-name "@" (str idx) ": invalid ascii pseudo")))
+    ;; 49: (49 n)
+    (49
+     (if (and (fx= alen 2) (numberp (nth 1 ins)) (>= (nth 1 ins) 0))
+       nil
+       (cat fn-name "@" (str idx) ": invalid zero-bytes pseudo")))
+    ;; 71: (71 off32 src)
+    (71
+     (if (and (fx= alen 3) (xav-i32-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid mov-gsr operand")))
+    ;; 76: (76 cc dst src)
+    (76
+     (if (and (fx= alen 4)
+              (xav-valid-cc-p (nth 1 ins))
+              (xav-reg-ok-p (nth 2 ins))
+              (xav-reg-ok-p (nth 3 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid cmovcc operand")))
+    ;; 77: (77 dst src imm32)
+    (77
+     (if (and (fx= alen 4)
+              (xav-reg-ok-p (nth 1 ins))
+              (xav-reg-ok-p (nth 2 ins))
+              (xav-i32-ok-p (nth 3 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid imul-rri operand")))
+    ;; 108,109,110,113,123..125,129..131: (op ydst y1 y2)
+    ((108 109 110 113 123 124 125 129 130 131)
+     (if (and (fx= alen 4)
+              (xav-reg-ok-p (nth 1 ins))
+              (xav-reg-ok-p (nth 2 ins))
+              (xav-reg-ok-p (nth 3 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
+    ;; 112: (112 xdst ysrc imm8)
+    (112
+     (if (and (fx= alen 4)
+              (xav-reg-ok-p (nth 1 ins))
+              (xav-reg-ok-p (nth 2 ins))
+              (numberp (nth 3 ins))
+              (>= (nth 3 ins) 0)
+              (<= (nth 3 ins) 255))
+       nil
+       (cat fn-name "@" (str idx) ": invalid vextractf128 operand/imm8")))
+    (else
+     (cat fn-name "@" (str idx) ": unhandled opcode " (str op)))))
+
+;;; ============================================================================
+;;; Section 4: Function Splitting & Basic-Block CFG Construction
+;;; ============================================================================
+
+;; Recognize param-type-guard sublabel "<fn>_tg<digits>"
+(def xav-is-tg-sublabel-p ((lbl str)) -> bool
+  (let ((pos (string-find lbl "_tg" 0)))
+    (if (fx< pos 0)
+      nil
+      (let ((after (fx+ pos 3))
+            (n (len lbl)))
+        (and (fx< after n) (xav-all-digits-p lbl after n))))))
+
+;; Collect local label definitions in an instruction stream into a map
+(def xav-collect-labels-loop ((insts list) (m xai-str-set)) -> xai-str-set
+  (if (null insts)
+    m
+    (let ((ins (car insts)))
+      (if (and (pairp ins) (numberp (car ins)) (fx= (car ins) 0) (pairp (cdr ins)))
+        (xav-collect-labels-loop (cdr insts) (put m (xav-lbl-key (nth 1 ins)) t))
+        (xav-collect-labels-loop (cdr insts) m)))))
+
+;; Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
+;; Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
+(def xav-is-term-inst-p ((ins list)) -> bool
+  (let ((op (car ins)))
+    (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
+        (and (fx= op 9) (xav-trap-label-p (nth 1 ins))))))
+
+;; Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
+(def xav-index-fn-loop ((insts list) (idx i64) (l2i xai-str-int-map) (llist list) (bstarts xai-int-set)) -> list
+  (if (null insts)
+    (list idx l2i (reverse llist) bstarts)
+    (let* ((ins (car insts))
+           (op (car ins))
+           (bs1 (if (fx= idx 0) (put bstarts 0 t) bstarts))
+           (is-lbl (fx= op 0))
+           (l2i2 (if is-lbl (put l2i (xav-lbl-key (nth 1 ins)) idx) l2i))
+           (llist2 (if is-lbl (cons (nth 1 ins) llist) llist))
+           (bs2 (if is-lbl (put bs1 idx t) bs1))
+           (bs3 (if (and (xav-is-term-inst-p ins) (not (null (cdr insts))))
+                  (put bs2 (fx+ idx 1) t)
+                  bs2)))
+      (xav-index-fn-loop (cdr insts) (fx+ idx 1) l2i2 llist2 bs3))))
+
+;; Build O(1) instruction vector, label map, label list, and block-start set for one function.
+(def xav-index-fn ((insts list)) -> list
+  (let ((res (xav-index-fn-loop insts 0 (map) nil (map))))
+    (list (nth 0 res) (apply vec insts) (nth 1 res) (nth 2 res) (nth 3 res))))
+
+;; Build basic blocks from bstarts over 0..n-1
+;; Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
+(def xav-build-blocks-loop ((idx i64) (n i64) (bstarts xai-int-set) (cur-start i64) (nb i64) (bmap xai-int-list-map) (i2b xai-int-int-map)) -> list
+  (cond
+    ((fx>= idx n)
+     (if (fx< cur-start n)
+       (list (fx+ nb 1) (put bmap nb (list cur-start n)) (put i2b cur-start nb))
+       (list nb bmap i2b)))
+    ((and (fx> idx cur-start) (has bstarts idx))
+     (xav-build-blocks-loop (fx+ idx 1) n bstarts idx (fx+ nb 1)
+       (put bmap nb (list cur-start idx))
+       (put i2b cur-start nb)))
+    (t (xav-build-blocks-loop (fx+ idx 1) n bstarts cur-start nb bmap i2b))))
+
+;; Map every label key in l2i to its block id
+(def xav-map-lbls-to-blks ((ks xai-str-list) (l2i xai-str-int-map) (i2b xai-int-int-map) (out xai-str-int-map)) -> xai-str-int-map
+  (if (null ks)
+    out
+    (let* ((k (car ks))
+           (idx (get l2i k))
+           (blk (get i2b idx)))
+      (xav-map-lbls-to-blks (cdr ks) l2i i2b (put out k blk)))))
+
+;; Check if jmp-r at last-idx is a case jump-table dispatch:
+;; Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
+;; Returns jump-table label string or nil
+(def xav-jtbl-label-at ((imap xai-inst-vec) (start-idx i64) (last-idx i64) (dst-reg i64))
+  (if (fx< (fx- last-idx start-idx) 2)
+    nil
+    (let* ((i1 (at imap (fx- last-idx 1)))
+           (i2 (at imap (fx- last-idx 2))))
+      (if (and (fx= (car i1) 44) (fx= (nth 1 i1) dst-reg)
+               (fx= (car i2) 15) (fx= (nth 1 i2) (nth 2 i1))
+               (stringp (nth 2 i2))
+               (xav-str-contains-p (nth 2 i2) ".Lctbl_"))
+        (nth 2 i2)
+        nil))))
+
+;; Given tlbl = "<pfx>.Lctbl_<tid>", collect all local block IDs matching "<pfx>.Lcta_<tid>_" or "<pfx>.Lctd_<tid>"
+(def xav-collect-jtbl-succs-loop ((llist list) (arm-pfx str) (def-lbl str) (l2b xai-str-int-map) (acc xai-int-list)) -> xai-int-list
+  (if (null llist)
+    acc
+    (let ((lbl (car llist)))
+      (if (and (stringp lbl)
+               (or (xav-str-starts-with-p lbl arm-pfx) (equal lbl def-lbl)))
+        (let ((b (get l2b (xav-lbl-key lbl))))
+          (xav-collect-jtbl-succs-loop (cdr llist) arm-pfx def-lbl l2b (cons b acc)))
+        (xav-collect-jtbl-succs-loop (cdr llist) arm-pfx def-lbl l2b acc)))))
+
+;; Resolve a case jump-table label (.Lctbl_<tid>) to all matching local arm (.Lcta_) and default (.Lctd_) blocks.
+(def xav-jtbl-succs ((tlbl str) (llist list) (l2b xai-str-int-map)) -> xai-int-list
+  (let* ((pos (string-find tlbl ".Lctbl_" 0))
+         (pfx (sub tlbl 0 pos))
+         (tid (sub tlbl (fx+ pos 7) (len tlbl)))
+         (arm-pfx (cat pfx ".Lcta_" tid "_"))
+         (def-lbl (cat pfx ".Lctd_" tid)))
+    (xav-collect-jtbl-succs-loop llist arm-pfx def-lbl l2b nil)))
+
+;; Compute successors of block b: (values succs is-jtbl-p fall-err)
+;; Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
+(def xav-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (fn-name str))
+  (let* ((br (get bmap b))
+         (s (nth 0 br))
+         (e (nth 1 br))
+         (last-idx (fx- e 1))
+         (ins (at imap last-idx))
+         (op (car ins))
+         (has-fall (fx< (fx+ b 1) nb))
+         (fall (if has-fall (list (fx+ b 1)) nil)))
+    (cond
+      ((or (fx= op 7) (fx= op 8))
+       (let ((k (xav-lbl-key (nth 1 ins))))
+         (if (has l2b k)
+           (values (list (get l2b k)) nil nil)
+           (values nil nil nil))))
+      ((or (fx= op 5) (fx= op 6))
+       (if (not has-fall)
+         (values nil nil (cat fn-name "@" (str last-idx)
+                              ": conditional branch falls off end of function without ret/jmp/trap"))
+         (let ((k (xav-lbl-key (nth 2 ins))))
+           (if (has l2b k)
+             (values (cons (get l2b k) fall) nil nil)
+             (values fall nil nil)))))
+      ((fx= op 21)
+       (values nil nil nil))
+      ((fx= op 60)
+       (let ((tlbl (xav-jtbl-label-at imap s last-idx (nth 1 ins))))
+         (if (null tlbl)
+           (values nil nil nil)
+           (let ((js (xav-jtbl-succs tlbl llist l2b)))
+             (if (null js)
+               (values nil nil nil)
+               (values js t nil))))))
+      ((and (fx= op 9) (xav-trap-label-p (nth 1 ins)))
+       (values nil nil nil))
+      (t
+       (if (not has-fall)
+         (values nil nil (cat fn-name "@" (str last-idx)
+                              ": control falls off end of function without ret/jmp/trap"))
+         (values fall nil nil))))))
