@@ -2991,6 +2991,7 @@
                         (sys-void close (sext i64 (load i32 (i64->ptr p0) 4)))
                         (sys-void munmap ipc_buf 4198400)
                         (tailcall "rt_w2s_iso_mk_err" (data "rt_d_w2s_iso_pipe"))))
+                    (call-void "rt_w1s_sigchld_dfl")
                     (let* ((p0_rd i64 (sext i64 (load i32 (i64->ptr p0) 0)))
                            (p0_wr i64 (sext i64 (load i32 (i64->ptr p0) 4)))
                            (p1_rd i64 (sext i64 (load i32 (i64->ptr p1) 0)))

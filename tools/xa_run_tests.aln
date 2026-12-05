@@ -1678,7 +1678,7 @@
          (script-fs (list "tools/scripts/render-src.aln" "tools/scripts/update-bench-docs.aln" "tools/scripts/sync-doc-links.aln"
                           "tools/scripts/alien-flamegraph.aln" "tools/scripts/alien-lsp.aln"))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
-                        "tests/rt3_tls_check.aln"
+                        "tests/rt3_tls_check.aln" "tests/rt_exec_sigchld_check.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
                         "tests/run_air_selftest.aln" "tests/run_air_m1_selftest.aln"
                         "tests/run_air_m2_selftest.aln" "tests/run_air_m3_selftest.aln"
@@ -1692,7 +1692,8 @@
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
                         "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
                         "tests/exp_sse_regress_test.aln" "tests/exp_jsonrpc_regress_test.aln"
-                        "tests/exp_lib_fastpaths_test.aln" "tests/exp_lsp_test.aln" "tests/exp_lsp_e2e_test.aln")))
+                        "tests/exp_lib_fastpaths_test.aln" "tests/exp_lsp_test.aln" "tests/exp_lsp_e2e_test.aln"
+                        "tests/exp_testkit_args_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1734,6 +1735,10 @@
       (xrt-mk-job 'temp-cmd "tls-layout-sandbox" ""
         (vec repo need-cd "tlschk"
              (xrt-aln-script repo "tests/rt3_tls_check.aln" nil)
+             env-s))
+      (xrt-mk-job 'temp-cmd "exec-status-sigchld-ignored" ""
+        (vec repo need-cd "sigchld"
+             (xrt-aln-script repo "tests/rt_exec_sigchld_check.aln" nil)
              env-s))
       (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
         (vec repo need-cd "alien-s"

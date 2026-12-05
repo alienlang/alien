@@ -759,6 +759,7 @@
               (sys-void close (sext i64 (load i32 (i64->ptr p2) 4)))
               (store i64 (i64->ptr job) 88 1)
               (ret))))
+        (call-void "rt_w1s_sigchld_dfl")
         (let* ((in_rd i64 (sext i64 (load i32 (i64->ptr p1) 0)))
                (in_wr i64 (sext i64 (load i32 (i64->ptr p1) 4)))
                (out_rd i64 (sext i64 (load i32 (i64->ptr p2) 0)))
@@ -901,7 +902,14 @@
                 (store i64 (i64->ptr job) 88 (if (== grow_rc -2) 2 1))
                 (ret)))
             (store i64 (i64->ptr wst) 0 0)
-            (call "rt_acr_dio_reap_child" job pid wst -1)
+            ;; A failed reap (ECHILD: the child was reaped elsewhere) lost the exit status: report the I/O error
+            ;; (job+88 = 1) instead of status 0.
+            (if (< (call "rt_acr_dio_reap_child" job pid wst -1) 0)
+              (progn
+                (if (> out_buf 0) (sys-void munmap out_buf out_cap))
+                (if (> err_buf 0) (sys-void munmap err_buf err_cap))
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
             (let* ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
                    (sig i64 (and status 127))
                    (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig))))
@@ -1021,6 +1029,7 @@
                 (call-void "rt_w1s_proc_unlock")
                 (store i64 (i64->ptr job) 88 1)
                 (ret))))
+          (call-void "rt_w1s_sigchld_dfl")
           (let* ((in_rd i64 (sext i64 (load i32 (i64->ptr p_in) 0)))
                  (in_wr i64 (sext i64 (load i32 (i64->ptr p_in) 4)))
                  (out_rd i64 (sext i64 (load i32 (i64->ptr p_out) 0)))

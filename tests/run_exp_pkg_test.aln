@@ -2,7 +2,8 @@
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp]   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
-;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
+;;;   fs    exp.fs_safe live suite, the round-18 exp.sh/exp.testkit fail-closed and env-order regressions, and the
+;;;         exp.testkit invalid-argument regressions (failure values, never a type error or trap)
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
 ;;;         exp.str/exp.bench typed-surface regressions, the exp.prof profiler/flamegraph suite (--strict-types), and
 ;;;         the exp.lsp language-server suite (--strict-types --caps none; it also indexes bench/mini_alien.aln and
@@ -167,11 +168,13 @@
       nil
       nil)))
 
-;; Section fs: exp.fs_safe live suite and the round-18 exp.sh/exp.testkit regressions, in every mode.
+;; Section fs: exp.fs_safe live suite, the round-18 exp.sh/exp.testkit regressions and the exp.testkit
+;; invalid-argument regressions, in every mode.
 (def run-fs (repo-dir alien tally) (!io !exec)
   (->> tally
     (run-modes repo-dir alien "exp_fs_safe" "tests/exp_fs_safe_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
-    (run-modes repo-dir alien "exp_r18_audit" "tests/exp_r18_audit_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
+    (run-modes repo-dir alien "exp_r18_audit" "tests/exp_r18_audit_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_testkit_args" "tests/exp_testkit_args_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
 
 ;; Compiles snippet src into a temp file under tmp-dir and verifies that build/alien exits non-zero with err-needle.
 (def run-reject-check (repo-dir alien tmp-dir name desc src err-needle tally) (!io !fs !exec)

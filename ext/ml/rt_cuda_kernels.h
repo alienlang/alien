@@ -854,17 +854,21 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             }
 
             int status = 0;
-            while (waitpid(child, &status, 0) < 0) {
-                if (errno != EINTR) break;
+            pid_t waited;
+            while ((waited = waitpid(child, &status, 0)) < 0 && errno == EINTR) {
             }
+            int wait_errno = errno;
             unlink(tmp_c);
 
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            /* A failed waitpid (ECHILD: SIGCHLD ignored, so the child was reaped elsewhere) leaves status 0,
+             * which would read as a clean exit; the compiler's result is unknown, so treat it as a failure. */
+            if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
                 unlink(tmp_so);
                 close(lock_fd);
                 if (errcode) strcpy(errcode, "ERR_COMPILE");
                 if (errbuf && errsz > 0) {
-                    snprintf(errbuf, errsz, "C11 kernel compile failed (status=%d)", status);
+                    if (waited < 0) snprintf(errbuf, errsz, "C11 kernel compile status lost: waitpid: %s", strerror(wait_errno));
+                    else snprintf(errbuf, errsz, "C11 kernel compile failed (status=%d)", status);
                 }
                 return -1;
             }

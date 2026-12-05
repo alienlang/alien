@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; tests/rt_exec_sigchld_check.aln -- sys-exec and proc-wait report the real exit status under an inherited SIGCHLD=SIG_IGN
+;;; Usage: [COMPILER=...] [EVAL=...] [CLI=...] ./tests/rt_exec_sigchld_check.aln [work-dir]
+;;;
+;;; A parent that ignores SIGCHLD (for example `env --ignore-signal=CHLD`, or a daemon that set SIG_IGN before execve)
+;;; makes the kernel reap every child itself, so wait4 fails with ECHILD and sys-exec used to report status 0 for
+;;; `exit 7`, `false` and SIGKILL alike. Standalone binaries now reset SIGCHLD to SIG_DFL before they fork. This runs a
+;;; probe with SIGCHLD ignored on x86-64 -O1/-O2, AArch64 -O1/-O2 under qemu-aarch64, ACR, each on the default and a
+;;; 64 KiB heap, and under alien-eval. A --link-exe build (host runtime, cc required) leaves the host's disposition
+;;; alone and must raise "File I/O error" instead of printing a status.
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.testkit :as tk)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Return the first line of text, or "" when it is empty.
+(def first-line ((text str)) -> str
+  (let ((lines (s/split-lines text)))
+    (if (pairp lines) (car lines) "")))
+
+;; Probe: two exit codes, a SIGKILL death, captured output, a proc-wait status, and the child's SIGCHLD SigIgn bit.
+(def probe-source () -> str
+  (cat
+    "(def main () (!exec !try)\n"
+    "  (list (car (sys-exec (list \"/bin/sh\" \"-c\" \"exit 7\") \"\"))\n"
+    "        (car (sys-exec (list \"false\") \"\"))\n"
+    "        (car (sys-exec (list \"/bin/sh\" \"-c\" \"kill -9 $$\") \"\"))\n"
+    "        (sys-exec (list \"/bin/sh\" \"-c\" \"echo out; echo err >&2; exit 3\") \"\")\n"
+    "        (xa-try (lambda () (proc-wait (proc-spawn (list \"/bin/sh\" \"-c\" \"echo hi; exit 5\")))))\n"
+    "        (sys-exec (list \"/bin/sh\" \"-c\" \"v=$(grep SigIgn /proc/self/status | cut -f2); echo $((0x$v & 0x10000))\")\n"
+    "                  \"\")))\n"))
+
+;; The probe's expected result line, with or without SIGCHLD ignored (children always start with SIGCHLD at SIG_DFL).
+(def probe-expected () -> str
+  "(7 1 -9 (3 \"out\\n\" \"err\\n\") #(ok 5) (0 \"0\\n\" \"\"))")
+
+;; Host-runtime probe: prints the status of a child exiting 7, so a silently lost status would print 0.
+(def loud-source () -> str
+  "(def main () (!io !exec)\n  (print (format-sexp (car (sys-exec (list \"/bin/sh\" \"-c\" \"exit 7\") \"\"))))\n  0)\n")
+
+;; Folds one named result into the (passed . failed) tally, printing PASS or the failure detail.
+(def note ((label str) (err (? str)) (acc (pair i64 i64))) -> (pair i64 i64) !io
+  (if (null err)
+    (progn
+      (print (cat "  [PASS] " label))
+      (cons (fx+ (car acc) 1) (cdr acc)))
+    (progn
+      (print (cat "  [FAIL] " label ": " err))
+      (cons (car acc) (fx+ (cdr acc) 1)))))
+
+;; Runs argv with SIGCHLD ignored when ign-p, returning nil when it exits 0 with the expected first line.
+(def run-expect ((argv (list str)) (ign-p bool)) -> (? str) !exec
+  (let* ((full (if ign-p (cons "/usr/bin/env" (cons "--ignore-signal=CHLD" argv)) argv))
+         (res (sh/exec-cmd full ""))
+         (got (first-line (at res 1))))
+    (cond
+      ((not (fx= (at res 0) 0))
+       (cat "exit " (str (at res 0)) ": " (s/trim (cat (at res 1) (at res 2)))))
+      ((not (equal got (probe-expected)))
+       (cat "expected " (probe-expected) ", got " got))
+      (t nil))))
+
+;; Checks one runnable probe (argv prefix before --call main) with SIGCHLD ignored and inherited normally, on the
+;; default heap and, when gc-p, on a 64 KiB heap.
+(def check-runner ((label str) (prefix (list str)) (gc-p bool) (acc (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((call (list "--call" "main"))
+         (gc (list "--gc-size" "65536" "--call" "main"))
+         (a1 (note (cat label " SIGCHLD=SIG_IGN") (run-expect (append prefix call) t) acc))
+         (a2 (note (cat label " inherited SIGCHLD") (run-expect (append prefix call) nil) a1)))
+    (if gc-p
+      (note (cat label " GC64K SIGCHLD=SIG_IGN") (run-expect (append prefix gc) t) a2)
+      a2)))
+
+;; Compiles the probe for one backend/tier with the compiler binary and checks the resulting ELF (under qemu when given).
+(def check-compiled ((comp str) (backend str) (o2-p bool) (label str) (qemu (? str)) (src str) (bin str)
+                     (acc (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((cres (tk/compile-aln comp backend o2-p src bin)))
+    (if (not (fx= (at cres 0) 0))
+      (note (cat label " compile") (cat "rc " (str (at cres 0)) ": " (s/trim (at cres 2))) acc)
+      (check-runner label (if (null qemu) (list bin) (list qemu bin)) t acc))))
+
+;; Builds the probe with the CLI using extra flags (ACR) and checks the binary (under qemu when given).
+(def check-cli-built ((cli str) (flags (list str)) (label str) (qemu (? str)) (src str) (bin str)
+                      (acc (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((bres (sh/exec-cmd (cons cli (append flags (list "--file" src "--out-elf" bin))) "")))
+    (if (not (fx= (at bres 0) 0))
+      (note (cat label " build") (cat "rc " (str (at bres 0)) ": " (s/trim (cat (at bres 1) (at bres 2)))) acc)
+      (check-runner label (if (null qemu) (list bin) (list qemu bin)) t acc))))
+
+;; --link-exe host runtime: a normal run prints 7; with SIGCHLD ignored the status is unrecoverable, so the program must
+;; fail with "File I/O error" and print nothing (it printed a fake 0 before).
+(def check-link-exe ((cli str) (src str) (bin str) (acc (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((bres (sh/exec-cmd (list cli "--file" src "--link-exe" bin) "")))
+    (if (not (fx= (at bres 0) 0))
+      (note "link-exe build" (cat "rc " (str (at bres 0)) ": " (s/trim (cat (at bres 1) (at bres 2)))) acc)
+      (let* ((r1 (sh/exec-cmd (list bin) ""))
+             (a1 (note "link-exe inherited SIGCHLD prints 7"
+                       (if (and (fx= (at r1 0) 0) (equal (first-line (at r1 1)) "7"))
+                         nil
+                         (cat "exit " (str (at r1 0)) ", stdout " (format-sexp (at r1 1))))
+                       acc))
+             (r2 (sh/exec-cmd (list "/usr/bin/env" "--ignore-signal=CHLD" bin) "")))
+        (note "link-exe SIGCHLD=SIG_IGN raises instead of a fake status"
+              (if (and (not (fx= (at r2 0) 0)) (equal (at r2 1) "") (s/contains (at r2 2) "File I/O error"))
+                nil
+                (cat "exit " (str (at r2 0)) ", stdout " (format-sexp (at r2 1)) ", stderr "
+                     (format-sexp (s/trim (at r2 2)))))
+              a1)))))
+
+;; Runs every available mode, printing [SKIP] for missing optional tools; returns the (passed . failed) tally.
+(def run-all ((comp str) (eval-bin str) (cli str) (work-dir str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src (sh/path-join work-dir "probe.aln"))
+         (loud (sh/path-join work-dir "loud.aln"))
+         (_w1 (write-file src (probe-source)))
+         (_w2 (write-file loud (loud-source)))
+         (qemu (sh/find-qemu-aarch64))
+         (cc (sh/which "cc"))
+         (a1 (check-compiled comp "x86-64" nil "x86-64 -O1" nil src (sh/path-join work-dir "x64_o1") (cons 0 0)))
+         (a2 (check-compiled comp "x86-64" t "x86-64 -O2" nil src (sh/path-join work-dir "x64_o2") a1))
+         (a3 (check-cli-built cli (list "--acr" "--no-actor-fastpath") "x86-64 ACR" nil src
+               (sh/path-join work-dir "x64_acr") a2))
+         (a4 (check-runner "alien-eval" (list eval-bin "--eval-file" src) nil a3))
+         (a5 (if (null qemu)
+               (progn (print "  [SKIP] aarch64 -O1/-O2/ACR under SIGCHLD=SIG_IGN: qemu-aarch64 not found") a4)
+               (->> a4
+                 (check-compiled comp "aarch64" nil "aarch64 -O1" qemu src (sh/path-join work-dir "a64_o1"))
+                 (check-compiled comp "aarch64" t "aarch64 -O2" qemu src (sh/path-join work-dir "a64_o2"))
+                 (check-cli-built cli (list "--acr" "--no-actor-fastpath" "--target" "aarch64-linux") "aarch64 ACR" qemu
+                   src (sh/path-join work-dir "a64_acr"))))))
+    (if (null cc)
+      (progn (print "  [SKIP] link-exe host runtime under SIGCHLD=SIG_IGN: cc not found") a5)
+      (check-link-exe cli loud (sh/path-join work-dir "loud_exe") a5))))
+
+;; Entry point: preflights `env --ignore-signal` (GNU coreutils 8.31+), runs every mode and prints the summary.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work-dir (if (pairp args) (car args) "build/rt_exec_sigchld_check"))
+         (comp (env-nonempty "COMPILER" "build/alien-compiler"))
+         (eval-bin (env-nonempty "EVAL" "build/alien-eval"))
+         (cli (env-nonempty "CLI" "build/alien")))
+    (cond
+      ((not (fx= (at (sh/exec-cmd (list "/usr/bin/env" "--ignore-signal=CHLD" "true") "") 0) 0))
+       (print "[SKIP] rt_exec_sigchld_check: env --ignore-signal not found (needs GNU coreutils 8.31+)")
+       0)
+      ((not (sh/mkdir-p work-dir))
+       (print-err (cat "FAIL: could not create work directory: " work-dir))
+       1)
+      (t
+       (let ((tally (run-all comp eval-bin cli work-dir)))
+         (print (cat "rt_exec_sigchld_check: " (str (car tally)) " passed, " (str (cdr tally)) " failed"))
+         (if (fx= (cdr tally) 0)
+           (progn (print "rt_exec_sigchld_check: PASS") 0)
+           1))))))

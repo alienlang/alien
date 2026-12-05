@@ -3330,6 +3330,27 @@
             (sys-void rt_sigaction 13 (ptr->i64 sa) 0 8)
             (sys-void rt_sigaction 25 (ptr->i64 sa) 0 8)))))
 
+    ;; Called by the parent before it forks a child it will reap. SIGCHLD = SIG_IGN (inherited across execve) or
+    ;; SA_NOCLDWAIT makes the kernel reap that child itself, so wait4 fails with ECHILD and the exit status is lost.
+    ;; Standalone binaries own the process, so this resets the disposition to SIG_DFL. A custom handler keeps its
+    ;; mask, restorer and other flags, and only SA_NOCLDWAIT is cleared. Library builds leave the host's disposition
+    ;; alone, and the callers fail on the wait4 error instead.
+    (routine "rt_w1s_sigchld_dfl" () -> ()
+      (attrs noguard)
+      (impl
+        (static
+          (let ((sa ptr (alloca 32)))
+            (memset sa 0 32)
+            (if (== (sys rt_sigaction 17 0 (ptr->i64 sa) 8) 0)
+              (let ((h i64 (load i64 sa 0))
+                    (fl i64 (load i64 sa 8)))
+                (if (or (== h 1) (!= (and fl 2) 0))
+                  (progn
+                    (if (== h 1) (store i64 sa 0 0))
+                    (store i64 sa 8 (and fl -3))
+                    (sys-void rt_sigaction 17 (ptr->i64 sa) 0 8)))))))
+        (portable (ret))))
+
     (routine "rt_init_main_stk" () -> ()
       (attrs noguard)
       (impl
@@ -4374,6 +4395,7 @@
                 (sys-void close (sext i64 (load i32 (i64->ptr p2) 4)))
                 (call-void "rt_w1s_io_err")
                 (ret (nil)))))
+          (call-void "rt_w1s_sigchld_dfl")
           (let* ((in_rd i64 (sext i64 (load i32 (i64->ptr p1) 0)))
                  (in_wr i64 (sext i64 (load i32 (i64->ptr p1) 4)))
                  (out_rd i64 (sext i64 (load i32 (i64->ptr p2) 0)))
@@ -4516,8 +4538,17 @@
                     (call-void "rt_w1s_io_err"))
                   (ret (nil))))
               (store i64 (i64->ptr wst) 0 0)
-              (while (== (sys wait4 pid wst 0 0) -4)
-                (set! pid pid))
+              ;; wait4 retries EINTR. Any other failure (ECHILD: the child was reaped elsewhere) means the exit status
+              ;; is lost, so raise the I/O error instead of reporting status 0.
+              (let ((wrc i64 (sys wait4 pid wst 0 0)))
+                (while (== wrc -4)
+                  (set! wrc (sys wait4 pid wst 0 0)))
+                (if (< wrc 0)
+                  (progn
+                    (if (> out_buf 0) (sys-void munmap out_buf out_cap))
+                    (if (> err_buf 0) (sys-void munmap err_buf err_cap))
+                    (call-void "rt_w1s_io_err")
+                    (ret (nil)))))
               (let* ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
                      (sig i64 (and status 127))
                      (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig))))
@@ -6874,6 +6905,7 @@
                   (call-void "rt_w1s_proc_unlock")
                   (call-void "rt_w1s_io_err")
                   (ret (nil)))))
+            (call-void "rt_w1s_sigchld_dfl")
             (let* ((in_rd i64 (sext i64 (load i32 (i64->ptr p_in) 0)))
                    (in_wr i64 (sext i64 (load i32 (i64->ptr p_in) 4)))
                    (out_rd i64 (sext i64 (load i32 (i64->ptr p_out) 0)))

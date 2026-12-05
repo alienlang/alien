@@ -1,0 +1,88 @@
+;;; tests/exp_testkit_args_test.aln -- exp.testkit entry points return their failure value for invalid arguments
+;;; (run by tests/run_exp_pkg_test.aln)
+;;;
+;;; 36ad5e2 typed check-assembled, backend-entry and compile-aln with (? str) / bool parameters and skip-tools with
+;;; (list str). After that, (tk/check-assembled 42) or (tk/backend-entry 42 nil) became a static type error, and the
+;;; same value known only at run time trapped with "Runtime type error". It no longer reached the failure value that
+;;; the function bodies already return. Each case runs once with literal arguments, which must type-check, and once
+;;; with the same values decoded at run time, which must not trap.
+
+(import exp.testkit :as tk)
+
+;; Folds one named check into the running (passed . failed) tally, printing a diagnostic on failure.
+(def check ((label str) (ok bool) (acc (pair i64 i64))) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car acc) 1) (cdr acc))
+    (progn
+      (print (cat "[FAIL] " label))
+      (cons (car acc) (fx+ (cdr acc) 1)))))
+
+;; Decodes one Alien literal at run time, so the static checker only sees `any`.
+(def dyn ((src str)) -> any
+  (car (parse-lisp src)))
+
+;; The failure pair check-assembled returns for a repo-root that is not a non-empty NUL-free string.
+(def bad-root () -> (pair bool str)
+  (cons nil "check-assembled: invalid repo-root"))
+
+;; Literal invalid arguments: the calls must type-check and return the documented failure values.
+(def test-literal ((acc (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (->> (check "check-assembled 42" (equal (tk/check-assembled 42) (bad-root)) acc)
+    (check "check-assembled nil" (equal (tk/check-assembled nil) (bad-root)))
+    (check "check-assembled symbol"
+      (equal (tk/check-assembled 'repo) (bad-root)))
+    (check "check-assembled empty string"
+      (equal (tk/check-assembled "") (bad-root)))
+    (check "backend-entry 42 -> nil" (null (tk/backend-entry 42 nil)))
+    (check "backend-entry x86-64 with o2-p 1 -> -O2 entry"
+      (equal (tk/backend-entry "x86-64" 1) "xa-compile-air-m4b-elf-o2"))
+    (check "backend-entry aarch64 with o2-p 'yes -> -O2 entry"
+      (equal (tk/backend-entry "aarch64" 'yes) "xa-compile-air-a64-to-elf-o2"))
+    (check "compile-aln backend 42 -> rc 2 unknown target"
+      (equal (tk/compile-aln "alien-compiler" 42 nil "a.aln" "a.out")
+             (vec 2 "" "compile-aln: unknown target: 42")))
+    (check "compile-aln compiler 42 -> rc 2 invalid path"
+      (equal (tk/compile-aln 42 "x86-64" nil "a.aln" "a.out") (vec 2 "" "compile-aln: invalid path argument")))
+    (check "compile-aln src-path nil with o2-p 1 -> rc 2 invalid path"
+      (equal (tk/compile-aln "alien-compiler" "x86-64" 1 nil "a.out")
+             (vec 2 "" "compile-aln: invalid path argument")))
+    (check "compile-aln out-elf symbol -> rc 2 invalid path"
+      (equal (tk/compile-aln "alien-compiler" "aarch64" t "a.aln" 'out)
+             (vec 2 "" "compile-aln: invalid path argument")))
+    (check "skip-tools skips non-string lines"
+      (equal (tk/skip-tools (list "[SKIP] x: lean not found" 42 'sym nil)) "lean"))))
+
+;; Run-time invalid arguments: no parameter guard may trap, so every xa-try result is #(ok <failure value>).
+(def test-dynamic ((acc (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((n42 (dyn "42"))
+         (sym (dyn "repo"))
+         (one (dyn "1")))
+    (->> (check "run-time check-assembled 42"
+                (equal (xa-try (lambda () (tk/check-assembled n42))) (vec 'ok (bad-root))) acc)
+      (check "run-time check-assembled symbol"
+        (equal (xa-try (lambda () (tk/check-assembled sym))) (vec 'ok (bad-root))))
+      (check "run-time backend-entry 42 -> nil"
+        (equal (xa-try (lambda () (tk/backend-entry n42 nil))) (vec 'ok nil)))
+      (check "run-time backend-entry o2-p 1 -> -O2 entry"
+        (equal (xa-try (lambda () (tk/backend-entry "x86-64" one))) (vec 'ok "xa-compile-air-m4b-elf-o2")))
+      (check "run-time compile-aln backend 42 -> rc 2 unknown target"
+        (equal (xa-try (lambda () (tk/compile-aln "alien-compiler" n42 nil "a.aln" "a.out")))
+               (vec 'ok (vec 2 "" "compile-aln: unknown target: 42"))))
+      (check "run-time compile-aln compiler 42 -> rc 2 invalid path"
+        (equal (xa-try (lambda () (tk/compile-aln n42 "x86-64" nil "a.aln" "a.out")))
+               (vec 'ok (vec 2 "" "compile-aln: invalid path argument"))))
+      (check "run-time compile-aln src-path symbol -> rc 2 invalid path"
+        (equal (xa-try (lambda () (tk/compile-aln "alien-compiler" "x86-64" one sym "a.out")))
+               (vec 'ok (vec 2 "" "compile-aln: invalid path argument"))))
+      (check "run-time skip-tools skips non-string lines"
+        (equal (xa-try (lambda () (tk/skip-tools (dyn "(\"[SKIP] x: lean not found\" 42 repo)"))))
+               (vec 'ok "lean"))))))
+
+;; Runs both groups and prints ALL_TESTS_PASSED, or raises on any failure.
+(def main () (!io !fs-ro !exec !try)
+  (let* ((a1 (test-literal (cons 0 0)))
+         (a2 (test-dynamic a1)))
+    (print (cat "EXP_TESTKIT_ARGS_TEST: " (str (car a2)) " passed, " (str (cdr a2)) " failed"))
+    (if (fx> (cdr a2) 0)
+      (error (cat "exp_testkit_args_test failed with " (str (cdr a2)) " failures"))
+      (progn (print "ALL_TESTS_PASSED") 0))))

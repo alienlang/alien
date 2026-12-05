@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|cli|verify [--cert <path>]|cuda] (default: all)
-;;;   m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
-;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|cli|verify [--cert <path>]|cuda] (default: all)
+;;;   m0..m10 Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K); live-GPU and ptxas gates
+;;;           [SKIP] on CPU-only hosts
+;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9/M10 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
 (import exp.str :as s)
@@ -698,7 +699,9 @@
        "      \"M9_INFER_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m9 infer pure probe failed\"))))\n"))
 
-;; Run the M9 suite: --caps none purity probes, M9 inference tests, RLVR demo, DLRM, and all M9 suites.
+;; Run the M9 suite: --caps none purity probes, M9 inference tests, RLVR demo, DLRM, and all M9 suites, including the
+;; round-12/13 regressions (GPU verifier with optional ptxas, CUDA Graph fake driver, autograd/BPE, ML fusion,
+;; RecSys 2-rank TCP and C11/CUDA red-team rounds).
 (def run-m9 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m9_pure_probe.aln"))
          (wr (sh/write-atomic probe-path (m9-pure-probe-src) 384))
@@ -745,6 +748,19 @@
         nil "M9B_RECSYS_PROD_OK" (ml-modes))
       (run-modes repo-dir alien "m9b_bug_swarm_r5_test" "tests/ml/m9b_bug_swarm_r5_test.aln"
         nil "M9B_BUG_SWARM_R5_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_autograd_bpe_r13_test" "tests/ml/m9_autograd_bpe_r13_test.aln"
+        nil "M9_AUTOGRAD_BPE_R13_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_gpuverify_r12_test" "tests/ml/m9_gpuverify_r12_test.aln"
+        nil "ALL M9 GPU VERIFIER R12 TESTS PASSED" (ml-modes))
+      (run-modes-entry repo-dir alien "m9_cudagraph_r12_test" "tests/ml/m9_cudagraph_r12_test.aln"
+        nil "xa-cli-main" "M9_CUDAGRAPH_R12_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_mlfuse_r12_test" "tests/ml/m9_mlfuse_r12_test.aln"
+        nil "M9_MLFUSE_R12_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m9_recsys_r13_test" "tests/ml/m9_recsys_r13_test.aln"
+        nil "M9_RECSYS_R13_OK" (ml-modes))
+      ;; -O1 only: each run rebuilds four C11 daemon variants (about 2.5 minutes) and the checks run in that C11 code.
+      (run-modes repo-dir alien "m9_c11cuda_r13_test" "tests/ml/m9_c11cuda_r13_test.aln"
+        nil "M9_C11CUDA_R13_ALL_PASSED" (list 'o1))
       (run-marker-check repo-dir
         "m9 example (examples/ml/train_dlrm.aln)"
         (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
@@ -755,6 +771,54 @@
         (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/rlvr_loop_demo.aln" "--run" "xa-cli-main")
         nil
         "RLVR_LOOP_DEMO_PASSED"))))
+
+;; Reports whether some python3 (on PATH, /usr/local/bin or /usr/bin) imports torch, the same lookup that
+;; tests/ml/m10_flash_hstu_test.aln uses for its PyTorch parity reference.
+(def torch-python-p () (!fs-ro !exec)
+  (torch-python-loop (list (sh/which "python3") "/usr/local/bin/python3" "/usr/bin/python3")))
+
+;; Tries each python3 candidate in order until one imports torch.
+(def torch-python-loop (cands) (!fs-ro !exec)
+  (cond
+    ((null cands) nil)
+    ((and (stringp (car cands)) (sh/exec-p (car cands))
+          (fx= 0 (at (sh/exec-cmd (list (car cands) "-c" "import torch") "") 0)))
+     t)
+    (t (torch-python-loop (cdr cands)))))
+
+;; Run the M10 suite: recsys models and online metrics, trainer, TBE/quantized tables/bucketed DDP, round-23
+;; regressions, GPU/TBE/HSTU formal parity, the built-in PTX and hygiene gate, CUDA fusion planning, RecSys HTTP
+;; serving, GPU plan-op unification (fresh daemon, mock libcuda) and, with PyTorch, Jagged Flash-HSTU. Live-GPU gates
+;; and ptxas checks [SKIP] on CPU-only hosts. The end-to-end suites whose behavior lives in separately built binaries
+;; run at -O1 only, and CUDA fusion planning skips GC64K. Not run: m10_shm_ipc_test (it asserts a wall-clock SHM
+;; round-trip bound, unreliable on loaded hosts) and m10_cuda_sampling_test (live GPU only).
+(def run-m10 (repo-dir alien tally) (!io !fs-ro !exec)
+  (let ((t1 (->> tally
+              (run-modes repo-dir alien "m10_recsys_models_test" "tests/ml/m10_recsys_models_test.aln"
+                nil "M10_RECSYS_MODELS_OK" (ml-modes))
+              (run-modes repo-dir alien "m10_trainer_test" "tests/ml/m10_trainer_test.aln"
+                nil "M10_TRAINER_TEST_OK" (ml-modes))
+              (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
+                nil "M10_ALL_TESTS_PASSED" (ml-modes))
+              (run-modes repo-dir alien "m10_bug_swarm_r23_test" "tests/ml/m10_bug_swarm_r23_test.aln"
+                nil "M10_BUG_SWARM_R23_PASSED" (ml-modes))
+              (run-modes repo-dir alien "m10_formal_gpu_proofs_test" "tests/ml/m10_formal_gpu_proofs_test.aln"
+                nil "M10_FORMAL_GPU_PROOFS_ALL_PASSED" (ml-modes))
+              (run-modes repo-dir alien "m10_ptx_hygiene_test" "tests/ml/m10_ptx_hygiene_test.aln"
+                nil "M10_PTX_HYGIENE_ALL_PASSED" (ml-modes))
+              ;; -O1 and -O2 only: verifying every fused kernel under the 64 KiB GC64K heap takes over 10 minutes.
+              (run-modes repo-dir alien "m10_cuda_fuse_test" "tests/ml/m10_cuda_fuse_test.aln"
+                nil "M10_CUDA_FUSE_TESTS_PASSED" (list 'o1 'o2))
+              (run-modes repo-dir alien "m10_serve_recsys_e2e_test" "tests/ml/m10_serve_recsys_e2e_test.aln"
+                nil "M10_SERVE_RECSYS_E2E_ALL_PASSED" (list 'o1))
+              (run-modes-entry repo-dir alien "m10_gpu_plan_unify_test" "tests/ml/m10_gpu_plan_unify_test.aln"
+                nil "xa-cli-main" "M10_GPU_PLAN_UNIFY_PASSED" (list 'o1)))))
+    (if (torch-python-p)
+      (run-modes repo-dir alien "m10_flash_hstu_test" "tests/ml/m10_flash_hstu_test.aln"
+        nil "M10 Jagged Flash-HSTU Suite: ALL PASSED" (list 'o1) t1)
+      (progn
+        (print "[SKIP] m10_flash_hstu_test: python3 with PyTorch not found")
+        (tally-skip t1)))))
 
 ;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
@@ -1278,18 +1342,21 @@
                    t11))
             (t13 (if (or all-p (equal section "m9"))
                    (run-m9 repo-dir alien tmp-dir t12)
-                   t12)))
+                   t12))
+            (t14 (if (or all-p (equal section "m10"))
+                   (run-m10 repo-dir alien t13)
+                   t13)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t13)
-         t13)))))
+         (run-cli repo-dir alien tmp-dir t14)
+         t14)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|cli|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|cli|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "cli" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "cli" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
@@ -1317,9 +1384,9 @@
       ((eq kind 'help)
        (progn
          (print (usage-str))
-         (print "  m0..m9    Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  m0..m10   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m8_llama  Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main across -O1, -O2, GC64K)")
-         (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
+         (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (10 formal modules, M8+M9+M10 suites)")
          (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu)")
          0))
       ((eq kind 'err)

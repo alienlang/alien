@@ -19,6 +19,12 @@
   ;; a diagnostic instead of letting a parameter guard raise.
   (type CheckValue any)
 
+  ;; One unvalidated argument of an entry point that checks it in its own body (check-assembled, backend-entry,
+  ;; compile-aln, skip-tools lines). Gradual by design: a non-string path or target, a truthy non-bool o2-p flag
+  ;; or a non-string skip line yields that entry point's documented failure value (or is skipped), instead of a
+  ;; static type error or a parameter-guard trap.
+  (type ArgValue any)
+
   ;; Subprocess compilation result tuple carrying exit code, stdout, and stderr.
   (type CompileRes (tuple i64 str str))
 
@@ -52,8 +58,8 @@
   (def- has-nul-p ((s str)) -> bool
     (fx>= (bytes-find-byte s 0 0) 0))
 
-  ;; Check that a value is a non-empty NUL-free string.
-  (def- valid-nonempty-str-p ((s (? str))) -> bool
+  ;; Check that a value is a non-empty NUL-free string; any other value (nil, numbers, symbols) is rejected.
+  (def- valid-nonempty-str-p ((s ArgValue)) -> bool
     (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
 
   ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
@@ -307,7 +313,8 @@
                 (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
 
   ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
-  (def check-assembled ((repo-root (? str))) -> AsmCheckResult (!fs-ro !try)
+  ;; A repo-root that is not a non-empty NUL-free string returns `(nil . "check-assembled: invalid repo-root")`.
+  (def check-assembled ((repo-root ArgValue)) -> AsmCheckResult (!fs-ro !try)
     (if (not (valid-nonempty-str-p repo-root))
       (cons nil "check-assembled: invalid repo-root")
       (let ((mk-path (path-join repo-root "Makefile"))
@@ -350,8 +357,9 @@
   ;; Backend entrypoint selection & compiler invocation
   ;; -------------------------------------------------------------------------
 
-  ;; Map a target name ("x86-64" or "aarch64") and o2-p flag to its AIR compiler entrypoint, or nil.
-  (def backend-entry ((backend (? str)) (o2-p bool)) -> (? str)
+  ;; Map a target name ("x86-64" or "aarch64") and o2-p flag to its AIR compiler entrypoint, or nil for any other
+  ;; value (non-strings included); any truthy o2-p selects the -O2 entrypoint.
+  (def backend-entry ((backend ArgValue) (o2-p ArgValue)) -> (? str)
     (cond
       ((equal backend "x86-64")
        (if o2-p "xa-compile-air-m4b-elf-o2" "xa-compile-air-m4b-elf-packed"))
@@ -359,8 +367,9 @@
        (if o2-p "xa-compile-air-a64-to-elf-o2" "xa-compile-air-a64-to-elf-packed"))
       (t nil)))
 
-  ;; Compile src-path to out-elf with the given compiler binary, target, and -O2 flag, returning #(rc stdout stderr).
-  (def compile-aln ((compiler (? str)) (backend (? str)) (o2-p bool) (src-path (? str)) (out-elf (? str))) -> CompileRes !exec
+  ;; Compile src-path to out-elf with the given compiler binary, target, and -O2 flag, returning #(rc stdout stderr);
+  ;; an unknown target or a path that is not a non-empty NUL-free string returns rc 2 and runs nothing.
+  (def compile-aln ((compiler ArgValue) (backend ArgValue) (o2-p ArgValue) (src-path ArgValue) (out-elf ArgValue)) -> CompileRes !exec
     (let ((entry (backend-entry backend o2-p)))
       (cond
         ((null entry)
@@ -489,15 +498,15 @@
           (extract-tool-from-line-loop s end next-hit)))))
 
   ;; Collect missing tool names from every `[SKIP]` line matching `[: ](<tool>) not found`.
-  (def- collect-skip-tools-loop ((lines StrList) (acc StrList)) -> StrList
+  (def- collect-skip-tools-loop ((lines (list ArgValue)) (acc StrList)) -> StrList
     (if (null lines)
       acc
       (let* ((ln (car lines))
              (hit (if (stringp ln) (extract-tool-from-line-loop ln 0 nil) nil)))
         (collect-skip-tools-loop (cdr lines) (if (null hit) acc (cons hit acc))))))
 
-  ;; Extract sorted unique missing tool names matching `<tool> not found` joined by ", ".
-  (def skip-tools ((skip-lines StrList)) -> str
+  ;; Extract sorted unique missing tool names matching `<tool> not found` joined by ", " (non-string lines are skipped).
+  (def skip-tools ((skip-lines (list ArgValue))) -> str
     (if (null skip-lines)
       ""
       (let ((tools (sort-uniq-strs (collect-skip-tools-loop skip-lines nil))))

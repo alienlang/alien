@@ -2,7 +2,7 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_flash_hstu_test.aln --run main
 ;;; Optional env vars:
-;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan build)
+;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan build; default: built from ext/ml)
 ;;;   PTXAS_BIN       : override ptxas binary for real NVIDIA sm_80/sm_90 0-spill check
 
 (import exp.str :as strx)
@@ -900,12 +900,13 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Resolves the alien_ml_rt daemon path from ALIEN_ML_RT_BIN or build/alien_ml_rt.
-(def resolve-rt-bin () (!io !fs-ro !exec)
+;; Resolves the alien_ml_rt daemon: ALIEN_ML_RT_BIN when set, else one built from ext/ml (content-hash cached),
+;; never a prebuilt build/alien_ml_rt that may predate the current ext/ml sources.
+(def resolve-rt-bin () (!io !fs !fs-ro !exec)
   (let ((env-b (sh/getenv "ALIEN_ML_RT_BIN")))
     (if (and (stringp env-b) (fx> (len env-b) 0))
       env-b
-      "./build/alien_ml_rt")))
+      (assert-ok "build alien_ml_rt" (rt/rt-build-daemon "." nil)))))
 
 ;; Runs all M10 Jagged Flash-HSTU purity, parity, autograd, long-seq, PTX, and benchmark gates.
 (def main () (!io !fs !fs-ro !net !exec !try)
