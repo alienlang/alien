@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 129 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -149,6 +149,10 @@ function xaAcrPHookInfo(nm: unknown): unknown {
       return ["rt_acr_udp_recv_from", "io", 3n];
     } else if (al_equal(b, "__acr_rt_udp_close")) {
       return ["rt_acr_udp_close", "io", 1n];
+    } else if (al_equal(b, "__acr_rt_recv_i64_vec")) {
+      return ["rt_acr_recv_i64_vec", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_recv_f64_vec")) {
+      return ["rt_acr_recv_f64_vec", "actors", 1n];
     } else {
       return null;
     }
@@ -974,6 +978,24 @@ function xaAcrPAuditOpsStk(stk: unknown, fnName: unknown, opstr: unknown): unkno
 }
 
 /**
+ * True when a call.rt attribute list carries the lowering's (send-move "i64-vec"|"f64-vec") mark, i.e. its
+ * message is a uniquely owned (`!i64-vec` / `!f64-vec`) packed vector the sender can no longer reach.
+ */
+// local
+function xaAcrPSendMoveAttrP(attrs: unknown): unknown {
+  if ((!pairp(attrs))) {
+    return null;
+  } else if ((pairp(head(attrs)) &&
+    al_equal(String(head(head(attrs))), "send-move") &&
+    pairp(tail(head(attrs))) &&
+    (al_equal(nth(1n, head(attrs)), "i64-vec") || al_equal(nth(1n, head(attrs)), "f64-vec")))) {
+    return true;
+  } else {
+    return xaAcrPSendMoveAttrP(tail(attrs));
+  }
+}
+
+/**
  * Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
  * (cons new-inst delta-rewrites).
  */
@@ -987,7 +1009,11 @@ function xaAcrPRwInst(ins: unknown, fnName: unknown, userFns: unknown, valtbl: u
     if (al_truthy(xaAcrPForbiddenSymP(tgt))) {
       throw new Error(xaCat4("acr-pass: unsupported runtime call in ", fnName, ": ", tgt));
     } else {
-      const rw = xaAcrPRewriteActorRt(tgt);
+      const rw = (
+        (al_equal(tgt, "rt_b_send") && al_truthy(xaAcrPSendMoveAttrP(xaAirInstAttrs(ins))))
+          ? "rt_acr_send_move"
+          : xaAcrPRewriteActorRt(tgt)
+      );
       xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
       if ((rw === null)) {
         return cons(ins, 0n);

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -206,6 +206,10 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_udp_recv_from", "io", 3}
 		} else if alEqual(b, "__acr_rt_udp_close") {
 			return []any{"rt_acr_udp_close", "io", 1}
+		} else if alEqual(b, "__acr_rt_recv_i64_vec") {
+			return []any{"rt_acr_recv_i64_vec", "actors", 1}
+		} else if alEqual(b, "__acr_rt_recv_f64_vec") {
+			return []any{"rt_acr_recv_f64_vec", "actors", 1}
 		} else {
 			return nil
 		}
@@ -943,6 +947,22 @@ func xaAcrPAuditOpsStk(stk any, fnName any, opstr any) any {
 	}
 }
 
+// True when a call.rt attribute list carries the lowering's (send-move "i64-vec"|"f64-vec") mark, i.e. its
+// message is a uniquely owned (`!i64-vec` / `!f64-vec`) packed vector the sender can no longer reach.
+// local
+func xaAcrPSendMoveAttrP(attrs any) any {
+	if (!pairp(attrs)) {
+		return nil
+	} else if (pairp(alHead(attrs)) &&
+		alEqual(alStr(alHead(alHead(attrs))), "send-move") &&
+		pairp(alTail(alHead(attrs))) &&
+		(alEqual(nth(1, alHead(attrs)), "i64-vec") || alEqual(nth(1, alHead(attrs)), "f64-vec"))) {
+		return true
+	} else {
+		return xaAcrPSendMoveAttrP(alTail(attrs))
+	}
+}
+
 // Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
 // (cons new-inst delta-rewrites).
 // local
@@ -955,7 +975,7 @@ func xaAcrPRwInst(ins any, fnName any, userFns any, valtbl any) any {
 		if alTruthy(xaAcrPForbiddenSymP(tgt)) {
 			panic(xaCat4("acr-pass: unsupported runtime call in ", fnName, ": ", tgt))
 		} else {
-			rw := xaAcrPRewriteActorRt(tgt)
+			rw := func() any { if (alEqual(tgt, "rt_b_send") && alTruthy(xaAcrPSendMoveAttrP(xaAirInstAttrs(ins)))) { return "rt_acr_send_move" }; return xaAcrPRewriteActorRt(tgt) }()
 			xaAcrPAuditOpsStk(
 				func() any { if pairp(args) { return alTail(args) }; return nil }(),
 				fnName,

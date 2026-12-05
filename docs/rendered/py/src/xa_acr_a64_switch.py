@@ -314,10 +314,19 @@ def xa_acr_a64_poll_ir():
         [sym("ret")]
     ]
 
-# Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
-# Linux AArch64 SYS_madvise = 233.
+# Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
+# Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
 def xa_acr_a64_madvise_ir():
-    return [[sym("lbl"), "rt_acr_madvise"], [sym("movz"), 8, 233, 0], [sym("svc"), 0], [sym("ret")]]
+    return [
+        [sym("lbl"), "rt_acr_madvise"],
+        [sym("movz"), 8, 233, 0],
+        [sym("svc"), 0],
+        [sym("ret")],
+        [sym("lbl"), "rt_acr_sys_mremap"],
+        [sym("movz"), 8, 216, 0],
+        [sym("svc"), 0],
+        [sym("ret")]
+    ]
 
 # Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
 # Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
