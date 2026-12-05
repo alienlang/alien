@@ -4347,7 +4347,8 @@
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial) !jit
-  (let* ((has-mac (xa-umac-has-defmacro-p forms0))
+  (let* ((_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0 nil nil)))
+         (has-mac (xa-umac-has-defmacro-p forms0))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0)))
          (mforms0 (cond
                     (has-mac (xa-expand-program-if forms0 ifm))
@@ -6419,8 +6420,9 @@
     ((null xs) stk)
     (t (cons (cons in-pg xs) stk))))
 
-;; `defmacro` is collected only at top level or directly in a module body, so one inside a user-written (progn ...)
-;; would silently never expand: reject it up front, as alien-eval does (macro-emitted progns are spliced and collected).
+;; `defmacro`, `trait`, and `impl` are collected only at top level (or, for `defmacro`, directly in a module body), so
+;; one inside a user-written `(progn ...)` would silently be dropped or diverge from `alien-eval`: reject it up front
+;; (macro-emitted progns are spliced and collected later).
 (def xa-umac-chk-progn-defmacro-loop (stk)
   (if (null (pairp stk))
     t
@@ -6432,6 +6434,8 @@
           (cond
             ((and (car it) (equal hn "defmacro"))
              (error (cat "defmacro must be a top-level form, not inside (progn ...): " (format-sexp (nth 1 f)))))
+            ((and (car it) (or (equal hn "trait") (equal hn "impl")))
+             (error (cat "Trait error: " (cat hn " must be a top-level form, not inside (progn ...)"))))
             ((and (equal hn "module") (pairp (cdr (cdr f))))
              (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms (cdr (cdr f)) (car it) rem)))
             ((equal hn "progn")
@@ -6441,19 +6445,21 @@
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 ;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-;; builds.
+;; builds; returns `(hasm mforms start-id imp-unqual)`.
 (def xa-umac-prep-opts (forms0 allow-stash ifm)
   (let* ((forms (xa-norm-vec-lits forms0))
          (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
          (_chkx (xa-umac-chk-no-xam-defs forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (hasm (xa-mod-has-forms-p forms))
-         (mforms (if hasm (xa-expand-modules-if forms ifm) forms))
+         (mres (if hasm (xa-expand-modules-if-ext forms ifm) (cons forms nil)))
+         (mforms (car mres))
+         (imp-unqual (cdr mres))
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (_tmc (xa-tr-chk-macro-collide mforms ifm))
          (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1)))
-    (list hasm mforms start-id)))
+    (list hasm mforms start-id imp-unqual)))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 (def xa-umac-prep (forms0)
@@ -6636,9 +6642,11 @@
                (live (xa-umac-live-priv-loop seeds cmap dups nil)))
           (xa-umac-filter-live-privs forms cmap dups live nil))))))
 
-;; Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches.
-(def xa-umac-plan-pass-in (forms allow-pre)
-  (let* ((col (xa-umac-collect-macros forms nil nil))
+;; Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+;; macros, compile dispatchers+walker bundle, and partition forms into work batches.
+(def xa-umac-plan-pass-if (forms allow-pre ifm)
+  (let* ((_tmc (if allow-pre t (xa-tr-chk-macro-collide forms ifm)))
+         (col (xa-umac-collect-macros forms nil nil))
          (all-mset (car col))
          (macs (cdr col))
          (hm (xa-umac-index-helpers-in forms nil nil allow-pre))
@@ -6659,50 +6667,79 @@
              (part (xa-umac-partition forms rset 0 nil nil)))
         (cons t (list bundle (car part) (cdr part) rset helpers))))))
 
+;; Plan one macro-expansion wave with no sibling interface metadata.
+(def xa-umac-plan-pass-in (forms allow-pre)
+  (xa-umac-plan-pass-if forms allow-pre nil))
+
 ;; Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
 (def xa-umac-plan-pass (forms)
-  (xa-umac-plan-pass-in forms nil))
+  (xa-umac-plan-pass-if forms nil nil))
 
-;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates.
+;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
+;; in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
+;; rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
+;; (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
+;; Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
+(def xa-umac-run-pass-core (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual) !jit
+  (let* ((uforms (if allow-pre (xa-xao-after-sep forms) forms))
+         (seen-unit2 (xa-tr-macro-names uforms seen-unit))
+         (_tmc (xa-tr-chk-macro-set uforms ifm seen-unit2))
+         (_tic (xa-tr-chk-unqual-imports uforms ifm imp-unqual)))
+    (cond
+      ((null (xa-umac-has-defmacro-p forms)) (cons t (list forms hset seen-unit2)))
+      ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
+      (t
+       (let* ((_pchk (if (equal pass-num 0)
+                       (xa-mod-chk-privs-pre uforms)
+                       t))
+              (plan (xa-umac-plan-pass-if forms allow-pre ifm)))
+         (if (null (car plan))
+           plan
+           (let* ((pinfo (cdr plan))
+                  (bundle (nth 0 pinfo))
+                  (skel (nth 1 pinfo))
+                  (work (nth 2 pinfo))
+                  (hset2 (xa-umac-record-priv-helpers (nth 4 pinfo) hset))
+                  (smgs (xa-umac-mg-uniq-loop (list forms) nil nil))
+                  (bres (xa-umac-exec-batches bundle work start-id 0 nil t 512 left (nth 3 pinfo) smgs)))
+             (if (null (car bres))
+               bres
+               (let* ((bo (cdr bres))
+                      (nforms (xa-umac-splice-skel skel (nth 0 bo) nil))
+                      (nid (nth 1 bo)))
+                 (xa-umac-run-pass-core nforms nid (+ pass-num 1) allow-pre hset2 (nth 3 bo)
+                   ifm seen-unit2 imp-unqual))))))))))
+
+;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+;; against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+(def xa-umac-run-pass-if (forms start-id pass-num allow-pre hset left ifm) !jit
+  (let ((res (xa-umac-run-pass-core forms start-id pass-num allow-pre hset left ifm nil nil)))
+    (if (null (car res))
+      res
+      (cons t (cons (nth 0 (cdr res)) (nth 1 (cdr res)))))))
+
+;; Execute iterative macro-expansion waves with no sibling interface metadata.
 (def xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
-  (cond
-    ((null (xa-umac-has-defmacro-p forms)) (cons t (cons forms hset)))
-    ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
-    (t
-     (let* ((_pchk (if (equal pass-num 0)
-                     (xa-mod-chk-privs-pre (if allow-pre (xa-xao-after-sep forms) forms))
-                     t))
-            (plan (xa-umac-plan-pass-in forms allow-pre)))
-       (if (null (car plan))
-         plan
-         (let* ((pinfo (cdr plan))
-                (bundle (nth 0 pinfo))
-                (skel (nth 1 pinfo))
-                (work (nth 2 pinfo))
-                (hset2 (xa-umac-record-priv-helpers (nth 4 pinfo) hset))
-                (smgs (xa-umac-mg-uniq-loop (list forms) nil nil))
-                (bres (xa-umac-exec-batches bundle work start-id 0 nil t 512 left (nth 3 pinfo) smgs)))
-           (if (null (car bres))
-             bres
-             (let* ((bo (cdr bres))
-                    (nforms (xa-umac-splice-skel skel (nth 0 bo) nil))
-                    (nid (nth 1 bo)))
-               (if (xa-umac-has-defmacro-p nforms)
-                 (xa-umac-run-pass-h nforms nid (+ pass-num 1) allow-pre hset2 (nth 3 bo))
-                 (cons t (cons nforms hset2)))))))))))
+  (xa-umac-run-pass-if forms start-id pass-num allow-pre hset left nil))
 
-;; Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
-(def xa-umac-run-pass-try-h (forms start-id pass-num hset left) (!try !jit)
-  (let ((htry (xa-try (lambda () (xa-umac-has-defmacro-p forms)))))
+;; Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+;; imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+(def xa-umac-run-pass-try-core (forms start-id pass-num hset left seen-all imp-unqual) (!try !jit)
+  (let ((htry (xa-try (lambda ()
+                        (let* ((seen2 (xa-tr-macro-names forms seen-all))
+                               (_tmc (xa-tr-chk-macro-set forms nil seen2))
+                               (_tic (xa-tr-chk-unqual-imports forms nil imp-unqual)))
+                          (cons (xa-umac-has-defmacro-p forms) seen2))))))
     (cond
       ((not (equal (at htry 0) 'ok))
        (cons nil (if (stringp (at htry 1)) (at htry 1) (format-sexp (at htry 1)))))
-      ((null (at htry 1)) (cons t (cons forms hset)))
+      ((null (car (at htry 1))) (cons t (cons forms hset)))
       ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
       (t
-       (let ((ptry (xa-try (lambda ()
-                             (let ((_pchk (if (equal pass-num 0) (xa-mod-chk-privs-pre forms) t)))
-                               (xa-umac-plan-pass forms))))))
+       (let* ((seen2 (cdr (at htry 1)))
+              (ptry (xa-try (lambda ()
+                              (let ((_pchk (if (equal pass-num 0) (xa-mod-chk-privs-pre forms) t)))
+                                (xa-umac-plan-pass forms))))))
          (if (not (equal (at ptry 0) 'ok))
            (cons nil (if (stringp (at ptry 1)) (at ptry 1) (format-sexp (at ptry 1))))
            (let ((plan (at ptry 1)))
@@ -6723,7 +6760,11 @@
                        (cons nil (if (stringp (at stry 1)) (at stry 1) (format-sexp (at stry 1))))
                        (let ((nforms (at stry 1))
                              (nid (nth 1 bo)))
-                         (xa-umac-run-pass-try-h nforms nid (+ pass-num 1) hset2 (nth 3 bo)))))))))))))))
+                         (xa-umac-run-pass-try-core nforms nid (+ pass-num 1) hset2 (nth 3 bo) seen2 imp-unqual))))))))))))))
+
+;; Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+(def xa-umac-run-pass-try-h (forms start-id pass-num hset left) (!try !jit)
+  (xa-umac-run-pass-try-core forms start-id pass-num hset left nil nil))
 
 ;; macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 ;; from the expanded program so the run-time code is exactly the module's own definitions
@@ -6757,11 +6798,12 @@
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
            (start-id (nth 2 pr))
-           (res (xa-umac-run-pass-h mforms start-id 0 nil nil (xa-umac-total-fuel))))
+           (imp-unqual (nth 3 pr))
+           (res (xa-umac-run-pass-core mforms start-id 0 nil nil (xa-umac-total-fuel) ifm nil imp-unqual)))
       (if (null (car res))
         res
-        (let* ((out0 (car (cdr res)))
-               (hset (cdr (cdr res)))
+        (let* ((out0 (nth 0 (cdr res)))
+               (hset (nth 1 (cdr res)))
                (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
                (_chk (xa-check-no-internal-ops-opts out1 allow-stash))
                (out (xa-umac-prune-dead-helpers out1 hset)))
@@ -6786,7 +6828,8 @@
                   (hasm (nth 0 pr))
                   (mforms (nth 1 pr))
                   (start-id (nth 2 pr))
-                  (res (xa-umac-run-pass-try-h mforms start-id 0 nil (xa-umac-total-fuel))))
+                  (imp-unqual (nth 3 pr))
+                  (res (xa-umac-run-pass-try-core mforms start-id 0 nil (xa-umac-total-fuel) nil imp-unqual)))
              (if (null (car res))
                res
                (let ((etry (xa-try (lambda ()
@@ -8137,8 +8180,9 @@
          (xa-xao-read-pre-mods (cdr entries) (cons m acc))
          (error "Malformed XAO macro prelude module header"))))))
 
-;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
-(def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
+;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
+(def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) !jit
   (let* ((uforms (xa-norm-vec-lits unit-forms))
          (prelude (xa-norm-vec-lits prelude-items))
          (_chk1 (xa-check-no-internal-syms-only uforms))
@@ -8161,7 +8205,10 @@
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
          (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit uforms outer-mods nil) nil))
-         (umforms (if hasm (xa-expand-modules-with-mods-opt uforms outer-types seed-mods nil) uforms))
+         (mres (if hasm (xa-expand-modules-with-mods-ext uforms outer-types seed-mods nil nil) (cons uforms nil)))
+         (umforms (car mres))
+         (top-unqual (cdr mres))
+         (imp-names (if (null top-unqual) nil (xa-avl-keys-stk (list top-unqual) nil)))
          (umchk (if hasm (xa-mod-enforce-privs umforms) umforms))
          (ufn-names (xa-xao-unit-fn-names umchk nil))
          (other-p (xa-xao-extract-other-prelude pitems unit-idx-str ufn-names nil))
@@ -8170,18 +8217,31 @@
     (if (and (null (xa-umac-has-defmacro-p uforms))
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
-      uforms
+      (list uforms nil nil)
       (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
-             (res (xa-umac-run-pass-h combined start-id 0 t nil (xa-umac-total-fuel))))
+             (res (xa-umac-run-pass-core combined start-id 0 t nil (xa-umac-total-fuel) nil nil top-unqual)))
         (if (null (car res))
           (error (cat "Macro expansion error: " (cdr res)))
-          (let* ((uout0 (xa-xao-after-sep (car (cdr res))))
-                 (hset (cdr (cdr res)))
+          (let* ((uout0 (xa-xao-after-sep (nth 0 (cdr res))))
+                 (hset (nth 1 (cdr res)))
+                 (seen-unit (nth 2 (cdr res)))
+                 (mac-names (if (null seen-unit) nil (xa-avl-keys-stk (list seen-unit) nil)))
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
-            (xa-umac-prune-dead-helpers uout1 hset)))))))
+            (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names)))))))
+
+;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+(def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
+  (nth 0 (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str)))
+
+;; Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
+;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
+  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
+         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n"))))
+    (cat hdr (xa-std-format-program (nth 0 res)))))
 
 ;; ============================================================================
 ;; Milestone 2 AIR Compiler Driver (Stage-0 Pure)
@@ -14297,7 +14357,7 @@
                             "rt_ffi_val_to_bool" "rt_ffi_bool_to_val"
                             "rt_ffi_cstr_to_val" "rt_ffi_val_to_cstr_buf"
                             "rt_ffi_cleanup_unwind" "rt_ffi_cleanup_pop_one"
-                            "rt_ffi_set_last_err" "rt_ffi_set_last_err_val")
+                            "rt_ffi_set_last_err" "rt_ffi_clear_last_err" "rt_ffi_set_last_err_val")
                       nil))
          (mode-roots (if lib-p
                        (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"

@@ -2000,8 +2000,9 @@ func uniStream(c q.Quicconn, sid int64, owner AlPid[H3Ctl], buf string, client b
 
 // Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
 // appear on a request stream closes the connection with its H3 error code.
+// The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func requestActor(c q.Quicconn, sid int64, handler func(H3Request) H3Response) AlSym {
 	wire := readToFin(c, sid, nil, 0, 16777216, alWrap((sysTimeNs() + 30000000000)))
 	code := func() any { if (wire == nil) { return 0 }; return requestFrameCode(wire, 0, nil) }()
@@ -2057,7 +2058,7 @@ func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64) bool
 // Per-connection server actor: control stream, request dispatch, critical unidirectional stream
 // registration (claimed types) and graceful GOAWAY shutdown.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3Ctl]]int64, maxBidi int64, claimed []int64) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
@@ -2160,7 +2161,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 
 // Per-connection actor entry: open the control stream, then serve.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response) AlSym {
 	ctl := q.quicOpenStream(c, nil)
 	tag := sysTimeNs()
@@ -2233,7 +2234,7 @@ func removePid(ps []AlPid[H3Ctl], p AlPid[H3Ctl], acc []AlPid[H3Ctl]) []AlPid[H3
 
 // Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, conns []AlPid[H3Ctl]) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
@@ -2286,7 +2287,7 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 }
 
 // Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
-// !caps: (!io !actors !fs-ro !dyn)
+// !caps: (!io !actors !fs-ro !e)
 func acrH3Start(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response) *H3Server {
 	l := q.quicListen(host, port, cfg)
 	if (l == nil) {

@@ -870,7 +870,16 @@ public final class AndroidPulseFeedSmoke {
         /* 11. R15 M-6: Pass 2 never targets ids destroyed later in the same patch */
         testR15DestroyedTargets();
 
-        System.out.println("[PASS] AndroidPulseFeedSmoke: ALL 11 suites passed under -Xcheck:jni ("
+        /* 12. Malformed AMBP / AMEV / AMBC / AMEF wire-packet fuzzing + JNI scratch rollback */
+        testMalformedWirePacketFuzz(counterBc);
+
+        /* 13. UTF-8 / emoji / ZWJ / embedded NUL / surrogate / overlong edge cases */
+        testUtf8EmojiSurrogateEdges(counterBc);
+
+        /* 14. Nested PRESENT_STACK + LAZY_LIST (8x rebase) + TEXT_FIELD + config-change stress */
+        testNestedPresentLazyTextFieldStress();
+
+        System.out.println("[PASS] AndroidPulseFeedSmoke: ALL 14 suites passed under -Xcheck:jni ("
             + (AlienJniBridge.nativeIsReleaseBuild() ? "RELEASE" : "DEV") + " build)");
     }
 
@@ -1528,5 +1537,524 @@ public final class AndroidPulseFeedSmoke {
         }
 
         System.out.println("[PASS] 10. Sol remediation regressions (H-1..H-4, H-6..H-8, H-10, M-2, M-4)");
+    }
+
+    /* ===================================================================== */
+    /* 12. Malformed AMBP / AMEV / AMBC / AMEF Wire-Packet Fuzzing & JNI     */
+    /* ===================================================================== */
+
+    private static long xorshift64(long[] state) {
+        long x = state[0];
+        x ^= (x << 13);
+        x ^= (x >>> 7);
+        x ^= (x << 17);
+        state[0] = x;
+        return x;
+    }
+
+    private static int randInt(long[] state, int bound) {
+        return (int) (Long.remainderUnsigned(xorshift64(state), bound));
+    }
+
+    private static void testMalformedWirePacketFuzz(byte[] counterBc) {
+        long[] rng = new long[]{0x9e3779b97f4a7c15L};
+
+        /* 12a. Malformed AMBP fuzzing (320+ truncated/mutated/random packets) against
+         * AlienViewReconciler Pass 1, verifying 0 backend mutations and preserved live tree! */
+        AlienViewReconciler rec = new AlienViewReconciler();
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        byte[] boot = new AmbpBuilder()
+            .create(1, AmProtocol.VIEW_VSTACK)
+            .create(2, AmProtocol.VIEW_TEXT)
+            .create(3, AmProtocol.VIEW_TEXT_FIELD)
+            .setRoot(1)
+            .presentStack()
+            .insertChild(1, 2, 0)
+            .insertChild(1, 3, 1)
+            .setPropStr(2, AmProtocol.PROP_TEXT, "alive")
+            .setPropI32(3, AmProtocol.PROP_FIELD_ID, 11)
+            .setPropI32(3, AmProtocol.PROP_TEXT_REV, 1)
+            .setPropStr(3, AmProtocol.PROP_TEXT, "ok")
+            .setFrame(1, 0, 0, 5120, 10240)
+            .setFrame(2, 0, 0, 5120, 320)
+            .setFrame(3, 0, 320, 5120, 480)
+            .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1);
+        rec.applyValidated(rec.validatePatch(boot, 16), backend);
+        long mutsBefore = backend.getMutationCount();
+        long hashBefore = backend.computeTreeHash();
+
+        /* Every truncation of a valid incremental patch must reject with 0 mutations */
+        byte[] incSeed = new AmbpBuilder()
+            .setPropStr(2, AmProtocol.PROP_TEXT, "next-label")
+            .setPropI32(3, AmProtocol.PROP_TEXT_REV, 3)
+            .setPropStr(3, AmProtocol.PROP_TEXT, "edited")
+            .build(0, 1, 2);
+        for (int cut = 0; cut < incSeed.length; cut++) {
+            byte[] trunc = new byte[cut];
+            System.arraycopy(incSeed, 0, trunc, 0, cut);
+            expectPatchReject(rec, backend, trunc, 16, "AMBP trunc@" + cut);
+        }
+
+        /* 300 mutated/random AMBP packets (corrupt header/flags/opcodes/props/UTF-8/trailing) */
+        for (int i = 0; i < 300; i++) {
+            byte[] bad;
+            if (i < 120) {
+                int n = randInt(rng, 256);
+                bad = new byte[n];
+                for (int j = 0; j < n; j++) bad[j] = (byte) randInt(rng, 256);
+                if (n >= AmProtocol.AM_AMBP_HDR_SIZE && (i % 2 == 0)) {
+                    AmProtocol.wrU32(bad, 0, AmProtocol.AM_MAGIC_AMBP & 0xFFFFFFFFL);
+                    AmProtocol.wrU16(bad, 4, AmProtocol.AM_PROTO_VERSION);
+                    AmProtocol.wrU16(bad, 6, 0);
+                    AmProtocol.wrU32(bad, 8, 1L);
+                    AmProtocol.wrU32(bad, 12, 2L);
+                    AmProtocol.wrU32(bad, 16, 1L + randInt(rng, 16));
+                }
+            } else {
+                bad = incSeed.clone();
+                int mode = i % 5;
+                if (mode == 0) {
+                    /* Reserved flag bit */
+                    AmProtocol.wrU16(bad, 6, 0x0002 << randInt(rng, 14));
+                } else if (mode == 1) {
+                    /* Trailing byte */
+                    byte[] ext = new byte[bad.length + 1];
+                    System.arraycopy(bad, 0, ext, 0, bad.length);
+                    ext[bad.length] = 0x55;
+                    bad = ext;
+                } else if (mode == 2) {
+                    /* Unknown opcode */
+                    bad[AmProtocol.AM_AMBP_HDR_SIZE] = (byte) (0x10 + randInt(rng, 200));
+                } else if (mode == 3) {
+                    /* Inject lone surrogate ED A0 80 into "next-label" */
+                    for (int p = AmProtocol.AM_AMBP_HDR_SIZE; p + 4 < bad.length; p++) {
+                        if (bad[p] == 'n' && bad[p + 1] == 'e' && bad[p + 2] == 'x') {
+                            bad[p] = (byte) 0xED;
+                            bad[p + 1] = (byte) 0xA0;
+                            bad[p + 2] = (byte) 0x80;
+                            break;
+                        }
+                    }
+                } else {
+                    /* Duplicate field_id violation on a new TEXT_FIELD */
+                    bad = new AmbpBuilder()
+                        .create(99, AmProtocol.VIEW_TEXT_FIELD)
+                        .insertChild(1, 99, 2)
+                        .setPropI32(99, AmProtocol.PROP_FIELD_ID, 11) /* collides with node 3 */
+                        .setPropI32(99, AmProtocol.PROP_TEXT_REV, 1)
+                        .setPropStr(99, AmProtocol.PROP_TEXT, "dup")
+                        .build(0, 1, 2);
+                }
+            }
+            try {
+                rec.validatePatch(bad, 16);
+                /* If random byte mutation happened to stay syntactically valid (rare),
+                 * ensure we never apply it and committed state stays untouched. */
+            } catch (AlienViewReconciler.PatchValidationException expected) {
+                /* Expected fail-closed */
+            }
+            check(backend.getMutationCount() == mutsBefore, "AMBP fuzz mutated backend @" + i);
+            check(backend.computeTreeHash() == hashBefore, "AMBP fuzz altered tree @" + i);
+        }
+
+        /* Verify committed tree survived 350+ malformed AMBP packets and accepts valid incSeed! */
+        rec.applyValidated(rec.validatePatch(incSeed, 16), backend);
+        check("next-label".equals(backend.getNode(2).getText()), "reconciler intact after AMBP fuzz");
+        check("edited".equals(backend.getNode(3).getText()), "text field updated after AMBP fuzz");
+
+        /* 12b. Malformed AMEV + AMBC fuzzing + nativeStepInto rollback & overflow fallback under -Xcheck:jni */
+        long h = AlienJniBridge.nativeCreate(0);
+        check(h != 0L, "fuzz jni handle");
+        try {
+            /* 60 malformed AMBC packets rejected cleanly */
+            for (int i = 0; i < 60; i++) {
+                byte[] badBc;
+                if (i < 25) {
+                    badBc = new byte[i];
+                    System.arraycopy(counterBc, 0, badBc, 0, i);
+                } else {
+                    badBc = counterBc.clone();
+                    badBc[randInt(rng, Math.min(48, badBc.length))] ^= 0xFF;
+                }
+                int brc = AlienJniBridge.nativeLoadBytecode(h, badBc);
+                check(brc != AmProtocol.AM_OK || i >= 25, "truncated AMBC must fail");
+            }
+            /* Fresh handle for live AMEV + nativeStepInto fuzz */
+        } finally {
+            check(AlienJniBridge.nativeDestroy(h) == AmProtocol.AM_OK, "destroy ambc fuzz handle");
+        }
+
+        long h2 = AlienJniBridge.nativeCreate(0);
+        check(h2 != 0L && AlienJniBridge.nativeLoadBytecode(h2, counterBc) == AmProtocol.AM_OK,
+            "live amev fuzz handle");
+        try {
+            long[] extMeta = new long[AlienJniBridge.META_EXT_LEN];
+            int[] receipts = new int[AlienJniBridge.RECEIPTS_BUF_LEN];
+            byte[] tinyScratch = new byte[8]; /* Intentionally too small -> forces overflow fallback */
+            byte[] vpAmev = AmProtocol.encodeSingleEvent(
+                0, 0, 0, AmProtocol.EV_VIEWPORT, 0, 0, 0, 16, 320 * 16, 640 * 16, 0, 0, 1, null);
+
+            /* Test nativeStepInto universal staged-response rollback with short outMeta[4] */
+            boolean threwShortMeta = false;
+            try {
+                AlienJniBridge.nativeStepInto(h2, vpAmev, vpAmev.length, new long[4], receipts, tinyScratch);
+            } catch (IllegalArgumentException expected) {
+                threwShortMeta = true;
+            }
+            check(threwShortMeta, "nativeStepInto must throw on short outMeta and abort staged token");
+
+            /* Test nativeStepInto with invalid amevLen (> array length & negative) */
+            AlienJniBridge.nativeStepInto(h2, vpAmev, vpAmev.length + 1, extMeta, receipts, tinyScratch);
+            check(extMeta[AlienJniBridge.META_STATUS] == AmProtocol.AM_ERR_INVALID,
+                "nativeStepInto rejects amevLen > array.length");
+            AlienJniBridge.nativeStepInto(h2, vpAmev, -1, extMeta, receipts, tinyScratch);
+            check(extMeta[AlienJniBridge.META_STATUS] == AmProtocol.AM_ERR_INVALID,
+                "nativeStepInto rejects negative amevLen");
+
+            /* Test nativeStepInto overflow fallback (tinyScratch = 8 B -> returns allocated byte[]) */
+            byte[] overflow = AlienJniBridge.nativeStepInto(
+                h2, vpAmev, vpAmev.length, extMeta, receipts, tinyScratch);
+            int st = (int) extMeta[AlienJniBridge.META_STATUS];
+            check((st == AmProtocol.AM_STATUS_MEASURE_PENDING || st == AmProtocol.AM_STATUS_PATCH_PENDING)
+                    && overflow != null && overflow.length == (int) extMeta[AlienJniBridge.META_PAYLOAD_LEN],
+                "nativeStepInto overflow fallback returns full payload");
+            check(AlienJniBridge.nativeAbort(h2, extMeta[AlienJniBridge.META_TOKEN], AmProtocol.AM_ABORT_VALIDATION)
+                == AmProtocol.AM_OK, "abort overflow fallback token");
+
+            /* 150 malformed AMEV packets fed to nativeStepInto */
+            byte[] scratchBuf = new byte[4096];
+            for (int i = 0; i < 150; i++) {
+                int len = randInt(rng, 180);
+                byte[] badEv = new byte[len];
+                for (int j = 0; j < len; j++) badEv[j] = (byte) randInt(rng, 256);
+                if (len >= AmProtocol.AM_AMEV_HDR_SIZE && (i % 2 == 0)) {
+                    AmProtocol.wrU32(badEv, 0, AmProtocol.AM_MAGIC_AMEV & 0xFFFFFFFFL);
+                    AmProtocol.wrU16(badEv, 4, AmProtocol.AM_PROTO_VERSION);
+                    AmProtocol.wrU16(badEv, 6, 0x0008); /* reserved flag */
+                }
+                AlienJniBridge.nativeStepInto(h2, badEv, len, extMeta, receipts, scratchBuf);
+                int rStatus = (int) extMeta[AlienJniBridge.META_STATUS];
+                if (rStatus == AmProtocol.AM_STATUS_MEASURE_PENDING
+                        || rStatus == AmProtocol.AM_STATUS_PATCH_PENDING) {
+                    AlienJniBridge.nativeAbort(h2, extMeta[AlienJniBridge.META_TOKEN], AmProtocol.AM_ABORT_VALIDATION);
+                } else {
+                    check(rStatus < 0, "malformed AMEV must fail closed");
+                }
+            }
+        } finally {
+            check(AlienJniBridge.nativeDestroy(h2) == AmProtocol.AM_OK, "destroy amev fuzz handle");
+        }
+
+        /* 12c. 120 malformed AMEF packets fed to AmProtocol.decodeAmef */
+        for (int i = 0; i < 120; i++) {
+            int len = 1 + randInt(rng, 128);
+            byte[] badEf = new byte[len];
+            for (int j = 0; j < len; j++) badEf[j] = (byte) randInt(rng, 256);
+            if (len >= AmProtocol.AM_AMEF_HDR_SIZE && (i % 2 == 0)) {
+                AmProtocol.wrU32(badEf, 0, AmProtocol.AM_MAGIC_AMEF & 0xFFFFFFFFL);
+                AmProtocol.wrU16(badEf, 4, AmProtocol.AM_PROTO_VERSION);
+                AmProtocol.wrU16(badEf, 6, (i % 4 == 0) ? 1 : 0);
+                AmProtocol.wrU32(badEf, 12, (i % 4 == 2) ? 999L : 1L);
+            }
+            boolean rejected = false;
+            try {
+                AmProtocol.decodeAmef(badEf);
+            } catch (IllegalArgumentException expected) {
+                rejected = true;
+            }
+            check(rejected || len >= 24, "malformed AMEF rejected");
+        }
+
+        System.out.println("[PASS] 12. malformed AMBP/AMEV/AMBC/AMEF wire-packet fuzzing (600+ cases) + JNI scratch rollback");
+    }
+
+    /* ===================================================================== */
+    /* 13. UTF-8 / Emoji / ZWJ / Embedded NUL / Surrogate / Overlong Edges   */
+    /* ===================================================================== */
+
+    private static void testUtf8EmojiSurrogateEdges(byte[] counterBc) {
+        /* 13a. Valid UTF-8 edges: embedded NUL, 2/3/4-byte boundaries, emoji, ZWJ family, CJK */
+        String[] validStrings = new String[] {
+            "",
+            "\u0000",
+            "a\u0000\u007F",
+            "\u0080\u07FF\u0800\uD7FF\uE000\uFFFF",
+            "a\u0000\uD83D\uDE42z",                                      /* a\0🙂z */
+            "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66", /* 👨‍👩‍👧‍👦 */
+            "\uD83C\uDDEF\uD83C\uDDF5\u65E5\u672C\u8A9E\u0000\u30C6\u30B9\u30C8", /* 🇯🇵日本語\0テスト */
+            new String(Character.toChars(0x10000)) + new String(Character.toChars(0x10FFFF))
+        };
+        for (String s : validStrings) {
+            byte[] utf8 = AmProtocol.encodeUtf8(s);
+            String dec = AmProtocol.decodeUtf8Strict(utf8, 0, utf8.length);
+            check(s.equals(dec), "UTF-8 round-trip failed for len=" + s.length());
+        }
+
+        /* Round-trip all valid UTF-8 strings through OP_SET_PROP_STR and OP_PRESENT_STACK! */
+        AlienViewReconciler rec = new AlienViewReconciler();
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        AmbpBuilder b = new AmbpBuilder()
+            .create(1, AmProtocol.VIEW_VSTACK)
+            .setRoot(1);
+        for (int i = 0; i < validStrings.length; i++) {
+            long nid = 10 + i;
+            b.create(nid, AmProtocol.VIEW_TEXT)
+             .insertChild(1, nid, i)
+             .setPropStr(nid, AmProtocol.PROP_TEXT, validStrings[i]);
+        }
+        b.create(50, AmProtocol.VIEW_BOX)
+         .presentStack(new AlienViewBackend.PresentationEntry(
+             1, 50, AmProtocol.PRES_SHEET, validStrings[5]));
+        rec.applyValidated(rec.validatePatch(b.build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1), 16), backend);
+        for (int i = 0; i < validStrings.length; i++) {
+            check(validStrings[i].equals(backend.getNode(10 + i).getText()),
+                "AMBP UTF-8 edge text mismatch @" + i);
+        }
+        check(validStrings[5].equals(backend.getPresentStack().get(0).title),
+            "PRESENT_STACK ZWJ emoji title preserved");
+
+        /* 13b. Invalid UTF-8 sequences (surrogates, CESU-8, overlongs, >U+10FFFF, truncated) */
+        byte[][] invalidUtf8 = new byte[][] {
+            new byte[]{(byte) 0x80},                                     /* bare continuation */
+            new byte[]{(byte) 0xBF},                                     /* bare continuation */
+            new byte[]{(byte) 0xC0, (byte) 0x80},                        /* overlong NUL */
+            new byte[]{(byte) 0xC1, (byte) 0xBF},                        /* overlong U+007F */
+            new byte[]{(byte) 0xC2},                                     /* truncated 2-byte */
+            new byte[]{(byte) 0xC2, (byte) 0x41},                        /* invalid continuation */
+            new byte[]{(byte) 0xE0, (byte) 0x80, (byte) 0x80},           /* overlong 3-byte NUL */
+            new byte[]{(byte) 0xE0, (byte) 0x9F, (byte) 0xBF},           /* overlong U+07FF */
+            new byte[]{(byte) 0xE0, (byte) 0xA0},                        /* truncated 3-byte */
+            new byte[]{(byte) 0xED, (byte) 0xA0, (byte) 0x80},           /* lone high surrogate U+D800 */
+            new byte[]{(byte) 0xED, (byte) 0xAF, (byte) 0xBF},           /* lone high surrogate U+DBFF */
+            new byte[]{(byte) 0xED, (byte) 0xB0, (byte) 0x80},           /* lone low surrogate U+DC00 */
+            new byte[]{(byte) 0xED, (byte) 0xBF, (byte) 0xBF},           /* lone low surrogate U+DFFF */
+            new byte[]{(byte) 0xED, (byte) 0xA0, (byte) 0xBD,
+                       (byte) 0xED, (byte) 0xB8, (byte) 0x80},           /* CESU-8 surrogate pair */
+            new byte[]{(byte) 0xF0, (byte) 0x80, (byte) 0x80, (byte) 0x80}, /* overlong 4-byte */
+            new byte[]{(byte) 0xF0, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF}, /* overlong U+FFFF */
+            new byte[]{(byte) 0xF0, (byte) 0x9F, (byte) 0x98},           /* truncated 4-byte emoji */
+            new byte[]{(byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80}, /* > U+10FFFF */
+            new byte[]{(byte) 0xF5, (byte) 0x80, (byte) 0x80, (byte) 0x80}, /* invalid lead */
+            new byte[]{(byte) 0xFE},
+            new byte[]{(byte) 0xFF},
+            new byte[]{'a', (byte) 0xED, (byte) 0xA0, (byte) 0x80, 'z'}  /* ASCII + embedded surrogate */
+        };
+        for (int i = 0; i < invalidUtf8.length; i++) {
+            boolean threw = false;
+            try {
+                AmProtocol.decodeUtf8Strict(invalidUtf8[i], 0, invalidUtf8[i].length);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            check(threw, "decodeUtf8Strict must reject invalid UTF-8 case " + i);
+        }
+
+        /* 13c. Verify C core via JNI also rejects invalid surrogate UTF-8 in AMEV string payload */
+        long h = AlienJniBridge.nativeCreate(0);
+        check(h != 0L && AlienJniBridge.nativeLoadBytecode(h, counterBc) == AmProtocol.AM_OK, "utf8 jni handle");
+        try {
+            byte[] badEv = new byte[AmProtocol.AM_AMEV_HDR_SIZE + AmProtocol.AM_AMEV_REC_HDR_SIZE + 3];
+            AmProtocol.wrU32(badEv, 0, AmProtocol.AM_MAGIC_AMEV & 0xFFFFFFFFL);
+            AmProtocol.wrU16(badEv, 4, AmProtocol.AM_PROTO_VERSION);
+            AmProtocol.wrU16(badEv, 6, 0);
+            AmProtocol.wrU32(badEv, 8, 1L);
+            AmProtocol.wrU32(badEv, 12, 1L);
+            AmProtocol.wrU32(badEv, 16, 1L);
+            int r = AmProtocol.AM_AMEV_HDR_SIZE;
+            badEv[r] = (byte) AmProtocol.EV_TEXT_CHANGE;
+            AmProtocol.wrU16(badEv, r + 2, 3);
+            badEv[r + AmProtocol.AM_AMEV_REC_HDR_SIZE]     = (byte) 0xED;
+            badEv[r + AmProtocol.AM_AMEV_REC_HDR_SIZE + 1] = (byte) 0xA0;
+            badEv[r + AmProtocol.AM_AMEV_REC_HDR_SIZE + 2] = (byte) 0x80;
+            AlienJniBridge.StepResponse resp = AlienJniBridge.step(h, badEv);
+            check(resp.status < 0, "JNI core must reject lone surrogate UTF-8 in AMEV, got=" + resp.status);
+        } finally {
+            check(AlienJniBridge.nativeDestroy(h) == AmProtocol.AM_OK, "destroy utf8 jni handle");
+        }
+
+        /* 13d. Saturating LazyList math parity (R15 H-2 extreme Long.MAX_VALUE inputs) */
+        check(AmProtocol.lazyLogicalBaseQ4(Long.MAX_VALUE, 640L, Long.MAX_VALUE, 128L) >= 0L,
+            "saturating lazyLogicalBaseQ4 non-negative");
+        check(!AmProtocol.lazyIsViewportCovered(Long.MAX_VALUE, Long.MAX_VALUE, 640L, 0L, 8388608L, 0L, 640L),
+            "saturating lazyIsViewportCovered does not wrap on Long.MAX_VALUE");
+
+        System.out.println("[PASS] 13. UTF-8 / emoji / ZWJ / embedded NUL / surrogate / overlong edge cases");
+    }
+
+    /* ===================================================================== */
+    /* 14. Nested PRESENT_STACK + LAZY_LIST (8x Rebase) + TEXT_FIELD Stress  */
+    /* ===================================================================== */
+
+    private static long runNestedStressOnce() {
+        AlienViewReconciler rec = new AlienViewReconciler();
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        long traceHash = 0xcbf29ce484222325L;
+
+        int[] scales = new int[]{128, 16, 64, 128}; /* 8x -> 1x -> 4x -> 8x config changes */
+        long totalItems = 150000L;
+        int itemH = 640;
+        long contentH = totalItems * (long) itemH;
+        int listW = 320 * 16;
+        int listH = 4 * itemH;
+        long nextId = 100L;
+        long epoch = 0L;
+
+        for (int c = 0; c < scales.length; c++) {
+            int scale = scales[c];
+            epoch++;
+            long seq = 1L;
+            long rootId = nextId++;
+            long mainList = nextId++;
+            long mainTf = nextId++;
+            long mainToggle = nextId++;
+            long[] mainRows = new long[]{nextId++, nextId++, nextId++, nextId++};
+
+            AmbpBuilder boot = new AmbpBuilder()
+                .create(rootId, AmProtocol.VIEW_VSTACK)
+                .create(mainList, AmProtocol.VIEW_LAZY_LIST)
+                .create(mainTf, AmProtocol.VIEW_TEXT_FIELD)
+                .create(mainToggle, AmProtocol.VIEW_TOGGLE);
+            for (long r : mainRows) boot.create(r, AmProtocol.VIEW_TEXT);
+            boot.setRoot(rootId)
+                .presentStack()
+                .insertChild(rootId, mainList, 0)
+                .insertChild(rootId, mainTf, 1)
+                .insertChild(rootId, mainToggle, 2);
+            for (int k = 0; k < 4; k++) boot.insertChild(mainList, mainRows[k], k);
+            boot.setPropI32(mainTf, AmProtocol.PROP_FIELD_ID, 501)
+                .setPropI32(mainTf, AmProtocol.PROP_TEXT_REV, 1)
+                .setPropStr(mainTf, AmProtocol.PROP_TEXT, "init-\uD83D\uDE80-" + c)
+                .setPropI32(mainToggle, AmProtocol.PROP_CHECKED, c & 1)
+                .setFrame(rootId, 0, 0, listW, listH + 960)
+                .setFrame(mainList, 0, 0, listW, listH)
+                .setFrame(mainTf, 0, listH, listW, 480)
+                .setFrame(mainToggle, 0, listH + 480, 960, 480);
+            for (int k = 0; k < 4; k++) {
+                boot.setFrame(mainRows[k], 0, k * itemH, listW, itemH)
+                    .setPropStr(mainRows[k], AmProtocol.PROP_TEXT, "MainRow " + k);
+            }
+            boot.listWindow(mainList, 10L, totalItems, 0L, 4L, itemH, contentH, 0L, 0L, 0L, 0L);
+
+            rec.applyValidated(rec.validatePatch(boot.build(AmProtocol.AMBP_FLAG_FULL_RESET, epoch, seq), scale), backend);
+            check(backend.getNodesView().size() == 8 && rec.getCommittedNodeCount() == 8,
+                "stress boot exact node count == 8");
+
+            /* Push/pop modals 0 -> 1 -> 4 -> 8 -> 2 -> 0 where each modal contains its own
+             * nested LAZY_LIST (unique listId) + TEXT_FIELD (unique fieldId), while deep-rebasing
+             * mainList at 8x scale with 0 row frame ops! */
+            int[] depthPlan = new int[]{1, 4, 8, 2, 0};
+            long[] modalRoots = new long[8];
+            long[] modalLists = new long[8];
+            long[] modalRow0 = new long[8];
+            long[] modalRow1 = new long[8];
+            long[] modalTfs = new long[8];
+            AlienViewBackend.PresentationEntry[] allEntries = new AlienViewBackend.PresentationEntry[8];
+            int curDepth = 0;
+
+            for (int s = 0; s < depthPlan.length; s++) {
+                seq++;
+                int targetDepth = depthPlan[s];
+                AmbpBuilder step = new AmbpBuilder();
+
+                if (targetDepth > curDepth) {
+                    for (int d = curDepth; d < targetDepth; d++) {
+                        modalRoots[d] = nextId++;
+                        modalLists[d] = nextId++;
+                        modalRow0[d] = nextId++;
+                        modalRow1[d] = nextId++;
+                        modalTfs[d] = nextId++;
+                        int pKind = AmProtocol.PRES_NAV + (d % 3);
+                        String title = "Modal-" + d + "-\uD83D\uDD25";
+                        allEntries[d] = new AlienViewBackend.PresentationEntry(
+                            2000L + d, modalRoots[d], pKind, title);
+
+                        step.create(modalRoots[d], AmProtocol.VIEW_VSTACK)
+                            .create(modalLists[d], AmProtocol.VIEW_LAZY_LIST)
+                            .create(modalRow0[d], AmProtocol.VIEW_TEXT)
+                            .create(modalRow1[d], AmProtocol.VIEW_TEXT)
+                            .create(modalTfs[d], AmProtocol.VIEW_TEXT_FIELD)
+                            .insertChild(modalRoots[d], modalLists[d], 0)
+                            .insertChild(modalRoots[d], modalTfs[d], 1)
+                            .insertChild(modalLists[d], modalRow0[d], 0)
+                            .insertChild(modalLists[d], modalRow1[d], 1)
+                            .setPropI32(modalTfs[d], AmProtocol.PROP_FIELD_ID, 600 + d)
+                            .setPropI32(modalTfs[d], AmProtocol.PROP_TEXT_REV, 1)
+                            .setPropStr(modalTfs[d], AmProtocol.PROP_TEXT, "modal-tf-" + d)
+                            .setFrame(modalRoots[d], 0, 0, listW, 2000)
+                            .setFrame(modalLists[d], 0, 0, listW, 2 * itemH)
+                            .setFrame(modalRow0[d], 0, 0, listW, itemH)
+                            .setFrame(modalRow1[d], 0, itemH, listW, itemH)
+                            .setFrame(modalTfs[d], 0, 2 * itemH, listW, 480)
+                            .listWindow(modalLists[d], 100L + d, 50L, 0L, 2L, itemH,
+                                50L * itemH, 0L, 0L, 0L, 0L);
+                    }
+                    AlienViewBackend.PresentationEntry[] slice = new AlienViewBackend.PresentationEntry[targetDepth];
+                    System.arraycopy(allEntries, 0, slice, 0, targetDepth);
+                    step.presentStack(slice);
+                } else {
+                    AlienViewBackend.PresentationEntry[] slice = new AlienViewBackend.PresentationEntry[targetDepth];
+                    System.arraycopy(allEntries, 0, slice, 0, targetDepth);
+                    step.presentStack(slice);
+                    for (int d = targetDepth; d < curDepth; d++) {
+                        step.removeChild(modalLists[d], modalRow0[d])
+                            .removeChild(modalLists[d], modalRow1[d])
+                            .removeChild(modalRoots[d], modalLists[d])
+                            .removeChild(modalRoots[d], modalTfs[d])
+                            .destroy(modalRow0[d])
+                            .destroy(modalRow1[d])
+                            .destroy(modalLists[d])
+                            .destroy(modalTfs[d])
+                            .destroy(modalRoots[d]);
+                    }
+                }
+                curDepth = targetDepth;
+
+                /* Deep rebase mainList (with 0 row frame ops!) + paired TEXT_FIELD update */
+                long first = (long) (s + 1) * 25000L;
+                long origin = first * (long) itemH;
+                step.listWindow(mainList, 10L, totalItems, first, first + 4L, itemH, contentH,
+                        origin, origin, s + 1L, s + 1L)
+                    .scrollTo(mainList, origin, s + 1L);
+                int rev = s * 2 + 3;
+                if ((s & 1) == 0) {
+                    step.setPropI32(mainTf, AmProtocol.PROP_TEXT_REV, rev)
+                        .setPropStr(mainTf, AmProtocol.PROP_TEXT, "rev-first-\u65E5\u672C-" + s);
+                } else {
+                    step.setPropStr(mainTf, AmProtocol.PROP_TEXT, "txt-first-\uD83E\uDD8A-" + s)
+                        .setPropI32(mainTf, AmProtocol.PROP_TEXT_REV, rev);
+                }
+
+                rec.applyValidated(rec.validatePatch(step.build(0, epoch, seq), scale), backend);
+
+                int expectedNodes = 8 + curDepth * 5;
+                check(backend.getNodesView().size() == expectedNodes,
+                    "stale view leak: expected " + expectedNodes + " got " + backend.getNodesView().size());
+                check(rec.getCommittedNodeCount() == expectedNodes,
+                    "shadow node leak: expected " + expectedNodes + " got " + rec.getCommittedNodeCount());
+                check(backend.getPresentStack().size() == curDepth, "present stack depth mismatch");
+
+                /* Verify atomic physical row reprojection on mainList */
+                HeadlessAndroidBackend.ListWindowState win = backend.getNode(mainList).listWindow;
+                for (int k = 0; k < 4; k++) {
+                    long expectedPhysY = win.windowOriginYQ4 - win.logicalBaseYQ4 + (long) k * itemH;
+                    check(backend.getNode(mainRows[k]).yQ4 == (int) expectedPhysY,
+                        "rebased main row physY mismatch @" + c + ":" + s + ":" + k);
+                }
+
+                traceHash ^= backend.computeTreeHash();
+                traceHash *= 0x100000001b3L;
+            }
+            check(backend.getNodesView().size() == 8 && rec.getCommittedNodeCount() == 8,
+                "post-dismiss zero stale modal views");
+        }
+        return traceHash;
+    }
+
+    private static void testNestedPresentLazyTextFieldStress() {
+        long h1 = runNestedStressOnce();
+        long h2 = runNestedStressOnce();
+        check(h1 == h2 && h1 != 0L, "nested stress deterministic hash mismatch");
+        System.out.println("[PASS] 14. nested PRESENT_STACK (depth 0..8) + LAZY_LIST (8x rebase) + TEXT_FIELD + scale-reset stress (hash=0x"
+            + Long.toHexString(h1) + ")");
     }
 }

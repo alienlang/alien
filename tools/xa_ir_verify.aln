@@ -1,5 +1,5 @@
 ;;; xa_ir_verify.aln -- 100% Pure Native Alien Live AIR/MIR CFG Verifier
-;;;                      + Exhaustive 0..176 (174-Opcode) x86-64 Encoder Cross-Checker
+;;;                      + Exhaustive 0..179 (177-Opcode) x86-64 Encoder Cross-Checker
 ;;;
 ;;; Strictly pure-by-default: ZERO defvar, ZERO setq, ZERO while, ZERO Python.
 ;;; Disjoint xav-* namespace + exported (xa-cli-main) returning 0 on pass / 1 on fail.
@@ -1361,7 +1361,7 @@
       ((79 92) (values (xav-bit (nth 2 ins)) 0 0 (xav-bit (nth 1 ins))))
       ((80 84 93 132) (values 0 (xav-bit (nth 1 ins)) (xav-bit (nth 2 ins)) 0))
       ((81 95 97 106 111 114 121 126 127 134) (values (xav-bit (nth 2 ins)) 0 0 (xav-bit (nth 1 ins))))
-      ((82 83 85 86 87 88 89 99 100 101 102 118 119 153 154 156 157 159 160)
+      ((82 83 85 86 87 88 89 99 100 101 102 118 119 153 154 156 157 159 160 179)
        (let ((d (nth 1 ins)) (s (nth 2 ins)))
          (values 0 0 (fxor (xav-bit d) (xav-bit s)) (xav-bit d))))
       ((90 94 116 117 133 152 155) (values 0 0 (xav-bit (nth 2 ins)) (xav-bit (nth 1 ins))))
@@ -1403,6 +1403,8 @@
        (values 0 0
                (fxor (xav-bit (nth 1 ins)) (fxor (xav-bit (nth 2 ins)) (xav-bit (nth 3 ins))))
                (xav-bit (nth 1 ins))))
+      (177 (values 0 (xav-bit (nth 1 ins)) 0 0))
+      (178 (values (xav-bit (nth 1 ins)) 0 0 0))
       (else (values 0 0 0 0)))))
 
 ;; Find first set bit index in 16-bit mask (for diagnostic reporting)
@@ -1931,7 +1933,7 @@
       ((9 59) 65535)
       ((18 20) 16)
       (19 (fxor (xav-bit (nth 1 ins)) 16))
-      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 46 47 48 49 50 51 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162)
+      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 46 47 48 49 50 51 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179)
        0)
       (else
        (bind (_r wm _xr _xw) (xav-amir-rw-masks ins)
@@ -2307,7 +2309,7 @@
                 (values z-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))))))
 
 ;;; ============================================================================
-;;; Section 6: Part B -- Exhaustive 0..176 (174-Opcode) x86-64 Encoder Cross-Checker
+;;; Section 6: Part B -- Exhaustive 0..179 (177-Opcode) x86-64 Encoder Cross-Checker
 ;;; ============================================================================
 
 ;; Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
@@ -2344,7 +2346,7 @@
     (bytes-concat (reverse acc))
     (xav-fmt-ir-loop (cdr insts) (cons (xav-fmt-inst-args (car insts) nil) acc))))
 
-;; Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
+;; Exhaustive generator helpers (all 177 active opcodes in 0..179, tricky REX/ModRM/SIB/VEX edge cases!)
 ;; Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 (def xav-gen-mov-rm-mr-disps ((base i64) (disps xai-int-list) (acc list)) -> list
   (if (null disps)
@@ -2552,9 +2554,9 @@
       (xav-gen-cross 44 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
       (xav-gen-cross 45 (list (list 0 4 5 12 13) (list 1 5 12 15) dst ids))
       (xav-gen-cross 120 (list dst (list 0 4 5 12 13) (list 1 5 12 15) ids))
-      ;; SHA-NI & SSE/SSSE3 opcodes 151..160
+      ;; SHA-NI & SSE/SSSE3 opcodes 151..160 + paddb-xx (179)
       (xav-gen-sse-mem 151 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
-      (xav-gen-rr-ops (list 152 153 154 156 158 159 160)
+      (xav-gen-rr-ops (list 152 153 154 156 158 159 160 179)
         (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0)))
       (xav-gen-cross 155 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 14 27 177 255)))
       (xav-gen-cross 157 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 4 8 12 16 255)))
@@ -2570,9 +2572,12 @@
       (xav-gen-cross 172 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 174 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
-      (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15))))))
+      (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
+      (xav-gen-cross 177 (list regs16))
+      (xav-gen-cross 178 (list regs16)))))
 
-;; Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 ;; reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 (def xav-build-enc-code-ir () -> list
   (let* ((ccs (list "e" "ne" "l" "le" "g" "ge" "b" "be" "a" "ae" "o" "no" "s" "ns"))
@@ -2689,7 +2694,7 @@
          (a (xav-push-insts a (21) (0 ".Lfar"))))
     (reverse a)))
 
-;; Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
+;; Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).
 (def xav-build-enc-all114-ir () -> list
   (let (((tail list)
          (list (list 50)
@@ -4176,15 +4181,18 @@
 ;;; Section 9: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
 
-;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
+;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179).
 (def xav-amir-check-inst-bounds (ins (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
       (cond
-        ((or (not (numberp op)) (< op 0) (> op 176) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..176: " (str op)))
+        ((or (not (numberp op)) (< op 0) (> op 179) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..179: " (str op)))
+        ((or (fx= op 177) (fx= op 178))
+         (if (and (fx= alen 2) (xav-reg-ok-p (nth 1 ins)))
+           nil (cat fn-name "@" (str idx) ": invalid FSGSBASE reg operand in op " (str op))))
         ;; AIR SIMD 164..170, 173: (op dst src) register forms; 172: (op ydst y1 y2); 171: (op ydst base disp)
         ((or (and (fx>= op 164) (fx<= op 170)) (fx= op 173))
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
@@ -4251,7 +4259,7 @@
         ((fx= op 151)
          (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-i32-ok-p (nth 2 ins)) (xav-reg-ok-p (nth 3 ins)))
            nil (cat fn-name "@" (str idx) ": invalid movdqu-mx operand in op 151")))
-        ((or (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160))
+        ((or (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160) (fx= op 179))
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
            nil (cat fn-name "@" (str idx) ": invalid SSE/SHA-NI reg-reg operand in op " (str op))))
         ((or (fx= op 155) (fx= op 157))
@@ -4745,6 +4753,8 @@
          (values (xav-vk-set vk dst k) rslots (xav-nfx-clr nfx dst))))
       ;; R5 mov-gsi64 (150 gs_off imm32)
       ((150) (values vk rslots nfx))
+      ;; FSGSBASE rdgsbase (177 dst): reads raw 64-bit GS base pointer -> ALWAYS raw (2)!
+      ((177) (let ((d (nth 1 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       ;; sub-ri (12 dst 8): AIR header-size extraction (mov dst, [obj-5|-2|-1]; shr dst, 8; sub dst, 8) yields tagged fixnum (8*nfields)!
       ((12)
        (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
@@ -5829,7 +5839,7 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (176 for
+;; Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (179 for
 ;; AIR MIR). Checked before the label/CFG pre-passes read any operand, so a malformed dump (empty instruction,
 ;; non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of crashing.
 (def xav-ir-shape-err (insts (idx i64) (what str) (max-op i64))
@@ -5867,7 +5877,7 @@
 
 ;; AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 ;; nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-;; instruction (opcodes in 0..176), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+;; instruction (opcodes in 0..179), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 (def xav-amir-shape-err (fents)
   (if (not (pairp fents))
     nil
@@ -5881,7 +5891,7 @@
                  (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
                       (str ngc)))
                 (t
-                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 176)))
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 179)))
                    (cond
                      ((not (null ie)) ie)
                      ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))
@@ -7166,7 +7176,19 @@
       (list 0 "xfn_aneg150")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 2 0 5 -24) (list 14 1 0 -1) (list 13 1 7) (list 5 "ne" 9) (list 4 11 1) (list 37 1 11) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 158. FSGSBASE rdgsbase (op 177) produces a raw GS-base pointer and must never launder a prior tagged reg into a GC root
+    (xav-amir-neg "air-mir-neg-rdgsbase-launder" "xfn_aneg151" 2 t
+      (list 0 "xfn_aneg151")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 0 0) (list 177 0) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 159. FSGSBASE wrgsbase (op 178) rejects out-of-range register operands
+    (xav-amir-neg "air-mir-neg-wrgsbase-bad-reg" "xfn_aneg152" 2 t
+      (list 0 "xfn_aneg152")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 178 99)
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
 (defmacro xav-amir-pos (name fn-lbl meta-ngc noguard &rest insts)
@@ -7412,7 +7434,9 @@
     (cons "air-mir-neg-fixconst-guard-polarity" "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-zero-guard-copy-clobbered" "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-fx-guard-untag-ptr" "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-fx-guard-untag-imul-launder" "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot")))
+    (cons "air-mir-neg-fx-guard-untag-imul-launder" "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-rdgsbase-launder" "xfn_aneg151@10: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-wrgsbase-bad-reg" "xfn_aneg152@7: invalid FSGSBASE reg operand in op 178")))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -8019,7 +8043,7 @@
 ;; Print CLI usage and option descriptions for alien-ir-verify.
 (def xav-print-help () !io
   (progn
-    (print "Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
+    (print "Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker")
     (print "")
     (print "Usage: alien-ir-verify [options]")
     (print "  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")

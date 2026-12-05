@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 405 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 411 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7795,6 +7795,62 @@ pub fn xa_obj_unpack_chunks_loop(xs: Val, acc: Val) -> Val {
     }
 }
 
+/// Grow zero padding geometrically so a large .zero form never allocates one cell per byte.
+// local
+fn xa_obj_zero_str_loop(n: Val, zeros: Val) -> Val {
+    let sz = zeros.len();
+    let left = al_wrap((n - sz));
+    if (left == 0) {
+        zeros
+    } else if (left < 0) {
+        (&zeros[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else if (left < sz) {
+        concat(zeros, (&zeros[0..left] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        xa_obj_zero_str_loop(n, concat(zeros, zeros))
+    }
+}
+
+/// Decode one raw-encoder chunk without exploding its packed bytes into individual cells.
+// local
+fn xa_obj_chunk_str(ch: Val) -> Val {
+    if stringp(ch) {
+        ch
+    } else if (ch < 0) {
+        xa_obj_zero_str_loop(al_wrap((0 - ch)), bytes_u64(0))
+    } else {
+        let n = (ch >> 56);
+        match n {
+            1 => {
+                bytes_byte((ch & 255))
+            }
+            4 => {
+                bytes_u32((ch & 4294967295))
+            }
+            _ => {
+                (&bytes_u64(ch)[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            }
+        }
+    }
+}
+
+/// Read newest chunks first: prepending reverses each block and orders the finished blocks without another list copy.
+// local
+fn xa_obj_chunks_str_loop(xs: Val, blk: Val, nblk: Val, done: Val) -> Val {
+    if xs.is_none() {
+        bytes_concat((if blk.is_none() { done } else { cons(bytes_concat(blk), done) }))
+    } else if (nblk >= 1024) {
+        xa_obj_chunks_str_loop(xs, None, 0, cons(bytes_concat(blk), done))
+    } else {
+        xa_obj_chunks_str_loop(tail(xs), cons(xa_obj_chunk_str(head(xs)), blk), al_wrap((nblk + 1)), done)
+    }
+}
+
+/// Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives.
+pub fn xa_obj_chunks_str(xs: Val) -> Val {
+    xa_obj_chunks_str_loop(xs, None, 0, None)
+}
+
 /// Return true when label string starts with '.' (compiler-internal basic-block label).
 pub fn xa_obj_dot_lbl_p(s: Val) -> Val {
     (stringp(s) && ((s.len() > 0) && (al_at(s, 0) == 46)))
@@ -7868,7 +7924,7 @@ pub fn xa_obj_x64_classify_lbl(lbl: Val, text_m: Val, data_m: Val, bss_m: Val, e
 /// RIP and external PLT32 relocs.
 pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
     if insts.is_none() {
-        cons(reverse(bytes_acc), reverse(rels_acc))
+        cons(bytes_acc, reverse(rels_acc))
     } else {
         let ins = head(insts);
         let op = head(ins);
@@ -7949,7 +8005,7 @@ pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss
 /// Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 pub fn xa_obj_x64_pass2_data(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
     if insts.is_none() {
-        cons(reverse(bytes_acc), reverse(rels_acc))
+        cons(bytes_acc, reverse(rels_acc))
     } else {
         let ins = head(insts);
         let op = head(ins);
@@ -8067,8 +8123,19 @@ pub fn xa_obj_x64_apply_sym_names(syms: Val, name_m: Val, acc: Val) -> Val {
     }
 }
 
-/// Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
-pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
+/// Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
+// local
+fn xa_obj_x64_section_payload(chunks: Val, flat_p: Val) -> Val {
+    if al_truthy(flat_p) {
+        xa_obj_chunks_str(chunks)
+    } else {
+        xa_obj_unpack_chunks_loop(reverse(chunks), None)
+    }
+}
+
+/// Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
+// local
+fn xa_emit_x64_obj_bundle_format(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val, flat_p: Val) -> Val {
     let ncode = xa_norm_insts(code_insts);
     let ndata = xa_norm_insts(data_insts);
     let cp1 = xa_obj_x64_pass1(ncode, 0, HashMap::new(), None);
@@ -8102,9 +8169,9 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
     let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
     let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
     let cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None);
-    let text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None);
+    let text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p);
     let dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None);
-    let data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None);
+    let data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p);
     let tmap = xa_obj_map_num_trelocs(tail(cp2), text_m, data_m, HashMap::new(), None, None);
     let dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None);
     let trelocs = nth(0, tmap);
@@ -8131,6 +8198,11 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
     ]
 }
 
+/// Preserve the byte-list bundle interface for direct, unoptioned assembler callers.
+pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
+    xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, None)
+}
+
 /// Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
 pub fn xa_enc_r15op_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(r), 0, 1);
@@ -8148,7 +8220,7 @@ pub fn xa_enc_mov_r15i64_raw(off: Val, imm: Val, acc: Val) -> Val {
     cons(xa_pk_u32(i32), __th_2)
 }
 
-/// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+/// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
     if al_truthy(tc_r15_p) {
         let op = head(ins);
@@ -8156,7 +8228,7 @@ pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
             7
         } else if (op == 150) {
             11
-        } else if (op == 179) {
+        } else if (op == 180) {
             8
         } else {
             xa_inst_size(ins, pos)
@@ -8179,7 +8251,7 @@ pub fn xa_enc_inst_raw_opts(ins: Val, vaddr: Val, lbls: Val, acc: Val, tc_r15_p:
         xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
     } else if (al_truthy(tc_r15_p) && (op == 150)) {
         xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
-    } else if (al_truthy(win64_p) && (op == 179)) {
+    } else if (al_truthy(win64_p) && (op == 180)) {
         cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
     } else {
         xa_enc_inst_raw(ins, vaddr, lbls, acc)
@@ -8210,7 +8282,7 @@ pub fn xa_obj_x64_pass1_opts(insts: Val, pos: Val, lmap: Val, rev_ord: Val, tc_r
 /// are resolved in place).
 pub fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val, tc_r15_p: Val, win64_p: Val) -> Val {
     if insts.is_none() {
-        cons(reverse(bytes_acc), reverse(rels_acc))
+        cons(bytes_acc, reverse(rels_acc))
     } else {
         let ins = head(insts);
         let op = head(ins);
@@ -8506,7 +8578,7 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
                 } else if (op == 20) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(vec![sym("alloc"), rel, 8], ops), nk, acc)
-                } else if (op == 179) {
+                } else if (op == 180) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), pro, ops, nk, acc)
                 } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), rel, cons(vec![sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
@@ -8533,16 +8605,16 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
     }
 }
 
-/// Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+/// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 pub fn xa_obj_x64_win64_probes(k: Val, n: Val, acc: Val) -> Val {
     if (k > n) {
         if ((n & 4095) == 0) {
             acc
         } else {
-            cons(vec![179, al_wrap((0 - n))], acc)
+            cons(vec![180, al_wrap((0 - n))], acc)
         }
     } else {
-        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![179, al_wrap((0 - k))], acc))
+        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![180, al_wrap((0 - k))], acc))
     }
 }
 
@@ -8561,12 +8633,13 @@ pub fn xa_obj_x64_win64_probe_expand(insts: Val, acc: Val) -> Val {
     }
 }
 
-/// Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+/// Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections.
 pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
     let tc_r15_p = (!(xa_obj_x64_opt_get(opts, sym("tc-r15"), None)).is_none());
     let win64_p = (!(xa_obj_x64_opt_get(opts, sym("win64"), None)).is_none());
+    let flat_p = (!(assoc(sym("target"), opts)).is_none());
     if ((!al_truthy(tc_r15_p)) && (!al_truthy(win64_p))) {
-        xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts)
+        xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, flat_p)
     } else {
         let ncode0 = xa_norm_insts(code_insts);
         let ncode = (if al_truthy(win64_p) { xa_obj_x64_win64_probe_expand(ncode0, None) } else { ncode0 });
@@ -8596,10 +8669,10 @@ pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: V
         let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
         let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
         let cp2 = xa_obj_x64_pass2_code_opts(ncode, 0, text_m, data_m, bss_m, ext_m, None, None, tc_r15_p, win64_p);
-        let text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None);
+        let text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p);
         let trelocs = tail(cp2);
         let dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None);
-        let data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None);
+        let data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p);
         let drelocs = tail(dp2);
         let lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None);
         let lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "");

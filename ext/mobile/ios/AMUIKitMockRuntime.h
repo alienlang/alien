@@ -2,6 +2,7 @@
 #ifndef ALIEN_MOBILE_UIKIT_MOCK_RUNTIME_H
 #define ALIEN_MOBILE_UIKIT_MOCK_RUNTIME_H
 #include "am_ios_reconciler.h"
+#include "am_ios_index.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,15 +24,20 @@ typedef struct {
     uint32_t handlers[AM_EV_KIND_MAX + 1U], handler_epoch[AM_EV_KIND_MAX + 1U];
     uint32_t tap_handler_id, tap_view_epoch;
     uint32_t list_id,total,first,end,scroll_gen,jump_seq;
+    uint64_t bind_incarnation;
     int32_t item_h_q4;
     int64_t content_h_q4,logical_base_y_q4,window_origin_y_q4,scroll_y_q4;
 } AmMockView;
 
 typedef struct {
     AmMockView views[AM_MOCK_MAX_VIEWS];
+    AmIosIndexEntry ids[2U * AM_MOCK_MAX_VIEWS];
+    uint32_t free_slots[AM_MOCK_MAX_VIEWS], free_count, next_slot;
     uint32_t live_count,root_id,mutation_calls,reset_calls,measure_calls;
     uint32_t last_insert_order,last_frame_order,present_order;
     AmIosPresentation presentation[AM_IOS_MAX_PRESENT_DEPTH];
+    /* Like text and placeholder, mock titles retain at most MAX_TEXT bytes. */
+    uint8_t presentation_titles[AM_IOS_MAX_PRESENT_DEPTH][AM_MOCK_MAX_TEXT];
     uint8_t presentation_depth;
     uint32_t fail_on_mutation_n;
     bool destroy_host_on_next_set_frame;
