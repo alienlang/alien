@@ -484,6 +484,32 @@
       (fv2-ok s2 "render leaves case keys containing ffi-callback as data"
         (fv2-has out (cat "if al_equal(__xar_case_k, " quoted "sym(\"i64\")])")) out))))
 
+;; Enforce the source-only callback form and normalize the `int` ABI spelling.
+(def fv2-test-form (st) (!io !try !dyn)
+  (let* ((src "(extern-c c-id \"c_id\" ((f (c-fn ((x int)) -> int)) (n int)) -> int)\n(def id ((x i64)) -> i64 x)\n(def run () !ffi (c-id (ffi-callback id ((x i64)) -> i64) 42))")
+         (s1 (fv2-expect-ok st "int is an i64 ABI alias in atomic and callback signatures"
+               (lambda () (fv2-analyze src nil "x86-64-linux" t))))
+         (s2 (fv2-expect-err s1 "cannot define a function named ffi-callback"
+               (lambda () (fv2-analyze "(def ffi-callback (x) x) (print 1)" nil "x86-64-linux" t)) "reserved form"))
+         (s3 (fv2-expect-err s2 "cannot declare an extern with the reserved Alien name ffi-callback"
+               (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c ffi-callback \"c_id\" () -> i64)"))) "reserved form")))
+    (fv2-ok s3 "internal callback instruction is not a callable runtime builtin"
+      (null (xa-builtin-info "__xa_ffi_cb")) "unexpected runtime entry")))
+
+;; Exercise the separate JIT and XAO drivers so unsupported modes fail before symbol resolution.
+(def fv2-test-callback-modes (st tmp) (!io !fs !exec)
+  (if (null (fv2-exists "build/alien"))
+    (fv2-skip st "callback JIT and XAO mode diagnostics" "build/alien not found")
+    (let* ((p (cat tmp "/fv2_obj_only.aln"))
+           (_w (write-file p "(def id (x) x) (def make-cb () !ffi (ffi-callback id ((x i64)) -> i64)) (print (make-cb))"))
+           (j (sys-exec (list "build/alien" "--jit-aln" p) ""))
+           (x (sys-exec (list "build/alien" "--auto-xao" "--file" p "--out-elf" (cat tmp "/fv2_out")) ""))
+           (want "ffi-callback requires --out-obj")
+           (s1 (fv2-ok st "JIT rejects ffi-callback before symbol resolution"
+                 (and (not (fx= (nth 0 j) 0)) (fv2-has (cat (nth 1 j) (nth 2 j)) want)) j)))
+      (fv2-ok s1 "auto-XAO ELF rejects ffi-callback before symbol resolution"
+        (and (not (fx= (nth 0 x) 0)) (fv2-has (cat (nth 1 x) (nth 2 x)) want)) x))))
+
 ;; Return the Alien source for a live SysV stack-argument or callback case.
 (def fv2-live-src (tag)
   (cond
@@ -611,6 +637,6 @@
          (s4 (fv2-test-lowering s3))
          (s5 (fv2-test-header-identifiers (fv2-test-header s4 tmp) tmp))
          (s6 (fv2-test-render (fv2-test-fmt s5 tmp) tmp))
-         (s7 (fv2-test-live s6 tmp)))
+         (s7 (fv2-test-live (fv2-test-callback-modes (fv2-test-form s6) tmp) tmp)))
     (print (cat "=== FFI v2: PASS=" (str (at s7 0)) " FAIL=" (str (at s7 1)) " SKIP=" (str (at s7 2)) " ==="))
     (if (fx= (at s7 1) 0) 0 1)))
