@@ -1222,7 +1222,20 @@
                   ((not host-x64) (and-skip st10 dl-name "x86_64 host"))
                   ((not has-cc) (and-skip st10 dl-name "cc"))
                   (t (and-check st10 dl-name (and dl-ok (fx= (at dr 0) 0) (and-has-p (at dr 1) "DLHOST:PASS"))))))
-         (st11 (and-ndk-suite st10b comp tmp uname-m))
+         ;; Neon-4 R41 Mission 3: runtime worker TCs must set TC+70072 = 1 in rt_pal_pthread_trampoline_prep so
+         ;; alien_lib_thread_detach() refuses (-1) instead of unmapping a live worker TC.
+         (wd-bin (cat tmp "/and_wd_host"))
+         (wd-ok (and host-x64 has-cc b-px dl-ok
+                     (fx= (nth 0 (and-run (list cc "-O2" "-pthread" "-rdynamic" (and-fx "worker_detach_host.c")
+                                           "-ldl" "-o" wd-bin)))
+                       0)))
+         (wdr (if wd-ok (sh/exec-timeout 60 nil (list wd-bin dl-so) "") (vec 1 "" "not built")))
+         (wd-name "x86-64-linux-android .so: pool workers mark TC+70072=1 so alien_lib_thread_detach refuses (-1)")
+         (st10c (cond
+                  ((not host-x64) (and-skip st10b wd-name "x86_64 host"))
+                  ((not has-cc) (and-skip st10b wd-name "cc"))
+                  (t (and-check st10b wd-name (and wd-ok (fx= (at wdr 0) 0) (and-has-p (at wdr 1) "PASS"))))))
+         (st11 (and-ndk-suite st10c comp tmp uname-m))
          (sta (and-audit tmp st11 comp od cc host-x64 par-x64 par-hdr b-px)))
     (print (cat "=== android_ndk_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))

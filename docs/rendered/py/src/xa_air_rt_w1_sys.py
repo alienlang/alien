@@ -7900,7 +7900,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                         [
                             sym("if"),
                             [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
-                            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                            [sym("progn"), [sym("tc-store"), sym("is-major"), 0], [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
                         ],
                         [sym("tc-store"), sym("old-start"), sym("m")],
                         [sym("tc-store"), sym("old-bump"), sym("m")],
@@ -7941,7 +7941,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                                     [
                                         sym("if"),
                                         [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
-                                        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                                        [sym("progn"), [sym("tc-store"), sym("is-major"), 0], [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
                                     ],
                                     [sym("set!"), sym("to_s"), sym("m")],
                                     [sym("set!"), sym("to_e"), [sym("+"), sym("m"), sym("nsz")]]
@@ -8135,7 +8135,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                         [
                             sym("if"),
                             [sym("u>="), sym("new_sz"), 4294967296],
-                            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                            [sym("progn"), [sym("tc-store"), sym("is-major"), 0], [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
                         ],
                         [sym("set!"), sym("new_sz"), [sym("shl"), sym("new_sz"), 1]]
                     ],
@@ -8204,7 +8204,7 @@ def xa_air_rt_w1s_gc_arena_routines():
                             [
                                 sym("if"),
                                 [sym("or"), [sym("<="), sym("new_old"), 0], [sym("u>"), sym("new_old"), -4096]],
-                                [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                                [sym("progn"), [sym("tc-store"), sym("is-major"), 0], [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
                             ]
                         ]
                     ],

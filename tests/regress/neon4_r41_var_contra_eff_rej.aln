@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R41 Mission 1: contravariant generic struct rejects effect widening (Sink (fn !pure)) -> (Sink (fn !io)).
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(struct (Sink A) (f (fn (A) i64 !pure)))
+
+(def bad ((s (Sink (fn (i64) i64 !pure))) (r (Router !io))) -> i64
+  (let (((s2 (Sink (fn (i64) i64 !io))) s))
+    (funcall (Sink-f s2) (Router-h r))))
+
+(def main () -> i64 0)
