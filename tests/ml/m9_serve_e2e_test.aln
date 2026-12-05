@@ -970,6 +970,36 @@
       (assert-ok "owned engine teardown" (eng/infer-engine-teardown! (car ra))))
     (assert-handles! "after resident alias regression" sess "0")))
 
+;; Probe admission with a handle allocated by the engine rather than supplied as a parameter.
+(def- try-engine-resource-publish! ((sess rt/RtSession) (resource sym) (owns bool)) -> (list any) (!io !fs !net !try)
+  (let* ((cfg (make-quant-cfg))
+         (params (make-quant-params))
+         (e (assert-ok "init resource alias fixture" (eng/infer-engine-init-live! sess cfg params 'q8_0 8 4 t)))
+         (ws (car (eng/inferengine-weight-snaps e)))
+         (qw (get (mdl/modelweights-q-weights (eng/weightsnapshot-weights ws))
+               "model.layers.0.self_attn.q_proj.weight"))
+         (h (cond ((eq resource 'rope) (mdl/fwdplan-cos-h (eng/weightsnapshot-plan ws)))
+                  ((eq resource 'kv) (car (eng/inferengine-k-pools e)))
+                  (t (qnt/quantweight-s-handle qw))))
+         ;; Extra resident entries are retained for teardown even when the forward doesn't read them.
+         (candidate (put params "test.resource" (ten/tensor-from-rt-handle h 'f32 (list 32))))
+         (before (get (assert-ok "rt-info before resource alias publish" (rt/rt-info sess)) "active_handles"))
+         (published (eng/infer-publish-weights! e candidate owns)))
+    (if (ok-p published) nil (assert-handles! "rejected resource alias leaves handles unchanged" sess before))
+    (let ((done (eng/infer-engine-teardown! (if (ok-p published) (cdr published) e))))
+      (assert-handles! "resource alias probe teardown" sess "0")
+      (list (car published) (if (ok-p done) 'ok (cdr done))))))
+
+;; Owned plans, pools and quantized buffers cannot be transferred to or borrowed by a new snapshot.
+(def- test-hotswap-engine-resource-alias! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((rope (try-engine-resource-publish! sess 'rope t))
+        (pool (try-engine-resource-publish! sess 'kv t))
+        (scale (try-engine-resource-publish! sess 'scale t))
+        (borrow (try-engine-resource-publish! sess 'rope nil)))
+    (assert-eq "reject RoPE, KV pool and quant scale aliases and cleanly tear down"
+      '((err ok) (err ok) (err ok) (err ok)) (list rope pool scale borrow)))
+  t)
+
 ;; An owned LoRA handle must not be borrowed by another tenant's independently drained adapter.
 (def- test-lora-resident-alias! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((cfg (make-noeos-llama-cfg))
@@ -1435,6 +1465,7 @@
                               (test-concurrent-adapters! sess)
                               (test-weight-hotswap! sess)
                               (test-hotswap-resident-alias! sess)
+                              (test-hotswap-engine-resource-alias! sess)
                               (test-lora-resident-alias! sess)
                               (test-live-tied-output! sess)
                               ;; Gate 5: Spec decode reference + preemption + validation
