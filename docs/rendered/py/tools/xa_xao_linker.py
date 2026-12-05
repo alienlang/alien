@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 699 fns, 0 structs | 197 effectful]
+# [Alien pure view (python) | 715 fns, 0 structs | 198 effectful]
 # effects: sys-exec=37, spawn=8, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3081,6 +3081,8 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                     return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 1, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
             elif (al_num_eq(depth, al_wrap((bdepth + 1))) and al_num_eq(hst, 2)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 15, hkind, "", 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
+            elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 16)):
+                return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 18, hkind, hname, 0, defuns, ldefuns, top_ord, refs, mst)
             elif (al_num_eq(depth, al_wrap((bdepth + 1))) and al_num_eq(hst, 3)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 4, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
             elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 4)):
@@ -3115,6 +3117,8 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                 return xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
             elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 16)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 3, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
+            elif (al_num_eq(depth, al_wrap((bdepth + 3))) and al_num_eq(hst, 18)):
+                return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 16, hkind, hname, 0, defuns, ldefuns, top_ord, refs, mst)
             elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 4)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 9, hkind, hname, pc, defuns, ldefuns, top_ord, refs, map_put(mst, 10, 0))
             elif (al_num_eq(depth, al_wrap((bdepth + 1))) and
@@ -3191,6 +3195,8 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                     al_equal(tok, "defstruct") or
                     al_equal(tok, "data") or
                     al_equal(tok, "type") or
+                    al_equal(tok, "trait") or
+                    al_equal(tok, "impl") or
                     al_equal(tok, "defmacro") or
                     al_equal(tok, "extern-c") or
                     al_equal(tok, "export-c")):
@@ -3339,6 +3345,11 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                     return xal_scan_loop(s, e, n, depth, None, 16, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+            elif al_num_eq(hst, 18):
+                if al_truthy(is_sym):
+                    return xal_scan_loop(s, e, n, depth, None, 18, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                else:
+                    return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
             elif al_num_eq(hst, 17):
                 d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst_tr, 7), al_at(mst_tr, 10), mst_tr, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
@@ -3420,7 +3431,7 @@ def xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrLis
 # 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 # Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 def xal_sig_scanner_ver() -> str:
-    return "xsg8-scan-v4"
+    return "xsg8-scan-v5"
 
 # Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 def xal_sig_entry_hash(src_hash16: str) -> str:
@@ -7335,6 +7346,65 @@ def xal_xif_typ_list_p(xs) -> bool:
     else:
         return None
 
+# Check the parameter list of one Wave-T9C trait method: `(("<param>" <type>) ...)`, never dotted pairs, so a
+# record stays readable by the one reader every tool shares.
+def xal_xif_trait_params_p(ps) -> bool:
+    if (ps is None):
+        return True
+    elif pairp(ps):
+        p = head(ps)
+        if (pairp(p) and
+            al_truthy(xal_xif_proper_list_p(p)) and
+            al_num_eq(xal_list_len(p), 2) and
+            stringp(head(p)) and
+            (al_len(head(p)) > 0)):
+            return xal_xif_trait_params_p(tail(ps))
+        else:
+            return None
+    else:
+        return None
+
+# Check the method list of a __xa_trait_meta record: each entry is
+# `("<Method>" (("<param>" <type>) ...) <ret> ("<eff>" ...))` with a declared return type.
+def xal_xif_trait_methods_p(ms) -> bool:
+    if (ms is None):
+        return True
+    elif pairp(ms):
+        m = head(ms)
+        if (pairp(m) and
+            al_truthy(xal_xif_proper_list_p(m)) and
+            al_num_eq(xal_list_len(m), 4) and
+            stringp(nth(0, m)) and
+            (al_len(nth(0, m)) > 0) and
+            al_truthy(xal_xif_trait_params_p(nth(1, m))) and
+            (not (nth(2, m) is None)) and
+            al_truthy(xal_xif_str_list_p(nth(3, m)))):
+            return xal_xif_trait_methods_p(tail(ms))
+        else:
+            return None
+    else:
+        return None
+
+# Check the method list of a __xa_impl_meta record: each entry is `("<method>" "<mangled>")`, pairing a trait
+# method with the impl helper name the shared mangling contract gives it.
+def xal_xif_impl_methods_p(ms) -> bool:
+    if (ms is None):
+        return True
+    elif pairp(ms):
+        m = head(ms)
+        if (pairp(m) and
+            al_truthy(xal_xif_proper_list_p(m)) and
+            al_num_eq(xal_list_len(m), 2) and
+            stringp(nth(0, m)) and
+            (al_len(nth(0, m)) > 0) and
+            stringp(nth(1, m)) and
+            (al_len(nth(1, m)) > 0)):
+            return xal_xif_impl_methods_p(tail(ms))
+        else:
+            return None
+    else:
+        return None
+
 # Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 # A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 # 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
@@ -7441,6 +7511,62 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                     (
                                                         (
                                                             (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (xal_xif_trait_methods_p(nth(4, f)) if pairp(nth(4, f)) else None)
+                                                                            if al_truthy(xal_xif_proper_list_p(nth(4, f)))
+                                                                            else None
+                                                                        )
+                                                                        if (al_len(nth(3, f)) > 0)
+                                                                        else None
+                                                                    )
+                                                                    if stringp(nth(3, f))
+                                                                    else None
+                                                                )
+                                                                if (al_len(nth(2, f)) > 0)
+                                                                else None
+                                                            )
+                                                            if stringp(nth(2, f))
+                                                            else None
+                                                        )
+                                                        if (al_len(nth(1, f)) > 0)
+                                                        else None
+                                                    )
+                                                    if stringp(nth(1, f))
+                                                    else None
+                                                )
+                                                if al_num_eq(xal_list_len(f), 5)
+                                                else None
+                                            ) if al_equal(h, "__xa_trait_meta") else ((
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (xal_xif_impl_methods_p(nth(3, f)) if pairp(nth(3, f)) else None)
+                                                                    if al_truthy(xal_xif_proper_list_p(nth(3, f)))
+                                                                    else None
+                                                                )
+                                                                if (al_len(nth(2, f)) > 0)
+                                                                else None
+                                                            )
+                                                            if stringp(nth(2, f))
+                                                            else None
+                                                        )
+                                                        if (al_len(nth(1, f)) > 0)
+                                                        else None
+                                                    )
+                                                    if stringp(nth(1, f))
+                                                    else None
+                                                )
+                                                if al_num_eq(xal_list_len(f), 4)
+                                                else None
+                                            ) if al_equal(h, "__xa_impl_meta") else ((
+                                                (
+                                                    (
+                                                        (
+                                                            (
                                                                 (xal_xif_str_list_p(nth(5, f)) if al_truthy(xal_xif_str_list_p(nth(4, f))) else None)
                                                                 if al_truthy(xal_xif_typ_list_p(nth(3, f)))
                                                                 else None
@@ -7456,7 +7582,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_num_eq(xal_list_len(f), 6)
                                                 else None
-                                            ) if al_equal(h, "__xa_mod_meta") else None)))))
+                                            ) if al_equal(h, "__xa_mod_meta") else None)))))))
                                     )(string_downcase(str(head(f))))
                                     if symbolp(head(f))
                                     else None
@@ -7481,6 +7607,31 @@ def xal_xif_sym_list_p(xs) -> bool:
         return True
     elif (pairp(xs) and symbolp(head(xs)) and (not (head(xs) is None))):
         return xal_xif_sym_list_p(tail(xs))
+    else:
+        return None
+
+# Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+def xal_xif_hdr_tparam_p(x) -> bool:
+    return (
+        True
+        if (symbolp(x) and (not (x is None)))
+        else (
+            (
+                (xal_xif_sym_list_p(x) if pairp(tail(x)) else None)
+                if al_truthy(xal_xif_proper_list_p(x))
+                else None
+            )
+            if pairp(x)
+            else None
+        )
+    )
+
+# Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+def xal_xif_hdr_tparam_list_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and al_truthy(xal_xif_hdr_tparam_p(head(xs)))):
+        return xal_xif_hdr_tparam_list_p(tail(xs))
     else:
         return None
 
@@ -7530,7 +7681,7 @@ def xal_xif_valid_stub_ar_p(name: str, ar: int, stub: str) -> bool:
                                                                         symbolp(head(hdr)) and
                                                                         (not (head(hdr) is None)) and
                                                                         pairp(tail(hdr)) and
-                                                                        al_truthy(xal_xif_sym_list_p(tail(hdr)))) else None))
+                                                                        al_truthy(xal_xif_hdr_tparam_list_p(tail(hdr)))) else None))
                                                             )(nth(1, f))
                                                             if ((ar < 0) or al_num_eq(xal_xif_param_count(nth(2, f), 0), ar))
                                                             else None
@@ -7700,7 +7851,13 @@ def xal_iface_head_kw_p(tok: str) -> bool:
                     al_equal(tok, "defstruct") or
                     (
                         al_equal(tok, "data") or
-                        (al_equal(tok, "type") or (al_equal(tok, "extern-c") or al_equal(tok, "export-c")))
+                        (
+                            al_equal(tok, "trait") or
+                            (
+                                al_equal(tok, "impl") or
+                                (al_equal(tok, "type") or (al_equal(tok, "extern-c") or al_equal(tok, "export-c")))
+                            )
+                        )
                     )
                 )
             )
@@ -7992,7 +8149,9 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                     al_equal(tok, "export") or
                     al_equal(tok, "import") or
                     al_equal(tok, "extern-c") or
-                    al_equal(tok, "export-c")):
+                    al_equal(tok, "export-c") or
+                    al_equal(tok, "trait") or
+                    al_equal(tok, "impl")):
                     return xal_iface_hdr_loop(s, e, n, depth, bdepth, 2, True, xal_xif_push_tok(xal_xif_push_tok(acc, "("), tok))
                 elif al_equal(tok, "module"):
                     if (bdepth > 0):
@@ -8531,26 +8690,55 @@ def xal_xif_meta_name(m: str):
     else:
         return None
 
-# Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
+# Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
+# name, or a (trait, type) impl pair, which two units must never both provide.
+def xal_xif_meta_dup_key(m: str):
+    if al_truthy(string_eq_at(m, 0, "(__xa_impl_meta")):
+        r = try_parse_lisp(m)
+        if (not al_eq(al_at(r, 0), sym("ok"))):
+            return None
+        else:
+            fs = al_at(r, 1)
+            if (not pairp(fs)):
+                return None
+            else:
+                f = head(fs)
+                if (pairp(f) and (xal_list_len(f) >= 3) and stringp(nth(1, f)) and stringp(nth(2, f))):
+                    return cons("impl", (nth(1, f) + " for " + nth(2, f)))
+                else:
+                    return None
+    else:
+        nm = xal_xif_meta_name(m)
+        if (nm is None):
+            return None
+        else:
+            return cons(("mod" if al_truthy(string_eq_at(m, 0, "(__xa_mod_meta")) else "typ"), nm)
+
+# Message prefix naming what a cross-unit metadata collision duplicates.
+def xal_xif_dup_kind_msg(kind: str) -> str:
+    if al_equal(kind, "mod"):
+        return "Link error: duplicate module "
+    elif al_equal(kind, "impl"):
+        return "Link error: duplicate impl of trait "
+    else:
+        return "Link error: duplicate struct/data type "
+
+# Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
+# reject cross-file module, type, or (trait, type) impl collisions.
 def xal_xif_dup_metas(ms: XalStrList, idx: int, paths: XalStrList, seen: XalIntMap) -> tuple[Any, XalIntMap]:
     if (ms is None):
         return cons(None, seen)
     else:
         m = head(ms)
-        nm = xal_xif_meta_name(m)
-        if (nm is None):
+        kn = xal_xif_meta_dup_key(m)
+        if (kn is None):
             return xal_xif_dup_metas(tail(ms), idx, paths, seen)
         else:
-            is_mod = string_eq_at(m, 0, "(__xa_mod_meta")
-            key = (("mod:" if al_truthy(is_mod) else "typ:") + nm)
+            key = (head(kn) + ":" + tail(kn))
             prev = seen.get(key)
             if ((not (prev is None)) and (not al_num_eq(prev, idx))):
                 return cons(
-                    ((
-                        "Link error: duplicate module "
-                        if al_truthy(is_mod)
-                        else "Link error: duplicate struct/data type "
-                    ) + nm + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)),
+                    (xal_xif_dup_kind_msg(head(kn)) + tail(kn) + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)),
                     seen
                 )
             else:
@@ -8736,14 +8924,6 @@ def xal_xif_cars[A, B](xs: list[tuple[A, B]], acc: list[A]) -> list[A]:
 def xal_xif_sort_fx(xs: XalIntList) -> XalIntList:
     return xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
 
-# Lowercased symbol tokens of one XIF S-expression payload (strings and numbers ignored; nil if unparsable).
-def xal_xif_text_syms(txt: str) -> XalStrList:
-    r = try_parse_lisp(txt)
-    if al_eq(al_at(r, 0), sym("ok")):
-        return xal_xif_syms_loop([al_at(r, 1)], None)
-    else:
-        return None
-
 # Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
 def xal_xif_syms_loop(stk, acc: XalStrList) -> XalStrList:
     if (stk is None):
@@ -8756,6 +8936,36 @@ def xal_xif_syms_loop(stk, acc: XalStrList) -> XalStrList:
             return xal_xif_syms_loop(tail(stk), cons(string_downcase(str(x)), acc))
         else:
             return xal_xif_syms_loop(tail(stk), acc)
+
+# The same walk, also taking string atoms as names. A Wave-T9C trait or impl record spells its trait, its
+# target type and its methods as strings, and they are exactly the triggers of every unit that declares or
+# implements that trait, so pulling one of those records must pull all of them: a unit that sees only some
+# of the program's impls would dispatch differently depending on manifest order.
+def xal_xif_syms_str_loop(stk, acc: XalStrList) -> XalStrList:
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        if pairp(x):
+            return xal_xif_syms_str_loop(cons(head(x), cons(tail(x), tail(stk))), acc)
+        elif (symbolp(x) and (not (x is None))):
+            return xal_xif_syms_str_loop(tail(stk), cons(string_downcase(str(x)), acc))
+        elif (stringp(x) and (al_len(x) > 0)):
+            return xal_xif_syms_str_loop(tail(stk), cons(string_downcase(x), acc))
+        else:
+            return xal_xif_syms_str_loop(tail(stk), acc)
+
+# Trigger tokens of one pulled metadata or stub text: symbols everywhere, and the string-spelled names of a
+# Wave-T9C trait or impl record as well.
+def xal_xif_meta_trig_syms(txt: str) -> XalStrList:
+    r = try_parse_lisp(txt)
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return None
+    elif (al_truthy(string_eq_at(txt, 0, "(__xa_trait_meta")) or
+        al_truthy(string_eq_at(txt, 0, "(__xa_impl_meta"))):
+        return xal_xif_syms_str_loop([al_at(r, 1)], None)
+    else:
+        return xal_xif_syms_loop([al_at(r, 1)], None)
 
 # Seed the transitive meta closure with the stub text of every pulled sibling signature and the metas of
 # every sibling unit a direct trigger already pulled.
@@ -8790,7 +9000,7 @@ def xal_xif_meta_closure(texts: XalStrList, self: int, ictx: list[Any], mods: Xa
     if (texts is None):
         return mods
     else:
-        r = xal_xif_closure_add(xal_xif_text_syms(head(texts)), self, ictx, mods, tail(texts))
+        r = xal_xif_closure_add(xal_xif_meta_trig_syms(head(texts)), self, ictx, mods, tail(texts))
         return xal_xif_meta_closure(tail(r), self, ictx, head(r))
 
 # Collect the caller's external references that some user unit defines over a stdlib export (U4).
@@ -8808,8 +9018,58 @@ def xal_xif_ustd_items(names: XalStrList, acc: XalStrList) -> XalStrList:
     else:
         return xal_xif_ustd_items(tail(names), cons(bytes_concat(["(xif-ustd ", format_sexp(head(names)), ")\n"]), acc))
 
+# Metadata texts of a set of pulled sibling units, in index order.
+def xal_xif_mods_metas(idxs: XalIntList, imap: XalIdxVecMap, acc: XalStrList) -> XalStrList:
+    if (idxs is None):
+        return acc
+    else:
+        return xal_xif_mods_metas(tail(idxs), imap, append(al_at(imap.get(head(idxs)), 1), acc))
+
+# Add the mangled impl-helper names of one `__xa_impl_meta` text that some sibling unit actually defines.
+def xal_xif_impl_names_of(m: str, smap: XalVecMap, acc: XalStrSet) -> XalStrSet:
+    r = try_parse_lisp(m)
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return acc
+    else:
+        fs = al_at(r, 1)
+        f = (head(fs) if pairp(fs) else None)
+        if (pairp(f) and (xal_list_len(f) >= 4)):
+            return xal_xif_impl_names_loop(nth(3, f), smap, acc)
+        else:
+            return acc
+
+# Collect each `("<method>" "<mangled>")` pair's mangled name that the manifest's signature map knows.
+def xal_xif_impl_names_loop(ps: Any, smap: XalVecMap, acc: XalStrSet) -> XalStrSet:
+    if (not pairp(ps)):
+        return acc
+    else:
+        p = head(ps)
+        nm = (nth(1, p) if (pairp(p) and pairp(tail(p)) and stringp(nth(1, p))) else None)
+        return xal_xif_impl_names_loop(tail(ps), smap, (map_put(acc, nm, True) if (al_truthy(nm) and (nm in smap)) else acc))
+
+# Fold every `__xa_impl_meta` of the pulled sibling units into the set of mangled impl-helper names.
+def xal_xif_impl_names(metas: XalStrList, smap: XalVecMap, acc: XalStrSet) -> XalStrSet:
+    if (metas is None):
+        return acc
+    else:
+        return xal_xif_impl_names(tail(metas), smap, (
+            xal_xif_impl_names_of(head(metas), smap, acc)
+            if al_truthy(string_eq_at(head(metas), 0, "(__xa_impl_meta"))
+            else acc
+        ))
+
+# Encode a sorted name list the way a unit's candidate-reference binary does (u32 length, then bytes).
+def xal_xif_names_bin(names: XalStrList, acc: XalStrList) -> str:
+    if (names is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return xal_xif_names_bin(tail(names), cons((bytes_u32(al_len(head(names))) + head(names)), acc))
+
 # Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-# the transitive meta closure) plus the sorted sibling signature names it references: `(vec mods snames)`.
+# the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+# names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
+# helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
+# those names are added here or the direct dispatch would reach an undeclared symbol.
 def xal_xif_mods_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> list[Any]:
     r1 = xal_xif_scan_cands(cbin, 0, al_len(cbin), self, ictx, {}, {})
     m1 = (
@@ -8824,7 +9084,13 @@ def xal_xif_mods_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]
     )
     snames = xal_sort_str_list(map_keys(al_at(r2, 1)))
     seed = xal_xif_closure_seed(snames, al_at(ictx, 2), map_keys(al_at(r2, 0)), al_at(ictx, 0), None)
-    return [xal_xif_meta_closure(seed, self, ictx, al_at(r2, 0)), snames]
+    mods = xal_xif_meta_closure(seed, self, ictx, al_at(r2, 0))
+    impls = xal_sort_str_list(map_keys(xal_xif_impl_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), {})))
+    return [
+        mods,
+        (snames if (impls is None) else xal_sort_str_list(append(impls, snames))),
+        ("" if (impls is None) else xal_xif_names_bin(impls, None))
+    ]
 
 # Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
@@ -8841,7 +9107,11 @@ def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list
 
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
-    ms = xal_xif_mods_for(self, cbin, pbin, ibin, ictx)
+    return xal_xif_text_of(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), cbin, ictx)
+
+# Interface item text from an already computed `xal-xif-mods-for` result, so a caller that also needs its
+# impl-helper names pays for the closure once.
+def xal_xif_text_of(ms: list[Any], cbin: str, ictx: list[Any]) -> str:
     mods = al_at(ms, 0)
     snames = al_at(ms, 1)
     ustd = xal_xif_ustd_scan(cbin, 0, al_len(cbin), al_at(ictx, 4), {})
@@ -9405,8 +9675,10 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
         cbin = al_at(sum_2, 5)
         pbin = al_at(sum_2, 10)
         ibin = al_at(sum_2, 6)
+        xms = xal_xif_mods_for(idx, cbin, pbin, ibin, ictx)
+        xcbin = (cbin if al_num_eq(al_len(al_at(xms, 2)), 0) else (cbin + al_at(xms, 2)))
         exts_raw = (
-            xal_collect_externs_bin(cbin, 0, al_len(cbin), gmap, umap, cmap, None)
+            xal_collect_externs_bin(xcbin, 0, al_len(xcbin), gmap, umap, cmap, None)
             if al_num_eq(al_len(ibin), 0)
             else (
                 lambda self_sigs:
@@ -9416,12 +9688,12 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
                                 lambda em1:
                                     xal_map_to_alist(map_keys(em1), em1, None)
                             )(xal_collect_import_externs(ibin, 0, al_len(ibin), mod_sig_map, self_sigs, em0))
-                    )(xal_collect_externs_map(cbin, 0, al_len(cbin), gmap, umap, cmap, {}))
+                    )(xal_collect_externs_map(xcbin, 0, al_len(xcbin), gmap, umap, cmap, {}))
             )(xal_collect_tbin_set(al_at(sum_2, 4), 0, al_len(al_at(sum_2, 4)), {}))
         )
         selfrec = (al_at(ictx, 0)).get(idx)
         exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), {}), None))
-        ext_bytes = (xal_format_externs(exts) + xal_xif_items_with_pins(xal_xif_text_for(idx, cbin, pbin, ibin, ictx), xal_xif_pin_for(ictx, idx)))
+        ext_bytes = (xal_format_externs(exts) + xal_xif_items_with_pins(xal_xif_text_of(xms, cbin, ictx), xal_xif_pin_for(ictx, idx)))
         key_parts = (
             [compiler_key, "xif5", obj_id, src_h16, ext_bytes]
             if al_num_eq(al_len(global_decls_h16), 0)
@@ -11452,6 +11724,67 @@ def xal_run_self_test_t9b_types():
             return "Self-test failed: xal-iface-header-key treated an (struct (Name !e) ...) unit as interface-free"
         elif ((not al_truthy(ms2)) or al_equal(ks1, ks2)):
             return "Self-test failed: xal-iface-header-key missed an effect-parameterized struct field change"
+        else:
+            return xal_run_self_test_t9c_types()
+
+# Verify Wave-T9C linking support: XIF1 validation of trait/impl metadata and trait-constrained generic stubs,
+# cross-unit duplicate-impl detection that still allows one trait to be implemented for several types, and XSG8
+# scanning that keeps impl method clauses out of a unit's top-level definition table.
+def xal_run_self_test_t9c_types():
+    stub_con = "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a nil)"
+    stub_bad = "(def (max-of (a Ord) 5) ((x a) (y a)) -> a nil)"
+    meta_trait = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a) (\"y\" a)) i64 nil)))"
+    meta_impl_i64 = "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))"
+    meta_impl_str = "(__xa_impl_meta \"ord\" \"str\" ((\"cmp\" \"__xat_impl_ord_str_cmp\")))"
+    meta_trait_bad = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ())"
+    meta_impl_bad = "(__xa_impl_meta \"ord\" 5 ((\"cmp\" \"__xat_impl_ord_i64_cmp\")))"
+    meta_trait_old = "(__xa_trait_meta \"ord\" \"a\" ((\"cmp\" 2)))"
+    meta_impl_old = "(__xa_impl_meta \"ord\" \"i64\" (\"cmp\"))"
+    meta_trait_noret = "(__xa_trait_meta \"ord\" \"Ord\" \"a\" ((\"cmp\" ((\"x\" a)) nil nil)))"
+    meta_impl_dotted = "(__xa_impl_meta \"ord\" \"i64\" ((\"cmp\" . \"__xat_impl_ord_i64_cmp\")))"
+    src_t9c = ("(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n" + "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n")
+    src_t9c2 = ("(trait (Ord a) (cmp ((x a) (y a)) -> str))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"x\"))\n" + "(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (len (cmp x y)) 0) x y))\n")
+    sig_t9c = xal_scan_sigs(src_t9c)
+    df_t9c = al_at(sig_t9c, 0)
+    paths = ["u0.aln", "u1.aln"]
+    imap_dup = map_put(map_put({}, 0, [["ord"], [meta_trait, meta_impl_i64], None]), 1, [["ord"], [meta_impl_i64], None])
+    imap_ok = map_put(map_put({}, 0, [["ord"], [meta_trait, meta_impl_i64], None]), 1, [["ord"], [meta_impl_str], None])
+    xif_txt = ("XIF1\nT ord cmp max-of\n" + "M " + meta_trait + "\n" + "M " + meta_impl_i64 + "\n" + "S max-of 3 " + stub_con + "\n")
+    rec, perr = xal_xif_parse(xif_txt)
+    if al_truthy(perr):
+        return ("Self-test failed: T9C interface parse: " + perr)
+    elif (not (al_truthy(xal_xif_valid_meta_p(meta_trait)) and
+        al_truthy(xal_xif_valid_meta_p(meta_impl_i64)) and
+        al_truthy(xal_xif_valid_stub_p("max-of", stub_con)))):
+        return "Self-test failed: XIF1 rejected a T9C trait/impl meta or trait-constrained generic stub"
+    elif (al_truthy(xal_xif_valid_meta_p(meta_trait_bad)) or
+        al_truthy(xal_xif_valid_meta_p(meta_impl_bad)) or
+        al_truthy(xal_xif_valid_meta_p(meta_trait_old)) or
+        al_truthy(xal_xif_valid_meta_p(meta_impl_old)) or
+        al_truthy(xal_xif_valid_meta_p(meta_trait_noret)) or
+        al_truthy(xal_xif_valid_meta_p(meta_impl_dotted))):
+        return "Self-test failed: XIF1 accepted a malformed T9C trait/impl meta"
+    elif al_truthy(xal_xif_valid_stub_p("max-of", stub_bad)):
+        return "Self-test failed: XIF1 accepted a constrained generic header with a non-symbol constraint entry"
+    elif (not (al_num_eq(xal_list_len(al_at(rec, 2)), 1) and
+        al_equal(al_at(head(al_at(rec, 2)), 0), "max-of") and
+        al_equal(al_at(head(al_at(rec, 2)), 2), stub_con))):
+        return "Self-test failed: XIF1 did not round-trip the T9C trait-constrained generic stub"
+    elif (not al_num_eq(al_map_get_or(df_t9c, "max-of", -1), 2)):
+        return "Self-test failed: XSG8 sig scan miscounted a trait-constrained generic def"
+    elif ("cmp" in df_t9c):
+        return "Self-test failed: XSG8 sig scan exported an impl method clause as a top-level definition"
+    elif (xal_xif_dup_check(0, 2, imap_dup, paths, {}) is None):
+        return "Self-test failed: linker accepted the same (trait, type) impl from two units"
+    elif (not (xal_xif_dup_check(0, 2, imap_ok, paths, {}) is None)):
+        return "Self-test failed: linker rejected one trait implemented for two different types"
+    else:
+        k1, m1 = xal_iface_header_key(src_t9c, "c1")
+        k2, m2 = xal_iface_header_key(src_t9c2, "c2")
+        if (not al_truthy(m1)):
+            return "Self-test failed: xal-iface-header-key treated a (trait ...) unit as interface-free"
+        elif ((not al_truthy(m2)) or al_equal(k1, k2)):
+            return "Self-test failed: xal-iface-header-key missed a trait method signature change"
         else:
             return None
 
@@ -13883,6 +14216,37 @@ def xal_st_xif_resolution(comp: str):
         )
     )
 
+# Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
+# `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
+# constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
+# implemented by two units, while the same trait implemented for two types stays legal.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_xif_t9c_cross_unit(comp: str):
+    trait_u = "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+    impl_i64 = "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
+    impl_str = "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"
+    return al_or(
+        xal_st_xif_build(comp, "cross-unit trait call and constrained generic", [
+            (trait_u + impl_i64),
+            ("(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n" + "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n")
+        ], "(7 8)", None),
+        lambda: al_or(
+            xal_st_xif_build(comp, "cross-unit effect-polymorphic constrained generic", [
+                (trait_u + impl_i64),
+                ("(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n" + "(def main () -> i64 (mx 7 3))\n")
+            ], "7", None),
+            lambda: al_or(
+                xal_st_xif_build(comp, "one trait implemented for two types across units", [trait_u, impl_i64, impl_str, "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n"], "(7 2)", None),
+                lambda: xal_st_xif_build(comp, "duplicate cross-unit impl rejected", [
+                    trait_u,
+                    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n",
+                    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n",
+                    "(def main () -> i64 (cmp 1 2))\n"
+                ], "duplicate impl of trait", True)
+            )
+        )
+    )
+
 # Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
 # taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
 # the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
@@ -14143,9 +14507,9 @@ def xal_run_self_test_all(comp: str):
                                                 )
                                         )(xal_st_xif_adt_bases(c, qemu))
                                 )(xal_st_find_qemu())
-                        )(print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"))
+                        )(print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)"))
                     )
-            )(xal_st_xif_resolution(c))
+            )(al_or(xal_st_xif_resolution(c), lambda: xal_st_xif_t9c_cross_unit(c)))
     )(("build/alien-compiler" if al_equal(comp, "") else comp)) if ((not al_equal(comp, "")) or al_truthy(xal_stat_quiet("build/alien-compiler"))) else (print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler"), None)[-1])))
     if al_truthy(ierr):
         return (None, ierr)

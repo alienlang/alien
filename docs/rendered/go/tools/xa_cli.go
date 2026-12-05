@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 527 fns, 0 structs | 204 effectful]
+// [Alien pure view (go) | 530 fns, 0 structs | 204 effectful]
 // effects: sys-exec=64, io=3
 package alien
 
@@ -8825,11 +8825,16 @@ func xacHdrResultTparamP(hdr any) bool {
 	return alAnd(pairp(hdr), func() any { return xacSymListHasResultP(alTail(hdr)) })
 }
 
-// Scan a (possibly improper) list for a symbol spelled `result` in any letter case.
+// Scan a (possibly improper) list for a symbol spelled `result` in any letter case, looking inside Wave-T9C
+// `(a Trait ...)` constraint entries so a constrained type parameter named `result` is still seen.
 func xacSymListHasResultP(xs any) bool {
 	if (!pairp(xs)) {
 		return nil
 	} else if (symbolp(alHead(xs)) && alEqual(stringDowncase(alStr(alHead(xs))), "result")) {
+		return true
+	} else if (pairp(alHead(xs)) &&
+		symbolp(alHead(alHead(xs))) &&
+		alEqual(stringDowncase(alStr(alHead(alHead(xs)))), "result")) {
 		return true
 	} else {
 		return xacSymListHasResultP(alTail(xs))
@@ -8895,6 +8900,25 @@ func xacDefunHasEnsuresP(f any) bool {
 	return xacDefunHasEnsuresWith(f, map[any]any{})
 }
 
+// Test whether a top-level form is a Wave-T9C `(impl (Trait Type) (def m ...) ...)` declaration whose method
+// clauses hold ordinary def bodies the contract and spec scanners must still see.
+func xacIsImplFormP(f any) bool {
+	return (pairp(f) &&
+		symbolp(alHead(f)) &&
+		alEqual(stringDowncase(alStr(alHead(f))), "impl") &&
+		pairp(alTail(f)) &&
+		pairp(alHead(alTail(f))))
+}
+
+// Method clauses of an impl declaration (its def forms), or nil for any other form.
+func xacImplClauses(f any) any {
+	if alTruthy(xacIsImplFormP(f)) {
+		return alTail(alTail(f))
+	} else {
+		return nil
+	}
+}
+
 // Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
 func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrIntMap, tmap XacStrIntMap, mexps XacOpts, mtyps XacModTypeMap) int64 {
 	if (forms == nil) {
@@ -8915,6 +8939,9 @@ func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrIn
 		} else if (pairp(f) && alEq(alHead(f), alSym("import"))) {
 			nt := xacApplyImpTypes(f, curMod, tmap, mexps, mtyps)
 			return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps)
+		} else if alTruthy(xacIsImplFormP(f)) {
+			subCnt := xacCountContractsLoop(xacImplClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps)
+			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps)
 		} else {
 			return xacCountContractsLoop(
 				rem,
@@ -9531,6 +9558,18 @@ func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTma
 			return xacCountNativeLoop(rem, sAcc, lAcc, curMod, baseTmap, nt, mexps, mtyps)
 		} else if alTruthy(xacIsLawFormP(f)) {
 			return xacCountNativeLoop(rem, sAcc, (lAcc + 1), curMod, baseTmap, tmap, mexps, mtyps)
+		} else if alTruthy(xacIsImplFormP(f)) {
+			sub := xacCountNativeLoop(xacImplClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps)
+			return xacCountNativeLoop(
+				rem,
+				(sAcc + alHead(sub)),
+				(lAcc + alTail(sub)),
+				curMod,
+				baseTmap,
+				tmap,
+				mexps,
+				mtyps,
+			)
 		} else {
 			return xacCountNativeLoop(
 				rem,
@@ -9916,7 +9955,16 @@ func xacLeanScanLoop(s string, i int64, n int64, thm int64, thmNames XacStrList,
 	}
 }
 
-// Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
+// A `<fn>_spec` theorem name: the extracted proof of a declared user contract. Such a theorem is never a
+// synthetic helper, whatever namespace its function lives in.
+func xacSpecSuffixP(tname string) bool {
+	return alAnd((alLen(tname) >= 6), func() any { return xacStrEndsWithP(tname, "_spec") })
+}
+
+// Identify built-in extracted Lean 4 prelude helper theorems, and the synthetic Wave-T9C `__xat_*`
+// monomorphized trait helpers, excluded from user theorem counts. A `*_spec` theorem is excluded from that
+// exclusion: `__xat_impl_<trait>_<ty>_<method>_spec` proves a contract the user declared on a trait impl
+// method, so dropping it would let the proof-count gate pass a program whose contract was never proved.
 func xacPreludeThmP(tname string) bool {
 	return alOr(
 		alEqual(tname, "aTruth_aBool"),
@@ -9927,20 +9975,30 @@ func xacPreludeThmP(tname string) bool {
 					return alOr(
 						xacStrStartsWithP(tname, "__xal_vlen_"),
 						func() any {
-							return (alEqual(tname, "aMapGetList_remove_ne") ||
-								alEqual(tname, "aMapGetOrList_remove_ne") ||
-								alEqual(tname, "aMapAnyDataTagCmp_sym") ||
-								alEqual(tname, "aMapAnyDataTagCmp_str") ||
-								alEqual(tname, "aMapAnyDataTagCmp_nil") ||
-								alEqual(tname, "aMapHasList_put_eq") ||
-								alEqual(tname, "aMapHasList_put_ne") ||
-								alEqual(tname, "aMapHasList_remove_eq") ||
-								alEqual(tname, "aMapHasList_remove_ne") ||
-								alEqual(tname, "aI64VecLenTyped_set") ||
-								alEqual(tname, "aI32VecLenTyped_set") ||
-								alEqual(tname, "aU8VecLenTyped_set") ||
-								alEqual(tname, "aF32VecLenTyped_set") ||
-								alEqual(tname, "aF32VecLenTyped_scale"))
+							return alOr(
+								alAnd(
+									xacStrStartsWithP(tname, "__xat_"),
+									func() any {
+										return (!alTruthy(xacSpecSuffixP(tname)))
+									},
+								),
+								func() any {
+									return (alEqual(tname, "aMapGetList_remove_ne") ||
+										alEqual(tname, "aMapGetOrList_remove_ne") ||
+										alEqual(tname, "aMapAnyDataTagCmp_sym") ||
+										alEqual(tname, "aMapAnyDataTagCmp_str") ||
+										alEqual(tname, "aMapAnyDataTagCmp_nil") ||
+										alEqual(tname, "aMapHasList_put_eq") ||
+										alEqual(tname, "aMapHasList_put_ne") ||
+										alEqual(tname, "aMapHasList_remove_eq") ||
+										alEqual(tname, "aMapHasList_remove_ne") ||
+										alEqual(tname, "aI64VecLenTyped_set") ||
+										alEqual(tname, "aI32VecLenTyped_set") ||
+										alEqual(tname, "aU8VecLenTyped_set") ||
+										alEqual(tname, "aF32VecLenTyped_set") ||
+										alEqual(tname, "aF32VecLenTyped_scale"))
+								},
+							)
 						},
 					)
 				},
@@ -9951,10 +10009,7 @@ func xacPreludeThmP(tname string) bool {
 
 // Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
 func xacSpecThmP(tname string) bool {
-	n := alLen(tname)
-	return ((n >= 6) &&
-		(!alTruthy(xacPreludeThmP(tname))) &&
-		alEqual(alSub(tname, alWrap((n - 5)), n), "_spec"))
+	return alAnd(xacSpecSuffixP(tname), func() any { return (!alTruthy(xacPreludeThmP(tname))) })
 }
 
 // Count extracted user *_spec contract theorems in a scanned Lean 4 file.
