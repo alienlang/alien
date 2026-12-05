@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2
+;; Neon-4 R41 Mission 2: a caught OOM inside xa-try must clear TC+96 (is-major) before unwinding so subsequent
+;; small allocations do not re-trigger a major GC demanding the failed multi-hundred-MiB size and crash uncaught.
+;; Allocates a 10 MiB old-gen live object, fails a 160 MiB allocation inside xa-try under a tight AS cap
+;; (ulimit -v 196608 on x86-64, qemu-aarch64 -R 0x10000000 on AArch64) with --gc-size 65536, then churns
+;; small allocations in a second xa-try and verifies both live data and post-OOM recovery.
+
+;; Allocates n cons cells keeping a rolling 64-element tail live to drive minor/major GC cycles.
+(def im-churn (n acc)
+  (if (<= n 0)
+    (len acc)
+    (im-churn (- n 1) (cons n (if (> (len acc) 64) (cdr acc) acc)))))
+
+;; Probe entry point executed inside the RLIMIT_AS / qemu-aarch64 -R capped child with --gc-size 65536.
+(def im-probe () !try
+  (let* ((_c0 (im-churn 60000 nil))
+         (a (u8-vec-make 10000000 1))
+         (_c1 (im-churn 60000 nil))
+         (r1 (xa-try (lambda () (len (u8-vec-make 160000000 2)))))
+         (r2 (xa-try (lambda () (im-churn 200000 nil)))))
+    (list (at r1 0) (at r2 0) (at r2 1) (len a))))
+
+;; Re-executes this binary under a tight virtual-address cap with --gc-size 65536 and returns (rc first-line).
+(def main () (!io !exec)
+  (let* ((bin (car (sys-argv)))
+         (cmd
+           "bin=\"$1\"; if [ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ] && [ \"$(uname -m)\" != aarch64 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" -R 0x10000000 \"$bin\" --gc-size 65536 --call im-probe; fi; ulimit -v 196608; exec \"$bin\" --gc-size 65536 --call im-probe")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin) ""))
+         (out (cadr r))
+         (nl (string-find out "\n" 0)))
+    (list (car r) (if (< nl 0) out (sub out 0 nl)))))

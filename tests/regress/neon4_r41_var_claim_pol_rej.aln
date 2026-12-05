@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-4 R41 Mission 1: effect-claim polarity flips through contravariant (Sink ...) in negative fn param position.
+(struct (Sink A) (f (fn (A) i64 !pure)))
+
+(def bad ((x any)) -> (fn ((Sink (fn (i64) i64 !pure))) i64 !dyn) x)
+
+(def main () -> i64 0)
