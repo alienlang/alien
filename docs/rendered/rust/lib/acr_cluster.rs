@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 3 structs | 47 effectful]
+// [Alien pure view (rust) | 62 fns, 3 structs | 46 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -111,7 +111,7 @@ pub mod acr_cluster {
 
     /// Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
     // local
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     fn send_wire<M, N>(p: Pid<M>, msg: N) -> bool {
         let wire = (if (0 == 1) { sym("wire") } else { msg });
         send(p, wire);
@@ -120,7 +120,7 @@ pub mod acr_cluster {
 
     /// Keep a failed asynchronous reply or gossip send from taking down the registry.
     // local
-    // !caps: (!actors !try !dyn)
+    // !caps: (!actors !try)
     fn reg_send<M, N>(p: Pid<M>, msg: N) -> bool {
         let res = xa_try(
             (|| {
@@ -132,7 +132,7 @@ pub mod acr_cluster {
 
     /// Broadcast a wire message to every connected peer registry actor in peers.
     // local
-    // !caps: (!actors !try !dyn)
+    // !caps: (!actors !try)
     fn broadcast_peers_loop<M>(ks: Vec<i64>, peers: HashMap<i64, RegistryPid>, msg: M) -> bool {
         if ks.is_none() {
             true
@@ -147,7 +147,7 @@ pub mod acr_cluster {
 
     /// Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
     // local
-    // !caps: (!actors !try !dyn)
+    // !caps: (!actors !try)
     fn broadcast_peers<M>(peers: HashMap<i64, RegistryPid>, msg: M) -> bool {
         broadcast_peers_loop(map_keys(peers), peers, msg)
     }
@@ -226,7 +226,7 @@ pub mod acr_cluster {
 
     /// Retire all bindings for an exited local actor, including any monitor index entries.
     // local
-    // !caps: (!actors !try !dyn)
+    // !caps: (!actors !try)
     fn evict_names_loop(ks: Vec<String>, state: RegistryNames, peers: HashMap<i64, RegistryPid>) -> RegistryNames {
         if ks.is_none() {
             state
@@ -239,7 +239,7 @@ pub mod acr_cluster {
 
     /// Rearm remote monitors across reconnects, but reuse local watchers until their actors exit.
     // local
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     fn reg_bind_name(name: String, target: ServicePid, nid: i64, state: RegistryNames) -> RegistryNames {
         let rmon_names = al_at(state, 1);
         let name_rmons = al_at(state, 2);
@@ -265,7 +265,7 @@ pub mod acr_cluster {
 
     /// Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
     // local
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     fn reg_merge_alist(entries: NameSnapshot, nid: i64, state: RegistryNames) -> RegistryNames {
         if (!pairp(entries)) {
             state
@@ -286,7 +286,7 @@ pub mod acr_cluster {
     /// Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
     /// Returns (vec peers2 peer-rmons2 node-rmons2).
     // local
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     fn reg_track_peer(peer_nid: i64, peer_reg: RegistryPid, peers: HashMap<i64, RegistryPid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> (HashMap<i64, RegistryPid>, HashMap<i64, i64>, HashMap<i64, i64>) {
         let had_old = node_rmons.contains_key(peer_nid);
         let old_ref = (if al_truthy(had_old) { node_rmons.get(peer_nid) } else { 0 });
@@ -305,7 +305,6 @@ pub mod acr_cluster {
 
     /// Bound dynamic wire integers before passing them to fixnum operations.
     // local
-    // !caps: !dyn
     fn wire_id_ok<A>(field: A, min_val: i64, max_val: i64) -> bool {
         let n = (if (0 == 1) { sym("wire") } else { field });
         (numberp(n) && ((n >= min_val) && (n <= max_val)))
@@ -319,7 +318,7 @@ pub mod acr_cluster {
 
     /// Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
     // local
-    // !caps: (!net !actors !try !dyn)
+    // !caps: (!net !actors !try)
     fn reg_loop(my_nid: i64, my_port: i64, state: RegistryNames, peers: HashMap<i64, RegistryPid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>, pending: HashMap<String, PendingPeer>) -> Symbol {
         let names = al_at(state, 0);
         let __xar_m = recv();
@@ -498,7 +497,7 @@ pub mod acr_cluster {
     }
 
     /// Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
-    // !caps: (!net !actors !try !dyn)
+    // !caps: (!net !actors !try)
     pub fn cluster_start(node_id: i64, port: i64) -> ClusterNode {
         node_listen(node_id, port);
         let names: HashMap<String, ServicePid> = Map::new();
@@ -536,7 +535,7 @@ pub mod acr_cluster {
 
     /// A private wire waiter bounds ACK delivery and isolates responses from later attempts.
     // local
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     fn await_peer<M>(caller: Pid<M>) -> bool {
         let ok = {
             let __xar_msg = recv_timeout(5000); // recv-match
@@ -558,7 +557,7 @@ pub mod acr_cluster {
     }
 
     /// Connect a remote registry, publishing it only after its matching handshake ack.
-    // !caps: (!net !actors !dyn)
+    // !caps: (!net !actors)
     pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: RegistryPid) -> bool {
         let reg = clusternode_reg_pid(cluster);
         if ((peer_node_id < 1) ||
@@ -601,7 +600,7 @@ pub mod acr_cluster {
     }
 
     /// Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     pub fn cluster_register<M>(cluster: ClusterNode, name: String, target_pid: Pid<M>) -> bool {
         send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-register"), self_(), name, target_pid]);
         let __xar_msg = recv_timeout(5000); // recv-match
@@ -623,7 +622,7 @@ pub mod acr_cluster {
     }
 
     /// Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     pub fn cluster_whereis<M>(cluster: ClusterNode, name: String) -> Option<Pid<M>> {
         send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-whereis"), self_(), name]);
         let __xar_msg = recv_timeout(5000); // recv-match
@@ -649,7 +648,7 @@ pub mod acr_cluster {
     }
 
     /// Remove name from the cluster registry and propagate unregistration to connected peers.
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     pub fn cluster_unregister(cluster: ClusterNode, name: String) -> bool {
         send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-unregister"), self_(), name]);
         let __xar_msg = recv_timeout(5000); // recv-match
@@ -671,7 +670,7 @@ pub mod acr_cluster {
     }
 
     /// Return the list of currently connected live cluster node IDs (including this node).
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     pub fn cluster_nodes(cluster: ClusterNode) -> Vec<i64> {
         send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-nodes"), self_()]);
         let __xar_msg = recv_timeout(5000); // recv-match
@@ -691,7 +690,7 @@ pub mod acr_cluster {
     }
 
     /// Cleanly stop the local cluster registry actor and cancel its active remote monitors.
-    // !caps: (!actors !dyn)
+    // !caps: !actors
     pub fn cluster_stop(cluster: ClusterNode) -> bool {
         send_wire(clusternode_reg_pid(cluster), vec![sym("cmd-stop"), self_()]);
         let __xar_msg = recv_timeout(5000); // recv-match
@@ -886,7 +885,7 @@ pub mod acr_cluster {
     /// Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
     /// Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
     // local
-    // !caps: (!io !try !dyn)
+    // !caps: (!io !try !e)
     fn tls_conn_loop(conn: tls::Tlsconnection, handler: impl Fn(String) -> String, cursor: TlsCursor) -> bool {
         let fr = tls_read_frame(conn, 30000, cursor);
         if fr.is_none() {
@@ -962,7 +961,7 @@ pub mod acr_cluster {
     /// Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
     /// accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
     // local
-    // !caps: (!io !fs-ro !actors !try !dyn)
+    // !caps: (!io !fs-ro !actors !try !e)
     fn tls_handshake_conn(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String, acceptor: Pid<TlsAccMsg>) -> bool {
         xa_try(
             (|| {
@@ -1086,7 +1085,7 @@ pub mod acr_cluster {
     /// Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
     /// worker fails, otherwise start a gated, monitored handshake actor and record it.
     // local
-    // !caps: (!io !fs-ro !actors !try !dyn)
+    // !caps: (!io !fs-ro !actors !try !e)
     fn tls_admit(st: TlsAccState, fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String) -> TlsAccState {
         if (tlsaccstate_hs(st).len() >= tls_max_handshakes()) {
             net::acr_tcp_close(fd);
@@ -1147,7 +1146,7 @@ pub mod acr_cluster {
     /// 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
     /// after 8 fast errors, and a 'stop arriving during that backoff is never lost.
     // local
-    // !caps: (!io !fs-ro !actors !try !dyn)
+    // !caps: (!io !fs-ro !actors !try !e)
     fn tls_accept_loop(lfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String, fast_errs: i64, st0: TlsAccState) -> bool {
         let st = tls_acc_drain(st0, 0);
         if al_truthy(tlsaccstate_stop(st)) {
@@ -1180,7 +1179,7 @@ pub mod acr_cluster {
 
     /// Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
     /// Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
-    // !caps: (!io !fs-ro !actors !try !dyn)
+    // !caps: (!io !fs-ro !actors !try !e)
     pub fn cluster_tls_listen(port: i64, cert_der: String, priv_seed: String, handler: impl Fn(String) -> String) -> ClusterTlsListener {
         let pub_ = tls::acr_tls_cert_pubkey(cert_der);
         if ((cert_der.len() > 262131) || pub_.is_none() || (!(pub_.len() == 32))) {
