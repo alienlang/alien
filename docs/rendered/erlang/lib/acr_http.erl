@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 175 fns, 9 structs | 92 effectful]
+% [Alien pure view (erlang) | 178 fns, 9 structs | 94 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, httppoolidle/0, httppoolpending/0]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, wirecache/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -76,6 +76,10 @@
 
 %% Request result carries a cursor into the unread buffer and whether the complete head can be reused.
 -type tcpreq(V) :: {atom(), string(), #{atom() => V} | nil, string(), integer(), boolean()}.
+
+%% Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
+%% content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
+-type wirecache() :: {integer(), string(), string(), string()}.
 
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
@@ -2855,14 +2859,30 @@ read_http_request(Fd, Buf, Start, Cfg) ->
     end.
 
 %% Invokes the handler on every request, including cache hits, and reports whether to read again.
-%% An informational response ends the connection: it cannot be followed by another final response.
 % local
 % !caps: (!io !actors !e)
 % -spec serve_tcp_request(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => V}, boolean(), boolean(), integer()) -> boolean().
 serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo) ->
+    serve_response(
+        Fd,
+        case (0 =:= 1) of
+            true -> resp;
+            false -> Handler(Req)
+        end,
+        Ka,
+        HeadP,
+        WrTmo
+    ).
+
+%% Writes one handler response and reports whether to read again.
+%% An informational response ends the connection: it cannot be followed by another final response.
+% local
+% !caps: !io
+% -spec serve_response(integer(), #{atom() => W}, boolean(), boolean(), integer()) -> boolean().
+serve_response(Fd, Resp0, Ka, HeadP, WrTmo) ->
     Resp = case (0 =:= 1) of
         true -> resp;
-        false -> Handler(Req)
+        false -> Resp0
     end,
     case (not is_map(Resp)) of
         true -> write_http_response(Fd, acr_http_text(500, "Invalid Handler Response"), nil, WrTmo, nil),
@@ -2924,21 +2944,123 @@ serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo) ->
         end
     end.
 
+%% Placeholder cache that never matches: an empty wire marks it unused.
+% local
+% -spec empty_wire_cache() -> wirecache().
+empty_wire_cache() ->
+    al_vec([0, "", "", ""]).
+
+%% Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
+%% A response with the identical status, body string and content-type objects as the cached one reuses its wire
+%% bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+% local
+% !caps: (!io !actors !e)
+% -spec serve_repeat_request(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => V}, boolean(), integer(), wirecache()) -> wirecache() | nil.
+serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
+    Resp = case (0 =:= 1) of
+        true -> resp;
+        false -> Handler(Req)
+    end,
+    case ((not is_map(Resp)) orelse al_truthy(maps:get(':streamed', Resp, nil))) of
+        true ->
+            case al_truthy(serve_response(Fd, Resp, true, HeadP, WrTmo)) of
+                true -> Cache;
+                false -> nil
+            end;
+        false ->
+            Status = maps:get(':status', Resp, nil),
+            Hdrs = maps:get(':headers', Resp, nil),
+            Body0 = maps:get(':body', Resp, nil),
+            Ct = case (is_map(Hdrs) andalso (al_len(Hdrs) =:= 1)) of
+                true -> maps:get("content-type", Hdrs, nil);
+                false -> nil
+            end,
+            case ((al_len(al_at(Cache, 3)) > 0) andalso
+                (Status =:= al_at(Cache, 0)) andalso
+                (Body0 =:= al_at(Cache, 1)) andalso
+                (Ct =:= al_at(Cache, 2))) of
+                true ->
+                    case al_truthy(write_http_wire(Fd, al_at(Cache, 3), WrTmo)) of
+                        true -> Cache;
+                        false -> nil
+                    end;
+                false ->
+                    Line = case (Status =:= 200) of
+                        true -> "HTTP/1.1 200 OK\r\n";
+                        false -> case (Status =:= 404) of
+                            true -> "HTTP/1.1 404 Not Found\r\n";
+                            false -> nil
+                        end
+                    end,
+                    TypeLine = case ((not (Line =:= nil orelse Line =:= [])) andalso (not (Ct =:= nil orelse Ct =:= []))) of
+                        true -> canonical_content_type_line(Ct);
+                        false -> nil
+                    end,
+                    case ((not (Line =:= nil orelse Line =:= [])) andalso
+                        (not (TypeLine =:= nil orelse TypeLine =:= [])) andalso
+                        is_list(Body0) andalso
+                        is_list(Ct)) of
+                        true -> Wire = format_simple_response(
+                            Line,
+                            TypeLine,
+                            "connection: keep-alive\r\n\r\n",
+                            case al_truthy(HeadP) of
+                                true -> "";
+                                false -> Body0
+                            end,
+                            al_len(Body0),
+                            nil
+                        ),
+                        case al_truthy(write_http_wire(Fd, Wire, WrTmo)) of
+                            true ->
+                                al_vec([
+                                    case (Status =:= 200) of
+                                        true -> 200;
+                                        false -> 404
+                                    end,
+                                    Body0,
+                                    Ct,
+                                    Wire
+                                ]);
+                            false -> nil
+                        end;
+                        false -> case al_truthy(serve_response(Fd, Resp, true, HeadP, WrTmo)) of
+                            true -> Cache;
+                            false -> nil
+                        end
+                    end
+            end
+    end.
+
 %% Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
 %% back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_repeated(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), string(), #{atom() => V}, boolean(), integer(), integer(), integer()) -> atom().
-conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, WrTmo) ->
+% -spec conn_serve_repeated(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), string(), #{atom() => V}, boolean(), integer(), integer(), integer(), wirecache()) -> atom().
+conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, WrTmo, Cache) ->
     Chunk = acr_net:acr_tcp_read_opt(Fd, Want, RdTmo),
     case (Chunk =:= nil orelse Chunk =:= []) of
         true -> timeout;
         false -> case (al_len(Chunk) =:= 0) of
             true -> eof;
             false -> case ((RemReqs > 1) andalso (Chunk =:= Wire)) of
-                true -> case al_truthy(serve_tcp_request(Fd, Handler, Req, true, HeadP, WrTmo)) of
-                    true -> conn_serve_repeated(Fd, Handler, Cfg, al_wrap((RemReqs - 1)), Wire, Req, HeadP, Want, RdTmo, WrTmo);
-                    false -> done
+                true -> Next = serve_repeat_request(Fd, Handler, Req, HeadP, WrTmo, Cache),
+                case (Next =:= nil orelse Next =:= []) of
+                    true -> done;
+                    false ->
+                        conn_serve_repeated(
+                            Fd,
+                            Handler,
+                            Cfg,
+                            al_wrap((RemReqs - 1)),
+                            Wire,
+                            Req,
+                            HeadP,
+                            Want,
+                            RdTmo,
+                            WrTmo,
+                            Next
+                        )
                 end;
                 false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs)
             end
@@ -3002,7 +3124,8 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
                                     false -> 4096
                                 end,
                                 maps:get(':read-timeout-ms', Cfg, nil),
-                                WrTmo_1
+                                WrTmo_1,
+                                empty_wire_cache()
                             );
                             false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)))
                         end
