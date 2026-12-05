@@ -14676,7 +14676,7 @@ fn xa_acr_reactor_v6_udp_routines() -> Val {
                     ],
                     vec![sym("set!"), sym("oct"), vec![sym("+"), sym("oct"), 1]]
                 ],
-                vec![sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+                vec![sym("ret"), vec![sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
             ]
         ],
         vec![
@@ -14873,7 +14873,7 @@ fn xa_acr_reactor_v6_udp_routines() -> Val {
                         ],
                         vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
                     ],
-                    vec![sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+                    vec![sym("ret"), vec![sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
                 ]
             ]
         ],
