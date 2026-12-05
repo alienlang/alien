@@ -510,7 +510,7 @@ Lands compile-verified, Stage-0-compliant shared definitions so WS-1..WS-4 branc
    ;; global-def = #(c-name sec off size kind)       ;; unprefixed logical C name (Mach-O adds '_')
    ;; ext-sym    = logical-c-name-str                ;; unprefixed logical C name (Mach-O adds '_')
    ```
-   - `xa-obj-elf-emit (bundle) -> bytes-list`
+   - `xa-obj-elf-emit (bundle) -> str`
    - `xa-obj-macho-emit (bundle) -> bytes-list`
 5. **Module Options (`xa-cflags` / `xa-cmod`)**: shared query helpers (`xa-cmod-target-desc`, `xa-cmod-out-obj-p`, `xa-cmod-lib-mode-p`, `xa-cmod-lib-prefix`, `xa-cmod-minos`, `xa-cmod-sdk-ver`) so WS-1..WS-4 never conflict on `xa_comp_mod.aln`.
 
