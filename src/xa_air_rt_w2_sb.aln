@@ -1868,6 +1868,10 @@
              (node i64 (load i64 (i64->ptr (+ tc 400)) 0)))
         (if (and (!= node 0) (== (load i64 (i64->ptr (+ node 33554352)) 0) 2))
           (progn
+            ;; The unit's slots stop being roots (and may be unmapped): drop any pending freeze of them.
+            (let ((fc i64 (call "rt_w2p_jit_cli_frz_cells")))
+              (store i64 (i64->ptr fc) 0 0)
+              (store i64 (i64->ptr fc) 8 0))
             (store i64 (i64->ptr (+ tc 280)) 0 (load i64 (i64->ptr (+ node 33554360)) 0))
             (store i64 (i64->ptr (+ tc 288)) 0 (load i64 (i64->ptr (+ node 33554368)) 0))
             (store i64 (i64->ptr (+ tc 296)) 0 (load i64 (i64->ptr (+ node 33554376)) 0))
@@ -1944,6 +1948,12 @@
               (store i64 (i64->ptr (+ tc 288)) 0 r_end)
               (store i64 (i64->ptr (+ tc 296)) 0 jit_exp)
               (store i64 (i64->ptr (+ tc 304)) 0 init_fn)
+              ;; The init below builds the unit's constants in this thread's heap; the first spawn, future or pool
+              ;; dispatch freezes them (rt_w2p_enter_multicore) before any other thread can hold one.
+              (if (and (== (tc-load sandbox) 0) (u< r_start r_end))
+                (let ((fc i64 (call "rt_w2p_jit_cli_frz_cells")))
+                  (store i64 (i64->ptr fc) 0 r_start)
+                  (store i64 (i64->ptr fc) 8 r_end)))
               (let ((_init_ign val (call-rt "rt_jit_invoke_tramp" init_fn 0 0 0 0 0 0)))
                 (if (== call_name_cstr 0)
                   (progn

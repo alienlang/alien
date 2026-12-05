@@ -190,6 +190,10 @@
     (data "rt_d_w2p_cpu_online" "raw" "/sys/devices/system/cpu/online")
     (data "rt_d_w2p_proc_task" "raw" "/proc/self/task/")
     (data "rt_d_w2p_localhost" "raw" "localhost")
+    ;; Private zeroed static object holding the pending [lo, hi) slot range of the top-level `--jit-aln` unit's
+    ;; constants (rt_w2s_jit_cli_exec records it, rt_w2p_jit_cli_freeze consumes it). Only rt_w2p_jit_cli_frz_cells
+    ;; references it.
+    (data "rt_d_w2p_jit_cli_frz" "bytes" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
    ))))
 
 ;;; ----------------------------------------------------------------------------
@@ -547,10 +551,63 @@
           (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
           (ret (i64->val (or p 3))))))
 
-    ;; Promote existing single-core symbols into permanent global table before threads spawn
+    ;; Address of the two-word pending freeze range [lo, hi) of the top-level `--jit-aln` unit's constant slots, 0 0
+    ;; when none is pending. Read and write the cells only through this routine: a load straight from the static data
+    ;; object is folded to its initial zeros.
+    (routine "rt_w2p_jit_cli_frz_cells" () -> (i64)
+      (attrs noguard)
+      (ret (+ (- (val->i64 (data "rt_d_w2p_jit_cli_frz")) 2) 16)))
+
+    ;; Freeze the pending slots of the top-level `--jit-aln` unit (the quote, bigint and symbol constants its init
+    ;; built in the main heap) into the perm heap, then run a major GC so every main-heap reference follows the
+    ;; copies. AOT binaries freeze their constants at startup (rt_freeze_const_globals); a JIT unit's would otherwise
+    ;; move or be reused under an actor, pool worker or future that holds one across a main-thread GC. Called before
+    ;; any other thread can run user code; returns 1 after freezing (and collecting), 0 when nothing is pending or
+    ;; the caller is not the main thread outside a sandbox.
+    (routine "rt_w2p_jit_cli_freeze" () -> (i64)
+      (let* ((cells i64 (call "rt_w2p_jit_cli_frz_cells"))
+             (lo i64 (load i64 (i64->ptr cells) 0))
+             (hi i64 (load i64 (i64->ptr cells) 8)))
+        (if (or (== lo 0) (!= (tc-load non-main) 0) (!= (tc-load sandbox) 0))
+          (ret 0))
+        (store i64 (i64->ptr cells) 0 0)
+        (store i64 (i64->ptr cells) 8 0)
+        (let* ((tc i64 (tc-load base))
+               (ns i64 (tc-load nursery-start))
+               (ne i64 (tc-load nursery-end))
+               (nsz i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
+               (os i64 (tc-load old-start))
+               (oe i64 (tc-load old-end))
+               (osz i64 (if (and (!= os 0) (u> oe os)) (- oe os) 0))
+               (lp_i i64 (sym-addr "rt_perm_lock"))
+               (lkp_i i64 (+ tc 432))
+               (cur i64 lo))
+          (while (== 1 1)
+            (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr lp_i) 0 0 1)
+              (if ok (break)))
+            (spin-hint))
+          (store i64 (i64->ptr lkp_i) 0 (or (load i64 (i64->ptr lkp_i) 0) 1))
+          (while (u< cur hi)
+            (let ((v i64 (load i64 (i64->ptr cur) 0)))
+              (if (and (!= (and v 7) 0) (!= v 7))
+                (let ((fv i64 (call "rt_w1s_freeze_val_nolock" v 0 ns nsz os osz)))
+                  (if (!= fv v)
+                    (store i64 (i64->ptr cur) 0 fv)))))
+            (set! cur (+ cur 8)))
+          (store i64 (i64->ptr lkp_i) 0 (and (load i64 (i64->ptr lkp_i) 0) -2))
+          (store-rel i64 (i64->ptr lp_i) 0 0)
+          (tc-store is-major 1)
+          (call-void "rt_gc_entry")
+          (ret 1))))
+
+    ;; Promote existing single-core symbols into permanent global table before threads spawn, then freeze a pending
+    ;; top-level `--jit-aln` unit's constants (also when an earlier pool start already entered multicore mode).
     (routine "rt_w2p_enter_multicore" () -> ()
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
-        (ret))
+        (progn
+          (if (!= (load i64 (i64->ptr (call "rt_w2p_jit_cli_frz_cells")) 0) 0)
+            (call-void "rt_w2p_jit_cli_freeze"))
+          (ret)))
       (let ((slk i64 (sym-addr "rt_sym_lock")))
         (call-void "rt_spin_lock" slk)
         (call-void "rt_w2p_tc_lock_set" 2)
@@ -572,6 +629,7 @@
             (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
             (call-void "rt_w2p_tc_lock_clr" 2)
             (call-void "rt_spin_unlock" slk)
+            (call-void "rt_w2p_jit_cli_freeze")
             (ret)))
         (let ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
               (ns i64 (tc-load nursery-start))
@@ -654,7 +712,9 @@
           (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
           (call-void "rt_w2p_tc_lock_clr" 2)
           (call-void "rt_spin_unlock" slk)
-          (if (!= need_gc 0)
+          ;; A pending JIT unit freeze runs after the symbol promotion (its constants then reach the perm symbols)
+          ;; and ends with the major GC the promotion needs.
+          (if (and (== (call "rt_w2p_jit_cli_freeze") 0) (!= need_gc 0))
             (progn
               (tc-store is-major 1)
               (call-void "rt_gc_entry"))))))

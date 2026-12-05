@@ -231,6 +231,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
 - Post-initialization constant globals are moved into **immortal read-only memory** (`0` static const roots scanned during GC).
+- A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init; the first `spawn`, `future`, `pmap`, `pmap-vec`, `pfold`, `par-let` dispatch, `monitor` or `node-listen` freezes them into the perm heap the same way (followed by one major GC that redirects every reference), so no actor, pool worker or future can hold one that a main-thread GC moves.
 
 ### Adaptive 2-Generation Cheney GC & Per-Thread Nurseries
 

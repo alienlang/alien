@@ -1,0 +1,128 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; A top-level `--jit-aln` unit's quote and bigint constants are frozen into the perm heap before another thread can
+;; hold one, as AOT binaries freeze theirs at startup: an actor and a future that keep quoted data (a list with a
+;; vector, a string, a bignum and an f64) across main-thread major GCs on a 64 KiB and the default heap still see it
+;; intact and `eq` to the main thread's copy, so does an actor whose `xa-jit-call` compiles forms holding the quoted
+;; `(x)` parameter list while the main thread JIT-compiles too. Covered: a small unit (the first spawn enters
+;; multicore mode), a unit with 40+ reachable functions (its parallel codegen started the pool before the unit's
+;; init), and a whole-program run whose spawn happens in a top-level form. Before the fix the held data was reused
+;; by later allocations (wrong results, segfaults) and the concurrent compile failed with bogus syntax errors.
+
+;; Shared definitions: the quoted constants, a reader actor that holds them across a busy wait, main-thread churn
+;; that forces major GCs, and a future holding a quote while the main thread churns.
+(def r25f-common ()
+  (string-join
+    (list
+      "(def- r25-q () '(alpha beta #(1 2 3) \"s\" 12345678901234567890123 (nested (deep 1.5))))"
+      "(def- r25-big () 98765432109876543210987654321)"
+      "(def- r25-spin (n acc) (if (fx= n 0) acc (r25-spin (fx- n 1) (fx+ acc 1))))"
+      "(def- r25-reader (parent) (!actors)"
+      "  (let* ((held (list (r25-q) (r25-big)))"
+      "         (s0 (format-sexp held))"
+      "         (_w (r25-spin 30000000 0))"
+      "         (s1 (format-sexp held)))"
+      "    (send parent (list (equal s0 s1) (eq (car held) (r25-q))))))"
+      "(def- r25-build (n acc) (if (fx= n 0) acc (r25-build (fx- n 1) (cons (list n (str n)) acc))))"
+      "(def- r25-churn (k acc) (if (fx= k 0) (length acc) (r25-churn (fx- k 1) (r25-build 100000 nil))))"
+      "(def- r25-futq () !actors"
+      "  (let ((f (future (let ((h (r25-q))) (progn (r25-spin 20000000 0) (format-sexp h))))))"
+      "    (list (r25-churn 6 nil) (equal (force f) (format-sexp (r25-q))))))"
+      "(def r25-run () (!actors)"
+      "  (let* ((q0 (r25-q))"
+      "         (b0 (r25-big))"
+      "         (me (self))"
+      "         (_a (spawn r25-reader (list me)))"
+      "         (q1 (r25-q))"
+      "         (c (r25-churn 8 nil))"
+      "         (r (recv)))"
+      "    (list c (eq q0 q1) (eq q0 (r25-q)) (equal b0 (r25-big)) (car r) (cadr r) (r25-futq))))"
+      "")
+    "\n"))
+
+;; Helper definitions `r25-h<i>` for i in [i, n), newest first.
+(def r25f-helpers (i n acc)
+  (if (fx>= i n)
+    acc
+    (r25f-helpers (fx+ i 1) n (cons (cat "(def- r25-h" (str i) " (x) (+ (* x " (str (+ i 2)) ") " (str i) "))") acc))))
+
+;; Space-separated references `r25-h<i>` for i in [i, n).
+(def r25f-refs (i n acc)
+  (if (fx>= i n) (string-join (reverse acc) " ") (r25f-refs (fx+ i 1) n (cons (cat "r25-h" (str i)) acc))))
+
+;; Program whose entry reaches only the shared definitions (single-core until its first spawn).
+(def r25f-small-src ()
+  (cat (r25f-common) "(def entry () (!actors) (r25-run))\n"))
+
+;; Program whose entry reaches 40 more helpers, so the `--call` compile's parallel codegen starts the pool first.
+(def r25f-large-src ()
+  (string-join
+    (append (reverse (r25f-helpers 0 40 nil))
+            (list (r25f-common)
+                  "(def- r25-sum-fs (fs x acc) (if (null fs) acc (r25-sum-fs (cdr fs) x (+ acc (funcall (car fs) x)))))"
+                  (cat "(def entry () (!actors) (cons (r25-sum-fs (list " (r25f-refs 0 40 nil) ") 7 0) (r25-run)))")
+                  ""))
+    "\n"))
+
+;; Whole-program variant: the spawn runs from a top-level form during the unit's init.
+(def r25f-top-src ()
+  (cat (r25f-common) "(print (r25-run))\n"))
+
+;; Program where an actor and the main thread JIT-compile generated forms holding the quoted `(x)` concurrently; the
+;; actor reports whether its forms survived the compile unchanged and the compile result.
+(def r25f-jit-src ()
+  (string-join
+    (append (reverse (r25f-helpers 0 40 nil))
+            (list
+              "(def- r25-sum-fs (fs x acc) (if (null fs) acc (r25-sum-fs (cdr fs) x (+ acc (funcall (car fs) x)))))"
+              "(def- r25-gdef (i k) (list 'def- (sym (cat \"r25-g\" (str i))) '(x) (list '+ (list '* 'x (+ i 1)) (+ i k))))"
+              "(def- r25-gdefs (i n k acc) (if (fx>= i n) acc (r25-gdefs (fx+ i 1) n k (cons (r25-gdef i k) acc))))"
+              "(def- r25-gcalls (i n acc) (if (fx>= i n) acc (r25-gcalls (fx+ i 1) n (cons (list (sym (cat \"r25-g\" (str i))) 'x) acc))))"
+              "(def- r25-gen (k n) (cons (list 'def 'r25-gen-entry '(x) (cons '+ (r25-gcalls 0 n nil))) (r25-gdefs 0 n k nil)))"
+              "(def- r25-jit (k) !jit (xa-jit-call (r25-gen k 30) \"r25-gen-entry\" (list k)))"
+              "(def- r25-w (parent k) (!actors !jit !try)"
+              "  (let* ((forms (r25-gen k 30))"
+              "         (s0 (format-sexp forms))"
+              "         (r (xa-try (lambda () (xa-jit-call forms \"r25-gen-entry\" (list k))))))"
+              "    (send parent (list k (equal s0 (format-sexp forms)) r))))"
+              (cat "(def entry () (!actors !jit !try)"
+                   "  (let* ((me (self))"
+                   "         (_a (spawn r25-w (list me 1)))"
+                   "         (m0 (r25-jit 0))"
+                   "         (r1 (recv)))"
+                   "    (list m0 r1 (r25-sum-fs (list " (r25f-refs 0 40 nil) ") 7 0))))")
+              ""))
+    "\n"))
+
+;; Runs argv and returns `(rc stdout)`.
+(def r25f-exec (argv) !exec
+  (let ((r (sys-exec argv "")))
+    (list (car r) (cadr r))))
+
+;; Writes `src` to a fresh temp file, runs the compiler's `--jit-aln` on it with the extra arguments (under a 120 s
+;; timeout, so a corrupted run that hangs fails instead), removes the file and returns `(rc stdout)`.
+(def r25f-run (tag src pre post) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_r25f_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (r (r25f-exec (append (list "/usr/bin/timeout" "120" "./build/alien-compiler")
+                               (append pre (cons "--jit-aln" (cons p post))))))
+         (_u (sys-unlink p)))
+    r))
+
+;; Expected stdout of a reader program run: every integrity and identity check holds.
+(def r25f-want () "(100000 t t t t t (100000 t))\n")
+
+;; Runs every variant on a 64 KiB and the default main heap and reports which ones met their expected output.
+(def main () (!io !fs !exec)
+  (let* ((g64 (list "--gc-size" "65536"))
+         (call (list "--call" "entry"))
+         (sm (r25f-run "sm" (r25f-small-src) g64 call))
+         (sd (r25f-run "sd" (r25f-small-src) nil call))
+         (lg (r25f-run "lg" (r25f-large-src) g64 call))
+         (tp (r25f-run "tp" (r25f-top-src) g64 nil))
+         (jt (r25f-run "jt" (r25f-jit-src) g64 call)))
+    (list (equal sm (list 0 (r25f-want)))
+          (equal sd (list 0 (r25f-want)))
+          (equal lg (list 0 (cat "(6800 " (sub (r25f-want) 1 (len (r25f-want))))))
+          (equal tp (list 0 (r25f-want)))
+          (equal jt (list 0 "(435 (1 t #(ok 930)) 6800)\n"))
+          (cadr jt))))
