@@ -812,10 +812,13 @@
                             (loss-fn (fn ((map str ten/Tensor) DataBatch (? mprec/AutocastPolicy)) ten/Tensor))
                             (grad-hook (? (fn (i64 (map str ten/Tensor)) (map str ten/Tensor)))))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (if (null batches)
-      (cons 'err "trainer-train-step!: batches must be non-empty")
+    (let ((step (trainerstate-step state)))
+      (cond
+        ((null batches) (cons 'err "trainer-train-step!: batches must be non-empty"))
+        ((fx< step 0) (cons 'err "trainer-train-step!: trainer step must be non-negative"))
+        ((fx= step 1152921504606846975) (cons 'err "trainer-train-step!: trainer step cannot be incremented"))
+        (t
       (let* ((t0 (sys-time-ns))
-             (step (trainerstate-step state))
              (params (trainerstate-params state))
              (opt-state (trainerstate-opt-state state))
              (scaler (trainerstate-scaler state))
@@ -823,13 +826,20 @@
              (policy (trainer-precision-policy prec))
              (is-fp16 (eq prec 'fp16))
              (lr (tc/lr-schedule-at (tc/trainercfg-lr-cfg cfg) step))
+             (b1 (traineroptimcfg-beta1 opt-cfg))
+             (b2 (traineroptimcfg-beta2 opt-cfg))
+             (eps (traineroptimcfg-eps opt-cfg))
+             (wd (traineroptimcfg-weight-decay opt-cfg))
+             (why (opt/adamw-step-error (opt/adamstate-step opt-state) lr b1 b2 eps wd))
              (scale-before (if is-fp16 (mprec/gradscaler-scale scaler) 1.0))
              (pkeys (s/sort-strings (map-keys params)))
              (n-params (length pkeys))
              (n-micro (length batches))
              (acc0 (tc/grad-accum-reset (trainerstate-accum state)))
-             (ar (accum-batches-loop! sess params pkeys batches policy scaler is-fp16
-                                      step acc0 0.0 0 nil loss-fn grad-hook)))
+             (ar (if (null why)
+                   (accum-batches-loop! sess params pkeys batches policy scaler is-fp16
+                                        step acc0 0.0 0 nil loss-fn grad-hook)
+                   (cons 'err (cat "trainer-train-step!: " why)))))
         (if (eq (car ar) 'err)
           ar
           (let* ((ares (cdr ar))
@@ -842,10 +852,6 @@
                                        (append (pytree-rt-handles (opt/adamstate-m opt-state))
                                                (pytree-rt-handles (opt/adamstate-v opt-state)))))
                  (max-gn (tc/trainercfg-max-grad-norm cfg))
-                 (b1 (traineroptimcfg-beta1 opt-cfg))
-                 (b2 (traineroptimcfg-beta2 opt-cfg))
-                 (eps (traineroptimcfg-eps opt-cfg))
-                 (wd (traineroptimcfg-weight-decay opt-cfg))
                  (upd-ep
                    (rt/with-ml-epoch sess
                      (lambda () -> any
@@ -938,7 +944,7 @@
                                                    (trainerstate-compiled-plans state)
                                                    next-ep next-si next-rc
                                                    (trainerstate-best-eval-loss state))))
-                (cons 'ok (cons metric new-state)))))))))
+                (cons 'ok (cons metric new-state)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Atomic Non-Blocking Sharded Checkpointing & SHA-256 Verified Resume
