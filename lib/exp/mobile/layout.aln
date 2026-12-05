@@ -1,0 +1,901 @@
+;;; lib/exp/mobile/layout.aln -- Frozen integer Flexbox, ScrollView, and LazyList layout engine.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.mobile.layout
+  (import exp.mobile.proto_ids :as p)
+  (import exp.mobile.ui :as ui)
+  (import exp.mobile.codec :as cod)
+  (import result :as res)
+  (export Frame make-frame frame-p frame-x-q4 frame-y-q4 frame-w-q4 frame-h-q4
+          ListScrollState make-listscrollstate listscrollstate-p
+          listscrollstate-list-id listscrollstate-effective-scroll-y-q4
+          listscrollstate-velocity-q4 listscrollstate-committed-max-scroll
+          listscrollstate-committed-jump-seq listscrollstate-committed-scroll-gen
+          listscrollstate-remounted
+          ScrollViewState make-scrollviewstate scrollviewstate-p
+          scrollviewstate-key scrollviewstate-effective-scroll-y-q4
+          scrollviewstate-committed-jump-seq
+          ListWindowInfo make-listwindowinfo listwindowinfo-p
+          listwindowinfo-list-id listwindowinfo-total-items
+          listwindowinfo-first-idx listwindowinfo-end-idx
+          listwindowinfo-item-h-q4 listwindowinfo-content-h-q4
+          listwindowinfo-window-origin-y-q4 listwindowinfo-restore-scroll-y-q4
+          listwindowinfo-scroll-gen listwindowinfo-jump-seq
+          listwindowinfo-max-scroll listwindowinfo-has-new-jump
+          listwindowinfo-jump-target-y-q4
+          ScrollViewInfo make-scrollviewinfo scrollviewinfo-p
+          scrollviewinfo-content-h-q4 scrollviewinfo-restore-scroll-y-q4
+          scrollviewinfo-jump-seq scrollviewinfo-has-new-jump
+          scrollviewinfo-jump-target-y-q4
+          LayoutNode make-layoutnode layoutnode-p
+          layoutnode-vnode layoutnode-frame layoutnode-children
+          layoutnode-list-window layoutnode-scroll-info
+          LayoutCtx make-layoutctx layoutctx-p
+          layoutctx-display-scale-q4 layoutctx-is-full-reset
+          layoutctx-measure-fn layoutctx-render-row-fn
+          layoutctx-list-states layoutctx-scroll-states
+          default-measure-text make-default-layout-ctx
+          layout-tree)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Layout output and context structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computed q4 bounding box relative to parent (window-relative for LazyList rows).
+  (struct Frame
+    (x-q4 i64)
+    (y-q4 i64)
+    (w-q4 i64)
+    (h-q4 i64))
+
+  ;; Per-list committed scroll state supplied by the runtime to layout.
+  (struct ListScrollState
+    (list-id i64)
+    (effective-scroll-y-q4 i64)
+    (velocity-q4 i64)
+    (committed-max-scroll i64)
+    (committed-jump-seq i64)
+    (committed-scroll-gen i64)
+    (remounted bool))
+
+  ;; Per-ScrollView committed scroll state supplied by the runtime to layout.
+  (struct ScrollViewState
+    (key i64)
+    (effective-scroll-y-q4 i64)
+    (committed-jump-seq i64))
+
+  ;; Resolved LazyList window geometry and scroll metadata for OP_LIST_WINDOW.
+  (struct ListWindowInfo
+    (list-id i64)
+    (total-items i64)
+    (first-idx i64)
+    (end-idx i64)
+    (item-h-q4 i64)
+    (content-h-q4 i64)
+    (window-origin-y-q4 i64)
+    (restore-scroll-y-q4 i64)
+    (scroll-gen i64)
+    (jump-seq i64)
+    (max-scroll i64)
+    (has-new-jump bool)
+    (jump-target-y-q4 i64))
+
+  ;; Resolved ordinary ScrollView content height and scroll restoration metadata.
+  (struct ScrollViewInfo
+    (content-h-q4 i64)
+    (restore-scroll-y-q4 i64)
+    (jump-seq i64)
+    (has-new-jump bool)
+    (jump-target-y-q4 i64))
+
+  ;; Laid-out UI node pairing resolved VNode, Frame, laid-out children, and scroll metadata.
+  (struct LayoutNode
+    (vnode ui/VNode)
+    (frame Frame)
+    (children (list LayoutNode))
+    (list-window (res/Option ListWindowInfo))
+    (scroll-info (res/Option ScrollViewInfo)))
+
+  ;; Layout execution context with scale, measurement callback, and scroll state tables.
+  (struct LayoutCtx
+    (display-scale-q4 i64)
+    (is-full-reset bool)
+    (measure-fn (fn (str i64 i64 i64 i64) (pair i64 i64)))
+    (render-row-fn (res/Option (fn (i64 i64) (res/Result ui/VNode i64))))
+    (list-states (list ListScrollState))
+    (scroll-states (list ScrollViewState)))
+
+  ;; Width basis and natural text metrics, computed once per node.
+  (struct WidthPlan
+    (node ui/VNode)
+    (basis i64)
+    (text-w i64)
+    (text-h i64)
+    (children (list WidthPlan)))
+
+  ;; Assigned width and height basis (after any text wrapping), reused during placement.
+  (struct NodePlan
+    (width i64)
+    (width-plan WidthPlan)
+    (height-basis i64)
+    (children (list NodePlan)))
+
+  ;; Internal per-child state during the frozen integer Flexbox freeze loop.
+  (struct FlexItem
+    (idx i64)
+    (child ui/VNode)
+    (base i64)
+    (min-sz i64)
+    (max-sz i64)
+    (grow i64)
+    (shrink i64)
+    (frozen bool)
+    (size i64)
+    (in-e bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Default monospace text measurement and context constructor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the minimum of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (< a b) a b))
+
+  ;; Return the maximum of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; Return the absolute value of integer x.
+  (def- abs-i64 ((x i64)) -> i64
+    (if (< x 0) (- 0 x) x))
+
+  ;; Deterministic monospace text measurer (8*font_size/16 per codepoint, 5/4 line height).
+  (def default-measure-text ((text str) (font-id i64) (font-weight i64)
+                             (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)
+    (let* ((cp (cod/utf8-codepoints text))
+           (raw-cw (/ (* 8 font-size-q4) 16))
+           (char-w (if (and (> font-size-q4 0) (<= raw-cw 0)) 1 raw-cw))
+           (line-h (/ (* font-size-q4 5) 4))
+           (raw-w (* cp char-w)))
+      (if (or (<= max-w-q4 0) (<= raw-w max-w-q4) (= cp 0))
+        (cons (p/am-clamp-i64 raw-w 0 (p/AM-Q4-COORD-MAX))
+              (p/am-clamp-i64 line-h 0 (p/AM-Q4-COORD-MAX)))
+        (let* ((cpl (max2 1 (/ max-w-q4 (max2 1 char-w))))
+               (lines (/ (+ cp (- cpl 1)) cpl))
+               (w (p/am-clamp-i64 max-w-q4 0 (p/AM-Q4-COORD-MAX)))
+               (h (p/am-clamp-i64 (* lines line-h) 0 (p/AM-Q4-COORD-MAX))))
+          (cons w h)))))
+
+  ;; Build a default LayoutCtx at display-scale-q4 using the monospace text measurer.
+  (def make-default-layout-ctx ((display-scale-q4 i64) (is-full-reset bool)
+                                (render-row-fn (res/Option (fn (i64 i64) (res/Result ui/VNode i64))))) -> LayoutCtx
+    (make-layoutctx display-scale-q4 is-full-reset default-measure-text render-row-fn nil nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scroll state lookup helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Look up committed ListScrollState by list-id, defaulting to zero offset and gen 0.
+  (def- find-list-state ((states (list ListScrollState)) (lid i64)) -> ListScrollState
+    (if (null states)
+      (make-listscrollstate lid 0 0 0 0 0 nil)
+      (let ((hd (car states)))
+        (if (= (listscrollstate-list-id hd) lid)
+          hd
+          (find-list-state (cdr states) lid)))))
+
+  ;; Look up committed ScrollViewState by node key, defaulting to zero offset.
+  (def- find-scroll-state ((states (list ScrollViewState)) (k i64)) -> ScrollViewState
+    (if (null states)
+      (make-scrollviewstate k 0 0)
+      (let ((hd (car states)))
+        (if (= (scrollviewstate-key hd) k)
+          hd
+          (find-scroll-state (cdr states) k)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Intrinsic measurement for leaves and containers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolve an outer cross-axis size from explicit, stretch, or intrinsic sizing.
+  (def- resolve-cross-size ((fixed i64) (intrinsic i64) (inner i64) (mn i64) (mx i64) (align i64)) -> i64
+    (p/am-clamp-i64 (cond ((>= fixed 0) fixed)
+                         ((= align (p/AM-ALIGN-STRETCH)) inner)
+                         (t (min2 intrinsic inner)))
+                    mn (max2 mn mx)))
+
+  ;; Position an aligned child, rounding toward negative infinity for centered overflow.
+  (def- cross-offset ((inner i64) (size i64) (align i64)) -> i64
+    (let ((delta (- inner size)))
+      (cond
+        ((= align (p/AM-ALIGN-END)) delta)
+        ((= align (p/AM-ALIGN-CENTER))
+         (if (>= delta 0) (/ delta 2) (- 0 (/ (+ (- 0 delta) 1) 2))))
+        (t 0))))
+
+  ;; Intrinsic text sizing is shared across the three text-bearing controls.
+  (def- text-kind-p ((kind i64)) -> bool
+    (or (= kind (p/AM-VIEW-TEXT)) (= kind (p/AM-VIEW-BUTTON)) (= kind (p/AM-VIEW-TEXT-FIELD))))
+
+  ;; Query the host measurer at the requested content width (without padding).
+  (def- text-metrics ((n ui/VNode) (w i64) (ctx LayoutCtx)) -> (pair i64 i64)
+    (let* ((text (ui/vnode-get-str n (p/AM-PROP-TEXT)))
+           (txt (if (and (= (ui/vnode-kind n) (p/AM-VIEW-TEXT-FIELD)) (equal text ""))
+                  (ui/vnode-get-str n (p/AM-PROP-PLACEHOLDER)) text))
+           (fn-measure (layoutctx-measure-fn ctx)))
+      (fn-measure txt 0 (ui/vnode-get-i32 n (p/AM-PROP-FONT-WEIGHT))
+                  (ui/vnode-get-i32 n (p/AM-PROP-FONT-SIZE-Q4)) w)))
+
+  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass.
+  (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64)) -> (res/Result WidthPlan i64)
+    (if (> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK))
+      (let* ((st (ui/vnode-style n))
+             (kind (ui/vnode-kind n))
+             (gap (ui/style-gap-q4 st))
+             (measure (if (text-kind-p kind) (text-metrics n (p/AM-Q4-COORD-MAX) ctx) (cons 0 0))))
+        (match (plan-child-widths (ui/vnode-children n) (= kind (p/AM-VIEW-HSTACK)) gap ctx (+ depth 1) 0 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok data)
+           (let* ((w (ui/style-w-q4 st))
+                  (content (cond ((text-kind-p kind) (car measure))
+                                 ((= kind (p/AM-VIEW-TOGGLE)) 816)
+                                 (t (cdr data))))
+                  (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+             (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX))) (res/Err (p/AM-ERR-OVERFLOW))
+               (res/Ok (make-widthplan n basis (car measure) (cdr measure) (car data))))))))))
+
+  ;; Order child plans by occurrence, not by sibling or ancestor keys.
+  (def- plan-child-widths ((cs (list ui/VNode)) (row bool) (gap i64) (ctx LayoutCtx)
+                           (depth i64) (acc i64) (plans (list WidthPlan)))
+    -> (res/Result (pair (list WidthPlan) i64) i64)
+    (cond
+      ((> acc (p/AM-Q4-COORD-MAX)) (res/Err (p/AM-ERR-OVERFLOW)))
+      ((null cs) (res/Ok (cons (reverse plans) acc)))
+      (t
+       (match (width-plan (car cs) ctx depth)
+         ((res/Err e) (res/Err e))
+         ((res/Ok wp)
+          (let* ((st (ui/vnode-style (widthplan-node wp)))
+                 (mn (ui/style-min-w-q4 st))
+                 (cw (p/am-clamp-i64 (widthplan-basis wp) mn (max2 mn (ui/style-max-w-q4 st))))
+                 (next (if row (+ acc cw (if (null plans) 0 gap)) (max2 acc cw))))
+            (plan-child-widths (cdr cs) row gap ctx depth next (cons wp plans))))))))
+
+  ;; Use raw width bases for horizontal flex, which will clamp them in the solver.
+  (def- flex-width-bases ((ps (list WidthPlan)) (acc (list (pair ui/VNode i64)))) -> (list (pair ui/VNode i64))
+    (if (null ps) (reverse acc)
+      (let ((wp (car ps)))
+        (flex-width-bases (cdr ps) (cons (cons (widthplan-node wp) (widthplan-basis wp)) acc)))))
+
+  ;; Feed raw height bases into the vertical flex solver.
+  (def- flex-height-bases ((ps (list NodePlan)) (acc (list (pair ui/VNode i64)))) -> (list (pair ui/VNode i64))
+    (if (null ps) (reverse acc)
+      (let ((np (car ps)))
+        (flex-height-bases (cdr ps) (cons (cons (widthplan-node (nodeplan-width-plan np))
+                                                (nodeplan-height-basis np)) acc)))))
+
+  ;; Row widths are already resolved. Copy them into the placement stream without another solve.
+  (def- placed-row-items ((ps (list NodePlan)) (idx i64) (acc (list FlexItem))) -> (list FlexItem)
+    (if (null ps) (reverse acc)
+      (let* ((np (car ps))
+             (n (widthplan-node (nodeplan-width-plan np)))
+             (w (nodeplan-width np)))
+        (placed-row-items (cdr ps) (+ idx 1) (cons (make-flexitem idx n w w w 0 0 t w nil) acc)))))
+
+  ;; Resolve horizontal sizes top-down, then build wrapped height bases bottom-up.
+  (def- plan-heights ((wp WidthPlan) (w i64) (ctx LayoutCtx)) -> (res/Result NodePlan i64)
+    (let* ((n (widthplan-node wp))
+           (st (ui/vnode-style n))
+           (ps (widthplan-children wp))
+           (kind (ui/vnode-kind n))
+           (row (= kind (p/AM-VIEW-HSTACK)))
+           (column (or (= kind (p/AM-VIEW-VSTACK)) (= kind (p/AM-VIEW-SCROLL-VIEW))))
+           (inner (max2 0 (- w (+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+           (gap (ui/style-gap-q4 st))
+           (align (ui/style-align-items st))
+           (widths (if row (resolve-flex-items (flex-width-bases ps nil) t inner (* gap (max2 0 (- (len ps) 1))))
+                     (res/Ok nil))))
+      (match widths
+        ((res/Err e) (res/Err e))
+        ((res/Ok items)
+         (match (plan-child-heights ps items column inner align gap ctx 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok data)
+            (let* ((h (ui/style-h-q4 st))
+                   (content (cond ((text-kind-p kind)
+                                   (if (< inner (widthplan-text-w wp)) (cdr (text-metrics n inner ctx)) (widthplan-text-h wp)))
+                                  ((= kind (p/AM-VIEW-TOGGLE)) 496)
+                                  (t (cdr data))))
+                   (basis (if (>= h 0) h (+ content (ui/style-pad-top-q4 st) (ui/style-pad-bot-q4 st)))))
+              (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX))) (res/Err (p/AM-ERR-OVERFLOW))
+                (res/Ok (make-nodeplan w wp basis (car data)))))))))))
+
+  ;; Clamp a finished height basis before adding it to the parent's content height.
+  (def- clamped-plan-height ((np NodePlan)) -> i64
+    (let* ((st (ui/vnode-style (widthplan-node (nodeplan-width-plan np))))
+           (mn (ui/style-min-h-q4 st)))
+      (p/am-clamp-i64 (nodeplan-height-basis np) mn (max2 mn (ui/style-max-h-q4 st)))))
+
+  ;; One pass over children using either solved row widths or cross-axis sizes.
+  (def- plan-child-heights ((ps (list WidthPlan)) (items (list FlexItem)) (column bool)
+                            (inner i64) (align i64) (gap i64) (ctx LayoutCtx)
+                            (acc i64) (plans (list NodePlan))) -> (res/Result (pair (list NodePlan) i64) i64)
+    (cond
+      ((> acc (p/AM-Q4-COORD-MAX)) (res/Err (p/AM-ERR-OVERFLOW)))
+      ((null ps) (res/Ok (cons (reverse plans) acc)))
+      (t
+       (let* ((wp (car ps))
+              (w (if (null items)
+                   (child-width (ui/vnode-style (widthplan-node wp)) (widthplan-basis wp) inner align)
+                   (flexitem-size (car items)))))
+         (match (plan-heights wp w ctx)
+           ((res/Err e) (res/Err e))
+           ((res/Ok np)
+            (let* ((ch (clamped-plan-height np))
+                   (next (if column (+ acc ch (if (null plans) 0 gap)) (max2 acc ch))))
+              (plan-child-heights (cdr ps) (if (null items) nil (cdr items)) column inner align gap ctx next (cons np plans)))))))))
+
+  ;; Resolve explicit align-self (0..3) or inherit parent-align on auto (255 or -1).
+  (def- effective-align ((aself i64) (parent-align i64)) -> i64
+    (if (and (>= aself 0) (<= aself (p/AM-ALIGN-STRETCH))) aself parent-align))
+
+  ;; Resolve width for a non-horizontal-flex child against its parent's alignment.
+  (def- child-width ((st ui/Style) (natural i64) (inner i64) (parent-align i64)) -> i64
+    (let ((align (effective-align (ui/style-align-self st) parent-align)))
+      (resolve-cross-size (ui/style-w-q4 st) natural inner
+                          (ui/style-min-w-q4 st) (ui/style-max-w-q4 st) align)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frozen integer Flexbox solver (EXP-MOBILE.md section 4.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build initial FlexItem list and validate flex weight bounds and base sum.
+  (def- build-flex-items ((cs (list (pair ui/VNode i64))) (is-row bool) (idx i64)
+                          (sum-base i64) (acc (list FlexItem))) -> (res/Result (pair (list FlexItem) i64) i64)
+    (if (null cs)
+      (if (> sum-base (p/AM-Q4-COORD-MAX))
+        (res/Err (p/AM-ERR-OVERFLOW))
+        (res/Ok (cons (reverse acc) sum-base)))
+      (let* ((c (car (car cs)))
+             (st (ui/vnode-style c))
+             (gr (ui/style-flex-grow st))
+             (sh (ui/style-flex-shrink st)))
+        (if (or (< gr 0) (> gr (p/AM-FLEX-WEIGHT-MAX))
+                (< sh 0) (> sh (p/AM-FLEX-WEIGHT-MAX)))
+          (res/Err (p/AM-ERR-INVALID))
+          (let* ((basis (ui/style-flex-basis-q4 st))
+                 (min-raw (if is-row (ui/style-min-w-q4 st) (ui/style-min-h-q4 st)))
+                 (max-raw (if is-row (ui/style-max-w-q4 st) (ui/style-max-h-q4 st)))
+                 (min-sz (p/am-clamp-i64 min-raw 0 (p/AM-Q4-COORD-MAX)))
+                 (max-sz (max2 min-sz (p/am-clamp-i64 max-raw 0 (p/AM-Q4-COORD-MAX))))
+                 (base (if (>= basis 0) basis (cdr (car cs))))
+                 (nsum (+ sum-base base)))
+            (if (or (< base 0) (> base (p/AM-Q4-COORD-MAX)) (> nsum (p/AM-Q4-COORD-MAX)))
+              (res/Err (p/AM-ERR-OVERFLOW))
+              (let ((item (make-flexitem idx c base min-sz max-sz gr sh nil 0 nil)))
+                (build-flex-items (cdr cs) is-row (+ idx 1) nsum (cons item acc)))))))))
+
+  ;; Choose the initial grow/shrink direction using hypothetical clamped sizes.
+  (def- flex-hypothetical-sum ((items (list FlexItem)) (acc i64)) -> i64
+    (if (null items) acc
+      (let ((it (car items)))
+        (flex-hypothetical-sum (cdr items)
+                              (+ acc (p/am-clamp-i64 (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)))))))
+
+  ;; Apply step 2 initial freeze to FlexItems based on initial-free sign.
+  (def- flex-initial-freeze ((items (list FlexItem)) (init-free i64)
+                             (acc (list FlexItem))) -> (list FlexItem)
+    (if (null items)
+      (reverse acc)
+      (let* ((it (car items))
+             (min-sz (flexitem-min-sz it))
+             (max-sz (flexitem-max-sz it))
+             (gr (flexitem-grow it))
+             (sh (flexitem-shrink it))
+             (should-freeze (or (= min-sz max-sz)
+                                (= init-free 0)
+                                (and (> init-free 0) (= gr 0))
+                                (and (< init-free 0) (= sh 0))))
+             (clamped (p/am-clamp-i64 (flexitem-base it) min-sz max-sz))
+             (nit (if should-freeze
+                    (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                   (flexitem-base it) min-sz max-sz gr sh t clamped nil)
+                    it)))
+        (flex-initial-freeze (cdr items) init-free (cons nit acc)))))
+
+  ;; Accumulate frozen sizes, unfrozen bases, and unfrozen count in a single pass.
+  (def- flex-scan-sums ((items (list FlexItem)) (s-frozen i64) (s-unfrozen-base i64)
+                        (unfrozen-cnt i64)) -> (tuple i64 i64 i64)
+    (if (null items)
+      (vec s-frozen s-unfrozen-base unfrozen-cnt)
+      (let ((it (car items)))
+        (if (flexitem-frozen it)
+          (flex-scan-sums (cdr items) (+ s-frozen (flexitem-size it)) s-unfrozen-base unfrozen-cnt)
+          (flex-scan-sums (cdr items) s-frozen (+ s-unfrozen-base (flexitem-base it))
+                          (+ unfrozen-cnt 1))))))
+
+  ;; Sum active flex weights over unfrozen items for grow (rem-free > 0) or shrink (rem-free < 0).
+  (def- flex-sum-weights ((items (list FlexItem)) (rem-free i64) (acc i64)) -> i64
+    (if (null items)
+      acc
+      (let ((it (car items)))
+        (if (flexitem-frozen it)
+          (flex-sum-weights (cdr items) rem-free acc)
+          (let ((w (if (> rem-free 0)
+                     (flexitem-grow it)
+                     (* (flexitem-shrink it) (flexitem-base it)))))
+            (flex-sum-weights (cdr items) rem-free (+ acc w)))))))
+
+  ;; Freeze all remaining unfrozen items at clamped base with E = empty.
+  (def- flex-freeze-all-base ((items (list FlexItem)) (acc (list FlexItem))) -> (list FlexItem)
+    (if (null items)
+      (reverse acc)
+      (let* ((it (car items))
+             (nit (if (flexitem-frozen it)
+                    it
+                    (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                   (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
+                                   (flexitem-grow it) (flexitem-shrink it) t
+                                   (p/am-clamp-i64 (flexitem-base it)
+                                                   (flexitem-min-sz it)
+                                                   (flexitem-max-sz it))
+                                   nil))))
+        (flex-freeze-all-base (cdr items) (cons nit acc)))))
+
+  ;; Compute (target . clamped) per unfrozen item and sum total-violation.
+  (def- flex-eval-pass ((items (list FlexItem)) (rem-free i64) (sum-w i64)
+                        (tot-viol i64) (acc (list (pair i64 i64)))) -> (pair i64 (list (pair i64 i64)))
+    (if (null items)
+      (cons tot-viol (reverse acc))
+      (let ((it (car items)))
+        (if (flexitem-frozen it)
+          (flex-eval-pass (cdr items) rem-free sum-w tot-viol (cons (cons 0 0) acc))
+          (let* ((w (if (> rem-free 0)
+                      (flexitem-grow it)
+                      (* (flexitem-shrink it) (flexitem-base it))))
+                 (delta (match (ui/mob-muldiv-floor (abs-i64 rem-free) w sum-w)
+                          ((res/Ok x) x)
+                          ((res/Err _) 0)))
+                 (target (if (> rem-free 0)
+                           (+ (flexitem-base it) delta)
+                           (- (flexitem-base it) delta)))
+                 (clamped (p/am-clamp-i64 target (flexitem-min-sz it) (flexitem-max-sz it)))
+                 (viol (- clamped target)))
+            (flex-eval-pass (cdr items) rem-free sum-w (+ tot-viol viol)
+                            (cons (cons target clamped) acc)))))))
+
+  ;; Apply freeze decisions after an evaluation pass based on sign of total-violation.
+  (def- flex-apply-freeze ((items (list FlexItem)) (evals (list (pair i64 i64)))
+                           (tot-viol i64) (acc (list FlexItem))) -> (list FlexItem)
+    (if (null items)
+      (reverse acc)
+      (let* ((it (car items))
+             (ev (car evals))
+             (target (car ev))
+             (clamped (cdr ev))
+             (nit (cond
+                    ((flexitem-frozen it) it)
+                    ((= tot-viol 0)
+                     (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                    (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
+                                    (flexitem-grow it) (flexitem-shrink it) t clamped t))
+                    ((and (> tot-viol 0) (> clamped target))
+                     (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                    (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
+                                    (flexitem-grow it) (flexitem-shrink it) t clamped nil))
+                    ((and (< tot-viol 0) (< clamped target))
+                     (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                    (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
+                                    (flexitem-grow it) (flexitem-shrink it) t clamped nil))
+                    (t it))))
+        (flex-apply-freeze (cdr items) (cdr evals) tot-viol (cons nit acc)))))
+
+  ;; Run the iterative frozen Flexbox loop until all items converge or freeze.
+  (def- flex-freeze-loop ((items (list FlexItem)) (inner-main i64) (total-gaps i64)
+                          (iters-left i64)) -> (list FlexItem)
+    (let* ((sums (flex-scan-sums items 0 0 0))
+           (s-frozen (at sums 0))
+           (s-unfrozen (at sums 1))
+           (unfrozen-cnt (at sums 2)))
+      (if (or (<= unfrozen-cnt 0) (<= iters-left 0))
+        (flex-freeze-all-base items nil)
+        (let* ((rem-free (- inner-main (+ s-frozen s-unfrozen total-gaps)))
+               (sum-w (if (= rem-free 0) 0 (flex-sum-weights items rem-free 0))))
+          (if (= sum-w 0)
+            (flex-freeze-all-base items nil)
+            (let* ((ep (flex-eval-pass items rem-free sum-w 0 nil))
+                   (tot-viol (car ep))
+                   (evals (cdr ep))
+                   (next-items (flex-apply-freeze items evals tot-viol nil)))
+              (if (= tot-viol 0)
+                next-items
+                (flex-freeze-loop next-items inner-main total-gaps (- iters-left 1)))))))))
+
+  ;; Sum final sizes of all FlexItems.
+  (def- flex-sum-sizes ((items (list FlexItem)) (acc i64)) -> i64
+    (if (null items)
+      acc
+      (flex-sum-sizes (cdr items) (+ acc (flexitem-size (car items))))))
+
+  ;; One DOM-order sweep distributing +1 or -1 remainder q4 over items in E with slack.
+  (def- flex-rem-sweep ((items (list FlexItem)) (rem i64) (changed bool)
+                        (acc (list FlexItem))) -> (tuple (list FlexItem) i64 bool)
+    (if (null items)
+      (vec (reverse acc) rem changed)
+      (let* ((it (car items))
+             (sz (flexitem-size it)))
+        (cond
+          ((and (> rem 0) (flexitem-in-e it) (< sz (flexitem-max-sz it)))
+           (let ((nit (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                     (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
+                                     (flexitem-grow it) (flexitem-shrink it) t (+ sz 1) t)))
+             (flex-rem-sweep (cdr items) (- rem 1) t (cons nit acc))))
+          ((and (< rem 0) (flexitem-in-e it) (> sz (flexitem-min-sz it)))
+           (let ((nit (make-flexitem (flexitem-idx it) (flexitem-child it)
+                                     (flexitem-base it) (flexitem-min-sz it) (flexitem-max-sz it)
+                                     (flexitem-grow it) (flexitem-shrink it) t (- sz 1) t)))
+             (flex-rem-sweep (cdr items) (+ rem 1) t (cons nit acc))))
+          (t
+           (flex-rem-sweep (cdr items) rem changed (cons it acc)))))))
+
+  ;; Repeat remainder sweeps over E until rem == 0 or no item in E has remaining slack.
+  (def- flex-distribute-rem ((items (list FlexItem)) (rem i64)) -> (list FlexItem)
+    (if (= rem 0)
+      items
+      (let ((sw (flex-rem-sweep items rem nil nil)))
+        (if (or (= (at sw 1) 0) (not (at sw 2)))
+          (at sw 0)
+          (flex-distribute-rem (at sw 0) (at sw 1))))))
+
+  ;; Position and recursively lay out flex children along main and cross axes.
+  (def- flex-layout-children ((items (list FlexItem)) (plans (list NodePlan)) (is-row bool) (inner-cross i64)
+                              (pad-cross-start i64) (parent-align i64)
+                              (pos-main i64) (base-gap i64) (extra-gap i64)
+                              (gap-rem i64) (gap-idx i64) (around bool)
+                              (ctx LayoutCtx) (depth i64)
+                              (acc (list LayoutNode))) -> (res/Result (list LayoutNode) i64)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (let* ((it (car items))
+             (np (car plans))
+             (c (flexitem-child it))
+             (cst (ui/vnode-style c))
+             (main-sz (flexitem-size it))
+             (aself (ui/style-align-self cst))
+             (align (effective-align aself parent-align))
+             (exp-cross (if is-row (ui/style-h-q4 cst) (ui/style-w-q4 cst)))
+             (min-cross (if is-row (ui/style-min-h-q4 cst) (ui/style-min-w-q4 cst)))
+             (max-cross (if is-row (ui/style-max-h-q4 cst) (ui/style-max-w-q4 cst)))
+             (cross-sz (if is-row
+                         (resolve-cross-size exp-cross (nodeplan-height-basis np) inner-cross min-cross max-cross align)
+                         (nodeplan-width np)))
+             (cross-pos (+ pad-cross-start (cross-offset inner-cross cross-sz align)))
+             (cx (if is-row pos-main cross-pos))
+             (cy (if is-row cross-pos pos-main))
+             (ch (if is-row cross-sz main-sz)))
+        (match (place-node np cx cy ch ctx (+ depth 1))
+          ((res/Err e) (res/Err e))
+          ((res/Ok lnode)
+           (let* ((slot (+ extra-gap (if (< gap-idx gap-rem) 1 0)))
+                  (next-slot (+ extra-gap (if (< (+ gap-idx 1) gap-rem) 1 0)))
+                  (spacing (if around (+ (- slot (/ slot 2)) (/ next-slot 2)) slot))
+                  (next-pos (+ pos-main main-sz base-gap spacing)))
+             (flex-layout-children (cdr items) (cdr plans) is-row inner-cross pad-cross-start
+                                   parent-align next-pos base-gap extra-gap
+                                   gap-rem (+ gap-idx 1) around ctx depth (cons lnode acc))))))))
+
+  ;; Resolve main-axis sizes identically during width measurement and frame layout.
+  (def- resolve-flex-items ((cs (list (pair ui/VNode i64))) (row bool) (inner-main i64)
+                            (gaps i64)) -> (res/Result (list FlexItem) i64)
+    (match (build-flex-items cs row 0 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bp)
+       (let* ((initial (car bp))
+              (free (- inner-main (+ (flex-hypothetical-sum initial 0) gaps)))
+              (frozen (flex-initial-freeze initial free nil))
+              (sizes (flex-freeze-loop frozen inner-main gaps (len cs)))
+              (rem (- inner-main (+ (flex-sum-sizes sizes 0) gaps))))
+         (res/Ok (flex-distribute-rem sizes rem))))))
+
+  ;; Lay out a VSTACK or HSTACK Flexbox container.
+  (def- layout-flex-container ((plan NodePlan) (x i64) (y i64) (w i64) (h i64)
+                               (is-row bool) (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
+    (let* ((node (widthplan-node (nodeplan-width-plan plan)))
+           (st (ui/vnode-style node))
+           (cs (nodeplan-children plan))
+           (n (len cs)))
+      (if (> n (p/AM-MAX-CHILDREN))
+        (res/Err (p/AM-ERR-INVALID))
+        (let* ((pad-main-s (if is-row (ui/style-pad-left-q4 st) (ui/style-pad-top-q4 st)))
+               (pad-main-e (if is-row (ui/style-pad-right-q4 st) (ui/style-pad-bot-q4 st)))
+               (pad-cross-s (if is-row (ui/style-pad-top-q4 st) (ui/style-pad-left-q4 st)))
+               (pad-cross-e (if is-row (ui/style-pad-bot-q4 st) (ui/style-pad-right-q4 st)))
+               (inner-main (max2 0 (- (if is-row w h) (+ pad-main-s pad-main-e))))
+               (inner-cross (max2 0 (- (if is-row h w) (+ pad-cross-s pad-cross-e))))
+               (gap (ui/style-gap-q4 st))
+               (total-gaps (if (> n 1) (* (- n 1) gap) 0)))
+          (if (or (< gap 0) (> total-gaps (p/AM-Q4-COORD-MAX)))
+            (res/Err (p/AM-ERR-OVERFLOW))
+            (match (if is-row (res/Ok (placed-row-items cs 0 nil))
+                     (resolve-flex-items (flex-height-bases cs nil) nil inner-main total-gaps))
+              ((res/Err e) (res/Err e))
+              ((res/Ok items3)
+               (let* ((sum-sz3 (flex-sum-sizes items3 0))
+                      (leftover (max2 0 (- inner-main (+ sum-sz3 total-gaps))))
+                      (just (ui/style-justify-content st))
+                      (jp (cond
+                            ((= just (p/AM-JUSTIFY-CENTER))
+                             (vec (+ pad-main-s (/ leftover 2)) 0 0 0))
+                            ((= just (p/AM-JUSTIFY-END))
+                             (vec (+ pad-main-s leftover) 0 0 0))
+                            ((and (= just (p/AM-JUSTIFY-BETWEEN)) (> n 1))
+                             (let ((g (- n 1)))
+                               (vec pad-main-s (/ leftover g) (mod leftover g) 0)))
+                            ((and (= just (p/AM-JUSTIFY-AROUND)) (> n 0))
+                             (let ((per (/ leftover n))
+                                   (r (mod leftover n)))
+                               (vec (+ pad-main-s (/ (+ per (if (> r 0) 1 0)) 2)) per r 0)))
+                            ((and (= just (p/AM-JUSTIFY-EVENLY)) (> n 0))
+                             (let* ((slots (+ n 1))
+                                    (q (/ leftover slots))
+                                    (r (mod leftover slots))
+                                    (st0 (+ pad-main-s q (if (> r 0) 1 0))))
+                               (vec st0 q r 1)))
+                            (t (vec pad-main-s 0 0 0)))))
+                 (match (flex-layout-children items3 cs is-row inner-cross pad-cross-s
+                                              (ui/style-align-items st)
+                                              (at jp 0) gap (at jp 1) (at jp 2) (at jp 3)
+                                              (= just (p/AM-JUSTIFY-AROUND)) ctx depth nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok lcs)
+                    (res/Ok (make-layoutnode node (make-frame x y w h) lcs
+                                             (res/None) (res/None)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; BOX / ZSTACK, SCROLL_VIEW, and LAZY_LIST containers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lay out children of BOX or ZSTACK inside padded inner bounds.
+  (def- layout-overlay-children ((cs (list NodePlan)) (pad-l i64) (pad-t i64)
+                                 (inner-w i64) (inner-h i64) (parent-align i64) (ctx LayoutCtx) (depth i64)
+                                 (acc (list LayoutNode))) -> (res/Result (list LayoutNode) i64)
+    (if (null cs)
+      (res/Ok (reverse acc))
+      (let* ((np (car cs))
+             (cst (ui/vnode-style (widthplan-node (nodeplan-width-plan np))))
+             (aself (ui/style-align-self cst))
+             (align (effective-align aself parent-align))
+             (cw (nodeplan-width np))
+             (natural-h (nodeplan-height-basis np))
+             (ch (resolve-cross-size (ui/style-h-q4 cst) natural-h inner-h
+                                     (ui/style-min-h-q4 cst) (ui/style-max-h-q4 cst) align))
+             (cx (+ pad-l (cross-offset inner-w cw align)))
+             (cy (+ pad-t (cross-offset inner-h ch align))))
+        (match (place-node np cx cy ch ctx (+ depth 1))
+          ((res/Err e) (res/Err e))
+          ((res/Ok lnode)
+           (layout-overlay-children (cdr cs) pad-l pad-t inner-w inner-h parent-align
+                                    ctx depth (cons lnode acc)))))))
+
+  ;; Lay out children vertically inside an ordinary SCROLL_VIEW and track max child bottom.
+  (def- layout-scroll-children ((cs (list NodePlan)) (pad-l i64) (inner-w i64)
+                                (cur-y i64) (gap i64) (max-bot i64) (cnt i64)
+                                (parent-align i64) (ctx LayoutCtx) (depth i64)
+                                (acc (list LayoutNode))) -> (res/Result (pair (list LayoutNode) i64) i64)
+    (if (null cs)
+      (res/Ok (cons (reverse acc) max-bot))
+      (let* ((np (car cs))
+             (cst (ui/vnode-style (widthplan-node (nodeplan-width-plan np))))
+             (aself (ui/style-align-self cst))
+             (align (effective-align aself parent-align))
+             (cw (nodeplan-width np))
+             (ch (clamped-plan-height np))
+             (cx (+ pad-l (cross-offset inner-w cw align)))
+             (cy (if (> cnt 0) (+ cur-y gap) cur-y))
+             (bot (+ cy ch)))
+        (if (> bot (p/AM-Q4-COORD-MAX))
+          (res/Err (p/AM-ERR-OVERFLOW))
+          (match (place-node np cx cy ch ctx (+ depth 1))
+            ((res/Err e) (res/Err e))
+            ((res/Ok lnode)
+             (layout-scroll-children (cdr cs) pad-l inner-w bot gap (max2 max-bot bot)
+                                     (+ cnt 1) parent-align ctx depth (cons lnode acc))))))))
+
+  ;; Lay out an ordinary SCROLL_VIEW and compute scale-checked PROP_SCROLL_CONTENT_H.
+  (def- layout-scroll-view ((plan NodePlan) (x i64) (y i64) (w i64) (h i64)
+                            (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
+    (let* ((node (widthplan-node (nodeplan-width-plan plan)))
+           (st (ui/vnode-style node))
+           (pad-t (ui/style-pad-top-q4 st))
+           (pad-b (ui/style-pad-bot-q4 st))
+           (pad-l (ui/style-pad-left-q4 st))
+           (pad-r (ui/style-pad-right-q4 st))
+           (inner-w (max2 0 (- w (+ pad-l pad-r))))
+           (gap (ui/style-gap-q4 st))
+           (cs (nodeplan-children plan)))
+      (match (layout-scroll-children cs pad-l inner-w pad-t gap 0 0 (ui/style-align-items st) ctx depth nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((lcs (car pr))
+                (max-bot (cdr pr))
+                (empty-h (+ pad-t pad-b))
+                (content-h (if (null cs) empty-h (max2 empty-h (+ max-bot pad-b))))
+                (scale (layoutctx-display-scale-q4 ctx)))
+           (if (or (> content-h (p/AM-Q4-COORD-MAX))
+                   (> (* content-h scale) (* (p/AM-PHYS-SCROLL-MAX-PX) 256)))
+             (res/Err (p/AM-ERR-OVERFLOW))
+             (let* ((svst (find-scroll-state (layoutctx-scroll-states ctx) (ui/vnode-key node)))
+                    (max-scroll (max2 0 (- content-h h)))
+                    (sp-jseq (match (ui/vnode-scroll-spec node)
+                               ((res/None) 0)
+                               ((res/Some sp) (ui/scrollspec-jump-seq sp))))
+                    (sp-jtar (match (ui/vnode-scroll-spec node)
+                               ((res/None) 0)
+                               ((res/Some sp) (ui/scrollspec-jump-target-y-q4 sp))))
+                    (has-jump (> sp-jseq (scrollviewstate-committed-jump-seq svst)))
+                    (eff (if has-jump
+                           (p/am-clamp-i64 sp-jtar 0 max-scroll)
+                           (p/am-clamp-i64 (scrollviewstate-effective-scroll-y-q4 svst) 0 max-scroll)))
+                    (jseq (if has-jump sp-jseq (scrollviewstate-committed-jump-seq svst)))
+                    (vnode2 (ui/vnode-set-i32 node (p/AM-PROP-SCROLL-CONTENT-H) content-h))
+                    (sinfo (make-scrollviewinfo content-h eff jseq has-jump sp-jtar)))
+               (res/Ok (make-layoutnode vnode2 (make-frame x y w h) lcs
+                                        (res/None) (res/Some sinfo))))))))))
+
+  ;; Materialize and lay out LazyList rows in [idx, end-idx) with window-relative y_q4.
+  (def- materialize-lazy-rows ((list-id i64) (first-idx i64) (idx i64) (end-idx i64)
+                               (row-w i64) (item-h-q4 i64)
+                               (rfn (fn (i64 i64) (res/Result ui/VNode i64)))
+                               (ctx LayoutCtx) (depth i64)
+                               (acc (list LayoutNode))) -> (res/Result (list LayoutNode) i64)
+    (if (>= idx end-idx)
+      (res/Ok (reverse acc))
+      (match (rfn list-id idx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok raw-row)
+         (let* ((row-node (ui/make-vnode (ui/vnode-kind raw-row) idx
+                                         (ui/vnode-style raw-row)
+                                         (ui/vnode-props-i32 raw-row)
+                                         (ui/vnode-props-str raw-row)
+                                         (ui/vnode-binds raw-row)
+                                         (ui/vnode-children raw-row)
+                                         (ui/vnode-lazy-spec raw-row)
+                                         (ui/vnode-scroll-spec raw-row)))
+                (rel-y (* (- idx first-idx) item-h-q4)))
+           (match (layout-node row-node 0 rel-y row-w item-h-q4 ctx (+ depth 1))
+             ((res/Err e) (res/Err e))
+             ((res/Ok lrow)
+              (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx
+                                     row-w item-h-q4 rfn ctx depth (cons lrow acc)))))))))
+
+  ;; Lay out a virtualized LAZY_LIST with offset-independent worst-vis check and windowing.
+  (def- layout-lazy-list ((node ui/VNode) (x i64) (y i64) (w i64) (h i64)
+                          (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
+    (match (ui/vnode-lazy-spec node)
+      ((res/None) (res/Err (p/AM-ERR-INVALID)))
+      ((res/Some sp)
+        (let* ((lid (ui/lazyspec-list-id sp))
+               (total (ui/lazyspec-total-items sp))
+               (item-h (ui/lazyspec-item-h-q4 sp))
+               (base-ov (ui/lazyspec-base-overscan sp))
+               (max-ov (ui/lazyspec-max-overscan sp))
+               (scale (layoutctx-display-scale-q4 ctx)))
+          (cond
+            ((or (<= lid 0) (< total 0) (> total (p/AM-MAX-LAZY-TOTAL))
+                 (< item-h (p/AM-LAZY-ITEM-H-MIN)) (> item-h (p/AM-LAZY-ITEM-H-MAX))
+                 (< base-ov 0) (< max-ov 0) (> (+ base-ov max-ov) (p/AM-LAZY-OVERSCAN-MAX)))
+             (res/Err (p/AM-ERR-INVALID)))
+            (t
+             (let* ((max-rows (p/am-lazy-max-rows scale item-h))
+                    (worst-vis (p/am-lazy-worst-vis-rows total h item-h)))
+               (if (> worst-vis max-rows)
+                 (res/Err (p/AM-ERR-VIEWPORT-ROWS))
+                 (let* ((lst (find-list-state (layoutctx-list-states ctx) lid))
+                        (content-h (* total item-h))
+                        (max-scroll (max2 0 (- content-h h)))
+                        (sp-jseq (ui/lazyspec-jump-seq sp))
+                        (sp-jtar (ui/lazyspec-jump-target-y-q4 sp))
+                        (has-jump (> sp-jseq (listscrollstate-committed-jump-seq lst)))
+                        (eff (if has-jump
+                               (p/am-clamp-i64 sp-jtar 0 max-scroll)
+                               (listscrollstate-effective-scroll-y-q4 lst)))
+                        (staged-jseq (if has-jump sp-jseq (listscrollstate-committed-jump-seq lst)))
+                        (clamped (p/am-clamp-i64 eff 0 max-scroll))
+                        (gen-bumped (or has-jump
+                                        (< clamped eff)
+                                        (< max-scroll (listscrollstate-committed-max-scroll lst))
+                                        (listscrollstate-remounted lst)))
+                        (staged-gen
+                          (cond
+                            ((layoutctx-is-full-reset ctx) 0)
+                            (gen-bumped
+                             (+ (listscrollstate-committed-scroll-gen lst) 1))
+                            (t (listscrollstate-committed-scroll-gen lst))))
+                        (win (if (or (= total 0) (<= h 0))
+                               (cons 0 0)
+                               (let* ((vis-first (/ clamped item-h))
+                                      (vis-end (min2 total (/ (+ clamped h (- item-h 1)) item-h)))
+                                      (vis-cnt (- vis-end vis-first))
+                                      (rem (- max-rows vis-cnt))
+                                      (vel-abs (abs-i64 (listscrollstate-velocity-q4 lst)))
+                                      (ov (+ base-ov (p/am-clamp-i64 (/ vel-abs 256) 0 max-ov)))
+                                      (ov-top (min2 ov (min2 vis-first (/ rem 2))))
+                                      (ov-bot (min2 ov (min2 (- total vis-end) (- rem ov-top)))))
+                                 (cons (- vis-first ov-top) (+ vis-end ov-bot)))))
+                        (fi (car win))
+                        (ei (cdr win))
+                        (lwin (make-listwindowinfo lid total fi ei item-h content-h
+                                                   (* fi item-h) clamped staged-gen staged-jseq
+                                                   max-scroll has-jump sp-jtar)))
+                   (if (= fi ei)
+                     (if (and (> total 0) (res/none-p (layoutctx-render-row-fn ctx)))
+                       (res/Err (p/AM-ERR-NO-ROW-RENDERER))
+                       (res/Ok (make-layoutnode node (make-frame x y w h) nil
+                                                (res/Some lwin) (res/None))))
+                     (match (layoutctx-render-row-fn ctx)
+                       ((res/None) (res/Err (p/AM-ERR-NO-ROW-RENDERER)))
+                       ((res/Some rfn)
+                        (match (materialize-lazy-rows lid fi fi ei w item-h rfn ctx depth nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok rows)
+                           (res/Ok (make-layoutnode node (make-frame x y w h) rows
+                                                    (res/Some lwin) (res/None)))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Recursive node layout dispatch and top-level entrypoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lay out one root (main, screen, or materialized row) with two measurement passes.
+  (def- layout-node ((node ui/VNode) (x i64) (y i64) (w i64) (h i64)
+                     (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
+    (match (width-plan node ctx depth)
+      ((res/Err e) (res/Err e))
+      ((res/Ok widths)
+       (match (plan-heights widths w ctx)
+         ((res/Err e) (res/Err e))
+         ((res/Ok plan) (place-node plan x y h ctx depth))))))
+
+  ;; Place a measured node. The width and text metrics are already fixed.
+  (def- place-node ((plan NodePlan) (x i64) (y i64) (h i64) (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
+    (let ((w (nodeplan-width plan))
+          (node (widthplan-node (nodeplan-width-plan plan))))
+    (cond
+      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
+      ((or (< w 0) (< h 0)
+           (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
+           (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
+           (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
+       (res/Err (p/AM-ERR-OVERFLOW)))
+      (t
+       (let ((kind (ui/vnode-kind node)))
+         (cond
+           ((= kind (p/AM-VIEW-VSTACK))
+            (layout-flex-container plan x y w h nil ctx depth))
+           ((= kind (p/AM-VIEW-HSTACK))
+            (layout-flex-container plan x y w h t ctx depth))
+           ((or (= kind (p/AM-VIEW-BOX)) (= kind (p/AM-VIEW-ZSTACK)))
+            (let* ((st (ui/vnode-style node))
+                   (pl (ui/style-pad-left-q4 st))
+                   (pt (ui/style-pad-top-q4 st))
+                   (iw (max2 0 (- w (+ pl (ui/style-pad-right-q4 st)))))
+                   (ih (max2 0 (- h (+ pt (ui/style-pad-bot-q4 st))))))
+              (match (layout-overlay-children (nodeplan-children plan) pl pt iw ih (ui/style-align-items st) ctx depth nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok lcs)
+                 (res/Ok (make-layoutnode node (make-frame x y w h) lcs
+                                          (res/None) (res/None)))))))
+           ((= kind (p/AM-VIEW-SCROLL-VIEW))
+            (layout-scroll-view plan x y w h ctx depth))
+           ((= kind (p/AM-VIEW-LAZY-LIST))
+            (layout-lazy-list node x y w h ctx depth))
+           (t
+            (res/Ok (make-layoutnode node (make-frame x y w h) nil
+                                     (res/None) (res/None))))))))))
+
+  ;; Roots fill the host viewport. Explicit dimensions and constraints apply to children.
+  (def layout-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
+    (let ((scale (layoutctx-display-scale-q4 ctx)))
+      (if (or (< scale (p/AM-SCALE-Q4-MIN)) (> scale (p/AM-SCALE-Q4-MAX))
+              (< vp-w-q4 0) (< vp-h-q4 0))
+        (res/Err (p/AM-ERR-INVALID))
+        (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0)))))
