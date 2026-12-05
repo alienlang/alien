@@ -1021,6 +1021,44 @@
               (accum-grad-known g2 coll-p x (ops/t-cast (ops/t-sub from-h from-r) 'f32)))
             g2)))))
 
+  ;; Returns w when b is a rank-2 transpose view of w (the weight of t-linear), else nil.
+  (def- rank2-transpose-src ((b ten/Tensor)) -> (? ten/Tensor)
+    (let ((node (ten/tensor-node b)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose))
+        (let* ((w (car (car (cddr node))))
+               (ta (car (cdr (cddr node))))
+               (n0 (if (fx< (car ta) 0) (fx+ (car ta) 2) (car ta)))
+               (n1 (if (fx< (cadr ta) 0) (fx+ (cadr ta) 2) (cadr ta))))
+          (if (and (fx= (ten/tensor-rank w) 2) (not (fx= n0 n1))) w nil))
+        nil)))
+
+  ;; VJP of a (..., M, K) @ (K, N) matmul whose rank-2 right operand broadcasts over the batch.
+  ;; The weight cotangent is one flattened (m, K)^T @ (m, N) GEMM instead of a batched matmul plus
+  ;; a batch-sum, and for b = transpose(w) it goes straight to w as (m, N)^T @ (m, K), avoiding the
+  ;; transpose-of-transpose views (and their strided copies) that pulling back through b would build.
+  (def- vjp-matmul-2d-rhs ((a ten/Tensor) (b ten/Tensor) (dout ten/Tensor) (active any) (coll-p bool)
+                           (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+    (let* ((w (rank2-transpose-src b))
+           ((g1 (!map any ten/Tensor))
+            (if (active-has active coll-p a)
+              (accum-grad-known grads coll-p a
+                                (ops/t-matmul dout (if (null w) (ten/t-transpose b -2 -1) w)))
+              grads)))
+      (if (active-has active coll-p b)
+        (let* ((ash (ten/tensor-shape a))
+               (flat (fx> (length ash) 2))
+               (kdim (car (ten/tensor-shape b)))
+               (ndim (cadr (ten/tensor-shape b)))
+               (m (if (fx> kdim 0) (fx/ (ten/tensor-numel a) kdim) 0))
+               (a2 (if (and flat (fx> kdim 0)) (ten/t-reshape (ten/t-contiguous a) (list m kdim)) a))
+               (d2 (if (and flat (fx> kdim 0)) (ten/t-reshape (ten/t-contiguous dout) (list m ndim)) dout)))
+          (cond
+            ((and flat (fx= kdim 0))
+             (accum-grad-known g1 coll-p b (unbroadcast (ops/t-matmul (ten/t-transpose a -2 -1) dout) (ten/tensor-shape b))))
+            ((null w) (accum-grad-known g1 coll-p b (ops/t-matmul (ten/t-transpose a2 -2 -1) d2)))
+            (t (accum-grad-known g1 coll-p w (ops/t-matmul (ten/t-transpose d2 -2 -1) a2)))))
+        g1)))
+
   ;; Computes VJP for a single active op node and accumulates directly into grads, pruning inactive inputs.
   (def- vjp-op-accum ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
                       (dout ten/Tensor) (active any) (coll-p bool)
@@ -1045,6 +1083,8 @@
              (accum-grad-known (accum-grad-known grads coll-p a d) coll-p a d))
            (let (((g1 (!map any ten/Tensor)) (accum-active grads a (dout-bop mul ops/t-mul b))))
              (accum-active g1 b (dout-bop mul ops/t-mul a))))))
+      ((and (eq op 'matmul) (fx= (ten/tensor-rank (cadr inputs)) 2) (fx>= (ten/tensor-rank (car inputs)) 2))
+       (vjp-matmul-2d-rhs (car inputs) (cadr inputs) dout active coll-p grads))
       ((or (eq op 'matmul) (eq op 'bmm))
        (let* ((a (car inputs))
               (b (car (cdr inputs)))
@@ -1372,12 +1412,181 @@
        (error (cat "autograd: unsupported op in VJP: " (str op))))))
 
   ;; ---------------------------------------------------------------------------
+  ;; Fused CPU backward hints for annotated composite forward ops
+  ;; ---------------------------------------------------------------------------
+  ;;
+  ;; ops.aln annotates f32 composites (rmsnorm, layernorm, softmax, swiglu, rope, sdpa,
+  ;; cross-entropy) with a CpuFusion forward hint. Their portable primitive VJP is still
+  ;; built (so CUDA, the pure evaluator and higher-order AD see the same math), but it is
+  ;; built locally over the composite's interior, and each hint input's complete cotangent
+  ;; is annotated with the matching CPU_*_BWD verb so eager CPU lowering runs one fused
+  ;; kernel instead of re-materializing the forward interior plus ~10-40 primitive ops.
+
+  ;; Caps the interior walk so a hint whose inputs do not cover its graph fails fast.
+  (def- fused-interior-budget () -> i64
+    4096)
+
+  ;; Returns t iff verb names a forward CPU fusion with at least one fused backward verb.
+  (def- fused-bwd-verb-p ((verb sym)) -> bool
+    (or (eq verb 'rmsnorm-fwd) (eq verb 'sdpa-fwd) (eq verb 'swiglu-fwd) (eq verb 'rope-neox-fwd)
+        (eq verb 'ce-fwd) (eq verb 'softmax-fwd) (eq verb 'layernorm-fwd)))
+
+  ;; Returns t iff two Tensors share a 120-bit content ID.
+  (def- same-id-p ((a ten/Tensor) (b ten/Tensor)) -> bool
+    (or (eq a b)
+        (and (fx= (ten/tensor-id-lo a) (ten/tensor-id-lo b))
+             (fx= (ten/tensor-id-hi a) (ten/tensor-id-hi b)))))
+
+  ;; Returns t iff x shares its ID with a non-nil Tensor of xs.
+  (def- id-member-p ((x ten/Tensor) (xs (list (? ten/Tensor)))) -> bool
+    (if (null xs)
+      nil
+      (let ((y (car xs)))
+        (cond
+          ((null y) (id-member-p x (cdr xs)))
+          ((same-id-p x y) t)
+          (t (id-member-p x (cdr xs)))))))
+
+  ;; Returns t iff the non-nil Tensors of xs have pairwise distinct IDs (aliased inputs merge cotangents).
+  (def- distinct-ids-p ((xs (list (? ten/Tensor)))) -> bool
+    (if (null xs)
+      t
+      (let ((y (car xs)))
+        (cond
+          ((null y) (distinct-ids-p (cdr xs)))
+          ((id-member-p y (cdr xs)) nil)
+          (t (distinct-ids-p (cdr xs)))))))
+
+  ;; Iterative post-order DFS over the active interior of a fused composite, stopping at its hint inputs.
+  ;; Stack entries are (node) to expand or (node . t) to emit. Returns the interior in reverse
+  ;; topological order (the composite output first), or 'bail when an active path escapes the hint
+  ;; inputs (a TagLeaf that is not a hint input) or the interior exceeds the budget.
+  (def- fused-interior-loop ((stack (list any)) (hin (list (? ten/Tensor))) (active any) (coll-p bool)
+                             (seen (!map i64 any)) (n i64) (acc (list ten/Tensor))) -> any
+    (if (null stack)
+      acc
+      (let* ((top (car stack))
+             (x (car top)))
+        (if (cdr top)
+          (fused-interior-loop (cdr stack) hin active coll-p seen n (cons x acc))
+          (let* ((lo (ten/tensor-id-lo x))
+                 (hi (ten/tensor-id-hi x))
+                 (v (get seen lo))
+                 (hit (cond
+                        ((null v) nil)
+                        ((numberp v) (fx= v hi))
+                        (t (i64-member-p v hi))))
+                 (node (ten/tensor-node x)))
+            (cond
+              (hit (fused-interior-loop (cdr stack) hin active coll-p seen n acc))
+              ((or (not (and (pairp node) (eq (car node) 'op))) (fx>= n (fused-interior-budget))) 'bail)
+              (t
+               (fused-push-kids (car (cddr node)) (cons (cons x t) (cdr stack)) hin active coll-p
+                                (id-set-put seen lo hi) (fx+ n 1) acc))))))))
+
+  ;; Pushes the active, non-hint-input children of an interior node, then resumes the DFS.
+  (def- fused-push-kids ((kids (list ten/Tensor)) (stack (list any)) (hin (list (? ten/Tensor))) (active any)
+                         (coll-p bool) (seen (!map i64 any)) (n i64) (acc (list ten/Tensor))) -> any
+    (if (null kids)
+      (fused-interior-loop stack hin active coll-p seen n acc)
+      (let ((c (car kids)))
+        (if (or (not (active-has active coll-p c)) (id-member-p c hin))
+          (fused-push-kids (cdr kids) stack hin active coll-p seen n acc)
+          (fused-push-kids (cdr kids) (cons (list c) stack) hin active coll-p seen n acc)))))
+
+  ;; Returns g as a contiguous, offset-0 op node, the layout of a fused kernel's fresh output.
+  (def- fused-dense ((g ten/Tensor)) -> ten/Tensor
+    (if (and (ten/tensor-contiguous-p g) (fx= (ten/tensor-offset g) 0))
+      g
+      (ten/t-contiguous g)))
+
+  ;; Returns (verb inputs args) for the fused backward of hint input idx, or nil when none exists.
+  (def- fused-bwd-spec ((verb sym) (idx i64) (cur ten/Tensor) (dout ten/Tensor)
+                        (ins (list (? ten/Tensor))) (args (list any))) -> (list any)
+    (cond
+      ((eq verb 'rmsnorm-fwd)
+       (list (if (fx= idx 0) 'rmsnorm-bwd-dx 'rmsnorm-bwd-dw) (list dout (car ins) (cadr ins)) args))
+      ((eq verb 'sdpa-fwd)
+       (let ((bins (list dout (car ins) (cadr ins) (car (cddr ins)) cur)))
+         (cond
+           ((fx= idx 0) (list 'sdpa-bwd-q bins args))
+           (t (list 'sdpa-bwd-kv bins (append args (list (fx= idx 2))))))))
+      ((eq verb 'swiglu-fwd)
+       (if (fx= idx 0)
+         (list 'swiglu-bwd-gate (list dout (car ins) (cadr ins)) nil)
+         (list 'swiglu-bwd-up (list dout (car ins)) nil)))
+      ((eq verb 'rope-neox-fwd) (list 'rope-neox-bwd (list dout) args))
+      ((and (eq verb 'ce-fwd) (fx= idx 0)) (list 'ce-bwd (list dout (car ins) (cadr ins)) args))
+      ((eq verb 'softmax-fwd) (list 'softmax-bwd (list dout cur) args))
+      ((and (eq verb 'layernorm-fwd) (fx= idx 0)) (list 'layernorm-bwd-dx (list dout (car ins) (cadr ins)) args))
+      (t nil)))
+
+  ;; Annotates the complete local cotangent g of hint input x with its fused backward verb when the
+  ;; kernel's output layout (x's dtype and shape, contiguous) matches; otherwise returns g unchanged.
+  (def- fused-annotate ((verb sym) (idx i64) (x ten/Tensor) (g ten/Tensor) (cur ten/Tensor) (dout ten/Tensor)
+                        (ins (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
+    (let ((spec (fused-bwd-spec verb idx cur dout ins args))
+          (node (ten/tensor-node g)))
+      (if (and (not (null spec))
+               (pairp node) (eq (car node) 'op) (null (ten/tensor-storage g))
+               (not (same-id-p g dout))
+               (eq (ten/tensor-dtype g) (ten/tensor-dtype x))
+               (shape-eq-p (ten/tensor-shape g) (ten/tensor-shape x)))
+        (ops/with-cpu-fusion (fused-dense g) (car spec) (cadr spec) (car (cddr spec)))
+        g)))
+
+  ;; Collects (input . annotated-cotangent) for every active hint input from the local grads map.
+  (def- fused-collect ((ins (list (? ten/Tensor))) (idx i64) (verb sym) (all-ins (list (? ten/Tensor)))
+                       (args (list any)) (cur ten/Tensor) (dout ten/Tensor) (local any) (active any)
+                       (coll-p bool) (acc (list (pair ten/Tensor ten/Tensor)))) -> (list (pair ten/Tensor ten/Tensor))
+    (if (null ins)
+      acc
+      (let ((x (car ins)))
+        (if (or (null x) (not (active-has active coll-p x)))
+          (fused-collect (cdr ins) (fx+ idx 1) verb all-ins args cur dout local active coll-p acc)
+          (let ((g (get local (if coll-p (ten/tensor-id x) (ten/tensor-id-lo x)))))
+            (fused-collect (cdr ins) (fx+ idx 1) verb all-ins args cur dout local active coll-p
+                           (if (null g)
+                             acc
+                             (cons (cons x (fused-annotate verb idx x g cur dout all-ins args)) acc))))))))
+
+  ;; Builds the portable VJP of a fused composite over its interior and annotates each hint input's
+  ;; cotangent with its CPU_*_BWD verb. Returns (ok . pairs), or nil to use the ordinary primitive VJP
+  ;; (no backward verb, mismatched cotangent, aliased hint inputs, or an interior the hint does not cover).
+  (def- fused-vjp-plan ((cur ten/Tensor) (dout ten/Tensor) (active any) (coll-p bool)
+                        (dt0 sym) (cpool (? vec))) -> any
+    (let ((hint (ops/tensor-cpu-fusion cur)))
+      (if (or (null hint) (not (fused-bwd-verb-p (ops/cpufusion-verb hint))))
+        nil
+        (let ((ins (ops/cpufusion-inputs hint)))
+          (if (not (and (eq (ten/tensor-dtype dout) (ten/tensor-dtype cur))
+                        (shape-eq-p (ten/tensor-shape dout) (ten/tensor-shape cur))
+                        (distinct-ids-p ins)))
+            nil
+            (let* (((seen0 (!map i64 any)) (make-map))
+                   (order (fused-interior-loop (list (list cur)) ins active coll-p seen0 0 nil)))
+              (if (eq order 'bail)
+                nil
+                (let* (((g0 (!map any ten/Tensor)) (make-map))
+                       (k (if coll-p (ten/tensor-id cur) (ten/tensor-id-lo cur)))
+                       (local (backward-loop order active coll-p dt0 cpool nil (put g0 k dout))))
+                  (cons 'ok (fused-collect ins 0 (ops/cpufusion-verb hint) ins (ops/cpufusion-args hint)
+                                           cur dout local active coll-p nil))))))))))
+
+  ;; Accumulates (input . cotangent) pairs into grads.
+  (def- accum-pairs ((grads (!map any ten/Tensor)) (coll-p bool) (pairs (list (pair ten/Tensor ten/Tensor)))) -> (!map any ten/Tensor)
+    (if (null pairs)
+      grads
+      (accum-pairs (accum-grad-known grads coll-p (car (car pairs)) (cdr (car pairs))) coll-p (cdr pairs))))
+
+  ;; ---------------------------------------------------------------------------
   ;; Phase 3: Reverse cotangent accumulation
   ;; ---------------------------------------------------------------------------
 
-  ;; Walks active reverse topological order to accumulate cotangents into active nodes.
+  ;; Walks active reverse topological order to accumulate cotangents into active nodes. With fuse
+  ;; set, fused composites take fused-vjp-plan; the local interior walk passes nil (primitive VJPs only).
   (def- backward-loop ((topo-rev (list ten/Tensor)) (active any) (coll-p bool)
-                       (dt0 sym) (cpool (? vec))
+                       (dt0 sym) (cpool (? vec)) (fuse bool)
                        (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
     (if (null topo-rev)
       grads
@@ -1385,16 +1594,19 @@
              (k (if coll-p (ten/tensor-id cur) (ten/tensor-id-lo cur)))
              (dout (get grads k)))
         (if (null dout)
-          (backward-loop (cdr topo-rev) active coll-p dt0 cpool grads)
+          (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse grads)
           (let ((node (ten/tensor-node cur)))
             (if (eq (car node) 'op)
-              (let* ((op (car (cdr node)))
-                     (inputs (car (cdr (cdr node))))
-                     (attrs (car (cdr (cdr (cdr node)))))
-                     ((grads1 (!map any ten/Tensor)) (vjp-op-accum op cur inputs attrs dout active coll-p dt0 cpool grads)))
-                (backward-loop (cdr topo-rev) active coll-p dt0 cpool grads1))
+              (let ((plan (if fuse (fused-vjp-plan cur dout active coll-p dt0 cpool) nil)))
+                (if (null plan)
+                  (let* ((op (car (cdr node)))
+                         (inputs (car (cdr (cdr node))))
+                         (attrs (car (cdr (cdr (cdr node)))))
+                         ((grads1 (!map any ten/Tensor)) (vjp-op-accum op cur inputs attrs dout active coll-p dt0 cpool grads)))
+                    (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse grads1))
+                  (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse (accum-pairs grads coll-p (cdr plan)))))
               ;; Only active foreign TagLeafs appear in topo-rev (own TagLeafs are omitted).
-              (backward-loop (cdr topo-rev) active coll-p dt0 cpool
+              (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse
                              (accum-grad-known grads coll-p (car (cdr node)) dout))))))))
 
   ;; Runs fused O(V+E) reverse-mode AD and returns #(grad-map active coll-p).
@@ -1415,7 +1627,7 @@
                         nil))
                (lk (if coll-p (ten/tensor-id loss) (ten/tensor-id-lo loss)))
                ((grads1 (!map any ten/Tensor))
-                (backward-loop active-topo-rev active coll-p dt0 cpool (put grads0 lk seed))))
+                (backward-loop active-topo-rev active coll-p dt0 cpool t (put grads0 lk seed))))
           (vec grads1 active coll-p)))))
 
   ;; Looks up the cotangent for a stamped leaf, returning shaped zeros if unused or inactive.
