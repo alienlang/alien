@@ -253,13 +253,21 @@ xa_acr_links_routines() ->
                                                         'if',
                                                         ['==', [load, i64, ['i64->ptr', target], 16], 4],
                                                         [
-                                                            progn,
-                                                            ['call-void', "rt_acr_timer_remove_locked", w, target],
-                                                            [store, i64, ['i64->ptr', target], 16, 0],
-                                                            [store, i64, ['i64->ptr', target], 128, 0],
-                                                            ['call-void', "rt_acr_runq_push_locked", w, target],
-                                                            ['set!', pushed, 1],
-                                                            ['set!', need_wake, [call, "rt_acr_claim_worker_wake", w]]
+                                                            'let-mv',
+                                                            [['_old_fe', i64], [fe_ok, b1]],
+                                                            [cas, i64, ['i64->ptr', target], 16, 4, 0],
+                                                            [
+                                                                'if',
+                                                                fe_ok,
+                                                                [
+                                                                    progn,
+                                                                    ['call-void', "rt_acr_timer_remove_locked", w, target],
+                                                                    [store, i64, ['i64->ptr', target], 128, 0],
+                                                                    ['call-void', "rt_acr_runq_push_locked", w, target],
+                                                                    ['set!', pushed, 1],
+                                                                    ['set!', need_wake, [call, "rt_acr_claim_worker_wake_ex", w]]
+                                                                ]
+                                                            ]
                                                         ]
                                                     ],
                                                     ['call-void', "rt_spin_unlock", w],
@@ -276,7 +284,7 @@ xa_acr_links_routines() ->
                         [
                             'if',
                             ['!=', need_wake, 0],
-                            ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0],
+                            ['call-void', "rt_acr_signal_worker", w, need_wake],
                             ['if', ['!=', pushed, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]]
                         ],
                         ['if', ['!=', marked, 0], ['call-void', "rt_acr_reactor_cancel_actor", target]]

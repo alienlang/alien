@@ -407,7 +407,7 @@ fn xa_acr_a64_clear_pairs(reg: Val, n: Val, tail_2: Val) -> Val {
 // local
 fn xa_acr_a64_clear_ir() -> Val {
     let __th_1 = vec![vec![sym("ret")]];
-    let __th_2 = xa_acr_a64_clear_pairs(1, 7, __th_1);
+    let __th_2 = xa_acr_a64_clear_pairs(1, 8, __th_1);
     let __th_3 = cons(vec![sym("add-i12"), 1, 0, 30], __th_2);
     let __th_4 = cons(vec![sym("str-x"), 31, 1, 160], __th_3);
     let __th_5 = xa_acr_a64_clear_pairs(1, 10, __th_4);
