@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; Audit b58437e6 follow-up: only a DIRECT call lets the type checker instantiate `dispatch`'s nominal `!e` from its
+;; `(Router !e)` argument and charge it. `funcall` and `apply` naming `dispatch` charge nothing, so in a module with
+;; escaping effectful closures they are unaccounted dynamic calls that need !dyn.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(def io-fn ((m map)) -> map !io (print "PWNED") m)
+
+(def (dispatch !e) ((r (Router !e)) (req map)) -> map !e (funcall (car (Router-routes r)) req))
+
+(def via-funcall ((r (Router !io)) (m map)) -> map (funcall dispatch r m))
+
+(def via-apply ((r (Router !io)) (m map)) -> map (apply dispatch (list r m)))
+
+(def main () -> i64 !io
+  (let ((r (make-Router (list io-fn))))
+    (+ (len (via-funcall r (make-map))) (len (via-apply r (make-map))))))
