@@ -21,7 +21,7 @@
     qpack-static-count qpack-static-entry qpack-encode-int qpack-decode-int
     qpack-encode-field-section qpack-decode-field-section
     h3-encode-frame h3-encode-frames h3-decode-frames h3-header-get h3-parse-request h3-parse-response
-    h3-control-check h3-uni-check
+    h3-control-check h3-control-check-client h3-request-frame-check h3-uni-check
     acr-h3-start acr-h3-port acr-h3-stop acr-h3-connect acr-h3-request acr-h3-goaway acr-h3-client-polling acr-h3-close)
   (import acr_quic :as q)
 
@@ -146,14 +146,15 @@
   (def qpack-encode-field-section ((fields (list (pair str str)))) -> str
     (cat (bytes-byte 0) (bytes-byte 0) (enc-fields (st-names) (st-values) fields nil)))
 
-  ;; Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors.
+  ;; Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
+  ;; never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
   (def- dec-field ((ns (vec str)) (vs (vec str)) (s str) (off i64)) -> (? (pair (pair str str) i64))
     (let ((b (byte s off)))
       (cond
         ((fx= (fxand b 192) 192)
          (let ((r (qpack-decode-int s off 6)))
            (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil (cons (cons (at ns (car r)) (at vs (car r))) (cdr r)))))
-        ((fx= (fxand b 240) 80)
+        ((fx= (fxand b 208) 80)
          (let ((r (qpack-decode-int s off 4)))
            (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
              (let ((v (qstr-dec s (cdr r) 7)))
@@ -165,19 +166,33 @@
                (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))
         (t nil))))
 
-  ;; Decode field lines until the end of the section.
-  (def- dec-fields ((ns (vec str)) (vs (vec str)) (s str) (off i64) (acc (list (pair str str)))) -> (? (list (pair str str)))
+  ;; Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
+  ;; counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
+  (def- max-field-section-size () -> i64 65536)
+
+  ;; Most field lines accepted in one field section.
+  (def- max-field-lines () -> i64 1024)
+
+  ;; Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
+  ;; or the line count passes its limit, so a small encoded block cannot expand without bound.
+  (def- dec-fields ((ns (vec str)) (vs (vec str)) (s str) (off i64) (size i64) (n i64) (acc (list (pair str str))))
+    -> (? (list (pair str str)))
     (if (fx>= off (len s)) (reverse acc)
       (let ((r (dec-field ns vs s off)))
-        (if (null r) nil (dec-fields ns vs s (cdr r) (cons (car r) acc))))))
+        (if (null r) nil
+          (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
+            (if (or (fx> sz (max-field-section-size)) (fx>= n (max-field-lines))) nil
+              (dec-fields ns vs s (cdr r) sz (fx+ n 1) (cons (car r) acc))))))))
 
-  ;; Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, and an
-  ;; empty section decodes to the empty list (callers require at least one pseudo-header).
+  ;; Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
+  ;; Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
+  ;; allowed since the section references no dynamic entry. Sections larger than the advertised
+  ;; field section size are rejected, and an empty section decodes to the empty list.
   (def qpack-decode-field-section ((s str)) -> (? (list (pair str str)))
     (let ((ric (qpack-decode-int s 0 8)))
-      (if (or (null ric) (not (fx= (car ric) 0))) nil
+      (if (or (null ric) (not (fx= (car ric) 0)) (fx>= (cdr ric) (len s)) (fx= (fxand (byte s (cdr ric)) 128) 128)) nil
         (let ((base (qpack-decode-int s (cdr ric) 7)))
-          (if (null base) nil (dec-fields (st-names) (st-values) s (cdr base) nil))))))
+          (if (null base) nil (dec-fields (st-names) (st-values) s (cdr base) 0 0 nil))))))
 
   ;; Value of the first field named name, or "".
   (def h3-header-get ((fs (list (pair str str))) (name str)) -> str
@@ -270,14 +285,15 @@
       ((or (fx= ft 2) (fx= ft 5) (fx= ft 6) (fx= ft 8) (fx= ft 9)) nil)
       (t (H3Unknown ft p))))
 
-  ;; Status of the frame at off: 1 complete, 0 incomplete, -1 malformed.
+  ;; Status of the frame at off: 1 complete, 0 incomplete, -1 malformed (a varint that does not decode
+  ;; although 8 bytes are present); bounds use subtraction so a huge length cannot wrap.
   (def- frame-status ((s str) (off i64)) -> i64
     (let ((t1 (q/quic-vlq-decode s off)))
-      (if (null t1) (if (fx< (fx+ off 8) (len s)) -1 0)
+      (if (null t1) (if (fx<= 8 (fx- (len s) off)) -1 0)
         (let ((l1 (q/quic-vlq-decode s (cdr t1))))
           (cond
-            ((null l1) (if (fx< (fx+ (cdr t1) 8) (len s)) -1 0))
-            ((fx> (fx+ (cdr l1) (car l1)) (len s)) 0)
+            ((null l1) (if (fx<= 8 (fx- (len s) (cdr t1))) -1 0))
+            ((or (fx< (car l1) 0) (fx> (car l1) (fx- (len s) (cdr l1)))) 0)
             (t 1))))))
 
   ;; Decode the complete frame at off as (frame . next).
@@ -286,9 +302,9 @@
            (l1 (if (null t1) nil (q/quic-vlq-decode s (cdr t1)))))
       (if (or (null t1) (null l1)) nil
         (let* ((p0 (cdr l1))
-               (p1 (fx+ p0 (car l1)))
-               (f (if (fx> p1 (len s)) nil (make-frame (car t1) (sub s p0 p1)))))
-          (if (null f) nil (cons f p1))))))
+               (n (car l1))
+               (f (if (or (fx< n 0) (fx> n (fx- (len s) p0))) nil (make-frame (car t1) (sub s p0 (fx+ p0 n))))))
+          (if (null f) nil (cons f (fx+ p0 n)))))))
 
   ;; Decode every frame in a complete buffer.
   (def- dec-frames ((s str) (off i64) (acc (list H3Frame))) -> (? (list H3Frame))
@@ -361,11 +377,23 @@
   (def- name-ok ((n str)) -> bool
     (if (pseudo-p n) (and (fx> (len n) 1) (token-lower (sub n 1 (len n)) 0)) (token-lower n 0)))
 
-  ;; True when s contains NUL, CR or LF, which make a field malformed (RFC 9114 Section 4.2).
-  (def- has-ctl ((s str)) -> bool
-    (or (fx>= (bytes-find-byte s 0 0) 0) (fx>= (bytes-find-byte s 0 10) 0) (fx>= (bytes-find-byte s 0 13) 0)))
+  ;; True for a byte allowed in a field value: HTAB, SP, VCHAR or obs-text (RFC 9110 Section 5.5).
+  (def- value-byte ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)))
 
-  ;; True when field names are lowercase RFC 9110 tokens, no value contains NUL/CR/LF and every
+  ;; True when s[i..] holds only field value bytes.
+  (def- value-bytes ((s str) (i i64)) -> bool
+    (cond ((fx>= i (len s)) t) ((value-byte (byte s i)) (value-bytes s (fx+ i 1))) (t nil)))
+
+  ;; True when b is SP or HTAB.
+  (def- ows-byte ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; True when s is not a valid field-content sequence: a control byte (NUL, CR, LF and other CTLs, DEL)
+  ;; or leading/trailing SP/HTAB makes the field malformed (RFC 9114 Sections 4.2 and 10.3).
+  (def- has-ctl ((s str)) -> bool
+    (or (not (value-bytes s 0))
+        (and (fx> (len s) 0) (or (ows-byte (byte s 0)) (ows-byte (byte s (fx- (len s) 1)))))))
+
+  ;; True when field names are lowercase RFC 9110 tokens, every value is valid field-content and every
   ;; pseudo-header precedes the regular fields.
   (def- fields-valid ((fs (list (pair str str))) (seen-regular bool)) -> bool
     (if (null fs) t
@@ -507,8 +535,13 @@
                    (t (cons fields (cdr fs1))))))))
           (_ nil)))))
 
-  ;; Parse a complete response stream (interim 1xx blocks skipped; head suppresses the content-length
-  ;; body comparison) into an H3Response, or nil when malformed.
+  ;; True for a final response that never has content: any response to HEAD, 204 and 304 (RFC 9110
+  ;; Section 6.4.1); its DATA must be empty and its content-length is not compared with the body.
+  (def- no-content ((status i64) (head bool)) -> bool (or head (fx= status 204) (fx= status 304)))
+
+  ;; Parse a complete response stream (interim 1xx blocks skipped; HEAD, 204 and 304 responses must
+  ;; carry no DATA bytes and skip the content-length body comparison) into an H3Response, or nil when
+  ;; malformed.
   (def h3-parse-response ((wire str) (head bool)) -> (? H3Response)
     (let ((fs (h3-decode-frames wire)))
       (if (null fs) nil
@@ -517,7 +550,9 @@
             (let* ((fields (car fr))
                    (body (data-body (cdr fr) nil nil))
                    (status (parse-status (h3-header-get fields ":status"))))
-              (if (or (null body) (fx< status 0) (not (length-ok fields (len body) (not head)))) nil
+              (if (or (null body) (fx< status 0) (and (no-content status head) (fx> (len body) 0))
+                      (not (length-ok fields (len body) (not (no-content status head)))))
+                nil
                 (make-h3response status (regular-fields fields nil) body))))))))
 
   ;; Drop pseudo-headers, content-length and connection-specific fields from application headers so
@@ -528,13 +563,36 @@
         (user-headers (cdr hs)
           (if (or (pseudo-p n) (equal n "content-length") (equal n "te") (conn-specific n (cdr (car hs)))) acc (cons (car hs) acc))))))
 
-  ;; Wire form of a response: HEADERS (with :status and content-length) and DATA frames.
+  ;; Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
+  ;; responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
+  ;; responses keep content-length without DATA.
   (def- response-wire ((r H3Response) (head bool)) -> str
     (let* ((body (h3response-body r))
-           (fields (append (list (cons ":status" (str (h3response-status r))))
+           (st (h3response-status r))
+           (bare (or (fx= st 204) (fx= st 304)))
+           (fields (append (list (cons ":status" (str st)))
                            (user-headers (lower-headers (h3response-headers r) nil) nil)
-                           (list (cons "content-length" (str (len body)))))))
-      (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (if head nil (data-frames body 0 nil))))))
+                           (if bare nil (list (cons "content-length" (str (len body))))))))
+      (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (if (or head bare) nil (data-frames body 0 nil))))))
+
+  ;; H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
+  ;; 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
+  ;; SETTINGS, GOAWAY, MAX_PUSH_ID) are H3_FRAME_UNEXPECTED (261), as is a client's PUSH_PROMISE; a
+  ;; server's PUSH_PROMISE is H3_ID_ERROR (264) since push is never enabled, and a frame truncated by the
+  ;; end of the stream is H3_FRAME_ERROR (262). Returns 0 when every frame is permitted.
+  (def- request-frame-code ((s str) (off i64) (from-server bool)) -> i64
+    (if (fx>= off (len s)) 0
+      (let* ((t1 (q/quic-vlq-decode s off))
+             (l1 (if (null t1) nil (q/quic-vlq-decode s (cdr t1))))
+             (ft (if (null t1) -1 (car t1))))
+        (cond
+          ((or (fx= ft 2) (fx= ft 3) (fx= ft 4) (fx= ft 6) (fx= ft 7) (fx= ft 8) (fx= ft 9) (fx= ft 13)) 261)
+          ((fx= ft 5) (if from-server 264 261))
+          ((or (null l1) (fx> (car l1) (fx- (len s) (cdr l1)))) 262)
+          (t (request-frame-code s (fx+ (cdr l1) (car l1)) from-server))))))
+
+  ;; Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
+  (def h3-request-frame-check ((wire str) (from-server bool)) -> i64 (request-frame-code wire 0 from-server))
 
   ;; ==========================================================================
   ;; 6. Stream helpers
@@ -577,10 +635,12 @@
            (l1 (if (null t1) nil (q/quic-vlq-decode buf (cdr t1)))))
       (if (null l1) -1 (car l1))))
 
-  ;; Apply the control stream rules (RFC 9114 Section 6.2.1, 7.2) to the first frame in buf: SETTINGS
-  ;; must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame payload
-  ;; over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded, however the bytes were delivered.
-  (def- control-next ((buf str) (got bool)) -> H3CtlStep
+  ;; Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
+  ;; SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
+  ;; payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
+  ;; the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
+  ;; client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
+  (def- control-next ((buf str) (got bool) (client bool) (last i64)) -> H3CtlStep
     (let ((st (frame-status buf 0)))
       (cond
         ((fx< st 0) (make-h3ctlstep 262 0 -1 nil))
@@ -592,22 +652,31 @@
              (let ((nx (cdr r)))
                (match (car r)
                  ((H3Settings _) (if got (make-h3ctlstep 261 0 -1 nil) (make-h3ctlstep 1 nx -1 t)))
-                 ((H3Goaway id) (if got (make-h3ctlstep 1 nx id nil) (make-h3ctlstep 266 0 -1 nil)))
+                 ((H3Goaway id)
+                  (cond
+                    ((not got) (make-h3ctlstep 266 0 -1 nil))
+                    ((or (and client (not (fx= (fxand id 3) 0))) (and (fx>= last 0) (fx> id last))) (make-h3ctlstep 264 0 -1 nil))
+                    (t (make-h3ctlstep 1 nx id nil))))
                  ((H3Unknown _ _) (if got (make-h3ctlstep 1 nx -1 nil) (make-h3ctlstep 266 0 -1 nil)))
-                 ((H3MaxPushId _) (if got (make-h3ctlstep 1 nx -1 nil) (make-h3ctlstep 266 0 -1 nil)))
+                 ((H3MaxPushId _)
+                  (cond ((not got) (make-h3ctlstep 266 0 -1 nil)) (client (make-h3ctlstep 261 0 -1 nil)) (t (make-h3ctlstep 1 nx -1 nil))))
                  ((H3CancelPush _) (if got (make-h3ctlstep 1 nx -1 nil) (make-h3ctlstep 266 0 -1 nil)))
                  (_ (make-h3ctlstep (if got 261 266) 0 -1 nil))))))))))
 
   ;; Fold control-next over a whole buffer, returning the first H3 error code or 0.
-  (def- ctl-check ((buf str) (got bool)) -> i64
-    (let ((s (control-next buf got)))
+  (def- ctl-check ((buf str) (got bool) (client bool) (last i64)) -> i64
+    (let ((s (control-next buf got client last)))
       (if (fx= (h3ctlstep-code s) 1)
-        (ctl-check (sub buf (h3ctlstep-next s) (len buf)) (or got (h3ctlstep-settings s)))
+        (ctl-check (sub buf (h3ctlstep-next s) (len buf)) (or got (h3ctlstep-settings s)) client
+          (if (fx>= (h3ctlstep-goaway s) 0) (h3ctlstep-goaway s) last))
         (h3ctlstep-code s))))
 
-  ;; Test hook: run the control stream rules over bytes received after the stream type; returns the
-  ;; H3 error code the connection would close with, or 0 when the bytes are acceptable so far.
-  (def h3-control-check ((buf str)) -> i64 (ctl-check buf nil))
+  ;; Test hook: run the control stream rules a server applies to a client's control stream bytes
+  ;; (after the stream type); returns the H3 error code the connection would close with, or 0.
+  (def h3-control-check ((buf str)) -> i64 (ctl-check buf nil nil -1))
+
+  ;; Test hook: the control stream rules a client applies to a server's control stream bytes.
+  (def h3-control-check-client ((buf str)) -> i64 (ctl-check buf nil t -1))
 
   ;; H3 error for a new peer unidirectional stream of type ty given the critical types already seen:
   ;; push streams and duplicate control/QPACK streams are H3_STREAM_CREATION_ERROR (259), else 0.
@@ -628,21 +697,23 @@
 
   ;; Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; violations close
   ;; the connection with the H3 error from control-next, and the stream ending closes it with 260.
-  (def- control-loop ((c q/QuicConn) (sid i64) (buf str) (got-settings bool) (owner (pid H3Ctl))) -> sym (!io !actors)
-    (let* ((s (control-next buf got-settings))
+  (def- control-loop ((c q/QuicConn) (sid i64) (buf str) (got-settings bool) (owner (pid H3Ctl)) (client bool) (last i64))
+    -> sym (!io !actors)
+    (let* ((s (control-next buf got-settings client last))
            (code (h3ctlstep-code s)))
       (cond
         ((fx>= code 256) (progn (q/quic-close c code "control stream error") 'error))
         ((fx= code 1)
          (progn
            (if (fx>= (h3ctlstep-goaway s) 0) (send owner (H3GoawaySeen (h3ctlstep-goaway s))) nil)
-           (control-loop c sid (sub buf (h3ctlstep-next s) (len buf)) (or got-settings (h3ctlstep-settings s)) owner)))
+           (control-loop c sid (sub buf (h3ctlstep-next s) (len buf)) (or got-settings (h3ctlstep-settings s)) owner client
+             (if (fx>= (h3ctlstep-goaway s) 0) (h3ctlstep-goaway s) last))))
         (t
          (let ((r (q/quic-stream-recv c sid 30000)))
            (cond
              ((null r) (critical-closed c))
              ((cdr r) (critical-closed c))
-             (t (control-loop c sid (cat buf (car r)) got-settings owner))))))))
+             (t (control-loop c sid (cat buf (car r)) got-settings owner client last))))))))
 
   ;; Discard the rest of an unknown unidirectional stream.
   (def- drain-loop ((c q/QuicConn) (sid i64)) -> sym (!io !actors)
@@ -666,13 +737,13 @@
 
   ;; Peer unidirectional stream: dispatch on the stream type varint (at most 8 bytes; larger types
   ;; are unknown and drained); control and QPACK streams are registered with the owner first.
-  (def- uni-stream ((c q/QuicConn) (sid i64) (owner (pid H3Ctl)) (buf str)) -> sym (!io !actors)
+  (def- uni-stream ((c q/QuicConn) (sid i64) (owner (pid H3Ctl)) (buf str) (client bool)) -> sym (!io !actors)
     (let ((ty (q/quic-vlq-decode buf 0)))
       (cond
         ((and (null ty) (fx>= (len buf) 8)) (drain-loop c sid))
         ((null ty)
          (let ((r (q/quic-stream-recv c sid 30000)))
-           (if (or (null r) (and (cdr r) (fx= (len (car r)) 0))) 'closed (uni-stream c sid owner (cat buf (car r))))))
+           (if (or (null r) (and (cdr r) (fx= (len (car r)) 0))) 'closed (uni-stream c sid owner (cat buf (car r)) client))))
         ((fx> (car ty) 3) (drain-loop c sid))
         (t
          (let ((code (claim-type owner (car ty)))
@@ -680,22 +751,27 @@
            (cond
              ((fx< code 0) 'closed)
              ((fx> code 0) (progn (q/quic-close c code "unidirectional stream not allowed") 'error))
-             ((fx= (car ty) 0) (control-loop c sid rest nil owner))
+             ((fx= (car ty) 0) (control-loop c sid rest nil owner client -1))
              (t (critical-drain c sid))))))))
 
   ;; ==========================================================================
   ;; 7. Server
   ;; ==========================================================================
 
-  ;; Request stream actor: parse, run the handler, write the response with FIN.
+  ;; Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
+  ;; appear on a request stream closes the connection with its H3 error code.
   (def- request-actor ((c q/QuicConn) (sid i64) (handler (fn (H3Request) H3Response))) -> sym (!io !actors !dyn)
     (let* ((wire (read-to-fin c sid nil 0 16777216 (fx+ (sys-time-ns) 30000000000)))
-           (req (if (null wire) nil (h3-parse-request wire))))
-      (if (null req)
-        (progn (q/quic-stream-reset c sid 270) 'malformed)
-        (let ((resp (handler req)))
-          (q/quic-stream-send c sid (response-wire resp (equal (h3request-method req) "HEAD")) t)
-          'served))))
+           (code (if (null wire) 0 (request-frame-code wire 0 nil)))
+           (req (if (or (null wire) (fx> code 0)) nil (h3-parse-request wire))))
+      (cond
+        ((fx> code 0) (progn (q/quic-close c code "frame not allowed on request stream") 'error))
+        ((null req)
+         (progn (q/quic-stream-reset c sid 270) 'malformed))
+        (t
+         (let ((resp (handler req)))
+           (q/quic-stream-send c sid (response-wire resp (equal (h3request-method req) "HEAD")) t)
+           'served)))))
 
   ;; Remove one entry from a request tracking map if present.
   (def- untrack ((active (map (pid H3Ctl) i64)) (p (pid H3Ctl))) -> (map (pid H3Ctl) i64)
@@ -719,7 +795,7 @@
          ((fx>= sid 0)
           (let* ((me (self))
                  (p (if (fx= (fxand sid 2) 2)
-                      (spawn (lambda () (uni-stream c sid me "")) nil)
+                      (spawn (lambda () (uni-stream c sid me "" nil)) nil)
                       (spawn (lambda () (request-actor c sid handler)) nil)))
                  (ntag (sys-time-ns)))
             (monitor p)
@@ -827,19 +903,24 @@
   ;; 8. Client
   ;; ==========================================================================
 
-  ;; Client helper actor: read server unidirectional streams, register critical stream types and
-  ;; remember the GOAWAY id (-1 = none); once the QUIC connection is gone (negative accept reply, :DOWN
+  ;; Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
+  ;; H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
+  ;; GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
   ;; of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
   (def- client-ctl ((c q/QuicConn) (tag i64) (goaway i64) (claimed (list i64))) -> sym (!io !actors)
     (recv-match
       ((list 'down p _) :when (equal p (q/quicconn-pid c)) (client-ctl-closed goaway))
       ((q/QRInt tg sid) :when (fx= tg tag)
-       (if (and (fx< sid 0) (not (conn-open c))) (client-ctl-closed goaway)
-         (let ((ntag (sys-time-ns))
-               (me (self)))
-           (if (fx>= sid 0) (spawn (lambda () (uni-stream c sid me "")) nil) nil)
-           (q/quic-accept-stream-async c ntag 1000)
-           (client-ctl c ntag goaway claimed))))
+       (cond
+         ((and (fx< sid 0) (not (conn-open c))) (client-ctl-closed goaway))
+         ((and (fx>= sid 0) (fx= (fxand sid 2) 0))
+          (progn (q/quic-close c 259 "server-initiated bidirectional stream") (client-ctl-closed goaway)))
+         (t
+          (let ((ntag (sys-time-ns))
+                (me (self)))
+            (if (fx>= sid 0) (spawn (lambda () (uni-stream c sid me "" t)) nil) nil)
+            (q/quic-accept-stream-async c ntag 1000)
+            (client-ctl c ntag goaway claimed)))))
       ((H3Claim reply rtag ty)
        (let ((code (h3-uni-check claimed ty)))
          (send reply (H3Ok rtag code))
@@ -911,7 +992,8 @@
         ((:after 5000) -1))))
 
   ;; Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
-  ;; Returns nil after GOAWAY, on stream errors, malformed responses or timeout.
+  ;; Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
+  ;; appear on a request stream also closes the connection with its H3 error code.
   (def acr-h3-request ((cl H3Client) (method str) (path str) (headers (list (pair str str))) (body str) (tmo i64))
     -> (? H3Response) (!io !actors)
     (if (fx>= (acr-h3-goaway cl) 0) nil
@@ -923,8 +1005,12 @@
                              (if (fx> (len body) 0) (list (cons "content-length" (str (len body)))) nil)))
              (wire (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (data-frames body 0 nil)))))
         (if (or (fx< sid 0) (not (q/quic-stream-send c sid wire t))) nil
-          (let ((resp (read-to-fin c sid nil 0 67108864 (fx+ (sys-time-ns) (fx* tmo 1000000)))))
-            (if (null resp) nil (h3-parse-response resp (equal method "HEAD"))))))))
+          (let* ((resp (read-to-fin c sid nil 0 67108864 (fx+ (sys-time-ns) (fx* tmo 1000000))))
+                 (code (if (null resp) 0 (request-frame-code resp 0 t))))
+            (cond
+              ((null resp) nil)
+              ((fx> code 0) (progn (q/quic-close c code "frame not allowed on request stream") nil))
+              (t (h3-parse-response resp (equal method "HEAD")))))))))
 
   ;; Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
   (def acr-h3-close ((cl H3Client)) -> bool (!io !actors)
