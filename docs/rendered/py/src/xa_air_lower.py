@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 923 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 926 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4055,14 +4055,14 @@ def xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, st):
     resr = xa_air_l_fresh_val("ffr_", st1)
     return cons(head(resr), xa_air_l_open_blk(b_join, [[head(resr), "val", None]], None, tail(resr)))
 
-# Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L
-# fast paths with zero hot-path safepoints, falling back to `call.rt rt_ffi_*` on edge cases.
+# Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+# using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
     bc = xa_air_l_fresh_blk("ffcl_", st)
     bj = xa_air_l_fresh_blk("ffjn_", tail(bc))
     b_cold = head(bc)
     b_join = head(bj)
-    st0 = tail(bj)
+    st0 = (tail(bj) if al_equal(rt_name, "rt_ffi_ptr_add") else xa_air_l_emit_sb2_br(b_cold, tail(bj)))
     pv = nth(0, vnames)
     offv = nth(1, vnames)
     if al_equal(rt_name, "rt_ffi_ptr_add"):
@@ -4277,7 +4277,7 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         rty = nth(2, data)
         in_tail = nth(3, data)
         want_mv = nth(4, data)
-        st0 = xa_air_l_st_add_cap(st, 512)
+        st0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(st, 512))
         mr = xa_air_l_ext_marshal_args(vnames, params, None, 0, st0)
         raw_ops = nth(0, mr)
         cstr_cnt = nth(1, mr)
@@ -9033,8 +9033,8 @@ def xa_air_l_ext_marshal_one(v, ty, st):
     else:
         return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st)
 
-# Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
-# (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+# Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
+# trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
 def xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st):
     if (not al_truthy(xa_ffi_cb_canon_p(expr))):
         return xa_air_l_cont([sym("err"), "air-lower: malformed internal ffi-callback form"], kstk, st)
@@ -9044,7 +9044,7 @@ def xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st):
         if (not stringp(lbl)):
             return xa_air_l_cont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1, cb))], kstk, st)
         else:
-            st0 = xa_air_l_st_add_cap(st, 512)
+            st0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(st, 512))
             ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st0)
             rv = xa_air_l_emit1("cbv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(ra)]], tail(ra))
             return xa_air_l_return([sym("ok"), head(rv)], in_tail, want_mv, kstk, tail(rv))
@@ -19130,4 +19130,32 @@ def xa_air_lower_to_l_text(mod_name, src):
             return lr
         else:
             return xa_air_ok(xa_air_print_mod(tail(lr)))
+
+# Test TC `sandbox` == 2, the Tier-1 mode in which AOT code runs for a host closure handed to `xa-jit-sandbox`;
+# no sandbox holds `ffi`, so foreign code must not run there. Returns `(b1-var . st)`.
+def xa_air_l_emit_sb2_test(st):
+    sr = xa_air_l_emit1("sbm", "i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], st)
+    return xa_air_l_emit1("sbc", "b1", "l.eq", [[sym("var"), head(sr)], [sym("imm-i"), 2]], tail(sr))
+
+# Emit the Tier-1 gate ahead of an `extern-c` call or an `ffi-callback` address: under a Tier-1 sandbox a cold block
+# traps "Capability violation" (trap kind `cap`). The normal path is one TC load, a compare and a not-taken branch;
+# returns the state positioned in the passing block.
+def xa_air_l_emit_ffi_sb_gate(st):
+    cr = xa_air_l_emit_sb2_test(st)
+    bt = xa_air_l_fresh_blk("sbt_", tail(cr))
+    bo = xa_air_l_fresh_blk("sbo_", tail(bt))
+    __th_1 = tail(bo)
+    __th_2 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cr), head(bt), head(bo)), __th_1)
+    __th_3 = xa_air_l_open_blk(head(bt), None, ["cold"], __th_2)
+    __th_4 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "cap"]], None, None), __th_3)
+    return xa_air_l_open_blk(head(bo), None, None, __th_4)
+
+# Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
+# raises "Capability violation"); returns the state positioned in a fresh fall-through block.
+def xa_air_l_emit_sb2_br(b_tier1, st):
+    cr = xa_air_l_emit_sb2_test(st)
+    bo = xa_air_l_fresh_blk("sbo_", tail(cr))
+    __th_1 = tail(bo)
+    __th_2 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cr), b_tier1, head(bo)), __th_1)
+    return xa_air_l_open_blk(head(bo), None, None, __th_2)
 
