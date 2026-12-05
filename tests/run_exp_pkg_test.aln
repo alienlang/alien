@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -49,6 +49,7 @@
 ;;;   cbor     exp.cbor pure RFC 8949 deterministic CBOR and IEEE-754 f16/f32/f64 codec (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb/64 MiB checks.
 ;;;   xml      exp.xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;;   cidr     exp.cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
+;;;   jsonpath exp.jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the query/copy/equality bomb timing guard.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -1012,6 +1013,20 @@
     (run-modes repo-dir alien "exp_cidr 100k LPM lookups in <30 ms" "tests/exp_cidr_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CIDR_LPM_SCALE_OK" (list 'o2))))
 
+;; Section jsonpath: zero-caps compile check of exp.jsonpath, its pure suite in every mode and on AArch64, and the bomb
+;; timing guard (tests/exp_jsonpath_dos_time.aln: descendant bombs < 10 ms, copy bomb < 2 ms, step-bounded bombs < 1 s).
+(def run-jsonpath (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.jsonpath compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/jsonpath.aln"
+            "--bin" (sh/path-join tmp-dir "jsonpath_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_jsonpath --strict-types --caps none" "tests/exp_jsonpath_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_jsonpath" "tests/exp_jsonpath_test.aln")
+    (run-modes repo-dir alien "exp_jsonpath_dos query, copy and equality bombs within budget" "tests/exp_jsonpath_dos_time.aln"
+      (list "--strict-types" "--caps" "io") "JPATH_DOS_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1042,8 +1057,9 @@
          (t24 (if (or all-p (equal section "template")) (run-template repo-dir alien tmp-dir t23) t23))
          (t25 (if (or all-p (equal section "glob")) (run-glob repo-dir alien tmp-dir t24) t24))
          (t26 (if (or all-p (equal section "cbor")) (run-cbor repo-dir alien tmp-dir t25) t25))
-         (t27 (if (or all-p (equal section "xml")) (run-xml repo-dir alien tmp-dir t26) t26)))
-    (if (or all-p (equal section "cidr")) (run-cidr repo-dir alien tmp-dir t27) t27)))
+         (t27 (if (or all-p (equal section "xml")) (run-xml repo-dir alien tmp-dir t26) t26))
+         (t28 (if (or all-p (equal section "cidr")) (run-cidr repo-dir alien tmp-dir t27) t27)))
+    (if (or all-p (equal section "jsonpath")) (run-jsonpath repo-dir alien tmp-dir t28) t28)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1051,9 +1067,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
