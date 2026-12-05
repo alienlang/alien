@@ -34,7 +34,8 @@
 ;;;      failed weight drain (stale handle) return the corrected engine (no stale Radix cache, every free
 ;;;      attempted, 0 live handles after teardown); silu/gelu raise no FE_INVALID/FE_OVERFLOW on +-Inf,
 ;;;      +-FLT_MAX or NaN under a trapping daemon.
-;;; ALIEN_ML_SKIP_PERF=1 skips the wall-clock Gate 6 (sanitizer or debug daemons).
+;;; ALIEN_ML_SKIP_PERF=1 skips the wall-clock Gate 6 (sanitizer or debug daemons), and ALIEN_M10_RT_BIN
+;;; runs every gate on a prebuilt daemon (an ASan+UBSan, TSan, AVX2-only or scalar build).
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_infer_perf_test.aln --run main
@@ -969,15 +970,19 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Builds the runtime with the benchmark flags (-O3 -march=native, strict warnings).
+;; Builds the runtime with the benchmark flags (-O3 -march=native, strict warnings), or uses the daemon
+;; named by ALIEN_M10_RT_BIN (e.g. an ASan+UBSan, TSan, AVX2-only or scalar build) when it is set.
 (def- build-daemon! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((gcc-bin (sh/sys-which "gcc"))
-         (out (sh/path-join tmpdir "rt_native")))
-    (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
-      (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                   "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
-                                   "-pthread" "-ldl" "-lm") "")))
-        (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))
+  (let ((override (sh/getenv "ALIEN_M10_RT_BIN")))
+    (if (and (not (null override)) (fx> (len override) 0))
+      override
+      (let* ((gcc-bin (sh/sys-which "gcc"))
+             (out (sh/path-join tmpdir "rt_native")))
+        (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
+          (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
+                                       "-pthread" "-ldl" "-lm") "")))
+            (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))))
 
 ;; Runs every gate, failing closed on the first error.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

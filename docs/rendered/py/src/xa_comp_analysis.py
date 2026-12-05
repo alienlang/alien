@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2657 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2668 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1880,6 +1880,7 @@ def xa_parse_tparams_ord_loop(ps, nstr, seen_tp, seen_eff, acc):
                 ename = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
                 if (al_equal(al_len(ename), 0) or
                     al_equal(ename, "pure") or
+                    al_equal(ename, "unique") or
                     al_truthy(xa_cap_name_valid_p(ename)) or
                     al_truthy(xa_type_fbip_base_p(ename))):
                     raise RuntimeError(("Type error: invalid effect parameter " + (raw + (" in " + nstr))))
@@ -1973,6 +1974,7 @@ def xa_parse_fn_tparams_loop(ps, nstr, seen_tp, seen_eff, tp_acc, eff_acc):
                 ename = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
                 if (al_equal(al_len(ename), 0) or
                     al_equal(ename, "pure") or
+                    al_equal(ename, "unique") or
                     al_truthy(xa_cap_name_valid_p(ename)) or
                     al_truthy(xa_type_fbip_base_p(ename))):
                     raise RuntimeError(("Type error: invalid effect parameter " + (raw + (" in " + nstr))))
@@ -17131,17 +17133,29 @@ def xa_tr_subst_params(ps, tyenv, acc):
             acc
         ))
 
-# Queues one monomorphized instance, failing closed past the specialization depth cap.
-def xa_tr_enqueue(fnlow, spec, tyargs, st):
-    if al_truthy(xa_sb_has_p(("s:" + spec), nth(0, st))):
+# Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
+# type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+def xa_tr_spec_owner_loop(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_tr_spec_owner_loop(tail(names), (acc + ("|" + head(names))))
+
+# Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap overflow.
+def xa_tr_enqueue(fnlow, spec, names, tyargs, st):
+    owner = xa_tr_spec_owner_loop(names, fnlow)
+    prev = xa_avl_get(("s:" + spec), nth(0, st))
+    if ((not (prev is None)) and al_equal(tail(prev), owner)):
         return st
+    elif (not (prev is None)):
+        raise RuntimeError(("Impl error: trait specializations " + (tail(prev) + (" and " + (owner + (" both generate " + (spec + "; rename one so the generated names stay distinct")))))))
     else:
         d = (nth(2, st) + 1)
         if (d > xa_tr_depth_cap()):
             raise RuntimeError(("Type error: trait specialization depth exceeded while instantiating " + fnlow))
         else:
             return [
-                xa_avl_put(("s:" + spec), True, nth(0, st)),
+                xa_avl_put(("s:" + spec), owner, nth(0, st)),
                 cons([fnlow, spec, tyargs, d], nth(1, st)),
                 nth(2, st)
             ]
@@ -17418,7 +17432,7 @@ def xa_tr_rw_generic(hn, args, tys, tps, ctx, st):
         names = xa_tr_cp_names(tyargs, cps, hn, None)
         _im = xa_tr_chk_impls(cps, names, ctx)
         spec = xa_tr_spec_name(hn, names)
-        st1 = xa_tr_enqueue(hn, spec, tyargs, st)
+        st1 = xa_tr_enqueue(hn, spec, names, tyargs, st)
         return [cons(string_to_symbol(spec), args), rty, st1]
 
 # Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
@@ -20149,7 +20163,8 @@ def xa_scan_record_fnmeta(fname, paramu, runiq, cspec, mod):
 def xa_cmod_declared_retcnt(fname, mod):
     return xa_sb_get_val(fname, xa_nth_safe(5, xa_cmod_cflags(mod)))
 
-# Explicit-stack validator checking that every `(fn (A ...) R eff)` inside `stk` only references effect variables declared in `effset`.
+# Explicit-stack validator checking that every `(fn (A ...) R eff)` and effect-list type argument inside `stk`
+# only references effect variables declared in `effset`.
 def xa_validate_fn_type_effs(stk, effset):
     if (stk is None):
         return True
@@ -20164,6 +20179,13 @@ def xa_validate_fn_type_effs(stk, effset):
                 al_truthy(xa_proper_list_p(head(args)))):
                 _eok = xa_parse_fn_type_eff(nth(2, args), effset, True)
                 return xa_validate_fn_type_effs(xa_rev_prepend(head(args), cons(nth(1, args), rem)), effset)
+            elif (al_equal(hs, "fn") and
+                al_equal(xa_list_len(args), 2) and
+                al_truthy(xa_proper_list_p(head(args)))):
+                return xa_validate_fn_type_effs(xa_rev_prepend(head(args), cons(nth(1, args), rem)), effset)
+            elif al_truthy(xa_eff_list_targ_p(x)):
+                _eok = xa_parse_fn_type_eff(x, effset, True)
+                return xa_validate_fn_type_effs(rem, effset)
             else:
                 return xa_validate_fn_type_effs(xa_rev_prepend(args, rem), effset)
         else:
@@ -22400,7 +22422,7 @@ def xa_typ_never_nil_p(tp):
         al_truthy(xa_typ_is_vecn_p(tp))):
         return True
     else:
-        return xa_str_in(tp, "f64", "str", "sym", "slice", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+        return xa_str_in(tp, "f64", "str", "sym", "slice", "strbuf", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
 
 # Tests whether every member of a closed-union descriptor never holds `nil` at runtime.
 def xa_typ_never_nil_all_p(ms):
@@ -24036,7 +24058,7 @@ def xa_gtyp_or_non_vec_p(ms):
     else:
         return xa_gtyp_or_non_vec_p(tail(ms))
 
-# Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, a function
+# Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, `strbuf`, a function
 # value), so `len` / `vec-len` / `at` never silently report `i64` for a value that traps at runtime.
 def xa_gtyp_no_len_p(t0):
     return (
@@ -24047,15 +24069,19 @@ def xa_gtyp_no_len_p(t0):
             if al_equal(t0, "future")
             else (
                 True
-                if (pairp(t0) and al_equal(head(t0), "fn"))
+                if al_equal(t0, "strbuf")
                 else (
-                    (
-                        xa_str_in(nth(1, t0), "pid", "future")
-                        if (al_equal(head(t0), "g") or al_equal(head(t0), "m"))
+                    True
+                    if (pairp(t0) and al_equal(head(t0), "fn"))
+                    else (
+                        (
+                            xa_str_in(nth(1, t0), "pid", "future")
+                            if (al_equal(head(t0), "g") or al_equal(head(t0), "m"))
+                            else None
+                        )
+                        if pairp(t0)
                         else None
                     )
-                    if pairp(t0)
-                    else None
                 )
             )
         )
@@ -24150,7 +24176,9 @@ def xa_gtyp_fmt_eff(eff):
 # effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 def xa_gtyp_eff_term(x, tmap):
     if al_truthy(xa_eff_list_targ_p(x)):
-        return xa_gtyp_subst_eff(xa_parse_fn_type_eff(x, None, None), tmap)
+        eff = xa_parse_fn_type_eff(x, None, None)
+        _chk = xa_gtyp_chk_eff_var_names(nth(2, eff))
+        return xa_gtyp_subst_eff(eff, tmap)
     else:
         nm = xa_eff_token_name(x)
         if al_eq(nm, sym("cap")):
@@ -24162,6 +24190,24 @@ def xa_gtyp_eff_term(x, tmap):
             else:
                 return ["eff", 0, [nm]]
 
+# Tests whether an effect variable token (string or `("euv" id)`) already appears in `xs`.
+def xa_gtyp_eff_var_mem_p(v, xs):
+    if (xs is None):
+        return None
+    elif al_equal(v, head(xs)):
+        return True
+    else:
+        return xa_gtyp_eff_var_mem_p(v, tail(xs))
+
+# Prepends each effect variable of `xs` not already present in `acc`, keeping substituted effect sets duplicate-free.
+def xa_gtyp_eff_add_uniq(xs, acc):
+    if (xs is None):
+        return acc
+    elif al_truthy(xa_gtyp_eff_var_mem_p(head(xs), acc)):
+        return xa_gtyp_eff_add_uniq(tail(xs), acc)
+    else:
+        return xa_gtyp_eff_add_uniq(tail(xs), cons(head(xs), acc))
+
 # Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 # `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
 def xa_gtyp_subst_eff(eff, tmap):
@@ -24171,7 +24217,7 @@ def xa_gtyp_subst_eff(eff, tmap):
         return xa_gtyp_subst_eff_loop(nth(2, eff), tmap, nth(1, eff), None)
 
 # Tail-recursive worker of `xa-gtyp-subst-eff` folding each formal effect variable into the substituted
-# capability mask and residual effect-variable list.
+# capability mask and deduplicated residual effect-variable list.
 def xa_gtyp_subst_eff_loop(evs, tmap, mask, acc):
     if (evs is None):
         return ["eff", mask, reverse(acc)]
@@ -24179,9 +24225,9 @@ def xa_gtyp_subst_eff_loop(evs, tmap, mask, acc):
         ev = head(evs)
         hit = (xa_avl_get(("!" + ev), tmap) if stringp(ev) else None)
         if ((not (hit is None)) and pairp(tail(hit)) and al_equal(head(tail(hit)), "eff")):
-            return xa_gtyp_subst_eff_loop(tail(evs), tmap, (mask | nth(1, tail(hit))), xa_rev_prepend(nth(2, tail(hit)), acc))
+            return xa_gtyp_subst_eff_loop(tail(evs), tmap, (mask | nth(1, tail(hit))), xa_gtyp_eff_add_uniq(nth(2, tail(hit)), acc))
         else:
-            return xa_gtyp_subst_eff_loop(tail(evs), tmap, mask, cons(ev, acc))
+            return xa_gtyp_subst_eff_loop(tail(evs), tmap, mask, (acc if al_truthy(xa_gtyp_eff_var_mem_p(ev, acc)) else cons(ev, acc)))
 
 # Rejects `!unique` and any other reserved word used as an effect VARIABLE. `!unique` reads as a
 # uniqueness annotation everywhere else in the surface syntax, so binding it as an effect parameter
@@ -24191,6 +24237,14 @@ def xa_gtyp_chk_eff_var_name(nm):
         raise RuntimeError("Type error: !unique is not a valid effect variable")
     else:
         return True
+
+# Validates every effect variable name in an effect-list type argument against `xa-gtyp-chk-eff-var-name`.
+def xa_gtyp_chk_eff_var_names(evs):
+    if (evs is None):
+        return True
+    else:
+        _c = xa_gtyp_chk_eff_var_name(head(evs))
+        return xa_gtyp_chk_eff_var_names(tail(evs))
 
 # Raises the kind mismatch between a declared type parameter and the argument written at a use site:
 # an effect parameter (`!e`) demands an effect argument (`!io`, `!pure`, `!e2`) and a type parameter
@@ -26374,22 +26428,33 @@ def xa_gtyp_inv_arg_ok_p(a, b, subst):
     else:
         return True
 
-# Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-# may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
-# variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-# narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
-# (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
+# Element-position guard for the covariant containers `(list T)`, `(vec T)`, `(pvec T)` and `(map K V)` values:
+# a narrower actual element may flow into a wider closed union or a nullable `(? T)` whose inner type accepts it,
+# an open type variable binds to an actual union element, and an effect-free union element also flows into gradual
+# `any` (`xa-gtyp-gradual-union-ok-p`), while narrowing into a smaller union or concrete non-union element stays rejected.
 def xa_gtyp_cov_arg_ok_p(a, b, subst):
     da = xa_gtyp_deref(a, subst)
     db = xa_gtyp_deref(b, subst)
     if al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)):
         return True
+    elif (pairp(db) and al_equal(head(db), "?")):
+        return xa_gtyp_cov_arg_ok_p(da, nth(1, db), subst)
     elif (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
         return xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
     elif (al_truthy(xa_gtyp_or_p(da)) and (xa_gtyp_open_uv_p(db) is None)):
         return None
     else:
         return True
+
+# Order-insensitive equality of two optional effect terms (`nil` or `("eff" mask evars)`), used by invariant
+# container comparison (`(pid ...)`) so `(!e1 !e2)` and `(!e2 !e1)` denote the same effect set.
+def xa_gtyp_eff_eq_p(e1, e2):
+    if ((e1 is None) and (e2 is None)):
+        return True
+    elif ((e1 is None) or (e2 is None)):
+        return None
+    else:
+        return (xa_gtyp_eff_sub_p(e2, e1) if al_truthy(xa_gtyp_eff_sub_p(e1, e2)) else None)
 
 # Explicit-stack structural equality for invariant container arguments: `(pid M)` admits exactly one `M`,
 # so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
@@ -26436,9 +26501,14 @@ def xa_gtyp_inv_eq_loop(stk, subst):
                 return xa_gtyp_inv_eq_loop(rem, subst)
             else:
                 return None
+        elif al_equal(head(a), "eff"):
+            if al_truthy(xa_gtyp_eff_eq_p(a, b)):
+                return xa_gtyp_inv_eq_loop(rem, subst)
+            else:
+                return None
         elif al_equal(head(a), "fn"):
             if (al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))) and
-                al_equal(xa_gtyp_fmt_eff(xa_gtyp_fn_eff(a)), xa_gtyp_fmt_eff(xa_gtyp_fn_eff(b)))):
+                al_truthy(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(a), xa_gtyp_fn_eff(b)))):
                 return xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(nth(1, a), nth(1, b), cons(cons(nth(2, a), nth(2, b)), rem)), subst)
             else:
                 return None
@@ -28546,7 +28616,7 @@ def xa_gtyp_packed_vec_str_p(t0):
 # Tests whether a base type string names a non-container scalar type rejected by `vec-set`/`put`.
 def xa_gtyp_scalar_str_p(t0):
     return (
-        xa_str_in(t0, "i64", "f64", "bool", "str", "sym", "slice", "pid", "fn", "future", "nil")
+        xa_str_in(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
         if stringp(t0)
         else None
     )
@@ -28773,7 +28843,7 @@ def xa_gtyp_nolen_known_p(t0):
     if (pairp(t0) and al_equal(head(t0), "?")):
         return xa_gtyp_nolen_known_p(nth(1, t0))
     elif stringp(t0):
-        return xa_str_in(t0, "i64", "f64", "bool", "sym", "pid", "fn", "future")
+        return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future")
     elif (pairp(t0) and al_equal(head(t0), "fn")):
         return True
     elif (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
@@ -28788,7 +28858,7 @@ def xa_gtyp_nolen_known_p(t0):
 # vectors stay legal.
 def xa_gtyp_noidx_known_p(t0):
     if stringp(t0):
-        return xa_str_in(t0, "i64", "f64", "bool", "sym", "pid", "fn", "future", "map")
+        return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future", "map")
     elif (pairp(t0) and al_equal(head(t0), "fn")):
         return True
     elif (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
@@ -30943,53 +31013,92 @@ def xa_gtyp_bind_eff_evars_k(pevs, aef, fneff, emap, invp):
         else:
             return xa_gtyp_bind_eff_evars_k(tail(pevs), aef, fneff, emap, invp)
 
-# Rejects a second, different effect bound to the same effect variable at an invariant occurrence; an unbound
-# variable, a dynamic binding, an unknown actual effect, or an identical effect all bind without complaint.
+# Rejects a second, different effect bound to the same effect variable at an invariant occurrence, comparing
+# effect sets order-insensitively and rejecting a definite non-!dyn effect paired with an unknown/dynamic one.
 def xa_gtyp_chk_eff_invariant(ev, hit, aef, invp):
-    if ((not (invp is None)) and
-        (not (hit is None)) and
-        (not al_eq(tail(hit), sym("dyn"))) and
-        (not al_eq(tail(hit), sym("ndyn"))) and
-        (not (aef is None)) and
-        (al_equal(xa_gtyp_fmt_eff(tail(hit)), xa_gtyp_fmt_eff(aef)) is None)):
+    if ((invp is None) or (hit is None) or (aef is None)):
+        return True
+    elif (al_eq(tail(hit), sym("dyn")) or al_eq(tail(hit), sym("ndyn"))):
+        if al_truthy(xa_gtyp_eff_definite_p(aef)):
+            raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both !dyn and " + xa_gtyp_fmt_eff(aef)))))
+        else:
+            return True
+    elif (xa_gtyp_eff_eq_p(tail(hit), aef) is None):
         raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(hit)) + (" and " + xa_gtyp_fmt_eff(aef)))))))
     else:
         return True
+
+# Marks each effect variable of `fneff` in `evs` as `'ndyn` in invariant map `imap`, rejecting a conflict with an
+# already-pinned definite non-!dyn invariant effect.
+def xa_gtyp_bind_eff_inv_unk(evs, fneff, imap):
+    if (evs is None):
+        return imap
+    else:
+        ev = head(evs)
+        if (stringp(ev) and al_truthy(xa_str_in_list_p(ev, fneff))):
+            hit = xa_avl_get(ev, imap)
+            if ((not (hit is None)) and pairp(tail(hit)) and al_truthy(xa_gtyp_eff_definite_p(tail(hit)))):
+                raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(hit)) + " and !dyn")))))
+            else:
+                return xa_gtyp_bind_eff_inv_unk(tail(evs), fneff, xa_avl_put(ev, sym("ndyn"), imap))
+        else:
+            return xa_gtyp_bind_eff_inv_unk(tail(evs), fneff, imap)
 
 # Covariant binding of effect variables, used where a wider effect still accepts a narrower actual one
 # (a callback parameter's own `(fn ... !e)` annotation).
 def xa_gtyp_bind_eff_evars(pevs, aef, fneff, emap):
     return xa_gtyp_bind_eff_evars_k(pevs, aef, fneff, emap, None)
 
-# Pushes parallel `(param-type . actual-type)` pairs onto the effect-binding worklist `stk`.
+# Pushes parallel `(param-type . actual-type)` pairs onto a worklist `stk`.
 def xa_gtyp_push_type_pairs(ps, as_, stk):
     if ((ps is None) or (as_ is None)):
         return stk
     else:
         return xa_gtyp_push_type_pairs(tail(ps), tail(as_), cons(cons(head(ps), head(as_)), stk))
 
+# Pushes parallel `(list param-type actual-type invp)` items onto the effect-binding worklist `stk`.
+def xa_gtyp_push_eff_pairs(ps, as_, invp, stk):
+    if ((ps is None) or (as_ is None)):
+        return stk
+    else:
+        return xa_gtyp_push_eff_pairs(tail(ps), tail(as_), invp, cons([head(ps), head(as_), invp], stk))
+
+# Pushes `(list pt at_i invp)` for every actual type in `ats` onto `stk`.
+def xa_gtyp_push_eff_one_to_all(pt, ats, invp, stk):
+    if (ats is None):
+        return stk
+    else:
+        return xa_gtyp_push_eff_one_to_all(pt, tail(ats), invp, cons([pt, head(ats), invp], stk))
+
+# Pushes `(list pt_i at invp)` for every parameter type in `pts` onto `stk`.
+def xa_gtyp_push_eff_all_to_one(pts, at, invp, stk):
+    if (pts is None):
+        return stk
+    else:
+        return xa_gtyp_push_eff_all_to_one(tail(pts), at, invp, cons([head(pts), at, invp], stk))
+
 # Tests whether a union member has the same head shape as the actual argument type, so only the member
 # that can really be instantiated at this call site contributes effect bindings.
 def xa_gtyp_eff_or_shape_p(m, at):
     return (pairp(m) and (pairp(at) and al_equal(head(m), head(at))))
 
-# Pushes the shape-matching members of a closed union onto the effect-binding worklist, so a
-# union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
-def xa_gtyp_push_eff_or(ms, at, stk):
+# Pushes the shape-matching members of a closed union onto the effect-binding worklist, carrying `invp`
+# so a union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
+def xa_gtyp_push_eff_or(ms, at, invp, stk):
     if (ms is None):
         return stk
     elif al_truthy(xa_gtyp_eff_or_shape_p(head(ms), at)):
-        return xa_gtyp_push_eff_or(tail(ms), at, cons(cons(head(ms), at), stk))
+        return xa_gtyp_push_eff_or(tail(ms), at, invp, cons([head(ms), at, invp], stk))
     else:
-        return xa_gtyp_push_eff_or(tail(ms), at, stk)
+        return xa_gtyp_push_eff_or(tail(ms), at, invp, stk)
 
 # Pushes the shape-matching cross product of a union parameter's members and a union ACTUAL's members, so
 # `(or (Router !e) i64)` still binds `!e` when the argument is itself the union `(or (Router !io) i64)`.
-def xa_gtyp_push_eff_or_ors(ms, ats, stk):
+def xa_gtyp_push_eff_or_ors(ms, ats, invp, stk):
     if (ats is None):
         return stk
     else:
-        return xa_gtyp_push_eff_or_ors(ms, tail(ats), xa_gtyp_push_eff_or(ms, head(ats), stk))
+        return xa_gtyp_push_eff_or_ors(ms, tail(ats), invp, xa_gtyp_push_eff_or(ms, head(ats), invp, stk))
 
 # Element terms an actual vector-like type offers to one parameter element position: `(vec T)` and
 # `(vec T N)` offer their element, a heterogeneous or tuple term offers each slot, so a cross-tag
@@ -31024,15 +31133,23 @@ def xa_gtyp_bind_eff_mark(evs, fneff, emap, val):
         else:
             return xa_gtyp_bind_eff_mark(tail(evs), fneff, emap, val)
 
-# Splits the effect variables a worklist of parameter types mentions into `(fnevs . nomevs)`: those in a
-# function type's own effect slot, where the capability pass checks every callable passed for the effect it
-# instantiates, and those passed as a NOMINAL effect argument (`!e` of `(Router !e)`), which nothing but this
-# checker accounts for. Parameter types are finite trees with no unification variable followed, so the walk ends.
+# Tags every type in `pts` with invariant flag `invp`, prepending `(cons ty invp)` items onto `acc`.
+def xa_gtyp_tag_inv_list(pts, invp, acc):
+    if (pairp(pts) is None):
+        return acc
+    else:
+        return xa_gtyp_tag_inv_list(tail(pts), invp, cons(cons(head(pts), invp), acc))
+
+# Splits the effect variables a worklist of `(type . invp)` items mentions into `(fnevs . nomevs)`:
+# covariant callback effect slots go to `fnevs`, while nominal effect arguments (`!e` of `(Router !e)`)
+# and anything nested inside a strict invariant container (`(pid M)`) go to `nomevs`.
 def xa_gtyp_type_evars_split(stk, fnevs, nomevs):
     if (stk is None):
         return cons(fnevs, nomevs)
     else:
-        t0 = head(stk)
+        it = head(stk)
+        t0 = head(it)
+        invp = tail(it)
         rem = tail(stk)
         if (pairp(t0) is None):
             return xa_gtyp_type_evars_split(rem, fnevs, nomevs)
@@ -31040,30 +31157,67 @@ def xa_gtyp_type_evars_split(stk, fnevs, nomevs):
             return xa_gtyp_type_evars_split(rem, fnevs, xa_fncap_union_caps(nth(2, t0), nomevs))
         elif al_equal(head(t0), "fn"):
             ef = xa_gtyp_fn_eff(t0)
-            r1 = cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem))
-            return xa_gtyp_type_evars_split(r1, (xa_fncap_union_caps(nth(2, ef), fnevs) if pairp(ef) else fnevs), nomevs)
+            r1 = cons(cons(nth(2, t0), invp), xa_gtyp_tag_inv_list(nth(1, t0), invp, rem))
+            if al_truthy(invp):
+                return xa_gtyp_type_evars_split(r1, fnevs, (xa_fncap_union_caps(nth(2, ef), nomevs) if pairp(ef) else nomevs))
+            else:
+                return xa_gtyp_type_evars_split(r1, (xa_fncap_union_caps(nth(2, ef), fnevs) if pairp(ef) else fnevs), nomevs)
         elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
             lits = xa_nth_safe(3, t0)
-            return xa_gtyp_type_evars_split(xa_rev_prepend(nth(2, t0), (xa_rev_prepend(lits, rem) if pairp(lits) else rem)), fnevs, nomevs)
+            ninv = (invp if al_truthy(invp) else al_eq(xa_gtyp_inv_mode(nth(1, t0)), sym("strict")))
+            return xa_gtyp_type_evars_split(xa_gtyp_tag_inv_list(nth(2, t0), ninv, (xa_gtyp_tag_inv_list(lits, ninv, rem) if pairp(lits) else rem)), fnevs, nomevs)
         elif al_equal(head(t0), "h"):
             lits = xa_nth_safe(2, t0)
-            return xa_gtyp_type_evars_split((xa_rev_prepend(lits, rem) if pairp(lits) else rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split((xa_gtyp_tag_inv_list(lits, invp, rem) if pairp(lits) else rem), fnevs, nomevs)
         elif (al_equal(head(t0), "or") or al_equal(head(t0), "values")):
-            return xa_gtyp_type_evars_split(xa_rev_prepend(nth(1, t0), rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(xa_gtyp_tag_inv_list(nth(1, t0), invp, rem), fnevs, nomevs)
         elif al_equal(head(t0), "?"):
-            return xa_gtyp_type_evars_split(cons(nth(1, t0), rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(cons(cons(nth(1, t0), invp), rem), fnevs, nomevs)
         elif al_equal(head(t0), "u"):
-            return xa_gtyp_type_evars_split(cons(nth(1, t0), cons(nth(2, t0), rem)), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(cons(cons(nth(1, t0), invp), cons(cons(nth(2, t0), invp), rem)), fnevs, nomevs)
         elif al_equal(head(t0), "vn"):
-            return xa_gtyp_type_evars_split(cons(nth(2, t0), rem), fnevs, nomevs)
+            return xa_gtyp_type_evars_split(cons(cons(nth(2, t0), invp), rem), fnevs, nomevs)
         else:
             return xa_gtyp_type_evars_split(rem, fnevs, nomevs)
 
-# Binds every effect variable of `fneff` the parameter-type worklist `pts` mentions to an unknown effect, as an
-# argument of unknown type demands: `'dyn` in a callback's own effect slot, `'ndyn` everywhere else.
-def xa_gtyp_bind_eff_unknown(pts, fneff, emap):
-    sp = xa_gtyp_type_evars_split(pts, None, None)
-    return xa_gtyp_bind_eff_mark(tail(sp), fneff, xa_gtyp_bind_eff_mark(head(sp), fneff, emap, sym("dyn")), sym("ndyn"))
+# Binds every effect variable of `fneff` mentioned in `pts` (under invariant flag `invp`) to an unknown effect,
+# updating `(emap . imap)`: covariant slots mark `'dyn` in `emap`, nominal/strict invariant slots mark `'ndyn` in `imap`.
+def xa_gtyp_bind_eff_unknown_pair(pts, invp, fneff, emap, imap):
+    sp = xa_gtyp_type_evars_split(xa_gtyp_tag_inv_list(pts, invp, None), None, None)
+    return cons(
+        xa_gtyp_bind_eff_mark(head(sp), fneff, emap, sym("dyn")),
+        xa_gtyp_bind_eff_inv_unk(tail(sp), fneff, imap)
+    )
+
+# Reconciles invariant (`imap`) and covariant (`emap`) effect bindings for every callee effect parameter:
+# each invariant binding pins the parameter's exact effect, and any covariant binding must be a sub-effect of it.
+def xa_gtyp_reconcile_eff_maps(fneff, emap, imap):
+    if (fneff is None):
+        return emap
+    else:
+        ev = head(fneff)
+        ihit = xa_avl_get(ev, imap)
+        chit = xa_avl_get(ev, emap)
+        if (ihit is None):
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), emap, imap)
+        elif (al_eq(tail(ihit), sym("ndyn")) or al_eq(tail(ihit), sym("dyn"))):
+            nval = (
+                sym("ndyn")
+                if (al_eq(tail(ihit), sym("ndyn")) or ((not (chit is None)) and al_eq(tail(chit), sym("ndyn"))))
+                else sym("dyn")
+            )
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, nval, emap), imap)
+        elif (chit is None):
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, tail(ihit), emap), imap)
+        elif (al_eq(tail(chit), sym("dyn")) or al_eq(tail(chit), sym("ndyn"))):
+            if al_truthy(xa_gtyp_eff_definite_p(tail(ihit))):
+                raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(ihit)) + " and !dyn")))))
+            else:
+                return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, tail(ihit), emap), imap)
+        elif al_truthy(xa_gtyp_eff_sub_p(tail(chit), tail(ihit))):
+            return xa_gtyp_reconcile_eff_maps(tail(fneff), xa_avl_put(ev, tail(ihit), emap), imap)
+        else:
+            raise RuntimeError(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xa_gtyp_fmt_eff(tail(ihit)) + (" and " + xa_gtyp_fmt_eff(tail(chit))))))))
 
 # Effect variables of `fneff` that no raw parameter type in `rawps` mentions: only the return type publishes
 # them, so no argument can bind them.
@@ -31147,62 +31301,70 @@ def xa_gtyp_eff_at_unknown_p(pt, at):
         return None
 
 # Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg
-# types. An argument of unknown type binds the variables it meets to an unknown effect (`xa-gtyp-bind-eff-unknown`),
-# and so does an actual effect that still holds a call-site placeholder; the `nil` literal binds nothing.
-def xa_gtyp_bind_eff_work(stk, fneff, subst, emap):
+# types. Each worklist entry carries `(list pt at invp)` so nominal effect arguments and types nested inside a
+# strict invariant container (`(pid M)`) pin exact bindings in `imap`, while covariant callback occurrences collect
+# lower bounds in `emap` checked as sub-effects by `xa-gtyp-reconcile-eff-maps`.
+def xa_gtyp_bind_eff_work(stk, fneff, subst, emap, imap):
     if (stk is None):
-        return emap
+        return xa_gtyp_reconcile_eff_maps(fneff, emap, imap)
     else:
-        pr = head(stk)
+        it = head(stk)
         rem = tail(stk)
-        pt = head(pr)
-        at = xa_gtyp_deref(tail(pr), subst)
+        pt = nth(0, it)
+        at = xa_gtyp_deref(nth(1, it), subst)
+        invp = nth(2, it)
         if ((pt is None) or (pairp(pt) is None) or al_equal(at, "nil") or al_equal(at, "__err__")):
-            return xa_gtyp_bind_eff_work(rem, fneff, subst, emap)
+            return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, imap)
         else:
             tg = head(pt)
             if ((xa_str_in(tg, "eff", "fn", "?", "or") is None) and
                 al_truthy(xa_gtyp_eff_at_unknown_p(pt, at))):
-                return xa_gtyp_bind_eff_work(rem, fneff, subst, xa_gtyp_bind_eff_unknown([pt], fneff, emap))
+                res = xa_gtyp_bind_eff_unknown_pair([pt], invp, fneff, emap, imap)
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, head(res), tail(res))
             elif (pairp(at) and al_equal(head(at), "u")):
-                return xa_gtyp_bind_eff_work(cons(cons(pt, nth(1, at)), cons(cons(pt, nth(2, at)), rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([pt, nth(1, at), invp], cons([pt, nth(2, at), invp], rem)), fneff, subst, emap, imap)
             elif ((not al_equal(tg, "or")) and al_truthy(xa_gtyp_or_p(at))):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_one_to_all(pt, nth(1, at), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_one_to_all(pt, nth(1, at), invp, rem), fneff, subst, emap, imap)
             elif ((not al_equal(tg, "?")) and pairp(at) and al_equal(head(at), "?")):
-                return xa_gtyp_bind_eff_work(cons(cons(pt, nth(1, at)), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([pt, nth(1, at), invp], rem), fneff, subst, emap, imap)
             elif al_equal(tg, "fn"):
                 pef = xa_gtyp_fn_eff(pt)
                 atfn = (pairp(at) and al_equal(head(at), "fn"))
                 aef0 = (xa_gtyp_fn_eff(at) if al_truthy(atfn) else None)
                 aef = (None if (pairp(aef0) and al_truthy(xa_gtyp_evars_has_euv_p(nth(2, aef0)))) else aef0)
+                hasp = (xa_gtyp_evars_any_in_p(nth(2, pef), fneff) if (not (pef is None)) else None)
                 emap1 = (
                     xa_gtyp_bind_eff_evars(nth(2, pef), aef, fneff, emap)
-                    if ((not (pef is None)) and al_truthy(xa_gtyp_evars_any_in_p(nth(2, pef), fneff)))
+                    if ((invp is None) and al_truthy(hasp))
                     else emap
                 )
-                emap2 = (
-                    emap1
-                    if al_truthy(atfn)
-                    else xa_gtyp_bind_eff_unknown(cons(nth(2, pt), nth(1, pt)), fneff, emap1)
+                imap1 = (
+                    (
+                        xa_gtyp_bind_eff_evars_k(nth(2, pef), aef, fneff, imap, True)
+                        if (not (aef is None))
+                        else xa_gtyp_bind_eff_inv_unk(nth(2, pef), fneff, imap)
+                    )
+                    if ((not (invp is None)) and al_truthy(hasp))
+                    else imap
                 )
-                s1 = (
-                    xa_gtyp_push_type_pairs(nth(1, pt), nth(1, at), cons(cons(nth(2, pt), nth(2, at)), rem))
-                    if al_truthy(atfn)
-                    else rem
-                )
-                return xa_gtyp_bind_eff_work(s1, fneff, subst, emap2)
+                if al_truthy(atfn):
+                    return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(nth(1, pt), nth(1, at), invp, cons([nth(2, pt), nth(2, at), invp], rem)), fneff, subst, emap1, imap1)
+                else:
+                    res = xa_gtyp_bind_eff_unknown_pair(cons(nth(2, pt), nth(1, pt)), invp, fneff, emap1, imap1)
+                    return xa_gtyp_bind_eff_work(rem, fneff, subst, head(res), tail(res))
             elif al_equal(tg, "?"):
                 if (pairp(at) and al_equal(head(at), "?")):
-                    return xa_gtyp_bind_eff_work(cons(cons(nth(1, pt), nth(1, at)), rem), fneff, subst, emap)
+                    return xa_gtyp_bind_eff_work(cons([nth(1, pt), nth(1, at), invp], rem), fneff, subst, emap, imap)
                 elif al_equal(at, "nil"):
-                    return xa_gtyp_bind_eff_work(rem, fneff, subst, emap)
+                    return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, imap)
                 else:
-                    return xa_gtyp_bind_eff_work(cons(cons(nth(1, pt), at), rem), fneff, subst, emap)
+                    return xa_gtyp_bind_eff_work(cons([nth(1, pt), at, invp], rem), fneff, subst, emap, imap)
             elif ((al_equal(tg, "g") or al_equal(tg, "m")) and
                 pairp(at) and
                 (al_equal(head(at), "g") or al_equal(head(at), "m")) and
                 al_equal(nth(1, pt), nth(1, at))):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(nth(2, pt), nth(2, at), rem), fneff, subst, emap)
+                ninv = (invp if al_truthy(invp) else al_eq(xa_gtyp_inv_mode(nth(1, pt)), sym("strict")))
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(nth(2, pt), nth(2, at), ninv, rem), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_equal(nth(1, pt), "pair") and
                 al_equal(xa_list_len(nth(2, pt)), 2) and
@@ -31210,7 +31372,7 @@ def xa_gtyp_bind_eff_work(stk, fneff, subst, emap):
                 (al_equal(head(at), "g") or al_equal(head(at), "h")) and
                 al_equal(nth(1, at), "list") and
                 pairp(nth(2, at))):
-                return xa_gtyp_bind_eff_work(cons(cons(nth(0, nth(2, pt)), head(nth(2, at))), cons(cons(nth(1, nth(2, pt)), at), rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([nth(0, nth(2, pt)), head(nth(2, at)), invp], cons([nth(1, nth(2, pt)), at, invp], rem)), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_equal(nth(1, pt), "list") and
                 al_equal(xa_list_len(nth(2, pt)), 1) and
@@ -31218,35 +31380,39 @@ def xa_gtyp_bind_eff_work(stk, fneff, subst, emap):
                 al_equal(head(at), "g") and
                 al_equal(nth(1, at), "pair") and
                 al_equal(xa_list_len(nth(2, at)), 2)):
-                return xa_gtyp_bind_eff_work(cons(cons(head(nth(2, pt)), nth(0, nth(2, at))), cons(cons(pt, nth(1, nth(2, at))), rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(cons([head(nth(2, pt)), nth(0, nth(2, at)), invp], cons([pt, nth(1, nth(2, at)), invp], rem)), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_equal(nth(1, pt), "tuple") and
                 pairp(nth(2, pt)) and
                 pairp(xa_gtyp_eff_vec_elems(at))):
                 es = xa_gtyp_eff_vec_elems(at)
                 return xa_gtyp_bind_eff_work((
-                    xa_gtyp_push_type_pairs(nth(2, pt), es, rem)
+                    xa_gtyp_push_eff_pairs(nth(2, pt), es, invp, rem)
                     if al_equal(xa_list_len(es), xa_list_len(nth(2, pt)))
-                    else xa_gtyp_push_all_to_one(nth(2, pt), head(es), rem)
-                ), fneff, subst, emap)
+                    else xa_gtyp_push_eff_all_to_one(nth(2, pt), head(es), invp, rem)
+                ), fneff, subst, emap, imap)
             elif (al_equal(tg, "g") and
                 al_truthy(xa_gtyp_eff_seq_tag_p(nth(1, pt))) and
                 al_equal(xa_list_len(nth(2, pt)), 1) and
                 pairp(xa_gtyp_eff_vec_elems(at))):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_one_to_all(head(nth(2, pt)), xa_gtyp_eff_vec_elems(at), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_one_to_all(head(nth(2, pt)), xa_gtyp_eff_vec_elems(at), invp, rem), fneff, subst, emap, imap)
             elif al_equal(tg, "or"):
                 ats = (nth(1, at) if (pairp(at) and al_equal(head(at), "or")) else [at])
-                sel = xa_gtyp_push_eff_or_ors(nth(1, pt), ats, None)
-                return xa_gtyp_bind_eff_work(xa_rev_prepend((xa_gtyp_push_all_to_one(nth(1, pt), at, None) if (sel is None) else sel), rem), fneff, subst, emap)
+                sel = xa_gtyp_push_eff_or_ors(nth(1, pt), ats, invp, None)
+                return xa_gtyp_bind_eff_work(xa_rev_prepend(
+                    (xa_gtyp_push_eff_all_to_one(nth(1, pt), at, invp, None) if (sel is None) else sel),
+                    rem
+                ), fneff, subst, emap, imap)
             elif (al_equal(tg, "values") and pairp(at) and al_equal(head(at), "values")):
-                return xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(nth(1, pt), nth(1, at), rem), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(nth(1, pt), nth(1, at), invp, rem), fneff, subst, emap, imap)
             elif al_equal(tg, "vn"):
                 es = xa_gtyp_eff_vec_elems(at)
-                return xa_gtyp_bind_eff_work((rem if (es is None) else xa_gtyp_push_one_to_all(nth(2, pt), es, rem)), fneff, subst, emap)
+                return xa_gtyp_bind_eff_work((rem if (es is None) else xa_gtyp_push_eff_one_to_all(nth(2, pt), es, invp, rem)), fneff, subst, emap, imap)
             elif al_equal(tg, "eff"):
-                return xa_gtyp_bind_eff_work(rem, fneff, subst, (emap if ((at is None) or (xa_gtyp_evars_any_in_p(nth(2, pt), fneff) is None)) else (xa_gtyp_bind_eff_evars_k(nth(2, pt), at, fneff, emap, True) if (pairp(at) and al_equal(head(at), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, at)) is None)) else xa_gtyp_bind_eff_mark(nth(2, pt), fneff, emap, sym("ndyn")))))
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, (imap if ((at is None) or (xa_gtyp_evars_any_in_p(nth(2, pt), fneff) is None)) else (xa_gtyp_bind_eff_evars_k(nth(2, pt), at, fneff, imap, True) if (pairp(at) and al_equal(head(at), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, at)) is None)) else xa_gtyp_bind_eff_inv_unk(nth(2, pt), fneff, imap))))
             else:
-                return xa_gtyp_bind_eff_work(rem, fneff, subst, xa_gtyp_bind_eff_unknown([pt], fneff, emap))
+                res = xa_gtyp_bind_eff_unknown_pair([pt], invp, fneff, emap, imap)
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, head(res), tail(res))
 
 # Instantiates rigid effect parameters `fneff` inside instantiated callee parameter types `iptypes` at a call site.
 def xa_gtyp_inst_eff_ptypes(pts, fneff, acc):
@@ -31328,6 +31494,8 @@ def xa_gtyp_rawt_has_evar_p(stk, efdecl):
                 al_equal(xa_list_len(as_), 2) and
                 al_truthy(xa_proper_list_p(nth(0, as_)))):
                 return xa_gtyp_rawt_has_evar_p(cons(nth(1, as_), xa_rev_prepend(nth(0, as_), rem)), efdecl)
+            elif al_truthy(xa_eff_list_targ_p(t0)):
+                return xa_gtyp_rawt_has_evar_p(xa_rev_prepend(t0, rem), efdecl)
             else:
                 return xa_gtyp_rawt_has_evar_p(xa_rev_prepend(as_, rem), efdecl)
         else:
@@ -31374,7 +31542,7 @@ def xa_gtyp_lam_eff_ty_fold(stk, efdecl, subst, mask, evs):
             return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, mask, evs)
         elif (pairp(vt) and al_equal(head(vt), "u")):
             return xa_gtyp_lam_eff_ty_fold(cons(cons(rawp, nth(1, vt)), cons(cons(rawp, nth(2, vt)), rem)), efdecl, subst, mask, evs)
-        elif (not (xa_eff_token_name(rawp) is None)):
+        elif ((not (xa_eff_token_name(rawp) is None)) or al_truthy(xa_eff_list_targ_p(rawp))):
             if (pairp(vt) and al_equal(head(vt), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, vt)) is None)):
                 return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, (mask | nth(1, vt)), xa_fncap_union_caps(nth(2, vt), evs))
             else:
@@ -32109,7 +32277,7 @@ def xa_gtyp_call_fn_type(callee, ftype, arg_vals, args_orig, env, state, dyn):
             _sl = xa_gtyp_chk_strict_lam_args(args_orig, fps1, state, dyn1)
             dyn2 = xa_gtyp_refine_lambda_args(callee, args_orig, arg_vals, fps1, env, state, dyn1)
             emap = (
-                xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(fps, arg_vals, None), evs, head(dyn2), None)
+                xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(fps, arg_vals, None, None), evs, head(dyn2), None, None)
                 if al_truthy(has_ev)
                 else None
             )
@@ -33193,7 +33361,7 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
                         emap = (
                             None
                             if (fneff is None)
-                            else xa_gtyp_bind_ret_only(hn, rawps, fneff, st0, xa_gtyp_bind_eff_work(xa_gtyp_push_type_pairs(iptypes0, arg_vals, None), fneff, head(dyn2), None))
+                            else xa_gtyp_bind_ret_only(hn, rawps, fneff, st0, xa_gtyp_bind_eff_work(xa_gtyp_push_eff_pairs(iptypes0, arg_vals, None, None), fneff, head(dyn2), None, None))
                         )
                         _effok = (
                             True
@@ -33364,7 +33532,7 @@ def xa_gtyp_never_nil_p(tp):
     if stringp(tp):
         return al_or(
             xa_typ_is_struct_p(tp),
-            lambda: xa_str_in(tp, "i64", "f64", "str", "sym", "slice", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+            lambda: xa_str_in(tp, "i64", "f64", "str", "sym", "slice", "strbuf", "pid", "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
         )
     elif (pairp(tp) is None):
         return None
@@ -47327,16 +47495,16 @@ def xa_fncap_rawt_calls_eff_p(stk):
             else:
                 return None
 
-# Base type names whose values are never callable (numbers, strings, symbols, actor handles, packed vectors).
+# Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
 def xa_fncap_rawt_scalar_p(s):
     return al_or(
-        xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+        xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "strbuf", "pid"),
         lambda: xa_str_in(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
     )
 
 # Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
-# `(r (Router !e))`). A function type's own effect slot is skipped: the typed-effect argument checks already
-# cover a callback passed there, while nothing outside the type checker sees a nominal argument.
+# `(r (Router !e))` or `(r (Router (!e !io)))`). A function type's own effect slot is skipped: the typed-effect
+# argument checks already cover a callback passed there, while nothing outside the type checker sees a nominal arg.
 def xa_fncap_rawt_nom_evars(stk, acc):
     if (stk is None):
         return acc
@@ -47352,6 +47520,8 @@ def xa_fncap_rawt_nom_evars(stk, acc):
             ps = xa_nth_safe(1, x)
             r1 = cons(xa_nth_safe(2, x), rem)
             return xa_fncap_rawt_nom_evars((xa_rev_prepend(ps, r1) if al_truthy(xa_proper_list_p(ps)) else r1), acc)
+        elif al_truthy(xa_eff_list_targ_p(x)):
+            return xa_fncap_rawt_nom_evars(xa_rev_prepend(x, rem), acc)
         else:
             return xa_fncap_rawt_nom_evars(xa_rev_prepend(tail(x), rem), acc)
 
@@ -50305,11 +50475,12 @@ def xa_uq_fresh_prod_type(hn, argc):
         return "vec"
     elif (al_truthy(xa_str_in(hn, "make-map", "map")) and al_equal(argc, 0)):
         return "map"
-    elif ((al_equal(argc, 2) and al_equal(hn, "i64-vec-make")) or
+    elif ((al_equal(argc, 2) and al_truthy(xa_str_in(hn, "i64-vec-make", "ffi-read-i64-vec"))) or
         (al_equal(argc, 1) and al_equal(hn, "i64-vec-from-list"))):
         return "i64-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "f64-vec-from-list")) or
-        (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")))):
+        (al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec")))):
         return "f64-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "f32-vec-from-list")) or
         (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale")))):
@@ -50318,7 +50489,8 @@ def xa_uq_fresh_prod_type(hn, argc):
         (al_equal(argc, 2) and al_truthy(xa_str_in(hn, "i32-vec-make", "i32-vec-add")))):
         return "i32-vec"
     elif ((al_equal(argc, 1) and al_equal(hn, "u8-vec-from-list")) or
-        (al_equal(argc, 2) and al_equal(hn, "u8-vec-make"))):
+        (al_equal(argc, 2) and
+            al_truthy(xa_str_in(hn, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))):
         return "u8-vec"
     else:
         return None

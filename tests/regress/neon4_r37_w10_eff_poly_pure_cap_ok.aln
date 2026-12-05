@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R39 (LOW-4, Bug 10 standalone before-failing test): a lambda capturing `(ChildSpec !pure)` and calling
+;; an effect-polymorphic helper `(run-spec c n)` taking `(ChildSpec (!e))` must infer exact `!pure` (not `!dyn`).
+(struct (ChildSpec !e) (start (fn (i64) i64 !e)))
+
+;; Invokes a callback inside a single-var effect-list struct.
+(def (run-spec !e) ((c (ChildSpec (!e))) (x i64)) -> i64 !e
+  (funcall (ChildSpec-start c) x))
+
+;; Pure handler wrapped in `(ChildSpec !pure)`.
+(def pure-handler ((n i64)) -> i64 (+ n 1))
+
+;; Capturing `(ChildSpec !pure)` through `run-spec` must infer `(fn (i64) i64 !pure)`.
+(def wrap ((c (ChildSpec !pure))) -> (fn (i64) i64 !pure)
+  (lambda (n) (run-spec c n)))
+
+(def main () -> i64
+  (funcall (wrap (make-ChildSpec pure-handler)) 41))

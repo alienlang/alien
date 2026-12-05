@@ -2625,6 +2625,7 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 157n:
     case 159n:
     case 160n:
+    case 179n:
     {
       const d = nth(1n, ins);
       const s = nth(2n, ins);
@@ -2738,6 +2739,14 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 176n:
     {
       return [0n, 0n, (xavBit(nth(1n, ins)) | (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins)))), xavBit(nth(1n, ins))];
+    }
+    case 177n:
+    {
+      return [0n, xavBit(nth(1n, ins)), 0n, 0n];
+    }
+    case 178n:
+    {
+      return [xavBit(nth(1n, ins)), 0n, 0n, 0n];
     }
     default:
     {
@@ -3744,6 +3753,21 @@ export function xavGprWriteSuperset(ins: readonly unknown[]): bigint {
     case 160n:
     case 161n:
     case 162n:
+    case 164n:
+    case 165n:
+    case 166n:
+    case 167n:
+    case 168n:
+    case 169n:
+    case 170n:
+    case 171n:
+    case 172n:
+    case 173n:
+    case 174n:
+    case 175n:
+    case 176n:
+    case 178n:
+    case 179n:
     {
       return 0n;
     }
@@ -4358,7 +4382,7 @@ export function xavFmtIrLoop(insts: readonly unknown[], acc: XaiStrList): string
 }
 
 /**
- * Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
+ * Exhaustive generator helpers (all 177 active opcodes in 0..179, tricky REX/ModRM/SIB/VEX edge cases!)
  * Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
  */
 export function xavGenMovRmMrDisps(base: bigint, disps: XaiIntList, acc: readonly unknown[]): readonly unknown[] {
@@ -4639,7 +4663,7 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const __th_15 = xavGenCross(45n, [[0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], dst, ids], __th_14);
   const __th_16 = xavGenCross(120n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_15);
   const __th_17 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_16);
-  const __th_18 = xavGenRrOps([152n, 153n, 154n, 156n, 158n, 159n, 160n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_17);
+  const __th_18 = xavGenRrOps([152n, 153n, 154n, 156n, 158n, 159n, 160n, 179n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_17);
   const __th_19 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_18);
   const __th_20 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_19);
   const __th_21 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_20);
@@ -4650,11 +4674,13 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const __th_26 = xavGenCross(172n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_25);
   const __th_27 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_26);
   const __th_28 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_27);
-  return xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_28);
+  const __th_29 = xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_28);
+  const __th_30 = xavGenCross(177n, [regs16], __th_29);
+  return xavGenCross(178n, [regs16], __th_30);
 }
 
 /**
- * Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+ * Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
  * reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
  */
 export function xavBuildEncCodeIr(): readonly unknown[] {
@@ -4762,7 +4788,7 @@ export function xavBuildEncCodeIr(): readonly unknown[] {
   return reverse(a_77);
 }
 
-/** Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50). */
+/** Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50). */
 export function xavBuildEncAll114Ir(): readonly unknown[] {
   const tail_2: readonly unknown[] = [[50n], [46n, 123456789n], [47n, "_start"], [48n, "hello_alien"], [49n, 13n], [50n], [51n]];
   return xavAppendFast(xavBuildEncCodeIr(), tail_2);
@@ -6913,15 +6939,21 @@ export function xavAirVerifyModOpts(modForm: unknown, allowEmpty: boolean): unkn
   }
 }
 
-/** Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176). */
+/** Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179). */
 export function xavAmirCheckInstBounds(ins: unknown, fnName: string, idx: bigint, localLbls: XaiStrSet, fnEntries: XaiStrSet): unknown {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": MIR instruction is not a list");
   } else {
     const op = head(ins);
     const alen = xavListLen(ins);
-    if (((!numberp(op)) || (op < 0n) || (op > 176n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..176: " + al_str(op));
+    if (((!numberp(op)) || (op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..179: " + al_str(op));
+    } else if (((op === 177n) || (op === 178n))) {
+      if (((alen === 2n) && al_truthy(xavRegOkP(nth(1n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid FSGSBASE reg operand in op " + al_str(op));
+      }
     } else if ((((op >= 164n) && (op <= 170n)) || (op === 173n))) {
       if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
         return null;
@@ -7055,7 +7087,8 @@ export function xavAmirCheckInstBounds(ins: unknown, fnName: string, idx: bigint
       (op === 156n) ||
       (op === 158n) ||
       (op === 159n) ||
-      (op === 160n))) {
+      (op === 160n) ||
+      (op === 179n))) {
       if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
         return null;
       } else {
@@ -7862,6 +7895,11 @@ export function xavAmirUpdateVkind(ins: readonly unknown[], prevIns: unknown, pr
     case 150n:
     {
       return [vk, rslots, nfx];
+    }
+    case 177n:
+    {
+      const d = nth(1n, ins);
+      return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
     }
     case 12n:
     {
@@ -9517,7 +9555,7 @@ export function xavAmirVerifyFnsLoop(fents: readonly unknown[], fnEntries: XaiSt
 }
 
 /**
- * Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (176 for
+ * Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (179 for
  * AIR MIR). Checked before the label/CFG pre-passes read any operand, so a malformed dump (empty instruction,
  * non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of crashing.
  */
@@ -9579,7 +9617,7 @@ export function xavAmirJtblsShapeErr(jtbls: unknown, fnName: string): unknown {
 /**
  * AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
  * nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
- * instruction (opcodes in 0..176), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+ * instruction (opcodes in 0..179), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
  */
 export function xavAmirShapeErr(fents: unknown): unknown {
   if ((!pairp(fents))) {
@@ -9590,7 +9628,7 @@ export function xavAmirShapeErr(fents: unknown): unknown {
     const okEnt = (al_bool((flen === 5n)) || al_bool((flen === 6n)));
     const ngc = (al_truthy(okEnt) ? nth(1n, fe) : 0n);
     const e = ((!al_truthy(okEnt)) ? null : ((!(numberp(ngc) && (ngc >= 0n) && (ngc <= 2147483647n))) ? (al_str(nth(0n, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + al_str(ngc)) : (() => {
-      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 176n);
+      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 179n);
       if ((!(ie === null))) {
         return ie;
       } else if ((flen === 6n)) {
@@ -10402,7 +10440,9 @@ export function xavAirNegativeTests(): unknown {
     xavAmirNeg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2n, true, [0n, "xfn_aneg147"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 64n], [5n, "e", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2n, true, [0n, "xfn_aneg148"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [4n, 0n, 7n], [28n, 7n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 7n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149", 2n, true, [0n, "xfn_aneg149"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [2n, 1n, 5n, -24n], [2n, 2n, 1n, 8n], [3n, 5n, -24n, 2n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2n, true, [0n, "xfn_aneg150"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 1n, 11n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+    xavAmirNeg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2n, true, [0n, "xfn_aneg150"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 1n, 11n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-rdgsbase-launder", "xfn_aneg151", 2n, true, [0n, "xfn_aneg151"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 0n], [177n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152", 2n, true, [0n, "xfn_aneg152"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [178n, 99n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
 
@@ -10925,7 +10965,12 @@ export function xavAirNegExpected(): XaiStrPairList {
     cons(
       "air-mir-neg-fx-guard-untag-imul-launder",
       "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"
-    )
+    ),
+    cons(
+      "air-mir-neg-rdgsbase-launder",
+      "xfn_aneg151@10: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152@7: invalid FSGSBASE reg operand in op 178")
   ];
 }
 
@@ -11929,7 +11974,7 @@ export function xavSelfTestUsage(): string {
 /** Print CLI usage and option descriptions for alien-ir-verify. */
 /** @caps !io */
 export function xavPrintHelp(): unknown {
-  print("Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker");
+  print("Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker");
   print("");
   print("Usage: alien-ir-verify [options]");
   print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");

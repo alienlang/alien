@@ -7009,6 +7009,7 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("ret"), [null]]
           ]
         ],
+        [sym("if"), [sym(">"), sym("n"), 0n], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
         [
           sym("let*"),
           [
@@ -7098,10 +7099,14 @@ export function xaAirRtPalFfiRoutines(): unknown {
                   sym("if"),
                   [sym(">"), sym("n"), 0n],
                   [
-                    sym("memcpy"),
-                    [sym("i64->ptr"), sym("p")],
-                    [sym("i64->ptr"), [sym("+"), sym("obj"), 16n]],
-                    sym("n")
+                    sym("progn"),
+                    [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                    [
+                      sym("memcpy"),
+                      [sym("i64->ptr"), sym("p")],
+                      [sym("i64->ptr"), [sym("+"), sym("obj"), 16n]],
+                      sym("n")
+                    ]
                   ]
                 ],
                 [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -7136,10 +7141,14 @@ export function xaAirRtPalFfiRoutines(): unknown {
               sym("if"),
               [sym(">"), sym("n"), 0n],
               [
-                sym("memcpy"),
-                [sym("i64->ptr"), sym("p")],
-                [sym("i64->ptr"), [sym("+"), sym("obj"), 16n]],
-                sym("n")
+                sym("progn"),
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                [
+                  sym("memcpy"),
+                  [sym("i64->ptr"), sym("p")],
+                  [sym("i64->ptr"), [sym("+"), sym("obj"), 16n]],
+                  sym("n")
+                ]
               ]
             ],
             [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -7178,6 +7187,7 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("ret"), [null]]
           ]
         ],
+        [sym("if"), [sym(">"), sym("n"), 0n], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
         [
           sym("let*"),
           [
@@ -7227,17 +7237,26 @@ export function xaAirRtPalFfiRoutines(): unknown {
             sym("while"),
             [sym("<"), sym("n"), sym("lim")],
             [
-              sym("if"),
+              sym("let"),
+              [[sym("addr"), sym("i64"), [sym("+"), sym("p"), sym("n")]]],
               [
-                sym("=="),
+                sym("if"),
+                [sym("and"), [sym(">"), sym("n"), 0n], [sym("u<"), sym("addr"), sym("p")]],
                 [
-                  sym("zext"),
-                  sym("i64"),
-                  [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("p"), sym("n")]], 0n]
-                ],
-                0n
+                  sym("progn"),
+                  [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_ptr_ovf"]],
+                  [sym("ret"), [null]]
+                ]
               ],
-              [sym("progn"), [sym("set!"), sym("found"), 1n], [sym("break")]]
+              [
+                sym("if"),
+                [
+                  sym("=="),
+                  [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("addr")], 0n]],
+                  0n
+                ],
+                [sym("progn"), [sym("set!"), sym("found"), 1n], [sym("break")]]
+              ]
             ],
             [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
           ],
@@ -7746,7 +7765,12 @@ export function xaAirRtPalFfiRoutines(): unknown {
         [
           sym("if"),
           [sym(">"), sym("n"), 0n],
-          [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")]
+          [
+            sym("progn"),
+            [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
+            [sym("call"), "rt_ffi_ptr_add_raw", sym("s"), sym("n")],
+            [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")]
+          ]
         ],
         [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
       ]
@@ -7796,17 +7820,21 @@ export function xaAirRtPalFfiRoutines(): unknown {
           sym("if"),
           [sym(">"), sym("n"), 0n],
           [
-            sym("let"),
+            sym("progn"),
+            [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
             [
-              [sym("i"), sym("i64"), 0n],
-              [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
-              [sym("bb"), sym("i8"), [sym("trunc"), sym("i8"), sym("bi")]]
-            ],
-            [
-              sym("while"),
-              [sym("<"), sym("i"), sym("n")],
-              [sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
-              [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+              sym("let"),
+              [
+                [sym("i"), sym("i64"), 0n],
+                [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
+                [sym("bb"), sym("i8"), [sym("trunc"), sym("i8"), sym("bi")]]
+              ],
+              [
+                sym("while"),
+                [sym("<"), sym("i"), sym("n")],
+                [sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+              ]
             ]
           ]
         ],
@@ -7844,6 +7872,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
             [sym("ret"), [null]]
           ]
+        ],
+        [
+          sym("if"),
+          [sym(">"), sym("n"), 0n],
+          [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3n]]
         ],
         [
           sym("let*"),
@@ -8020,10 +8053,14 @@ export function xaAirRtPalFfiRoutines(): unknown {
               sym("if"),
               [sym(">"), sym("n"), 0n],
               [
-                sym("memcpy"),
-                [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
-                [sym("i64->ptr"), sym("p")],
-                [sym("shl"), sym("n"), 3n]
+                sym("progn"),
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3n]],
+                [
+                  sym("memcpy"),
+                  [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
+                  [sym("i64->ptr"), sym("p")],
+                  [sym("shl"), sym("n"), 3n]
+                ]
               ]
             ],
             [sym("ret"), sym("dstv")]
@@ -8088,10 +8125,14 @@ export function xaAirRtPalFfiRoutines(): unknown {
                 sym("if"),
                 [sym(">"), sym("n"), 0n],
                 [
-                  sym("memcpy"),
-                  [sym("i64->ptr"), sym("p")],
-                  [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
-                  [sym("shl"), sym("n"), 3n]
+                  sym("progn"),
+                  [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3n]],
+                  [
+                    sym("memcpy"),
+                    [sym("i64->ptr"), sym("p")],
+                    [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
+                    [sym("shl"), sym("n"), 3n]
+                  ]
                 ]
               ],
               [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -8130,6 +8171,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
             [sym("ret"), [null]]
           ]
+        ],
+        [
+          sym("if"),
+          [sym(">"), sym("n"), 0n],
+          [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3n]]
         ],
         [
           sym("if"),
@@ -8216,10 +8262,14 @@ export function xaAirRtPalFfiRoutines(): unknown {
                 sym("if"),
                 [sym(">"), sym("n"), 0n],
                 [
-                  sym("memcpy"),
-                  [sym("i64->ptr"), sym("p")],
-                  [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
-                  [sym("shl"), sym("n"), 3n]
+                  sym("progn"),
+                  [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3n]],
+                  [
+                    sym("memcpy"),
+                    [sym("i64->ptr"), sym("p")],
+                    [sym("i64->ptr"), [sym("+"), sym("ov"), 16n]],
+                    [sym("shl"), sym("n"), 3n]
+                  ]
                 ]
               ],
               [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -8296,6 +8346,7 @@ export function xaAirRtPalFfiRoutines(): unknown {
         [
           sym("let"),
           [[sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 4095n], -4096n]]],
+          [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("sz")],
           [sym("call"), "rt_pal_munmap", sym("p"), sym("sz")],
           [sym("ret"), [null]]
         ]
@@ -8334,7 +8385,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("ret"), [null]]
           ]
         ],
-        [sym("if"), [sym("<"), sym("fd"), 0n], [sym("tailcall"), "rt_ffi_i64_to_val", -9n]],
+        [
+          sym("if"),
+          [sym("or"), [sym("<"), sym("fd"), 0n], [sym(">"), sym("fd"), 2147483647n]],
+          [sym("tailcall"), "rt_ffi_i64_to_val", -9n]
+        ],
         [sym("if"), [sym("=="), sym("n"), 0n], [sym("tailcall"), "rt_ffi_i64_to_val", 0n]],
         [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
         [
@@ -8382,7 +8437,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("ret"), [null]]
           ]
         ],
-        [sym("if"), [sym("<"), sym("fd"), 0n], [sym("tailcall"), "rt_ffi_i64_to_val", -9n]],
+        [
+          sym("if"),
+          [sym("or"), [sym("<"), sym("fd"), 0n], [sym(">"), sym("fd"), 2147483647n]],
+          [sym("tailcall"), "rt_ffi_i64_to_val", -9n]
+        ],
         [sym("if"), [sym("=="), sym("n"), 0n], [sym("tailcall"), "rt_ffi_i64_to_val", 0n]],
         [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
         [
@@ -8458,7 +8517,11 @@ export function xaAirRtPalFfiRoutines(): unknown {
             [sym("ret"), [null]]
           ]
         ],
-        [sym("if"), [sym("<"), sym("fd"), 0n], [sym("tailcall"), "rt_ffi_i64_to_val", -9n]],
+        [
+          sym("if"),
+          [sym("or"), [sym("<"), sym("fd"), 0n], [sym(">"), sym("fd"), 2147483647n]],
+          [sym("tailcall"), "rt_ffi_i64_to_val", -9n]
+        ],
         [sym("if"), [sym("=="), sym("n"), 0n], [sym("tailcall"), "rt_ffi_i64_to_val", 0n]],
         [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
         [

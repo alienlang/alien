@@ -24733,7 +24733,7 @@
                (cons (list 'mov-rr 28 0))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)))
-         ;; 3. Save reentrant TC state, clear ffi-last-err, increment ffi-depth
+         ;; 3. Save reentrant TC state, clear ffi-last-err (keeping rt_lib_err_active balanced), increment ffi-depth
          (a7 (->> a6
                (xa-be-a64-tramp-save-tc-loop tc-specs base)
                (xa-be-a64-tramp-clear-err-onto lib-p (cat ".Ltramp_clre_" c-sym) (cat ".Ltramp_retre_" c-sym))
@@ -24794,7 +24794,7 @@
                 (xa-be-a64-tramp-load-alien-args 0 m)
                 (cons (list 'bl alien-fn))
                 (xa-be-a64-tramp-marshal-ret ret-ty ret-off)))
-         ;; 7. Normal return: LIFO cleanup, restore TC, ffi-last-err=0, flush hp/hl, dec ffi-depth
+         ;; 7. Normal return: LIFO cleanup, restore TC, clear ffi-last-err (balanced rt_lib_err_active), flush hp/hl, dec ffi-depth
          (a11 (->> a10
                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
                 (cons (list 'bl "rt_ffi_cleanup_unwind"))

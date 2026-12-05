@@ -3470,12 +3470,19 @@
 
     ;; Tail of rt_w2p_enter_multicore's fast path (no heap symbols exist, so freezing is safe): freeze the JIT units'
     ;; constants and, when any moved, run a forced major GC, which redirects every heap object and root still naming a
-    ;; moved constant (a value built from a quote before the first spawn) before any other thread starts.
+    ;; moved constant (a value built from a quote before the first spawn) before any other thread starts. Temporarily
+    ;; clears sandbox == 3 (xa-try active) across freeze and major GC, restoring it afterwards, so no freeze/GC trap can
+    ;; longjmp into rt_try_catch leaving half-forwarded nursery objects.
     (routine "rt_w2s_freeze_chain_gc" () -> ()
-      (if (!= (call "rt_w2s_freeze_chain_roots") 0)
-        (progn
-          (tc-store is-major 1)
-          (call-void "rt_gc_entry"))))
+      (let ((sb i64 (tc-load sandbox)))
+        (if (== sb 3)
+          (tc-store sandbox 0))
+        (if (!= (call "rt_w2s_freeze_chain_roots") 0)
+          (progn
+            (tc-store is-major 1)
+            (call-void "rt_gc_entry")))
+        (if (== sb 3)
+          (tc-store sandbox 3))))
 
     ;; Freeze the constants of the CLI unit (kind 2, on top of the TC+400 chain) once the process is multicore. With
     ;; late == 0 (the JIT init program, before any top-level form ran) only the slots and init-frame temporaries can name
