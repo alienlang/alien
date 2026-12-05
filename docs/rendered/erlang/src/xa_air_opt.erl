@@ -17268,7 +17268,7 @@ xa_air_opt_selftest() ->
         xa_air_opt_st_check(
             begin
                 Er = xa_air_opt_blks_rpo_opt(al_vec([]), nil, nil),
-                (al_null(al_car(Er)) andalso (al_len(al_cdr(Er)) =:= 0))
+                (al_null(al_car(Er)) andalso (xa_air_opt_rn_count(al_cdr(Er)) =:= 0))
             end,
             "rpo-empty-blocks"
         )
