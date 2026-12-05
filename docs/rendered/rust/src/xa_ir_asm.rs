@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 379 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7978,5 +7978,10 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
         gdefs_resolved,
         ext_syms
     ]
+}
+
+/// Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
+    xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts)
 }
 

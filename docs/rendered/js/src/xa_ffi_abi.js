@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 59 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -925,5 +925,25 @@ function xaFfiEmitHeader(exports, libPfx) {
     const ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + (guard + " */\n"));
     return xaFfiJoinStrs([hdr, incs, life, body, ftr], "");
   }
+}
+
+/** Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type. */
+function xaFfiCFnTyP(fty) {
+  return (pairp(fty) && al_equal(head(fty), sym("c-fn")));
+}
+
+/** Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td. */
+function xaFfiClassifyArgs(params, td, nfixed) {
+  return null;
+}
+
+/** Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file. */
+function xaFfiEmitModulemap(modName, hdrFile) {
+  return ("module " + (modName + (" {\n  header \"" + (hdrFile + "\"\n  export *\n}\n"))));
+}
+
+/** Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates). */
+function xaFfiCollectCallbacks(cmod) {
+  return null;
 }
 

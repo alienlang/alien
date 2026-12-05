@@ -3105,6 +3105,72 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_pal_sys_sigaction",
+            vec![
+                vec![sym("sig"), sym("i64")],
+                vec![sym("act"), sym("i64")],
+                vec![sym("oldact"), sym("i64")],
+                vec![sym("sigsetsize"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_pal_sys_prlimit64",
+            vec![
+                vec![sym("pid"), sym("i64")],
+                vec![sym("res"), sym("i64")],
+                vec![sym("newlim"), sym("i64")],
+                vec![sym("oldlim"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_pal_sys_getrlimit",
+            vec![vec![sym("res"), sym("i64")], vec![sym("rlim"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_pal_sys_statx",
+            vec![
+                vec![sym("dirfd"), sym("i64")],
+                vec![sym("path"), sym("i64")],
+                vec![sym("flags"), sym("i64")],
+                vec![sym("mask"), sym("i64")],
+                vec![sym("out_buf"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_pal_sys_fstatat",
+            vec![
+                vec![sym("dirfd"), sym("i64")],
+                vec![sym("path"), sym("i64")],
+                vec![sym("out_buf"), sym("i64")],
+                vec![sym("flags"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
         ]
     ]
 }
