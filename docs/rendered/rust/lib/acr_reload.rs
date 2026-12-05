@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 22 structs | 77 effectful]
+// [Alien pure view (rust) | 128 fns, 22 structs | 81 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,7 +9,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_reload {
-    // export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+    // export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspece, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
     use result as res;
 
@@ -941,7 +941,9 @@ pub mod acr_reload {
     }
 
     /// Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
-    pub struct VersionSpec<S, Q, R, K, X> {
+    /// The !e parameter publishes the behavior callbacks' capabilities, so the whole reload path
+    /// invokes them through statically checked calls instead of dynamic dispatch.
+    pub struct VersionSpecE<S, Q, R, K, X> {
         pub version: Symbol,
         pub handle_call: Box<dyn Fn(S, Q) -> (S, R)>,
         pub handle_cast: Box<dyn Fn(S, K) -> S>,
@@ -952,13 +954,36 @@ pub mod acr_reload {
         pub xao_info: Option<XaoInfo>,
     }
 
-    pub fn make_versionspec<S, Q, R, K, X>(version: Symbol, handle_call: Box<dyn Fn(S, Q) -> (S, R)>, handle_cast: Box<dyn Fn(S, K) -> S>, code_change: Box<dyn Fn(Symbol, S, X) -> res::Result<S, String>>, rollback_fn: Option<Box<dyn Fn(Symbol, Symbol, S) -> S>>, health_check: Option<Box<dyn Fn(S) -> res::Result<bool, String>>>, metadata: HashMap<Symbol, String>, xao_info: Option<XaoInfo>) -> VersionSpec<S, Q, R, K, X> {
-        VersionSpec { version, handle_call, handle_cast, code_change, rollback_fn, health_check, metadata, xao_info }
+    pub fn make_versionspece<S, Q, R, K, X>(version: Symbol, handle_call: Box<dyn Fn(S, Q) -> (S, R)>, handle_cast: Box<dyn Fn(S, K) -> S>, code_change: Box<dyn Fn(Symbol, S, X) -> res::Result<S, String>>, rollback_fn: Option<Box<dyn Fn(Symbol, Symbol, S) -> S>>, health_check: Option<Box<dyn Fn(S) -> res::Result<bool, String>>>, metadata: HashMap<Symbol, String>, xao_info: Option<XaoInfo>) -> VersionSpecE<S, Q, R, K, X> {
+        VersionSpecE { version, handle_call, handle_cast, code_change, rollback_fn, health_check, metadata, xao_info }
     }
 
-    /// Convenience constructor for a VersionSpec without an attached XAO artifact.
-    pub fn make_version_spec<S, Q, R, K, X>(version: Symbol, handle_call: impl Fn(S, Q) -> (S, R), handle_cast: impl Fn(S, K) -> S, code_change: impl Fn(Symbol, S, X) -> res::Result<S, String>, rollback_fn: Option<Box<dyn Fn(Symbol, Symbol, S) -> S>>, health_check: Option<Box<dyn Fn(S) -> res::Result<bool, String>>>, metadata: HashMap<Symbol, String>) -> VersionSpec<S, Q, R, K, X> {
-        make_versionspec(
+    /// Backwards-compatible 5-parameter spelling of a spec whose callbacks publish no effects:
+    /// only this instantiation pays for dynamic invocation.
+    pub type VersionSpec<S, Q, R, K, X> = VersionSpecE<S, Q, R, K, X>;
+
+    /// Stable accessor name for the version symbol at any effect instantiation.
+    // !caps: !e
+    pub fn versionspec_version<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> Symbol {
+        versionspece_version(spec)
+    }
+
+    /// Stable accessor name for the release metadata at any effect instantiation.
+    // !caps: !e
+    pub fn versionspec_metadata<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> HashMap<Symbol, String> {
+        versionspece_metadata(spec)
+    }
+
+    /// Stable accessor name for the attached artifact record at any effect instantiation.
+    // !caps: !e
+    pub fn versionspec_xao_info<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> Option<XaoInfo> {
+        versionspece_xao_info(spec)
+    }
+
+    /// Convenience constructor for a VersionSpecE without an attached XAO artifact.
+    // !caps: !e
+    pub fn make_version_spec<S, Q, R, K, X>(version: Symbol, handle_call: impl Fn(S, Q) -> (S, R), handle_cast: impl Fn(S, K) -> S, code_change: impl Fn(Symbol, S, X) -> res::Result<S, String>, rollback_fn: Option<Box<dyn Fn(Symbol, Symbol, S) -> S>>, health_check: Option<Box<dyn Fn(S) -> res::Result<bool, String>>>, metadata: HashMap<Symbol, String>) -> VersionSpecE<S, Q, R, K, X> {
+        make_versionspece(
             version,
             handle_call,
             handle_cast,
@@ -1166,21 +1191,22 @@ pub mod acr_reload {
         __acr_rt_monotonic_ns(0)
     }
 
-    /// Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
-    /// carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
+    /// Interpret an invocation inside the worker's exception boundary. The spec's !e instantiation
+    /// publishes exactly what the behavior callbacks may do, so every call here is statically checked
+    /// and the module composes with programs holding escaping effectful closures.
     // local
-    // !caps: !dyn
-    fn run_work<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>) -> res::Result<WorkValue<S, R>, String> {
+    // !caps: !e
+    fn run_work<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>) -> res::Result<WorkValue<S, R>, String> {
         match op {
             acr_reload::WorkOp::DoCall(st, req) => {
-                let p = versionspec_handle_call(spec)(st, req);
+                let p = versionspece_handle_call(spec)(st, req);
                 res::ok(acr_reload::WorkValue::WorkCall(head(p), tail(p)))
             }
             acr_reload::WorkOp::DoCast(st, msg) => {
-                res::ok(acr_reload::WorkValue::WorkState(versionspec_handle_cast(spec)(st, msg)))
+                res::ok(acr_reload::WorkValue::WorkState(versionspece_handle_cast(spec)(st, msg)))
             }
             acr_reload::WorkOp::DoChange(vsn, st, extra) => {
-                let __xar_m = versionspec_code_change(spec)(vsn, st, extra);
+                let __xar_m = versionspece_code_change(spec)(vsn, st, extra);
                 if false {
                     res::ok(acr_reload::WorkValue::WorkState(migrated))
                 } else if false {
@@ -1190,7 +1216,7 @@ pub mod acr_reload {
                 }
             }
             acr_reload::WorkOp::DoHealth(st) => {
-                let check = versionspec_health_check(spec);
+                let check = versionspece_health_check(spec);
                 if check.is_none() {
                     res::ok(acr_reload::WorkValue::WorkHealth)
                 } else {
@@ -1209,7 +1235,7 @@ pub mod acr_reload {
                 }
             }
             acr_reload::WorkOp::DoRollback(failed, old, live) => {
-                let hook = versionspec_rollback_fn(spec);
+                let hook = versionspece_rollback_fn(spec);
                 if hook.is_none() {
                     res::err("no rollback hook")
                 } else {
@@ -1221,8 +1247,8 @@ pub mod acr_reload {
 
     /// Run the operation once the server sent 'run, unless its exit was already queued, and report back.
     // local
-    // !caps: (!io !actors !try !dyn)
-    fn work_run<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
+    // !caps: (!io !actors !try !e)
+    fn work_run<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
         let __xar_msg = recv_timeout(0); // recv-match
         match __xar_msg {
             None => {
@@ -1259,8 +1285,8 @@ pub mod acr_reload {
     /// (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
     /// once running, the untrapped link kills it with its server.
     // local
-    // !caps: (!io !actors !try !dyn)
-    fn work_loop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
+    // !caps: (!io !actors !try !e)
+    fn work_loop<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> Symbol {
         sup::trap_exit(true);
         sup::link(to);
         let __xar_msg = recv_timeout(remaining_ms(deadline)); // recv-match
@@ -1287,8 +1313,8 @@ pub mod acr_reload {
     /// caught by the worker's own link); a failed spawn or send never escapes, since every server of this
     /// version shares the dispatcher.
     // local
-    // !caps: (!io !actors !try !dyn)
-    fn mod_dispatch<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> bool {
+    // !caps: (!io !actors !try !e)
+    fn mod_dispatch<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>, op: WorkOp<S, Q, K, X>, to: ReloadSrvPid<S, Q, R, K, X>, ref_: i64, deadline: i64) -> bool {
         let r = xa_try(
             (|| -> bool {
                 let worker: Pid<Symbol> = spawn(
@@ -1309,8 +1335,8 @@ pub mod acr_reload {
 
     /// Dispatch without invoking user code or waiting for another server's worker.
     // local
-    // !caps: (!io !actors !try !dyn)
-    fn mod_actor_loop<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>) -> Symbol {
+    // !caps: (!io !actors !try !e)
+    fn mod_actor_loop<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
             acr_reload::ModActorMsg::ModWork(ref_, to, deadline, op) => {
@@ -1332,8 +1358,8 @@ pub mod acr_reload {
     /// servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
     /// dispatcher (and with it every other server on the version) down; the exit notices are discarded.
     // local
-    // !caps: (!io !actors !try !dyn)
-    fn spawn_mod_actor<S, Q, R, K, X>(spec: VersionSpec<S, Q, R, K, X>) -> ModActorPid<S, Q, R, K, X> {
+    // !caps: (!io !actors !try !e)
+    fn spawn_mod_actor<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> ModActorPid<S, Q, R, K, X> {
         spawn(
             (|| {
                 sup::trap_exit(true);
@@ -1550,12 +1576,13 @@ pub mod acr_reload {
     }
 
     /// Register an immutable version identity. Reusing a version name would invalidate saved entries.
-    /// Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
-    // !caps: (!io !actors !try !dyn)
-    pub fn reload_register_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpec<S, Q, R, K, X>) -> res::Result<Symbol, String> {
-        let vsn = versionspec_version(spec);
+    /// The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+    /// needs no dynamic dispatch.
+    // !caps: (!io !actors !try !e)
+    pub fn reload_register_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>) -> res::Result<Symbol, String> {
+        let vsn = versionspece_version(spec);
         let mpid = spawn_mod_actor(spec);
-        let ent = make_regmodentry(vsn, mpid, versionspec_metadata(spec), versionspec_xao_info(spec));
+        let ent = make_regmodentry(vsn, mpid, versionspece_metadata(spec), versionspece_xao_info(spec));
         let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegRegister(ent, sym("register"), "registered"), 5000);
         if resp.is_none() {
             send(mpid, acr_reload::ModActorMsg::ModStop);
@@ -1579,16 +1606,16 @@ pub mod acr_reload {
 
     /// Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
     /// This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-    // !caps: (!io !fs-ro !actors !try !dyn)
-    pub fn reload_load_xao_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpec<S, Q, R, K, X>, xao_path: String, expected_sha256: Option<String>, expected_arch: Option<Symbol>) -> res::Result<XaoInfo, String> {
-        let vsn = versionspec_version(spec);
+    // !caps: (!io !fs-ro !actors !try !e)
+    pub fn reload_load_xao_version<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>, xao_path: String, expected_sha256: Option<String>, expected_arch: Option<Symbol>) -> res::Result<XaoInfo, String> {
+        let vsn = versionspece_version(spec);
         let __xar_m = reload_validate_xao_file(xao_path, expected_sha256, expected_arch);
         if false {
             reg_record_audit(reg, sym("load-xao"), reload_current_version(reg), vsn, sym("rejected"), reason);
             res::err(reason)
         } else if false {
             let mpid = spawn_mod_actor(spec);
-            let ent = make_regmodentry(vsn, mpid, versionspec_metadata(spec), info);
+            let ent = make_regmodentry(vsn, mpid, versionspece_metadata(spec), info);
             let detail = concat("manifest-only (behavior registered separately): xao=", xaoinfo_obj_id(info), " sha256=", xaoinfo_sha256_hex(info));
             let resp = otp::gen_call(reg, acr_reload::ReloadRegReq::RegRegister(ent, sym("load-xao"), detail), 5000);
             if resp.is_none() {
