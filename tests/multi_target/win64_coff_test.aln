@@ -671,6 +671,183 @@
           ok)
         (cdr objs)))))
 
+;; True when an instruction line overwrites rax/eax without reading it (the call result is discarded).
+(def w4-rax-killed-p ((ln str)) -> bool
+  (and (or (s/ends-with ln ", %rax") (s/ends-with ln ", %eax")) (not (s/contains ln "%rax,")) (not (s/contains ln "%eax,"))))
+
+;; True when an instruction line narrows eax into rax (movslq %eax,%rax or movl %eax,%eax).
+(def w4-narrow-line-p ((ln str)) -> bool
+  (or (s/contains ln "movslq\t%eax, %rax") (s/contains ln "movl\t%eax, %eax")))
+
+;; True when one of the two instruction lines after a call narrows eax.
+(def w4-narrow-after-p ((lines (list str))) -> bool
+  (let ((l1 (if (pairp lines) (car lines) ""))
+        (l2 (if (and (pairp lines) (pairp (cdr lines))) (car (cdr lines)) "")))
+    (or (w4-narrow-line-p l1) (w4-narrow-line-p l2))))
+
+;; True when a call's result is narrowed, or discarded: the next instruction (after the shadow-space `add ..., %rsp`)
+;; overwrites rax/eax without reading it, as after a call-ext-raw-void.
+(def w4-narrow-or-dead-p ((lines (list str))) -> bool
+  (let* ((l1 (if (pairp lines) (car lines) ""))
+         (l2 (if (and (pairp lines) (pairp (cdr lines))) (car (cdr lines)) ""))
+         (nx (if (s/ends-with l1 ", %rsp") l2 l1)))
+    (or (w4-narrow-after-p lines) (w4-rax-killed-p nx))))
+
+;; Scan objdump -r lines for REL32 calls to any of names; returns (calls-seen . offending-names) where an offending
+;; call is one whose result is narrowed when want-narrow is nil, or not narrowed when want-narrow is t.
+(def w4-pal-ret-scan ((lines (list str)) (names (list str)) (want-narrow bool) (seen i64) (bad (list str))) -> (list any)
+  (if (null lines)
+    (cons seen bad)
+    (let* ((ln (car lines))
+           (nm (w4-after ln "IMAGE_REL_AMD64_REL32\t")))
+      (if (and (fx> (len nm) 0) (pairp (member nm names)))
+        (let ((narrow (if want-narrow (w4-narrow-or-dead-p (cdr lines)) (w4-narrow-after-p (cdr lines)))))
+          (w4-pal-ret-scan (cdr lines) names want-narrow (fx+ seen 1)
+            (if (equal narrow want-narrow) bad (cons nm bad))))
+        (w4-pal-ret-scan (cdr lines) names want-narrow seen bad)))))
+
+;; Check the Win32 PAL in a Win64 object that uses files, append, clocks, getcwd and sockets: every int/BOOL/DWORD
+;; Win32 or Winsock result is narrowed to 32 bits before use, pointer/HANDLE/SOCKET results are not, sockets close
+;; with closesocket, append opens with FILE_APPEND_DATA|SYNCHRONIZE, the futex table has no lazy init and wakes
+;; whole buckets, and the C main takes its stack limit from GetCurrentThreadStackLimits.
+(def w4-test-win32-pal ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((obj (cat dir "/win_pal.obj"))
+         (r (w4-compiler-call "xa-compile-air-obj"
+              (cat "(((def main () (!io !fs !net) (append-file \"x.log\" \"hi\\n\") (print (sys-time-ns)) "
+                   "(print (sys-getcwd)) (print (unix-listen \"x.sock\")) (print (unix-connect \"x.sock\")) 0)) "
+                   "\"x86-64-pc-windows-msvc\" \"" obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st1 (w4-check st "win32 PAL: compile Win64 .obj using append-file, sys-time-ns, sys-getcwd, unix sockets"
+                (fx= (nth 0 r) 0))))
+    (if (not (and (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump") (w4-tool-exists-p "/opt/llvm/bin/llvm-nm")))
+      (w4-skip st1 "win32 PAL: disassembly audit" "/opt/llvm/bin/llvm-objdump+nm")
+      (let* ((od (w4-exec (list "/opt/llvm/bin/llvm-objdump" "-d" "--no-show-raw-insn" "-r" obj)))
+             (lines (s/split-lines (nth 1 od)))
+             (ints (w4-pal-ret-scan lines
+                     (list "bind" "listen" "connect" "sendto" "recvfrom" "setsockopt" "getsockopt" "getsockname"
+                           "shutdown" "WSAPoll" "closesocket" "ioctlsocket" "WSAStartup" "WSAGetLastError" "GetLastError"
+                           "CloseHandle" "WriteFile" "ReadFile" "VirtualFree" "SetFilePointerEx" "CreateDirectoryA"
+                           "DeleteFileA" "SleepConditionVariableSRW" "GetCurrentDirectoryA" "GetProcessTimes"
+                           "GetThreadTimes" "TlsSetValue" "BCryptGenRandom" "GetFileAttributesExA")
+                     t 0 nil))
+             (ptrs (w4-pal-ret-scan lines (list "VirtualAlloc" "socket" "accept" "CreateFileA" "GetStdHandle" "TlsGetValue")
+                     nil 0 nil))
+             (_ (if (pairp (cdr ints)) (print (cat "    un-narrowed 32-bit results: " (str (cdr ints)))) nil))
+             (_ (if (pairp (cdr ptrs)) (print (cat "    truncated pointer results: " (str (cdr ptrs)))) nil))
+             (st2 (w4-check st1 (cat "win32 PAL: all " (cat (str (car ints)) " int/BOOL/DWORD Win32+Winsock results sign/zero-extended from 32 bits"))
+                    (and (fx= (nth 0 od) 0) (fx>= (car ints) 15) (null (cdr ints)))))
+             (st3 (w4-check st2 (cat "win32 PAL: " (cat (str (car ptrs)) " pointer/HANDLE/SOCKET results kept 64-bit"))
+                    (and (fx>= (car ptrs) 4) (null (cdr ptrs)))))
+             (nm (nth 1 (w4-exec (list "/opt/llvm/bin/llvm-nm" "-u" obj))))
+             (out (nth 1 od))
+             (st4 (w4-check st3 "win32 PAL: sockets closed with closesocket; futex wakes whole bucket; no lazy SRW/CV init"
+                    (and (w4-contains-p nm "closesocket") (w4-contains-p nm "WakeAllConditionVariable")
+                         (not (w4-contains-p nm "WakeConditionVariable\n")) (not (w4-contains-p nm " WakeConditionVariable"))
+                         (not (w4-contains-p nm "InitializeSRWLock")) (not (w4-contains-p nm "InitializeConditionVariable")))))
+             (st5 (w4-check st4 "win32 PAL: append opens FILE_APPEND_DATA|SYNCHRONIZE (0x100004), append+trunc seeks to EOF"
+                    (and (w4-contains-p out "$0x100004") (w4-contains-p nm "SetFilePointerEx"))))
+             (main-dis (w4-after out "<main>:"))
+             (main-end (string-find main-dis ">:" 0))
+             (main-body (if (fx> main-end 0) (sub main-dis 0 main-end) main-dis)))
+        (w4-check st5 "win64 C main: TC stack limit from rt_pal_stack_limit_raw (no fixed rsp-6MiB)"
+          (and (w4-contains-p main-body "<rt_pal_stack_limit_raw>") (not (w4-contains-p main-body "$0x600000"))
+               (w4-contains-p nm "GetCurrentThreadStackLimits")))))))
+
+;; Assemble IR through the object path and return the compiler result (rc out err).
+(def w4-bundle ((ir str) (opts str)) -> (list any) !exec
+  (w4-compiler-call "xa-emit-x64-obj-bundle-opts" (cat "(" (cat ir (cat " () 0 (\"f\") () " (cat opts ")"))))))
+
+;; Win64 page probes for large frames, duplicate-label rejection on every x86-64 object path, and ffi-callback
+;; params accepted in both frozen shapes (list name ty) and (name . ty) by the x86-64 trampoline emitter.
+(def w4-test-asm-units ((st (list i64))) -> (list i64) (!io !exec)
+  (let* ((big "((0 \"f\") (12 4 13344) (11 4 13344) (21))")
+         (w (w4-bundle big "((tc-r15 . t) (win64 . t))"))
+         (a (w4-bundle big "((tc-r15 . t))"))
+         (wo (nth 1 w))
+         (st1 (w4-check st "win64 probes: sub rsp,13344 is preceded by test [rsp-4096/-8192/-12288/-13344] page probes"
+                (and (fx= (nth 0 w) 0)
+                     (w4-contains-p wo "72 133 164 36 0 240 255 255 72 133 164 36 0 224 255 255 72 133 164 36 0 208 255 255 72 133 164 36 224 203 255 255 72 129 236")
+                     (w4-contains-p wo "(\"f\" 32 47 7 ((alloc 7 13344)))"))))
+         (st2 (w4-check st1 "win64 probes: Android-x64 (tc-r15, not Win64) frames are not probed"
+                (and (fx= (nth 0 a) 0) (not (w4-contains-p (nth 1 a) "72 133 164 36")))))
+         (small (w4-bundle "((0 \"f\") (12 4 4088) (11 4 4088) (21))" "((tc-r15 . t) (win64 . t))"))
+         (st3 (w4-check st2 "win64 probes: a frame below one page needs no probe"
+                (and (fx= (nth 0 small) 0) (not (w4-contains-p (nth 1 small) "72 133 164 36")))))
+         (d1 (w4-bundle "((0 \"f\") (21) (0 \"f\") (21))" "((tc-r15 . t) (win64 . t))"))
+         (d2 (w4-compiler-call "xa-emit-x64-obj-bundle" "(((0 \"f\") (21) (0 \"g\") (0 \"f\") (21)) () 0 (\"f\") () ())"))
+         (d3 (w4-compiler-call "xa-compile-air-obj"
+               (cat "(((extern-c c-apply7 \"c_apply7\" ((f (c-fn ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64)) -> i64))) -> i64) "
+                    "(def add7 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64)) -> i64 (+ a h)) "
+                    "(def f-run () -> i64 !ffi (c-apply7 (ffi-callback add7 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64)) -> i64))) "
+                    "(export-c \"__alien_cb_0_add7\" f-run () -> i64)) \"x86-64-linux\" \"/dev/null\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st4 (w4-check st3 "dup labels: Win64/tc-r15 and default x86-64 object assemblers reject a label defined twice"
+                (and (not (fx= (nth 0 d1) 0)) (w4-contains-p (nth 2 d1) "duplicate label definition: f")
+                     (not (fx= (nth 0 d2) 0)) (w4-contains-p (nth 2 d2) "duplicate label definition: f"))))
+         (st5 (w4-check st4 "dup labels: export-c named like a callback trampoline (__alien_cb_0_add7) no longer aliases it"
+                (and (not (fx= (nth 0 d3) 0)) (w4-contains-p (nth 2 d3) "duplicate label definition: __alien_cb_0_add7"))))
+         (cb-l (w4-compiler-call "xa-be-x64-emit-callback-tramps"
+                 "(((\"__alien_cb_0_add2\" \"add2\" ((a i64) (b i64)) \"i64\")) nil nil)"))
+         (cb-p (w4-compiler-call "xa-be-x64-emit-callback-tramps"
+                 "(((\"__alien_cb_0_add2\" \"add2\" ((a . i64) (b . i64)) \"i64\")) nil nil)"))
+         (cb-r (w4-compiler-call "xa-be-x64-emit-callback-tramps"
+                 "(((\"__alien_cb_0_add2\" \"add2\" ((a i64) (b i64)) \"i64\")) (\"x86-64-linux-android\" \"x86-64\" \"android\" \"elf64\" \"\" 0 64 (\"x86-64-linux-android\" \"android\" \"x86-64\" \"portable\")) nil)")))
+    (w4-check st5 "callbacks: SysV small-arity trampoline accepts (name ty) and (name . ty) params identically (tc-r15 too)"
+      (and (fx= (nth 0 cb-l) 0) (fx= (nth 0 cb-p) 0) (equal (nth 1 cb-l) (nth 1 cb-p))
+           (w4-contains-p (nth 1 cb-l) "__alien_cb_0_add2") (fx= (nth 0 cb-r) 0)))))
+
+;; Deterministic LCG step for signature generation.
+(def w4-lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Build an FFI parameter list of n params from seed (types i64 f64 i32 f32 bool u32) as Alien source text, and the
+;; matching backend operand list (imm-i for integer classes, imm-f for FP).
+(def w4-sig-loop ((n i64) (i i64) (seed i64) (ps str) (ops str)) -> (list str)
+  (if (fx>= i n)
+    (list ps ops)
+    (let* ((s1 (w4-lcg seed))
+           (k (fxand (fxshr s1 8) 7))
+           (ty (cond ((fx= k 0) "i64") ((fx= k 1) "f64") ((fx= k 2) "i32") ((fx= k 3) "f32") ((fx= k 4) "bool")
+                     ((fx= k 5) "u32") ((fx= k 6) "f64") (t "i64")))
+           (fp (or (equal ty "f64") (equal ty "f32"))))
+      (w4-sig-loop n (fx+ i 1) s1 (cat ps (cat " (p" (cat (str i) (cat " \"" (cat ty "\")")))))
+        (cat ops (if fp " (imm-f 1.0)" " (imm-i 1)"))))))
+
+;; Normalize one classifier record list to (idx class slot) triples, adding base to stack slots.
+(def w4-cls-norm ((recs (list any)) (base i64) (acc (list any))) -> (list any)
+  (if (null recs)
+    (reverse acc)
+    (let* ((r (car recs))
+           (stk (equal (nth 1 r) "stack")))
+      (w4-cls-norm (cdr recs) base (cons (list (nth 0 r) (nth 1 r) (if stk (fx+ base (nth 2 r)) (nth 2 r))) acc)))))
+
+;; Compare W2's xa-ffi-classify-args with the backend's xa-be-x64-classify-c-args-loop on count signatures
+;; (Win64: backend stack offsets exclude the 32-byte shadow space, so they are rebased by 32); returns mismatches.
+(def w4-cls-loop ((k i64) (count i64) (seed i64) (win64 bool) (bad i64)) -> i64 (!io !exec)
+  (if (fx>= k count)
+    bad
+    (let* ((n (fxand k 15))
+           (n1 (if (fx= n 0) 16 n))
+           (sg (w4-sig-loop n1 0 seed "" ""))
+           (td (if win64
+                 "(\"x86-64-pc-windows-msvc\" \"x86-64\" \"windows\" \"coff64\" \"\" 0 64 (\"x86-64-pc-windows-msvc\" \"windows\" \"x86-64\" \"portable\"))"
+                 "(\"x86-64-linux\" \"x86-64\" \"linux\" \"elf64\" \"\" 0 0 (\"x86-64-linux\" \"linux-glibc\" \"linux\" \"linux-kernel\" \"x86-64\" \"portable\"))"))
+           (r1 (w4-compiler-call "xa-ffi-classify-args" (cat "((" (cat (nth 0 sg) (cat ") " (cat td " 0)"))))))
+           (r2 (w4-compiler-call "xa-be-x64-classify-c-args-loop"
+                 (cat "((" (cat (nth 1 sg) (cat ") nil " (cat (if win64 "t" "nil") " 0 0 0 0 nil)"))))))
+           (ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
+                    (equal (w4-cls-norm (car (parse-lisp (nth 1 r1))) 0 nil)
+                           (w4-cls-norm (car (car (parse-lisp (nth 1 r2)))) (if win64 32 0) nil))))
+           (_ (if ok nil (print (cat "    classifier mismatch: " (nth 0 sg))))))
+      (w4-cls-loop (fx+ k 1) count (w4-lcg (fx+ seed k)) win64 (if ok bad (fx+ bad 1))))))
+
+;; R2 #9: the x86-64 backend classifier must agree with xa-ffi-classify-args (after Win64 shadow-space rebasing)
+;; on many random 1..16-parameter signatures for SysV and Win64, so the two cannot drift silently.
+(def w4-test-classifier-agree ((st (list i64))) -> (list i64) (!io !exec)
+  (let* ((b1 (w4-cls-loop 0 64 7 nil 0))
+         (b2 (w4-cls-loop 0 64 11 t 0))
+         (sanity (w4-cls-norm (list (list 4 "stack" 0 8)) 32 nil)))
+    (w4-check st (cat "classifier agreement: 64 SysV + 64 Win64 signatures, mismatches=" (str (fx+ b1 b2)))
+      (and (fx= b1 0) (fx= b2 0) (equal sanity (list (list 4 "stack" 32)))))))
+
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (sh/mktemp-dir "alien-w4-coff"))
@@ -682,8 +859,11 @@
          (st3 (w4-test-tc-r15-live st2 dir))
          (st4 (w4-test-sysv-ffi2-live st3 dir))
          (st5 (w4-test-win64-seh st4 dir))
-         (p (nth 0 st5))
-         (f (nth 1 st5))
-         (sk (nth 2 st5)))
+         (st6 (w4-test-win32-pal st5 dir))
+         (st7 (w4-test-asm-units st6))
+         (st8 (w4-test-classifier-agree st7))
+         (p (nth 0 st8))
+         (f (nth 1 st8))
+         (sk (nth 2 st8)))
     (print (cat "=== SUMMARY: PASS=" (cat (str p) (cat " FAIL=" (cat (str f) (cat " SKIP=" (cat (str sk) " ===")))))))
     (if (fx= f 0) 0 1)))
