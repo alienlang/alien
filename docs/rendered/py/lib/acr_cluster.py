@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 2 structs | 38 effectful]
+# [Alien pure view (python) | 62 fns, 3 structs | 47 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -50,6 +50,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 import acr_net as net
 
 import acr_tls as tls
+
+import acr_supervisor as sup
 
 # Opaque handles in registry snapshots are monitored, not sent service messages.
 type AcrCluster__ServicePid = Pid[str]
@@ -737,29 +739,221 @@ def acr_cluster__tls_conn_loop(conn: tls.Tlsconnection, handler: Callable[[str],
             else:
                 return acr_cluster__tls_conn_loop(conn2, handler, rest)
 
-# Accept TLS 1.3 peer connections in a green actor loop and spawn a handler actor per tunnel.
-# Continues accepting after client handshake failures (e.g. bad pin) and exits cleanly on 'stop or closed lfd.
+# Bound on one accepted tunnel's TLS 1.3 server handshake, run in its own actor.
+# local
+def acr_cluster__tls_handshake_ms() -> int:
+    return 10000
+
+# End-to-end handshake deadline checked on each acceptor sweep, including stalled handshake writes.
+# local
+def acr_cluster__tls_handshake_deadline_ns() -> int:
+    return 15000000000
+
+# Maximum concurrent in-flight TLS handshakes per listener; further accepts are closed at once so a
+# burst of stalled peers cannot exhaust the shared socket table or actor budget.
+# local
+def acr_cluster__tls_max_handshakes() -> int:
+    return 64
+
+# Accept poll interval so handshake completions, deadlines, and 'stop are serviced while idle.
+# local
+def acr_cluster__tls_accept_poll_ms() -> int:
+    return 1000
+
+# One field of an accept-actor list message: a tag, a socket handle, a worker pid, or a 'down reason.
+type AcrCluster__TlsAccField = str | int | Pid[str]
+
+# Accept-actor mailbox protocol: 'stop, a completed handshake's fd, or a runtime (down pid reason) notice.
+type AcrCluster__TlsAccMsg = str | int | list[AcrCluster__TlsAccField]
+
+# Track in-flight handshakes by fd and start time; index all worker connections in both directions.
+@dataclass(frozen=True)
+class AcrCluster__TlsAccState:
+    stop: bool
+    hs: dict[int, int]
+    conns: dict[int, Pid[str]]
+    fds: dict[Pid[str], int]
+    next_sweep: int
+
+# Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
+# accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
 # local
 # !caps: (!io !fs-ro !actors !try !dyn)
-def acr_cluster__tls_accept_loop(lfd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str], fast_errs: int) -> bool:
-    stop_msg = recv_timeout(0)
-    if (pairp(stop_msg) and al_eq(tail(stop_msg), sym("stop"))):
+def acr_cluster__tls_handshake_conn(fd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str], acceptor: Pid[AcrCluster__TlsAccMsg]) -> bool:
+    xa_try(
+        (lambda : (
+            lambda conn:
+                (
+                    None
+                    if (conn is None)
+                    else (send(acceptor, fd), acr_cluster__tls_conn_loop(conn, handler, cons("", 0)))[-1]
+                )
+        )(tls.acr_tls_accept_fd(fd, cert_der, priv_seed, acr_cluster__tls_handshake_ms())))
+    )
+    return net.acr_tcp_close(fd)
+
+# Forget a worker after its socket was closed, including any occupied handshake slot.
+# local
+def acr_cluster__tls_acc_remove(st: AcrCluster__TlsAccState, fd: int) -> AcrCluster__TlsAccState:
+    conns = acr_cluster__tlsaccstate_conns(st)
+    return acr_cluster__make_tlsaccstate(
+        acr_cluster__tlsaccstate_stop(st),
+        map_del(acr_cluster__tlsaccstate_hs(st), fd),
+        map_del(conns, fd),
+        map_del(acr_cluster__tlsaccstate_fds(st), conns.get(fd)),
+        acr_cluster__tlsaccstate_next_sweep(st)
+    )
+
+# Apply a stop, handshake completion, or worker exit; close the fd even on an abnormal exit.
+# local
+# !caps: !io
+def acr_cluster__tls_acc_apply(st: AcrCluster__TlsAccState, msg: AcrCluster__TlsAccMsg) -> AcrCluster__TlsAccState:
+    match msg:
+        case _xa_m0 if _xa_m0 == sym("stop"):
+            return acr_cluster__tlsaccstate_with_stop(st, True)
+        case [_xa_m0, p, _] if _xa_m0 == sym("down"):
+            fds = acr_cluster__tlsaccstate_fds(st)
+            if (al_truthy(pidp(p)) and (p in fds)):
+                fd = fds.get(p)
+                net.acr_tcp_close(fd)
+                return acr_cluster__tls_acc_remove(st, fd)
+            else:
+                return st
+        case _:
+            if numberp(msg):
+                return acr_cluster__tlsaccstate_with_hs(st, map_del(acr_cluster__tlsaccstate_hs(st), msg))
+            else:
+                return st
+
+# Process messages until the mailbox empties or a stop arrives, including during accept backoff.
+# local
+# !caps: (!io !actors)
+def acr_cluster__tls_acc_drain(st: AcrCluster__TlsAccState, wait_ms: int) -> AcrCluster__TlsAccState:
+    if al_truthy(acr_cluster__tlsaccstate_stop(st)):
+        return st
+    else:
+        m = recv_timeout(wait_ms)
+        if pairp(m):
+            return acr_cluster__tls_acc_drain(acr_cluster__tls_acc_apply(st, tail(m)), 0)
+        else:
+            return st
+
+# Cancel a worker and close its generation-checked socket to wake any pending I/O.
+# local
+# !caps: (!io !actors)
+def acr_cluster__tls_close_worker(p: Pid[str], fd: int) -> bool:
+    sup.exit_actor(p, sym("kill"))
+    return net.acr_tcp_close(fd)
+
+# Drop closed sockets even if a down notice was lost; cancel handshakes past the cutoff.
+# local
+# !caps: (!io !actors)
+def acr_cluster__tls_reap_conns(st: AcrCluster__TlsAccState, ks: list[int], cutoff_ns: int) -> AcrCluster__TlsAccState:
+    if (ks is None):
+        return st
+    else:
+        fd = head(ks)
+        hs = acr_cluster__tlsaccstate_hs(st)
+        st1 = (acr_cluster__tls_acc_remove(st, fd) if (net.acr_tcp_read_opt(fd, 0, 0) is None) else ((acr_cluster__tls_close_worker(acr_cluster__tlsaccstate_conns(st).get(fd), fd), acr_cluster__tls_acc_remove(st, fd))[-1] if ((fd in hs) and (hs.get(fd) <= cutoff_ns)) else st))
+        return acr_cluster__tls_reap_conns(st1, tail(ks), cutoff_ns)
+
+# Sweep at most once per poll interval, even while accepts are continuously ready.
+# local
+# !caps: (!io !actors)
+def acr_cluster__tls_reap_expired(st: AcrCluster__TlsAccState) -> AcrCluster__TlsAccState:
+    now = sys_time_ns()
+    if (now < acr_cluster__tlsaccstate_next_sweep(st)):
+        return st
+    else:
+        return acr_cluster__tls_reap_conns(acr_cluster__tlsaccstate_with_next_sweep(
+            st,
+            al_wrap((now + al_wrap((acr_cluster__tls_accept_poll_ms() * 1000000))))
+        ), map_keys(acr_cluster__tlsaccstate_conns(st)), al_wrap((now - acr_cluster__tls_handshake_deadline_ns())))
+
+# Release all accepted sockets before the accept actor exits and notifies its stopper.
+# local
+# !caps: (!io !actors)
+def acr_cluster__tls_acc_shutdown(conns: dict[int, Pid[str]], ks: list[int]) -> bool:
+    if (ks is None):
         return True
     else:
-        t0 = sys_time_ns()
-        conn = tls.acr_tls_accept(lfd, cert_der, priv_seed, 60000)
-        if (not (conn is None)):
-            spawn((lambda : acr_cluster__tls_conn_loop(conn, handler, cons("", 0))), None)
-            return acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0)
+        fd = head(ks)
+        acr_cluster__tls_close_worker(conns.get(fd), fd)
+        return acr_cluster__tls_acc_shutdown(conns, tail(ks))
+
+# Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
+# worker fails, otherwise start a gated, monitored handshake actor and record it.
+# local
+# !caps: (!io !fs-ro !actors !try !dyn)
+def acr_cluster__tls_admit(st: AcrCluster__TlsAccState, fd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str]) -> AcrCluster__TlsAccState:
+    if (al_len(acr_cluster__tlsaccstate_hs(st)) >= acr_cluster__tls_max_handshakes()):
+        net.acr_tcp_close(fd)
+        return st
+    else:
+        me: Pid[AcrCluster__TlsAccMsg] = self()
+        sr = xa_try(
+            (lambda : spawn(
+                (lambda : (recv(), acr_cluster__tls_handshake_conn(fd, cert_der, priv_seed, handler, me))[-1]),
+                None
+            ))
+        )
+        if (not (vecp(sr) and al_eq(al_at(sr, 0), sym("ok")))):
+            net.acr_tcp_close(fd)
+            return st
         else:
-            stop2 = recv_timeout(0)
-            elapsed = al_wrap((sys_time_ns() - t0))
-            if (pairp(stop2) and al_eq(tail(stop2), sym("stop"))):
-                return True
-            elif ((elapsed < 5000000) and (fast_errs >= 8)):
-                return None
+            w: Pid[str] = al_at(sr, 1)
+            mr = xa_try((lambda : (monitor(w), send(w, sym("go")), True)[-1]))
+            if (not (vecp(mr) and al_eq(al_at(mr, 0), sym("ok")))):
+                sup.exit_actor(w, sym("kill"))
+                net.acr_tcp_close(fd)
+                return st
             else:
-                return acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, (al_wrap((fast_errs + 1)) if (elapsed < 5000000) else 0))
+                return acr_cluster__make_tlsaccstate(
+                    None,
+                    map_put(acr_cluster__tlsaccstate_hs(st), fd, sys_time_ns()),
+                    map_put(acr_cluster__tlsaccstate_conns(st), fd, w),
+                    map_put(acr_cluster__tlsaccstate_fds(st), w, fd),
+                    acr_cluster__tlsaccstate_next_sweep(st)
+                )
+
+# Stop accepting first, then signal cancellation and close all admitted connections.
+# local
+# !caps: (!io !actors)
+def acr_cluster__tls_stop_acceptor(lfd: int, st: AcrCluster__TlsAccState) -> bool:
+    net.acr_tcp_close(lfd)
+    conns = acr_cluster__tlsaccstate_conns(st)
+    return acr_cluster__tls_acc_shutdown(conns, map_keys(conns))
+
+# Accept TCP peer connections in a green actor loop and admit one handshake + handler actor per tunnel
+# (at most tls-max-handshakes handshaking at once). Continues after handshake failures and exits on
+# 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
+# after 8 fast errors, and a 'stop arriving during that backoff is never lost.
+# local
+# !caps: (!io !fs-ro !actors !try !dyn)
+def acr_cluster__tls_accept_loop(lfd: int, cert_der: str, priv_seed: str, handler: Callable[[str], str], fast_errs: int, st0: AcrCluster__TlsAccState) -> bool:
+    st = acr_cluster__tls_acc_drain(st0, 0)
+    if al_truthy(acr_cluster__tlsaccstate_stop(st)):
+        return acr_cluster__tls_stop_acceptor(lfd, st)
+    else:
+        live = acr_cluster__tls_reap_expired(st)
+        t0 = sys_time_ns()
+        fd = net.acr_tcp_accept_opt(lfd, acr_cluster__tls_accept_poll_ms())
+        st2 = acr_cluster__tls_acc_drain(live, 0)
+        elapsed = al_wrap((sys_time_ns() - t0))
+        if al_truthy(acr_cluster__tlsaccstate_stop(st2)):
+            if (not (fd is None)):
+                net.acr_tcp_close(fd)
+            return acr_cluster__tls_stop_acceptor(lfd, st2)
+        elif (net.acr_tcp_read_opt(lfd, 0, 0) is None):
+            if (not (fd is None)):
+                net.acr_tcp_close(fd)
+            return acr_cluster__tls_stop_acceptor(lfd, st2)
+        elif (not (fd is None)):
+            return acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, acr_cluster__tls_admit(st2, fd, cert_der, priv_seed, handler))
+        elif ((elapsed < 5000000) and (fast_errs >= 8)):
+            return acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, acr_cluster__tls_acc_drain(st2, 20))
+        else:
+            return acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, (al_wrap((fast_errs + 1)) if (elapsed < 5000000) else 0), st2)
 
 # Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
 # handler maps each decrypted request payload string to its response payload string.
@@ -772,30 +966,37 @@ def acr_cluster__cluster_tls_listen(port: int, cert_der: str, priv_seed: str, ha
         lr = net.acr_tcp_listen(port)
         lfd = head(lr)
         actual_port = tail(lr)
-        parent = self()
-        spid = spawn(
-            (lambda : (send(parent, [sym("tls-ready"), actual_port]), acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0))[-1]),
-            None
+        sr = xa_try(
+            (lambda : spawn(
+                (lambda : acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, acr_cluster__make_tlsaccstate(None, {}, {}, {}, 0))),
+                None
+            ))
         )
-        __xar_msg = recv_timeout(5000)  # recv-match
-        if __xar_msg is None:
-            net.acr_tcp_close(lfd)
-            raise RuntimeError("cluster-tls-listen: startup timeout")
+        if al_eq(al_at(sr, 0), sym("ok")):
+            return acr_cluster__make_clustertlslistener(lfd, actual_port, cert_der, pub, al_at(sr, 1))
         else:
-            __xar_m = __xar_msg[1]
-            match __xar_m:
-                case [_xa_m0, p] if _xa_m0 == sym("tls-ready"):
-                    return acr_cluster__make_clustertlslistener(lfd, p, cert_der, pub, spid)
+            net.acr_tcp_close(lfd)
+            raise RuntimeError("cluster-tls-listen: could not spawn acceptor")
 
 # Return the bound TCP port of a running ClusterTlsListener.
 def acr_cluster__cluster_tls_port(listener: AcrCluster__ClusterTlsListener) -> int:
     return acr_cluster__clustertlslistener_port(listener)
 
-# Stop a running ClusterTlsListener by signaling its accept actor and closing its listening socket.
-# !caps: (!io !actors)
+# Stop the acceptor and close its sockets. Return nil if its exit is not confirmed within 5 s.
+# !caps: (!io !actors !try)
 def acr_cluster__cluster_tls_stop(listener: AcrCluster__ClusterTlsListener) -> bool:
-    send(acr_cluster__clustertlslistener_srv_pid(listener), sym("stop"))
-    return net.acr_tcp_close(acr_cluster__clustertlslistener_lfd(listener))
+    spid = acr_cluster__clustertlslistener_srv_pid(listener)
+    monitor(spid)
+    xa_try((lambda : send(spid, sym("stop"))))
+    net.acr_tcp_close(acr_cluster__clustertlslistener_lfd(listener))
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [_xa_m0, p, why] if (_xa_m0 == sym("down") and al_equal(p, spid)):
+                return al_bool((not al_eq(why, sym("error"))))
 
 # Open a TLS 1.3 encrypted inter-node tunnel pinned to the peer's 32-byte Ed25519 public key.
 # Rejects any non-32-byte pin or mismatched server certificate key.
