@@ -448,7 +448,7 @@
       (t "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"))))
 
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-;; par, and the green-stack frame-guard accounting).
+;; par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
 (def xa-acr-selftest-all () (!jit !io !try)
   (let* ((r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
@@ -465,5 +465,7 @@
          (r7 (xa-acr-selftest-par))
          (_7 (xa-acr-c-show-selftest r7))
          (r8 (xa-acr-selftest-frame-guard))
-         (_8 (xa-acr-c-show-selftest r8)))
-    "acr-selftest-all ok (8/8)"))
+         (_8 (xa-acr-c-show-selftest r8))
+         (r9 (xa-acr-selftest-rt-qos))
+         (_9 (xa-acr-c-show-selftest r9)))
+    "acr-selftest-all ok (9/9)"))
