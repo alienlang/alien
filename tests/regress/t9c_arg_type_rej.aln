@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Wave-T9C: mismatched concrete argument types of a trait method are rejected.
 (trait (Ord a) (cmp ((x a) (y a)) -> i64))
 (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))

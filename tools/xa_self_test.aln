@@ -603,15 +603,15 @@
 ;;;            tools/ vs src/ Name Collision Audit (100% Native Lisp + Persistent HAMT!)
 ;;; ============================================================================
 
-;; Return the canonical 40-module concatenation order for assembling `src/xa_compiler_all.aln`.
+;; Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
 (def xat-compiler-modules ()
-  (list "xa_ir_asm" "xa_obj_elf" "xa_obj_macho" "xa_stdlib" "xa_stdlib_embed" "xa_air" "xa_air_lower"
-        "xa_ffi_abi" "xa_air_rt" "xa_air_rt_pal"
+  (list "xa_ir_asm" "xa_obj_elf" "xa_obj_macho" "xa_obj_coff" "xa_obj_wasm" "xa_stdlib" "xa_stdlib_embed"
+        "xa_air" "xa_air_lower" "xa_ffi_abi" "xa_air_rt" "xa_air_rt_pal" "xa_air_rt_pal_win"
         "xa_air_rt_w1_num" "xa_air_rt_w1_data" "xa_air_rt_w1_sys"
         "xa_air_rt_w2_sb" "xa_air_rt_w2_par" "xa_air_rt_x64_tmpl"
         "xa_air_rt_x64_tmpl_core" "xa_air_rt_x64_tmpl_num" "xa_air_rt_x64_tmpl_data" "xa_air_rt_x64_tmpl_sys"
         "xa_air_rt_x64_tmpl_sb" "xa_air_rt_x64_tmpl_par" "xa_air_rt_x64_tmpl_pal" "xa_air_opt" "xa_air_ra"
-        "xa_be_x64" "xa_be_a64" "xa_comp_analysis" "xa_comp_mod"
+        "xa_be_x64" "xa_be_a64" "xa_be_wasm" "xa_comp_analysis" "xa_comp_mod"
         "xa_acr_driver" "xa_acr_x64_switch" "xa_acr_a64_switch" "xa_acr_links"
         "xa_acr_runtime" "xa_acr_dirty_io" "xa_acr_reactor" "xa_acr_par" "xa_acr_pass"
         "xa_acr_compile" "xa_acr_compile_a64"))
@@ -2232,7 +2232,7 @@
                           (print (cat "  [PASS] Phase 0 (" (str ms) " ms): "
                                                 (str ndefs) " defuns ("
                                                 (str (len assembled)) " B), "
-                                                "40-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
+                                                "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
                                                 (str fcnt) " tools/*.aln files)"))
                           nil))))))))))))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1204 fns, 0 structs | 148 effectful]
+// [Alien pure view (ts) | 1213 fns, 0 structs | 148 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -635,6 +635,20 @@ export function xaeLenvFind<K, V>(sym_2: K, lenv: readonly [K, V][]): unknown {
 /** Private missing-binding marker keeps bound nil distinct from an absent global. */
 export function xaeUnboundSentinel(): unknown {
   return null;
+}
+
+/**
+ * Rejects a trait method named outside call-head position. Wave-T9C resolves every trait call statically to its
+ * impl helper, so the compiler has no dispatcher object to pass around and rejects the bare name; the evaluator's
+ * internal dispatcher binding must not make a first-class trait method work here but not when compiled.
+ */
+// local
+function xaeChkNotTraitValue(sym_2: string, v: unknown): unknown {
+  if (al_eq(al_at(v(), 0n), sym("xae-trait-disp"))) {
+    return xaeRaise(("Unbound variable: " + String(sym_2)));
+  } else {
+    return v;
+  }
 }
 
 /**
@@ -2715,7 +2729,8 @@ export function xaeEvalNtRaw(expr: unknown, lenv: unknown, genv: unknown): unkno
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalNtD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (symbolp(expr)) {
-    return [xaeEnvLookup(expr, lenv, genv), genv];
+    const v = xaeEnvLookup(expr, lenv, genv);
+    return [(al_truthy(functionp(v)) ? xaeChkNotTraitValue(expr, v) : v), genv];
   } else if (pairp(expr)) {
     if (al_truthy(xaeDepthLimitP(d, genv))) {
       return xaeRaise("Maximum recursion depth exceeded");
@@ -3544,13 +3559,13 @@ function xaeApplyDescD(desc: unknown, argVals: unknown, genv: unknown, d: bigint
     const ar = al_at(desc, 4n);
     const n = xaeProperListLenLoop(argVals, 0n);
     if ((!(n === ar))) {
-      return xaeRaiseArity(m, ar, n);
+      return xaeRaise(("Type error: trait method " + m + " expects " + String(ar) + " arguments"));
     } else {
       const smap = xaeGenvStructs(genv);
       const ty = xaeTraitValTyname(nth(self, argVals), smap);
       const impl = xaeLookupImpl(tr, ty, smap);
       if ((impl === null)) {
-        return xaeRaise(("Type error: no impl of trait " + tr + " for type " + ty + " (calling trait method " + m + ")"));
+        return xaeRaise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"));
       } else {
         const fn = (
           (impl.get(stringToSymbol(m)) === null)
@@ -3560,6 +3575,7 @@ function xaeApplyDescD(desc: unknown, argVals: unknown, genv: unknown, d: bigint
         if ((!al_truthy(functionp(fn)))) {
           return xaeRaise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m));
         } else {
+          const _at = xaeTraitChkArgTys(tr, m, ty, argVals, smap);
           return xaeApplyTailD(fn, argVals, genv, d);
         }
       }
@@ -8077,6 +8093,66 @@ export function xaeTraitValTyname(v: unknown, smap: unknown): string {
 }
 
 /**
+ * Concrete type one trait method parameter demands at a dispatched call, or "" when the evaluator cannot compare
+ * it against a runtime value: the trait's own type parameter resolves to the impl target, a bare primitive or
+ * declared struct/data name stands for itself, and anything else (container, fn type, alias) is left to the
+ * ordinary parameter guard.
+ */
+export function xaeTraitParamWant(pty: unknown, tp: string, ty: string, smap: unknown): string {
+  if (((!symbolp(pty)) || (pty === null))) {
+    return "";
+  } else {
+    const nm = stringDowncase(String(pty));
+    if (al_equal(nm, tp)) {
+      return ty;
+    } else if ((!(xaeLookupAlias(nm, smap) === null))) {
+      return "";
+    } else if (al_truthy(xaeImplTargetOkP(nm, smap))) {
+      return nm;
+    } else {
+      return "";
+    }
+  }
+}
+
+/**
+ * Rejects an argument whose runtime type differs from the one the trait signature demands at a dispatched call:
+ * one argument picks the impl, and every comparable parameter must then agree with the instantiated signature.
+ */
+export function xaeTraitChkArgLoop(ps: unknown, args: unknown, tp: string, ty: string, m: string, i: bigint, smap: unknown): boolean {
+  if (((!pairp(ps)) || (!pairp(args)))) {
+    return true;
+  } else {
+    const p = head(ps);
+    const want = ((pairp(p) && pairp(tail(p))) ? xaeTraitParamWant(head(tail(p)), tp, ty, smap) : "");
+    const got = (al_equal(want, "") ? "" : xaeTraitValTyname(head(args), smap));
+    if (((!(al_equal(want, ""))) && (!(al_equal(want, got))))) {
+      return xaeRaise(("Type error: argument " + String(i) + " of trait method " + m + " expects " + want + " but got " + got));
+    } else {
+      return xaeTraitChkArgLoop(tail(ps), tail(args), tp, ty, m, al_wrap((i + 1n)), smap);
+    }
+  }
+}
+
+/**
+ * Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
+ * parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
+ */
+export function xaeTraitChkArgTys(tr: string, m: string, ty: string, argVals: unknown, smap: unknown): boolean {
+  const trec = xaeLookupTrait(tr, smap);
+  if ((trec === null)) {
+    return true;
+  } else {
+    const rec = xaeTraitMethodRec(al_at(trec, 2n), m);
+    if ((rec === null)) {
+      return true;
+    } else {
+      return xaeTraitChkArgLoop(al_at(rec, 1n), argVals, al_at(trec, 1n), ty, m, 1n, smap);
+    }
+  }
+}
+
+/**
  * Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
  * still honouring lexical shadowing (a let/param binding of the name is found before this global).
  */
@@ -8090,22 +8166,28 @@ export function xaeMakeTraitDisp(tr: string, m: string, self: bigint, ar: bigint
 /** Validates the `(Name a)` header of a trait declaration, returning (values lowercase-name tparam). */
 export function xaeParseTraitHdr(hdr: unknown, smap: unknown): unknown {
   if (((!pairp(hdr)) ||
-    (!(xaeProperListLenLoop(hdr, 0n) === 2n)) ||
+    (!al_truthy(xaeProperListP(hdr))) ||
     (!symbolp(head(hdr))) ||
-    (head(hdr) === null) ||
-    (!symbolp(head(tail(hdr)))) ||
-    (head(tail(hdr)) === null))) {
+    (head(hdr) === null))) {
     return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
   } else {
     const raw = String(head(hdr));
     const low = stringDowncase(raw);
-    const tplow = stringDowncase(String(head(tail(hdr))));
-    if ((al_truthy(xaeSymBangP(head(hdr))) ||
+    const one = (
+      al_bool((xaeProperListLenLoop(hdr, 0n) === 2n)) &&
+      (symbolp(head(tail(hdr))) && al_bool((!(head(tail(hdr)) === null))))
+    );
+    const tplow = (al_truthy(one) ? stringDowncase(String(head(tail(hdr)))) : "");
+    if ((!al_truthy(one))) {
+      return xaeRaise(("Trait error: trait " + low + " expects exactly 1 type parameter"));
+    } else if (al_truthy(xaeSymBangP(head(tail(hdr))))) {
+      return xaeRaise(("Trait error: effect parameters are not supported in the header of trait " + low));
+    } else if (al_truthy(xaeKnownTypeSymP(head(tail(hdr))))) {
+      return xaeRaise(("Trait error: invalid type parameter " + tplow + " in trait " + low));
+    } else if ((al_truthy(xaeSymBangP(head(hdr))) ||
       al_truthy(xaeKnownTypeSymP(head(hdr))) ||
       (stringFind(raw, "/", 0n) >= 0n))) {
       return xaeRaise(("Trait error: invalid trait name " + low));
-    } else if ((al_truthy(xaeSymBangP(head(tail(hdr)))) || al_truthy(xaeKnownTypeSymP(head(tail(hdr)))))) {
-      return xaeRaise(("Trait error: invalid type parameter " + tplow + " in trait " + low));
     } else if ((!(xaeLookupTrait(low, smap) === null))) {
       return xaeRaise(("Trait error: duplicate trait " + low));
     } else if (((!(smap.get(stringToSymbol(("__stype:" + low))) === null)) ||
@@ -8145,7 +8227,7 @@ export function xaeTraitChkParams(ps: unknown, mlow: string, tname: string, smap
       (!(xaeProperListLenLoop(p, 0n) === 2n)) ||
       (!symbolp(head(p))) ||
       (head(p) === null))) {
-      return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " requires typed (name type) parameters"));
+      return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " requires typed parameters ((x a) ...)"));
     } else {
       xaeValidateAndExpandRetType(head(tail(p)), smap, tpset, new Map());
       return xaeTraitChkParams(tail(ps), mlow, tname, smap, tpset);
@@ -8159,14 +8241,14 @@ export function xaeTraitChkParams(ps: unknown, mlow: string, tname: string, smap
  */
 export function xaeParseTraitMethod(msig: unknown, tname: string, tp: string, seen: unknown, smap: unknown): unknown {
   const n = xaeProperListLenLoop(msig, 0n);
-  if (((n < 4n) || (n > 5n) || (!pairp(msig)) || (!symbolp(head(msig))) || (head(msig) === null))) {
+  if (((n > 5n) || (!pairp(msig)) || (!symbolp(head(msig))) || (head(msig) === null))) {
     return xaeRaise(("Trait error: malformed method signature in trait " + tname));
   } else {
     const mraw = String(head(msig));
     const mlow = stringDowncase(mraw);
-    const params = head(tail(msig));
-    const arrow = nth(2n, msig);
-    const ret = nth(3n, msig);
+    const params = ((n >= 2n) ? head(tail(msig)) : null);
+    const arrow = ((n >= 3n) ? nth(2n, msig) : null);
+    const ret = ((n >= 4n) ? nth(3n, msig) : null);
     const eff = ((n === 5n) ? nth(4n, msig) : null);
     const tpset = xaeTparamSet([tp], new Map());
     const owner = xaeTraitOfMethod(mlow, smap);
@@ -8177,9 +8259,9 @@ export function xaeParseTraitMethod(msig: unknown, tname: string, tp: string, se
     } else if (seen.has(mlow)) {
       return xaeRaise(("Trait error: duplicate method " + mlow + " in trait " + tname));
     } else if ((!(owner === null))) {
-      return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " is already declared by trait " + owner));
-    } else if (((!symbolp(arrow)) || (!(al_equal(stringDowncase(String(arrow)), "->"))))) {
-      return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " requires a -> return type"));
+      return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " collides with trait " + owner));
+    } else if (((n < 4n) || (!symbolp(arrow)) || (!(al_equal(stringDowncase(String(arrow)), "->"))))) {
+      return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " must declare a return type"));
     } else if ((xaeProperListLenLoop(params, 0n) < 1n)) {
       return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " requires at least 1 parameter"));
     } else {
@@ -8190,7 +8272,7 @@ export function xaeParseTraitMethod(msig: unknown, tname: string, tp: string, se
       const _rt = xaeValidateAndExpandRetType(ret, smap, tpset, new Map());
       const self = xaeTraitSelfIdx(params, tp, 0n);
       if ((self < 0n)) {
-        return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " has no parameter of type " + tp));
+        return xaeRaise(("Trait error: method " + mlow + " of trait " + tname + " must take a parameter of type " + tp));
       } else {
         return [mlow, params, ret, eff, self, xaeProperListLenLoop(params, 0n)];
       }
@@ -8360,20 +8442,21 @@ export function xaeImplChkArity(params: unknown, rec: unknown, mlow: string, tna
   if ((n === al_at(rec, 5n))) {
     return true;
   } else {
-    return xaeRaise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " takes " + String(n) + " parameters, trait declares " + String(al_at(rec, 5n))));
+    return xaeRaise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " has the wrong parameter count (takes " + String(n) + ", trait declares " + String(al_at(rec, 5n)) + ")"));
   }
 }
 
 /**
  * Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
- * to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree).
+ * to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree). `pre` names
+ * the offending position and `verb` carries the compiler's wording for it.
  */
-export function xaeImplChkType(actual: unknown, expected: unknown, what: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown): unknown {
+export function xaeImplChkType(actual: unknown, expected: unknown, pre: string, verb: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown): unknown {
   const want = xaeSubstTparam(expected, tp, tysym);
   if (al_equal(xaeNormType(want, new Map(), smap), xaeNormType(actual, new Map(), smap))) {
     return true;
   } else {
-    return xaeRaise(("Impl error: " + what + " of trait " + tname + " for " + ty + " must be " + xaeFormatSexp(want) + ", got " + xaeFormatSexp(actual)));
+    return xaeRaise(("Impl error: " + pre + " of trait " + tname + " for " + ty + " " + verb + " " + xaeFormatSexp(want) + ", got " + xaeFormatSexp(actual)));
   }
 }
 
@@ -8385,9 +8468,9 @@ export function xaeImplChkParamTypes(ps: unknown, sigs: unknown, mlow: string, t
     (!(xaeProperListLenLoop(head(ps), 0n) === 2n)) ||
     (!symbolp(head(head(ps)))) ||
     (head(head(ps)) === null))) {
-    return xaeRaise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " requires typed (name type) parameters"));
+    return xaeRaise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " requires typed parameters"));
   } else {
-    xaeImplChkType(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + stringDowncase(String(head(head(ps)))) + " of method " + mlow), tname, ty, tp, tysym, smap);
+    xaeImplChkType(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + stringDowncase(String(head(head(ps)))) + " of method " + mlow), "must have type", tname, ty, tp, tysym, smap);
     return xaeImplChkParamTypes(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap);
   }
 }
@@ -8418,10 +8501,12 @@ export function xaeImplBuildMethod(dform: unknown, rec: unknown, tname: string, 
     } else {
       const smap = xaeGenvStructs(genv);
       const ret = head(tail(after));
-      const body = xaeSplitDefunCap(tail(tail(after)), new Map());
+      const rem = xaeSplitDefunCap(tail(tail(after)), new Map());
+      const cinfo = xaeSplitContractsLoop(rem, null, null, null);
+      const body = al_at(cinfo, 3n);
       const _ar = xaeImplChkArity(params, rec, mlow, tname, ty);
       const _pt = xaeImplChkParamTypes(params, al_at(rec, 1n), mlow, tname, ty, tp, tysym, smap);
-      const _rt = xaeImplChkType(ret, al_at(rec, 2n), ("return type of method " + mlow), tname, ty, tp, tysym, smap);
+      const _rt = xaeImplChkType(ret, al_at(rec, 2n), ("method " + mlow), "must return", tname, ty, tp, tysym, smap);
       const _ec = (
         al_truthy(xaeEffSameP(xaeDefunCapSpec(tail(tail(after))), al_at(rec, 3n)))
           ? true
@@ -8433,8 +8518,14 @@ export function xaeImplBuildMethod(dform: unknown, rec: unknown, tname: string, 
           ? xaeRaise(("Impl error: method " + mlow + " of trait " + tname + " cannot take &rest parameters"))
           : true
       );
+      const reqs = append(al_at(pinfo, 1n), al_at(cinfo, 0n));
+      const ens = al_at(cinfo, 1n);
+      const decs = al_at(cinfo, 2n);
       const _bv = xaeValidateExprsTypes(body, smap, new Map(), new Map());
-      return xaeMakeCloTr(al_at(pinfo, 0n), body, null, genv, mlow, al_at(pinfo, 1n), null, null, xaeOptPts(xaeParamsPtypes(params, new Map(), smap)), xaeRetMarker(ret, new Map(), smap), -1n);
+      const _qv = xaeValidateExprsTypes(reqs, smap, new Map(), new Map());
+      const _ev = xaeValidateExprsTypes(ens, smap, new Map(), new Map());
+      const _dv = xaeValidateExprsTypes(decs, smap, new Map(), new Map());
+      return xaeMakeCloTr(al_at(pinfo, 0n), body, null, genv, mlow, reqs, ens, decs, xaeOptPts(xaeParamsPtypes(params, new Map(), smap)), xaeRetMarker(ret, new Map(), smap), -1n);
     }
   }
 }
@@ -8462,7 +8553,7 @@ export function xaeImplMethodsLoop(dfs: unknown, trec: unknown, tname: string, t
     if (al_equal(mnm, "")) {
       return xaeRaise(("Impl error: malformed method clause in impl of trait " + tname + " for " + ty));
     } else if ((rec === null)) {
-      return xaeRaise(("Impl error: " + mnm + " is not a method of trait " + tname));
+      return xaeRaise(("Impl error: trait " + tname + " has no method " + mnm));
     } else if (acc.has(stringToSymbol(mnm))) {
       return xaeRaise(("Impl error: duplicate method " + mnm + " in impl of trait " + tname + " for " + ty));
     } else {
@@ -8493,20 +8584,21 @@ export function xaeEvalImpl(args: unknown, genv: unknown): unknown {
     (!pairp(head(args))) ||
     (!(xaeProperListLenLoop(head(args), 0n) === 2n)) ||
     (!symbolp(head(head(args)))) ||
-    (head(head(args)) === null) ||
-    (!symbolp(head(tail(head(args))))) ||
-    (head(tail(head(args))) === null))) {
+    (head(head(args)) === null))) {
     return xaeRaise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
   } else {
     const smap = xaeGenvStructs(genv);
     const tname = stringDowncase(String(head(head(args))));
     const tysym = head(tail(head(args)));
-    const ty = stringDowncase(String(tysym));
+    const tyok = (symbolp(tysym) && al_bool((!(tysym === null))));
+    const ty = (al_truthy(tyok) ? stringDowncase(String(tysym)) : "");
     const trec = xaeLookupTrait(tname, smap);
     if ((trec === null)) {
       return xaeRaise(("Impl error: unknown trait " + tname));
+    } else if ((!al_truthy(tyok))) {
+      return xaeRaise(("Impl error: invalid target type " + xaeFormatSexp(tysym) + " for trait " + tname));
     } else if ((!(al_truthy(xaeImplTargetOkP(ty, smap))))) {
-      return xaeRaise(("Impl error: " + ty + " is not a primitive, struct, or data type"));
+      return xaeRaise(("Impl error: invalid target type " + ty + " for trait " + tname));
     } else if ((!(xaeLookupImpl(tname, ty, smap) === null))) {
       return xaeRaise(("Impl error: duplicate impl of trait " + tname + " for " + ty));
     } else if ((!pairp(tail(args)))) {
@@ -8554,23 +8646,23 @@ export function xaeTconSpec(cs: unknown, params: unknown, acc: unknown): unknown
 }
 
 /** Rejects a constrained generic header naming a trait that is not declared. */
-export function xaeValidateConstraintTraits(traits: unknown, tp: string, smap: unknown): unknown {
+export function xaeValidateConstraintTraits(traits: unknown, tp: string, fname: string, smap: unknown): unknown {
   if ((!pairp(traits))) {
     return true;
   } else if ((xaeLookupTrait(head(traits), smap) === null)) {
-    return xaeRaise(("Type error: unknown trait " + head(traits) + " constraining type parameter " + tp));
+    return xaeRaise(("Type error: unknown trait " + head(traits) + " in constraint on type parameter " + tp + " of " + fname));
   } else {
-    return xaeValidateConstraintTraits(tail(traits), tp, smap);
+    return xaeValidateConstraintTraits(tail(traits), tp, fname, smap);
   }
 }
 
 /** Validates every trait constraint of a def/defun header against the declared traits. */
-export function xaeValidateConstraints(cs: unknown, smap: unknown): unknown {
+export function xaeValidateConstraints(cs: unknown, fname: string, smap: unknown): unknown {
   if ((!pairp(cs))) {
     return true;
   } else {
-    xaeValidateConstraintTraits(tail(head(cs)), head(head(cs)), smap);
-    return xaeValidateConstraints(tail(cs), smap);
+    xaeValidateConstraintTraits(tail(head(cs)), head(head(cs)), fname, smap);
+    return xaeValidateConstraints(tail(cs), fname, smap);
   }
 }
 
@@ -8579,7 +8671,7 @@ export function xaeTconChkTraits(traits: unknown, tp: string, ty: string, smap: 
   if ((!pairp(traits))) {
     return true;
   } else if ((xaeLookupImpl(head(traits), ty, smap) === null)) {
-    return xaeRaise(("Type error: " + ty + " does not implement trait " + head(traits) + " required by type parameter " + tp));
+    return xaeRaise(("Type error: type " + ty + " does not implement trait " + head(traits) + " (required by type parameter " + tp + ")"));
   } else {
     return xaeTconChkTraits(tail(traits), tp, ty, smap);
   }
@@ -8704,7 +8796,7 @@ export function xaeTcallChkArgs(args: unknown, hn: string, tr: string, pmap: unk
     const a = head(args);
     const ent = ((symbolp(a) && (!(a === null))) ? pmap.get(stringDowncase(String(a))) : null);
     if (((!(ent === null)) && (xaeTconHasTraitP(tr, tail(ent)) === null))) {
-      return xaeRaise(("Type error: unconstrained trait call " + hn + ": type parameter " + head(ent) + " is not constrained by trait " + tr));
+      return xaeRaise(("Type error: type parameter " + head(ent) + " lacks required trait constraint " + tr));
     } else {
       return xaeTcallChkArgs(tail(args), hn, tr, pmap);
     }
@@ -8969,50 +9061,149 @@ export function xaeXatChkCons(cns: unknown, ps: unknown, args: unknown, hn: stri
 }
 
 /**
- * Audits one call head: only a registered constrained generic constrains its arguments, and only a call written
- * with exactly its declared arity is a direct call site (a macro such as ->> supplies arguments later, and the
- * compiler audits the expansion, so a shorter or longer form is left to the ordinary arity check).
+ * Adds the names a let/let* /par-let binding list introduces to the shadow set, so a lexical rebinding of a
+ * constrained generic's name is never audited as a call to it.
  */
-export function xaeXatAuditCall(hn: string, args: unknown, smap: unknown): unknown {
-  const cns = smap.get(stringToSymbol(("__xat_gcons:" + hn)));
-  if ((cns === null)) {
+export function xaeXatShadowLet(bnds: unknown, sh: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return sh;
+  } else {
+    const b = head(bnds);
+    return xaeXatShadowLet(tail(bnds), ((!pairp(b)) ? sh : ((symbolp(head(b)) && (!(head(b) === null))) ? mapPut(sh, stringDowncase(String(head(b))), true) : ((pairp(head(b)) && symbolp(head(head(b))) && (!(head(head(b)) === null))) ? mapPut(sh, stringDowncase(String(head(head(b)))), true) : sh))));
+  }
+}
+
+/** Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike. */
+export function xaeXatShadowParams(ps: unknown, sh: unknown): unknown {
+  if ((!pairp(ps))) {
+    return sh;
+  } else {
+    const p = head(ps);
+    return xaeXatShadowParams(tail(ps), ((symbolp(p) && (!(p === null))) ? mapPut(sh, stringDowncase(String(p)), true) : ((pairp(p) && symbolp(head(p)) && (!(head(p) === null))) ? mapPut(sh, stringDowncase(String(head(p))), true) : sh)));
+  }
+}
+
+/**
+ * Audits one call head: only a registered, unshadowed constrained generic constrains its arguments. `adj` is the
+ * count a surrounding `->>` supplies later, so a threaded step is measured against its remaining arity.
+ */
+export function xaeXatAuditCall(hn: string, args: unknown, adj: bigint, sh: unknown, smap: unknown): unknown {
+  if (sh.has(hn)) {
     return true;
   } else {
-    const ps = smap.get(stringToSymbol(("__xat_gparams:" + hn)));
-    if ((xaeProperListLenLoop(ps, 0n) === xaeProperListLenLoop(args, 0n))) {
-      return xaeXatChkCons(cns, ps, args, hn, smap);
-    } else {
+    const cns = smap.get(stringToSymbol(("__xat_gcons:" + hn)));
+    if ((cns === null)) {
       return true;
+    } else {
+      const ps = smap.get(stringToSymbol(("__xat_gparams:" + hn)));
+      const declared = xaeProperListLenLoop(ps, 0n);
+      const got = xaeProperListLenLoop(args, 0n);
+      if ((!(al_wrap((declared - adj)) === got))) {
+        return xaeRaise(("Type error: constrained generic " + hn + " expects " + String(declared) + " arguments"));
+      } else if ((adj === 0n)) {
+        return xaeXatChkCons(cns, ps, args, hn, smap);
+      } else {
+        return true;
+      }
     }
   }
 }
 
-/** Walks one body form for calls to constrained generics, leaving quoted data alone. */
-export function xaeXatAuditForm(f: unknown, smap: unknown): unknown {
+/** Audits the steps of a `->>` pipeline, each of which receives the threaded value as one extra trailing argument. */
+export function xaeXatAuditThread(steps: unknown, sh: unknown, smap: unknown): unknown {
+  if ((!pairp(steps))) {
+    return true;
+  } else {
+    const s = head(steps);
+    if ((pairp(s) && al_truthy(xaeProperListP(s)) && symbolp(head(s)) && (!(head(s) === null)))) {
+      const hn = stringDowncase(String(head(s)));
+      if ((al_equal(hn, "quote") || al_equal(hn, "quasiquote"))) {
+        true;
+      } else {
+        xaeXatAuditCall(hn, tail(s), 1n, sh, smap);
+        xaeXatAuditL(tail(s), sh, smap);
+      }
+    } else {
+      xaeXatAuditForm(s, sh, smap);
+    }
+    return xaeXatAuditThread(tail(steps), sh, smap);
+  }
+}
+
+/**
+ * Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
+ * alone, so literal data is never mistaken for a call.
+ */
+export function xaeXatAuditClauses(cls: unknown, sh: unknown, smap: unknown): unknown {
+  if ((!pairp(cls))) {
+    return true;
+  } else {
+    if (pairp(head(cls))) {
+      xaeXatAuditL(tail(head(cls)), sh, smap);
+    } else {
+      true;
+    }
+    return xaeXatAuditClauses(tail(cls), sh, smap);
+  }
+}
+
+/**
+ * Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
+ * expression positions, so they are skipped rather than audited as calls.
+ */
+export function xaeXatAuditForm(f: unknown, sh: unknown, smap: unknown): unknown {
   if ((!pairp(f))) {
     return true;
   } else if ((!al_truthy(xaeProperListP(f)))) {
     return true;
   } else if ((!(symbolp(head(f)) && (!(head(f) === null))))) {
-    return xaeXatAuditL(f, smap);
+    return xaeXatAuditL(f, sh, smap);
   } else {
     const hn = stringDowncase(String(head(f)));
+    const rest = tail(f);
     if ((al_equal(hn, "quote") || al_equal(hn, "quasiquote"))) {
       return true;
+    } else if ((al_equal(hn, "match") || al_equal(hn, "recv-match"))) {
+      if (pairp(rest)) {
+        xaeXatAuditForm(head(rest), sh, smap);
+        return xaeXatAuditClauses(tail(rest), sh, smap);
+      } else {
+        return true;
+      }
+    } else if (al_equal(hn, "case")) {
+      if (pairp(rest)) {
+        xaeXatAuditForm(head(rest), sh, smap);
+        return xaeXatAuditClauses(tail(rest), sh, smap);
+      } else {
+        return true;
+      }
+    } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
+      const sh2 = xaeXatShadowLet((pairp(rest) ? head(rest) : null), sh);
+      xaeXatAuditClauses((pairp(rest) ? head(rest) : null), sh2, smap);
+      return xaeXatAuditL(tail(rest), sh2, smap);
+    } else if ((al_equal(hn, "lambda") || al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
+      return xaeXatAuditL(tail(rest), xaeXatShadowParams((pairp(rest) ? head(rest) : null), sh), smap);
+    } else if (al_equal(hn, "->>")) {
+      if (pairp(rest)) {
+        xaeXatAuditForm(head(rest), sh, smap);
+        return xaeXatAuditThread(tail(rest), sh, smap);
+      } else {
+        return true;
+      }
     } else {
-      xaeXatAuditCall(hn, tail(f), smap);
-      return xaeXatAuditL(tail(f), smap);
+      xaeXatAuditCall(hn, rest, 0n, sh, smap);
+      return xaeXatAuditL(rest, sh, smap);
     }
   }
 }
 
-/** Walks a list of forms for constrained generic calls. */
-export function xaeXatAuditL(fs: unknown, smap: unknown): unknown {
+/** Walks a list of expression forms for constrained generic calls. */
+export function xaeXatAuditL(fs: unknown, sh: unknown, smap: unknown): unknown {
   if ((!pairp(fs))) {
     return true;
   } else {
-    xaeXatAuditForm(head(fs), smap);
-    return xaeXatAuditL(tail(fs), smap);
+    xaeXatAuditForm(head(fs), sh, smap);
+    return xaeXatAuditL(tail(fs), sh, smap);
   }
 }
 
@@ -9090,7 +9281,11 @@ export function xaeXatRegisterDef(fname: string, cns: unknown, params: unknown, 
   const gen = al_bool((!(cns === null)));
   const need = (al_truthy(gen) ? gen : al_bool((!(smap.get(sym("__xat_any_gen")) === null))));
   const heads = (al_truthy(need) ? xaeXatHeadsAll(body) : null);
-  const _au = ((smap.get(sym("__xat_any_gen")) === null) ? true : xaeXatAuditL(body, smap));
+  const _au = (
+    (smap.get(sym("__xat_any_gen")) === null)
+      ? true
+      : xaeXatAuditL(body, xaeXatShadowParams(params, new Map()), smap)
+  );
   const _dc = (al_truthy(need) ? xaeXatRoots(heads, new Map(), smap, null) : true);
   const s1 = (al_truthy(hasRet) ? smap : xaeXatPut(smap, ("__xat_noret:" + low), true));
   const s2 = (
@@ -10006,6 +10201,10 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
         return xaeRaise("quote expects 1 arg");
       }
     }
+    case sym("ffi-callback"):
+    {
+      return xaeRaise(("FFI error: cannot execute ffi-callback '" + ((pairp(args) && symbolp(head(args))) ? String(head(args)) : "?") + "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"));
+    }
     case sym("let"):
     {
       if (((!pairp(args)) || (!pairp(tail(args))))) {
@@ -10235,7 +10434,7 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
         const smap = xaeGenvStructs(genv);
         const _trm = xaeChkNotTraitMethod(fname, smap);
         const cns = al_at(hinfo, 5n);
-        const _cns = xaeValidateConstraints(cns, smap);
+        const _cns = xaeValidateConstraints(cns, String(fname), smap);
         const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
         const effset = al_at(hinfo, 4n);
         const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
@@ -10814,7 +11013,8 @@ export function xaeEvalThreadSteps(steps: unknown, val: unknown, lenv: unknown, 
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalRawD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (symbolp(expr)) {
-    return [xaeEnvLookup(expr, lenv, genv), genv];
+    const v = xaeEnvLookup(expr, lenv, genv);
+    return [(al_truthy(functionp(v)) ? xaeChkNotTraitValue(expr, v) : v), genv];
   } else if ((!pairp(expr))) {
     return [expr, genv];
   } else {
@@ -13147,7 +13347,7 @@ export function xaeModScanBody(fieldTypes: unknown, modExptyps: unknown, body: u
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if ((al_equal(hn, "trait") || al_equal(hn, "impl"))) {
-        return xaeRaise(("Module error: " + hn + " must be declared at top level, not inside module " + mname));
+        return xaeRaise("Trait error: trait and impl declarations must appear outside (module ...)");
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         if ((!pairp(tail(f)))) {
           return xaeRaise(("Module error: invalid struct in module " + mname));
@@ -16994,11 +17194,25 @@ export function xaePvParamListP(ps: unknown): unknown {
 }
 
 /**
+ * Fails closed when user source defines a name inside the `__xat_` namespace the trait lowering owns: such a
+ * definition would silently take the place of a generated impl helper or specialization. Calls stay legal.
+ */
+export function xaePvChkXatName(s: string): boolean {
+  const low = stringDowncase(s);
+  if ((stringFind(low, "__xat_", 0n) >= 0n)) {
+    return xaeRaise(("Trait error: forbidden internal compiler name " + low + ": the __xat_ prefix is reserved for trait lowering"));
+  } else {
+    return true;
+  }
+}
+
+/**
  * Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions;
  * a dotted parameter entry such as `(x i64 . 3)` gets the compiler frontend scan's improper-list diagnostic.
  */
 export function xaePvDefForm(args: unknown): unknown {
   const fn = (pairp(args) ? xaeDefHdrName(head(args)) : null);
+  const _x = ((fn === null) ? true : xaePvChkXatName(String(fn)));
   if (((!(fn === null)) && pairp(tail(args)) && al_truthy(xaePvParamListP(nth(1n, args))))) {
     const _f = (al_truthy(xaePvBadBindP(String(fn), null)) ? xaePvForbid(String(fn)) : true);
     const _tp = (pairp(head(args)) ? xaePvDeclList(tail(head(args))) : true);
@@ -25527,18 +25741,78 @@ export function xaeTestT9cXat(): unknown {
                                               ? (
                                                 al_truthy(xaeAssertRun("t9c-recursive-generic-never-deepens-the-chain", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (min-of (a Ord)) ((x a) (y a)) -> a (if (<= (cmp x y) 0) x y))\n       (def (min-list (a Ord)) ((xs (list a)) (acc a)) -> a\n         (if (null xs) acc (min-list (cdr xs) (min-of acc (car xs)))))\n       (def go () -> i64 (min-list (list 5 2 9) 100))\n       (go)", 2n, xaeMakeEnv()))
                                                   ? (
-                                                    al_truthy(xaeAssertErrMsg("t9c-xat-prefix-def-rejected", "(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)", "Reserved internal name", xaeMakeEnv()))
+                                                    al_truthy(xaeAssertErrMsg("t9c-xat-prefix-def-rejected", "(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)", "forbidden internal compiler name __xat_impl_ord_i64_cmp", xaeMakeEnv()))
                                                       ? (
-                                                        al_truthy(xaeAssertErrMsg("t9c-xat-prefix-defun-local-rejected", "(defun-local __xat_helper (x) x)", "Reserved internal name", xaeMakeEnv()))
+                                                        al_truthy(xaeAssertErrMsg("t9c-xat-prefix-defun-local-rejected", "(defun-local __xat_helper (x) x)", "forbidden internal compiler name __xat_helper", xaeMakeEnv()))
                                                           ? (
-                                                            al_truthy(xaeAssertErrMsg("t9c-xat-prefix-private-def-rejected", "(def- __xat_max_of__xat_i64 (x) x)", "Reserved internal name", xaeMakeEnv()))
+                                                            al_truthy(xaeAssertErrMsg("t9c-xat-prefix-private-def-rejected", "(def- __xat_max_of__xat_i64 (x) x)", "forbidden internal compiler name __xat_max_of__xat_i64", xaeMakeEnv()))
                                                               ? (
-                                                                al_truthy(xaeAssertRun("t9c-impl-helper-and-specialization-names", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (__xat_impl_ord_i64_cmp 7 2) (__xat_impl_ord_str_cmp \"abc\" \"d\")\n             (max-of__xat_i64 9 4) (len (max-of__xat_str \"ab\" \"cde\")))", [5n, 2n, 9n, 3n], xaeMakeEnv()))
+                                                                al_truthy(xaeAssertErrMsg("t9c-xat-infix-spec-name-def-rejected", "(def max-of__xat_i64 ((x i64) (y i64)) -> i64 777)", "forbidden internal compiler name max-of__xat_i64", xaeMakeEnv()))
                                                                   ? (
-                                                                    al_truthy(xaeAssertErr("t9c-specialization-name-without-an-impl-is-unbound", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (max-of__xat_f64 1.0 2.0)", xaeMakeEnv()))
+                                                                    al_truthy(xaeAssertErrMsg("t9c-dispatch-arg-type-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 0))\n       (cmp 1 \"a\")", "Type error: argument 2 of trait method cmp expects i64 but got str", xaeMakeEnv()))
                                                                       ? (
-                                                                        al_truthy(xaeAssertRun("t9c-effect-polymorphic-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n       (list (mx 3 9) (mx 9 3))", [9n, 9n], xaeMakeEnv()))
-                                                                          ? xaeAssertRun("t9c-adt-match-inside-a-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)", 5n, xaeMakeEnv())
+                                                                        al_truthy(xaeAssertErrMsg("t9c-dispatch-arity-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (cmp 1)", "Type error: trait method cmp expects 2 arguments", xaeMakeEnv()))
+                                                                          ? (
+                                                                            al_truthy(xaeAssertErrMsg("t9c-generic-call-arity-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (max-of 1))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xaeMakeEnv()))
+                                                                              ? (
+                                                                                al_truthy(xaeAssertErrMsg("t9c-container-impl-target-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord (list i64)) (def cmp ((x (list i64)) (y (list i64))) -> i64 0))", "Impl error: invalid target type", xaeMakeEnv()))
+                                                                                  ? (
+                                                                                    al_truthy(xaeAssertErrMsg("t9c-trait-method-not-first-class", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (funcall cmp 9 2)", "Unbound variable: cmp", xaeMakeEnv()))
+                                                                                      ? (
+                                                                                        al_truthy(xaeAssertRun("t9c-trait-method-name-stays-shadowable", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (let ((cmp (lambda (a b) 42))) (funcall cmp 1 2))", 42n, xaeMakeEnv()))
+                                                                                          ? (
+                                                                                            al_truthy(xaeAssertRun("t9c-impl-method-accepts-contracts", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (requires (>= x 0))\n           (ensures (>= result 0))\n           (- x y)))\n       (cmp 9 2)", 7n, xaeMakeEnv()))
+                                                                                              ? (
+                                                                                                al_truthy(xaeAssertRun("t9c-impl-method-contracts-checked", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (requires (>= x 0))\n           (ensures (>= result 0))\n           (- x y)))\n       (cmp 9 2)", 7n, xaeMakeEnvCt()))
+                                                                                                  ? (
+                                                                                                    al_truthy(xaeAssertErrMsg("t9c-impl-method-ensures-violation-caught", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (ensures (>= result 0))\n           (- x y)))\n       (cmp 2 9)", "Contract violation (ensures) in cmp", xaeMakeEnvCt()))
+                                                                                                      ? (
+                                                                                                        al_truthy(xaeAssertErrMsg("t9c-impl-method-requires-violation-caught", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (requires (>= x 0))\n           (- x y)))\n       (cmp -5 2)", "Contract violation (requires) in cmp", xaeMakeEnvCt()))
+                                                                                                          ? (
+                                                                                                            al_truthy(xaeAssertRun("t9c-generic-name-shadowed-by-let", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (let ((max-of 42)) max-of))\n       (go)", 42n, xaeMakeEnv()))
+                                                                                                              ? (
+                                                                                                                al_truthy(xaeAssertRun("t9c-generic-call-threaded-arity", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (->> (max-of 1 9) (+ 1)))\n       (go)", 10n, xaeMakeEnv()))
+                                                                                                                  ? (
+                                                                                                                    al_truthy(xaeAssertErrMsg("t9c-generic-call-short-threaded-step", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (->> 7 (max-of)) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xaeMakeEnv()))
+                                                                                                                      ? (
+                                                                                                                        al_truthy(xaeAssertErrMsg("t9c-dispatch-concrete-arg-type-mismatch", "(trait (Mk a) (mk ((n i64) (x a)) -> i64))\n       (impl (Mk str) (def mk ((n i64) (x str)) -> i64 (+ n (len x))))\n       (mk \"oops\" \"s\")", "Type error: argument 1 of trait method mk expects i64 but got str", xaeMakeEnv()))
+                                                                                                                          ? (
+                                                                                                                            al_truthy(xaeAssertRun("t9c-impl-helper-and-specialization-names", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (__xat_impl_ord_i64_cmp 7 2) (__xat_impl_ord_str_cmp \"abc\" \"d\")\n             (max-of__xat_i64 9 4) (len (max-of__xat_str \"ab\" \"cde\")))", [5n, 2n, 9n, 3n], xaeMakeEnv()))
+                                                                                                                              ? (
+                                                                                                                                al_truthy(xaeAssertErr("t9c-specialization-name-without-an-impl-is-unbound", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (max-of__xat_f64 1.0 2.0)", xaeMakeEnv()))
+                                                                                                                                  ? (
+                                                                                                                                    al_truthy(xaeAssertRun("t9c-effect-polymorphic-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n       (list (mx 3 9) (mx 9 3))", [9n, 9n], xaeMakeEnv()))
+                                                                                                                                      ? xaeAssertRun("t9c-adt-match-inside-a-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)", 5n, xaeMakeEnv())
+                                                                                                                                      : null
+                                                                                                                                  )
+                                                                                                                                  : null
+                                                                                                                              )
+                                                                                                                              : null
+                                                                                                                          )
+                                                                                                                          : null
+                                                                                                                      )
+                                                                                                                      : null
+                                                                                                                  )
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
                                                                           : null
                                                                       )
                                                                       : null

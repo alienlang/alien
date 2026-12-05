@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 310 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 314 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1983,9 +1983,9 @@ pub fn xa_air_rt_target_chain(target: Val) -> Val {
     if (pairp(target) && (xa_list_len(target) >= 8)) {
         xa_tgt_impl_chain(target)
     } else if (target == "x86-64") {
-        vec!["static", "x86-64-linux", "linux", "x86-64", "portable"]
+        vec!["static", "x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"]
     } else if (target == "aarch64") {
-        vec!["static", "aarch64-linux", "linux", "aarch64", "portable"]
+        vec!["static", "aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
     } else if stringp(target) {
         let td = xa_tgt_lookup(target);
         if (!td.is_none()) {
@@ -2003,8 +2003,18 @@ pub fn xa_air_rt_target_apple_p(target: Val) -> Val {
     (!(xa_air_rt_in_list_p("apple", xa_air_rt_target_chain(target))).is_none())
 }
 
-/// Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
-pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
+/// Reports whether a target string or descriptor belongs to the Windows target family.
+pub fn xa_air_rt_target_windows_p(target: Val) -> Val {
+    (!(xa_air_rt_in_list_p("windows", xa_air_rt_target_chain(target))).is_none())
+}
+
+/// Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows).
+pub fn xa_air_rt_target_pal_sys_p(target: Val) -> Val {
+    al_or(xa_air_rt_target_apple_p(target), || xa_air_rt_target_windows_p(target))
+}
+
+/// Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
+pub fn xa_air_rt_sys_pal_name(sname: Val) -> Val {
     if (sname == "mmap") {
         "rt_pal_sys_mmap"
     } else if (sname == "munmap") {
@@ -2082,11 +2092,11 @@ pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
     } else if (sname == "ioctl") {
         "rt_pal_sys_ioctl"
     } else if (sname == "rt_sigaction") {
-        "rt_pal_sys_enosys4"
+        "rt_pal_sys_sigaction"
     } else if (sname == "prlimit64") {
-        "rt_pal_sys_enosys4"
+        "rt_pal_sys_prlimit64"
     } else if (sname == "getrlimit") {
-        "rt_pal_sys_enosys2"
+        "rt_pal_sys_getrlimit"
     } else if (sname == "prctl") {
         "rt_pal_sys_enosys5"
     } else if (sname == "seccomp") {
@@ -2098,14 +2108,19 @@ pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
     } else if (sname == "execve") {
         "rt_pal_sys_enosys3"
     } else if (sname == "statx") {
-        "rt_pal_sys_enosys5"
+        "rt_pal_sys_statx"
     } else if (sname == "newfstatat") {
-        "rt_pal_sys_enosys4"
+        "rt_pal_sys_fstatat"
     } else if (sname == "getdents64") {
         "rt_pal_sys_enosys3"
     } else {
         "rt_pal_sys_enosys0"
     }
+}
+
+/// Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets.
+pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
+    xa_air_rt_sys_pal_name(sname)
 }
 
 /// Searches (impl ...) arms for the exact key string and returns its body list or nil.
@@ -2776,8 +2791,8 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_emit1("cr_", rty, "call.ext.raw", cons(vec![sym("imm-sym"), csym], cons(vec![sym("imm-i"), nfixed], ops)), st)
     } else if (kind == sym("sys-expr")) {
         let ops = xa_air_rt_collect_ops(vals, None);
-        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))) {
-            xa_air_rt_emit1("sy_", "i64", "call", cons(vec![sym("imm-sym"), xa_air_rt_apple_sys_pal_name(extra)], ops), st)
+        if al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(st))) {
+            xa_air_rt_emit1("sy_", "i64", "call", cons(vec![sym("imm-sym"), xa_air_rt_sys_pal_name(extra)], ops), st)
         } else {
             xa_air_rt_emit1("sy_", "i64", "l.sys", cons(vec![sym("imm-sym"), extra], ops), st)
         }
@@ -2889,8 +2904,8 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_bind_list_slots(vars, st1)
     } else if (kind == sym("sys-void")) {
         let ops = xa_air_rt_collect_ops(vals, None);
-        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))) {
-            let pnm = xa_air_rt_apple_sys_pal_name(extra);
+        if al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(st))) {
+            let pnm = xa_air_rt_sys_pal_name(extra);
             let h = xa_sb_get(pnm, xa_air_rt_st_sigs(st));
             let rets = (if h.is_none() { None } else { tail(h) });
             if pairp(rets) {
@@ -14837,14 +14852,45 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11)
 }
 
+/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
+    if al_truthy(xa_air_rt_target_windows_p(target)) {
+        let data_list = vec![
+            xa_air_rt_core_data(),
+            xa_air_rt_w1n_data(),
+            xa_air_rt_w1d_data(),
+            xa_air_rt_w1s_data(),
+            xa_air_rt_w2s_data(),
+            xa_air_rt_w2p_data(),
+            xa_air_rt_pal_data(),
+            xa_air_rt_pal_win_data()
+        ];
+        let routine_lists = vec![
+            xa_air_rt_core_routines(),
+            xa_air_rt_w1n_routines(),
+            xa_air_rt_w1d_routines(),
+            xa_air_rt_w1s_routines(),
+            xa_air_rt_w2s_routines(),
+            xa_air_rt_w2p_routines(),
+            xa_air_rt_pal_routines(),
+            xa_air_rt_pal_win_routines()
+        ];
+        let dlist = xa_air_rt_flatten_data(data_list, None);
+        let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
+        xa_append_fast(dlist, routines)
+    } else {
+        xa_air_rt_full_merged_forms()
+    }
+}
+
 /// Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 pub fn xa_air_rt_full_mod(target: Val) -> Val {
-    xa_air_rt_lower_mod("xa_rt_full", xa_air_rt_full_merged_forms(), target)
+    xa_air_rt_lower_mod("xa_rt_full", xa_air_rt_full_merged_forms_for(target), target)
 }
 
 /// Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
 pub fn xa_air_rt_full_mod_and_lbl_map(target: Val) -> Val {
-    let rt_mod = xa_air_rt_lower_mod_opts("xa_rt_full", xa_air_rt_full_merged_forms(), target, None);
+    let rt_mod = xa_air_rt_lower_mod_opts("xa_rt_full", xa_air_rt_full_merged_forms_for(target), target, None);
     let lbl_map = xa_air_rt_add_tramp_lbls(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(rt_mod), HashMap::new()));
     cons(rt_mod, lbl_map)
 }
@@ -15644,8 +15690,8 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(tail(form)))), rem), target, bclo_tbl, acc)
             } else if ((hd == "sys") || (hd == "sys-void")) {
                 let stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem);
-                if al_truthy(xa_air_rt_target_apple_p(target)) {
-                    xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_apple_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
+                if al_truthy(xa_air_rt_target_pal_sys_p(target)) {
+                    xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
                 } else {
                     xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, acc)
                 }
@@ -15789,7 +15835,7 @@ pub fn xa_air_rt_drop_pal_data(forms: Val, pal_m: Val, keep_ffi: Val, acc: Val) 
 /// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
 /// data on static targets), keeping complete signatures and function label map for lowering and lookup.
 pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, trim_data: Val, index: Val) -> Val {
-    let forms = xa_air_rt_full_merged_forms();
+    let forms = xa_air_rt_full_merged_forms_for(target);
     let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
     let body_m = nth(0, maps);
     let alias_m = nth(1, maps);

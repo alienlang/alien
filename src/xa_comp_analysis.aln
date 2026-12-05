@@ -6392,7 +6392,8 @@
     "__xa_uniq" "__xa_while" "__xa_setq" "__xa_str_range_to_sym" "__xa_map_get_str_range"
     "__xa_mod_priv_meta" "__xa_mod_meta" "__xa_mod_top" "__xa_contract_fail" "__xa_contract_nonnegative"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
-    "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"))
+    "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
+    "__xa_ffi_cb"))
 
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 (def xa-chk-licm-pfx-p (s)
@@ -15026,6 +15027,9 @@
                    (xa-cmod-set-ffi mod0 (cons (reverse (car ffi0)) (reverse (cdr ffi0))))
                    mod0)))
       (xa-scan-finish-pending-contracts mod1))
+    (let ((rw (xa-scan-cb-rewrite-top (car forms))))
+      (if (not (null (cdr rw)))
+        (xa-scan-top-raw (cons (car rw) (cdr forms)) (xa-scan-cb-note (cdr rw) mod))
     (let* ((f (car forms))
            (rem (cdr forms)))
       (cond
@@ -15048,7 +15052,34 @@
         (t
          (let* ((v (cdr (cdr (cdr mod))))
                 (mod2 (xa-cmod-with-v mod (put v 4 (cons f (at v 4))))))
-           (xa-scan-top-raw rem mod2)))))))
+           (xa-scan-top-raw rem mod2)))))))))
+
+;; Rewrites raw `(ffi-callback ...)` forms in the code of top-level form `f` into opaque `__xa_ffi_cb` forms,
+;; returning `(new-form . callback-target-names)` (names nil when nothing was rewritten).
+(def xa-scan-cb-rewrite-top (f)
+  (cond
+    ((null (pairp f)) (cons f nil))
+    ((and (or (eq (car f) 'defun) (eq (car f) 'defun-local)) (pairp (cdr f)) (pairp (cdr (cdr f))))
+     (let ((r (xa-ffi-cb-rewrite-body (cdr (cdr (cdr f))))))
+       (if (null (cdr r))
+         (cons f nil)
+         (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) (cdr r)))))
+    ((or (eq (car f) 'extern-c) (eq (car f) 'export-c) (eq (car f) 'export)) (cons f nil))
+    ;; `xa-scan-top-raw` unwraps `__xa_mod_top`; its inner form is rewritten when scanned next.
+    ((eq (car f) '__xa_mod_top) (cons f nil))
+    (t
+     (let ((r (xa-ffi-cb-rewrite-body (list f))))
+       (if (null (cdr r)) (cons f nil) (cons (car (car r)) (cdr r)))))))
+
+;; Records callback target functions as export roots (kept by tree shaking, excluded from closed-world rewrites)
+;; and sets the `" ?ffi_cb_used"` marker in `stypes` so callback collection can skip callback-free modules.
+(def xa-scan-cb-note (afns mod)
+  (let* ((v (cdr (cdr (cdr mod))))
+         (mod1 (xa-cmod-with-v mod (put v 16 (xa-rev-prepend afns (at v 16)))))
+         (tt (xa-cmod-typtbl mod1))
+         (ft (if (null tt) nil (car tt)))
+         (st (if (null tt) nil (car (cdr tt)))))
+    (xa-cmod-set-typtbl mod1 (list ft (xa-sb-put " ?ffi_cb_used" t st)))))
 
 ;; Maps FFI parameter descriptors `((name . ffi-ty) ...)` into normalized gradual parameter types for `ftypes`.
 (def xa-scan-ffi-param-norms (ps acc)
@@ -15407,13 +15438,15 @@
          (xa-cmod-set-typtbl mod (list ft st2))))
       (t mod))))
 
-;; Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-;; checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+;; Register a function after validating its name, parameters, contracts, and capabilities.
 (def xa-scan-defun (f isloc rem mod)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
          (hinfo (if isgenfn (xa-parse-fn-hdr hdr "Function error") nil))
          (fname (if isgenfn (str (car hdr)) (str hdr)))
+         (_fok (if (equal (string-downcase fname) "ffi-callback")
+                 (error "Cannot define ffi-callback: it is a reserved form")
+                 t))
          (fntparams (if isgenfn (nth 2 hinfo) nil))
          (fneffparams (if isgenfn (nth 3 hinfo) nil))
          (fntpset (if (null fntparams) nil (xa-str-list-to-avl fntparams nil)))
@@ -15852,10 +15885,12 @@
       nil
       (case (at nm 0)
         (95
-         (if (or (equal nm "__xa_recv_stash_take") (equal nm "__xa_recv_stash_put")
-               (equal nm "__xa_recv_deadline") (equal nm "__xa_recv_mbox_raw"))
-           "actors"
-           nil))
+         (cond
+           ((or (equal nm "__xa_recv_stash_take") (equal nm "__xa_recv_stash_put")
+                (equal nm "__xa_recv_deadline") (equal nm "__xa_recv_mbox_raw"))
+            "actors")
+           ((equal nm "__xa_ffi_cb") "ffi")
+           (t nil)))
         (97 (if (equal nm "append-file") "fs-rw" nil))
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))
@@ -16235,6 +16270,8 @@
                (cond
                  ((or (equal hname "quote") (equal hname "__xa_vec_lit"))
                   (xa-ref-scan-loop rem funs vis work))
+                 ((and (equal hname "__xa_ffi_cb") (pairp args) (stringp (car args)))
+                  (xa-ref-scan-sym (car args) rem funs vis work))
                  ((equal hname "__xa_uniq")
                   (xa-ref-scan-loop (if (pairp (cdr args)) (cons (nth 1 args) rem) rem) funs vis work))
                  ((equal hname "case")
@@ -34355,11 +34392,13 @@
     ((or (equal hn "__xa_par_vec")
        (equal hn "__xa_par_ref")
        (equal hn "__xa_par_run")
-       (equal hn "__xa_future"))
+       (equal hn "__xa_future")
+       (equal hn "__xa_ffi_cb"))
      (let ((_ac
              (cond
                ((equal hn "__xa_par_vec") t)
                ((equal hn "__xa_par_ref") (xa-arity-check hn (cons 2 2) argc))
+               ((equal hn "__xa_ffi_cb") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 3 3) argc)))
                (t (xa-arity-check hn (cons 1 1) argc)))))
        (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop)))
     ((not (null (xa-sb-has-p hn lex)))
@@ -37859,7 +37898,8 @@
 ;; bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
 (def xa-check-fn-caps-mod (mod check-mod-p)
   "Enforce pure-by-default functions, effect-checked closures, !dyn, and cross-XAO2 caps across module."
-  (let* ((names (xa-cmod-xcmfunord mod))
+  (let* ((_cbv (xa-ffi-check-callbacks-early mod))
+         (names (xa-cmod-xcmfunord mod))
          (funs (xa-cmod-xcmfuns mod))
          (globs0 (xa-cmod-xcmglobs mod))
          (fncaps (xa-cmod-fncaps mod))
