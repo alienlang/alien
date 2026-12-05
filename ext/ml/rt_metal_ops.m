@@ -180,7 +180,9 @@ static size_t rt_metal_round_alloc(size_t nbytes) {
 }
 
 static RtMetalSlot *rt_metal_resolve(RtMetalCtx *ctx, uint64_t handle) {
-    if (!ctx || handle == 0) return NULL;
+    /* Handles carry 60 meaningful bits; reject forged handles with any of the top 4 bits set so
+     * they cannot alias a live (slot, generation) pair. */
+    if (!ctx || handle == 0 || (handle >> 60) != 0u) return NULL;
     uint32_t idx = (uint32_t)(handle & RT_METAL_SLOT_MASK);
     uint64_t gen = (handle >> RT_METAL_SLOT_BITS) & RT_METAL_GEN_MASK;
     RtMetalSlot *s = &ctx->slots[idx];
@@ -190,6 +192,14 @@ static RtMetalSlot *rt_metal_resolve(RtMetalCtx *ctx, uint64_t handle) {
 
 static bool rt_metal_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
     return !__builtin_mul_overflow(a, b, out);
+}
+
+/* Shader loops step 32-bit indices by up to 512 (k += 32, j += 256, d_base += 256, tile * 16);
+ * keep every looped extent below UINT32_MAX - 512 so no index can wrap and loop forever. */
+#define RT_METAL_MAX_DIM (UINT32_MAX - 512u)
+
+static bool rt_metal_dims_ok(uint64_t a, uint64_t b, uint64_t c) {
+    return a <= RT_METAL_MAX_DIM && b <= RT_METAL_MAX_DIM && c <= RT_METAL_MAX_DIM;
 }
 
 static RtMetalStatus rt_metal_commit_and_wait(RtMetalCtx *ctx, id<MTLCommandBuffer> cmd) {
@@ -550,6 +560,7 @@ static RtMetalStatus rt_metal_gemm_impl(RtMetalCtx *ctx, int kidx, size_t elem_b
     RtMetalSlot *sc = rt_metal_resolve(ctx, h_c);
     if (!sa || !sb || !sc) return RT_METAL_ERR_BAD_HANDLE;
     if (M == 0 || N == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(M, N, K)) return RT_METAL_ERR_OVERFLOW;
     uint64_t mk = 0, kn = 0, mn = 0, a_bytes = 0, b_bytes = 0, c_bytes = 0;
     if (!rt_metal_mul_u64(M, K, &mk) || !rt_metal_mul_u64(K, N, &kn) ||
         !rt_metal_mul_u64(M, N, &mn) ||
@@ -609,6 +620,7 @@ static RtMetalStatus rt_metal_gemv_impl(RtMetalCtx *ctx, int kidx, size_t elem_b
     RtMetalSlot *sy = rt_metal_resolve(ctx, h_y);
     if (!sa || !sb || !sy) return RT_METAL_ERR_BAD_HANDLE;
     if (N == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(N, K, 0)) return RT_METAL_ERR_OVERFLOW;
     uint64_t nk = 0, a_bytes = 0, b_bytes = 0, y_bytes = 0;
     if (!rt_metal_mul_u64(N, K, &nk) ||
         !rt_metal_mul_u64(K, elem_bytes, &a_bytes) ||
@@ -664,6 +676,7 @@ RtMetalStatus rt_metal_q8_0_gemv(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, ui
     RtMetalSlot *sy = rt_metal_resolve(ctx, h_y);
     if (!sa || !sw || !ss || !sy) return RT_METAL_ERR_BAD_HANDLE;
     if (N == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(N, K, 0)) return RT_METAL_ERR_OVERFLOW;
     uint64_t nk = 0, a_bytes = 0, s_bytes = 0, y_bytes = 0;
     if (!rt_metal_mul_u64(N, K, &nk) ||
         !rt_metal_mul_u64(K, sizeof(float), &a_bytes) ||
@@ -713,6 +726,7 @@ RtMetalStatus rt_metal_q4_g32_gemv(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, 
     if (group_size == 0 || (group_size & 1u) != 0u || (K % group_size) != 0u) {
         return RT_METAL_ERR_INVALID_ARG;
     }
+    if (!rt_metal_dims_ok(N, K, group_size)) return RT_METAL_ERR_OVERFLOW;
     uint64_t a_bytes = 0, w_bytes = 0, ng = K / group_size, n_ng = 0, s_bytes = 0, y_bytes = 0;
     if (!rt_metal_mul_u64(K, sizeof(float), &a_bytes) ||
         !rt_metal_mul_u64(N, K / 2u, &w_bytes) ||
@@ -759,6 +773,7 @@ RtMetalStatus rt_metal_rmsnorm_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_w, 
     RtMetalSlot *sw = (h_w != 0) ? rt_metal_resolve(ctx, h_w) : NULL;
     if (!sx || !sy || (h_w != 0 && !sw)) return RT_METAL_ERR_BAD_HANDLE;
     if (rows == 0 || D == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(rows, D, 0)) return RT_METAL_ERR_OVERFLOW;
     uint64_t rd = 0, xy_bytes = 0, w_bytes = 0;
     if (!rt_metal_mul_u64(rows, D, &rd) ||
         !rt_metal_mul_u64(rd, sizeof(float), &xy_bytes) ||
@@ -809,6 +824,8 @@ RtMetalStatus rt_metal_rope_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, u
         !rt_metal_mul_u64(rows, half_d, &total)) {
         return RT_METAL_ERR_OVERFLOW;
     }
+    /* One thread per (row, k) pair indexed by a 32-bit thread_position_in_grid. */
+    if (total > (uint64_t)RT_METAL_MAX_DIM) return RT_METAL_ERR_OVERFLOW;
     if (sx->logical_bytes < xy_bytes || sy->logical_bytes < xy_bytes ||
         sc->logical_bytes < cs_bytes || ss->logical_bytes < cs_bytes) {
         return RT_METAL_ERR_INVALID_ARG;
@@ -842,6 +859,7 @@ RtMetalStatus rt_metal_softmax_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y,
     RtMetalSlot *sy = rt_metal_resolve(ctx, h_y);
     if (!sx || !sy) return RT_METAL_ERR_BAD_HANDLE;
     if (rows == 0 || D == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(rows, D, 0)) return RT_METAL_ERR_OVERFLOW;
     uint64_t rd = 0, xy_bytes = 0;
     if (!rt_metal_mul_u64(rows, D, &rd) || !rt_metal_mul_u64(rd, sizeof(float), &xy_bytes)) {
         return RT_METAL_ERR_OVERFLOW;
@@ -890,6 +908,10 @@ RtMetalStatus rt_metal_causal_sdpa_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h
         !rt_metal_mul_u64(kv_elems, sizeof(float), &kv_bytes)) {
         return RT_METAL_ERR_OVERFLOW;
     }
+    /* The shader indexes (b, h) and Sq/Sk/D with 32-bit counters (bh < B * H in uint). */
+    if (bh > (uint64_t)RT_METAL_MAX_DIM || !rt_metal_dims_ok(Sq, Sk, D)) {
+        return RT_METAL_ERR_OVERFLOW;
+    }
     if (sq->logical_bytes < q_bytes || so->logical_bytes < q_bytes ||
         sk->logical_bytes < kv_bytes || sv->logical_bytes < kv_bytes) {
         return RT_METAL_ERR_INVALID_ARG;
@@ -928,6 +950,7 @@ RtMetalStatus rt_metal_swiglu_f32(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_u
     RtMetalSlot *so = rt_metal_resolve(ctx, h_out);
     if (!sg || !su || !so) return RT_METAL_ERR_BAD_HANDLE;
     if (n == 0) return RT_METAL_OK;
+    if (!rt_metal_dims_ok(n, 0, 0)) return RT_METAL_ERR_OVERFLOW;
     uint64_t bytes = 0;
     if (!rt_metal_mul_u64(n, sizeof(float), &bytes)) return RT_METAL_ERR_OVERFLOW;
     if (sg->logical_bytes < bytes || su->logical_bytes < bytes || so->logical_bytes < bytes) {

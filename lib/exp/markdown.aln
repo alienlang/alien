@@ -4,7 +4,7 @@
 ;;;   (md/md-to-html "# Hello **Alien**")
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
-;;; 100% pure (`--caps none --strict-types`), importing only `result`.
+;;; 100% pure (`--caps none --strict-types`).
 ;;; Security-first design: escapes all raw HTML by default, sanitizes link/image URLs with a
 ;;; strict scheme allowlist (http://, https://, mailto:, #fragment, relative paths), uses
 ;;; strictly linear-time O(N) delimiter and bracket matching against ReDoS, and enforces
@@ -12,6 +12,22 @@
 
 (module exp.markdown
   (import result :as res)
+  (import exp.markdown_text :only (hard-max-output-bytes max-url-bytes fail-sb sb-push-byte sb-push-str
+    sb-push-slice sb-push-escaped escape-html-unbounded digit-p alpha-p hws-p ws-p ctrl-p ascii-punct-p
+    encode-utf8-cp sb-push-cp scan-dec-entity scan-hex-entity scan-entity-name skip-ascii-zeros
+    safe-url-form-p all-hws-p ltrim-hws rtrim-hws trim-hws skip-hws-fwd join-rev-lines count-byte-run
+    slugify alloc-unique-slug first-info-word))
+  (import exp.markdown_lines :only (LineView normalize-input split-lines lv-blank-p lv-after-indent
+    lv-strip-cols lv-to-str try-atx-heading thematic-break-p setext-underline-level fence-close-p lv-strip-bq
+    try-list-marker has-unescaped-pipe-p split-table-cells all-dash-p pad-table-row collect-fenced-code
+    collect-indented-code lv-lazy-chunk-p table-delim-possible-p skip-blank-lines push-blank-lvs make-lineview
+    lineview-s lineview-pos lineview-end listmarker-ordered listmarker-start listmarker-delim
+    listmarker-content-col listmarker-first-lv listmarker-empty-first))
+  (import exp.markdown_links :only (normalize-label scan-link-label-loop scan-autolink-scheme
+    scan-autolink-uri-end scan-email-autolink skip-link-ws shortcut-label-valid-p))
+  (import exp.markdown_inline :only (BacktickMap build-bt-map drop-bt-before rfind-byte normalize-code-span
+    inline-special-p scan-plain-inline count-trailing-spaces repeat-byte-loop d-base make-empty-tags
+    match-delims-loop has-inline-syntax-p))
   (export MdTask TaskNone TaskUnchecked TaskChecked mdtask-p
           MdAlign AlignNone AlignLeft AlignCenter AlignRight mdalign-p
           MdInline MdText MdCode MdEmph MdStrong MdStrike MdLink MdImage MdHardBreak MdSoftBreak mdinline-p
@@ -79,17 +95,9 @@
   (def md-default-max-output-bytes () -> i64
     67108864)
 
-  ;; Hard runtime string ceiling (64 MiB) enforced on every bounded HTML write.
-  (def- hard-max-output-bytes () -> i64
-    67108864)
-
   ;; Hard upper bound on configurable nesting depth to protect the native call stack.
   (def- hard-max-depth () -> i64
     512)
-
-  ;; Hard cap on accepted URL byte length in md-safe-url? (64 KiB, matching exp.webauth).
-  (def- max-url-bytes () -> i64
-    65536)
 
   ;; Global cap on total GFM table cells per document to prevent wide-header padding OOM bombs.
   (def- max-table-cells () -> i64
@@ -104,15 +112,11 @@
     (make-mdopts (md-default-max-bytes) (md-default-max-depth) (md-default-max-output-bytes) nil nil))
 
   ;; ---------------------------------------------------------------------------
-  ;; Internal error signaling and bounded strbuf emission
+  ;; Options, error signaling, and the bounded rendering macro
   ;; ---------------------------------------------------------------------------
 
   ;; Aborts the active catch-return boundary with a prefixed markdown error payload.
   (def- (fail a) ((msg str)) -> a
-    (return-val (res/Err (cat "markdown: " msg))))
-
-  ;; Aborts the active HTML rendering boundary with a prefixed markdown error payload.
-  (def- fail-sb ((msg str)) -> !strbuf
     (return-val (res/Err (cat "markdown: " msg))))
 
   ;; Validates option bounds and clamps max-output-bytes to the 64 MiB hard ceiling.
@@ -128,31 +132,8 @@
          (let ((clamped-mo (if (fx> mo (hard-max-output-bytes)) (hard-max-output-bytes) mo)))
            (make-mdopts mb md clamped-mo (mdopts-heading-ids opts) (mdopts-hard-breaks opts)))))))
 
-  ;; Appends one byte to sb after verifying it fits within the output cap.
-  (def- sb-push-byte ((sb !strbuf) (b i64) (cap i64)) -> !strbuf
-    (if (fx> (fx+ (strbuf-len sb) 1) cap)
-      (fail-sb "output exceeds max-output-bytes")
-      (strbuf-push-byte! sb b)))
-
-  ;; Appends a whole string to sb after verifying it fits within the output cap.
-  (def- sb-push-str ((sb !strbuf) (s str) (cap i64)) -> !strbuf
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) sb)
-        ((fx> (fx+ (strbuf-len sb) n) cap) (fail-sb "output exceeds max-output-bytes"))
-        (t (strbuf-push-str! sb s)))))
-
-  ;; Appends byte slice [start, end) of s to sb after verifying it fits within the output cap.
-  (def- sb-push-slice ((sb !strbuf) (s str) (start i64) (end i64) (cap i64)) -> !strbuf
-    (let ((n (fx- end start)))
-      (cond
-        ((fx<= n 0) sb)
-        ((fx> (fx+ (strbuf-len sb) n) cap) (fail-sb "output exceeds max-output-bytes"))
-        (t (strbuf-push-slice! sb s start end)))))
-
-  ;; Threads the bounded buffer sb through steps in order: a string literal or (raw s) appends s, (esc s) appends s
-  ;; HTML-escaped, (byte b) appends one byte, all against cap, and any other form is an expression over sb whose
-  ;; value is the next sb. Expands to the let* chain of rebindings it replaces, the last step giving the result.
+  ;; Threads the bounded buffer through raw, escaped, byte, or buffer-producing steps in order.
+  ;; Expands to a let* chain whose final step returns the new buffer.
   (defmacro sb-seq (sb cap &rest steps)
     (let* ((step (lambda (x)
                    (cond
@@ -168,38 +149,6 @@
                    (t (list 'let* (reverse acc) (step (car xs))))))))
       (go go steps nil)))
 
-  ;; Scans forward in s from i until hitting an HTML-escapable byte (& < > " ') or end.
-  (def- scan-html-clean ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((c (byte s i)))
-        (if (or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39))
-          i
-          (scan-html-clean s (fx+ i 1) n)))))
-
-  ;; HTML entity replacing an escapable byte found by scan-html-clean (& < > " or ').
-  (def- html-entity ((c i64)) -> str
-    (cond
-      ((fx= c 38) "&amp;")
-      ((fx= c 60) "&lt;")
-      ((fx= c 62) "&gt;")
-      ((fx= c 34) "&quot;")
-      (t "&#39;")))
-
-  ;; Appends HTML-escaped bytes of s[i..n) directly into sb, enforcing cap before every write.
-  (def- sb-push-escaped-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((j (scan-html-clean s i n))
-             ((sb !strbuf) (if (fx> j i) (sb-push-slice sb s i j cap) sb)))
-        (if (fx>= j n)
-          sb
-          (sb-push-escaped-loop (sb-push-str sb (html-entity (byte s j)) cap) s (fx+ j 1) n cap)))))
-
-  ;; Escapes &, <, >, ", and ' directly into the bounded output buffer.
-  (def- sb-push-escaped ((sb !strbuf) (s str) (cap i64)) -> !strbuf
-    (sb-push-escaped-loop sb s 0 (len s) cap))
-
   ;; Escapes HTML-significant characters (&, <, >, ", ') to prevent raw HTML or attribute injection.
   (def md-escape-html ((s str)) -> str
     (let* ((n (len s))
@@ -207,87 +156,9 @@
            ((sb !strbuf) (escape-html-unbounded sb s 0 n)))
       (strbuf-to-str sb)))
 
-  ;; Internal loop for md-escape-html copying clean spans in bulk.
-  (def- escape-html-unbounded ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((j (scan-html-clean s i n))
-             ((sb !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
-        (if (fx>= j n)
-          sb
-          (escape-html-unbounded (strbuf-push-str! sb (html-entity (byte s j))) s (fx+ j 1) n)))))
-
   ;; ---------------------------------------------------------------------------
-  ;; Character classification, UTF-8 encoding, and HTML entity decoding
+  ;; HTML entity decoding
   ;; ---------------------------------------------------------------------------
-
-  ;; True for ASCII digits 0..9.
-  (def- digit-p ((c i64)) -> bool
-    (and (fx>= c 48) (fx<= c 57)))
-
-  ;; True for ASCII letters A..Z or a..z.
-  (def- alpha-p ((c i64)) -> bool
-    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
-
-  ;; True for ASCII alphanumeric characters.
-  (def- alnum-p ((c i64)) -> bool
-    (or (alpha-p c) (digit-p c)))
-
-  ;; Converts an ASCII uppercase byte to lowercase and leaves other bytes unchanged.
-  (def- lower-byte ((c i64)) -> i64
-    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
-
-  ;; Decodes an ASCII hex nibble to 0..15, or returns -1 when not hex.
-  (def- hex-val ((c i64)) -> i64
-    (cond
-      ((digit-p c) (fx- c 48))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      (t -1)))
-
-  ;; True for ASCII space or horizontal tab.
-  (def- hws-p ((c i64)) -> bool
-    (or (fx= c 32) (fx= c 9)))
-
-  ;; True for ASCII whitespace (space, tab, LF, VT, FF, CR).
-  (def- ws-p ((c i64)) -> bool
-    (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
-
-  ;; True for ASCII control bytes (0x00..0x1F or 0x7F).
-  (def- ctrl-p ((c i64)) -> bool
-    (or (fx< c 32) (fx= c 127)))
-
-  ;; True for CommonMark ASCII punctuation bytes (!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~).
-  (def- ascii-punct-p ((c i64)) -> bool
-    (or (and (fx>= c 33) (fx<= c 47))
-        (and (fx>= c 58) (fx<= c 64))
-        (and (fx>= c 91) (fx<= c 96))
-        (and (fx>= c 123) (fx<= c 126))))
-
-  ;; Encodes a Unicode scalar value into UTF-8 bytes, substituting U+FFFD for 0, surrogates, or > 0x10FFFF.
-  (def- encode-utf8-cp ((cp i64)) -> str
-    (cond
-      ((or (fx<= cp 0) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
-       (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
-      ((fx<= cp 127) (bytes-byte cp))
-      ((fx<= cp 2047)
-       (cat (bytes-byte (fxor 192 (fxshr cp 6)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))
-      ((fx<= cp 65535)
-       (cat (bytes-byte (fxor 224 (fxshr cp 12)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))
-      (t
-       (cat (bytes-byte (fxor 240 (fxshr cp 18)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))))
-
-  ;; Appends UTF-8 bytes of a Unicode code point into sb; when raw-ctrl is true, preserves 0..31 and 127 raw.
-  (def- sb-push-cp ((sb !strbuf) (cp i64) (raw-ctrl bool)) -> !strbuf
-    (if (and raw-ctrl (or (and (fx>= cp 0) (fx< cp 32)) (fx= cp 127)))
-      (strbuf-push-byte! sb cp)
-      (strbuf-push-str! sb (encode-utf8-cp cp))))
 
   ;; Expands (names value) rows into the cond chain of equal tests it replaces, in row order; names is one spelling
   ;; or a list of alternate spellings, and no row matching yields nil.
@@ -319,30 +190,6 @@
       ("lsqb" "[") ("rsqb" "]") ("lcub" "{") ("rcub" "}") ("ast" "*") ("lowbar" "_") ("tilde" "~") ("grave" "`")
       ("verbar" "|") ("commat" "@") ("percnt" "%") ("dollar" "$") ("plus" "+") ("equals" "=") ("quest" "?")
       ("semi" ";") ("comma" ",") ("period" ".") ("hat" "^")))
-
-  ;; Scans decimal digits for a numeric HTML entity, accumulating up to a safe cap.
-  (def- scan-dec-entity ((s str) (i i64) (n i64) (cnt i64) (acc i64) (max-d i64)) -> (tuple i64 i64 i64)
-    (if (and (fx< i n) (fx< cnt max-d) (digit-p (byte s i)))
-      (let* ((d (fx- (byte s i) 48))
-             (next-acc (if (fx> acc 1114111) acc (fx+ (fx* acc 10) d))))
-        (scan-dec-entity s (fx+ i 1) n (fx+ cnt 1) next-acc max-d))
-      (vec i cnt acc)))
-
-  ;; Scans hex digits for a numeric HTML entity, accumulating up to a safe cap.
-  (def- scan-hex-entity ((s str) (i i64) (n i64) (cnt i64) (acc i64) (max-d i64)) -> (tuple i64 i64 i64)
-    (if (and (fx< i n) (fx< cnt max-d))
-      (let ((hv (hex-val (byte s i))))
-        (if (fx>= hv 0)
-          (let ((next-acc (if (fx> acc 1114111) acc (fx+ (fx* acc 16) hv))))
-            (scan-hex-entity s (fx+ i 1) n (fx+ cnt 1) next-acc max-d))
-          (vec i cnt acc)))
-      (vec i cnt acc)))
-
-  ;; Scans ASCII letters and digits for a named HTML entity up to 32 bytes.
-  (def- scan-entity-name ((s str) (i i64) (n i64) (lim i64)) -> i64
-    (if (and (fx< i n) (fx< i lim) (alnum-p (byte s i)))
-      (scan-entity-name s (fx+ i 1) n lim)
-      i))
 
   ;; Decodes one strict CommonMark HTML character reference at '&' index pos, or returns nil.
   (def- try-decode-entity ((s str) (pos i64) (n i64)) -> (? (tuple str i64))
@@ -396,12 +243,6 @@
   ;; Security-first URL scheme sanitization (md-safe-url? / md-sanitize-url)
   ;; ---------------------------------------------------------------------------
 
-  ;; Skips leading ASCII '0' bytes so zero-padded numeric entities like &#0000000000106; still decode cleanly.
-  (def- skip-ascii-zeros ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 48))
-      (skip-ascii-zeros s (fx+ i 1) n)
-      i))
-
   ;; Decodes HTML entities leniently (including missing semicolons and leading zeros) for XSS URL auditing.
   (def- decode-url-entities-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
@@ -437,58 +278,6 @@
       s
       (strbuf-to-str (decode-url-entities-loop (strbuf-new (len s)) s 0 (len s)))))
 
-  ;; True when any byte in s is an ASCII control character (0x00..0x1F or 0x7F).
-  (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((ctrl-p (byte s i)) t)
-      (t (has-ctrl-byte-p s (fx+ i 1) n))))
-
-  ;; Case-insensitive ASCII prefix match against a lowercase literal prefix.
-  (def- prefix-ci-p ((s str) (lit str) (i i64) (m i64)) -> bool
-    (cond
-      ((fx>= i m) t)
-      ((fx= (lower-byte (byte s i)) (byte lit i)) (prefix-ci-p s lit (fx+ i 1) m))
-      (t nil)))
-
-  ;; Checks whether s starts with lowercase ASCII prefix lit (case-insensitive).
-  (def- starts-with-ci-p ((s str) (lit str)) -> bool
-    (let ((m (len lit)))
-      (and (fx>= (len s) m) (prefix-ci-p s lit 0 m))))
-
-  ;; Scans up to the first /, ?, or #; returns nil if a colon or backslash appears first.
-  (def- safe-relative-prefix-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (cond
-          ((or (fx= c 47) (fx= c 63) (fx= c 35)) t)
-          ((or (fx= c 58) (fx= c 92)) nil)
-          (t (safe-relative-prefix-p s (fx+ i 1) n))))))
-
-  ;; Verifies one concrete URL form against the strict length, scheme, protocol-relative, and control-byte policy.
-  ;; Checks length and scheme prefix before scanning all bytes so oversized or disallowed schemes fail in O(1).
-  (def- safe-url-form-p ((u str)) -> bool
-    (let ((n (len u)))
-      (cond
-        ((fx= n 0) t)
-        ((fx> n (max-url-bytes)) nil)
-        ((or (fx= (byte u 0) 32) (fx= (byte u (fx- n 1)) 32)) nil)
-        ((and (fx>= n 2)
-              (or (and (fx= (byte u 0) 47) (or (fx= (byte u 1) 47) (fx= (byte u 1) 92)))
-                  (and (fx= (byte u 0) 92) (or (fx= (byte u 1) 47) (fx= (byte u 1) 92)))))
-         nil)
-        ((fx= (byte u 0) 35) (not (has-ctrl-byte-p u 0 n)))
-        ((starts-with-ci-p u "http://")
-         (and (fx> n 7) (not (fx= (byte u 7) 47)) (not (fx= (byte u 7) 92)) (not (fx= (byte u 7) 32))
-              (not (has-ctrl-byte-p u 7 n))))
-        ((starts-with-ci-p u "https://")
-         (and (fx> n 8) (not (fx= (byte u 8) 47)) (not (fx= (byte u 8) 92)) (not (fx= (byte u 8) 32))
-              (not (has-ctrl-byte-p u 8 n))))
-        ((starts-with-ci-p u "mailto:")
-         (and (fx> n 7) (not (fx= (byte u 7) 32)) (not (has-ctrl-byte-p u 7 n))))
-        (t (and (safe-relative-prefix-p u 0 n) (not (has-ctrl-byte-p u 0 n)))))))
-
   ;; Iteratively checks url and its leniently entity-decoded forms (up to 4 passes), failing closed if non-converging.
   (def- safe-url-fixedpoint-p ((cur str) (steps-left i64)) -> bool
     (if (not (safe-url-form-p cur))
@@ -511,156 +300,6 @@
     (if (md-safe-url? url) url ""))
 
   ;; ---------------------------------------------------------------------------
-  ;; Input normalization and zero-copy LineView with exact tab stops
-  ;; ---------------------------------------------------------------------------
-
-  ;; Slice view over one normalized line [pos, end) with column tracking and virtual spaces from partial tabs.
-  (struct LineView (s str) (pos i64) (end i64) (col i64) (vspaces i64))
-
-  ;; Scans forward in s from i until hitting CR (13) or NUL (0), or reaching n.
-  (def- scan-norm-clean ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((c (byte s i)))
-        (if (or (fx= c 13) (fx= c 0))
-          i
-          (scan-norm-clean s (fx+ i 1) n)))))
-
-  ;; Replaces CRLF and CR with LF and NUL with U+FFFD in one linear pass, bounded by the 64 MiB string limit.
-  (def- normalize-input-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((j (scan-norm-clean s i n))
-             ((sb !strbuf) (if (fx> j i) (sb-push-slice sb s i j cap) sb)))
-        (if (fx>= j n)
-          sb
-          (let ((c (byte s j)))
-            (if (fx= c 13)
-              (let ((nxt (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1))))
-                (normalize-input-loop (sb-push-byte sb 10 cap) s nxt n cap))
-              (normalize-input-loop (sb-push-str sb (encode-utf8-cp 65533) cap) s (fx+ j 1) n cap)))))))
-
-  ;; Normalizes line endings to LF and replaces NUL bytes with U+FFFD (fast path avoids copying clean input).
-  (def- normalize-input ((s str)) -> str
-    (let* ((n (len s))
-           (first (scan-norm-clean s 0 n)))
-      (if (fx= first n)
-        s
-        (strbuf-to-str (normalize-input-loop (strbuf-new n) s 0 n (hard-max-output-bytes))))))
-
-  ;; Splits normalized LF-delimited text into zero-copy LineViews sharing s in one linear pass.
-  (def- split-lines-loop ((s str) (i i64) (n i64) (acc (pvec LineView))) -> (pvec LineView)
-    (if (fx>= i n)
-      acc
-      (let ((nl (bytes-find-byte-in s i n 10)))
-        (if (fx< nl 0)
-          (pvec-push acc (make-lineview s i n 0 0))
-          (split-lines-loop s (fx+ nl 1) n (pvec-push acc (make-lineview s i nl 0 0)))))))
-
-  ;; Splits normalized input into LineViews (empty input yields an empty vector).
-  (def- split-lines ((s str)) -> (pvec LineView)
-    (split-lines-loop s 0 (len s) (pvec-empty)))
-
-  ;; True when all bytes in s[i..n) are spaces or tabs.
-  (def- all-hws-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((hws-p (byte s i)) (all-hws-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True when a LineView contains only spaces and tabs.
-  (def- lv-blank-p ((lv LineView)) -> bool
-    (all-hws-p (lineview-s lv) (lineview-pos lv) (lineview-end lv)))
-
-  ;; Advances past leading spaces and tabs with 4-column tab stops, returning (indent-cols, trimmed-LineView).
-  (def- lv-after-indent-loop ((s str) (p i64) (n i64) (c i64) (base-col i64)) -> (tuple i64 LineView)
-    (if (fx>= p n)
-      (vec (fx- c base-col) (make-lineview s p n c 0))
-      (let ((b (byte s p)))
-        (cond
-          ((fx= b 32) (lv-after-indent-loop s (fx+ p 1) n (fx+ c 1) base-col))
-          ((fx= b 9)
-           (let ((tw (fx- 4 (fxand c 3))))
-             (lv-after-indent-loop s (fx+ p 1) n (fx+ c tw) base-col)))
-          (t (vec (fx- c base-col) (make-lineview s p n c 0)))))))
-
-  ;; Skips leading indentation on lv and returns (indent-columns, non-indented-LineView).
-  (def- lv-after-indent ((lv LineView)) -> (tuple i64 LineView)
-    (let* ((s (lineview-s lv))
-           (base (lineview-col lv))
-           (c0 (fx+ base (lineview-vspaces lv))))
-      (lv-after-indent-loop s (lineview-pos lv) (lineview-end lv) c0 base)))
-
-  ;; Consumes up to k columns of leading whitespace from s[p..n), preserving partial tab remnants as vspaces.
-  (def- lv-strip-cols-loop ((s str) (p i64) (n i64) (c i64) (k i64)) -> LineView
-    (if (or (fx<= k 0) (fx>= p n))
-      (make-lineview s p n c 0)
-      (let ((b (byte s p)))
-        (cond
-          ((fx= b 32) (lv-strip-cols-loop s (fx+ p 1) n (fx+ c 1) (fx- k 1)))
-          ((fx= b 9)
-           (let ((tw (fx- 4 (fxand c 3))))
-             (if (fx<= tw k)
-               (lv-strip-cols-loop s (fx+ p 1) n (fx+ c tw) (fx- k tw))
-               (make-lineview s (fx+ p 1) n (fx+ c k) (fx- tw k)))))
-          (t (make-lineview s p n c 0))))))
-
-  ;; Strips up to k columns of leading indentation from lv without copying the underlying string.
-  (def- lv-strip-cols ((lv LineView) (k i64)) -> LineView
-    (let ((vs (lineview-vspaces lv))
-          (s (lineview-s lv))
-          (p (lineview-pos lv))
-          (e (lineview-end lv))
-          (c (lineview-col lv)))
-      (if (fx<= k vs)
-        (make-lineview s p e (fx+ c k) (fx- vs k))
-        (lv-strip-cols-loop s p e (fx+ c vs) (fx- k vs)))))
-
-  ;; Materializes the remaining content of lv into a string, prepending any virtual tab spaces.
-  (def- lv-to-str ((lv LineView)) -> str
-    (let ((s (lineview-s lv))
-          (p (lineview-pos lv))
-          (e (lineview-end lv))
-          (vs (lineview-vspaces lv)))
-      (let ((tail (if (and (fx= p 0) (fx= e (len s))) s (sub s p e))))
-        (cond
-          ((fx<= vs 0) tail)
-          ((fx= vs 1) (cat " " tail))
-          ((fx= vs 2) (cat "  " tail))
-          (t (cat "   " tail))))))
-
-  ;; Trims only leading spaces/tabs from s, preserving trailing spaces for hard line breaks.
-  (def- ltrim-hws ((s str)) -> str
-    (let* ((n (len s))
-           (lo (skip-hws-fwd s 0 n)))
-      (if (fx= lo 0) s (sub s lo n))))
-
-  ;; Trims only trailing spaces/tabs from s.
-  (def- rtrim-hws ((s str)) -> str
-    (let* ((n (len s))
-           (hi (skip-hws-bwd s 0 n)))
-      (if (fx= hi n) s (sub s 0 hi))))
-
-  ;; Trims leading and trailing spaces/tabs from s.
-  (def- trim-hws ((s str)) -> str
-    (let* ((n (len s))
-           (lo (skip-hws-fwd s 0 n))
-           (hi (skip-hws-bwd s lo n)))
-      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
-
-  ;; Scans forward past ASCII space and tab bytes.
-  (def- skip-hws-fwd ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (hws-p (byte s i))) (skip-hws-fwd s (fx+ i 1) n) i))
-
-  ;; Scans backward past ASCII space and tab bytes down to lo.
-  (def- skip-hws-bwd ((s str) (lo i64) (hi i64)) -> i64
-    (if (and (fx> hi lo) (hws-p (byte s (fx- hi 1)))) (skip-hws-bwd s lo (fx- hi 1)) hi))
-
-  ;; Reverses a list of strings and joins them with sep in one pass.
-  (def- join-rev-lines ((rev-lines (list str)) (sep str)) -> str
-    (string-join (reverse rev-lines) sep))
-
-  ;; ---------------------------------------------------------------------------
   ;; Pass 1: Block Parser (CommonMark + GFM, strictly linear-time)
   ;; ---------------------------------------------------------------------------
 
@@ -677,102 +316,8 @@
     (RTable (aligns (list MdAlign)) (header (list str)) (rows (list (list str))))
     (RThematicBreak))
 
-  ;; Parsed list marker descriptor: ordered flag, start number, delimiter byte, content indent column, and first line.
-  (struct ListMarker (ordered bool) (start i64) (delim i64) (content-col i64) (first-lv LineView) (empty-first bool))
-
   ;; Reference definition map from normalized label to (url . title).
   (type RefMap (map str (pair str str)))
-
-  ;; Tail-recursive counter for contiguous occurrences of byte ch in s starting at i.
-  (def- count-byte-run-loop ((s str) (i i64) (n i64) (ch i64) (acc i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) ch))
-      (count-byte-run-loop s (fx+ i 1) n ch (fx+ acc 1))
-      acc))
-
-  ;; Counts contiguous occurrences of byte ch in s starting at i in O(1) stack space.
-  (def- count-byte-run ((s str) (i i64) (n i64) (ch i64)) -> i64
-    (count-byte-run-loop s i n ch 0))
-
-  ;; Strips optional CommonMark closing '#' sequence from an ATX heading line.
-  (def- strip-atx-closing ((s str) (lo i64) (hi i64)) -> i64
-    (let ((end (skip-hws-bwd s lo hi)))
-      (if (fx<= end lo)
-        lo
-        (let ((h-start (scan-hash-bwd s lo end)))
-          (cond
-            ((fx= h-start end) end)
-            ((fx= h-start lo) lo)
-            ((hws-p (byte s (fx- h-start 1))) (skip-hws-bwd s lo h-start))
-            (t end))))))
-
-  ;; Scans backward over '#' bytes down to lo.
-  (def- scan-hash-bwd ((s str) (lo i64) (hi i64)) -> i64
-    (if (and (fx> hi lo) (fx= (byte s (fx- hi 1)) 35))
-      (scan-hash-bwd s lo (fx- hi 1))
-      hi))
-
-  ;; Parses an ATX heading (#..######) on lv, returning (level, trimmed-content) or nil.
-  (def- try-atx-heading ((lv LineView)) -> (? (tuple i64 str))
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) 35)))
-        nil
-        (let* ((lvl (count-byte-run s p n 35))
-               (after (fx+ p lvl)))
-          (cond
-            ((or (fx< lvl 1) (fx> lvl 6)) nil)
-            ((or (fx= after n) (hws-p (byte s after)))
-             (let* ((lo (skip-hws-fwd s after n))
-                    (hi (strip-atx-closing s lo n)))
-               (vec lvl (sub s lo hi))))
-            (t nil))))))
-
-  ;; Counts matching thematic-break characters in s[i..n), rejecting any non-space/non-matching byte.
-  (def- count-hr-chars ((s str) (i i64) (n i64) (ch i64) (cnt i64)) -> i64
-    (if (fx>= i n)
-      cnt
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c ch) (count-hr-chars s (fx+ i 1) n ch (fx+ cnt 1)))
-          ((hws-p c) (count-hr-chars s (fx+ i 1) n ch cnt))
-          (t -1)))))
-
-  ;; True when lv is a CommonMark thematic break (---, ***, or ___ with indent 0..3).
-  (def- thematic-break-p ((lv LineView)) -> bool
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n))
-        nil
-        (let ((c (byte s p)))
-          (if (or (fx= c 45) (fx= c 42) (fx= c 95))
-            (fx>= (count-hr-chars s p n c 0) 3)
-            nil)))))
-
-  ;; Parses a Setext heading underline (=+ for level 1, -+ for level 2), returning 1, 2, or 0.
-  (def- setext-underline-level ((lv LineView)) -> i64
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n))
-        0
-        (let ((c (byte s p)))
-          (if (or (fx= c 61) (fx= c 45))
-            (let ((run (count-byte-run s p n c)))
-              (if (and (fx>= run 1) (all-hws-p s (fx+ p run) n))
-                (if (fx= c 61) 1 2)
-                0))
-            0)))))
 
   ;; Parses a fenced code opening line, returning (fence-ch, fence-len, indent, info) or nil.
   (def- try-fence-open ((lv LineView)) -> (? (tuple i64 i64 i64 str))
@@ -795,147 +340,9 @@
                 (t (vec c flen ind (unescape-md (trim-hws (sub s after n)))))))
             nil)))))
 
-  ;; True when lv is a valid closing fence matching fence-ch and having length >= min-len.
-  (def- fence-close-p ((lv LineView) (fence-ch i64) (min-len i64)) -> bool
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) fence-ch)))
-        nil
-        (let ((flen (count-byte-run s p n fence-ch)))
-          (and (fx>= flen min-len) (all-hws-p s (fx+ p flen) n))))))
-
-  ;; Strips one blockquote '>' marker (and optional single space/tab column) if indent <= 3, else nil.
-  (def- lv-strip-bq ((lv LineView)) -> (? LineView)
-    (if (fx< (lineview-vspaces lv) 0)
-      nil
-      (let* ((ai (lv-after-indent lv))
-             (ind (at ai 0))
-             (rest (at ai 1))
-             (s (lineview-s rest))
-             (p (lineview-pos rest))
-             (n (lineview-end rest))
-             (c (lineview-col rest)))
-        (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) 62)))
-          nil
-          (let ((p1 (fx+ p 1))
-                (c1 (fx+ c 1)))
-            (cond
-              ((fx>= p1 n) (make-lineview s p1 n c1 0))
-              ((fx= (byte s p1) 32) (make-lineview s (fx+ p1 1) n (fx+ c1 1) 0))
-              ((fx= (byte s p1) 9)
-               (let ((tw (fx- 4 (fxand c1 3))))
-                 (make-lineview s (fx+ p1 1) n (fx+ c1 1) (fx- tw 1))))
-              (t (make-lineview s p1 n c1 0))))))))
-
-  ;; Scans up to 9 decimal digits for an ordered list marker, returning (end-pos, digit-count, value).
-  (def- scan-ol-digits ((s str) (i i64) (n i64) (cnt i64) (acc i64)) -> (tuple i64 i64 i64)
-    (if (and (fx< i n) (fx< cnt 9) (digit-p (byte s i)))
-      (scan-ol-digits s (fx+ i 1) n (fx+ cnt 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
-      (vec i cnt acc)))
-
-  ;; Computes a list item's content indentation and first inner LineView after the marker.
-  (def- build-list-marker ((ordered bool) (start i64) (delim i64) (s str) (after-p i64) (end-p i64) (after-c i64) (base-col i64))
-    -> ListMarker
-    (let* ((post (make-lineview s after-p end-p after-c 0))
-           (ai (lv-after-indent post))
-           (sp (at ai 0))
-           (rem (at ai 1))
-           (empty-p (fx>= (lineview-pos rem) end-p))
-           (used-sp (cond
-                      (empty-p 1)
-                      ((fx>= sp 5) 1)
-                      (t sp)))
-           (content-col (fx+ (fx- after-c base-col) used-sp))
-           (first-lv (if empty-p
-                       (make-lineview "" 0 0 (fx+ base-col content-col) 0)
-                       (lv-strip-cols post used-sp))))
-      (make-listmarker ordered start delim content-col first-lv empty-p)))
-
-  ;; Parses an unordered (-, *, +) or ordered (1., 1)) list marker on lv, returning ListMarker or nil.
-  (def- try-list-marker ((lv LineView)) -> (? ListMarker)
-    (if (thematic-break-p lv)
-      nil
-      (let* ((ai (lv-after-indent lv))
-             (ind (at ai 0))
-             (rest (at ai 1))
-             (s (lineview-s rest))
-             (p (lineview-pos rest))
-             (n (lineview-end rest))
-             (c (lineview-col rest))
-             (base-col (lineview-col lv)))
-        (if (or (fx> ind 3) (fx>= p n))
-          nil
-          (let ((ch (byte s p)))
-            (cond
-              ((or (fx= ch 45) (fx= ch 42) (fx= ch 43))
-               (let ((p1 (fx+ p 1)))
-                 (if (or (fx>= p1 n) (hws-p (byte s p1)))
-                   (build-list-marker nil 1 ch s p1 n (fx+ c 1) base-col)
-                   nil)))
-              ((digit-p ch)
-               (let* ((dr (scan-ol-digits s p n 0 0))
-                      (dp (at dr 0))
-                      (dc (at dr 1))
-                      (num (at dr 2)))
-                 (if (and (fx>= dc 1) (fx< dp n) (or (fx= (byte s dp) 46) (fx= (byte s dp) 41)))
-                   (let ((p1 (fx+ dp 1)))
-                     (if (or (fx>= p1 n) (hws-p (byte s p1)))
-                       (build-list-marker t num (byte s dp) s p1 n (fx+ c (fx+ dc 1)) base-col)
-                       nil))
-                   nil)))
-              (t nil)))))))
-
   ;; ---------------------------------------------------------------------------
-  ;; GFM Pipe Table scanning helpers
+  ;; GFM table alignment and header recognition
   ;; ---------------------------------------------------------------------------
-
-  ;; True when s contains a pipe not immediately preceded by a backslash.
-  (def- has-unescaped-pipe-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124)) (has-unescaped-pipe-p s (fx+ i 2) n))
-          ((fx= c 124) t)
-          (t (has-unescaped-pipe-p s (fx+ i 1) n))))))
-
-  ;; Splits a trimmed GFM table row, removing only the backslash directly before each escaped pipe.
-  (def- split-table-cells-loop ((s str) (i i64) (end i64) (sb !strbuf) (acc (list str))) -> (list str)
-    (if (fx>= i end)
-      (reverse (cons (trim-hws (strbuf-to-str sb)) acc))
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx= c 92) (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 124))
-           (split-table-cells-loop s (fx+ i 2) end (strbuf-push-byte! sb 124) acc))
-          ((fx= c 124)
-           (let* ((cell (trim-hws (strbuf-to-str sb)))
-                  ((sb !strbuf) (strbuf-clear! sb)))
-             (split-table-cells-loop s (fx+ i 1) end sb (cons cell acc))))
-          (t
-           (split-table-cells-loop s (fx+ i 1) end (strbuf-push-byte! sb c) acc))))))
-
-  ;; Counts backslashes immediately preceding index idx in s.
-  (def- count-preceding-bs ((s str) (lo i64) (idx i64) (acc i64)) -> i64
-    (if (and (fx> idx lo) (fx= (byte s (fx- idx 1)) 92))
-      (count-preceding-bs s lo (fx- idx 1) (fx+ acc 1))
-      acc))
-
-  ;; Splits a GFM table row string into trimmed cells, stripping optional outer leading and trailing pipes.
-  (def- split-table-cells ((raw str)) -> (list str)
-    (let* ((s (trim-hws raw))
-           (n (len s))
-           (lo (if (and (fx> n 0) (fx= (byte s 0) 124)) 1 0))
-           (hi (if (and (fx> n lo) (fx= (byte s (fx- n 1)) 124)
-                        (fx= (count-preceding-bs s lo (fx- n 1) 0) 0))
-                 (fx- n 1)
-                 n)))
-      (if (fx>= lo hi)
-        nil
-        (split-table-cells-loop s lo hi (strbuf-new 32) nil))))
 
   ;; Parses one GFM delimiter cell (:---, :---:, ---:, ---) into MdAlign, or returns nil when invalid.
   (def- parse-align-cell ((cell str)) -> (? MdAlign)
@@ -952,13 +359,6 @@
             (left-c (AlignLeft))
             (right-c (AlignRight))
             (t (AlignNone)))))))
-
-  ;; True when every byte in s[lo..hi) is '-'.
-  (def- all-dash-p ((s str) (lo i64) (hi i64)) -> bool
-    (cond
-      ((fx>= lo hi) t)
-      ((fx= (byte s lo) 45) (all-dash-p s (fx+ lo 1) hi))
-      (t nil)))
 
   ;; Validates all delimiter cells and collects their MdAlign values, returning nil if any cell is invalid.
   (def- parse-align-cells ((cells (list str)) (acc (list MdAlign))) -> (? (list MdAlign))
@@ -999,45 +399,9 @@
                   (vec aligns hcells)
                   nil))))))))
 
-  ;; Normalizes a table row cell list to exact width cols (padding with "" or truncating extras).
-  (def- pad-table-row ((cells (list str)) (cols i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx<= cols 0) (reverse acc))
-      ((null cells) (pad-table-row nil (fx- cols 1) (cons "" acc)))
-      (t (pad-table-row (cdr cells) (fx- cols 1) (cons (car cells) acc)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Link reference definitions and link destination/title parsers
   ;; ---------------------------------------------------------------------------
-
-  ;; Normalizes a CommonMark link label: trim whitespace, collapse internal whitespace to single space, ASCII lowercase.
-  (def- normalize-label-loop ((sb !strbuf) (s str) (i i64) (n i64) (in-ws bool) (started bool)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((c (byte s i)))
-        (if (ws-p c)
-          (normalize-label-loop sb s (fx+ i 1) n t started)
-          (let* (((sb !strbuf) (if (and started in-ws) (strbuf-push-byte! sb 32) sb))
-                 ((sb !strbuf) (strbuf-push-byte! sb (lower-byte c))))
-            (normalize-label-loop sb s (fx+ i 1) n nil t))))))
-
-  ;; True when s is already trimmed, ASCII lowercase, and contains no tabs/newlines or consecutive spaces.
-  (def- label-normalized-p ((s str) (i i64) (n i64) (prev-sp bool)) -> bool
-    (if (fx>= i n)
-      (not prev-sp)
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx>= c 65) (fx<= c 90)) nil)
-          ((fx= c 32) (if (or (fx= i 0) prev-sp) nil (label-normalized-p s (fx+ i 1) n t)))
-          ((ws-p c) nil)
-          (t (label-normalized-p s (fx+ i 1) n nil))))))
-
-  ;; Normalizes a link label string for case-insensitive whitespace-collapsed lookup (zero-alloc when normalized).
-  (def- normalize-label ((s str)) -> str
-    (let ((n (len s)))
-      (if (label-normalized-p s 0 n nil)
-        s
-        (strbuf-to-str (normalize-label-loop (strbuf-new n) s 0 n nil nil)))))
 
   ;; Scans a link destination enclosed in <...> starting after '<', returning (unescaped-url, next-pos) or nil.
   (def- parse-angle-dest-loop ((s str) (i i64) (n i64) (start i64)) -> (? (tuple str i64))
@@ -1106,19 +470,6 @@
           ((fx= c 40) (parse-link-title-loop s (fx+ pos 1) n (fx+ pos 1) 41 t nil))
           (t nil)))))
 
-  ;; Scans a link label [label] starting after '[' up to 999 bytes, returning (raw-label, pos-after-']') or nil.
-  (def- scan-link-label-loop ((s str) (i i64) (n i64) (start i64) (lim i64) (has-nonws bool)) -> (? (tuple str i64))
-    (if (or (fx>= i n) (fx> i lim))
-      nil
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 93) (if has-nonws (vec (sub s start i) (fx+ i 1)) nil))
-          ((fx= c 91) nil)
-          ((and (fx= c 92) (fx< (fx+ i 1) n) (ascii-punct-p (byte s (fx+ i 1))))
-           (scan-link-label-loop s (fx+ i 2) n start lim t))
-          ((ws-p c) (scan-link-label-loop s (fx+ i 1) n start lim has-nonws))
-          (t (scan-link-label-loop s (fx+ i 1) n start lim t))))))
-
   ;; Parses a single-line or multi-line link reference definition starting at lines[i], or returns nil.
   (def- try-parse-ref-def ((lines (pvec LineView)) (i i64) (end i64)) -> (? (tuple i64 str str str))
     (let* ((lv0 (pvec-ref lines i))
@@ -1177,56 +528,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Block collection routines (code, blockquote, list, table, paragraph)
   ;; ---------------------------------------------------------------------------
-
-  ;; Collects fenced code block body lines until matching close fence or end.
-  (def- collect-fenced-code ((lines (pvec LineView)) (i i64) (end i64)
-                             (fch i64) (flen i64) (findent i64) (sb !strbuf)) -> (tuple i64 str)
-    (if (fx>= i end)
-      (vec i (strbuf-to-str sb))
-      (let ((lv (pvec-ref lines i)))
-        (if (fence-close-p lv fch flen)
-          (vec (fx+ i 1) (strbuf-to-str sb))
-          (let* ((stripped (lv-strip-cols lv findent))
-                 ((sb !strbuf) (strbuf-push-str! sb (lv-to-str stripped)))
-                 ((sb !strbuf) (strbuf-push-byte! sb 10)))
-            (collect-fenced-code lines (fx+ i 1) end fch flen findent sb))))))
-
-  ;; Collects indented code block lines (>= 4 columns or blank), dropping trailing blank lines.
-  (def- collect-indented-code ((lines (pvec LineView)) (i i64) (end i64)
-                               (acc (list str)) (pending-blanks (list str))) -> (tuple i64 str)
-    (if (fx>= i end)
-      (vec i (join-code-lines acc))
-      (let ((lv (pvec-ref lines i)))
-        (if (lv-blank-p lv)
-          (let ((stripped (lv-to-str (lv-strip-cols lv 4))))
-            (collect-indented-code lines (fx+ i 1) end acc (cons stripped pending-blanks)))
-          (let ((ai (lv-after-indent lv)))
-            (if (fx>= (at ai 0) 4)
-              (let ((stripped (lv-to-str (lv-strip-cols lv 4))))
-                (collect-indented-code lines (fx+ i 1) end (cons stripped (append pending-blanks acc)) nil))
-              (vec i (join-code-lines acc))))))))
-
-  ;; Joins reversed indented code lines with trailing newlines (empty list yields "").
-  (def- join-code-lines ((rev-lines (list str))) -> str
-    (if (null rev-lines) "" (cat (join-rev-lines rev-lines "\n") "\n")))
-
-  ;; True when lv is a collapsed lazy-paragraph continuation chunk (vspaces == -1 sentinel).
-  (def- lv-lazy-chunk-p ((lv LineView)) -> bool
-    (fx< (lineview-vspaces lv) 0))
-
-  ;; Fast 1-byte prefilter checking whether lv could possibly be a GFM table delimiter row (indent <= 3, starts with |/-/:).
-  (def- table-delim-possible-p ((lv LineView)) -> bool
-    (if (lv-lazy-chunk-p lv)
-      nil
-      (let* ((ai (lv-after-indent lv))
-             (ind (at ai 0))
-             (rest (at ai 1))
-             (s (lineview-s rest))
-             (p (lineview-pos rest)))
-        (if (or (fx> ind 3) (fx>= p (lineview-end rest)))
-          nil
-          (let ((c (byte s p)))
-            (or (fx= c 124) (fx= c 45) (fx= c 58)))))))
 
   ;; Fast 1-byte-prefiltered check for whether lines[i] interrupts an open paragraph (excluding Setext underline).
   (def- interrupts-paragraph-p ((lines (pvec LineView)) (i i64) (end i64)) -> bool
@@ -1363,18 +664,6 @@
                 nil
                 (bq-nested-open-para-p (listmarker-first-lv lm) (fx- rem-depth 1)))
               (bq-line-open-para-p lv)))))))
-
-  ;; Skips forward over consecutive blank lines, returning the first non-blank line index or end.
-  (def- skip-blank-lines ((lines (pvec LineView)) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (lv-blank-p (pvec-ref lines i)))
-      (skip-blank-lines lines (fx+ i 1) end)
-      i))
-
-  ;; Appends count blank LineViews onto acc.
-  (def- push-blank-lvs ((acc (pvec LineView)) (cnt i64)) -> (pvec LineView)
-    (if (fx<= cnt 0)
-      acc
-      (push-blank-lvs (pvec-push acc (make-lineview "" 0 0 0 0)) (fx- cnt 1))))
 
   ;; Collects body lines of one list item starting after its opening line, collapsing lazy runs into O(1) chunks.
   ;; Returns (next-line, item-lines, had-internal-blank, trailing-blank-before-next).
@@ -1639,89 +928,6 @@
     (LNode (node MdInline))
     (LDelim (ch i64) (orig i64) (can-open bool) (can-close bool)))
 
-  ;; Map from backtick run length to ascending list of (start . end) byte spans.
-  (type BacktickMap (map i64 (list (pair i64 i64))))
-
-  ;; Collects all backtick runs in s into a reversed list of (len, start, end) triples in O(N).
-  (def- collect-bt-runs ((s str) (i i64) (n i64) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
-    (if (fx>= i n)
-      acc
-      (let ((p (bytes-find-byte-in s i n 96)))
-        (if (fx< p 0)
-          acc
-          (let ((k (count-byte-run s p n 96)))
-            (collect-bt-runs s (fx+ p k) n (cons (vec k p (fx+ p k)) acc)))))))
-
-  ;; Folds reversed backtick runs into a BacktickMap so each length bucket is in ascending offset order.
-  (def- build-bt-map-loop ((runs (list (tuple i64 i64 i64))) (m BacktickMap)) -> BacktickMap
-    (if (null runs)
-      m
-      (let* ((r (car runs))
-             (k (at r 0))
-             (span (cons (at r 1) (at r 2)))
-             (cur (get-or m k nil)))
-        (build-bt-map-loop (cdr runs) (put m k (cons span cur))))))
-
-  ;; Pre-indexes backtick runs in O(N) only when the inline string contains at least one backtick.
-  (def- build-bt-map ((s str) (n i64)) -> BacktickMap
-    (if (fx< (bytes-find-byte-in s 0 n 96) 0)
-      (map)
-      (build-bt-map-loop (collect-bt-runs s 0 n nil) (map))))
-
-  ;; Drops backtick runs from bucket whose start is strictly before min-pos, returning the remaining bucket.
-  (def- drop-bt-before ((bucket (list (pair i64 i64))) (min-pos i64)) -> (list (pair i64 i64))
-    (if (and (pairp bucket) (fx< (car (car bucket)) min-pos))
-      (drop-bt-before (cdr bucket) min-pos)
-      bucket))
-
-  ;; Finds the rightmost occurrence of byte ch in s, or -1 if absent.
-  (def- rfind-byte ((s str) (i i64) (ch i64)) -> i64
-    (cond
-      ((fx< i 0) -1)
-      ((fx= (byte s i) ch) i)
-      (t (rfind-byte s (fx- i 1) ch))))
-
-  ;; Normalizes a matched code span per CommonMark: LF -> space, strip one outer space pair when non-blank.
-  (def- normalize-code-span ((raw str)) -> str
-    (let* ((n (len raw))
-           (s (if (fx< (bytes-find-byte-in raw 0 n 10) 0)
-                raw
-                (replace-lf-with-space raw 0 n (strbuf-new n)))))
-      (if (and (fx>= n 2) (fx= (byte s 0) 32) (fx= (byte s (fx- n 1)) 32) (not (all-space-p s 0 n)))
-        (sub s 1 (fx- n 1))
-        s)))
-
-  ;; Replaces LF bytes in s with ASCII space.
-  (def- replace-lf-with-space ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((c (byte s i)))
-        (replace-lf-with-space s (fx+ i 1) n (strbuf-push-byte! sb (if (fx= c 10) 32 c))))))
-
-  ;; True when every byte in s[i..n) is ASCII space (0x20).
-  (def- all-space-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx= (byte s i) 32) (all-space-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True when byte c ends a bulk plain-text run during Stage A inline tokenization.
-  (def- inline-special-p ((c i64)) -> bool
-    (or (fx= c 10) (fx= c 33) (fx= c 38) (fx= c 42) (fx= c 60)
-        (fx= c 91) (fx= c 92) (fx= c 93) (fx= c 95) (fx= c 96) (fx= c 126)))
-
-  ;; Scans forward in s from i until hitting an inline syntax byte or n.
-  (def- scan-plain-inline ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (inline-special-p (byte s i)))
-      i
-      (scan-plain-inline s (fx+ i 1) n)))
-
-  ;; Counts trailing ASCII spaces at the end of string s.
-  (def- count-trailing-spaces ((s str) (i i64) (acc i64)) -> i64
-    (if (and (fx> i 0) (fx= (byte s (fx- i 1)) 32))
-      (count-trailing-spaces s (fx- i 1) (fx+ acc 1))
-      acc))
-
   ;; Handles an unescaped newline in Stage A: converts 2+ trailing spaces to HardBreak, else SoftBreak.
   (def- handle-inline-newline ((toks (pvec InlineTok))) -> (pvec InlineTok)
     (let ((m (pvec-len toks)))
@@ -1740,59 +946,6 @@
                   (pvec-push (pvec-set toks (fx- m 1) (ITokText trimmed)) (ITokSoftBreak))))
                (t (pvec-push toks (ITokSoftBreak))))))
           (_ (pvec-push toks (ITokSoftBreak)))))))
-
-  ;; True for a valid URI autolink scheme byte (letter, digit, '+', '-', '.').
-  (def- scheme-char-p ((c i64)) -> bool
-    (or (alnum-p c) (fx= c 43) (fx= c 45) (fx= c 46)))
-
-  ;; Scans a URI autolink scheme starting at i, returning index of ':' or -1.
-  (def- scan-autolink-scheme ((s str) (i i64) (n i64) (lim i64)) -> i64
-    (if (or (fx>= i n) (fx> i lim))
-      -1
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 58) i)
-          ((scheme-char-p c) (scan-autolink-scheme s (fx+ i 1) n lim))
-          (t -1)))))
-
-  ;; Scans the body of a URI autolink up to '>', rejecting spaces, controls, and '<'.
-  (def- scan-autolink-uri-end ((s str) (i i64) (n i64) (lim i64)) -> i64
-    (if (or (fx>= i n) (fx> i lim))
-      -1
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 62) i)
-          ((or (fx<= c 32) (fx= c 127) (fx= c 60)) -1)
-          (t (scan-autolink-uri-end s (fx+ i 1) n lim))))))
-
-  ;; True for a valid ASCII email autolink local-part byte.
-  (def- email-local-p ((c i64)) -> bool
-    (or (alnum-p c) (fx= c 46) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38)
-        (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 45) (fx= c 47) (fx= c 61) (fx= c 63)
-        (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 123) (fx= c 124) (fx= c 125) (fx= c 126)))
-
-  ;; Scans DNS-style labels in a CommonMark email autolink; only internal hyphens are allowed.
-  (def- scan-email-domain ((s str) (i i64) (n i64) (lim i64) (label-len i64) (last-alnum bool)) -> i64
-    (if (or (fx>= i n) (fx> i lim))
-      -1
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 62) (if last-alnum i -1))
-          ((and (fx= c 46) last-alnum) (scan-email-domain s (fx+ i 1) n lim 0 nil))
-          ((fx>= label-len 63) -1)
-          ((alnum-p c) (scan-email-domain s (fx+ i 1) n lim (fx+ label-len 1) t))
-          ((and (fx= c 45) (fx> label-len 0)) (scan-email-domain s (fx+ i 1) n lim (fx+ label-len 1) nil))
-          (t -1)))))
-
-  ;; Scans a nonempty email local part and delegates to the domain scanner at '@'.
-  (def- scan-email-autolink ((s str) (i i64) (n i64) (lim i64) (start i64)) -> i64
-    (if (or (fx>= i n) (fx> i lim))
-      -1
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx= c 64) (fx> i start)) (scan-email-domain s (fx+ i 1) n lim 0 nil))
-          ((email-local-p c) (scan-email-autolink s (fx+ i 1) n lim start))
-          (t -1)))))
 
   ;; Parses a safe angle-bracket URI or email autolink at '<' index pos, returning (url, label, next-pos) or nil.
   (def- try-parse-autolink ((s str) (pos i64) (n i64) (last-gt i64)) -> (? (tuple str str i64))
@@ -1813,13 +966,6 @@
                      (url (cat "mailto:" addr)))
                 (if (md-safe-url? url) (vec url addr (fx+ gt 1)) nil))
               nil))))))
-
-  ;; Skips spaces/tabs and at most one newline plus spaces/tabs inside an inline link tail.
-  (def- skip-link-ws ((s str) (i i64) (n i64)) -> i64
-    (let ((p1 (skip-hws-fwd s i n)))
-      (if (and (fx< p1 n) (fx= (byte s p1) 10))
-        (skip-hws-fwd s (fx+ p1 1) n)
-        p1)))
 
   ;; Parses the (dest "title") tail of an inline link starting right after '(', returning (url, title, next-pos) or nil.
   (def- parse-inline-link-tail ((s str) (pos i64) (n i64)) -> (? (tuple str str i64))
@@ -1874,18 +1020,6 @@
                     nil))
                 (match-shortcut-ref s close-pos raw-start refs))))))
         (t (match-shortcut-ref s close-pos raw-start refs)))))
-
-  ;; Checks whether s[i..end) is a valid non-blank link label with no unescaped '[' or ']'.
-  (def- shortcut-label-valid-p ((s str) (i i64) (end i64) (has-nonws bool)) -> bool
-    (if (fx>= i end)
-      has-nonws
-      (let ((c (byte s i)))
-        (cond
-          ((or (fx= c 91) (fx= c 93)) nil)
-          ((and (fx= c 92) (fx< (fx+ i 1) end) (ascii-punct-p (byte s (fx+ i 1))))
-           (shortcut-label-valid-p s (fx+ i 2) end t))
-          ((ws-p c) (shortcut-label-valid-p s (fx+ i 1) end has-nonws))
-          (t (shortcut-label-valid-p s (fx+ i 1) end t))))))
 
   ;; Attempts a shortcut reference link lookup for raw slice [raw-start, close-pos) when <= 999 bytes.
   (def- match-shortcut-ref ((s str) (close-pos i64) (raw-start i64) (refs RefMap)) -> (? (tuple str str i64))
@@ -2076,12 +1210,6 @@
   (def- finalize-inlines ((rev-acc (list MdInline))) -> (list MdInline)
     (coalesce-rev-inlines rev-acc nil nil))
 
-  ;; Builds a string repeating byte ch count times.
-  (def- repeat-byte-loop ((sb !strbuf) (ch i64) (k i64)) -> str
-    (if (fx<= k 0)
-      (strbuf-to-str sb)
-      (repeat-byte-loop (strbuf-push-byte! sb ch) ch (fx- k 1))))
-
   ;; Fast path when a level contains zero emphasis delimiters: converts LevelItems directly to MdInlines.
   (def- collect-nodes-fast ((items (pvec LevelItem)) (i i64) (n i64) (acc (list MdInline))) -> (list MdInline)
     (if (fx>= i n)
@@ -2091,15 +1219,6 @@
         ((LDelim ch orig _ _)
          (collect-nodes-fast items (fx+ i 1) n
            (push-inline-raw (MdText (repeat-byte-loop (strbuf-new orig) ch orig)) acc))))))
-
-  ;; Maps delimiter byte ('*', '_', '~') to bucket group 0, 1, or 2.
-  (def- delim-group ((ch i64)) -> i64
-    (cond ((fx= ch 42) 0) ((fx= ch 95) 1) (t 2)))
-
-  ;; Packed delimiter arena for CommonMark openers_bottom matching: 7 words per delimiter
-  ;; (item-idx, ch, orig, rem, flags, prev, next), plus 18 openers_bottom slots (0..17) and scratch slot 18.
-  (def- d-base ((d i64)) -> i64
-    (fx+ 19 (fx* d 7)))
 
   ;; Populates the flat !i64-vec delimiter arena from LevelItems in one O(N) pass.
   (def- fill-delim-arena ((items (pvec LevelItem)) (i i64) (n i64) (d i64) (m i64)
@@ -2129,97 +1248,6 @@
       (match (pvec-ref items i)
         ((LDelim _ _ _ _) (count-delims items (fx+ i 1) n (fx+ acc 1)))
         ((LNode _) (count-delims items (fx+ i 1) n acc)))))
-
-  ;; Creates a pvec of length m filled with nil tag lists.
-  (def- make-empty-tags ((m i64) (acc (pvec (list i64)))) -> (pvec (list i64))
-    (if (fx<= m 0) acc (make-empty-tags (fx- m 1) (pvec-push acc nil))))
-
-  ;; Unlinks delimiter d from the doubly-linked list inside arena a.
-  (def- unlink-delim ((a !i64-vec) (d i64)) -> !i64-vec
-    (let* ((b (d-base d))
-           (p (at a (fx+ b 5)))
-           (nx (at a (fx+ b 6)))
-           ((a !i64-vec) (if (fx>= p 0) (put a (fx+ (d-base p) 6) nx) a))
-           ((a !i64-vec) (if (fx>= nx 0) (put a (fx+ (d-base nx) 5) p) a)))
-      a))
-
-  ;; Searches backward from opener for a CommonMark-compatible match for closer above bottom, writing result to slot 18.
-  (def- find-opener ((a !i64-vec) (opener i64) (bottom i64) (c-ch i64) (c-orig i64) (c-can-open bool)) -> !i64-vec
-    (if (or (fx< opener 0) (fx<= opener bottom))
-      (put a 18 -1)
-      (let* ((b (d-base opener))
-             (o-ch (at a (fx+ b 1)))
-             (o-orig (at a (fx+ b 2)))
-             (o-rem (at a (fx+ b 3)))
-             (o-fl (at a (fx+ b 4)))
-             (o-can-open (not (fx= (fxand o-fl 1) 0)))
-             (o-can-close (not (fx= (fxand o-fl 2) 0))))
-        (if (and (fx= o-ch c-ch) o-can-open (fx> o-rem 0)
-                 (or (and (not c-can-open) (not o-can-close))
-                     (not (fx= (fxmod (fx+ o-orig c-orig) 3) 0))
-                     (and (fx= (fxmod o-orig 3) 0) (fx= (fxmod c-orig 3) 0))))
-          (put a 18 opener)
-          (let ((prv (at a (fx+ b 5))))
-            (find-opener a prv bottom c-ch c-orig c-can-open))))))
-
-  ;; Runs the CommonMark O(N) openers_bottom delimiter matcher, recording open and close tag lists.
-  ;; Tag kinds: 1 = Emph, 2 = Strong, 3 = Strike.
-  (def- match-delims-loop ((a !i64-vec) (closer i64) (open-tags (pvec (list i64)))
-                           (close-tags (pvec (list i64))))
-    -> (tuple i64-vec (pvec (list i64)) (pvec (list i64)))
-    (if (fx< closer 0)
-      (vec a open-tags close-tags)
-      (let* ((cb (d-base closer))
-             (c-ch (at a (fx+ cb 1)))
-             (c-orig (at a (fx+ cb 2)))
-             (c-rem (at a (fx+ cb 3)))
-             (c-fl (at a (fx+ cb 4)))
-             (c-can-open (not (fx= (fxand c-fl 1) 0)))
-             (c-can-close (not (fx= (fxand c-fl 2) 0)))
-             (c-prev (at a (fx+ cb 5)))
-             (c-next (at a (fx+ cb 6))))
-        (if (or (not c-can-close) (fx<= c-rem 0))
-          (match-delims-loop a c-next open-tags close-tags)
-          ;; cmark-gfm shares each tilde length's lower bound across both closer flanking states.
-          (let* ((bucket (fx+ (fx* (delim-group c-ch) 6)
-                              (fx+ (fx* (fxmod c-orig 3) 2) (if (and c-can-open (not (fx= c-ch 126))) 1 0))))
-                 (bottom (at a bucket))
-                 ((a !i64-vec) (find-opener a c-prev bottom c-ch c-orig c-can-open))
-                 (opener (at a 18)))
-            (if (fx>= opener 0)
-              (let* ((ob (d-base opener))
-                     (o-rem (at a (fx+ ob 3))))
-                (if (and (fx= c-ch 126) (not (fx= o-rem c-rem)))
-                  ;; GFM discards the whole delimiter span without consuming any text on a size mismatch.
-                  (let* ((o-prev (at a (fx+ ob 5)))
-                         ((a !i64-vec) (if (fx>= o-prev 0) (put a (fx+ (d-base o-prev) 6) c-next) a))
-                         ((a !i64-vec) (if (fx>= c-next 0) (put a (fx+ (d-base c-next) 5) o-prev) a)))
-                    (match-delims-loop a c-next open-tags close-tags))
-                  (let* ((use-n (cond
-                                  ((fx= c-ch 126) c-rem)
-                                  ((and (fx>= o-rem 2) (fx>= c-rem 2)) 2)
-                                  (t 1)))
-                         (kind (cond
-                                 ((fx= c-ch 126) 3)
-                                 ((fx= use-n 2) 2)
-                                 (t 1)))
-                         (ot2 (pvec-set open-tags opener (cons kind (pvec-ref open-tags opener))))
-                         (ct2 (pvec-set close-tags closer (cons kind (pvec-ref close-tags closer))))
-                         ((a !i64-vec) (put a (fx+ ob 6) closer))
-                         ((a !i64-vec) (put a (fx+ cb 5) opener))
-                         (new-o-rem (fx- o-rem use-n))
-                         (new-c-rem (fx- c-rem use-n))
-                         ((a !i64-vec) (put a (fx+ ob 3) new-o-rem))
-                         ((a !i64-vec) (put a (fx+ cb 3) new-c-rem))
-                         ((a !i64-vec) (if (fx= new-o-rem 0) (unlink-delim a opener) a)))
-                    (if (fx= new-c-rem 0)
-                      (let* ((nx (at a (fx+ cb 6)))
-                             ((a !i64-vec) (unlink-delim a closer)))
-                        (match-delims-loop a nx ot2 ct2))
-                      (match-delims-loop a closer ot2 ct2)))))
-              (let* (((a !i64-vec) (put a bucket (if (fx= c-ch 126) (fx- closer 1) c-prev)))
-                     ((a !i64-vec) (if (not c-can-open) (unlink-delim a closer) a)))
-                (match-delims-loop a c-next open-tags close-tags))))))))
 
   ;; Wraps an inline list in MdEmph (1), MdStrong (2), or MdStrike (3).
   (def- wrap-style ((kind i64) (xs (list MdInline))) -> MdInline
@@ -2329,15 +1357,6 @@
          (vec (resolve-emphasis items depth max-depth) (fx+ i 1)))
         ((ITokImgClose)
          (vec (resolve-emphasis items depth max-depth) (fx+ i 1))))))
-
-  ;; True when s[i..n) contains any inline syntax byte other than LF (10).
-  (def- has-inline-syntax-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((c (byte s i)))
-        (if (and (inline-special-p c) (not (fx= c 10)))
-          t
-          (has-inline-syntax-p s (fx+ i 1) n)))))
 
   ;; Direct single-pass parser for plain text containing only optional LF soft/hard breaks (zero pvec overhead).
   (def- parse-plain-nl-loop ((s str) (i i64) (n i64) (acc (list MdInline))) -> (list MdInline)
@@ -2560,49 +1579,9 @@
   (def md-plain-text ((blocks (list MdBlock))) -> str
     (strbuf-to-str (blocks-plain-loop blocks (strbuf-new 64) t 0)))
 
-  ;; Builds a URL-safe lowercase heading slug from plain text, collapsing hyphen runs.
-  (def- slugify-loop ((s str) (i i64) (n i64) (sb !strbuf) (prev-dash bool)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((c (byte s i)))
-        (cond
-          ((or (alnum-p c) (fx= c 95) (fx>= c 128))
-           (slugify-loop s (fx+ i 1) n (strbuf-push-byte! sb (lower-byte c)) nil))
-          ((or (ws-p c) (fx= c 45))
-           (if (or prev-dash (fx= (strbuf-len sb) 0))
-             (slugify-loop s (fx+ i 1) n sb prev-dash)
-             (slugify-loop s (fx+ i 1) n (strbuf-push-byte! sb 45) t)))
-          (t (slugify-loop s (fx+ i 1) n sb prev-dash))))))
-
-  ;; Strips trailing '-' bytes from a slug string.
-  (def- strip-trailing-dash ((s str) (hi i64)) -> str
-    (cond
-      ((and (fx> hi 0) (fx= (byte s (fx- hi 1)) 45))
-       (strip-trailing-dash s (fx- hi 1)))
-      ((fx= hi (len s)) s)
-      (t (sub s 0 hi))))
-
   ;; Converts heading plain text into a lowercase URL-safe anchor slug (falling back to "section").
   (def md-slugify ((s str)) -> str
-    (let* ((raw (strbuf-to-str (slugify-loop s 0 (len s) (strbuf-new (len s)) nil)))
-           (clean (strip-trailing-dash raw (len raw))))
-      (if (fx= (len clean) 0) "section" clean)))
-
-  ;; Picks the next unused suffix candidate (base-k) starting from the cached next index for O(1) amortized dedup.
-  (def- next-unique-slug ((base str) (k i64) (used (map str i64))) -> (tuple str i64)
-    (let ((cand (cat base "-" (str k))))
-      (if (has used cand) (next-unique-slug base (fx+ k 1) used) (vec cand (fx+ k 1)))))
-
-  ;; Allocates a document-unique heading slug and updates the slug counter map in amortized O(1).
-  (def- alloc-unique-slug ((text str) (used (map str i64))) -> (tuple str (map str i64))
-    (let ((base (md-slugify text)))
-      (if (not (has used base))
-        (vec base (put used base 1))
-        (let* ((start-k (get-or used base 1))
-               (sr (next-unique-slug base start-k used))
-               (slug (at sr 0))
-               (next-k (at sr 1)))
-          (vec slug (put (put used base next-k) slug 1))))))
+    (slugify s))
 
   ;; Walks list items extracting headings in document order.
   (def- extract-headings-items ((items (list MdListItem)) (used (map str i64))
@@ -2641,17 +1620,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Security-first XSS-safe HTML renderer (bounded <= 64 MiB streaming strbuf)
   ;; ---------------------------------------------------------------------------
-
-  ;; Extracts the first whitespace-delimited token from a code block info string for language-<lang>.
-  (def- first-info-word ((info str)) -> str
-    (let* ((n (len info))
-           (lo (skip-hws-fwd info 0 n))
-           (hi (scan-non-ws info lo n)))
-      (sub info lo hi)))
-
-  ;; Scans forward until hitting ASCII whitespace or n.
-  (def- scan-non-ws ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (ws-p (byte s i))) i (scan-non-ws s (fx+ i 1) n)))
 
   ;; Returns the HTML attribute suffix for a GFM table cell alignment.
   (def- align-attr ((al MdAlign)) -> str

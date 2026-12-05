@@ -1,0 +1,142 @@
+;;; lib/exp/sql_lex.aln -- SQL lexer (tokens with source spans, numbered parameters, reserved words) for exp.sql
+;;; Macro-free internal helper sub-module imported by lib/exp/sql.aln (not a public API).
+
+(module exp.sql_lex
+  (export Tok tok-end tok-kind tok-num tok-pos tok-text lex reserved-p)
+  (import result :as res)
+  (import exp.sql_num)
+  (import exp.sql_text)
+
+  ;; Raises a SQL error out of the enclosing statement boundary (caught by the exp.sql catch-return).
+  (def- (fail a) ((msg str)) -> a
+    (return-val (res/Err (cat "sql: " msg))))
+
+  ;; Token: kind (1 identifier, 2 quoted identifier, 3 integer, 4 real, 5 string, 6 operator, 7 parameter,
+  ;; 8 end), text (identifiers lowercased), source span [pos, end) and parameter number (0 for a bare ?).
+  (struct Tok (kind i64) (text str) (pos i64) (end i64) (num i64))
+
+  ;; Raises a lexer error that quotes the offending source text.
+  (def- lex-fail ((src str) (i i64) (j i64)) -> (list Tok)
+    (fail (cat "unrecognized token: \"" (sub src i (if (fx> j (len src)) (len src) j)) "\"")))
+
+  ;; True for a byte that may start an unquoted identifier.
+  (def- ident-start-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95) (fx>= c 128)))
+
+  ;; True for a byte that may continue an unquoted identifier.
+  (def- ident-char-p ((c i64)) -> bool
+    (or (ident-start-p c) (digit-p c) (fx= c 36)))
+
+  ;; Offset after the identifier bytes starting at i.
+  (def- skip-ident ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident-char-p (byte s i))) (skip-ident s (fx+ i 1) n) i))
+
+  ;; Offset just after the closing quote q of a quoted token whose body starts at i ("" doubling escapes), or -1.
+  (def- quote-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) q)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) q)) (quote-end s (fx+ i 2) n q) (fx+ i 1)))
+      (t (quote-end s (fx+ i 1) n q))))
+
+  ;; Body of a quoted token with doubled quotes collapsed.
+  (def- dequote ((body str) (q str)) -> str
+    (let ((qq (cat q q)))
+      (if (fx< (string-find body qq 0) 0) body (string-join (split-on body qq 0 nil) q))))
+
+  ;; Offset after a block comment opened at i (to the end when unterminated).
+  (def- comment-end ((s str) (i i64) (n i64)) -> i64
+    (let ((j (string-find s "*/" i)))
+      (if (fx< j 0) n (fx+ j 2))))
+
+  ;; Offset of the end of a numeric literal starting at i, and whether it is real.
+  (struct NumTok (end i64) (real bool))
+
+  ;; Scans a numeric literal: digits, optional fraction, optional exponent.
+  (def- lex-number ((s str) (i i64) (n i64)) -> NumTok
+    (let* ((i1 (skip-digits s i n))
+           (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
+           (i2 (if dot (skip-digits s (fx+ i1 1) n) i1))
+           (e (and (fx< i2 n) (or (fx= (byte s i2) 101) (fx= (byte s i2) 69))))
+           (j (if (and e (fx< (fx+ i2 1) n) (or (fx= (byte s (fx+ i2 1)) 43) (fx= (byte s (fx+ i2 1)) 45)))
+                (fx+ i2 2)
+                (fx+ i2 1)))
+           (ed (and e (fx< j n) (digit-p (byte s j))))
+           (i3 (if ed (skip-digits s j n) i2)))
+      (make-numtok (if (and e (not ed)) -1 i3) (or dot ed))))
+
+  ;; Two-byte operators recognized by the lexer.
+  (def- op2-p ((s str)) -> bool
+    (or (equal s "||") (equal s "<=") (equal s ">=") (equal s "<>") (equal s "!=") (equal s "==")
+        (equal s "<<") (equal s ">>")))
+
+  ;; Tokens of SQL text src, ending with an end token; raises on unterminated strings and stray bytes.
+  (def lex ((src str)) -> (vec Tok)
+    (apply vec (number-params (lex-loop src 0 (len src) nil) 0 nil)))
+
+  ;; Numbers bare ? parameters after the largest number seen so far, as SQLite does.
+  (def- number-params ((ts (list Tok)) (mx i64) (acc (list Tok))) -> (list Tok)
+    (if (null ts)
+      (reverse acc)
+      (let ((t0 (car ts)))
+        (cond
+          ((not (fx= (tok-kind t0) 7)) (number-params (cdr ts) mx (cons t0 acc)))
+          ((fx= (tok-num t0) 0)
+           (number-params (cdr ts) (fx+ mx 1) (cons (make-tok 7 (tok-text t0) (tok-pos t0) (tok-end t0) (fx+ mx 1)) acc)))
+          (t (number-params (cdr ts) (if (fx> (tok-num t0) mx) (tok-num t0) mx) (cons t0 acc)))))))
+
+  ;; Lexer loop accumulating tokens in reverse.
+  (def- lex-loop ((s str) (i i64) (n i64) (acc (list Tok))) -> (list Tok)
+    (if (fx>= i n)
+      (reverse (cons (make-tok 8 "" n n 0) acc))
+      (let ((c (byte s i))
+            (c2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          ((space-p c) (lex-loop s (fx+ i 1) n acc))
+          ((and (fx= c 45) (fx= c2 45))
+           (let ((j (bytes-find-byte s i 10)))
+             (lex-loop s (if (fx< j 0) n (fx+ j 1)) n acc)))
+          ((and (fx= c 47) (fx= c2 42)) (lex-loop s (comment-end s (fx+ i 2) n) n acc))
+          ((or (fx= c 39) (fx= c 34) (fx= c 96))
+           (let ((j (quote-end s (fx+ i 1) n c)))
+             (if (fx< j 0)
+               (lex-fail s i n)
+               (let ((body (dequote (sub s (fx+ i 1) (fx- j 1)) (bytes-byte c))))
+                 (lex-loop s j n (cons (make-tok (if (fx= c 39) 5 2) body i j 0) acc))))))
+          ((fx= c 91)
+           (let ((j (bytes-find-byte s i 93)))
+             (if (fx< j 0)
+               (lex-fail s i n)
+               (lex-loop s (fx+ j 1) n (cons (make-tok 2 (sub s (fx+ i 1) j) i (fx+ j 1) 0) acc)))))
+          ((and (or (fx= c 120) (fx= c 88)) (fx= c2 39)) (fail "blob literals are not supported"))
+          ((ident-start-p c)
+           (let ((j (skip-ident s i n)))
+             (lex-loop s j n (cons (make-tok 1 (string-downcase (sub s i j)) i j 0) acc))))
+          ((or (digit-p c) (and (fx= c 46) (digit-p c2)))
+           (let* ((nt (lex-number s i n))
+                  (j (numtok-end nt)))
+             (if (or (fx< j 0) (and (fx< j n) (ident-char-p (byte s j))))
+               (lex-fail s i (if (fx< j 0) (skip-ident s i n) (skip-ident s j n)))
+               (lex-loop s j n (cons (make-tok (if (numtok-real nt) 4 3) (sub s i j) i j 0) acc)))))
+          ((or (fx= c 63) (fx= c 36))
+           (let ((j (skip-digits s (fx+ i 1) n)))
+             (cond
+               ((and (fx= c 36) (fx= j (fx+ i 1))) (lex-fail s i (skip-ident s (fx+ i 1) n)))
+               ((and (fx< j n) (ident-char-p (byte s j))) (lex-fail s i (skip-ident s j n)))
+               ((fx> (fx- j i) 7) (fail "variable number must be between ?1 and ?32766"))
+               (t (let ((num (if (fx= j (fx+ i 1)) 0 (int (sub s (fx+ i 1) j)))))
+                    (if (or (fx> num 32766) (and (fx= num 0) (fx> j (fx+ i 1))))
+                      (fail "variable number must be between ?1 and ?32766")
+                      (lex-loop s j n (cons (make-tok 7 (sub s i j) i j num) acc))))))))
+          ((op2-p (sub s i (if (fx< (fx+ i 2) n) (fx+ i 2) n)))
+           (lex-loop s (fx+ i 2) n (cons (make-tok 6 (sub s i (fx+ i 2)) i (fx+ i 2) 0) acc)))
+          ((fx>= (string-find "+-*/%=<>(),.;&|~" (bytes-byte c) 0) 0)
+           (lex-loop s (fx+ i 1) n (cons (make-tok 6 (bytes-byte c) i (fx+ i 1) 0) acc)))
+          (t (lex-fail s i (fx+ i 1)))))))
+
+  ;; Words that cannot be used as bare identifiers.
+  (def reserved-p ((w str)) -> bool
+    (fx>= (string-find
+            "|select|from|where|group|by|having|order|limit|offset|union|all|intersect|except|join|inner|left|right|full|outer|cross|natural|on|using|as|and|or|not|null|is|in|between|like|escape|case|when|then|else|end|exists|distinct|insert|into|values|update|set|delete|create|table|drop|index|primary|unique|default|check|references|foreign|constraint|with|asc|desc|cast|collate|glob|isnull|notnull|true|false|"
+            (cat "|" w "|") 0)
+          0)))
