@@ -1,0 +1,627 @@
+/*
+ * tests/mobile/test_compact_slab.c -- feat-compact-slab verification suite.
+ *
+ * Verifies the new AmSlabConfig tier API (AM_SLAB_COMPACT / AM_SLAB_FEED /
+ * AM_SLAB_MAX, am_app_required_bytes_for, am_app_init_with_config,
+ * am_app_create_with_config) against the stock SDK fixtures:
+ *
+ *   1. Size envelopes                 compact <  4 MiB; feed <  8 MiB; max matches
+ *                                     the legacy am_app_required_bytes() exactly.
+ *   2. Byte-identical AMBP output     counter.ambc committed AMBP bytes are
+ *                                     identical between AM_SLAB_COMPACT and
+ *                                     AM_SLAB_MAX; pulse_feed.ambc committed
+ *                                     AMBP bytes are identical between
+ *                                     AM_SLAB_FEED and AM_SLAB_MAX, including
+ *                                     a 10,000-row virtualized scroll sweep.
+ *   3. Validation                     am_slab_config_valid refuses zero fields,
+ *                                     non-power-of-two mcache_slots, and sizes
+ *                                     above the historical worst-case ceiling.
+ *   4. Lifecycle                      am_app_create_with_config and
+ *                                     am_app_init_with_config both free cleanly
+ *                                     (Valgrind run via the test runner).
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "AMUIKitMockRuntime.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void need(bool ok, const char *msg) {
+    if (!ok) {
+        fprintf(stderr, "compact-slab: %s\n", msg);
+        exit(1);
+    }
+}
+
+static size_t read_file(const char *path, uint8_t *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    need(f != NULL, "open fixture");
+    size_t n = fread(buf, 1, cap, f);
+    need(n > 0 && feof(f) && !ferror(f), "read fixture");
+    need(fclose(f) == 0, "close fixture");
+    return n;
+}
+
+/* Build a full one-record AMEV packet into buf and return the written length. */
+static size_t encode_single_event(uint8_t *buf, size_t cap, uint16_t flags,
+                                  uint32_t view_epoch, uint32_t frame_seq,
+                                  const AmEvRec *rec) {
+    int h = am_amev_write_header(buf, cap, flags, view_epoch, frame_seq, 1U);
+    need(h > 0, "amev header");
+    int r = am_amev_write_record(buf + (size_t)h, cap - (size_t)h, rec);
+    need(r > 0, "amev record");
+    return (size_t)h + (size_t)r;
+}
+
+/* Pump one turn, resolving mock measurement rounds until a PATCH_PENDING
+ * envelope is delivered; copies patch_bytes into out_patch and commits. */
+static void pump_turn(AmApp *app, const uint8_t *amev, size_t amev_len,
+                      uint8_t *out_patch, uint32_t *out_patch_len) {
+    AmPatchEnvelope pe;
+    AmMeasureEnvelope me;
+    memset(&pe, 0, sizeof(pe));
+    memset(&me, 0, sizeof(me));
+    int rc = am_app_step(app, amev, amev_len, &pe, &me);
+    while (rc == AM_STATUS_MEASURE_PENDING) {
+        /* AMMQ v1 header (am_protocol.h): 24 bytes = magic(4) version(2)
+         * round(2) token(8) measureEnvGen(4) reqCount(4). Records are 20
+         * fixed bytes + text_len UTF-8 bytes (text_len lives at offset 18). */
+        need(me.ammq_len >= AM_AMMQ_HDR_SIZE, "ammq header present");
+        uint32_t req_count;
+        memcpy(&req_count, me.ammq_bytes + 20, 4);
+        uint8_t ammr[8192];
+        int hdr = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round,
+                                       me.pending_token, me.measure_env_gen, req_count);
+        need(hdr > 0, "ammr header");
+        /* Mock measure: reply 100x20 Q4 for every request (text sizing never
+         * drives the AMBP byte identity we are proving here). */
+        size_t pos = AM_AMMQ_HDR_SIZE;
+        size_t out = (size_t)hdr;
+        for (uint32_t i = 0; i < req_count; ++i) {
+            uint32_t req_id;
+            memcpy(&req_id, me.ammq_bytes + pos, 4);
+            uint16_t text_len;
+            memcpy(&text_len, me.ammq_bytes + pos + 18, 2);
+            pos += 20U + text_len;
+            int32_t w = 100 * 16, h = 20 * 16;
+            memcpy(ammr + out, &req_id, 4);
+            memcpy(ammr + out + 4, &w, 4);
+            memcpy(ammr + out + 8, &h, 4);
+            out += 12;
+        }
+        uint64_t tok = me.pending_token;
+        memset(&pe, 0, sizeof(pe));
+        memset(&me, 0, sizeof(me));
+        rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);
+    }
+    need(rc == AM_STATUS_PATCH_PENDING, "patch pending");
+    need(pe.patch_len <= app->cfg.patch_buf_bytes, "patch within tier cap");
+    memcpy(out_patch, pe.patch_bytes, pe.patch_len);
+    *out_patch_len = pe.patch_len;
+    int cr = am_app_commit(app, pe.pending_token);
+    need(cr >= 0, "commit");
+}
+
+/* AmApp accessors are not public; forward-declare the helper used by the
+ * harness to read the committed-text transport buffer cap. */
+int am_app_provide_measures(AmApp *app, uint64_t pending_token,
+                            const uint8_t *ammr, size_t ammr_len,
+                            AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_m);
+int am_app_commit(AmApp *app, uint64_t pending_token);
+
+static void sha256_hex(const uint8_t *data, size_t n, char hex[65]) {
+    uint8_t d[32];
+    am_sha256(data, n, d);
+    static const char H[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        hex[2 * i] = H[d[i] >> 4];
+        hex[2 * i + 1] = H[d[i] & 0xF];
+    }
+    hex[64] = '\0';
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+    uint8_t  digest[32];
+} PatchTrace;
+
+static void trace_init(PatchTrace *t, size_t cap) {
+    t->buf = (uint8_t *)malloc(cap);
+    need(t->buf != NULL, "trace alloc");
+    t->cap = cap;
+    t->len = 0;
+    memset(t->digest, 0, 32);
+}
+
+static void trace_append(PatchTrace *t, const uint8_t *buf, uint32_t n) {
+    need(t->len + n <= t->cap, "trace overflow");
+    memcpy(t->buf + t->len, buf, n);
+    t->len += n;
+}
+
+static void trace_finish(PatchTrace *t) {
+    am_sha256(t->buf, t->len, t->digest);
+}
+
+static void trace_free(PatchTrace *t) {
+    free(t->buf);
+    t->buf = NULL;
+    t->cap = 0;
+    t->len = 0;
+}
+
+/* Run the counter fixture through N taps on the given config and record every
+ * committed AMBP payload into `trace`. Returns the actual slab bytes used. */
+static size_t run_counter_trace(const char *ambc_path, const AmSlabConfig *cfg,
+                                uint32_t taps, PatchTrace *trace) {
+    uint8_t bc[4096];
+    size_t nbc = read_file(ambc_path, bc, sizeof(bc));
+    size_t slab_bytes = am_app_required_bytes_for(cfg);
+    need(slab_bytes > 0, "required bytes");
+    void *slab = NULL;
+    need(posix_memalign(&slab, 64, slab_bytes) == 0, "posix_memalign");
+    memset(slab, 0, slab_bytes);
+    AmApp *app = am_app_init_with_config(0U, slab, slab_bytes, cfg);
+    need(app != NULL, "init_with_config");
+    need(app->slab_bytes == slab_bytes, "slab_bytes field");
+    need(am_app_load_bytecode(app, bc, nbc) == AM_OK, "counter load");
+
+    uint8_t *patch = (uint8_t *)malloc(cfg->patch_buf_bytes);
+    need(patch != NULL, "patch alloc");
+    uint32_t patch_len = 0;
+    uint8_t amev[256];
+
+    /* 1. Viewport */
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_VIEWPORT;
+    r.arg0 = 48;
+    r.arg1 = 390 * 16;
+    r.arg2 = 844 * 16;
+    r.arg1_u = (uint32_t)r.arg1;
+    r.arg3_u = (uint32_t)r.arg3;
+    r.arg4_u = (uint32_t)r.arg4;
+    r.aux_seq = 1;
+    size_t alen = encode_single_event(amev, sizeof(amev), 0U, 0U, 0U, &r);
+    pump_turn(app, amev, alen, patch, &patch_len);
+    trace_append(trace, patch, patch_len);
+
+    /* 2. Walk the committed tree to find the button and its tap handler. */
+    uint8_t *tbuf = app->tree_buf[app->tree_active];
+    AmTreeHdr *th = am_tree_hdr(tbuf);
+    AmTNode *nodes = am_tree_nodes(tbuf);
+    uint32_t button_id = 0;
+    uint32_t handler = 0;
+    uint32_t view_epoch = 0;
+    for (uint32_t i = 0; i < th->node_count; ++i) {
+        if (nodes[i].kind == AM_VIEW_BUTTON) {
+            button_id = nodes[i].node_id;
+            AmTBind *binds = am_tree_binds(tbuf, &nodes[i]);
+            for (uint32_t b = 0; b < nodes[i].bind_count; ++b) {
+                if (binds[b].ev_kind == AM_EV_TAP) handler = binds[b].handler_id;
+            }
+        }
+    }
+    need(button_id != 0 && handler != 0, "counter button located");
+    view_epoch = app->committed_view_epoch;
+
+    /* 3. Tap the button N times. */
+    for (uint32_t i = 0; i < taps; ++i) {
+        memset(&r, 0, sizeof(r));
+        r.kind = AM_EV_TAP;
+        r.target_node_id = button_id;
+        r.handler_id = handler;
+        r.arg3 = (int32_t)view_epoch;
+        r.arg3_u = view_epoch;
+        alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
+                                   app->committed_frame_seq, &r);
+        pump_turn(app, amev, alen, patch, &patch_len);
+        trace_append(trace, patch, patch_len);
+    }
+
+    free(patch);
+    am_app_destroy(app);
+    free(slab);
+    return slab_bytes;
+}
+
+/* Run the pulse_feed fixture through N scroll samples on the given config and
+ * record every committed AMBP payload into `trace`. Returns slab bytes used. */
+static size_t run_pulse_trace(const char *ambc_path, const AmSlabConfig *cfg,
+                              uint32_t samples, PatchTrace *trace) {
+    uint8_t bc[4096];
+    size_t nbc = read_file(ambc_path, bc, sizeof(bc));
+    size_t slab_bytes = am_app_required_bytes_for(cfg);
+    need(slab_bytes > 0, "required bytes (pulse)");
+    void *slab = NULL;
+    need(posix_memalign(&slab, 64, slab_bytes) == 0, "posix_memalign (pulse)");
+    memset(slab, 0, slab_bytes);
+    AmApp *app = am_app_init_with_config(0U, slab, slab_bytes, cfg);
+    need(app != NULL, "init_with_config (pulse)");
+    need(am_app_load_bytecode(app, bc, nbc) == AM_OK, "pulse load");
+
+    uint8_t *patch = (uint8_t *)malloc(cfg->patch_buf_bytes);
+    need(patch != NULL, "patch alloc (pulse)");
+    uint32_t patch_len = 0;
+    uint8_t amev[256];
+
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_VIEWPORT;
+    r.arg0 = 48;
+    r.arg1 = 390 * 16;
+    r.arg2 = 844 * 16;
+    r.aux_seq = 1;
+    size_t alen = encode_single_event(amev, sizeof(amev), 0U, 0U, 0U, &r);
+    pump_turn(app, amev, alen, patch, &patch_len);
+    trace_append(trace, patch, patch_len);
+
+    /* Locate the LAZY_LIST and its scroll binding. */
+    uint8_t *tbuf = app->tree_buf[app->tree_active];
+    AmTreeHdr *th = am_tree_hdr(tbuf);
+    AmTNode *nodes = am_tree_nodes(tbuf);
+    uint32_t list_id = 0;
+    uint32_t handler = 0;
+    uint32_t scroll_gen = 0;
+    int32_t item_h = 0;
+    int64_t content_h = 0;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < th->node_count; ++i) {
+        if (nodes[i].kind == AM_VIEW_LAZY_LIST) {
+            list_id = nodes[i].node_id;
+            scroll_gen = nodes[i].scroll_gen;
+            item_h = nodes[i].item_h;
+            content_h = nodes[i].content_h;
+            total = nodes[i].total_items;
+            AmTBind *binds = am_tree_binds(tbuf, &nodes[i]);
+            for (uint32_t b = 0; b < nodes[i].bind_count; ++b) {
+                if (binds[b].ev_kind == AM_EV_SCROLL) handler = binds[b].handler_id;
+            }
+        }
+    }
+    need(list_id != 0, "pulse_feed list located");
+    need(total == 10000U, "pulse_feed has 10,000 rows");
+    need(item_h > 0, "pulse item height");
+    (void)handler; /* pulse_feed does not bind EV_SCROLL in its default view */
+
+    /* Drive `samples` scroll samples across the full logical scroll range. */
+    int64_t max_scroll = content_h - app->committed_vp.h;
+    if (max_scroll < 0) max_scroll = 0;
+    for (uint32_t i = 1; i <= samples; ++i) {
+        memset(&r, 0, sizeof(r));
+        r.kind = AM_EV_SCROLL;
+        r.target_node_id = list_id;
+        r.handler_id = handler;
+        r.arg0 = ((int64_t)i * max_scroll) / (int64_t)samples;
+        r.arg1 = app->committed_vp.h;
+        r.arg2 = 0;
+        r.arg3 = (int32_t)app->committed_view_epoch;
+        r.arg3_u = app->committed_view_epoch;
+        r.arg4_u = scroll_gen;
+        r.aux_seq = i;
+        alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
+                                   app->committed_frame_seq, &r);
+        pump_turn(app, amev, alen, patch, &patch_len);
+        trace_append(trace, patch, patch_len);
+    }
+
+    free(patch);
+    am_app_destroy(app);
+    free(slab);
+    return slab_bytes;
+}
+
+static void test_sizes(void) {
+    size_t compact = am_app_required_bytes_for(&AM_SLAB_COMPACT);
+    size_t feed    = am_app_required_bytes_for(&AM_SLAB_FEED);
+    size_t max     = am_app_required_bytes_for(&AM_SLAB_MAX);
+    size_t legacy  = am_app_required_bytes();
+
+    printf("[INFO] AM_SLAB_COMPACT = %zu bytes (%.2f MiB)\n", compact,
+           (double)compact / (1024.0 * 1024.0));
+    printf("[INFO] AM_SLAB_FEED    = %zu bytes (%.2f MiB)\n", feed,
+           (double)feed / (1024.0 * 1024.0));
+    printf("[INFO] AM_SLAB_MAX     = %zu bytes (%.2f MiB)\n", max,
+           (double)max / (1024.0 * 1024.0));
+
+    need(compact > 0 && compact < 4U * 1024U * 1024U, "COMPACT tier < 4 MiB");
+    need(feed    > 0 && feed    < 8U * 1024U * 1024U, "FEED tier < 8 MiB");
+    need(max == legacy,
+         "MAX tier matches legacy am_app_required_bytes()");
+    puts("[PASS] AmSlabConfig size envelope (compact <4 MiB, feed <8 MiB, max = legacy)");
+}
+
+static void test_validation(void) {
+    need(am_slab_config_valid(&AM_SLAB_COMPACT), "COMPACT valid");
+    need(am_slab_config_valid(&AM_SLAB_FEED), "FEED valid");
+    need(am_slab_config_valid(&AM_SLAB_MAX), "MAX valid");
+    need(!am_slab_config_valid(NULL), "NULL rejected");
+
+    AmSlabConfig bad = AM_SLAB_COMPACT;
+    bad.frame_arena_bytes = 0;
+    need(!am_slab_config_valid(&bad), "zero frame rejected");
+
+    bad = AM_SLAB_COMPACT;
+    bad.mcache_slots = 513U; /* not a power of two */
+    need(!am_slab_config_valid(&bad), "non-power-of-two mcache_slots rejected");
+
+    bad = AM_SLAB_COMPACT;
+    bad.mcache_max_entries = bad.mcache_slots; /* must be strictly less */
+    need(!am_slab_config_valid(&bad), "mcache_max_entries >= mcache_slots rejected");
+
+    bad = AM_SLAB_COMPACT;
+    bad.tree_snapshot_bytes = AM_TREE_SNAPSHOT_BYTES + 1U; /* above ceiling */
+    need(!am_slab_config_valid(&bad), "above-ceiling tree_snapshot rejected");
+
+    /* Unaligned tree_snapshot_bytes would misalign lay_alloc_back() pointers. */
+    bad = AM_SLAB_COMPACT;
+    bad.tree_snapshot_bytes = 4097U;
+    need(!am_slab_config_valid(&bad), "unaligned tree_snapshot (4097) rejected");
+    bad.tree_snapshot_bytes = 4100U;
+    need(!am_slab_config_valid(&bad), "unaligned tree_snapshot (4100) rejected");
+    AmSlabConfig ok = AM_SLAB_COMPACT;
+    ok.tree_snapshot_bytes = 4096U;
+    need(am_slab_config_valid(&ok), "8-byte aligned tree_snapshot accepted");
+
+    /* mmq_buf_bytes must hold at least AM_AMMQ_HDR_SIZE + one 20B record header. */
+    bad = AM_SLAB_COMPACT;
+    bad.mmq_buf_bytes = AM_AMMQ_HDR_SIZE;
+    need(!am_slab_config_valid(&bad), "mmq_buf_bytes == hdr rejected");
+    bad.mmq_buf_bytes = AM_AMMQ_HDR_SIZE + 19U;
+    need(!am_slab_config_valid(&bad), "mmq_buf_bytes == hdr+19 rejected");
+    ok = AM_SLAB_COMPACT;
+    ok.mmq_buf_bytes = AM_AMMQ_HDR_SIZE + 20U;
+    need(am_slab_config_valid(&ok), "mmq_buf_bytes == hdr+20 accepted");
+
+    /* reload_amst_bytes is ignored in ALIEN_MOBILE_RELEASE builds, required in dev. */
+    ok = AM_SLAB_COMPACT;
+    ok.reload_amst_bytes = 0U;
+#ifdef ALIEN_MOBILE_RELEASE
+    need(am_slab_config_valid(&ok), "release accepts reload_amst_bytes == 0");
+    need(am_app_required_bytes_for(&ok) == am_app_required_bytes_for(&AM_SLAB_COMPACT),
+         "release ignores reload_amst_bytes in slab plan");
+#else
+    need(!am_slab_config_valid(&ok), "dev rejects reload_amst_bytes == 0");
+#endif
+
+    /* am_app_init_with_config must refuse an invalid config without crashing. */
+    AmApp *app = am_app_init_with_config(0U, NULL, 0U, &AM_SLAB_COMPACT);
+    need(app == NULL, "NULL slab refused");
+
+    bad = AM_SLAB_COMPACT;
+    bad.tree_snapshot_bytes = 4097U;
+    size_t need_bytes = am_app_required_bytes_for(&AM_SLAB_COMPACT);
+    void *slab = NULL;
+    need(posix_memalign(&slab, 64, need_bytes) == 0, "aligned alloc");
+    app = am_app_init_with_config(0U, slab, need_bytes - 1U, &AM_SLAB_COMPACT);
+    need(app == NULL, "too-small slab refused");
+    app = am_app_init_with_config(0U, slab, need_bytes, NULL);
+    need(app == NULL, "NULL cfg refused");
+    app = am_app_init_with_config(0U, slab, need_bytes, &bad);
+    need(app == NULL, "invalid cfg refused");
+    free(slab);
+
+    puts("[PASS] am_slab_config_valid and am_app_init_with_config fail closed");
+}
+
+/* Adversarial custom-config bounds regressions:
+ *   1. Tiny bc_verify_scratch_bytes must reject modules whose string-pool
+ *      overlap bitmap exceeds verify_scratch (zero slab overflow).
+ *   2. Tiny mcache_pool_bytes must reject uncacheable text measurements with
+ *      AM_ERR_OOM and roll back the turn cleanly (zero slab overflow or loop).
+ *   3. Tiny mmq_buf_bytes must fail closed with AM_ERR_OOM instead of emitting
+ *      a 0-request AM_STATUS_MEASURE_PENDING loop. */
+static void test_custom_config_bounds(const char *counter_ambc) {
+    uint8_t bc[4096];
+    size_t nbc = read_file(counter_ambc, bc, sizeof(bc));
+
+    /* 1. verify_scratch bounds check */
+    {
+        AmSlabConfig cfg = AM_SLAB_COMPACT;
+        cfg.bc_verify_scratch_bytes = 1U; /* covers at most 8 bytes of string pool */
+        need(am_slab_config_valid(&cfg), "tiny verify_scratch cfg valid");
+        AmApp *app = am_app_create_with_config(0U, &cfg);
+        need(app != NULL, "create with tiny verify_scratch");
+        int rc = am_app_load_bytecode(app, bc, nbc);
+        need(rc == AM_ERR_VERIFY, "tiny verify_scratch rejects counter.ambc safely");
+        AmBcView view;
+        uint8_t tiny[1] = {0};
+        need(am_bc_verify_sized(bc, nbc, 0U, tiny, sizeof(tiny), &view) == AM_ERR_VERIFY,
+             "am_bc_verify_sized rejects short scratch");
+        am_app_destroy(app);
+    }
+
+    /* Common viewport event for tests 2 & 3 */
+    uint8_t amev[256];
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_VIEWPORT;
+    r.arg0 = 48;
+    r.arg1 = 390 * 16;
+    r.arg2 = 844 * 16;
+    r.aux_seq = 1;
+    size_t alen = encode_single_event(amev, sizeof(amev), 0U, 0U, 0U, &r);
+
+    /* 2. mcache_pool_bytes smaller than rendered text ("Count: 0" = 8 bytes) */
+    {
+        AmSlabConfig cfg = AM_SLAB_COMPACT;
+        cfg.mcache_pool_bytes = 4U;
+        need(am_slab_config_valid(&cfg), "tiny mcache_pool cfg valid");
+        AmApp *app = am_app_create_with_config(0U, &cfg);
+        need(app != NULL, "create with tiny mcache_pool");
+        need(am_app_load_bytecode(app, bc, nbc) == AM_OK, "load counter (tiny mcache)");
+
+        /* Direct am_mcache_insert rejects oversized text without flushing small entry */
+        static const uint8_t ok_txt[2] = {'O', 'K'};
+        static const uint8_t big_txt[8] = {'0', '1', '2', '3', '4', '5', '6', '7'};
+        AmMKey k_ok;
+        memset(&k_ok, 0, sizeof(k_ok));
+        k_ok.text = ok_txt;
+        k_ok.text_len = sizeof(ok_txt);
+        need(am_mcache_insert(app, &k_ok, 160, 32) == AM_OK, "small mcache insert ok");
+        AmMKey k_big = k_ok;
+        k_big.text = big_txt;
+        k_big.text_len = sizeof(big_txt);
+        need(am_mcache_insert(app, &k_big, 640, 32) == AM_ERR_OOM,
+             "oversized mcache insert rejected with AM_ERR_OOM");
+        int32_t w = 0, h = 0;
+        need(am_mcache_lookup(app, &k_ok, &w, &h) == 1U && w == 160 && h == 32,
+             "oversized insert did not flush existing entry");
+
+        /* Full turn: step requests measurement, provide_measures fails closed with AM_ERR_OOM */
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        memset(&pe, 0, sizeof(pe));
+        memset(&me, 0, sizeof(me));
+        int rc = am_app_step(app, amev, alen, &pe, &me);
+        need(rc == AM_STATUS_MEASURE_PENDING, "step yields MEASURE_PENDING");
+        uint32_t req_count = 0;
+        memcpy(&req_count, me.ammq_bytes + 20, 4);
+        need(req_count > 0U, "non-zero measure requests");
+        uint8_t ammr[4096];
+        int hdr = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round,
+                                       me.pending_token, me.measure_env_gen, req_count);
+        need(hdr > 0, "ammr header");
+        size_t pos = AM_AMMQ_HDR_SIZE;
+        size_t out = (size_t)hdr;
+        for (uint32_t i = 0; i < req_count; ++i) {
+            uint32_t req_id = 0;
+            uint16_t text_len = 0;
+            memcpy(&req_id, me.ammq_bytes + pos, 4);
+            memcpy(&text_len, me.ammq_bytes + pos + 18, 2);
+            pos += 20U + text_len;
+            int32_t mw = 100 * 16, mh = 20 * 16;
+            memcpy(ammr + out, &req_id, 4);
+            memcpy(ammr + out + 4, &mw, 4);
+            memcpy(ammr + out + 8, &mh, 4);
+            out += 12U;
+        }
+        uint64_t tok = me.pending_token;
+        memset(&pe, 0, sizeof(pe));
+        memset(&me, 0, sizeof(me));
+        rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);
+        need(rc == AM_ERR_OOM, "provide_measures returns AM_ERR_OOM for oversized text");
+        need(app->turn_state == AM_TURN_IDLE, "turn rolled back after mcache OOM");
+        am_app_destroy(app);
+    }
+
+    /* 3. mmq_buf_bytes too small for a single text request ("Count: 0" = 24+20+8=52B) */
+    {
+        AmSlabConfig cfg = AM_SLAB_COMPACT;
+        cfg.mmq_buf_bytes = AM_AMMQ_HDR_SIZE + 20U + 4U; /* 48 bytes < 52 bytes */
+        need(am_slab_config_valid(&cfg), "tiny mmq_buf cfg valid");
+        AmApp *app = am_app_create_with_config(0U, &cfg);
+        need(app != NULL, "create with tiny mmq_buf");
+        need(am_app_load_bytecode(app, bc, nbc) == AM_OK, "load counter (tiny mmq)");
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        memset(&pe, 0, sizeof(pe));
+        memset(&me, 0, sizeof(me));
+        int rc = am_app_step(app, amev, alen, &pe, &me);
+        need(rc == AM_ERR_OOM, "tiny mmq_buf fails closed with AM_ERR_OOM (no 0-req loop)");
+        need(app->turn_state == AM_TURN_IDLE, "turn rolled back after mmq OOM");
+        am_app_destroy(app);
+    }
+
+    puts("[PASS] custom-config bounds regressions (verify_scratch, mcache_pool, mmq_buf)");
+}
+
+static void test_counter_parity(const char *ambc) {
+    PatchTrace compact, max;
+    trace_init(&compact, 256U * 1024U);
+    trace_init(&max,     256U * 1024U);
+
+    size_t compact_bytes = run_counter_trace(ambc, &AM_SLAB_COMPACT, 12, &compact);
+    size_t max_bytes     = run_counter_trace(ambc, &AM_SLAB_MAX,     12, &max);
+    trace_finish(&compact);
+    trace_finish(&max);
+
+    char hc[65], hm[65];
+    sha256_hex(compact.buf, compact.len, hc);
+    sha256_hex(max.buf, max.len, hm);
+    printf("[INFO] counter COMPACT slab=%zu patch_bytes=%zu sha256=%s\n",
+           compact_bytes, compact.len, hc);
+    printf("[INFO] counter MAX     slab=%zu patch_bytes=%zu sha256=%s\n",
+           max_bytes, max.len, hm);
+    need(compact_bytes < 4U * 1024U * 1024U,
+         "counter COMPACT slab <4 MiB");
+    need(compact.len == max.len,
+         "counter AMBP byte count identical across tiers");
+    need(memcmp(compact.buf, max.buf, compact.len) == 0,
+         "counter AMBP bytes identical across tiers");
+    need(memcmp(compact.digest, max.digest, 32) == 0,
+         "counter AMBP SHA-256 identical across tiers");
+    trace_free(&compact);
+    trace_free(&max);
+    puts("[PASS] counter.ambc: COMPACT slab <4 MiB, byte-identical AMBP to MAX");
+}
+
+static void test_pulse_parity(const char *ambc) {
+    PatchTrace feed, max;
+    trace_init(&feed, 4U * 1024U * 1024U);
+    trace_init(&max,  4U * 1024U * 1024U);
+
+    size_t feed_bytes = run_pulse_trace(ambc, &AM_SLAB_FEED, 120, &feed);
+    size_t max_bytes  = run_pulse_trace(ambc, &AM_SLAB_MAX,  120, &max);
+    trace_finish(&feed);
+    trace_finish(&max);
+
+    char hf[65], hm[65];
+    sha256_hex(feed.buf, feed.len, hf);
+    sha256_hex(max.buf, max.len, hm);
+    printf("[INFO] pulse_feed FEED slab=%zu patch_bytes=%zu sha256=%s\n",
+           feed_bytes, feed.len, hf);
+    printf("[INFO] pulse_feed MAX  slab=%zu patch_bytes=%zu sha256=%s\n",
+           max_bytes, max.len, hm);
+    need(feed_bytes < 8U * 1024U * 1024U,
+         "pulse_feed FEED slab <8 MiB");
+    need(feed.len == max.len,
+         "pulse_feed AMBP byte count identical across tiers");
+    need(memcmp(feed.buf, max.buf, feed.len) == 0,
+         "pulse_feed AMBP bytes identical across tiers");
+    need(memcmp(feed.digest, max.digest, 32) == 0,
+         "pulse_feed AMBP SHA-256 identical across tiers");
+    trace_free(&feed);
+    trace_free(&max);
+    puts("[PASS] pulse_feed.ambc: FEED slab <8 MiB, byte-identical AMBP to MAX across "
+         "10,000 rows and 120 scroll samples");
+}
+
+static void test_create_with_config_free(void) {
+    /* Allocator-backed path: am_app_create_with_config must free its own slab
+     * on am_app_destroy (verified under Valgrind by the test runner). */
+    AmApp *app = am_app_create_with_config(0U, &AM_SLAB_COMPACT);
+    need(app != NULL, "create_with_config COMPACT");
+    need(app->owns_slab, "owns_slab set");
+    am_app_destroy(app);
+    app = am_app_create_with_config(0U, &AM_SLAB_FEED);
+    need(app != NULL, "create_with_config FEED");
+    am_app_destroy(app);
+    /* am_app_create_with_config must refuse an invalid config without
+     * leaking its allocation (Valgrind-clean). */
+    AmSlabConfig bad = AM_SLAB_COMPACT;
+    bad.mcache_slots = 7U; /* not a power of two */
+    need(am_app_create_with_config(0U, &bad) == NULL,
+         "create_with_config rejects invalid cfg");
+    /* And refuse NULL cfg without reserving the allocator. */
+    need(am_app_create_with_config(0U, NULL) == NULL,
+         "create_with_config rejects NULL cfg");
+    puts("[PASS] am_app_create_with_config allocator-backed lifecycle is leak-free");
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s counter.ambc pulse_feed.ambc\n", argv[0]);
+        return 2;
+    }
+    test_sizes();
+    test_validation();
+    test_custom_config_bounds(argv[1]);
+    test_counter_parity(argv[1]);
+    test_pulse_parity(argv[2]);
+    test_create_with_config_free();
+    puts("\n[PASS] feat-compact-slab verification suite");
+    return 0;
+}

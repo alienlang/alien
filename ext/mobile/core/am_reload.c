@@ -177,7 +177,7 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     if (rc == AM_OK) {
         am_ctx_setup(app, &app->ctx, old);
         rc = am_amst_encode(&app->ctx, app->committed_state, old->desc, old->desc_len,
-                            app->reload_buf, AM_RELOAD_AMST_BYTES, &amst_len);
+                            app->reload_buf, app->cfg.reload_amst_bytes, &amst_len);
     }
     /* 2. decode directly (identical descriptor) or migrate(amst, old_hex) */
     AmVal st = AM_NIL;

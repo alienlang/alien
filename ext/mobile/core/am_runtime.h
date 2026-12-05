@@ -79,6 +79,67 @@ size_t am_app_required_bytes(void);
 AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len);
 
 /* ========================================================================= */
+/* Slab footprint tiers (feat-compact-slab)                                  */
+/*                                                                           */
+/* am_app_required_bytes() / am_app_create() / am_app_create_in_buffer()     */
+/* keep the historical worst-case slab (~114 MiB) for 100% backward          */
+/* compatibility. Hosts that know their app is a simple control surface or   */
+/* a virtualized feed can size the slab explicitly via AmSlabConfig:         */
+/*                                                                           */
+/*   AM_SLAB_COMPACT  <4 MiB   simple apps (counter, forms, small dialogs)   */
+/*   AM_SLAB_FEED     <8 MiB   virtualized feeds up to 16,777,216 rows       */
+/*   AM_SLAB_MAX     ~114 MiB  worst-case (identical to am_app_required_bytes) */
+/*                                                                           */
+/* All compiled apps emit byte-identical AMBP/AMEF wire output regardless    */
+/* of the tier; only buffer capacities (and so OOM thresholds) change.       */
+/* ========================================================================= */
+
+typedef struct {
+    uint32_t frame_arena_bytes;        /* per-turn allocations for view() */
+    uint32_t state_nursery_bytes;      /* per-space; two spaces allocated */
+    uint32_t old_gen_bytes;            /* per-space; two spaces allocated */
+    uint32_t layout_scratch_bytes;     /* layout and reconcile scratch */
+    uint32_t patch_buf_bytes;          /* AMBP emission buffer */
+    uint32_t effect_buf_bytes;         /* AMEF emission buffer */
+    uint32_t tree_snapshot_bytes;      /* per-space; 8-byte aligned; two allocated */
+    uint32_t mmq_buf_bytes;            /* AMMQ emission buffer (>= hdr + 20) */
+    uint32_t mcache_slots;             /* MUST be a power of two */
+    uint32_t mcache_max_entries;       /* must be < mcache_slots */
+    uint32_t mcache_pool_bytes;        /* text pool backing mcache entries */
+    uint32_t reload_amst_bytes;        /* ALIEN_MOBILE_RELEASE: ignored */
+    uint32_t bc_max_bytes;             /* per code slot; two slots allocated */
+    uint32_t bc_max_consts;            /* per code slot */
+    uint32_t bc_max_strs;              /* per code slot */
+    uint32_t code_str_arena_bytes;     /* per code slot */
+    uint32_t bc_verify_scratch_bytes;  /* verifier scratch */
+} AmSlabConfig;
+
+/* Preset tiers. AM_SLAB_MAX is identical to the historical worst-case. */
+extern const AmSlabConfig AM_SLAB_COMPACT;
+extern const AmSlabConfig AM_SLAB_FEED;
+extern const AmSlabConfig AM_SLAB_MAX;
+
+/* True iff cfg has valid buffer sizes within protocol worst-case ceilings,
+ * tree_snapshot_bytes is 8-byte aligned, mmq_buf_bytes fits at least one
+ * header + request record, mcache_slots is a power of two with
+ * mcache_max_entries < mcache_slots, and (in non-release builds)
+ * reload_amst_bytes is in range. */
+bool   am_slab_config_valid(const AmSlabConfig *cfg);
+/* Required slab size (in bytes) for a given config, or 0 when cfg is invalid.
+ * Safe to call with a static pointer; never allocates. */
+size_t am_app_required_bytes_for(const AmSlabConfig *cfg);
+/* Initializes an app inside caller-owned memory using a non-worst-case tier.
+ * `slab` MUST be 16-byte aligned, `slab_bytes` >= am_app_required_bytes_for(cfg),
+ * and `cfg` MUST be a validated AmSlabConfig (see am_slab_config_valid).
+ * am_app_destroy never frees such a buffer. Returns NULL on any argument
+ * failure (never crashes), matching am_app_create_in_buffer semantics. */
+AmApp *am_app_init_with_config(uint32_t host_policy_mask, void *slab, size_t slab_bytes,
+                               const AmSlabConfig *cfg);
+/* Allocates via am_set_allocator() hook and initializes with cfg. Returns NULL
+ * when the allocator is absent, the config is invalid, or allocation fails. */
+AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg);
+
+/* ========================================================================= */
 /* Codec (am_codec.c)                                                        */
 /* ========================================================================= */
 
@@ -211,7 +272,7 @@ typedef struct {
     uint32_t present_count;
     uint32_t present_off;     /* absolute offset of AmTPresent[present_count] */
     uint32_t back_bytes;      /* bytes used at the top of the buffer */
-    uint32_t cap;             /* buffer capacity (AM_TREE_SNAPSHOT_BYTES) */
+    uint32_t cap;             /* buffer capacity (app->cfg.tree_snapshot_bytes) */
     uint32_t measure_env_gen;
     int32_t  vp_w, vp_h, vp_safe_top, vp_safe_bot, display_scale;
     uint32_t _pad[2];
@@ -360,7 +421,7 @@ typedef struct {
     const uint8_t     *desc;
     uint32_t           desc_len;
     /* VM module */
-    uint8_t           *bc;           /* owned copy (AM_BC_MAX_BYTES) */
+    uint8_t           *bc;           /* owned copy (app->cfg.bc_max_bytes) */
     uint32_t           bc_len;
     AmBcHeader         hdr;
     const uint8_t     *fn_table;
@@ -390,7 +451,10 @@ typedef struct {
     uint32_t       desc_len;
 } AmBcView;
 
-/* Load-time verifier (EXP-MOBILE 3.3). scratch >= AM_BC_VERIFY_SCRATCH bytes. */
+/* Load-time verifier (EXP-MOBILE 3.3). scratch_bytes bounds the string-pool
+ * overlap bitmap; am_bc_verify() assumes scratch >= AM_BC_VERIFY_SCRATCH. */
+int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
+                       uint8_t *scratch, size_t scratch_bytes, AmBcView *out);
 int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
                  uint8_t *scratch, AmBcView *out);
 /* Copies, verifies and materializes a module into slot. */
@@ -495,6 +559,14 @@ struct AmApp {
     AmFreeFn        slab_free;               /* allocator paired with slab */
     uint32_t        gc_runs;                 /* minor + major evacuations */
     uint32_t        gc_compactions;          /* committed + speculative majors */
+
+    /* Runtime slab tier (feat-compact-slab). cfg stays constant for the app's
+     * lifetime; mcache_mask == cfg.mcache_slots - 1 is pre-derived for the
+     * mcache open-addressing hot path. slab_bytes is the exact byte count
+     * carved by slab_plan() at init so hosts can report tier usage. */
+    AmSlabConfig    cfg;
+    uint32_t        mcache_mask;
+    size_t          slab_bytes;
 
     /* arenas & buffers */
     AmArena         frame;

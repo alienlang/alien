@@ -481,6 +481,56 @@ static void test_indexed_delta(void) {
   puts("[PASS] sparse IDs, COW rollback, identity reuse, committed callback reads");
 }
 
+static void test_compact_slab_tiers(const char *counter_path,
+                                    const char *pulse_path) {
+  AmMockUIKit m;
+  AMUIKitOps o = am_mock_uikit_ops();
+
+  /* NULL / invalid config fails closed */
+  am_mock_uikit_init(&m);
+  need(am_ios_host_create_with_config(0, &o, &m, NULL) == NULL,
+       "ios create_with_config rejects NULL cfg");
+  AmSlabConfig bad = AM_SLAB_COMPACT;
+  bad.tree_snapshot_bytes = 4097U;
+  need(am_ios_host_create_with_config(0, &o, &m, &bad) == NULL,
+       "ios create_with_config rejects invalid cfg");
+
+  /* COMPACT tier on counter.ambc */
+  uint8_t bc[4096];
+  size_t n = read_file(counter_path, bc, sizeof(bc));
+  am_mock_uikit_init(&m);
+  AmIosHost *h = am_ios_host_create_with_config(0, &o, &m, &AM_SLAB_COMPACT);
+  need(h && am_ios_host_load_bytecode(h, bc, n) == AM_OK,
+       "ios compact counter load");
+  need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
+       "ios compact counter viewport");
+  const AmMockView *r = am_mock_uikit_find(&m, m.root_id);
+  need(r && r->kind == AM_VIEW_VSTACK && r->child_count == 2,
+       "ios compact counter tree");
+  uint32_t label = r->children[0], button = r->children[1];
+  const AmMockView *b = am_mock_uikit_find(&m, button);
+  need(b != NULL, "ios compact counter button");
+  need(am_ios_host_send_tap(h, button, b->tap_handler_id, b->tap_view_epoch,
+                            0) == AM_OK,
+       "ios compact counter tap");
+  const AmMockView *l = am_mock_uikit_find(&m, label);
+  need(l && l->text_len == 8 && memcmp(l->text, "Count: 1", 8) == 0,
+       "ios compact counter text after tap");
+  am_ios_host_destroy(h);
+
+  /* FEED tier on pulse_feed.ambc */
+  n = read_file(pulse_path, bc, sizeof(bc));
+  am_mock_uikit_init(&m);
+  h = am_ios_host_create_with_config(0, &o, &m, &AM_SLAB_FEED);
+  need(h && am_ios_host_load_bytecode(h, bc, n) == AM_OK,
+       "ios feed pulse load");
+  need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
+       "ios feed pulse viewport");
+  need(m.root_id != 0, "ios feed pulse mounted");
+  am_ios_host_destroy(h);
+  puts("[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + fail-closed");
+}
+
 int main(int argc, char **argv) {
   need(argc == 3, "usage: test_ios_smoke counter.ambc pulse_feed.ambc");
   test_counter(argv[1]);
@@ -489,6 +539,7 @@ int main(int argc, char **argv) {
   test_environment_and_thread_guards();
   test_faults();
   test_indexed_delta();
+  test_compact_slab_tiers(argv[1], argv[2]);
   puts("[PASS] full iOS host-adapter smoke suite");
   return 0;
 }
