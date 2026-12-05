@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 96 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -466,7 +466,106 @@ func xaObjElfPushCstr(s any, acc any) any {
 	return alCons(0, xaObjElfPushStrLoop(s, 0, alLen(s), acc))
 }
 
-// Push a byte list in forward order onto reversed byte accumulator.
+// Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
+func xaObjElfCloseBlk(blk any, done any) any {
+	if (blk == nil) {
+		return done
+	} else {
+		return alCons(bytesConcat(reverse(blk)), done)
+	}
+}
+
+// Join a reversed list of finished chunk strings into one flat string ("" when empty).
+func xaObjElfJoinDone(done any) any {
+	if (done == nil) {
+		return ""
+	} else {
+		return bytesConcat(reverse(done))
+	}
+}
+
+// Encode a 64-bit signed or unsigned integer as an 8-byte little-endian string.
+func xaObjElfU64Str(v any) any {
+	if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+		return bytesU64(v)
+	} else {
+		r := alMod(v, alBigInt("18446744073709551616"))
+		return bytesU64(func() any { if (r < 0) { return (r + alBigInt("18446744073709551616")) }; return r }())
+	}
+}
+
+// Stream a byte-integer list into a flat string in bounded 4 KiB blocks (avoids per-byte cons OOM on large objects).
+func xaObjElfBlistStrLoop(bs any, blk any, nblk any, done any) any {
+	if (bs == nil) {
+		return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done))
+	} else if (nblk >= 1024) {
+		return xaObjElfBlistStrLoop(bs, nil, 0, xaObjElfCloseBlk(blk, done))
+	} else if ((!(alTail(bs) == nil)) &&
+		(!(alTail(alTail(bs)) == nil)) &&
+		(!(alTail(alTail(alTail(bs))) == nil))) {
+		w := ((alHead(bs) & 255) | (alWrap(alShl((alHead(alTail(bs)) & 255), 8)) | (alWrap(alShl((alHead(alTail(alTail(bs))) & 255), 16)) | alWrap(alShl((alHead(alTail(alTail(alTail(bs)))) & 255), 24)))))
+		return xaObjElfBlistStrLoop(
+			alTail(alTail(alTail(alTail(bs)))),
+			alCons(bytesU32(w), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	} else {
+		return xaObjElfBlistStrLoop(
+			alTail(bs),
+			alCons(bytesByte((alHead(bs) & 255)), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	}
+}
+
+// Stream a byte-integer vector directly into a flat string in bounded 4 KiB blocks without building a byte list.
+func xaObjElfVecStrLoop(v any, i any, n any, blk any, nblk any, done any) any {
+	if (i >= n) {
+		return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done))
+	} else if (nblk >= 1024) {
+		return xaObjElfVecStrLoop(v, i, n, nil, 0, xaObjElfCloseBlk(blk, done))
+	} else if (alWrap((i + 4)) <= n) {
+		w := ((alVecRef(v, i) & 255) | (alWrap(alShl((alVecRef(v, alWrap((i + 1))) & 255), 8)) | (alWrap(alShl((alVecRef(v, alWrap((i + 2))) & 255), 16)) | alWrap(alShl((alVecRef(v, alWrap((i + 3))) & 255), 24)))))
+		return xaObjElfVecStrLoop(v, alWrap((i + 4)), n, alCons(bytesU32(w), blk), alWrap((nblk + 1)), done)
+	} else {
+		return xaObjElfVecStrLoop(
+			v,
+			alWrap((i + 1)),
+			n,
+			alCons(bytesByte((alVecRef(v, i) & 255)), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	}
+}
+
+// Normalize a section payload (nil, binary string, byte list, or byte vec) into one flat byte string.
+func xaObjElfPayloadStr(p any) any {
+	if (p == nil) {
+		return ""
+	} else if stringp(p) {
+		return p
+	} else if pairp(p) {
+		return xaObjElfBlistStrLoop(p, nil, 0, nil)
+	} else if vecp(p) {
+		return xaObjElfVecStrLoop(p, 0, alLen(p), nil, 0, nil)
+	} else {
+		panic("xa-obj-elf-emit: section payload must be byte list, string, or vec")
+	}
+}
+
+// Return a flat string of n zero bytes (used for small ELF section alignment pads).
+func xaObjElfZerosStr(n any) any {
+	if (n <= 0) {
+		return ""
+	} else {
+		return xaObjElfBlistStrLoop(xaObjElfPushZeros(n, nil), nil, 0, nil)
+	}
+}
+
+// Push a byte list in forward order onto reversed byte accumulator (retained for COFF/small-buffer callers).
 func xaObjElfPushBytesList(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
@@ -646,6 +745,37 @@ func xaObjElfStrtabAdd(s any, st any) any {
 	}
 }
 
+// Intern a symbol name into the chunked .strtab state (off-map next-off blk nblk done).
+func xaObjElfStrtabAddBlk(s any, st any) any {
+	om := nth(0, st)
+	hit := alGet(om, s)
+	if (!(hit == nil)) {
+		return alCons(hit, st)
+	} else {
+		off := nth(1, st)
+		blk0 := nth(2, st)
+		n0 := nth(3, st)
+		done0 := nth(4, st)
+		flush := (n0 >= 1024)
+		blk := func() any { if alTruthy(flush) { return nil }; return blk0 }()
+		n := func() any { if alTruthy(flush) { return 0 }; return n0 }()
+		done := func() any { if alTruthy(flush) { return xaObjElfCloseBlk(blk0, done0) }; return done0 }()
+		blk1 := alCons(bytesByte(0), alCons(s, blk))
+		noff := alWrap((off + alWrap((alLen(s) + 1))))
+		return alCons(off, []any{alPut(om, s, off), noff, blk1, alWrap((n + 2)), done})
+	}
+}
+
+// Finalize a chunked .strtab builder state into one flat byte string.
+func xaObjElfStrtabFinish(st any) any {
+	return xaObjElfJoinDone(xaObjElfCloseBlk(nth(2, st), nth(4, st)))
+}
+
+// Finalize a bounded-block chunk writer state (blk nblk done) into one flat byte string.
+func xaObjElfBlkFinish(st any) any {
+	return xaObjElfJoinDone(xaObjElfCloseBlk(nth(0, st), nth(2, st)))
+}
+
 // Encode one 24-byte Elf64_Sym entry onto reversed byte accumulator.
 func xaObjElfPushSym(stName any, stInfo any, stOther any, stShndx any, stValue any, stSize any, acc any) any {
 	__th_1 := acc
@@ -655,6 +785,56 @@ func xaObjElfPushSym(stName any, stInfo any, stOther any, stShndx any, stValue a
 	__th_5 := xaObjElfPushU16(stShndx, __th_4)
 	__th_6 := xaObjElfPushU64(stValue, __th_5)
 	return xaObjElfPushU64(stSize, __th_6)
+}
+
+// Append one 24-byte Elf64_Sym entry onto a bounded-block chunk writer state (blk nblk done).
+func xaObjElfSymblkPush(stName any, stInfo any, stOther any, stShndx any, stValue any, stSize any, symSt any) any {
+	blk0 := nth(0, symSt)
+	n0 := nth(1, symSt)
+	done0 := nth(2, symSt)
+	flush := (n0 >= 512)
+	blk := func() any { if alTruthy(flush) { return nil }; return blk0 }()
+	n := func() any { if alTruthy(flush) { return 0 }; return n0 }()
+	done := func() any { if alTruthy(flush) { return xaObjElfCloseBlk(blk0, done0) }; return done0 }()
+	w1 := ((stInfo & 255) | (alWrap(alShl((stOther & 255), 8)) | alWrap(alShl((stShndx & 65535), 16))))
+	blk1 := alCons(xaObjElfU64Str(stSize), alCons(xaObjElfU64Str(stValue), alCons(bytesU32(w1), alCons(bytesU32((stName & 4294967295)), blk))))
+	return []any{blk1, alWrap((n + 1)), done}
+}
+
+// Append local or global defined symbols to chunked .symtab and .strtab, returning (sym-st . str-st).
+func xaObjElfEmitDefSymsBlk(defs any, bind any, symSt any, strSt any) any {
+	if (defs == nil) {
+		return alCons(symSt, strSt)
+	} else {
+		d := alHead(defs)
+		nm := func() any { if (bind == 0) { return xaObjSymDisplayName(d) }; return xaObjSymName(d) }()
+		shndx := xaObjElfSecShndx(xaObjSymSec(d))
+		off := xaObjSymOff(d)
+		sz := xaObjSymSize(d)
+		stt := xaObjElfSymType(xaObjSymKind(d))
+		info := (alWrap(alShl(bind, 4)) | stt)
+		sr := xaObjElfStrtabAddBlk(nm, strSt)
+		nsym := xaObjElfSymblkPush(alHead(sr), info, 0, shndx, off, sz, symSt)
+		return xaObjElfEmitDefSymsBlk(alTail(defs), bind, nsym, alTail(sr))
+	}
+}
+
+// Append undefined external symbols to chunked .symtab and .strtab, recording name -> symtab index.
+func xaObjElfEmitExtSymsBlk(exts any, idx any, extIdxM any, symSt any, strSt any) any {
+	if (exts == nil) {
+		return []any{extIdxM, symSt, strSt}
+	} else {
+		nm := alHead(exts)
+		sr := xaObjElfStrtabAddBlk(nm, strSt)
+		nsym := xaObjElfSymblkPush(alHead(sr), 16, 0, 0, 0, 0, symSt)
+		return xaObjElfEmitExtSymsBlk(
+			alTail(exts),
+			alWrap((idx + 1)),
+			alPut(extIdxM, nm, idx),
+			nsym,
+			alTail(sr),
+		)
+	}
 }
 
 // Append local or global defined symbols to .symtab and .strtab, returning (rev-sym-bytes . strtab-st).
@@ -696,6 +876,19 @@ func xaObjElfPushRela(rOff any, symIdx any, rType any, rAddend any, acc any) any
 	return xaObjElfPushU64(rAddend, __th_3)
 }
 
+// Append one 24-byte Elf64_Rela entry onto a bounded-block chunk writer state (blk nblk done).
+func xaObjElfRelablkPush(rOff any, symIdx any, rType any, rAddend any, relaSt any) any {
+	blk0 := nth(0, relaSt)
+	n0 := nth(1, relaSt)
+	done0 := nth(2, relaSt)
+	flush := (n0 >= 512)
+	blk := func() any { if alTruthy(flush) { return nil }; return blk0 }()
+	n := func() any { if alTruthy(flush) { return 0 }; return n0 }()
+	done := func() any { if alTruthy(flush) { return xaObjElfCloseBlk(blk0, done0) }; return done0 }()
+	blk1 := alCons(xaObjElfU64Str(rAddend), alCons(bytesU32((symIdx & 4294967295)), alCons(bytesU32((rType & 4294967295)), alCons(xaObjElfU64Str(rOff), blk))))
+	return []any{blk1, alWrap((n + 1)), done}
+}
+
 // Fail-closed check that addend fits within small PIC signed 32-bit range (±2 GiB).
 func xaObjElfChkPicAddend(a any, ctx any) any {
 	if ((a < -2147483648) || (a > 2147483647)) {
@@ -730,8 +923,8 @@ func xaObjElfResolveExt(sname any, extIdxM any) any {
 	}
 }
 
-// Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator.
-func xaObjElfEmitX64Treloc(r any, textSz any, localM any, extIdxM any, acc any) any {
+// Validate and resolve one x86-64 .text relocation record into (off sym-idx r-type r-addend).
+func xaObjElfDecodeX64Treloc(r any, textSz any, localM any, extIdxM any) any {
 	off := xaObjTrOff(r)
 	kind := xaObjTrKind(r)
 	skind := xaObjTrSkind(r)
@@ -746,32 +939,38 @@ func xaObjElfEmitX64Treloc(r any, textSz any, localM any, extIdxM any, acc any) 
 			sidx := xaObjElfResolveExt(sname, extIdxM)
 			ra := alWrap((addend - delta))
 			xaObjElfChkPicAddend(ra, sname)
-			return xaObjElfPushRela(off, sidx, 4, ra, acc)
+			return []any{off, sidx, 4, ra}
 		} else {
 			lr := xaObjElfResolveLocal(skind, sname, localM)
 			ra := alWrap(((alTail(lr) + addend) - delta))
 			xaObjElfChkPicAddend(ra, sname)
-			return xaObjElfPushRela(off, alHead(lr), 4, ra, acc)
+			return []any{off, alHead(lr), 4, ra}
 		}
 	} else if (alEq(kind, alSym("x64-pc32")) || alEqual(kind, "x64-pc32")) {
 		if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
 			sidx := xaObjElfResolveExt(sname, extIdxM)
 			ra := alWrap((addend - delta))
 			xaObjElfChkPicAddend(ra, sname)
-			return xaObjElfPushRela(off, sidx, 2, ra, acc)
+			return []any{off, sidx, 2, ra}
 		} else {
 			lr := xaObjElfResolveLocal(skind, sname, localM)
 			ra := alWrap(((alTail(lr) + addend) - delta))
 			xaObjElfChkPicAddend(ra, sname)
-			return xaObjElfPushRela(off, alHead(lr), 2, ra, acc)
+			return []any{off, alHead(lr), 2, ra}
 		}
 	} else {
 		panic(alCat("xa-obj-elf-emit: unsupported x86-64 text reloc kind: ", alStr(kind)))
 	}
 }
 
-// Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
-func xaObjElfEmitA64Treloc(r any, textSz any, localM any, extIdxM any, acc any) any {
+// Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator.
+func xaObjElfEmitX64Treloc(r any, textSz any, localM any, extIdxM any, acc any) any {
+	d := xaObjElfDecodeX64Treloc(r, textSz, localM, extIdxM)
+	return xaObjElfPushRela(nth(0, d), nth(1, d), nth(2, d), nth(3, d), acc)
+}
+
+// Validate and resolve one AArch64 .text relocation record into (off sym-idx r-type r-addend).
+func xaObjElfDecodeA64Treloc(r any, textSz any, localM any, extIdxM any) any {
 	off := xaObjTrOff(r)
 	kind := xaObjTrKind(r)
 	skind := xaObjTrSkind(r)
@@ -784,10 +983,16 @@ func xaObjElfEmitA64Treloc(r any, textSz any, localM any, extIdxM any, acc any) 
 		alEq(kind, alSym("a64-jump26")) ||
 		alEqual(kind, "a64-jump26")) {
 		rtype := func() any { if (alEq(kind, alSym("a64-call26")) || alEqual(kind, "a64-call26")) { return 283 }; return 282 }()
-		sidx := func() any { if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) { return xaObjElfResolveExt(sname, extIdxM) }; return alHead(xaObjElfResolveLocal(skind, sname, localM)) }()
-		ra := func() any { if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) { return addend }; return (alTail(xaObjElfResolveLocal(skind, sname, localM)) + addend) }()
-		xaObjElfChkPicAddend(ra, sname)
-		return xaObjElfPushRela(off, sidx, rtype, ra, acc)
+		if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
+			sidx := xaObjElfResolveExt(sname, extIdxM)
+			xaObjElfChkPicAddend(addend, sname)
+			return []any{off, sidx, rtype, addend}
+		} else {
+			lr := xaObjElfResolveLocal(skind, sname, localM)
+			ra := (alTail(lr) + addend)
+			xaObjElfChkPicAddend(ra, sname)
+			return []any{off, alHead(lr), rtype, ra}
+		}
 	} else if (alEq(kind, alSym("a64-adrp")) ||
 		alEqual(kind, "a64-adrp") ||
 		alEq(kind, alSym("a64-add-lo12")) ||
@@ -831,10 +1036,16 @@ func xaObjElfEmitA64Treloc(r any, textSz any, localM any, extIdxM any, acc any) 
 			}
 		}()
 		xaObjElfChkPicAddend(ra, sname)
-		return xaObjElfPushRela(off, sidx, rtype, ra, acc)
+		return []any{off, sidx, rtype, ra}
 	} else {
 		panic(alCat("xa-obj-elf-emit: unsupported AArch64 text reloc kind: ", alStr(kind)))
 	}
+}
+
+// Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
+func xaObjElfEmitA64Treloc(r any, textSz any, localM any, extIdxM any, acc any) any {
+	d := xaObjElfDecodeA64Treloc(r, textSz, localM, extIdxM)
+	return xaObjElfPushRela(nth(0, d), nth(1, d), nth(2, d), nth(3, d), acc)
 }
 
 // Encode all .text relocations into reversed .rela.text byte list.
@@ -844,6 +1055,17 @@ func xaObjElfEmitTrelocs(trelocs any, isX64 any, textSz any, localM any, extIdxM
 	} else {
 		nacc := func() any { if alTruthy(isX64) { return xaObjElfEmitX64Treloc(alHead(trelocs), textSz, localM, extIdxM, acc) }; return xaObjElfEmitA64Treloc(alHead(trelocs), textSz, localM, extIdxM, acc) }()
 		return xaObjElfEmitTrelocs(alTail(trelocs), isX64, textSz, localM, extIdxM, nacc)
+	}
+}
+
+// Stream all .text relocations into a flat .rela.text byte string in bounded 512-entry blocks.
+func xaObjElfEmitTrelocsStr(trelocs any, isX64 any, textSz any, localM any, extIdxM any, relaSt any) any {
+	if (trelocs == nil) {
+		return xaObjElfBlkFinish(relaSt)
+	} else {
+		d := func() any { if alTruthy(isX64) { return xaObjElfDecodeX64Treloc(alHead(trelocs), textSz, localM, extIdxM) }; return xaObjElfDecodeA64Treloc(alHead(trelocs), textSz, localM, extIdxM) }()
+		nst := xaObjElfRelablkPush(nth(0, d), nth(1, d), nth(2, d), nth(3, d), relaSt)
+		return xaObjElfEmitTrelocsStr(alTail(trelocs), isX64, textSz, localM, extIdxM, nst)
 	}
 }
 
@@ -869,6 +1091,32 @@ func xaObjElfEmitDrelocs(drelocs any, rtype any, dataSz any, localM any, extIdxM
 				}
 			}()
 			return xaObjElfEmitDrelocs(alTail(drelocs), rtype, dataSz, localM, extIdxM, nacc)
+		}
+	}
+}
+
+// Stream all .data 64-bit pointer relocations into a flat .rela.data byte string in bounded 512-entry blocks.
+func xaObjElfEmitDrelocsStr(drelocs any, rtype any, dataSz any, localM any, extIdxM any, relaSt any) any {
+	if (drelocs == nil) {
+		return xaObjElfBlkFinish(relaSt)
+	} else {
+		r := alHead(drelocs)
+		off := xaObjDrOff(r)
+		skind := xaObjDrSkind(r)
+		sname := xaObjDrSname(r)
+		addend := xaObjDrAddend(r)
+		if ((off < 0) || ((off + 8) > dataSz)) {
+			panic(alCat("xa-obj-elf-emit: data reloc offset out of bounds: ", alStr(off)))
+		} else {
+			nst := func() any {
+				if (alEq(skind, alSym("ext")) || alEqual(skind, "ext")) {
+					return xaObjElfRelablkPush(off, xaObjElfResolveExt(sname, extIdxM), rtype, addend, relaSt)
+				} else {
+					lr := xaObjElfResolveLocal(skind, sname, localM)
+					return xaObjElfRelablkPush(off, alHead(lr), rtype, (alTail(lr) + addend), relaSt)
+				}
+			}()
+			return xaObjElfEmitDrelocsStr(alTail(drelocs), rtype, dataSz, localM, extIdxM, nst)
 		}
 	}
 }
@@ -940,9 +1188,18 @@ func xaObjElfFilterLocals(defs any, gseen any, acc any) any {
 	}
 }
 
-// Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
+// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
+// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 func xaObjElfEmit(bundle any) any {
 	arch := xaObjBArch(bundle)
+	textP := xaObjBText(bundle)
+	dataP := xaObjBData(bundle)
+	bssSz := xaObjBBss(bundle)
+	trelocs := xaObjBTrelocs(bundle)
+	drelocs := xaObjBDrelocs(bundle)
+	localDefs := xaObjBLocals(bundle)
+	globalDefs := xaObjBGlobals(bundle)
+	rawExts := xaObjBExts(bundle)
 	isX64 := alEqual(arch, "x86-64")
 	isA64 := alEqual(arch, "aarch64")
 	eMachine := func() any {
@@ -954,51 +1211,46 @@ func xaObjElfEmit(bundle any) any {
 			panic(alCat("xa-obj-elf-emit: unsupported arch ", alStr(arch)))
 		}
 	}()
-	textP := xaObjBText(bundle)
-	dataP := xaObjBData(bundle)
-	textSz := xaObjElfPayloadLen(textP)
-	dataSz := xaObjElfPayloadLen(dataP)
-	bssSz := xaObjBBss(bundle)
+	textStr := xaObjElfPayloadStr(textP)
+	dataStr := xaObjElfPayloadStr(dataP)
+	textSz := alLen(textStr)
+	dataSz := alLen(dataStr)
 	_ = func() any { if ((bssSz < 0) || (textSz > 2147483647) || (dataSz > 2147483647) || (bssSz > 2147483647)) { return func() any { panic("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit") }() }; return true }()
-	localDefs := xaObjBLocals(bundle)
-	globalDefs := xaObjBGlobals(bundle)
-	extSyms := xaObjElfSortUniqueStrs(xaObjBExts(bundle), nil)
+	extSyms := xaObjElfSortUniqueStrs(rawExts, nil)
 	localM := xaObjElfIndexLocals(localDefs, textSz, dataSz, bssSz, map[any]any{})
 	gseen := xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, map[any]any{})
 	_ = xaObjElfCheckExts(extSyms, gseen)
 	emitLocals := xaObjElfFilterLocals(localDefs, gseen, nil)
-	strSt0 := alCons(map[any]any{}, alCons(1, []any{0}))
+	strSt0 := []any{map[any]any{}, 1, []any{bytesByte(0)}, 1, nil}
 	sym0 := func() any {
-		__th_1 := nil
-		__th_2 := xaObjElfPushSym(0, 0, 0, 0, 0, 0, __th_1)
-		__th_3 := xaObjElfPushSym(0, 3, 0, 1, 0, 0, __th_2)
-		__th_4 := xaObjElfPushSym(0, 3, 0, 2, 0, 0, __th_3)
-		return xaObjElfPushSym(0, 3, 0, 3, 0, 0, __th_4)
+		__th_1 := []any{nil, 0, nil}
+		__th_2 := xaObjElfSymblkPush(0, 0, 0, 0, 0, 0, __th_1)
+		__th_3 := xaObjElfSymblkPush(0, 3, 0, 1, 0, 0, __th_2)
+		__th_4 := xaObjElfSymblkPush(0, 3, 0, 2, 0, 0, __th_3)
+		return xaObjElfSymblkPush(0, 3, 0, 3, 0, 0, __th_4)
 	}()
-	locR := xaObjElfEmitDefSyms(emitLocals, 0, sym0, strSt0)
+	locR := xaObjElfEmitDefSymsBlk(emitLocals, 0, sym0, strSt0)
 	firstGlobal := alWrap((4 + xaListLen(emitLocals)))
-	globR := xaObjElfEmitDefSyms(globalDefs, 1, alHead(locR), alTail(locR))
+	globR := xaObjElfEmitDefSymsBlk(globalDefs, 1, alHead(locR), alTail(locR))
 	extStart := alWrap((firstGlobal + xaListLen(globalDefs)))
-	extR := xaObjElfEmitExtSyms(extSyms, extStart, map[any]any{}, alHead(globR), alTail(globR))
+	extR := xaObjElfEmitExtSymsBlk(extSyms, extStart, map[any]any{}, alHead(globR), alTail(globR))
 	extIdxM := nth(0, extR)
-	symBytes := reverse(nth(1, extR))
+	symStr := xaObjElfBlkFinish(nth(1, extR))
 	strStFinal := nth(2, extR)
-	strSz := alHead(alTail(strStFinal))
-	strBytes := reverse(alTail(alTail(strStFinal)))
-	symSz := xaListLen(symBytes)
-	rtBytes := reverse(xaObjElfEmitTrelocs(xaObjBTrelocs(bundle), isX64, textSz, localM, extIdxM, nil))
-	rdBytes := reverse(
-		xaObjElfEmitDrelocs(
-			xaObjBDrelocs(bundle),
-			func() any { if alTruthy(isX64) { return 1 }; return 257 }(),
-			dataSz,
-			localM,
-			extIdxM,
-			nil,
-		),
+	strSz := nth(1, strStFinal)
+	strStr := xaObjElfStrtabFinish(strStFinal)
+	symSz := alLen(symStr)
+	rtStr := xaObjElfEmitTrelocsStr(trelocs, isX64, textSz, localM, extIdxM, []any{nil, 0, nil})
+	rdStr := xaObjElfEmitDrelocsStr(
+		drelocs,
+		func() any { if alTruthy(isX64) { return 1 }; return 257 }(),
+		dataSz,
+		localM,
+		extIdxM,
+		[]any{nil, 0, nil},
 	)
-	rtSz := xaListLen(rtBytes)
-	rdSz := xaListLen(rdBytes)
+	rtSz := alLen(rtStr)
+	rdSz := alLen(rdStr)
 	shstrRev := func() any {
 		__th_1 := []any{0}
 		__th_2 := xaObjElfPushCstr(".text", __th_1)
@@ -1011,8 +1263,8 @@ func xaObjElfEmit(bundle any) any {
 		__th_9 := xaObjElfPushCstr(".shstrtab", __th_8)
 		return xaObjElfPushCstr(".note.GNU-stack", __th_9)
 	}()
-	shstrBytes := reverse(shstrRev)
-	shstrSz := xaListLen(shstrBytes)
+	shstrStr := xaObjElfBlistStrLoop(reverse(shstrRev), nil, 0, nil)
+	shstrSz := alLen(shstrStr)
 	textOff := 64
 	dataOff := xaObjElfAlign(alWrap((textOff + textSz)), 16)
 	padText := alWrap((dataOff - alWrap((textOff + textSz))))
@@ -1027,31 +1279,37 @@ func xaObjElfEmit(bundle any) any {
 	gnustackOff := alWrap((shstrOff + shstrSz))
 	shdrOff := xaObjElfAlign(gnustackOff, 8)
 	padShdr := alWrap((shdrOff - gnustackOff))
-	outRev := func() any {
+	ehdrStr := xaObjElfBlistStrLoop(reverse(xaObjElfPushEhdr(eMachine, shdrOff, 10, 8, nil)), nil, 0, nil)
+	shdrRev := func() any {
 		__th_1 := nil
-		__th_2 := xaObjElfPushEhdr(eMachine, shdrOff, 10, 8, __th_1)
-		__th_3 := xaObjElfPushPayload(textP, __th_2)
-		__th_4 := xaObjElfPushZeros(padText, __th_3)
-		__th_5 := xaObjElfPushPayload(dataP, __th_4)
-		__th_6 := xaObjElfPushZeros(padRt, __th_5)
-		__th_7 := xaObjElfPushBytesList(rtBytes, __th_6)
-		__th_8 := xaObjElfPushBytesList(rdBytes, __th_7)
-		__th_9 := xaObjElfPushBytesList(symBytes, __th_8)
-		__th_10 := xaObjElfPushBytesList(strBytes, __th_9)
-		__th_11 := xaObjElfPushBytesList(shstrBytes, __th_10)
-		__th_12 := xaObjElfPushZeros(padShdr, __th_11)
-		__th_13 := xaObjElfPushShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_12)
-		__th_14 := xaObjElfPushShdr(1, 1, 6, 0, textOff, textSz, 0, 0, 16, 0, __th_13)
-		__th_15 := xaObjElfPushShdr(7, 1, 3, 0, dataOff, dataSz, 0, 0, 16, 0, __th_14)
-		__th_16 := xaObjElfPushShdr(13, 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_15)
-		__th_17 := xaObjElfPushShdr(18, 4, 64, 0, rtOff, rtSz, 6, 1, 8, 24, __th_16)
-		__th_18 := xaObjElfPushShdr(29, 4, 64, 0, rdOff, rdSz, 6, 2, 8, 24, __th_17)
-		__th_19 := xaObjElfPushShdr(40, 2, 0, 0, symOff, symSz, 7, firstGlobal, 8, 24, __th_18)
-		__th_20 := xaObjElfPushShdr(48, 3, 0, 0, strOff, strSz, 0, 0, 1, 0, __th_19)
-		__th_21 := xaObjElfPushShdr(56, 3, 0, 0, shstrOff, shstrSz, 0, 0, 1, 0, __th_20)
-		return xaObjElfPushShdr(66, 1, 0, 0, gnustackOff, 0, 0, 0, 1, 0, __th_21)
+		__th_2 := xaObjElfPushShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1)
+		__th_3 := xaObjElfPushShdr(1, 1, 6, 0, textOff, textSz, 0, 0, 16, 0, __th_2)
+		__th_4 := xaObjElfPushShdr(7, 1, 3, 0, dataOff, dataSz, 0, 0, 16, 0, __th_3)
+		__th_5 := xaObjElfPushShdr(13, 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_4)
+		__th_6 := xaObjElfPushShdr(18, 4, 64, 0, rtOff, rtSz, 6, 1, 8, 24, __th_5)
+		__th_7 := xaObjElfPushShdr(29, 4, 64, 0, rdOff, rdSz, 6, 2, 8, 24, __th_6)
+		__th_8 := xaObjElfPushShdr(40, 2, 0, 0, symOff, symSz, 7, firstGlobal, 8, 24, __th_7)
+		__th_9 := xaObjElfPushShdr(48, 3, 0, 0, strOff, strSz, 0, 0, 1, 0, __th_8)
+		__th_10 := xaObjElfPushShdr(56, 3, 0, 0, shstrOff, shstrSz, 0, 0, 1, 0, __th_9)
+		return xaObjElfPushShdr(66, 1, 0, 0, gnustackOff, 0, 0, 0, 1, 0, __th_10)
 	}()
-	return reverse(outRev)
+	shdrStr := xaObjElfBlistStrLoop(reverse(shdrRev), nil, 0, nil)
+	return bytesConcat(
+		[]any{
+			ehdrStr,
+			textStr,
+			xaObjElfZerosStr(padText),
+			dataStr,
+			xaObjElfZerosStr(padRt),
+			rtStr,
+			rdStr,
+			symStr,
+			strStr,
+			shstrStr,
+			xaObjElfZerosStr(padShdr),
+			shdrStr,
+		},
+	)
 }
 
 // Convert a list of byte integers (0..255) into a list of 1-byte strings for bytes-concat.
@@ -1063,10 +1321,10 @@ func xaObjBytesToStrs(xs any, acc any) any {
 	}
 }
 
-// Write a raw object byte list (or binary string) directly to disk at path.
+// Write a raw object binary string (or byte list, streamed in bounded 4 KiB blocks) directly to disk at path.
 // !caps: !fs-rw
 func xaObjWriteFile(path any, byteList any) any {
-	bin := func() any { if stringp(byteList) { return byteList }; return bytesConcat(xaObjBytesToStrs(byteList, nil)) }()
+	bin := func() any { if stringp(byteList) { return byteList }; return xaObjElfBlistStrLoop(byteList, nil, 0, nil) }()
 	return writeFile(path, bin)
 }
 
