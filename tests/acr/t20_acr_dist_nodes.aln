@@ -32,7 +32,13 @@
          (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
                       (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
     (if is-a64
-      (list "/usr/local/bin/qemu-aarch64" exe)
+      (list (cond
+              ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
+              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
+              ((not (null (sys-stat "/usr/bin/qemu-aarch64-static"))) "/usr/bin/qemu-aarch64-static")
+              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64-static"))) "/usr/local/bin/qemu-aarch64-static")
+              (t "qemu-aarch64"))
+        exe)
       (list exe))))
 
 ;; Listen as node nid on a pseudo-random port in [base, base + 2048), retrying on a fresh port whenever
