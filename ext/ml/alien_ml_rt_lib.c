@@ -54,6 +54,97 @@ static char *g_ffi_req = NULL;
 static char *g_ffi_resp = NULL;
 /* Per-thread last error message. */
 static _Thread_local char g_ffi_err[512];
+/* True while this thread holds g_ffi_mu: the runtime forks its C11 kernel compiler from inside a call. */
+static _Thread_local bool g_ffi_in_call = false;
+
+/* fork() safety. A child inherits the runtime's memory but none of its worker threads, so its first pooled
+ * kernel would wait for them forever. The child therefore abandons the inherited runtime: every call with
+ * its handle fails with RT_FFI_E_CLOSED, and nothing of it is freed or unlinked (its session directory,
+ * blobs and locks still belong to the parent). The prepare handler only try-locks g_ffi_mu: blocking there
+ * could deadlock against a call that forks the C11 compiler while glibc holds its atfork lock.
+ * g_ffi_fork_held records whether this thread's prepare took g_ffi_mu. It is thread-local because glibc may
+ * run the atfork handlers of fork() calls in different threads concurrently (el9's glibc 2.34 does): with one
+ * shared flag, a thread whose try-lock failed cleared the flag of the thread that held the mutex, so the
+ * parent never unlocked it (every later call deadlocked) or unlocked it under another thread. A fork() child
+ * runs on a copy of the forking thread, so it reads its own prepare's result. A child whose prepare found
+ * g_ffi_mu taken cannot tell a call in flight from another thread's overlapping fork(), so both are treated
+ * as a call in flight (FFI_FORK_UNUSABLE below). */
+static _Thread_local bool g_ffi_fork_held = false;
+/* Child state: FFI_FORK_ABANDONED once an inherited live runtime was dropped (its process-wide registry
+ * entries are released by the next alien_ml_ffi_create), FFI_FORK_UNUSABLE when another thread held g_ffi_mu
+ * at fork() time, inside a call or across its own concurrent fork() (the registries may be half-updated, so
+ * no runtime can be created in this child). */
+enum { FFI_FORK_NONE = 0, FFI_FORK_ABANDONED = 1, FFI_FORK_UNUSABLE = 2 };
+static int g_ffi_fork_state = FFI_FORK_NONE;
+static pthread_once_t g_ffi_atfork_once = PTHREAD_ONCE_INIT;
+
+/* Takes the entry-point mutex and marks this thread as inside a call. */
+static void ffi_lock(void) {
+    pthread_mutex_lock(&g_ffi_mu);
+    g_ffi_in_call = true;
+}
+
+/* Clears the in-call mark and releases the entry-point mutex. */
+static void ffi_unlock(void) {
+    g_ffi_in_call = false;
+    pthread_mutex_unlock(&g_ffi_mu);
+}
+
+/* pthread_atfork prepare: holds g_ffi_mu across fork() when no call is in flight, so the child's copy is
+ * consistent; never blocks (see above), and is a no-op for the runtime's own compiler fork. */
+static void ffi_atfork_prepare(void) {
+    g_ffi_fork_held = !g_ffi_in_call && pthread_mutex_trylock(&g_ffi_mu) == 0;
+}
+
+/* pthread_atfork parent: releases what prepare took. */
+static void ffi_atfork_parent(void) {
+    if (g_ffi_fork_held) pthread_mutex_unlock(&g_ffi_mu);
+    g_ffi_fork_held = false;
+}
+
+/* pthread_atfork child: abandons the inherited runtime (see above). The runtime's own compiler child,
+ * forked from inside a call, only execs or _exits and is left untouched. */
+static void ffi_atfork_child(void) {
+    if (g_ffi_in_call) return;
+    if (g_ffi_fork_held) {
+        g_ffi_fork_held = false;
+        pthread_mutex_unlock(&g_ffi_mu);
+    } else {
+        /* Another thread held the mutex when this thread's prepare ran (inside a call, or across its own
+         * concurrent fork()) and does not exist here: reset it, and refuse every later create because a call
+         * may have left the state half-updated. */
+        static const pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
+        memcpy(&g_ffi_mu, &fresh, sizeof(fresh));
+        g_ffi_fork_state = FFI_FORK_UNUSABLE;
+        g_ffi_line = NULL;
+        g_ffi_line_cap = 0;
+    }
+    if (g_ffi_live != NULL) {
+        if (g_ffi_fork_state == FFI_FORK_NONE) g_ffi_fork_state = FFI_FORK_ABANDONED;
+        g_ffi_live = NULL;
+        g_ffi_session_id = 0;
+        g_ffi_closed = false;
+        g_wire_st = NULL;
+        g_ffi_req = NULL;
+        g_ffi_resp = NULL;
+    }
+}
+
+/* Registers the fork handlers once per process (glibc drops them again if the library is unloaded). */
+static void ffi_atfork_register(void) {
+    (void)pthread_atfork(ffi_atfork_prepare, ffi_atfork_parent, ffi_atfork_child);
+}
+
+/* Library unload: the SIGBUS guard for mmap-backed tables (rt_sigbus_init) installs rt_sigbus_handler
+ * process-wide and nothing else removes it, so after dlclose() the disposition would point into unmapped
+ * code and the host's next SIGBUS would crash with SIGSEGV instead of reaching its own handler. Restores
+ * the disposition the guard replaced, unless something else has been installed since. */
+__attribute__((destructor)) static void ffi_lib_unload(void) {
+    struct sigaction cur;
+    if (sigaction(SIGBUS, NULL, &cur) == 0 && !(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == rt_sigbus_handler) {
+        (void)sigaction(SIGBUS, &g_rt_sigbus_prev, NULL);
+    }
+}
 
 /* Records a formatted message for alien_ml_ffi_last_error() and returns code. */
 static int32_t ffi_fail(int32_t code, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -68,13 +159,13 @@ static int32_t ffi_fail(int32_t code, const char *fmt, ...) {
 /* Locks the runtime and checks that st is the live, open session; returns RT_FFI_OK with the lock held. */
 static int32_t ffi_enter(RtFfiState *st, bool allow_closed) {
     g_ffi_err[0] = '\0';
-    pthread_mutex_lock(&g_ffi_mu);
+    ffi_lock();
     if (st == NULL || (RtState *)st != g_ffi_live) {
-        pthread_mutex_unlock(&g_ffi_mu);
+        ffi_unlock();
         return ffi_fail(RT_FFI_E_CLOSED, "ERR_CLOSED not the live in-process runtime");
     }
     if (g_ffi_closed && !allow_closed) {
-        pthread_mutex_unlock(&g_ffi_mu);
+        ffi_unlock();
         return ffi_fail(RT_FFI_E_CLOSED, "ERR_CLOSED session was shut down");
     }
     return RT_FFI_OK;
@@ -84,7 +175,7 @@ static int32_t ffi_enter(RtFfiState *st, bool allow_closed) {
  * Graph capture, as send_err and the SHM binary frames do (the graph would silently lack its work). */
 static int32_t ffi_leave(int32_t rc) {
     if (rc < 0 && g_ffi_live != NULL) (void)rt_cgraph_abort_capture(g_ffi_live);
-    pthread_mutex_unlock(&g_ffi_mu);
+    ffi_unlock();
     return rc;
 }
 
@@ -113,29 +204,46 @@ static void ffi_capture_end(RtState *st) {
     st->shm_resp_cap = 0;
 }
 
-/* Returns true when line is "V1 <id> SHM_INIT|SHM_ENTER|SHM_DETACH" (transport verbs with no meaning
- * in-process); any other verb, including unknown SHM_* names, reaches handle_line unchanged. */
-static bool ffi_is_shm_verb(const char *line, uint64_t *req_id) {
+/* Parses exactly n bytes of s as a decimal u64 under rt_parse_u64's rules (digits only, any number of
+ * leading zeros, no overflow), so a token is accepted here iff handle_line would accept it. */
+static bool ffi_parse_u64_n(const char *s, size_t n, uint64_t *out) {
+    if (n == 0) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned int d = (unsigned char)s[i] - (unsigned int)'0';
+        if (d > 9 || v > UINT64_MAX / 10u || (v == UINT64_MAX / 10u && d > UINT64_MAX % 10u)) return false;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return true;
+}
+
+/* Classification of a request line for the SHM transport verbs. */
+typedef enum { FFI_NOT_SHM = 0, FFI_SHM_VERB, FFI_SHM_BAD_ID } FfiShmKind;
+
+/* Classifies "V1 <id> SHM_INIT|SHM_ENTER|SHM_DETACH" (transport verbs with no meaning in-process). They
+ * must never reach handle_line: during a call st->shm_base holds the caller's response buffer, so
+ * SHM_ENTER would serve a ring out of it. Tokens split exactly as rt_parse_header3 splits them and the
+ * verb is matched before the req_id, so no req_id spelling (for example one zero-padded past 31 digits)
+ * gets one through; FFI_SHM_BAD_ID is a req_id handle_line would reject as well. Any other verb,
+ * including unknown SHM_* names, is FFI_NOT_SHM and reaches handle_line unchanged. */
+static FfiShmKind ffi_shm_verb_kind(const char *line, uint64_t *req_id) {
     const char *p = line;
     const char *tok[3];
     size_t tlen[3];
     for (int i = 0; i < 3; ++i) {
         while (*p == ' ' || *p == '\t') p++;
-        if (!*p) return false;
+        if (!*p) return FFI_NOT_SHM;
         tok[i] = p;
         while (*p && *p != ' ' && *p != '\t') p++;
         tlen[i] = (size_t)(p - tok[i]);
     }
-    if (tlen[0] != 2 || tok[0][0] != 'V' || tok[0][1] != '1') return false;
+    if (tlen[0] != 2 || tok[0][0] != 'V' || tok[0][1] != '1') return FFI_NOT_SHM;
     bool shm = (tlen[2] == 8 && memcmp(tok[2], "SHM_INIT", 8) == 0) ||
                (tlen[2] == 9 && memcmp(tok[2], "SHM_ENTER", 9) == 0) ||
                (tlen[2] == 10 && memcmp(tok[2], "SHM_DETACH", 10) == 0);
-    if (!shm) return false;
-    char idbuf[32];
-    if (tlen[1] == 0 || tlen[1] >= sizeof(idbuf)) return false;
-    memcpy(idbuf, tok[1], tlen[1]);
-    idbuf[tlen[1]] = '\0';
-    return rt_parse_u64(idbuf, req_id);
+    if (!shm) return FFI_NOT_SHM;
+    return ffi_parse_u64_n(tok[1], tlen[1], req_id) ? FFI_SHM_VERB : FFI_SHM_BAD_ID;
 }
 
 /* Writes a pre-dispatch error line (framing, size, OOM) as the SHM ring does, setting *out_len, and returns
@@ -237,10 +345,32 @@ RT_FFI_API const char *alien_ml_ffi_last_error(void) {
 }
 
 RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *handle) {
-    pthread_mutex_lock(&g_ffi_mu);
+    ffi_lock();
     uint64_t id = (handle != NULL && (RtState *)handle == g_ffi_live) ? g_ffi_session_id : 0u;
-    pthread_mutex_unlock(&g_ffi_mu);
+    ffi_unlock();
     return id;
+}
+
+/* Releases the process-wide registry entries a fork() child inherited from its abandoned runtime (columnar
+ * readers, ANN indexes, dynamic embedding tables, batch scratch, process groups), so a runtime created in the
+ * child starts empty. They are this process's private copies; NCCL communicators are dropped without calling
+ * NCCL (a forked child cannot use the parent's CUDA context). */
+static void ffi_fork_drop_inherited(void) {
+    pq_cleanup();
+    rt_ann_release_all();
+    rt_dyn_emb_release_all();
+    rt_batch_scratch_free();
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+        RtDistGroup *pg = &g_dist_groups[i];
+        if (!pg->active) continue;
+        if (pg->send_fd >= 0) close(pg->send_fd);
+        if (pg->recv_fd >= 0) close(pg->recv_fd);
+        pg->send_fd = -1;
+        pg->recv_fd = -1;
+        pg->nccl_comm = NULL;
+        pg->active = false;
+        pg->aborted = false;
+    }
 }
 
 RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads) {
@@ -252,11 +382,23 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid backend: %.64s", be);
         return NULL;
     }
-    pthread_mutex_lock(&g_ffi_mu);
+    (void)pthread_once(&g_ffi_atfork_once, ffi_atfork_register);
+    ffi_lock();
     if (g_ffi_live != NULL) {
-        pthread_mutex_unlock(&g_ffi_mu);
+        ffi_unlock();
         ffi_fail(RT_FFI_E_BUSY, "ERR_BUSY an in-process runtime is already live in this process");
         return NULL;
+    }
+    if (g_ffi_fork_state == FFI_FORK_UNUSABLE) {
+        ffi_unlock();
+        ffi_fail(RT_FFI_E_INIT, "ERR_INIT this process was forked while another thread was inside an "
+                                "alien_ml_ffi_* call or a concurrent fork(); create the runtime in a freshly "
+                                "started process");
+        return NULL;
+    }
+    if (g_ffi_fork_state == FFI_FORK_ABANDONED) {
+        ffi_fork_drop_inherited();
+        g_ffi_fork_state = FFI_FORK_NONE;
     }
     /* Same device selection as the daemon's main(): ALIEN_ML_DEVICE_ID unless the backend is cpu. */
     int device_id = 0;
@@ -266,7 +408,7 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         if (env_dev && env_dev[0] != '\0') {
             uint64_t dev_v = 0;
             if (!rt_parse_u64(env_dev, &dev_v) || dev_v > INT_MAX) {
-                pthread_mutex_unlock(&g_ffi_mu);
+                ffi_unlock();
                 ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid ALIEN_ML_DEVICE_ID");
                 return NULL;
             }
@@ -281,7 +423,7 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         free(st);
         free(req);
         free(resp);
-        pthread_mutex_unlock(&g_ffi_mu);
+        ffi_unlock();
         ffi_fail(RT_FFI_E_OOM, "ERR_OOM runtime state allocation failed");
         return NULL;
     }
@@ -309,7 +451,7 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         free(st);
         free(req);
         free(resp);
-        pthread_mutex_unlock(&g_ffi_mu);
+        ffi_unlock();
         return NULL;
     }
     if (threads > 0) {
@@ -324,7 +466,7 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
     g_ffi_live = st;
     g_ffi_session_id = ++g_ffi_next_session_id;
     g_wire_st = st;
-    pthread_mutex_unlock(&g_ffi_mu);
+    ffi_unlock();
     return (RtFfiState *)st;
 }
 
@@ -390,11 +532,13 @@ RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *handle, const char *cmd, uint64_
         return ffi_leave(ffi_text_reply(st, out, cap32, bad, out_len));
     }
     uint64_t shm_req_id = 0;
-    bool shm_verb = ffi_is_shm_verb(line, &shm_req_id);
+    FfiShmKind shm_kind = ffi_shm_verb_kind(line, &shm_req_id);
     ffi_capture_begin(st, out, out_cap);
     bool cont = true;
-    if (shm_verb) {
+    if (shm_kind == FFI_SHM_VERB) {
         send_err(-1, shm_req_id, 0, "ERR_UNSUPPORTED", "SHM transport verbs are not available in-process");
+    } else if (shm_kind == FFI_SHM_BAD_ID) {
+        send_err(-1, 0, 0, "ERR_PARSE", "invalid req_id"); /* handle_line's exact reply, without dispatching */
     } else {
         cont = handle_line(st, -1, line);
     }
@@ -508,13 +652,56 @@ static int32_t ffi_lookup_for_read(RtState *st, uint64_t h, RtSlot **out) {
     return RT_FFI_OK;
 }
 
-/* Copies nbytes of slot s into host memory dst (DtoH on CUDA). */
+/* Host copies made by the typed download and write helpers. */
+typedef enum { FFI_COPY_BYTES = 0, FFI_MOVE_BYTES, FFI_WIDEN_F32 } FfiHostCopy;
+
+/* Copies nbytes source bytes: memcpy, memmove (the ranges may overlap), or nbytes / 4 floats widened to
+ * doubles. Kept out of line so the guarded caller below holds no loop state across sigsetjmp. */
+__attribute__((noinline)) static void ffi_host_copy(FfiHostCopy kind, void *dst, const void *src, size_t nbytes) {
+    if (kind == FFI_COPY_BYTES) {
+        memcpy(dst, src, nbytes);
+    } else if (kind == FFI_MOVE_BYTES) {
+        memmove(dst, src, nbytes);
+    } else {
+        const float *f = (const float *)src;
+        double *d = (double *)dst;
+        for (size_t i = 0; i < nbytes / sizeof(float); ++i) d[i] = (double)f[i];
+    }
+}
+
+/* Runs a host copy that touches the pages of an mmap-backed tensor under the SIGBUS guard, as DOWNLOAD,
+ * DOWNLOAD_INLINE and the SHM binary download do: when the backing file was truncated (or a write into a
+ * shared mapping finds no disk space) it returns false, with dst possibly partly written, instead of letting
+ * SIGBUS kill the host process. */
+static bool ffi_host_copy_guarded(FfiHostCopy kind, void *dst, const void *src, size_t nbytes) {
+    if (nbytes == 0) return true;
+    rt_sigbus_init();
+    volatile bool ok = false;
+    RT_SIGBUS_TRY_BEGIN()
+        ffi_host_copy(kind, dst, src, nbytes);
+        ok = true;
+    RT_SIGBUS_CATCH()
+        ok = false;
+    RT_SIGBUS_TRY_END()
+    return ok;
+}
+
+/* Reports a SIGBUS caught on an mmap-backed tensor, worded like the daemon's ERR_IO replies. */
+static int32_t ffi_mmap_fault(bool writing) {
+    return ffi_fail(RT_FFI_E_RPC, "%s",
+                    writing ? "ERR_IO write mmap I/O error (SIGBUS: backing file truncated or ENOSPC)"
+                            : "ERR_IO download mmap I/O error (SIGBUS: backing file truncated)");
+}
+
+/* Copies nbytes of slot s into host memory dst (DtoH on CUDA, under the SIGBUS guard for an mmap table). */
 static int32_t ffi_copy_out(RtState *st, RtSlot *s, void *dst, size_t nbytes) {
     if (nbytes == 0) return RT_FFI_OK;
     if (s->is_cuda) {
         if (st->cu.cuMemcpyDtoH_v2(dst, s->dev_ptr, nbytes) != CUDA_SUCCESS) {
             return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyDtoH_v2 failed");
         }
+    } else if (s->is_mmap) {
+        if (!ffi_host_copy_guarded(FFI_COPY_BYTES, dst, s->host_ptr, nbytes)) return ffi_mmap_fault(false);
     } else {
         memcpy(dst, s->host_ptr, nbytes);
     }
@@ -547,6 +734,11 @@ RT_FFI_API int32_t alien_ml_ffi_write(RtFfiState *handle, uint64_t h, const void
                 return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuMemcpyHtoD_v2 failed"));
             }
             return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyHtoD_v2 failed"));
+        }
+    } else if (s->is_mmap) {
+        /* A shared file mapping faults once its backing file was truncated or the disk is full. */
+        if (!ffi_host_copy_guarded(FFI_MOVE_BYTES, s->host_ptr, src, (size_t)nbytes)) {
+            return ffi_leave(ffi_mmap_fault(true));
         }
     } else {
         memmove(s->host_ptr, src, (size_t)nbytes); /* src may be a view of this very tensor */
@@ -601,9 +793,14 @@ static int32_t ffi_download_f32_impl(RtFfiState *handle, uint64_t h, void *dst, 
         srcf = tmp;
     }
     double *d = (double *)dst;
-    for (int64_t i = 0; i < s->numel; ++i) d[i] = (double)srcf[i];
+    bool ok = true;
+    if (s->is_mmap) {
+        ok = ffi_host_copy_guarded(FFI_WIDEN_F32, d, srcf, s->nbytes);
+    } else {
+        for (int64_t i = 0; i < s->numel; ++i) d[i] = (double)srcf[i];
+    }
     free(tmp);
-    return ffi_leave(RT_FFI_OK);
+    return ffi_leave(ok ? RT_FFI_OK : ffi_mmap_fault(false));
 }
 
 RT_FFI_API int32_t alien_ml_ffi_download_f32(RtFfiState *handle, uint64_t h, float *dst, int64_t dst_numel,
@@ -696,6 +893,16 @@ RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *handle, uint64_t h, in
     }
     if (prod != v.numel) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG shape product %" PRId64 " != numel %" PRId64, prod, v.numel);
+    }
+    /* strides == NULL tells the consumer to derive compact row-major strides from the shape, which PyTorch
+     * and NumPy do with max(dim, 1). A zero dimension lets the product be 0 while such a stride overflows
+     * (shape [0, 2^62, 2^62]): no consumer can represent that tensor (PyTorch raises after taking the
+     * capsule), so refuse every shape whose compact byte strides do not fit in int64. */
+    int64_t stride = v.elem_bytes;
+    for (int32_t i = ndim - 1; i > 0; --i) {
+        if (__builtin_mul_overflow(stride, dims[i] > 1 ? dims[i] : 1, &stride)) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG compact strides of the shape overflow int64");
+        }
     }
     RtFfiDLBlock *b = (RtFfiDLBlock *)calloc(1, sizeof(RtFfiDLBlock));
     if (!b) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM DLPack descriptor allocation failed");
@@ -952,6 +1159,54 @@ static void *st_worker(void *arg) {
     return NULL;
 }
 
+/* Maps a 16-float file through TBE_MMAP_OPEN (writable or read-only) and returns the handle; *path keeps the
+ * file name for unlink. */
+static uint64_t st_map_fixture(RtFfiState *st, char *path, size_t cap, bool writable) {
+    const char *tmpdir = getenv("TMPDIR");
+    snprintf(path, cap, "%s/rt_ffi_trunc_XXXXXX", (tmpdir && tmpdir[0] == '/') ? tmpdir : "/tmp");
+    float w[16];
+    for (int i = 0; i < 16; ++i) w[i] = (float)i;
+    int fd = mkstemp(path);
+    st_check(fd >= 0 && write(fd, w, sizeof(w)) == (ssize_t)sizeof(w), "create a mapping fixture");
+    if (fd >= 0) close(fd);
+    char mline[PATH_MAX + 64];
+    snprintf(mline, sizeof(mline), "V1 14 TBE_MMAP_OPEN %s f32 16 %d", path, writable ? 1 : 0);
+    return st_op(st, mline);
+}
+
+/* After the backing files of mmap tables are truncated, every typed copy out of (or into) them must fail with
+ * RT_FFI_E_RPC "ERR_IO ..." (the SIGBUS guard caught the fault) instead of killing the process. */
+static void st_mmap_truncated(RtFfiState *st) {
+    char ro[PATH_MAX], rw[PATH_MAX], out[64];
+    uint64_t hro = st_map_fixture(st, ro, sizeof(ro), false), hrw = st_map_fixture(st, rw, sizeof(rw), true);
+    float y[16];
+    double yd[16];
+    int64_t got = 0;
+    uint64_t nb = 0, n = 0;
+    st_check(alien_ml_ffi_download_f32(st, hro, y, 16, &got) == RT_FFI_OK && got == 16 && y[15] == 15.0f &&
+                 alien_ml_ffi_write(st, hrw, y, sizeof(y)) == RT_FFI_OK,
+             "copies of intact mappings");
+    st_check(truncate(ro, 0) == 0 && truncate(rw, 0) == 0, "truncate the mapped files");
+    st_check(alien_ml_ffi_download(st, hro, y, sizeof(y), &nb) == RT_FFI_E_RPC &&
+                 strncmp(alien_ml_ffi_last_error(), "ERR_IO ", 7) == 0,
+             "download of a truncated mapping fails with ERR_IO");
+    st_check(alien_ml_ffi_download_f32(st, hro, y, 16, &got) == RT_FFI_E_RPC &&
+                 strncmp(alien_ml_ffi_last_error(), "ERR_IO ", 7) == 0,
+             "download_f32 of a truncated mapping fails with ERR_IO");
+    st_check(alien_ml_ffi_download_f32_as_f64(st, hro, yd, 16, &got) == RT_FFI_E_RPC &&
+                 strncmp(alien_ml_ffi_last_error(), "ERR_IO ", 7) == 0,
+             "download_f32_as_f64 of a truncated mapping fails with ERR_IO");
+    st_check(alien_ml_ffi_write(st, hrw, y, sizeof(y)) == RT_FFI_E_RPC &&
+                 strncmp(alien_ml_ffi_last_error(), "ERR_IO ", 7) == 0,
+             "write into a truncated shared mapping fails with ERR_IO");
+    st_check(st_rpc(st, "V1 15 PING", out, sizeof(out), &n) == RT_FFI_OK && strcmp(out, "OK 15 PONG\n") == 0,
+             "the session keeps working after caught SIGBUS faults");
+    st_check(alien_ml_ffi_free(st, hro) == RT_FFI_OK && alien_ml_ffi_free(st, hrw) == RT_FFI_OK,
+             "free the truncated mappings");
+    unlink(ro);
+    unlink(rw);
+}
+
 /* Exercises one full session: protocol, typed helpers, error paths, and leak accounting. */
 static void st_session(int round) {
     RtFfiState *st = alien_ml_ffi_create("cpu", round == 1 ? 2 : 0);
@@ -983,6 +1238,9 @@ static void st_session(int round) {
     st_check(st_rpc(st, "V1 12 SHM_DETACH", out, sizeof(out), &n) == RT_FFI_OK &&
                  strncmp(out, "ERR 12 0 ERR_UNSUPPORTED ", 25) == 0,
              "SHM_DETACH is refused in-process");
+    st_check(st_rpc(st, "V1 0000000000000000000000000000000000000013 SHM_ENTER", out, sizeof(out), &n) == RT_FFI_OK &&
+                 strncmp(out, "ERR 13 0 ERR_UNSUPPORTED ", 25) == 0,
+             "a zero-padded req_id does not let SHM_ENTER reach the dispatcher");
     uint64_t sid = alien_ml_ffi_session_id(st);
     st_check(sid != 0 && sid != g_st_last_sid, "session id is live and never reused");
     g_st_last_sid = sid;
@@ -1048,6 +1306,7 @@ static void st_session(int round) {
         st_check(alien_ml_ffi_free(st, hm) == RT_FFI_OK, "free mapping");
         unlink(pbuf);
     }
+    st_mmap_truncated(st);
     float z[48];
     memset(z, 0, sizeof(z));
     st_check(alien_ml_ffi_write(st, hxd, z, sizeof(z)) == RT_FFI_OK && px[7] == 0.0f, "in-place write");
