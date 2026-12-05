@@ -149,6 +149,7 @@
                ((fx= c2 97) (equal op "l.and"))
                ((fx= c2 101) (equal op "l.eq"))
                ((fx= c2 102) (equal op "l.fix.word"))
+               ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
                ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load")))
                ((fx= c2 110) (equal op "l.ne"))
                ((fx= c2 117) (equal op "l.ult"))
@@ -216,6 +217,9 @@
            (t nil))))
       ((and (not hi) (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")))
        (xa-air-opt-gvn-test-key op a b))
+      ((and (not hi) (or (equal op "l.gt") (equal op "l.ge"))
+            (eq atag 'var) (eq btag 'imm-i) (equal (xa-air-v-op-arg1 b) 0))
+       (cat op ":i0:" (xa-air-v-op-arg1 a)))
       ((and (not hi) (or (equal op "l.load.imm") (equal op "l.load"))
             (eq atag 'imm-type) (or (eq btag 'var) (eq btag 'imm-data))
             (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
@@ -320,6 +324,16 @@
     acc
     (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
+;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
+;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
+(def xa-air-opt-gvn-sandbox-key (args attrs)
+  (let ((a (car args)) (b (cadr args)))
+    (if (and (null attrs) (null (cddr args))
+             (eq (xa-air-v-op-tag a) 'imm-type) (equal (xa-air-v-op-arg1 a) "i64")
+             (eq (xa-air-v-op-tag b) 'imm-sym) (equal (xa-air-v-op-arg1 b) "sandbox"))
+      "l.tc.load:sandbox"
+      nil)))
+
 ;; Reuses an available definition or materializes a predicate whose outcome is known on this path.
 (def- xa-air-opt-gvn-insts ((insts vec) (i i64) (n i64) av subst tests acc chg hi valtbl)
   (if (fx>= i n)
@@ -336,7 +350,8 @@
            (id (if (pairp ic) (cdr ic) nil))
            (ie (if (pairp id) (cdr id) nil))
            (op (if (stringp op0) op0 (str op0)))
-           (eligible (xa-air-opt-gvn-op-p op hi))
+           (sb-load (and (not hi) (equal op "l.tc.load")))
+           (eligible (or sb-load (xa-air-opt-gvn-op-p op hi)))
            (dsts (if eligible dsts0 nil))
            (one (and (pairp dsts) (null (cdr dsts))))
            (facts
@@ -352,7 +367,8 @@
                          (or (null facts) (not (or (xa-air-opt-tags-has-p facts "unique")
                                                   (xa-air-opt-tags-has-p facts "young"))))
                          (not (xa-air-opt-gvn-special-attrs-p attrs)))
-                  (xa-air-opt-gvn-key op iargs attrs hi valtbl)
+                  (if sb-load (xa-air-opt-gvn-sandbox-key iargs attrs)
+                    (xa-air-opt-gvn-key op iargs attrs hi valtbl))
                   nil))
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
@@ -367,7 +383,8 @@
                (name (xa-air-v-dst-name dst))
                (hit (if av-nonempty (get av-m key) nil))
                (pred (if hi (or (equal op "h.is") (equal op "h.null?") (xa-air-opt-h-fix2-cmp-p op))
-                       (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult"))))
+                       (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")
+                           (equal op "l.gt") (equal op "l.ge"))))
                (known (if (and pred av-nonempty) (nth 3 (get av-m (cat "?" key))) nil)))
           (cond
             ((not (null known))

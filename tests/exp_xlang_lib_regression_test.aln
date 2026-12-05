@@ -1,0 +1,63 @@
+(import exp.crypto :as crypto)
+(import exp.sjson :as json)
+(import exp.deflate :as zip)
+(import exp.csv :as csv)
+(import result :as r)
+
+;; Repeat a fragment in logarithmic concatenation steps to keep the fixtures generated in-process.
+(def- repeated ((part str) (n i64)) -> str
+  (cond ((= n 0) "")
+        ((= n 1) part)
+        (t (let ((half (repeated part (fx/ n 2))))
+             (if (= (fxand n 1) 0) (cat half half) (cat half half part))))))
+
+;; Generate a nested document large enough to grow a compact encoder's buffer several times.
+(def- json-case () -> bool
+  (let* ((chunk (repeated "α\t\n\"\\" 200))
+         (value (map "z" (vec (json/json-false) (vec) (map)) "a" chunk))
+         (encoded (json/encode value))
+         (expected (cat "{\"a\":\"" (repeated "α\\t\\n\\\"\\\\" 200) "\",\"z\":[false,[],{}]}"))
+         (decoded (json/decode encoded)))
+    (and (equal encoded expected) (eq (car decoded) 'ok) (equal (cdr decoded) value))))
+
+;; Ensure interior and terminal validation still distinguishes the standard and URL alphabets.
+(def- base64-case () -> bool
+  (let ((data (cat (bytes-u32 4294950143) (bytes-byte 255))))
+    (and (equal (crypto/base64-encode data) "/7z///8=")
+         (equal (crypto/base64url-nopad-encode data) "_7z___8")
+         (equal (crypto/base64url-nopad-decode "_7z___8") (r/Ok data))
+         (equal (crypto/base64-decode "/7z///9=") (r/Err "crypto: non-canonical base64 padding"))
+         (equal (crypto/base64-decode "AAAA_AAA") (r/Err "crypto: invalid base64 character"))
+         (equal (crypto/base64url-nopad-decode "AAAA_AA+") (r/Err "crypto: invalid base64 character")))))
+
+;; Compare both digest entry points around the SHA-256 single-block padding and key block boundaries.
+(def- hash-cases ((n i64)) -> bool
+  (if (> n 66) t
+      (let* ((msg (repeated "k" n))
+             (key (cat "s" msg)))
+        (and (equal (crypto/sha256 msg) (sha256 msg))
+             (equal (crypto/hmac-sha256 key msg) (hmac-sha256 key msg))
+             (hash-cases (+ n 1))))))
+
+;; Ensure a multi-segment match chain keeps the same raw stream, not only the same decoded bytes.
+(def- deflate-case () -> bool
+  (let* ((msg (cat (repeated "frame: parcel arrived\n" 2049) "tail"))
+         (packed (zip/deflate-compress-level msg 1)))
+    (and (equal (zip/deflate-decompress packed) (r/Ok msg))
+         (equal (crypto/hex-encode (sha256 packed)) "a7470bbb066810850881212dfb1dc0fe94e935d8f0a3bd72f6e1a1dca94fd998"))))
+
+;; Exercise both successful value lanes and quoted/unquoted errors in the unboxed CSV field decoder.
+(def- csv-case () -> bool
+  (and (equal (csv/csv-parse "a,,\"b,b\"\r\n\"line\n\"\"q\"\"\",last,\r\n")
+              (r/Ok (vec (vec "a" "" "b,b") (vec "line\n\"q\"" "last" ""))))
+       (equal (csv/csv-parse "abc\"x,z\n") (r/Err "csv: stray quote in unquoted field"))
+       (equal (csv/csv-parse "\"ok\"oops,z\n") (r/Err "csv: trailing byte after closing quote"))))
+
+;; Fail the parity gate if any optimized library path changes a canonical result.
+(def main () -> str
+  (cond ((not (json-case)) "FAIL json compact buffer")
+        ((not (base64-case)) "FAIL base64 quantum")
+        ((not (hash-cases 54)) "FAIL SHA padding")
+        ((not (deflate-case)) "FAIL raw deflate stream")
+        ((not (csv-case)) "FAIL CSV field decode")
+        (t "EXP_XLANG_LIB_REGRESSION_OK")))

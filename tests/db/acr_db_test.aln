@@ -159,7 +159,7 @@
                (list (dbt/make-indexdef "idx_bal" "balance" t)) 'raft))
          (t-dedup (test-dedup-fsm))
          ;; 1. 8-shard ACR cluster with parallel scatter count
-         (cl-r (sh/db-cluster-start 8 "/tmp/aliendb-67cdb48a/acr_t8" (stor/DurableMemory) 10000 0))
+         (cl-r (sh/db-cluster-start 8 (cat "/tmp/alndb_acr_t8_" (str (sys-time-ns))) (stor/DurableMemory) 10000 0))
          (t-cl
           (match cl-r
             ((res/Err _) (chk "cluster-start" nil))
@@ -181,7 +181,7 @@
                     (chk "cluster-get-i61-min" (and (not (null gmin)) (= (dbt/dbrow-pk gmin) (dbt/DB-I61-MIN))))
                     (chk "cluster-scatter-count" (and (= cnt 5) (= cnt2 4))))))))
          ;; 2. Bounded CDC + loopback PG v3 TCP wire server + auth rejection
-         (sh-r (sh/db-shard-start 0 "/tmp/aliendb-67cdb48a/acr_ts0" "0123456789abcdef" (stor/DurableMemory) 10000 0))
+         (sh-r (sh/db-shard-start 0 (cat "/tmp/alndb_acr_ts0_" (str (sys-time-ns))) "0123456789abcdef" (stor/DurableMemory) 10000 0))
          (t-cdc-pg
           (match sh-r
             ((res/Err _) (chk "shard-start" nil))

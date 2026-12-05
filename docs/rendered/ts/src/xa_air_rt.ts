@@ -891,6 +891,18 @@ export function xaAirRtSysPalName(sname: unknown): unknown {
     return "rt_pal_sys_fstatat";
   } else if (al_equal(sname, "getdents64")) {
     return "rt_pal_sys_enosys3";
+  } else if (al_equal(sname, "pread64")) {
+    return "rt_pal_sys_enosys4";
+  } else if (al_equal(sname, "pwrite64")) {
+    return "rt_pal_sys_enosys4";
+  } else if (al_equal(sname, "fdatasync")) {
+    return "rt_pal_sys_enosys1";
+  } else if (al_equal(sname, "ftruncate")) {
+    return "rt_pal_sys_enosys2";
+  } else if (al_equal(sname, "fsync")) {
+    return "rt_pal_sys_enosys1";
+  } else if (al_equal(sname, "flock")) {
+    return "rt_pal_sys_enosys2";
   } else {
     return "rt_pal_sys_enosys0";
   }
