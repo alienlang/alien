@@ -815,8 +815,8 @@ static int bc_verify_code(const AmBcView *v) {
     return AM_OK;
 }
 
-int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
-                 uint8_t *scratch, AmBcView *out) {
+int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
+                       uint8_t *scratch, size_t scratch_bytes, AmBcView *out) {
     if (buf == NULL || out == NULL || scratch == NULL) return AM_ERR_VERIFY;
     if (len < (size_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES || len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
     AmBcHeader *h = &out->hdr;
@@ -908,6 +908,7 @@ int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
     }
     /* string entries: in-bounds, non-overlapping (byte bitmap), valid UTF-8 */
     uint32_t bitmap_bytes = (out->str_pool_bytes + 7U) / 8U;
+    if ((size_t)bitmap_bytes > scratch_bytes) return AM_ERR_VERIFY;
     am_memset(scratch, 0, bitmap_bytes);
     for (uint32_t i = 0; i < h->str_count; ++i) {
         uint32_t off = am_rd_u32(out->str_entries + 8U * i);
@@ -940,12 +941,23 @@ int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
     return bc_verify_code(out);
 }
 
+int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
+                 uint8_t *scratch, AmBcView *out) {
+    return am_bc_verify_sized(buf, len, host_policy_mask, scratch,
+                              AM_BC_VERIFY_SCRATCH, out);
+}
+
 int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len) {
-    if (len > AM_BC_MAX_BYTES || buf == NULL) return AM_ERR_VERIFY;
+    /* feat-compact-slab: runtime-sized bc / consts / strs / verify_scratch
+     * guard the underlying slab buffers before any memcpy or arena allocation. */
+    if (len > app->cfg.bc_max_bytes || buf == NULL) return AM_ERR_VERIFY;
     am_memcpy(slot->bc, buf, len);
     AmBcView v;
-    int rc = am_bc_verify(slot->bc, len, app->host_policy_mask, app->verify_scratch, &v);
+    int rc = am_bc_verify_sized(slot->bc, len, app->host_policy_mask,
+                                app->verify_scratch, app->cfg.bc_verify_scratch_bytes, &v);
     if (rc != AM_OK) return rc;
+    if (v.hdr.const_count > app->cfg.bc_max_consts ||
+        v.hdr.str_count > app->cfg.bc_max_strs) return AM_ERR_VERIFY;
     am_arena_reset(&slot->str_arena);
     for (uint32_t i = 0; i < v.hdr.str_count; ++i) {
         uint32_t off = am_rd_u32(v.str_entries + 8U * i);
