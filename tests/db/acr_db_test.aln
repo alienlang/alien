@@ -49,7 +49,108 @@
          (chk "dedup-seq-gap-rejected" gap-ok)
          (chk "dedup-retired-client-evicted" ret-ok))))
 
-;; Run all ACR distributed database tests (8-shard cluster, CDC, loopback PG wire, 3-node Raft, dedup).
+;; Extract balance column (index 2) from a row lookup in snap, or -1 if absent.
+(def- snap-row-bal ((snap st/DbSnap) (tid i64) (pk i64)) -> i64
+  (match (st/db-snap-get snap tid pk)
+    ((res/Ok rw)
+     (if (null rw)
+       -1
+       (match (at (dbt/dbrow-vals rw) 2)
+         ((dbt/DbInt v) v)
+         (_ -1))))
+    ((res/Err _) -1)))
+
+;; Check that two DbSnaps match on account row count and balances for pks 1..4.
+(def- snaps-equiv-p ((s1 st/DbSnap) (s2 st/DbSnap) (tid i64)) -> bool
+  (and (= (st/db-snap-count s1 tid) (st/db-snap-count s2 tid))
+       (= (snap-row-bal s1 tid 1) (snap-row-bal s2 tid 1))
+       (= (snap-row-bal s1 tid 2) (snap-row-bal s2 tid 2))
+       (= (snap-row-bal s1 tid 3) (snap-row-bal s2 tid 3))
+       (= (snap-row-bal s1 tid 4) (snap-row-bal s2 tid 4))))
+
+;; Test 3-node Raft WAL-encoded TxnOp replication, leader failover, new-leader preservation, and catch-up.
+(def- test-raft-failover ((sc dbt/TableSchema)) -> bool (!io !actors)
+  (let* ((base0 (st/db-empty-snap "0123456789abcdef"))
+         (base (res/result-unwrap-or (st/db-create-table base0 sc) base0))
+         (r1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "alice") (dbt/DbInt 500))))
+         (r2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "bob") (dbt/DbInt 300))))
+         (r3 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "carol") (dbt/DbInt 200))))
+         (r1b (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "alice") (dbt/DbInt 450))))
+         (r4 (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbText "dave") (dbt/DbInt 700)))))
+    (match (sh/raft-db-start 3 1 4000)
+      ((res/Err _) (chk "raft3-start" nil))
+      ((res/Ok rsh)
+       (let* ((_p (sh/raft-db-put rsh 1 (dbt/make-dbrow 77 (vec (dbt/DbInt 77) (dbt/DbText "raft") (dbt/DbInt 999))) 3000))
+              (g1 (sh/raft-db-get rsh 77 3000))
+              (_d (sh/raft-db-del rsh 77 3000))
+              (g2 (sh/raft-db-get rsh 77 3000))
+              ;; Commit WAL-encoded TxnOps tx1 and tx2 through 3-node Raft consensus.
+              (tx1-r (sh/raft-db-commit-txn rsh base 1 (list (st/TxnPut 1 1 r1) (st/TxnPut 1 2 r2)) 4000))
+              (s1 (res/result-unwrap-or tx1-r base))
+              (tx2-r (sh/raft-db-commit-txn rsh s1 2 (list (st/TxnPut 1 3 r3) (st/TxnPut 1 1 r1b)) 4000))
+              (s2 (res/result-unwrap-or tx2-r s1))
+              ;; Wait for all 3 replicas to apply tx2 and replay identically.
+              (w0 (sh/raft-db-wait-replica-applied rsh 0 2 4000))
+              (w1 (sh/raft-db-wait-replica-applied rsh 1 2 4000))
+              (w2 (sh/raft-db-wait-replica-applied rsh 2 2 4000))
+              (rep0 (sh/raft-db-replay-replica rsh 0 base 2))
+              (rep1 (sh/raft-db-replay-replica rsh 1 base 2))
+              (rep2 (sh/raft-db-replay-replica rsh 2 base 2))
+              (all3-eq (match rep0
+                         ((res/Ok rs0)
+                          (match rep1
+                            ((res/Ok rs1)
+                             (match rep2
+                               ((res/Ok rs2)
+                                (and (= (st/db-snap-count rs0 1) 3)
+                                     (= (snap-row-bal rs0 1 1) 450)
+                                     (snaps-equiv-p rs0 rs1 1)
+                                     (snaps-equiv-p rs1 rs2 1)))
+                               (_ nil)))
+                            (_ nil)))
+                         (_ nil)))
+              ;; Trigger real leader stop + re-election failover!
+              (fo-r (sh/raft-db-failover-leader rsh 5000))
+              (fo-ok
+               (match fo-r
+                 ((res/Err _) nil)
+                 ((res/Ok pr)
+                  (let* ((old-ldr (car pr))
+                         (new-ldr (cdr pr))
+                         ;; Verify new leader preserves committed tx1 & tx2 via linearizable ReadIndex.
+                         (got-tx1 (sh/raft-db-read-wal-txn rsh 1 4000))
+                         (got-tx2 (sh/raft-db-read-wal-txn rsh 2 4000))
+                         ;; Commit tx3 (put dave=700, del bob) on the NEW leader!
+                         (tx3-r (sh/raft-db-commit-txn rsh s2 3 (list (st/TxnPut 1 4 r4) (st/TxnDel 1 2)) 4000))
+                         ;; Restart old leader and wait for all 3 replicas to converge on tx3!
+                         (_rs (sh/raft-db-restart-node rsh old-ldr))
+                         (wa (sh/raft-db-wait-replica-applied rsh new-ldr 3 4000))
+                         (wb (sh/raft-db-wait-replica-applied rsh old-ldr 3 4000))
+                         (rnew (sh/raft-db-replay-replica rsh new-ldr base 3))
+                         (rold (sh/raft-db-replay-replica rsh old-ldr base 3)))
+                    (and (not (= old-ldr new-ldr))
+                         (not (null got-tx1))
+                         (not (null got-tx2))
+                         (match tx3-r ((res/Ok _) t) (_ nil))
+                         wa wb
+                         (match rnew
+                           ((res/Ok sn)
+                            (match rold
+                              ((res/Ok so)
+                               (and (= (st/db-snap-count sn 1) 3)
+                                    (= (snap-row-bal sn 1 1) 450)
+                                    (= (snap-row-bal sn 1 2) -1)
+                                    (= (snap-row-bal sn 1 4) 700)
+                                    (snaps-equiv-p sn so 1)))
+                              (_ nil)))
+                           (_ nil)))))))
+              (_st (sh/raft-db-stop rsh)))
+         (and (chk "raft-put-get" (and (not (null g1)) (= (dbt/dbrow-pk g1) 77)))
+              (chk "raft-del-get-nil" (null g2))
+              (chk "raft-3node-wal-replicated" (and w0 w1 w2 all3-eq))
+              (chk "raft-leader-failover-preserves-rows" fo-ok)))))))
+
+;; Run all ACR distributed database tests (8-shard cluster, CDC, loopback PG wire, 3-node Raft failover, dedup).
 (def main () -> i64 (!actors !fs !fs-ro !io !try)
   (let* ((sc (dbt/make-tableschema 1 "account" 1 "id"
                (list (dbt/make-coldef "id" 'i64 nil "")
@@ -132,19 +233,8 @@
                (and (chk "cdc-bounded-gap" (and (= (vec-ref cdc-stat 0) 1) (= (vec-ref cdc-stat 1) 1)))
                     (chk "pg-reject-non-loopback" bad-bind)
                     (chk "pg-wire-auth-and-queries" pg-ok))))))
-         ;; 3. 3-node Raft replicated shard
-         (rf-r (sh/raft-db-start 3 1 3000))
-         (t-rf
-          (match rf-r
-            ((res/Err _) (chk "raft-start" nil))
-            ((res/Ok rsh)
-             (let* ((_p (sh/raft-db-put rsh 1 (dbt/make-dbrow 77 (vec (dbt/DbInt 77) (dbt/DbText "raft") (dbt/DbInt 999))) 3000))
-                    (g1 (sh/raft-db-get rsh 77 3000))
-                    (_d (sh/raft-db-del rsh 77 3000))
-                    (g2 (sh/raft-db-get rsh 77 3000))
-                    (_s (sh/raft-db-stop rsh)))
-               (and (chk "raft-put-get" (and (not (null g1)) (= (dbt/dbrow-pk g1) 77)))
-                    (chk "raft-del-get-nil" (null g2))))))))
+         ;; 3. 3-node Raft replicated shard with WAL TxnOp replication + leader failover
+         (t-rf (test-raft-failover sc)))
     (if (and t-dedup t-cl t-cdc-pg t-rf)
       (progn (print "[PASS] AlienDB ACR cluster/CDC/dedup/PG-wire/Raft ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB ACR suite had failures") 1))))
