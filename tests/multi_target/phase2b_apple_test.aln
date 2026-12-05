@@ -64,6 +64,12 @@
         (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
         (equal ci "1"))))
 
+;; True on a native macOS Apple Silicon host (`uname -sm` is "Darwin arm64"), where build/alien links Darwin
+;; executables with clang and the live AArch64 check runs natively instead of under qemu-aarch64.
+(def p2b-macos-host-p () -> bool !exec
+  (let ((r (sys-exec (list "uname" "-sm") "")))
+    (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "Darwin arm64" 0) 0))))
+
 ;; Run a command, returning (rc stdout stderr).
 (def p2b-run ((cmd (list str))) -> (list any) !exec
   (sys-exec cmd ""))
@@ -643,6 +649,7 @@
          (has-od (p2b-file-p od))
          (has-clang (p2b-file-p clang))
          (has-qemu (p2b-file-p qemu))
+         (macos (p2b-macos-host-p))
          (dar-aln (cat tmp "/darwin_pal.aln"))
          (dar-obj (cat tmp "/darwin_pal.o"))
          (acr-aln (cat tmp "/acr.aln"))
@@ -737,8 +744,22 @@
                                     "-std=c11" "-DP2B_MIRROR" off-c))))
                   (p2b-check st7 "clang -target arm64-apple-macos14 stat/dirent/kevent/sigaction layout static_asserts"
                     (fx= (nth 0 r) 0)))))
-         (st9 (if (not has-qemu)
-                (p2b-skip st8 "qemu-aarch64 live AArch64 Linux stat + readdir + par-let" "qemu-aarch64")
+         (st9 (cond
+                (macos
+                 (let* ((ldir (cat tmp "/live_dir"))
+                        (laln (cat tmp "/a64_live.aln"))
+                        (lbin (cat tmp "/a64_live_macos"))
+                        (_m (p2b-run (list "/bin/mkdir" "-p" ldir)))
+                        (_p (p2b-populate-dir ldir 0 25))
+                        (_w (write-file laln (p2b-a64-live-src ldir)))
+                        (rb (p2b-run (list alien "--file" laln "--bin" lbin)))
+                        (rq (if (fx= (nth 0 rb) 0) (p2b-run (list lbin)) (list 1 "" (nth 2 rb)))))
+                   (if (fx= (nth 0 rq) 0) nil (print-err (nth 2 rq)))
+                   (p2b-check st8 "native macOS arm64 live stat + readdir(25) + par-let (build/alien --bin, clang link)"
+                     (and (fx= (nth 0 rq) 0) (p2b-has-p (nth 1 rq) "A64_LIVE_OK:t:25:113")))))
+                ((not has-qemu)
+                 (p2b-skip st8 "qemu-aarch64 live AArch64 Linux stat + readdir + par-let" "qemu-aarch64"))
+                (t
                 (let* ((ldir (cat tmp "/live_dir"))
                        (laln (cat tmp "/a64_live.aln"))
                        (lelf (cat tmp "/a64_live_elf"))
@@ -748,7 +769,7 @@
                        (rb (p2b-run (list alien "--target" "aarch64-linux" "--file" laln "--out-elf" lelf)))
                        (rq (if (fx= (nth 0 rb) 0) (p2b-run (list qemu lelf)) (list 1 "" "build failed"))))
                   (p2b-check st8 "qemu-aarch64 live AArch64 Linux stat + readdir(25) + par-let"
-                    (and (fx= (nth 0 rq) 0) (p2b-has-p (nth 1 rq) "A64_LIVE_OK:t:25:113"))))))
+                    (and (fx= (nth 0 rq) 0) (p2b-has-p (nth 1 rq) "A64_LIVE_OK:t:25:113")))))))
          ;; R8 #13: build/alien routes --acr on Apple targets to the Apple ACR object compiler.
          (exp-aln (cat tmp "/acr_exp.aln"))
          (_w5 (write-file exp-aln (p2b-acr-exp-src)))
@@ -772,8 +793,11 @@
          (s11 (p2b-check s10 "build/alien --target aarch64-apple-ios-sim --acr --lib --out-obj builds" b-csim))
          (s12a (p2b-check s11 "build/alien --target aarch64-apple-ios --acr --out-obj builds (iOS is always a library)"
                  b-inl))
-         (s12 (p2b-check s12a "build/alien --target aarch64-apple-darwin --acr without --out-obj fails closed"
-                (and (not (fx= (nth 0 r-noobj) 0)) (p2b-has-p (nth 2 r-noobj) "builds a Mach-O object"))))
+         (s12 (if macos
+                (p2b-check s12a "macOS host: build/alien --target aarch64-apple-darwin --acr without an output links and runs"
+                  (and (fx= (nth 0 r-noobj) 0) (p2b-has-p (nth 1 r-noobj) "(42 t)")))
+                (p2b-check s12a "build/alien --target aarch64-apple-darwin --acr without --out-obj fails closed"
+                  (and (not (fx= (nth 0 r-noobj) 0)) (p2b-has-p (nth 2 r-noobj) "builds a Mach-O object")))))
          (stz (if (not (p2b-file-p nm))
                 (p2b-skip s12 "Apple ACR export-c symbol + CLI ACR import audit" "llvm-nm")
                 (let* ((g-cli (nth 1 (p2b-run (list nm "-g" "--defined-only" cli-exp))))
