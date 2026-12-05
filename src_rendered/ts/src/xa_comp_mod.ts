@@ -11617,7 +11617,9 @@ export function xaAirNeededHookMask(forms: unknown, noStdHooksP: unknown, hasUse
 
 /**
  * Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
- * proper-list guard.
+ * proper-list guard. Raw `#(...)` vectors are searched too: forms built as data (such as `xa-jit-call`
+ * input) reach this pre-check before vector literal normalization, and a quasiquoted vector template
+ * evaluates its unquoted elements.
  */
 export function xaAirHasApplyLoop(stk: unknown): unknown {
   if ((stk === null)) {
@@ -11629,6 +11631,8 @@ export function xaAirHasApplyLoop(stk: unknown): unknown {
       return true;
     } else if (pairp(e)) {
       return xaAirHasApplyLoop(cons(head(e), cons(tail(e), rem)));
+    } else if (vecp(e)) {
+      return xaAirHasApplyLoop(cons(xaQqVecToList(e, (al_len(e) - 1n), null), rem));
     } else {
       return xaAirHasApplyLoop(rem);
     }

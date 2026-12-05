@@ -11446,7 +11446,9 @@ pub fn xa_air_needed_hook_mask(forms: Val, no_std_hooks_p: Val, has_user_std: Va
 }
 
 /// Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
-/// proper-list guard.
+/// proper-list guard. Raw `#(...)` vectors are searched too: forms built as data (such as `xa-jit-call`
+/// input) reach this pre-check before vector literal normalization, and a quasiquoted vector template
+/// evaluates its unquoted elements.
 pub fn xa_air_has_apply_loop(stk: Val) -> Val {
     if stk.is_none() {
         None
@@ -11457,6 +11459,8 @@ pub fn xa_air_has_apply_loop(stk: Val) -> Val {
             true
         } else if pairp(e) {
             xa_air_has_apply_loop(cons(head(e), cons(tail(e), rem)))
+        } else if vecp(e) {
+            xa_air_has_apply_loop(cons(xa_qq_vec_to_list(e, (e.len() - 1), None), rem))
         } else {
             xa_air_has_apply_loop(rem)
         }

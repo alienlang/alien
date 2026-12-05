@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A review fix: the invariance re-check also covers a variable bound inside a nested container
+;; argument (`(tuple a)`) before the outer key position is compared.
+(def (same2 a) ((m (map a (tuple a)))) -> (map a (tuple a)) m)
+
+(def bad ((m (map i64 (tuple (or i64 str))))) -> (map (or i64 str) (tuple (or i64 str))) (same2 m))
+
+(def main () 0)

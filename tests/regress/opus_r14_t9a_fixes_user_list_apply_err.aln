@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T9A fix: a top-level `def` named `list` shadows the builtin, so `(list 2 3)` is no longer a proven proper
+;; list and the packed `apply` keeps its runtime check. The user `list` returns 5 here, which must raise `apply`'s
+;; own diagnostic exactly as `alien-eval` does (the rest slot used to receive 5 and fail later inside `f`).
+(def list (a b) (+ a b))
+
+(def f (a &rest xs) (len xs))
+
+(def main () (apply f 1 (list 2 3)))
