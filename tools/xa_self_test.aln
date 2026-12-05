@@ -13700,6 +13700,13 @@
     (xat-p19-drop-jit (cdr names)
       (if (and (fx>= (len (car names)) 6) (equal (sub (car names) 0 6) "xa-jit")) acc (cons (car names) acc)))))
 
+;; Drop `ffi-*` names: those builtins need `!ffi`, which only `--out-obj` builds may hold (static ELF, JIT and sandbox reject it).
+(def xat-p19-drop-ffi (names acc)
+  (if (null names)
+    (reverse acc)
+    (xat-p19-drop-ffi (cdr names)
+      (if (and (fx>= (len (car names)) 4) (equal (sub (car names) 0 4) "ffi-")) acc (cons (car names) acc)))))
+
 ;; Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 (def xat-p19-builtin-parity (cfg cli-bin comp td) (!fs !exec)
   (let* ((dir (get cfg "dir"))
@@ -13707,7 +13714,8 @@
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
-         (names (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)))
+         ;; ffi-* builtins are checked by tests/multi_target (they need !ffi and --out-obj)
+         (names (xat-p19-drop-ffi (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)) nil))
          (n (len names))
          ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
          (sbnames (xat-p19-drop-jit names nil))
