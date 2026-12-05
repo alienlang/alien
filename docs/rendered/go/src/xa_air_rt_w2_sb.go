@@ -13975,29 +13975,24 @@ func xaAirRtW2sPoolRoutines() any {
 			"rt_w2s_freeze_chain_gc",
 			nil,
 			alSym("->"),
-			nil,
+			[]any{alSym("i64")},
 			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
+				alSym("let*"),
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("sb"), 3},
-					[]any{alSym("tc-store"), alSym("sandbox"), 0},
+					[]any{alSym("sb"), alSym("i64"), []any{alSym("call"), "rt_w2s_freeze_enter"}},
+					[]any{alSym("gc"), alSym("i64"), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}},
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("!="), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, 0},
+					[]any{alSym("!="), alSym("gc"), 0},
 					[]any{
 						alSym("progn"),
 						[]any{alSym("tc-store"), alSym("is-major"), 1},
 						[]any{alSym("call-void"), "rt_gc_entry"},
 					},
 				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("sb"), 3},
-					[]any{alSym("tc-store"), alSym("sandbox"), 3},
-				},
+				[]any{alSym("call-void"), "rt_w2s_freeze_leave", alSym("sb"), alSym("gc")},
+				[]any{alSym("ret"), alSym("gc")},
 			},
 		},
 		[]any{
@@ -14050,21 +14045,32 @@ func xaAirRtW2sPoolRoutines() any {
 					[]any{alSym("ret")},
 				},
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, 0},
-					[]any{alSym("ret")},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("!="), alSym("late"), 0},
+					alSym("let*"),
 					[]any{
-						alSym("progn"),
-						[]any{alSym("tc-store"), alSym("is-major"), 1},
-						[]any{alSym("call-void"), "rt_gc_entry"},
-						[]any{alSym("ret")},
+						[]any{alSym("sb"), alSym("i64"), []any{alSym("call"), "rt_w2s_freeze_enter"}},
+						[]any{alSym("moved"), alSym("i64"), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("and"), []any{alSym("!="), alSym("moved"), 0}, []any{alSym("!="), alSym("late"), 0}},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("tc-store"), alSym("is-major"), 1},
+							[]any{alSym("call-void"), "rt_gc_entry"},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("and"), []any{alSym("!="), alSym("moved"), 0}, []any{alSym("=="), alSym("late"), 0}},
+						[]any{alSym("call-void"), "rt_w1s_fwd_all_roots"},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_w2s_freeze_leave",
+						alSym("sb"),
+						[]any{alSym("if"), []any{alSym("=="), alSym("late"), 0}, 0, alSym("moved")},
 					},
 				},
-				[]any{alSym("call-void"), "rt_w1s_fwd_all_roots"},
 			},
 		},
 		[]any{
@@ -14075,6 +14081,110 @@ func xaAirRtW2sPoolRoutines() any {
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("tailcall"), "rt_w2s_cli_freeze", 0},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w2s_freeze_enter",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
+				[]any{alSym("if"), []any{alSym("=="), alSym("sb"), 0}, []any{alSym("ret"), 0}},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("slim"), alSym("i64"), []any{alSym("tc-load"), alSym("stack-limit")}}},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), alSym("slim"), 0},
+							[]any{alSym("u<="), []any{alSym("-"), []any{alSym("fp-get")}, 16384}, alSym("slim")},
+						},
+						[]any{alSym("call-void"), "rt_sb_stack_err"},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("sb"), 2},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("tc_p"),
+								alSym("ptr"),
+								[]any{alSym("i64->ptr"), []any{alSym("tc-load"), alSym("base")}},
+							},
+							[]any{alSym("cur_hp"), alSym("i64"), []any{alSym("hp-get")}},
+							[]any{alSym("sbhp"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("tc_p"), 408}},
+							[]any{
+								alSym("used"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("u>"), alSym("cur_hp"), alSym("sbhp")},
+									[]any{alSym("-"), alSym("cur_hp"), alSym("sbhp")},
+									0,
+								},
+							},
+							[]any{alSym("mlft"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("tc_p"), 336}},
+						},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							alSym("tc_p"),
+							336,
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>"), alSym("used"), alSym("mlft")},
+								0,
+								[]any{alSym("-"), alSym("mlft"), alSym("used")},
+							},
+						},
+						[]any{alSym("store"), alSym("i64"), alSym("tc_p"), 408, alSym("cur_hp")},
+						[]any{alSym("store"), alSym("i64"), alSym("tc_p"), 416, alSym("cur_hp")},
+					},
+				},
+				[]any{alSym("tc-store"), alSym("sandbox"), 0},
+				[]any{alSym("ret"), alSym("sb")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w2s_freeze_leave",
+			[]any{[]any{alSym("sb"), alSym("i64")}, []any{alSym("gc"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("if"), []any{alSym("=="), alSym("sb"), 0}, []any{alSym("ret")}},
+			[]any{
+				alSym("if"),
+				[]any{alSym("and"), []any{alSym("=="), alSym("sb"), 2}, []any{alSym("!="), alSym("gc"), 0}},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("tc_p"),
+							alSym("ptr"),
+							[]any{alSym("i64->ptr"), []any{alSym("tc-load"), alSym("base")}},
+						},
+						[]any{alSym("cur_hp"), alSym("i64"), []any{alSym("hp-get")}},
+						[]any{alSym("cur_hl"), alSym("i64"), []any{alSym("hl-get")}},
+						[]any{alSym("mlft"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("tc_p"), 336}},
+					},
+					[]any{alSym("store"), alSym("i64"), alSym("tc_p"), 368, alSym("cur_hl")},
+					[]any{alSym("store"), alSym("i64"), alSym("tc_p"), 408, alSym("cur_hp")},
+					[]any{alSym("store"), alSym("i64"), alSym("tc_p"), 416, alSym("cur_hp")},
+					[]any{
+						alSym("if"),
+						[]any{alSym("u<"), alSym("mlft"), []any{alSym("-"), alSym("cur_hl"), alSym("cur_hp")}},
+						[]any{alSym("hl-set"), []any{alSym("+"), alSym("cur_hp"), alSym("mlft")}},
+					},
+				},
+			},
+			[]any{alSym("tc-store"), alSym("sandbox"), alSym("sb")},
 		},
 	}
 }

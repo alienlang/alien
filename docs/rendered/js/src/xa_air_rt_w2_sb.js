@@ -9853,17 +9853,20 @@ function xaAirRtW2sPoolRoutines() {
       "rt_w2s_freeze_chain_gc",
       null,
       sym("->"),
-      null,
+      [sym("i64")],
       [
-        sym("let"),
-        [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
-        [sym("if"), [sym("=="), sym("sb"), 3n], [sym("tc-store"), sym("sandbox"), 0n]],
+        sym("let*"),
+        [
+          [sym("sb"), sym("i64"), [sym("call"), "rt_w2s_freeze_enter"]],
+          [sym("gc"), sym("i64"), [sym("call"), "rt_w2s_freeze_chain_roots"]]
+        ],
         [
           sym("if"),
-          [sym("!="), [sym("call"), "rt_w2s_freeze_chain_roots"], 0n],
+          [sym("!="), sym("gc"), 0n],
           [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
         ],
-        [sym("if"), [sym("=="), sym("sb"), 3n], [sym("tc-store"), sym("sandbox"), 3n]]
+        [sym("call-void"), "rt_w2s_freeze_leave", sym("sb"), sym("gc")],
+        [sym("ret"), sym("gc")]
       ]
     ],
     [
@@ -9900,18 +9903,29 @@ function xaAirRtW2sPoolRoutines() {
           ],
           [sym("ret")]
         ],
-        [sym("if"), [sym("=="), [sym("call"), "rt_w2s_freeze_chain_roots"], 0n], [sym("ret")]],
         [
-          sym("if"),
-          [sym("!="), sym("late"), 0n],
+          sym("let*"),
           [
-            sym("progn"),
-            [sym("tc-store"), sym("is-major"), 1n],
-            [sym("call-void"), "rt_gc_entry"],
-            [sym("ret")]
+            [sym("sb"), sym("i64"), [sym("call"), "rt_w2s_freeze_enter"]],
+            [sym("moved"), sym("i64"), [sym("call"), "rt_w2s_freeze_chain_roots"]]
+          ],
+          [
+            sym("if"),
+            [sym("and"), [sym("!="), sym("moved"), 0n], [sym("!="), sym("late"), 0n]],
+            [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
+          ],
+          [
+            sym("if"),
+            [sym("and"), [sym("!="), sym("moved"), 0n], [sym("=="), sym("late"), 0n]],
+            [sym("call-void"), "rt_w1s_fwd_all_roots"]
+          ],
+          [
+            sym("tailcall"),
+            "rt_w2s_freeze_leave",
+            sym("sb"),
+            [sym("if"), [sym("=="), sym("late"), 0n], 0n, sym("moved")]
           ]
-        ],
-        [sym("call-void"), "rt_w1s_fwd_all_roots"]
+        ]
       ]
     ],
     [
@@ -9922,6 +9936,92 @@ function xaAirRtW2sPoolRoutines() {
       null,
       [sym("attrs"), sym("noguard")],
       [sym("tailcall"), "rt_w2s_cli_freeze", 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_w2s_freeze_enter",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+        [sym("if"), [sym("=="), sym("sb"), 0n], [sym("ret"), 0n]],
+        [
+          sym("let"),
+          [[sym("slim"), sym("i64"), [sym("tc-load"), sym("stack-limit")]]],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("!="), sym("slim"), 0n],
+              [sym("u<="), [sym("-"), [sym("fp-get")], 16384n], sym("slim")]
+            ],
+            [sym("call-void"), "rt_sb_stack_err"]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("sb"), 2n],
+          [
+            sym("let*"),
+            [
+              [sym("tc_p"), sym("ptr"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]]],
+              [sym("cur_hp"), sym("i64"), [sym("hp-get")]],
+              [sym("sbhp"), sym("i64"), [sym("load"), sym("i64"), sym("tc_p"), 408n]],
+              [
+                sym("used"),
+                sym("i64"),
+                [sym("if"), [sym("u>"), sym("cur_hp"), sym("sbhp")], [sym("-"), sym("cur_hp"), sym("sbhp")], 0n]
+              ],
+              [sym("mlft"), sym("i64"), [sym("load"), sym("i64"), sym("tc_p"), 336n]]
+            ],
+            [
+              sym("store"),
+              sym("i64"),
+              sym("tc_p"),
+              336n,
+              [sym("if"), [sym("u>"), sym("used"), sym("mlft")], 0n, [sym("-"), sym("mlft"), sym("used")]]
+            ],
+            [sym("store"), sym("i64"), sym("tc_p"), 408n, sym("cur_hp")],
+            [sym("store"), sym("i64"), sym("tc_p"), 416n, sym("cur_hp")]
+          ]
+        ],
+        [sym("tc-store"), sym("sandbox"), 0n],
+        [sym("ret"), sym("sb")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2s_freeze_leave",
+      [[sym("sb"), sym("i64")], [sym("gc"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("=="), sym("sb"), 0n], [sym("ret")]],
+      [
+        sym("if"),
+        [sym("and"), [sym("=="), sym("sb"), 2n], [sym("!="), sym("gc"), 0n]],
+        [
+          sym("let*"),
+          [
+            [sym("tc_p"), sym("ptr"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]]],
+            [sym("cur_hp"), sym("i64"), [sym("hp-get")]],
+            [sym("cur_hl"), sym("i64"), [sym("hl-get")]],
+            [sym("mlft"), sym("i64"), [sym("load"), sym("i64"), sym("tc_p"), 336n]]
+          ],
+          [sym("store"), sym("i64"), sym("tc_p"), 368n, sym("cur_hl")],
+          [sym("store"), sym("i64"), sym("tc_p"), 408n, sym("cur_hp")],
+          [sym("store"), sym("i64"), sym("tc_p"), 416n, sym("cur_hp")],
+          [
+            sym("if"),
+            [sym("u<"), sym("mlft"), [sym("-"), sym("cur_hl"), sym("cur_hp")]],
+            [sym("hl-set"), [sym("+"), sym("cur_hp"), sym("mlft")]]
+          ]
+        ]
+      ],
+      [sym("tc-store"), sym("sandbox"), sym("sb")]
     ]
   ];
 }
