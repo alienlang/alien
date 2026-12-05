@@ -301,31 +301,31 @@ Both `(extern-c ...)` and `(export-c ...)` support **0..16 parameters** via an e
 
 ## 8. Track G — Dedicated Persistent Perf & Debugging Swarm (`tools/scripts/mt-swarm.aln`)
 
-Implemented as a pure **Alien script** (`tools/scripts/mt-swarm.aln`, executable via `alien-run`) obeying EVERY safety rule in `AGENTS.md` and `core_memory.md`:
+Implemented as an **Alien script** (`tools/scripts/mt-swarm.aln`, run via `alien-run`). Commands: `start [--interval <sec>] [--analyst]`, `status`, `report`, `stop`, `run-once [--analyst]`, and `selftest` (regression checks for the lock, root, cap, race and alert logic; it runs in a private temp dir and leaves nothing running).
 
-- **State & Lock Isolation**:
-  - State root `/tmp/alien-mt-swarm-2db0613c/` created with mode **`0700`** (owner-only).
-  - Lockfile records `(pid, pgid, proc_start_ticks)` from `/proc/<pid>/stat` (immune to PID reuse!).
-  - Commands: `start`, `status`, `report`, `stop`, `run-once`. `stop` terminates the entire process group (`kill -TERM -$pgid`, then `-KILL` after 5s) cleanly.
-- **Hard Resource & Safety Caps**:
-  - Max **2** core loop workers (`perf` + `debug`) + at most **1** on-demand Neon analyst worker per lane (<= 4 total, well inside the 16-worker budget).
-  - Every child compile/test/fuzz invocation runs under `timeout 300` AND a hard memory cap (`ulimit -v 16777216` / 16 GiB, or `systemd-run --user --scope -p MemoryMax=16G` where available).
-  - Failure-signature deduplication + **10-minute cooldown** per lane before spawning a Neon analyst worker.
-  - Ring-buffer disk cap: max **50** repro bundles in `/tmp/alien-mt-swarm-2db0613c/repros/` (oldest pruned automatically).
-  - **Mechanically Enforced Repository Isolation Boundary**:
-    - Spawned Neon perf-analyst and root-cause-debugger workers run with **`--tools read,grep,find` ONLY (ZERO `bash`, ZERO `write`, ZERO `edit` tools!)** inside a remote-less scratch clone (`git clone --local --no-hardlinks` + `git remote remove origin`, `HOME=/tmp/alien-mt-swarm-2db0613c/empty-home`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, stripped `GH_TOKEN`/`GITHUB_TOKEN`/`SSH_AUTH_SOCK`).
-    - Because spawned analyst processes have **no shell and no filesystem write tools**, they are mechanically incapable of running `git push`, mutating `alien/`, mutating `exact/`, reading global `~/.gitconfig`/SSH credentials, or writing outside stdout. The trusted deterministic `mt-swarm.aln` coordinator captures the analyst's stdout markdown/unified-diff diagnosis directly into `/tmp/alien-mt-swarm-2db0613c/{perf_findings,debug_reports}/<id>.md` for coordinator/human review!
-    - When `EXACT_DIR` is present during the deterministic perf lane, the trusted coordinator verifies `EXACT_DIR` HEAD == `3efd4d8345a4047724372575238f54b4a1822c86` & clean status before/after (or logs `[SKIP]` if absent).
-- **Lane 1 — Perf Watcher (`tests/multi_target/mt_perf_bench.aln`)**:
-  - Measures compile latency & binary size across all 10 targets, FFI trampoline ns/call (0-arg, 6-GPR, 12-arg stack-spill, 8-FPR, `c-str` 64B/4KiB, `ffi-callback`, reentrant `C -> Alien -> C -> Alien`, 8-thread `--lib`), live Wasm32 Node/Bun runtime, and Exact-markdown PoC µs/doc.
-  - Appends structured JSONL to `/tmp/alien-mt-swarm-2db0613c/perf_history.jsonl`, updates `status.json`, alerts on >5% regressions, and dispatches bounded Neon perf analysis into `perf_findings/`.
-- **Lane 2 — Debug & Differential Fuzzing Watcher (`tests/multi_target/mt_fuzz_oracle.aln`)**:
-  - Continuous seeded randomized fuzzing:
-    1. FFI signatures (0..16 args, mixed types + `ffi-callback`, `-O0`/`-O1`/`-O2` x GCC `-O2 -fomit-frame-pointer -fsanitize=undefined`).
-    2. Cross-target structural validation (ELF64 x64/A64/Android, Mach-O Darwin/iOS, COFF Win64, Wasm32 `WebAssembly.validate`).
-    3. Native x86-64 vs Wasm32 (Node V8 + Bun JSC) differential execution oracle.
-    4. `alien-ir-verify` + `alien-air-eval` AIR invariant checks.
-  - On failure: freezes reproducer in `repros/seed_<N>/` and dispatches bounded Neon root-cause debugger into `debug_reports/`.
+- **State root and lock**:
+  - Root: `$MT_SWARM_STATE` if set, else `$XDG_RUNTIME_DIR/alien-mt-swarm`, else `${TMPDIR:-/tmp}/alien-mt-swarm-<uid>`. Every command first checks the root with `lstat` (`stat` without `-L`): it must be a real directory, not a symlink, owned by the caller, with mode `0700`, or the command aborts. An own directory with a looser mode is tightened to `0700`. Note that `$XDG_RUNTIME_DIR` is a tmpfs cleared at reboot or logout, so perf history and repros there do not survive; set `MT_SWARM_STATE` for a persistent root.
+  - The daemon takes the lock itself: it writes `swarm.lock` with `(pid, pgid, start_ticks, boot_id)` for its own session leader through `ln` of a private temp file, which fails if a lock exists. A stale lock (one that does not name a live daemon) is replaced once. A daemon whose lock entry disappears or changes exits at the next cycle boundary, so concurrent `start`s leave exactly one daemon. `start` waits for the lock and reports its owner.
+  - A lock counts as live only if all of these hold: `boot_id` equals `/proc/sys/kernel/random/boot_id`, `pid == pgid == /proc/<pid>/stat` pgrp, the start ticks match, and `/proc/<pid>/cmdline` is `... mt-swarm.aln _daemon ...`. `stop` signals nothing otherwise and only discards the stale lock. For a live daemon it sends `kill -TERM -<pgid>`, then `-KILL` after 5 s, and removes the lock only when the group is gone. If the group survives, `stop` exits 1 and keeps the lock.
+- **Resource caps**:
+  - Two core lanes (`perf`, `debug`) run sequentially in one daemon, plus at most one analyst per lane when the analyst is enabled.
+  - Each child job runs in a transient `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -p RuntimeMaxSec=300` when that works on the host. At the deadline, systemd kills the whole cgroup, grandchildren included. Otherwise the job runs under `timeout -k 10 300` (no `--foreground`, so the job gets its own process group and the whole group is signalled) plus `prlimit --as=16 GiB`, and `stop` also kills that group (recorded in `job.pid` and re-verified before signalling).
+  - Disk: each oracle/bench run uses a private `mktemp -d` scratch dir under the swarm root (`scratch/{fuzz,perf}`), deleted on success and kept only on failure. The swarm keeps at most 5 failed-run scratch dirs per lane, 50 repro bundles in `repros/` (the oracle prunes its own repro dir to 50 as well), the last 2000 lines of `perf_history.jsonl`, and a `daemon.log` of at most 8 MiB (truncated beyond that). The analyst clone is deleted after each analyst run.
+- **Alerting and dedup**:
+  - Every perf record holds per-metric medians of 3 runs. A metric alerts when the median of the last 3 good records exceeds the median of up to 10 earlier records (at least 5) by more than 10% **and** by more than a per-metric absolute noise floor (20 to 30 ns for FFI metrics, 5 us for exact-markdown). A failing bench is its own alert (`perf:bench_fail`).
+  - Signatures are stable: `perf:<metric>` and `fuzz:<failure tag>`, with no measured numbers or seeds. A signature triggers at most one analyst per 24 h, a lane at most one per 10 minutes, and `cooldown.json` drops entries older than 24 h and is capped at 200 entries.
+- **Optional LLM analyst (off by default; enabled only by `--analyst`)**:
+  - It runs `pi --tools read,grep,find` (no `bash`, `write` or `edit` tool) in a fresh remote-less clone (`git clone --local --no-hardlinks`, `git remote remove origin`), under the same job cap, started from `env -i` with only `PATH`, `HOME=<root>/empty-home`, `LANG`, `TERM`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0` and any already-set `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`. The prompt includes the failure signature and the tail of the oracle output. The coordinator writes the analyst's stdout to `{perf_findings,debug_reports}/<id>.md`.
+  - **Isolation limits:** reads are not sandboxed. pi's `read`/`grep`/`find` accept absolute paths, so the analyst can read any file the user can read (for example `~/.ssh`, tokens under `~/.config`, other checkouts), and whatever it reads is sent to the model provider. The analyst has no tool that writes files or runs commands, and its environment holds no GitHub or SSH-agent credentials. pi still authenticates to its provider. `bwrap` and unprivileged user namespaces exist on the development host, but a sandboxed pi run has not been validated, so none is claimed. Enable `--analyst` only on hosts where that read exposure is acceptable.
+- **Lane 1: Perf watcher (`tests/multi_target/mt_perf_bench.aln`)**:
+  - Measures compile latency and object size for all 10 targets. Also measures FFI ns/call: 0-arg, 6-GPR, 8-FPR, `c-str` 64 B / 4 KiB, reentrant `C -> Alien -> C -> Alien`, and 8-thread `--lib`; plus 12-arg stack spill and 1-, 2- and 16-arg `ffi-callback` once FFI v2 is detected. Also measures exact-markdown PoC us/doc. Each value is the median of `--reps` runs (default 3).
+  - Exits 1 (after appending the record with `"status":"fail"`) when a required FFI benchmark fails to compile, link, run, or match its checksum. The core set is always required, and the spill and callback sets are required once FFI v2 is detected. Wasm32 runtime timing under Node/Bun is not measured yet.
+- **Lane 2: Debug and differential fuzz watcher (`tests/multi_target/mt_fuzz_oracle.aln`)**:
+  1. Seeded FFI signatures: 0..16 args of `i64`/`i32`/`u32`/`bool`/`f64`, with every third case FP-heavy (more than 8 `f64`, which exercises the FP stack spill). Each case is exported with `export-c` and also called back through `ffi-callback` from C, at `-O1` and `-O2` (there is no `-O0`), linked by `gcc -O2 -fomit-frame-pointer` (plus `-fsanitize=undefined` when libubsan exists).
+  2. The same generated function as a standalone program: `-O1 == -O2 == GC64K` (`--gc-size 65536`) against the expected checksum, `alien-ir-verify`, and `--emit-air` + `alien-air-eval`.
+  3. Cross-target structural validation of all 10 targets (`llvm-readobj` for ELF/Mach-O/COFF, `WebAssembly.validate` for wasm32). Every target must compile. A target outside the required list may SKIP only on the CLI's exact `invalid --target value: <triple>` diagnostic. Outputs are deleted before each compile.
+  4. Native x86-64 vs wasm32 differential under Node V8, run only on a wasm32 object built and validated in this run. If no such object exists, the check fails.
+  - On failure it freezes a fresh bundle in `<repro-dir>/seed_<N>_<tag>/` (input, driver, quoted command line, stdout, stderr) and prints the stable `FAILURE_SIG=<tag>` and `REPRO_DIR=`. The default repro dir is `${TMPDIR:-/tmp}/alien-mt-<uid>/fuzz-repros` (a `0700` directory owned by the user).
 
 ---
 
