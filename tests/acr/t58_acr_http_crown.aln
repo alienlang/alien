@@ -9,6 +9,8 @@
 ;;;   5. Multi-acceptor servers (shared listener and :reuseport t SO_REUSEPORT groups): port 0 ephemeral bind,
 ;;;      concurrent keep-alive clients, RFC 9112 edge cases on every listener, and a clean stop that kills every
 ;;;      acceptor, the supervisor and reaper, closes live connections, frees the port and leaks no descriptor
+;;;   6. acr-http-stop racing a flood of fresh TCP connects (shared listener and SO_REUSEPORT): every accepted socket
+;;;      is served or closed, so the process descriptor count returns to its baseline after each of 24 rounds
 ;;; Run: alien --acr --lib-dir lib --file tests/acr/t58_acr_http_crown.aln --bin /tmp/t58 && /tmp/t58
 
 (import acr_net :as net)
@@ -406,6 +408,80 @@
     (assert-ok "no descriptor leak" (<= (open-fd-count) fds0))
     t))
 
+;; Stop-race flood client: connect and close back to back (sending a request on every third connection) until a
+;; connect fails because the stopped server refuses, or deadline-ns passes; then report the connection count.
+;; Its first attempt also reports 'flood-up, so the stop never precedes the flood.
+(def- flood-client (parent port deadline-ns n) (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 500)))
+    (if (= n 0) (send parent (list 'flood-up)) nil)
+    (if (or (null fd) (> (sys-time-ns) deadline-ns))
+      (progn
+        (if (null fd) nil (net/acr-tcp-close fd))
+        (send parent (list 'flood-done n)))
+      (progn
+        (if (= (mod n 3) 0) (net/acr-tcp-write fd "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" 500) nil)
+        (net/acr-tcp-close fd)
+        (flood-client parent port deadline-ns (+ n 1))))))
+
+;; Collect k flood-done reports, returning the total number of connections made.
+(def- await-floods (k acc) (!io !actors)
+  (if (<= k 0)
+    acc
+    (recv-match
+      ((list 'flood-done n) (await-floods (- k 1) (+ acc n)))
+      ((:after 15000) (assert-ok "stop-race flood client finished" nil)))))
+
+;; Wait until k flood clients have each made their first connection attempt.
+(def- await-flood-up (k) (!io !actors)
+  (if (<= k 0)
+    t
+    (recv-match
+      ((list 'flood-up) (await-flood-up (- k 1)))
+      ((:after 15000) (assert-ok "stop-race flood client connected" nil)))))
+
+;; Sleep ms milliseconds without consuming any queued message.
+(def- nap-ms (ms) (!io !actors)
+  (recv-match
+    ((list 'never-sent-nap-marker) t)
+    ((:after ms) t)))
+
+;; One stop race: 6 flood clients hammer a 4-acceptor server, which is stopped delay-ms after every client has
+;; connected, while connects keep landing in its accept queues. Every actor of the server must exit and no descriptor may outlive the round.
+(def- stop-race-round (delay-ms reuseport) (!io !actors !dyn !fs-ro)
+  (let* ((fds0 (open-fd-count))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/mx" (lambda (req) (http/acr-http-text 200 "mx")))))
+                (map ':acceptors 4 ':reuseport reuseport)))
+         (_up (assert-ok "stop-race start" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (accs (acceptor-pids srv))
+         (me (self))
+         (deadline (+ (sys-time-ns) 5000000000)))
+    (assert-ok "stop-race acceptor count" (= (len accs) 4))
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (spawn (lambda () (flood-client me port deadline 0)) nil)
+    (await-flood-up 6)
+    (nap-ms delay-ms)
+    (assert-ok "stop-race stop" (http/acr-http-stop srv))
+    (let ((made (await-floods 6 0)))
+      (assert-ok "stop-race flood connected" (> made 0)))
+    (assert-ok "stop-race acceptors exited" (all-down accs))
+    (assert-ok "stop-race supervisor and reaper exited" (all-down (list (get srv ':sup) (get srv ':reaper))))
+    (let ((fds1 (open-fd-count)))
+      (assert-ok (cat "stop-race descriptor leak: " (str fds0) " -> " (str fds1)) (<= fds1 fds0)))
+    t))
+
+;; Run stop races with stop delays cycling over 1..8 ms, alternating shared-listener and SO_REUSEPORT servers.
+(def- stop-race-rounds (n) (!io !actors !dyn !fs-ro)
+  (if (<= n 0)
+    t
+    (progn
+      (stop-race-round (+ 1 (mod n 8)) (= (mod n 2) 0))
+      (stop-race-rounds (- n 1)))))
+
 ;; Run every regression phase.
 (def xa-cli-main () (!io !actors !dyn !fs-ro)
   (let* ((lp (net/acr-tcp-listen 0))
@@ -425,6 +501,7 @@
     (check-multi-acceptor 4 t)
     (check-multi-acceptor 4 nil)
     (check-multi-acceptor 1 t)
+    (stop-race-rounds 24)
     (net/acr-tcp-close lfd)
     (print "PASS t58_acr_http_crown")
     0))
