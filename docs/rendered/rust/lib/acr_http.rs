@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 190 fns, 9 structs | 105 effectful]
+// [Alien pure view (rust) | 191 fns, 9 structs | 106 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -98,7 +98,8 @@ pub mod acr_http {
     #[derive(Debug, Clone, PartialEq)]
     pub enum HttpPoolCmd {
         HttpPoolCheckout(Pid<HttpPoolReply>, i64, String, i64),
-        HttpPoolClaim(Pid<HttpPoolReply>),
+        HttpPoolClaim(Pid<HttpPoolReply>, i64),
+        HttpPoolRelease(Pid<HttpPoolReply>, i64),
         HttpPoolCheckin(Pid<HttpPoolReply>, i64, String, Option<i64>, bool, bool),
         HttpPoolStats(Pid<HttpPoolReply>, i64),
         HttpPoolStop(Pid<HttpPoolReply>, i64),
@@ -110,7 +111,7 @@ pub mod acr_http {
     /// Replies are correlated with the pool PID so independent pools can share a caller mailbox.
     #[derive(Debug, Clone, PartialEq)]
     pub enum HttpPoolReply {
-        HttpPoolSocket(Pid<HttpPoolCmd>, i64, Option<i64>),
+        HttpPoolSocket(Pid<HttpPoolCmd>, i64, i64, Option<i64>),
         HttpPoolReturned(Pid<HttpPoolCmd>, i64),
         HttpPoolCounts(Pid<HttpPoolCmd>, i64, HashMap<Symbol, i64>),
         HttpPoolStopped(Pid<HttpPoolCmd>, i64),
@@ -4488,10 +4489,12 @@ pub mod acr_http {
         }
     }
 
-    /// Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
-    pub type HttpPoolPending = HashMap<Pid<HttpPoolReply>, (i64, i64)>;
+    /// Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+    /// Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+    pub type HttpPoolPending = HashMap<Pid<HttpPoolReply>, (i64, i64, i64)>;
 
-    /// Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+    /// Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+    /// Checkout reconciliation, explicit release and graceful stop still close immediately.
     // local
     // !caps: !io
     fn pool_expire_pending(pending: HttpPoolPending, keys: Vec<Pid<HttpPoolReply>>, now: i64, stop: bool) -> HttpPoolPending {
@@ -4499,8 +4502,8 @@ pub mod acr_http {
             pending
         } else {
             let entry = pending.get(head(keys));
-            if (al_truthy(&(stop)) || (tail(entry) <= now)) {
-                net::acr_tcp_close(head(entry));
+            if (al_truthy(&(stop)) || (al_wrap((al_at(entry, 1) + 30000000000)) <= now)) {
+                net::acr_tcp_close(al_at(entry, 0));
                 pool_expire_pending(map_del(pending, head(keys)), tail(keys), now, stop)
             } else {
                 pool_expire_pending(pending, tail(keys), now, stop)
@@ -4548,51 +4551,120 @@ pub mod acr_http {
         }
     }
 
+    /// Pops the first non-expired idle socket for an origin, closing any expired entries found.
+    // local
+    // !caps: !io
+    fn pool_pop_live(entries: Vec<(i64, i64)>, now: i64) -> (Option<i64>, Vec<(i64, i64)>) {
+        if entries.is_none() {
+            cons(None, None)
+        } else if (tail(head(entries)) <= now) {
+            net::acr_tcp_close(head(head(entries)));
+            pool_pop_live(tail(entries), now)
+        } else {
+            cons(head(head(entries)), tail(entries))
+        }
+    }
+
     /// Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+    /// Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+    /// full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
     // local
     // !caps: (!io !actors)
-    fn pool_actor_loop(limit: i64, idle_ns: i64, old_idle: HttpPoolIdle, old_pending: HttpPoolPending, hits: i64, misses: i64) -> Symbol {
+    fn pool_actor_loop(limit: i64, idle_ns: i64, old_idle: HttpPoolIdle, old_pending: HttpPoolPending, hits: i64, misses: i64, sweep_cnt: i64, seq: i64) -> Symbol {
         let got = recv_timeout(1000);
         let now = net::acr_monotonic_ns();
-        let idle = pool_expire_idle(old_idle, map_keys(old_idle), now, None);
-        let pending = pool_expire_pending(old_pending, map_keys(old_pending), now, None);
+        let sweep_due = (got.is_none() || (sweep_cnt >= 63));
+        let next_sweep = (if al_truthy(&(sweep_due)) { 0 } else { al_wrap((sweep_cnt + 1)) });
+        let idle = if (al_truthy(&(sweep_due)) && (old_idle.len() > 0)) {
+            pool_expire_idle(old_idle, map_keys(old_idle), now, None)
+        } else {
+            old_idle
+        };
+        let pending = if (al_truthy(&(sweep_due)) && (old_pending.len() > 0)) {
+            pool_expire_pending(old_pending, map_keys(old_pending), now, None)
+        } else {
+            old_pending
+        };
         match (if got.is_none() { None } else { tail(got) }) {
             acr_http::HttpPoolCmd::HttpPoolCheckout(reply_to, nonce, key, deadline) => {
                 let entries = al_map_get_or(idle, key, None);
-                let cached = (if (entries.is_none() || (now >= deadline)) { None } else { head(entries) });
-                let rest = (if cached.is_none() { idle } else { (if tail(entries).is_none() { map_del(idle, key) } else { map_put(idle, key, tail(entries)) }) });
+                let popped = if (entries.is_none() || (now >= deadline)) {
+                    cons(None, entries)
+                } else {
+                    pool_pop_live(entries, now)
+                };
+                let cached = head(popped);
+                let rem_entries = tail(popped);
+                let rest = (if entries.is_none() { idle } else { (if rem_entries.is_none() { map_del(idle, key) } else { (if (cached.is_none() && (now >= deadline)) { idle } else { map_put(idle, key, rem_entries) }) }) });
+                let prev_pend = al_map_get_or(pending, reply_to, None);
+                let pending1 = if prev_pend.is_none() {
+                    pending
+                } else {
+                    {
+                        net::acr_tcp_close(al_at(prev_pend, 0));
+                        map_del(pending, reply_to)
+                    }
+                };
+                let next_seq = (if cached.is_none() { seq } else { al_wrap((seq + 1)) });
+                let next_pending = if cached.is_none() {
+                    pending1
+                } else {
+                    map_put(pending1, reply_to, vec![cached, deadline, next_seq])
+                };
                 send(
                     reply_to,
                     acr_http::HttpPoolReply::HttpPoolSocket(
                         self_(),
                         nonce,
-                        (if cached.is_none() { None } else { head(cached) })
+                        (if cached.is_none() { 0 } else { next_seq }),
+                        cached
                     )
                 );
-                pool_actor_loop(limit, idle_ns, rest, if cached.is_none() {
-                    pending
-                } else {
-                    map_put(pending, reply_to, cons(head(cached), deadline))
-                }, hits, misses)
+                pool_actor_loop(limit, idle_ns, rest, next_pending, hits, misses, next_sweep, next_seq)
             }
-            acr_http::HttpPoolCmd::HttpPoolClaim(reply_to) => {
-                pool_actor_loop(limit, idle_ns, idle, map_del(pending, reply_to), hits, misses)
+            acr_http::HttpPoolCmd::HttpPoolClaim(reply_to, claim_nonce) => {
+                let cur = al_map_get_or(pending, reply_to, None);
+                pool_actor_loop(limit, idle_ns, idle, if ((!cur.is_none()) && (al_at(cur, 2) == claim_nonce)) {
+                    map_del(pending, reply_to)
+                } else {
+                    pending
+                }, hits, misses, next_sweep, seq)
+            }
+            acr_http::HttpPoolCmd::HttpPoolRelease(reply_to, claim_nonce) => {
+                let cur = al_map_get_or(pending, reply_to, None);
+                if ((!cur.is_none()) && (al_at(cur, 2) == claim_nonce)) {
+                    net::acr_tcp_close(al_at(cur, 0));
+                    pool_actor_loop(limit, idle_ns, idle, map_del(pending, reply_to), hits, misses, next_sweep, seq)
+                } else {
+                    pool_actor_loop(limit, idle_ns, idle, pending, hits, misses, next_sweep, seq)
+                }
             }
             acr_http::HttpPoolCmd::HttpPoolCheckin(reply_to, nonce, key, fd, hit, miss) => {
                 let entries = al_map_get_or(idle, key, None);
-                let retain = ((!fd.is_none()) && ((idle_ns > 0) && (entries.len() < limit)));
-                let next_idle = if al_truthy(&(retain)) {
-                    map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), entries))
+                let live = if ((!fd.is_none()) && (idle_ns > 0) && (entries.len() >= limit)) {
+                    pool_expire_entries(entries, now, None)
                 } else {
-                    idle
+                    entries
                 };
+                let retain = ((!fd.is_none()) && ((idle_ns > 0) && (live.len() < limit)));
+                let next_idle = (if al_truthy(&(retain)) { map_put(idle, key, cons(cons(fd, al_wrap((now + idle_ns))), live)) } else { (if ((!entries.is_none()) && live.is_none()) { map_del(idle, key) } else { (if ((!entries.is_none()) && (live.len() < entries.len())) { map_put(idle, key, live) } else { idle }) }) });
                 if ((!fd.is_none()) && (!al_truthy(&(retain)))) {
                     net::acr_tcp_close(fd);
                 }
                 send(reply_to, acr_http::HttpPoolReply::HttpPoolReturned(self_(), nonce));
-                pool_actor_loop(limit, idle_ns, next_idle, pending, (if al_truthy(&(hit)) { al_wrap((hits + 1)) } else { hits }), (if al_truthy(&(miss)) { al_wrap((misses + 1)) } else { misses }))
+                pool_actor_loop(limit, idle_ns, next_idle, pending, (if al_truthy(&(hit)) { al_wrap((hits + 1)) } else { hits }), (if al_truthy(&(miss)) { al_wrap((misses + 1)) } else { misses }), next_sweep, seq)
             }
             acr_http::HttpPoolCmd::HttpPoolStats(reply_to, nonce) => {
+                let s_idle = if ((!al_truthy(&(sweep_due))) && (idle.len() > 0)) {
+                    pool_expire_idle(idle, map_keys(idle), now, None)
+                } else {
+                    idle
+                };
+                let s_pending = if ((!al_truthy(&(sweep_due))) && (pending.len() > 0)) {
+                    pool_expire_pending(pending, map_keys(pending), now, None)
+                } else {
+                    pending
+                };
                 send(
                     reply_to,
                     acr_http::HttpPoolReply::HttpPoolCounts(
@@ -4601,11 +4673,11 @@ pub mod acr_http {
                         HashMap::from([
                             (sym("hits"), hits),
                             (sym("misses"), misses),
-                            (sym("idle"), pool_idle_count(idle, map_keys(idle)))
+                            (sym("idle"), pool_idle_count(s_idle, map_keys(s_idle)))
                         ])
                     )
                 );
-                pool_actor_loop(limit, idle_ns, idle, pending, hits, misses)
+                pool_actor_loop(limit, idle_ns, s_idle, s_pending, hits, misses, 0, seq)
             }
             acr_http::HttpPoolCmd::HttpPoolStop(reply_to, nonce) => {
                 pool_expire_idle(idle, map_keys(idle), now, true);
@@ -4614,7 +4686,7 @@ pub mod acr_http {
                 sym("stopped")
             }
             _ => {
-                pool_actor_loop(limit, idle_ns, idle, pending, hits, misses)
+                pool_actor_loop(limit, idle_ns, idle, pending, hits, misses, next_sweep, seq)
             }
         }
     }
@@ -4730,7 +4802,7 @@ pub mod acr_http {
         let idle_ms = (if ((max_idle_per_host <= 0) || (idle_timeout_ms < 0)) { 0 } else { (if (idle_timeout_ms > 86400000) { 86400000 } else { idle_timeout_ms }) });
         spawn(
             (|| {
-                pool_actor_loop(max_idle_per_host, al_wrap((idle_ms * 1000000)), HashMap::new(), HashMap::new(), 0, 0)
+                pool_actor_loop(max_idle_per_host, al_wrap((idle_ms * 1000000)), HashMap::new(), HashMap::new(), 0, 0, 0, 0)
             }),
             None
         )
@@ -4760,14 +4832,16 @@ pub mod acr_http {
                 }
                 Some(__xar_m) => {
                     match __xar_m {
-                        acr_http::HttpPoolReply::HttpPoolSocket(from, tag, fd) if ((from == pool) && (tag == nonce)) => {
-                            if (net::acr_monotonic_ns() >= deadline) {
+                        acr_http::HttpPoolReply::HttpPoolSocket(from, tag, claim_nonce, fd) if ((from == pool) && (tag == nonce)) => {
+                            if (net::acr_monotonic_ns() >= al_wrap((deadline - 50000000))) {
                                 if (!fd.is_none()) {
-                                    net::acr_tcp_close(fd);
+                                    send(pool, acr_http::HttpPoolCmd::HttpPoolRelease(self_(), claim_nonce));
                                 }
                                 None
                             } else {
-                                send(pool, acr_http::HttpPoolCmd::HttpPoolClaim(self_()));
+                                if (!fd.is_none()) {
+                                    send(pool, acr_http::HttpPoolCmd::HttpPoolClaim(self_(), claim_nonce));
+                                }
                                 pool_caller_exchange(pool, key, fd, host, port, method, wire, io_ms)
                             }
                         }
