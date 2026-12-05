@@ -35,6 +35,7 @@
           toml-equal?)
 
   (import result :as res)
+  (import exp.toml_lex)
 
   ;; Sequential Result binder: binds each (var expr) to the res/Ok payload of expr in order and passes the first
   ;; res/Err payload to the constructor on-err; expands to the nested match forms it replaces.
@@ -190,241 +191,8 @@
     (make-tomldatetime 'local-time 0 0 0 hour minute second nanos 'none 0))
 
   ;; ---------------------------------------------------------------------------
-  ;; Low-level byte, UTF-8, and character classification helpers
-  ;; ---------------------------------------------------------------------------
-
-  ;; Returns t when b is an ASCII decimal digit '0'..'9'.
-  (def- digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
-  ;; Returns the numeric value 0..15 of an ASCII hex digit, or -1 if invalid.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
-
-  ;; Returns t when b is TOML horizontal whitespace (space 0x20 or tab 0x09).
-  (def- ws-byte? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)))
-
-  ;; Returns t when b is permitted in a TOML bare key ([A-Za-z0-9_-]).
-  (def- bare-key-byte? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45)
-        (fx= b 95)))
-
-  ;; Returns t when b can legally terminate an unquoted scalar value (ws, newline, comment, or delimiter).
-  (def- term-byte? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)
-        (fx= b 35) (fx= b 44) (fx= b 93) (fx= b 125)))
-
-  ;; Returns t when b is a UTF-8 continuation byte (0x80..0xBF).
-  (def- utf8-cont? ((b i64)) -> bool
-    (and (fx>= b 128) (fx<= b 191)))
-
-  ;; Validates RFC 3629 UTF-8 over s[i .. n), rejecting overlong encodings, surrogates, and > U+10FFFF.
-  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b0 (byte s i)))
-        (cond
-          ((fx< b0 128) (utf8-valid-loop s (fx+ i 1) n))
-          ((and (fx>= b0 194) (fx<= b0 223))
-           (if (and (fx< (fx+ i 1) n) (utf8-cont? (byte s (fx+ i 1))))
-             (utf8-valid-loop s (fx+ i 2) n)
-             nil))
-          ((fx= b0 224)
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 160) (fx<= b1 191)))
-                    (utf8-cont? (byte s (fx+ i 2))))
-             (utf8-valid-loop s (fx+ i 3) n)
-             nil))
-          ((or (and (fx>= b0 225) (fx<= b0 236)) (fx= b0 238) (fx= b0 239))
-           (if (and (fx< (fx+ i 2) n) (utf8-cont? (byte s (fx+ i 1))) (utf8-cont? (byte s (fx+ i 2))))
-             (utf8-valid-loop s (fx+ i 3) n)
-             nil))
-          ((fx= b0 237)
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159)))
-                    (utf8-cont? (byte s (fx+ i 2))))
-             (utf8-valid-loop s (fx+ i 3) n)
-             nil))
-          ((fx= b0 240)
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 144) (fx<= b1 191)))
-                    (utf8-cont? (byte s (fx+ i 2)))
-                    (utf8-cont? (byte s (fx+ i 3))))
-             (utf8-valid-loop s (fx+ i 4) n)
-             nil))
-          ((and (fx>= b0 241) (fx<= b0 243))
-           (if (and (fx< (fx+ i 3) n)
-                    (utf8-cont? (byte s (fx+ i 1)))
-                    (utf8-cont? (byte s (fx+ i 2)))
-                    (utf8-cont? (byte s (fx+ i 3))))
-             (utf8-valid-loop s (fx+ i 4) n)
-             nil))
-          ((fx= b0 244)
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 143)))
-                    (utf8-cont? (byte s (fx+ i 2)))
-                    (utf8-cont? (byte s (fx+ i 3))))
-             (utf8-valid-loop s (fx+ i 4) n)
-             nil))
-          (t nil)))))
-
-  ;; Returns t when s is valid RFC 3629 UTF-8.
-  (def- utf8-valid? ((s str)) -> bool
-    (utf8-valid-loop s 0 (len s)))
-
-  ;; Single-pass pre-scan verifying strict RFC 3629 UTF-8 and rejecting any bare CR not followed by LF.
-  (def- validate-doc-bytes-loop ((s str) (i i64) (n i64)) -> (res/Result bool str)
-    (if (fx>= i n)
-      (res/Ok t)
-      (let ((b0 (byte s i)))
-        (cond
-          ((fx= b0 13)
-           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-             (validate-doc-bytes-loop s (fx+ i 2) n)
-             (res/Err "toml: bare carriage return is not allowed")))
-          ((fx< b0 128) (validate-doc-bytes-loop s (fx+ i 1) n))
-          ((and (fx>= b0 194) (fx<= b0 223))
-           (if (and (fx< (fx+ i 1) n) (utf8-cont? (byte s (fx+ i 1))))
-             (validate-doc-bytes-loop s (fx+ i 2) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          ((fx= b0 224)
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 160) (fx<= b1 191)))
-                    (utf8-cont? (byte s (fx+ i 2))))
-             (validate-doc-bytes-loop s (fx+ i 3) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          ((or (and (fx>= b0 225) (fx<= b0 236)) (fx= b0 238) (fx= b0 239))
-           (if (and (fx< (fx+ i 2) n) (utf8-cont? (byte s (fx+ i 1))) (utf8-cont? (byte s (fx+ i 2))))
-             (validate-doc-bytes-loop s (fx+ i 3) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          ((fx= b0 237)
-           (if (and (fx< (fx+ i 2) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159)))
-                    (utf8-cont? (byte s (fx+ i 2))))
-             (validate-doc-bytes-loop s (fx+ i 3) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          ((fx= b0 240)
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 144) (fx<= b1 191)))
-                    (utf8-cont? (byte s (fx+ i 2)))
-                    (utf8-cont? (byte s (fx+ i 3))))
-             (validate-doc-bytes-loop s (fx+ i 4) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          ((and (fx>= b0 241) (fx<= b0 243))
-           (if (and (fx< (fx+ i 3) n)
-                    (utf8-cont? (byte s (fx+ i 1)))
-                    (utf8-cont? (byte s (fx+ i 2)))
-                    (utf8-cont? (byte s (fx+ i 3))))
-             (validate-doc-bytes-loop s (fx+ i 4) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          ((fx= b0 244)
-           (if (and (fx< (fx+ i 3) n)
-                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 143)))
-                    (utf8-cont? (byte s (fx+ i 2)))
-                    (utf8-cont? (byte s (fx+ i 3))))
-             (validate-doc-bytes-loop s (fx+ i 4) n)
-             (res/Err "toml: invalid UTF-8 sequence")))
-          (t (res/Err "toml: invalid UTF-8 sequence"))))))
-
-  ;; Encodes a valid Unicode scalar value (0..0x10FFFF, non-surrogate) to 1..4 UTF-8 bytes.
-  (def- utf8-encode ((cp i64)) -> str
-    (cond
-      ((fx< cp 128) (bytes-byte cp))
-      ((fx< cp 2048)
-       (cat (bytes-byte (fxor 192 (fxshr cp 6)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))
-      ((fx< cp 65536)
-       (cat (bytes-byte (fxor 224 (fxshr cp 12)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))
-      (t
-       (cat (bytes-byte (fxor 240 (fxshr cp 18)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
-            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fxor 128 (fxand cp 63)))))))
-
-  ;; Skips TOML horizontal whitespace (space and tab) from index i.
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ws-byte? (byte s i)))
-      (skip-ws s (fx+ i 1) n)
-      i))
-
-  ;; Validates and skips a comment body starting just after '#' up to newline or EOF, rejecting control chars.
-  (def- skip-comment-body ((s str) (i i64) (n i64)) -> (res/Result i64 str)
-    (if (fx>= i n)
-      (res/Ok i)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 10) (fx= b 13)) (res/Ok i))
-          ((or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
-           (skip-comment-body s (fx+ i 1) n))
-          (t (res/Err "toml: invalid control character in comment"))))))
-
-  ;; Skips horizontal whitespace, comments, and newlines inside multiline arrays, validating comment bytes.
-  (def- skip-array-ws ((s str) (i i64) (n i64)) -> (res/Result i64 str)
-    (if (fx>= i n)
-      (res/Ok i)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 32) (fx= b 9) (fx= b 10))
-           (skip-array-ws s (fx+ i 1) n))
-          ((fx= b 13)
-           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-             (skip-array-ws s (fx+ i 2) n)
-             (res/Err "toml: bare carriage return is not allowed")))
-          ((fx= b 35)
-           (ok-let ((j (skip-comment-body s (fx+ i 1) n)))
-             (skip-array-ws s j n)))
-          (t (res/Ok i))))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Date-time validation, formatting, and RFC 3339 parsing
   ;; ---------------------------------------------------------------------------
-
-  ;; Returns t iff Gregorian year y (0000..9999) is a leap year.
-  (def- leap-year? ((y i64)) -> bool
-    (let ((m4 (mod y 4))
-          (m100 (mod y 100))
-          (m400 (mod y 400)))
-      (or (fx= m400 0) (and (fx= m4 0) (not (fx= m100 0))))))
-
-  ;; Returns the number of calendar days in month m (1..12) of year y, or 0 for an invalid month.
-  (def- days-in-month ((y i64) (m i64)) -> i64
-    (case m
-      (1 31)
-      (2 (if (leap-year? y) 29 28))
-      (3 31)
-      (4 30)
-      (5 31)
-      (6 30)
-      (7 31)
-      (8 31)
-      (9 30)
-      (10 31)
-      (11 30)
-      (12 31)
-      (else 0)))
-
-  ;; Returns t when year, month, and day form a valid proleptic Gregorian calendar date in 0000..9999.
-  (def- valid-date? ((y i64) (m i64) (d i64)) -> bool
-    (and (fx>= y 0) (fx<= y 9999)
-         (fx>= m 1) (fx<= m 12)
-         (fx>= d 1) (fx<= d (days-in-month y m))))
-
-  ;; Returns t when hour, minute, second, and nanos are within strict RFC 3339 / TOML 1.0 bounds.
-  (def- valid-time? ((h i64) (mi i64) (sec i64) (ns i64)) -> bool
-    (and (fx>= h 0) (fx<= h 23)
-         (fx>= mi 0) (fx<= mi 59)
-         (fx>= sec 0) (fx<= sec 59)
-         (fx>= ns 0) (fx<= ns 999999999)))
 
   ;; Returns t when dt holds valid calendar, time, and offset fields for its declared TomlDateTime kind.
   (def toml-datetime-valid? ((dt TomlDateTime)) -> bool
@@ -454,34 +222,6 @@
          (and (fx= y 0) (fx= mo 0) (fx= d 0) (valid-time? h mi sc ns) (eq tzk 'none) (fx= tzm 0)))
         (t nil))))
 
-  ;; Pads a non-negative integer v with leading ASCII zeros to exact width w.
-  (def- pad-zero ((v i64) (w i64)) -> str
-    (let* ((s (str v))
-           (l (len s)))
-      (cond
-        ((fx>= l w) s)
-        ((fx= (fx- w l) 1) (cat "0" s))
-        ((fx= (fx- w l) 2) (cat "00" s))
-        ((fx= (fx- w l) 3) (cat "000" s))
-        (t (pad-zero-loop s (fx- w l))))))
-
-  ;; Prepends k zero characters onto s.
-  (def- pad-zero-loop ((s str) (k i64)) -> str
-    (if (fx<= k 0) s (pad-zero-loop (cat "0" s) (fx- k 1))))
-
-  ;; Strips trailing ASCII '0' bytes from fractional-second string s[0 .. end).
-  (def- rstrip-zeros ((s str) (end i64)) -> str
-    (if (and (fx> end 1) (fx= (byte s (fx- end 1)) 48))
-      (rstrip-zeros s (fx- end 1))
-      (sub s 0 end)))
-
-  ;; Formats fractional nanoseconds (0..999999999) as "" when zero or ".digits" without trailing zeros.
-  (def- format-nanos ((ns i64)) -> str
-    (if (fx<= ns 0)
-      ""
-      (let ((raw (pad-zero ns 9)))
-        (cat "." (rstrip-zeros raw (len raw))))))
-
   ;; Formats a validated TomlDateTime into canonical RFC 3339 / TOML v1.0.0 text.
   (def toml-datetime-format ((dt TomlDateTime)) -> str
     (let ((k (tomldatetime-kind dt))
@@ -506,40 +246,11 @@
                    (sgn (if (eq tzk 'neg) "-" "+")))
                (cat dstr "T" tstr sgn (pad-zero oh 2) ":" (pad-zero om 2)))))))))
 
-  ;; Reads two exact ASCII digits at s[i .. i+2), returning 0..99 or -1 on error.
-  (def- read-2digits ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 2) n)
-      -1
-      (let ((d0 (fx- (byte s i) 48))
-            (d1 (fx- (byte s (fx+ i 1)) 48)))
-        (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
-          (fx+ (fx* d0 10) d1)
-          -1))))
-
-  ;; Reads four exact ASCII digits at s[i .. i+4), returning 0..9999 or -1 on error.
-  (def- read-4digits ((s str) (i i64) (n i64)) -> i64
-    (let ((hi (read-2digits s i n))
-          (lo (read-2digits s (fx+ i 2) n)))
-      (if (or (fx< hi 0) (fx< lo 0)) -1 (fx+ (fx* hi 100) lo))))
-
   ;; Internal result of parsing a date-time value plus the next byte offset.
   (data DtRes (DtOk (dt TomlDateTime) (pos i64)) (DtErr (msg str)))
 
   ;; Internal result of parsing a partial time (HH:MM:SS[.frac]) plus the next byte offset.
   (data TimeRes (TimeOk (h i64) (mi i64) (sc i64) (ns i64) (pos i64)) (TimeErr (msg str)))
-
-  ;; Scales a fractional-second accumulator to nanoseconds by multiplying by 10^(9 - count).
-  (def- scale-nanos ((acc i64) (rem i64)) -> i64
-    (if (fx<= rem 0) acc (scale-nanos (fx* acc 10) (fx- rem 1))))
-
-  ;; Scans fractional-second digits after '.', keeping the first 9 digits truncated to nanoseconds.
-  (def- scan-secfrac ((s str) (i i64) (n i64) (cnt i64) (acc i64)) -> (values i64 i64 i64)
-    (if (and (fx< i n) (digit? (byte s i)))
-      (let ((d (fx- (byte s i) 48)))
-        (if (fx< cnt 9)
-          (scan-secfrac s (fx+ i 1) n (fx+ cnt 1) (fx+ (fx* acc 10) d))
-          (scan-secfrac s (fx+ i 1) n (fx+ cnt 1) acc)))
-      (values i cnt (scale-nanos acc (if (fx< cnt 9) (fx- 9 cnt) 0)))))
 
   ;; Parses HH:MM:SS[.frac] starting at byte offset i and validates hour/minute/second bounds.
   (def- parse-partial-time ((s str) (i i64) (n i64)) -> TimeRes
@@ -643,70 +354,12 @@
   ;; Internal result of parsing a scalar TomlVal plus the next byte offset.
   (data ScalarRes (ScalarOk (val TomlVal) (pos i64)) (ScalarErr (msg str)))
 
-  ;; Internal result of accumulating a signed 64-bit integer in two 32-bit halves.
-  (data IntAccRes (IntAccOk (hi i64) (lo i64) (pos i64)) (IntAccErr (msg str)))
-
-  ;; Returns the digit value 0..(base-1) for b in radix 2, 8, 10, or 16, or -1 if invalid.
-  (def- radix-digit ((b i64) (base i64)) -> i64
-    (let ((v (hex-val b)))
-      (if (and (fx>= v 0) (fx< v base)) v -1)))
-
-  ;; Accumulates base-B digits with strict single-underscore-between-digits rules and signed 64-bit range checks.
-  (def- scan-int-radix-loop ((s str) (i i64) (n i64) (base i64) (neg bool)
-                             (hi i64) (lo i64) (prev-us bool) (started bool)) -> IntAccRes
-    (if (fx>= i n)
-      (cond
-        ((not started) (IntAccErr "toml: missing digits in integer"))
-        (prev-us (IntAccErr "toml: trailing underscore in integer"))
-        (t (IntAccOk hi lo i)))
-      (let ((b (byte s i)))
-        (if (fx= b 95)
-          (if (or (not started) prev-us)
-            (IntAccErr "toml: invalid underscore placement in integer")
-            (scan-int-radix-loop s (fx+ i 1) n base neg hi lo t t))
-          (let ((d (radix-digit b base)))
-            (if (fx< d 0)
-              (cond
-                ((not started) (IntAccErr "toml: missing digits in integer"))
-                (prev-us (IntAccErr "toml: trailing underscore in integer"))
-                (t (IntAccOk hi lo i)))
-              (let* ((nlo (fx+ (fx* lo base) d))
-                     (carry (fxshr nlo 32))
-                     (lo2 (fxand nlo 4294967295))
-                     (nhi (fx+ (fx* hi base) carry))
-                     (overflow? (if neg
-                                  (or (fx> nhi 2147483648)
-                                      (and (fx= nhi 2147483648) (not (fx= lo2 0))))
-                                  (fx> nhi 2147483647))))
-                (if overflow?
-                  (IntAccErr "toml: integer out of 64-bit signed range")
-                  (scan-int-radix-loop s (fx+ i 1) n base neg nhi lo2 nil t)))))))))
-
   ;; Builds a TomlInt from a validated magnitude (hi, lo) and sign flag neg, handling INT64_MIN exactly.
   (def- mag-to-tomlint ((neg bool) (hi i64) (lo i64)) -> TomlInt
     (if (and neg (fx= hi 2147483648) (fx= lo 0))
       (make-tomlint -9223372036854775808)
       (let ((u (+ (* hi 4294967296) lo)))
         (if neg (make-tomlint (- 0 u)) (make-tomlint u)))))
-
-  ;; Scans decimal digits without underscores for toml-int-from-str while enforcing signed 64-bit bounds.
-  (def- scan-plain-dec-loop ((s str) (i i64) (n i64) (neg bool) (hi i64) (lo i64)) -> IntAccRes
-    (if (fx>= i n)
-      (IntAccOk hi lo i)
-      (let ((d (fx- (byte s i) 48)))
-        (if (or (fx< d 0) (fx> d 9))
-          (IntAccErr "toml: invalid integer string")
-          (let* ((nlo (fx+ (fx* lo 10) d))
-                 (carry (fxshr nlo 32))
-                 (lo2 (fxand nlo 4294967295))
-                 (nhi (fx+ (fx* hi 10) carry))
-                 (overflow? (if neg
-                              (or (fx> nhi 2147483648)
-                                  (and (fx= nhi 2147483648) (not (fx= lo2 0))))
-                              (fx> nhi 2147483647))))
-            (if overflow?
-              (IntAccErr "toml: integer out of 64-bit signed range")
-              (scan-plain-dec-loop s (fx+ i 1) n neg nhi lo2)))))))
 
   ;; Parses an exact signed 64-bit decimal string (optional +/- sign, no underscores) into TomlInt.
   (def toml-int-from-str ((s str)) -> (res/Result TomlInt str)
@@ -721,42 +374,6 @@
             (match (scan-plain-dec-loop s p n neg 0 0)
               ((IntAccErr m) (res/Err m))
               ((IntAccOk hi lo _end) (res/Ok (mag-to-tomlint neg hi lo)))))))))
-
-  ;; Scans decimal digits with strict single-underscore rules for float integer/fraction/exponent segments.
-  (def- scan-dec-seg-loop ((s str) (i i64) (n i64) (prev-us bool) (started bool)) -> (res/Result i64 str)
-    (if (fx>= i n)
-      (cond
-        ((not started) (res/Err "toml: missing digits in number"))
-        (prev-us (res/Err "toml: trailing underscore in number"))
-        (t (res/Ok i)))
-      (let ((b (byte s i)))
-        (cond
-          ((digit? b) (scan-dec-seg-loop s (fx+ i 1) n nil t))
-          ((fx= b 95)
-           (if (or (not started) prev-us)
-             (res/Err "toml: invalid underscore placement in number")
-             (scan-dec-seg-loop s (fx+ i 1) n t t)))
-          (t
-           (cond
-             ((not started) (res/Err "toml: missing digits in number"))
-             (prev-us (res/Err "toml: trailing underscore in number"))
-             (t (res/Ok i))))))))
-
-  ;; Copies s[i .. end) omitting '_' bytes into a clean string for native f64 parsing; every 64 underscore-free
-  ;; runs collapse into one block (see join-chunks), so underscore-heavy literals of any length stay linear.
-  (def- strip-num-loop ((s str) (i i64) (end i64) (run-start i64) (acc (list str)) (k i64)
-                        (blocks (list str))) -> str
-    (cond
-      ((fx>= i end)
-       (if (and (null acc) (null blocks))
-         (sub s run-start i)
-         (join-chunks blocks (if (fx> i run-start) (cons (sub s run-start i) acc) acc))))
-      ((fx= (byte s i) 95)
-       (let ((acc2 (if (fx> i run-start) (cons (sub s run-start i) acc) acc)))
-         (if (fx< k 63)
-           (strip-num-loop s (fx+ i 1) end (fx+ i 1) acc2 (fx+ k 1) blocks)
-           (strip-num-loop s (fx+ i 1) end (fx+ i 1) nil 0 (cons (bytes-concat (reverse acc2)) blocks)))))
-      (t (strip-num-loop s (fx+ i 1) end run-start acc k blocks))))
 
   ;; Parses a non-decimal TOML integer (0x, 0o, 0b) after its two-byte prefix and validates termination.
   (def- parse-prefixed-int ((s str) (i i64) (n i64) (base i64)) -> ScalarRes
@@ -823,271 +440,6 @@
              (ok-let-or ScalarErr ((p1 (scan-dec-seg-loop s p n nil nil)))
                (parse-dec-tail s i p p1 n neg)))
             (t (ScalarErr "toml: invalid number literal")))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; String and key parsing (basic, multiline basic, literal, multiline literal)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Internal result of parsing a decoded string plus the next byte offset.
-  (data StrRes (StrOk (s str) (pos i64)) (StrErr (msg str)))
-
-  ;; Internal result of parsing a dotted key path plus the next byte offset.
-  (data KeyRes (KeyOk (path (list str)) (pos i64)) (KeyErr (msg str)))
-
-  ;; Decodes k exact hex digits (4 or 8) at s[i .. i+k), returning the codepoint or -1 on invalid hex.
-  (def- read-hex-n ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
-    (cond
-      ((fx<= k 0) acc)
-      ((fx>= i n) -1)
-      (t
-       (let ((d (hex-val (byte s i))))
-         (if (fx< d 0)
-           -1
-           (read-hex-n s (fx+ i 1) n (fx- k 1) (fx+ (fxshl acc 4) d)))))))
-
-  ;; Decodes a \uXXXX or \UXXXXXXXX escape starting at the first hex digit, rejecting surrogates and > U+10FFFF.
-  (def- decode-unicode-escape ((s str) (i i64) (n i64) (digits i64)) -> StrRes
-    (let ((cp (read-hex-n s i n digits 0)))
-      (cond
-        ((fx< cp 0) (StrErr "toml: invalid unicode escape"))
-        ((and (fx>= cp 55296) (fx<= cp 57343))
-         (StrErr "toml: unicode escape cannot encode UTF-16 surrogate"))
-        ((fx> cp 1114111)
-         (StrErr "toml: unicode escape exceeds U+10FFFF"))
-        (t (StrOk (utf8-encode cp) (fx+ i digits))))))
-
-  ;; Decodes a single TOML basic-string escape starting at the character right after '\'.
-  (def- decode-escape ((s str) (i i64) (n i64)) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: unterminated escape sequence")
-      (case (byte s i)
-        (34 (StrOk "\"" (fx+ i 1)))
-        (92 (StrOk "\\" (fx+ i 1)))
-        (98 (StrOk (bytes-byte 8) (fx+ i 1)))
-        (102 (StrOk (bytes-byte 12) (fx+ i 1)))
-        (110 (StrOk "\n" (fx+ i 1)))
-        (114 (StrOk "\r" (fx+ i 1)))
-        (116 (StrOk "\t" (fx+ i 1)))
-        (117 (decode-unicode-escape s (fx+ i 1) n 4))
-        (85 (decode-unicode-escape s (fx+ i 1) n 8))
-        (else (StrErr "toml: unknown escape sequence")))))
-
-  ;; Joins a blocked chunk list (blocks newest first, then the newest-first chunks of acc) into one string.
-  ;; Decoders and the formatter keep at most 64 chunks in acc, collapsing them into one block string, so an
-  ;; escape-heavy string costs one list cell per 64 chunks instead of two per escape.
-  (def- join-chunks ((blocks (list str)) (acc (list str))) -> str
-    (if (null blocks)
-      (bytes-concat (reverse acc))
-      (bytes-concat (reverse (cons (bytes-concat (reverse acc)) blocks)))))
-
-  ;; Scans a single-line basic string body (chunks so far: blocks, then k chunks in acc), rejecting controls.
-  (def- scan-basic-str ((s str) (i i64) (n i64) (run-start i64) (acc (list str)) (k i64)
-                        (blocks (list str))) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: unterminated basic string")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34)
-           (let ((res-s (if (and (null acc) (null blocks))
-                          (sub s run-start i)
-                          (join-chunks blocks (if (fx> i run-start) (cons (sub s run-start i) acc) acc)))))
-             (StrOk res-s (fx+ i 1))))
-          ((fx= b 92)
-           (let ((acc1 (if (fx> i run-start) (cons (sub s run-start i) acc) acc)))
-             (match (decode-escape s (fx+ i 1) n)
-               ((StrErr m) (StrErr m))
-               ((StrOk ch next-i)
-                (if (fx< k 62)
-                  (scan-basic-str s next-i n next-i (cons ch acc1) (fx+ k 2) blocks)
-                  (scan-basic-str s next-i n next-i nil 0 (cons (bytes-concat (reverse (cons ch acc1))) blocks)))))))
-          ((or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
-           (scan-basic-str s (fx+ i 1) n run-start acc k blocks))
-          (t (StrErr "toml: unescaped control character in basic string"))))))
-
-  ;; Parses a single-line basic string starting at its opening '"'.
-  (def- parse-basic-str ((s str) (i i64) (n i64)) -> StrRes
-    (scan-basic-str s (fx+ i 1) n (fx+ i 1) nil 0 nil))
-
-  ;; Counts consecutive occurrences of byte ch starting at i.
-  (def- count-run ((s str) (i i64) (n i64) (ch i64) (acc i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) ch))
-      (count-run s (fx+ i 1) n ch (fx+ acc 1))
-      acc))
-
-  ;; Skips horizontal whitespace and newlines after a line-ending backslash inside a multiline basic string.
-  (def- skip-line-ending-ws ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 32) (fx= b 9) (fx= b 10))
-           (skip-line-ending-ws s (fx+ i 1) n))
-          ((and (fx= b 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-           (skip-line-ending-ws s (fx+ i 2) n))
-          (t i)))))
-
-  ;; Handles a backslash inside a multiline basic string, supporting line-ending whitespace trimming (the
-  ;; caller has already collapsed acc below 64 chunks).
-  (def- handle-ml-backslash ((s str) (i i64) (n i64) (acc (list str)) (k i64) (blocks (list str))) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: unterminated escape in multiline basic string")
-      (let ((b (byte s i)))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-          (let ((j (skip-ws s i n)))
-            (cond
-              ((and (fx< j n) (fx= (byte s j) 10))
-               (let ((k2 (skip-line-ending-ws s (fx+ j 1) n)))
-                 (scan-ml-basic-str s k2 n k2 acc k blocks)))
-              ((and (fx< (fx+ j 1) n) (fx= (byte s j) 13) (fx= (byte s (fx+ j 1)) 10))
-               (let ((k2 (skip-line-ending-ws s (fx+ j 2) n)))
-                 (scan-ml-basic-str s k2 n k2 acc k blocks)))
-              (t (StrErr "toml: invalid line-ending backslash in multiline basic string"))))
-          (match (decode-escape s i n)
-            ((StrErr m) (StrErr m))
-            ((StrOk ch next-i) (scan-ml-basic-str s next-i n next-i (cons ch acc) (fx+ k 1) blocks)))))))
-
-  ;; Scans a multiline basic string body, normalizing CRLF to LF and enforcing the <= 2 trailing quote rule.
-  (def- scan-ml-basic-str ((s str) (i i64) (n i64) (run-start i64) (acc (list str)) (k i64)
-                           (blocks (list str))) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: unterminated multiline basic string")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34)
-           (let ((q (count-run s i n 34 0)))
-             (cond
-               ((fx< q 3) (scan-ml-basic-str s (fx+ i q) n run-start acc k blocks))
-               ((fx> q 5) (StrErr "toml: too many consecutive quotes in multiline basic string"))
-               (t
-                (let* ((end-run (fx+ i (fx- q 3)))
-                       (res-s (if (and (null acc) (null blocks))
-                                (sub s run-start end-run)
-                                (join-chunks blocks (if (fx> end-run run-start)
-                                                      (cons (sub s run-start end-run) acc)
-                                                      acc)))))
-                  (StrOk res-s (fx+ i q)))))))
-          ((fx= b 92)
-           (let ((acc1 (if (fx> i run-start) (cons (sub s run-start i) acc) acc)))
-             (if (fx< k 62)
-               (handle-ml-backslash s (fx+ i 1) n acc1 (fx+ k 1) blocks)
-               (handle-ml-backslash s (fx+ i 1) n nil 0 (cons (bytes-concat (reverse acc1)) blocks)))))
-          ((fx= b 13)
-           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-             (let ((acc1 (cons "\n" (if (fx> i run-start) (cons (sub s run-start i) acc) acc))))
-               (if (fx< k 62)
-                 (scan-ml-basic-str s (fx+ i 2) n (fx+ i 2) acc1 (fx+ k 2) blocks)
-                 (scan-ml-basic-str s (fx+ i 2) n (fx+ i 2) nil 0 (cons (bytes-concat (reverse acc1)) blocks))))
-             (StrErr "toml: bare carriage return in multiline basic string")))
-          ((or (fx= b 9) (fx= b 10) (and (fx>= b 32) (not (fx= b 127))))
-           (scan-ml-basic-str s (fx+ i 1) n run-start acc k blocks))
-          (t (StrErr "toml: invalid control character in multiline basic string"))))))
-
-  ;; Skips one optional immediately following newline (LF or CRLF) after opening """ or '''.
-  (def- trim-leading-nl ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((and (fx< i n) (fx= (byte s i) 10)) (fx+ i 1))
-      ((and (fx< (fx+ i 1) n) (fx= (byte s i) 13) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2))
-      (t i)))
-
-  ;; Parses a multiline basic string starting at its opening """.
-  (def- parse-ml-basic-str ((s str) (i i64) (n i64)) -> StrRes
-    (let ((start (trim-leading-nl s (fx+ i 3) n)))
-      (scan-ml-basic-str s start n start nil 0 nil)))
-
-  ;; Scans a single-line literal string body starting after opening '\'', rejecting controls and newlines.
-  (def- scan-literal-str ((s str) (i i64) (n i64) (start i64)) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: unterminated literal string")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 39) (StrOk (sub s start i) (fx+ i 1)))
-          ((or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
-           (scan-literal-str s (fx+ i 1) n start))
-          (t (StrErr "toml: invalid control character in literal string"))))))
-
-  ;; Parses a single-line literal string starting at its opening '\''.
-  (def- parse-literal-str ((s str) (i i64) (n i64)) -> StrRes
-    (scan-literal-str s (fx+ i 1) n (fx+ i 1)))
-
-  ;; Scans a multiline literal string body, normalizing CRLF to LF and enforcing the <= 2 trailing quote rule.
-  (def- scan-ml-literal-str ((s str) (i i64) (n i64) (run-start i64) (acc (list str)) (k i64)
-                             (blocks (list str))) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: unterminated multiline literal string")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 39)
-           (let ((q (count-run s i n 39 0)))
-             (cond
-               ((fx< q 3) (scan-ml-literal-str s (fx+ i q) n run-start acc k blocks))
-               ((fx> q 5) (StrErr "toml: too many consecutive quotes in multiline literal string"))
-               (t
-                (let* ((end-run (fx+ i (fx- q 3)))
-                       (res-s (if (and (null acc) (null blocks))
-                                (sub s run-start end-run)
-                                (join-chunks blocks (if (fx> end-run run-start)
-                                                      (cons (sub s run-start end-run) acc)
-                                                      acc)))))
-                  (StrOk res-s (fx+ i q)))))))
-          ((fx= b 13)
-           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-             (let ((acc1 (cons "\n" (if (fx> i run-start) (cons (sub s run-start i) acc) acc))))
-               (if (fx< k 62)
-                 (scan-ml-literal-str s (fx+ i 2) n (fx+ i 2) acc1 (fx+ k 2) blocks)
-                 (scan-ml-literal-str s (fx+ i 2) n (fx+ i 2) nil 0 (cons (bytes-concat (reverse acc1)) blocks))))
-             (StrErr "toml: bare carriage return in multiline literal string")))
-          ((or (fx= b 9) (fx= b 10) (and (fx>= b 32) (not (fx= b 127))))
-           (scan-ml-literal-str s (fx+ i 1) n run-start acc k blocks))
-          (t (StrErr "toml: invalid control character in multiline literal string"))))))
-
-  ;; Parses a multiline literal string starting at its opening '''.
-  (def- parse-ml-literal-str ((s str) (i i64) (n i64)) -> StrRes
-    (let ((start (trim-leading-nl s (fx+ i 3) n)))
-      (scan-ml-literal-str s start n start nil 0 nil)))
-
-  ;; Scans contiguous bare-key bytes [A-Za-z0-9_-] starting at i.
-  (def- scan-bare-key ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (bare-key-byte? (byte s i)))
-      (scan-bare-key s (fx+ i 1) n)
-      i))
-
-  ;; Parses one simple key segment (bare, basic-quoted, or literal-quoted), rejecting multiline strings.
-  (def- parse-simple-key ((s str) (i i64) (n i64)) -> StrRes
-    (if (fx>= i n)
-      (StrErr "toml: expected key")
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34)
-           (if (and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 34) (fx= (byte s (fx+ i 2)) 34))
-             (StrErr "toml: multiline strings are not allowed as keys")
-             (parse-basic-str s i n)))
-          ((fx= b 39)
-           (if (and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 39) (fx= (byte s (fx+ i 2)) 39))
-             (StrErr "toml: multiline strings are not allowed as keys")
-             (parse-literal-str s i n)))
-          ((bare-key-byte? b)
-           (let ((j (scan-bare-key s i n)))
-             (StrOk (sub s i j) j)))
-          (t (StrErr "toml: invalid character in key"))))))
-
-  ;; Accumulates dot-separated simple keys while enforcing the depth cap on segment count.
-  (def- parse-dotted-key-loop ((s str) (i i64) (n i64) (depth-lim i64) (seg-cnt i64)
-                               (acc (list str))) -> KeyRes
-    (if (fx> seg-cnt depth-lim)
-      (KeyErr "toml: key path exceeds max-depth limit")
-      (match (parse-simple-key s i n)
-        ((StrErr m) (KeyErr m))
-        ((StrOk k next-i)
-         (let ((j (skip-ws s next-i n))
-               (acc1 (cons k acc)))
-           (if (and (fx< j n) (fx= (byte s j) 46))
-             (let ((j2 (skip-ws s (fx+ j 1) n)))
-               (parse-dotted-key-loop s j2 n depth-lim (fx+ seg-cnt 1) acc1))
-             (KeyOk (reverse acc1) next-i)))))))
-
-  ;; Parses a TOML simple or dotted key starting at i with segment count bounded by depth-lim.
-  (def- parse-key ((s str) (i i64) (n i64) (depth-lim i64)) -> KeyRes
-    (parse-dotted-key-loop s i n depth-lim 1 nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Mutable-state builder tree enforcing exact TOML v1.0.0 table semantics
@@ -1578,50 +930,6 @@
              (FmtOk (FmtBuf (cons s acc) (fx+ k 1) blocks) nb)
              (FmtOk (FmtBuf nil 0 (cons (bytes-concat (reverse (cons s acc))) blocks)) nb)))))))
 
-  ;; Returns uppercase ASCII hex digit string for a 0..15 nibble.
-  (def- hex-digit-upper ((v i64)) -> str
-    (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 55 v))))
-
-  ;; Formats a single control byte (0x00..0x1F or 0x7F) as a \u00XX basic-string escape.
-  (def- escape-u00 ((b i64)) -> str
-    (cat "\\u00" (hex-digit-upper (fxshr b 4)) (hex-digit-upper (fxand b 15))))
-
-  ;; Escapes a validated UTF-8 string into a TOML basic string "..." while enforcing the remaining byte budget;
-  ;; chunks collapse into 64-chunk blocks (see join-chunks) so escape-heavy strings stay linear in memory.
-  (def- escape-str-loop ((s str) (i i64) (n i64) (run-start i64) (used i64) (budget i64)
-                         (acc (list str)) (k i64) (blocks (list str))) -> (res/Result str str)
-    (if (fx>= i n)
-      (let* ((tail-len (fx- i run-start))
-             (total (fx+ (fx+ used tail-len) 1)))
-        (if (fx> total budget)
-          (res/Err "toml: formatted output exceeds size limit")
-          (let ((acc2 (if (fx> tail-len 0) (cons (sub s run-start i) acc) acc)))
-            (res/Ok (join-chunks blocks (cons "\"" acc2))))))
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 92) (fx< b 32) (fx= b 127))
-           (let* ((seg-len (fx- i run-start))
-                  (esc (case b
-                         (34 "\\\"")
-                         (92 "\\\\")
-                         (8 "\\b")
-                         (9 "\\t")
-                         (10 "\\n")
-                         (12 "\\f")
-                         (13 "\\r")
-                         (else (escape-u00 b))))
-                  (used2 (fx+ (fx+ used seg-len) (len esc))))
-             (if (fx> (fx+ used2 1) budget)
-               (res/Err "toml: formatted output exceeds size limit")
-               (let ((acc1 (cons esc (if (fx> seg-len 0) (cons (sub s run-start i) acc) acc))))
-                 (if (fx< k 62)
-                   (escape-str-loop s (fx+ i 1) n (fx+ i 1) used2 budget acc1 (fx+ k 2) blocks)
-                   (escape-str-loop s (fx+ i 1) n (fx+ i 1) used2 budget nil 0
-                                    (cons (bytes-concat (reverse acc1)) blocks)))))))
-          ((fx> (fx+ (fx+ used (fx- (fx+ i 1) run-start)) 1) budget)
-           (res/Err "toml: formatted output exceeds size limit"))
-          (t (escape-str-loop s (fx+ i 1) n run-start used budget acc k blocks))))))
-
   ;; Formats s as a TOML basic string, validating UTF-8 and honoring max-out before any allocation.
   (def- fmt-basic-str ((parts FmtBuf) (nbytes i64) (max-out i64) (s str)) -> FmtRes
     (if (not (utf8-valid? s))
@@ -1631,18 +939,6 @@
           (FmtErr "toml: formatted output exceeds size limit")
           (ok-let-or FmtErr ((q (escape-str-loop s 0 (len s) 0 1 budget (list "\"") 1 nil)))
             (fmt-push parts nbytes max-out q))))))
-
-  ;; Returns t when every byte in s[i .. n) is a valid bare-key byte.
-  (def- all-bare-key-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((bare-key-byte? (byte s i)) (all-bare-key-loop s (fx+ i 1) n))
-      (t nil)))
-
-  ;; Returns t when k can be emitted unquoted as a TOML bare key.
-  (def- bare-key? ((k str)) -> bool
-    (let ((n (len k)))
-      (and (fx> n 0) (all-bare-key-loop k 0 n))))
 
   ;; Formats a single TOML key segment (bare when valid, otherwise quoted basic string).
   (def- fmt-key ((parts FmtBuf) (nbytes i64) (max-out i64) (k str)) -> FmtRes
@@ -1691,25 +987,6 @@
                     (close str)) -> FmtRes
     (fmt-seq parts nbytes max-out (when (fx> nbytes 0) "\n") (raw open) (when (not root?) (raw pre)) (when (not root?) ".")
       (fmt-key k) (raw close)))
-
-  ;; Returns t when s contains '.', 'e', or 'E' so it parses back as a TOML float rather than an int.
-  (def- has-float-mark? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((b (byte s i)))
-        (if (or (fx= b 46) (fx= b 101) (fx= b 69))
-          t
-          (has-float-mark? s (fx+ i 1) n)))))
-
-  ;; Formats an IEEE 754 f64 as canonical TOML v1.0.0 float text (preserving -0.0, inf, -inf, nan).
-  (def- format-f64 ((x f64)) -> str
-    (cond
-      ((not (f64= x x)) "nan")
-      ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) "inf" "-inf"))
-      ((and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) "-0.0")
-      (t
-       (let ((s (f64->str x)))
-         (if (has-float-mark? s 0 (len s)) s (cat s ".0"))))))
 
   ;; Verifies that a table entry list contains no duplicate keys before serialization.
   (def- check-unique-keys ((kvs (list (pair str TomlVal))) (seen (map str bool))) -> bool
@@ -1947,17 +1224,6 @@
     (match (toml-get val key)
       ((res/Some (TTable kvs)) (res/Some kvs))
       (_ (res/None))))
-
-  ;; Structural equality for f64 treating NaN == NaN and keeping -0.0 distinct from +0.0 for round-trip parity.
-  (def- f64-toml-eq? ((a f64) (b f64)) -> bool
-    (cond
-      ((and (not (f64= a a)) (not (f64= b b))) t)
-      ((or (not (f64= a a)) (not (f64= b b))) nil)
-      ((and (f64= a 0.0) (f64= b 0.0))
-       (let ((na (f64< (f64/ 1.0 a) 0.0))
-             (nb (f64< (f64/ 1.0 b) 0.0)))
-         (if na nb (not nb))))
-      (t (f64= a b))))
 
   ;; Structural equality for TomlDateTime comparing kind, date/time fields, and timezone offset representation.
   (def- dt-equal? ((a TomlDateTime) (b TomlDateTime)) -> bool
