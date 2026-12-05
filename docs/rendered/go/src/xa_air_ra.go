@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 723 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 757 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -87,6 +87,19 @@ func alAt(v any, i int64) any {
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alVecFromList(xs any) []any {
+	if s, ok := xs.([]any); ok {
+		out := make([]any, len(s))
+		copy(out, s)
+		return out
+	}
+	var out []any
+	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
+		out = append(out, p.Head)
+		xs = p.Tail
+	}
+	return out
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -107,6 +120,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -1560,6 +1583,8 @@ func xaAirRaMkMblkH(bid any, name any, coldP any, handlerP any, params any, mins
 
 // Constructs a MIR basic block with an explicit catch-handler flag and optional `h.catch.enter` target list
 // `((inst-idx . handler-bid) ...)` so arena-CFG analysis snapshots each handler's entry stack at `h.catch.enter`.
+// Every successor of a block built here is a normal successor; one with abnormal catch edges uses
+// xa-air-ra-mk-mblk-hca.
 func xaAirRaMkMblkHc(bid any, name any, coldP any, handlerP any, params any, minsts any, succs any, edgeCopies any, catchEnters any) any {
 	if pairp(catchEnters) {
 		return []any{
@@ -1575,6 +1600,28 @@ func xaAirRaMkMblkHc(bid any, name any, coldP any, handlerP any, params any, min
 		}
 	} else {
 		return []any{bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, (!(handlerP == nil))}
+	}
+}
+
+// Constructs a MIR basic block whose normal successors `norm-succs` (ascending, a subset of `succs`) are given
+// explicitly, for hand-built fixtures: `succs` minus `norm-succs` are abnormal catch edges, and slot 9 keeps the
+// normal successors only when some successor is reached solely by such an edge.
+func xaAirRaMkMblkHn(bid any, name any, coldP any, handlerP any, params any, minsts any, succs any, normSuccs any, edgeCopies any, catchEnters any) any {
+	if (!(alEq(normSuccs, succs) || alTruthy(xaAirRaIsetEqP(normSuccs, succs)))) {
+		return xaAirRaMkMblkHca(
+			bid,
+			name,
+			coldP,
+			handlerP,
+			params,
+			minsts,
+			succs,
+			edgeCopies,
+			catchEnters,
+			normSuccs,
+		)
+	} else {
+		return xaAirRaMkMblkHc(bid, name, coldP, handlerP, params, minsts, succs, edgeCopies, catchEnters)
 	}
 }
 
@@ -2974,12 +3021,151 @@ func xaAirRaRpoOrder(mfn any) any {
 	return xaAirRaRpoOrderCv(mfn, xaAirRaRpoColdVecLoop(blks, 0, alLen(blks), nil))
 }
 
-// xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed.
+// In-place block set of `nblks` (more than 60) blocks holding block 0.
+// local
+// !unique: -> !i64-vec
+func xaAirRaBsetU0(nblks any) []int64 {
+	return i64VecSet(i64VecMake(alWrap((alShr(nblks, 5) + 1)), 0), 0, 1)
+}
+
+// xa-air-ra-rpo-heads-loop over in-place block sets (`vis`, `onstk`: unique bsets of more than 60 blocks).
+// local
+// !unique: vis: !i64-vec, onstk: !i64-vec
+func xaAirRaRpoHeadsLoopU(stk any, blks any, nblks any, vis []int64, onstk []int64, heads any) any {
+	if (stk == nil) {
+		return heads
+	} else {
+		top := alHead(stk)
+		remStk := alTail(stk)
+		bid := alHead(top)
+		remSuccs := alTail(top)
+		if (remSuccs == nil) {
+			return xaAirRaRpoHeadsLoopU(
+				remStk,
+				blks,
+				nblks,
+				vis,
+				i64VecSet(
+					onstk,
+					alShr(bid, 5),
+					xaAirRaBmAndnot(alVecRef(onstk, alShr(bid, 5)), alWrap(alShl(1, (bid & 31)))),
+				),
+				heads,
+			)
+		} else {
+			s := alHead(remSuccs)
+			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
+			if ((s < 0) || (s >= nblks)) {
+				return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads)
+			} else if (!((alVecRef(onstk, alShr(s, 5)) & alWrap(alShl(1, (s & 31)))) == 0)) {
+				child := xaAirRaRpoPathChild(nstk, s)
+				cur := alGet(heads, s)
+				return xaAirRaRpoHeadsLoopU(
+					nstk,
+					blks,
+					nblks,
+					vis,
+					onstk,
+					alPut(heads, s, func() any { if (child == nil) { return cur }; return alCons(child, cur) }()),
+				)
+			} else if (!((alVecRef(vis, alShr(s, 5)) & alWrap(alShl(1, (s & 31)))) == 0)) {
+				return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads)
+			} else {
+				return xaAirRaRpoHeadsLoopU(
+					alCons(alCons(s, alVecRef(alVecRef(blks, s), 5)), nstk),
+					blks,
+					nblks,
+					i64VecSet(vis, alShr(s, 5), (alVecRef(vis, alShr(s, 5)) | alWrap(alShl(1, (s & 31))))),
+					i64VecSet(onstk, alShr(s, 5), (alVecRef(onstk, alShr(s, 5)) | alWrap(alShl(1, (s & 31))))),
+					heads,
+				)
+			}
+		}
+	}
+}
+
+// xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
+// a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
+// the whole order.
+// local
+// !unique: vis: !i64-vec
+func xaAirRaRpoDfsAllU(stk any, i any, blks any, coldV any, heads any, nblks any, vis []int64, rpo any, acc any) any {
+	if (stk == nil) {
+		acc1 := func() any { if (rpo == nil) { return acc }; return xaAppendFast(acc, rpo) }()
+		if (i >= nblks) {
+			return acc1
+		} else if ((alVecRef(vis, alShr(i, 5)) & alWrap(alShl(1, (i & 31)))) == 0) {
+			return xaAirRaRpoDfsAllU(
+				[]any{alCons(i, xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks))},
+				alWrap((i + 1)),
+				blks,
+				coldV,
+				heads,
+				nblks,
+				i64VecSet(vis, alShr(i, 5), (alVecRef(vis, alShr(i, 5)) | alWrap(alShl(1, (i & 31))))),
+				nil,
+				acc1,
+			)
+		} else {
+			return xaAirRaRpoDfsAllU(nil, alWrap((i + 1)), blks, coldV, heads, nblks, vis, nil, acc1)
+		}
+	} else {
+		top := alHead(stk)
+		remStk := alTail(stk)
+		bid := alHead(top)
+		remSuccs := alTail(top)
+		if (remSuccs == nil) {
+			return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, alCons(bid, rpo), acc)
+		} else {
+			s := alHead(remSuccs)
+			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
+			if ((s >= 0) && (s < nblks) && ((alVecRef(vis, alShr(s, 5)) & alWrap(alShl(1, (s & 31)))) == 0)) {
+				return xaAirRaRpoDfsAllU(
+					alCons(alCons(s, xaAirRaRpoOrderSuccs(s, blks, coldV, heads, nblks)), nstk),
+					i,
+					blks,
+					coldV,
+					heads,
+					nblks,
+					i64VecSet(vis, alShr(s, 5), (alVecRef(vis, alShr(s, 5)) | alWrap(alShl(1, (s & 31))))),
+					rpo,
+					acc,
+				)
+			} else {
+				return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, acc)
+			}
+		}
+	}
+}
+
+// xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed (in-place visited and on-stack
+// sets above 60 blocks).
 func xaAirRaRpoOrderCv(mfn any, coldV any) any {
 	blks := alVecRef(mfn, 3)
 	nblks := alLen(blks)
 	if (nblks == 0) {
 		return nil
+	} else if (nblks > 60) {
+		heads := xaAirRaRpoHeadsLoopU(
+			[]any{alCons(0, alVecRef(alVecRef(blks, 0), 5))},
+			blks,
+			nblks,
+			xaAirRaBsetU0(nblks),
+			xaAirRaBsetU0(nblks),
+			map[any]any{},
+		)
+		s0 := xaAirRaRpoOrderSuccs(0, blks, coldV, heads, nblks)
+		return xaAirRaRpoDfsAllU(
+			[]any{alCons(0, s0)},
+			1,
+			blks,
+			coldV,
+			heads,
+			nblks,
+			xaAirRaBsetU0(nblks),
+			nil,
+			nil,
+		)
 	} else {
 		s00 := xaAirRaBsetAdd(xaAirRaBsetNew(nblks), 0)
 		heads := xaAirRaRpoHeadsLoop(
@@ -3126,13 +3312,82 @@ func xaAirRaLivSmallUdInsts(minsts any, i any, n any, useAcc any, defAcc any) an
 	}
 }
 
-// A block's sorted `(use-set . def-set)`: lists for blocks of at most 12 instructions, maps beyond.
-func xaAirRaLivBlkUd(minsts any) any {
+// Bitset form of xa-air-ra-liv-scan-use-opnds over vreg ids `0..lim-1` (`use-s` / `def-s`: block sets, see
+// xa-air-ra-bset-has); returns `(use-s . use-acc)`, or nil at an operand id that is not a fixnum in range.
+func xaAirRaLivBsScanUses(opnds any, lim any, defS any, useS any, useAcc any) any {
+	if (opnds == nil) {
+		return alCons(useS, useAcc)
+	} else {
+		v := alVecRef(alHead(opnds), 1)
+		if ((!numberp(v)) || (v < 0) || (v >= lim)) {
+			return nil
+		} else if (alTruthy(xaAirRaBsetHas(defS, v)) || alTruthy(xaAirRaBsetHas(useS, v))) {
+			return xaAirRaLivBsScanUses(alTail(opnds), lim, defS, useS, useAcc)
+		} else {
+			return xaAirRaLivBsScanUses(alTail(opnds), lim, defS, xaAirRaBsetAdd(useS, v), alCons(v, useAcc))
+		}
+	}
+}
+
+// Bitset form of xa-air-ra-liv-scan-def-opnds; returns `(def-s . def-acc)`, or nil at an out-of-range operand id.
+func xaAirRaLivBsScanDefs(opnds any, lim any, defS any, defAcc any) any {
+	if (opnds == nil) {
+		return alCons(defS, defAcc)
+	} else {
+		v := alVecRef(alHead(opnds), 1)
+		if ((!numberp(v)) || (v < 0) || (v >= lim)) {
+			return nil
+		} else if alTruthy(xaAirRaBsetHas(defS, v)) {
+			return xaAirRaLivBsScanDefs(alTail(opnds), lim, defS, defAcc)
+		} else {
+			return xaAirRaLivBsScanDefs(alTail(opnds), lim, xaAirRaBsetAdd(defS, v), alCons(v, defAcc))
+		}
+	}
+}
+
+// Bitset form of xa-air-ra-liv-blk-ud-insts (a set update copies lim/32 words instead of a map path); nil when an
+// operand id falls outside `0..lim-1`.
+func xaAirRaLivBsUdInsts(minsts any, i any, n any, lim any, useS any, defS any, useAcc any, defAcc any) any {
+	if (i >= n) {
+		return alCons(xaAirRaIsetFromList(useAcc), xaAirRaIsetFromList(defAcc))
+	} else {
+		mi := alVecRef(minsts, i)
+		r1 := xaAirRaLivBsScanUses(alVecRef(mi, 1), lim, defS, useS, useAcc)
+		if (r1 == nil) {
+			return nil
+		} else {
+			r2 := xaAirRaLivBsScanDefs(alVecRef(mi, 2), lim, defS, defAcc)
+			if (r2 == nil) {
+				return nil
+			} else {
+				return xaAirRaLivBsUdInsts(
+					minsts,
+					alWrap((i + 1)),
+					n,
+					lim,
+					alHead(r1),
+					alHead(r2),
+					alTail(r1),
+					alTail(r2),
+				)
+			}
+		}
+	}
+}
+
+// A block's sorted `(use-set . def-set)`: lists for blocks of at most 12 instructions, beyond them block sets over the
+// vreg ids `0..lim-1` when `lim` is positive and every operand id is in range, else maps.
+func xaAirRaLivBlkUd(minsts any, lim any) any {
 	n := alLen(minsts)
 	if (n <= 12) {
 		return xaAirRaLivSmallUdInsts(minsts, 0, n, nil, nil)
 	} else {
-		return xaAirRaLivBlkUdInsts(minsts, 0, n, map[any]any{}, map[any]any{}, nil, nil)
+		r := func() any { if (lim > 0) { return xaAirRaLivBsUdInsts(minsts, 0, n, lim, xaAirRaBsetNew(lim), xaAirRaBsetNew(lim), nil, nil) }; return nil }()
+		if (r == nil) {
+			return xaAirRaLivBlkUdInsts(minsts, 0, n, map[any]any{}, map[any]any{}, nil, nil)
+		} else {
+			return r
+		}
 	}
 }
 
@@ -3182,129 +3437,307 @@ func xaAirRaLivEcMapLoop(ecs any, ecMap any) any {
 	}
 }
 
-// Populates reverse CFG predecessor lists so liveness changes propagate backward to predecessors. Blocks are added in
-// ascending order, so a repeated predecessor can only be the head of the list (an O(1) duplicate test).
-func xaAirRaLivAddPreds(succs any, bid any, nblks any, predsMap any) any {
+// Total length of the successor lists of blocks `i..n-1`: an upper bound on the predecessor entries.
+func xaAirRaLpNsucc(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirRaLpNsucc(
+			blks,
+			alWrap((i + 1)),
+			n,
+			alWrap((acc + xaListLen(alVecRef(alVecRef(blks, i), 5)))),
+		)
+	}
+}
+
+// Counts block `b1 - 1` once in `pv[s]` for each in-range successor `s` of `succs`.
+// local
+// !unique: pv: !i64-vec, -> !i64-vec
+func xaAirRaLpCountSuccs(succs any, b1 any, n any, pv []int64) []int64 {
 	if (succs == nil) {
-		return predsMap
+		return pv
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) && (s < nblks)) {
-			cur := alGet(predsMap, s)
-			if (pairp(cur) && (alHead(cur) == bid)) {
-				return xaAirRaLivAddPreds(alTail(succs), bid, nblks, predsMap)
-			} else {
-				return xaAirRaLivAddPreds(alTail(succs), bid, nblks, alPut(predsMap, s, alCons(bid, cur)))
-			}
+		if ((s >= 0) && (s < n) && (!(alVecRef(pv, alWrap((n + s))) == b1))) {
+			return xaAirRaLpCountSuccs(
+				alTail(succs),
+				b1,
+				n,
+				i64VecSet(i64VecSet(pv, s, alWrap((alVecRef(pv, s) + 1))), alWrap((n + s)), b1),
+			)
 		} else {
-			return xaAirRaLivAddPreds(alTail(succs), bid, nblks, predsMap)
+			return xaAirRaLpCountSuccs(alTail(succs), b1, n, pv)
 		}
 	}
 }
 
-// Precomputes per-block use, def, param, edge-copy, and predecessor tables before the general liveness worklist.
-func xaAirRaLivPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, predsMap any) any {
+// Predecessor counts from the successor lists of blocks `i..n-1`.
+// local
+// !unique: pv: !i64-vec, -> !i64-vec
+func xaAirRaLpCount(blks any, i any, n any, pv []int64) []int64 {
+	if (i >= n) {
+		return pv
+	} else {
+		return xaAirRaLpCount(
+			blks,
+			alWrap((i + 1)),
+			n,
+			xaAirRaLpCountSuccs(alVecRef(alVecRef(blks, i), 5), alWrap((i + 1)), n, pv),
+		)
+	}
+}
+
+// Replaces the counts of blocks `i..n-1` by their first entry index (`acc`: the running total), clearing the scratch.
+// local
+// !unique: pv: !i64-vec, -> !i64-vec
+func xaAirRaLpStarts(pv []int64, i any, n any, acc any) []int64 {
+	if (i >= n) {
+		return pv
+	} else {
+		c := alVecRef(pv, i)
+		return xaAirRaLpStarts(
+			i64VecSet(i64VecSet(pv, i, acc), alWrap((n + i)), 0),
+			alWrap((i + 1)),
+			n,
+			alWrap((acc + c)),
+		)
+	}
+}
+
+// Appends block `b1 - 1` to the entries of each in-range successor `s` of `succs` (`pv[s]`: its next free entry).
+// local
+// !unique: pv: !i64-vec, -> !i64-vec
+func xaAirRaLpFillSuccs(succs any, b1 any, n any, pv []int64) []int64 {
+	if (succs == nil) {
+		return pv
+	} else {
+		s := alHead(succs)
+		if ((s >= 0) && (s < n) && (!(alVecRef(pv, alWrap((n + s))) == b1))) {
+			k := alVecRef(pv, s)
+			return xaAirRaLpFillSuccs(
+				alTail(succs),
+				b1,
+				n,
+				i64VecSet(
+					i64VecSet(i64VecSet(pv, alWrap((alWrap((2 * n)) + k)), alWrap((b1 - 1))), s, alWrap((k + 1))),
+					alWrap((n + s)),
+					b1,
+				),
+			)
+		} else {
+			return xaAirRaLpFillSuccs(alTail(succs), b1, n, pv)
+		}
+	}
+}
+
+// Fills the predecessor entries from the successor lists of blocks `i..n-1`.
+// local
+// !unique: pv: !i64-vec, -> !i64-vec
+func xaAirRaLpFill(blks any, i any, n any, pv []int64) []int64 {
+	if (i >= n) {
+		return pv
+	} else {
+		return xaAirRaLpFill(
+			blks,
+			alWrap((i + 1)),
+			n,
+			xaAirRaLpFillSuccs(alVecRef(alVecRef(blks, i), 5), alWrap((i + 1)), n, pv),
+		)
+	}
+}
+
+// Prepends `(s . b)` for each in-range successor `s` of `succs` (block `b`) not already listed earlier in `succs`
+// (`seen`: the successors emitted for `b` so far).
+func xaAirRaLpEdgesSuccs(succs any, b any, n any, seen any, acc any) any {
+	if (succs == nil) {
+		return acc
+	} else {
+		s := alHead(succs)
+		if ((s >= 0) && (s < n) && (!(alTruthy(xaAirRaMemqInt(s, seen))))) {
+			return xaAirRaLpEdgesSuccs(alTail(succs), b, n, alCons(s, seen), alCons(alCons(s, b), acc))
+		} else {
+			return xaAirRaLpEdgesSuccs(alTail(succs), b, n, seen, acc)
+		}
+	}
+}
+
+// The `(succ . pred)` CFG edges of blocks `i..n-1` in ascending predecessor order (reversed in `acc` until done).
+func xaAirRaLpEdges(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaAirRaLpEdges(
+			blks,
+			alWrap((i + 1)),
+			n,
+			xaAirRaLpEdgesSuccs(alVecRef(alVecRef(blks, i), 5), i, n, nil, acc),
+		)
+	}
+}
+
+// Predecessors of the edges `es` (sorted by successor), in order, consed onto `tail`.
+func xaAirRaLpDat(es any, acc any, tail any) any {
+	if (es == nil) {
+		return xaRevPrepend(acc, tail)
+	} else {
+		return xaAirRaLpDat(alTail(es), alCons(alTail(alHead(es)), acc), tail)
+	}
+}
+
+// Entry end offsets of blocks `s..n-1` from the edges `es` sorted by successor (`k`: the running end, `acc`: the reversed
+// ends so far), consed onto `tail`.
+func xaAirRaLpEnds(es any, s any, n any, k any, acc any, tail any) any {
+	if (s >= n) {
+		return xaRevPrepend(acc, tail)
+	} else if (pairp(es) && (alHead(alHead(es)) == s)) {
+		return xaAirRaLpEnds(alTail(es), s, n, alWrap((k + 1)), acc, tail)
+	} else {
+		return xaAirRaLpEnds(es, alWrap((s + 1)), n, k, alCons(k, acc), tail)
+	}
+}
+
+// Predecessor table of the `n` blocks of `blks` (see the section comment).
+func xaAirRaLivPredsPv(blks any, n any) any {
+	nsucc := xaAirRaLpNsucc(blks, 0, n, 0)
+	if ((nsucc > 6) && (alWrap((alWrap((2 * n)) + nsucc)) <= 4000)) {
+		return xaAirRaLpFill(
+			blks,
+			0,
+			n,
+			xaAirRaLpStarts(
+				xaAirRaLpCount(blks, 0, n, i64VecMake(alWrap((alWrap((2 * n)) + nsucc)), 0)),
+				0,
+				n,
+				0,
+			),
+		)
+	} else {
+		es := xaAirRaSortCar(xaAirRaLpEdges(blks, 0, n, nil))
+		return alVecFromList(xaAirRaLpEnds(es, 0, n, 0, nil, xaAirRaPaRep(0, n, xaAirRaLpDat(es, nil, nil))))
+	}
+}
+
+// Index (relative to `2 * nblks`) of the first predecessor entry of block `b` in table `pv`.
+func xaAirRaLpStart(pv any, b any) any {
+	if (b == 0) {
+		return 0
+	} else {
+		return alVecRef(pv, alWrap((b - 1)))
+	}
+}
+
+// In-place fill of a fresh block-set word vector with the blocks of `bs` (the word form of xa-air-ra-bset-add).
+// local
+// !unique: w: !i64-vec, -> !i64-vec
+func xaAirRaBsetFill(bs any, w []int64) []int64 {
+	if (bs == nil) {
+		return w
+	} else {
+		b := alHead(bs)
+		k := alShr(b, 5)
+		return xaAirRaBsetFill(alTail(bs), i64VecSet(w, k, (alVecRef(w, k) | alWrap(alShl(1, (b & 31))))))
+	}
+}
+
+// Persistent block-indexed arrays of the general liveness solver: a vector of 32-slot chunk vectors, so an update
+// copies one chunk and the chunk vector instead of a map path. `n` nil entries, all chunks sharing one empty chunk.
+func xaAirRaPaNew(n any) any {
+	return xaAirListToVec(xaAirRaPaRep(xaAirListToVec(xaAirRaLxNils(32, nil)), alShr(alWrap((n + 31)), 5), nil))
+}
+
+// `k` copies of `x` consed onto `acc`.
+func xaAirRaPaRep(x any, k any, acc any) any {
+	if (k <= 0) {
+		return acc
+	} else {
+		return xaAirRaPaRep(x, alWrap((k - 1)), alCons(x, acc))
+	}
+}
+
+// Entry `i` of persistent array `pa`.
+func xaAirRaPaRef(pa any, i any) any {
+	return alVecRef(alVecRef(pa, alShr(i, 5)), (i & 31))
+}
+
+// Persistent array `pa` with entry `i` set to `v`.
+func xaAirRaPaSet(pa any, i any, v any) any {
+	c := alShr(i, 5)
+	return vecSet(pa, c, vecSet(alVecRef(pa, c), (i & 31), v))
+}
+
+// Block-indexed vector of the entries `[i, n)` of persistent array `pa`.
+func xaAirRaPaToVec(pa any, i any, n any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirRaPaToVec(pa, alWrap((i + 1)), n, alCons(xaAirRaPaRef(pa, i), acc))
+	}
+}
+
+// Precomputes per-block use, def, param and edge-copy tables before the general liveness worklist (`lim`: the vreg id
+// bound of the block-set use/def scan, 0 for maps).
+func xaAirRaLivPrecomputeLoop(blks any, i any, nblks any, lim any, useAcc any, defAcc any, paramAcc any, ecAcc any) any {
 	if (i >= nblks) {
 		return []any{
 			xaAirListToVec(reverse(useAcc)),
 			xaAirListToVec(reverse(defAcc)),
 			xaAirListToVec(reverse(paramAcc)),
 			xaAirListToVec(reverse(ecAcc)),
-			predsMap,
 		}
 	} else {
 		blk := alVecRef(blks, i)
 		minsts := alVecRef(blk, 4)
-		ud := xaAirRaLivBlkUd(minsts)
+		ud := xaAirRaLivBlkUd(minsts, lim)
 		pIset := xaAirRaIsetFromList(alVecRef(blk, 3))
 		ecMap := xaAirRaLivEcMapLoop(alVecRef(blk, 6), nil)
-		pm1 := xaAirRaLivAddPreds(alVecRef(blk, 5), i, nblks, predsMap)
 		return xaAirRaLivPrecomputeLoop(
 			blks,
 			alWrap((i + 1)),
 			nblks,
+			lim,
 			alCons(alHead(ud), useAcc),
 			alCons(alTail(ud), defAcc),
 			alCons(pIset, paramAcc),
 			alCons(ecMap, ecAcc),
-			pm1,
 		)
 	}
 }
 
-// Converts the predecessor adjacency map into a block-indexed vector for O(1) lookup during iteration.
-func xaAirRaLivPredsVecLoop(i any, nblks any, predsMap any, acc any) any {
-	if (i >= nblks) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		cur := alGet(predsMap, i)
-		return xaAirRaLivPredsVecLoop(
-			alWrap((i + 1)),
-			nblks,
-			predsMap,
-			alCons(func() any { if (cur == nil) { return nil }; return reverse(cur) }(), acc),
-		)
-	}
-}
-
-// Worklist membership sets of the general liveness solver: a fixnum bitmask for at most 60 blocks, else a map.
-func xaAirRaWlHas(inWl any, b any) any {
-	if numberp(inWl) {
-		return (!((inWl & alWrap(alShl(1, b))) == 0))
-	} else {
-		return alHas(inWl, b)
-	}
-}
-
-// Worklist set `in-wl` with block `b` added.
-func xaAirRaWlAdd(inWl any, b any) any {
-	if numberp(inWl) {
-		return (inWl | alWrap(alShl(1, b)))
-	} else {
-		return alPut(inWl, b, true)
-	}
-}
-
-// Worklist set `in-wl` with block `b` removed.
-func xaAirRaWlDel(inWl any, b any) any {
-	if numberp(inWl) {
-		return xaAirRaBmAndnot(inWl, alWrap(alShl(1, b)))
-	} else {
-		return alDel(inWl, b)
-	}
-}
-
-// Initial worklist set holding the blocks of `bs`.
-func xaAirRaWlInit(bs any, nblks any) any {
+// Initial queued-block set of the liveness worklists holding the blocks of `bs`: a fixnum bitmask for at most 60
+// blocks, else a block-set word vector (xa-air-ra-bset-has).
+func xaAirRaLivWlInit(bs any, nblks any) any {
 	if (nblks <= 60) {
 		return xaAirRaBmFromListLoop(bs, 0)
 	} else {
-		return xaAirRaWlSetLoop(bs, map[any]any{})
+		return xaAirRaBsetFill(bs, i64VecMake(alWrap((alShr(nblks, 5) + 1)), 0))
 	}
 }
 
-// Enqueues predecessor blocks onto the liveness FIFO queue while deduplicating via `in-wl`.
-func xaAirRaLivQPush(bs any, q any, inWl any) any {
-	if (bs == nil) {
+// Enqueues the predecessor entries `pv[base + k]` (`k` in [k, e)) not already in the queued-block set `in-wl`; returns
+// `(cons q in-wl)`.
+func xaAirRaLivQPushPv(pv any, base any, k any, e any, q any, inWl any) any {
+	if (k >= e) {
 		return alCons(q, inWl)
 	} else {
-		b := alHead(bs)
-		if (!(alTruthy(xaAirRaWlHas(inWl, b)))) {
-			return xaAirRaLivQPush(alTail(bs), xaAirRaQPush(b, q), xaAirRaWlAdd(inWl, b))
+		b := alVecRef(pv, alWrap((base + k)))
+		if alTruthy(xaAirRaBsetHas(inWl, b)) {
+			return xaAirRaLivQPushPv(pv, base, alWrap((k + 1)), e, q, inWl)
 		} else {
-			return xaAirRaLivQPush(alTail(bs), q, inWl)
+			return xaAirRaLivQPushPv(pv, base, alWrap((k + 1)), e, xaAirRaQPush(b, q), xaAirRaBsetAdd(inWl, b))
 		}
 	}
 }
 
-// Evaluates `live-out(B) = U_{S in succs(B)} ((live-in(S) \ params(S)) U ec-srcs(B->S))` on sorted integer sets.
+// Evaluates `live-out(B) = U_{S in succs(B)} ((live-in(S) \ params(S)) U ec-srcs(B->S))` on sorted integer sets
+// (`live-in`: a persistent array, xa-air-ra-pa-ref).
 func xaAirRaLivComputeOut(succs any, nblks any, liveIn any, paramVec any, ecMap any, acc any) any {
 	if (succs == nil) {
 		return acc
 	} else {
 		s := alHead(succs)
 		if ((s >= 0) && (s < nblks)) {
-			sIn := alGet(liveIn, s)
+			sIn := xaAirRaPaRef(liveIn, s)
 			ecSrcs := xaAirRaAlistGetInt(s, ecMap)
 			acc1 := func() any { if (sIn == nil) { return acc }; return xaAirRaIsetUnionDiff(acc, sIn, alVecRef(paramVec, s)) }()
 			return xaAirRaLivComputeOut(
@@ -3321,8 +3754,9 @@ func xaAirRaLivComputeOut(succs any, nblks any, liveIn any, paramVec any, ecMap 
 	}
 }
 
-// Backward chaotic worklist computing sorted-set `live-in`/`live-out` fixpoints with an iteration cap against DoS.
-func xaAirRaLivWlLoop(q any, inWl any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, predsVec any, liveIn any, liveOut any, iters any, maxIters any) any {
+// Backward chaotic worklist computing sorted-set `live-in`/`live-out` fixpoints (persistent arrays) with an iteration
+// cap against DoS; predecessors come from the table `pv`, queued blocks are the block set `in-wl`.
+func xaAirRaLivWlLoop(q any, inWl any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, pv any, liveIn any, liveOut any, iters any, maxIters any) any {
 	if alTruthy(xaAirRaQEmptyP(q)) {
 		return []any{liveIn, liveOut, iters, nil}
 	} else if ((maxIters > 0) && (iters >= maxIters)) {
@@ -3331,16 +3765,16 @@ func xaAirRaLivWlLoop(q any, inWl any, blks any, nblks any, useVec any, defVec a
 		pop := xaAirRaQPop(q)
 		bid := alHead(pop)
 		q1 := alTail(pop)
-		inWl1 := xaAirRaWlDel(inWl, bid)
+		inWl1 := xaAirRaBsetDel(inWl, bid)
 		blk := alVecRef(blks, bid)
-		succs := alVecRef(blk, 5)
-		ecMap := alVecRef(ecVec, bid)
-		newOut := xaAirRaLivComputeOut(succs, nblks, liveIn, paramVec, ecMap, nil)
-		newIn := xaAirRaIsetUnionDiff(alVecRef(useVec, bid), newOut, alVecRef(defVec, bid))
-		oldIn := alGet(liveIn, bid)
-		oldOut := alGet(liveOut, bid)
-		liveOut1 := func() any { if alTruthy(xaAirRaIsetEqP(oldOut, newOut)) { return liveOut }; return alPut(liveOut, bid, newOut) }()
-		if alTruthy(xaAirRaIsetEqP(oldIn, newIn)) {
+		newOut := xaAirRaLivComputeOut(alVecRef(blk, 5), nblks, liveIn, paramVec, alVecRef(ecVec, bid), nil)
+		oldIn := xaAirRaPaRef(liveIn, bid)
+		oldOut := xaAirRaPaRef(liveOut, bid)
+		outSame := xaAirRaIsetEqP(oldOut, newOut)
+		keepIn := alAnd(outSame, func() any { return (!(oldIn == nil)) })
+		newIn := func() any { if alTruthy(keepIn) { return oldIn }; return xaAirRaIsetUnionDiff(alVecRef(useVec, bid), newOut, alVecRef(defVec, bid)) }()
+		liveOut1 := func() any { if alTruthy(outSame) { return liveOut }; return xaAirRaPaSet(liveOut, bid, newOut) }()
+		if (alTruthy(keepIn) || alTruthy(xaAirRaIsetEqP(oldIn, newIn))) {
 			return xaAirRaLivWlLoop(
 				q1,
 				inWl1,
@@ -3350,15 +3784,21 @@ func xaAirRaLivWlLoop(q any, inWl any, blks any, nblks any, useVec any, defVec a
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
+				pv,
 				liveIn,
 				liveOut1,
 				alWrap((iters + 1)),
 				maxIters,
 			)
 		} else {
-			liveIn1 := alPut(liveIn, bid, newIn)
-			pr := xaAirRaLivQPush(alVecRef(predsVec, bid), q1, inWl1)
+			pr := xaAirRaLivQPushPv(
+				pv,
+				alWrap((2 * nblks)),
+				xaAirRaLpStart(pv, bid),
+				alVecRef(pv, bid),
+				q1,
+				inWl1,
+			)
 			return xaAirRaLivWlLoop(
 				alHead(pr),
 				alTail(pr),
@@ -3368,22 +3808,13 @@ func xaAirRaLivWlLoop(q any, inWl any, blks any, nblks any, useVec any, defVec a
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				liveIn1,
+				pv,
+				xaAirRaPaSet(liveIn, bid, newIn),
 				liveOut1,
 				alWrap((iters + 1)),
 				maxIters,
 			)
 		}
-	}
-}
-
-// Materializes a block-keyed liveness map into a dense vector indexed by block ID.
-func xaAirRaLivMapToVecLoop(i any, n any, m any, acc any) any {
-	if (i >= n) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		return xaAirRaLivMapToVecLoop(alWrap((i + 1)), n, m, alCons(alGet(m, i), acc))
 	}
 }
 
@@ -3502,15 +3933,15 @@ func xaAirRaLivBmEcMapLoop(ecs any, ecMap any) any {
 	}
 }
 
-// Precomputes bitmask use/def/param/edge-copy tables, predecessor lists, and arena presence for small-vreg functions.
-func xaAirRaLivBmPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, predsMap any, hasA any) any {
+// Precomputes bitmask use/def/param/edge-copy tables and arena presence for small-vreg functions; returns
+// `(use-vec def-vec param-vec ec-vec has-arena)` or nil when an id needs the general solver.
+func xaAirRaLivBmPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, hasA any) any {
 	if (i >= nblks) {
 		return []any{
 			xaAirListToVec(reverse(useAcc)),
 			xaAirListToVec(reverse(defAcc)),
 			xaAirListToVec(reverse(paramAcc)),
 			xaAirListToVec(reverse(ecAcc)),
-			predsMap,
 			hasA,
 		}
 	} else {
@@ -3528,7 +3959,6 @@ func xaAirRaLivBmPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc a
 				if (ecMap == nil) {
 					return nil
 				} else {
-					pm1 := xaAirRaLivAddPreds(alVecRef(blk, 5), i, nblks, predsMap)
 					return xaAirRaLivBmPrecomputeLoop(
 						blks,
 						alWrap((i + 1)),
@@ -3537,7 +3967,6 @@ func xaAirRaLivBmPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc a
 						alCons(nth(1, ud), defAcc),
 						alCons(pBm, paramAcc),
 						alCons(ecMap, ecAcc),
-						pm1,
 						nth(2, ud),
 					)
 				}
@@ -3546,98 +3975,186 @@ func xaAirRaLivBmPrecomputeLoop(blks any, i any, nblks any, useAcc any, defAcc a
 	}
 }
 
-// Evaluates `live-out(B)` from a shared block-id table of `(in-mask . out-mask)` states.
-func xaAirRaLivBmComputeOut(succs any, nblks any, states any, paramVec any, ecMap any, acc any) any {
+// Initial bitmask-solver state: `2W*n + n + W` zeros with the queued flags of `bs` set when `wl` is -1.
+// local
+// !unique: -> !i64-vec
+func xaAirRaLivStNew(bs any, wl any, w any, n any) []int64 {
+	var st []int64 = i64VecMake(alWrap((alWrap((alWrap((alWrap((2 * w)) * n)) + n)) + w)), 0) // !unique
+	if (wl < 0) {
+		return xaAirRaLivStFlags(bs, alWrap((alWrap((2 * w)) * n)), st)
+	} else {
+		return st
+	}
+}
+
+// Sets the queued flags (base slot `base`) of the blocks of `bs`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivStFlags(bs any, base any, st []int64) []int64 {
+	if (bs == nil) {
+		return st
+	} else {
+		return xaAirRaLivStFlags(alTail(bs), base, i64VecSet(st, alWrap((base + alHead(bs))), 1))
+	}
+}
+
+// Initial queued set `wl` of a bitmask solver: the fixnum mask of `bs` for at most 60 blocks, else -1 (flags in `st`).
+func xaAirRaLivStWl(bs any, nblks any) any {
+	if (nblks <= 60) {
+		b0 := xaAirRaBmFromListLoop(bs, 0)
+		if (b0 < 0) {
+			return -1
+		} else {
+			return b0
+		}
+	} else {
+		return -1
+	}
+}
+
+// 60-bit live-out of a block: ORs `(live-in(S) & ~params(S)) | ec-srcs(B->S)` over its successors `succs` into the
+// scratch slot `st[3n]`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBmOut(succs any, n any, paramVec any, ecMap any, acc any, st []int64) []int64 {
 	if (succs == nil) {
-		return acc
+		return i64VecSet(st, alWrap((3 * n)), acc)
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) && (s < nblks)) {
-			st := alGet(states, s)
-			sIn := func() any { if (st == nil) { return 0 }; return alHead(st) }()
-			sParams := alVecRef(paramVec, s)
+		if ((s >= 0) && (s < n)) {
 			ec0 := func() any { if vecp(ecMap) { return nil }; return xaAirRaAlistGetInt(s, ecMap) }()
-			ecSrcs := func() any { if (ec0 == nil) { return 0 }; return ec0 }()
-			edgeLive := (xaAirRaBmAndnot(sIn, sParams) | ecSrcs)
-			return xaAirRaLivBmComputeOut(alTail(succs), nblks, states, paramVec, ecMap, (acc | edgeLive))
+			edgeLive := (xaAirRaBmAndnot(alVecRef(st, s), alVecRef(paramVec, s)) | func() any { if (ec0 == nil) { return 0 }; return ec0 }())
+			return xaAirRaLivBmOut(alTail(succs), n, paramVec, ecMap, (acc | edgeLive), st)
 		} else {
-			return xaAirRaLivBmComputeOut(alTail(succs), nblks, states, paramVec, ecMap, acc)
+			return xaAirRaLivBmOut(alTail(succs), n, paramVec, ecMap, acc, st)
 		}
 	}
 }
 
-// Enqueues predecessor blocks onto the bitmask liveness queue using either a 60-bit or map worklist membership set.
-func xaAirRaLivBmQPush(bs any, q any, inWl any, bmWlP any) any {
-	if (bs == nil) {
-		return alCons(q, inWl)
-	} else {
-		b := alHead(bs)
-		if alTruthy(bmWlP) {
+// 60-bit worklist (see the section comment): one state read per successor and at most two writes per work item.
+// local
+// !unique: st: !i64-vec
+func xaAirRaLivBmWlLoop(q any, wl any, k any, e any, blks any, n any, useVec any, defVec any, paramVec any, ecVec any, pv any, st []int64, iters any, maxIters any) any {
+	if (k < e) {
+		b := alVecRef(pv, alWrap((alWrap((2 * n)) + k)))
+		if (wl >= 0) {
 			bit := alWrap(alShl(1, b))
-			if ((inWl & bit) == 0) {
-				return xaAirRaLivBmQPush(alTail(bs), xaAirRaQPush(b, q), (inWl | bit), true)
+			if ((wl & bit) == 0) {
+				return xaAirRaLivBmWlLoop(
+					xaAirRaQPush(b, q),
+					(wl | bit),
+					alWrap((k + 1)),
+					e,
+					blks,
+					n,
+					useVec,
+					defVec,
+					paramVec,
+					ecVec,
+					pv,
+					st,
+					iters,
+					maxIters,
+				)
 			} else {
-				return xaAirRaLivBmQPush(alTail(bs), q, inWl, true)
+				return xaAirRaLivBmWlLoop(
+					q,
+					wl,
+					alWrap((k + 1)),
+					e,
+					blks,
+					n,
+					useVec,
+					defVec,
+					paramVec,
+					ecVec,
+					pv,
+					st,
+					iters,
+					maxIters,
+				)
 			}
-		} else if (!(alHas(inWl, b))) {
-			return xaAirRaLivBmQPush(alTail(bs), xaAirRaQPush(b, q), alPut(inWl, b, true), nil)
+		} else if (alVecRef(st, alWrap((alWrap((2 * n)) + b))) == 0) {
+			return xaAirRaLivBmWlLoop(
+				xaAirRaQPush(b, q),
+				wl,
+				alWrap((k + 1)),
+				e,
+				blks,
+				n,
+				useVec,
+				defVec,
+				paramVec,
+				ecVec,
+				pv,
+				i64VecSet(st, alWrap((alWrap((2 * n)) + b)), 1),
+				iters,
+				maxIters,
+			)
 		} else {
-			return xaAirRaLivBmQPush(alTail(bs), q, inWl, nil)
+			return xaAirRaLivBmWlLoop(
+				q,
+				wl,
+				alWrap((k + 1)),
+				e,
+				blks,
+				n,
+				useVec,
+				defVec,
+				paramVec,
+				ecVec,
+				pv,
+				st,
+				iters,
+				maxIters,
+			)
 		}
-	}
-}
-
-// The 60-bit solver shares one `(in . out)` entry for each block: one lookup and at most
-// one update per work item. The FIFO and its truncation/reenqueue rule are unchanged.
-func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, predsVec any, states any, iters any, maxIters any) any {
-	if alTruthy(xaAirRaQEmptyP(q)) {
-		return []any{states, iters, nil}
+	} else if alTruthy(xaAirRaQEmptyP(q)) {
+		return []any{st, iters, nil}
 	} else if ((maxIters > 0) && (iters >= maxIters)) {
-		return []any{states, iters, true}
+		return []any{st, iters, true}
 	} else {
 		pop := xaAirRaQPop(q)
 		bid := alHead(pop)
 		q1 := alTail(pop)
-		inWl1 := func() any { if alTruthy(bmWlP) { return xaAirRaBmAndnot(inWl, alWrap(alShl(1, bid))) }; return alDel(inWl, bid) }()
-		blk := alVecRef(blks, bid)
-		succs := alVecRef(blk, 5)
-		ecMap := alVecRef(ecVec, bid)
-		newOut := xaAirRaLivBmComputeOut(succs, nblks, states, paramVec, ecMap, 0)
+		var st1 []int64 = func() any { if (wl < 0) { return i64VecSet(st, alWrap((alWrap((2 * n)) + bid)), 0) }; return st }() // !unique
+		var st2 []int64 = xaAirRaLivBmOut(alVecRef(alVecRef(blks, bid), 5), n, paramVec, alVecRef(ecVec, bid), 0, st1) // !unique
+		newOut := alVecRef(st2, alWrap((3 * n)))
 		newIn := (alVecRef(useVec, bid) | xaAirRaBmAndnot(newOut, alVecRef(defVec, bid)))
-		old := alGet(states, bid)
-		sameIn := (newIn == func() any { if (old == nil) { return 0 }; return alHead(old) }())
-		sameOut := (newOut == func() any { if (old == nil) { return 0 }; return alTail(old) }())
-		next := func() any { if (alTruthy(sameIn) && alTruthy(sameOut)) { return states }; return alPut(states, bid, alCons(newIn, newOut)) }()
+		sameIn := (newIn == alVecRef(st2, bid))
+		var st3 []int64 = func() any { if (alTruthy(sameIn) && (newOut == alVecRef(st2, alWrap((n + bid))))) { return st2 }; return i64VecSet(i64VecSet(st2, bid, newIn), alWrap((n + bid)), newOut) }() // !unique
+		wl1 := func() any { if (wl < 0) { return wl }; return xaAirRaBmAndnot(wl, alWrap(alShl(1, bid))) }()
 		if alTruthy(sameIn) {
 			return xaAirRaLivBmWlLoop(
 				q1,
-				inWl1,
-				bmWlP,
+				wl1,
+				0,
+				0,
 				blks,
-				nblks,
+				n,
 				useVec,
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				next,
+				pv,
+				st3,
 				alWrap((iters + 1)),
 				maxIters,
 			)
 		} else {
-			pr := xaAirRaLivBmQPush(alVecRef(predsVec, bid), q1, inWl1, bmWlP)
 			return xaAirRaLivBmWlLoop(
-				alHead(pr),
-				alTail(pr),
-				bmWlP,
+				q1,
+				wl1,
+				xaAirRaLpStart(pv, bid),
+				alVecRef(pv, bid),
 				blks,
-				nblks,
+				n,
 				useVec,
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				next,
+				pv,
+				st3,
 				alWrap((iters + 1)),
 				maxIters,
 			)
@@ -3645,24 +4162,18 @@ func xaAirRaLivBmWlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec 
 	}
 }
 
-// Decode both mask columns in block order, sharing one table lookup for each pair of sets.
-// local
-func xaAirRaLivBmDecode(i any, n any, states any, ins any, outs any) any {
+// Decodes the live-in and live-out masks of blocks [i, n) of a 60-bit solver state `st` in one pass.
+func xaAirRaLivBmDecode(i any, n any, st any, ins any, outs any) any {
 	if (i >= n) {
 		return alCons(xaAirListToVec(reverse(ins)), xaAirListToVec(reverse(outs)))
 	} else {
-		st := alGet(states, i)
-		if (st == nil) {
-			return xaAirRaLivBmDecode(alWrap((i + 1)), n, states, alCons(nil, ins), alCons(nil, outs))
-		} else {
-			return xaAirRaLivBmDecode(
-				alWrap((i + 1)),
-				n,
-				states,
-				alCons(xaAirRaBmToList(alHead(st)), ins),
-				alCons(xaAirRaBmToList(alTail(st)), outs),
-			)
-		}
+		return xaAirRaLivBmDecode(
+			alWrap((i + 1)),
+			n,
+			st,
+			alCons(xaAirRaBmToList(alVecRef(st, i)), ins),
+			alCons(xaAirRaBmToList(alVecRef(st, alWrap((n + i)))), outs),
+		)
 	}
 }
 
@@ -3670,34 +4181,30 @@ func xaAirRaLivBmDecode(i any, n any, states any, ins any, outs any) any {
 func xaAirRaLivenessGeneral(mfn any, order any, maxIters any) any {
 	blks := alVecRef(mfn, 3)
 	nblks := alLen(blks)
-	pre := xaAirRaLivPrecomputeLoop(blks, 0, nblks, nil, nil, nil, nil, map[any]any{})
-	useVec := nth(0, pre)
-	defVec := nth(1, pre)
-	paramVec := nth(2, pre)
-	ecVec := nth(3, pre)
-	predsVec := xaAirRaLivPredsVecLoop(0, nblks, nth(4, pre), nil)
+	vregs := alVecRef(mfn, 2)
+	nv := alLen(vregs)
+	lim := func() any { if ((nv <= 1024) && alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, nv))) { return nv }; return 0 }()
+	pre := xaAirRaLivPrecomputeLoop(blks, 0, nblks, lim, nil, nil, nil, nil)
 	initFront := reverse(order)
-	initQ := alCons(initFront, nil)
-	initInWl := xaAirRaWlInit(initFront, nblks)
 	effMax := func() any { if (numberp(maxIters) && (maxIters > 0)) { return maxIters }; return alWrap((nblks * 32)) }()
 	res := xaAirRaLivWlLoop(
-		initQ,
-		initInWl,
+		alCons(initFront, nil),
+		xaAirRaLivWlInit(initFront, nblks),
 		blks,
 		nblks,
-		useVec,
-		defVec,
-		paramVec,
-		ecVec,
-		predsVec,
-		map[any]any{},
-		map[any]any{},
+		nth(0, pre),
+		nth(1, pre),
+		nth(2, pre),
+		nth(3, pre),
+		xaAirRaLivPredsPv(blks, nblks),
+		xaAirRaPaNew(nblks),
+		xaAirRaPaNew(nblks),
 		0,
 		effMax,
 	)
 	return []any{
-		xaAirRaLivMapToVecLoop(0, nblks, nth(0, res), nil),
-		xaAirRaLivMapToVecLoop(0, nblks, nth(1, res), nil),
+		xaAirRaPaToVec(nth(0, res), 0, nblks, nil),
+		xaAirRaPaToVec(nth(1, res), 0, nblks, nil),
 		nth(2, res),
 		nth(3, res),
 		true,
@@ -3857,15 +4364,15 @@ func xaAirRaLivBm2EcMap(ecs any, ecMap any) any {
 	}
 }
 
-// Precomputes 2-word bitmask tables and arena presence across all blocks.
-func xaAirRaLivBm2Precompute(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, predsMap any, hasA any) any {
+// Precomputes 2-word bitmask tables and arena presence across all blocks; returns
+// `(use-vec def-vec param-vec ec-vec has-arena)` or nil.
+func xaAirRaLivBm2Precompute(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, hasA any) any {
 	if (i >= nblks) {
 		return []any{
 			xaAirListToVec(reverse(useAcc)),
 			xaAirListToVec(reverse(defAcc)),
 			xaAirListToVec(reverse(paramAcc)),
 			xaAirListToVec(reverse(ecAcc)),
-			predsMap,
 			hasA,
 		}
 	} else {
@@ -3891,7 +4398,6 @@ func xaAirRaLivBm2Precompute(blks any, i any, nblks any, useAcc any, defAcc any,
 						alCons(nth(1, ud), defAcc),
 						alCons(pBm, paramAcc),
 						alCons(ecMap, ecAcc),
-						xaAirRaLivAddPreds(alVecRef(blk, 5), i, nblks, predsMap),
 						nth(2, ud),
 					)
 				}
@@ -3900,82 +4406,159 @@ func xaAirRaLivBm2Precompute(blks any, i any, nblks any, useAcc any, defAcc any,
 	}
 }
 
-// Evaluates 2-word `live-out(B)` over successors via inline 60-bit bitwise ops.
-func xaAirRaLivBm2ComputeOut(succs any, nblks any, liveIn any, paramVec any, ecMap any, a0 any, a1 any) any {
+// 120-bit live-out of a block over its successors `succs` (live-in words `st[2s]`, `st[2s+1]`) into the scratch
+// slots `st[5n]`, `st[5n+1]`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBm2Out(succs any, n any, paramVec any, ecMap any, a0 any, a1 any, st []int64) []int64 {
 	if (succs == nil) {
-		return alCons(a0, a1)
+		return i64VecSet(i64VecSet(st, alWrap((5 * n)), a0), alWrap((alWrap((5 * n)) + 1)), a1)
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) && (s < nblks)) {
-			si := alGet(liveIn, s)
-			si0 := func() any { if (si == nil) { return 0 }; return alHead(si) }()
-			si1 := func() any { if (si == nil) { return 0 }; return alTail(si) }()
+		if ((s >= 0) && (s < n)) {
 			sp := alVecRef(paramVec, s)
 			ec := func() any { if vecp(ecMap) { return nil }; return xaAirRaAlistGetInt(s, ecMap) }()
-			e0 := (xaAirRaBmAndnot(si0, alHead(sp)) | func() any { if (ec == nil) { return 0 }; return alHead(ec) }())
-			e1 := (xaAirRaBmAndnot(si1, alTail(sp)) | func() any { if (ec == nil) { return 0 }; return alTail(ec) }())
-			return xaAirRaLivBm2ComputeOut(alTail(succs), nblks, liveIn, paramVec, ecMap, (a0 | e0), (a1 | e1))
+			e0 := (xaAirRaBmAndnot(alVecRef(st, alWrap((2 * s))), alHead(sp)) | func() any { if (ec == nil) { return 0 }; return alHead(ec) }())
+			e1 := (xaAirRaBmAndnot(alVecRef(st, alWrap((alWrap((2 * s)) + 1))), alTail(sp)) | func() any { if (ec == nil) { return 0 }; return alTail(ec) }())
+			return xaAirRaLivBm2Out(alTail(succs), n, paramVec, ecMap, (a0 | e0), (a1 | e1), st)
 		} else {
-			return xaAirRaLivBm2ComputeOut(alTail(succs), nblks, liveIn, paramVec, ecMap, a0, a1)
+			return xaAirRaLivBm2Out(alTail(succs), n, paramVec, ecMap, a0, a1, st)
 		}
 	}
 }
 
-// Backward FIFO worklist solving 120-bit liveness fixpoints.
-func xaAirRaLivBm2WlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, predsVec any, liveIn any, liveOut any, iters any, maxIters any) any {
-	if alTruthy(xaAirRaQEmptyP(q)) {
-		return []any{liveIn, liveOut, iters, nil}
+// 120-bit worklist (see the bitmask solver section comment, W = 2).
+// local
+// !unique: st: !i64-vec
+func xaAirRaLivBm2WlLoop(q any, wl any, k any, e any, blks any, n any, useVec any, defVec any, paramVec any, ecVec any, pv any, st []int64, iters any, maxIters any) any {
+	if (k < e) {
+		b := alVecRef(pv, alWrap((alWrap((2 * n)) + k)))
+		if (wl >= 0) {
+			bit := alWrap(alShl(1, b))
+			if ((wl & bit) == 0) {
+				return xaAirRaLivBm2WlLoop(
+					xaAirRaQPush(b, q),
+					(wl | bit),
+					alWrap((k + 1)),
+					e,
+					blks,
+					n,
+					useVec,
+					defVec,
+					paramVec,
+					ecVec,
+					pv,
+					st,
+					iters,
+					maxIters,
+				)
+			} else {
+				return xaAirRaLivBm2WlLoop(
+					q,
+					wl,
+					alWrap((k + 1)),
+					e,
+					blks,
+					n,
+					useVec,
+					defVec,
+					paramVec,
+					ecVec,
+					pv,
+					st,
+					iters,
+					maxIters,
+				)
+			}
+		} else if (alVecRef(st, alWrap((alWrap((4 * n)) + b))) == 0) {
+			return xaAirRaLivBm2WlLoop(
+				xaAirRaQPush(b, q),
+				wl,
+				alWrap((k + 1)),
+				e,
+				blks,
+				n,
+				useVec,
+				defVec,
+				paramVec,
+				ecVec,
+				pv,
+				i64VecSet(st, alWrap((alWrap((4 * n)) + b)), 1),
+				iters,
+				maxIters,
+			)
+		} else {
+			return xaAirRaLivBm2WlLoop(
+				q,
+				wl,
+				alWrap((k + 1)),
+				e,
+				blks,
+				n,
+				useVec,
+				defVec,
+				paramVec,
+				ecVec,
+				pv,
+				st,
+				iters,
+				maxIters,
+			)
+		}
+	} else if alTruthy(xaAirRaQEmptyP(q)) {
+		return []any{st, iters, nil}
 	} else if ((maxIters > 0) && (iters >= maxIters)) {
-		return []any{liveIn, liveOut, iters, true}
+		return []any{st, iters, true}
 	} else {
 		pop := xaAirRaQPop(q)
 		bid := alHead(pop)
 		q1 := alTail(pop)
-		inWl1 := func() any { if alTruthy(bmWlP) { return xaAirRaBmAndnot(inWl, alWrap(alShl(1, bid))) }; return alDel(inWl, bid) }()
-		blk := alVecRef(blks, bid)
-		no := xaAirRaLivBm2ComputeOut(alVecRef(blk, 5), nblks, liveIn, paramVec, alVecRef(ecVec, bid), 0, 0)
+		var st1 []int64 = func() any { if (wl < 0) { return i64VecSet(st, alWrap((alWrap((4 * n)) + bid)), 0) }; return st }() // !unique
+		var st2 []int64 = xaAirRaLivBm2Out(alVecRef(alVecRef(blks, bid), 5), n, paramVec, alVecRef(ecVec, bid), 0, 0, st1) // !unique
+		no0 := alVecRef(st2, alWrap((5 * n)))
+		no1 := alVecRef(st2, alWrap((alWrap((5 * n)) + 1)))
 		uv := alVecRef(useVec, bid)
 		dv := alVecRef(defVec, bid)
-		ni0 := (alHead(uv) | xaAirRaBmAndnot(alHead(no), alHead(dv)))
-		ni1 := (alTail(uv) | xaAirRaBmAndnot(alTail(no), alTail(dv)))
-		oi := alGet(liveIn, bid)
-		oo := alGet(liveOut, bid)
-		outSame := func() any { if (oo == nil) { return ((alHead(no) == 0) && (alTail(no) == 0)) }; return ((alHead(oo) == alHead(no)) && (alTail(oo) == alTail(no))) }()
-		inSame := func() any { if (oi == nil) { return ((ni0 == 0) && (ni1 == 0)) }; return ((alHead(oi) == ni0) && (alTail(oi) == ni1)) }()
-		liveOut1 := func() any { if alTruthy(outSame) { return liveOut }; return alPut(liveOut, bid, no) }()
+		ni0 := (alHead(uv) | xaAirRaBmAndnot(no0, alHead(dv)))
+		ni1 := (alTail(uv) | xaAirRaBmAndnot(no1, alTail(dv)))
+		ib := alWrap((2 * bid))
+		ob := alWrap((alWrap((2 * n)) + ib))
+		inSame := ((ni0 == alVecRef(st2, ib)) && (ni1 == alVecRef(st2, alWrap((ib + 1)))))
+		outSame := ((no0 == alVecRef(st2, ob)) && (no1 == alVecRef(st2, alWrap((ob + 1)))))
+		var st3 []int64 = func() any { if alTruthy(outSame) { return st2 }; return i64VecSet(i64VecSet(st2, ob, no0), alWrap((ob + 1)), no1) }() // !unique
+		var st4 []int64 = func() any { if alTruthy(inSame) { return st3 }; return i64VecSet(i64VecSet(st3, ib, ni0), alWrap((ib + 1)), ni1) }() // !unique
+		wl1 := func() any { if (wl < 0) { return wl }; return xaAirRaBmAndnot(wl, alWrap(alShl(1, bid))) }()
 		if alTruthy(inSame) {
 			return xaAirRaLivBm2WlLoop(
 				q1,
-				inWl1,
-				bmWlP,
+				wl1,
+				0,
+				0,
 				blks,
-				nblks,
+				n,
 				useVec,
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				liveIn,
-				liveOut1,
+				pv,
+				st4,
 				alWrap((iters + 1)),
 				maxIters,
 			)
 		} else {
-			liveIn1 := alPut(liveIn, bid, alCons(ni0, ni1))
-			pr := xaAirRaLivBmQPush(alVecRef(predsVec, bid), q1, inWl1, bmWlP)
 			return xaAirRaLivBm2WlLoop(
-				alHead(pr),
-				alTail(pr),
-				bmWlP,
+				q1,
+				wl1,
+				xaAirRaLpStart(pv, bid),
+				alVecRef(pv, bid),
 				blks,
-				nblks,
+				n,
 				useVec,
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				liveIn1,
-				liveOut1,
+				pv,
+				st4,
 				alWrap((iters + 1)),
 				maxIters,
 			)
@@ -3983,14 +4566,26 @@ func xaAirRaLivBm2WlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec
 	}
 }
 
-// Decodes each block's 2-word bitmask back into a canonical ascending integer-set list vector.
-func xaAirRaLivBm2MapToVec(i any, n any, m any, acc any) any {
+// Decodes the 2-word sets of blocks [i, n) at word base `base` of a 120-bit solver state `st` into canonical
+// ascending integer-set lists (a block vector).
+func xaAirRaLivBm2Decode(st any, base any, i any, n any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
 	} else {
-		p := alGet(m, i)
-		lst := func() any { if (p == nil) { return nil }; return reverse(xaAirRaBmToListRev(alTail(p), 60, xaAirRaBmToListRev(alHead(p), 0, nil))) }()
-		return xaAirRaLivBm2MapToVec(alWrap((i + 1)), n, m, alCons(lst, acc))
+		k := alWrap((base + alWrap((2 * i))))
+		return xaAirRaLivBm2Decode(
+			st,
+			base,
+			alWrap((i + 1)),
+			n,
+			alCons(reverse(
+				xaAirRaBmToListRev(
+					alVecRef(st, alWrap((k + 1))),
+					60,
+					xaAirRaBmToListRev(alVecRef(st, k), 0, nil),
+				),
+			), acc),
+		)
 	}
 }
 
@@ -4202,15 +4797,15 @@ func xaAirRaLivBm4EcMap(ecs any, ecMap any) any {
 	}
 }
 
-// Precomputes 4-word bitmask tables and arena presence across all blocks.
-func xaAirRaLivBm4Precompute(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, predsMap any, hasA any) any {
+// Precomputes 4-word bitmask tables and arena presence across all blocks; returns
+// `(use-vec def-vec param-vec ec-vec has-arena)` or nil.
+func xaAirRaLivBm4Precompute(blks any, i any, nblks any, useAcc any, defAcc any, paramAcc any, ecAcc any, hasA any) any {
 	if (i >= nblks) {
 		return []any{
 			xaAirListToVec(reverse(useAcc)),
 			xaAirListToVec(reverse(defAcc)),
 			xaAirListToVec(reverse(paramAcc)),
 			xaAirListToVec(reverse(ecAcc)),
-			predsMap,
 			hasA,
 		}
 	} else {
@@ -4236,7 +4831,6 @@ func xaAirRaLivBm4Precompute(blks any, i any, nblks any, useAcc any, defAcc any,
 						alCons(nth(1, ud), defAcc),
 						alCons(pBm, paramAcc),
 						alCons(ecMap, ecAcc),
-						xaAirRaLivAddPreds(alVecRef(blk, 5), i, nblks, predsMap),
 						nth(2, ud),
 					)
 				}
@@ -4245,125 +4839,218 @@ func xaAirRaLivBm4Precompute(blks any, i any, nblks any, useAcc any, defAcc any,
 	}
 }
 
-// Evaluates 4-word `live-out(B)` over successors via inline 60-bit bitwise ops.
-func xaAirRaLivBm4ComputeOut(succs any, nblks any, liveIn any, paramVec any, ecMap any, a0 any, a1 any, a2 any, a3 any) any {
+// 240-bit live-out of a block over its successors `succs` (live-in words `st[4s..4s+3]`) into the scratch slots
+// `st[9n..9n+3]`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBm4Out(succs any, n any, paramVec any, ecMap any, a0 any, a1 any, a2 any, a3 any, st []int64) []int64 {
 	if (succs == nil) {
-		return []any{a0, a1, a2, a3}
+		x := alWrap((9 * n))
+		return i64VecSet(
+			i64VecSet(i64VecSet(i64VecSet(st, x, a0), alWrap((x + 1)), a1), alWrap((x + 2)), a2),
+			alWrap((x + 3)),
+			a3,
+		)
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) && (s < nblks)) {
-			si := alGet(liveIn, s)
+		if ((s >= 0) && (s < n)) {
 			sp := alVecRef(paramVec, s)
 			ec := func() any { if vecp(ecMap) { return nil }; return xaAirRaAlistGetInt(s, ecMap) }()
-			e0 := (func() any { if (si == nil) { return 0 }; return xaAirRaBmAndnot(alVecRef(si, 0), alVecRef(sp, 0)) }() | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 0) }())
-			e1 := (func() any { if (si == nil) { return 0 }; return xaAirRaBmAndnot(alVecRef(si, 1), alVecRef(sp, 1)) }() | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 1) }())
-			e2 := (func() any { if (si == nil) { return 0 }; return xaAirRaBmAndnot(alVecRef(si, 2), alVecRef(sp, 2)) }() | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 2) }())
-			e3 := (func() any { if (si == nil) { return 0 }; return xaAirRaBmAndnot(alVecRef(si, 3), alVecRef(sp, 3)) }() | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 3) }())
-			return xaAirRaLivBm4ComputeOut(
+			b := alWrap((4 * s))
+			e0 := (xaAirRaBmAndnot(alVecRef(st, b), alVecRef(sp, 0)) | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 0) }())
+			e1 := (xaAirRaBmAndnot(alVecRef(st, alWrap((b + 1))), alVecRef(sp, 1)) | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 1) }())
+			e2 := (xaAirRaBmAndnot(alVecRef(st, alWrap((b + 2))), alVecRef(sp, 2)) | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 2) }())
+			e3 := (xaAirRaBmAndnot(alVecRef(st, alWrap((b + 3))), alVecRef(sp, 3)) | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, 3) }())
+			return xaAirRaLivBm4Out(
 				alTail(succs),
-				nblks,
-				liveIn,
+				n,
 				paramVec,
 				ecMap,
 				(a0 | e0),
 				(a1 | e1),
 				(a2 | e2),
 				(a3 | e3),
+				st,
 			)
 		} else {
-			return xaAirRaLivBm4ComputeOut(alTail(succs), nblks, liveIn, paramVec, ecMap, a0, a1, a2, a3)
+			return xaAirRaLivBm4Out(alTail(succs), n, paramVec, ecMap, a0, a1, a2, a3, st)
 		}
 	}
 }
 
-// Backward FIFO worklist solving 240-bit liveness fixpoints.
-func xaAirRaLivBm4WlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec any, defVec any, paramVec any, ecVec any, predsVec any, liveIn any, liveOut any, iters any, maxIters any) any {
-	if alTruthy(xaAirRaQEmptyP(q)) {
-		return []any{liveIn, liveOut, iters, nil}
+// 240-bit worklist (see the bitmask solver section comment, W = 4).
+// local
+// !unique: st: !i64-vec
+func xaAirRaLivBm4WlLoop(q any, wl any, k any, e any, blks any, n any, useVec any, defVec any, paramVec any, ecVec any, pv any, st []int64, iters any, maxIters any) any {
+	if (k < e) {
+		b := alVecRef(pv, alWrap((alWrap((2 * n)) + k)))
+		if (wl >= 0) {
+			bit := alWrap(alShl(1, b))
+			if ((wl & bit) == 0) {
+				return xaAirRaLivBm4WlLoop(
+					xaAirRaQPush(b, q),
+					(wl | bit),
+					alWrap((k + 1)),
+					e,
+					blks,
+					n,
+					useVec,
+					defVec,
+					paramVec,
+					ecVec,
+					pv,
+					st,
+					iters,
+					maxIters,
+				)
+			} else {
+				return xaAirRaLivBm4WlLoop(
+					q,
+					wl,
+					alWrap((k + 1)),
+					e,
+					blks,
+					n,
+					useVec,
+					defVec,
+					paramVec,
+					ecVec,
+					pv,
+					st,
+					iters,
+					maxIters,
+				)
+			}
+		} else if (alVecRef(st, alWrap((alWrap((8 * n)) + b))) == 0) {
+			return xaAirRaLivBm4WlLoop(
+				xaAirRaQPush(b, q),
+				wl,
+				alWrap((k + 1)),
+				e,
+				blks,
+				n,
+				useVec,
+				defVec,
+				paramVec,
+				ecVec,
+				pv,
+				i64VecSet(st, alWrap((alWrap((8 * n)) + b)), 1),
+				iters,
+				maxIters,
+			)
+		} else {
+			return xaAirRaLivBm4WlLoop(
+				q,
+				wl,
+				alWrap((k + 1)),
+				e,
+				blks,
+				n,
+				useVec,
+				defVec,
+				paramVec,
+				ecVec,
+				pv,
+				st,
+				iters,
+				maxIters,
+			)
+		}
+	} else if alTruthy(xaAirRaQEmptyP(q)) {
+		return []any{st, iters, nil}
 	} else if ((maxIters > 0) && (iters >= maxIters)) {
-		return []any{liveIn, liveOut, iters, true}
+		return []any{st, iters, true}
 	} else {
 		pop := xaAirRaQPop(q)
 		bid := alHead(pop)
 		q1 := alTail(pop)
-		inWl1 := func() any { if alTruthy(bmWlP) { return xaAirRaBmAndnot(inWl, alWrap(alShl(1, bid))) }; return alDel(inWl, bid) }()
-		blk := alVecRef(blks, bid)
-		no := xaAirRaLivBm4ComputeOut(
-			alVecRef(blk, 5),
-			nblks,
-			liveIn,
+		var st1 []int64 = func() any { if (wl < 0) { return i64VecSet(st, alWrap((alWrap((8 * n)) + bid)), 0) }; return st }() // !unique
+		var st2 []int64 = xaAirRaLivBm4Out(
+			alVecRef(alVecRef(blks, bid), 5),
+			n,
 			paramVec,
 			alVecRef(ecVec, bid),
 			0,
 			0,
 			0,
 			0,
-		)
+			st1,
+		) // !unique
+		x := alWrap((9 * n))
+		no0 := alVecRef(st2, x)
+		no1 := alVecRef(st2, alWrap((x + 1)))
+		no2 := alVecRef(st2, alWrap((x + 2)))
+		no3 := alVecRef(st2, alWrap((x + 3)))
 		uv := alVecRef(useVec, bid)
 		dv := alVecRef(defVec, bid)
-		ni0 := (alVecRef(uv, 0) | xaAirRaBmAndnot(alVecRef(no, 0), alVecRef(dv, 0)))
-		ni1 := (alVecRef(uv, 1) | xaAirRaBmAndnot(alVecRef(no, 1), alVecRef(dv, 1)))
-		ni2 := (alVecRef(uv, 2) | xaAirRaBmAndnot(alVecRef(no, 2), alVecRef(dv, 2)))
-		ni3 := (alVecRef(uv, 3) | xaAirRaBmAndnot(alVecRef(no, 3), alVecRef(dv, 3)))
-		oi := alGet(liveIn, bid)
-		oo := alGet(liveOut, bid)
-		outSame := func() any {
-			if (oo == nil) {
-				return ((alVecRef(no, 0) == 0) &&
-					(alVecRef(no, 1) == 0) &&
-					(alVecRef(no, 2) == 0) &&
-					(alVecRef(no, 3) == 0))
+		ni0 := (alVecRef(uv, 0) | xaAirRaBmAndnot(no0, alVecRef(dv, 0)))
+		ni1 := (alVecRef(uv, 1) | xaAirRaBmAndnot(no1, alVecRef(dv, 1)))
+		ni2 := (alVecRef(uv, 2) | xaAirRaBmAndnot(no2, alVecRef(dv, 2)))
+		ni3 := (alVecRef(uv, 3) | xaAirRaBmAndnot(no3, alVecRef(dv, 3)))
+		ib := alWrap((4 * bid))
+		ob := alWrap((alWrap((4 * n)) + ib))
+		inSame := ((ni0 == alVecRef(st2, ib)) &&
+			(ni1 == alVecRef(st2, alWrap((ib + 1)))) &&
+			(ni2 == alVecRef(st2, alWrap((ib + 2)))) &&
+			(ni3 == alVecRef(st2, alWrap((ib + 3)))))
+		outSame := ((no0 == alVecRef(st2, ob)) &&
+			(no1 == alVecRef(st2, alWrap((ob + 1)))) &&
+			(no2 == alVecRef(st2, alWrap((ob + 2)))) &&
+			(no3 == alVecRef(st2, alWrap((ob + 3)))))
+		var st3 []int64 = func() any {
+			if alTruthy(outSame) {
+				return st2
 			} else {
-				return ((alVecRef(oo, 0) == alVecRef(no, 0)) &&
-					(alVecRef(oo, 1) == alVecRef(no, 1)) &&
-					(alVecRef(oo, 2) == alVecRef(no, 2)) &&
-					(alVecRef(oo, 3) == alVecRef(no, 3)))
+				return i64VecSet(
+					i64VecSet(i64VecSet(i64VecSet(st2, ob, no0), alWrap((ob + 1)), no1), alWrap((ob + 2)), no2),
+					alWrap((ob + 3)),
+					no3,
+				)
 			}
-		}()
-		inSame := func() any {
-			if (oi == nil) {
-				return ((ni0 == 0) && (ni1 == 0) && (ni2 == 0) && (ni3 == 0))
+		}() // !unique
+		var st4 []int64 = func() any {
+			if alTruthy(inSame) {
+				return st3
 			} else {
-				return ((alVecRef(oi, 0) == ni0) &&
-					(alVecRef(oi, 1) == ni1) &&
-					(alVecRef(oi, 2) == ni2) &&
-					(alVecRef(oi, 3) == ni3))
+				return i64VecSet(
+					i64VecSet(i64VecSet(i64VecSet(st3, ib, ni0), alWrap((ib + 1)), ni1), alWrap((ib + 2)), ni2),
+					alWrap((ib + 3)),
+					ni3,
+				)
 			}
-		}()
-		liveOut1 := func() any { if alTruthy(outSame) { return liveOut }; return alPut(liveOut, bid, no) }()
+		}() // !unique
+		wl1 := func() any { if (wl < 0) { return wl }; return xaAirRaBmAndnot(wl, alWrap(alShl(1, bid))) }()
 		if alTruthy(inSame) {
 			return xaAirRaLivBm4WlLoop(
 				q1,
-				inWl1,
-				bmWlP,
+				wl1,
+				0,
+				0,
 				blks,
-				nblks,
+				n,
 				useVec,
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				liveIn,
-				liveOut1,
+				pv,
+				st4,
 				alWrap((iters + 1)),
 				maxIters,
 			)
 		} else {
-			liveIn1 := alPut(liveIn, bid, []any{ni0, ni1, ni2, ni3})
-			pr := xaAirRaLivBmQPush(alVecRef(predsVec, bid), q1, inWl1, bmWlP)
 			return xaAirRaLivBm4WlLoop(
-				alHead(pr),
-				alTail(pr),
-				bmWlP,
+				q1,
+				wl1,
+				xaAirRaLpStart(pv, bid),
+				alVecRef(pv, bid),
 				blks,
-				nblks,
+				n,
 				useVec,
 				defVec,
 				paramVec,
 				ecVec,
-				predsVec,
-				liveIn1,
-				liveOut1,
+				pv,
+				st4,
 				alWrap((iters + 1)),
 				maxIters,
 			)
@@ -4371,35 +5058,47 @@ func xaAirRaLivBm4WlLoop(q any, inWl any, bmWlP any, blks any, nblks any, useVec
 	}
 }
 
-// Decodes each block's 4-word bitmask back into a canonical ascending integer-set list vector.
-func xaAirRaLivBm4MapToVec(i any, n any, m any, acc any) any {
+// Decodes the 4-word sets of blocks [i, n) at word base `base` of a 240-bit solver state `st` into canonical
+// ascending integer-set lists (a block vector).
+func xaAirRaLivBm4Decode(st any, base any, i any, n any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
 	} else {
-		v := alGet(m, i)
-		lst := func() any {
-			if (v == nil) {
-				return nil
-			} else {
-				return reverse(
+		k := alWrap((base + alWrap((4 * i))))
+		return xaAirRaLivBm4Decode(
+			st,
+			base,
+			alWrap((i + 1)),
+			n,
+			alCons(reverse(
+				xaAirRaBmToListRev(
+					alVecRef(st, alWrap((k + 3))),
+					180,
 					xaAirRaBmToListRev(
-						alVecRef(v, 3),
-						180,
+						alVecRef(st, alWrap((k + 2))),
+						120,
 						xaAirRaBmToListRev(
-							alVecRef(v, 2),
-							120,
-							xaAirRaBmToListRev(alVecRef(v, 1), 60, xaAirRaBmToListRev(alVecRef(v, 0), 0, nil)),
+							alVecRef(st, alWrap((k + 1))),
+							60,
+							xaAirRaBmToListRev(alVecRef(st, k), 0, nil),
 						),
 					),
-				)
-			}
-		}()
-		return xaAirRaLivBm4MapToVec(alWrap((i + 1)), n, m, alCons(lst, acc))
+				),
+			), acc),
+		)
 	}
 }
 
+// General-solver liveness of `mfn` reporting the arena presence `has-a` found by a bitmask precompute (the fallback of
+// the bitmask solvers for functions whose state vector would exceed the in-place size cap).
+func xaAirRaLivenessGeneralHa(mfn any, order any, maxIters any, hasA any) any {
+	g := xaAirRaLivenessGeneral(mfn, order, maxIters)
+	return []any{nth(0, g), nth(1, g), nth(2, g), nth(3, g), hasA}
+}
+
 // Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
-// to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
+// to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
+// in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
 func xaAirRaLiveness(mfn any, order any, maxIters any) any {
 	blks := alVecRef(mfn, 3)
 	nblks := alLen(blks)
@@ -4408,142 +5107,102 @@ func xaAirRaLiveness(mfn any, order any, maxIters any) any {
 	if (nblks == 0) {
 		return []any{[]any{}, []any{}, 0, nil, nil}
 	} else if ((nv <= 60) && alTruthy(xaAirRaLivVregsBmOkP(vregs, 0, nv))) {
-		bmPre := xaAirRaLivBmPrecomputeLoop(blks, 0, nblks, nil, nil, nil, nil, map[any]any{}, nil)
-		if (bmPre == nil) {
-			return xaAirRaLivenessGeneral(mfn, order, maxIters)
-		} else {
-			useVec := nth(0, bmPre)
-			defVec := nth(1, bmPre)
-			paramVec := nth(2, bmPre)
-			ecVec := nth(3, bmPre)
-			predsVec := xaAirRaLivPredsVecLoop(0, nblks, nth(4, bmPre), nil)
-			initFront := reverse(order)
-			initQ := alCons(initFront, nil)
-			bmWlP := (nblks <= 60)
-			initInWl := func() any {
-				if alTruthy(bmWlP) {
-					b0 := xaAirRaBmFromListLoop(initFront, 0)
-					if (b0 < 0) {
-						return xaAirRaWlSetLoop(initFront, map[any]any{})
-					} else {
-						return b0
-					}
-				} else {
-					return xaAirRaWlSetLoop(initFront, map[any]any{})
-				}
-			}()
-			effBmWlP := alAnd(bmWlP, func() any { return numberp(initInWl) })
-			effMax := func() any { if (numberp(maxIters) && (maxIters > 0)) { return maxIters }; return alWrap((nblks * 32)) }()
-			res := xaAirRaLivBmWlLoop(
-				initQ,
-				initInWl,
-				effBmWlP,
-				blks,
-				nblks,
-				useVec,
-				defVec,
-				paramVec,
-				ecVec,
-				predsVec,
-				map[any]any{},
-				0,
-				effMax,
-			)
-			sets := xaAirRaLivBmDecode(0, nblks, alHead(res), nil, nil)
-			return []any{alHead(sets), alTail(sets), nth(1, res), nth(2, res), nth(5, bmPre)}
-		}
-	} else if ((nv <= 120) && alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, 120))) {
-		pre := xaAirRaLivBm2Precompute(blks, 0, nblks, nil, nil, nil, nil, map[any]any{}, nil)
+		pre := xaAirRaLivBmPrecomputeLoop(blks, 0, nblks, nil, nil, nil, nil, nil)
 		if (pre == nil) {
 			return xaAirRaLivenessGeneral(mfn, order, maxIters)
+		} else if (nblks > 1333) {
+			return xaAirRaLivenessGeneralHa(mfn, order, maxIters, nth(4, pre))
 		} else {
-			predsVec := xaAirRaLivPredsVecLoop(0, nblks, nth(4, pre), nil)
 			initFront := reverse(order)
-			initQ := alCons(initFront, nil)
-			bmWlP := (nblks <= 60)
-			initInWl := func() any {
-				if alTruthy(bmWlP) {
-					b0 := xaAirRaBmFromListLoop(initFront, 0)
-					if (b0 < 0) {
-						return xaAirRaWlSetLoop(initFront, map[any]any{})
-					} else {
-						return b0
-					}
-				} else {
-					return xaAirRaWlSetLoop(initFront, map[any]any{})
-				}
-			}()
-			effBmWlP := alAnd(bmWlP, func() any { return numberp(initInWl) })
+			wl := xaAirRaLivStWl(initFront, nblks)
 			effMax := func() any { if (numberp(maxIters) && (maxIters > 0)) { return maxIters }; return alWrap((nblks * 32)) }()
-			res := xaAirRaLivBm2WlLoop(
-				initQ,
-				initInWl,
-				effBmWlP,
+			res := xaAirRaLivBmWlLoop(
+				alCons(initFront, nil),
+				wl,
+				0,
+				0,
 				blks,
 				nblks,
 				nth(0, pre),
 				nth(1, pre),
 				nth(2, pre),
 				nth(3, pre),
-				predsVec,
-				map[any]any{},
-				map[any]any{},
+				xaAirRaLivPredsPv(blks, nblks),
+				xaAirRaLivStNew(initFront, wl, 1, nblks),
 				0,
 				effMax,
 			)
+			sets := xaAirRaLivBmDecode(0, nblks, nth(0, res), nil, nil)
+			return []any{alHead(sets), alTail(sets), nth(1, res), nth(2, res), nth(4, pre)}
+		}
+	} else if ((nv <= 120) && alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, 120))) {
+		pre := xaAirRaLivBm2Precompute(blks, 0, nblks, nil, nil, nil, nil, nil)
+		if (pre == nil) {
+			return xaAirRaLivenessGeneral(mfn, order, maxIters)
+		} else if (nblks > 799) {
+			return xaAirRaLivenessGeneralHa(mfn, order, maxIters, nth(4, pre))
+		} else {
+			initFront := reverse(order)
+			wl := xaAirRaLivStWl(initFront, nblks)
+			effMax := func() any { if (numberp(maxIters) && (maxIters > 0)) { return maxIters }; return alWrap((nblks * 32)) }()
+			res := xaAirRaLivBm2WlLoop(
+				alCons(initFront, nil),
+				wl,
+				0,
+				0,
+				blks,
+				nblks,
+				nth(0, pre),
+				nth(1, pre),
+				nth(2, pre),
+				nth(3, pre),
+				xaAirRaLivPredsPv(blks, nblks),
+				xaAirRaLivStNew(initFront, wl, 2, nblks),
+				0,
+				effMax,
+			)
+			st := nth(0, res)
 			return []any{
-				xaAirRaLivBm2MapToVec(0, nblks, nth(0, res), nil),
-				xaAirRaLivBm2MapToVec(0, nblks, nth(1, res), nil),
+				xaAirRaLivBm2Decode(st, 0, 0, nblks, nil),
+				xaAirRaLivBm2Decode(st, alWrap((2 * nblks)), 0, nblks, nil),
+				nth(1, res),
 				nth(2, res),
-				nth(3, res),
-				nth(5, pre),
+				nth(4, pre),
 			}
 		}
 	} else if ((nv <= 240) && alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, 240))) {
-		pre := xaAirRaLivBm4Precompute(blks, 0, nblks, nil, nil, nil, nil, map[any]any{}, nil)
+		pre := xaAirRaLivBm4Precompute(blks, 0, nblks, nil, nil, nil, nil, nil)
 		if (pre == nil) {
 			return xaAirRaLivenessGeneral(mfn, order, maxIters)
+		} else if (nblks > 443) {
+			return xaAirRaLivenessGeneralHa(mfn, order, maxIters, nth(4, pre))
 		} else {
-			predsVec := xaAirRaLivPredsVecLoop(0, nblks, nth(4, pre), nil)
 			initFront := reverse(order)
-			initQ := alCons(initFront, nil)
-			bmWlP := (nblks <= 60)
-			initInWl := func() any {
-				if alTruthy(bmWlP) {
-					b0 := xaAirRaBmFromListLoop(initFront, 0)
-					if (b0 < 0) {
-						return xaAirRaWlSetLoop(initFront, map[any]any{})
-					} else {
-						return b0
-					}
-				} else {
-					return xaAirRaWlSetLoop(initFront, map[any]any{})
-				}
-			}()
-			effBmWlP := alAnd(bmWlP, func() any { return numberp(initInWl) })
+			wl := xaAirRaLivStWl(initFront, nblks)
 			effMax := func() any { if (numberp(maxIters) && (maxIters > 0)) { return maxIters }; return alWrap((nblks * 32)) }()
 			res := xaAirRaLivBm4WlLoop(
-				initQ,
-				initInWl,
-				effBmWlP,
+				alCons(initFront, nil),
+				wl,
+				0,
+				0,
 				blks,
 				nblks,
 				nth(0, pre),
 				nth(1, pre),
 				nth(2, pre),
 				nth(3, pre),
-				predsVec,
-				map[any]any{},
-				map[any]any{},
+				xaAirRaLivPredsPv(blks, nblks),
+				xaAirRaLivStNew(initFront, wl, 4, nblks),
 				0,
 				effMax,
 			)
+			st := nth(0, res)
 			return []any{
-				xaAirRaLivBm4MapToVec(0, nblks, nth(0, res), nil),
-				xaAirRaLivBm4MapToVec(0, nblks, nth(1, res), nil),
+				xaAirRaLivBm4Decode(st, 0, 0, nblks, nil),
+				xaAirRaLivBm4Decode(st, alWrap((4 * nblks)), 0, nblks, nil),
+				nth(1, res),
 				nth(2, res),
-				nth(3, res),
-				nth(5, pre),
+				nth(4, pre),
 			}
 		}
 	} else {
@@ -4784,10 +5443,10 @@ func xaAirRaAssignArenaIdsBlks(blks any, i any, n any, nextRid any, idMap any) a
 
 // Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car).
 // Steps enclosing arena and catch stacks through a block's instructions, snapshotting `(hid astk cstk)` at each
-// `h.catch.enter` site (`ce-rem`: ascending `(inst-idx . handler-bid)`) and collecting all active handlers `act-acc`.
-func xaAirRaArenaBlkStep(minsts any, i any, n any, bid any, idMap any, astk any, cstk any, ceRem any, hAcc any, actAcc any) any {
+// `h.catch.enter` site (`ce-rem`: ascending `(inst-idx . handler-bid)`); returns `(vec astk cstk snapshots)`.
+func xaAirRaArenaBlkStep(minsts any, i any, n any, bid any, idMap any, astk any, cstk any, ceRem any, hAcc any) any {
 	if (i >= n) {
-		return []any{astk, cstk, reverse(hAcc), actAcc}
+		return []any{astk, cstk, reverse(hAcc)}
 	} else {
 		fl := xaAirRaMinstFlags(alVecRef(minsts, i))
 		ceHit := (pairp(ceRem) && (alHead(alHead(ceRem)) == i))
@@ -4806,7 +5465,6 @@ func xaAirRaArenaBlkStep(minsts any, i any, n any, bid any, idMap any, astk any,
 				return cstk
 			}
 		}()
-		act1 := func() any { if alTruthy(ceHit) { return alCons(alTail(alHead(ceRem)), actAcc) }; return actAcc }()
 		astk1 := func() any {
 			if (!((fl & 16) == 0)) {
 				rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
@@ -4822,7 +5480,7 @@ func xaAirRaArenaBlkStep(minsts any, i any, n any, bid any, idMap any, astk any,
 				return astk
 			}
 		}()
-		return xaAirRaArenaBlkStep(minsts, alWrap((i + 1)), n, bid, idMap, astk1, cstk1, ceNext, hAcc1, act1)
+		return xaAirRaArenaBlkStep(minsts, alWrap((i + 1)), n, bid, idMap, astk1, cstk1, ceNext, hAcc1)
 	}
 }
 
@@ -4850,22 +5508,18 @@ func xaAirRaArenaPropHandlers(hEdges any, nblks any, arenaIn any, cstkIn any, q 
 	}
 }
 
-// Propagates a block's exit arena and catch stacks to unvisited normal CFG successors on the BFS queue, skipping
-// active catch handlers (`exempt`) on hand-built MIR blocks that lack an explicit normal-successor list.
-func xaAirRaArenaPropSuccs(succs any, outAstk any, outCstk any, exempt any, nblks any, arenaIn any, cstkIn any, q any, vis any) any {
+// Propagates a block's exit arena and catch stacks to unvisited normal CFG successors on the BFS queue. Its
+// abnormal catch edges are not among them: their handlers enter with the snapshot of their own `h.catch.enter`.
+func xaAirRaArenaPropSuccs(succs any, outAstk any, outCstk any, nblks any, arenaIn any, cstkIn any, q any, vis any) any {
 	if (succs == nil) {
 		return []any{arenaIn, cstkIn, q, vis}
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) &&
-			(s < nblks) &&
-			(!(pairp(exempt) && alTruthy(xaAirRaInListP(s, exempt)))) &&
-			(!(alHas(vis, s)))) {
+		if ((s >= 0) && (s < nblks) && (!(alHas(vis, s)))) {
 			return xaAirRaArenaPropSuccs(
 				alTail(succs),
 				outAstk,
 				outCstk,
-				exempt,
 				nblks,
 				alPut(arenaIn, s, outAstk),
 				alPut(cstkIn, s, outCstk),
@@ -4873,7 +5527,7 @@ func xaAirRaArenaPropSuccs(succs any, outAstk any, outCstk any, exempt any, nblk
 				alPut(vis, s, true),
 			)
 		} else {
-			return xaAirRaArenaPropSuccs(alTail(succs), outAstk, outCstk, exempt, nblks, arenaIn, cstkIn, q, vis)
+			return xaAirRaArenaPropSuccs(alTail(succs), outAstk, outCstk, nblks, arenaIn, cstkIn, q, vis)
 		}
 	}
 }
@@ -4900,20 +5554,12 @@ func xaAirRaArenaWlLoop(q any, vis any, blks any, nblks any, idMap any, arenaIn 
 			inCstk,
 			xaAirRaMblkCatchEnters(blk),
 			nil,
-			inCstk,
 		)
-		outAstk := alVecRef(step, 0)
-		outCstk := alVecRef(step, 1)
-		hEdges := alVecRef(step, 2)
-		actH := alVecRef(step, 3)
-		hasNs := xaAirRaMblkHasNormSuccsP(blk)
-		nsuccs := func() any { if alTruthy(hasNs) { return xaAirRaMblkNormSuccs(blk) }; return xaAirRaMblkSuccs(blk) }()
-		r1 := xaAirRaArenaPropHandlers(hEdges, nblks, arenaIn, cstkIn, q1, vis)
+		r1 := xaAirRaArenaPropHandlers(alVecRef(step, 2), nblks, arenaIn, cstkIn, q1, vis)
 		res := xaAirRaArenaPropSuccs(
-			nsuccs,
-			outAstk,
-			outCstk,
-			func() any { if alTruthy(hasNs) { return nil }; return actH }(),
+			xaAirRaMblkNormSuccs(blk),
+			alVecRef(step, 0),
+			alVecRef(step, 1),
 			nblks,
 			alVecRef(r1, 0),
 			alVecRef(r1, 1),
@@ -4969,27 +5615,26 @@ func xaAirRaArenaHsnapConflictBlk(hsnaps any, nblks any, arenaIn any) any {
 }
 
 // Returns the first normal successor block id whose recorded entry stack is missing or disagrees with `stk`, or nil.
-// When `exempt` is non-nil (hand-built MIR without slot 9), skips handlers active on this block's own catch stack.
-func xaAirRaArenaSuccConflictBlk(succs any, stk any, exempt any, nblks any, arenaIn any) any {
+// A jump, branch or back edge into a handler is checked like any other edge; an abnormal catch edge is not in the
+// list, since its unwind leaves from inside the block and xa-air-ra-arena-hsnap-conflict-blk settles its snapshot.
+func xaAirRaArenaSuccConflictBlk(succs any, stk any, nblks any, arenaIn any) any {
 	if (succs == nil) {
 		return nil
 	} else {
 		s := alHead(succs)
 		if ((s < 0) || (s >= nblks)) {
-			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, exempt, nblks, arenaIn)
-		} else if (pairp(exempt) && alTruthy(xaAirRaInListP(s, exempt))) {
-			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, exempt, nblks, arenaIn)
+			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, nblks, arenaIn)
 		} else if ((!(alHas(arenaIn, s))) || (!(alTruthy(xaAirRaArenaStkEqP(alGet(arenaIn, s), stk))))) {
 			return s
 		} else {
-			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, exempt, nblks, arenaIn)
+			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, nblks, arenaIn)
 		}
 	}
 }
 
 // Returns the target block id of the first merge reached with two different arena region stacks, else nil.
-// Checks `h.catch.enter` snapshots and normal edges strictly over reached blocks (never exempting unreachable
-// catch-enters or unrelated normal jumps into a handler block).
+// Checks `h.catch.enter` snapshots and normal edges (xa-air-ra-mblk-norm-succs) strictly over reached blocks, so an
+// unreachable `h.catch.enter` exempts nothing and no normal edge into a handler is skipped.
 func xaAirRaArenaConflictBlk(blks any, i any, nblks any, idMap any, arenaIn any, cstkIn any) any {
 	if (i >= nblks) {
 		return nil
@@ -4998,7 +5643,6 @@ func xaAirRaArenaConflictBlk(blks any, i any, nblks any, idMap any, arenaIn any,
 	} else {
 		blk := alVecRef(blks, i)
 		minsts := xaAirRaMblkMinsts(blk)
-		inCstk := alGet(cstkIn, i)
 		step := xaAirRaArenaBlkStep(
 			minsts,
 			0,
@@ -5006,24 +5650,15 @@ func xaAirRaArenaConflictBlk(blks any, i any, nblks any, idMap any, arenaIn any,
 			i,
 			idMap,
 			alGet(arenaIn, i),
-			inCstk,
+			alGet(cstkIn, i),
 			xaAirRaMblkCatchEnters(blk),
 			nil,
-			inCstk,
 		)
 		hc := xaAirRaArenaHsnapConflictBlk(alVecRef(step, 2), nblks, arenaIn)
 		if (!(hc == nil)) {
 			return hc
 		} else {
-			hasNs := xaAirRaMblkHasNormSuccsP(blk)
-			nsuccs := func() any { if alTruthy(hasNs) { return xaAirRaMblkNormSuccs(blk) }; return xaAirRaMblkSuccs(blk) }()
-			sc := xaAirRaArenaSuccConflictBlk(
-				nsuccs,
-				alVecRef(step, 0),
-				func() any { if alTruthy(hasNs) { return nil }; return alVecRef(step, 3) }(),
-				nblks,
-				arenaIn,
-			)
+			sc := xaAirRaArenaSuccConflictBlk(xaAirRaMblkNormSuccs(blk), alVecRef(step, 0), nblks, arenaIn)
 			if (!(sc == nil)) {
 				return sc
 			} else {
@@ -5255,149 +5890,239 @@ func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap a
 			tied2Ev,
 		}
 	} else {
-		ipos := alWrap((blkStart + alWrap((2 * alWrap((i + 1))))))
 		mi := alVecRef(minsts, i)
-		uses := alVecRef(mi, 1)
-		defs := alVecRef(mi, 2)
 		clobs := alVecRef(mi, 3)
 		fl := alVecRef(mi, 4)
-		tcallP := func() any { if ((fl & 3) == 0) { return nil }; return xaAirVTailcallOpP(alVecRef(mi, 0)) }()
-		spP := ((!alTruthy(tcallP)) && (!((fl & 1) == 0)) && ((fl & 256) == 0))
-		callP := ((!alTruthy(tcallP)) && (!((fl & 2) == 0)))
-		fdefP := (!((fl & 4) == 0))
-		fuseP := (!((fl & 8) == 0))
-		aenterP := (!((fl & 16) == 0))
-		aexitP := (!((fl & 32) == 0))
-		fclobAcc1 := func() any {
-			if ((!(flagOpen == nil)) &&
-				(!alTruthy(fuseP)) &&
-				(alTruthy(fdefP) ||
-					alTruthy(callP) ||
-					(pairp(clobs) && alTruthy(xaAirRaInListP("flags", clobs))))) {
-				return alCons(ipos, fclobAcc)
-			} else {
-				return fclobAcc
-			}
-		}()
-		frAcc1 := func() any { if (alTruthy(fuseP) && (!(flagOpen == nil))) { return alCons(alCons(flagOpen, ipos), frAcc) }; return frAcc }()
-		flagOpen1 := func() any {
-			if alTruthy(fdefP) {
-				return ipos
-			} else if alTruthy(fuseP) {
-				return nil
-			} else {
-				return flagOpen
-			}
-		}()
-		closingRid := func() any { if (alTruthy(aexitP) && pairp(astk)) { return alHead(astk) }; return nil }()
-		astkAfterExit := func() any { if (alTruthy(aexitP) && pairp(astk)) { return alTail(astk) }; return astk }()
-		defRid := func() any { if pairp(astkAfterExit) { return alHead(astkAfterExit) }; return nil }()
-		ur := func() any {
-			if ((uses == nil) ||
-				((!alTruthy(stP)) &&
-					((alTruthy(coldP) && (!((fl & 2) == 0))) ||
-						alTruthy(func() any { if (alTail(uses) == nil) { return (!(pairp(alVecRef(alHead(uses), 2)))) }; return xaAirRaOpndsPlainP(uses) }())))) {
-				return nil
-			} else {
-				return xaAirRaIvExtendUses(uses, ipos, stP, spans, fixedEv)
-			}
-		}()
-		sp1 := func() any { if (ur == nil) { return spans }; return alHead(ur) }()
-		fm1 := func() any { if ((ur == nil) || alTruthy(coldP)) { return fixedEv }; return alTail(ur) }()
-		dr := func() any {
-			if ((defs == nil) ||
-				((!alTruthy(stP)) &&
-					(defRid == nil) &&
-					alTruthy(func() any { if (alTail(defs) == nil) { return (!(pairp(alVecRef(alHead(defs), 2)))) }; return xaAirRaOpndsPlainP(defs) }()))) {
-				return nil
-			} else {
-				return xaAirRaIvExtendDefs(defs, uses, ipos, defRid, stP, sp1, fm1, tiedEv, arenaM)
-			}
-		}()
-		oneDef := (pairp(defs) && (alTail(defs) == nil))
-		ohk := func() any { if (alTruthy(oneDef) && pairp(uses)) { return xaAirRaOpHintKind(alVecRef(mi, 0), x64P, (alTail(uses) == nil)) }; return 0 }()
-		copyP := (ohk == 4)
-		hk0 := func() any { if alTruthy(copyP) { return 0 }; return ohk }()
-		hk := func() any {
-			if (hk0 == 0) {
-				return 0
-			} else if (!(pairp(alVecRef(alHead(defs), 2)))) {
-				return hk0
-			} else if ((hk0 == 2) && pairp(alTail(uses))) {
-				return 2
-			} else {
-				return 0
-			}
-		}()
-		sp2 := func() any { if (dr == nil) { return sp1 }; return alVecRef(dr, 0) }()
-		fm2 := func() any { if (dr == nil) { return fm1 }; return alVecRef(dr, 1) }()
-		tm1 := func() any { if (dr == nil) { return tiedEv }; return alVecRef(dr, 2) }()
-		tm2 := func() any { if (alTruthy(copyP) || (hk == 1) || (hk == 3)) { return xaAirRaIvCopyHint(uses, defs, tm1) }; return tm1 }()
-		t2e := func() any {
-			if ((hk >= 2) &&
-				pairp(alTail(uses)) &&
-				(!(alVecRef(alHead(uses), 1) == alVecRef(alHead(alTail(uses)), 1)))) {
-				return alCons(alCons(alVecRef(alHead(defs), 1), alVecRef(alHead(alTail(uses)), 1)), tied2Ev)
-			} else {
-				return tied2Ev
-			}
-		}()
-		candNewP := alAnd(copyP, func() any { return (!(alVecRef(alHead(defs), 1) == alVecRef(alHead(uses), 1))) })
-		cand1 := func() any { if alTruthy(candNewP) { return alPut(cand, alVecRef(alHead(defs), 1), alVecRef(alHead(uses), 1)) }; return cand }()
-		am2 := func() any { if (dr == nil) { return arenaM }; return alVecRef(dr, 3) }()
-		astkNext := func() any {
-			if alTruthy(aenterP) {
-				rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
-				rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
-				return alCons(rid, astkAfterExit)
-			} else {
-				return astkAfterExit
-			}
-		}()
-		spAcc1 := func() any { if alTruthy(spP) { return alCons(ipos, spAcc) }; return spAcc }()
-		callAcc1 := func() any { if alTruthy(callP) { return alCons(ipos, callAcc) }; return callAcc }()
-		clobAcc1 := func() any { if (clobs == nil) { return clobAcc }; return alCons(alCons(ipos, clobs), clobAcc) }()
-		aeAcc1 := func() any { if alTruthy(aexitP) { return alCons([]any{ipos, xaAirRaLivOpndsVids(defs, nil), closingRid}, aeAcc) }; return aeAcc }()
-		cspAcc1 := func() any { if ((fl & 256) == 0) { return cspAcc }; return alCons(ipos, cspAcc) }()
-		softAcc1 := func() any { if ((!((fl & 2) == 0)) || (ur == nil)) { return softAcc }; return xaAirRaWalkSoftUses(uses, ipos, softAcc) }()
-		dlist1 := func() any {
-			if (defs == nil) {
-				return dlist
-			} else if alTruthy(oneDef) {
-				return alCons(alVecRef(alHead(defs), 1), dlist)
-			} else {
-				return xaAirRaLivSmallDefs(defs, dlist)
-			}
-		}()
-		return xaAirRaIvWalkInsts(
-			minsts,
-			alWrap((i + 1)),
-			n,
-			blkStart,
-			bid,
-			idMap,
-			astkNext,
-			stP,
-			sp2,
-			fm2,
-			tm2,
-			am2,
-			cand1,
-			flagOpen1,
-			frAcc1,
-			spAcc1,
-			callAcc1,
-			clobAcc1,
-			aeAcc1,
-			fclobAcc1,
-			cspAcc1,
-			softAcc1,
-			dlist1,
-			func() any { if alTruthy(candNewP) { return alCons(alVecRef(alHead(defs), 1), candL) }; return candL }(),
-			x64P,
-			coldP,
-			t2e,
-		)
+		if ((fl == 0) && (clobs == nil) && (astk == nil)) {
+			ipos := alWrap((blkStart + alWrap((2 * alWrap((i + 1))))))
+			uses := alVecRef(mi, 1)
+			defs := alVecRef(mi, 2)
+			ur := func() any {
+				if ((uses == nil) ||
+					((!alTruthy(stP)) &&
+						alTruthy(func() any { if (alTail(uses) == nil) { return (!(pairp(alVecRef(alHead(uses), 2)))) }; return xaAirRaOpndsPlainP(uses) }()))) {
+					return nil
+				} else {
+					return xaAirRaIvExtendUses(uses, ipos, stP, spans, fixedEv)
+				}
+			}()
+			sp1 := func() any { if (ur == nil) { return spans }; return alHead(ur) }()
+			fm1 := func() any { if ((ur == nil) || alTruthy(coldP)) { return fixedEv }; return alTail(ur) }()
+			dr := func() any {
+				if ((defs == nil) ||
+					((!alTruthy(stP)) &&
+						alTruthy(func() any { if (alTail(defs) == nil) { return (!(pairp(alVecRef(alHead(defs), 2)))) }; return xaAirRaOpndsPlainP(defs) }()))) {
+					return nil
+				} else {
+					return xaAirRaIvExtendDefs(defs, uses, ipos, nil, stP, sp1, fm1, tiedEv, arenaM)
+				}
+			}()
+			oneDef := (pairp(defs) && (alTail(defs) == nil))
+			ohk := func() any { if (alTruthy(oneDef) && pairp(uses)) { return xaAirRaOpHintKind(alVecRef(mi, 0), x64P, (alTail(uses) == nil)) }; return 0 }()
+			copyP := (ohk == 4)
+			hk0 := func() any { if alTruthy(copyP) { return 0 }; return ohk }()
+			hk := func() any {
+				if (hk0 == 0) {
+					return 0
+				} else if (!(pairp(alVecRef(alHead(defs), 2)))) {
+					return hk0
+				} else if ((hk0 == 2) && pairp(alTail(uses))) {
+					return 2
+				} else {
+					return 0
+				}
+			}()
+			tm1 := func() any { if (dr == nil) { return tiedEv }; return alVecRef(dr, 2) }()
+			tm2 := func() any { if (alTruthy(copyP) || (hk == 1) || (hk == 3)) { return xaAirRaIvCopyHint(uses, defs, tm1) }; return tm1 }()
+			t2e := func() any {
+				if ((hk >= 2) &&
+					pairp(alTail(uses)) &&
+					(!(alVecRef(alHead(uses), 1) == alVecRef(alHead(alTail(uses)), 1)))) {
+					return alCons(alCons(alVecRef(alHead(defs), 1), alVecRef(alHead(alTail(uses)), 1)), tied2Ev)
+				} else {
+					return tied2Ev
+				}
+			}()
+			candNewP := alAnd(copyP, func() any { return (!(alVecRef(alHead(defs), 1) == alVecRef(alHead(uses), 1))) })
+			return xaAirRaIvWalkInsts(
+				minsts,
+				alWrap((i + 1)),
+				n,
+				blkStart,
+				bid,
+				idMap,
+				astk,
+				stP,
+				func() any { if (dr == nil) { return sp1 }; return alVecRef(dr, 0) }(),
+				func() any { if (dr == nil) { return fm1 }; return alVecRef(dr, 1) }(),
+				tm2,
+				func() any { if (dr == nil) { return arenaM }; return alVecRef(dr, 3) }(),
+				func() any { if alTruthy(candNewP) { return alPut(cand, alVecRef(alHead(defs), 1), alVecRef(alHead(uses), 1)) }; return cand }(),
+				flagOpen,
+				frAcc,
+				spAcc,
+				callAcc,
+				clobAcc,
+				aeAcc,
+				fclobAcc,
+				cspAcc,
+				func() any { if (ur == nil) { return softAcc }; return xaAirRaWalkSoftUses(uses, ipos, softAcc) }(),
+				func() any {
+					if (defs == nil) {
+						return dlist
+					} else if alTruthy(oneDef) {
+						return alCons(alVecRef(alHead(defs), 1), dlist)
+					} else {
+						return xaAirRaLivSmallDefs(defs, dlist)
+					}
+				}(),
+				func() any { if alTruthy(candNewP) { return alCons(alVecRef(alHead(defs), 1), candL) }; return candL }(),
+				x64P,
+				coldP,
+				t2e,
+			)
+		} else {
+			ipos := alWrap((blkStart + alWrap((2 * alWrap((i + 1))))))
+			uses := alVecRef(mi, 1)
+			defs := alVecRef(mi, 2)
+			tcallP := func() any { if ((fl & 3) == 0) { return nil }; return xaAirVTailcallOpP(alVecRef(mi, 0)) }()
+			spP := ((!alTruthy(tcallP)) && (!((fl & 1) == 0)) && ((fl & 256) == 0))
+			callP := ((!alTruthy(tcallP)) && (!((fl & 2) == 0)))
+			fdefP := (!((fl & 4) == 0))
+			fuseP := (!((fl & 8) == 0))
+			aenterP := (!((fl & 16) == 0))
+			aexitP := (!((fl & 32) == 0))
+			fclobAcc1 := func() any {
+				if ((!(flagOpen == nil)) &&
+					(!alTruthy(fuseP)) &&
+					(alTruthy(fdefP) ||
+						alTruthy(callP) ||
+						(pairp(clobs) && alTruthy(xaAirRaInListP("flags", clobs))))) {
+					return alCons(ipos, fclobAcc)
+				} else {
+					return fclobAcc
+				}
+			}()
+			frAcc1 := func() any { if (alTruthy(fuseP) && (!(flagOpen == nil))) { return alCons(alCons(flagOpen, ipos), frAcc) }; return frAcc }()
+			flagOpen1 := func() any {
+				if alTruthy(fdefP) {
+					return ipos
+				} else if alTruthy(fuseP) {
+					return nil
+				} else {
+					return flagOpen
+				}
+			}()
+			closingRid := func() any { if (alTruthy(aexitP) && pairp(astk)) { return alHead(astk) }; return nil }()
+			astkAfterExit := func() any { if (alTruthy(aexitP) && pairp(astk)) { return alTail(astk) }; return astk }()
+			defRid := func() any { if pairp(astkAfterExit) { return alHead(astkAfterExit) }; return nil }()
+			ur := func() any {
+				if ((uses == nil) ||
+					((!alTruthy(stP)) &&
+						((alTruthy(coldP) && (!((fl & 2) == 0))) ||
+							alTruthy(func() any { if (alTail(uses) == nil) { return (!(pairp(alVecRef(alHead(uses), 2)))) }; return xaAirRaOpndsPlainP(uses) }())))) {
+					return nil
+				} else {
+					return xaAirRaIvExtendUses(uses, ipos, stP, spans, fixedEv)
+				}
+			}()
+			sp1 := func() any { if (ur == nil) { return spans }; return alHead(ur) }()
+			fm1 := func() any { if ((ur == nil) || alTruthy(coldP)) { return fixedEv }; return alTail(ur) }()
+			dr := func() any {
+				if ((defs == nil) ||
+					((!alTruthy(stP)) &&
+						(defRid == nil) &&
+						alTruthy(func() any { if (alTail(defs) == nil) { return (!(pairp(alVecRef(alHead(defs), 2)))) }; return xaAirRaOpndsPlainP(defs) }()))) {
+					return nil
+				} else {
+					return xaAirRaIvExtendDefs(defs, uses, ipos, defRid, stP, sp1, fm1, tiedEv, arenaM)
+				}
+			}()
+			oneDef := (pairp(defs) && (alTail(defs) == nil))
+			ohk := func() any { if (alTruthy(oneDef) && pairp(uses)) { return xaAirRaOpHintKind(alVecRef(mi, 0), x64P, (alTail(uses) == nil)) }; return 0 }()
+			copyP := (ohk == 4)
+			hk0 := func() any { if alTruthy(copyP) { return 0 }; return ohk }()
+			hk := func() any {
+				if (hk0 == 0) {
+					return 0
+				} else if (!(pairp(alVecRef(alHead(defs), 2)))) {
+					return hk0
+				} else if ((hk0 == 2) && pairp(alTail(uses))) {
+					return 2
+				} else {
+					return 0
+				}
+			}()
+			sp2 := func() any { if (dr == nil) { return sp1 }; return alVecRef(dr, 0) }()
+			fm2 := func() any { if (dr == nil) { return fm1 }; return alVecRef(dr, 1) }()
+			tm1 := func() any { if (dr == nil) { return tiedEv }; return alVecRef(dr, 2) }()
+			tm2 := func() any { if (alTruthy(copyP) || (hk == 1) || (hk == 3)) { return xaAirRaIvCopyHint(uses, defs, tm1) }; return tm1 }()
+			t2e := func() any {
+				if ((hk >= 2) &&
+					pairp(alTail(uses)) &&
+					(!(alVecRef(alHead(uses), 1) == alVecRef(alHead(alTail(uses)), 1)))) {
+					return alCons(alCons(alVecRef(alHead(defs), 1), alVecRef(alHead(alTail(uses)), 1)), tied2Ev)
+				} else {
+					return tied2Ev
+				}
+			}()
+			candNewP := alAnd(copyP, func() any { return (!(alVecRef(alHead(defs), 1) == alVecRef(alHead(uses), 1))) })
+			cand1 := func() any { if alTruthy(candNewP) { return alPut(cand, alVecRef(alHead(defs), 1), alVecRef(alHead(uses), 1)) }; return cand }()
+			am2 := func() any { if (dr == nil) { return arenaM }; return alVecRef(dr, 3) }()
+			astkNext := func() any {
+				if alTruthy(aenterP) {
+					rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
+					rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
+					return alCons(rid, astkAfterExit)
+				} else {
+					return astkAfterExit
+				}
+			}()
+			spAcc1 := func() any { if alTruthy(spP) { return alCons(ipos, spAcc) }; return spAcc }()
+			callAcc1 := func() any { if alTruthy(callP) { return alCons(ipos, callAcc) }; return callAcc }()
+			clobAcc1 := func() any { if (clobs == nil) { return clobAcc }; return alCons(alCons(ipos, clobs), clobAcc) }()
+			aeAcc1 := func() any { if alTruthy(aexitP) { return alCons([]any{ipos, xaAirRaLivOpndsVids(defs, nil), closingRid}, aeAcc) }; return aeAcc }()
+			cspAcc1 := func() any { if ((fl & 256) == 0) { return cspAcc }; return alCons(ipos, cspAcc) }()
+			softAcc1 := func() any { if ((!((fl & 2) == 0)) || (ur == nil)) { return softAcc }; return xaAirRaWalkSoftUses(uses, ipos, softAcc) }()
+			dlist1 := func() any {
+				if (defs == nil) {
+					return dlist
+				} else if alTruthy(oneDef) {
+					return alCons(alVecRef(alHead(defs), 1), dlist)
+				} else {
+					return xaAirRaLivSmallDefs(defs, dlist)
+				}
+			}()
+			return xaAirRaIvWalkInsts(
+				minsts,
+				alWrap((i + 1)),
+				n,
+				blkStart,
+				bid,
+				idMap,
+				astkNext,
+				stP,
+				sp2,
+				fm2,
+				tm2,
+				am2,
+				cand1,
+				flagOpen1,
+				frAcc1,
+				spAcc1,
+				callAcc1,
+				clobAcc1,
+				aeAcc1,
+				fclobAcc1,
+				cspAcc1,
+				softAcc1,
+				dlist1,
+				func() any { if alTruthy(candNewP) { return alCons(alVecRef(alHead(defs), 1), candL) }; return candL }(),
+				x64P,
+				coldP,
+				t2e,
+			)
+		}
 	}
 }
 
@@ -6502,10 +7227,24 @@ func xaAirRaCcCountList(dlist any, cnt any) any {
 	}
 }
 
+// Definition count of tracked vreg `v` in `cnt`, a map or a dense i64-vec (-1 for an untracked id); nil if untracked.
+func xaAirRaCcCnt(cnt any, v any) any {
+	if i64Vecp(cnt) {
+		c := alVecRef(cnt, v)
+		if (c < 0) {
+			return nil
+		} else {
+			return c
+		}
+	} else {
+		return alGet(cnt, v)
+	}
+}
+
 // True when candidate `d` is a qualifying pure copy: it and its source are each defined exactly once.
 func xaAirRaCcValidP(d any, cand any, cnt any) any {
 	u := alGet(cand, d)
-	return ((!(u == nil)) && alEqual(alGet(cnt, d), 1) && alEqual(alGet(cnt, u), 1))
+	return ((!(u == nil)) && alEqual(xaAirRaCcCnt(cnt, d), 1) && alEqual(xaAirRaCcCnt(cnt, u), 1))
 }
 
 // Class root of qualifying copy `v`: follows copy sources while they qualify, at most `k` hops (the checker's
@@ -6538,10 +7277,58 @@ func xaAirRaCcRootsLoop(ds any, cand any, cnt any, acc any) any {
 	}
 }
 
+// True when every candidate copy def of `ds` and its source (`cand`) is a fixnum vreg id in `0..n-1`, so the
+// definition counts fit a dense vector.
+func xaAirRaCcdOkP(ds any, cand any, n any) any {
+	if (ds == nil) {
+		return true
+	} else {
+		d := alHead(ds)
+		u := alGet(cand, alHead(ds))
+		if (numberp(d) && (d >= 0) && (d < n) && numberp(u) && (u >= 0) && (u < n)) {
+			return xaAirRaCcdOkP(alTail(ds), cand, n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Dense xa-air-ra-cc-want: seeds the counts of both ends of every candidate copy of `ds` to 0 (untracked ids hold -1).
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+func xaAirRaCcdWant(ds any, cand any, cnt []int64) []int64 {
+	if (ds == nil) {
+		return cnt
+	} else {
+		return xaAirRaCcdWant(
+			alTail(ds),
+			cand,
+			i64VecSet(i64VecSet(cnt, alHead(ds), 0), alGet(cand, alHead(ds)), 0),
+		)
+	}
+}
+
+// Dense xa-air-ra-cc-count-list: counts the definitions in `dlist` of the tracked vreg ids below `n`, in place.
+// local
+// !unique: cnt: !i64-vec, -> !i64-vec
+func xaAirRaCcdCount(dlist any, n any, cnt []int64) []int64 {
+	if (dlist == nil) {
+		return cnt
+	} else {
+		v := alHead(dlist)
+		if (numberp(v) && (v >= 0) && (v < n) && (alVecRef(cnt, v) >= 0)) {
+			return xaAirRaCcdCount(alTail(dlist), n, i64VecSet(cnt, v, alWrap((alVecRef(cnt, v) + 1))))
+		} else {
+			return xaAirRaCcdCount(alTail(dlist), n, cnt)
+		}
+	}
+}
+
 // Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
 // def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
-// walk's `dlist`) only for vregs that take part in a candidate.
-func xaAirRaCcRoots(cand any, candL any, dlist any) any {
+// walk's `dlist`) only for vregs that take part in a candidate, in a dense vector over the `n` vreg ids when they fit
+// (at most 4000 slots, so the in-place vector stays in the nursery).
+func xaAirRaCcRoots(cand any, candL any, dlist any, n any) any {
 	if (candL == nil) {
 		return nil
 	} else {
@@ -6549,7 +7336,7 @@ func xaAirRaCcRoots(cand any, candL any, dlist any) any {
 			xaAirRaCcRootsLoop(
 				candL,
 				cand,
-				xaAirRaCcCountList(dlist, xaAirRaCcWant(candL, cand, map[any]any{})),
+				func() any { if ((n <= 4000) && alTruthy(xaAirRaCcdOkP(candL, cand, n))) { return xaAirRaCcdCount(dlist, n, xaAirRaCcdWant(candL, cand, i64VecMake(n, -1))) }; return xaAirRaCcCountList(dlist, xaAirRaCcWant(candL, cand, map[any]any{})) }(),
 				nil,
 			),
 		)
@@ -7137,7 +7924,7 @@ func xaAirRaBuildIntervalsTgtOpt(mfn any, order any, liveIn any, liveOut any, si
 	fixedEv := xaAirRaSortCar(reverse(alVecRef(wres, 1)))
 	tiedEv := xaAirRaSortCar(reverse(alVecRef(wres, 2)))
 	tied2Ev := xaAirRaSortCar(reverse(alVecRef(wres, 17)))
-	croots := xaAirRaCcRoots(alVecRef(wres, 11), alVecRef(wres, 15), alVecRef(wres, 14))
+	croots := xaAirRaCcRoots(alVecRef(wres, 11), alVecRef(wres, 15), alVecRef(wres, 14), alLen(vregs))
 	nv := alLen(vregs)
 	hasArena := (alLen(arenaM) > 0)
 	hasMs := (alLen(mustSpillM) > 0)
@@ -7619,6 +8406,29 @@ func xaAirRaResolveParcopy(copies any, tmpReg any) any {
 		filtered := xaAirRaParcopyFilterSelf(copies, nil)
 		if (filtered == nil) {
 			return nil
+		} else if (alTail(filtered) == nil) {
+			d := alHead(alHead(filtered))
+			s := alTail(alHead(filtered))
+			return reverse(
+				xaAirRaParcopyEmitMov(
+					d,
+					s,
+					func() any {
+						if (!(alTruthy(xaAirRaParcopyFpSimdP(d)) || alTruthy(xaAirRaParcopyFpSimdP(s)))) {
+							if alEqual(tmpReg, "x16") {
+								return "x17"
+							} else {
+								return tmpReg
+							}
+						} else if (alTruthy(xaAirRaParcopySimdLocP(d)) || alTruthy(xaAirRaParcopySimdLocP(s))) {
+							return []any{alSym("simd-tmp2")}
+						} else {
+							return []any{alSym("fp-tmp2")}
+						}
+					}(),
+					nil,
+				),
+			)
 		} else {
 			parts := xaAirRaParcopyPartition(filtered)
 			gprPart := nth(0, parts)
@@ -8541,14 +9351,19 @@ func xaAirRaWvAdd(vid any, delta any, wm []int64) []int64 {
 	}
 }
 
-// Dense twin of xa-air-ra-w-opnds (operand vids read in place).
+// Dense twin of xa-air-ra-w-opnds (operand vids read in place, each added as xa-air-ra-wv-add does).
 // local
 // !unique: wm: !i64-vec, -> !i64-vec
 func xaAirRaWvOpnds(opnds any, delta any, wm []int64) []int64 {
 	if (opnds == nil) {
 		return wm
 	} else {
-		return xaAirRaWvOpnds(alTail(opnds), delta, xaAirRaWvAdd(alVecRef(alHead(opnds), 1), delta, wm))
+		vid := alVecRef(alHead(opnds), 1)
+		if (numberp(vid) && (vid >= 0) && (vid < alLen(wm))) {
+			return xaAirRaWvOpnds(alTail(opnds), delta, i64VecSet(wm, vid, alWrap((alVecRef(wm, vid) + delta))))
+		} else {
+			return xaAirRaWvOpnds(alTail(opnds), delta, wm)
+		}
 	}
 }
 
@@ -10285,11 +11100,12 @@ func xaAirRaSpanCsps(cspV any, s any, e any) any {
 	}
 }
 
-// Adds save entry `ent` under every cold-safepoint position of `ps`.
+// Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
+// when every position of `ps` is known to be one).
 func xaAirRaSaveAdd(ps any, cspM any, ent any, m any) any {
 	if (ps == nil) {
 		return m
-	} else if alHas(cspM, alHead(ps)) {
+	} else if ((cspM == nil) || alHas(cspM, alHead(ps))) {
 		return xaAirRaSaveAdd(alTail(ps), cspM, ent, alPut(m, alHead(ps), alCons(ent, alGet(m, alHead(ps)))))
 	} else {
 		return xaAirRaSaveAdd(alTail(ps), cspM, ent, m)
@@ -10298,8 +11114,10 @@ func xaAirRaSaveAdd(ps any, cspM any, ent any, m any) any {
 
 // Groups the intervals held in caller-saved registers (scratch or FP class) by the cold-safepoint positions they are
 // live across (hole-aware crossed positions, else the linear span, kept only inside a live range so a register shared
-// through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`.
-func xaAirRaSaveGroup(ivs any, cspM any, cspV any, locMap any, target any, m any) any {
+// through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
+// (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
+// set `csp-m` of `csps`, built on first use (nil until then).
+func xaAirRaSaveGroup(ivs any, csps any, cspM any, cspV any, locMap any, target any, m any) any {
 	if (ivs == nil) {
 		return m
 	} else {
@@ -10310,9 +11128,12 @@ func xaAirRaSaveGroup(ivs any, cspM any, cspV any, locMap any, target any, m any
 		loc := func() any { if (xp == nil) { return nil }; return alGet(locMap, vid) }()
 		if (stringp(loc) &&
 			(alTruthy(xaAirRaTgtIsScratchP(target, loc)) || alTruthy(xaAirRaTgtIsFpP(target, loc)))) {
+			listP := ((!(alEq(xp, alSym("span")))) && (!(alEq(xp, alSym("csp")))))
+			cm := func() any { if (alTruthy(listP) && (cspM == nil)) { return xaAirRaWlSetLoop(csps, map[any]any{}) }; return cspM }()
 			return xaAirRaSaveGroup(
 				alTail(ivs),
-				cspM,
+				csps,
+				cm,
 				cspV,
 				locMap,
 				target,
@@ -10330,13 +11151,13 @@ func xaAirRaSaveGroup(ivs any, cspM any, cspV any, locMap any, target any, m any
 						xaAirRaIvRanges(iv),
 						nil,
 					),
-					cspM,
+					func() any { if alTruthy(listP) { return cm }; return nil }(),
 					[]any{vid, loc, xaAirRaRepKind(alVecRef(iv, 1))},
 					m,
 				),
 			)
 		} else {
-			return xaAirRaSaveGroup(alTail(ivs), cspM, cspV, locMap, target, m)
+			return xaAirRaSaveGroup(alTail(ivs), csps, cspM, cspV, locMap, target, m)
 		}
 	}
 }
@@ -10418,14 +11239,7 @@ func xaAirRaBuildSavePlan(csps any, ivs any, locMap any, target any, gcBase any,
 	if (csps == nil) {
 		return []any{nil, 0, 0}
 	} else {
-		grp := xaAirRaSaveGroup(
-			ivs,
-			xaAirRaWlSetLoop(csps, map[any]any{}),
-			xaAirListToVec(csps),
-			locMap,
-			target,
-			map[any]any{},
-		)
+		grp := xaAirRaSaveGroup(ivs, csps, nil, xaAirListToVec(csps), locMap, target, map[any]any{})
 		if (alLen(grp) == 0) {
 			return []any{nil, 0, 0}
 		} else {
@@ -10887,22 +11701,25 @@ func xaAirRaLinOrder(mfn any) any {
 	blks := alVecRef(mfn, 3)
 	coldV := xaAirRaRpoColdVecLoop(blks, 0, alLen(blks), nil)
 	ord0 := xaAirRaSinkExitsLoop(xaAirRaRpoOrderCv(mfn, coldV), blks, coldV, nil, nil)
-	cands := xaAirRaTrapCands(ord0, blks, coldV, map[any]any{})
-	if (alLen(cands) == 0) {
+	cands := xaAirRaTrapCands(ord0, blks, coldV, nil)
+	if (cands == nil) {
 		return ord0
 	} else {
-		preds := xaAirRaUniquePredsLoop(blks, 0, alLen(blks), cands, map[any]any{})
-		hm := xaAirRaTrapHoistMap(ord0, blks, preds, coldV, map[any]any{}, map[any]any{})
-		if (alLen(alHead(hm)) == 0) {
+		nb := alLen(blks)
+		want := xaAirRaLivWlInit(cands, nb)
+		preds := xaAirRaUniquePredsLoop(blks, 0, nb, want, map[any]any{})
+		e0 := xaAirRaBsetNew(nb)
+		hm := xaAirRaTrapHoistMap(ord0, blks, want, preds, coldV, e0, e0, map[any]any{}, 0)
+		if (alVecRef(hm, 0) == 0) {
 			return ord0
 		} else {
-			return xaAirRaHoistTrapsLoop(ord0, alHead(hm), alTail(hm), nil)
+			return xaAirRaHoistTrapsLoop(ord0, alVecRef(hm, 1), alVecRef(hm, 2), alVecRef(hm, 3), nil)
 		}
 	}
 }
 
-// Maps each block id of the set `want` (nil: every block) to its only predecessor, or -1 when it has several (from every
-// block's successor list).
+// Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
+// (from every block's successor list).
 func xaAirRaUniquePredsLoop(blks any, i any, n any, want any, m any) any {
 	if (i >= n) {
 		return m
@@ -10912,25 +11729,26 @@ func xaAirRaUniquePredsLoop(blks any, i any, n any, want any, m any) any {
 			alWrap((i + 1)),
 			n,
 			want,
-			xaAirRaUniquePredsSuccs(alVecRef(alVecRef(blks, i), 5), i, want, m),
+			xaAirRaUniquePredsSuccs(alVecRef(alVecRef(blks, i), 5), i, n, want, m),
 		)
 	}
 }
 
-// Records predecessor `p` for each successor in `succs` that is in `want` (nil: all; a second distinct predecessor turns
-// the entry into -1).
-func xaAirRaUniquePredsSuccs(succs any, p any, want any, m any) any {
+// Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
+// distinct predecessor turns the entry into -1).
+func xaAirRaUniquePredsSuccs(succs any, p any, n any, want any, m any) any {
 	if (succs == nil) {
 		return m
 	} else {
 		s := alHead(succs)
-		if ((!(want == nil)) && (!(alHas(want, s)))) {
-			return xaAirRaUniquePredsSuccs(alTail(succs), p, want, m)
+		if (!((s >= 0) && (s < n) && alTruthy(xaAirRaBsetHas(want, s)))) {
+			return xaAirRaUniquePredsSuccs(alTail(succs), p, n, want, m)
 		} else {
 			cur := alGet(m, s)
 			return xaAirRaUniquePredsSuccs(
 				alTail(succs),
 				p,
+				n,
 				want,
 				func() any {
 					if (cur == nil) {
@@ -10946,11 +11764,11 @@ func xaAirRaUniquePredsSuccs(succs any, p any, want any, m any) any {
 	}
 }
 
-// Set of the blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap`
-// exits without successors, parameters or handler role).
-func xaAirRaTrapCands(ord any, blks any, coldV any, m any) any {
+// The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
+// without successors, parameters or handler role), consed onto `acc`.
+func xaAirRaTrapCands(ord any, blks any, coldV any, acc any) any {
 	if (ord == nil) {
-		return m
+		return acc
 	} else {
 		bid := alHead(ord)
 		blk := alVecRef(blks, bid)
@@ -10968,9 +11786,9 @@ func xaAirRaTrapCands(ord any, blks any, coldV any, m any) any {
 					(alVecRef(blk, 3) == nil) &&
 					(!(alTruthy(alVecRef(blk, 7)))) &&
 					alEqual(alVecRef(alVecRef(minsts, alWrap((nm - 1))), 0), "trap")) {
-					return alPut(m, bid, true)
+					return alCons(bid, acc)
 				} else {
-					return m
+					return acc
 				}
 			}(),
 		)
@@ -11036,43 +11854,51 @@ func xaAirRaMinstsFlagP(minsts any, i any, n any, mask any) any {
 	}
 }
 
-// Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
-func xaAirRaTrapHoistMap(ord any, blks any, preds any, coldV any, hset any, pm any) any {
+// Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
+// predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
+// block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
+func xaAirRaTrapHoistMap(ord any, blks any, want any, preds any, coldV any, hs any, ps any, pm any, k any) any {
 	if (ord == nil) {
-		return alCons(hset, pm)
+		return []any{k, hs, ps, pm}
 	} else {
 		bid := alHead(ord)
-		if alTruthy(xaAirRaHoistableTrapP(alVecRef(blks, bid), bid, preds, coldV)) {
+		if (alTruthy(xaAirRaBsetHas(want, bid)) &&
+			alTruthy(xaAirRaHoistableTrapP(alVecRef(blks, bid), bid, preds, coldV))) {
 			p := alGet(preds, bid)
 			return xaAirRaTrapHoistMap(
 				alTail(ord),
 				blks,
+				want,
 				preds,
 				coldV,
-				alPut(hset, bid, true),
+				xaAirRaBsetAdd(hs, bid),
+				func() any { if alTruthy(xaAirRaBsetHas(ps, p)) { return ps }; return xaAirRaBsetAdd(ps, p) }(),
 				alPut(pm, p, alCons(bid, alGet(pm, p))),
+				alWrap((k + 1)),
 			)
 		} else {
-			return xaAirRaTrapHoistMap(alTail(ord), blks, preds, coldV, hset, pm)
+			return xaAirRaTrapHoistMap(alTail(ord), blks, want, preds, coldV, hs, ps, pm, k)
 		}
 	}
 }
 
-// Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order).
-func xaAirRaHoistTrapsLoop(ord any, hset any, pm any, acc any) any {
+// Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
+// by the block set `ps`) right after it.
+func xaAirRaHoistTrapsLoop(ord any, hs any, ps any, pm any, acc any) any {
 	if (ord == nil) {
 		return reverse(acc)
 	} else {
 		bid := alHead(ord)
-		if alHas(hset, bid) {
-			return xaAirRaHoistTrapsLoop(alTail(ord), hset, pm, acc)
+		if alTruthy(xaAirRaBsetHas(hs, bid)) {
+			return xaAirRaHoistTrapsLoop(alTail(ord), hs, ps, pm, acc)
 		} else {
-			hs := alGet(pm, bid)
+			hl := func() any { if alTruthy(xaAirRaBsetHas(ps, bid)) { return alGet(pm, bid) }; return nil }()
 			return xaAirRaHoistTrapsLoop(
 				alTail(ord),
-				hset,
+				hs,
+				ps,
 				pm,
-				func() any { if (hs == nil) { return alCons(bid, acc) }; return xaAppendFast(hs, alCons(bid, acc)) }(),
+				func() any { if (hl == nil) { return alCons(bid, acc) }; return xaAppendFast(hl, alCons(bid, acc)) }(),
 			)
 		}
 	}
@@ -12405,28 +13231,24 @@ func xaAirRaChkArenaHEdges(hEdges any, bid any, nblks any, arenaIn any, errs any
 	}
 }
 
-// Verifies every normal successor edge from `bid` agrees with `out-stk` on its target's entry arena stack, skipping
-// active catch handlers (`exempt`) only on hand-built MIR blocks without an explicit normal-successor list.
-func xaAirRaChkArenaSuccEdges(succs any, bid any, outStk any, exempt any, nblks any, arenaIn any, errs any) any {
+// Verifies every normal successor edge from `bid` (xa-air-ra-mblk-norm-succs) agrees with `out-stk` on its target's
+// entry arena stack, a jump into a handler included; abnormal catch edges are left to xa-air-ra-chk-arena-h-edges.
+func xaAirRaChkArenaSuccEdges(succs any, bid any, outStk any, nblks any, arenaIn any, errs any) any {
 	if (succs == nil) {
 		return errs
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) &&
-			(s < nblks) &&
-			(!(pairp(exempt) && alTruthy(xaAirRaInListP(s, exempt)))) &&
-			((!(alHas(arenaIn, s))) || (!(alEqual(alGet(arenaIn, s), outStk))))) {
+		if ((s >= 0) && (s < nblks) && ((!(alHas(arenaIn, s))) || (!(alEqual(alGet(arenaIn, s), outStk))))) {
 			return xaAirRaChkArenaSuccEdges(
 				alTail(succs),
 				bid,
 				outStk,
-				exempt,
 				nblks,
 				arenaIn,
 				alCons(alCat("arena-cfg edge stack mismatch from block ", alCat(alStr(bid), alCat(" to ", alStr(s)))), errs),
 			)
 		} else {
-			return xaAirRaChkArenaSuccEdges(alTail(succs), bid, outStk, exempt, nblks, arenaIn, errs)
+			return xaAirRaChkArenaSuccEdges(alTail(succs), bid, outStk, nblks, arenaIn, errs)
 		}
 	}
 }
@@ -12442,7 +13264,6 @@ func xaAirRaChkArenaCfgBlks(ord any, blks any, nblks any, idMap any, arenaIn any
 		} else {
 			blk := alVecRef(blks, bid)
 			minsts := xaAirRaMblkMinsts(blk)
-			inCstk := alGet(cstkIn, bid)
 			step := xaAirRaArenaBlkStep(
 				minsts,
 				0,
@@ -12450,20 +13271,16 @@ func xaAirRaChkArenaCfgBlks(ord any, blks any, nblks any, idMap any, arenaIn any
 				bid,
 				idMap,
 				alGet(arenaIn, bid),
-				inCstk,
+				alGet(cstkIn, bid),
 				xaAirRaMblkCatchEnters(blk),
 				nil,
-				inCstk,
 			)
-			hasNs := xaAirRaMblkHasNormSuccsP(blk)
-			nsuccs := func() any { if alTruthy(hasNs) { return xaAirRaMblkNormSuccs(blk) }; return xaAirRaMblkSuccs(blk) }()
 			__th_1 := errs
 			__th_2 := xaAirRaChkArenaHEdges(alVecRef(step, 2), bid, nblks, arenaIn, __th_1)
 			__th_3 := xaAirRaChkArenaSuccEdges(
-				nsuccs,
+				xaAirRaMblkNormSuccs(blk),
 				bid,
 				alVecRef(step, 0),
-				func() any { if alTruthy(hasNs) { return nil }; return alVecRef(step, 3) }(),
 				nblks,
 				arenaIn,
 				__th_2,
@@ -14292,6 +15109,367 @@ func xaAirRaAeScrubsLocsP(locMap any, locs any, vids any) any {
 	}
 }
 
+// The cold handler block `hnd` (id `bid`) of the arena-edge fixtures, jumping to block `succ`.
+func xaAirRaArenaEdgeHnd(bid any, succ any) any {
+	return xaAirRaMkMblkH(
+		bid,
+		"hnd",
+		true,
+		true,
+		nil,
+		[]any{xaAirRaMkMinst("jump", nil, nil, nil, 0)},
+		[]any{succ},
+		nil,
+	)
+}
+
+// The returning exit block (id `bid`) of the arena-edge fixtures.
+func xaAirRaArenaEdgeRet(bid any) any {
+	return xaAirRaMkMblk(bid, "exit", nil, nil, []any{xaAirRaMkMinst("ret", nil, nil, nil, 0)}, nil, nil)
+}
+
+// An arena-edge fixture `(mfn . blamed-block)` over `blocks`, with two spare val vregs.
+func xaAirRaArenaEdgeMfn(nm any, blocks any, blame any) any {
+	return alCons(xaAirRaMkMfn(
+		nm,
+		xaAirListToVec([]any{xaAirRaMkVreg(0, "ev0", "val"), xaAirRaMkVreg(1, "ev1", "val")}),
+		xaAirListToVec(blocks),
+		true,
+		true,
+		nil,
+	), blame)
+}
+
+// Hand-built MIR functions probing which edges into a snapshot-seeded handler `hnd` the region checks compare, as
+// `(mfn . blamed-block)` (nil: accepted); each block lists its normal successors, the rest of its successors being
+// abnormal catch edges. `"diamond"` and `"loop"` jump into `hnd` normally (one arm, one back edge) after its frame
+// closed, `"open"` jumps in from inside the frame from a block with no call, `"reenter"` unwinds to `hnd` and then
+// jumps there after closing the frame and opening a region, `"unreached"` merges two stacks into a handler only an
+// unreachable `h.catch.enter` names, and `"m3"` / `"m4"` jump into `hnd` from inside its own open frame after
+// opening a region (with and without a call). Accepted: `"closed"` unwinds from a block that closes the frame with
+// the handler's stack restored, `"m1"` opens a region around the whole frame in one block, and `"m2"` opens a region
+// after closing the frame, so each unwind edge's block exit stack differs from the handler's snapshot.
+func xaAirRaArenaEdgeFixture(which any) any {
+	ce := xaAirRaMkMinst("h.catch.enter", nil, nil, nil, 65)
+	cx := xaAirRaMkMinst("h.catch.exit", nil, nil, nil, 129)
+	ae := xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16)
+	ax := xaAirRaMkMinst("h.arena.exit", nil, nil, nil, 33)
+	call := xaAirRaMkMinst("call", nil, nil, nil, 3)
+	jmp := xaAirRaMkMinst("jump", nil, nil, nil, 0)
+	br := xaAirRaMkMinst("br", nil, nil, nil, 0)
+	if alEqual(which, "diamond") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_diamond",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, call, cx, br},
+					[]any{1, 2, 3},
+					[]any{1, 2},
+					nil,
+					[]any{alCons(0, 3)},
+				),
+				xaAirRaMkMblk(1, "left", nil, nil, []any{ae, jmp}, []any{3}, nil),
+				xaAirRaMkMblk(2, "right", nil, nil, []any{jmp}, []any{4}, nil),
+				xaAirRaArenaEdgeHnd(3, 4),
+				xaAirRaArenaEdgeRet(4),
+			},
+			3,
+		)
+	} else if alEqual(which, "loop") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_loop",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, call, cx, jmp},
+					[]any{1, 2},
+					[]any{2},
+					nil,
+					[]any{alCons(0, 1)},
+				),
+				xaAirRaArenaEdgeHnd(1, 2),
+				xaAirRaMkMblk(2, "body", nil, nil, []any{ae, call, br}, []any{1, 3}, nil),
+				xaAirRaArenaEdgeRet(3),
+			},
+			1,
+		)
+	} else if alEqual(which, "open") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_open",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, br},
+					[]any{1, 2, 3},
+					[]any{1, 2},
+					nil,
+					[]any{alCons(0, 3)},
+				),
+				xaAirRaMkMblk(1, "left", nil, nil, []any{ae, jmp}, []any{3}, nil),
+				xaAirRaMkMblk(2, "right", nil, nil, []any{cx, jmp}, []any{4}, nil),
+				xaAirRaArenaEdgeHnd(3, 4),
+				xaAirRaArenaEdgeRet(4),
+			},
+			3,
+		)
+	} else if alEqual(which, "reenter") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_reenter",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, call, cx, ae, jmp},
+					[]any{1},
+					[]any{1},
+					nil,
+					[]any{alCons(0, 1)},
+				),
+				xaAirRaArenaEdgeHnd(1, 2),
+				xaAirRaArenaEdgeRet(2),
+			},
+			1,
+		)
+	} else if alEqual(which, "unreached") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_unreached",
+			[]any{
+				xaAirRaMkMblk(0, "entry", nil, nil, []any{br}, []any{1, 2}, nil),
+				xaAirRaMkMblk(1, "left", nil, nil, []any{ae, jmp}, []any{3}, nil),
+				xaAirRaMkMblk(2, "right", nil, nil, []any{jmp}, []any{3}, nil),
+				xaAirRaMkMblkH(
+					3,
+					"hnd",
+					true,
+					true,
+					nil,
+					[]any{xaAirRaMkMinst("ret", nil, nil, nil, 0)},
+					nil,
+					nil,
+				),
+				xaAirRaMkMblkHn(
+					4,
+					"dead",
+					nil,
+					nil,
+					nil,
+					[]any{ce, jmp},
+					[]any{3},
+					[]any{3},
+					nil,
+					[]any{alCons(0, 3)},
+				),
+			},
+			3,
+		)
+	} else if alEqual(which, "m3") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_m3",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, ae, call, jmp},
+					[]any{1},
+					[]any{1},
+					nil,
+					[]any{alCons(0, 1)},
+				),
+				xaAirRaArenaEdgeHnd(1, 2),
+				xaAirRaArenaEdgeRet(2),
+			},
+			1,
+		)
+	} else if alEqual(which, "m4") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_m4",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, ae, jmp},
+					[]any{1},
+					[]any{1},
+					nil,
+					[]any{alCons(0, 1)},
+				),
+				xaAirRaArenaEdgeHnd(1, 2),
+				xaAirRaArenaEdgeRet(2),
+			},
+			1,
+		)
+	} else if alEqual(which, "m1") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_m1",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ae, ce, call, cx, ax, jmp},
+					[]any{1, 2},
+					[]any{2},
+					nil,
+					[]any{alCons(1, 1)},
+				),
+				xaAirRaMkMblkH(1, "hnd", true, true, nil, []any{ax, jmp}, []any{2}, nil),
+				xaAirRaArenaEdgeRet(2),
+			},
+			nil,
+		)
+	} else if alEqual(which, "m2") {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_m2",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{ce, call, cx, ae, jmp},
+					[]any{1, 2},
+					[]any{2},
+					nil,
+					[]any{alCons(0, 1)},
+				),
+				xaAirRaArenaEdgeHnd(1, 3),
+				xaAirRaMkMblk(2, "b1", nil, nil, []any{ax, jmp}, []any{3}, nil),
+				xaAirRaArenaEdgeRet(3),
+			},
+			nil,
+		)
+	} else {
+		return xaAirRaArenaEdgeMfn(
+			"arena_edge_closed",
+			[]any{
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					[]any{
+						ce,
+						ae,
+						xaAirRaMkMinst("call", nil, []any{xaAirRaMkDef(0, alSym("any"))}, nil, 3),
+						xaAirRaMkMinst(
+							"h.arena.exit",
+							[]any{xaAirRaMkUse(0, alSym("any"))},
+							[]any{xaAirRaMkDef(1, alSym("any"))},
+							nil,
+							33,
+						),
+						cx,
+						jmp,
+					},
+					[]any{1, 2},
+					[]any{2},
+					nil,
+					[]any{alCons(0, 1)},
+				),
+				xaAirRaArenaEdgeHnd(1, 2),
+				xaAirRaMkMblk(2, "join", nil, nil, []any{xaAirRaMkMinst("ret", nil, nil, nil, 0)}, nil, nil),
+			},
+			nil,
+		)
+	}
+}
+
+// AIR source of arena-edge shape `which` (`"m1"` .. `"m4"` of xa-air-ra-arena-edge-fixture, and `"m5"`: a block
+// inside the handler's open frame, with no catch edge of its own, opening a region and jumping into the handler) for
+// the AIR-to-MIR bridge and the backend MIR builders, which derive each block's exact normal successors themselves.
+func xaAirRaArenaEdgeAir(which any) any {
+	hd := "(func f ((x val)) -> (val) (attrs (effects alloc move hp trap) (caps)) (block entry ((x val)) "
+	tl := " (block hnd () (attrs handler) (jump join)) (block join () (ret x)))"
+	if alEqual(which, "m1") {
+		return alCat(hd, "(h.arena.enter) (h.catch.enter (blk hnd)) (= (y val) (call.clo x)) (h.catch.exit)", " (= (z val) (h.arena.exit y)) (jump join))", " (block hnd () (attrs handler) (= (w val) (h.arena.exit x)) (jump join)) (block join () (ret x)))")
+	} else if alEqual(which, "m2") {
+		return alCat(hd, "(h.catch.enter (blk hnd)) (= (y val) (call.clo x)) (h.catch.exit) (h.arena.enter) (jump b1))", " (block b1 () (= (z val) (h.arena.exit x)) (jump join))", tl)
+	} else if alEqual(which, "m3") {
+		return alCat(hd, "(h.catch.enter (blk hnd)) (h.arena.enter) (= (y val) (call.clo x)) (jump hnd))", tl)
+	} else if alEqual(which, "m5") {
+		return alCat(hd, "(h.catch.enter (blk hnd)) (jump b1)) (block b1 () (h.arena.enter) (jump hnd))", tl)
+	} else {
+		return alCat(hd, "(h.catch.enter (blk hnd)) (h.arena.enter) (jump hnd))", tl)
+	}
+}
+
+// Allocates fixture `which` of xa-air-ra-arena-edge-fixture (prefix `fast-`: the fast allocator, `a64-`: AArch64,
+// `air-`: the AIR form of xa-air-ra-arena-edge-air through the AIR-to-MIR bridge, else linear scan for x86-64) and
+// returns the post-RA checker's `(ok-p errs)`; a fixture whose regions disagree raises the allocator's ambiguous
+// arena-CFG refusal instead, which a regression test observes through `--call`.
+func xaAirRaArenaEdgeRefusal(which any) any {
+	fastP := alAnd((alLen(which) > 5), func() any { return stringEqAt(which, 0, "fast-") })
+	a64P := alAnd((alLen(which) > 4), func() any { return stringEqAt(which, 0, "a64-") })
+	n0 := func() any {
+		if alTruthy(fastP) {
+			return alSub(which, 5, alLen(which))
+		} else if alTruthy(a64P) {
+			return alSub(which, 4, alLen(which))
+		} else {
+			return which
+		}
+	}()
+	airP := alAnd((alLen(n0) > 4), func() any { return stringEqAt(n0, 0, "air-") })
+	name := func() any { if alTruthy(airP) { return alSub(n0, 4, alLen(n0)) }; return n0 }()
+	tgt := func() any { if alTruthy(a64P) { return xaAirRaTargetA64() }; return xaAirRaTargetX64() }()
+	mfn := func() any { if alTruthy(airP) { return xaAirRaFromAirFn(alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaArenaEdgeAir(name))))), tgt) }; return alHead(xaAirRaArenaEdgeFixture(name)) }()
+	res := func() any { if alTruthy(fastP) { return xaAirRaAllocateFast(mfn, tgt) }; return xaAirRaAllocate(mfn, tgt) }()
+	return xaAirRaCheckResult(mfn, tgt, res)
+}
+
+// The block the region probe blames for AIR arena-edge shape `which` (xa-air-ra-arena-edge-air) built by the
+// AIR-to-MIR bridge for `target`, or nil when every edge agrees on its target's region stack.
+func xaAirRaArenaEdgeAirBlame(which any, target any) any {
+	return nth(
+		2,
+		xaAirRaArenaCfgProbe(
+			xaAirRaMfnBlks(
+				xaAirRaFromAirFn(
+					alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaArenaEdgeAir(which))))),
+					target,
+				),
+			),
+		),
+	)
+}
+
+// True when the region probe blames fixture `which`'s handler and the post-RA checker reports that ambiguity as an
+// ordinary error; the allocator raises on the probe's verdict (xa-air-ra-compute-arena-cfg).
+func xaAirRaArenaEdgeRefusedP(which any, target any) any {
+	fx_2 := xaAirRaArenaEdgeFixture(which)
+	chk := xaAirRaCheckResult(alHead(fx_2), target, nil)
+	return ((!(alTail(fx_2) == nil)) &&
+		alEqual(nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(alHead(fx_2)))), alTail(fx_2)) &&
+		(nth(0, chk) == nil) &&
+		alEqual(nth(1, chk), []any{alCat("arena-cfg ambiguous region stack at block ", alStr(alTail(fx_2)))}))
+}
+
 // Self-test suite verifying arena-CFG conflict detection (unreachable catch-enter, normal edge to snapshotted
 // handler in both BFS orders, same-block catch+branch into handler, exact target block reporting) and post-`h.catch.exit`
 // arena-exit root scrubbing across x86-64 and AArch64 (both full and fast allocators).
@@ -14361,7 +15539,7 @@ func xaAirRaArenaAuditTests(tx64 any, ta64 any) any {
 					nil,
 					nil,
 				),
-				xaAirRaMkMblkHc(
+				xaAirRaMkMblkHn(
 					4,
 					"dead_ce",
 					nil,
@@ -14373,6 +15551,7 @@ func xaAirRaArenaAuditTests(tx64 any, ta64 any) any {
 					},
 					[]any{3},
 					nil,
+					nil,
 					[]any{alCons(0, 3)},
 				),
 			},
@@ -14382,7 +15561,7 @@ func xaAirRaArenaAuditTests(tx64 any, ta64 any) any {
 		nil,
 	)
 	deadCeBid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mDeadCe)))
-	bCe := xaAirRaMkMblkHc(
+	bCe := xaAirRaMkMblkHn(
 		1,
 		"ce_blk",
 		nil,
@@ -14395,6 +15574,7 @@ func xaAirRaArenaAuditTests(tx64 any, ta64 any) any {
 			xaAirRaMkMinst("ret", []any{xaAirRaMkUse(0, alSym("any"))}, nil, nil, 0),
 		},
 		[]any{3},
+		nil,
 		nil,
 		[]any{alCons(0, 3)},
 	)
@@ -14853,7 +16033,18 @@ func xaAirRaBenchSuite() any {
 		hvregs,
 		xaAirListToVec(
 			[]any{
-				xaAirRaMkMblkHc(0, "entry", nil, nil, nil, hb0Insts, []any{1, 2}, nil, []any{alCons(2, 1)}),
+				xaAirRaMkMblkHn(
+					0,
+					"entry",
+					nil,
+					nil,
+					nil,
+					hb0Insts,
+					[]any{1, 2},
+					[]any{2},
+					nil,
+					[]any{alCons(2, 1)},
+				),
 				hb1,
 				hb2,
 			},
@@ -14899,7 +16090,7 @@ func xaAirRaBenchSuite() any {
 																(nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnNo))) == nil),
 																func() any {
 																	return alAnd(
-																		alEqual(3, nth(
+																		alEqual(nth(
 																			2,
 																			xaAirRaArenaCfgProbe(
 																				xaAirListToVec(
@@ -14958,13 +16149,58 @@ func xaAirRaBenchSuite() any {
 																					},
 																				),
 																			),
-																		)),
+																		), 3),
 																		func() any {
 																			return xaAirRaArenaAuditTests(tx64, ta64)
 																		},
 																	)
 																},
 															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	arenaEdgeOk := alAnd(
+		xaAirRaArenaEdgeRefusedP("diamond", tx64),
+		func() any {
+			return alAnd(
+				xaAirRaArenaEdgeRefusedP("loop", tx64),
+				func() any {
+					return alAnd(
+						xaAirRaArenaEdgeRefusedP("open", ta64),
+						func() any {
+							return alAnd(
+								xaAirRaArenaEdgeRefusedP("reenter", tx64),
+								func() any {
+									return alAnd(
+										xaAirRaArenaEdgeRefusedP("unreached", ta64),
+										func() any {
+											return alAnd(
+												xaAirRaArenaEdgeRefusedP("m3", tx64),
+												func() any {
+													return alAnd(
+														xaAirRaArenaEdgeRefusedP("m4", ta64),
+														func() any {
+															return (alEqual(xaAirRaArenaEdgeAirBlame("m5", tx64), 2) &&
+																alEqual(xaAirRaArenaEdgeAirBlame("m5", ta64), 2) &&
+																(xaAirRaArenaEdgeAirBlame("m2", tx64) == nil) &&
+																alEqual(xaAirRaArenaEdgeRefusal("closed"), []any{true, nil}) &&
+																alEqual(xaAirRaArenaEdgeRefusal("fast-closed"), []any{true, nil}) &&
+																alEqual(xaAirRaArenaEdgeRefusal("a64-closed"), []any{true, nil}) &&
+																alEqual(xaAirRaArenaEdgeRefusal("m1"), []any{true, nil}) &&
+																alEqual(xaAirRaArenaEdgeRefusal("fast-m2"), []any{true, nil}) &&
+																alEqual(xaAirRaArenaEdgeRefusal("air-m1"), []any{true, nil}) &&
+																alEqual(xaAirRaArenaEdgeRefusal("a64-air-m2"), []any{true, nil}))
 														},
 													)
 												},
@@ -15539,7 +16775,7 @@ func xaAirRaBenchSuite() any {
 		),
 		xaAirListToVec(
 			[]any{
-				xaAirRaMkMblkHc(
+				xaAirRaMkMblkHn(
 					0,
 					"entry",
 					nil,
@@ -15553,10 +16789,11 @@ func xaAirRaBenchSuite() any {
 						xaAirRaMkMinst("jump", nil, nil, nil, 0),
 					},
 					[]any{1, 4},
+					[]any{1},
 					nil,
 					[]any{alCons(2, 4)},
 				),
-				xaAirRaMkMblkHc(
+				xaAirRaMkMblkHn(
 					1,
 					"inner_a",
 					nil,
@@ -15564,10 +16801,11 @@ func xaAirRaBenchSuite() any {
 					nil,
 					[]any{xaAirRaMkMinst("call", nil, nil, nil, 3), xaAirRaMkMinst("jump", nil, nil, nil, 0)},
 					[]any{2, 4},
+					[]any{2},
 					nil,
 					nil,
 				),
-				xaAirRaMkMblkHc(
+				xaAirRaMkMblkHn(
 					2,
 					"inner_b",
 					nil,
@@ -15585,10 +16823,11 @@ func xaAirRaBenchSuite() any {
 						xaAirRaMkMinst("jump", nil, nil, nil, 0),
 					},
 					[]any{3},
+					[]any{3},
 					nil,
 					nil,
 				),
-				xaAirRaMkMblkHc(
+				xaAirRaMkMblkHn(
 					3,
 					"join_exit",
 					nil,
@@ -15607,14 +16846,16 @@ func xaAirRaBenchSuite() any {
 					nil,
 					nil,
 					nil,
+					nil,
 				),
-				xaAirRaMkMblkHc(
+				xaAirRaMkMblkHn(
 					4,
 					"catch_h",
 					true,
 					true,
 					nil,
 					[]any{xaAirRaMkMinst("jump", nil, nil, nil, 0)},
+					[]any{3},
 					[]any{3},
 					nil,
 					nil,
@@ -15710,57 +16951,62 @@ func xaAirRaBenchSuite() any {
 																									arenaHandlerOk,
 																									func() any {
 																										return alAnd(
-																											catchOk,
+																											arenaEdgeOk,
 																											func() any {
 																												return alAnd(
-																													rawSpOk,
+																													catchOk,
 																													func() any {
 																														return alAnd(
-																															rpoOk,
+																															rawSpOk,
 																															func() any {
 																																return alAnd(
-																																	allocaOk,
+																																	rpoOk,
 																																	func() any {
 																																		return alAnd(
-																																			tcOk,
+																																			allocaOk,
 																																			func() any {
 																																				return alAnd(
-																																					rawRootOk,
+																																					tcOk,
 																																					func() any {
 																																						return alAnd(
-																																							livEqOk,
+																																							rawRootOk,
 																																							func() any {
 																																								return alAnd(
-																																									cspOk,
+																																									livEqOk,
 																																									func() any {
 																																										return alAnd(
-																																											ccChainOk,
+																																											cspOk,
 																																											func() any {
 																																												return alAnd(
-																																													fastAeOk,
+																																													ccChainOk,
 																																													func() any {
 																																														return alAnd(
-																																															ceArOk,
+																																															fastAeOk,
 																																															func() any {
 																																																return alAnd(
-																																																	xaAirRaSpillHomesTest(),
+																																																	ceArOk,
 																																																	func() any {
 																																																		return alAnd(
-																																																			xaAirRaCompactCrossingTest(tx64),
+																																																			xaAirRaSpillHomesTest(),
 																																																			func() any {
 																																																				return alAnd(
-																																																					xaAirRaCompactCrossingTest(ta64),
+																																																					xaAirRaCompactCrossingTest(tx64),
 																																																					func() any {
 																																																						return alAnd(
-																																																							(nth(0, negChk) == nil),
+																																																							xaAirRaCompactCrossingTest(ta64),
 																																																							func() any {
 																																																								return alAnd(
-																																																									nth(0, bStressX64),
+																																																									(nth(0, negChk) == nil),
 																																																									func() any {
 																																																										return alAnd(
-																																																											nth(1, bStressX64),
+																																																											nth(0, bStressX64),
 																																																											func() any {
-																																																												return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																												return alAnd(
+																																																													nth(1, bStressX64),
+																																																													func() any {
+																																																														return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																													},
+																																																												)
 																																																											},
 																																																										)
 																																																									},
@@ -15824,6 +17070,7 @@ func xaAirRaBenchSuite() any {
 		[]any{alSym("air-a64"), nth(0, bAirA64), nth(1, bAirA64), nth(4, bAirA64)},
 		[]any{alSym("nested-arena"), arenaNestedOk},
 		[]any{alSym("arena-handler"), arenaHandlerOk},
+		[]any{alSym("arena-edge"), arenaEdgeOk},
 		[]any{alSym("catch"), catchOk},
 		[]any{alSym("raw-sp"), rawSpOk},
 		[]any{alSym("rpo"), rpoOk},
