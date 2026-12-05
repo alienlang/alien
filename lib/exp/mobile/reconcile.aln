@@ -373,7 +373,8 @@
       ((list-longer-than? cs 8) (check-sibling-keys-map cs (map)))
       (t (check-sibling-keys-small cs nil))))
 
-  ;; Validate tree depth, sibling key uniqueness, and global unique live field_id/list_id.
+  ;; Validate tree depth, sibling key uniqueness, and globally unique live field_id/list_id, each in 1..2^32-1
+  ;; (the u32 wire field, so two live ids can never alias on the host).
   ;; Threads an Ok (fids . lids) state box unchanged across non-field/non-list nodes (zero allocs).
   (def- validate-layout-node ((ln lay/LayoutNode) (depth i64)
                               (st (res/Result (pair (map i64 bool) (map i64 bool)) i64)))
@@ -391,7 +392,7 @@
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
                 (cond
-                  ((<= fid 0) (res/Err (p/AM-ERR-INVALID)))
+                  ((or (<= fid 0) (> fid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
                   ((has (car pr) fid) (res/Err (p/AM-ERR-DUP-KEY)))
                   (t
                    (let ((st1 (res/Ok (cons (put (car pr) fid t) (cdr pr))))
@@ -407,7 +408,7 @@
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
                 (cond
-                  ((<= lid 0) (res/Err (p/AM-ERR-INVALID)))
+                  ((or (<= lid 0) (> lid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
                   ((has (cdr pr) lid) (res/Err (p/AM-ERR-DUP-KEY)))
                   (t
                    (let ((st1 (res/Ok (cons (car pr) (put (cdr pr) lid t))))
@@ -436,16 +437,38 @@
           ((res/Err e) (res/Err e))
           ((res/Ok _) (validate-layout-children (cdr cs) depth st1))))))
 
-  ;; Validate optional root and all presentation stack screens for uniqueness and depth.
+  ;; Check presentation entries in stack order as am_layout.c lay_build_roots does: a u32 screen id, a
+  ;; NAV/SHEET/ALERT kind and a title of at most 65,535 bytes (else INVALID), and a screen id no earlier entry
+  ;; uses (else DUP-KEY), so two entries never share or alias one mounted root that a later entry could destroy
+  ;; while an earlier entry still presents it.
+  (def- validate-pres-entries ((pres (list (tuple i64 lay/LayoutNode i64 str))) (seen (!map i64 bool)))
+    -> (res/Result i64 i64)
+    (if (null pres)
+      (res/Ok 0)
+      (let* ((e (car pres))
+             (sid (at e 0))
+             (pk (at e 2)))
+        (cond
+          ((or (< sid 0) (> sid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
+          ((or (< pk (p/AM-PRES-NAV)) (> pk (p/AM-PRES-ALERT))) (res/Err (p/AM-ERR-INVALID)))
+          ((> (len (at e 3)) 65535) (res/Err (p/AM-ERR-INVALID)))
+          ((has seen sid) (res/Err (p/AM-ERR-DUP-KEY)))
+          (t (validate-pres-entries (cdr pres) (put seen sid t)))))))
+
+  ;; Validate the presentation entries (at most 255), then the optional root and every screen tree for
+  ;; uniqueness and depth.
   (def- validate-layout-all ((root (res/Option lay/LayoutNode))
                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
-    (let* ((st0 (res/Ok (cons (map) (map))))
-           (st1 (match root
-                  ((res/None) st0)
-                  ((res/Some rn) (validate-layout-node rn 0 st0)))))
-      (match st1
-        ((res/Err e) (res/Err e))
-        ((res/Ok _) (validate-pres-nodes pres st1)))))
+    (match (if (> (len pres) 255) (res/Err (p/AM-ERR-INVALID)) (validate-pres-entries pres (map)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((st0 (res/Ok (cons (map) (map))))
+              (st1 (match root
+                     ((res/None) st0)
+                     ((res/Some rn) (validate-layout-node rn 0 st0)))))
+         (match st1
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (validate-pres-nodes pres st1)))))))
 
   ;; Validate all presentation stack root trees sharing live field_id/list_id sets.
   (def- validate-pres-nodes ((pres (list (tuple i64 lay/LayoutNode i64 str)))

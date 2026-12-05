@@ -397,10 +397,9 @@ func xaFfiRawTypeAtom(rawTy any) any {
 	}
 }
 
-// Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
-// unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
-// `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
-// i64 overflow error.
+// Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+// unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+// outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
 func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 	ratom := xaFfiRawTypeAtom(rawTy)
 	if (alTruthy(isRetP) && alEqual(ffiTy, "void")) {
@@ -408,12 +407,12 @@ func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 	} else if (alEqual(normTy, 0) && ((ratom == nil) || alEqual(ratom, "any"))) {
 		return true
 	} else if alEqual(ffiTy, "i64") {
-		return (alEqual(normTy, 1) &&
+		return ((alEqual(normTy, 1) || alEqual(normTy, "int")) &&
 			((ratom == nil) || alEqual(ratom, "int") || alEqual(ratom, "i64") || alEqual(ratom, "fixnum")))
 	} else if (alEqual(ffiTy, "u64") || alEqual(ffiTy, "c-ptr")) {
-		return (alEqual(normTy, 1) && ((ratom == nil) || alEqual(ratom, "int")))
+		return (alEqual(normTy, "int") && ((ratom == nil) || alEqual(ratom, "int")))
 	} else if (alEqual(ffiTy, "i32") || alEqual(ffiTy, "u32")) {
-		return (alEqual(normTy, 1) &&
+		return ((alEqual(normTy, 1) || alEqual(normTy, "int")) &&
 			((ratom == nil) || alEqual(ratom, "i64") || alEqual(ratom, "int") || alEqual(ratom, "fixnum")))
 	} else if (alEqual(ffiTy, "f64") || alEqual(ffiTy, "f32")) {
 		return alEqual(normTy, "f64")

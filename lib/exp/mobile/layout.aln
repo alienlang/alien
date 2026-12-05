@@ -213,54 +213,57 @@
       (fn-measure txt 0 (ui/vnode-get-i32 n (p/AM-PROP-FONT-WEIGHT))
                   (ui/vnode-get-i32 n (p/AM-PROP-FONT-SIZE-Q4)) w)))
 
-  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass.
-  (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64)) -> (res/Result WidthPlan i64)
-    (if (> depth (p/AM-MAX-TREE-DEPTH))
-      (res/Err (p/AM-ERR-STACK))
-      (let* ((st (ui/vnode-style n))
-             (kind (ui/vnode-kind n))
-             (w (ui/style-w-q4 st))
-             (h (ui/style-h-q4 st))
-             (is-txt (text-kind-p kind))
-             (need-m (and is-txt (or (< w 0) (< h 0))))
-             (measure (if need-m (text-metrics n (p/AM-Q4-COORD-MAX) ctx) (cons 0 0)))
-             (cs (ui/vnode-children n)))
-        (if (null cs)
-          (let* ((content (cond (is-txt (car measure))
-                                ((= kind (p/AM-VIEW-TOGGLE)) 816)
-                                (t 0)))
-                 (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
-            (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
-              (res/Err (p/AM-ERR-OVERFLOW))
-              (res/Ok (make-widthplan n basis (car measure) (cdr measure) nil))))
-          (let ((gap (ui/style-gap-q4 st)))
-            (match (plan-child-widths cs (= kind (p/AM-VIEW-HSTACK)) gap ctx (+ depth 1) 0 nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok data)
-               (let* ((content (cond (is-txt (car measure))
-                                     ((= kind (p/AM-VIEW-TOGGLE)) 816)
-                                     (t (cdr data))))
-                      (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
-                 (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
-                   (res/Err (p/AM-ERR-OVERFLOW))
-                   (res/Ok (make-widthplan n basis (car measure) (cdr measure) (car data))))))))))))
+  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A LAZY_LIST at or
+  ;; below a materialized lazy row (in-row) is INVALID, as in am_layout.c lay_fill, so rows never nest lists.
+  (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
+    (cond
+      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
+      ((and in-row (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))) (res/Err (p/AM-ERR-INVALID)))
+      (t
+       (let* ((st (ui/vnode-style n))
+              (kind (ui/vnode-kind n))
+              (w (ui/style-w-q4 st))
+              (h (ui/style-h-q4 st))
+              (is-txt (text-kind-p kind))
+              (need-m (and is-txt (or (< w 0) (< h 0))))
+              (measure (if need-m (text-metrics n (p/AM-Q4-COORD-MAX) ctx) (cons 0 0)))
+              (cs (ui/vnode-children n)))
+         (if (null cs)
+           (let* ((content (cond (is-txt (car measure))
+                                 ((= kind (p/AM-VIEW-TOGGLE)) 816)
+                                 (t 0)))
+                  (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+             (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
+               (res/Err (p/AM-ERR-OVERFLOW))
+               (res/Ok (make-widthplan n basis (car measure) (cdr measure) nil))))
+           (let ((gap (ui/style-gap-q4 st)))
+             (match (plan-child-widths cs (= kind (p/AM-VIEW-HSTACK)) gap ctx (+ depth 1) in-row 0 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok data)
+                (let* ((content (cond (is-txt (car measure))
+                                      ((= kind (p/AM-VIEW-TOGGLE)) 816)
+                                      (t (cdr data))))
+                       (basis (if (>= w 0) w (+ content (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st)))))
+                  (if (or (< basis 0) (> basis (p/AM-Q4-COORD-MAX)))
+                    (res/Err (p/AM-ERR-OVERFLOW))
+                    (res/Ok (make-widthplan n basis (car measure) (cdr measure) (car data)))))))))))))
 
   ;; Order child plans by occurrence, not by sibling or ancestor keys.
   (def- plan-child-widths ((cs (list ui/VNode)) (row bool) (gap i64) (ctx LayoutCtx)
-                           (depth i64) (acc i64) (plans (list WidthPlan)))
+                           (depth i64) (in-row bool) (acc i64) (plans (list WidthPlan)))
     -> (res/Result (pair (list WidthPlan) i64) i64)
     (cond
       ((> acc (p/AM-Q4-COORD-MAX)) (res/Err (p/AM-ERR-OVERFLOW)))
       ((null cs) (res/Ok (cons (reverse plans) acc)))
       (t
-       (match (width-plan (car cs) ctx depth)
+       (match (width-plan (car cs) ctx depth in-row)
          ((res/Err e) (res/Err e))
          ((res/Ok wp)
           (let* ((st (ui/vnode-style (widthplan-node wp)))
                  (mn (ui/style-min-w-q4 st))
                  (cw (p/am-clamp-i64 (widthplan-basis wp) mn (max2 mn (ui/style-max-w-q4 st))))
                  (next (if row (+ acc cw (if (null plans) 0 gap)) (max2 acc cw))))
-            (plan-child-widths (cdr cs) row gap ctx depth next (cons wp plans))))))))
+            (plan-child-widths (cdr cs) row gap ctx depth in-row next (cons wp plans))))))))
 
   ;; Resolve horizontal sizes top-down, then build wrapped height bases bottom-up.
   (def- plan-heights ((wp WidthPlan) (w i64) (ctx LayoutCtx)) -> (res/Result NodePlan i64)
@@ -801,13 +804,14 @@
                                          (ui/vnode-lazy-spec raw-row)
                                          (ui/vnode-scroll-spec raw-row)))
                 (rel-y (* (- idx first-idx) item-h-q4)))
-           (match (layout-node row-node 0 rel-y row-w item-h-q4 ctx (+ depth 1))
+           (match (layout-node row-node 0 rel-y row-w item-h-q4 ctx (+ depth 1) t)
              ((res/Err e) (res/Err e))
              ((res/Ok lrow)
               (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx
                                      row-w item-h-q4 rfn ctx depth (cons lrow acc)))))))))
 
-  ;; Lay out a virtualized LAZY_LIST with offset-independent worst-vis check and windowing.
+  ;; Lay out a virtualized LAZY_LIST (list_id in 1..2^32-1, as am_vm.c checks) with offset-independent worst-vis
+  ;; check and windowing.
   (def- layout-lazy-list ((node ui/VNode) (x i64) (y i64) (w i64) (h i64)
                           (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
     (match (ui/vnode-lazy-spec node)
@@ -820,7 +824,7 @@
                (max-ov (ui/lazyspec-max-overscan sp))
                (scale (layoutctx-display-scale-q4 ctx)))
           (cond
-            ((or (<= lid 0) (< total 0) (> total (p/AM-MAX-LAZY-TOTAL))
+            ((or (<= lid 0) (> lid 4294967295) (< total 0) (> total (p/AM-MAX-LAZY-TOTAL))
                  (< item-h (p/AM-LAZY-ITEM-H-MIN)) (> item-h (p/AM-LAZY-ITEM-H-MAX))
                  (< base-ov 0) (< max-ov 0) (> (+ base-ov max-ov) (p/AM-LAZY-OVERSCAN-MAX)))
              (res/Err (p/AM-ERR-INVALID)))
@@ -884,10 +888,10 @@
   ;; Recursive node layout dispatch and top-level entrypoint
   ;; ---------------------------------------------------------------------------
 
-  ;; Lay out one root (main, screen, or materialized row) with two measurement passes.
+  ;; Lay out one root (main, screen, or materialized row) with two measurement passes; in-row marks a lazy row.
   (def- layout-node ((node ui/VNode) (x i64) (y i64) (w i64) (h i64)
-                     (ctx LayoutCtx) (depth i64)) -> (res/Result LayoutNode i64)
-    (match (width-plan node ctx depth)
+                     (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result LayoutNode i64)
+    (match (width-plan node ctx depth in-row)
       ((res/Err e) (res/Err e))
       ((res/Ok widths)
        (match (plan-heights widths w ctx)
@@ -937,4 +941,4 @@
       (if (or (< scale (p/AM-SCALE-Q4-MIN)) (> scale (p/AM-SCALE-Q4-MAX))
               (< vp-w-q4 0) (< vp-h-q4 0))
         (res/Err (p/AM-ERR-INVALID))
-        (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0)))))
+        (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0 nil)))))

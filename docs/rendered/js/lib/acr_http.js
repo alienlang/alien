@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 188 fns, 9 structs | 103 effectful]
+// [Alien pure view (js) | 190 fns, 9 structs | 105 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3289,11 +3289,55 @@ function acr_http__connServeLoop(fd, buf, start, handler, cfg, remReqs) {
   }
 }
 
-/** Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting. */
+/**
+ * RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
+ * response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
+ * some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
+ * is graceful. Returns nil only when that budget ran out.
+ */
+// local
+/** @param {bigint} fd @param {bigint} firstMs @caps !io @returns {boolean} */
+function acr_http__lingerDrain(fd, firstMs) {
+  const first = net.acrTcpReadOpt(fd, 65536n, firstMs);
+  if (((first === null) || (al_len(first) === 0n))) {
+    return true;
+  } else {
+    return acr_http__lingerDrainLoop(fd, al_wrap((sysTimeNs() + 1000000000n)));
+  }
+}
+
+/** Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns. */
+// local
+/** @param {bigint} fd @param {bigint} deadlineNs @caps !io @returns {boolean} */
+function acr_http__lingerDrainLoop(fd, deadlineNs) {
+  const leftMs = al_wrap(al_div(al_wrap((deadlineNs - sysTimeNs())), 1000000n));
+  if ((leftMs <= 0n)) {
+    return null;
+  } else {
+    const chunk = net.acrTcpReadOpt(fd, 65536n, ((leftMs < 100n) ? leftMs : 100n));
+    if (((chunk === null) || (al_len(chunk) === 0n))) {
+      return true;
+    } else {
+      return acr_http__lingerDrainLoop(fd, deadlineNs);
+    }
+  }
+}
+
+/**
+ * Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
+ * answer unless the client already closed), and notifies reaper before exiting.
+ */
 // local
 /** @template V, W @param {bigint} fd @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpReaperMsg>} reaper @caps (!io !actors !e) @returns {string} */
 function acr_http__connActor(fd, handler, cfg, reaper) {
-  acr_http__connServeLoop(fd, "", 0n, handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
+  {
+    const tag = acr_http__connServeLoop(fd, "", 0n, handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
+    if ((al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial")))) {
+      null;
+    } else {
+      acr_http__lingerDrain(fd, 0n);
+    }
+  }
   net.acrTcpClose(fd);
   send(reaper, cons(sym("closed"), cons(self(), null)));
   return sym("ok");
@@ -3999,7 +4043,7 @@ function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, gate0, e
 /**
  * Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
  * already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
- * keep-alive requests, sends close_notify, and notifies the reaper.
+ * keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
  */
 // local
 /** @template V, W @param {bigint} cfd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {ReadonlyMap<string, bigint>} cfg @param {Pid<AcrHttp__HttpsReaperMsg>} reaper @caps (!io !fs-ro !actors !e) @returns {string} */
@@ -4012,10 +4056,10 @@ function acr_http__httpsConnActor(cfd, certDer, privSeed, handler, cfg, reaper) 
   } else {
     const finalConn = acr_http__httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), null, 1n);
     if ((!(finalConn === null))) {
-      tls.acrTlsClose(finalConn);
-    } else {
-      net.acrTcpClose(cfd);
+      tls.acrTlsCloseNotify(finalConn);
+      acr_http__lingerDrain(cfd, 20n);
     }
+    net.acrTcpClose(cfd);
     send(reaper, cons(sym("closed"), cons(self(), null)));
     return sym("ok");
   }

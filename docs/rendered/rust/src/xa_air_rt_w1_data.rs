@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Builds the raw byte table of 256 pre-allocated 1-byte Alien string heap objects (255..0)
@@ -91,7 +99,7 @@ pub fn xa_air_rt_w1d_sha_round_form(idx: Val, is_sched: Val, stvars: Val) -> Val
     let vg = nth(6, stvars);
     let vh = nth(7, stvars);
     let koff = (idx * 8);
-    let wbind = if al_truthy(is_sched) {
+    let wbind = if al_truthy(&(is_sched)) {
         {
             let m15 = (-60 + (idx * 4));
             let m2 = (-8 + (idx * 4));
@@ -496,7 +504,7 @@ pub fn xa_air_rt_w1d_lut256_rev(i: Val, vals: Val, acc: Val) -> Val {
     if (i < 0) {
         acc
     } else {
-        let v = (if al_truthy(xa_air_rt_w1d_in_list_p(i, vals)) { 1 } else { 0 });
+        let v = (if al_truthy(&(xa_air_rt_w1d_in_list_p(i, vals))) { 1 } else { 0 });
         xa_air_rt_w1d_lut256_rev((i - 1), vals, cons(v, acc))
     }
 }
@@ -47546,7 +47554,7 @@ pub fn xa_air_rt_w1d_poly_routines() -> Val {
 /// `tail`. W = 32 (AVX/AVX2, ending in vzeroupper) or 16 (SSE2); per-lane ops make every width match the portable code.
 /// The 16-byte body is also the AArch64 arm (NEON).
 pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_grp: Val, sh_vec: Val, msk: Val, esz: Val, bcast: Val, tail_2: Val) -> Val {
-    let step = if al_truthy(bcast) {
+    let step = if al_truthy(&(bcast)) {
         vec![
             sym("vstore"),
             vt,
@@ -47571,7 +47579,7 @@ pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_gr
     let s1 = xa_air_rt_w1d_x64_subst_off(step, w);
     let s2 = xa_air_rt_w1d_x64_subst_off(step, (2 * w));
     let s3 = xa_air_rt_w1d_x64_subst_off(step, (3 * w));
-    let adv4 = if al_truthy(bcast) {
+    let adv4 = if al_truthy(&(bcast)) {
         vec![
             vec![sym("set!"), sym("d"), vec![sym("ptr+"), sym("d"), sym("grp")]],
             vec![sym("set!"), sym("x"), vec![sym("ptr+"), sym("x"), sym("grp")]]
@@ -47583,7 +47591,7 @@ pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_gr
             vec![sym("set!"), sym("y"), vec![sym("ptr+"), sym("y"), sym("grp")]]
         ]
     };
-    let adv1 = if al_truthy(bcast) {
+    let adv1 = if al_truthy(&(bcast)) {
         vec![
             vec![sym("set!"), sym("d"), vec![sym("ptr+"), sym("d"), sym("vw")]],
             vec![sym("set!"), sym("x"), vec![sym("ptr+"), sym("x"), sym("vw")]]
@@ -47595,7 +47603,7 @@ pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_gr
             vec![sym("set!"), sym("y"), vec![sym("ptr+"), sym("y"), sym("vw")]]
         ]
     };
-    let adve = if al_truthy(bcast) {
+    let adve = if al_truthy(&(bcast)) {
         vec![
             vec![sym("set!"), sym("d"), vec![sym("ptr+"), sym("d"), esz]],
             vec![sym("set!"), sym("x"), vec![sym("ptr+"), sym("x"), esz]]
@@ -47625,7 +47633,7 @@ pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_gr
         vec![sym("while"), vec![sym(">"), sym("k"), 0], tail_2],
         append(adve, vec![vec![sym("set!"), sym("k"), vec![sym("-"), sym("k"), 1]]])
     );
-    let vs_bind = if al_truthy(bcast) {
+    let vs_bind = if al_truthy(&(bcast)) {
         vec![vec![sym("vs"), vt, vec![sym("vbcast"), vt, bcast]]]
     } else {
         None
@@ -47642,7 +47650,7 @@ pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_gr
             vec![vec![sym("set!"), sym("k"), vec![sym("and"), sym("n"), msk]], tail_loop, vec![sym("ret")]]
         )
     );
-    let params = if al_truthy(bcast) {
+    let params = if al_truthy(&(bcast)) {
         vec![
             vec![sym("dp"), sym("i64")],
             vec![sym("xp"), sym("i64")],
@@ -47663,7 +47671,7 @@ pub fn xa_air_rt_w1d_x64_ew_routine(rname: Val, vop: Val, vt: Val, w: Val, sh_gr
             vec![sym("x"), sym("ptr"), vec![sym("i64->ptr"), sym("xp")]]
         ],
         append(
-            if al_truthy(bcast) {
+            if al_truthy(&(bcast)) {
                 None
             } else {
                 vec![vec![sym("y"), sym("ptr"), vec![sym("i64->ptr"), sym("yp")]]]
@@ -47871,7 +47879,7 @@ pub fn xa_air_rt_w1d_a64_shared() -> Val {
 /// unless every name matched exactly one routine, so a rename cannot leave a kernel on its portable stub.
 pub fn xa_air_rt_w1d_share_x64_arms(names: Val, forms: Val, acc: Val) -> Val {
     if forms.is_none() {
-        if al_truthy(xa_air_rt_w1d_all_once_p(names, acc)) {
+        if al_truthy(&(xa_air_rt_w1d_all_once_p(names, acc))) {
             reverse(acc)
         } else {
             panic!("{}", "xa-air-rt-w1d: a shared x86-64 kernel name matches no routine or several");
@@ -47879,7 +47887,7 @@ pub fn xa_air_rt_w1d_share_x64_arms(names: Val, forms: Val, acc: Val) -> Val {
     } else {
         let f = head(forms);
         xa_air_rt_w1d_share_x64_arms(names, tail(forms), cons(
-            if al_truthy(xa_air_rt_w1d_in_list_p(nth(1, f), names)) {
+            if al_truthy(&(xa_air_rt_w1d_in_list_p(nth(1, f), names))) {
                 xa_air_rt_w1d_add_a64_arm(f)
             } else {
                 f
@@ -47928,7 +47936,7 @@ pub fn xa_air_rt_w1d_add_a64_arm(f: Val) -> Val {
     if (!(pairp(x86) &&
         al_eq(head(x86), sym("x86-64")) &&
         (xa_list_len(f) == 7) &&
-        (!(al_truthy(xa_air_rt_w1d_has_arm_p(tail(impl_), sym("aarch64"))))))) {
+        (!(al_truthy(&(xa_air_rt_w1d_has_arm_p(tail(impl_), sym("aarch64")))))))) {
         panic!("{}", concat("xa-air-rt-w1d: cannot share the x86-64 arm of ", (nth(1, f)).to_string()));
     } else {
         vec![

@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -152,7 +160,7 @@ pub mod acr_reload {
                     None
                 } else {
                     if (bytes_u32_at(bin, al_wrap((vpos + 4))) == 0) {
-                        if al_truthy(xao_cchk_mask_ok(bytes_u32_at(bin, vpos))) {
+                        if al_truthy(&(xao_cchk_mask_ok(bytes_u32_at(bin, vpos)))) {
                             xao_validate_cchk(bin, npos, end)
                         } else {
                             None
@@ -172,7 +180,7 @@ pub mod acr_reload {
             acc
         } else {
             let v = bytes_u32_at(raw, al_wrap((8 + al_wrap((idx * 4)))));
-            if (!al_truthy(xao_sec_len_ok(v))) {
+            if (!al_truthy(&(xao_sec_len_ok(v)))) {
                 -1
             } else {
                 xao7_sum_sections(raw, al_wrap((idx + 1)), al_wrap((acc + v)))
@@ -193,7 +201,7 @@ pub mod acr_reload {
             let slen = bytes_u32_at(bin, al_wrap((pos + 4)));
             if (off <= sec_len) {
                 if (off < 536870912) {
-                    if (!(al_truthy(data) && (sec_len == 0))) {
+                    if (!(al_truthy(&(data)) && (sec_len == 0))) {
                         if (slen <= al_wrap((end - al_wrap((pos + 8))))) {
                             xao7_defs_ok(bin, al_wrap((al_wrap((pos + 8)) + slen)), end, sec_len, data)
                         } else {
@@ -248,13 +256,13 @@ pub mod acr_reload {
         } else {
             let site = bytes_u32_at(bin, pos);
             let a64 = (mode == 2);
-            let kind = (if al_truthy(a64) { (site >> 29) } else { 0 });
-            let off = (if al_truthy(a64) { (site & 536870911) } else { site });
+            let kind = (if al_truthy(&(a64)) { (site >> 29) } else { 0 });
+            let off = (if al_truthy(&(a64)) { (site & 536870911) } else { site });
             let need = (if ((mode == 0) || (kind == 3)) { 8 } else { 4 });
             if (kind <= 3) {
-                if ((!al_truthy(a64)) || (kind == 3) || ((off & 3) == 0)) {
+                if ((!al_truthy(&(a64))) || (kind == 3) || ((off & 3) == 0)) {
                     if (al_wrap((off + need)) <= sec_len) {
-                        if al_truthy(xao7_target_ok(bytes_u32_at(bin, al_wrap((pos + 4))), nsyms, lens)) {
+                        if al_truthy(&(xao7_target_ok(bytes_u32_at(bin, al_wrap((pos + 4))), nsyms, lens))) {
                             xao7_rels_ok(bin, al_wrap((pos + 8)), end, sec_len, mode, nsyms, lens)
                         } else {
                             None
@@ -321,17 +329,17 @@ pub mod acr_reload {
     // local
     fn xao7_tables_ok(raw: String, pos: Vec<i64>, lens: Vec<i64>, is_a64: bool) -> bool {
         let nsyms = xao7_syms_count(raw, al_at(pos, 12), al_at(pos, 13), 0);
-        if al_truthy(xao7_defs_ok(raw, al_at(pos, 6), al_at(pos, 7), al_at(lens, 0), None)) {
-            if al_truthy(xao7_defs_ok(raw, al_at(pos, 7), al_at(pos, 8), al_at(lens, 1), true)) {
-                if al_truthy(xao7_defs_ok(raw, al_at(pos, 8), al_at(pos, 9), al_at(lens, 2), true)) {
-                    if al_truthy(xao7_defs_ok(raw, al_at(pos, 9), al_at(pos, 10), al_at(lens, 3), true)) {
-                        if al_truthy(xao7_defs_ok(raw, al_at(pos, 14), al_at(pos, 15), al_at(lens, 3), true)) {
+        if al_truthy(&(xao7_defs_ok(raw, al_at(pos, 6), al_at(pos, 7), al_at(lens, 0), None))) {
+            if al_truthy(&(xao7_defs_ok(raw, al_at(pos, 7), al_at(pos, 8), al_at(lens, 1), true))) {
+                if al_truthy(&(xao7_defs_ok(raw, al_at(pos, 8), al_at(pos, 9), al_at(lens, 2), true))) {
+                    if al_truthy(&(xao7_defs_ok(raw, al_at(pos, 9), al_at(pos, 10), al_at(lens, 3), true))) {
+                        if al_truthy(&(xao7_defs_ok(raw, al_at(pos, 14), al_at(pos, 15), al_at(lens, 3), true))) {
                             if (nsyms >= 0) {
-                                if al_truthy(xao7_rels_ok(raw, al_at(pos, 10), al_at(pos, 11), al_at(lens, 0), (if al_truthy(is_a64) { 2 } else { 1 }), nsyms, lens)) {
-                                    if al_truthy(xao7_rels_ok(raw, al_at(pos, 11), al_at(pos, 12), al_at(lens, 3), 0, nsyms, lens)) {
-                                        if al_truthy(xao7_exports_ok(raw, al_at(pos, 13), al_at(pos, 14), al_at(lens, 3))) {
-                                            if al_truthy(xao7_u64map_ok(raw, al_at(pos, 15), al_at(pos, 16))) {
-                                                if al_truthy(xao7_u64map_ok(raw, al_at(pos, 16), al_at(pos, 17))) {
+                                if al_truthy(&(xao7_rels_ok(raw, al_at(pos, 10), al_at(pos, 11), al_at(lens, 0), (if al_truthy(&(is_a64)) { 2 } else { 1 }), nsyms, lens))) {
+                                    if al_truthy(&(xao7_rels_ok(raw, al_at(pos, 11), al_at(pos, 12), al_at(lens, 3), 0, nsyms, lens))) {
+                                        if al_truthy(&(xao7_exports_ok(raw, al_at(pos, 13), al_at(pos, 14), al_at(lens, 3)))) {
+                                            if al_truthy(&(xao7_u64map_ok(raw, al_at(pos, 15), al_at(pos, 16)))) {
+                                                if al_truthy(&(xao7_u64map_ok(raw, al_at(pos, 16), al_at(pos, 17)))) {
                                                     xao7_u64map_ok(raw, al_at(pos, 17), al_at(pos, 18))
                                                 } else {
                                                     None
@@ -391,7 +399,7 @@ pub mod acr_reload {
         } else {
             let flags = bytes_u32_at(raw, 4);
             let is_a64 = (!((flags & 16) == 0));
-            let arch = (if al_truthy(is_a64) { sym("aarch64") } else { sym("x86-64") });
+            let arch = (if al_truthy(&(is_a64)) { sym("aarch64") } else { sym("x86-64") });
             let sec_sum = xao7_sum_sections(raw, 0, 0);
             if (!((flags & -32) == 0)) {
                 res::err("xao7: reserved header flag bits set")
@@ -417,18 +425,18 @@ pub mod acr_reload {
                     res::err("xao7: empty obj_id")
                 } else if (!(al_eq(((flags & 2) == 0), (l_in == 0)))) {
                     res::err("xao7: init flag does not match init_sym length")
-                } else if (al_truthy(is_a64) && (!((l_tb & 3) == 0))) {
+                } else if (al_truthy(&(is_a64)) && (!((l_tb & 3) == 0))) {
                     res::err("xao7: AArch64 .text length is not 4-byte aligned")
                 } else if ((!((l_tr & 7) == 0)) || (!((l_cr & 7) == 0))) {
                     res::err("xao7: relocation table length not a multiple of 8")
-                } else if (al_truthy(has_ute) &&
-                    ((ute_raw < 0) || (ute_raw > l_tb) || (al_truthy(is_a64) && (!((ute_raw & 3) == 0))))) {
+                } else if (al_truthy(&(has_ute)) &&
+                    ((ute_raw < 0) || (ute_raw > l_tb) || (al_truthy(&(is_a64)) && (!((ute_raw & 3) == 0))))) {
                     res::err("xao7: invalid user_text_end")
-                } else if (!(al_truthy(xao_validate_cchk(raw, p_cc, p_bt)))) {
+                } else if (!(al_truthy(&(xao_validate_cchk(raw, p_cc, p_bt))))) {
                     res::err("xao7: malformed cchk capability section")
-                } else if (!(al_truthy(xao_validate_btbl(raw, p_bt, n, l_cb)))) {
+                } else if (!(al_truthy(&(xao_validate_btbl(raw, p_bt, n, l_cb))))) {
                     res::err("xao7: malformed btbl section")
-                } else if (!(al_truthy(xao7_tables_ok(raw, pos, (vec![l_tb, l_gb, l_mb, l_cb]).clone(), is_a64)))) {
+                } else if (!(al_truthy(&(xao7_tables_ok(raw, pos, (vec![l_tb, l_gb, l_mb, l_cb]).clone(), is_a64))))) {
                     res::err("xao7: malformed definition, relocation, symbol, export or table section")
                 } else if ((!expected_arch.is_none()) && (!(al_eq(arch, expected_arch)))) {
                     res::err(concat("xao7: arch mismatch (got ", arch.to_string(), ", expected ", expected_arch.to_string(), ")"))
@@ -547,7 +555,7 @@ pub mod acr_reload {
     // local
     fn xao1_bound(tag: String, a: String, b: String) -> Option<Xao1Bound> {
         if ((tag == "TEXT_DEF") || (tag == "GDATA_DEF") || (tag == "CDATA_DEF") || (tag == "MDATA_DEF")) {
-            if al_truthy(xao1_name_ok(a, 0)) {
+            if al_truthy(&(xao1_name_ok(a, 0))) {
                 make_xao1bound(
                     concat((&tag[0..al_wrap((tag.len() - 3))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "HEX"),
                     parse_nonneg_dec(b, 0, 0, 268435456),
@@ -559,13 +567,13 @@ pub mod acr_reload {
                 None
             }
         } else if (tag == "CDATA_REL64") {
-            if al_truthy(xao1_name_ok(b, 0)) {
+            if al_truthy(&(xao1_name_ok(b, 0))) {
                 make_xao1bound("CDATA_HEX", parse_nonneg_dec(a, 0, 0, 268435456), 8, None, None)
             } else {
                 None
             }
         } else if (tag == "TEXT_REL32") {
-            if al_truthy(xao1_name_ok(b, 0)) {
+            if al_truthy(&(xao1_name_ok(b, 0))) {
                 make_xao1bound("TEXT_HEX", parse_nonneg_dec(a, 0, 0, 268435456), 4, sym("x86-64"), None)
             } else {
                 None
@@ -576,8 +584,8 @@ pub mod acr_reload {
             (tag == "TEXT_REL_A64_ABS64")) {
             let off = parse_nonneg_dec(a, 0, 0, 268435456);
             let abs64 = (tag == "TEXT_REL_A64_ABS64");
-            if (al_truthy(xao1_name_ok(b, 0)) && (al_truthy(abs64) || ((off & 3) == 0))) {
-                make_xao1bound("TEXT_HEX", off, (if al_truthy(abs64) { 8 } else { 4 }), sym("aarch64"), None)
+            if (al_truthy(&(xao1_name_ok(b, 0))) && (al_truthy(&(abs64)) || ((off & 3) == 0))) {
+                make_xao1bound("TEXT_HEX", off, (if al_truthy(&(abs64)) { 8 } else { 4 }), sym("aarch64"), None)
             } else {
                 None
             }
@@ -593,15 +601,15 @@ pub mod acr_reload {
             (n <= 1)
         } else if (tag == "BTBL") {
             if (n == 2) {
-                (if al_truthy(xao1_name_ok(a, 0)) { xao1_name_ok(b, 0) } else { None })
+                (if al_truthy(&(xao1_name_ok(a, 0))) { xao1_name_ok(b, 0) } else { None })
             } else {
                 None
             }
         } else if (tag == "EXPORT") {
             if (n == 4) {
-                if al_truthy(xao1_name_ok(a, 0)) {
-                    if al_truthy(xao1_name_ok(b, 0)) {
-                        if al_truthy(xao1_name_ok(nth(2, args), 0)) {
+                if al_truthy(&(xao1_name_ok(a, 0))) {
+                    if al_truthy(&(xao1_name_ok(b, 0))) {
+                        if al_truthy(&(xao1_name_ok(nth(2, args), 0))) {
                             (parse_nonneg_dec(nth(3, args), 0, 0, 1000000000000000) >= 0)
                         } else {
                             None
@@ -622,7 +630,7 @@ pub mod acr_reload {
             (tag == "CAP_EXPORT") ||
             (tag == "CAP_CHECKED")) {
             if (n == 2) {
-                if al_truthy(xao1_name_ok(a, 0)) {
+                if al_truthy(&(xao1_name_ok(a, 0))) {
                     {
                         let v = parse_nonneg_dec(b, 0, 0, 1152921504606846975);
                         if (v >= 0) {
@@ -645,7 +653,7 @@ pub mod acr_reload {
     /// Resolve BTBL/EXPORT cdata fields, using -2 for symbols that will be linked externally.
     // local
     fn xao1_ref_offset(name: String, sizes: HashMap<String, i64>) -> i64 {
-        if al_truthy(string_eq_at(name, 0, "@cdata+")) {
+        if al_truthy(&(string_eq_at(name, 0, "@cdata+"))) {
             if (name.len() == 7) {
                 -1
             } else {
@@ -725,19 +733,19 @@ pub mod acr_reload {
             let target = (if arch.is_none() { sym("x86-64") } else { arch });
             let text = al_map_get_or(sizes, "TEXT_HEX", -1);
             let ute = al_map_get_or(sizes, "USER_TEXT_END", 0);
-            if (!al_truthy(done)) {
+            if (!al_truthy(&(done))) {
                 res::err("xao1: missing END terminator")
             } else if ((text < 0) ||
                 (!sizes.contains_key("TEXT_LEN")) ||
-                (!(al_truthy(xao1_section_ok(sizes, "TEXT_LEN", "TEXT_HEX")))) ||
-                (!(al_truthy(xao1_section_ok(sizes, "GDATA_LEN", "GDATA_HEX")))) ||
-                (!(al_truthy(xao1_section_ok(sizes, "MDATA_LEN", "MDATA_HEX")))) ||
-                (!(al_truthy(xao1_section_ok(sizes, "CDATA_LEN", "CDATA_HEX"))))) {
+                (!(al_truthy(&(xao1_section_ok(sizes, "TEXT_LEN", "TEXT_HEX"))))) ||
+                (!(al_truthy(&(xao1_section_ok(sizes, "GDATA_LEN", "GDATA_HEX"))))) ||
+                (!(al_truthy(&(xao1_section_ok(sizes, "MDATA_LEN", "MDATA_HEX"))))) ||
+                (!(al_truthy(&(xao1_section_ok(sizes, "CDATA_LEN", "CDATA_HEX")))))) {
                 res::err("xao1: section length mismatch")
             } else if ((ute > text) ||
                 (al_eq(target, sym("aarch64")) && ((!((text & 3) == 0)) || (!((ute & 3) == 0))))) {
                 res::err("xao1: invalid text alignment or USER_TEXT_END")
-            } else if (!(al_truthy(xao1_bounds_ok(bounds, sizes, target)))) {
+            } else if (!(al_truthy(&(xao1_bounds_ok(bounds, sizes, target))))) {
                 res::err("xao1: invalid section offset")
             } else if ((!expected.is_none()) && (!(al_eq(target, expected)))) {
                 res::err("xao1: arch mismatch")
@@ -769,12 +777,12 @@ pub mod acr_reload {
                 let argc = args.len();
                 let a = (if args.is_none() { "" } else { head(args) });
                 let b = (if (argc < 2) { "" } else { nth(1, args) });
-                if al_truthy(done) {
+                if al_truthy(&(done)) {
                     res::err("xao1: trailing tokens after END")
                 } else if ((tag == "END") && (argc == 0)) {
                     scan_xao1_lines(raw, next, id, arch, sizes, bounds, true, sha, expected)
                 } else if (tag == "ARCH") {
-                    if (al_truthy(arch) || (!(argc == 1))) {
+                    if (al_truthy(&(arch)) || (!(argc == 1))) {
                         res::err("xao1: duplicate or malformed ARCH")
                     } else if (a == "aarch64") {
                         scan_xao1_lines(raw, next, id, sym("aarch64"), sizes, bounds, None, sha, expected)
@@ -800,7 +808,7 @@ pub mod acr_reload {
                         (argc > 1) ||
                         (h > 536870912) ||
                         (!((h & 1) == 0)) ||
-                        (!(al_truthy(hex_chars_ok(a, 0, h))))) {
+                        (!(al_truthy(&(hex_chars_ok(a, 0, h)))))) {
                         res::err(concat("xao1: duplicate or invalid ", tag))
                     } else {
                         scan_xao1_lines(raw, next, id, arch, map_put(sizes, tag, (h >> 1)), bounds, None, sha, expected)
@@ -810,25 +818,25 @@ pub mod acr_reload {
                     let once = xao1_once_key(tag, a);
                     if ((!once.is_none()) && sizes.contains_key(once)) {
                         res::err(concat("xao1: duplicate ", tag, " ", a))
-                    } else if al_truthy(bound) {
+                    } else if al_truthy(&(bound)) {
                         let table = if (tag == "CDATA_DEF") {
                             map_put(sizes, concat("CDATA_DEF:", a), xao1bound_offset(bound))
                         } else {
                             sizes
                         };
                         scan_xao1_lines(raw, next, id, arch, xao1_mark(table, once), cons(bound, bounds), None, sha, expected)
-                    } else if al_truthy(xao1_metadata_ok(tag, argc, a, b, args)) {
+                    } else if al_truthy(&(xao1_metadata_ok(tag, argc, a, b, args))) {
                         let export = (tag == "EXPORT");
-                        let checked = if (al_truthy(export) || (tag == "BTBL")) {
+                        let checked = if (al_truthy(&(export)) || (tag == "BTBL")) {
                             cons(
-                                make_xao1bound("CDATA_HEX", 0, 16, None, (if al_truthy(export) { b } else { a })),
+                                make_xao1bound("CDATA_HEX", 0, 16, None, (if al_truthy(&(export)) { b } else { a })),
                                 cons(
                                     make_xao1bound(
                                         "CDATA_HEX",
                                         0,
-                                        (if al_truthy(export) { 8 } else { 1 }),
+                                        (if al_truthy(&(export)) { 8 } else { 1 }),
                                         None,
-                                        (if al_truthy(export) { nth(2, args) } else { b })
+                                        (if al_truthy(&(export)) { nth(2, args) } else { b })
                                     ),
                                     bounds
                                 )
@@ -866,9 +874,9 @@ pub mod acr_reload {
             let actual_sha = reload_sha256_hex(raw);
             if (!(actual_sha == expected_sha256)) {
                 res::err("xao: sha256 mismatch")
-            } else if al_truthy(string_eq_at(raw, 0, "XAO7")) {
+            } else if al_truthy(&(string_eq_at(raw, 0, "XAO7"))) {
                 validate_xao7_bytes(raw, actual_sha, expected_arch)
-            } else if al_truthy(string_eq_at(raw, 0, "XAO1")) {
+            } else if al_truthy(&(string_eq_at(raw, 0, "XAO1"))) {
                 validate_xao1_bytes(raw, actual_sha, expected_arch)
             } else {
                 res::err("xao: unrecognized magic (expected XAO7 or XAO1)")
@@ -1223,7 +1231,7 @@ pub mod acr_reload {
                 } else {
                     let __xar_m = check(st);
                     if false {
-                        if al_truthy(ok) {
+                        if al_truthy(&(ok)) {
                             res::ok(acr_reload::WorkValue::WorkHealth)
                         } else {
                             res::err("health-check returned false")
@@ -1324,7 +1332,7 @@ pub mod acr_reload {
                     }),
                     None
                 );
-                if al_truthy(srv_send(to, acr_reload::ReloadSrvMsg::SrvWorkStarted(ref_, worker))) {
+                if al_truthy(&(srv_send(to, acr_reload::ReloadSrvMsg::SrvWorkStarted(ref_, worker)))) {
                     true
                 } else {
                     sup::exit_actor(worker, sym("kill"))
@@ -1487,7 +1495,7 @@ pub mod acr_reload {
             acr_reload::ReloadRegReq::RegFleetCommitted(owner) => {
                 cons(
                     st,
-                    if al_truthy(member(owner, regstate_committed(st))) {
+                    if al_truthy(&(member(owner, regstate_committed(st)))) {
                         acr_reload::ReloadRegResp::RegOk(sym("committed"))
                     } else {
                         acr_reload::ReloadRegResp::RegErr("not committed")
@@ -1812,7 +1820,7 @@ pub mod acr_reload {
         (
             (!snap.is_none()) &&
             (
-                (!al_truthy(rollbacksnap_restored(snap))) &&
+                (!al_truthy(&(rollbacksnap_restored(snap)))) &&
                 ((!srv_owner(st).is_none()) || (remaining_ms(rollbacksnap_canary_deadline(snap)) > 0))
             )
         )
@@ -2004,7 +2012,7 @@ pub mod acr_reload {
                             }
                         }
                     } else if (matches!(__xar_m, acr_reload::ReloadSrvMsg::SrvGetStatus(..)) &&
-                        (|ticket, from| al_truthy(status_ok))(__xar_m.ref_, __xar_m.from)) {
+                        (|ticket, from| al_truthy(&(status_ok)))(__xar_m.ref_, __xar_m.from)) {
                         let ticket = __xar_m.ref_;
                         let from = __xar_m.from;
                         srv_send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
@@ -2041,7 +2049,7 @@ pub mod acr_reload {
                         let p = head(tail(__xar_m));
                         None
                     } else if (matches!(__xar_m, acr_reload::ReloadSrvMsg::SrvGetStatus(..)) &&
-                        (|ticket, from| al_truthy(status_ok))(__xar_m.ref_, __xar_m.from)) {
+                        (|ticket, from| al_truthy(&(status_ok)))(__xar_m.ref_, __xar_m.from)) {
                         let ticket = __xar_m.ref_;
                         let from = __xar_m.from;
                         srv_send(from, acr_reload::ReloadSrvReply::SrvStatusReply(ticket, srv_make_status(st)));
@@ -2071,9 +2079,9 @@ pub mod acr_reload {
                 })
             );
             let refused = (!(vecp(sent) && al_eq(al_at(sent, 0), sym("ok"))));
-            let worker = (if al_truthy(refused) { None } else { srv_await_worker(st, ref_, mp, deadline, status_ok) });
+            let worker = (if al_truthy(&(refused)) { None } else { srv_await_worker(st, ref_, mp, deadline, status_ok) });
             sup::unlink(mp);
-            if al_truthy(refused) {
+            if al_truthy(&(refused)) {
                 res::ok(acr_reload::WorkValue::WorkRefused(concat(phase, " request not deliverable: ", try_err_str(sent))))
             } else if worker.is_none() {
                 res::err(concat(phase, (if (remaining_ms(deadline) == 0) { " timed out" } else { " module unavailable" })))
@@ -2200,13 +2208,13 @@ pub mod acr_reload {
         if false {
             srv_reject(st, item, why)
         } else if false {
-            if (al_truthy(retry) && al_truthy(canary) && (!snap.is_none())) {
+            if (al_truthy(&(retry)) && al_truthy(&(canary)) && (!snap.is_none())) {
                 srv_business(srv_restore(st, snap, al_wrap((ref_ + 1)), concat("canary-crash: ", reason)), item, al_wrap((ref_ + 2)), None)
             } else {
                 srv_reject(st, item, reason)
             }
         } else if false {
-            if (al_truthy(canary) && (!snap.is_none())) {
+            if (al_truthy(&(canary)) && (!snap.is_none())) {
                 let sh = srv_shadow(st, snap, item, al_wrap((ref_ + 1)), deadline);
                 let why = tail(sh);
                 srv_accept((if why.is_none() { st } else { srv_diverged(st, why) }), item, value, head(sh))
@@ -2278,7 +2286,7 @@ pub mod acr_reload {
     // !caps: (!io !actors !try)
     fn srv_run_transition<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, target: Symbol, extra: X, deadline: i64, canary_ms: i64, owner: Option<Pid<Symbol>>, down: bool, ref_: i64) -> (SrvState<S, Q, R, K, X>, res::Result<Symbol, String>) {
         let lease = srvstate_lease(st);
-        let limit = if (al_truthy(owner) && al_truthy(lease) && (lease_deadline(lease) < deadline)) {
+        let limit = if (al_truthy(&(owner)) && al_truthy(&(lease)) && (lease_deadline(lease) < deadline)) {
             lease_deadline(lease)
         } else {
             deadline
@@ -2291,7 +2299,7 @@ pub mod acr_reload {
             cons(st, res::err("reload: another fleet owns the server"))
         } else if (remaining_ms(limit) == 0) {
             cons(st, res::err("reload: upgrade deadline expired"))
-        } else if (al_truthy(owner) && al_truthy(srvstate_snap(st))) {
+        } else if (al_truthy(&(owner)) && al_truthy(&(srvstate_snap(st)))) {
             cons(st, res::err("reload: fleet already upgraded this server"))
         } else {
             let ent = reg_get_before(reg, target, limit);
@@ -2311,14 +2319,14 @@ pub mod acr_reload {
                         srv_transition_error(st, target, why)
                     } else if false {
                         let snap = make_rollbacksnap(old, app, app, deadline_in(canary_ms), None);
-                        let next = upd_srvstate(st, _entry(ent), _app(migrated), _snap(snap), _ups(al_wrap((srvstate_ups(st) + (if al_truthy(down) { 0 } else { 1 })))), _downs(al_wrap((srvstate_downs(st) + (if al_truthy(down) { 1 } else { 0 })))), _last_error(""));
+                        let next = upd_srvstate(st, _entry(ent), _app(migrated), _snap(snap), _ups(al_wrap((srvstate_ups(st) + (if al_truthy(&(down)) { 0 } else { 1 })))), _downs(al_wrap((srvstate_downs(st) + (if al_truthy(&(down)) { 1 } else { 0 })))), _last_error(""));
                         if (remaining_ms(limit) == 0) {
                             srv_transition_error(st, target, "reload: upgrade deadline expired")
                         } else {
                             if owner.is_none() {
                                 srv_reg_cast(reg, acr_reload::ReloadRegReq::RegSetCurrent(target, 0));
                             }
-                            reg_audit_async(reg, (if al_truthy(down) { sym("downgrade") } else { sym("upgrade") }), old_vsn, target, sym("ok"), "transition committed");
+                            reg_audit_async(reg, (if al_truthy(&(down)) { sym("downgrade") } else { sym("upgrade") }), old_vsn, target, sym("ok"), "transition committed");
                             cons(next, res::ok(target))
                         }
                     } else {
@@ -2335,7 +2343,7 @@ pub mod acr_reload {
     // local
     // !caps: (!actors !try)
     fn srv_kick<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>) -> bool {
-        if (al_truthy(srv_held(st)) || (reloadqueue_count(srvstate_queue(st)) == 0)) {
+        if (al_truthy(&(srv_held(st))) || (reloadqueue_count(srvstate_queue(st)) == 0)) {
             None
         } else {
             let me: ReloadSrvPid<S, Q, R, K, X> = self_();
@@ -2358,9 +2366,9 @@ pub mod acr_reload {
     fn srv_expire<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, ref_: i64) -> SrvState<S, Q, R, K, X> {
         let lease = srvstate_lease(st);
         let snap = srvstate_snap(st);
-        if (al_truthy(lease) && (remaining_ms(lease_deadline(lease)) == 0)) {
+        if (al_truthy(&(lease)) && (remaining_ms(lease_deadline(lease)) == 0)) {
             let owner = lease_owner(lease);
-            let decision = if (al_truthy(owner) && al_truthy(snap) && (!al_truthy(rollbacksnap_restored(snap)))) {
+            let decision = if (al_truthy(&(owner)) && al_truthy(&(snap)) && (!al_truthy(&(rollbacksnap_restored(snap))))) {
                 reg_fleet_decision(srvstate_reg(st), owner)
             } else {
                 sym("released")
@@ -2368,13 +2376,13 @@ pub mod acr_reload {
             if al_eq(decision, sym("unknown")) {
                 srv_hold_unconfirmed(st, lease)
             } else {
-                let old = if (al_truthy(snap) && al_eq(decision, sym("aborted"))) {
+                let old = if (al_truthy(&(snap)) && al_eq(decision, sym("aborted"))) {
                     srv_restore(st, snap, ref_, "fleet lease expired")
                 } else {
                     st
                 };
                 let released = srv_flow(old, None, srvstate_queue(old));
-                let next = if al_truthy(owner) {
+                let next = if al_truthy(&(owner)) {
                     srv_app(released, srvstate_app(old), None, srvstate_last_error(old))
                 } else {
                     released
@@ -2382,7 +2390,7 @@ pub mod acr_reload {
                 srv_kick(next);
                 next
             }
-        } else if (al_truthy(snap) && srv_owner(st).is_none() && (!al_truthy(srv_canary_active(st)))) {
+        } else if (al_truthy(&(snap)) && srv_owner(st).is_none() && (!al_truthy(&(srv_canary_active(st))))) {
             srv_app(st, srvstate_app(st), None, srvstate_last_error(st))
         } else {
             st
@@ -2441,7 +2449,7 @@ pub mod acr_reload {
             match msg {
                 acr_reload::ReloadSrvMsg::SrvCall(ticket, from, req) => {
                     let item = acr_reload::ReloadPending::PendCall(ticket, from, req);
-                    srv_loop(if (al_truthy(hold) || (reloadqueue_count(qu) > 0)) {
+                    srv_loop(if (al_truthy(&(hold)) || (reloadqueue_count(qu) > 0)) {
                         srv_enqueue(st, item)
                     } else {
                         srv_business(st, item, al_wrap((ref_ + 1)), true)
@@ -2449,14 +2457,14 @@ pub mod acr_reload {
                 }
                 acr_reload::ReloadSrvMsg::SrvCast(msg_2) => {
                     let item = acr_reload::ReloadPending::PendCast(msg_2);
-                    srv_loop(if (al_truthy(hold) || (reloadqueue_count(qu) > 0)) {
+                    srv_loop(if (al_truthy(&(hold)) || (reloadqueue_count(qu) > 0)) {
                         srv_enqueue(st, item)
                     } else {
                         srv_business(st, item, al_wrap((ref_ + 1)), true)
                     }, next)
                 }
                 acr_reload::ReloadSrvMsg::SrvDrain => {
-                    if (al_truthy(hold) || (reloadqueue_count(qu) == 0)) {
+                    if (al_truthy(&(hold)) || (reloadqueue_count(qu) == 0)) {
                         srv_loop(st, next)
                     } else {
                         let front = if reloadqueue_front(qu).is_none() {
@@ -2481,14 +2489,14 @@ pub mod acr_reload {
                         (remaining_ms(deadline) > 0) &&
                         ((remaining_ms(expires) > 0) && (lease.is_none() || (owner == lease_owner(lease))))
                     );
-                    let base = if (al_truthy(ok) && al_truthy(owner) && lease.is_none()) {
+                    let base = if (al_truthy(&(ok)) && al_truthy(&(owner)) && lease.is_none()) {
                         srv_app(st, srvstate_app(st), None, srvstate_last_error(st))
                     } else {
                         st
                     };
-                    let after = (if al_truthy(ok) { srv_flow(base, make_lease(owner, expires, new_hold), qu) } else { st });
+                    let after = (if al_truthy(&(ok)) { srv_flow(base, make_lease(owner, expires, new_hold), qu) } else { st });
                     srv_send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, ok));
-                    if (al_truthy(ok) && al_truthy(hold) && (!al_truthy(new_hold))) {
+                    if (al_truthy(&(ok)) && al_truthy(&(hold)) && (!al_truthy(&(new_hold)))) {
                         srv_kick(after);
                     }
                     srv_loop(after, next)
@@ -2496,8 +2504,8 @@ pub mod acr_reload {
                 acr_reload::ReloadSrvMsg::SrvRestoreSnapshot(ticket, from, owner) => {
                     let snap = srvstate_snap(st);
                     let belongs = (owner == srv_owner(st));
-                    let outcome = (if (!al_truthy(belongs)) { sym("restore-failed") } else { (if snap.is_none() { sym("unchanged") } else { (if al_truthy(rollbacksnap_restored(snap)) { sym("already-restored") } else { sym("restored") }) }) });
-                    let after = if (al_truthy(snap) && al_eq(outcome, sym("restored"))) {
+                    let outcome = (if (!al_truthy(&(belongs))) { sym("restore-failed") } else { (if snap.is_none() { sym("unchanged") } else { (if al_truthy(&(rollbacksnap_restored(snap))) { sym("already-restored") } else { sym("restored") }) }) });
+                    let after = if (al_truthy(&(snap)) && al_eq(outcome, sym("restored"))) {
                         srv_restore(st, snap, al_wrap((ref_ + 1)), "fleet aborted")
                     } else {
                         st
@@ -2511,7 +2519,7 @@ pub mod acr_reload {
                         if owner.is_none() {
                             true
                         } else {
-                            if al_truthy(commit) {
+                            if al_truthy(&(commit)) {
                                 commit
                             } else {
                                 (if snap.is_none() { true } else { rollbacksnap_restored(snap) })
@@ -2520,14 +2528,14 @@ pub mod acr_reload {
                     } else {
                         None
                     };
-                    let base = if (al_truthy(ok) && al_truthy(owner)) {
+                    let base = if (al_truthy(&(ok)) && al_truthy(&(owner))) {
                         srv_app(st, srvstate_app(st), None, srvstate_last_error(st))
                     } else {
                         st
                     };
-                    let after = (if al_truthy(ok) { srv_flow(base, None, qu) } else { st });
+                    let after = (if al_truthy(&(ok)) { srv_flow(base, None, qu) } else { st });
                     srv_send(from, acr_reload::ReloadSrvReply::SrvBoolReply(ticket, ok));
-                    if (al_truthy(ok) && al_truthy(hold)) {
+                    if (al_truthy(&(ok)) && al_truthy(&(hold))) {
                         srv_kick(after);
                     }
                     srv_loop(after, next)
@@ -2853,7 +2861,7 @@ pub mod acr_reload {
     fn fleet_dup_p<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>) -> bool {
         if workers.is_none() {
             None
-        } else if al_truthy(member(head(workers), tail(workers))) {
+        } else if al_truthy(&(member(head(workers), tail(workers)))) {
             true
         } else {
             fleet_dup_p(tail(workers))
@@ -2868,15 +2876,15 @@ pub mod acr_reload {
             reverse(rev)
         } else {
             let w = head(workers);
-            let status = (if al_truthy(blocked) { None } else { reload_status(w, timeout) });
+            let status = (if al_truthy(&(blocked)) { None } else { reload_status(w, timeout) });
             let reserved = if (!status.is_none()) {
-                request_suspend(w, timeout, lease_ms, owner, (!al_truthy(probe_first)))
+                request_suspend(w, timeout, lease_ms, owner, (!al_truthy(&(probe_first))))
             } else {
                 None
             };
-            let err = (if al_truthy(blocked) { "" } else { (if status.is_none() { "worker status unavailable" } else { (if (!al_truthy(reserved)) { "worker reservation failed" } else { "" }) }) });
+            let err = (if al_truthy(&(blocked)) { "" } else { (if status.is_none() { "worker status unavailable" } else { (if (!al_truthy(&(reserved))) { "worker reservation failed" } else { "" }) }) });
             let row = make_fleetitem(w, reserved, sym("not-attempted"), err);
-            fleet_reserve(tail(workers), owner, timeout, lease_ms, None, (if al_truthy(blocked) { blocked } else { (!al_truthy(reserved)) }), cons(row, rev))
+            fleet_reserve(tail(workers), owner, timeout, lease_ms, None, (if al_truthy(&(blocked)) { blocked } else { (!al_truthy(&(reserved))) }), cons(row, rev))
         }
     }
 
@@ -2908,7 +2916,7 @@ pub mod acr_reload {
                 if al_eq(al_at(tr, 0), sym("ok")) {
                     let __xar_m = al_at(tr, 1);
                     if false {
-                        if al_truthy(ok) {
+                        if al_truthy(&(ok)) {
                             ""
                         } else {
                             "canary probe returned false"
@@ -2950,9 +2958,9 @@ pub mod acr_reload {
             if false {
                 append(reverse(cons(make_fleetitem(w, true, sym("failed"), e), rev)), tail(items))
             } else if false {
-                let probe_err = (if al_truthy(probe_first) { fleet_probe(w, target, timeout, probe) } else { "" });
-                let err = if (al_truthy(probe_first) &&
-                        (!(al_truthy(request_suspend(w, timeout, lease_ms, owner, true)))) &&
+                let probe_err = (if al_truthy(&(probe_first)) { fleet_probe(w, target, timeout, probe) } else { "" });
+                let err = if (al_truthy(&(probe_first)) &&
+                        (!(al_truthy(&(request_suspend(w, timeout, lease_ms, owner, true))))) &&
                         (probe_err == "")) {
                     "canary could not be held"
                 } else {
@@ -2987,7 +2995,8 @@ pub mod acr_reload {
             let row = head(items);
             let w = fleetitem_worker(row);
             let st = request_fleet_status(w, owner, timeout);
-            let err = (if st.is_none() { "worker status unavailable before commit" } else { (if (!al_truthy(reloadstatus_suspended(st))) { "worker lost its suspension before commit" } else { (if ((!(al_eq(reloadstatus_version(st), target))) || (!al_truthy(reloadstatus_canary_active(st)))) { "worker did not retain staged target version" } else { "" }) }) });
+            let err = (if st.is_none() { "worker status unavailable before commit" } else { (if (!al_truthy(&(reloadstatus_suspended(st)))) { "worker lost its suspension before commit" } else { (if ((!(al_eq(reloadstatus_version(st), target))) ||
+                (!al_truthy(&(reloadstatus_canary_active(st))))) { "worker did not retain staged target version" } else { "" }) }) });
             fleet_ready(tail(items), owner, target, timeout, cons(make_fleetitem(w, true, fleetitem_upgrade(row), err), rev))
         }
     }
@@ -3009,14 +3018,14 @@ pub mod acr_reload {
             let row = head(items);
             let w = fleetitem_worker(row);
             let reserved = fleetitem_reserved(row);
-            let rollback = if (al_truthy(reserved) && al_eq(decision, sym("aborted"))) {
+            let rollback = if (al_truthy(&(reserved)) && al_eq(decision, sym("aborted"))) {
                 request_restore(w, owner, timeout)
             } else {
                 sym("not-requested")
             };
             let status = reload_status(w, timeout);
             let version = (if status.is_none() { None } else { reloadstatus_version(status) });
-            let resumed = (if (!al_truthy(reserved)) { sym("not-requested") } else { (if al_eq(decision, sym("unknown")) { sym("deferred-to-lease") } else { (if al_truthy(request_resume(w, timeout, owner, al_eq(decision, sym("committed")))) { sym("resumed") } else { sym("resume-failed") }) }) });
+            let resumed = (if (!al_truthy(&(reserved))) { sym("not-requested") } else { (if al_eq(decision, sym("unknown")) { sym("deferred-to-lease") } else { (if al_truthy(&(request_resume(w, timeout, owner, al_eq(decision, sym("committed"))))) { sym("resumed") } else { sym("resume-failed") }) }) });
             let outcome = make_fleetworkeroutcome(version, fleetitem_upgrade(row), rollback, resumed, fleetitem_error(row));
             fleet_finish(tail(items), owner, timeout, decision, cons(outcome, rev))
         }
@@ -3031,7 +3040,7 @@ pub mod acr_reload {
             let row = head(rows);
             let rb = fleetworkeroutcome_rollback(row);
             let resume = fleetworkeroutcome_resume(row);
-            fleet_summary(tail(rows), al_wrap((ups + (if al_eq(fleetworkeroutcome_upgrade(row), sym("upgraded")) { 1 } else { 0 }))), al_wrap((backs + (if (al_eq(rb, sym("restored")) || al_eq(rb, sym("already-restored"))) { 1 } else { 0 }))), if al_truthy(clean) {
+            fleet_summary(tail(rows), al_wrap((ups + (if al_eq(fleetworkeroutcome_upgrade(row), sym("upgraded")) { 1 } else { 0 }))), al_wrap((backs + (if (al_eq(rb, sym("restored")) || al_eq(rb, sym("already-restored"))) { 1 } else { 0 }))), if al_truthy(&(clean)) {
                 (
                     (!(al_eq(rb, sym("restore-failed")))) &&
                     ((!(al_eq(resume, sym("resume-failed")))) && (!fleetworkeroutcome_version(row).is_none()))
@@ -3052,7 +3061,7 @@ pub mod acr_reload {
             res::err("reload-fleet-upgrade: empty worker fleet")
         } else if (!(al_eq(strategy, sym("atomic")) || al_eq(strategy, sym("canary")))) {
             res::err("reload-fleet-upgrade: unknown strategy")
-        } else if al_truthy(fleet_dup_p(workers)) {
+        } else if al_truthy(&(fleet_dup_p(workers))) {
             res::err("reload-fleet-upgrade: duplicate worker pid")
         } else {
             let owner: Pid<Symbol> = spawn(
@@ -3081,11 +3090,11 @@ pub mod acr_reload {
             let committed = al_eq(decision, sym("committed"));
             let rows = fleet_finish(ready, owner, timeout, decision, None);
             let (up, back, clean) = fleet_summary(rows, 0, 0, true);
-            let err = (if (!(reason == "")) { reason } else { (if al_eq(decision, sym("unknown")) { "registry decision unconfirmed; cleanup deferred to lease" } else { (if (!al_truthy(committed)) { "registry rejected commit" } else { (if (!al_truthy(clean)) { "worker cleanup unconfirmed" } else { "" }) }) }) });
-            if (al_truthy(committed) && al_truthy(clean)) {
+            let err = (if (!(reason == "")) { reason } else { (if al_eq(decision, sym("unknown")) { "registry decision unconfirmed; cleanup deferred to lease" } else { (if (!al_truthy(&(committed))) { "registry rejected commit" } else { (if (!al_truthy(&(clean))) { "worker cleanup unconfirmed" } else { "" }) }) }) });
+            if (al_truthy(&(committed)) && al_truthy(&(clean))) {
                 otp::gen_cast(reg, acr_reload::ReloadRegReq::RegForgetFleet(owner));
             }
-            reg_record_audit(reg, (if al_truthy(committed) { sym("fleet-upgrade") } else { sym("fleet-abort") }), old, target, (if al_truthy(committed) { sym("ok") } else { sym("aborted") }), concat(err, "; restored=", back.to_string()));
+            reg_record_audit(reg, (if al_truthy(&(committed)) { sym("fleet-upgrade") } else { sym("fleet-abort") }), old, target, (if al_truthy(&(committed)) { sym("ok") } else { sym("aborted") }), concat(err, "; restored=", back.to_string()));
             res::ok(
                 make_fleetupgradereport(
                     strategy,
@@ -3093,7 +3102,7 @@ pub mod acr_reload {
                     up,
                     back,
                     committed,
-                    (if al_truthy(committed) { clean } else { None }),
+                    (if al_truthy(&(committed)) { clean } else { None }),
                     err,
                     rows
                 )

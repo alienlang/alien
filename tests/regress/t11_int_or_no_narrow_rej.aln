@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: an un-narrowed `(or int str)` never reaches an `int` slot.
+(def bad ((x (or int str))) -> int x)
+
+(def main () -> i64 0)

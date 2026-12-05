@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: an integer literal outside the 61-bit fixnum range infers the exact arbitrary-precision
+;; type `int` (never `i64` and never gradual `any`), and exact `int` arithmetic stays exact at runtime.
+(def main () -> i64 !io
+  (let* ((b (+ 100000000000000000000 1))
+         (c (* b 2)))
+    (print c))
+  0)

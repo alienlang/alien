@@ -1,0 +1,2310 @@
+% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
+-module(alien_mod).
+-export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge_keys/4, xav_fpm_merge/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_eqi_sim_loop/7, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6]).
+
+%% Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
+%% unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
+% -spec xav_fp_base_ea(integer(), integer(), boolean(), xai_fp_map()) -> any().
+xav_fp_base_ea(Base, Rsp, Framed, Fpm) ->
+    case (Base =:= 4) of
+        true -> Rsp;
+        false -> case (Base =:= 5) of
+            true -> case al_truthy(Framed) of
+                true -> -8;
+                false -> raw
+            end;
+            false -> case maps:is_key(Base, Fpm) of
+                true -> maps:get(Base, Fpm, nil);
+                false -> nil
+            end
+        end
+    end.
+
+%% 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
+%% every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
+% -spec xav_fp_mask(xai_fp_map()) -> integer().
+xav_fp_mask(Fpm) ->
+    case (al_len(Fpm) =:= 0) of
+        true -> 48;
+        false -> xav_fp_mask_loop(Fpm, 0, 48)
+    end.
+
+%% Accumulate into `acc` the bit of every register from `r` up to 15 that `fpm` tracks as frame-derived.
+% -spec xav_fp_mask_loop(xai_fp_map(), integer(), integer()) -> integer().
+xav_fp_mask_loop(Fpm, R, Acc) ->
+    case (R >= 16) of
+        true -> Acc;
+        false ->
+            xav_fp_mask_loop(
+                Fpm,
+                al_wrap((R + 1)),
+                case maps:is_key(R, Fpm) of
+                    true -> (Acc bor xav_bit(R));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Delete every register whose bit is set in `mask` from `fpm`, both its frame provenance (key r) and its
+%% catch-record provenance (key r + 16), skipping the scan when `fpm` is empty.
+% -spec xav_fpm_del_mask_loop(xai_fp_map(), integer(), integer()) -> xai_fp_map().
+xav_fpm_del_mask_loop(Fpm, Mask, R) ->
+    case ((R >= 16) orelse (al_len(Fpm) =:= 0)) of
+        true -> Fpm;
+        false -> case ((Mask band xav_bit(R)) =:= 0) of
+            true -> xav_fpm_del_mask_loop(Fpm, Mask, al_wrap((R + 1)));
+            false -> F1 = case maps:is_key(R, Fpm) of
+                true -> maps:remove(R, Fpm);
+                false -> Fpm
+            end,
+            F2 = case maps:is_key(al_wrap((R + 16)), F1) of
+                true -> maps:remove(al_wrap((R + 16)), F1);
+                false -> F1
+            end,
+            xav_fpm_del_mask_loop(F2, Mask, al_wrap((R + 1)))
+        end
+    end.
+
+%% Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+% -spec xav_fpm_del_mask(xai_fp_map(), integer()) -> xai_fp_map().
+xav_fpm_del_mask(Fpm, Mask) ->
+    case ((Mask =:= 0) orelse (al_len(Fpm) =:= 0)) of
+        true -> Fpm;
+        false -> xav_fpm_del_mask_loop(Fpm, Mask, 0)
+    end.
+
+%% Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a frame address of unknown offset ('raw), dropping
+%% any catch-record provenance it carried.
+% -spec xav_fpm_taint_mask(xai_fp_map(), integer(), integer()) -> xai_fp_map().
+xav_fpm_taint_mask(Fpm, Mask, R) ->
+    case (R >= 16) of
+        true -> Fpm;
+        false -> case (((Mask band xav_bit(R)) =:= 0) orelse (R =:= 4) orelse (R =:= 5)) of
+            true -> xav_fpm_taint_mask(Fpm, Mask, al_wrap((R + 1)));
+            false -> xav_fpm_taint_mask(
+                al_put(case maps:is_key(al_wrap((R + 16)), Fpm) of
+                    true -> maps:remove(al_wrap((R + 16)), Fpm);
+                    false -> Fpm
+                end, R, raw),
+                Mask,
+                al_wrap((R + 1))
+            )
+        end
+    end.
+
+%% Thread-context (TC) provenance of register `r` (key r + 16), tracked like its frame provenance (key r): a pair
+%% `(kind . off)` for a pointer `off` bytes past a tracked base, 'raw for a TC-derived pointer of unknown base or
+%% offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
+%% record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
+% -spec xav_fpm_tc_prov(xai_fp_map(), integer()) -> any().
+xav_fpm_tc_prov(Fpm, R) ->
+    al_map_get_or(Fpm, al_wrap((R + 16)), nil).
+
+%% Exact catch-record kind of register `r`: the kind of a TC pointer at offset 0 from its base, else nil ('raw and
+%% offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
+%% exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
+% -spec xav_fpm_tc_kind(xai_fp_map(), integer()) -> any().
+xav_fpm_tc_kind(Fpm, R) ->
+    P = al_map_get_or(Fpm, al_wrap((R + 16)), nil),
+    case ((is_list(P) andalso P =/= []) andalso (al_cdr(P) =:= 0)) of
+        true -> al_car(P);
+        false -> nil
+    end.
+
+%% Canonical TC provenance: an offset that left the bounded range (see xav-fpm-add-off) makes the pointer 'raw (the
+%% free catch slot is made canonical by xav-tc-canon-fpm, which needs the state's catch-chain facts).
+xav_tc_canon(P) ->
+    case ((is_list(P) andalso P =/= []) andalso (not is_number(al_cdr(P)))) of
+        true -> raw;
+        false -> P
+    end.
+
+%% TC provenance `p` that `lea`/`add`/`sub` computed in state `fpm`, with the free catch-record slot made canonical:
+%% `ctop + 32` is the free 'cslot only on a path where the chain is proven non-empty (key 32 'cnonempty, set on the
+%% non-zero edge of a gs:[208] test by xav-amir-cnonempty-blk): with gs:[208] == 0 it would be address 0x20, a NULL-page
+%% record that the depth check `cmp slot, tcb + 63392; jae` passes, so otherwise it stays a TC pointer of unknown
+%% offset; and `tcb + 8704`, the first catch-record slot, is the free 'cslot only while the chain is proven empty (key 32
+%% 'cempty, the zero edge, xav-amir-cempty-blk); otherwise it stays a catch-stack pointer that can neither be written
+%% through nor become gs:[208].
+% -spec xav_tc_canon_fpm(xai_fp_map(), any()) -> any().
+xav_tc_canon_fpm(Fpm, P) ->
+    Cf = al_map_get_or(Fpm, 32, nil),
+    case (not (is_list(P) andalso P =/= [])) of
+        true -> P;
+        false -> case ((al_car(P) =:= ctop) andalso (al_cdr(P) =:= 32)) of
+            true -> case (Cf =:= cnonempty) of
+                true -> al_cons(cslot, 0);
+                false -> raw
+            end;
+            false -> case ((Cf =:= cempty) andalso (al_car(P) =:= tcb) andalso (al_cdr(P) =:= 8704)) of
+                true -> al_cons(cslot, 0);
+                false -> P
+            end
+        end
+    end.
+
+%% Drop the catch-chain facts of `fpm` where gs:[208] may change (calls, unwinds, gs: stores), since each describes the
+%% current chain top or its free slot: the emptiness proof (key 32, 'cempty or 'cnonempty), the fill state of the free
+%% record (key 33, xav-amir-cslot-fill-step) and the proof that the free slot lies inside the catch-record stack (key 34
+%% 'cbound, xav-amir-cbound-blk). The catch stack of the records this function installed (key 35, xav-amir-cstack-step)
+%% is kept: every verified function leaves gs:[208] as it found it.
+% -spec xav_fpm_drop_catch_facts(xai_fp_map()) -> xai_fp_map().
+xav_fpm_drop_catch_facts(Fpm) ->
+    F1 = case maps:is_key(32, Fpm) of
+        true -> maps:remove(32, Fpm);
+        false -> Fpm
+    end,
+    F2 = case maps:is_key(33, F1) of
+        true -> maps:remove(33, F1);
+        false -> F1
+    end,
+    case maps:is_key(34, F2) of
+        true -> maps:remove(34, F2);
+        false -> F2
+    end.
+
+%% Move TC provenance `p` by the immediate `imm` (`lea`, `add`, `sub`): nil stays nil, and 'raw, an unbounded immediate
+%% or an overflowing offset give 'raw, so no arithmetic launders a TC pointer.
+xav_tc_prov_add(P, Imm) ->
+    case (P =:= nil orelse P =:= []) of
+        true -> nil;
+        false -> case (is_list(P) andalso P =/= []) of
+            true -> xav_tc_canon(al_cons(al_car(P), xav_fpm_add_off(al_cdr(P), Imm)));
+            false -> raw
+        end
+    end.
+
+%% Join two TC provenances (`cmovcc`, CFG merges): equal values survive and any disagreement, a TC pointer on one side
+%% only included, widens to 'raw.
+xav_tc_join(A, B) ->
+    case ((A =:= nil orelse A =:= []) andalso (B =:= nil orelse B =:= [])) of
+        true -> nil;
+        false -> case (A =:= B) of
+            true -> A;
+            false -> raw
+        end
+    end.
+
+%% True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`).
+% -spec xav_tc_any_p(xai_fp_map(), integer(), integer()) -> boolean().
+xav_tc_any_p(Fpm, Mask, R) ->
+    case ((R >= 16) orelse ((Mask bsr (R band 63)) =:= 0) orelse (al_len(Fpm) =:= 0)) of
+        true -> nil;
+        false -> case ((not ((Mask band xav_bit(R)) =:= 0)) andalso maps:is_key(al_wrap((R + 16)), Fpm)) of
+            true -> true;
+            false -> xav_tc_any_p(Fpm, Mask, al_wrap((R + 1)))
+        end
+    end.
+
+%% Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a TC pointer of unknown base and offset ('raw).
+% -spec xav_fpm_tc_taint_mask(xai_fp_map(), integer(), integer()) -> xai_fp_map().
+xav_fpm_tc_taint_mask(Fpm, Mask, R) ->
+    case (R >= 16) of
+        true -> Fpm;
+        false -> case (((Mask band xav_bit(R)) =:= 0) orelse (R =:= 4) orelse (R =:= 5)) of
+            true -> xav_fpm_tc_taint_mask(Fpm, Mask, al_wrap((R + 1)));
+            false -> xav_fpm_tc_taint_mask(al_put(Fpm, al_wrap((R + 16)), raw), Mask, al_wrap((R + 1)))
+        end
+    end.
+
+%% True when `[off, off+w)` overlaps either catch-record stack: the primary one at `[8704..63392)` that h.catch.enter
+%% fills and the overflow records the runtime's closure call barrier places at `[66624..69632)`; both hold prev links
+%% (TC pointers) and saved rbp/rsp words.
+% local
+% -spec xav_tc_catch_stack_overlap_p(integer(), integer()) -> boolean().
+xav_tc_catch_stack_overlap_p(Off, W) ->
+    End = al_wrap((Off + W)),
+    (((Off < 63392) andalso (End > 8704)) orelse ((Off < 69632) andalso (End > 66624))).
+
+%% Allowlist of the thread-context bytes a load may read as plain data: `[off, off+w)` lies inside one word that never
+%% holds a stack address, a TC pointer or a pointer to runtime memory holding either (docs/internals.md lists the
+%% audit of the whole 128 KiB TC block): nursery-start gs:[16] (a GC heap address), nursery-size gs:[32], extra-argc
+%% gs:[200], mv-count gs:[216], the GC-scanned value slots mv-roots gs:[232..264), root-stash gs:[65480] and the reader
+%% cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-depth gs:[65496]
+%% and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch chain and both
+%% catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox unwind record, stack
+%% limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything outside the block)
+%% fails closed: its load is a frame address and a TC pointer of unknown offset.
+% -spec xav_tc_clean_p(integer(), integer()) -> boolean().
+xav_tc_clean_p(Off, W) ->
+    End = al_wrap((Off + W)),
+    (((Off >= 16) andalso (End =< 24)) orelse
+        ((Off >= 32) andalso (End =< 40)) orelse
+        ((Off >= 200) andalso (End =< 208)) orelse
+        ((Off >= 216) andalso (End =< 224)) orelse
+        ((Off >= 232) andalso (End =< 264)) orelse
+        ((Off >= 320) andalso (End =< 336)) orelse
+        ((Off >= 512) andalso (End =< 8704)) orelse
+        ((Off >= 65480) andalso (End =< 65488)) orelse
+        ((Off >= 65496) andalso (End =< 65504)) orelse
+        ((Off >= 69744) andalso (End =< 69800)) orelse
+        ((Off >= 70016) andalso (End =< 70032))).
+
+%% Taint mask of loading `[disp, disp + w)` through TC provenance `p`: bit 1 when the bytes may hold a TC pointer, bit
+%% 2 when they may hold a stack address. Through the TC base both bits are set unless the bytes are plain data
+%% (xav-tc-clean-p, the allowlist); through a catch record (ctop/cslot/cprev, 32 bytes) bit 1 marks the prev link and
+%% bit 2 the saved rbp/rsp; an unknown base, offset or displacement and bytes outside the record set both; 0 when `p`
+%% is nil.
+% -spec xav_tc_load_taint(any(), any(), integer()) -> integer().
+xav_tc_load_taint(P, Disp, W) ->
+    case (P =:= nil orelse P =:= []) of
+        true -> 0;
+        false -> case ((not (is_list(P) andalso P =/= [])) orelse
+            (not is_number(al_cdr(P))) orelse
+            (not (is_number(Disp) andalso (Disp >= -1000000000) andalso (Disp =< 1000000000)))) of
+            true -> 3;
+            false -> E = al_wrap((al_cdr(P) + Disp)),
+            End = al_wrap((E + W)),
+            case (al_car(P) =:= tcb) of
+                true -> case al_truthy(xav_tc_clean_p(E, W)) of
+                    true -> 0;
+                    false -> 3
+                end;
+                false -> case ((E < 0) orelse (End > 32)) of
+                    true -> 3;
+                    false -> (case (E < 8) of
+    true -> 1;
+    false -> 0
+end bor case ((E < 24) andalso (End > 8)) of
+    true -> 2;
+    false -> 0
+end)
+                end
+            end
+        end
+    end.
+
+%% True when loading `[base+disp .. +w)` may read a saved `rbp`/`rsp` word or another stack address through a TC-derived
+%% base (xav-tc-load-taint bit 2): the loaded word is then a frame address of unknown offset.
+% local
+% -spec xav_fpm_tc_stack_load_p(xai_fp_map(), integer(), any(), integer()) -> boolean().
+xav_fpm_tc_stack_load_p(Fpm, Base, Disp, W) ->
+    (not ((xav_tc_load_taint(xav_fpm_tc_prov(Fpm, Base), Disp, W) band 2) =:= 0)).
+
+%% True when loading `[base+disp .. +w)` may read a TC pointer through a TC-derived base (xav-tc-load-taint bit 1).
+% local
+% -spec xav_fpm_tc_ptr_load_p(xai_fp_map(), integer(), any(), integer()) -> boolean().
+xav_fpm_tc_ptr_load_p(Fpm, Base, Disp, W) ->
+    (not ((xav_tc_load_taint(xav_fpm_tc_prov(Fpm, Base), Disp, W) band 1) =:= 0)).
+
+%% Apply the load taint of `[base+disp .. +w)` (xav-tc-load-taint) to destination `d` of `f0`: a stack address makes it
+%% a frame address of unknown offset, a TC pointer a TC pointer of unknown offset.
+% local
+% -spec xav_fpm_load_dst(xai_fp_map(), xai_fp_map(), integer(), integer(), any(), integer()) -> xai_fp_map().
+xav_fpm_load_dst(F0, Fpm, D, Base, Disp, W) ->
+    Tm = xav_tc_load_taint(xav_fpm_tc_prov(Fpm, Base), Disp, W),
+    F1 = case ((Tm band 2) =:= 0) of
+        true -> F0;
+        false -> al_put(F0, D, raw)
+    end,
+    case ((Tm band 1) =:= 0) of
+        true -> F1;
+        false -> al_put(F1, al_wrap((D + 16)), raw)
+    end.
+
+%% TC provenance of a `gs:[off]` load of `w` bytes: the TC base gs:[0] and the catch chain gs:[208] read exactly, nil for
+%% plain data (xav-tc-clean-p), and 'raw for every other read (partial or unaligned reads of gs:[0] / gs:[208] included).
+% -spec xav_tc_gs_load_prov(any(), integer()) -> any().
+xav_tc_gs_load_prov(Off, W) ->
+    case (not (is_number(Off) andalso (Off >= -1000000000) andalso (Off =< 1000000000))) of
+        true -> raw;
+        false -> case ((Off =:= 0) andalso (W =:= 8)) of
+            true -> al_cons(tcb, 0);
+            false -> case ((Off =:= 208) andalso (W =:= 8)) of
+                true -> al_cons(ctop, 0);
+                false -> case al_truthy(xav_tc_clean_p(Off, W)) of
+                    true -> nil;
+                    false -> raw
+                end
+            end
+        end
+    end.
+
+%% True when a `gs:[off]` load of `w` bytes may read a stack address, so its destination becomes a frame address of
+%% unknown offset: every read but the exact TC base, the exact catch chain and plain data (xav-tc-clean-p).
+% -spec xav_tc_gs_stack_load_p(any(), integer()) -> boolean().
+xav_tc_gs_stack_load_p(Off, W) ->
+    case (not (is_number(Off) andalso (Off >= -1000000000) andalso (Off =< 1000000000))) of
+        true -> true;
+        false -> case ((W =:= 8) andalso ((Off =:= 0) orelse (Off =:= 208))) of
+            true -> nil;
+            false -> (not al_truthy(xav_tc_clean_p(Off, W)))
+        end
+    end.
+
+%% Add a bounded integer displacement `imm` to a tracked stack-pointer offset `base-ea`, yielding `'raw` on overflow or unknown base.
+xav_fpm_add_off(BaseEa, Imm) ->
+    case (is_number(BaseEa) andalso
+        is_number(Imm) andalso
+        (BaseEa >= -1000000000) andalso
+        (BaseEa =< 1000000000) andalso
+        (Imm >= -1000000000) andalso
+        (Imm =< 1000000000)) of
+        true -> al_wrap((BaseEa + Imm));
+        false -> raw
+    end.
+
+%% Advance the frame- and TC-provenance map across one non-call instruction, so no arithmetic launders a frame address
+%% or a thread-context pointer. Exact transfers: mov copies both provenances, lea and add/sub of an immediate move both
+%% offsets (`ctop + 32`, and `tcb + 8704` on a proven-empty chain, become the free 'cslot: xav-tc-canon-fpm), cmov
+%% joins, and lea-sib with a tracked base or index is 'raw. gs:[0] / gs:[208] loads start 'tcb / 'ctop, `[ctop+0]` is
+%% 'cprev, and a load that may read a stack address or a TC pointer (xav-tc-load-taint, xav-tc-gs-load-prov) gives a
+%% 'raw value of that kind; `lock cmpxchg` (74) keeps a tracked `rax` 'raw since a matching memory word leaves `rax`
+%% intact. Any other instruction that reads a tracked GPR as data (xor/sub/or/and/adc/sbb on either operand, imul,
+%% shifts, partial moves, conversions, ...) makes every GPR it writes 'raw of the same kind. Zeroing idioms define
+%% nothing, and neither do general loads whose base is untracked (docs/internals.md, Test-Coverage Gaps).
+% -spec xav_step_fpm_core(list(), integer(), boolean(), xai_fp_map(), integer(), integer()) -> xai_fp_map().
+xav_step_fpm_core(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 59 -> Fpm;
+        1 -> D = al_nth(1, Ins),
+        S = al_nth(2, Ins),
+        case ((D =:= 4) orelse (D =:= 5)) of
+            true -> xav_fpm_del_mask(Fpm, Wmask);
+            false ->
+                Src = xav_fp_base_ea(S, Rsp, Framed, Fpm),
+                Tp = xav_fpm_tc_prov(Fpm, S),
+                F0 = xav_fpm_del_mask(Fpm, xav_bit(D)),
+                F1 = case (Src =:= nil orelse Src =:= []) of
+                    true -> F0;
+                    false -> al_put(F0, D, Src)
+                end,
+                case (Tp =:= nil orelse Tp =:= []) of
+                    true -> F1;
+                    false -> al_put(F1, al_wrap((D + 16)), Tp)
+                end
+        end;
+        14 -> D_1 = al_nth(1, Ins),
+        Base = al_nth(2, Ins),
+        Disp = al_nth(3, Ins),
+        case ((D_1 =:= 4) orelse (D_1 =:= 5)) of
+            true -> xav_fpm_del_mask(Fpm, Wmask);
+            false ->
+                Be = xav_fp_base_ea(Base, Rsp, Framed, Fpm),
+                Tp_1 = xav_tc_canon_fpm(Fpm, xav_tc_prov_add(xav_fpm_tc_prov(Fpm, Base), Disp)),
+                F0_1 = xav_fpm_del_mask(Fpm, xav_bit(D_1)),
+                F1_1 = case (Be =:= nil orelse Be =:= []) of
+                    true -> F0_1;
+                    false -> al_put(F0_1, D_1, xav_fpm_add_off(Be, Disp))
+                end,
+                case (Tp_1 =:= nil orelse Tp_1 =:= []) of
+                    true -> F1_1;
+                    false -> al_put(F1_1, al_wrap((D_1 + 16)), Tp_1)
+                end
+        end;
+        AlCase_2 when AlCase_2 =:= 11; AlCase_2 =:= 12 -> D_2 = al_nth(1, Ins),
+        Imm = al_nth(2, Ins),
+        Delta = case (Op =:= 11) of
+            true -> Imm;
+            false -> case (is_number(Imm) andalso (Imm >= -1000000000) andalso (Imm =< 1000000000)) of
+                true -> al_wrap((0 - Imm));
+                false -> raw
+            end
+        end,
+        case ((D_2 =:= 4) orelse (D_2 =:= 5)) of
+            true -> xav_fpm_del_mask(Fpm, Wmask);
+            false ->
+                Tp_2 = xav_tc_canon_fpm(Fpm, xav_tc_prov_add(xav_fpm_tc_prov(Fpm, D_2), Delta)),
+                F0_2 = xav_fpm_del_mask(Fpm, xav_bit(D_2)),
+                F1_2 = case maps:is_key(D_2, Fpm) of
+                    true -> al_put(F0_2, D_2, xav_fpm_add_off(maps:get(D_2, Fpm, nil), Delta));
+                    false -> F0_2
+                end,
+                case (Tp_2 =:= nil orelse Tp_2 =:= []) of
+                    true -> F1_2;
+                    false -> al_put(F1_2, al_wrap((D_2 + 16)), Tp_2)
+                end
+        end;
+        76 -> D_3 = al_nth(2, Ins),
+        S_1 = al_nth(3, Ins),
+        case ((D_3 =:= 4) orelse (D_3 =:= 5)) of
+            true -> xav_fpm_del_mask(Fpm, Wmask);
+            false ->
+                Da = case maps:is_key(D_3, Fpm) of
+                    true -> maps:get(D_3, Fpm, nil);
+                    false -> nil
+                end,
+                Sa = xav_fp_base_ea(S_1, Rsp, Framed, Fpm),
+                Tp_3 = xav_tc_join(xav_fpm_tc_prov(Fpm, D_3), xav_fpm_tc_prov(Fpm, S_1)),
+                F0_3 = xav_fpm_del_mask(Fpm, xav_bit(D_3)),
+                F1_3 = case ((Da =:= nil orelse Da =:= []) andalso (Sa =:= nil orelse Sa =:= [])) of
+                    true -> F0_3;
+                    false -> case (Da =:= Sa) of
+                        true -> al_put(F0_3, D_3, Da);
+                        false -> al_put(F0_3, D_3, raw)
+                    end
+                end,
+                case (Tp_3 =:= nil orelse Tp_3 =:= []) of
+                    true -> F1_3;
+                    false -> al_put(F1_3, al_wrap((D_3 + 16)), Tp_3)
+                end
+        end;
+        148 -> D_4 = al_nth(1, Ins),
+        case ((D_4 =:= 4) orelse (D_4 =:= 5)) of
+            true -> xav_fpm_del_mask(Fpm, Wmask);
+            false ->
+                F0_4 = xav_fpm_del_mask(Fpm, xav_bit(D_4)),
+                F1_4 = case ((not al_null(xav_fp_base_ea(al_nth(2, Ins), Rsp, Framed, Fpm))) orelse
+                    (not al_null(xav_fp_base_ea(al_nth(3, Ins), Rsp, Framed, Fpm)))) of
+                    true -> al_put(F0_4, D_4, raw);
+                    false -> F0_4
+                end,
+                case ((not al_null(xav_fpm_tc_prov(Fpm, al_nth(2, Ins)))) orelse
+                    (not al_null(xav_fpm_tc_prov(Fpm, al_nth(3, Ins))))) of
+                    true -> al_put(F1_4, al_wrap((D_4 + 16)), raw);
+                    false -> F1_4
+                end
+        end;
+        70 -> D_5 = al_nth(1, Ins),
+        Off = al_nth(2, Ins),
+        F0_5 = xav_fpm_del_mask(Fpm, Wmask),
+        case ((D_5 =:= 4) orelse (D_5 =:= 5)) of
+            true -> F0_5;
+            false ->
+                F1_5 = case al_truthy(xav_tc_gs_stack_load_p(Off, 8)) of
+                    true -> al_put(F0_5, D_5, raw);
+                    false -> F0_5
+                end,
+                Tp_4 = xav_tc_gs_load_prov(Off, 8),
+                case (Tp_4 =:= nil orelse Tp_4 =:= []) of
+                    true -> F1_5;
+                    false -> al_put(F1_5, al_wrap((D_5 + 16)), Tp_4)
+                end
+        end;
+        2 -> D_6 = al_nth(1, Ins),
+        Base_1 = al_nth(2, Ins),
+        Disp_1 = al_nth(3, Ins),
+        F0_6 = xav_fpm_del_mask(Fpm, Wmask),
+        case ((D_6 =:= 4) orelse (D_6 =:= 5)) of
+            true -> F0_6;
+            false -> case ((xav_fpm_tc_kind(Fpm, Base_1) =:= ctop) andalso (Disp_1 =:= 0)) of
+                true -> al_put(F0_6, al_wrap((D_6 + 16)), al_cons(cprev, 0));
+                false -> xav_fpm_load_dst(F0_6, Fpm, D_6, Base_1, Disp_1, 8)
+            end
+        end;
+        AlCase_3 when AlCase_3 =:= 38; AlCase_3 =:= 135; AlCase_3 =:= 143 -> D_7 = al_nth(1, Ins),
+        W = case Op of
+            38 -> 1;
+            143 -> 2;
+            _ -> 4
+        end,
+        F0_7 = xav_fpm_del_mask(Fpm, Wmask),
+        case ((D_7 =:= 4) orelse (D_7 =:= 5)) of
+            true -> F0_7;
+            false -> xav_fpm_load_dst(F0_7, Fpm, D_7, al_nth(2, Ins), al_nth(3, Ins), W)
+        end;
+        AlCase_4 when AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 120 -> D_8 = al_nth(1, Ins),
+        F0_8 = xav_fpm_del_mask(Fpm, Wmask),
+        case ((D_8 =:= 4) orelse
+            (D_8 =:= 5) orelse
+            (al_null(xav_fpm_tc_prov(Fpm, al_nth(2, Ins))) andalso
+                al_null(xav_fpm_tc_prov(Fpm, al_nth(3, Ins))))) of
+            true -> F0_8;
+            false -> al_put(al_put(F0_8, D_8, raw), al_wrap((D_8 + 16)), raw)
+        end;
+        AlCase_5 when AlCase_5 =:= 72; AlCase_5 =:= 73 -> D_9 = al_nth(3, Ins),
+        F0_9 = xav_fpm_del_mask(Fpm, Wmask),
+        case ((D_9 =:= 4) orelse (D_9 =:= 5)) of
+            true -> F0_9;
+            false -> xav_fpm_load_dst(F0_9, Fpm, D_9, al_nth(1, Ins), al_nth(2, Ins), 8)
+        end;
+        74 -> F0_10 = xav_fpm_del_mask(Fpm, Wmask),
+        Tm = xav_tc_load_taint(xav_fpm_tc_prov(Fpm, al_nth(1, Ins)), al_nth(2, Ins), 8),
+        F1_6 = case (maps:is_key(0, Fpm) orelse (not ((Tm band 2) =:= 0))) of
+            true -> al_put(F0_10, 0, raw);
+            false -> F0_10
+        end,
+        case (maps:is_key(16, Fpm) orelse (not ((Tm band 1) =:= 0))) of
+            true -> al_put(F1_6, 16, raw);
+            false -> F1_6
+        end;
+        AlCase_6 when AlCase_6 =:= 4; AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 80; AlCase_6 =:= 93 -> xav_fpm_del_mask(Fpm, Wmask);
+        _ -> case (Wmask =:= 0) of
+            true -> Fpm;
+            false ->
+                ZeroP = (((Op =:= 24) orelse (Op =:= 27) orelse (Op =:= 163)) andalso
+                    (al_nth(1, Ins) =:= al_nth(2, Ins))),
+                F0_11 = case ((not al_truthy(ZeroP)) andalso (not ((Rmask band xav_fp_mask(Fpm)) =:= 0))) of
+                    true -> xav_fpm_taint_mask(Fpm, Wmask, 0);
+                    false -> xav_fpm_del_mask(Fpm, Wmask)
+                end,
+                case ((not al_truthy(ZeroP)) andalso al_truthy(xav_tc_any_p(Fpm, Rmask, 0))) of
+                    true -> xav_fpm_tc_taint_mask(F0_11, Wmask, 0);
+                    false -> F0_11
+                end
+        end
+    end.
+
+%% Advance `fpm` across `ins` (xav-step-fpm-core), first forgetting what the catch chain held (xav-fpm-catch-changed)
+%% at an instruction that may change gs:[208]: a call, a syscall or a gs: store overlapping it.
+% -spec xav_step_fpm(list(), integer(), boolean(), xai_fp_map(), integer(), integer()) -> xai_fp_map().
+xav_step_fpm(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
+    Op = al_car(Ins),
+    xav_step_fpm_core(
+        Ins,
+        Rsp,
+        Framed,
+        case ((Op =:= 9) orelse
+            (Op =:= 59) orelse
+            (Op =:= 53) orelse
+            (((Op =:= 71) orelse (Op =:= 150)) andalso
+                al_truthy(begin
+                    Off = al_nth(1, Ins),
+                    ((not is_number(Off)) orelse ((Off < 216) andalso (Off > 200)))
+                end))) of
+            true -> xav_fpm_catch_changed(Fpm);
+            false -> Fpm
+        end,
+        Rmask,
+        Wmask
+    ).
+
+%% State `fpm` after gs:[208] may have changed: the proven-empty catch chain marker (key 32) is dropped and a register
+%% still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
+%% unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
+% -spec xav_fpm_catch_changed(xai_fp_map()) -> xai_fp_map().
+xav_fpm_catch_changed(Fpm) ->
+    case (al_len(Fpm) =:= 0) of
+        true -> Fpm;
+        false -> xav_fpm_catch_changed_loop(xav_fpm_drop_catch_facts(Fpm), 0)
+    end.
+
+%% Turn the catch-record provenance ('ctop, 'cslot, 'cprev) of every register from `r` up to 15 into 'raw.
+% -spec xav_fpm_catch_changed_loop(xai_fp_map(), integer()) -> xai_fp_map().
+xav_fpm_catch_changed_loop(Fpm, R) ->
+    case (R >= 16) of
+        true -> Fpm;
+        false ->
+            P = al_map_get_or(Fpm, al_wrap((R + 16)), nil),
+            xav_fpm_catch_changed_loop(
+                case ((is_list(P) andalso P =/= []) andalso (not (al_car(P) =:= tcb))) of
+                    true -> al_put(Fpm, al_wrap((R + 16)), raw);
+                    false -> Fpm
+                end,
+                al_wrap((R + 1))
+            )
+    end.
+
+%% Join two rbp/rsp- and TC-derived pointer maps at a CFG merge: identical values survive, and any disagreement, a key
+%% present on one side only included, widens to `'raw` (a frame address or TC pointer of unknown offset, fail closed);
+%% the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) survive only when both sides carry the same one, and
+%% the local-code-label and exact-label-address masks (keys 36, 37) are unioned, a register marked on either side.
+% -spec xav_fpm_merge_keys(xai_int_list(), xai_fp_map(), xai_fp_map(), xai_fp_map()) -> xai_fp_map().
+xav_fpm_merge_keys(Ks, A, B, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            Same = (maps:is_key(K, A) andalso
+                maps:is_key(K, B) andalso
+                (maps:get(K, A, nil) =:= maps:get(K, B, nil))),
+            xav_fpm_merge_keys(
+                al_cdr(Ks),
+                A,
+                B,
+                case ((K =:= 36) orelse (K =:= 37)) of
+                    true -> M = (al_map_get_or(A, K, 0) bor al_map_get_or(B, K, 0)),
+                    case (M =:= 0) of
+                        true -> Acc;
+                        false -> al_put(Acc, K, M)
+                    end;
+                    false -> case al_truthy(Same) of
+                        true -> al_put(Acc, K, maps:get(K, A, nil));
+                        false -> case (K >= 32) of
+                            true -> Acc;
+                            false -> al_put(Acc, K, raw)
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`).
+% -spec xav_fpm_merge(xai_fp_map(), xai_fp_map()) -> xai_fp_map().
+xav_fpm_merge(A, B) ->
+    case ((al_len(A) =:= 0) andalso (al_len(B) =:= 0)) of
+        true -> A;
+        false -> xav_fpm_merge_keys(maps:keys(B), A, B, xav_fpm_merge_keys(maps:keys(A), A, B, #{}))
+    end.
+
+%% Test whether a bit is set in the abstract state's frame/provenance flags word.
+% -spec xav_flag_p(integer(), integer()) -> boolean().
+xav_flag_p(Flags, Bit) ->
+    (not ((Flags band Bit) =:= 0)).
+
+%% Set a bit in the abstract state's frame/provenance flags word.
+% -spec xav_flag_set(integer(), integer()) -> integer().
+xav_flag_set(Flags, Bit) ->
+    (Flags bor Bit).
+
+%% Clear bit(s) in the frame/provenance flags word (bits 0..12; bits 16.. carry the running-count HI, kept).
+% -spec xav_flag_clr(integer(), integer()) -> integer().
+xav_flag_clr(Flags, Bit) ->
+    (Flags band (Bit bxor -1)).
+
+%% Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
+% -spec xav_vk_get(integer(), integer()) -> integer().
+xav_vk_get(Vk, R) ->
+    ((Vk bsr (al_wrap((R bsl 1)) band 63)) band 3).
+
+%% Update a single GPR's 2-bit value-kind tag inside the packed 32-bit value-kind word.
+% -spec xav_vk_set(integer(), integer(), integer()) -> integer().
+xav_vk_set(Vk, R, V) ->
+    Sh = al_wrap((R bsl 1)),
+    Clr = ((al_wrap((3 bsl (Sh band 63))) bxor 4294967295) band 4294967295),
+    ((Vk band Clr) bor al_wrap(((V band 3) bsl (Sh band 63)))).
+
+%% Lattice total order: tagged(1) < any(3) < uninit(0) < raw(2)
+% -spec xav_vk_rank(integer()) -> integer().
+xav_vk_rank(V) ->
+    case V of
+        1 -> 0;
+        3 -> 1;
+        0 -> 2;
+        _ -> 3
+    end.
+
+%% Join two single-register value kinds using the conservative safety lattice (tagged < any < uninit < raw).
+% -spec xav_vk_join1(integer(), integer()) -> integer().
+xav_vk_join1(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> case (xav_vk_rank(A) >= xav_vk_rank(B)) of
+            true -> A;
+            false -> B
+        end
+    end.
+
+%% Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+%% the original high bit is the low rank bit. Select the right lane only when its rank is larger.
+% -spec xav_vk_join(integer(), integer()) -> integer().
+xav_vk_join(V1, V2) ->
+    Diff = (V1 bxor V2),
+    HiDiff = (Diff band 1431655765),
+    RightHiWins = (V1 band HiDiff),
+    RightLoWins = ((V2 bsr 1) band (Diff bsr 1)),
+    Right = (RightHiWins bor (RightLoWins band (1431655765 bxor HiDiff))),
+    Lanes = (Right bor al_wrap((Right bsl 1))),
+    (V1 bxor (Lanes band Diff)).
+
+%% Return (values gpr-reads gpr-writes xmm-reads xmm-writes) bitmasks for instruction
+xav_inst_rw_masks(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 75; AlCase_1 =:= 105 -> {values, 0, 0, 0, 0};
+        1 -> {values, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14; AlCase_2 =:= 38; AlCase_2 =:= 135 -> {values, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39; AlCase_3 =:= 136 -> {values, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(3, Ins))), 0, 0, 0};
+        142 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
+        AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 15; AlCase_4 =:= 16; AlCase_4 =:= 70 -> {values, 0, xav_bit(al_nth(1, Ins)), 0, 0};
+        9 -> {values, 0, 0, 0, 0};
+        AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 13 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
+        AlCase_6 when AlCase_6 =:= 11; AlCase_6 =:= 12; AlCase_6 =:= 31; AlCase_6 =:= 32; AlCase_6 =:= 33; AlCase_6 =:= 34; AlCase_6 =:= 35; AlCase_6 =:= 36; AlCase_6 =:= 61; AlCase_6 =:= 62; AlCase_6 =:= 137; AlCase_6 =:= 138 -> B = xav_bit(al_nth(1, Ins)),
+        {values, B, B, 0, 0};
+        AlCase_7 when AlCase_7 =:= 17; AlCase_7 =:= 71 -> {values, xav_bit(al_nth(2, Ins)), 0, 0, 0};
+        18 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
+        19 -> {values, 0, xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 28 -> {values, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(2, Ins))), 0, 0, 0};
+        AlCase_9 when AlCase_9 =:= 24; AlCase_9 =:= 27; AlCase_9 =:= 163 -> D = al_nth(1, Ins),
+        S = al_nth(2, Ins),
+        case (D =:= S) of
+            true -> {values, 0, xav_bit(D), 0, 0};
+            false -> {values, (xav_bit(D) bor xav_bit(S)), xav_bit(D), 0, 0}
+        end;
+        AlCase_10 when AlCase_10 =:= 23; AlCase_10 =:= 25; AlCase_10 =:= 26; AlCase_10 =:= 29; AlCase_10 =:= 30; AlCase_10 =:= 37 -> D_1 = al_nth(1, Ins),
+        S_1 = al_nth(2, Ins),
+        {values, (xav_bit(D_1) bor xav_bit(S_1)), xav_bit(D_1), 0, 0};
+        AlCase_11 when AlCase_11 =:= 40; AlCase_11 =:= 42; AlCase_11 =:= 44; AlCase_11 =:= 120 -> {values, (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins))), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_12 when AlCase_12 =:= 41; AlCase_12 =:= 43; AlCase_12 =:= 45 -> {values, (xav_bit(al_nth(1, Ins)) bor (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins)))), 0, 0, 0};
+        52 -> {values, 1, 4, 0, 0};
+        53 -> {values, 1, 2051, 0, 0};
+        AlCase_13 when AlCase_13 =:= 54; AlCase_13 =:= 55 -> {values, 194, 194, 0, 0};
+        AlCase_14 when AlCase_14 =:= 56; AlCase_14 =:= 69 -> {values, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_15 when AlCase_15 =:= 78; AlCase_15 =:= 139 -> {values, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(2, Ins))), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_16 when AlCase_16 =:= 57; AlCase_16 =:= 58; AlCase_16 =:= 67 -> {values, (xav_bit(al_nth(1, Ins)) bor 2), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_17 when AlCase_17 =:= 59; AlCase_17 =:= 60 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
+        AlCase_18 when AlCase_18 =:= 63; AlCase_18 =:= 64 -> {values, (1 bor xav_bit(al_nth(1, Ins))), 5, 0, 0};
+        AlCase_19 when AlCase_19 =:= 65; AlCase_19 =:= 66 -> {values, (5 bor xav_bit(al_nth(1, Ins))), 5, 0, 0};
+        68 -> {values, 0, 5, 0, 0};
+        AlCase_20 when AlCase_20 =:= 72; AlCase_20 =:= 73 -> {values, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(3, Ins))), xav_bit(al_nth(3, Ins)), 0, 0};
+        74 -> {values, (1 bor (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(3, Ins)))), 1, 0, 0};
+        76 -> D_2 = al_nth(2, Ins),
+        S_2 = al_nth(3, Ins),
+        {values, (xav_bit(D_2) bor xav_bit(S_2)), xav_bit(D_2), 0, 0};
+        77 -> {values, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins)), 0, 0};
+        AlCase_21 when AlCase_21 =:= 79; AlCase_21 =:= 92 -> {values, xav_bit(al_nth(2, Ins)), 0, 0, xav_bit(al_nth(1, Ins))};
+        AlCase_22 when AlCase_22 =:= 80; AlCase_22 =:= 84; AlCase_22 =:= 93; AlCase_22 =:= 132 -> {values, 0, xav_bit(al_nth(1, Ins)), xav_bit(al_nth(2, Ins)), 0};
+        AlCase_23 when AlCase_23 =:= 81; AlCase_23 =:= 95; AlCase_23 =:= 97; AlCase_23 =:= 106; AlCase_23 =:= 111; AlCase_23 =:= 114; AlCase_23 =:= 121; AlCase_23 =:= 126; AlCase_23 =:= 127; AlCase_23 =:= 134 -> {values, xav_bit(al_nth(2, Ins)), 0, 0, xav_bit(al_nth(1, Ins))};
+        AlCase_24 when AlCase_24 =:= 82; AlCase_24 =:= 83; AlCase_24 =:= 85; AlCase_24 =:= 86; AlCase_24 =:= 87; AlCase_24 =:= 88; AlCase_24 =:= 89; AlCase_24 =:= 99; AlCase_24 =:= 100; AlCase_24 =:= 101; AlCase_24 =:= 102; AlCase_24 =:= 118; AlCase_24 =:= 119; AlCase_24 =:= 153; AlCase_24 =:= 154; AlCase_24 =:= 156; AlCase_24 =:= 157; AlCase_24 =:= 159; AlCase_24 =:= 160; AlCase_24 =:= 179 -> D_3 = al_nth(1, Ins),
+        S_3 = al_nth(2, Ins),
+        {values, 0, 0, (xav_bit(D_3) bor xav_bit(S_3)), xav_bit(D_3)};
+        AlCase_25 when AlCase_25 =:= 90; AlCase_25 =:= 94; AlCase_25 =:= 116; AlCase_25 =:= 117; AlCase_25 =:= 133; AlCase_25 =:= 152; AlCase_25 =:= 155 -> {values, 0, 0, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins))};
+        158 -> D_4 = al_nth(1, Ins),
+        S_4 = al_nth(2, Ins),
+        {values, 0, 0, (1 bor (xav_bit(D_4) bor xav_bit(S_4))), xav_bit(D_4)};
+        91 -> {values, 0, 0, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(2, Ins))), 0};
+        AlCase_26 when AlCase_26 =:= 96; AlCase_26 =:= 98; AlCase_26 =:= 107; AlCase_26 =:= 115; AlCase_26 =:= 122; AlCase_26 =:= 128; AlCase_26 =:= 151 -> {values, xav_bit(al_nth(1, Ins)), 0, xav_bit(al_nth(3, Ins)), 0};
+        103 -> {values, 3, 15, 0, 0};
+        104 -> {values, 2, 5, 0, 0};
+        AlCase_27 when AlCase_27 =:= 108; AlCase_27 =:= 109; AlCase_27 =:= 123; AlCase_27 =:= 124; AlCase_27 =:= 129; AlCase_27 =:= 130; AlCase_27 =:= 131 -> {values, 0, 0, (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins))), xav_bit(al_nth(1, Ins))};
+        AlCase_28 when AlCase_28 =:= 110; AlCase_28 =:= 125; AlCase_28 =:= 161; AlCase_28 =:= 162 -> {values, 0, 0, (xav_bit(al_nth(1, Ins)) bor (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins)))), xav_bit(al_nth(1, Ins))};
+        112 -> {values, 0, 0, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins))};
+        113 -> D_5 = al_nth(1, Ins),
+        S1 = al_nth(2, Ins),
+        S2 = al_nth(3, Ins),
+        case (S1 =:= S2) of
+            true -> {values, 0, 0, 0, xav_bit(D_5)};
+            false -> {values, 0, 0, (xav_bit(S1) bor xav_bit(S2)), xav_bit(D_5)}
+        end;
+        AlCase_29 when AlCase_29 =:= 164; AlCase_29 =:= 165; AlCase_29 =:= 166; AlCase_29 =:= 167; AlCase_29 =:= 173 -> {values, 0, 0, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins))};
+        168 -> D_6 = al_nth(1, Ins),
+        S_5 = al_nth(2, Ins),
+        case (D_6 =:= S_5) of
+            true -> {values, 0, 0, 0, xav_bit(D_6)};
+            false -> {values, 0, 0, (xav_bit(D_6) bor xav_bit(S_5)), xav_bit(D_6)}
+        end;
+        AlCase_30 when AlCase_30 =:= 169; AlCase_30 =:= 170 -> D_7 = al_nth(1, Ins),
+        S_6 = al_nth(2, Ins),
+        {values, 0, 0, (xav_bit(D_7) bor xav_bit(S_6)), xav_bit(D_7)};
+        171 -> {values, xav_bit(al_nth(2, Ins)), 0, 0, xav_bit(al_nth(1, Ins))};
+        AlCase_31 when AlCase_31 =:= 172; AlCase_31 =:= 174 -> {values, 0, 0, (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins))), xav_bit(al_nth(1, Ins))};
+        AlCase_32 when AlCase_32 =:= 175; AlCase_32 =:= 176 -> {values, 0, 0, (xav_bit(al_nth(1, Ins)) bor (xav_bit(al_nth(2, Ins)) bor xav_bit(al_nth(3, Ins)))), xav_bit(al_nth(1, Ins))};
+        177 -> {values, 0, xav_bit(al_nth(1, Ins)), 0, 0};
+        178 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
+        _ -> {values, 0, 0, 0, 0}
+    end.
+
+%% Find first set bit index in 16-bit mask (for diagnostic reporting)
+% -spec xav_first_bit_loop(integer(), integer()) -> integer().
+xav_first_bit_loop(Mask, I) ->
+    case (I >= 16) of
+        true -> -1;
+        false -> case (not ((Mask band al_wrap((1 bsl (I band 63)))) =:= 0)) of
+            true -> I;
+            false -> xav_first_bit_loop(Mask, al_wrap((I + 1)))
+        end
+    end.
+
+%% Check whether [rbp + off] is inside the GC-scanned local slot window [-8*(nslots+1), -40]
+% -spec xav_is_gc_slot_p(boolean(), integer(), integer()) -> boolean().
+xav_is_gc_slot_p(Framed, Nslots, Off) ->
+    case al_truthy(Framed) of
+        true ->
+            ((Nslots > 3) andalso (Off =< -40) andalso (Off >= al_wrap((-8 * al_wrap((Nslots + 1))))));
+        false -> nil
+    end.
+
+%% Floor-align signed byte offset to 8-byte slot boundary via two's-complement bitmask
+% -spec xav_align_down_8(integer()) -> integer().
+xav_align_down_8(X) ->
+    (X band -8).
+
+%% Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+% -spec xav_taint_gc_loop(integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
+xav_taint_gc_loop(Slot, EndSlot, Rslots) ->
+    case (Slot > EndSlot) of
+        true -> Rslots;
+        false -> xav_taint_gc_loop(al_wrap((Slot + 8)), EndSlot, al_put(Rslots, Slot, true))
+    end.
+
+%% Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
+%% while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+% -spec xav_taint_store_loop(integer(), integer(), integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
+xav_taint_store_loop(Slot, EndSlot, Lo, Hi, Rslots) ->
+    case (Slot > EndSlot) of
+        true -> Rslots;
+        false ->
+            xav_taint_store_loop(
+                al_wrap((Slot + 8)),
+                EndSlot,
+                Lo,
+                Hi,
+                case (((Slot < Lo) orelse (al_wrap((Slot + 8)) > Hi)) andalso
+                    (maps:get(Slot, Rslots, nil) =:= uninit)) of
+                    true -> Rslots;
+                    false -> al_put(Rslots, Slot, true)
+                end
+            )
+    end.
+
+%% Clip a stack store span [lo, hi) below the frame header (-32) and apply coverage-aware raw tainting at any depth: a
+%% raw store far below the GC window still taints its slot, so a later 8-byte reload of it is raw, never "any".
+% -spec xav_taint_store_range(integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
+xav_taint_store_range(Lo, Hi, Rslots) ->
+    Ahi = case (Hi < -32) of
+        true -> Hi;
+        false -> -32
+    end,
+    case (Lo >= Ahi) of
+        true -> Rslots;
+        false -> xav_taint_store_loop(xav_align_down_8(Lo), xav_align_down_8(al_wrap((Ahi - 1))), Lo, Hi, Rslots)
+    end.
+
+%% Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
+%% slots already known to hold raw values stay raw.
+xav_uninit_range_loop(Off, End, Rslots, KeepRaw) ->
+    case (Off < End) of
+        true -> Rslots;
+        false ->
+            xav_uninit_range_loop(
+                al_wrap((Off - 8)),
+                End,
+                case (al_truthy(KeepRaw) andalso (maps:get(Off, Rslots, nil) =:= true)) of
+                    true -> Rslots;
+                    false -> al_put(Rslots, Off, uninit)
+                end,
+                KeepRaw
+            )
+    end.
+
+%% Value kind of an 8-byte load from the frame slot at rbp offset ROFF (tracked when 8-aligned and <= TOP): 'nfx is a
+%% tagged pointer (1) and a raw tag is raw (2). An 'uninit GC slot of the counted window (GC-P: never written, or not
+%% scanned by the last GC) holds garbage, never a root, so it is raw (2); an 'uninit spill slot outside the window keeps
+%% "any" (3), as the allocator spills only non-pointer values there (a fixnum may live across a GC call unscanned).
+%% Other tracked slots are "any" (3) unless GC-P marks a scanned root (1). Above TOP, the frame header words (GC count
+%% word [rbp-8], saved rbp [rbp+0], return address [rbp+8]) are raw machine words (2) and only the caller's stack
+%% arguments ([rbp+16] and up) are "any" (3). A misaligned load splices the bytes of two slots: raw (2).
+% -spec xav_frame_load_kind(integer(), integer(), xai_rslots_map(), boolean()) -> integer().
+xav_frame_load_kind(Roff, Top, Rslots, GcP) ->
+    case (not ((Roff band 7) =:= 0)) of
+        true -> 2;
+        false -> case (Roff > Top) of
+            true -> case ((Roff >= -8) andalso (Roff < 16)) of
+                true -> 2;
+                false -> 3
+            end;
+            false -> Rtag = maps:get(Roff, Rslots, nil),
+            case ((Rtag =:= nfx) orelse (Rtag =:= fx)) of
+                true -> 1;
+                false -> case (Rtag =:= uninit) of
+                    true -> case al_truthy(GcP) of
+                        true -> 2;
+                        false -> 3
+                    end;
+                    false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
+                        true -> 2;
+                        false -> case al_truthy(GcP) of
+                            true -> 1;
+                            false -> 3
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Running GC slot counts: bits 16.. of the frame flags word hold HI, the largest count any path into this point may
+%% have in [rbp-8], while nslots holds the smallest (xav-state-merge keeps both).
+xav_hi(Flags) ->
+    (Flags bsr 16).
+
+%% Replace HI in a frame flags word.
+xav_hi_set(Flags, H) ->
+    ((Flags band 65535) bor al_wrap((H bsl 16))).
+
+%% Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
+%%   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
+%%          5=flt/simd-store, 6=sib-load, 7=sib-store
+xav_mem_access_info(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        2 -> {values, 1, al_nth(2, Ins), al_nth(3, Ins), 8};
+        135 -> {values, 1, al_nth(2, Ins), al_nth(3, Ins), 4};
+        136 -> {values, 4, al_nth(1, Ins), al_nth(2, Ins), 4};
+        38 -> {values, 1, al_nth(2, Ins), al_nth(3, Ins), 1};
+        81 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 16};
+        95 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 8};
+        97 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 16};
+        106 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 32};
+        111 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 8};
+        114 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 4};
+        121 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 32};
+        134 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 16};
+        171 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 16};
+        126 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 4};
+        127 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 32};
+        3 -> {values, 3, al_nth(1, Ins), al_nth(2, Ins), 8};
+        142 -> {values, 3, al_nth(1, Ins), al_nth(2, Ins), 8};
+        39 -> {values, 4, al_nth(1, Ins), al_nth(2, Ins), 1};
+        AlCase_1 when AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74 -> {values, 4, al_nth(1, Ins), al_nth(2, Ins), 8};
+        96 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 8};
+        98 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 16};
+        151 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 16};
+        107 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 32};
+        115 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 4};
+        122 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 32};
+        128 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 32};
+        40 -> {values, 6, al_nth(2, Ins), 0, 1};
+        42 -> {values, 6, al_nth(2, Ins), 0, 4};
+        44 -> {values, 6, al_nth(2, Ins), 0, 8};
+        120 -> {values, 6, al_nth(2, Ins), 0, 4};
+        41 -> {values, 7, al_nth(1, Ins), 0, 1};
+        43 -> {values, 7, al_nth(1, Ins), 0, 4};
+        45 -> {values, 7, al_nth(1, Ins), 0, 8};
+        _ -> {values, 0, 0, 0, 0}
+    end.
+
+%% Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag), each only by its
+%% own tag and classified by its exact namespace (xav-amir-user-ns-p, never a namespace spelled inside a user function
+%% name such as `xclo:foo_xstr_1`). Excludes all defined .text code labels (code-lbls), function entries and the
+%% runtime code routines named like static closures (rt_clo_name, rt_clo_name_in_table) so raw code pointers cannot be
+%% laundered!
+% -spec xav_static_data_tag_p(any(), integer(), xai_str_set()) -> boolean().
+xav_static_data_tag_p(Lbl, Tag, CodeLbls) ->
+    case ((not is_list(Lbl)) orelse
+        ((not (CodeLbls =:= nil orelse CodeLbls =:= [])) andalso
+            maps:is_key(xav_lbl_key(Lbl), CodeLbls)) orelse
+        al_truthy(xav_amir_user_ns_p(Lbl, "xfn_")) orelse
+        al_truthy(xav_amir_user_ns_p(Lbl, "xfn:")) orelse
+        (Lbl =:= "rt_clo_name") orelse
+        (Lbl =:= "rt_clo_name_in_table")) of
+        true -> nil;
+        false ->
+            case Tag of
+                2 -> case xav_amir_user_ns_p(Lbl, "xstr_") of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xav_amir_user_ns_p(Lbl, "xbx_db_")
+                end;
+                4 -> case xav_amir_user_ns_p(Lbl, "xclo_") of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        case xav_amir_user_ns_p(Lbl, "xclo:") of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                xav_str_starts_with_p(Lbl, "rt_clo_")
+                        end
+                end;
+                5 -> case xav_amir_user_ns_p(Lbl, "xbx_df64_") of
+                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                    _ ->
+                        xav_amir_user_ns_p(Lbl, "xbx_dtv_")
+                end;
+                _ -> nil
+            end
+    end.
+
+%% Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals), by exact
+%% namespace (xav-amir-user-ns-p), so neither `xfn:foo_xsym_1` nor `alien_foo_xq_1` (code) counts as a value slot.
+xav_rrip_nonfx_lbl_p(Lbl) ->
+    case is_list(Lbl) of
+        true ->
+            case (Lbl =:= "rt_val_t") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Lbl =:= "rt_val_empty_str") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xav_amir_user_ns_p(Lbl, "xsym_") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case xav_amir_user_ns_p(Lbl, "xbig_") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            xav_amir_user_ns_p(Lbl, "xq_")
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Runtime helpers known to return non-fixnum tagged pointers (never fixnums)
+xav_rt_nonfx_ret_p(Tgt) ->
+    (is_list(Tgt) andalso
+        ((Tgt =:= "rt_b_cons") orelse
+            (Tgt =:= "rt_alloc_clo") orelse
+            (Tgt =:= "rt_make_clo") orelse
+            (Tgt =:= "rt_b_vec") orelse
+            (Tgt =:= "rt_b_cat") orelse
+            (Tgt =:= "rt_b_str") orelse
+            (Tgt =:= "rt_b_list") orelse
+            (Tgt =:= "rt_b_map") orelse
+            (Tgt =:= "rt_b_f64_box"))).
+
+%% Update reg-vkind, raw-slots, and non-fixnum mask (nfx) for a non-call instruction.
+%% raw (2) is STICKY through arithmetic/bitwise/shift/lea/mul ops so raw cannot be laundered to any (3)!
+%% Non-fixnum tagged values (nil=7, heap/static pointers) are tracked in nfx so tag-forging ALU ops yield raw (2)!
+% -spec xav_update_vkind(list(), any(), integer(), integer(), integer(), boolean(), integer(), integer(), xai_rslots_map(), boolean(), integer(), xai_str_set(), xai_fp_map()) -> any().
+xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 139 -> D = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D, 2), Rslots, xav_nfx_clr(Nfx, D)};
+        53 -> {values, xav_vk_set(Vk, 0, 2), Rslots, xav_nfx_clr(Nfx, 0)};
+        AlCase_2 when AlCase_2 =:= 35; AlCase_2 =:= 36 -> Dst = al_nth(1, Ins),
+        Cnt = al_nth(2, Ins),
+        IsPow2Mod = ((Op =:= 35) andalso
+            (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
+            (al_car(PrevIns) =:= 34) andalso
+            (al_nth(1, PrevIns) =:= Dst) andalso
+            (al_nth(2, PrevIns) =:= Cnt) andalso
+            (xav_vk_get(PrevVk, Dst) =:= 1) andalso
+            (not al_truthy(xav_nfx_p(PrevNfx, Dst)))),
+        case (Cnt =:= 0) of
+            true -> {values, Vk, Rslots, Nfx};
+            false -> case al_truthy(IsPow2Mod) of
+                true -> {values, xav_vk_set(Vk, Dst, 1), Rslots, xav_nfx_clr(Nfx, Dst)};
+                false -> {values, xav_vk_set(Vk, Dst, 2), Rslots, xav_nfx_clr(Nfx, Dst)}
+            end
+        end;
+        AlCase_3 when AlCase_3 =:= 58; AlCase_3 =:= 67 -> D_1 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_1, 2), Rslots, xav_nfx_clr(Nfx, D_1)};
+        34 -> Dst_1 = al_nth(1, Ins),
+        Cnt_1 = (al_nth(2, Ins) band 63),
+        Cur = xav_vk_get(Vk, Dst_1),
+        K = case (Cnt_1 =:= 0) of
+            true -> Cur;
+            false -> case (Cnt_1 >= 3) of
+                true -> 1;
+                false -> case ((Cur =:= 2) orelse al_truthy(xav_nfx_p(Nfx, Dst_1))) of
+                    true -> 2;
+                    false -> case (Cur =:= 1) of
+                        true -> 1;
+                        false -> 3
+                    end
+                end
+            end
+        end,
+        Nnfx = case (Cnt_1 =:= 0) of
+            true -> Nfx;
+            false -> xav_nfx_clr(Nfx, Dst_1)
+        end,
+        {values, xav_vk_set(Vk, Dst_1, K), Rslots, Nnfx};
+        52 -> {values, xav_vk_set(Vk, 2, 2), Rslots, xav_nfx_clr(Nfx, 2)};
+        AlCase_4 when AlCase_4 =:= 65; AlCase_4 =:= 66; AlCase_4 =:= 68 -> {values, xav_vk_set(xav_vk_set(Vk, 0, 2), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
+        77 -> Dst_2 = al_nth(1, Ins),
+        Src = al_nth(2, Ins),
+        Imm = al_nth(3, Ins),
+        Sk = xav_vk_get(Vk, Src),
+        K_1 = case ((Imm band 7) =:= 0) of
+            true -> 1;
+            false -> case ((Sk =:= 2) orelse al_truthy(xav_nfx_p(Nfx, Src))) of
+                true -> 2;
+                false -> case (Sk =:= 1) of
+                    true -> 1;
+                    false -> 3
+                end
+            end
+        end,
+        {values, xav_vk_set(Vk, Dst_2, K_1), Rslots, xav_nfx_clr(Nfx, Dst_2)};
+        4 -> Dst_3 = al_nth(1, Ins),
+        Imm_1 = al_nth(2, Ins),
+        IsNil = (Imm_1 =:= 7),
+        K_2 = case (al_truthy(IsNil) orelse (al_mod(Imm_1, 8) =:= 0)) of
+            true -> 1;
+            false -> 2
+        end,
+        {values, xav_vk_set(Vk, Dst_3, K_2), Rslots, xav_nfx_put(Nfx, Dst_3, IsNil)};
+        16 -> Dst_4 = al_nth(1, Ins),
+        Lbl = al_nth(2, Ins),
+        {values, xav_vk_set(Vk, Dst_4, 1), Rslots, xav_nfx_put(Nfx, Dst_4, xav_rrip_nonfx_lbl_p(Lbl))};
+        15 -> Dst_5 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, Dst_5, 2), Rslots, xav_nfx_clr(Nfx, Dst_5)};
+        14 -> Dst_6 = al_nth(1, Ins),
+        Base = al_nth(2, Ins),
+        Disp = al_nth(3, Ins),
+        Lo = (Disp band 7),
+        Bk = xav_vk_get(Vk, Base),
+        Bnfx = xav_nfx_p(Nfx, Base),
+        IsStaticTag = case (not (PrevIns =:= nil orelse PrevIns =:= [])) of
+            true ->
+                case (al_car(PrevIns) =:= 15) of
+                    true ->
+                        case (al_nth(1, PrevIns) =:= Base) of
+                            true ->
+                                xav_static_data_tag_p(al_nth(2, PrevIns), Disp, CodeLbls);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        IsPtrTag = case IsStaticTag of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case ((Base =:= 12) andalso (not (Lo =:= 0))) of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        case (Base =:= 10) of
+                            true ->
+                                case (not (Lo =:= 0)) of true -> R10Alloc; false -> nil end;
+                            false -> nil
+                        end
+                end
+        end,
+        K_3 = case al_truthy(IsPtrTag) of
+            true -> 1;
+            false -> case ((Base =:= 12) andalso (Lo =:= 0)) of
+                true -> 2;
+                false -> case (Bk =:= 2) of
+                    true -> 2;
+                    false -> case (not (Lo =:= 0)) of
+                        true -> 2;
+                        false -> case (al_truthy(Bnfx) andalso (not (Disp =:= 0))) of
+                            true -> 2;
+                            false -> case (Bk =:= 1) of
+                                true -> 1;
+                                false -> 3
+                            end
+                        end
+                    end
+                end
+            end
+        end,
+        Dnfx = case IsPtrTag of
+            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+            _ ->
+                case al_truthy(Bnfx) of true -> ((Disp =:= 0) andalso (not (K_3 =:= 2))); false -> nil end
+        end,
+        {values, xav_vk_set(Vk, Dst_6, K_3), Rslots, xav_nfx_put(Nfx, Dst_6, Dnfx)};
+        1 -> D_2 = al_nth(1, Ins),
+        S = al_nth(2, Ins),
+        {values, xav_vk_set(Vk, D_2, xav_vk_get(Vk, S)), Rslots, xav_nfx_put(Nfx, D_2, xav_nfx_p(Nfx, S))};
+        2 -> Dst_7 = al_nth(1, Ins),
+        Base_1 = al_nth(2, Ins),
+        Off = al_nth(3, Ins),
+        Be = xav_fp_base_ea(Base_1, Rsp, Framed, Fpm),
+        case (Be =:= raw) of
+            true -> {values, xav_vk_set(Vk, Dst_7, 2), Rslots, xav_nfx_clr(Nfx, Dst_7)};
+            false -> case (al_truthy(Framed) andalso is_number(Be)) of
+                true -> Roff = al_wrap((al_wrap((Be + Off)) + 8)),
+                {values, xav_vk_set(
+    Vk,
+    Dst_7,
+    xav_frame_load_kind(Roff, -40, Rslots, xav_is_gc_slot_p(Framed, Nslots, Roff))
+), Rslots, xav_nfx_put(Nfx, Dst_7, (((Roff band 7) =:= 0) andalso (maps:get(Roff, Rslots, nil) =:= nfx)))};
+                false -> case is_number(Be) of
+                    true -> {values, xav_vk_set(Vk, Dst_7, 2), Rslots, xav_nfx_clr(Nfx, Dst_7)};
+                    false -> {values, xav_vk_set(Vk, Dst_7, 3), Rslots, xav_nfx_clr(Nfx, Dst_7)}
+                end
+            end
+        end;
+        _ -> xav_update_vkind_mem(
+            Ins,
+            PrevIns,
+            PrevVk,
+            PrevNfx,
+            Rsp,
+            Framed,
+            Nslots,
+            Vk,
+            Rslots,
+            R10Alloc,
+            Nfx,
+            CodeLbls,
+            Fpm
+        )
+    end.
+
+%% Continues xav-update-vkind for stores (mov-mr, mov-mi64, partial, lock RMW, float/SIMD) and immediate/register ALU ops.
+% local
+% -spec xav_update_vkind_mem(list(), any(), integer(), integer(), integer(), boolean(), integer(), integer(), xai_rslots_map(), boolean(), integer(), xai_str_set(), xai_fp_map()) -> any().
+xav_update_vkind_mem(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
+    Op = al_car(Ins),
+    case Op of
+        3 -> Base = al_nth(1, Ins),
+        Off = al_nth(2, Ins),
+        Src = al_nth(3, Ins),
+        Be = xav_fp_base_ea(Base, Rsp, Framed, Fpm),
+        case (al_truthy(Framed) andalso is_number(Be)) of
+            true ->
+                Roff = al_wrap((al_wrap((Be + Off)) + 8)),
+                case (((Roff band 7) =:= 0) andalso (Roff =< -40)) of
+                    true -> Sk = xav_vk_get(Vk, Src),
+                    case ((Sk =:= 2) orelse (Sk =:= 0)) of
+                        true -> {values, Vk, al_put(Rslots, Roff, true), Nfx};
+                        false -> case al_truthy(xav_nfx_p(Nfx, Src)) of
+                            true -> {values, Vk, al_put(Rslots, Roff, nfx), Nfx};
+                            false -> {values, Vk, case maps:is_key(Roff, Rslots) of
+    true -> maps:remove(Roff, Rslots);
+    false -> Rslots
+end, Nfx}
+                        end
+                    end;
+                    false -> {values, Vk, xav_taint_store_range(Roff, al_wrap((Roff + 8)), Rslots), Nfx}
+                end;
+            false -> {values, Vk, Rslots, Nfx}
+        end;
+        142 -> Base_1 = al_nth(1, Ins),
+        Off_1 = al_nth(2, Ins),
+        Imm = al_nth(3, Ins),
+        Be_1 = xav_fp_base_ea(Base_1, Rsp, Framed, Fpm),
+        case (al_truthy(Framed) andalso is_number(Be_1)) of
+            true ->
+                Roff_1 = al_wrap((al_wrap((Be_1 + Off_1)) + 8)),
+                case (((Roff_1 band 7) =:= 0) andalso (Roff_1 =< -40)) of
+                    true -> {values, Vk, case (Imm =:= 7) of
+    true -> al_put(Rslots, Roff_1, nfx);
+    false -> case ((Imm band 7) =:= 0) of
+        true -> case maps:is_key(Roff_1, Rslots) of
+            true -> maps:remove(Roff_1, Rslots);
+            false -> Rslots
+        end;
+        false -> al_put(Rslots, Roff_1, true)
+    end
+end, Nfx};
+                    false -> {values, Vk, xav_taint_store_range(Roff_1, al_wrap((Roff_1 + 8)), Rslots), Nfx}
+                end;
+            false -> {values, Vk, Rslots, Nfx}
+        end;
+        AlCase_1 when AlCase_1 =:= 39; AlCase_1 =:= 136 -> Base_2 = al_nth(1, Ins),
+        Off_2 = al_nth(2, Ins),
+        Width = case (Op =:= 136) of
+            true -> 4;
+            false -> 1
+        end,
+        Be_2 = xav_fp_base_ea(Base_2, Rsp, Framed, Fpm),
+        case (al_truthy(Framed) andalso is_number(Be_2)) of
+            true ->
+                Roff_2 = al_wrap((al_wrap((Be_2 + Off_2)) + 8)),
+                {values, Vk, xav_taint_store_range(Roff_2, al_wrap((Roff_2 + Width)), Rslots), Nfx};
+            false -> {values, Vk, Rslots, Nfx}
+        end;
+        AlCase_2 when AlCase_2 =:= 72; AlCase_2 =:= 73; AlCase_2 =:= 74 -> Base_3 = al_nth(1, Ins),
+        Off_3 = al_nth(2, Ins),
+        D = case (Op =:= 74) of
+            true -> 0;
+            false -> al_nth(3, Ins)
+        end,
+        Be_3 = xav_fp_base_ea(Base_3, Rsp, Framed, Fpm),
+        Fp = case al_truthy(Framed) of true -> is_number(Be_3); false -> nil end,
+        Roff_3 = case al_truthy(Fp) of
+            true -> al_wrap((al_wrap((Be_3 + Off_3)) + 8));
+            false -> 0
+        end,
+        Lk = case (Be_3 =:= raw) of
+            true -> 2;
+            false -> case al_truthy(Fp) of
+                true -> xav_frame_load_kind(Roff_3, -40, Rslots, xav_is_gc_slot_p(Framed, Nslots, Roff_3));
+                false -> case is_number(Be_3) of
+                    true -> 2;
+                    false -> 3
+                end
+            end
+        end,
+        Dk = case (Op =:= 74) of
+            true -> xav_vk_join1(Lk, xav_vk_get(Vk, 0));
+            false -> Lk
+        end,
+        Ln = case al_truthy(Fp) of
+            true ->
+                (((Roff_3 band 7) =:= 0) andalso (maps:get(Roff_3, Rslots, nil) =:= nfx));
+            false -> nil
+        end,
+        Dnfx = case (Op =:= 74) of
+            true -> case Ln of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xav_nfx_p(Nfx, 0) end;
+            false -> Ln
+        end,
+        Nrslots = case al_truthy(Fp) of
+            true -> xav_taint_store_range(Roff_3, al_wrap((Roff_3 + 8)), Rslots);
+            false -> Rslots
+        end,
+        {values, xav_vk_set(Vk, D, Dk), Nrslots, xav_nfx_put(Nfx, D, Dnfx)};
+        AlCase_3 when AlCase_3 =:= 96; AlCase_3 =:= 98; AlCase_3 =:= 107; AlCase_3 =:= 115; AlCase_3 =:= 122; AlCase_3 =:= 128; AlCase_3 =:= 151 -> Base_4 = al_nth(1, Ins),
+        Off_4 = al_nth(2, Ins),
+        Width_1 = case Op of
+            115 -> 4;
+            96 -> 8;
+            AlCase_4 when AlCase_4 =:= 98; AlCase_4 =:= 151 -> 16;
+            _ -> 32
+        end,
+        Be_4 = xav_fp_base_ea(Base_4, Rsp, Framed, Fpm),
+        case (al_truthy(Framed) andalso is_number(Be_4)) of
+            true ->
+                Roff_4 = al_wrap((al_wrap((Be_4 + Off_4)) + 8)),
+                {values, Vk, xav_taint_store_range(Roff_4, al_wrap((Roff_4 + Width_1)), Rslots), Nfx};
+            false -> {values, Vk, Rslots, Nfx}
+        end;
+        AlCase_5 when AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 32; AlCase_5 =:= 33 -> Dst = al_nth(1, Ins),
+        Imm_1 = al_nth(2, Ins),
+        Cur = xav_vk_get(Vk, Dst),
+        Dnfx_1 = xav_nfx_p(Nfx, Dst),
+        IsStaticTag = case (Op =:= 11) of
+            true ->
+                case (not (PrevIns =:= nil orelse PrevIns =:= [])) of
+                    true ->
+                        case (al_car(PrevIns) =:= 15) of
+                            true ->
+                                case (al_nth(1, PrevIns) =:= Dst) of
+                                    true ->
+                                        xav_static_data_tag_p(al_nth(2, PrevIns), Imm_1, CodeLbls);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        IsAllocTag = case (Op =:= 11) of
+            true ->
+                case (Dst =:= 10) of
+                    true ->
+                        case al_truthy(R10Alloc) of true -> ((Imm_1 >= 1) andalso (Imm_1 =< 6)); false -> nil end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        K = case (al_truthy(IsStaticTag) orelse al_truthy(IsAllocTag)) of
+            true -> 1;
+            false -> case (Cur =:= 2) of
+                true -> 2;
+                false -> case (not ((Imm_1 band 7) =:= 0)) of
+                    true -> 2;
+                    false -> case (al_truthy(Dnfx_1) andalso (not (Imm_1 =:= 0))) of
+                        true -> 2;
+                        false -> Cur
+                    end
+                end
+            end
+        end,
+        Nnfx = case (al_truthy(IsStaticTag) orelse al_truthy(IsAllocTag)) of
+            true -> xav_nfx_set(Nfx, Dst);
+            false -> case (al_truthy(Dnfx_1) andalso (Imm_1 =:= 0) andalso (not (K =:= 2))) of
+                true -> Nfx;
+                false -> xav_nfx_clr(Nfx, Dst)
+            end
+        end,
+        {values, xav_vk_set(Vk, Dst, K), Rslots, Nnfx};
+        31 -> Dst_1 = al_nth(1, Ins),
+        Imm_2 = al_nth(2, Ins),
+        K_1 = case ((Imm_2 band 7) =:= 0) of
+            true -> 1;
+            false -> 2
+        end,
+        {values, xav_vk_set(Vk, Dst_1, K_1), Rslots, xav_nfx_clr(Nfx, Dst_1)};
+        AlCase_6 when AlCase_6 =:= 24; AlCase_6 =:= 27 -> D_1 = al_nth(1, Ins),
+        S = al_nth(2, Ins),
+        case (D_1 =:= S) of
+            true -> {values, xav_vk_set(Vk, D_1, 1), Rslots, xav_nfx_clr(Nfx, D_1)};
+            false ->
+                Dk_1 = xav_vk_get(Vk, D_1),
+                Sk_1 = xav_vk_get(Vk, S),
+                {values, xav_vk_set(
+    Vk,
+    D_1,
+    case ((Dk_1 =:= 2) orelse
+        (Sk_1 =:= 2) orelse
+        al_truthy(xav_nfx_p(Nfx, D_1)) orelse
+        al_truthy(xav_nfx_p(Nfx, S))) of
+        true -> 2;
+        false -> case ((Dk_1 =:= 1) andalso (Sk_1 =:= 1)) of
+            true -> 1;
+            false -> 3
+        end
+    end
+), Rslots, xav_nfx_clr(Nfx, D_1)}
+        end;
+        163 -> D_2 = al_nth(1, Ins),
+        {values, xav_vk_set(
+    Vk,
+    D_2,
+    case (D_2 =:= al_nth(2, Ins)) of
+        true -> 1;
+        false -> 2
+    end
+), Rslots, xav_nfx_clr(Nfx, D_2)};
+        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 25; AlCase_7 =:= 26 -> D_3 = al_nth(1, Ins),
+        S_1 = al_nth(2, Ins),
+        Dk_2 = xav_vk_get(Vk, D_3),
+        Sk_2 = xav_vk_get(Vk, S_1),
+        {values, xav_vk_set(
+    Vk,
+    D_3,
+    case ((Dk_2 =:= 2) orelse
+        (Sk_2 =:= 2) orelse
+        al_truthy(xav_nfx_p(Nfx, D_3)) orelse
+        al_truthy(xav_nfx_p(Nfx, S_1))) of
+        true -> 2;
+        false -> case ((Dk_2 =:= 1) andalso (Sk_2 =:= 1)) of
+            true -> 1;
+            false -> 3
+        end
+    end
+), Rslots, xav_nfx_clr(Nfx, D_3)};
+        AlCase_8 when AlCase_8 =:= 29; AlCase_8 =:= 30 -> D_4 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_4, 2), Rslots, xav_nfx_clr(Nfx, D_4)};
+        _ -> xav_update_vkind_alu(
+            Ins,
+            PrevIns,
+            PrevVk,
+            PrevNfx,
+            Rsp,
+            Framed,
+            Nslots,
+            Vk,
+            Rslots,
+            R10Alloc,
+            Nfx,
+            CodeLbls,
+            Fpm
+        )
+    end.
+
+%% Finishes xav-update-vkind for imul-rr, neg/not, SIB lea, pop, gs: loads, cmov, mul and cpuid/xgetbv; others keep state.
+% local
+% -spec xav_update_vkind_alu(list(), any(), integer(), integer(), integer(), boolean(), integer(), integer(), xai_rslots_map(), boolean(), integer(), xai_str_set(), xai_fp_map()) -> any().
+xav_update_vkind_alu(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
+    Op = al_car(Ins),
+    case Op of
+        37 -> D = al_nth(1, Ins),
+        S = al_nth(2, Ins),
+        Dk = xav_vk_get(Vk, D),
+        Sk = xav_vk_get(Vk, S),
+        IsFxMul = case (not (PrevIns =:= nil orelse PrevIns =:= [])) of
+            true ->
+                case (al_car(PrevIns) =:= 36) of
+                    true ->
+                        case (al_nth(2, PrevIns) =:= 3) of
+                            true ->
+                                case case (al_nth(1, PrevIns) =:= D) of
+                                    true ->
+                                        begin
+                                            Pk = xav_vk_get(PrevVk, D),
+                                            (((Pk =:= 1) orelse (Pk =:= 3)) andalso
+                                                (not al_truthy(xav_nfx_p(PrevNfx, D))) andalso
+                                                ((Sk =:= 1) orelse (Sk =:= 3)) andalso
+                                                (not al_truthy(xav_nfx_p(Nfx, S))))
+                                        end;
+                                    false -> nil
+                                end of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case (al_nth(1, PrevIns) =:= S) of
+                                            true ->
+                                                begin
+                                                    Pk_1 = xav_vk_get(PrevVk, S),
+                                                    (((Pk_1 =:= 1) orelse (Pk_1 =:= 3)) andalso
+                                                        (not al_truthy(xav_nfx_p(PrevNfx, S))) andalso
+                                                        ((Dk =:= 1) orelse (Dk =:= 3)) andalso
+                                                        (not al_truthy(xav_nfx_p(Nfx, D))))
+                                                end;
+                                            false -> nil
+                                        end
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        {values, xav_vk_set(
+    Vk,
+    D,
+    case al_truthy(IsFxMul) of
+        true -> 1;
+        false -> case al_truthy(xav_imm_mov_p(PrevIns, S, D)) of
+            true -> xav_imul_imm_kind(al_nth(2, PrevIns));
+            false -> case al_truthy(xav_imm_mov_p(PrevIns, D, S)) of
+                true -> xav_imul_imm_kind(al_nth(2, PrevIns));
+                false -> case ((Dk =:= 2) orelse
+                    (Sk =:= 2) orelse
+                    al_truthy(xav_nfx_p(Nfx, D)) orelse
+                    al_truthy(xav_nfx_p(Nfx, S))) of
+                    true -> 2;
+                    false -> case ((Dk =:= 1) andalso (Sk =:= 1)) of
+                        true -> 1;
+                        false -> 3
+                    end
+                end
+            end
+        end
+    end
+), Rslots, xav_nfx_clr(Nfx, D)};
+        AlCase_1 when AlCase_1 =:= 57; AlCase_1 =:= 61 -> D_1 = al_nth(1, Ins),
+        Dk_1 = xav_vk_get(Vk, D_1),
+        K = case ((Dk_1 =:= 2) orelse al_truthy(xav_nfx_p(Nfx, D_1))) of
+            true -> 2;
+            false -> case (Dk_1 =:= 1) of
+                true -> 1;
+                false -> 3
+            end
+        end,
+        {values, xav_vk_set(Vk, D_1, K), Rslots, xav_nfx_clr(Nfx, D_1)};
+        62 -> D_2 = al_nth(1, Ins),
+        {values, xav_vk_set(Vk, D_2, 2), Rslots, xav_nfx_clr(Nfx, D_2)};
+        44 -> D_3 = al_nth(1, Ins),
+        Be = xav_fp_base_ea(al_nth(2, Ins), Rsp, Framed, Fpm),
+        {values, xav_vk_set(
+    Vk,
+    D_3,
+    case (not (Be =:= nil orelse Be =:= [])) of
+        true -> 2;
+        false -> 3
+    end
+), Rslots, xav_nfx_clr(Nfx, D_3)};
+        19 -> D_4 = al_nth(1, Ins),
+        {values, xav_vk_set(
+    Vk,
+    D_4,
+    case ((D_4 =:= 5) orelse (not al_truthy(Framed))) of
+        true -> 2;
+        false -> 3
+    end
+), Rslots, xav_nfx_clr(Nfx, D_4)};
+        70 -> Dst = al_nth(1, Ins),
+        Off = al_nth(2, Ins),
+        {values, xav_vk_set(
+    Vk,
+    Dst,
+    case (not al_truthy(xav_tc_value_off_p(Off))) of
+        true -> 2;
+        false -> case ((Off >= 232) andalso (Off =< 256)) of
+            true -> 1;
+            false -> 3
+        end
+    end
+), Rslots, xav_nfx_clr(Nfx, Dst)};
+        76 -> D_5 = al_nth(2, Ins),
+        S_1 = al_nth(3, Ins),
+        {values, xav_vk_set(Vk, D_5, xav_vk_join1(xav_vk_get(Vk, D_5), xav_vk_get(Vk, S_1))), Rslots, xav_nfx_put(
+    Nfx,
+    D_5,
+    case xav_nfx_p(Nfx, D_5) of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            xav_nfx_p(Nfx, S_1)
+    end
+)};
+        AlCase_2 when AlCase_2 =:= 63; AlCase_2 =:= 64 -> R = al_nth(1, Ins),
+        K_1 = case ((xav_vk_get(Vk, 0) =:= 2) orelse
+            (xav_vk_get(Vk, R) =:= 2) orelse
+            al_truthy(xav_nfx_p(Nfx, 0)) orelse
+            al_truthy(xav_nfx_p(Nfx, R))) of
+            true -> 2;
+            false -> 3
+        end,
+        {values, xav_vk_set(xav_vk_set(Vk, 0, K_1), 2, K_1), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
+        104 -> {values, xav_vk_set(xav_vk_set(Vk, 0, 2), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
+        103 -> {values, xav_vk_set(xav_vk_set(xav_vk_set(xav_vk_set(Vk, 0, 2), 1, 2), 2, 2), 3, 2), Rslots, (Nfx band 65520)};
+        _ -> {values, Vk, Rslots, Nfx}
+    end.
+
+%% True when the previous instruction loaded the integer constant multiplier into register r (`mov r, imm`) and the
+%% other imul operand is a different register, so `imul` multiplies by a known immediate like imul-rri (77).
+% -spec xav_imm_mov_p(any(), integer(), integer()) -> boolean().
+xav_imm_mov_p(PrevIns, R, Other) ->
+    ((not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
+        (al_car(PrevIns) =:= 4) andalso
+        (al_nth(1, PrevIns) =:= R) andalso
+        (not (R =:= Other)) andalso
+        is_number(al_nth(2, PrevIns))).
+
+%% Value kind of an integer-constant product (`mov r, imm; imul`): imm % 8 == 0 always produces low 3 bits == 0
+%% (valid tagged fixnum; `mod` handles 64-bit BigInts without crashing). An odd immediate can forge tags on any
+%% non-fixnum operand (including tagged heap pointers and 'any' values), so it stays raw (2) unless AIR MIR's
+%% `aux.fx` already proved the other operand is a fixnum.
+% -spec xav_imul_imm_kind(any()) -> integer().
+xav_imul_imm_kind(Imm) ->
+    case (al_mod(Imm, 8) =:= 0) of
+        true -> 1;
+        false -> 2
+    end.
+
+%% Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops.
+% -spec xav_gpr_write_superset(list()) -> integer().
+xav_gpr_write_superset(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 59 -> 65535;
+        AlCase_2 when AlCase_2 =:= 18; AlCase_2 =:= 20 -> 16;
+        19 -> (xav_bit(al_nth(1, Ins)) bor 16);
+        AlCase_3 when AlCase_3 =:= 0; AlCase_3 =:= 3; AlCase_3 =:= 5; AlCase_3 =:= 6; AlCase_3 =:= 7; AlCase_3 =:= 8; AlCase_3 =:= 10; AlCase_3 =:= 13; AlCase_3 =:= 17; AlCase_3 =:= 21; AlCase_3 =:= 22; AlCase_3 =:= 28; AlCase_3 =:= 39; AlCase_3 =:= 41; AlCase_3 =:= 43; AlCase_3 =:= 45; AlCase_3 =:= 46; AlCase_3 =:= 47; AlCase_3 =:= 48; AlCase_3 =:= 49; AlCase_3 =:= 50; AlCase_3 =:= 51; AlCase_3 =:= 60; AlCase_3 =:= 71; AlCase_3 =:= 75; AlCase_3 =:= 79; AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 85; AlCase_3 =:= 86; AlCase_3 =:= 87; AlCase_3 =:= 88; AlCase_3 =:= 89; AlCase_3 =:= 90; AlCase_3 =:= 91; AlCase_3 =:= 92; AlCase_3 =:= 94; AlCase_3 =:= 95; AlCase_3 =:= 96; AlCase_3 =:= 97; AlCase_3 =:= 98; AlCase_3 =:= 99; AlCase_3 =:= 100; AlCase_3 =:= 101; AlCase_3 =:= 102; AlCase_3 =:= 105; AlCase_3 =:= 106; AlCase_3 =:= 107; AlCase_3 =:= 108; AlCase_3 =:= 109; AlCase_3 =:= 110; AlCase_3 =:= 111; AlCase_3 =:= 112; AlCase_3 =:= 113; AlCase_3 =:= 114; AlCase_3 =:= 115; AlCase_3 =:= 116; AlCase_3 =:= 117; AlCase_3 =:= 118; AlCase_3 =:= 119; AlCase_3 =:= 121; AlCase_3 =:= 122; AlCase_3 =:= 123; AlCase_3 =:= 124; AlCase_3 =:= 125; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 128; AlCase_3 =:= 129; AlCase_3 =:= 130; AlCase_3 =:= 131; AlCase_3 =:= 133; AlCase_3 =:= 134; AlCase_3 =:= 136; AlCase_3 =:= 142; AlCase_3 =:= 144; AlCase_3 =:= 150; AlCase_3 =:= 151; AlCase_3 =:= 152; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 155; AlCase_3 =:= 156; AlCase_3 =:= 157; AlCase_3 =:= 158; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 161; AlCase_3 =:= 162; AlCase_3 =:= 164; AlCase_3 =:= 165; AlCase_3 =:= 166; AlCase_3 =:= 167; AlCase_3 =:= 168; AlCase_3 =:= 169; AlCase_3 =:= 170; AlCase_3 =:= 171; AlCase_3 =:= 172; AlCase_3 =:= 173; AlCase_3 =:= 174; AlCase_3 =:= 175; AlCase_3 =:= 176; AlCase_3 =:= 178; AlCase_3 =:= 179 -> 0;
+        _ -> {values, _R, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+        case (Wm =:= 0) of
+            true -> 65535;
+            false -> Wm
+        end
+    end.
+
+%% Assign fresh distinct value IDs to every GPR bit set in `wmask`, returning `(values new-vids new-nid)`.
+% -spec xav_vid_kill_mask(xai_int_int_map(), integer(), integer(), integer()) -> any().
+xav_vid_kill_mask(Vids, Wmask, R, Nid) ->
+    case (R >= 16) of
+        true -> {values, Vids, Nid};
+        false -> case (not ((Wmask band xav_bit(R)) =:= 0)) of
+            true -> xav_vid_kill_mask(al_put(Vids, R, Nid), Wmask, al_wrap((R + 1)), al_wrap((Nid + 1)));
+            false -> xav_vid_kill_mask(Vids, Wmask, al_wrap((R + 1)), Nid)
+        end
+    end.
+
+%% Forward-simulate intra-block register copy equivalence over `[idx, limit)` where equal IDs guarantee bit-identical 64-bit GPR contents.
+% -spec xav_vid_sim_loop(xai_inst_vec(), integer(), integer(), xai_int_int_map(), integer()) -> xai_int_int_map().
+xav_vid_sim_loop(Imap, Idx, Limit, Vids, Nid) ->
+    case (Idx >= Limit) of
+        true -> Vids;
+        false ->
+            Ins = al_at(Imap, Idx),
+            Op = al_car(Ins),
+            case (Op =:= 1) of
+                true ->
+                    D = al_nth(1, Ins),
+                    S = al_nth(2, Ins),
+                    xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, al_put(Vids, D, al_map_get_or(Vids, S, S)), Nid);
+                false ->
+                    Wm = xav_gpr_write_superset(Ins),
+                    case (Wm =:= 0) of
+                        true -> xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, Vids, Nid);
+                        false -> case (Wm =:= 65535) of
+                            true -> xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, #{}, 16);
+                            false -> {values, V2, Nid2} = xav_vid_kill_mask(Vids, Wm, 0, Nid),
+                            xav_vid_sim_loop(Imap, al_wrap((Idx + 1)), Limit, V2, Nid2)
+                        end
+                    end
+            end
+    end.
+
+%% Collect the 16-bit mask of all GPRs whose simulated value ID equals `v1` or `v2`.
+% -spec xav_vid_match_mask_loop(xai_int_int_map(), integer(), integer(), integer(), integer()) -> integer().
+xav_vid_match_mask_loop(Vids, V1, V2, R, Acc) ->
+    case (R >= 16) of
+        true -> Acc;
+        false ->
+            Vr = al_map_get_or(Vids, R, R),
+            xav_vid_match_mask_loop(
+                Vids,
+                V1,
+                V2,
+                al_wrap((R + 1)),
+                case ((Vr =:= V1) orelse (Vr =:= V2)) of
+                    true -> (Acc bor xav_bit(R));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Copy-equivalence partitions: a list of 16 class representatives (the lowest-numbered GPR holding the same 64-bit
+%% value), so `(0 1 ... 15)` means no two registers are known equal.
+% -spec xav_eq_identity() -> list().
+xav_eq_identity() ->
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].
+
+%% Seed vid map for a partition (each register mapped to its representative, singletons left implicit); nil is identity.
+% -spec xav_eq_to_vids(any(), integer(), xai_int_int_map()) -> xai_int_int_map().
+xav_eq_to_vids(Eq0, R, M) ->
+    case (not (is_list(Eq0) andalso Eq0 =/= [])) of
+        true -> M;
+        false -> case (al_car(Eq0) =:= R) of
+            true -> xav_eq_to_vids(al_cdr(Eq0), al_wrap((R + 1)), M);
+            false -> xav_eq_to_vids(al_cdr(Eq0), al_wrap((R + 1)), al_put(M, R, al_car(Eq0)))
+        end
+    end.
+
+%% Canonical partition of a simulated vid map: each register maps to the lowest register sharing its vid (`first`
+%% remembers the first register seen per vid), in one pass.
+% -spec xav_eq_canon(xai_int_int_map(), integer(), xai_int_int_map(), list()) -> list().
+xav_eq_canon(Vids, R, First, Acc) ->
+    case (R >= 16) of
+        true -> lists:reverse(Acc);
+        false ->
+            Id = al_map_get_or(Vids, R, R),
+            F = maps:get(Id, First, nil),
+            case (F =:= nil orelse F =:= []) of
+                true -> xav_eq_canon(Vids, al_wrap((R + 1)), al_put(First, Id, R), al_cons(R, Acc));
+                false -> xav_eq_canon(Vids, al_wrap((R + 1)), First, al_cons(F, Acc))
+            end
+    end.
+
+%% One-pass meet of two partitions keyed by the representative pair `16 * a + b`: registers stay equal only when equal
+%% in both.
+% -spec xav_eq_meet_loop(list(), list(), integer(), xai_int_int_map(), list()) -> list().
+xav_eq_meet_loop(A, B, R, First, Acc) ->
+    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            K = al_wrap((al_wrap((al_car(A) * 16)) + al_car(B))),
+            F = maps:get(K, First, nil),
+            case (F =:= nil orelse F =:= []) of
+                true -> xav_eq_meet_loop(al_cdr(A), al_cdr(B), al_wrap((R + 1)), al_put(First, K, R), al_cons(R, Acc));
+                false -> xav_eq_meet_loop(al_cdr(A), al_cdr(B), al_wrap((R + 1)), First, al_cons(F, Acc))
+            end
+    end.
+
+%% Meet (intersection) of two copy partitions at a CFG join.
+% -spec xav_eq_meet(list(), list()) -> list().
+xav_eq_meet(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> xav_eq_meet_loop(A, B, 0, #{}, nil)
+    end.
+
+%% Fixnum-test implications: an alist of `(f . w)` sorted by `f`, each meaning register `f` nonzero proves register `w`
+%% a fixnum (the flag a `(1 t w) (31 t 7) (140 "e" f) (141 f)` test leaves for a later `test f, f` branch).
+% -spec xav_impl_kill(list(), integer(), list()) -> list().
+xav_impl_kill(Impl, Wm, Acc) ->
+    case (Impl =:= nil orelse Impl =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((not ((Wm band xav_bit(al_car(al_car(Impl)))) =:= 0)) orelse
+            (not ((Wm band xav_bit(al_cdr(al_car(Impl)))) =:= 0))) of
+            true -> xav_impl_kill(al_cdr(Impl), Wm, Acc);
+            false -> xav_impl_kill(al_cdr(Impl), Wm, al_cons(al_car(Impl), Acc))
+        end
+    end.
+
+%% Insert implication `(f . w)` into a sorted alist that holds no entry for `f`.
+% -spec xav_impl_add(list(), integer(), integer(), list()) -> list().
+xav_impl_add(Impl, F, W, Acc) ->
+    case ((Impl =:= nil orelse Impl =:= []) orelse (al_car(al_car(Impl)) > F)) of
+        true -> xav_append_fast(lists:reverse(Acc), al_cons(al_cons(F, W), Impl));
+        false -> xav_impl_add(al_cdr(Impl), F, W, al_cons(al_car(Impl), Acc))
+    end.
+
+%% Witness register an implication alist records for flag `f`, or -1.
+% -spec xav_impl_get(list(), integer()) -> integer().
+xav_impl_get(Impl, F) ->
+    case (Impl =:= nil orelse Impl =:= []) of
+        true -> -1;
+        false -> case (al_car(al_car(Impl)) =:= F) of
+            true -> al_cdr(al_car(Impl));
+            false -> xav_impl_get(al_cdr(Impl), F)
+        end
+    end.
+
+%% Meet of sorted implication alists at a CFG join: keep the entries both paths carry.
+% -spec xav_impl_meet(list(), list(), list()) -> list().
+xav_impl_meet(A, B, Acc) ->
+    case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(al_car(A)) < al_car(al_car(B))) of
+            true -> xav_impl_meet(al_cdr(A), B, Acc);
+            false -> case (al_car(al_car(A)) > al_car(al_car(B))) of
+                true -> xav_impl_meet(A, al_cdr(B), Acc);
+                false -> case (al_cdr(al_car(A)) =:= al_cdr(al_car(B))) of
+                    true -> xav_impl_meet(al_cdr(A), al_cdr(B), al_cons(al_car(A), Acc));
+                    false -> xav_impl_meet(al_cdr(A), al_cdr(B), Acc)
+                end
+            end
+        end
+    end.
+
+%% Witness `w` when the `(141 f)` at `idx` completes `(1 t w) (31 t 7) (140 "e" f) (141 f)` inside the block range that
+%% starts at `lo` (so f = 1 exactly when `w & 7 == 0`), else -1. `w` must survive the test (w != t, w != f).
+% -spec xav_impl_idiom_w(xai_inst_vec(), integer(), integer(), integer()) -> integer().
+xav_impl_idiom_w(Imap, Lo, Idx, F) ->
+    case (al_wrap((Idx - 3)) < Lo) of
+        true -> -1;
+        false ->
+            I1 = al_at(Imap, al_wrap((Idx - 1))),
+            I2 = al_at(Imap, al_wrap((Idx - 2))),
+            I3 = al_at(Imap, al_wrap((Idx - 3))),
+            case ((al_car(I1) =:= 140) andalso
+                (al_nth(1, I1) =:= "e") andalso
+                (al_nth(2, I1) =:= F) andalso
+                (al_car(I2) =:= 31) andalso
+                (al_nth(2, I2) =:= 7) andalso
+                (al_car(I3) =:= 1) andalso
+                (al_nth(1, I3) =:= al_nth(1, I2)) andalso
+                is_number(al_nth(2, I3)) andalso
+                (not (al_nth(2, I3) =:= al_nth(1, I2))) andalso
+                (not (al_nth(2, I3) =:= F))) of
+                true -> al_nth(2, I3);
+                false -> -1
+            end
+    end.
+
+%% Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
+%% (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
+%% touches before a completed fixnum test adds one), returning `(values vids impl)`.
+% -spec xav_eqi_sim_loop(xai_inst_vec(), integer(), integer(), integer(), xai_int_int_map(), integer(), list()) -> any().
+xav_eqi_sim_loop(Imap, Lo, Idx, Limit, Vids, Nid, Impl) ->
+    case (Idx >= Limit) of
+        true -> {values, Vids, Impl};
+        false ->
+            Ins = al_at(Imap, Idx),
+            Op = al_car(Ins),
+            case (Op =:= 1) of
+                true ->
+                    D = al_nth(1, Ins),
+                    S = al_nth(2, Ins),
+                    xav_eqi_sim_loop(
+                        Imap,
+                        Lo,
+                        al_wrap((Idx + 1)),
+                        Limit,
+                        al_put(Vids, D, al_map_get_or(Vids, S, S)),
+                        Nid,
+                        case (Impl =:= nil orelse Impl =:= []) of
+                            true -> Impl;
+                            false -> xav_impl_kill(Impl, xav_bit(D), nil)
+                        end
+                    );
+                false ->
+                    Wm = xav_gpr_write_superset(Ins),
+                    case (Wm =:= 0) of
+                        true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, Vids, Nid, Impl);
+                        false -> case (Wm =:= 65535) of
+                            true -> xav_eqi_sim_loop(Imap, Lo, al_wrap((Idx + 1)), Limit, #{}, 16, nil);
+                            false -> {values, V2, Nid2} = xav_vid_kill_mask(Vids, Wm, 0, Nid),
+                            K = case (Impl =:= nil orelse Impl =:= []) of
+                                true -> Impl;
+                                false -> xav_impl_kill(Impl, Wm, nil)
+                            end,
+                            W = case ((Op =:= 141) andalso is_number(al_nth(1, Ins))) of
+                                true -> xav_impl_idiom_w(Imap, Lo, Idx, al_nth(1, Ins));
+                                false -> -1
+                            end,
+                            xav_eqi_sim_loop(
+                                Imap,
+                                Lo,
+                                al_wrap((Idx + 1)),
+                                Limit,
+                                V2,
+                                Nid2,
+                                case (W < 0) of
+                                    true -> K;
+                                    false -> xav_impl_add(K, al_nth(1, Ins), W, nil)
+                                end
+                            )
+                        end
+                    end
+            end
+    end.
+
+%% Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+% -spec xav_eqi_identity() -> list().
+xav_eqi_identity() ->
+    [xav_eq_identity()].
+
+%% Meet of pre-pass facts `(partition . implications)` at a CFG join.
+% -spec xav_eqi_meet(list(), list()) -> list().
+xav_eqi_meet(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> al_cons(xav_eq_meet(al_car(A), al_car(B)), xav_impl_meet(al_cdr(A), al_cdr(B), nil))
+    end.
+
+%% Exit facts of block `[s, e)` entered with pre-pass facts `st`.
+% -spec xav_eqi_transfer(xai_inst_vec(), integer(), integer(), list()) -> list().
+xav_eqi_transfer(Imap, S, E, St) ->
+    {values, Vids, Impl} = xav_eqi_sim_loop(Imap, S, S, E, xav_eq_to_vids(al_car(St), 0, #{}), 16, al_cdr(St)),
+    al_cons(case (al_len(Vids) =:= 0) of
+    true -> xav_eq_identity();
+    false -> xav_eq_canon(Vids, 0, #{}, nil)
+end, Impl).
+
+%% Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
+%% local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
+%% fixnum there; `(values -1 0)` when the block has no such test or no implication covers `f`.
+% -spec xav_impl_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), any()) -> any().
+xav_impl_guard_edge(Imap, S, E, L2b, FallBlk, Impl0) ->
+    I0 = al_wrap((E - 1)),
+    case ((not (is_list(Impl0) andalso Impl0 =/= [])) orelse (al_wrap((I0 - 1)) < S)) of
+        true -> {values, -1, 0};
+        false ->
+            Ins0 = al_at(Imap, I0),
+            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+            case (not (((al_car(Ins0) =:= 5) orelse (al_car(Ins0) =:= 6)) andalso
+                (al_car(Ins1) =:= 28) andalso
+                is_number(al_nth(1, Ins1)) andalso
+                (al_nth(1, Ins1) =:= al_nth(2, Ins1)))) of
+                true -> {values, -1, 0};
+                false ->
+                    F = al_nth(1, Ins1),
+                    Cc = al_nth(1, Ins0),
+                    Tgt = al_nth(2, Ins0),
+                    Tk = xav_lbl_key(Tgt),
+                    Blk = case (Cc =:= "e") of
+                        true -> case (al_truthy(xav_trap_label_p(Tgt)) orelse
+                            (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))) of
+                            true -> FallBlk;
+                            false -> -1
+                        end;
+                        false -> case (Cc =:= "ne") of
+                            true -> case (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk))) of
+                                true -> maps:get(Tk, L2b, nil);
+                                false -> -1
+                            end;
+                            false -> -1
+                        end
+                    end,
+                    case (Blk < 0) of
+                        true -> {values, -1, 0};
+                        false ->
+                            {values, _Vids, Impl} = xav_eqi_sim_loop(Imap, S, S, al_wrap((I0 - 1)), #{}, 16, Impl0),
+                            W = xav_impl_get(Impl, F),
+                            case (W < 0) of
+                                true -> {values, -1, 0};
+                                false -> {values, Blk, xav_bit(W)}
+                            end
+                    end
+            end
+    end.
+
+%% Blocks entered through lea-rip-taken local labels (catch handlers and any other address-taken target): their
+%% entry facts stay identity because such edges carry no register copies or tests the pre-pass can see.
+% -spec xav_eq_addr_blks(xai_inst_vec(), integer(), integer(), xai_str_int_map(), xai_int_set()) -> xai_int_set().
+xav_eq_addr_blks(Imap, I, N, L2b, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Imap, I),
+            xav_eq_addr_blks(
+                Imap,
+                al_wrap((I + 1)),
+                N,
+                L2b,
+                case ((al_car(Ins) =:= 15) andalso maps:is_key(xav_lbl_key(al_nth(2, Ins)), L2b)) of
+                    true -> al_put(Acc, maps:get(xav_lbl_key(al_nth(2, Ins)), L2b, nil), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True when the function holds a fixnum tag test (`(13 r 7)` or `(31 r 7)`), the only shapes whose guard edges read
+%% the pre-pass facts; other functions skip the pre-pass.
+% -spec xav_eq_has_fx_test_p(xai_inst_vec(), integer(), integer()) -> boolean().
+xav_eq_has_fx_test_p(Imap, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Imap, I),
+            case (((al_car(Ins) =:= 13) orelse (al_car(Ins) =:= 31)) andalso (al_nth(2, Ins) =:= 7)) of
+                true -> true;
+                false -> xav_eq_has_fx_test_p(Imap, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Propagate block exit facts `out` to successors, meeting at joins and pinning address-taken blocks to identity.
+% -spec xav_eq_prop(xai_int_list(), list(), xai_int_set(), map(), xai_int_list()) -> any().
+xav_eq_prop(Succs, Out, Addr, InM, Wl) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> {values, InM, Wl};
+        false ->
+            Sb = al_car(Succs),
+            Old = maps:get(Sb, InM, nil),
+            New = case maps:is_key(Sb, Addr) of
+                true -> xav_eqi_identity();
+                false -> case (Old =:= nil orelse Old =:= []) of
+                    true -> Out;
+                    false -> xav_eqi_meet(Old, Out)
+                end
+            end,
+            case (New =:= Old) of
+                true -> xav_eq_prop(al_cdr(Succs), Out, Addr, InM, Wl);
+                false -> xav_eq_prop(al_cdr(Succs), Out, Addr, al_put(InM, Sb, New), al_cons(Sb, Wl))
+            end
+    end.
+
+%% Worklist for the must pre-pass; on a step-budget overrun it returns an empty map (every block identity).
+% -spec xav_eq_wl(xai_int_list(), integer(), xai_int_list_map(), xai_inst_vec(), list(), xai_str_int_map(), string(), boolean(), xai_jtbl_map(), xai_int_set(), map(), integer()) -> any().
+xav_eq_wl(Wl, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, Addr, InM, Steps) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> InM;
+        false -> case (Steps =< 0) of
+            true -> #{};
+            false -> B = al_car(Wl),
+            Br = maps:get(B, Bmap, nil),
+            Out = xav_eqi_transfer(Imap, al_nth(0, Br), al_nth(1, Br), maps:get(B, InM, nil)),
+            {values, Succs, _IsJtbl, Err, _Disp} = xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap),
+            case (not (Err =:= nil orelse Err =:= [])) of
+                true ->
+                    xav_eq_wl(
+                        al_cdr(Wl),
+                        Nb,
+                        Bmap,
+                        Imap,
+                        Llist,
+                        L2b,
+                        FnName,
+                        HasJtblMeta,
+                        JtblMap,
+                        Addr,
+                        InM,
+                        al_wrap((Steps - 1))
+                    );
+                false ->
+                    {values, In2, Wl2} = xav_eq_prop(Succs, Out, Addr, InM, al_cdr(Wl)),
+                    xav_eq_wl(
+                        Wl2,
+                        Nb,
+                        Bmap,
+                        Imap,
+                        Llist,
+                        L2b,
+                        FnName,
+                        HasJtblMeta,
+                        JtblMap,
+                        Addr,
+                        In2,
+                        al_wrap((Steps - 1))
+                    )
+            end
+        end
+    end.
+
+%% Seed the pre-pass with identity facts at every block in `bs` (the address-taken roots).
+% -spec xav_eq_seed_roots(xai_int_list(), map()) -> map().
+xav_eq_seed_roots(Bs, InM) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> InM;
+        false -> xav_eq_seed_roots(al_cdr(Bs), al_put(InM, al_car(Bs), xav_eqi_identity()))
+    end.
+
+%% Must pre-pass for one MIR function: block -> `(partition . implications)`, the GPRs proven bit-identical and the
+%% fixnum-test flags valid on every path into the block (meet = intersection). The entry and every address-taken block
+%% (catch handlers, entered by unwinding rather than by a CFG edge) are roots with identity facts, so a handler's
+%% successors meet the handler path too. Only fixnum-guard edges consume the result.
+% -spec xav_amir_copy_eq(integer(), integer(), xai_int_list_map(), xai_inst_vec(), list(), xai_str_int_map(), string(), boolean(), xai_jtbl_map()) -> map().
+xav_amir_copy_eq(N, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap) ->
+    case (not al_truthy(xav_eq_has_fx_test_p(Imap, 0, N))) of
+        true -> #{};
+        false ->
+            Addr = xav_eq_addr_blks(Imap, 0, N, L2b, #{}),
+            Roots = maps:keys(Addr),
+            xav_eq_wl(
+                al_cons(0, Roots),
+                Nb,
+                Bmap,
+                Imap,
+                Llist,
+                L2b,
+                FnName,
+                HasJtblMeta,
+                JtblMap,
+                Addr,
+                xav_eq_seed_roots(Roots, al_put(#{}, 0, xav_eqi_identity())),
+                al_wrap((1000 + al_wrap((64 * Nb))))
+            )
+    end.
+
+%% rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
+%% ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
+%% slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+% -spec xav_fx_guard_slot(xai_inst_vec(), integer(), integer()) -> any().
+xav_fx_guard_slot(Imap, S, E) ->
+    I0 = al_wrap((E - 1)),
+    case (al_wrap((I0 - 2)) < S) of
+        true -> nil;
+        false ->
+            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+            Ins2 = al_at(Imap, al_wrap((I0 - 2))),
+            case ((al_car(Ins1) =:= 13) andalso
+                (al_nth(2, Ins1) =:= 7) andalso
+                (al_car(Ins2) =:= 2) andalso
+                (al_nth(1, Ins2) =:= al_nth(1, Ins1)) andalso
+                (not (al_nth(1, Ins2) =:= 5)) andalso
+                (al_nth(2, Ins2) =:= 5) andalso
+                is_number(al_nth(3, Ins2)) andalso
+                ((al_nth(3, Ins2) band 7) =:= 0) andalso
+                (al_nth(3, Ins2) =< -16)) of
+                true -> al_nth(3, Ins2);
+                false -> nil
+            end
+    end.
+
+%% Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
+%% Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+%% Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
+%% simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
+% -spec xav_fx_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), any()) -> any().
+xav_fx_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
+    I0 = al_wrap((E - 1)),
+    case (I0 < al_wrap((S + 1))) of
+        true -> {values, -1, 0};
+        false ->
+            Ins0 = al_at(Imap, I0),
+            Op0 = al_car(Ins0),
+            FxBlk = case (not ((Op0 =:= 5) orelse (Op0 =:= 6))) of
+                true -> -1;
+                false ->
+                    Cc = al_nth(1, Ins0),
+                    Tgt = al_nth(2, Ins0),
+                    case (Cc =:= "ne") of
+                        true -> case (al_truthy(xav_trap_label_p(Tgt)) orelse
+                            al_truthy(begin
+                                Tk = xav_lbl_key(Tgt),
+                                (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
+                            end)) of
+                            true -> FallBlk;
+                            false -> -1
+                        end;
+                        false -> case (Cc =:= "e") of
+                            true -> Tk_1 = xav_lbl_key(Tgt),
+                            case (maps:is_key(Tk_1, L2b) andalso (not (maps:get(Tk_1, L2b, nil) =:= FallBlk))) of
+                                true -> maps:get(Tk_1, L2b, nil);
+                                false -> -1
+                            end;
+                            false -> -1
+                        end
+                    end
+            end,
+            case (FxBlk < 0) of
+                true -> {values, -1, 0};
+                false ->
+                    Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+                    case ((al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
+                        true -> Tr = al_nth(1, Ins1),
+                        case ((al_wrap((I0 - 2)) >= S) andalso
+                            al_truthy(begin
+                                Ins2 = al_at(Imap, al_wrap((I0 - 2))),
+                                ((al_car(Ins2) =:= 25) andalso (al_nth(1, Ins2) =:= Tr))
+                            end)) of
+                            true ->
+                                Ins2_1 = al_at(Imap, al_wrap((I0 - 2))),
+                                R2 = al_nth(2, Ins2_1),
+                                Vids = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 2)), xav_eq_to_vids(Eq0, 0, #{}), 16),
+                                V1 = al_map_get_or(Vids, Tr, Tr),
+                                V2 = al_map_get_or(Vids, R2, R2),
+                                {values, FxBlk, xav_vid_match_mask_loop(Vids, V1, V2, 0, 0)};
+                            false ->
+                                Vids_1 = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 1)), xav_eq_to_vids(Eq0, 0, #{}), 16),
+                                V1_1 = al_map_get_or(Vids_1, Tr, Tr),
+                                {values, FxBlk, xav_vid_match_mask_loop(Vids_1, V1_1, V1_1, 0, 0)}
+                        end;
+                        false -> case ((I0 >= al_wrap((S + 2))) andalso
+                            (((al_car(Ins1) =:= 28) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) orelse
+                                ((al_car(Ins1) =:= 10) andalso (al_nth(2, Ins1) =:= 0))) andalso
+                            al_truthy(begin
+                                Ins2_2 = al_at(Imap, al_wrap((I0 - 2))),
+                                ((al_car(Ins2_2) =:= 31) andalso
+                                    (al_nth(1, Ins2_2) =:= al_nth(1, Ins1)) andalso
+                                    (al_nth(2, Ins2_2) =:= 7))
+                            end)) of
+                            true -> Tmp = al_nth(1, al_at(Imap, al_wrap((I0 - 2)))),
+                            case ((al_wrap((I0 - 3)) >= S) andalso
+                                al_truthy(begin
+                                    Ins3 = al_at(Imap, al_wrap((I0 - 3))),
+                                    ((al_car(Ins3) =:= 25) andalso (al_nth(1, Ins3) =:= Tmp))
+                                end)) of
+                                true ->
+                                    Ins3_1 = al_at(Imap, al_wrap((I0 - 3))),
+                                    R2_1 = al_nth(2, Ins3_1),
+                                    Vids_2 = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 3)), xav_eq_to_vids(Eq0, 0, #{}), 16),
+                                    V1_2 = al_map_get_or(Vids_2, Tmp, Tmp),
+                                    V2_1 = al_map_get_or(Vids_2, R2_1, R2_1),
+                                    {values, FxBlk, xav_vid_match_mask_loop(Vids_2, V1_2, V2_1, 0, 0)};
+                                false ->
+                                    Vids_3 = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 2)), xav_eq_to_vids(Eq0, 0, #{}), 16),
+                                    V1_3 = al_map_get_or(Vids_3, Tmp, Tmp),
+                                    {values, FxBlk, xav_vid_match_mask_loop(Vids_3, V1_3, V1_3, 0, 0)}
+                            end;
+                            false -> {values, -1, 0}
+                        end
+                    end
+            end
+    end.
+
+%% Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
+%% or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
+%% On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
+%% hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+% -spec xav_zero_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), any()) -> any().
+xav_zero_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
+    I0 = al_wrap((E - 1)),
+    case (I0 < al_wrap((S + 1))) of
+        true -> {values, -1, 0};
+        false ->
+            Ins0 = al_at(Imap, I0),
+            Op0 = al_car(Ins0),
+            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+            Op1 = al_car(Ins1),
+            R = case ((Op1 =:= 28) andalso is_number(al_nth(1, Ins1)) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) of
+                true -> al_nth(1, Ins1);
+                false -> case ((Op1 =:= 10) andalso
+                    is_number(al_nth(1, Ins1)) andalso
+                    is_number(al_nth(2, Ins1)) andalso
+                    (not is_float(al_nth(2, Ins1))) andalso
+                    al_truthy(xav_i32_ok_p(al_nth(2, Ins1))) andalso
+                    ((al_nth(2, Ins1) band 7) =:= 0)) of
+                    true -> al_nth(1, Ins1);
+                    false -> -1
+                end
+            end,
+            case ((R < 0) orelse (R >= 16) orelse (not ((Op0 =:= 5) orelse (Op0 =:= 6)))) of
+                true -> {values, -1, 0};
+                false ->
+                    Cc = al_nth(1, Ins0),
+                    Tgt = al_nth(2, Ins0),
+                    Tk = xav_lbl_key(Tgt),
+                    ZBlk = case (Cc =:= "ne") of
+                        true -> case (al_truthy(xav_trap_label_p(Tgt)) orelse
+                            (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))) of
+                            true -> FallBlk;
+                            false -> -1
+                        end;
+                        false -> case (Cc =:= "e") of
+                            true -> case (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk))) of
+                                true -> maps:get(Tk, L2b, nil);
+                                false -> -1
+                            end;
+                            false -> -1
+                        end
+                    end,
+                    case (ZBlk < 0) of
+                        true -> {values, -1, 0};
+                        false ->
+                            Vids = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 1)), xav_eq_to_vids(Eq0, 0, #{}), 16),
+                            V1 = al_map_get_or(Vids, R, R),
+                            {values, ZBlk, xav_vid_match_mask_loop(Vids, V1, V1, 0, 0)}
+                    end
+            end
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

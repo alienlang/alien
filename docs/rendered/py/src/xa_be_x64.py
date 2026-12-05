@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 990 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 991 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -28862,18 +28862,6 @@ def xa_be_x64_tramp_emit_gs_restore(lprctl, ldone, acc):
     __th_13 = cons([53], __th_12)
     return cons([0, ldone], __th_13)
 
-# Count GPR and FPR argument slots required by an export-c parameter list, returning (ngpr . nfpr).
-def xa_be_x64_tramp_count_args(params, gi, fi):
-    if (params is None):
-        return cons(gi, fi)
-    else:
-        p = head(params)
-        fty = (str(tail(p)) if pairp(p) else str(p))
-        if (al_equal(fty, "f64") or al_equal(fty, "f32")):
-            return xa_be_x64_tramp_count_args(tail(params), gi, al_wrap((fi + 1)))
-        else:
-            return xa_be_x64_tramp_count_args(tail(params), al_wrap((gi + 1)), fi)
-
 # Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
 def xa_be_x64_tramp_save_gprs(i, n, acc):
     if (i >= n):
@@ -28948,90 +28936,6 @@ def xa_be_x64_tramp_leaf_tag_args(params, gi, acc):
         else:
             raise RuntimeError(("xa-be-x64-tramp-leaf-tag-args: unsupported type: " + fty))
 
-# Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8],
-# inlining the 61-bit fixnum fast path for i64/u64/c-ptr arguments.
-def xa_be_x64_tramp_marshal_args(params, idx, gi, fi, outer_off, c_sym, acc):
-    if (params is None):
-        return acc
-    else:
-        p = head(params)
-        fty = (str(tail(p)) if pairp(p) else str(p))
-        gc_off = al_wrap((-16 - al_wrap((idx * 8))))
-        a0 = cons([2, 10, 5, outer_off], acc)
-        if al_equal(fty, "i64"):
-            l_dn = (".Ltramp_ai64_" + (c_sym + ("_" + str(idx))))
-            __th_1 = a0
-            __th_2 = cons([2, 7, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([1, 0, 7], __th_2)
-            __th_4 = cons([34, 0, 3], __th_3)
-            __th_5 = cons([1, 11, 0], __th_4)
-            __th_6 = cons([36, 11, 3], __th_5)
-            __th_7 = cons([22, 7, 11], __th_6)
-            __th_8 = cons([5, "e", l_dn], __th_7)
-            __th_9 = cons([9, "rt_ffi_i64_to_val"], __th_8)
-            __th_10 = cons([0, l_dn], __th_9)
-            __th_11 = cons([3, 5, gc_off, 0], __th_10)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_11)
-        elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
-            l_dn = (".Ltramp_au64_" + (c_sym + ("_" + str(idx))))
-            __th_1 = a0
-            __th_2 = cons([2, 7, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([1, 11, 7], __th_2)
-            __th_4 = cons([35, 11, 60], __th_3)
-            __th_5 = cons([1, 0, 7], __th_4)
-            __th_6 = cons([34, 0, 3], __th_5)
-            __th_7 = cons([28, 11, 11], __th_6)
-            __th_8 = cons([5, "e", l_dn], __th_7)
-            __th_9 = cons([9, "rt_ffi_u64_to_val"], __th_8)
-            __th_10 = cons([0, l_dn], __th_9)
-            __th_11 = cons([3, 5, gc_off, 0], __th_10)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_11)
-        elif al_equal(fty, "i32"):
-            __th_1 = a0
-            __th_2 = cons([2, 0, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([145, 32, 0, 0], __th_2)
-            __th_4 = cons([34, 0, 3], __th_3)
-            __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_5)
-        elif al_equal(fty, "u32"):
-            __th_1 = a0
-            __th_2 = cons([2, 0, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([56, 0, 0], __th_2)
-            __th_4 = cons([34, 0, 3], __th_3)
-            __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_5)
-        elif al_equal(fty, "bool"):
-            __th_1 = a0
-            __th_2 = cons([38, 0, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([141, 0], __th_2)
-            __th_4 = cons([10, 0, 0], __th_3)
-            __th_5 = cons([4, 11, 7], __th_4)
-            __th_6 = cons([16, 10, "rt_val_t"], __th_5)
-            __th_7 = cons([76, "ne", 11, 10], __th_6)
-            __th_8 = cons([3, 5, gc_off, 11], __th_7)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_8)
-        elif al_equal(fty, "f64"):
-            __th_1 = a0
-            __th_2 = cons([95, 0, 10, al_wrap((48 + al_wrap((fi * 8))))], __th_1)
-            __th_3 = cons([9, "rt_ffi_box_f64"], __th_2)
-            __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gi, al_wrap((fi + 1)), outer_off, c_sym, __th_4)
-        elif al_equal(fty, "f32"):
-            __th_1 = a0
-            __th_2 = cons([114, 0, 10, al_wrap((48 + al_wrap((fi * 8))))], __th_1)
-            __th_3 = cons([116, 0, 0], __th_2)
-            __th_4 = cons([9, "rt_ffi_box_f64"], __th_3)
-            __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gi, al_wrap((fi + 1)), outer_off, c_sym, __th_5)
-        elif al_equal(fty, "c-str"):
-            __th_1 = a0
-            __th_2 = cons([2, 7, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([9, "rt_ffi_cstr_to_val"], __th_2)
-            __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_4)
-        else:
-            raise RuntimeError(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty))
-
 # Load marshaled Alien val arguments from GC slots [rbp - 16 - idx*8] into Alien SysV GPR arg registers (and gs:[512..] if >6 args).
 def xa_be_x64_tramp_load_alien_args(idx, n, acc):
     if (idx >= n):
@@ -29052,11 +28956,11 @@ def xa_be_x64_tramp_load_alien_args(idx, n, acc):
             return xa_be_x64_tramp_load_alien_args(al_wrap((idx + 1)), n, __th_3)
 
 # Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0],
-# inlining the fixnum fast path for i64/u64/c-ptr returns.
+# inlining the fixnum fast path for i64/int/u64/c-ptr returns.
 def xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, acc):
     if al_equal(ret_ty, "void"):
         return acc
-    elif al_equal(ret_ty, "i64"):
+    elif (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")):
         l_sl = (".Ltramp_ri64s_" + c_sym)
         l_dn = (".Ltramp_ri64d_" + c_sym)
         __th_1 = acc
@@ -29128,720 +29032,9 @@ def xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, acc):
     else:
         raise RuntimeError(("xa-be-x64-emit-export-c-tramp: unsupported FFI return type: " + ret_ty))
 
-# Emit the legacy v1 x86-64 C-ABI export trampoline IR (non-reentrant fast path when TC[70040] == TC[70072] == 0,
-# inline TC[70064] cleanup guard); only the WS-3 structural IR test calls it: relocatable objects use
-# xa-be-x64-emit-export-c-tramps-td (FFI v2 trampolines plus the verified TC-free leaf entry).
+# Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 def xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, alien_fn_lbl):
-    c_sym = xa_ffi_exp_c_sym(export_decl)
-    alien_fn = (alien_fn_lbl if stringp(alien_fn_lbl) else str(xa_ffi_exp_alien_fn(export_decl)))
-    params = xa_ffi_exp_params(export_decl)
-    ret_ty = str(xa_ffi_exp_ret(export_decl))
-    nparams = xa_list_len(params)
-    arg_cnts = xa_be_x64_tramp_count_args(params, 0, 0)
-    ngpr = head(arg_cnts)
-    nfpr = tail(arg_cnts)
-    m_slots = (nparams if (nparams > 0) else 1)
-    base_off = al_wrap((-16 - al_wrap((m_slots * 8))))
-    outer_off = al_wrap((base_off - 120))
-    raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128))
-    frame_sz = (raw_frame if al_num_eq((raw_frame & 15), 0) else al_wrap((raw_frame + 8)))
-    fp_ret_p = (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32"))
-    tc_offs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064]
-    l_fail = (".Ltramp_fail_" + c_sym)
-    l_reent_in = (".Ltramp_rin_" + c_sym)
-    l_body = (".Ltramp_body_" + c_sym)
-    l_clr_f = (".Ltramp_clrf_" + c_sym)
-    l_clr_r = (".Ltramp_clrr_" + c_sym)
-    l_cln_f = (".Ltramp_clnf_" + c_sym)
-    l_cln_r = (".Ltramp_clnr_" + c_sym)
-    l_clr_exf = (".Ltramp_cexf_" + c_sym)
-    l_clr_exr = (".Ltramp_cexr_" + c_sym)
-    l_reent_ex = (".Ltramp_rex_" + c_sym)
-    l_epi_ok = (".Ltramp_epok_" + c_sym)
-    l_catch_f = (".Ltramp_catf_" + c_sym)
-    l_catch_r = (".Ltramp_catr_" + c_sym)
-    l_epi_er = (".Ltramp_eper_" + c_sym)
-    l_pr_ok = (".Ltramp_prok_" + c_sym)
-    l_dn_ok = (".Ltramp_dnok_" + c_sym)
-    l_pr_er = (".Ltramp_prer_" + c_sym)
-    l_dn_er = (".Ltramp_dner_" + c_sym)
-    l_cb_zero = (".Ltramp_cbz_" + c_sym)
-    l_cb_chk = (".Ltramp_cbc_" + c_sym)
-    l_cb_push = (".Ltramp_cbp_" + c_sym)
-    a0_pre = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (lambda __th_7: cons([12, 4, 152], __th_7))(cons([18, 15], __th_6))
-                                            )(cons([18, 14], __th_5))
-                                    )(cons([18, 13], __th_4))
-                            )(cons([18, 12], __th_3))
-                    )(cons([18, 5], __th_2))
-            )(cons([18, 3], __th_1))
-    )([[0, c_sym]])
-    a0_g = xa_be_x64_tramp_save_gprs(0, (6 if (ngpr > 6) else ngpr), a0_pre)
-    a0_f = xa_be_x64_tramp_save_fprs(0, (8 if (nfpr > 8) else nfpr), a0_g)
-    a0 = cons([9, "rt_lib_enter"], a0_f)
-    a1 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (lambda __th_18: cons([3, 5, outer_off, 10], __th_18))(cons([12, 4, frame_sz], __th_17))
-                                                                                                                                    )(cons([20, m_slots], __th_16))
-                                                                                                                            )(cons([1, 5, 4], __th_15))
-                                                                                                                    )(cons([20, 0], __th_14))
-                                                                                                            )(cons([1, 10, 4], __th_13))
-                                                                                                    )(cons([4, 15, 7], __th_12))
-                                                                                            )(cons([4, 14, 7], __th_11))
-                                                                                    )(cons([4, 3, 7], __th_10))
-                                                                            )(cons([70, 13, 70024], __th_9))
-                                                                    )(cons([70, 12, 70016], __th_8))
-                                                            )(cons([71, 70032, 2], __th_7))
-                                                    )(cons([3, 4, 128, 11], __th_6))
-                                            )(cons([70, 11, 70032], __th_5))
-                                    )(cons([3, 4, 120, 0], __th_4))
-                            )(cons([3, 4, 112, 2], __th_3))
-                    )(cons([5, "e", l_fail], __th_2))
-            )(cons([10, 0, 0], __th_1))
-    )(a0)
-    a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1)
-    a3 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_23:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_24:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_25:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_26:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_27:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda __th_28:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda __th_29:
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                lambda __th_30:
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        lambda __th_31:
-                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                lambda __th_32:
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        lambda __th_33:
-                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                lambda __th_34:
-                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                        lambda __th_35:
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                lambda __th_36:
-                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                        lambda __th_37:
-                                                                                                                                                                                                                                                                                                            (lambda __th_38: cons([71, 70040, 11], __th_38))(cons([11, 11, 1], __th_37))
-                                                                                                                                                                                                                                                                                                    )(cons([70, 11, 70040], __th_36))
-                                                                                                                                                                                                                                                                                            )(cons([142, 10, 136, 1], __th_35))
-                                                                                                                                                                                                                                                                                    )(cons([0, l_reent_in], __th_34))
-                                                                                                                                                                                                                                                                            )(cons([7, l_body], __th_33))
-                                                                                                                                                                                                                                                                    )(cons([71, 208, 2], __th_32))
-                                                                                                                                                                                                                                                            )(cons([3, 2, 24, 0], __th_31))
-                                                                                                                                                                                                                                                    )(cons([15, 0, "rt_bad_ret"], __th_30))
-                                                                                                                                                                                                                                            )(cons([3, 2, 16, 4], __th_29))
-                                                                                                                                                                                                                                    )(cons([3, 2, 8, 5], __th_28))
-                                                                                                                                                                                                                            )(cons([142, 2, 0, 0], __th_27))
-                                                                                                                                                                                                                    )(cons([11, 2, 8704], __th_26))
-                                                                                                                                                                                                            )(cons([70, 2, 0], __th_25))
-                                                                                                                                                                                                    )(cons([71, 360, 11], __th_24))
-                                                                                                                                                                                            )(cons([15, 11, l_catch_f], __th_23))
-                                                                                                                                                                                    )(cons([71, 352, 4], __th_22))
-                                                                                                                                                                            )(cons([71, 344, 5], __th_21))
-                                                                                                                                                                    )(cons([3, 5, al_wrap((base_off - 96)), 11], __th_20))
-                                                                                                                                                            )(cons([70, 11, 216], __th_19))
-                                                                                                                                                    )(cons([3, 5, al_wrap((base_off - 80)), 11], __th_18))
-                                                                                                                                            )(cons([70, 11, 65496], __th_17))
-                                                                                                                                    )(cons([3, 5, al_wrap((base_off - 24)), 11], __th_16))
-                                                                                                                            )(cons([70, 11, 504], __th_15))
-                                                                                                                    )(cons([3, 5, al_wrap((base_off - 16)), 11], __th_14))
-                                                                                                            )(cons([70, 11, 320], __th_13))
-                                                                                                    )(cons([0, l_clr_f], __th_12))
-                                                                                            )(cons([9, "rt_ffi_clear_last_err"], __th_11))
-                                                                                    )(cons([5, "e", l_clr_f], __th_10))
-                                                                            )(cons([28, 11, 11], __th_9))
-                                                                    )(cons([70, 11, 70048], __th_8))
-                                                            )(cons([150, 70040, 1], __th_7))
-                                                    )(cons([142, 10, 136, 0], __th_6))
-                                            )(cons([5, "ne", l_reent_in], __th_5))
-                                    )(cons([28, 11, 11], __th_4))
-                            )(cons([25, 11, 1], __th_3))
-                    )(cons([70, 1, 70072], __th_2))
-            )(cons([70, 11, 70040], __th_1))
-    )(a2)
-    a3r = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a3)
-    a4 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_23:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_24:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_25:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_26:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_27:
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                lambda __th_28:
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        lambda __th_29:
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                lambda __th_30:
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        lambda __th_31:
-                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                lambda __th_32:
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        lambda __th_33:
-                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                lambda __th_34:
-                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                        lambda __th_35:
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                lambda __th_36:
-                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                        lambda __th_37:
-                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                lambda __th_38:
-                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                        lambda __th_39:
-                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                lambda __th_40:
-                                                                                                                                                                                                                                                                                                                                    (lambda __th_41: cons([0, l_body], __th_41))(cons([71, 208, 2], __th_40))
-                                                                                                                                                                                                                                                                                                                            )(cons([3, 2, 24, 0], __th_39))
-                                                                                                                                                                                                                                                                                                                    )(cons([15, 0, "rt_bad_ret"], __th_38))
-                                                                                                                                                                                                                                                                                                            )(cons([3, 2, 16, 4], __th_37))
-                                                                                                                                                                                                                                                                                                    )(cons([3, 2, 8, 5], __th_36))
-                                                                                                                                                                                                                                                                                            )(cons([3, 2, 0, 1], __th_35))
-                                                                                                                                                                                                                                                                                    )(cons([0, l_cb_push], __th_34))
-                                                                                                                                                                                                                                                                            )(cons([11, 2, 8704], __th_33))
-                                                                                                                                                                                                                                                                    )(cons([70, 2, 0], __th_32))
-                                                                                                                                                                                                                                                            )(cons([0, l_cb_zero], __th_31))
-                                                                                                                                                                                                                                                    )(cons([7, l_cb_push], __th_30))
-                                                                                                                                                                                                                                            )(cons([5, "ae", "rt_err_catch_depth"], __th_29))
-                                                                                                                                                                                                                                    )(cons([22, 2, 0], __th_28))
-                                                                                                                                                                                                                            )(cons([11, 0, 69632], __th_27))
-                                                                                                                                                                                                                    )(cons([70, 0, 0], __th_26))
-                                                                                                                                                                                                            )(cons([0, l_cb_chk], __th_25))
-                                                                                                                                                                                                    )(cons([7, l_cb_push], __th_24))
-                                                                                                                                                                                            )(cons([11, 2, 66624], __th_23))
-                                                                                                                                                                                    )(cons([70, 2, 0], __th_22))
-                                                                                                                                                                            )(cons([5, "ne", l_cb_chk], __th_21))
-                                                                                                                                                                    )(cons([22, 2, 0], __th_20))
-                                                                                                                                                            )(cons([11, 0, 63392], __th_19))
-                                                                                                                                                    )(cons([70, 0, 0], __th_18))
-                                                                                                                                            )(cons([14, 2, 1, 32], __th_17))
-                                                                                                                                    )(cons([5, "e", l_cb_zero], __th_16))
-                                                                                                                            )(cons([10, 1, 0], __th_15))
-                                                                                                                    )(cons([70, 1, 208], __th_14))
-                                                                                                            )(cons([71, 360, 11], __th_13))
-                                                                                                    )(cons([15, 11, l_catch_r], __th_12))
-                                                                                            )(cons([71, 352, 4], __th_11))
-                                                                                    )(cons([71, 344, 5], __th_10))
-                                                                            )(cons([0, l_clr_r], __th_9))
-                                                                    )(cons([9, "rt_ffi_clear_last_err"], __th_8))
-                                                            )(cons([5, "e", l_clr_r], __th_7))
-                                                    )(cons([28, 11, 11], __th_6))
-                                            )(cons([70, 11, 70048], __th_5))
-                                    )(cons([150, 224, 0], __th_4))
-                            )(cons([150, 200, 0], __th_3))
-                    )(cons([150, 320, 3], __th_2))
-            )(cons([150, 63392, 0], __th_1))
-    )(a3r)
-    a5 = xa_be_x64_tramp_marshal_args(params, 0, 0, 0, outer_off, c_sym, a4)
-    a6 = xa_be_x64_tramp_load_alien_args(0, nparams, a5)
-    a7 = (lambda __th_1: (lambda __th_2: cons([3, 5, -16, 0], __th_2))(cons([9, alien_fn], __th_1)))(a6)
-    a8 = xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, a7)
-    a9 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (lambda __th_17: cons([150, 224, 0], __th_17))(cons([150, 208, 0], __th_16))
-                                                                                                                            )(cons([0, l_clr_exf], __th_15))
-                                                                                                                    )(cons([9, "rt_ffi_clear_last_err"], __th_14))
-                                                                                                            )(cons([5, "e", l_clr_exf], __th_13))
-                                                                                                    )(cons([28, 11, 11], __th_12))
-                                                                                            )(cons([70, 11, 70048], __th_11))
-                                                                                    )(cons([0, l_cln_f], __th_10))
-                                                                            )(cons([9, "rt_ffi_cleanup_unwind"], __th_9))
-                                                                    )(cons([163, 7, 7], __th_8))
-                                                            )(cons([5, "e", l_cln_f], __th_7))
-                                                    )(cons([28, 11, 11], __th_6))
-                                            )(cons([70, 11, 70064], __th_5))
-                                    )(cons([5, "ne", l_reent_ex], __th_4))
-                            )(cons([28, 11, 11], __th_3))
-                    )(cons([2, 11, 10, 136], __th_2))
-            )(cons([2, 10, 5, outer_off], __th_1))
-    )(a8)
-    a9b = (cons([150, 200, 0], a9) if (nparams > 6) else a9)
-    a9c = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (lambda __th_20: cons([0, l_cln_r], __th_20))(cons([9, "rt_ffi_cleanup_unwind"], __th_19))
-                                                                                                                                                    )(cons([5, "e", l_cln_r], __th_18))
-                                                                                                                                            )(cons([22, 11, 7], __th_17))
-                                                                                                                                    )(cons([70, 11, 70064], __th_16))
-                                                                                                                            )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_15))
-                                                                                                                    )(cons([0, l_reent_ex], __th_14))
-                                                                                                            )(cons([7, l_epi_ok], __th_13))
-                                                                                                    )(cons([2, 10, 5, outer_off], __th_12))
-                                                                                            )(cons([150, 70040, 0], __th_11))
-                                                                                    )(cons([71, 70024, 13], __th_10))
-                                                                            )(cons([71, 70016, 12], __th_9))
-                                                                    )(cons([71, 216, 11], __th_8))
-                                                            )(cons([2, 11, 5, al_wrap((base_off - 96))], __th_7))
-                                                    )(cons([71, 65496, 11], __th_6))
-                                            )(cons([2, 11, 5, al_wrap((base_off - 80))], __th_5))
-                                    )(cons([71, 504, 11], __th_4))
-                            )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_3))
-                    )(cons([71, 320, 11], __th_2))
-            )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_1))
-    )(a9b)
-    a10 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a9c)
-    a11 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (lambda __th_12: cons([0, l_epi_ok], __th_12))(cons([2, 10, 5, outer_off], __th_11))
-                                                                                    )(cons([71, 70040, 11], __th_10))
-                                                                            )(cons([12, 11, 1], __th_9))
-                                                                    )(cons([70, 11, 70040], __th_8))
-                                                            )(cons([71, 70024, 13], __th_7))
-                                                    )(cons([71, 70016, 12], __th_6))
-                                            )(cons([0, l_clr_exr], __th_5))
-                                    )(cons([9, "rt_ffi_clear_last_err"], __th_4))
-                            )(cons([5, "e", l_clr_exr], __th_3))
-                    )(cons([28, 11, 11], __th_2))
-            )(cons([70, 11, 70048], __th_1))
-    )(a10)
-    a12 = xa_be_x64_tramp_emit_gs_restore(l_pr_ok, l_dn_ok, a11)
-    a13 = (a12 if al_equal(ret_ty, "void") else (cons([95, 0, 10, 0], a12) if al_equal(ret_ty, "f64") else (cons([114, 0, 10, 0], a12) if al_equal(ret_ty, "f32") else cons([2, 0, 10, 0], a12))))
-    a14 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (lambda __th_9: cons([21], __th_9))(cons([19, 3], __th_8))
-                                                            )(cons([19, 5], __th_7))
-                                                    )(cons([19, 12], __th_6))
-                                            )(cons([19, 13], __th_5))
-                                    )(cons([19, 14], __th_4))
-                            )(cons([19, 15], __th_3))
-                    )(cons([11, 4, 152], __th_2))
-            )(cons([1, 4, 10], __th_1))
-    )(a13)
-    a15f = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            (
-                                                                                                lambda __th_12:
-                                                                                                    (
-                                                                                                        lambda __th_13:
-                                                                                                            (
-                                                                                                                lambda __th_14:
-                                                                                                                    (
-                                                                                                                        lambda __th_15:
-                                                                                                                            (
-                                                                                                                                lambda __th_16:
-                                                                                                                                    (
-                                                                                                                                        lambda __th_17:
-                                                                                                                                            (
-                                                                                                                                                lambda __th_18:
-                                                                                                                                                    (
-                                                                                                                                                        lambda __th_19:
-                                                                                                                                                            (
-                                                                                                                                                                lambda __th_20:
-                                                                                                                                                                    (
-                                                                                                                                                                        lambda __th_21:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda __th_22:
-                                                                                                                                                                                    (
-                                                                                                                                                                                        lambda __th_23:
-                                                                                                                                                                                            (
-                                                                                                                                                                                                lambda __th_24:
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        lambda __th_25:
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                lambda __th_26:
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        lambda __th_27:
-                                                                                                                                                                                                                            (lambda __th_28: cons([7, l_epi_er], __th_28))(cons([2, 10, 5, outer_off], __th_27))
-                                                                                                                                                                                                                    )(cons([150, 70040, 0], __th_26))
-                                                                                                                                                                                                            )(cons([71, 70024, 13], __th_25))
-                                                                                                                                                                                                    )(cons([71, 70016, 12], __th_24))
-                                                                                                                                                                                            )(cons([71, 216, 11], __th_23))
-                                                                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 96))], __th_22))
-                                                                                                                                                                            )(cons([71, 65496, 11], __th_21))
-                                                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 80))], __th_20))
-                                                                                                                                                            )(cons([71, 504, 11], __th_19))
-                                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_18))
-                                                                                                                                            )(cons([71, 320, 11], __th_17))
-                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_16))
-                                                                                                                            )(cons([150, 224, 0], __th_15))
-                                                                                                                    )(cons([150, 200, 0], __th_14))
-                                                                                                            )(cons([150, 63392, 0], __th_13))
-                                                                                                    )(cons([150, 208, 0], __th_12))
-                                                                                            )(cons([9, "rt_ffi_cleanup_unwind"], __th_11))
-                                                                                    )(cons([163, 7, 7], __th_10))
-                                                                            )(cons([9, "rt_arena_unwind_to_depth"], __th_9))
-                                                                    )(cons([4, 6, 1], __th_8))
-                                                            )(cons([2, 7, 5, al_wrap((base_off - 80))], __th_7))
-                                                    )(cons([9, "rt_ffi_set_last_err_val"], __th_6))
-                                            )(cons([1, 7, 0], __th_5))
-                                    )(cons([4, 15, 7], __th_4))
-                            )(cons([4, 14, 7], __th_3))
-                    )(cons([4, 3, 7], __th_2))
-            )(cons([0, l_catch_f], __th_1))
-    )(a14)
-    a15 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            cons([9, "rt_ffi_cleanup_unwind"], __th_11)
-                                                                                    )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_10))
-                                                                            )(cons([9, "rt_arena_unwind_to_depth"], __th_9))
-                                                                    )(cons([4, 6, 1], __th_8))
-                                                            )(cons([2, 7, 5, al_wrap((base_off - 80))], __th_7))
-                                                    )(cons([9, "rt_ffi_set_last_err_val"], __th_6))
-                                            )(cons([1, 7, 0], __th_5))
-                                    )(cons([4, 15, 7], __th_4))
-                            )(cons([4, 14, 7], __th_3))
-                    )(cons([4, 3, 7], __th_2))
-            )(cons([0, l_catch_r], __th_1))
-    )(a15f)
-    a16 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a15)
-    a17 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (lambda __th_8: cons([0, l_epi_er], __th_8))(cons([2, 10, 5, outer_off], __th_7))
-                                                    )(cons([71, 70040, 11], __th_6))
-                                            )(cons([12, 11, 1], __th_5))
-                                    )(cons([70, 11, 70040], __th_4))
-                            )(cons([71, 70024, 13], __th_3))
-                    )(cons([71, 70016, 12], __th_2))
-            )(cons([150, 70048, 1], __th_1))
-    )(a16)
-    a18 = xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17)
-    a19 = (lambda z1: (cons([168, 0, 0], z1) if al_truthy(fp_ret_p) else z1))(cons([163, 0, 0], a18))
-    a20 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (lambda __th_9: cons([21], __th_9))(cons([19, 3], __th_8))
-                                                            )(cons([19, 5], __th_7))
-                                                    )(cons([19, 12], __th_6))
-                                            )(cons([19, 13], __th_5))
-                                    )(cons([19, 14], __th_4))
-                            )(cons([19, 15], __th_3))
-                    )(cons([11, 4, 152], __th_2))
-            )(cons([1, 4, 10], __th_1))
-    )(a19)
-    a21 = (lambda __th_1: (lambda __th_2: cons([163, 0, 0], __th_2))(cons([0, l_fail], __th_1)))(a20)
-    a22 = (cons([168, 0, 0], a21) if al_truthy(fp_ret_p) else a21)
-    a23 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (lambda __th_8: cons([21], __th_8))(cons([19, 3], __th_7))
-                                                    )(cons([19, 5], __th_6))
-                                            )(cons([19, 12], __th_5))
-                                    )(cons([19, 13], __th_4))
-                            )(cons([19, 14], __th_3))
-                    )(cons([19, 15], __th_2))
-            )(cons([11, 4, 152], __th_1))
-    )(a22)
-    return reverse(a23)
+    return xa_be_x64_emit_export_c_tramp_sysv_v2(xa_ffi_exp_c_sym(export_decl), (alien_fn_lbl if stringp(alien_fn_lbl) else str(xa_ffi_exp_alien_fn(export_decl))), xa_ffi_exp_params(export_decl), str(xa_ffi_exp_ret(export_decl)), None)
 
 # Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
 def xa_be_x64_emit_export_c_tramp_lbl(export_decl, lib_pfx, alien_fn_lbl):
@@ -30194,8 +29387,9 @@ def xa_be_x64_param_fty(p):
     else:
         return str(tail(p))
 
-# Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8], stack at [r10+208+so]).
-def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, acc):
+# Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8],
+# stack at [r10+208+so]), inlining the 61-bit/60-bit fixnum fast path for i64/int/u64/c-ptr arguments.
+def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, c_sym, acc):
     if (params is None):
         return acc
     else:
@@ -30209,31 +29403,47 @@ def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, acc):
         nso = (al_wrap((so + 8)) if al_truthy(in_stack) else so)
         a0 = cons([2, 10, 5, outer_off], acc)
         if (al_equal(fty, "i64") or al_equal(fty, "int")):
+            l_dn = (".Ltramp_ai64_" + (c_sym + ("_" + str(idx))))
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
-            __th_3 = cons([9, "rt_ffi_i64_to_val"], __th_2)
-            __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_4)
+            __th_3 = cons([1, 0, 7], __th_2)
+            __th_4 = cons([34, 0, 3], __th_3)
+            __th_5 = cons([1, 11, 0], __th_4)
+            __th_6 = cons([36, 11, 3], __th_5)
+            __th_7 = cons([22, 7, 11], __th_6)
+            __th_8 = cons([5, "e", l_dn], __th_7)
+            __th_9 = cons([9, "rt_ffi_i64_to_val"], __th_8)
+            __th_10 = cons([0, l_dn], __th_9)
+            __th_11 = cons([3, 5, gc_off, 0], __th_10)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_11)
         elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
+            l_dn = (".Ltramp_au64_" + (c_sym + ("_" + str(idx))))
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
-            __th_3 = cons([9, "rt_ffi_u64_to_val"], __th_2)
-            __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_4)
+            __th_3 = cons([1, 11, 7], __th_2)
+            __th_4 = cons([35, 11, 60], __th_3)
+            __th_5 = cons([1, 0, 7], __th_4)
+            __th_6 = cons([34, 0, 3], __th_5)
+            __th_7 = cons([28, 11, 11], __th_6)
+            __th_8 = cons([5, "e", l_dn], __th_7)
+            __th_9 = cons([9, "rt_ffi_u64_to_val"], __th_8)
+            __th_10 = cons([0, l_dn], __th_9)
+            __th_11 = cons([3, 5, gc_off, 0], __th_10)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_11)
         elif al_equal(fty, "i32"):
             __th_1 = a0
             __th_2 = cons([2, 0, 10, src_off], __th_1)
             __th_3 = cons([145, 32, 0, 0], __th_2)
             __th_4 = cons([34, 0, 3], __th_3)
             __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_5)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_5)
         elif al_equal(fty, "u32"):
             __th_1 = a0
             __th_2 = cons([2, 0, 10, src_off], __th_1)
             __th_3 = cons([56, 0, 0], __th_2)
             __th_4 = cons([34, 0, 3], __th_3)
             __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_5)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_5)
         elif al_equal(fty, "bool"):
             __th_1 = a0
             __th_2 = cons([38, 0, 10, src_off], __th_1)
@@ -30243,26 +29453,26 @@ def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, acc):
             __th_6 = cons([16, 10, "rt_val_t"], __th_5)
             __th_7 = cons([76, "ne", 11, 10], __th_6)
             __th_8 = cons([3, 5, gc_off, 11], __th_7)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_8)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_8)
         elif al_equal(fty, "f64"):
             __th_1 = a0
             __th_2 = cons([95, 0, 10, src_off], __th_1)
             __th_3 = cons([9, "rt_ffi_box_f64"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_4)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_4)
         elif al_equal(fty, "f32"):
             __th_1 = a0
             __th_2 = cons([114, 0, 10, src_off], __th_1)
             __th_3 = cons([116, 0, 0], __th_2)
             __th_4 = cons([9, "rt_ffi_box_f64"], __th_3)
             __th_5 = cons([3, 5, gc_off, 0], __th_4)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_5)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_5)
         elif al_equal(fty, "c-str"):
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
             __th_3 = cons([9, "rt_ffi_cstr_to_val"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_4)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_4)
         else:
             raise RuntimeError(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty))
 
@@ -30753,50 +29963,54 @@ def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
     )(a23)
     return reverse(a24)
 
-# Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64).
-def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r15_p):
-    nparams = xa_list_len(params)
-    m_slots = (nparams if (nparams > 0) else 1)
-    base_off = al_wrap((-16 - al_wrap((m_slots * 8))))
-    outer_off = al_wrap((base_off - 120))
-    raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128))
-    frame_sz = (raw_frame if al_num_eq((raw_frame & 15), 0) else al_wrap((raw_frame + 8)))
-    fp_ret_p = (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32"))
-    tc_offs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064]
-    l_fail = (".Ltramp_fail_" + c_sym)
-    l_catch = (".Ltramp_catch_" + c_sym)
-    l_pr_ok = (".Ltramp_prok_" + c_sym)
-    l_dn_ok = (".Ltramp_dnok_" + c_sym)
-    l_pr_er = (".Ltramp_prer_" + c_sym)
-    l_dn_er = (".Ltramp_dner_" + c_sym)
-    a0 = [
-        [9, "rt_lib_enter"],
-        [96, 4, 104, 7],
-        [96, 4, 96, 6],
-        [96, 4, 88, 5],
-        [96, 4, 80, 4],
-        [96, 4, 72, 3],
-        [96, 4, 64, 2],
-        [96, 4, 56, 1],
-        [96, 4, 48, 0],
-        [3, 4, 40, 9],
-        [3, 4, 32, 8],
-        [3, 4, 24, 1],
-        [3, 4, 16, 2],
-        [3, 4, 8, 6],
-        [3, 4, 0, 7],
-        [12, 4, 152],
-        [18, 15],
-        [18, 14],
-        [18, 13],
-        [18, 12],
-        [18, 5],
-        [18, 3],
-        [0, c_sym]
-    ]
-    a1a = (lambda __th_1: (lambda __th_2: cons([5, "e", l_fail], __th_2))(cons([10, 0, 0], __th_1)))(a0)
-    a1b = (
-        (
+# Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
+# else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
+def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
+    l_catch_r = (".Ltramp_catr_" + c_sym)
+    if al_truthy(tc_r15_p):
+        __th_1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (lambda __th_3: cons([71, 70040, 11], __th_3))(cons([11, 11, 1], __th_2))
+                )(cons([70, 11, 70040], __th_1))
+        )(acc)
+        __th_2 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, __th_1)
+        __th_3 = cons([150, 63392, 0], __th_2)
+        __th_4 = cons([150, 320, 3], __th_3)
+        __th_5 = cons([150, 200, 0], __th_4)
+        __th_6 = cons([150, 224, 0], __th_5)
+        __th_7 = cons([150, 70048, 0], __th_6)
+        __th_8 = cons([71, 344, 5], __th_7)
+        __th_9 = cons([71, 352, 4], __th_8)
+        __th_10 = cons([15, 11, l_catch_r], __th_9)
+        __th_11 = cons([71, 360, 11], __th_10)
+        return xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_11)
+    else:
+        l_reent_in = (".Ltramp_rin_" + c_sym)
+        l_body = (".Ltramp_body_" + c_sym)
+        l_catch_f = (".Ltramp_catf_" + c_sym)
+        a_f0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (lambda __th_7: cons([150, 70040, 1], __th_7))(cons([142, 10, 136, 0], __th_6))
+                                                )(cons([5, "ne", l_reent_in], __th_5))
+                                        )(cons([28, 11, 11], __th_4))
+                                )(cons([25, 11, 1], __th_3))
+                        )(cons([70, 1, 70072], __th_2))
+                )(cons([70, 11, 70040], __th_1))
+        )(acc)
+        a_f1 = xa_be_x64_tramp_clear_err_onto((".Ltramp_clrf_" + c_sym), a_f0)
+        a_r0 = (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -30810,14 +30024,240 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r1
                                                     lambda __th_6:
                                                         (
                                                             lambda __th_7:
-                                                                (lambda __th_8: cons([4, 14, 7], __th_8))(cons([4, 3, 7], __th_7))
-                                                        )(cons([71, 70040, 11], __th_6))
-                                                )(cons([11, 11, 1], __th_5))
-                                        )(cons([70, 11, 70040], __th_4))
-                                )(cons([70, 13, 70024], __th_3))
-                        )(cons([70, 12, 70016], __th_2))
-                )(cons([1, 15, 0], __th_1))
-        )(a1a)
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (
+                                                                                    lambda __th_10:
+                                                                                        (
+                                                                                            lambda __th_11:
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        (
+                                                                                                            lambda __th_13:
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        (
+                                                                                                                            lambda __th_15:
+                                                                                                                                (
+                                                                                                                                    lambda __th_16:
+                                                                                                                                        (
+                                                                                                                                            lambda __th_17:
+                                                                                                                                                (
+                                                                                                                                                    lambda __th_18:
+                                                                                                                                                        (
+                                                                                                                                                            lambda __th_19:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda __th_20:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda __th_21:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda __th_22:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda __th_23:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    lambda __th_24:
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            lambda __th_25:
+                                                                                                                                                                                                                (lambda __th_26: cons([71, 70040, 11], __th_26))(cons([11, 11, 1], __th_25))
+                                                                                                                                                                                                        )(cons([70, 11, 70040], __th_24))
+                                                                                                                                                                                                )(cons([142, 10, 136, 1], __th_23))
+                                                                                                                                                                                        )(cons([0, l_reent_in], __th_22))
+                                                                                                                                                                                )(cons([7, l_body], __th_21))
+                                                                                                                                                                        )(cons([71, 208, 2], __th_20))
+                                                                                                                                                                )(cons([3, 2, 24, 0], __th_19))
+                                                                                                                                                        )(cons([15, 0, "rt_bad_ret"], __th_18))
+                                                                                                                                                )(cons([3, 2, 16, 4], __th_17))
+                                                                                                                                        )(cons([3, 2, 8, 5], __th_16))
+                                                                                                                                )(cons([142, 2, 0, 0], __th_15))
+                                                                                                                        )(cons([11, 2, 8704], __th_14))
+                                                                                                                )(cons([70, 2, 0], __th_13))
+                                                                                                        )(cons([71, 360, 11], __th_12))
+                                                                                                )(cons([15, 11, l_catch_f], __th_11))
+                                                                                        )(cons([71, 352, 4], __th_10))
+                                                                                )(cons([71, 344, 5], __th_9))
+                                                                        )(cons([3, 5, al_wrap((base_off - 96)), 11], __th_8))
+                                                                )(cons([70, 11, 216], __th_7))
+                                                        )(cons([3, 5, al_wrap((base_off - 80)), 11], __th_6))
+                                                )(cons([70, 11, 65496], __th_5))
+                                        )(cons([3, 5, al_wrap((base_off - 24)), 11], __th_4))
+                                )(cons([70, 11, 504], __th_3))
+                        )(cons([3, 5, al_wrap((base_off - 16)), 11], __th_2))
+                )(cons([70, 11, 320], __th_1))
+        )(a_f1)
+        a_r1 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a_r0)
+        a_r2 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                xa_be_x64_tramp_clear_err_onto((".Ltramp_clrr_" + c_sym), __th_5)
+                                        )(cons([150, 224, 0], __th_4))
+                                )(cons([150, 200, 0], __th_3))
+                        )(cons([150, 320, 3], __th_2))
+                )(cons([150, 63392, 0], __th_1))
+        )(a_r1)
+        __th_1 = a_r2
+        __th_2 = cons([71, 344, 5], __th_1)
+        __th_3 = cons([71, 352, 4], __th_2)
+        __th_4 = cons([15, 11, l_catch_r], __th_3)
+        __th_5 = cons([71, 360, 11], __th_4)
+        __th_6 = xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_5)
+        return cons([0, l_body], __th_6)
+
+# Emit SysV FFI v2 normal-return TC restoration with inline TC[70064] cleanup-unwind guards and
+# rt_lib_err_active accounting, leaving outer_c_rsp loaded in r10.
+def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, acc):
+    l_cln_r = (".Ltramp_clnr_" + c_sym)
+    if al_truthy(tc_r15_p):
+        __th_1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (lambda __th_6: cons([0, l_cln_r], __th_6))(cons([9, "rt_ffi_cleanup_unwind"], __th_5))
+                                        )(cons([5, "e", l_cln_r], __th_4))
+                                )(cons([22, 11, 7], __th_3))
+                        )(cons([70, 11, 70064], __th_2))
+                )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_1))
+        )(acc)
+        __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+        __th_3 = cons([150, 70048, 0], __th_2)
+        __th_4 = cons([71, 70016, 12], __th_3)
+        __th_5 = cons([71, 70024, 13], __th_4)
+        __th_6 = cons([70, 11, 70040], __th_5)
+        __th_7 = cons([12, 11, 1], __th_6)
+        __th_8 = cons([71, 70040, 11], __th_7)
+        return cons([2, 10, 5, outer_off], __th_8)
+    else:
+        l_reent_ex = (".Ltramp_rex_" + c_sym)
+        l_cln_f = (".Ltramp_clnf_" + c_sym)
+        l_epi_ok = (".Ltramp_epok_" + c_sym)
+        af0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (
+                                                                                    lambda __th_10:
+                                                                                        (
+                                                                                            lambda __th_11:
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        (lambda __th_13: cons([150, 224, 0], __th_13))(cons([150, 208, 0], __th_12))
+                                                                                                )(xa_be_x64_tramp_clear_err_onto((".Ltramp_cexf_" + c_sym), __th_11))
+                                                                                        )(cons([0, l_cln_f], __th_10))
+                                                                                )(cons([9, "rt_ffi_cleanup_unwind"], __th_9))
+                                                                        )(cons([163, 7, 7], __th_8))
+                                                                )(cons([5, "e", l_cln_f], __th_7))
+                                                        )(cons([28, 11, 11], __th_6))
+                                                )(cons([70, 11, 70064], __th_5))
+                                        )(cons([5, "ne", l_reent_ex], __th_4))
+                                )(cons([28, 11, 11], __th_3))
+                        )(cons([2, 11, 10, 136], __th_2))
+                )(cons([2, 10, 5, outer_off], __th_1))
+        )(acc)
+        af1 = (cons([150, 200, 0], af0) if (nparams > 6) else af0)
+        __th_1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (
+                                                                                    lambda __th_10:
+                                                                                        (
+                                                                                            lambda __th_11:
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        (
+                                                                                                            lambda __th_13:
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        (
+                                                                                                                            lambda __th_15:
+                                                                                                                                (
+                                                                                                                                    lambda __th_16:
+                                                                                                                                        (
+                                                                                                                                            lambda __th_17:
+                                                                                                                                                (
+                                                                                                                                                    lambda __th_18:
+                                                                                                                                                        (
+                                                                                                                                                            lambda __th_19:
+                                                                                                                                                                (lambda __th_20: cons([0, l_cln_r], __th_20))(cons([9, "rt_ffi_cleanup_unwind"], __th_19))
+                                                                                                                                                        )(cons([5, "e", l_cln_r], __th_18))
+                                                                                                                                                )(cons([22, 11, 7], __th_17))
+                                                                                                                                        )(cons([70, 11, 70064], __th_16))
+                                                                                                                                )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_15))
+                                                                                                                        )(cons([0, l_reent_ex], __th_14))
+                                                                                                                )(cons([7, l_epi_ok], __th_13))
+                                                                                                        )(cons([2, 10, 5, outer_off], __th_12))
+                                                                                                )(cons([150, 70040, 0], __th_11))
+                                                                                        )(cons([71, 70024, 13], __th_10))
+                                                                                )(cons([71, 70016, 12], __th_9))
+                                                                        )(cons([71, 216, 11], __th_8))
+                                                                )(cons([2, 11, 5, al_wrap((base_off - 96))], __th_7))
+                                                        )(cons([71, 65496, 11], __th_6))
+                                                )(cons([2, 11, 5, al_wrap((base_off - 80))], __th_5))
+                                        )(cons([71, 504, 11], __th_4))
+                                )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_3))
+                        )(cons([71, 320, 11], __th_2))
+                )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_1))
+        )(af1)
+        __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+        __th_3 = xa_be_x64_tramp_clear_err_onto((".Ltramp_cexr_" + c_sym), __th_2)
+        __th_4 = cons([71, 70016, 12], __th_3)
+        __th_5 = cons([71, 70024, 13], __th_4)
+        __th_6 = cons([70, 11, 70040], __th_5)
+        __th_7 = cons([12, 11, 1], __th_6)
+        __th_8 = cons([71, 70040, 11], __th_7)
+        __th_9 = cons([2, 10, 5, outer_off], __th_8)
+        return cons([0, l_epi_ok], __th_9)
+
+# Emit SysV FFI v2 nogc catch handler(s) (fast 4-slot catch on gs: plus reentrant/tc-r15 15-slot catch),
+# leaving outer_c_rsp loaded in r10 at l-epi-er.
+def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_p, acc):
+    l_catch_f = (".Ltramp_catf_" + c_sym)
+    l_catch_r = (".Ltramp_catr_" + c_sym)
+    l_epi_er = (".Ltramp_eper_" + c_sym)
+    af = (
+        acc
         if al_truthy(tc_r15_p)
         else (
             lambda __th_1:
@@ -30843,11 +30283,182 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r1
                                                                                             lambda __th_11:
                                                                                                 (
                                                                                                     lambda __th_12:
-                                                                                                        (lambda __th_13: cons([4, 15, 7], __th_13))(cons([4, 14, 7], __th_12))
-                                                                                                )(cons([4, 3, 7], __th_11))
-                                                                                        )(cons([71, 70040, 11], __th_10))
-                                                                                )(cons([11, 11, 1], __th_9))
-                                                                        )(cons([70, 11, 70040], __th_8))
+                                                                                                        (
+                                                                                                            lambda __th_13:
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        (
+                                                                                                                            lambda __th_15:
+                                                                                                                                (
+                                                                                                                                    lambda __th_16:
+                                                                                                                                        (
+                                                                                                                                            lambda __th_17:
+                                                                                                                                                (
+                                                                                                                                                    lambda __th_18:
+                                                                                                                                                        (
+                                                                                                                                                            lambda __th_19:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda __th_20:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda __th_21:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda __th_22:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda __th_23:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    lambda __th_24:
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            lambda __th_25:
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    lambda __th_26:
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            lambda __th_27:
+                                                                                                                                                                                                                                (lambda __th_28: cons([7, l_epi_er], __th_28))(cons([2, 10, 5, outer_off], __th_27))
+                                                                                                                                                                                                                        )(cons([150, 70040, 0], __th_26))
+                                                                                                                                                                                                                )(cons([71, 70024, 13], __th_25))
+                                                                                                                                                                                                        )(cons([71, 70016, 12], __th_24))
+                                                                                                                                                                                                )(cons([71, 216, 11], __th_23))
+                                                                                                                                                                                        )(cons([2, 11, 5, al_wrap((base_off - 96))], __th_22))
+                                                                                                                                                                                )(cons([71, 65496, 11], __th_21))
+                                                                                                                                                                        )(cons([2, 11, 5, al_wrap((base_off - 80))], __th_20))
+                                                                                                                                                                )(cons([71, 504, 11], __th_19))
+                                                                                                                                                        )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_18))
+                                                                                                                                                )(cons([71, 320, 11], __th_17))
+                                                                                                                                        )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_16))
+                                                                                                                                )(cons([150, 224, 0], __th_15))
+                                                                                                                        )(cons([150, 200, 0], __th_14))
+                                                                                                                )(cons([150, 63392, 0], __th_13))
+                                                                                                        )(cons([150, 208, 0], __th_12))
+                                                                                                )(cons([9, "rt_ffi_cleanup_unwind"], __th_11))
+                                                                                        )(cons([163, 7, 7], __th_10))
+                                                                                )(cons([9, "rt_arena_unwind_to_depth"], __th_9))
+                                                                        )(cons([4, 6, 1], __th_8))
+                                                                )(cons([2, 7, 5, al_wrap((base_off - 80))], __th_7))
+                                                        )(cons([9, "rt_ffi_set_last_err_val"], __th_6))
+                                                )(cons([1, 7, 0], __th_5))
+                                        )(cons([4, 15, 7], __th_4))
+                                )(cons([4, 14, 7], __th_3))
+                        )(cons([4, 3, 7], __th_2))
+                )(cons([0, l_catch_f], __th_1))
+        )(acc)
+    )
+    ar0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (lambda __th_3: cons([4, 14, 7], __th_3))(cons([4, 3, 7], __th_2))
+            )(cons([0, l_catch_r], __th_1))
+    )(af)
+    ar1 = (ar0 if al_truthy(tc_r15_p) else cons([4, 15, 7], ar0))
+    __th_1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            cons([9, "rt_ffi_cleanup_unwind"], __th_7)
+                                                    )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_6))
+                                            )(cons([9, "rt_arena_unwind_to_depth"], __th_5))
+                                    )(cons([4, 6, 1], __th_4))
+                            )(cons([2, 7, 5, al_wrap((base_off - 80))], __th_3))
+                    )(cons([9, "rt_ffi_set_last_err_val"], __th_2))
+            )(cons([1, 7, 0], __th_1))
+    )(ar1)
+    __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+    __th_3 = cons([150, 70048, 1], __th_2)
+    __th_4 = cons([71, 70016, 12], __th_3)
+    __th_5 = cons([71, 70024, 13], __th_4)
+    __th_6 = cons([70, 11, 70040], __th_5)
+    __th_7 = cons([12, 11, 1], __th_6)
+    __th_8 = cons([71, 70040, 11], __th_7)
+    __th_9 = cons([2, 10, 5, outer_off], __th_8)
+    return cons([0, l_epi_er], __th_9)
+
+# Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
+# saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
+def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r15_p):
+    nparams = xa_list_len(params)
+    arg_cnts = xa_be_x64_count_param_tys(params, 0, 0)
+    ngpr = head(arg_cnts)
+    nfpr = tail(arg_cnts)
+    m_slots = (nparams if (nparams > 0) else 1)
+    base_off = al_wrap((-16 - al_wrap((m_slots * 8))))
+    outer_off = al_wrap((base_off - 120))
+    raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128))
+    frame_sz = (raw_frame if al_num_eq((raw_frame & 15), 0) else al_wrap((raw_frame + 8)))
+    fp_ret_p = (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32"))
+    tc_offs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064]
+    l_fail = (".Ltramp_fail_" + c_sym)
+    l_pr_ok = (".Ltramp_prok_" + c_sym)
+    l_dn_ok = (".Ltramp_dnok_" + c_sym)
+    l_pr_er = (".Ltramp_prer_" + c_sym)
+    l_dn_er = (".Ltramp_dner_" + c_sym)
+    a0_pre = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (lambda __th_7: cons([12, 4, 152], __th_7))(cons([18, 15], __th_6))
+                                            )(cons([18, 14], __th_5))
+                                    )(cons([18, 13], __th_4))
+                            )(cons([18, 12], __th_3))
+                    )(cons([18, 5], __th_2))
+            )(cons([18, 3], __th_1))
+    )([[0, c_sym]])
+    a0_g = xa_be_x64_tramp_save_gprs(0, (6 if (ngpr > 6) else ngpr), a0_pre)
+    a0_f = xa_be_x64_tramp_save_fprs(0, (8 if (nfpr > 8) else nfpr), a0_g)
+    a0 = cons([9, "rt_lib_enter"], a0_f)
+    a1a = (lambda __th_1: (lambda __th_2: cons([5, "e", l_fail], __th_2))(cons([10, 0, 0], __th_1)))(a0)
+    a1b = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (lambda __th_5: cons([4, 14, 7], __th_5))(cons([4, 3, 7], __th_4))
+                                )(cons([70, 13, 70024], __th_3))
+                        )(cons([70, 12, 70016], __th_2))
+                )(cons([1, 15, 0], __th_1))
+        )(a1a)
+        if al_truthy(tc_r15_p)
+        else (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (lambda __th_10: cons([4, 15, 7], __th_10))(cons([4, 14, 7], __th_9))
+                                                                        )(cons([4, 3, 7], __th_8))
                                                                 )(cons([70, 13, 70024], __th_7))
                                                         )(cons([70, 12, 70016], __th_6))
                                                 )(cons([71, 70032, 2], __th_5))
@@ -30874,68 +30485,12 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r1
             )(cons([1, 10, 4], __th_1))
     )(a1b)
     a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1)
-    a3 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a2)
-    a4a = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (lambda __th_4: cons([150, 224, 0], __th_4))(cons([150, 200, 0], __th_3))
-                    )(cons([150, 320, 3], __th_2))
-            )(cons([150, 63392, 0], __th_1))
-    )(a3)
-    a4b = (
-        cons([150, 70048, 0], a4a)
-        if al_truthy(tc_r15_p)
-        else xa_be_x64_tramp_clear_err_onto((".Ltramp_clre_" + c_sym), a4a)
-    )
-    a4 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (lambda __th_5: xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_5))(cons([71, 360, 11], __th_4))
-                            )(cons([15, 11, l_catch], __th_3))
-                    )(cons([71, 352, 4], __th_2))
-            )(cons([71, 344, 5], __th_1))
-    )(a4b)
-    a5 = xa_be_x64_tramp_marshal_args_sysv(params, 0, 0, 0, 0, outer_off, a4)
+    a4 = xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, a2)
+    a5 = xa_be_x64_tramp_marshal_args_sysv(params, 0, 0, 0, 0, outer_off, c_sym, a4)
     a6 = xa_be_x64_tramp_load_alien_args(0, nparams, a5)
     a7 = (lambda __th_1: (lambda __th_2: cons([3, 5, -16, 0], __th_2))(cons([9, alien_fn], __th_1)))(a6)
     a8 = xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, a7)
-    a9 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    cons([9, "rt_ffi_cleanup_unwind"], __th_2)
-            )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_1))
-    )(a8)
-    a10 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a9)
-    a11a = (
-        cons([150, 70048, 0], a10)
-        if al_truthy(tc_r15_p)
-        else xa_be_x64_tramp_clear_err_onto((".Ltramp_clrx_" + c_sym), a10)
-    )
-    a11 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (lambda __th_6: cons([2, 10, 5, outer_off], __th_6))(cons([71, 70040, 11], __th_5))
-                                    )(cons([12, 11, 1], __th_4))
-                            )(cons([70, 11, 70040], __th_3))
-                    )(cons([71, 70024, 13], __th_2))
-            )(cons([71, 70016, 12], __th_1))
-    )(a11a)
+    a11 = xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, a8)
     a12 = (a11 if al_truthy(tc_r15_p) else xa_be_x64_tramp_emit_gs_restore(l_pr_ok, l_dn_ok, a11))
     a13 = (a12 if al_equal(ret_ty, "void") else (cons([95, 0, 10, 0], a12) if al_equal(ret_ty, "f64") else (cons([114, 0, 10, 0], a12) if al_equal(ret_ty, "f32") else cons([2, 0, 10, 0], a12))))
     a14 = (
@@ -30963,56 +30518,7 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r1
                     )(cons([11, 4, 152], __th_2))
             )(cons([1, 4, 10], __th_1))
     )(a13)
-    a15a = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (lambda __th_3: cons([4, 14, 7], __th_3))(cons([4, 3, 7], __th_2))
-            )(cons([0, l_catch], __th_1))
-    )(a14)
-    a15b = (a15a if al_truthy(tc_r15_p) else cons([4, 15, 7], a15a))
-    a15 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            cons([9, "rt_ffi_cleanup_unwind"], __th_7)
-                                                    )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_6))
-                                            )(cons([9, "rt_arena_unwind_to_depth"], __th_5))
-                                    )(cons([4, 6, 1], __th_4))
-                            )(cons([2, 7, 5, al_wrap((base_off - 80))], __th_3))
-                    )(cons([9, "rt_ffi_set_last_err_val"], __th_2))
-            )(cons([1, 7, 0], __th_1))
-    )(a15b)
-    a16 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a15)
-    a17 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (lambda __th_7: cons([2, 10, 5, outer_off], __th_7))(cons([71, 70040, 11], __th_6))
-                                            )(cons([12, 11, 1], __th_5))
-                                    )(cons([70, 11, 70040], __th_4))
-                            )(cons([71, 70024, 13], __th_3))
-                    )(cons([71, 70016, 12], __th_2))
-            )(cons([150, 70048, 1], __th_1))
-    )(a16)
+    a17 = xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_p, a14)
     a18 = (a17 if al_truthy(tc_r15_p) else xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17))
     a19 = (lambda z1: (cons([168, 0, 0], z1) if al_truthy(fp_ret_p) else z1))(cons([163, 0, 0], a18))
     a20 = (
