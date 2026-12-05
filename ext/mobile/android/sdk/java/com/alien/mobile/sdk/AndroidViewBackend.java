@@ -31,17 +31,17 @@ import android.widget.TextView;
 import com.alien.mobile.AlienViewBackend;
 import com.alien.mobile.AmProtocol;
 
-import java.util.HashMap;
-import java.util.Map;
-
 /**
  * Full Android android.view backend for Alien-Mobile supporting exact q4
  * AlienLayoutViewGroup layout, virtualized rebased LAZY_LIST, SCROLL_VIEW,
- * TEXT_FIELD (with text_rev IME echo suppression), TOGGLE (Switch), BUTTON,
- * TEXT (with StaticLayout/TextPaint measurement), IMAGE, PROGRESS (ProgressBar),
- * SPACER, and synchronous PRESENT_STACK modal overlays.
+ * TEXT_FIELD (with text_rev IME echo suppression & composing-safe updates),
+ * TOGGLE (Switch), BUTTON, TEXT (with StaticLayout/TextPaint measurement),
+ * IMAGE, PROGRESS (ProgressBar), SPACER, and synchronous PRESENT_STACK modal
+ * overlays with back-button dismissal.
  *
- * Must be called exclusively on the Android UI thread.
+ * Uses a single O(1) unboxed LongObjMap<NodeRecord> table to eliminate per-node
+ * Long boxing and multi-map teardown leaks. Must be called exclusively on the
+ * Android UI thread.
  */
 public final class AndroidViewBackend implements AlienViewBackend {
 
@@ -101,6 +101,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         }
 
+        void cancelFlingForDestroy() {
+            suppressScrollCallback = true;
+            smoothScrollBy(0, 0);
+        }
+
         @Override
         protected void onScrollChanged(int l, int t, int oldl, int oldt) {
             super.onScrollChanged(l, t, oldl, oldt);
@@ -137,9 +142,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         String pendingText;
         String committedText = "";
         boolean suppressCallback;
+        boolean propEnabled = true;
         long changeHandlerId;
         long submitHandlerId;
         long viewEpoch = 1L;
+        long submitViewEpoch = 1L;
     }
 
     private static final class ToggleState {
@@ -149,10 +156,38 @@ public final class AndroidViewBackend implements AlienViewBackend {
         long viewEpoch = 1L;
     }
 
+    /** Unified per-node state stored in a single O(1) unboxed LongObjMap. */
+    private static final class NodeRecord {
+        final View view;
+        final int kind;
+        AlienScrollView scrollView;
+        TextFieldState textField;
+        ToggleState toggle;
+        GradientDrawable bgDrawable;
+        boolean hasBgColor;
+        int bgColor;
+        boolean hasBorderColor;
+        int borderColor;
+        boolean hasBorderWidth;
+        int borderWidthPx;
+        boolean hasRadius;
+        float radiusPx;
+        long dismissHandlerId;
+        long dismissViewEpoch = 1L;
+
+        NodeRecord(View view, int kind) {
+            this.view = view;
+            this.kind = kind;
+        }
+    }
+
+    private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
+
     private final Context context;
     private final FrameLayout rootContainer;
     private final FrameLayout mainLayer;
     private final FrameLayout modalLayer;
+    private final TextPaint measurePaint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
     private float density;
     private float fontScale;
     private float scaledDensity;
@@ -165,17 +200,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private ToggleListener toggleListener;
     private DismissModalListener dismissModalListener;
 
-    private final Map<Long, View> views = new HashMap<Long, View>();
-    private final Map<Long, Integer> viewKinds = new HashMap<Long, Integer>();
-    private final Map<Long, AlienScrollView> scrollViews = new HashMap<Long, AlienScrollView>();
-    private final Map<Long, TextFieldState> textFieldStates = new HashMap<Long, TextFieldState>();
-    private final Map<Long, ToggleState> toggleStates = new HashMap<Long, ToggleState>();
-    private final Map<Long, Integer> bgColors = new HashMap<Long, Integer>();
-    private final Map<Long, Integer> borderColors = new HashMap<Long, Integer>();
-    private final Map<Long, Integer> borderWidthsPx = new HashMap<Long, Integer>();
-    private final Map<Long, Float> radiiPx = new HashMap<Long, Float>();
-    private final Map<Long, Long> dismissHandlers = new HashMap<Long, Long>();
-    private final Map<Long, Long> dismissEpochs = new HashMap<Long, Long>();
+    private final AmProtocol.LongObjMap<NodeRecord> nodes = new AmProtocol.LongObjMap<NodeRecord>(32);
+    private PresentationEntry[] activePresentations = EMPTY_PRESENTATIONS;
     private long activeRootId = 0L;
     private int currentModalDepth = 0;
 
@@ -211,8 +237,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public boolean refreshConfiguration(Configuration newConfig) {
         checkUiThread();
         DisplayMetrics dm = context.getResources().getDisplayMetrics();
-        float newDensity = (dm.density > 0f) ? dm.density : this.density;
         Configuration cfg = (newConfig != null) ? newConfig : context.getResources().getConfiguration();
+        float newDensity;
+        if (newConfig != null && newConfig.densityDpi != Configuration.DENSITY_DPI_UNDEFINED
+                && newConfig.densityDpi > 0) {
+            newDensity = newConfig.densityDpi / (float) DisplayMetrics.DENSITY_DEFAULT;
+        } else {
+            newDensity = (dm.density > 0f) ? dm.density : this.density;
+        }
         float newFontScale = (cfg != null && cfg.fontScale > 0f) ? cfg.fontScale : 1.0f;
         boolean changed = (Float.compare(newDensity, this.density) != 0)
             || (Float.compare(newFontScale, this.fontScale) != 0);
@@ -292,42 +324,101 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     public View getMountedView(long nodeId) {
         checkUiThread();
-        return views.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        return (rec != null) ? rec.view : null;
     }
 
     public int getMountedViewCount() {
         checkUiThread();
-        return views.size();
+        return nodes.size();
+    }
+
+    /**
+     * Handle Android hardware/gesture Back press: if a PRESENT_STACK overlay is
+     * mounted, dispatches EV_DISMISS_MODAL for the topmost entry and returns true;
+     * otherwise returns false so the Activity can perform default back handling.
+     */
+    public boolean handleBackPressed() {
+        checkUiThread();
+        if (activePresentations.length == 0) {
+            return false;
+        }
+        int topIdx = activePresentations.length - 1;
+        PresentationEntry top = activePresentations[topIdx];
+        if (dismissModalListener != null) {
+            NodeRecord rec = nodes.get(top.rootNodeId);
+            long handlerId = (rec != null) ? rec.dismissHandlerId : 0L;
+            long epoch = (rec != null) ? rec.dismissViewEpoch : 1L;
+            dismissModalListener.onDismissModal(top.rootNodeId, handlerId, topIdx, epoch);
+        }
+        return true;
     }
 
     private static int rgbaToArgb(int rgba) {
         return ((rgba & 0xFF) << 24) | ((rgba >>> 8) & 0x00FFFFFF);
     }
 
-    private void applyBackground(long id, View v) {
-        Integer bg = bgColors.get(id);
-        Float radius = radiiPx.get(id);
-        Integer borderW = borderWidthsPx.get(id);
-        Integer borderC = borderColors.get(id);
-        if (bg == null && radius == null && borderW == null) {
-            v.setBackground(null);
+    private static void applyBackground(NodeRecord rec) {
+        if (!rec.hasBgColor && !rec.hasRadius && !rec.hasBorderWidth) {
+            rec.bgDrawable = null;
+            rec.view.setBackground(null);
             return;
         }
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(bg != null ? bg : Color.TRANSPARENT);
-        if (radius != null && radius > 0f) {
-            d.setCornerRadius(radius);
+        GradientDrawable d = rec.bgDrawable;
+        boolean newlyCreated = (d == null);
+        if (newlyCreated) {
+            d = new GradientDrawable();
+            rec.bgDrawable = d;
         }
-        if (borderW != null && borderW > 0) {
-            d.setStroke(borderW, borderC != null ? borderC : Color.BLACK);
+        d.setColor(rec.hasBgColor ? rec.bgColor : Color.TRANSPARENT);
+        d.setCornerRadius((rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f);
+        if (rec.hasBorderWidth && rec.borderWidthPx > 0) {
+            d.setStroke(rec.borderWidthPx, rec.hasBorderColor ? rec.borderColor : Color.BLACK);
+        } else {
+            d.setStroke(0, Color.TRANSPARENT);
         }
-        v.setBackground(d);
+        if (newlyCreated) {
+            rec.view.setBackground(d);
+        } else {
+            rec.view.invalidate();
+        }
+    }
+
+    private static void applyEditTextValueSuppressed(EditText et, TextFieldState st, String target) {
+        String current = et.getText().toString();
+        if (target.equals(current)) {
+            return;
+        }
+        int prevLen = current.length();
+        int selStart = et.getSelectionStart();
+        int selEnd = et.getSelectionEnd();
+        boolean wasAtEnd = (selStart < 0 || selEnd < 0 || (selStart == prevLen && selEnd == prevLen));
+
+        st.suppressCallback = true;
+        try {
+            et.clearComposingText();
+            et.setText(target);
+            int newLen = target.length();
+            if (wasAtEnd) {
+                et.setSelection(newLen);
+            } else {
+                int ns = Math.max(0, Math.min(selStart, newLen));
+                int ne = Math.max(ns, Math.min(selEnd, newLen));
+                et.setSelection(ns, ne);
+            }
+        } finally {
+            st.suppressCallback = false;
+        }
     }
 
     @Override
-    public void createView(long id, int kind) {
+    public void createView(final long id, int kind) {
         checkUiThread();
         View v;
+        AlienScrollView svRef = null;
+        TextFieldState tfRef = null;
+        ToggleState tgRef = null;
+
         switch (kind) {
             case AmProtocol.VIEW_BUTTON: {
                 Button b = new Button(context);
@@ -351,7 +442,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 et.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
                 et.setImeOptions(EditorInfo.IME_ACTION_DONE);
                 final TextFieldState st = new TextFieldState();
-                textFieldStates.put(id, st);
+                tfRef = st;
                 et.addTextChangedListener(new TextWatcher() {
                     @Override
                     public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -376,8 +467,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                             || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                                 && event.getAction() == KeyEvent.ACTION_UP);
                         if (submit && textSubmitListener != null) {
+                            long ep = (st.submitHandlerId != 0L) ? st.submitViewEpoch : st.viewEpoch;
                             textSubmitListener.onTextSubmit(
-                                id, st.submitHandlerId, tv.getText().toString(), st.viewEpoch);
+                                id, st.submitHandlerId, tv.getText().toString(), ep);
                             return true;
                         }
                         return false;
@@ -389,7 +481,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.VIEW_TOGGLE: {
                 Switch sw = new Switch(context);
                 final ToggleState ts = new ToggleState();
-                toggleStates.put(id, ts);
+                tgRef = ts;
                 sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                     @Override
                     public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
@@ -410,13 +502,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
             case AmProtocol.VIEW_SCROLL_VIEW: {
                 AlienScrollView sv = new AlienScrollView(context, id, false, ++nextScrollBindIncarnation);
-                scrollViews.put(id, sv);
+                svRef = sv;
                 v = sv;
                 break;
             }
             case AmProtocol.VIEW_LAZY_LIST: {
                 AlienScrollView lv = new AlienScrollView(context, id, true, ++nextScrollBindIncarnation);
-                scrollViews.put(id, lv);
+                svRef = lv;
                 v = lv;
                 break;
             }
@@ -434,26 +526,37 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         }
         v.setId(View.generateViewId());
-        views.put(id, v);
-        viewKinds.put(id, kind);
+        NodeRecord rec = new NodeRecord(v, kind);
+        rec.scrollView = svRef;
+        rec.textField = tfRef;
+        rec.toggle = tgRef;
+        nodes.put(id, rec);
     }
 
     @Override
     public void destroyView(long id) {
         checkUiThread();
-        View v = views.remove(id);
-        viewKinds.remove(id);
-        scrollViews.remove(id);
-        textFieldStates.remove(id);
-        toggleStates.remove(id);
-        bgColors.remove(id);
-        borderColors.remove(id);
-        borderWidthsPx.remove(id);
-        radiiPx.remove(id);
-        dismissHandlers.remove(id);
-        dismissEpochs.remove(id);
-        if (v != null && v.getParent() instanceof ViewGroup) {
-            ((ViewGroup) v.getParent()).removeView(v);
+        NodeRecord rec = nodes.remove(id);
+        if (rec == null) {
+            return;
+        }
+        if (rec.scrollView != null) {
+            rec.scrollView.cancelFlingForDestroy();
+        }
+        if (rec.textField != null) {
+            rec.textField.suppressCallback = true;
+            if (rec.view instanceof EditText) {
+                ((EditText) rec.view).clearComposingText();
+            }
+        }
+        if (rec.toggle != null) {
+            rec.toggle.suppressCallback = true;
+        }
+        if (rec.view.hasFocus()) {
+            rec.view.clearFocus();
+        }
+        if (rec.view.getParent() instanceof ViewGroup) {
+            ((ViewGroup) rec.view.getParent()).removeView(rec.view);
         }
     }
 
@@ -462,24 +565,37 @@ public final class AndroidViewBackend implements AlienViewBackend {
         checkUiThread();
         activeRootId = id;
         mainLayer.removeAllViews();
-        View root = views.get(id);
-        if (root != null) {
-            if (root.getParent() instanceof ViewGroup) {
-                ((ViewGroup) root.getParent()).removeView(root);
+        NodeRecord rec = nodes.get(id);
+        if (rec != null) {
+            if (rec.view.getParent() instanceof ViewGroup) {
+                ((ViewGroup) rec.view.getParent()).removeView(rec.view);
             }
-            mainLayer.addView(root);
+            mainLayer.addView(rec.view);
         }
+    }
+
+    private void detachModalLayer() {
+        int count = modalLayer.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = modalLayer.getChildAt(i);
+            if (child instanceof ViewGroup) {
+                ((ViewGroup) child).removeAllViews();
+            }
+        }
+        modalLayer.removeAllViews();
     }
 
     @Override
     public void presentStackEntries(PresentationEntry[] entries) {
         checkUiThread();
-        modalLayer.removeAllViews();
+        detachModalLayer();
         if (entries == null || entries.length == 0) {
+            activePresentations = EMPTY_PRESENTATIONS;
             currentModalDepth = 0;
             modalLayer.setVisibility(View.GONE);
             return;
         }
+        activePresentations = entries.clone();
         currentModalDepth = entries.length;
         modalLayer.setVisibility(View.VISIBLE);
         for (int i = 0; i < entries.length; i++) {
@@ -493,18 +609,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 @Override
                 public void onClick(View view) {
                     if (entry.presKind != AmProtocol.PRES_NAV && dismissModalListener != null) {
-                        Long h = dismissHandlers.get(entry.rootNodeId);
-                        Long ep = dismissEpochs.get(entry.rootNodeId);
+                        NodeRecord rec = nodes.get(entry.rootNodeId);
+                        long h = (rec != null) ? rec.dismissHandlerId : 0L;
+                        long ep = (rec != null) ? rec.dismissViewEpoch : 1L;
                         dismissModalListener.onDismissModal(
-                            entry.rootNodeId,
-                            h != null ? h : 0L,
-                            resultingDepth,
-                            ep != null ? ep : 1L);
+                            entry.rootNodeId, h, resultingDepth, ep);
                     }
                 }
             });
-            View screenRoot = views.get(entry.rootNodeId);
-            if (screenRoot != null) {
+            NodeRecord screenRec = nodes.get(entry.rootNodeId);
+            if (screenRec != null) {
+                View screenRoot = screenRec.view;
                 if (screenRoot.getParent() instanceof ViewGroup) {
                     ((ViewGroup) screenRoot.getParent()).removeView(screenRoot);
                 }
@@ -516,22 +631,25 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private ViewGroup resolveChildHost(long parentId) {
-        AlienScrollView sv = scrollViews.get(parentId);
-        if (sv != null) {
-            return sv.surface;
+        NodeRecord rec = nodes.get(parentId);
+        if (rec == null) {
+            return null;
         }
-        View parent = views.get(parentId);
-        return (parent instanceof ViewGroup) ? (ViewGroup) parent : null;
+        if (rec.scrollView != null) {
+            return rec.scrollView.surface;
+        }
+        return (rec.view instanceof ViewGroup) ? (ViewGroup) rec.view : null;
     }
 
     @Override
     public void insertChild(long parentId, long childId, int index) {
         checkUiThread();
         ViewGroup vg = resolveChildHost(parentId);
-        View child = views.get(childId);
-        if (vg == null || child == null) {
+        NodeRecord childRec = nodes.get(childId);
+        if (vg == null || childRec == null) {
             return;
         }
+        View child = childRec.view;
         if (child.getParent() instanceof ViewGroup) {
             ((ViewGroup) child.getParent()).removeView(child);
         }
@@ -543,9 +661,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void removeChild(long parentId, long childId) {
         checkUiThread();
         ViewGroup vg = resolveChildHost(parentId);
-        View child = views.get(childId);
-        if (vg != null && child != null) {
-            vg.removeView(child);
+        NodeRecord childRec = nodes.get(childId);
+        if (vg != null && childRec != null) {
+            vg.removeView(childRec.view);
         }
     }
 
@@ -559,16 +677,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void setFrame(long id, int xQ4, int yQ4, int wQ4, int hQ4) {
         checkUiThread();
-        View v = views.get(id);
-        if (v == null) {
+        NodeRecord rec = nodes.get(id);
+        if (rec == null) {
             return;
         }
+        View v = rec.view;
         int xPx = q4ToPx(xQ4);
         int yPx = q4ToPx(yQ4);
         int wPx = Math.max(0, q4ToPx(wQ4));
         int hPx = Math.max(0, q4ToPx(hQ4));
 
-        AlienScrollView sv = scrollViews.get(id);
+        AlienScrollView sv = rec.scrollView;
         if (sv != null) {
             boolean widthChanged = (sv.viewportWPx != wPx);
             sv.viewportHQ4 = hQ4;
@@ -584,10 +703,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (v.getParent() instanceof AlienLayoutViewGroup) {
             AlienLayoutViewGroup.setChildFrame(v, xPx, yPx, wPx, hPx);
         } else {
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(wPx, hPx);
-            lp.leftMargin = xPx;
-            lp.topMargin = yPx;
-            v.setLayoutParams(lp);
+            ViewGroup.LayoutParams existing = v.getLayoutParams();
+            if (existing instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) existing;
+                if (lp.width == wPx && lp.height == hPx
+                        && lp.leftMargin == xPx && lp.topMargin == yPx) {
+                    return;
+                }
+                lp.width = wPx;
+                lp.height = hPx;
+                lp.leftMargin = xPx;
+                lp.topMargin = yPx;
+                v.setLayoutParams(lp);
+            } else {
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(wPx, hPx);
+                lp.leftMargin = xPx;
+                lp.topMargin = yPx;
+                v.setLayoutParams(lp);
+            }
         }
     }
 
@@ -597,7 +730,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                               long windowOriginYQ4, long restoreScrollYQ4,
                               long scrollGen, long jumpSeq) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv == null) {
             return;
         }
@@ -643,7 +777,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void scrollTo(long nodeId, long targetYQ4, long jumpSeq) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv == null) {
             return;
         }
@@ -662,7 +797,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void scrollRestore(long nodeId, long restoreYQ4, long jumpSeq) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv == null) {
             return;
         }
@@ -676,14 +812,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public long getScrollBindIncarnation(long nodeId) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
-        return (sv != null) ? sv.bindIncarnation : 0L;
+        NodeRecord rec = nodes.get(nodeId);
+        return (rec != null && rec.scrollView != null) ? rec.scrollView.bindIncarnation : 0L;
     }
 
     @Override
     public void ackScroll(long nodeId, long scrollGen, long sampleSeq, long committedLogicalYQ4) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv != null && sv.scrollGen == scrollGen) {
             sv.hasPendingScroll = false;
             sv.committedLogicalScrollYQ4 = committedLogicalYQ4;
@@ -693,7 +830,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /** Programmatically align mounted ScrollView with a logical offset under callback suppression. */
     public boolean syncScrollViewPosition(long nodeId, long logicalYQ4) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv == null) {
             return false;
         }
@@ -705,7 +843,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void ackTextCommit(long nodeId, String committedText, long committedRev) {
         checkUiThread();
-        TextFieldState st = textFieldStates.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        TextFieldState st = (rec != null) ? rec.textField : null;
         if (st != null) {
             st.committedText = (committedText != null) ? committedText : "";
             if (committedRev > st.maxSeenRev) {
@@ -717,32 +856,23 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void restoreCommittedText(long nodeId, String committedText) {
         checkUiThread();
-        View v = views.get(nodeId);
-        TextFieldState st = textFieldStates.get(nodeId);
-        if (v instanceof EditText && st != null) {
+        NodeRecord rec = nodes.get(nodeId);
+        if (rec != null && rec.view instanceof EditText && rec.textField != null) {
+            TextFieldState st = rec.textField;
             String target = (committedText != null) ? committedText : st.committedText;
             st.committedText = target;
-            EditText et = (EditText) v;
-            if (!target.equals(et.getText().toString())) {
-                st.suppressCallback = true;
-                try {
-                    et.setText(target);
-                    et.setSelection(target.length());
-                } finally {
-                    st.suppressCallback = false;
-                }
-            }
+            applyEditTextValueSuppressed((EditText) rec.view, st, target);
         }
     }
 
     @Override
     public void restoreCommittedToggle(long nodeId, boolean committedChecked) {
         checkUiThread();
-        View v = views.get(nodeId);
-        ToggleState ts = toggleStates.get(nodeId);
-        if (v instanceof Switch && ts != null) {
+        NodeRecord rec = nodes.get(nodeId);
+        if (rec != null && rec.view instanceof Switch && rec.toggle != null) {
+            ToggleState ts = rec.toggle;
             ts.committedChecked = committedChecked;
-            Switch sw = (Switch) v;
+            Switch sw = (Switch) rec.view;
             if (sw.isChecked() != committedChecked) {
                 ts.suppressCallback = true;
                 try {
@@ -757,16 +887,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void restoreCommittedToggle(long nodeId) {
         checkUiThread();
-        ToggleState ts = toggleStates.get(nodeId);
-        if (ts != null) {
-            restoreCommittedToggle(nodeId, ts.committedChecked);
+        NodeRecord rec = nodes.get(nodeId);
+        if (rec != null && rec.toggle != null) {
+            restoreCommittedToggle(nodeId, rec.toggle.committedChecked);
         }
     }
 
     @Override
     public void restoreCommittedScroll(long nodeId, long committedLogicalScrollYQ4) {
         checkUiThread();
-        AlienScrollView sv = scrollViews.get(nodeId);
+        NodeRecord rec = nodes.get(nodeId);
+        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
         if (sv != null) {
             sv.committedLogicalScrollYQ4 = committedLogicalScrollYQ4;
             long physQ4 = Math.max(0L, committedLogicalScrollYQ4 - sv.logicalBaseYQ4);
@@ -789,28 +920,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         st.maxSeenRev = incomingRev;
         st.committedText = incomingText;
-        if (!incomingText.equals(et.getText().toString())) {
-            st.suppressCallback = true;
-            try {
-                et.setText(incomingText);
-                et.setSelection(incomingText.length());
-            } finally {
-                st.suppressCallback = false;
-            }
-        }
+        applyEditTextValueSuppressed(et, st, incomingText);
     }
 
     @Override
     public void setPropInt(long id, int propId, int value) {
         checkUiThread();
-        View v = views.get(id);
-        if (v == null) {
+        NodeRecord rec = nodes.get(id);
+        if (rec == null) {
             return;
         }
+        View v = rec.view;
         switch (propId) {
             case AmProtocol.PROP_BG_RGBA:
-                bgColors.put(id, rgbaToArgb(value));
-                applyBackground(id, v);
+                rec.hasBgColor = true;
+                rec.bgColor = rgbaToArgb(value);
+                applyBackground(rec);
                 break;
             case AmProtocol.PROP_FG_RGBA:
                 if (v instanceof TextView) {
@@ -828,16 +953,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_RADIUS_Q4:
-                radiiPx.put(id, (float) q4ToPx(value));
-                applyBackground(id, v);
+                rec.hasRadius = true;
+                rec.radiusPx = (float) q4ToPx(value);
+                applyBackground(rec);
                 break;
             case AmProtocol.PROP_BORDER_W_Q4:
-                borderWidthsPx.put(id, q4ToPx(value));
-                applyBackground(id, v);
+                rec.hasBorderWidth = true;
+                rec.borderWidthPx = q4ToPx(value);
+                applyBackground(rec);
                 break;
             case AmProtocol.PROP_BORDER_RGBA:
-                borderColors.put(id, rgbaToArgb(value));
-                applyBackground(id, v);
+                rec.hasBorderColor = true;
+                rec.borderColor = rgbaToArgb(value);
+                applyBackground(rec);
                 break;
             case AmProtocol.PROP_OPACITY_Q8:
                 v.setAlpha(Math.max(0f, Math.min(1f, value / 255.0f)));
@@ -847,7 +975,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_CHECKED:
                 if (v instanceof Switch) {
-                    ToggleState ts = toggleStates.get(id);
+                    ToggleState ts = rec.toggle;
                     if (ts != null) {
                         ts.committedChecked = (value != 0);
                         ts.suppressCallback = true;
@@ -860,7 +988,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_ENABLED:
-                v.setEnabled(value != 0);
+                if (rec.textField != null) {
+                    rec.textField.propEnabled = (value != 0);
+                    v.setEnabled(rec.textField.propEnabled && rec.textField.changeHandlerId != 0L);
+                } else {
+                    v.setEnabled(value != 0);
+                }
                 break;
             case AmProtocol.PROP_CLIP:
                 if (v instanceof ViewGroup) {
@@ -869,12 +1002,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_TEXT_REV: {
-                TextFieldState st = textFieldStates.get(id);
-                if (st != null && v instanceof EditText) {
+                if (rec.textField != null && v instanceof EditText) {
                     /* Sol H-7: stage pendingRev and flush once paired with pendingText. */
-                    st.pendingRev = value & 0xFFFFFFFFL;
-                    st.hasPendingRev = true;
-                    flushPendingTextPair((EditText) v, st);
+                    rec.textField.pendingRev = value & 0xFFFFFFFFL;
+                    rec.textField.hasPendingRev = true;
+                    flushPendingTextPair((EditText) v, rec.textField);
                 }
                 break;
             }
@@ -890,7 +1022,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_SCROLL_CONTENT_H: {
-                AlienScrollView sv = scrollViews.get(id);
+                AlienScrollView sv = rec.scrollView;
                 if (sv != null && !sv.isLazyList) {
                     sv.contentHQ4 = value;
                     int wPx = (sv.viewportWPx > 0) ? sv.viewportWPx : Math.max(1, sv.getWidth());
@@ -906,21 +1038,21 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void setPropString(long id, int propId, String value) {
         checkUiThread();
-        View v = views.get(id);
-        if (v == null) {
+        NodeRecord rec = nodes.get(id);
+        if (rec == null) {
             return;
         }
+        View v = rec.view;
         String text = (value != null) ? value : "";
         switch (propId) {
             case AmProtocol.PROP_TEXT:
                 if (v instanceof EditText) {
                     EditText et = (EditText) v;
-                    TextFieldState st = textFieldStates.get(id);
-                    if (st != null) {
+                    if (rec.textField != null) {
                         /* Sol H-7: stage pendingText and flush once paired with pendingRev. */
-                        st.pendingText = text;
-                        st.hasPendingText = true;
-                        flushPendingTextPair(et, st);
+                        rec.textField.pendingText = text;
+                        rec.textField.hasPendingText = true;
+                        flushPendingTextPair(et, rec.textField);
                     } else {
                         et.setText(text);
                     }
@@ -934,11 +1066,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_ASSET_ID:
-                if (v instanceof ImageView && !text.isEmpty()) {
-                    int resId = context.getResources().getIdentifier(
-                        text, "drawable", context.getPackageName());
-                    if (resId != 0) {
-                        ((ImageView) v).setImageResource(resId);
+                if (v instanceof ImageView) {
+                    if (text.isEmpty()) {
+                        ((ImageView) v).setImageDrawable(null);
+                    } else {
+                        int resId = context.getResources().getIdentifier(
+                            text, "drawable", context.getPackageName());
+                        if (resId != 0) {
+                            ((ImageView) v).setImageResource(resId);
+                        }
                     }
                 }
                 break;
@@ -967,37 +1103,40 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void unsetProp(long id, int propId) {
         checkUiThread();
-        View v = views.get(id);
-        if (v == null) {
+        NodeRecord rec = nodes.get(id);
+        if (rec == null) {
             return;
         }
         if (propId == AmProtocol.PROP_BG_RGBA) {
-            bgColors.remove(id);
-            applyBackground(id, v);
+            rec.hasBgColor = false;
+            applyBackground(rec);
         } else if (propId == AmProtocol.PROP_BORDER_W_Q4) {
-            borderWidthsPx.remove(id);
-            applyBackground(id, v);
+            rec.hasBorderWidth = false;
+            applyBackground(rec);
         } else if (propId == AmProtocol.PROP_BORDER_RGBA) {
-            borderColors.remove(id);
-            applyBackground(id, v);
+            rec.hasBorderColor = false;
+            applyBackground(rec);
         } else if (propId == AmProtocol.PROP_RADIUS_Q4) {
-            radiiPx.remove(id);
-            applyBackground(id, v);
+            rec.hasRadius = false;
+            applyBackground(rec);
         } else if (AmProtocol.isI32Prop(propId)) {
             setPropInt(id, propId, AmProtocol.i32PropDefault(propId));
         } else if (propId == AmProtocol.PROP_TEXT || propId == AmProtocol.PROP_PLACEHOLDER
-                || propId == AmProtocol.PROP_A11Y_LABEL) {
+                || propId == AmProtocol.PROP_A11Y_LABEL || propId == AmProtocol.PROP_ASSET_ID) {
             setPropString(id, propId, "");
+        } else if (propId == AmProtocol.PROP_TEST_ID) {
+            rec.view.setTag(null);
         }
     }
 
     @Override
     public void bindEvent(final long id, int eventKind, final long handlerId, final long viewEpoch) {
         checkUiThread();
-        View v = views.get(id);
-        if (v == null) {
+        NodeRecord rec = nodes.get(id);
+        if (rec == null) {
             return;
         }
+        View v = rec.view;
         switch (eventKind) {
             case AmProtocol.EV_TAP:
                 if (handlerId != 0L) {
@@ -1013,13 +1152,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     v.setOnClickListener(null);
                     v.setClickable(false);
                 }
-                TextFieldState tfTap = textFieldStates.get(id);
-                if (tfTap != null) {
-                    tfTap.submitHandlerId = handlerId;
+                if (rec.textField != null) {
+                    rec.textField.submitHandlerId = handlerId;
+                    rec.textField.submitViewEpoch = viewEpoch;
                 }
                 break;
             case AmProtocol.EV_SCROLL: {
-                AlienScrollView sv = scrollViews.get(id);
+                AlienScrollView sv = rec.scrollView;
                 if (sv != null) {
                     sv.scrollHandlerId = handlerId;
                     sv.scrollViewEpoch = viewEpoch;
@@ -1028,18 +1167,18 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.EV_TEXT_CHANGE: {
-                TextFieldState st = textFieldStates.get(id);
+                TextFieldState st = rec.textField;
                 if (st != null) {
                     st.changeHandlerId = handlerId;
                     st.viewEpoch = viewEpoch;
-                }
-                if (v instanceof EditText) {
-                    v.setEnabled(handlerId != 0L);
+                    if (v instanceof EditText) {
+                        v.setEnabled(st.propEnabled && handlerId != 0L);
+                    }
                 }
                 break;
             }
             case AmProtocol.EV_TOGGLE: {
-                ToggleState ts = toggleStates.get(id);
+                ToggleState ts = rec.toggle;
                 if (ts != null) {
                     ts.handlerId = handlerId;
                     ts.viewEpoch = viewEpoch;
@@ -1047,13 +1186,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.EV_DISMISS_MODAL:
-                if (handlerId != 0L) {
-                    dismissHandlers.put(id, handlerId);
-                    dismissEpochs.put(id, viewEpoch);
-                } else {
-                    dismissHandlers.remove(id);
-                    dismissEpochs.remove(id);
-                }
+                rec.dismissHandlerId = handlerId;
+                rec.dismissViewEpoch = (handlerId != 0L) ? viewEpoch : 1L;
                 break;
             default:
                 break;
@@ -1063,19 +1197,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /**
      * Measures text using Android StaticLayout + TextPaint metrics scaled by
      * Configuration.fontScale / scaledDensity matching TextView/Button rendering.
-     * Reports non-negative width and height in q4 dp.
+     * Reports non-negative width and height in q4 dp clamped to AM_Q4_COORD_MAX.
      */
     @Override
     public MeasuredSize measureText(int fontId, int fontWeight, int fontSizeQ4,
                                     int maxWidthQ4, int maxLines, String text) {
         checkUiThread();
-        TextPaint paint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
+        TextPaint paint = measurePaint;
         int fs = (fontSizeQ4 > 0) ? fontSizeQ4 : 224;
         paint.setTextSize(fontQ4ToPx(fs));
         paint.setTypeface(fontWeight >= 600 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         String s = (text != null) ? text : "";
         int maxPx = (maxWidthQ4 > 0) ? Math.max(1, q4ToPx(maxWidthQ4)) : Integer.MAX_VALUE;
-        int desiredPx = (int) Math.ceil(Layout.getDesiredWidth(s, paint));
+        int desiredPx = s.isEmpty() ? 0 : (int) Math.ceil(Layout.getDesiredWidth(s, paint));
         int layoutWidthPx = Math.min(maxPx, Math.max(1, desiredPx));
         StaticLayout layout = StaticLayout.Builder
             .obtain(s, 0, s.length(), paint, layoutWidthPx)
@@ -1083,30 +1217,44 @@ public final class AndroidViewBackend implements AlienViewBackend {
             .setIncludePad(true)
             .setMaxLines(maxLines == 0 ? Integer.MAX_VALUE : maxLines)
             .build();
-        int measuredW = pxToQ4(layoutWidthPx);
+        int measuredW = s.isEmpty() ? 0 : pxToQ4(layoutWidthPx);
         if (maxWidthQ4 > 0 && measuredW > maxWidthQ4) {
             measuredW = maxWidthQ4;
         }
-        return new MeasuredSize(Math.max(0, measuredW), Math.max(0, pxToQ4(layout.getHeight())));
+        int measuredH = pxToQ4(layout.getHeight());
+        measuredW = Math.min(Math.max(0, measuredW), AmProtocol.AM_Q4_COORD_MAX);
+        measuredH = Math.min(Math.max(0, measuredH), AmProtocol.AM_Q4_COORD_MAX);
+        return new MeasuredSize(measuredW, measuredH);
     }
 
     @Override
     public void clearAll() {
         checkUiThread();
+        int cap = nodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            NodeRecord rec = nodes.valueAt(i);
+            if (rec.scrollView != null) {
+                rec.scrollView.cancelFlingForDestroy();
+            }
+            if (rec.textField != null) {
+                rec.textField.suppressCallback = true;
+                if (rec.view instanceof EditText) {
+                    ((EditText) rec.view).clearComposingText();
+                }
+            }
+            if (rec.toggle != null) {
+                rec.toggle.suppressCallback = true;
+            }
+            if (rec.view.hasFocus()) {
+                rec.view.clearFocus();
+            }
+        }
         mainLayer.removeAllViews();
-        modalLayer.removeAllViews();
+        detachModalLayer();
         modalLayer.setVisibility(View.GONE);
-        views.clear();
-        viewKinds.clear();
-        scrollViews.clear();
-        textFieldStates.clear();
-        toggleStates.clear();
-        bgColors.clear();
-        borderColors.clear();
-        borderWidthsPx.clear();
-        radiiPx.clear();
-        dismissHandlers.clear();
-        dismissEpochs.clear();
+        nodes.clear();
+        activePresentations = EMPTY_PRESENTATIONS;
         activeRootId = 0L;
         currentModalDepth = 0;
     }

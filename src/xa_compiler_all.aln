@@ -4528,6 +4528,40 @@
           ((< ch 0) (xa-obj-unpack-zeros (- 0 ch) acc))
           (t (xa-obj-unpack-pk ch (fxshr ch 56) acc)))))))
 
+;; Grow zero padding geometrically so a large .zero form never allocates one cell per byte.
+(def- xa-obj-zero-str-loop (n zeros)
+  (let* ((sz (len zeros))
+         (left (fx- n sz)))
+    (cond
+      ((fx= left 0) zeros)
+      ((fx< left 0) (sub zeros 0 n))
+      ((fx< left sz) (cat zeros (sub zeros 0 left)))
+      (t (xa-obj-zero-str-loop n (cat zeros zeros))))))
+
+;; Decode one raw-encoder chunk without exploding its packed bytes into individual cells.
+(def- xa-obj-chunk-str (ch)
+  (cond
+    ((stringp ch) ch)
+    ((fx< ch 0) (xa-obj-zero-str-loop (fx- 0 ch) (bytes-u64 0)))
+    (t
+     (let ((n (fxshr ch 56)))
+       (case n
+         (1 (bytes-byte (fxand ch 255)))
+         (4 (bytes-u32 (fxand ch 4294967295)))
+         (else (sub (bytes-u64 ch) 0 n)))))))
+
+;; Read newest chunks first: prepending reverses each block and orders the finished blocks without another list copy.
+(def- xa-obj-chunks-str-loop (xs blk nblk done)
+  (cond
+    ((null xs) (bytes-concat (if (null blk) done (cons (bytes-concat blk) done))))
+    ((fx>= nblk 1024)
+     (xa-obj-chunks-str-loop xs nil 0 (cons (bytes-concat blk) done)))
+    (t (xa-obj-chunks-str-loop (cdr xs) (cons (xa-obj-chunk-str (car xs)) blk) (fx+ nblk 1) done))))
+
+;; Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives.
+(def xa-obj-chunks-str (xs)
+  (xa-obj-chunks-str-loop xs nil 0 nil))
+
 ;; Return true when label string starts with '.' (compiler-internal basic-block label).
 (def xa-obj-dot-lbl-p (s)
   (and (stringp s) (fx> (len s) 0) (fx= (char-code-at s 0) 46)))
@@ -4584,7 +4618,7 @@
 ;; RIP and external PLT32 relocs.
 (def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
-    (cons (reverse bytes-acc) (reverse rels-acc))
+    (cons bytes-acc (reverse rels-acc))
     (let* ((ins (car insts))
            (op (car ins))
            (sz (xa-inst-size ins pos)))
@@ -4631,7 +4665,7 @@
 ;; Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
 (def xa-obj-x64-pass2-data (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
-    (cons (reverse bytes-acc) (reverse rels-acc))
+    (cons bytes-acc (reverse rels-acc))
     (let* ((ins (car insts))
            (op (car ins))
            (sz (xa-inst-size ins pos)))
@@ -4708,8 +4742,12 @@
       (xa-obj-x64-apply-sym-names (cdr syms) name-m
         (cons (if (stringp hit) (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) hit) s) acc)))))
 
-;; Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
-(def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
+;; Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
+(def- xa-obj-x64-section-payload (chunks flat-p)
+  (if flat-p (xa-obj-chunks-str chunks) (xa-obj-unpack-chunks-loop (reverse chunks) nil)))
+
+;; Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
+(def- xa-emit-x64-obj-bundle-format (code-insts data-insts bss-size global-defs ext-syms opts flat-p)
   (let* ((ncode (xa-norm-insts code-insts))
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
@@ -4738,9 +4776,9 @@
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
          (cp2 (xa-obj-x64-pass2-code ncode 0 text-m data-m bss-m ext-m nil nil))
-         (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+         (text-bytes (xa-obj-x64-section-payload (car cp2) flat-p))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
-         (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+         (data-bytes (xa-obj-x64-section-payload (car dp2) flat-p))
          ;; Numeric AIR block labels (catch-return handlers) referenced by relocations get local `.Lxa_blk_<n>` defs.
          (tmap (xa-obj-map-num-trelocs (cdr cp2) text-m data-m (map) nil nil))
          (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
@@ -4752,6 +4790,10 @@
     (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
           text-bytes data-bytes bss-size
           trelocs drelocs local-defs-all gdefs-resolved ext-syms)))
+
+;; Preserve the byte-list bundle interface for direct, unoptioned assembler callers.
+(def xa-emit-x64-obj-bundle (code-insts data-insts bss-size global-defs ext-syms opts)
+  (xa-emit-x64-obj-bundle-format code-insts data-insts bss-size global-defs ext-syms opts nil))
 
 ;; Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
 (def xa-enc-r15op-raw (opc r off acc)
@@ -4814,7 +4856,7 @@
 ;; are resolved in place).
 (def xa-obj-x64-pass2-code-opts (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p)
   (if (null insts)
-    (cons (reverse bytes-acc) (reverse rels-acc))
+    (cons bytes-acc (reverse rels-acc))
     (let* ((ins (car insts))
            (op (car ins))
            (sz (xa-inst-size-opts ins pos tc-r15-p)))
@@ -5064,12 +5106,13 @@
         (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins (xa-obj-x64-win64-probes 4096 (nth 2 ins) acc)))
         (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins acc))))))
 
-;; Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+;; Assemble x86-64 code/data IR honoring tc-r15 and Win64 unwind options; target-aware callers get flat sections.
 (def xa-emit-x64-obj-bundle-opts (code-insts data-insts bss-size global-defs ext-syms opts)
   (let* ((tc-r15-p (not (null (xa-obj-x64-opt-get opts 'tc-r15 nil))))
-         (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil)))))
+         (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil))))
+         (flat-p (not (null (assoc 'target opts)))))
     (if (and (not tc-r15-p) (not win64-p))
-      (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts)
+      (xa-emit-x64-obj-bundle-format code-insts data-insts bss-size global-defs ext-syms opts flat-p)
       (let* ((ncode0 (xa-norm-insts code-insts))
              (ncode (if win64-p (xa-obj-x64-win64-probe-expand ncode0 nil) ncode0))
              (ndata (xa-norm-insts data-insts))
@@ -5097,10 +5140,10 @@
              (sym-m (xa-obj-x64-sym-map local-defs (map)))
              (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
              (cp2 (xa-obj-x64-pass2-code-opts ncode 0 text-m data-m bss-m ext-m nil nil tc-r15-p win64-p))
-             (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+             (text-bytes (xa-obj-x64-section-payload (car cp2) flat-p))
              (trelocs (cdr cp2))
              (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
-             (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+             (data-bytes (xa-obj-x64-section-payload (car dp2) flat-p))
              (drelocs (cdr dp2))
              (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
              (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))
@@ -5288,7 +5331,61 @@
 (def xa-obj-elf-push-cstr (s acc)
   (cons 0 (xa-obj-elf-push-str-loop s 0 (len s) acc)))
 
-;; Push a byte list in forward order onto reversed byte accumulator.
+;; Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
+(def xa-obj-elf-close-blk (blk done)
+  (if (null blk) done (cons (bytes-concat (reverse blk)) done)))
+
+;; Join a reversed list of finished chunk strings into one flat string ("" when empty).
+(def xa-obj-elf-join-done (done)
+  (if (null done) "" (bytes-concat (reverse done))))
+
+;; Encode a 64-bit signed or unsigned integer as an 8-byte little-endian string.
+(def xa-obj-elf-u64-str (v)
+  (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
+    (bytes-u64 v)
+    (let ((r (mod v 18446744073709551616)))
+      (bytes-u64 (if (< r 0) (+ r 18446744073709551616) r)))))
+
+;; Stream a byte-integer list into a flat string in bounded 4 KiB blocks (avoids per-byte cons OOM on large objects).
+(def xa-obj-elf-blist-str-loop (bs blk nblk done)
+  (cond
+    ((null bs) (xa-obj-elf-join-done (xa-obj-elf-close-blk blk done)))
+    ((fx>= nblk 1024) (xa-obj-elf-blist-str-loop bs nil 0 (xa-obj-elf-close-blk blk done)))
+    ((and (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
+     (let ((w (fxor (fxand (car bs) 255)
+                (fxor (fxshl (fxand (cadr bs) 255) 8)
+                  (fxor (fxshl (fxand (car (cddr bs)) 255) 16)
+                        (fxshl (fxand (cadr (cddr bs)) 255) 24))))))
+       (xa-obj-elf-blist-str-loop (cddr (cddr bs)) (cons (bytes-u32 w) blk) (fx+ nblk 1) done)))
+    (t (xa-obj-elf-blist-str-loop (cdr bs) (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
+
+;; Stream a byte-integer vector directly into a flat string in bounded 4 KiB blocks without building a byte list.
+(def xa-obj-elf-vec-str-loop (v i n blk nblk done)
+  (cond
+    ((fx>= i n) (xa-obj-elf-join-done (xa-obj-elf-close-blk blk done)))
+    ((fx>= nblk 1024) (xa-obj-elf-vec-str-loop v i n nil 0 (xa-obj-elf-close-blk blk done)))
+    ((fx<= (fx+ i 4) n)
+     (let ((w (fxor (fxand (vec-ref v i) 255)
+                (fxor (fxshl (fxand (vec-ref v (fx+ i 1)) 255) 8)
+                  (fxor (fxshl (fxand (vec-ref v (fx+ i 2)) 255) 16)
+                        (fxshl (fxand (vec-ref v (fx+ i 3)) 255) 24))))))
+       (xa-obj-elf-vec-str-loop v (fx+ i 4) n (cons (bytes-u32 w) blk) (fx+ nblk 1) done)))
+    (t (xa-obj-elf-vec-str-loop v (fx+ i 1) n (cons (bytes-byte (fxand (vec-ref v i) 255)) blk) (fx+ nblk 1) done))))
+
+;; Normalize a section payload (nil, binary string, byte list, or byte vec) into one flat byte string.
+(def xa-obj-elf-payload-str (p)
+  (cond
+    ((null p) "")
+    ((stringp p) p)
+    ((pairp p) (xa-obj-elf-blist-str-loop p nil 0 nil))
+    ((vecp p) (xa-obj-elf-vec-str-loop p 0 (vec-len p) nil 0 nil))
+    (t (error "xa-obj-elf-emit: section payload must be byte list, string, or vec"))))
+
+;; Return a flat string of n zero bytes (used for small ELF section alignment pads).
+(def xa-obj-elf-zeros-str (n)
+  (if (fx<= n 0) "" (xa-obj-elf-blist-str-loop (xa-obj-elf-push-zeros n nil) nil 0 nil)))
+
+;; Push a byte list in forward order onto reversed byte accumulator (retained for COFF/small-buffer callers).
 (def xa-obj-elf-push-bytes-list (xs acc)
   (if (null xs)
     acc
@@ -5411,6 +5508,32 @@
              (noff (fx+ off (fx+ (len s) 1))))
         (cons off (cons (put om s off) (cons noff nbytes)))))))
 
+;; Intern a symbol name into the chunked .strtab state (off-map next-off blk nblk done).
+(def xa-obj-elf-strtab-add-blk (s st)
+  (let* ((om (nth 0 st))
+         (hit (get om s)))
+    (if (not (null hit))
+      (cons hit st)
+      (let* ((off (nth 1 st))
+             (blk0 (nth 2 st))
+             (n0 (nth 3 st))
+             (done0 (nth 4 st))
+             (flush (fx>= n0 1024))
+             (blk (if flush nil blk0))
+             (n (if flush 0 n0))
+             (done (if flush (xa-obj-elf-close-blk blk0 done0) done0))
+             (blk1 (cons (bytes-byte 0) (cons s blk)))
+             (noff (fx+ off (fx+ (len s) 1))))
+        (cons off (list (put om s off) noff blk1 (fx+ n 2) done))))))
+
+;; Finalize a chunked .strtab builder state into one flat byte string.
+(def xa-obj-elf-strtab-finish (st)
+  (xa-obj-elf-join-done (xa-obj-elf-close-blk (nth 2 st) (nth 4 st))))
+
+;; Finalize a bounded-block chunk writer state (blk nblk done) into one flat byte string.
+(def xa-obj-elf-blk-finish (st)
+  (xa-obj-elf-join-done (xa-obj-elf-close-blk (nth 0 st) (nth 2 st))))
+
 ;; Encode one 24-byte Elf64_Sym entry onto reversed byte accumulator.
 (def xa-obj-elf-push-sym (st-name st-info st-other st-shndx st-value st-size acc)
   (->> acc
@@ -5420,6 +5543,48 @@
     (xa-obj-elf-push-u16 st-shndx)
     (xa-obj-elf-push-u64 st-value)
     (xa-obj-elf-push-u64 st-size)))
+
+;; Append one 24-byte Elf64_Sym entry onto a bounded-block chunk writer state (blk nblk done).
+(def xa-obj-elf-symblk-push (st-name st-info st-other st-shndx st-value st-size sym-st)
+  (let* ((blk0 (nth 0 sym-st))
+         (n0 (nth 1 sym-st))
+         (done0 (nth 2 sym-st))
+         (flush (fx>= n0 512))
+         (blk (if flush nil blk0))
+         (n (if flush 0 n0))
+         (done (if flush (xa-obj-elf-close-blk blk0 done0) done0))
+         (w1 (fxor (fxand st-info 255)
+               (fxor (fxshl (fxand st-other 255) 8)
+                     (fxshl (fxand st-shndx 65535) 16))))
+         (blk1 (cons (xa-obj-elf-u64-str st-size)
+                 (cons (xa-obj-elf-u64-str st-value)
+                   (cons (bytes-u32 w1)
+                     (cons (bytes-u32 (fxand st-name 4294967295)) blk))))))
+    (list blk1 (fx+ n 1) done)))
+
+;; Append local or global defined symbols to chunked .symtab and .strtab, returning (sym-st . str-st).
+(def xa-obj-elf-emit-def-syms-blk (defs bind sym-st str-st)
+  (if (null defs)
+    (cons sym-st str-st)
+    (let* ((d (car defs))
+           (nm (if (fx= bind 0) (xa-obj-sym-display-name d) (xa-obj-sym-name d)))
+           (shndx (xa-obj-elf-sec-shndx (xa-obj-sym-sec d)))
+           (off (xa-obj-sym-off d))
+           (sz (xa-obj-sym-size d))
+           (stt (xa-obj-elf-sym-type (xa-obj-sym-kind d)))
+           (info (fxor (fxshl bind 4) stt))
+           (sr (xa-obj-elf-strtab-add-blk nm str-st))
+           (nsym (xa-obj-elf-symblk-push (car sr) info 0 shndx off sz sym-st)))
+      (xa-obj-elf-emit-def-syms-blk (cdr defs) bind nsym (cdr sr)))))
+
+;; Append undefined external symbols to chunked .symtab and .strtab, recording name -> symtab index.
+(def xa-obj-elf-emit-ext-syms-blk (exts idx ext-idx-m sym-st str-st)
+  (if (null exts)
+    (list ext-idx-m sym-st str-st)
+    (let* ((nm (car exts))
+           (sr (xa-obj-elf-strtab-add-blk nm str-st))
+           (nsym (xa-obj-elf-symblk-push (car sr) 16 0 0 0 0 sym-st)))
+      (xa-obj-elf-emit-ext-syms-blk (cdr exts) (fx+ idx 1) (put ext-idx-m nm idx) nsym (cdr sr)))))
 
 ;; Append local or global defined symbols to .symtab and .strtab, returning (rev-sym-bytes . strtab-st).
 (def xa-obj-elf-emit-def-syms (defs bind sym-acc str-st)
@@ -5453,6 +5618,21 @@
       (xa-obj-elf-push-u64 r-info)
       (xa-obj-elf-push-u64 r-addend))))
 
+;; Append one 24-byte Elf64_Rela entry onto a bounded-block chunk writer state (blk nblk done).
+(def xa-obj-elf-relablk-push (r-off sym-idx r-type r-addend rela-st)
+  (let* ((blk0 (nth 0 rela-st))
+         (n0 (nth 1 rela-st))
+         (done0 (nth 2 rela-st))
+         (flush (fx>= n0 512))
+         (blk (if flush nil blk0))
+         (n (if flush 0 n0))
+         (done (if flush (xa-obj-elf-close-blk blk0 done0) done0))
+         (blk1 (cons (xa-obj-elf-u64-str r-addend)
+                 (cons (bytes-u32 (fxand sym-idx 4294967295))
+                   (cons (bytes-u32 (fxand r-type 4294967295))
+                     (cons (xa-obj-elf-u64-str r-off) blk))))))
+    (list blk1 (fx+ n 1) done)))
+
 ;; Fail-closed check that addend fits within small PIC signed 32-bit range (±2 GiB).
 (def xa-obj-elf-chk-pic-addend (a ctx)
   (if (or (< a -2147483648) (> a 2147483647))
@@ -5476,8 +5656,8 @@
       (error (cat "xa-obj-elf-emit: unresolved external symbol: " sname))
       idx)))
 
-;; Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator.
-(def xa-obj-elf-emit-x64-treloc (r text-sz local-m ext-idx-m acc)
+;; Validate and resolve one x86-64 .text relocation record into (off sym-idx r-type r-addend).
+(def xa-obj-elf-decode-x64-treloc (r text-sz local-m ext-idx-m)
   (let* ((off (xa-obj-tr-off r))
          (kind (xa-obj-tr-kind r))
          (skind (xa-obj-tr-skind r))
@@ -5493,25 +5673,30 @@
          (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
                 (ra (fx- addend delta)))
            (xa-obj-elf-chk-pic-addend ra sname)
-           (xa-obj-elf-push-rela off sidx 4 ra acc))
+           (list off sidx 4 ra))
          (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
                 (ra (fx- (+ (cdr lr) addend) delta)))
            (xa-obj-elf-chk-pic-addend ra sname)
-           (xa-obj-elf-push-rela off (car lr) 4 ra acc))))
+           (list off (car lr) 4 ra))))
       ((or (eq kind 'x64-pc32) (equal kind "x64-pc32"))
        (if (or (eq skind 'ext) (equal skind "ext"))
          (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
                 (ra (fx- addend delta)))
            (xa-obj-elf-chk-pic-addend ra sname)
-           (xa-obj-elf-push-rela off sidx 2 ra acc))
+           (list off sidx 2 ra))
          (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
                 (ra (fx- (+ (cdr lr) addend) delta)))
            (xa-obj-elf-chk-pic-addend ra sname)
-           (xa-obj-elf-push-rela off (car lr) 2 ra acc))))
+           (list off (car lr) 2 ra))))
       (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))))
 
-;; Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
-(def xa-obj-elf-emit-a64-treloc (r text-sz local-m ext-idx-m acc)
+;; Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator.
+(def xa-obj-elf-emit-x64-treloc (r text-sz local-m ext-idx-m acc)
+  (let ((d (xa-obj-elf-decode-x64-treloc r text-sz local-m ext-idx-m)))
+    (xa-obj-elf-push-rela (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) acc)))
+
+;; Validate and resolve one AArch64 .text relocation record into (off sym-idx r-type r-addend).
+(def xa-obj-elf-decode-a64-treloc (r text-sz local-m ext-idx-m)
   (let* ((off (xa-obj-tr-off r))
          (kind (xa-obj-tr-kind r))
          (skind (xa-obj-tr-skind r))
@@ -5522,15 +5707,15 @@
        (error (cat "xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: " (str off))))
       ((or (eq kind 'a64-call26) (equal kind "a64-call26")
            (eq kind 'a64-jump26) (equal kind "a64-jump26"))
-       (let* ((rtype (if (or (eq kind 'a64-call26) (equal kind "a64-call26")) 283 282))
-              (sidx (if (or (eq skind 'ext) (equal skind "ext"))
-                      (xa-obj-elf-resolve-ext sname ext-idx-m)
-                      (car (xa-obj-elf-resolve-local skind sname local-m))))
-              (ra (if (or (eq skind 'ext) (equal skind "ext"))
-                    addend
-                    (+ (cdr (xa-obj-elf-resolve-local skind sname local-m)) addend))))
-         (xa-obj-elf-chk-pic-addend ra sname)
-         (xa-obj-elf-push-rela off sidx rtype ra acc)))
+       (let ((rtype (if (or (eq kind 'a64-call26) (equal kind "a64-call26")) 283 282)))
+         (if (or (eq skind 'ext) (equal skind "ext"))
+           (let ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m)))
+             (xa-obj-elf-chk-pic-addend addend sname)
+             (list off sidx rtype addend))
+           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                  (ra (+ (cdr lr) addend)))
+             (xa-obj-elf-chk-pic-addend ra sname)
+             (list off (car lr) rtype ra)))))
       ((or (eq kind 'a64-adrp) (equal kind "a64-adrp")
            (eq kind 'a64-add-lo12) (equal kind "a64-add-lo12")
            (eq kind 'a64-ldst64-lo12) (equal kind "a64-ldst64-lo12")
@@ -5557,8 +5742,13 @@
                           284))
                        (t 278))))
          (xa-obj-elf-chk-pic-addend ra sname)
-         (xa-obj-elf-push-rela off sidx rtype ra acc)))
+         (list off sidx rtype ra)))
       (t (error (cat "xa-obj-elf-emit: unsupported AArch64 text reloc kind: " (str kind)))))))
+
+;; Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
+(def xa-obj-elf-emit-a64-treloc (r text-sz local-m ext-idx-m acc)
+  (let ((d (xa-obj-elf-decode-a64-treloc r text-sz local-m ext-idx-m)))
+    (xa-obj-elf-push-rela (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) acc)))
 
 ;; Encode all .text relocations into reversed .rela.text byte list.
 (def xa-obj-elf-emit-trelocs (trelocs is-x64 text-sz local-m ext-idx-m acc)
@@ -5568,6 +5758,16 @@
                   (xa-obj-elf-emit-x64-treloc (car trelocs) text-sz local-m ext-idx-m acc)
                   (xa-obj-elf-emit-a64-treloc (car trelocs) text-sz local-m ext-idx-m acc))))
       (xa-obj-elf-emit-trelocs (cdr trelocs) is-x64 text-sz local-m ext-idx-m nacc))))
+
+;; Stream all .text relocations into a flat .rela.text byte string in bounded 512-entry blocks.
+(def xa-obj-elf-emit-trelocs-str (trelocs is-x64 text-sz local-m ext-idx-m rela-st)
+  (if (null trelocs)
+    (xa-obj-elf-blk-finish rela-st)
+    (let* ((d (if is-x64
+                (xa-obj-elf-decode-x64-treloc (car trelocs) text-sz local-m ext-idx-m)
+                (xa-obj-elf-decode-a64-treloc (car trelocs) text-sz local-m ext-idx-m)))
+           (nst (xa-obj-elf-relablk-push (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) rela-st)))
+      (xa-obj-elf-emit-trelocs-str (cdr trelocs) is-x64 text-sz local-m ext-idx-m nst))))
 
 ;; Encode all .data 64-bit pointer relocations into reversed .rela.data byte list.
 (def xa-obj-elf-emit-drelocs (drelocs rtype data-sz local-m ext-idx-m acc)
@@ -5585,6 +5785,23 @@
                       (let ((lr (xa-obj-elf-resolve-local skind sname local-m)))
                         (xa-obj-elf-push-rela off (car lr) rtype (+ (cdr lr) addend) acc)))))
           (xa-obj-elf-emit-drelocs (cdr drelocs) rtype data-sz local-m ext-idx-m nacc))))))
+
+;; Stream all .data 64-bit pointer relocations into a flat .rela.data byte string in bounded 512-entry blocks.
+(def xa-obj-elf-emit-drelocs-str (drelocs rtype data-sz local-m ext-idx-m rela-st)
+  (if (null drelocs)
+    (xa-obj-elf-blk-finish rela-st)
+    (let* ((r (car drelocs))
+           (off (xa-obj-dr-off r))
+           (skind (xa-obj-dr-skind r))
+           (sname (xa-obj-dr-sname r))
+           (addend (xa-obj-dr-addend r)))
+      (if (or (< off 0) (> (+ off 8) data-sz))
+        (error (cat "xa-obj-elf-emit: data reloc offset out of bounds: " (str off)))
+        (let ((nst (if (or (eq skind 'ext) (equal skind "ext"))
+                     (xa-obj-elf-relablk-push off (xa-obj-elf-resolve-ext sname ext-idx-m) rtype addend rela-st)
+                     (let ((lr (xa-obj-elf-resolve-local skind sname local-m)))
+                       (xa-obj-elf-relablk-push off (car lr) rtype (+ (cdr lr) addend) rela-st)))))
+          (xa-obj-elf-emit-drelocs-str (cdr drelocs) rtype data-sz local-m ext-idx-m nst))))))
 
 ;; Encode the 64-byte Elf64_Ehdr for ET_REL onto reversed byte accumulator.
 (def xa-obj-elf-push-ehdr (e-machine shoff shnum shstrndx acc)
@@ -5638,51 +5855,57 @@
       (xa-obj-elf-filter-locals (cdr defs) gseen
         (if (or (has gseen nm) (xa-obj-elf-private-lbl-p nm)) acc (cons d acc))))))
 
-;; Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
+;; Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
+;; Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 (def xa-obj-elf-emit (bundle)
   (let* ((arch (xa-obj-b-arch bundle))
+         (text-p (xa-obj-b-text bundle))
+         (data-p (xa-obj-b-data bundle))
+         (bss-sz (xa-obj-b-bss bundle))
+         (trelocs (xa-obj-b-trelocs bundle))
+         (drelocs (xa-obj-b-drelocs bundle))
+         (local-defs (xa-obj-b-locals bundle))
+         (global-defs (xa-obj-b-globals bundle))
+         (raw-exts (xa-obj-b-exts bundle))
          (is-x64 (equal arch "x86-64"))
          (is-a64 (equal arch "aarch64"))
          (e-machine (cond (is-x64 62) (is-a64 183) (t (error (cat "xa-obj-elf-emit: unsupported arch " (str arch))))))
-         (text-p (xa-obj-b-text bundle))
-         (data-p (xa-obj-b-data bundle))
-         (text-sz (xa-obj-elf-payload-len text-p))
-         (data-sz (xa-obj-elf-payload-len data-p))
-         (bss-sz (xa-obj-b-bss bundle))
+         (text-str (xa-obj-elf-payload-str text-p))
+         (data-str (xa-obj-elf-payload-str data-p))
+         (text-sz (len text-str))
+         (data-sz (len data-str))
          (_ (if (or (< bss-sz 0) (> text-sz 2147483647) (> data-sz 2147483647) (> bss-sz 2147483647))
               (error "xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit")
               t))
-         (local-defs (xa-obj-b-locals bundle))
-         (global-defs (xa-obj-b-globals bundle))
-         (ext-syms (xa-obj-elf-sort-unique-strs (xa-obj-b-exts bundle) nil))
+         (ext-syms (xa-obj-elf-sort-unique-strs raw-exts nil))
          (local-m (xa-obj-elf-index-locals local-defs text-sz data-sz bss-sz (map)))
          (gseen (xa-obj-elf-check-globals global-defs text-sz data-sz bss-sz (map)))
          (_ (xa-obj-elf-check-exts ext-syms gseen))
          (emit-locals (xa-obj-elf-filter-locals local-defs gseen nil))
-         ;; Build .symtab and .strtab:
+         ;; Build .symtab and .strtab in bounded string blocks:
          ;; [0] STN_UNDEF, [1] .text, [2] .data, [3] .bss, [4..] locals, [first-global..] globals & undefs
-         (str-st0 (cons (map) (cons 1 (list 0))))
-         (sym0 (->> nil
-                 (xa-obj-elf-push-sym 0 0 0 0 0 0)  ;; [0] STN_UNDEF
-                 (xa-obj-elf-push-sym 0 3 0 1 0 0)  ;; [1] .text STT_SECTION
-                 (xa-obj-elf-push-sym 0 3 0 2 0 0)  ;; [2] .data STT_SECTION
-                 (xa-obj-elf-push-sym 0 3 0 3 0 0))) ;; [3] .bss STT_SECTION
-         (loc-r (xa-obj-elf-emit-def-syms emit-locals 0 sym0 str-st0))
+         (str-st0 (list (map) 1 (list (bytes-byte 0)) 1 nil))
+         (sym0 (->> (list nil 0 nil)
+                 (xa-obj-elf-symblk-push 0 0 0 0 0 0)  ;; [0] STN_UNDEF
+                 (xa-obj-elf-symblk-push 0 3 0 1 0 0)  ;; [1] .text STT_SECTION
+                 (xa-obj-elf-symblk-push 0 3 0 2 0 0)  ;; [2] .data STT_SECTION
+                 (xa-obj-elf-symblk-push 0 3 0 3 0 0))) ;; [3] .bss STT_SECTION
+         (loc-r (xa-obj-elf-emit-def-syms-blk emit-locals 0 sym0 str-st0))
          (first-global (fx+ 4 (xa-list-len emit-locals)))
-         (glob-r (xa-obj-elf-emit-def-syms global-defs 1 (car loc-r) (cdr loc-r)))
+         (glob-r (xa-obj-elf-emit-def-syms-blk global-defs 1 (car loc-r) (cdr loc-r)))
          (ext-start (fx+ first-global (xa-list-len global-defs)))
-         (ext-r (xa-obj-elf-emit-ext-syms ext-syms ext-start (map) (car glob-r) (cdr glob-r)))
+         (ext-r (xa-obj-elf-emit-ext-syms-blk ext-syms ext-start (map) (car glob-r) (cdr glob-r)))
          (ext-idx-m (nth 0 ext-r))
-         (sym-bytes (reverse (nth 1 ext-r)))
+         (sym-str (xa-obj-elf-blk-finish (nth 1 ext-r)))
          (str-st-final (nth 2 ext-r))
-         (str-sz (car (cdr str-st-final)))
-         (str-bytes (reverse (cdr (cdr str-st-final))))
-         (sym-sz (xa-list-len sym-bytes))
-         ;; Build .rela.text and .rela.data
-         (rt-bytes (reverse (xa-obj-elf-emit-trelocs (xa-obj-b-trelocs bundle) is-x64 text-sz local-m ext-idx-m nil)))
-         (rd-bytes (reverse (xa-obj-elf-emit-drelocs (xa-obj-b-drelocs bundle) (if is-x64 1 257) data-sz local-m ext-idx-m nil)))
-         (rt-sz (xa-list-len rt-bytes))
-         (rd-sz (xa-list-len rd-bytes))
+         (str-sz (nth 1 str-st-final))
+         (str-str (xa-obj-elf-strtab-finish str-st-final))
+         (sym-sz (len sym-str))
+         ;; Build .rela.text and .rela.data in bounded string blocks
+         (rt-str (xa-obj-elf-emit-trelocs-str trelocs is-x64 text-sz local-m ext-idx-m (list nil 0 nil)))
+         (rd-str (xa-obj-elf-emit-drelocs-str drelocs (if is-x64 1 257) data-sz local-m ext-idx-m (list nil 0 nil)))
+         (rt-sz (len rt-str))
+         (rd-sz (len rd-str))
          ;; Build .shstrtab with fixed section names:
          ;; 0:"", 1:".text", 7:".data", 13:".bss", 18:".rela.text", 29:".rela.data",
          ;; 40:".symtab", 48:".strtab", 56:".shstrtab", 66:".note.GNU-stack" (len 82)
@@ -5696,8 +5919,8 @@
                       (xa-obj-elf-push-cstr ".strtab")
                       (xa-obj-elf-push-cstr ".shstrtab")
                       (xa-obj-elf-push-cstr ".note.GNU-stack")))
-         (shstr-bytes (reverse shstr-rev))
-         (shstr-sz (xa-list-len shstr-bytes))
+         (shstr-str (xa-obj-elf-blist-str-loop (reverse shstr-rev) nil 0 nil))
+         (shstr-sz (len shstr-str))
          ;; Compute exact file offsets
          (text-off 64)
          (data-off (xa-obj-elf-align (fx+ text-off text-sz) 16))
@@ -5713,40 +5936,43 @@
          (gnustack-off (fx+ shstr-off shstr-sz))
          (shdr-off (xa-obj-elf-align gnustack-off 8))
          (pad-shdr (fx- shdr-off gnustack-off))
-         ;; Assemble final byte stream
-         (out-rev (->> nil
-                    (xa-obj-elf-push-ehdr e-machine shdr-off 10 8)
-                    (xa-obj-elf-push-payload text-p)
-                    (xa-obj-elf-push-zeros pad-text)
-                    (xa-obj-elf-push-payload data-p)
-                    (xa-obj-elf-push-zeros pad-rt)
-                    (xa-obj-elf-push-bytes-list rt-bytes)
-                    (xa-obj-elf-push-bytes-list rd-bytes)
-                    (xa-obj-elf-push-bytes-list sym-bytes)
-                    (xa-obj-elf-push-bytes-list str-bytes)
-                    (xa-obj-elf-push-bytes-list shstr-bytes)
-                    (xa-obj-elf-push-zeros pad-shdr)
-                    ;; [0] SHT_NULL
-                    (xa-obj-elf-push-shdr 0 0 0 0 0 0 0 0 0 0)
-                    ;; [1] .text
-                    (xa-obj-elf-push-shdr 1 1 6 0 text-off text-sz 0 0 16 0)
-                    ;; [2] .data
-                    (xa-obj-elf-push-shdr 7 1 3 0 data-off data-sz 0 0 16 0)
-                    ;; [3] .bss (SHT_NOBITS = 8)
-                    (xa-obj-elf-push-shdr 13 8 3 0 bss-off bss-sz 0 0 16 0)
-                    ;; [4] .rela.text (SHT_RELA = 4, SHF_INFO_LINK = 64, link = 6 (.symtab), info = 1 (.text))
-                    (xa-obj-elf-push-shdr 18 4 64 0 rt-off rt-sz 6 1 8 24)
-                    ;; [5] .rela.data (SHT_RELA = 4, SHF_INFO_LINK = 64, link = 6 (.symtab), info = 2 (.data))
-                    (xa-obj-elf-push-shdr 29 4 64 0 rd-off rd-sz 6 2 8 24)
-                    ;; [6] .symtab (SHT_SYMTAB = 2, link = 7 (.strtab), info = first_global)
-                    (xa-obj-elf-push-shdr 40 2 0 0 sym-off sym-sz 7 first-global 8 24)
-                    ;; [7] .strtab (SHT_STRTAB = 3)
-                    (xa-obj-elf-push-shdr 48 3 0 0 str-off str-sz 0 0 1 0)
-                    ;; [8] .shstrtab (SHT_STRTAB = 3)
-                    (xa-obj-elf-push-shdr 56 3 0 0 shstr-off shstr-sz 0 0 1 0)
-                    ;; [9] .note.GNU-stack (SHT_PROGBITS = 1, flags = 0, size = 0)
-                    (xa-obj-elf-push-shdr 66 1 0 0 gnustack-off 0 0 0 1 0))))
-    (reverse out-rev)))
+         ;; Encode 64-byte Elf64_Ehdr and 640-byte Elf64_Shdr table
+         (ehdr-str (xa-obj-elf-blist-str-loop (reverse (xa-obj-elf-push-ehdr e-machine shdr-off 10 8 nil)) nil 0 nil))
+         (shdr-rev (->> nil
+                     ;; [0] SHT_NULL
+                     (xa-obj-elf-push-shdr 0 0 0 0 0 0 0 0 0 0)
+                     ;; [1] .text
+                     (xa-obj-elf-push-shdr 1 1 6 0 text-off text-sz 0 0 16 0)
+                     ;; [2] .data
+                     (xa-obj-elf-push-shdr 7 1 3 0 data-off data-sz 0 0 16 0)
+                     ;; [3] .bss (SHT_NOBITS = 8)
+                     (xa-obj-elf-push-shdr 13 8 3 0 bss-off bss-sz 0 0 16 0)
+                     ;; [4] .rela.text (SHT_RELA = 4, SHF_INFO_LINK = 64, link = 6 (.symtab), info = 1 (.text))
+                     (xa-obj-elf-push-shdr 18 4 64 0 rt-off rt-sz 6 1 8 24)
+                     ;; [5] .rela.data (SHT_RELA = 4, SHF_INFO_LINK = 64, link = 6 (.symtab), info = 2 (.data))
+                     (xa-obj-elf-push-shdr 29 4 64 0 rd-off rd-sz 6 2 8 24)
+                     ;; [6] .symtab (SHT_SYMTAB = 2, link = 7 (.strtab), info = first_global)
+                     (xa-obj-elf-push-shdr 40 2 0 0 sym-off sym-sz 7 first-global 8 24)
+                     ;; [7] .strtab (SHT_STRTAB = 3)
+                     (xa-obj-elf-push-shdr 48 3 0 0 str-off str-sz 0 0 1 0)
+                     ;; [8] .shstrtab (SHT_STRTAB = 3)
+                     (xa-obj-elf-push-shdr 56 3 0 0 shstr-off shstr-sz 0 0 1 0)
+                     ;; [9] .note.GNU-stack (SHT_PROGBITS = 1, flags = 0, size = 0)
+                     (xa-obj-elf-push-shdr 66 1 0 0 gnustack-off 0 0 0 1 0)))
+         (shdr-str (xa-obj-elf-blist-str-loop (reverse shdr-rev) nil 0 nil)))
+    (bytes-concat
+      (list ehdr-str
+            text-str
+            (xa-obj-elf-zeros-str pad-text)
+            data-str
+            (xa-obj-elf-zeros-str pad-rt)
+            rt-str
+            rd-str
+            sym-str
+            str-str
+            shstr-str
+            (xa-obj-elf-zeros-str pad-shdr)
+            shdr-str))))
 
 ;; Convert a list of byte integers (0..255) into a list of 1-byte strings for bytes-concat.
 (def xa-obj-bytes-to-strs (xs acc)
@@ -5754,11 +5980,11 @@
     (reverse acc)
     (xa-obj-bytes-to-strs (cdr xs) (cons (bytes-byte (car xs)) acc))))
 
-;; Write a raw object byte list (or binary string) directly to disk at path.
+;; Write a raw object binary string (or byte list, streamed in bounded 4 KiB blocks) directly to disk at path.
 (def xa-obj-write-file (path byte-list) !fs-rw
   (let ((bin (if (stringp byte-list)
                byte-list
-               (bytes-concat (xa-obj-bytes-to-strs byte-list nil)))))
+               (xa-obj-elf-blist-str-loop byte-list nil 0 nil))))
     (write-file path bin)))
 
 ;;; src/xa_obj_macho.aln -- Mach-O 64-bit ARM64 Relocatable Object (MH_OBJECT) Emitter
@@ -5852,21 +6078,6 @@
     (reverse acc)
     (xa-macho-vec-to-list-loop v (fx+ i 1) n (cons (fxand (vec-ref v i) 255) acc))))
 
-;; Convert a byte string into a plain list of byte integers.
-(def xa-macho-str-to-list-loop (s i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (xa-macho-str-to-list-loop s (fx+ i 1) n (cons (fxand (byte s i) 255) acc))))
-
-;; Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers.
-(def xa-macho-norm-bytes-list (bs)
-  (cond
-    ((null bs) nil)
-    ((stringp bs) (xa-macho-str-to-list-loop bs 0 (len bs) nil))
-    ((vecp bs) (xa-macho-vec-to-list-loop bs 0 (vec-len bs) nil))
-    ((pairp bs) bs)
-    (t (error "xa-obj-macho-emit: section bytes must be list, vec, or string"))))
-
 ;; Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
 (def xa-macho-close-blk (blk done)
   (if (null blk) done (cons (bytes-concat (reverse blk)) done)))
@@ -5904,31 +6115,23 @@
 
 ;; Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
 (def xa-macho-u64-str (v)
-  (bytes-concat (list (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295)))))
+  (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
+    (bytes-u64 v)
+    (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
+           (lo (mod u 4294967296))
+           (hi (mod (/ (- u lo) 4294967296) 4294967296)))
+      (bytes-concat (list (bytes-u32 lo) (bytes-u32 hi))))))
 
-;; Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
-;; little-endian addend over the original bytes. Overlapping data relocations fail closed.
-(def xa-macho-data-str-loop (bs idx pats blk nblk done)
-  (cond
-    ((and (not (null pats)) (fx< (car (car pats)) idx))
-     (error (cat "xa-obj-macho-emit: overlapping .data relocations at offset " (str (car (car pats))))))
-    ((null bs) (xa-macho-join-done (xa-macho-close-blk blk done)))
-    ((fx>= nblk 1024) (xa-macho-data-str-loop bs idx pats nil 0 (xa-macho-close-blk blk done)))
-    ((and (not (null pats)) (fx= (car (car pats)) idx))
-     (xa-macho-data-str-loop (xa-macho-list-drop bs 8) (fx+ idx 8) (cdr pats)
-       (cons (xa-macho-u64-str (cdr (car pats))) blk) (fx+ nblk 1) done))
-    ((and (or (null pats) (fx>= (car (car pats)) (fx+ idx 4)))
-          (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
-     (let ((w (fxor (fxand (car bs) 255)
-                (fxor (fxshl (fxand (cadr bs) 255) 8)
-                  (fxor (fxshl (fxand (car (cddr bs)) 255) 16)
-                        (fxshl (fxand (cadr (cddr bs)) 255) 24))))))
-       (xa-macho-data-str-loop (cddr (cddr bs)) (fx+ idx 4) pats (cons (bytes-u32 w) blk) (fx+ nblk 1) done)))
-    (t (xa-macho-data-str-loop (cdr bs) (fx+ idx 1) pats (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
-
-;; Drop the first n elements of a list (fewer when the list is shorter).
-(def xa-macho-list-drop (xs n)
-  (if (or (null xs) (fx<= n 0)) xs (xa-macho-list-drop (cdr xs) (fx- n 1))))
+;; Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends.
+(def- xa-macho-patch-data-str (s pos pats acc)
+  (if (null pats)
+    (if (null acc) s (bytes-concat (reverse (cons (sub s pos (len s)) acc))))
+    (let* ((p (car pats))
+           (off (car p)))
+      (if (fx< off pos)
+        (error (cat "xa-obj-macho-emit: overlapping .data relocations at offset " (str off)))
+        (xa-macho-patch-data-str s (fx+ off 8) (cdr pats)
+          (cons (xa-macho-u64-str (cdr p)) (cons (sub s pos off) acc)))))))
 
 ;; Deduplicate and sort a list of strings in ascending lexicographic order (insertion/merge helper).
 (def xa-macho-dedup-strs-loop (xs seen acc)
@@ -6243,9 +6446,9 @@
          (sdk0 (xa-obj-b-sdk bundle))
          (sdk (if (and (numberp sdk0) (fx> sdk0 0)) sdk0 0))
          (text-str (xa-macho-bytes-str (xa-obj-b-text bundle)))
-         (data-bs (xa-macho-norm-bytes-list (xa-obj-b-data bundle)))
+         (data-str (xa-macho-bytes-str (xa-obj-b-data bundle)))
          (text-sz (len text-str))
-         (data-sz (xa-list-len data-bs))
+         (data-sz (len data-str))
          (bss-sz (let ((b (xa-obj-b-bss bundle))) (if (and (numberp b) (fx> b 0)) b 0)))
          ;; Layout offsets: header(32) + cmds(440) = 472 -> pad 8B -> 480
          (fileoff 480)
@@ -6356,7 +6559,7 @@
       (list hdr-str
             text-str
             (xa-macho-zeros-str text-pad)
-            (xa-macho-data-str-loop data-bs 0 data-pats nil 0 nil)
+            (xa-macho-patch-data-str data-str 0 data-pats nil)
             (xa-macho-zeros-str rel-pad)
             (xa-macho-relocs-str-loop trel-enc nil 0 nil)
             (xa-macho-relocs-str-loop drel-enc nil 0 nil)
@@ -10952,10 +11155,9 @@
 (def xa-tgt-cap-deny-win64 () -> int
   (xa-air-cap-bit "jit"))
 
-;; Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
-;; actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
+;; Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
 (def xa-tgt-cap-deny-android () -> int
-  (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
+  (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))
 
 ;; Reject capabilities without a runtime implementation on browser wasm32.
 (def xa-tgt-cap-deny-wasm-unknown () -> int
@@ -44758,21 +44960,11 @@
                     (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                   (ret (- 0 (call "rt_pal_map_os_errno" crc)))))
               (ret (load i64 (i64->ptr hout_i) 0)))))
-        ;; Android: never raw-cloned (the clone trampoline would overwrite Bionic's TPIDR_EL0 / leave tc-r15 threads
-        ;; without a TCB, and app seccomp policy expects Bionic threads). Actor and node threads start through Bionic
-        ;; pthread_create on a pthread-owned 8 MiB stack (rt_pal_thread_spawn_tc_opts and the machine-level start
-        ;; trampoline); the caller's mapping stays unused until the reaper unmaps it after [tc+192] = 1. While a library
-        ;; is initialized a counted thread is joinable and counted in rt_lib_thr_live (rt_pal_thread_handle tags it with
-        ;; bit 63) so alien_lib_shutdown can wait for and pthread_join it. Returns the pthread_t or -PAL_E*.
-        (android
-          (let* ((hout_i i64 (ptr->i64 (alloca 16)))
-                 (lib_p i64 (if (and (!= counted 0)
-                                     (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)) 1 0))
-                 (rc i64 0))
-            (store i64 (i64->ptr hout_i) 0 0)
-            (set! rc (call "rt_pal_thread_spawn_tc_opts" entry arg tc hout_i lib_p lib_p))
-            (if (< rc 0) (ret rc))
-            (ret (load i64 (i64->ptr hout_i) 0))))
+        ;; Android: caller-owned-stack runtime threads are never raw-cloned (the clone trampoline would overwrite
+        ;; Bionic's TPIDR_EL0 / leave tc-r15 threads without a TCB), so report -ENOSYS. The pool starts its workers
+        ;; through Bionic pthread_create instead (rt_pal_thread_spawn_tc); actor and node threads are compile-time
+        ;; denied on Android (!actors).
+        (android (ret -38))
         (portable
           (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
 
@@ -44786,12 +44978,6 @@
         (static (ret (sys gettid)))
         (linux (ret (call-ext-raw "pthread_self" 0)))
         (apple
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
-            (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
-          (ret 0))
-        ;; Android: the same tagging for the joinable library threads rt_pal_spawn_thread starts (Bionic recycles kernel
-        ;; tids, so the reaper keys on the trampoline's [tc+192] flag, never on a tid).
-        (android
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
             (ret (or (call-ext-raw "pthread_self" 0) (shl 1 63))))
           (ret 0))
@@ -44818,10 +45004,7 @@
         (linux
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
-        ;; Android: a raw pool-worker pthread_t (positive) or a bit-63 tagged rt_pal_thread_handle value.
         (android
-          (if (< h 0)
-            (progn (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0) (ret)))
           (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
           (ret))
         (apple
@@ -44911,8 +45094,8 @@
     ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
     ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Apple: joinable == 0 detaches
     ;; the thread; otherwise it stays joinable and must be reaped with pthread_join, and counted != 0 adds it to
-    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android honors both the same way, and its
-    ;; pool workers always stay joinable. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
+    ;; rt_lib_thr_live before it can run (undone when pthread_create fails). Android ignores both: its pool workers
+    ;; stay joinable and every other thread is detached. Writes the pthread_t to out_tid; returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn_tc_opts" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64) (joinable i64)
                                             (counted i64)) -> (i64)
       (attrs noguard)
@@ -44981,10 +45164,8 @@
               ;; Bionic PTHREAD_CREATE_DETACHED is 1 (libSystem uses 2); Bionic reclaims the 8 MiB stack and thread
               ;; record when the start routine returns. Pool workers stay joinable (the default): rt_pool_ensure_init
               ;; records their pthread_t in rt_lib_pool_thr and alien_lib_shutdown joins them (rt_lib_stop_pool), so
-              ;; no worker is still in library code once it returns. Library actor and node threads (joinable != 0,
-              ;; from rt_pal_spawn_thread) stay joinable too and are joined by the reaper or rt_lib_reap_all; ACR and
-              ;; other runtime threads are detached. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
-              (if (and (== joinable 0) (!= entry_fn (sym-addr "rt_pool_worker_entry")))
+              ;; no worker is still in library code once it returns. sizeof(pthread_attr_t) is 56 on LP64 Bionic.
+              (if (!= entry_fn (sym-addr "rt_pool_worker_entry"))
                 (call-ext-raw-void "pthread_attr_setdetachstate" 0 attr_i 1))
               (let ((rc2 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))))
                 (if (!= rc2 0)
@@ -44992,15 +45173,11 @@
                     (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                     (call-ext-raw-void "free" 0 pkt)
                     (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
-                (if (!= counted 0)
-                  (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
                 (let ((rc3 i64 (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid attr_i
                                                        (sym-addr "rt_pal_pthread_trampoline") pkt)))))
                   (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
                   (if (!= rc3 0)
                     (progn
-                      (if (!= counted 0)
-                        (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
                       (call-ext-raw-void "free" 0 pkt)
                       (ret (- 0 (call "rt_pal_map_os_errno" rc3)))))
                   (ret 0))))))
@@ -47369,8 +47546,8 @@
           (ret))
         (portable (ret))))
 
-    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux, Apple and
-    ;; Android --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
+    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux and Apple
+    ;; --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
     (routine "rt_lib_stop_check" () -> ()
       (attrs noguard)
       (impl
@@ -47380,10 +47557,6 @@
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
         (apple
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
-            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
-          (ret))
-        (android
           (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
@@ -47397,22 +47570,6 @@
       (impl
         (static (ret))
         (linux
-          (let ((alp i64 (sym-addr "rt_actor_lock"))
-                (bkts i64 (sym-addr "rt_actor_buckets"))
-                (b i64 0))
-            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
-              (spin-hint))
-            (while (< b 1024)
-              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
-                (while (!= cur 0)
-                  (xadd i64 (i64->ptr cur) 32 2)
-                  (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
-                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
-              (set! b (+ b 1)))
-            (store-rel i64 (i64->ptr alp) 0 0))
-          (ret))
-        ;; Android: Linux kernel futexes, exactly as on Linux.
-        (android
           (let ((alp i64 (sym-addr "rt_actor_lock"))
                 (bkts i64 (sym-addr "rt_actor_buckets"))
                 (b i64 0))
@@ -47466,21 +47623,6 @@
                         (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
               (set! i (+ i 1))))
           (ret))
-        (android
-          (let ((slots i64 (sym-addr "rt_hs_slots"))
-                (e_bit i64 (shl 1 40))
-                (i i64 0))
-            (while (< i 32)
-              (let* ((sp i64 (+ slots (shl i 3)))
-                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
-                (if (and (!= cur 0) (u< cur e_bit))
-                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
-                    (if ok
-                      (progn
-                        (sys-void shutdown (- cur 1) 2)
-                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
-              (set! i (+ i 1))))
-          (ret))
         (apple
           (let ((slots i64 (sym-addr "rt_hs_slots"))
                 (e_bit i64 (shl 1 40))
@@ -47500,8 +47642,8 @@
 
     ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
     ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node. An
-    ;; Apple or Android node without a joinable handle (a detached ACR thread) is freed only once its pthread
-    ;; trampoline published the [tc+192] exit flag, its last access to the TC.
+    ;; Apple node without a joinable handle (a detached ACR thread) is freed only once its pthread trampoline
+    ;; published the [tc+192] exit flag, its last access to the TC.
     (routine "rt_lib_reap_all" () -> ()
       (attrs noguard no-tc)
       (impl
@@ -47526,30 +47668,6 @@
                   (set! cur nxt)))))
           (ret))
         (apple
-          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
-                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
-            (while (!= (xchg i64 lk 0 1) 0)
-              (spin-hint))
-            (let ((cur i64 (load i64 hd 0)))
-              (store i64 hd 0 0)
-              (store-rel i64 lk 0 0)
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
-                      (sb i64 (load i64 (i64->ptr cur) 0))
-                      (ssz i64 (load i64 (i64->ptr cur) 8))
-                      (tc i64 (load i64 (i64->ptr cur) 16))
-                      (h i64 (load i64 (i64->ptr cur) 24)))
-                  (call-void "rt_pal_thread_join" h)
-                  ;; A detached ACR thread has no joinable handle: wait for its trampoline's [tc+192] exit flag.
-                  (if (and (>= h 0) (!= tc 0))
-                    (while (== (load-acq i64 (i64->ptr (+ tc 192)) 0) 0)
-                      (call-void "rt_pal_sched_yield_raw")))
-                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
-                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
-                  (set! cur nxt)))))
-          (ret))
-        ;; Android: joinable library threads (bit 63 handles) are joined; detached ACR threads wait for [tc+192].
-        (android
           (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
                 (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
             (while (!= (xchg i64 lk 0 1) 0)
@@ -47781,34 +47899,10 @@
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
-        ;; Android: the Apple protocol (joinable, counted library actor and node threads; Linux futex wakes).
+        ;; Android: actor and node threads are compile-time denied (!actors), so the joinable pool workers are the
+        ;; only library-created threads; rt_lib_stop_pool joins every one before shutdown frees anything.
         (android
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
-          (call-void "rt_lib_wake_actors")
-          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd 0) (sys-void shutdown lfd 2)))
-          (call-void "rt_lib_evict_handshakes")
-          (let ((waited i64 0)
-                (ts i64 (ptr->i64 (alloca 16))))
-            (store i64 (i64->ptr ts) 0 0)
-            (store i64 (i64->ptr ts) 8 1000000)
-            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
-              (if (>= waited 5000)
-                (progn
-                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-                  (ret -1)))
-              (if (== (and waited 63) 0)
-                (progn
-                  (call-void "rt_lib_wake_actors")
-                  (call-void "rt_lib_evict_handshakes")))
-              (sys-void nanosleep ts 0)
-              (set! waited (+ waited 1))))
-          (call-void "rt_lib_reap_all")
-          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd2 0)
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
-                (sys-void close lfd2))))
           (call-void "rt_lib_stop_pool")
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
@@ -76588,12 +76682,6 @@
           (if (< tid 0)
             (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
           (ret))
-        ;; Android: only joinable (bit 63 tagged) library actor and node threads were counted; ACR threads push their
-        ;; positive kernel tid.
-        (android
-          (if (< tid 0)
-            (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
-          (ret))
         (portable (ret))))
 
     ;; Return 1 once the exited runtime thread `tid` no longer uses its stack/TC: /proc/self/task/<tid> is gone, or on
@@ -76662,14 +76750,12 @@
                         (store i64 (i64->ptr cur) 32 keep)
                         (set! keep cur))))
                   (android
-                    ;; Android: Bionic pthreads recycle their kernel tid, so the trampoline's [tc+192] = 1 release
-                    ;; store is the only safe "left Alien code" signal; a joinable library thread (bit 63 handle from
-                    ;; rt_pal_thread_handle) is then pthread_join'ed, which returns at once.
+                    ;; Android: detached Bionic pthreads (rt_pal_thread_spawn_tc) recycle their kernel tid, so the
+                    ;; trampoline's [tc+192] = 1 release store is the only safe "left Alien code" signal.
                     (if (!= (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr cur) 16) 192)) 0) 0)
                       (let ((sb i64 (load i64 (i64->ptr cur) 0))
                             (ssz i64 (load i64 (i64->ptr cur) 8))
                             (tc i64 (load i64 (i64->ptr cur) 16)))
-                        (if (< tid 0) (call-void "rt_pal_thread_join" tid))
                         (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
                         (if (!= tc 0) (sys-void munmap tc 131072)))
                       (progn
@@ -82171,8 +82257,6 @@
           (call-void "rt_ffi_cleanup_unwind" 0)
           (call-void "rt_lib_thr_key_clear" (tc-load base)))
         (apple
-          (call-void "rt_ffi_cleanup_unwind" 0))
-        (android
           (call-void "rt_ffi_cleanup_unwind" 0)))
       (let ((sb i64 (load i64 (i64->ptr act) 64))
             (ssz i64 (load i64 (i64->ptr act) 72))
@@ -82199,8 +82283,7 @@
       (impl
         (static (progn))
         (linux (call-void "rt_lib_stop_check"))
-        (apple (call-void "rt_lib_stop_check"))
-        (android (call-void "rt_lib_stop_check")))
+        (apple (call-void "rt_lib_stop_check")))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
       ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
@@ -82544,12 +82627,6 @@
                                 (call-void "rt_lib_stop_check")
                                 (ret (nil) 0))))
                           (apple
-                            (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
-                              (progn
-                                (xadd i64 ap 32 -1)
-                                (call-void "rt_lib_stop_check")
-                                (ret (nil) 0))))
-                          (android
                             (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
                               (progn
                                 (xadd i64 ap 32 -1)
@@ -82928,7 +83005,7 @@
           (set! d (+ d 1)))
         (ret 0)))
 
-    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux, Apple and Android --lib/.o the reader waits
+    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux and Apple --lib/.o the reader waits
     ;; in 100 ms ppoll slices and gives up once alien_lib_shutdown raised rt_lib_stopping, so node readers can be joined.
     (routine "rt_w2p_read_exact" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
@@ -82941,15 +83018,6 @@
           (impl
             (static (progn))
             (linux
-              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
-              (store i32 pfd 0 (trunc i32 fd))
-              (store i16 pfd 4 (trunc i16 1))
-              (store i16 pfd 6 (trunc i16 0))
-              (store i64 ts 0 0)
-              (store i64 ts 8 100000000)
-              (let ((prc i64 (sys ppoll (ptr->i64 pfd) 1 (ptr->i64 ts) 0 8)))
-                (if (or (== prc 0) (== prc -4)) (continue))))
-            (android
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
               (store i32 pfd 0 (trunc i32 fd))
               (store i16 pfd 4 (trunc i16 1))
@@ -129800,31 +129868,16 @@ KE U2 ^ !KE0 xA8w
 ;;; 1b. AArch64 Relocatable Object Bundle Collector (ELF64 .o & Mach-O .o)
 ;;; ============================================================================
 
-;; Push a 32-bit little-endian instruction word onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-u32 (w acc)
-  (cons (fxand (fxshr w 24) 255)
-    (cons (fxand (fxshr w 16) 255)
-      (cons (fxand (fxshr w 8) 255)
-        (cons (fxand w 255) acc)))))
+;; Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder.
+(def- xa-be-a64-obj-push-u32 (w acc)
+  (cons (xa-pk-u32 w) acc))
 
-;; Push a 64-bit little-endian integer onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-u64 (v acc)
+;; Keep the existing modulo-2^64 encoding of arbitrary integer data words.
+(def- xa-be-a64-obj-push-u64 (v acc)
   (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
          (lo (mod u 4294967296))
          (hi (mod (/ u 4294967296) 4294967296)))
     (xa-be-a64-obj-push-u32 hi (xa-be-a64-obj-push-u32 lo acc))))
-
-;; Push `cnt` zero bytes onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-zeros (cnt acc)
-  (if (fx<= cnt 0)
-    acc
-    (xa-be-a64-obj-push-zeros (fx- cnt 1) (cons 0 acc))))
-
-;; Push raw ASCII bytes of string `s` onto a reversed byte-integer list.
-(def xa-be-a64-obj-push-str (s i n acc)
-  (if (fx>= i n)
-    acc
-    (xa-be-a64-obj-push-str s (fx+ i 1) n (cons (fxand (byte s i) 255) acc))))
 
 ;; Query an option from an opts map or alist, returning `default` when absent.
 (def xa-be-a64-obj-opt (opts key default)
@@ -129931,7 +129984,7 @@ KE U2 ^ !KE0 xA8w
 ;; and `ext-st = (cons ext-set exts-acc)` so loop state stays in registers on x86-64.
 (def- xa-be-a64-obj-encode-code-loop (forms pos oenv bytes-acc trels-acc ext-st)
   (if (null forms)
-    (list (reverse bytes-acc) (reverse trels-acc) (reverse (cdr ext-st)))
+    (list (xa-obj-chunks-str bytes-acc) (reverse trels-acc) (reverse (cdr ext-st)))
     (let* ((form (car forms))
            (op (car form))
            (text-lbls (vec-ref oenv 0)))
@@ -129943,17 +129996,17 @@ KE U2 ^ !KE0 xA8w
           ((align8 align16)
            (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos pad) oenv
-               (xa-be-a64-obj-push-zeros pad bytes-acc) trels-acc ext-st)))
+               (xa-push-zeros-raw pad bytes-acc) trels-acc ext-st)))
           (zeros
            (let ((cnt (cadr form)))
              (if (fx> cnt 0)
                (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos cnt) oenv
-                 (xa-be-a64-obj-push-zeros cnt bytes-acc) trels-acc ext-st)
+                 (xa-push-zeros-raw cnt bytes-acc) trels-acc ext-st)
                (xa-be-a64-obj-encode-code-loop (cdr forms) pos oenv bytes-acc trels-acc ext-st))))
           (bytes
            (let ((s (cadr form)))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos (len s)) oenv
-               (xa-be-a64-obj-push-str s 0 (len s) bytes-acc) trels-acc ext-st)))
+               (xa-push-ascii-raw s bytes-acc) trels-acc ext-st)))
           (u64
            (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos 8) oenv
              (xa-be-a64-obj-push-u64 (cadr form) bytes-acc) trels-acc ext-st))
@@ -130054,7 +130107,7 @@ KE U2 ^ !KE0 xA8w
 ;; Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 (def xa-be-a64-obj-encode-data (forms pos text-lbls data-lbls bss-lbls ext-set bytes-acc drels-acc)
   (if (null forms)
-    (cons (reverse bytes-acc) (reverse drels-acc))
+    (cons (xa-obj-chunks-str bytes-acc) (reverse drels-acc))
     (let* ((form (car forms))
            (op (car form)))
       (case op
@@ -130063,25 +130116,25 @@ KE U2 ^ !KE0 xA8w
         ((align8 align16)
          (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos pad) text-lbls data-lbls bss-lbls ext-set
-             (xa-be-a64-obj-push-zeros pad bytes-acc) drels-acc)))
+             (xa-push-zeros-raw pad bytes-acc) drels-acc)))
         (zeros
          (let ((cnt (nth 1 form)))
            (if (fx> cnt 0)
              (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos cnt) text-lbls data-lbls bss-lbls ext-set
-               (xa-be-a64-obj-push-zeros cnt bytes-acc) drels-acc)
+               (xa-push-zeros-raw cnt bytes-acc) drels-acc)
              (xa-be-a64-obj-encode-data (cdr forms) pos text-lbls data-lbls bss-lbls ext-set
                bytes-acc drels-acc))))
         (bytes
          (let ((s (nth 1 form)))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos (len s)) text-lbls data-lbls bss-lbls ext-set
-             (xa-be-a64-obj-push-str s 0 (len s) bytes-acc) drels-acc)))
+             (xa-push-ascii-raw s bytes-acc) drels-acc)))
         (u64
          (let ((v (nth 1 form)))
            (if (stringp v)
              (let* ((sk (xa-be-a64-obj-sym-kind v text-lbls data-lbls bss-lbls ext-set))
                     (dr (xa-obj-mk-dreloc pos sk v 0)))
                (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
-                 (xa-be-a64-obj-push-zeros 8 bytes-acc) (cons dr drels-acc)))
+                 (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc)))
              (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
                (xa-be-a64-obj-push-u64 v bytes-acc) drels-acc))))
         ((u64-lbl addr)
@@ -130090,7 +130143,7 @@ KE U2 ^ !KE0 xA8w
                 (sk (xa-be-a64-obj-sym-kind lbl text-lbls data-lbls bss-lbls ext-set))
                 (dr (xa-obj-mk-dreloc pos sk lbl addend)))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
-             (xa-be-a64-obj-push-zeros 8 bytes-acc) (cons dr drels-acc))))
+             (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc))))
         (else (error (cat "xa-be-a64-emit-obj-bundle: unsupported .data form: " (str op))))))))
 
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
@@ -171526,14 +171579,14 @@ KE U2 ^ !KE0 xA8w
          (nds (xa-mod-rw-impl-methods (cdr (cdr f)) curmod env tdisp nil)))
     (cons (car f) (cons (list ntr nty) nds))))
 
-;; Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
-;; copies, and qualifies forms.
-(def xa-mod-rw-top-list (global-decls partial forms env stk acc)
+;; Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+;; processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
+(def xa-mod-rw-top-list-u (global-decls partial forms env stk acc)
   (if (null forms)
     (if (null stk)
-      (reverse acc)
+      (cons (reverse acc) (nth 4 env))
       (let ((top (car stk)))
-        (xa-mod-rw-top-list global-decls partial (cdr top) (car top) (cdr stk) acc)))
+        (xa-mod-rw-top-list-u global-decls partial (cdr top) (car top) (cdr stk) acc)))
     (let* ((f (car forms))
            (curmod (nth 0 env)))
       (if (and (pairp f) (symbolp (car f)))
@@ -171546,33 +171599,33 @@ KE U2 ^ !KE0 xA8w
                     (menv (list mname (nth 1 mrec) (nth 2 mrec) (nth 3 mrec) nil nil (nth 6 env) nil (cdr mfl) (car mfl)
                              (if (null (car mfl)) nil (xa-mfl-copyset (cdr (cdr f)) (car mfl) nil))
                              nil (xa-nth-safe 12 env) (xa-nth-safe 13 env))))
-               (xa-mod-rw-top-list global-decls partial (cdr (cdr f)) menv (cons (cons env (cdr forms)) stk) acc)))
+               (xa-mod-rw-top-list-u global-decls partial (cdr (cdr f)) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xa-mod-process-import f curmod (nth 1 env) (nth 4 env) (nth 5 env) (nth 6 env) partial))
                     (nenv (list curmod (nth 1 env) (nth 2 env) (nth 3 env) (car res) (cdr res) (nth 6 env) nil
                             (nth 8 env) (nth 9 env) (nth 10 env) (xa-nth-safe 11 env) (xa-nth-safe 12 env) (xa-nth-safe 13 env))))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) nenv stk acc)))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons f acc))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk acc)))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons f acc))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk acc)))
             ((or (equal hn "def")
                (equal hn "def-")
                (equal hn "defun")
                (equal hn "defun-local"))
              (let ((cp (xa-mod-rw-def-copy f env)))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk
                  (if (null cp)
                    (cons (xa-mod-rw-def-form f env) acc)
                    (cons cp (cons (xa-mod-rw-def-form f env) acc))))))
             ((equal hn "trait")
-             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+             (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk
                (cons (xa-mod-rw-trait-form f env) acc)))
             ((equal hn "impl")
-             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+             (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk
                (cons (xa-mod-rw-impl-form f env) acc)))
             ((equal hn "defmacro")
-             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
+             (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
                     (_pchk (if (xa-proper-list-p f) t (error "Struct error: malformed struct form")))
@@ -171586,13 +171639,13 @@ KE U2 ^ !KE0 xA8w
                     (_fchk (xa-mac-validate-fields fields "Struct error" qname nil))
                     (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                     (nfs (xa-mod-rw-struct-fields fields tpset env nil)))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
             ((equal hn "data")
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
                     (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                     (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                     (nvs (xa-mod-rw-data-vars (cdr (cdr f)) curmod tpset env nil)))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
             ((equal hn "type")
              (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
                (error "Type error: expected (type Name Target)")
@@ -171600,14 +171653,18 @@ KE U2 ^ !KE0 xA8w
                       (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                       (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                       (ntgt (xa-mod-rw-type (nth 2 f) tpset env)))
-                 (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (list 'type nhdr ntgt) acc)))))
+                 (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (list 'type nhdr ntgt) acc)))))
             (t
              (let* ((nf (xa-mod-rw-expr f nil env))
                     (outf (if (null curmod) nf (list '__xa_mod_top curmod nf))))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons outf acc))))))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons outf acc))))))
         (let* ((nf (xa-mod-rw-expr f nil env))
                (outf (if (null curmod) nf (list '__xa_mod_top curmod nf))))
-          (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons outf acc)))))))
+          (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons outf acc)))))))
+
+;; Explicit-stack Pass 2 of module expansion returning only the rewritten forms.
+(def xa-mod-rw-top-list (global-decls partial forms env stk acc)
+  (car (xa-mod-rw-top-list-u global-decls partial forms env stk acc)))
 
 ;; Records every non-exported `mod/name` symbol of one module into the module-privacy map.
 (def xa-mod-priv-keys-loop (ks mname expmap acc)
@@ -172074,17 +172131,21 @@ KE U2 ^ !KE0 xA8w
                         (t 0))))
           (xa-mod-ifm-types (cdr ifm) (xa-avl-put nm arity acc)))))))
 
+;; Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
+(def xa-expand-modules-if-ext (forms ifm)
+  (xa-expand-modules-with-mods-ext forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) ifm nil))
+
 ;; Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 (def xa-expand-modules-if-opt (forms ifm partial)
-  (xa-expand-modules-with-mods-opt forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) partial))
+  (car (xa-expand-modules-with-mods-ext forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) ifm partial)))
 
 ;; Module-system expander with optional sibling type and module metadata for XAO builds.
 (def xa-expand-modules-if (forms ifm)
   (xa-expand-modules-if-opt forms ifm nil))
 
-;; Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
-;; sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
-(def xa-expand-modules-with-mods-opt (forms outer-types seed-mods partial)
+;; Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+;; trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+(def xa-expand-modules-with-mods-ext (forms outer-types seed-mods tr-ifm partial)
   (let* ((global-types (xa-mod-prescan-types forms outer-types))
          (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
          (seed-exptyps (if (null seed-mods) nil (xa-mod-seed-exptyps (xa-avl-keys-stk (list seed-mods) nil) seed-mods nil)))
@@ -172096,12 +172157,21 @@ KE U2 ^ !KE0 xA8w
          (topdefs (xa-mod-top-decl-defs forms modmap global-decls (nth 1 col)))
          (topmfl (if (null modmap) (cons nil nil) (xa-mfl-module forms)))
          (env0 (list nil topdefs toptypes topadt nil nil modmap nil (cdr topmfl) (car topmfl) nil nil toptypes topadt))
-         (rws (xa-mod-rw-top-list global-decls partial forms env0 nil nil)))
-    (if (null modmap)
-      rws
-      (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
-            (authcounts (xa-mod-build-authcounts global-decls rws nil)))
-        (cons (list '__xa_mod_priv_meta privmap authcounts) rws)))))
+         (rwp (xa-mod-rw-top-list-u global-decls partial forms env0 nil nil))
+         (rws (car rwp))
+         (top-unqual (cdr rwp))
+         (_tic (xa-tr-chk-unqual-imports forms tr-ifm top-unqual))
+         (out (if (null modmap)
+                rws
+                (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
+                      (authcounts (xa-mod-build-authcounts global-decls rws nil)))
+                  (cons (list '__xa_mod_priv_meta privmap authcounts) rws)))))
+    (cons out top-unqual)))
+
+;; Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+;; sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+(def xa-expand-modules-with-mods-opt (forms outer-types seed-mods partial)
+  (car (xa-expand-modules-with-mods-ext forms outer-types seed-mods nil partial)))
 
 ;; Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
 ;; collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
@@ -175478,18 +175548,34 @@ KE U2 ^ !KE0 xA8w
                  (t nil))))
       (if (and nm (xa-sb-has-p nm mset)) (cons nm tlow) (xa-tr-macro-hit-ms (cdr ms) tlow mset meta)))))
 
+;; Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`.
+(def xa-tr-chk-macro-set (forms ifm mset)
+  (if (null mset)
+    t
+    (let ((hit (xa-tr-macro-hit (if (null ifm) forms (xa-append-fast forms ifm)) mset)))
+      (if (null hit)
+        t
+        (error (cat "Trait error: method " (cat (car hit) (cat " of trait " (cat (cdr hit)
+          (cat " collides with the definition of " (cat (car hit) " in this unit")))))))))))
+
 ;; Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
 ;; silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
 ;; expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
 (def xa-tr-chk-macro-collide (forms ifm)
-  (let ((mset (xa-tr-macro-names forms nil)))
-    (if (null mset)
-      t
-      (let ((hit (xa-tr-macro-hit (xa-append-fast forms ifm) mset)))
-        (if (null hit)
-          t
+  (xa-tr-chk-macro-set forms ifm (xa-tr-macro-names forms nil)))
+
+;; Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+;; unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+(def xa-tr-chk-unqual-imports (forms ifm unqual)
+  (if (null unqual)
+    t
+    (let ((hit (xa-tr-macro-hit (if (null ifm) forms (xa-append-fast forms ifm)) unqual)))
+      (if (null hit)
+        t
+        (let* ((uhit (xa-avl-get (car hit) unqual))
+               (qn (if (null uhit) (car hit) (cdr (cdr uhit)))))
           (error (cat "Trait error: method " (cat (car hit) (cat " of trait " (cat (cdr hit)
-            (cat " collides with the definition of " (cat (car hit) " in this unit"))))))))))))
+            (cat " collides with imported " (cat qn " in this unit"))))))))))))
 
 ;; Fails closed when a trait method takes the name of a definition, macro or FFI import of this unit (generated
 ;; struct and ADT helpers included), or a builtin, module-qualified or reserved name. A trait seeded from a
@@ -208361,7 +208447,8 @@ KE U2 ^ !KE0 xA8w
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial) !jit
-  (let* ((has-mac (xa-umac-has-defmacro-p forms0))
+  (let* ((_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0 nil nil)))
+         (has-mac (xa-umac-has-defmacro-p forms0))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0)))
          (mforms0 (cond
                     (has-mac (xa-expand-program-if forms0 ifm))
@@ -210433,8 +210520,9 @@ KE U2 ^ !KE0 xA8w
     ((null xs) stk)
     (t (cons (cons in-pg xs) stk))))
 
-;; `defmacro` is collected only at top level or directly in a module body, so one inside a user-written (progn ...)
-;; would silently never expand: reject it up front, as alien-eval does (macro-emitted progns are spliced and collected).
+;; `defmacro`, `trait`, and `impl` are collected only at top level (or, for `defmacro`, directly in a module body), so
+;; one inside a user-written `(progn ...)` would silently be dropped or diverge from `alien-eval`: reject it up front
+;; (macro-emitted progns are spliced and collected later).
 (def xa-umac-chk-progn-defmacro-loop (stk)
   (if (null (pairp stk))
     t
@@ -210446,6 +210534,8 @@ KE U2 ^ !KE0 xA8w
           (cond
             ((and (car it) (equal hn "defmacro"))
              (error (cat "defmacro must be a top-level form, not inside (progn ...): " (format-sexp (nth 1 f)))))
+            ((and (car it) (or (equal hn "trait") (equal hn "impl")))
+             (error (cat "Trait error: " (cat hn " must be a top-level form, not inside (progn ...)"))))
             ((and (equal hn "module") (pairp (cdr (cdr f))))
              (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms (cdr (cdr f)) (car it) rem)))
             ((equal hn "progn")
@@ -210455,19 +210545,21 @@ KE U2 ^ !KE0 xA8w
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 ;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-;; builds.
+;; builds; returns `(hasm mforms start-id imp-unqual)`.
 (def xa-umac-prep-opts (forms0 allow-stash ifm)
   (let* ((forms (xa-norm-vec-lits forms0))
          (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
          (_chkx (xa-umac-chk-no-xam-defs forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (hasm (xa-mod-has-forms-p forms))
-         (mforms (if hasm (xa-expand-modules-if forms ifm) forms))
+         (mres (if hasm (xa-expand-modules-if-ext forms ifm) (cons forms nil)))
+         (mforms (car mres))
+         (imp-unqual (cdr mres))
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (_tmc (xa-tr-chk-macro-collide mforms ifm))
          (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1)))
-    (list hasm mforms start-id)))
+    (list hasm mforms start-id imp-unqual)))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 (def xa-umac-prep (forms0)
@@ -210650,9 +210742,11 @@ KE U2 ^ !KE0 xA8w
                (live (xa-umac-live-priv-loop seeds cmap dups nil)))
           (xa-umac-filter-live-privs forms cmap dups live nil))))))
 
-;; Plan one macro-expansion wave: split ready macros, compile dispatchers+walker bundle, and partition forms into work batches.
-(def xa-umac-plan-pass-in (forms allow-pre)
-  (let* ((col (xa-umac-collect-macros forms nil nil))
+;; Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+;; macros, compile dispatchers+walker bundle, and partition forms into work batches.
+(def xa-umac-plan-pass-if (forms allow-pre ifm)
+  (let* ((_tmc (if allow-pre t (xa-tr-chk-macro-collide forms ifm)))
+         (col (xa-umac-collect-macros forms nil nil))
          (all-mset (car col))
          (macs (cdr col))
          (hm (xa-umac-index-helpers-in forms nil nil allow-pre))
@@ -210673,50 +210767,79 @@ KE U2 ^ !KE0 xA8w
              (part (xa-umac-partition forms rset 0 nil nil)))
         (cons t (list bundle (car part) (cdr part) rset helpers))))))
 
+;; Plan one macro-expansion wave with no sibling interface metadata.
+(def xa-umac-plan-pass-in (forms allow-pre)
+  (xa-umac-plan-pass-if forms allow-pre nil))
+
 ;; Plan a standard macro-expansion wave with `__xam_p*` placeholder names disallowed.
 (def xa-umac-plan-pass (forms)
-  (xa-umac-plan-pass-in forms nil))
+  (xa-umac-plan-pass-if forms nil nil))
 
-;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, accumulating private macro helper candidates.
+;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
+;; in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
+;; rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
+;; (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
+;; Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
+(def xa-umac-run-pass-core (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual) !jit
+  (let* ((uforms (if allow-pre (xa-xao-after-sep forms) forms))
+         (seen-unit2 (xa-tr-macro-names uforms seen-unit))
+         (_tmc (xa-tr-chk-macro-set uforms ifm seen-unit2))
+         (_tic (xa-tr-chk-unqual-imports uforms ifm imp-unqual)))
+    (cond
+      ((null (xa-umac-has-defmacro-p forms)) (cons t (list forms hset seen-unit2)))
+      ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
+      (t
+       (let* ((_pchk (if (equal pass-num 0)
+                       (xa-mod-chk-privs-pre uforms)
+                       t))
+              (plan (xa-umac-plan-pass-if forms allow-pre ifm)))
+         (if (null (car plan))
+           plan
+           (let* ((pinfo (cdr plan))
+                  (bundle (nth 0 pinfo))
+                  (skel (nth 1 pinfo))
+                  (work (nth 2 pinfo))
+                  (hset2 (xa-umac-record-priv-helpers (nth 4 pinfo) hset))
+                  (smgs (xa-umac-mg-uniq-loop (list forms) nil nil))
+                  (bres (xa-umac-exec-batches bundle work start-id 0 nil t 512 left (nth 3 pinfo) smgs)))
+             (if (null (car bres))
+               bres
+               (let* ((bo (cdr bres))
+                      (nforms (xa-umac-splice-skel skel (nth 0 bo) nil))
+                      (nid (nth 1 bo)))
+                 (xa-umac-run-pass-core nforms nid (+ pass-num 1) allow-pre hset2 (nth 3 bo)
+                   ifm seen-unit2 imp-unqual))))))))))
+
+;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
+;; against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
+(def xa-umac-run-pass-if (forms start-id pass-num allow-pre hset left ifm) !jit
+  (let ((res (xa-umac-run-pass-core forms start-id pass-num allow-pre hset left ifm nil nil)))
+    (if (null (car res))
+      res
+      (cons t (cons (nth 0 (cdr res)) (nth 1 (cdr res)))))))
+
+;; Execute iterative macro-expansion waves with no sibling interface metadata.
 (def xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
-  (cond
-    ((null (xa-umac-has-defmacro-p forms)) (cons t (cons forms hset)))
-    ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
-    (t
-     (let* ((_pchk (if (equal pass-num 0)
-                     (xa-mod-chk-privs-pre (if allow-pre (xa-xao-after-sep forms) forms))
-                     t))
-            (plan (xa-umac-plan-pass-in forms allow-pre)))
-       (if (null (car plan))
-         plan
-         (let* ((pinfo (cdr plan))
-                (bundle (nth 0 pinfo))
-                (skel (nth 1 pinfo))
-                (work (nth 2 pinfo))
-                (hset2 (xa-umac-record-priv-helpers (nth 4 pinfo) hset))
-                (smgs (xa-umac-mg-uniq-loop (list forms) nil nil))
-                (bres (xa-umac-exec-batches bundle work start-id 0 nil t 512 left (nth 3 pinfo) smgs)))
-           (if (null (car bres))
-             bres
-             (let* ((bo (cdr bres))
-                    (nforms (xa-umac-splice-skel skel (nth 0 bo) nil))
-                    (nid (nth 1 bo)))
-               (if (xa-umac-has-defmacro-p nforms)
-                 (xa-umac-run-pass-h nforms nid (+ pass-num 1) allow-pre hset2 (nth 3 bo))
-                 (cons t (cons nforms hset2)))))))))))
+  (xa-umac-run-pass-if forms start-id pass-num allow-pre hset left nil))
 
-;; Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
-(def xa-umac-run-pass-try-h (forms start-id pass-num hset left) (!try !jit)
-  (let ((htry (xa-try (lambda () (xa-umac-has-defmacro-p forms)))))
+;; Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
+;; imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
+(def xa-umac-run-pass-try-core (forms start-id pass-num hset left seen-all imp-unqual) (!try !jit)
+  (let ((htry (xa-try (lambda ()
+                        (let* ((seen2 (xa-tr-macro-names forms seen-all))
+                               (_tmc (xa-tr-chk-macro-set forms nil seen2))
+                               (_tic (xa-tr-chk-unqual-imports forms nil imp-unqual)))
+                          (cons (xa-umac-has-defmacro-p forms) seen2))))))
     (cond
       ((not (equal (at htry 0) 'ok))
        (cons nil (if (stringp (at htry 1)) (at htry 1) (format-sexp (at htry 1)))))
-      ((null (at htry 1)) (cons t (cons forms hset)))
+      ((null (car (at htry 1))) (cons t (cons forms hset)))
       ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
       (t
-       (let ((ptry (xa-try (lambda ()
-                             (let ((_pchk (if (equal pass-num 0) (xa-mod-chk-privs-pre forms) t)))
-                               (xa-umac-plan-pass forms))))))
+       (let* ((seen2 (cdr (at htry 1)))
+              (ptry (xa-try (lambda ()
+                              (let ((_pchk (if (equal pass-num 0) (xa-mod-chk-privs-pre forms) t)))
+                                (xa-umac-plan-pass forms))))))
          (if (not (equal (at ptry 0) 'ok))
            (cons nil (if (stringp (at ptry 1)) (at ptry 1) (format-sexp (at ptry 1))))
            (let ((plan (at ptry 1)))
@@ -210737,7 +210860,11 @@ KE U2 ^ !KE0 xA8w
                        (cons nil (if (stringp (at stry 1)) (at stry 1) (format-sexp (at stry 1))))
                        (let ((nforms (at stry 1))
                              (nid (nth 1 bo)))
-                         (xa-umac-run-pass-try-h nforms nid (+ pass-num 1) hset2 (nth 3 bo)))))))))))))))
+                         (xa-umac-run-pass-try-core nforms nid (+ pass-num 1) hset2 (nth 3 bo) seen2 imp-unqual))))))))))))))
+
+;; Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
+(def xa-umac-run-pass-try-h (forms start-id pass-num hset left) (!try !jit)
+  (xa-umac-run-pass-try-core forms start-id pass-num hset left nil nil))
 
 ;; macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 ;; from the expanded program so the run-time code is exactly the module's own definitions
@@ -210771,11 +210898,12 @@ KE U2 ^ !KE0 xA8w
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
            (start-id (nth 2 pr))
-           (res (xa-umac-run-pass-h mforms start-id 0 nil nil (xa-umac-total-fuel))))
+           (imp-unqual (nth 3 pr))
+           (res (xa-umac-run-pass-core mforms start-id 0 nil nil (xa-umac-total-fuel) ifm nil imp-unqual)))
       (if (null (car res))
         res
-        (let* ((out0 (car (cdr res)))
-               (hset (cdr (cdr res)))
+        (let* ((out0 (nth 0 (cdr res)))
+               (hset (nth 1 (cdr res)))
                (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
                (_chk (xa-check-no-internal-ops-opts out1 allow-stash))
                (out (xa-umac-prune-dead-helpers out1 hset)))
@@ -210800,7 +210928,8 @@ KE U2 ^ !KE0 xA8w
                   (hasm (nth 0 pr))
                   (mforms (nth 1 pr))
                   (start-id (nth 2 pr))
-                  (res (xa-umac-run-pass-try-h mforms start-id 0 nil (xa-umac-total-fuel))))
+                  (imp-unqual (nth 3 pr))
+                  (res (xa-umac-run-pass-try-core mforms start-id 0 nil (xa-umac-total-fuel) nil imp-unqual)))
              (if (null (car res))
                res
                (let ((etry (xa-try (lambda ()
@@ -212151,8 +212280,9 @@ KE U2 ^ !KE0 xA8w
          (xa-xao-read-pre-mods (cdr entries) (cons m acc))
          (error "Malformed XAO macro prelude module header"))))))
 
-;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
-(def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
+;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
+;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names)`.
+(def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) !jit
   (let* ((uforms (xa-norm-vec-lits unit-forms))
          (prelude (xa-norm-vec-lits prelude-items))
          (_chk1 (xa-check-no-internal-syms-only uforms))
@@ -212175,7 +212305,10 @@ KE U2 ^ !KE0 xA8w
          (_nchk (xa-mod-chk-nested-modimp uforms))
          (hasm (xa-mod-has-forms-p uforms))
          (seed-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mods-for-unit uforms outer-mods nil) nil))
-         (umforms (if hasm (xa-expand-modules-with-mods-opt uforms outer-types seed-mods nil) uforms))
+         (mres (if hasm (xa-expand-modules-with-mods-ext uforms outer-types seed-mods nil nil) (cons uforms nil)))
+         (umforms (car mres))
+         (top-unqual (cdr mres))
+         (imp-names (if (null top-unqual) nil (xa-avl-keys-stk (list top-unqual) nil)))
          (umchk (if hasm (xa-mod-enforce-privs umforms) umforms))
          (ufn-names (xa-xao-unit-fn-names umchk nil))
          (other-p (xa-xao-extract-other-prelude pitems unit-idx-str ufn-names nil))
@@ -212184,18 +212317,31 @@ KE U2 ^ !KE0 xA8w
     (if (and (null (xa-umac-has-defmacro-p uforms))
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
-      uforms
+      (list uforms nil nil)
       (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
-             (res (xa-umac-run-pass-h combined start-id 0 t nil (xa-umac-total-fuel))))
+             (res (xa-umac-run-pass-core combined start-id 0 t nil (xa-umac-total-fuel) nil nil top-unqual)))
         (if (null (car res))
           (error (cat "Macro expansion error: " (cdr res)))
-          (let* ((uout0 (xa-xao-after-sep (car (cdr res))))
-                 (hset (cdr (cdr res)))
+          (let* ((uout0 (xa-xao-after-sep (nth 0 (cdr res))))
+                 (hset (nth 1 (cdr res)))
+                 (seen-unit (nth 2 (cdr res)))
+                 (mac-names (if (null seen-unit) nil (xa-avl-keys-stk (list seen-unit) nil)))
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
-            (xa-umac-prune-dead-helpers uout1 hset)))))))
+            (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names)))))))
+
+;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
+(def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
+  (nth 0 (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str)))
+
+;; Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
+;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
+  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
+         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n"))))
+    (cat hdr (xa-std-format-program (nth 0 res)))))
 
 ;; ============================================================================
 ;; Milestone 2 AIR Compiler Driver (Stage-0 Pure)
@@ -215713,40 +215859,6 @@ KE U2 ^ !KE0 xA8w
       (ret))
     (xa-air-m4b-tramp-try-unwind-ir-opts acc ffi-p)))
 
-;; Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
-;; `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
-;; it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
-;; sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
-(def xa-air-m4b-tramp-par-sb-ir-td (acc tc-r15-p android-p)
-  (if (and tc-r15-p android-p)
-    (xa-asm acc
-      ;; rt_clone_thread: disabled (x86-64 Android starts every thread through Bionic pthread_create).
-      (label "rt_clone_thread")
-      (mov-ri 0 -38)
-      (ret)
-      ;; rt_sb_longjmp(rdi=msg) [noreturn]: never clobber r15 (TC base).
-      (label "rt_sb_longjmp")
-      (mov-rr 0 7)
-      (mov-rgs 5 344)
-      (mov-rgs 4 352)
-      (mov-rgs 3 376)
-      (mov-rgs 14 384)
-      (mov-rgs 11 360)
-      (jmp-r 11)
-      ;; rt_jit_invoke_tramp(rdi=entry, rsi=argc, rdx=argv_i, rcx=sb_mode): raw mode (rcx = 0) clears TC+200 and
-      ;; tail-jumps through the shared closure unpacker like SysV; any sandbox mode returns nil (!jit is denied).
-      (label "rt_jit_invoke_tramp")
-      (cmp-ri 1 0)
-      (jcc "ne" ".Lm4b_jit_r15_deny")
-      (mov-ri 0 0)
-      (mov-gsr 200 0)
-      (mov-rr 11 7)
-      (jmp ".Lm4b_cclo_unpack")
-      (label ".Lm4b_jit_r15_deny")
-      (mov-ri 0 7)
-      (ret))
-    (xa-air-m4b-tramp-par-sb-ir-opts acc tc-r15-p)))
-
 ;; Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 (def xa-air-m4b-tramp-par-sb-ir-opts (acc tc-r15-p)
   (if tc-r15-p
@@ -218750,7 +218862,7 @@ KE U2 ^ !KE0 xA8w
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
          (t0 (xa-air-m4b-tramp-clo-ir-opts nil tc-r15-p))
          (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p (or lib-p has-ffi)))
-         (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 tc-r15-p (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))))
+         (t2 (xa-air-m4b-tramp-par-sb-ir-opts t1 tc-r15-p))
          (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
          (exp-ir (xa-be-x64-emit-export-c-tramps-td exps lib-pfx tgt-desc fn-lbl-map lib-p (xa-air-mod-funcs lmod) u-irs))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
@@ -221027,49 +221139,6 @@ KE U2 ^ !KE0 xA8w
       (syscall)
       (jmp "rt_acr_ctx_switch.fail"))))
 
-;; Emit forward normalized x86-64 IR for the tc-r15 rt_acr_ctx_switch (x86-64 Android): the same contract checks and
-;; saved frame, but the incoming TC is installed by `mov r15, rdx` after the callee-save restore instead of a GS base
-;; write, so it never executes wrgsbase, arch_prctl or any %gs access (Bionic owns the thread's TLS).
-(def xa-acr-x64-switch-ir-r15 ()
-  (reverse
-    (xa-asm nil
-      (label "rt_acr_ctx_switch")
-      (test-rr 7 7)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (test-rr 2 2)
-      (jcc "e" "rt_acr_ctx_switch.fail")
-      (mov-rr 0 7)
-      (or-rr 0 2)
-      (test-ri 0 7)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
-      (lea-rm 0 6 -8)
-      (lea-rm 8 4 -8)
-      (or-rr 0 8)
-      (test-ri 0 15)
-      (jcc "ne" "rt_acr_ctx_switch.fail")
-      (push 5)
-      (push 3)
-      (push 12)
-      (push 13)
-      (push 14)
-      (push 15)
-      (mov-mr 7 0 4)
-      (mov-rr 4 6)
-      (pop 15)
-      (pop 14)
-      (pop 13)
-      (pop 12)
-      (pop 3)
-      (pop 5)
-      ;; r15 is the pinned TC register: the incoming context's TC replaces whatever its frame saved.
-      (mov-rr 15 2)
-      (ret)
-      (label "rt_acr_ctx_switch.fail")
-      (mov-ri 0 231)
-      (mov-ri 7 125)
-      (syscall)
-      (jmp "rt_acr_ctx_switch.fail"))))
-
 ;; Emit forward normalized x86-64 IR for rt_acr_ctx_trampoline, which invokes a fresh context entry_fn
 ;; with SysV 16-byte stack alignment and fail-stops deterministically if entry_fn ever returns.
 (def xa-acr-x64-trampoline-ir ()
@@ -222878,22 +222947,6 @@ KE U2 ^ !KE0 xA8w
       (jcc "le" "rt_acr_poll_slow")
       (ret))))
 
-;; Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
-(def- xa-acr-x64-decrement-reds-r15 (acc)
-  ;; sub qword ptr [r15 + 0x1e000], 1 (REX.WB 83 /5, ModRM 10 101 111, disp32, imm8).
-  (xa-op1 "ascii"
-    (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1)))
-    acc))
-
-;; Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
-(def- xa-acr-x64-poll-ir-r15 ()
-  (reverse
-    (xa-asm nil
-      (label "rt_acr_poll")
-      xa-acr-x64-decrement-reds-r15
-      (jcc "le" "rt_acr_poll_slow")
-      (ret))))
-
 ;; Drop a lookup/owner reference; only the last reference takes the freelist lock.
 (def- xa-acr-x64-desc-release-ir ()
   (reverse
@@ -222963,14 +223016,6 @@ KE U2 ^ !KE0 xA8w
   (xa-acr-rt-concat
     (list (xa-acr-x64-switch-ir) (xa-acr-x64-trampoline-ir)
       (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir)
-      (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
-
-;; Combine the tc-r15 (x86-64 Android) context switch and poll with the shared x86-64 ACR stubs: zero %gs access,
-;; FSGSBASE or arch_prctl.
-(def xa-acr-rt-asm-ir-r15 ()
-  (xa-acr-rt-concat
-    (list (xa-acr-x64-switch-ir-r15) (xa-acr-x64-trampoline-ir)
-      (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir-r15)
       (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
 
 ;; Declare handwritten ASM root signatures checked by xa-acr-check-asm-calls.
@@ -225945,40 +225990,6 @@ KE U2 ^ !KE0 xA8w
                           (call-void "rt_spin_unlock" slk)
                           (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                           (ret)))))
-                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-                  (android
-                    ;; Android: Bionic pthread owns the 8 MiB worker stack (rt_pal_thread_spawn_tc sets the tc guard);
-                    ;; the slab emergency TC gets its own 128 KiB mapping (workers live for the process lifetime).
-                    (let ((w i64 (+ warr (* i 192)))
-                          (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                          (tid_out i64 (ptr->i64 (alloca 8))))
-                      (if (== tc 0)
-                        (progn
-                          (call-void "rt_spin_unlock" slk)
-                          (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
-                          (ret)))
-                      (if (!= slab_en 0)
-                        (let ((etc i64 (sys mmap 0 131072 3 34 -1 0)))
-                          (if (or (<= etc 0) (u> etc -4096))
-                            (progn
-                              (sys-void munmap tc 131072)
-                              (call-void "rt_spin_unlock" slk)
-                              (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
-                              (ret)))
-                          (store i64 (i64->ptr tc) 124104 etc)))
-                      (store i64 (i64->ptr w) 72 i)
-                      (store i64 (i64->ptr w) 184 sim_seed)
-                      (store i64 (i64->ptr w) 48 tc)
-                      (store i64 (i64->ptr (+ tc 122880)) 0 1125899906842624)
-                      (store i64 (i64->ptr (+ tc 122888)) 0 0)
-                      (store i64 (i64->ptr (+ tc 122896)) 0 w)
-                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_worker_entry") w tc tid_out) 0)
-                        (progn
-                          (if (!= slab_en 0) (sys-void munmap (load i64 (i64->ptr tc) 124104) 131072))
-                          (sys-void munmap tc 131072)
-                          (call-void "rt_spin_unlock" slk)
-                          (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
-                          (ret)))))
                   (portable
                     (let* ((w i64 (+ warr (* i 192)))
                            ;; Append a dedicated emergency TC after the OS stack, without reducing stack headroom.
@@ -227351,25 +227362,6 @@ KE U2 ^ !KE0 xA8w
               (if (== rc 0)
                 (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
             (ret (fix-word (shl ref 3)))))))
-
-    ;; Android --acr --lib alien_lib_shutdown gate (host thread, no TC): ACR scheduler workers, reactor, control,
-    ;; dirty-I/O and node threads are detached Bionic pthreads that live for the process, so once any of them started
-    ;; (or a node peer exists) shutdown fails closed with -1 (EBUSY) and the host must not dlclose the library;
-    ;; otherwise it is the stock rt_lib_shutdown (pool workers joined, globals released).
-    (routine "rt_acr_lib_shutdown" () -> (i64)
-      (attrs noguard no-tc)
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0) 0) (ret -1))
-      (let ((bk i64 (sym-addr "rt_peer_buckets"))
-            (b i64 0))
-        (while (< b 256)
-          (if (!= (load-acq i64 (i64->ptr (+ bk (shl b 3))) 0) 0) (ret -1))
-          (set! b (+ b 1))))
-      (tailcall "rt_lib_shutdown"))
    ))
 
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -227494,8 +227486,7 @@ KE U2 ^ !KE0 xA8w
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val"))
-      (list "rt_acr_lib_shutdown" nil (list "i64")))
+      (list "rt_acr_monitor" (list "val") (list "val")))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================
@@ -227990,43 +227981,28 @@ KE U2 ^ !KE0 xA8w
     ;; Populates 40-byte out_i buffer: [0]=mode, [8]=size, [16]=mtime_sec.
     (routine "rt_acr_dio_stat_at" ((dirfd i64) (cpath i64) (stx_flags i64) (fstat_flags i64) (out_i i64)) -> (i64)
       (attrs noguard)
-      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
-      (impl
-        (android
-          (let ((buf ptr (alloca 256)))
-            (memset buf 0 256)
-            (let ((rc i64 (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags)))
-              (if (!= rc 0) (ret rc))
-              (let ((mode i64 (if (== (arch-id) 0)
-                                (and (zext i64 (load i32 buf 24)) 4294967295)
-                                (and (zext i64 (load i32 buf 16)) 4294967295))))
-                (store i64 (i64->ptr out_i) 0 mode)
-                (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
-                (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
-                (ret 0)))))
-        (portable
-          (let ((buf ptr (alloca 256)))
-            (memset buf 0 256)
-            (let ((rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
+      (let ((buf ptr (alloca 256)))
+        (memset buf 0 256)
+        (let ((rc i64 (sys statx dirfd cpath stx_flags 2047 (ptr->i64 buf))))
+          (if (== rc 0)
+            (progn
+              (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+              (store i64 (i64->ptr out_i) 8 (load i64 buf 40))
+              (store i64 (i64->ptr out_i) 16 (load i64 buf 112))
+              (ret 0)))
+          (if (or (== rc -38) (== rc -1))
+            (progn
+              (memset buf 0 256)
+              (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
               (if (== rc 0)
-                (progn
-                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-                  (store i64 (i64->ptr out_i) 8 (load i64 buf 40))
-                  (store i64 (i64->ptr out_i) 16 (load i64 buf 112))
-                  (ret 0)))
-              (if (or (== rc -38) (== rc -1))
-                (progn
-                  (memset buf 0 256)
-                  (set! rc (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags))
-                  (if (== rc 0)
-                    (let ((mode i64 (if (== (arch-id) 0)
-                                      (and (zext i64 (load i32 buf 24)) 4294967295)
-                                      (and (zext i64 (load i32 buf 16)) 4294967295))))
-                      (store i64 (i64->ptr out_i) 0 mode)
-                      (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
-                      (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
-                      (ret 0)))))
-              (ret rc))))))
+                (let ((mode i64 (if (== (arch-id) 0)
+                                  (and (zext i64 (load i32 buf 24)) 4294967295)
+                                  (and (zext i64 (load i32 buf 16)) 4294967295))))
+                  (store i64 (i64->ptr out_i) 0 mode)
+                  (store i64 (i64->ptr out_i) 8 (load i64 buf 48))
+                  (store i64 (i64->ptr out_i) 16 (load i64 buf 88))
+                  (ret 0)))))
+          (ret rc))))
 
     ;; Stat an open fd via AT_EMPTY_PATH (4096) into 48-byte i64 buffer out_i.
     (routine "rt_acr_dio_stat_fd" ((fd i64) (out_i i64)) -> (i64)
@@ -229608,23 +229584,16 @@ KE U2 ^ !KE0 xA8w
           (progn
             (call-void "rt_acr_dio_fd_read_line" 0 0 arg0 job)
             (ret)))
-        ;; OP 15: sys-exec / OP 16: proc-spawn. Android denies !exec at compile time and its app sandbox forbids
-        ;; fork + execve, so both fail closed there without linking the raw clone(SIGCHLD) child path.
-        (impl
-          (android
-            (if (or (== op 15) (== op 16))
-              (progn
-                (store i64 (i64->ptr job) 88 1)
-                (ret))))
-          (portable
-            (if (== op 15)
-              (progn
-                (call-void "rt_acr_dio_exec_sys_exec" job)
-                (ret)))
-            (if (== op 16)
-              (progn
-                (call-void "rt_acr_dio_exec_proc_spawn" job)
-                (ret)))))
+        ;; OP 15: sys-exec
+        (if (== op 15)
+          (progn
+            (call-void "rt_acr_dio_exec_sys_exec" job)
+            (ret)))
+        ;; OP 16: proc-spawn
+        (if (== op 16)
+          (progn
+            (call-void "rt_acr_dio_exec_proc_spawn" job)
+            (ret)))
         ;; OP 17: proc-write
         (if (== op 17)
           (progn
@@ -229702,18 +229671,6 @@ KE U2 ^ !KE0 xA8w
       (impl
         (apple
           ;; Apple: libSystem pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
-          (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                (tid_out i64 (ptr->i64 (alloca 8)))
-                (entry i64 (if (!= lane 0)
-                             (sym-addr "rt_acr_dio_fast_worker_entry")
-                             (sym-addr "rt_acr_dio_worker_entry"))))
-            (if (== tc 0) (ret -1))
-            (if (< (call "rt_pal_thread_spawn_tc" entry wid tc tid_out) 0)
-              (progn (sys-void munmap tc 131072) (ret -1)))
-            (ret 0)))
-        ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-        (android
-          ;; Android: Bionic pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
           (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                 (tid_out i64 (ptr->i64 (alloca 8)))
                 (entry i64 (if (!= lane 0)
@@ -231199,52 +231156,6 @@ KE U2 ^ !KE0 xA8w
     (list 'svc 0)
     (list 'ret)))
 
-;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
-;; release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
-(def xa-acr-android-blocked-stub-p (lbl)
-  (or (equal lbl "rt_acr_sys_io_uring_setup") (equal lbl "rt_acr_sys_io_uring_enter")
-      (equal lbl "rt_acr_sys_io_uring_register") (equal lbl "rt_acr_sys_epoll_pwait2")))
-
-;; Drop normalized x86-64 IR up to and including the next ret (op 21).
-(def- xa-acr-x64-drop-to-ret (ir)
-  (cond
-    ((null ir) nil)
-    ((fx= (car (car ir)) 21) (cdr ir))
-    (t (xa-acr-x64-drop-to-ret (cdr ir)))))
-
-;; Rewrite Android-blocked x86-64 stubs in normalized IR to `mov rax, -38; ret` (zero blocked syscall instructions).
-(def- xa-acr-x64-android-stub-loop (ir acc)
-  (cond
-    ((null ir) (reverse acc))
-    ((and (fx= (car (car ir)) 0) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
-     (xa-acr-x64-android-stub-loop (xa-acr-x64-drop-to-ret (cdr ir))
-       (cons (list 21) (cons (list 4 0 -38) (cons (car ir) acc)))))
-    (t (xa-acr-x64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
-
-;; x86-64 reactor syscall stubs for x86-64 Android: io_uring and epoll_pwait2 return -ENOSYS without a syscall.
-(def xa-acr-reactor-x64-asm-ir-android ()
-  (xa-acr-x64-android-stub-loop (xa-acr-reactor-x64-asm-ir) nil))
-
-;; Drop AArch64 ASM IR up to and including the next (ret).
-(def- xa-acr-a64-drop-to-ret (ir)
-  (cond
-    ((null ir) nil)
-    ((equal (car ir) (list 'ret)) (cdr ir))
-    (t (xa-acr-a64-drop-to-ret (cdr ir)))))
-
-;; Rewrite Android-blocked AArch64 stubs to `movn x0, #37; ret` (-ENOSYS, zero blocked svc instructions).
-(def- xa-acr-a64-android-stub-loop (ir acc)
-  (cond
-    ((null ir) (reverse acc))
-    ((and (eq (car (car ir)) 'lbl) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
-     (xa-acr-a64-android-stub-loop (xa-acr-a64-drop-to-ret (cdr ir))
-       (cons (list 'ret) (cons (list 'movn 0 37 0) (cons (car ir) acc)))))
-    (t (xa-acr-a64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
-
-;; AArch64 reactor syscall stubs for aarch64-linux-android: io_uring and epoll_pwait2 return -ENOSYS without an svc.
-(def xa-acr-reactor-a64-asm-ir-android ()
-  (xa-acr-a64-android-stub-loop (xa-acr-reactor-a64-asm-ir) nil))
-
 ;; Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
 (def xa-acr-reactor-asm-roots ()
   (list
@@ -232179,25 +232090,19 @@ KE U2 ^ !KE0 xA8w
         (ret (if (>= d 1000000000) 1000000000 d))))
 
     ;; Use nanosecond waits only for positive timeouts. Cache kernel/policy rejection process-wide
-    ;; and retry the same wait using rounded-up milliseconds. The 1s cap encodes as {1, 0}. Android always waits in
-    ;; milliseconds: app seccomp policies before Android 15 kill the process (SIGSYS) on epoll_pwait2.
+    ;; and retry the same wait using rounded-up milliseconds. The 1s cap encodes as {1, 0}.
     (routine "rt_acr_reactor_epoll_wait" ((epfd i64) (buf i64) (ns i64) (ts i64)) -> (i64)
       (attrs noguard)
-      (impl
-        (android
-          (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
-          (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
-        (portable
-          (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
-          (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
-            (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
-              (let ((sec i64 (if (>= ns 1000000000) 1 0)))
-                (store i64 (i64->ptr ts) 0 sec)
-                (store i64 (i64->ptr ts) 8 (- ns (* sec 1000000000)))
-                (let ((rc i64 (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8)))
-                  (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
-                  (store-rel i64 (i64->ptr disabled) 0 1)))))
-          (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))))
+      (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
+      (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
+        (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
+          (let ((sec i64 (if (>= ns 1000000000) 1 0)))
+            (store i64 (i64->ptr ts) 0 sec)
+            (store i64 (i64->ptr ts) 8 (- ns (* sec 1000000000)))
+            (let ((rc i64 (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8)))
+              (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
+              (store-rel i64 (i64->ptr disabled) 0 1)))))
+      (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
 
     ;; Poll an integrated epoll shard on its owning worker, or steal-poll it without blocking.
     ;; Preserve #236's wait_until/sleep-mode handshake; only the owner drains its eventfd.
@@ -232688,9 +232593,6 @@ KE U2 ^ !KE0 xA8w
                 (impl
                   (apple
                     (progn))
-                  ;; Android: app seccomp policy kills io_uring_setup (SIGSYS), so Android shards always run epoll.
-                  (android
-                    (progn))
                   (portable
                     (if (!= uring_req 0)
                       (call-void "rt_acr_uring_init_shards" shards nshards))))
@@ -232702,19 +232604,6 @@ KE U2 ^ !KE0 xA8w
                             (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                             (tid_out i64 (ptr->i64 (alloca 8))))
                         ;; Apple: libSystem pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
-                        (if (== tc 0)
-                          (progn (call-void "rt_spin_unlock" lk)
-                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-                        (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_reactor_entry") sb tc tid_out) 0)
-                          (progn (sys-void munmap tc 131072)
-                                 (call-void "rt_spin_unlock" lk)
-                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))))
-                    ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-                    (android
-                      (let ((sb i64 (+ shards (shl si 7)))
-                            (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                            (tid_out i64 (ptr->i64 (alloca 8))))
-                        ;; Android: Bionic pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
                         (if (== tc 0)
                           (progn (call-void "rt_spin_unlock" lk)
                                  (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
@@ -233124,55 +233013,35 @@ KE U2 ^ !KE0 xA8w
     ;; Portable nofollow lstat helper taking i64 out_i (mode@0, ino@24, dev@32) with statx -> newfstatat fallback.
     (routine "rt_acr_ux_lstat" ((cpath i64) (out_i i64)) -> (i64)
       (attrs noguard)
-      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
-      (impl
-        (android
-          (let ((buf ptr (alloca 256)))
-            (memset buf 0 256)
-            (let ((rc i64 (sys newfstatat -100 cpath (ptr->i64 buf) 256)))
-              (if (!= rc 0) (ret rc))
-              (let* ((st_dev i64 (load i64 buf 0))
-                     (maj i64 (or (and (shr st_dev 8) 4095)
-                                  (and (shr st_dev 32) 4294963200)))
-                     (min i64 (or (and st_dev 255)
-                                  (and (shr st_dev 12) 4294967040)))
-                     (mode i64 (if (== (arch-id) 0)
-                                 (and (zext i64 (load i32 buf 24)) 4294967295)
-                                 (and (zext i64 (load i32 buf 16)) 4294967295))))
-                (store i64 (i64->ptr out_i) 0 mode)
-                (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
-                (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
-                (ret 0)))))
-        (portable
-          (let ((buf ptr (alloca 256)))
-            (memset buf 0 256)
-            (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
+      (let ((buf ptr (alloca 256)))
+        (memset buf 0 256)
+        (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
+          (if (== rc 0)
+            (progn
+              (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+              (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
+              (store i64 (i64->ptr out_i) 32
+                (or (shl (zext i64 (load i32 buf 136)) 32)
+                    (and (zext i64 (load i32 buf 140)) 4294967295)))
+              (ret 0)))
+          (if (or (== rc -38) (== rc -1))
+            (progn
+              (memset buf 0 256)
+              (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
               (if (== rc 0)
-                (progn
-                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-                  (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
-                  (store i64 (i64->ptr out_i) 32
-                    (or (shl (zext i64 (load i32 buf 136)) 32)
-                        (and (zext i64 (load i32 buf 140)) 4294967295)))
-                  (ret 0)))
-              (if (or (== rc -38) (== rc -1))
-                (progn
-                  (memset buf 0 256)
-                  (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
-                  (if (== rc 0)
-                    (let* ((st_dev i64 (load i64 buf 0))
-                           (maj i64 (or (and (shr st_dev 8) 4095)
-                                        (and (shr st_dev 32) 4294963200)))
-                           (min i64 (or (and st_dev 255)
-                                        (and (shr st_dev 12) 4294967040)))
-                           (mode i64 (if (== (arch-id) 0)
-                                       (and (zext i64 (load i32 buf 24)) 4294967295)
-                                       (and (zext i64 (load i32 buf 16)) 4294967295))))
-                      (store i64 (i64->ptr out_i) 0 mode)
-                      (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
-                      (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
-                      (ret 0)))))
-              (ret rc))))))
+                (let* ((st_dev i64 (load i64 buf 0))
+                       (maj i64 (or (and (shr st_dev 8) 4095)
+                                    (and (shr st_dev 32) 4294963200)))
+                       (min i64 (or (and st_dev 255)
+                                    (and (shr st_dev 12) 4294967040)))
+                       (mode i64 (if (== (arch-id) 0)
+                                   (and (zext i64 (load i32 buf 24)) 4294967295)
+                                   (and (zext i64 (load i32 buf 16)) 4294967295))))
+                  (store i64 (i64->ptr out_i) 0 mode)
+                  (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
+                  (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
+                  (ret 0)))))
+          (ret rc))))
 
     ;; Non-blocking green-actor wrapper for (unix-listen path).
     (routine "rt_acr_unix_listen" ((path val)) -> (val)
@@ -234385,22 +234254,18 @@ KE U2 ^ !KE0 xA8w
 
     ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
     ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
-    ;; policy, ...; always -ENOSYS on Android). This does not initialize reactors or report the backend actually selected.
+    ;; policy, ...). This does not initialize reactors or report the backend actually selected.
     (routine "rt_acr_uring_probe" () -> (i64)
       (attrs noguard)
-      ;; Android: never issue io_uring_setup (app seccomp policy kills the process with SIGSYS); report -ENOSYS.
-      (impl
-        (android (ret -38))
-        (portable
-          (let ((params i64 (ptr->i64 (alloca 128)))
-                (i i64 0))
-            (while (< i 128)
-              (store i64 (i64->ptr (+ params i)) 0 0)
-              (set! i (+ i 8)))
-            (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
-              (if (< rfd 0) (ret rfd))
-              (sys-void close rfd)
-              (ret 1))))))
+      (let ((params i64 (ptr->i64 (alloca 128)))
+            (i i64 0))
+        (while (< i 128)
+          (store i64 (i64->ptr (+ params i)) 0 0)
+          (set! i (+ i 8)))
+        (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
+          (if (< rfd 0) (ret rfd))
+          (sys-void close rfd)
+          (ret 1))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
     ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
@@ -235425,18 +235290,6 @@ KE U2 ^ !KE0 xA8w
                   (sys-void munmap tc 131072)
                   (call-void "rt_spin_unlock" lk)
                   (ret)))))
-          ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-          (android
-            ;; Android: Bionic pthread (8 MiB stack owned by pthreads) via rt_pal_thread_spawn_tc.
-            (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                  (tid_out i64 (ptr->i64 (alloca 8))))
-              (if (== tc 0)
-                (progn (call-void "rt_spin_unlock" lk) (ret)))
-              (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_ctrl_worker_entry") 0 tc tid_out) 0)
-                (progn
-                  (sys-void munmap tc 131072)
-                  (call-void "rt_spin_unlock" lk)
-                  (ret)))))
           (portable
             (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
               (if (or (<= stk 0) (u> stk -4096))
@@ -235621,10 +235474,6 @@ KE U2 ^ !KE0 xA8w
             (apple
               (if (> tid 0)
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))
-            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
-            (android
-              (if (> tid 0)
-                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
             (portable
               (if (and (!= sb 0) (> tid 0))
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
@@ -235798,10 +235647,6 @@ KE U2 ^ !KE0 xA8w
             (apple
               (if (> tid 0)
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))
-            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
-            (android
-              (if (> tid 0)
-                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
             (portable
               (if (and (!= sb 0) (> tid 0))
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
@@ -235830,23 +235675,6 @@ KE U2 ^ !KE0 xA8w
             (impl
               (apple
                 ;; Apple: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
-                (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                      (tid_out i64 (ptr->i64 (alloca 8))))
-                  (if (== tc 0)
-                    (progn
-                      (call "rt_w2p_hs_rel" cfd)
-                      (sys-void close cfd)
-                      (continue)))
-                  (store i64 (i64->ptr tc) 584 0)
-                  (store i64 (i64->ptr tc) 592 0)
-                  (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_conn_loop") cfd tc tid_out) 0)
-                    (progn
-                      (sys-void munmap tc 131072)
-                      (call "rt_w2p_hs_rel" cfd)
-                      (sys-void close cfd)))))
-              ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-              (android
-                ;; Android: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
                 (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                       (tid_out i64 (ptr->i64 (alloca 8))))
                   (if (== tc 0)
@@ -235983,27 +235811,6 @@ KE U2 ^ !KE0 xA8w
                                (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
                     (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
                     (ret (true)))
-                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-                  (android
-                    ;; Android: pthread-owned accept-loop stack via rt_pal_thread_spawn_tc.
-                    (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                          (tid_out i64 (ptr->i64 (alloca 8))))
-                      (if (== tc 0)
-                        (progn (sys-void close fd)
-                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
-                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
-                      (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
-                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
-                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
-                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_accept_loop") fd tc tid_out) 0)
-                        (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
-                               (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
-                               (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
-                               (sys-void munmap tc 131072) (sys-void close fd)
-                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
-                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
-                    (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
-                    (ret (true)))
                   (portable
                     (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
                       (if (or (<= stk 0) (u> stk -4096))
@@ -236083,67 +235890,6 @@ KE U2 ^ !KE0 xA8w
                 (impl
                   (apple
                     ;; Apple: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
-                    (let ((ctx i64 (call "rt_acr_conn_alloc")))
-                      (if (== ctx 0)
-                        (progn
-                          (sys-void close fd)
-                          (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                          (ret (nil))))
-                      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
-                            (tid_out i64 (ptr->i64 (alloca 8))))
-                        (if (== tc 0)
-                          (progn
-                            (call-void "rt_acr_conn_release" ctx)
-                            (sys-void close fd)
-                            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                            (ret (nil))))
-                        (store i64 (i64->ptr tc) 584 0)
-                        (store i64 (i64->ptr tc) 592 0)
-                        (let ((now i64 (call "rt_w1s_now_ns")))
-                          (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
-                            (progn
-                              (call-void "rt_acr_conn_release" ctx)
-                              (sys-void munmap tc 131072)
-                              (sys-void close fd)
-                              (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
-                              (ret (nil)))))
-                        (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
-                               (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
-                               (new_gen i64 (+ old_gen 1)))
-                          (store i64 (i64->ptr ctx) 0 fd)
-                          (store i64 (i64->ptr ctx) 8 peer)
-                          (store i64 (i64->ptr ctx) 24 ni)
-                          (store i64 (i64->ptr ctx) 32 new_gen)
-                          (store-rel i64 (i64->ptr peer) 32 new_gen)
-                          (store-rel i64 (i64->ptr peer) 8 fd)
-                          (if (>= old_fd 0)
-                            (progn
-                              (call-void "rt_acr_reactor_del_fd" old_fd)
-                              (sys-void shutdown old_fd 2)))
-                          (call-void "rt_spin_unlock" (+ peer 16))
-                          (if (>= old_fd 0)
-                            (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
-                          (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
-                            (progn
-                              (let ((now2 i64 (call "rt_w1s_now_ns")))
-                                (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
-                                  (progn
-                                    (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
-                                             (== (load-acq i64 (i64->ptr peer) 32) new_gen))
-                                      (progn
-                                        (store-rel i64 (i64->ptr peer) 8 -1)
-                                        (call-void "rt_acr_reactor_del_fd" fd)))
-                                    (call-void "rt_spin_unlock" (+ peer 16)))))
-                              (call-void "rt_acr_conn_release" ctx)
-                              (sys-void munmap tc 131072)
-                              (sys-void close fd)
-                              (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
-                              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
-                              (ret (nil)))))
-                        (ret (true)))))
-                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
-                  (android
-                    ;; Android: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
                     (let ((ctx i64 (call "rt_acr_conn_alloc")))
                       (if (== ctx 0)
                         (progn
@@ -240133,12 +239879,6 @@ KE U2 ^ !KE0 xA8w
 
 ;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()
-  (xa-acr-c-full-manifest-r15 nil))
-
-;; Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
-;; touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
-;; epoll_pwait2 return -ENOSYS without a syscall).
-(def- xa-acr-c-full-manifest-r15 (r15-p)
   (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
          (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
          (all-forms (xa-append-fast (xa-acr-rt-forms)
@@ -240147,9 +239887,8 @@ KE U2 ^ !KE0 xA8w
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
                      (xa-append-fast dio-sigs
                        (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-par-expected-sigs)))))
-         (all-asm (xa-append-fast (if r15-p (xa-acr-rt-asm-ir-r15) (xa-acr-rt-asm-ir))
-                    (xa-append-fast (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))
-                      (xa-acr-c-legacy-epoll-wait-asm))))
+         (all-asm (xa-append-fast (xa-acr-rt-asm-ir)
+                    (xa-append-fast (xa-acr-reactor-x64-asm-ir) (xa-acr-c-legacy-epoll-wait-asm))))
          (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
                       (xa-append-fast (xa-acr-reactor-asm-roots)
                         (list (list "rt_acr_sys_epoll_wait"
@@ -240250,215 +239989,6 @@ KE U2 ^ !KE0 xA8w
              (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))
 
 ;;; ============================================================================
-;;; 3b. x86-64 Android (tc-r15) ACR Relocatable Object Pipeline
-;;; ============================================================================
-
-;; Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
-;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
-(def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf)
-  (if (null funcs)
-    (list cmod irs mf)
-    (let* ((afn (car funcs))
-           (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn-td afn fn-lbl-map data-map cmod nil nil ra-tgt td)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (new-cmod (nth 1 payload))
-               (ir (xa-peephole-for-mod (nth 0 payload) new-cmod))
-               (jtbl-map (if preempt-p
-                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p)
-          (xa-acr-x64-obj-compile-user (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil)
-            preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)))))))
-
-;; Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
-;; closed with -1 once detached ACR threads started.
-(def xa-acr-lib-shutdown-gate-x64 (ir acc)
-  (cond
-    ((null ir) (reverse acc))
-    ((equal (car ir) (list 7 "rt_lib_shutdown"))
-     (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
-    (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
-
-;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
-;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
-;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
-;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
-;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
-(def xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
-  (let* ((td1 (if (stringp td) (xa-tgt-lookup td) td))
-         (_tchk (if (null td1) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
-         (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
-                  (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
-         (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (s1 (xa-air-m4b-stage1-user-mt forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil)))
-         (top-fn (nth 0 s1))
-         (fn-lbl-map0 (nth 1 s1))
-         (cmod0b (nth 2 s1))
-         (data-map (nth 3 s1))
-         (lmod0 (nth 4 s1))
-         (uses-jit-p (nth 5 s1))
-         (bclo-refs0 (nth 6 s1)))
-    (if uses-jit-p
-      (error "acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime")
-      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
-             (lmod1 (nth 0 pass-res))
-             (bclo-refs1 (nth 1 pass-res))
-             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
-                           (xa-acr-reactor-bclo-fn-lbls
-                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
-             (man (xa-acr-c-full-manifest-r15 t))
-             (manifest (xa-acr-prepare-manifest man))
-             (stock-raw (cdr manifest))
-             (vr (car manifest)))
-        (cond
-          ((not (xa-acr-ok-p vr)) (error (cdr vr)))
-          ((not (null (xa-acr-man-bridge-map man)))
-           (error "acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest"))
-          (t
-           (let* ((vv (cdr vr))
-                  (opt-data (nth 0 vv))
-                  (opt-rforms0 (nth 1 vv))
-                  (opt-sigs (nth 2 vv))
-                  (opt-lbls (nth 3 vv))
-                  (asm-norm (nth 4 vv))
-                  (data-norm0 (nth 5 vv))
-                  (user-lfuncs (xa-air-mod-funcs lmod1))
-                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
-                  (opt-user-refs (if lib-p (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
-                  (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
-                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
-                  (opt-rforms (nth 0 shaken))
-                  (data-norm (nth 1 shaken))
-                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
-                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms td1 merged-sigs))
-                  (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
-                  (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
-                  (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
-                  (ver (xa-acr-verify-mod-par opt-lmod t))
-                  (_ver (if (null (nth 0 ver))
-                          (error (cat "acr-compile-x64-obj: optional AIR verification failed: "
-                                   (xa-be-x64-join-errs (nth 1 ver))))
-                          t))
-                  (ra-tgt (xa-air-ra-target-for-x64-td td1))
-                  (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
-                  (ur (xa-acr-x64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt td1 nil 0))
-                  (cmod0c (nth 0 ur))
-                  (u-irs (reverse (nth 1 ur)))
-                  (mf (nth 2 ur))
-                  (bclo-tbl (xa-air-rt-bclo-table))
-                  (bclo-refs2 (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
-                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
-                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
-                  (asm-refs (xa-acr-rt-stock-asm-refs))
-                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
-                  ;; export-c / extern-c / ffi-callback declarations, exactly as xa-obj-finish-x64 consumes them.
-                  (ffi (xa-cmod-ffi cmod0b))
-                  (exts (if (pairp ffi) (car ffi) nil))
-                  (exps (if (pairp ffi) (cdr ffi) nil))
-                  (cbs (xa-ffi-collect-callbacks cmod0b))
-                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-                  (extra-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls)))
-                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
-                  (rt-mod (car rt-pr))
-                  (rt-lbl-map (cdr rt-pr))
-                  (bclo-refs3 (xa-air-m4b-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
-                  (rt-mod-data (xa-air-mod-data rt-mod))
-                  (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
-                  (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
-                  ;; Bionic pthread_create start: the machine-level tc-r15 trampoline replaces the AIR placeholder.
-                  (pswap (xa-obj-x64-android-pthread-swap t (xa-air-mod-funcs rt-mod)))
-                  (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1 nil))
-                  (cmod1 (car rr))
-                  (rt-irs (cdr rr))
-                  (opt-dm (xa-air-build-data-map-loop opt-data (map)))
-                  (cmod1p (xa-air-preintern-data-loop opt-data cmod1))
-                  (or1 (xa-obj-x64-compile-fns-td opt-fns merged-lbls opt-dm cmod1p ra-tgt td1 nil))
-                  (cmod2 (car or1))
-                  (opt-irs (cdr or1))
-                  (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn t))
-                  (modf (car ipr))
-                  (init-ir (cdr ipr))
-                  (bclo-refs (xa-air-m4b-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
-                  (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
-                  (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
-                  (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
-                  (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
-                  (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
-                  (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
-                  (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
-                  (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
-                  (entry-ir (cond
-                              (lib-p (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil))
-                              (sa-p (xa-obj-x64-sa-anchor-main main-ir0))
-                              (t main-ir0)))
-                  (code-all (xa-obj-flatten-irs-rev
-                              (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm
-                                    (xa-obj-flatten-irs-rev rt-irs nil)
-                                    (xa-obj-flatten-irs-rev opt-irs nil)
-                                    (xa-obj-flatten-irs-rev u-irs nil) init-ir)
-                              nil))
-                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil)
-                                               (xa-air-m4b-rt-data-pal-for td1))
-                              0 49))
-                  (rt-bss-labels (cddr rt-split))
-                  ;; Patch acr_max_frame (fails closed if missing); the guard margin covers at least one 4 KiB page.
-                  (acr-data (cons (list (xa-op-id "align8"))
-                              (xa-acr-c-patch-max-frame data-norm (if (> mf 4096) mf 4096) nil)))
-                  (udata0 (xa-build-user-data modf))
-                  (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
-                  (ncode (xa-norm-insts code-all))
-                  (ndata (xa-norm-insts (xa-append-fast (car rt-split) (xa-append-fast acr-data udata))))
-                  (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names pfx) (list "main"))
-                           (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
-                  (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
-                  (def-m (->> (put (map) "xa_bss_base" t)
-                           (xa-rt-bss-bind-labels rt-bss-labels 0)
-                           (xa-obj-x64-collect-defs ncode)
-                           (xa-obj-x64-collect-defs ndata)))
-                  (_xcol (xa-obj-check-extern-collisions exts def-m))
-                  (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
-                  ;; Fail closed on any unresolved internal symbol: legitimate imports are the PAL / user extern-c set and
-                  ;; every call-ext of the ACR runtime routines.
-                  (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 nil))
-                  (_xchk (xa-obj-check-exts ext-syms (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1))))
-                  (exp-csyms (xa-obj-export-c-syms exps nil))
-                  (gdefs (if lib-p
-                           (xa-append-fast (xa-ffi-lifecycle-names pfx) exp-csyms)
-                           (cons "main" exp-csyms))))
-             (xa-obj-elf-emit
-               (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
-                 (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels)
-                       (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1)))))))))))
-
-;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
-;; Bionic pthreads); --gc-size sets the executable's main nursery.
-(def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
-  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
-         (defaults (put (put (map) "target" "x86-64-linux-android") "lib-prefix" ""))
-         (opts (xa-obj-cli-parse av defaults))
-         (tgt (get opts "target"))
-         (out-obj (get opts "out-obj"))
-         (file-path (get opts "file"))
-         (lib-p (not (null (get opts "lib"))))
-         (lib-pfx (get opts "lib-prefix"))
-         (o2 (not (null (get opts "o2"))))
-         (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
-                  (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
-         (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
-                  (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
-         (forms (xa-obj-read-forms-loop (list file-path) nil))
-         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)))
-         (bytes (xa-acr-compile-x64-obj-td forms tgt o2 t lib-p lib-pfx nursery-bytes)))
-    (xa-obj-write-file out-obj bytes)
-    out-obj))
-
-;;; ============================================================================
 ;;; 4. Public Compiler Entrypoints & Aggregated Self-Test
 ;;; ============================================================================
 
@@ -240509,39 +240039,8 @@ KE U2 ^ !KE0 xA8w
        (error "acr-frame-guard-selftest: missing acr_max_frame label accepted"))
       (t "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"))))
 
-;; True when normalized x86-64 IR contains a raw byte run starting with the GS segment prefix (0x65, the GS poll) or
-;; FSGSBASE, or a `syscall` right after `mov eax, n` for n in nums.
-(def- xa-acr-x64-ir-bad-android-p (ir nums prev)
-  (cond
-    ((null ir) nil)
-    ((let ((ins (car ir)))
-       (and (fx= (car ins) (xa-op-id "ascii")) (stringp (nth 1 ins)) (fx> (len (nth 1 ins)) 0)
-            (or (fx= (char-code-at (nth 1 ins) 0) 101)
-                (and (fx> (len (nth 1 ins)) 3) (fx= (char-code-at (nth 1 ins) 0) 243)
-                     (fx= (char-code-at (nth 1 ins) 2) 15) (fx= (char-code-at (nth 1 ins) 3) 174)))))
-     t)
-    ((and (fx= (car (car ir)) (xa-op-id "syscall")) (pairp prev) (fx= (car prev) (xa-op-id "mov-ri"))
-          (equal (nth 1 prev) 0) (not (null (member (nth 2 prev) nums))))
-     t)
-    (t (xa-acr-x64-ir-bad-android-p (cdr ir) nums (car ir)))))
-
-;; Self-test the x86-64 Android (tc-r15) ACR manifest: it validates, its handwritten IR has zero %gs / FSGSBASE bytes
-;; and zero arch_prctl / clone / clone3 / io_uring / epoll_pwait2 syscalls, and the Linux manifest keeps the GS poll.
-(def xa-acr-selftest-x64-android () (!jit !io !try)
-  (let* ((man (xa-acr-c-full-manifest-r15 t))
-         (vr (xa-acr-validate-manifest man))
-         (asm-r15 (xa-norm-insts (xa-acr-man-extra-asm-ir man)))
-         (asm-lnx (xa-norm-insts (xa-acr-man-extra-asm-ir (xa-acr-c-full-manifest)))))
-    (cond
-      ((not (xa-acr-ok-p vr)) (error (cat "acr-x64-android-selftest: manifest failed: " (cdr vr))))
-      ((xa-acr-x64-ir-bad-android-p asm-r15 (list 158 56 435 425 426 427 441) nil)
-       (error "acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall"))
-      ((not (xa-acr-x64-ir-bad-android-p asm-lnx (list 158) nil))
-       (error "acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)"))
-      (t "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"))))
-
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
+;; par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
 (def xa-acr-selftest-all () (!jit !io !try)
   (let* ((r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
@@ -240560,10 +240059,8 @@ KE U2 ^ !KE0 xA8w
          (r8 (xa-acr-selftest-frame-guard))
          (_8 (xa-acr-c-show-selftest r8))
          (r9 (xa-acr-selftest-rt-qos))
-         (_9 (xa-acr-c-show-selftest r9))
-         (r10 (xa-acr-selftest-x64-android))
-         (_10 (xa-acr-c-show-selftest r10)))
-    "acr-selftest-all ok (10/10)"))
+         (_9 (xa-acr-c-show-selftest r9)))
+    "acr-selftest-all ok (9/9)"))
 
 ;;; src/xa_acr_compile_a64.aln -- End-to-end AArch64 ACR green-actor compiler pipeline
 ;;; Assumes src/xa_compiler_all.aln + driver.aln + x64-switch.aln + a64-switch.aln +
@@ -240697,24 +240194,12 @@ KE U2 ^ !KE0 xA8w
     ((equal (car ir) (list 'ret)) (cdr ir))
     (t (xa-acr-a64-skip-to-ret (cdr ir)))))
 
-;; Drop every `msr TPIDR_EL0` from AArch64 ACR ASM IR for Android: Bionic owns TPIDR_EL0 (its TLS, errno and
-;; pthread_self), and the green-context switch only needs x28 to name the incoming TC.
-(def- xa-acr-a64-strip-tpidr (ir acc)
-  (cond
-    ((null ir) (reverse acc))
-    ((and (pairp (car ir)) (eq (car (car ir)) 'msr-tpidr)) (xa-acr-a64-strip-tpidr (cdr ir) acc))
-    (t (xa-acr-a64-strip-tpidr (cdr ir) (cons (car ir) acc)))))
-
 ;; Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
-;; Emits the raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple); Android keeps
-;; the Linux epoll stubs (io_uring / epoll_pwait2 stubbed to -ENOSYS) but never writes TPIDR_EL0.
+;; Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
 (def- xa-acr-a64-full-asm-ir-for (td)
-  (cond
-    ((and (not (null td)) (xa-tgt-android-p td))
-     (xa-acr-a64-strip-tpidr (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir-android)) nil))
-    ((or (null td) (xa-tgt-linux-kernel-p td))
-     (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir)))
-    (t (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil))))
+  (if (or (null td) (xa-tgt-linux-kernel-p td))
+    (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir))
+    (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil)))
 
 ;; Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
 (def- xa-acr-a64-full-asm-ir ()
@@ -241412,30 +240897,25 @@ KE U2 ^ !KE0 xA8w
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p ra-tgt sv-m
             (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)))))))
 
-;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
-;; fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
-(def xa-acr-lib-shutdown-gate-a64 (gate-p ir acc)
-  (cond
-    ((not gate-p) ir)
-    ((null ir) (reverse acc))
-    ((equal (car ir) (list 'b "rt_lib_shutdown"))
-     (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (list 'b "rt_acr_lib_shutdown") acc)))
-    (t (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (car ir) acc)))))
+;; Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+(def xa-acr-a64-check-obj-target (td)
+  (let ((td1 (if (stringp td) (xa-tgt-lookup td) td)))
+    (cond
+      ((null td1) (error (cat "acr-compile-a64-obj: unknown target: " (str td))))
+      ((not (equal (xa-tgt-isa td1) "aarch64"))
+       (error (cat "acr-compile-a64-obj: not an AArch64 target: " (str td))))
+      ((not (or (xa-tgt-apple-p td1) (xa-tgt-linux-p td1)))
+       (error (cat "acr-compile-a64-obj: ACR is not supported on target " (xa-tgt-name td1)
+                   " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")))
+      (t td1))))
 
 ;; Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
-;; reactor, pthread trampoline and zero svc; ELF64 on Linux; ELF64 on Android with the Linux epoll reactor, Bionic
-;; pthread_create threads and zero TPIDR_EL0 writes). Mirrors xa-acr-compile-user-forms-a64 (optional
+;; reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
 ;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 ;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 (def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
-  (let* ((td1 (if (stringp td) (xa-tgt-lookup td) td))
-         (_tchk (if (null td1) (error (cat "acr-compile-a64-obj: unknown target: " (str td))) t))
-         (_achk (if (equal (xa-tgt-isa td1) "aarch64") t
-                  (error (cat "acr-compile-a64-obj: not an AArch64 target: " (str td)))))
+  (let* ((td1 (xa-acr-a64-check-obj-target td))
          (apple-p (xa-tgt-apple-p td1))
-         (android-p (xa-tgt-android-p td1))
-         ;; Apple and Android start every runtime thread with pthread_create through the machine-level trampoline.
-         (pthread-p (or apple-p android-p))
          ;; iOS / iOS-sim objects are always libraries (no process entry point), as in the stock CLI.
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -241474,9 +240954,7 @@ KE U2 ^ !KE0 xA8w
                   (data-norm0 (nth 5 vv))
                   (user-lfuncs (xa-air-mod-funcs lmod1))
                   (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
-                  ;; Android libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
-                  (opt-user-refs (if (and android-p lib-p1) (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
+                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
                   (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
                   (opt-rforms (nth 0 shaken))
@@ -241514,9 +240992,9 @@ KE U2 ^ !KE0 xA8w
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
-                  ;; Apple and Android: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
+                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
                   ;; shaker kept it (objects that never start a thread must not reference its prep/fini helpers).
-                  (pswap (xa-obj-a64-apple-pthread-swap pthread-p (xa-air-mod-funcs rt-mod)))
+                  (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
                   (rt-fns (car pswap))
                   (rr (xa-obj-a64-compile-fns rt-fns rt-fn-lbl-map rt-dm cmod0r ra-tgt nil))
                   (cmod1 (car rr))
@@ -241530,9 +241008,8 @@ KE U2 ^ !KE0 xA8w
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
-                  ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
-                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) (cdr pswap)))
+                  ;; Apple objects that start threads also carry the machine-level pthread start trampoline (pswap).
+                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps apple-p (or lib-p1 has-ffi)) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
                   (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
@@ -241543,8 +241020,7 @@ KE U2 ^ !KE0 xA8w
                                          nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
                   (entry-ir (cond
-                              (lib-p1 (xa-acr-lib-shutdown-gate-a64 android-p (xa-be-a64-emit-lib-lifecycle-wrappers pfx)
-                                        nil))
+                              (lib-p1 (xa-be-a64-emit-lib-lifecycle-wrappers pfx))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                               (t main-ir0)))
                   (code-all (xa-obj-flatten-irs-rev
@@ -241599,9 +241075,10 @@ KE U2 ^ !KE0 xA8w
                   (error "xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
+         (_chk3 (xa-acr-a64-check-obj-target tgt))
          (forms (xa-obj-read-forms-loop (list file-path) nil))
-         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)))
-         (bytes (xa-acr-compile-a64-obj-td forms tgt o2 t lib-p lib-pfx nursery-bytes)))
+         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3))
+         (bytes (xa-acr-compile-a64-obj-td forms _chk3 o2 t lib-p lib-pfx nursery-bytes)))
     (xa-obj-write-file out-obj bytes)
     out-obj))
 
@@ -241612,35 +241089,10 @@ KE U2 ^ !KE0 xA8w
     ((and (pairp (car ir)) (eq (car (car ir)) 'svc)) t)
     (t (xa-acr-a64-ir-has-svc-p (cdr ir)))))
 
-;; True when AArch64 ASM IR contains an `msr TPIDR_EL0` or an svc preceded by `movz x8, #n` for n in nums.
-(def- xa-acr-a64-ir-bad-android-p (ir nums prev)
-  (cond
-    ((null ir) nil)
-    ((and (pairp (car ir)) (eq (car (car ir)) 'msr-tpidr)) t)
-    ((and (pairp (car ir)) (eq (car (car ir)) 'svc) (pairp prev) (eq (car prev) 'movz) (equal (nth 1 prev) 8)
-          (not (null (member (nth 2 prev) nums))))
-     t)
-    (t (xa-acr-a64-ir-bad-android-p (cdr ir) nums (car ir)))))
-
-;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
-;; live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
-;; positive/negative post-RA AArch64 preemption CFG checks.
+;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
+;; and positive/negative post-RA AArch64 preemption CFG checks.
 (def xa-acr-selftest-a64 () (!jit !io !try)
-  (let* ((and-td (xa-tgt-lookup "aarch64-linux-android"))
-         (and-asm-ir (xa-acr-a64-full-asm-ir-for and-td))
-         (_and-ir (if (xa-acr-a64-ir-bad-android-p and-asm-ir (list 220 435 425 426 427 441) nil)
-                    (error "acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc")
-                    t))
-         (and-man (xa-acr-a64-manifest-for and-asm-ir and-td))
-         (and-vr (xa-acr-validate-manifest and-man))
-         (_and-ok (if (not (xa-acr-ok-p and-vr))
-                    (error (cat "acr-a64-selftest: Android manifest failed: " (cdr and-vr)))
-                    (let* ((avv (cdr and-vr))
-                           (araw (xa-air-rt-full-raw-and-lbl-map))
-                           (asigs (xa-acr-merge-map (nth 2 avv) (nth 2 araw)))
-                           (_alv (xa-acr-a64-lower-and-verify-opt and-man (nth 0 avv) (nth 1 avv) asigs and-td)))
-                      t)))
-         (darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
+  (let* ((darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
          (darwin-asm-ir (xa-acr-a64-full-asm-ir-for darwin-td))
          (_no-svc (if (xa-acr-a64-ir-has-svc-p darwin-asm-ir)
                     (error "acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions")
@@ -241750,8 +241202,14 @@ KE U2 ^ !KE0 xA8w
                      (bad-neg (xa-try (lambda ()
                                 (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
                      (bad-ovf (xa-try (lambda ()
-                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
+                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824))))
+                     (bad-and (xa-try (lambda () (xa-acr-a64-check-obj-target "aarch64-linux-android"))))
+                     (bad-and2 (xa-try (lambda () (xa-acr-a64-check-obj-target "arm64-android")))))
                 (cond
+                  ((and (vecp bad-and) (eq (at bad-and 0) 'ok))
+                   (error "acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target"))
+                  ((and (vecp bad-and2) (eq (at bad-and2 0) 'ok))
+                   (error "acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target"))
                   ((not (equal fb expected-fb))
                    (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))
                   ((not (equal mf expected-fb))

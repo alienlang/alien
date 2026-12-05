@@ -1,9 +1,11 @@
-// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Pack a major.minor.patch Apple version tuple into LC_BUILD_VERSION u32 format.
@@ -126,30 +128,6 @@ pub fn xa_macho_vec_to_list_loop(v: Val, i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Convert a byte string into a plain list of byte integers.
-pub fn xa_macho_str_to_list_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        reverse(acc)
-    } else {
-        xa_macho_str_to_list_loop(s, al_wrap((i + 1)), n, cons((al_at(s, i) & 255), acc))
-    }
-}
-
-/// Normalize raw section bytes (list of ints, vector of ints, or string) into a list of byte integers.
-pub fn xa_macho_norm_bytes_list(bs: Val) -> Val {
-    if bs.is_none() {
-        None
-    } else if stringp(bs) {
-        xa_macho_str_to_list_loop(bs, 0, bs.len(), None)
-    } else if vecp(bs) {
-        xa_macho_vec_to_list_loop(bs, 0, bs.len(), None)
-    } else if pairp(bs) {
-        bs
-    } else {
-        panic!("{}", "xa-obj-macho-emit: section bytes must be list, vec, or string");
-    }
-}
-
 /// Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
 pub fn xa_macho_close_blk(blk: Val, done: Val) -> Val {
     if blk.is_none() {
@@ -205,37 +183,36 @@ pub fn xa_macho_zeros_str(n: Val) -> Val {
 
 /// Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
 pub fn xa_macho_u64_str(v: Val) -> Val {
-    bytes_concat(vec![bytes_u32((v & 4294967295)), bytes_u32(((v >> 32) & 4294967295))])
-}
-
-/// Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
-/// little-endian addend over the original bytes. Overlapping data relocations fail closed.
-pub fn xa_macho_data_str_loop(bs: Val, idx: Val, pats: Val, blk: Val, nblk: Val, done: Val) -> Val {
-    if ((!pats.is_none()) && (head(head(pats)) < idx)) {
-        panic!("{}", concat("xa-obj-macho-emit: overlapping .data relocations at offset ", head(head(pats)).to_string()));
-    } else if bs.is_none() {
-        xa_macho_join_done(xa_macho_close_blk(blk, done))
-    } else if (nblk >= 1024) {
-        xa_macho_data_str_loop(bs, idx, pats, None, 0, xa_macho_close_blk(blk, done))
-    } else if ((!pats.is_none()) && (head(head(pats)) == idx)) {
-        xa_macho_data_str_loop(xa_macho_list_drop(bs, 8), al_wrap((idx + 8)), tail(pats), cons(xa_macho_u64_str(tail(head(pats))), blk), al_wrap((nblk + 1)), done)
-    } else if ((pats.is_none() || (head(head(pats)) >= al_wrap((idx + 4)))) &&
-        (!tail(bs).is_none()) &&
-        (!tail(tail(bs)).is_none()) &&
-        (!tail(tail(tail(bs))).is_none())) {
-        let w = ((head(bs) & 255) | (al_wrap(((head(tail(bs)) & 255) << 8)) | (al_wrap(((head(tail(tail(bs))) & 255) << 16)) | al_wrap(((head(tail(tail(tail(bs)))) & 255) << 24)))));
-        xa_macho_data_str_loop(tail(tail(tail(tail(bs)))), al_wrap((idx + 4)), pats, cons(bytes_u32(w), blk), al_wrap((nblk + 1)), done)
+    if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+        bytes_u64(v)
     } else {
-        xa_macho_data_str_loop(tail(bs), al_wrap((idx + 1)), pats, cons(bytes_byte((head(bs) & 255)), blk), al_wrap((nblk + 1)), done)
+        let u = (if (v < 0) { (v + bigint("18446744073709551616")) } else { v });
+        let lo = al_mod(u, 4294967296);
+        let hi = al_mod(al_div((u - lo), 4294967296), 4294967296);
+        bytes_concat(vec![bytes_u32(lo), bytes_u32(hi)])
     }
 }
 
-/// Drop the first n elements of a list (fewer when the list is shorter).
-pub fn xa_macho_list_drop(xs: Val, n: Val) -> Val {
-    if (xs.is_none() || (n <= 0)) {
-        xs
+/// Apply each ascending .data relocation patch to an already flat payload, copying only the gaps and addends.
+// local
+fn xa_macho_patch_data_str(s: Val, pos: Val, pats: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        if acc.is_none() {
+            s
+        } else {
+            bytes_concat(reverse(cons((&s[pos..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+        }
     } else {
-        xa_macho_list_drop(tail(xs), al_wrap((n - 1)))
+        let p = head(pats);
+        let off = head(p);
+        if (off < pos) {
+            panic!("{}", concat("xa-obj-macho-emit: overlapping .data relocations at offset ", off.to_string()));
+        } else {
+            xa_macho_patch_data_str(s, al_wrap((off + 8)), tail(pats), cons(
+                xa_macho_u64_str(tail(p)),
+                cons((&s[pos..off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+            ))
+        }
     }
 }
 
@@ -638,9 +615,9 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
     let sdk0 = xa_obj_b_sdk(bundle);
     let sdk = (if (numberp(sdk0) && (sdk0 > 0)) { sdk0 } else { 0 });
     let text_str = xa_macho_bytes_str(xa_obj_b_text(bundle));
-    let data_bs = xa_macho_norm_bytes_list(xa_obj_b_data(bundle));
+    let data_str = xa_macho_bytes_str(xa_obj_b_data(bundle));
     let text_sz = text_str.len();
-    let data_sz = xa_list_len(data_bs);
+    let data_sz = data_str.len();
     let bss_sz = {
         let b = xa_obj_b_bss(bundle);
         if (numberp(b) && (b > 0)) {
@@ -758,7 +735,7 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
             hdr_str,
             text_str,
             xa_macho_zeros_str(text_pad),
-            xa_macho_data_str_loop(data_bs, 0, data_pats, None, 0, None),
+            xa_macho_patch_data_str(data_str, 0, data_pats, None),
             xa_macho_zeros_str(rel_pad),
             xa_macho_relocs_str_loop(trel_enc, None, 0, None),
             xa_macho_relocs_str_loop(drel_enc, None, 0, None),

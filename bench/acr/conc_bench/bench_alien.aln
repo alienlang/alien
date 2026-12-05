@@ -349,10 +349,11 @@
   (park-forever))
 
 ;; Start the supervised ACR HTTP/1.1 keep-alive server, print READY <port>, and serve until killed.
+;; Four SO_REUSEPORT listeners mirror the four per-worker listeners of bench_c.c.
 (def- cmd-http-server ((args (list str))) -> i64 (!io !actors !dyn)
   (let* ((port (parse-nonneg-or args 1 0))
          (handler (make-http-router))
-         (srv (http/acr-http-start port handler (map ':max-keep-alive-requests 10000)))
+         (srv (http/acr-http-start port handler (map ':max-keep-alive-requests 10000 ':acceptors 4 ':reuseport t)))
          (_chk (assert-ok "http-srv-started" (mapp srv)))
          (bound-port (http/acr-http-port srv)))
     (print (cat "READY " (str bound-port)))

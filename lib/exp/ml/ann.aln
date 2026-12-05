@@ -668,14 +668,15 @@
 
   ;; k-recall@k (FAISS "intersection" measure): mean size of (top-k result intersect top-k truth) / k.
   ;; lk and gk are the row strides of labels and gt; a row shorter than k is scanned only within its
-  ;; own stride (never into the next query), and nq, k, lk or gk <= 0 gives 0.0.
+  ;; own stride (never into the next query), and nq, k, lk or gk <= 0 gives 0.0. The nq * k
+  ;; denominator is formed in f64 so an extreme k cannot wrap the fixnum product.
   (def ann-recall-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
     (if (or (fx<= nq 0) (fx<= k 0) (fx<= lk 0) (fx<= gk 0))
       0.0
       (progn
         (check-rows "ann-recall-at-k" "labels" labels lk nq)
         (check-rows "ann-recall-at-k" "gt" gt gk nq)
-        (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64 (fx* nq k))))))
+        (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64* (f64 nq) (f64 k))))))
 
   ;; Counts queries whose true nearest neighbor appears in the first min(k, lk) results. A negative
   ;; (-1 padding) truth means the query has no neighbor, so it never matches the -1 padding of a short row.

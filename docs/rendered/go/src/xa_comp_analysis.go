@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2699 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2704 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -16744,15 +16744,15 @@ func xaModRwImplForm(f any, env any) any {
 	return alCons(alHead(f), alCons([]any{ntr, nty}, nds))
 }
 
-// Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
-// copies, and qualifies forms.
-func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, acc any) any {
+// Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+// processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
+func xaModRwTopListU(globalDecls any, partial any, forms any, env any, stk any, acc any) any {
 	if (forms == nil) {
 		if (stk == nil) {
-			return reverse(acc)
+			return alCons(reverse(acc), nth(4, env))
 		} else {
 			top := alHead(stk)
-			return xaModRwTopList(globalDecls, partial, alTail(top), alHead(top), alTail(stk), acc)
+			return xaModRwTopListU(globalDecls, partial, alTail(top), alHead(top), alTail(stk), acc)
 		}
 	} else {
 		f := alHead(forms)
@@ -16779,7 +16779,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					xaNthSafe(12, env),
 					xaNthSafe(13, env),
 				}
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(alTail(f)),
@@ -16805,19 +16805,19 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					xaNthSafe(12, env),
 					xaNthSafe(13, env),
 				}
-				return xaModRwTopList(globalDecls, partial, alTail(forms), nenv, stk, acc)
+				return xaModRwTopListU(globalDecls, partial, alTail(forms), nenv, stk, acc)
 			} else if alEqual(hn, "export") {
 				if (curmod == nil) {
-					return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(f, acc))
+					return xaModRwTopListU(globalDecls, partial, alTail(forms), env, stk, alCons(f, acc))
 				} else {
-					return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, acc)
+					return xaModRwTopListU(globalDecls, partial, alTail(forms), env, stk, acc)
 				}
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local")) {
 				cp := xaModRwDefCopy(f, env)
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(forms),
@@ -16826,7 +16826,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					func() any { if (cp == nil) { return alCons(xaModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaModRwDefForm(f, env), acc)) }(),
 				)
 			} else if alEqual(hn, "trait") {
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(forms),
@@ -16835,7 +16835,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					alCons(xaModRwTraitForm(f, env), acc),
 				)
 			} else if alEqual(hn, "impl") {
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(forms),
@@ -16844,7 +16844,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					alCons(xaModRwImplForm(f, env), acc),
 				)
 			} else if alEqual(hn, "defmacro") {
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(forms),
@@ -16867,7 +16867,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 				_fchk := xaMacValidateFields(fields, "Struct error", qname, nil)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
 				nfs := xaModRwStructFields(fields, tpset, env, nil)
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(forms),
@@ -16880,7 +16880,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 				tpset := xaStrListToAvl(nth(2, hinfo), nil)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
 				nvs := xaModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)
-				return xaModRwTopList(
+				return xaModRwTopListU(
 					globalDecls,
 					partial,
 					alTail(forms),
@@ -16896,7 +16896,7 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
 					nhdr := xaModRwTopHdr(nth(1, f), curmod)
 					ntgt := xaModRwType(nth(2, f), tpset, env)
-					return xaModRwTopList(
+					return xaModRwTopListU(
 						globalDecls,
 						partial,
 						alTail(forms),
@@ -16908,14 +16908,19 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 			} else {
 				nf := xaModRwExpr(f, nil, env)
 				outf := func() any { if (curmod == nil) { return nf }; return []any{alSym("__xa_mod_top"), curmod, nf} }()
-				return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(outf, acc))
+				return xaModRwTopListU(globalDecls, partial, alTail(forms), env, stk, alCons(outf, acc))
 			}
 		} else {
 			nf := xaModRwExpr(f, nil, env)
 			outf := func() any { if (curmod == nil) { return nf }; return []any{alSym("__xa_mod_top"), curmod, nf} }()
-			return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(outf, acc))
+			return xaModRwTopListU(globalDecls, partial, alTail(forms), env, stk, alCons(outf, acc))
 		}
 	}
+}
+
+// Explicit-stack Pass 2 of module expansion returning only the rewritten forms.
+func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, acc any) any {
+	return alHead(xaModRwTopListU(globalDecls, partial, forms, env, stk, acc))
 }
 
 // Records every non-exported `mod/name` symbol of one module into the module-privacy map.
@@ -17665,9 +17670,14 @@ func xaModIfmTypes(ifm any, acc any) any {
 	}
 }
 
+// Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
+func xaExpandModulesIfExt(forms any, ifm any) any {
+	return xaExpandModulesWithModsExt(forms, xaModIfmTypes(ifm, nil), xaModIfmMods(ifm, nil), ifm, nil)
+}
+
 // Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 func xaExpandModulesIfOpt(forms any, ifm any, partial any) any {
-	return xaExpandModulesWithModsOpt(forms, xaModIfmTypes(ifm, nil), xaModIfmMods(ifm, nil), partial)
+	return alHead(xaExpandModulesWithModsExt(forms, xaModIfmTypes(ifm, nil), xaModIfmMods(ifm, nil), ifm, partial))
 }
 
 // Module-system expander with optional sibling type and module metadata for XAO builds.
@@ -17675,9 +17685,9 @@ func xaExpandModulesIf(forms any, ifm any) any {
 	return xaExpandModulesIfOpt(forms, ifm, nil)
 }
 
-// Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
-// sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
-func xaExpandModulesWithModsOpt(forms any, outerTypes any, seedMods any, partial any) any {
+// Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+// trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+func xaExpandModulesWithModsExt(forms any, outerTypes any, seedMods any, trIfm any, partial any) any {
 	globalTypes := xaModPrescanTypes(forms, outerTypes)
 	globalDecls := xaModPutTdecls(xaAvlKeysStk([]any{globalTypes}, nil), globalTypes, nil)
 	seedExptyps := func() any { if (seedMods == nil) { return nil }; return xaModSeedExptyps(xaAvlKeysStk([]any{seedMods}, nil), seedMods, nil) }()
@@ -17704,14 +17714,26 @@ func xaExpandModulesWithModsOpt(forms any, outerTypes any, seedMods any, partial
 		toptypes,
 		topadt,
 	}
-	rws := xaModRwTopList(globalDecls, partial, forms, env0, nil, nil)
-	if (modmap == nil) {
-		return rws
-	} else {
-		privmap := xaModBuildPrivmapLoop(xaAvlKeysStk([]any{modmap}, nil), modmap, nil)
-		authcounts := xaModBuildAuthcounts(globalDecls, rws, nil)
-		return alCons([]any{alSym("__xa_mod_priv_meta"), privmap, authcounts}, rws)
-	}
+	rwp := xaModRwTopListU(globalDecls, partial, forms, env0, nil, nil)
+	rws := alHead(rwp)
+	topUnqual := alTail(rwp)
+	_tic := xaTrChkUnqualImports(forms, trIfm, topUnqual)
+	out := func() any {
+		if (modmap == nil) {
+			return rws
+		} else {
+			privmap := xaModBuildPrivmapLoop(xaAvlKeysStk([]any{modmap}, nil), modmap, nil)
+			authcounts := xaModBuildAuthcounts(globalDecls, rws, nil)
+			return alCons([]any{alSym("__xa_mod_priv_meta"), privmap, authcounts}, rws)
+		}
+	}()
+	return alCons(out, topUnqual)
+}
+
+// Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+// sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+func xaExpandModulesWithModsOpt(forms any, outerTypes any, seedMods any, partial any) any {
+	return alHead(xaExpandModulesWithModsExt(forms, outerTypes, seedMods, nil, partial))
 }
 
 // Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
@@ -23021,19 +23043,46 @@ func xaTrMacroHitMs(ms any, tlow any, mset any, meta any) any {
 	}
 }
 
-// Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
-// silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
-// expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
-func xaTrChkMacroCollide(forms any, ifm any) any {
-	mset := xaTrMacroNames(forms, nil)
+// Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`.
+func xaTrChkMacroSet(forms any, ifm any, mset any) any {
 	if (mset == nil) {
 		return true
 	} else {
-		hit := xaTrMacroHit(xaAppendFast(forms, ifm), mset)
+		hit := xaTrMacroHit(
+			func() any { if (ifm == nil) { return forms }; return xaAppendFast(forms, ifm) }(),
+			mset,
+		)
 		if (hit == nil) {
 			return true
 		} else {
 			panic(alCat("Trait error: method ", alCat(alHead(hit), alCat(" of trait ", alCat(alTail(hit), alCat(" collides with the definition of ", alCat(alHead(hit), " in this unit")))))))
+		}
+	}
+}
+
+// Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
+// silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
+// expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
+func xaTrChkMacroCollide(forms any, ifm any) any {
+	return xaTrChkMacroSet(forms, ifm, xaTrMacroNames(forms, nil))
+}
+
+// Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+// unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+func xaTrChkUnqualImports(forms any, ifm any, unqual any) any {
+	if (unqual == nil) {
+		return true
+	} else {
+		hit := xaTrMacroHit(
+			func() any { if (ifm == nil) { return forms }; return xaAppendFast(forms, ifm) }(),
+			unqual,
+		)
+		if (hit == nil) {
+			return true
+		} else {
+			uhit := xaAvlGet(alHead(hit), unqual)
+			qn := func() any { if (uhit == nil) { return alHead(hit) }; return alTail(alTail(uhit)) }()
+			panic(alCat("Trait error: method ", alCat(alHead(hit), alCat(" of trait ", alCat(alTail(hit), alCat(" collides with imported ", alCat(qn, " in this unit")))))))
 		}
 	}
 }

@@ -16,7 +16,7 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
    build/alien-run examples/mobile/emit_bytecode.aln examples/mobile/counter.aln /tmp/counter.ambc
    build/alien-run examples/mobile/emit_bytecode.aln examples/mobile/pulse_feed.aln /tmp/pulse_feed.ambc
    ```
-2. In an Android Studio app module (`namespace 'com.alien.mobile.sdk'`, `minSdk 29`, API 34 recommended):
+2. In an Android Studio app module (`namespace 'com.alien.mobile.sdk'`, `minSdk 29`, `compileSdk 35` / NDK r27b recommended):
    - Add `ext/mobile/android/src/main/java` and `ext/mobile/android/sdk/java` to `sourceSets.main.java.srcDirs`.
    - Copy `counter.ambc` and `pulse_feed.ambc` into `app/src/main/assets/`.
    - Use the supplied `AndroidManifest.xml` (registers both `AlienPulseFeedActivity` and `AlienCounterActivity`).

@@ -371,7 +371,8 @@
                            (ri (lower-expr eval-env vinit nil)))
                       (if (not (ok-p ri))
                         ri
-                        (let ((ie (car (cdr ri)))
+                        ;; The binding below states the type, so a bare literal init stays bare.
+                        (let ((ie (if (numberp vinit) vinit (car (cdr ri))))
                               (ity (cdr (cdr ri))))
                           (lower-let-binds-loop init-env
                                                 (put next-env (str vsym) (cons 'local ity))
@@ -403,8 +404,11 @@
       ((or (null form) (eq form 'false)) (ok (cons form 'bool)))
       ((or (eq form t) (eq form 'true)) (ok (cons form 'bool)))
       ((numberp form)
-       (let ((ty (if (and (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty 'i64)))
-         (ok (cons form ty))))
+       (if (and (symbolp exp-ty) (ir/int-ty-p exp-ty))
+         (ok (cons form exp-ty))
+         ;; An unanchored literal is i64 here but gpu_fe would default it to i32 (wrapping
+         ;; (* 65536 65536) to 0), so pin i64 with a typed let; its init sees no new binding.
+         (ok (cons (list 'let (list (list '__air_lit 'i64 form)) '__air_lit) 'i64))))
       ((f64p form)
        (let ((ty (if (eq exp-ty 'f64) 'f64 'f32)))
          (ok (cons form ty))))

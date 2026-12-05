@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1311 fns, 0 structs | 150 effectful]
+# [Alien pure view (python) | 1315 fns, 0 structs | 151 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -14929,14 +14929,15 @@ def xae_mod_rw_def_hdr_cons(hdr, env):
     else:
         return hdr
 
-# Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers.
-def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
+# Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+# checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+def xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc):
     if (forms is None):
         if (stk is None):
-            return reverse(acc)
+            return cons(reverse(acc), al_at(env, 4))
         else:
             top = head(stk)
-            return xae_mod_rw_top_list(outer_types, tail(top), head(top), tail(stk), acc)
+            return xae_mod_rw_top_list_u(outer_types, tail(top), head(top), tail(stk), acc)
     else:
         f = head(forms)
         curmod = al_at(env, 0)
@@ -14959,7 +14960,7 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                     head(mfl),
                     ({} if al_num_eq(al_len(head(mfl)), 0) else xae_mfl_copyset(tail(tail(f)), head(mfl), {}))
                 ]
-                return xae_mod_rw_top_list(outer_types, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+                return xae_mod_rw_top_list_u(outer_types, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             elif al_equal(hn, "import"):
                 res = xae_mod_process_import(f, curmod, al_at(env, 1), al_at(env, 4), al_at(env, 5), al_at(env, 6))
                 nenv = [
@@ -14975,18 +14976,18 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                     al_at(env, 9),
                     al_at(env, 10)
                 ]
-                return xae_mod_rw_top_list(outer_types, tail(forms), nenv, stk, acc)
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), nenv, stk, acc)
             elif al_equal(hn, "export"):
                 if (curmod is None):
-                    return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(f, acc))
+                    return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(f, acc))
                 else:
-                    return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, acc)
+                    return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, acc)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
                 al_equal(hn, "defun-local")):
                 cp = xae_mod_rw_def_copy(f, env)
-                return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, (
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, (
                     cons(xae_mod_rw_def_form(f, env), acc)
                     if (cp is None)
                     else cons(cp, cons(xae_mod_rw_def_form(f, env), acc))
@@ -15009,7 +15010,7 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                         else xae_mod_env_mt(env)
                     )
                     nbody = xae_mod_rw_exprs(tail(tail(tail(f))), mlex, menv2)
-                    return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc))
+                    return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
                 _pchk = (True if al_truthy(xae_proper_list_p(f)) else xae_raise("Struct error: malformed struct form"))
@@ -15020,13 +15021,13 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                 _fchk = xae_validate_fields(fields, "Struct error", qname, {})
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
                 nfs = xae_mod_rw_struct_fields(fields, tpset, env, None)
-                return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
             elif al_equal(hn, "data"):
                 hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
                 tpset = xae_tparam_set(al_at(hinfo, 2), {})
                 nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
                 nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
-                return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             elif al_equal(hn, "type"):
                 if (not al_num_eq(xae_proper_list_len_loop(f, 0), 3)):
                     return xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
@@ -15035,21 +15036,25 @@ def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
                     tpset = xae_tparam_set(al_at(hinfo, 2), {})
                     nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod)
                     nrhs = xae_mod_rw_type(nth(2, f), tpset, env)
-                    return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons([sym("type"), nhdr, nrhs], acc))
+                    return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons([sym("type"), nhdr, nrhs], acc))
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif al_equal(hn, "trait"):
-                return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(xae_mod_rw_trait_form(f, env), acc))
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(xae_mod_rw_trait_form(f, env), acc))
             elif al_equal(hn, "impl"):
-                return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(xae_mod_rw_impl_form(f, env), acc))
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(xae_mod_rw_impl_form(f, env), acc))
             else:
                 rw = xae_mod_rw_expr(f, {}, env)
                 outf = (rw if (curmod is None) else [sym("__xa_mod_top"), curmod, rw])
-                return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(outf, acc))
+                return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
         else:
             rw = xae_mod_rw_expr(f, {}, env)
             outf = (rw if (curmod is None) else [sym("__xa_mod_top"), curmod, rw])
-            return xae_mod_rw_top_list(outer_types, tail(forms), env, stk, cons(outf, acc))
+            return xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
+
+# Flattens modules and imports into top-level qualified forms, returning only the rewritten form list.
+def xae_mod_rw_top_list(outer_types, forms, env, stk, acc):
+    return head(xae_mod_rw_top_list_u(outer_types, forms, env, stk, acc))
 
 # Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
 # qualified: a trait declares itself under its module, and an impl defines its methods under the module that
@@ -15264,8 +15269,8 @@ def xae_mod_top_decl_defs(forms, modmap, toptypes, defs):
         else:
             return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
 
-# Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
-def xae_expand_modules_with_privs(forms):
+# Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+def xae_expand_modules_with_privs_u(forms):
     outer_types = xae_mod_prescan_types(forms, {})
     mod_exptyps = xae_mod_prescan_mod_exptyps(forms, {})
     col = xae_mod_collect_loop(outer_types, mod_exptyps, forms, {}, {}, {}, {})
@@ -15274,8 +15279,13 @@ def xae_expand_modules_with_privs(forms):
     topdefs = xae_mod_top_decl_defs(forms, modmap, al_at(col, 2), al_at(col, 1))
     topmfl = (cons({}, None) if al_num_eq(al_len(modmap), 0) else xae_mfl_module(forms))
     env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, tail(topmfl), head(topmfl), {}]
-    rewritten = xae_mod_rw_top_list(outer_types, forms, env0, None, None)
-    return cons(rewritten, privmap)
+    rwp = xae_mod_rw_top_list_u(outer_types, forms, env0, None, None)
+    return [head(rwp), privmap, tail(rwp)]
+
+# Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
+def xae_expand_modules_with_privs(forms):
+    r = xae_expand_modules_with_privs_u(forms)
+    return cons(al_at(r, 0), al_at(r, 1))
 
 # Expands all module/import forms and immediately enforces module export privacy.
 def xae_expand_modules(forms):
@@ -16778,8 +16788,8 @@ def xae_mac_tag_forms(xs, in_pg, stk):
     else:
         return cons(cons(in_pg, xs), stk)
 
-# Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
-# compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+# Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
+# diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
 def xae_mac_chk_progn_defmacro(stk):
     if (not pairp(stk)):
         return True
@@ -16791,6 +16801,8 @@ def xae_mac_chk_progn_defmacro(stk):
             hn = string_downcase(str(head(f)))
             if (al_truthy(head(it)) and al_equal(hn, "defmacro")):
                 return xae_raise(("defmacro must be a top-level form, not inside (progn ...): " + format_sexp(head(tail(f)))))
+            elif (al_truthy(head(it)) and (al_equal(hn, "trait") or al_equal(hn, "impl"))):
+                return xae_raise(("Trait error: " + hn + " must be a top-level form, not inside (progn ...)"))
             elif (al_equal(hn, "module") and pairp(tail(tail(f)))):
                 return xae_mac_chk_progn_defmacro(xae_mac_tag_forms(tail(tail(f)), head(it), rem))
             elif al_equal(hn, "progn"):
@@ -17801,9 +17813,16 @@ def xae_mac_chk_fn_clash(forms, mset):
         else:
             return xae_mac_chk_fn_clash(tail(forms), mset)
 
-# Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
+# Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
+# checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_run_waves(forms, start_id, pass_num):
+def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual):
+    seen2 = xae_trait_macro_names(forms, seen_macs)
+    _tchk = (
+        ((xae_trait_chk_macros(forms, seen2) if (al_len(seen2) > 0) else True), (xae_trait_chk_unqual_imports(forms, unqual) if (al_len(unqual) > 0) else True))[-1]
+        if al_truthy(xae_has_trait_p(forms))
+        else True
+    )
     if (not al_truthy(xae_has_defmacro_p(forms))):
         return forms
     elif (pass_num >= 16):
@@ -17819,7 +17838,12 @@ def xae_mac_run_waves(forms, start_id, pass_num):
             return xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         else:
             nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect([forms], {})), menv, None)
-            return xae_mac_run_waves(nforms, nid, al_wrap((pass_num + 1)))
+            return xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual)
+
+# Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_mac_run_waves(forms, start_id, pass_num):
+    return xae_mac_run_waves_acc(forms, start_id, pass_num, {}, {})
 
 # Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
 def xae_mod_chk_all_privs_pre(forms, privmap):
@@ -19808,6 +19832,23 @@ def xae_trait_chk_macros(forms, mset) -> bool:
     else:
         return xae_trait_chk_macros(tail(forms), mset)
 
+# Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
+def xae_trait_chk_unqual_imports(forms, unqual) -> bool:
+    if ((not pairp(forms)) or al_num_eq(al_len(unqual), 0)):
+        return True
+    elif (al_equal(xae_top_head(head(forms)), "trait") and
+        pairp(tail(head(forms))) and
+        pairp(head(tail(head(forms)))) and
+        symbolp(head(head(tail(head(forms)))))):
+        hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(str(head(head(tail(head(forms)))))), unqual)
+        if (hit is None):
+            return xae_trait_chk_unqual_imports(tail(forms), unqual)
+        else:
+            qn = tail(unqual.get(head(hit)))
+            return xae_raise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"))
+    else:
+        return xae_trait_chk_unqual_imports(tail(forms), unqual)
+
 # Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -19818,17 +19859,23 @@ def xae_eval_program(forms0, genv):
     hasmac = xae_has_defmacro_p(forms)
     _pv0 = (xae_pvi_forms(forms) if al_truthy(hasmac) else xae_prevalidate(forms))
     hasm = xae_mod_has_forms_p(forms)
-    mpr = (xae_expand_modules_with_privs(forms) if al_truthy(hasm) else cons(forms, {}))
-    expanded0 = head(mpr)
-    privmap = tail(mpr)
+    mres = (xae_expand_modules_with_privs_u(forms) if al_truthy(hasm) else [forms, {}, {}])
+    expanded0 = al_at(mres, 0)
+    privmap = al_at(mres, 1)
+    unqual = al_at(mres, 2)
     _pchk0 = (xae_mod_chk_all_privs_pre(expanded0, privmap) if al_truthy(hasm) else True)
+    _tic = (
+        xae_trait_chk_unqual_imports(expanded0, unqual)
+        if ((al_len(unqual) > 0) and al_truthy(xae_has_trait_p(expanded0)))
+        else True
+    )
     _tmac = (
         xae_trait_chk_macros(expanded0, xae_trait_macro_names(expanded0, {}))
         if (al_truthy(hasmac) and al_truthy(xae_has_trait_p(expanded0)))
         else True
     )
     expanded1 = (
-        xae_norm_f64_lits(xae_mac_run_waves(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0))
+        xae_norm_f64_lits(xae_mac_run_waves_acc(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0, {}, unqual))
         if al_truthy(xae_has_defmacro_p(expanded0))
         else expanded0
     )

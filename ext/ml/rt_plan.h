@@ -1719,97 +1719,115 @@ static inline RtCpuFusedValue rt_cpu_fused_lane(const RtCpuFused *p, uint8_t res
     return r[result];
 }
 
+/* Work is split into units of one row and `chunk` output columns (chunk == cols unless the
+ * program has no row sums, see rt_plan_cpu_fused); `row_chunks` units cover one row. */
 typedef struct {
     const RtCpuFused *prog;
     const float *inputs[RT_CPU_FUSED_REGS];
     float *out;
+    int64_t chunk, row_chunks;
 } RtCpuFusedTask;
 
+/* Evaluates the row-level instructions of `row`, then its output columns [c0, c1). Every
+ * column is a lane-wise function of its own inputs and the row values, so any 64-aligned split
+ * of a row writes exactly the bits a whole-row pass would. */
+static void rt_cpu_fused_row(const RtCpuFusedTask *task, int64_t row, int64_t c0, int64_t c1) {
+    const RtCpuFused *p = task->prog;
+    const uint8_t result = (uint8_t)(p->count - 1);
+    const float *src[RT_CPU_FUSED_REGS];
+    RtCpuFusedValue r[RT_CPU_FUSED_REGS];
+#if defined(__AVX512F__)
+    RtCpuFusedVec v[RT_CPU_FUSED_REGS];
+#endif
+    for (int i = 0; i < p->count; ++i) {
+        if (p->insns[i].code == CF_INPUT) {
+            unsigned mode = p->insns[i].layout;
+            src[i] = task->inputs[i] + (mode == CF_MATRIX ? row * p->cols : mode == CF_ROW ? row : 0);
+        }
+    }
+    for (int j = 0; j < p->n_row_insns; ++j) {
+        unsigned i = p->row_insns[j];
+        const RtCpuFusedInsn *ins = &p->insns[i];
+#if defined(__AVX512F__)
+        if (ins->wide_sum_input) {
+            r[i].f64 = rt_cpu_fused_wide_sum(src[ins->wide_sum_input - 1], p->cols, ins->wide_sum_square);
+        } else
+#endif
+        if (ins->code == CF_SUM && ins->wide) {
+            /* Eager f64 sums contiguous axes in index order. Keep that order
+             * even though the producer can compute a whole vector at once. */
+            int64_t col = 0;
+            double sum = 0.0;
+#if defined(__AVX512F__)
+            for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
+                rt_cpu_fused_tiles(p, ins->a, col, count, src, v);
+                for (int k = 0; k < count; ++k) {
+                    double lanes[16];
+                    _mm512_storeu_pd(lanes, v[ins->a].f64[k].lo);
+                    _mm512_storeu_pd(lanes + 8, v[ins->a].f64[k].hi);
+                    for (int j2 = 0; j2 < 16; ++j2) sum += lanes[j2];
+                }
+            }
+#endif
+            for (; col < p->cols; ++col) sum += rt_cpu_fused_lane(p, ins->a, col, src, r).f64;
+            r[i].f64 = sum;
+        } else if (ins->code == CF_SUM) {
+            int64_t col = 0;
+            float sum = 0.0f;
+#if defined(__AVX512F__)
+            if (p->cols >= 16) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
+                    rt_cpu_fused_tiles(p, ins->a, col, count, src, v);
+                    for (int k = 0; k < count; ++k) acc = _mm512_add_ps(acc, v[ins->a].f32[k]);
+                }
+                sum = _mm512_reduce_add_ps(acc);
+            }
+#endif
+            for (; col < p->cols; ++col) sum += rt_cpu_fused_lane(p, ins->a, col, src, r).f32;
+            r[i].f32 = sum;
+        } else if (ins->code == CF_INPUT) {
+            r[i].f32 = *src[i];
+        } else if (ins->code == CF_LITERAL || ins->code == CF_LITERAL64) {
+            r[i] = ins->literal;
+        } else {
+            r[i] = rt_cpu_fused_scalar_insn(ins, r);
+        }
+#if defined(__AVX512F__)
+        if (ins->splat) {
+            for (int k = 0; k < RT_CPU_FUSED_TILES; ++k) {
+                if (ins->wide) v[i].f64[k].lo = v[i].f64[k].hi = _mm512_set1_pd(r[i].f64);
+                else v[i].f32[k] = _mm512_set1_ps(r[i].f32);
+            }
+        }
+#endif
+    }
+    float *out = task->out + row * p->cols;
+    int64_t col = c0;
+#if defined(__AVX512F__)
+    for (int count; (count = rt_cpu_fused_tile_count(c1 - col)) > 0; col += 16 * count) {
+        rt_cpu_fused_tiles(p, result, col, count, src, v);
+        for (int k = 0; k < count; ++k) _mm512_storeu_ps(out + col + 16 * k, v[result].f32[k]);
+    }
+#endif
+    for (; col < c1; ++col) out[col] = rt_cpu_fused_lane(p, result, col, src, r).f32;
+}
+
+/* Runs one contiguous span of (row, column chunk) units per worker. */
 static void rt_cpu_fused_worker(void *ctx, int tid, int nt) {
     const RtCpuFusedTask *task = ctx;
     const RtCpuFused *p = task->prog;
-    const int64_t start = p->rows * tid / nt, end = p->rows * (tid + 1) / nt;
-    const uint8_t result = (uint8_t)(p->count - 1);
-    for (int64_t row = start; row < end; ++row) {
-        const float *src[RT_CPU_FUSED_REGS];
-        RtCpuFusedValue r[RT_CPU_FUSED_REGS];
-#if defined(__AVX512F__)
-        RtCpuFusedVec v[RT_CPU_FUSED_REGS];
-#endif
-        for (int i = 0; i < p->count; ++i) {
-            if (p->insns[i].code == CF_INPUT) {
-                unsigned mode = p->insns[i].layout;
-                src[i] = task->inputs[i] + (mode == CF_MATRIX ? row * p->cols : mode == CF_ROW ? row : 0);
-            }
-        }
-        for (int j = 0; j < p->n_row_insns; ++j) {
-            unsigned i = p->row_insns[j];
-            const RtCpuFusedInsn *ins = &p->insns[i];
-#if defined(__AVX512F__)
-            if (ins->wide_sum_input) {
-                r[i].f64 = rt_cpu_fused_wide_sum(src[ins->wide_sum_input - 1], p->cols, ins->wide_sum_square);
-            } else
-#endif
-            if (ins->code == CF_SUM && ins->wide) {
-                /* Eager f64 sums contiguous axes in index order. Keep that order
-                 * even though the producer can compute a whole vector at once. */
-                int64_t col = 0;
-                double sum = 0.0;
-#if defined(__AVX512F__)
-                for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
-                    rt_cpu_fused_tiles(p, ins->a, col, count, src, v);
-                    for (int k = 0; k < count; ++k) {
-                        double lanes[16];
-                        _mm512_storeu_pd(lanes, v[ins->a].f64[k].lo);
-                        _mm512_storeu_pd(lanes + 8, v[ins->a].f64[k].hi);
-                        for (int j2 = 0; j2 < 16; ++j2) sum += lanes[j2];
-                    }
-                }
-#endif
-                for (; col < p->cols; ++col) sum += rt_cpu_fused_lane(p, ins->a, col, src, r).f64;
-                r[i].f64 = sum;
-            } else if (ins->code == CF_SUM) {
-                int64_t col = 0;
-                float sum = 0.0f;
-#if defined(__AVX512F__)
-                if (p->cols >= 16) {
-                    __m512 acc = _mm512_setzero_ps();
-                    for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
-                        rt_cpu_fused_tiles(p, ins->a, col, count, src, v);
-                        for (int k = 0; k < count; ++k) acc = _mm512_add_ps(acc, v[ins->a].f32[k]);
-                    }
-                    sum = _mm512_reduce_add_ps(acc);
-                }
-#endif
-                for (; col < p->cols; ++col) sum += rt_cpu_fused_lane(p, ins->a, col, src, r).f32;
-                r[i].f32 = sum;
-            } else if (ins->code == CF_INPUT) {
-                r[i].f32 = *src[i];
-            } else if (ins->code == CF_LITERAL || ins->code == CF_LITERAL64) {
-                r[i] = ins->literal;
-            } else {
-                r[i] = rt_cpu_fused_scalar_insn(ins, r);
-            }
-#if defined(__AVX512F__)
-            if (ins->splat) {
-                for (int k = 0; k < RT_CPU_FUSED_TILES; ++k) {
-                    if (ins->wide) v[i].f64[k].lo = v[i].f64[k].hi = _mm512_set1_pd(r[i].f64);
-                    else v[i].f32[k] = _mm512_set1_ps(r[i].f32);
-                }
-            }
-#endif
-        }
-        float *out = task->out + row * p->cols;
-        int64_t col = 0;
-#if defined(__AVX512F__)
-        for (int count; (count = rt_cpu_fused_tile_count(p->cols - col)) > 0; col += 16 * count) {
-            rt_cpu_fused_tiles(p, result, col, count, src, v);
-            for (int k = 0; k < count; ++k) _mm512_storeu_ps(out + col + 16 * k, v[result].f32[k]);
-        }
-#endif
-        for (; col < p->cols; ++col) out[col] = rt_cpu_fused_lane(p, result, col, src, r).f32;
+    const int64_t units = p->rows * task->row_chunks;
+    const int64_t u0 = units * tid / nt, u1 = units * (tid + 1) / nt;
+    for (int64_t u = u0; u < u1; ++u) {
+        int64_t row = u / task->row_chunks, c0 = (u % task->row_chunks) * task->chunk;
+        int64_t c1 = p->cols - c0 > task->chunk ? c0 + task->chunk : p->cols;
+        rt_cpu_fused_row(task, row, c0, c1);
     }
 }
+
+/* Below this many elements a program with fewer rows than pool threads stays on thread 0. */
+#define RT_CPU_FUSED_SPLIT_MIN 32768
 
 static bool rt_plan_cpu_fused(RtState *st, const RtCpuFused *p, RtSlot *const *in_slots,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
@@ -1827,8 +1845,23 @@ static bool rt_plan_cpu_fused(RtState *st, const RtCpuFused *p, RtSlot *const *i
     int slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     task.out = st->slots[slot].host_ptr;
+    task.chunk = p->cols;
+    task.row_chunks = 1;
+    bool has_sum = false;
+    for (int i = 0; i < p->count; ++i) has_sum |= p->insns[i].code == CF_SUM;
     int max_threads = p->rows >= 4 && total >= 4096 ?
         (int)(p->rows < RT_POOL_MAX_THREADS ? p->rows : RT_POOL_MAX_THREADS) : 1;
+    if (!has_sum && p->rows < RT_POOL_MAX_THREADS && total >= RT_CPU_FUSED_SPLIT_MIN) {
+        /* Few rows (a rank-1 program is one row): also split columns into 64-aligned chunks
+         * (four 16-lane tiles) so every pool thread gets work. Row sums need whole rows. */
+        int64_t per_row = (RT_POOL_MAX_THREADS + p->rows - 1) / p->rows;
+        int64_t chunk = (p->cols + per_row - 1) / per_row;
+        chunk = (chunk + 63) & ~(int64_t)63;
+        task.chunk = chunk;
+        task.row_chunks = (p->cols + chunk - 1) / chunk;
+        int64_t units = p->rows * task.row_chunks;
+        max_threads = (int)(units < RT_POOL_MAX_THREADS ? units : RT_POOL_MAX_THREADS);
+    }
     rt_pool_run(&st->pool, max_threads, rt_cpu_fused_worker, &task);
     return true;
 }
@@ -1903,8 +1936,10 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 }
                 return true;
             }
-            return rt_op_gemm(st, sa, sb, op->dims[0], op->dims[1], op->dims[2],
-                              op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
+            /* Same engine and bits as the GEMM verb (rt_gemm.h), so a compiled plan runs the 2-D tiled
+             * f32 kernel too; everything it does not cover falls back to rt_op_gemm. */
+            return rt_gemm2_op(st, sa, sb, op->dims[0], op->dims[1], op->dims[2],
+                               op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_BMM: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
@@ -1924,8 +1959,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 }
                 return true;
             }
-            return rt_op_bmm(st, sa, sb, op->dims[0], op->dims[1], op->dims[2], op->dims[3],
-                             op->dims[4] != 0, op->dims[5] != 0, out_h, errcode, errbuf, errsz);
+            return rt_gemm2_bmm_op(st, sa, sb, op->dims[0], op->dims[1], op->dims[2], op->dims[3],
+                                   op->dims[4] != 0, op->dims[5] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_REDUCE_AXIS: {
             RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
