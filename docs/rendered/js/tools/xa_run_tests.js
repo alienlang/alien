@@ -2514,7 +2514,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "lib/exp/markdown.aln",
     "lib/exp/semver.aln",
     "lib/exp/http1.aln",
-    "lib/exp/csv.aln"
+    "lib/exp/csv.aln",
+    "lib/exp/template.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2597,7 +2598,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_semver_test.aln",
     "tests/exp_http1_test.aln",
     "tests/exp_csv_test.aln",
-    "tests/exp_csv_scale_test.aln"
+    "tests/exp_csv_scale_test.aln",
+    "tests/exp_template_test.aln",
+    "tests/exp_template_bomb_time.aln"
   ];
   return append(
     srcFs,
@@ -2679,6 +2682,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-semver-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["semver"]), envS, wd, null),
     xrtCmdJob("exp-http1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http1"]), envS, wd, null),
     xrtCmdJob("exp-csv-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["csv"]), envS, wd, null),
+    xrtCmdJob("exp-template-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["template"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
