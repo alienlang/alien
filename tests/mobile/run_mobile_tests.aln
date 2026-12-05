@@ -1,0 +1,552 @@
+#!/usr/bin/env alien-run
+;;; Consolidated Alien-Mobile Wave 1 and Wave 2 verification runner.
+;;; Every generated artifact stays under the caller-provided scratch directory.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
+(def- core-srcs () -> (list str)
+  (list "ext/mobile/core/am_codec.c"
+        "ext/mobile/core/am_layout.c"
+        "ext/mobile/core/am_reconcile.c"
+        "ext/mobile/core/am_reload.c"
+        "ext/mobile/core/am_runtime.c"
+        "ext/mobile/core/am_vm.c"))
+
+;; Return the Java host sources in deterministic compiler order.
+(def- java-srcs () -> (list str)
+  (list
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienJniBridge.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienMobileHost.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienViewBackend.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienViewReconciler.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/HeadlessAndroidBackend.java"))
+
+;; The ten capability-free modules are compiled independently under strict types.
+(def- pure-mobile-modules () -> (list str)
+  (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe"
+        "bc_emit" "aot_c11" "verify_mobile"))
+
+;; Surface complete child diagnostics and normalize each gate to zero or one failure.
+(def- run ((label str) (argv (list str))) -> i64 (!io !exec)
+  (progn
+    (print (cat "\n=== " label " ==="))
+    (let* ((r (sh/exec-cmd argv ""))
+           (rc (at r 0))
+           (out (at r 1))
+           (err (at r 2)))
+      (if (> (len out) 0) (print out) nil)
+      (if (> (len err) 0) (print-err err) nil)
+      (if (= rc 0)
+        (progn (print (cat "[PASS] " label)) 0)
+        (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1)))))
+
+;; Wave 1C intentionally returns one when only optional Lean is unavailable.
+(def- run-wave1c () -> i64 (!io !exec)
+  (let* ((label "Wave 1C native proof and mutation checks")
+         (_ (print (cat "\n=== " label " ===")))
+         (r (sh/exec-cmd
+              (list "build/alien-run" "--no-cache"
+                    "tests/mobile/test_wave1c_verify.aln") ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (lean-skip (s/contains out "[SKIP] Wave 1C Lean theorem audit: lean not found")))
+    (if (> (len out) 0) (print out) nil)
+    (if (> (len err) 0) (print-err err) nil)
+    (if (or (= rc 0) (and (= rc 1) lean-skip))
+      (progn
+        (if lean-skip
+          (print "[SKIP] Lean theorem audit: lean not found")
+          nil)
+        (print (cat "[PASS] " label))
+        0)
+      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))
+
+;; Run a binary under Valgrind, or report the optional host tool explicitly.
+(def- valgrind ((label str) (argv (list str))) -> i64 (!io !exec !fs-ro)
+  (if (null (sh/sys-which "valgrind"))
+    (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)
+    (run label
+      (append
+        (list "valgrind" "--error-exitcode=1" "--leak-check=full"
+              "--show-leak-kinds=all" "-q")
+        argv))))
+
+;; Reject release artifacts containing any hot-reload entrypoint.
+(def- audit-no-reload ((label str) (bin str) (dynamic bool)) -> i64 (!io !exec)
+  (let* ((argv (if dynamic (list "nm" "-D" bin) (list "nm" bin)))
+         (r (sh/exec-cmd argv ""))
+         (out (cat (at r 1) (at r 2)))
+         (bad (or (s/contains out "am_reload_")
+                  (s/contains out "am_app_hot_reload")
+                  (s/contains out "am_ios_host_hot_reload")
+                  (s/contains out "nativeHotReload"))))
+    (if (and (= (at r 0) 0) (not bad))
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn
+        (print-err (cat "[FAIL] " label))
+        (if (> (len out) 0) (print-err out) nil)
+        1))))
+
+;; Confirm that a cross-compiled object has the requested object format and CPU.
+(def- audit-object ((label str) (path str) (need-a str) (need-b str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list "file" path) ""))
+         (out (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (s/contains out need-a) (s/contains out need-b))
+      (progn (print (cat "[PASS] " label ": " out)) 0)
+      (progn (print-err (cat "[FAIL] " label ": " out)) 1))))
+
+;; Discover Clang's freestanding builtin-header directory.
+(def- clang-resource-include () -> str (!io !exec)
+  (let* ((r (sh/exec-cmd (list "clang" "-print-resource-dir") ""))
+         (raw (s/trim (at r 1))))
+    (if (= (at r 0) 0) (cat raw "/include") "/usr/include")))
+
+;; Compile every source to a separate freestanding object for one mobile target.
+(def- cross-loop ((label str) (target str) (define str) (pic bool)
+                  (sources (list str)) (dir str) (index i64) (fails i64))
+  -> i64 (!io !exec)
+  (if (null sources)
+    fails
+    (let* ((src (car sources))
+           (obj (cat dir "/obj-" (str index) ".o"))
+           (flags (append
+                    (list "clang" (cat "--target=" target) "-ffreestanding"
+                          "-nostdinc" "-isystem" (clang-resource-include)
+                          "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                          define "-Iext/mobile/core" "-Iext/mobile/ios")
+                    (if pic (list "-fPIC") nil)))
+           (f (+ fails (run (cat label ": " src)
+                         (append flags (list "-c" src "-o" obj))))))
+      (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
+
+;; Build the two AMBC fixtures shared by native host-adapter suites.
+(def- emit-fixtures ((dir str)) -> i64 (!io !exec)
+  (+
+    (run "emit counter.ambc"
+      (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+            "examples/mobile/counter.aln" (cat dir "/counter.ambc")))
+    (run "emit pulse_feed.ambc"
+      (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+            "examples/mobile/pulse_feed.aln" (cat dir "/pulse_feed.ambc")))))
+
+;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
+;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
+;; when it is missing, so the gate does not report a compilation FAIL on a
+;; host where no C compiler is installed (Neon R2 L-2).
+(def- phase0 ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((alien-bin (cat dir "/phase0-alien"))
+         (c-bin (cat dir "/phase0-c"))
+         (clang-opt (find-clang))
+         (f1 (run "Phase 0 Alien contract compile"
+               (list "build/alien" "--lib-dir" "lib" "--strict-types"
+                     "--caps" "io" "--file"
+                     "tests/mobile/test_phase0_contracts.aln" "--bin" alien-bin)))
+         (f2 (if (= f1 0)
+               (run "Phase 0 Alien contracts" (list alien-bin "--call" "main"))
+               1))
+         (f3 (if (null clang-opt)
+               (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0)
+               (run "Phase 0 C11 contract compile"
+                 (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                       "-Iext/mobile/core" "tests/mobile/test_phase0_c.c"
+                       "-o" c-bin))))
+         (f4 (cond
+               ((null clang-opt) 0)
+               ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
+               (t 1))))
+    (+ f1 (+ f2 (+ f3 f4)))))
+
+;; Return the clang binary path from PATH or nil. Used as a preflight probe
+;; so every clang-dependent gate transparently prints [SKIP] on hosts where
+;; no C compiler is installed instead of appearing as a compilation failure.
+(def- find-clang () -> (? str) (!exec !fs-ro) (sh/sys-which "clang"))
+
+;; True iff clang ships an ASan+UBSan runtime on this host (`clang
+;; -fsanitize=address,undefined -print-file-name=libclang_rt.asan-x86_64.so`
+;; returns a real path, not the bare search key). Returns false if clang is
+;; missing or the runtime shared object is not installed, so the ASan gate
+;; reports [SKIP] instead of a compiler-error FAIL.
+(def- have-asan? ((clang str)) -> bool (!exec)
+  (let* ((r (sh/exec-cmd (list clang "-print-file-name=libclang_rt.asan-x86_64.so") ""))
+         (raw (s/trim (at r 1))))
+    (and (= (at r 0) 0)
+         (not (equal raw "libclang_rt.asan-x86_64.so")))))
+
+;; Compile and exercise both iOS mock-host programs in dev and release modes.
+(def- ios-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] iOS mock-host suite: clang not found") 0)
+      (ios-suite-with-clang dir assets clang-opt))))
+
+;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
+(def- ios-suite-with-clang ((dir str) (assets str) (clang str))
+  -> i64 (!io !exec !fs !fs-ro)
+  (let* ((ios-bin (cat dir "/ios-smoke"))
+         (counter-bin (cat dir "/ios-counter"))
+         (release-bin (cat dir "/ios-release"))
+         (common (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                       "-Iext/mobile/core" "-Iext/mobile/ios"))
+         (adapter (list "ext/mobile/ios/am_ios_reconciler.c"
+                        "ext/mobile/ios/AMUIKitMockRuntime.c"))
+         (f1 (run "iOS full mock-host compile"
+               (append common
+                 (append (list "ext/mobile/ios/test_ios_smoke.c")
+                   (append (core-srcs) (append adapter (list "-o" ios-bin)))))))
+         (f2 (if (= f1 0)
+               (run "iOS full mock-host suite"
+                 (list ios-bin (cat assets "/counter.ambc")
+                       (cat assets "/pulse_feed.ambc")))
+               1))
+         (f3 (if (= f1 0)
+               (valgrind "iOS full mock-host Valgrind"
+                 (list ios-bin (cat assets "/counter.ambc")
+                       (cat assets "/pulse_feed.ambc")))
+               1))
+         (f4 (run "iOS checked-counter mock compile"
+               (append common
+                 (append (list "-DAM_COUNTER_IOS_MOCK"
+                               "tests/mobile/test_counter_smoke.c")
+                   (append (core-srcs)
+                     (append adapter (list "-o" counter-bin)))))))
+         (f5 (if (= f4 0)
+               (run "iOS checked-counter mock suite"
+                 (list counter-bin (cat assets "/counter.ambc")))
+               1))
+         (f6 (if (= f4 0)
+               (valgrind "iOS checked-counter Valgrind"
+                 (list counter-bin (cat assets "/counter.ambc")))
+               1))
+         (f7 (run "iOS release host compile"
+               (append common
+                 (append (list "-DALIEN_MOBILE_RELEASE"
+                               "ext/mobile/ios/test_ios_smoke.c")
+                   (append (core-srcs)
+                     (append adapter (list "-o" release-bin)))))))
+         (f8 (if (= f7 0)
+               (audit-no-reload "iOS release zero-reload-symbol audit" release-bin nil)
+               1))
+         ;; Actually run the compiled release binary against both fixtures:
+         ;; a release build that links but immediately crashes on startup is
+         ;; worthless. Executes the full iOS smoke suite with release
+         ;; symbols only (zero reload entrypoints linked).
+         (f8b (if (= f7 0)
+                (run "iOS release host execute"
+                  (list release-bin (cat assets "/counter.ambc")
+                        (cat assets "/pulse_feed.ambc")))
+                1))
+         ;; ASan+UBSan sanitized dev-host suite: compile the same iOS mock
+         ;; host program under -fsanitize=address,undefined and run it. Skips
+         ;; transparently on hosts where the sanitizer runtime is not
+         ;; installed so the gate does not fail for infrastructure reasons.
+         (asan-bin (cat dir "/ios-asan"))
+         (f8c (if (have-asan? clang)
+                (let ((frc (run "iOS ASan+UBSan compile"
+                             (append (list clang "-std=c11" "-Wall" "-Wextra"
+                                           "-Werror" "-O1" "-g"
+                                           "-fsanitize=address,undefined"
+                                           "-fno-sanitize-recover=all"
+                                           "-Iext/mobile/core" "-Iext/mobile/ios"
+                                           "ext/mobile/ios/test_ios_smoke.c")
+                               (append (core-srcs)
+                                 (append adapter (list "-o" asan-bin)))))))
+                  (if (= frc 0)
+                    (run "iOS ASan+UBSan execute"
+                      (list asan-bin (cat assets "/counter.ambc")
+                            (cat assets "/pulse_feed.ambc")))
+                    1))
+                (progn (print "[SKIP] iOS ASan+UBSan: sanitizer runtime not installed on host")
+                       0)))
+         (cross-dir (cat dir "/cross"))
+         (_ (sh/mkdir-p cross-dir))
+         (cross-srcs (append (core-srcs)
+                       (list "ext/mobile/ios/am_ios_reconciler.c")))
+         (f9 (cross-loop "iOS arm64 cross-compile" "arm64-apple-ios17.0"
+               "-DALIEN_MOBILE_IOS_SHIM" nil cross-srcs cross-dir 0 0))
+         (host-obj (cat cross-dir "/AMUIKitHost.o"))
+         (f10 (run "iOS arm64 Objective-C host cross-compile"
+                (list "clang" "--target=arm64-apple-ios17.0"
+                      "-DALIEN_MOBILE_IOS_SHIM" "-fobjc-arc" "-Wall"
+                      "-Wextra" "-Werror" "-O2" "-c"
+                      "ext/mobile/ios/AMUIKitHost.m" "-o" host-obj)))
+         (f11 (if (= f10 0)
+                (audit-object "iOS host object format" host-obj "Mach-O 64-bit" "arm64")
+                1)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f8b (+ f8c (+ f9 (+ f10 f11))))))))))))))
+
+;; Resolve `path` through `readlink -f`; fall back to the input when readlink
+;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
+;; on the real JDK root even when PATH's `javac` is a symlink into a
+;; sibling JDK install (Neon R2 H-1).
+(def- resolve-symlink ((path str)) -> str (!exec !fs-ro)
+  (let* ((res (sh/exec-cmd (list "readlink" "-f" path) ""))
+         (out (s/trim (at res 1))))
+    (if (and (= (at res 0) 0) (> (len out) 0)) out path)))
+
+;; Locate javac/java via $JAVA_HOME first, then PATH; the result is resolved
+;; through `readlink -f` so the Android JNI-include derivation
+;; (`<jdk>/include`) lands on the real JDK, not /usr/local for a symlinked
+;; /usr/local/bin/javac (Neon R2 H-1). Returns nil when the JDK is
+;; unavailable so the Android suite transparently [SKIP]s.
+(def- find-java-bin ((name str)) -> (? str) (!exec !fs-ro)
+  (let* ((jh (sh/getenv "JAVA_HOME"))
+         (raw (if (null jh)
+                (sh/sys-which name)
+                (let ((p (cat jh "/bin/" name)))
+                  (if (sh/file-p p) p (sh/sys-which name))))))
+    (if (null raw) nil (resolve-symlink raw))))
+
+;; Compile desktop JNI libraries and run both Java suites against dev and release.
+(def- android-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((javac-opt (find-java-bin "javac"))
+         (java-opt  (find-java-bin "java"))
+         (clang-opt (find-clang)))
+    (cond
+      ((null clang-opt)
+       (progn (print "[SKIP] Android suite: clang not found") 0))
+      ((null javac-opt)
+       (progn (print "[SKIP] Android suite: javac not found (set $JAVA_HOME)") 0))
+      ((null java-opt)
+       (progn (print "[SKIP] Android suite: java not found (set $JAVA_HOME)") 0))
+      (t (android-suite-with dir assets clang-opt javac-opt java-opt)))))
+
+;; Core Android suite body: builds dev + release JNI shared objects (both
+;; with and without `-DALIEN_MOBILE_RELEASE`), compiles the Java host side,
+;; and runs both Java smoke suites under `-Xcheck:jni`. Verifies
+;; `<jdk>/include/jni.h` exists before invoking clang; transparently
+;; [SKIP]s with a clear message if not (Neon R2 H-1).
+(def- android-suite-with ((dir str) (assets str) (clang str) (javac str) (java str))
+  -> i64 (!io !exec !fs !fs-ro)
+  (let* (
+         ;; Derive $JAVA_HOME from the resolved javac path (two parents up: bin/javac).
+         (java-home (parent-dir (parent-dir javac)))
+         (jni-h (cat java-home "/include/jni.h")))
+    (if (not (sh/exists-p jni-h))
+      (progn
+        (print (cat "[SKIP] java-jni: jni.h not found under "
+                    java-home "/include"))
+        0)
+      (android-suite-core dir assets clang javac java java-home))))
+
+;; The heavy-lifting body of android-suite-with, invoked only when the real
+;; JDK's jni.h is present (preflight-checked above).
+(def- android-suite-core ((dir str) (assets str) (clang str) (javac str)
+                          (java str) (java-home str))
+  -> i64 (!io !exec !fs !fs-ro)
+  (let* ((classes (cat dir "/classes"))
+         (dev-dir (cat dir "/dev"))
+         (rel-dir (cat dir "/release"))
+         (_ (sh/mkdir-p classes))
+         (_ (sh/mkdir-p dev-dir))
+         (_ (sh/mkdir-p rel-dir))
+         (dev-so (cat dev-dir "/libalien_mobile_jni.so"))
+         (rel-so (cat rel-dir "/libalien_mobile_jni.so"))
+         (jni-common
+           (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra"
+                 "-Werror" "-O2" "-Iext/mobile/core"
+                 (cat "-I" java-home "/include")
+                 (cat "-I" java-home "/include/linux")
+                 "ext/mobile/android/am_jni_bridge.c"))
+         (f1 (run "Android DEV JNI compile"
+               (append jni-common
+                 (append (core-srcs) (list "-pthread" "-o" dev-so)))))
+         (f2 (run "Android RELEASE JNI compile"
+               (append jni-common
+                 (append (list "-DALIEN_MOBILE_RELEASE")
+                   (append (core-srcs) (list "-pthread" "-o" rel-so))))))
+         (f3 (if (= f2 0)
+               (audit-no-reload "Android release zero-reload-symbol audit" rel-so t)
+               1))
+         (f4 (run "Android Java host compile"
+               (append (list javac "-Xlint:all" "-Werror" "-d" classes)
+                 (append (java-srcs)
+                   (list "tests/mobile/AndroidCounterSmoke.java"
+                         "tests/mobile/AndroidPulseFeedSmoke.java")))))
+         (counter (cat assets "/counter.ambc"))
+         (pulse (cat assets "/pulse_feed.ambc"))
+         (f5 (if (and (= f1 0) (= f4 0))
+               (run "AndroidCounterSmoke DEV -Xcheck:jni"
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
+                       "-cp" classes "com.alien.mobile.AndroidCounterSmoke" counter))
+               1))
+         (f6 (if (and (= f1 0) (= f4 0))
+               (run "AndroidPulseFeedSmoke DEV all 9 suites"
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
+                       "-cp" classes "com.alien.mobile.AndroidPulseFeedSmoke"
+                       counter pulse))
+               1))
+         (f7 (if (and (= f2 0) (= f4 0))
+               (run "AndroidCounterSmoke RELEASE -Xcheck:jni"
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
+                       "-cp" classes "com.alien.mobile.AndroidCounterSmoke" counter))
+               1))
+         (f8 (if (and (= f2 0) (= f4 0))
+               (run "AndroidPulseFeedSmoke RELEASE all 9 suites"
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
+                       "-cp" classes "com.alien.mobile.AndroidPulseFeedSmoke"
+                       counter pulse))
+               1))
+         (cross-dir (cat dir "/cross"))
+         (_ (sh/mkdir-p cross-dir))
+         (f9 (cross-loop "Android aarch64 PIC cross-compile"
+               "aarch64-linux-android29" "-DALIEN_MOBILE_ANDROID_SHIM" t
+               (cons "ext/mobile/android/am_jni_bridge.c" (core-srcs))
+               cross-dir 0 0))
+         (bridge-obj (cat cross-dir "/obj-0.o"))
+         (f10 (if (= f9 0)
+                (audit-object "Android JNI object format" bridge-obj "ELF 64-bit" "ARM aarch64")
+                1)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 f10)))))))))))
+
+;; Return the parent directory of `path` by trimming the trailing path
+;; component (including the separator). Returns "" if no slash is present.
+(def- parent-dir ((path str)) -> str
+  (let ((idx (last-slash path (- (len path) 1))))
+    (if (< idx 0) "" (sub path 0 idx))))
+
+;; Rightmost ASCII `/` index in `path`, or -1 if none (helper for parent-dir).
+(def- last-slash ((path str) (i i64)) -> i64
+  (cond
+    ((< i 0) -1)
+    ((= (at path i) 47) i)
+    (t (last-slash path (- i 1)))))
+
+;; Compile each pure module as a library object with no static capabilities.
+(def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
+  (if (null mods)
+    fails
+    (let* ((name (car mods))
+           (src (cat "lib/exp/mobile/" name ".aln"))
+           (obj (cat dir "/" name ".o"))
+           (f (+ fails
+                (run (cat "strict pure compile: " name)
+                  (list "build/alien" "--lib-dir" "lib" "--strict-types"
+                        "--caps" "none" "--file" src "--lib"
+                        "--out-obj" obj)))))
+      (pure-loop (cdr mods) dir f))))
+
+;; Map module basenames to their checked source paths.
+(def- module-paths ((names (list str))) -> (list str)
+  (if (null names)
+    nil
+    (cons (cat "lib/exp/mobile/" (car names) ".aln")
+          (module-paths (cdr names)))))
+
+;; Treat git-grep rc=1 as a clean absence, while failing on matches or tool errors.
+(def- audit-absent ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (cat (at r 1) (at r 2))))
+    (if (= rc 1)
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn
+        (print-err (cat "[FAIL] " label " (git grep rc=" (str rc) ")"))
+        (if (> (len out) 0) (print-err out) nil)
+        1))))
+
+;; List every mobile-adjacent .aln source file under lib/exp/mobile,
+;; examples/mobile, tests/mobile, bench/mobile, and bench/mobile/workloads
+;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
+(def- all-mobile-aln-files () -> (list str)
+  (append
+    (module-paths (append (pure-mobile-modules) (list "dev_server")))
+    (list
+      "examples/mobile/counter.aln"
+      "examples/mobile/emit_aot.aln"
+      "examples/mobile/emit_bytecode.aln"
+      "examples/mobile/pulse_feed.aln"
+      "examples/mobile/spacer.aln"
+      "tests/mobile/run_mobile_smoke.aln"
+      "tests/mobile/run_mobile_tests.aln"
+      "tests/mobile/test_phase0_contracts.aln"
+      "tests/mobile/test_phase1_diff_fuzz.aln"
+      "tests/mobile/test_wave1a_alien.aln"
+      "tests/mobile/test_wave1c_verify.aln"
+      "tests/mobile/test_wave2a_fe_bc.aln"
+      "tests/mobile/test_wave2_aot_reload.aln"
+      "bench/mobile/native_bench.aln"
+      "bench/mobile/run_mobile_bench.aln"
+      "bench/mobile/workloads/w1_flex500.aln"
+      "bench/mobile/workloads/w2_diff1k.aln"
+      "bench/mobile/workloads/w3_lazy10k.aln"
+      "bench/mobile/workloads/w4_bump10k.aln"
+      "bench/mobile/compile/pulse_feed_bench.aln"
+      "bench/mobile/workloads/w5_chat60.aln")))
+
+;; Enforce formatting and isolation from the default compiler/runtime surface.
+(def- hygiene ((dir str)) -> i64 (!io !exec)
+  (let* ((fmt-files (all-mobile-aln-files))
+         (f1 (run "alien-fmt mobile modules"
+               (append (list "build/alien-fmt" "--check") fmt-files)))
+         (f2 (audit-absent
+               "mobile adapters do not include compiler/core-repo headers"
+               (list "git" "grep" "-n" "-E"
+                     "#include[[:space:]]*[<\"](src/|\\.\\./\\.\\./src/|xa_)"
+                     "--" "ext/mobile")))
+         (core-paths (list "--" "src" ":(glob)lib/*.aln"))
+         (f3 (audit-absent
+               "exp.mobile is absent from embedded compiler and core lib"
+               (append (list "git" "grep" "-n" "exp\\.mobile") core-paths)))
+         (f4 (audit-absent
+               "ext/mobile is absent from embedded compiler and core lib"
+               (append (list "git" "grep" "-n" "ext/mobile") core-paths)))
+         (f5 (pure-loop (pure-mobile-modules) dir 0)))
+    (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
+
+;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
+(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wave1 (cat root "/wave1"))
+         (phase0-dir (cat root "/phase0"))
+         (wave2a (cat root "/wave2a"))
+         (wave2-aot (cat root "/wave2-aot"))
+         (assets (cat root "/assets"))
+         (ios (cat root "/ios"))
+         (android (cat root "/android"))
+         (pure (cat root "/pure"))
+         (_ (sh/mkdir-p root))
+         (_ (sh/mkdir-p wave1))
+         (_ (sh/mkdir-p phase0-dir))
+         (_ (sh/mkdir-p wave2a))
+         (_ (sh/mkdir-p wave2-aot))
+         (_ (sh/mkdir-p assets))
+         (_ (sh/mkdir-p ios))
+         (_ (sh/mkdir-p android))
+         (_ (sh/mkdir-p pure))
+         (f1 (run "Wave 1A/1B smoke, checked counter, and differential fuzz"
+               (list "build/alien-run" "--no-cache"
+                     "tests/mobile/run_mobile_smoke.aln" wave1)))
+         (f2 (phase0 phase0-dir))
+         (f3 (run-wave1c))
+         (f4 (run "Wave 2A frontend and bytecode verifier"
+               (list "build/alien-run" "--no-cache"
+                     "tests/mobile/test_wave2a_fe_bc.aln" wave2a)))
+         (f5 (run "Wave 2 AOT, parity, fuel, reload, security, and release gates"
+               (list "build/alien-run" "--no-cache"
+                     "tests/mobile/test_wave2_aot_reload.aln" wave2-aot)))
+         (f6 (emit-fixtures assets))
+         (f7 (ios-suite ios assets))
+         (f8 (android-suite android assets))
+         (f9 (hygiene pure)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 f9))))))))))
+
+;; Create a missing caller-owned scratch directory, then fail closed on any gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (not (= (len args) 1))
+      (progn
+        (print-err "usage: run_mobile_tests.aln SCRATCH_DIR (from repository root)")
+        2)
+      (let* ((root (car args))
+             (fails (run-all root)))
+        (if (= fails 0)
+          (progn
+            (print "\n[PASS] Alien-Mobile consolidated Wave 1 + Wave 2 suite: 100% PASS")
+            0)
+          (progn
+            (print-err (cat "\n[FAIL] Alien-Mobile consolidated suite: "
+                            (str fails) " failed gate(s)"))
+            1))))))

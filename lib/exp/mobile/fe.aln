@@ -1,0 +1,2107 @@
+;;; lib/exp/mobile/fe.aln -- Checked Mobile Pure Profile Frontend (MIR-Mob).
+;;; Parses source via builtin parse-lisp (One-Reader), validates §2.1 fail-closed,
+;;; builds canonical AMSD v1 State schema + SHA-256 hash, and emits MIR-Mob.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.mobile.fe
+  (import exp.mobile.proto_ids :as p)
+  (import exp.mobile.codec :as c)
+  (import result :as res)
+  (export MirType MTNil MTBool MTI59 MTStr MTList MTVec MTPair MTRef
+          MTVNode MTStyle MTEffect MTEvent MTAmstVal MTViewTree MTAny
+          MirField make-mirfield mirfield-p mirfield-name mirfield-ty
+          MirCtor make-mirctor mirctor-p mirctor-name mirctor-ctor-id mirctor-fields
+          MirTypeDef make-mirtypedef mirtypedef-p
+          mirtypedef-name mirtypedef-type-idx mirtypedef-is-adt
+          mirtypedef-fields mirtypedef-ctors
+          MirBind make-mirbind mirbind-p mirbind-name mirbind-val
+          MirCaseArm make-mircasearm mircasearm-p mircasearm-keys mircasearm-body
+          MirMatchArm make-mirmatcharm mirmatcharm-p
+          mirmatcharm-ctor-name mirmatcharm-type-idx mirmatcharm-ctor-id
+          mirmatcharm-bind-vars mirmatcharm-body
+          MirExpr MENil MEBool MEInt MEStr MEVar MELet MEIf MECase MEMatch
+          MEAnd MEOr MENot MEProgn MEBinOp MEStrOp MEPrim
+          MEMkStruct MEStructGet MEStructPred MEMkVNode MECall METrap
+          MirParam make-mirparam mirparam-p mirparam-name mirparam-ty
+          MirFn make-mirfn mirfn-p
+          mirfn-name mirfn-fn-idx mirfn-is-private
+          mirfn-params mirfn-ret-ty mirfn-body
+          MirMod make-mirmod mirmod-p
+          mirmod-cap-mask mirmod-types mirmod-state-type
+          mirmod-schema-desc mirmod-schema-hash-bytes
+          mirmod-fns mirmod-entry-init mirmod-entry-update
+          mirmod-entry-view mirmod-entry-migrate mirmod-entry-render-row
+          FeResult FeOk FeErr fe-ok? fe-err? fe-ok-mir fe-err-code fe-err-msg
+          fe-compile fe-emit-native-alien fe-schema-hash-hex)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public MIR-Mob data structures (shared by bc_emit.aln and aot_c11.aln)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Static type representation for MIR-Mob and AMSD v1 schema checking.
+  (data MirType
+    (MTNil)
+    (MTBool)
+    (MTI59)
+    (MTStr)
+    (MTList (elem MirType))
+    (MTVec (elem MirType))
+    (MTPair (fst MirType) (snd MirType))
+    (MTRef (type-idx i64) (name str))
+    (MTVNode)
+    (MTStyle)
+    (MTEffect)
+    (MTEvent)
+    (MTAmstVal)
+    (MTViewTree)
+    (MTAny))
+
+  ;; Named field belonging to a user struct or ADT constructor.
+  (struct MirField
+    (name str)
+    (ty MirType))
+
+  ;; Constructor variant of a user ADT (data) declaration.
+  (struct MirCtor
+    (name str)
+    (ctor-id i64)
+    (fields (list MirField)))
+
+  ;; User-defined struct or ADT registered in the canonical AMSD schema table.
+  (struct MirTypeDef
+    (name str)
+    (type-idx i64)
+    (is-adt bool)
+    (fields (list MirField))
+    (ctors (list MirCtor)))
+
+  ;; Sequential local binding inside a MirExpr MELet form.
+  (struct MirBind
+    (name str)
+    (val MirExpr))
+
+  ;; Integer-keyed branch inside a MirExpr MECase form.
+  (struct MirCaseArm
+    (keys (list i64))
+    (body MirExpr))
+
+  ;; Constructor pattern branch inside a MirExpr MEMatch form.
+  (struct MirMatchArm
+    (ctor-name str)
+    (type-idx i64)
+    (ctor-id i64)
+    (bind-vars (list str))
+    (body MirExpr))
+
+  ;; Typed expression AST for the Mobile Pure Profile IR (MIR-Mob).
+  (data MirExpr
+    (MENil)
+    (MEBool (v bool))
+    (MEInt (v i64))
+    (MEStr (v str))
+    (MEVar (name str))
+    (MELet (binds (list MirBind)) (body MirExpr))
+    (MEIf (cond-e MirExpr) (then-e MirExpr) (else-e MirExpr))
+    (MECase (scrut MirExpr) (arms (list MirCaseArm)) (default-e MirExpr))
+    (MEMatch (scrut MirExpr) (arms (list MirMatchArm)))
+    (MEAnd (args (list MirExpr)))
+    (MEOr (args (list MirExpr)))
+    (MENot (arg MirExpr))
+    (MEProgn (exprs (list MirExpr)))
+    (MEBinOp (op str) (lhs MirExpr) (rhs MirExpr))
+    (MEStrOp (op str) (args (list MirExpr)))
+    (MEPrim (op str) (args (list MirExpr)))
+    (MEMkStruct (type-idx i64) (ctor-id i64) (args (list MirExpr)))
+    (MEStructGet (obj MirExpr) (field-idx i64))
+    (MEStructPred (obj MirExpr) (type-idx i64) (ctor-id i64))
+    (MEMkVNode (kind i64) (key MirExpr) (props MirExpr) (binds MirExpr)
+               (children MirExpr) (style MirExpr) (extra MirExpr))
+    (MECall (fn-name str) (fn-idx i64) (args (list MirExpr))
+            (is-tail bool) (is-self-tail bool))
+    (METrap (code i64)))
+
+  ;; Function parameter with static type annotation.
+  (struct MirParam
+    (name str)
+    (ty MirType))
+
+  ;; Compiled top-level function in MIR-Mob.
+  (struct MirFn
+    (name str)
+    (fn-idx i64)
+    (is-private bool)
+    (params (list MirParam))
+    (ret-ty MirType)
+    (body MirExpr))
+
+  ;; Complete checked MIR-Mob module ready for bytecode or C11 AOT emission.
+  (struct MirMod
+    (cap-mask i64)
+    (types (list MirTypeDef))
+    (state-type MirType)
+    (schema-desc str)
+    (schema-hash-bytes str)
+    (fns (list MirFn))
+    (entry-init i64)
+    (entry-update i64)
+    (entry-view i64)
+    (entry-migrate i64)
+    (entry-render-row i64))
+
+  ;; Fail-closed frontend compilation result carrying either a MirMod or error code and message.
+  (data FeResult
+    (FeOk (mir MirMod))
+    (FeErr (code i64) (msg str)))
+
+  ;; Return true iff r is a successful FeOk result.
+  (def fe-ok? ((r FeResult)) -> bool
+    (match r
+      ((FeOk _) t)
+      ((FeErr _ _) nil)))
+
+  ;; Return true iff r is a failed FeErr result.
+  (def fe-err? ((r FeResult)) -> bool
+    (match r
+      ((FeOk _) nil)
+      ((FeErr _ _) t)))
+
+  ;; Extract MirMod from FeOk (returns empty placeholder on FeErr).
+  (def fe-ok-mir ((r FeResult)) -> MirMod
+    (match r
+      ((FeOk m) m)
+      ((FeErr _ _) (make-mirmod 0 nil (MTNil) "" "" nil 0 0 0 65535 65535))))
+
+  ;; Extract numeric error code from FeErr (returns 0 on FeOk).
+  (def fe-err-code ((r FeResult)) -> i64
+    (match r
+      ((FeOk _) 0)
+      ((FeErr code _) code)))
+
+  ;; Extract diagnostic message from FeErr (returns empty string on FeOk).
+  (def fe-err-msg ((r FeResult)) -> str
+    (match r
+      ((FeOk _) "")
+      ((FeErr _ msg) msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Typed S-expression ADT lifted from builtin parse-lisp + format-sexp
+  ;; ---------------------------------------------------------------------------
+
+  (data SExpr
+    (SNil)
+    (SBool (v bool))
+    (SInt (v i64))
+    (SBigInt (raw str))
+    (SFloat (raw str))
+    (SStr (v str))
+    (SSym (name str))
+    (SList (items (list SExpr)))
+    (SVec (items (list SExpr)))
+    (SDotted))
+
+  (struct ParseOut
+    (expr SExpr)
+    (next i64))
+
+  (data FeStep
+    (StepOk (val ParseOut))
+    (StepErr (code i64) (msg str)))
+
+  ;; Return true iff ASCII byte b is whitespace in canonical format-sexp output.
+  (def- ws-byte? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+  ;; Return true iff ASCII byte b terminates an atom token.
+  (def- delim-byte? ((b i64)) -> bool
+    (or (ws-byte? b) (= b 40) (= b 41) (= b 34) (= b 59)))
+
+  ;; Advance past ASCII whitespace bytes in s starting at pos.
+  (def- skip-ws ((s str) (pos i64) (n i64)) -> i64
+    (if (and (< pos n) (ws-byte? (byte s pos)))
+      (skip-ws s (+ pos 1) n)
+      pos))
+
+  ;; Scan a canonical double-quoted string literal preserving embedded NUL bytes.
+  (def- scan-str-loop ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
+    (if (>= pos n)
+      (StepErr (p/AM-ERR-INVALID) "unterminated string literal")
+      (let ((b (byte s pos)))
+        (cond
+          ((= b 34)
+           (let ((out (bytes-concat (reverse acc))))
+             (if (c/utf8-valid? out)
+               (StepOk (make-parseout (SStr out) (+ pos 1)))
+               (StepErr (p/AM-ERR-UTF8) "invalid UTF-8 in string literal"))))
+          ((= b 92)
+           (if (>= (+ pos 1) n)
+             (StepErr (p/AM-ERR-INVALID) "unterminated escape in string literal")
+             (let* ((e (byte s (+ pos 1)))
+                    (ch (cond
+                          ((= e 110) (bytes-byte 10))
+                          ((= e 114) (bytes-byte 13))
+                          ((= e 116) (bytes-byte 9))
+                          ((= e 34) (bytes-byte 34))
+                          ((= e 92) (bytes-byte 92))
+                          (t (bytes-byte e)))))
+               (scan-str-loop s (+ pos 2) n (cons ch acc)))))
+          (t
+           (scan-str-loop s (+ pos 1) n (cons (bytes-byte b) acc)))))))
+
+  ;; Scan a pipe-escaped symbol |...| starting after the opening pipe.
+  (def- scan-pipe-sym ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
+    (if (>= pos n)
+      (StepErr (p/AM-ERR-INVALID) "unterminated pipe symbol")
+      (let ((b (byte s pos)))
+        (cond
+          ((= b 124)
+           (StepOk (make-parseout (SSym (bytes-concat (reverse acc))) (+ pos 1))))
+          ((= b 92)
+           (if (>= (+ pos 1) n)
+             (StepErr (p/AM-ERR-INVALID) "unterminated escape in pipe symbol")
+             (scan-pipe-sym s (+ pos 2) n (cons (bytes-byte (byte s (+ pos 1))) acc))))
+          (t
+           (scan-pipe-sym s (+ pos 1) n (cons (bytes-byte b) acc)))))))
+
+  ;; Scan raw atom end offset until whitespace or delimiter.
+  (def- scan-atom-end ((s str) (pos i64) (n i64)) -> i64
+    (if (and (< pos n) (not (delim-byte? (byte s pos))))
+      (scan-atom-end s (+ pos 1) n)
+      pos))
+
+  ;; Check whether ASCII byte b is a decimal digit '0'..'9'.
+  (def- digit-byte? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; Check whether tok[i..n) consists solely of ASCII decimal digits.
+  (def- all-digits? ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) t)
+      ((digit-byte? (byte tok i)) (all-digits? tok (+ i 1) n))
+      (t nil)))
+
+  ;; Return true iff tok looks like a float literal (digits with dot or exponent).
+  (def- looks-like-float? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (< n 2)
+        nil
+        (let* ((start (if (or (= (byte tok 0) 45) (= (byte tok 0) 43)) 1 0))
+               (rem (- n start)))
+          (cond
+            ((< rem 2) nil)
+            ((not (digit-byte? (byte tok start))) nil)
+            (t (looks-float-loop tok start n nil)))))))
+
+  ;; Helper scanning float token characters and checking for '.' or 'e'/'E'.
+  (def- looks-float-loop ((tok str) (i i64) (n i64) (seen-dot-exp bool)) -> bool
+    (if (>= i n)
+      seen-dot-exp
+      (let ((b (byte tok i)))
+        (cond
+          ((digit-byte? b) (looks-float-loop tok (+ i 1) n seen-dot-exp))
+          ((= b 46) (looks-float-loop tok (+ i 1) n t))
+          ((or (= b 101) (= b 69)) (looks-float-loop tok (+ i 1) n t))
+          ((or (= b 43) (= b 45)) (looks-float-loop tok (+ i 1) n seen-dot-exp))
+          (t nil)))))
+
+  ;; Parse decimal integer string into I_MOB, returning SInt or SBigInt on overflow.
+  (def- parse-int-loop ((tok str) (i i64) (n i64) (neg bool) (acc i64)) -> SExpr
+    (if (>= i n)
+      (let ((v (if neg (- 0 acc) acc)))
+        (if (p/am-i-mob-in-range v)
+          (SInt v)
+          (SBigInt tok)))
+      (let ((d (- (byte tok i) 48)))
+        (if (> acc 28823037615171175)
+          (SBigInt tok)
+          (let ((next (+ (* acc 10) d)))
+            (cond
+              ((and (not neg) (> next (p/AM-I-MOB-MAX))) (SBigInt tok))
+              ((and neg (> next 288230376151711744)) (SBigInt tok))
+              (t (parse-int-loop tok (+ i 1) n neg next))))))))
+
+  ;; Classify a scanned atom token from canonical format-sexp output into SExpr.
+  (def- classify-atom ((tok str)) -> SExpr
+    (let ((n (len tok)))
+      (cond
+        ((equal tok "nil") (SNil))
+        ((equal tok "t") (SBool t))
+        ((equal tok "false") (SBool nil))
+        ((and (> n 0) (all-digits? tok 0 n))
+         (parse-int-loop tok 0 n nil 0))
+        ((and (> n 1) (= (byte tok 0) 45) (all-digits? tok 1 n))
+         (parse-int-loop tok 1 n t 0))
+        ((and (> n 1) (= (byte tok 0) 43) (all-digits? tok 1 n))
+         (parse-int-loop tok 1 n nil 0))
+        ((looks-like-float? tok) (SFloat tok))
+        (t (SSym tok)))))
+
+  ;; Parse list elements until closing ')' in canonical format-sexp output.
+  (def- parse-list-loop ((s str) (pos i64) (n i64) (acc (list SExpr))
+                         (is-vec bool)) -> FeStep
+    (let ((p0 (skip-ws s pos n)))
+      (cond
+        ((>= p0 n) (StepErr (p/AM-ERR-INVALID) "unterminated list"))
+        ((= (byte s p0) 41)
+         (StepOk (make-parseout (if is-vec
+                                  (SVec (reverse acc))
+                                  (SList (reverse acc)))
+                                (+ p0 1))))
+        (t
+         (match (parse-one s p0 n)
+           ((StepErr code msg) (StepErr code msg))
+           ((StepOk po)
+            (match (parseout-expr po)
+              ((SSym nm)
+               (if (and (not is-vec) (equal nm "."))
+                 (parse-dotted-tail s (parseout-next po) n)
+                 (parse-list-loop s (parseout-next po) n (cons (SSym nm) acc) is-vec)))
+              (_
+               (parse-list-loop s (parseout-next po) n (cons (parseout-expr po) acc) is-vec)))))))))
+
+  ;; Consume dotted pair tail and return SDotted sentinel for fail-closed handling.
+  (def- parse-dotted-tail ((s str) (pos i64) (n i64)) -> FeStep
+    (let ((p0 (skip-ws s pos n)))
+      (match (parse-one s p0 n)
+        ((StepErr code msg) (StepErr code msg))
+        ((StepOk po)
+         (let ((p1 (skip-ws s (parseout-next po) n)))
+           (if (and (< p1 n) (= (byte s p1) 41))
+             (StepOk (make-parseout (SDotted) (+ p1 1)))
+             (StepErr (p/AM-ERR-INVALID) "malformed dotted pair")))))))
+
+  ;; Parse one SExpr from canonical format-sexp string s at offset pos.
+  (def- parse-one ((s str) (pos i64) (n i64)) -> FeStep
+    (let ((p0 (skip-ws s pos n)))
+      (if (>= p0 n)
+        (StepErr (p/AM-ERR-INVALID) "unexpected end of input")
+        (let ((b (byte s p0)))
+          (cond
+            ((= b 40) (parse-list-loop s (+ p0 1) n nil nil))
+            ((and (= b 35) (< (+ p0 1) n) (= (byte s (+ p0 1)) 40))
+             (parse-list-loop s (+ p0 2) n nil t))
+            ((= b 34) (scan-str-loop s (+ p0 1) n nil))
+            ((= b 124) (scan-pipe-sym s (+ p0 1) n nil))
+            (t
+             (let ((end (scan-atom-end s p0 n)))
+               (if (= end p0)
+                 (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
+                 (StepOk (make-parseout (classify-atom (sub s p0 end)) end))))))))))
+
+  ;; Parse source string via builtin parse-lisp (One-Reader) and lift into SExpr list.
+  (def- parse-source-forms ((src str)) -> (res/Result (list SExpr) str)
+    (match (res/parse-lisp-result src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw)
+       (let ((canon (format-sexp raw)))
+         (match (parse-one canon 0 (len canon))
+           ((StepErr _ msg) (res/Err msg))
+           ((StepOk po)
+            (match (parseout-expr po)
+              ((SList forms) (res/Ok forms))
+              ((SNil) (res/Ok nil))
+              (_ (res/Err "expected top-level form list")))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; String/symbol utility helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert ASCII uppercase letters in s to lowercase for canonical struct aliases.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte s i))
+             (lb (if (and (>= b 65) (<= b 90)) (+ b 32) b)))
+        (ascii-lower-loop s (+ i 1) n (cons (bytes-byte lb) acc)))))
+
+  ;; Return ASCII-lowercased copy of string s.
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) nil))
+
+  ;; Return true iff string s starts with prefix pre.
+  (def- str-starts-with? ((s str) (pre str)) -> bool
+    (let ((ns (len s))
+          (np (len pre)))
+      (if (< ns np)
+        nil
+        (equal (sub s 0 np) pre))))
+
+  ;; Return true iff string name is present in string list xs.
+  (def- str-in-list? ((name str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal name (car xs)) t)
+      (t (str-in-list? name (cdr xs)))))
+
+  ;; Return true iff symbol name is an effect tag (!io, !fs, !dyn, etc.).
+  (def- effect-tag? ((name str)) -> bool
+    (and (> (len name) 1) (= (byte name 0) 33)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Thread-last (->>) expansion matching Alien's One-Reader semantics
+  ;; ---------------------------------------------------------------------------
+
+  ;; Expand a list of SExpr forms recursively for ->> threading.
+  (def- expand-list ((xs (list SExpr)) (acc (list SExpr))) -> (list SExpr)
+    (if (null xs)
+      (reverse acc)
+      (expand-list (cdr xs) (cons (expand-sexpr (car xs)) acc))))
+
+  ;; Thread val through steps left-to-right as the last argument of each step.
+  (def- thread-last-loop ((val SExpr) (steps (list SExpr))) -> SExpr
+    (if (null steps)
+      val
+      (let ((step (expand-sexpr (car steps))))
+        (match step
+          ((SList elems)
+           (thread-last-loop (SList (append elems (list val))) (cdr steps)))
+          (_
+           (thread-last-loop (SList (list step val)) (cdr steps)))))))
+
+  ;; Recursively expand ->> forms inside SExpr e while preserving all other forms.
+  (def- expand-sexpr ((e SExpr)) -> SExpr
+    (match e
+      ((SList items)
+       (if (null items)
+         (SList nil)
+         (match (car items)
+           ((SSym nm)
+            (if (equal nm "->>")
+              (if (null (cdr items))
+                (SList items)
+                (thread-last-loop (expand-sexpr (car (cdr items))) (cdr (cdr items))))
+              (SList (cons (SSym nm) (expand-list (cdr items) nil)))))
+           (_ (SList (expand-list items nil))))))
+      ((SVec items) (SVec (expand-list items nil)))
+      (_ e)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Environment tables built during pass 1 (types, ctors, accessors, functions)
+  ;; ---------------------------------------------------------------------------
+
+  (struct FnSig
+    (name str)
+    (fn-idx i64)
+    (is-private bool)
+    (params (list MirParam))
+    (ret-ty MirType)
+    (body-sexpr SExpr))
+
+  (struct CtorInfo
+    (name str)
+    (type-idx i64)
+    (ctor-id i64)
+    (arity i64))
+
+  (struct AccessorInfo
+    (name str)
+    (type-idx i64)
+    (field-idx i64))
+
+  (struct PredInfo
+    (name str)
+    (type-idx i64)
+    (ctor-id i64))
+
+  (struct FeEnv
+    (cap-mask i64)
+    (types (list MirTypeDef))
+    (ctors (list CtorInfo))
+    (accessors (list AccessorInfo))
+    (preds (list PredInfo))
+    (fns (list FnSig))
+    (current-fn str))
+
+  ;; Look up a user type definition by name (case-insensitive for unescaped symbols).
+  (def- find-typedef ((types (list MirTypeDef)) (name str)) -> (res/Option MirTypeDef)
+    (cond
+      ((null types) (res/None))
+      ((equal (ascii-lower (mirtypedef-name (car types))) (ascii-lower name))
+       (res/Some (car types)))
+      (t (find-typedef (cdr types) name))))
+
+  ;; Look up a user type definition by 0-based type-idx.
+  (def- find-typedef-idx ((types (list MirTypeDef)) (idx i64)) -> (res/Option MirTypeDef)
+    (cond
+      ((null types) (res/None))
+      ((= (mirtypedef-type-idx (car types)) idx) (res/Some (car types)))
+      (t (find-typedef-idx (cdr types) idx))))
+
+  ;; Look up a constructor descriptor by name (case-insensitive for unescaped symbols).
+  (def- find-ctor ((cs (list CtorInfo)) (name str)) -> (res/Option CtorInfo)
+    (cond
+      ((null cs) (res/None))
+      ((equal (ascii-lower (ctorinfo-name (car cs))) (ascii-lower name))
+       (res/Some (car cs)))
+      (t (find-ctor (cdr cs) name))))
+
+  ;; Look up a struct field accessor descriptor by name.
+  (def- find-accessor ((as (list AccessorInfo)) (name str)) -> (res/Option AccessorInfo)
+    (cond
+      ((null as) (res/None))
+      ((equal (accessorinfo-name (car as)) name) (res/Some (car as)))
+      (t (find-accessor (cdr as) name))))
+
+  ;; Look up a struct or ADT predicate descriptor by name.
+  (def- find-pred ((ps (list PredInfo)) (name str)) -> (res/Option PredInfo)
+    (cond
+      ((null ps) (res/None))
+      ((equal (predinfo-name (car ps)) name) (res/Some (car ps)))
+      (t (find-pred (cdr ps) name))))
+
+  ;; Look up a top-level function signature by name.
+  (def- find-fn ((fns (list FnSig)) (name str)) -> (res/Option FnSig)
+    (cond
+      ((null fns) (res/None))
+      ((equal (fnsig-name (car fns)) name) (res/Some (car fns)))
+      (t (find-fn (cdr fns) name))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Type expression parsing (rejects f64, fn, map, unknown types fail-closed)
+  ;; ---------------------------------------------------------------------------
+
+  (data TypeRes
+    (TyOk (ty MirType))
+    (TyErr (code i64) (msg str)))
+
+  ;; Parse a Mobile Pure Profile type expression against registered user types.
+  (def- parse-type ((e SExpr) (types (list MirTypeDef))) -> TypeRes
+    (match e
+      ((SNil) (TyOk (MTNil)))
+      ((SSym raw-nm)
+       (let ((nm (ascii-lower raw-nm)))
+         (cond
+           ((or (equal nm "i64") (equal nm "int") (equal nm "i59")) (TyOk (MTI59)))
+           ((equal nm "bool") (TyOk (MTBool)))
+           ((or (equal nm "str") (equal nm "string")) (TyOk (MTStr)))
+           ((equal nm "nil") (TyOk (MTNil)))
+           ((equal nm "vnode") (TyOk (MTVNode)))
+           ((equal nm "style") (TyOk (MTStyle)))
+           ((equal nm "effect") (TyOk (MTEffect)))
+           ((equal nm "event") (TyOk (MTEvent)))
+           ((equal nm "amstval") (TyOk (MTAmstVal)))
+           ((equal nm "viewtree") (TyOk (MTViewTree)))
+           ((or (equal nm "f64") (equal nm "float"))
+            (TyErr (p/AM-ERR-INVALID) "float types are forbidden in Mobile Pure Profile"))
+           ((equal nm "map")
+            (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Mobile Pure Profile"))
+           ((or (equal nm "fn") (equal nm "lambda"))
+            (TyErr (p/AM-ERR-INVALID) "function/closure types are forbidden in Mobile Pure Profile"))
+           ((effect-tag? nm)
+            (TyErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " raw-nm)))
+           (t
+            (match (find-typedef types raw-nm)
+              ((res/Some td) (TyOk (MTRef (mirtypedef-type-idx td) (mirtypedef-name td))))
+              ((res/None) (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unknown type: " raw-nm))))))))
+      ((SList items)
+       (if (null items)
+         (TyOk (MTNil))
+         (match (car items)
+           ((SSym hd)
+            (cond
+              ((equal hd "list")
+               (if (not (= (len items) 2))
+                 (TyErr (p/AM-ERR-INVALID) "list type expects 1 type argument")
+                 (match (parse-type (car (cdr items)) types)
+                   ((TyErr c m) (TyErr c m))
+                   ((TyOk et) (TyOk (MTList et))))))
+              ((equal hd "vec")
+               (if (not (= (len items) 2))
+                 (TyErr (p/AM-ERR-INVALID) "vec type expects 1 type argument")
+                 (match (parse-type (car (cdr items)) types)
+                   ((TyErr c m) (TyErr c m))
+                   ((TyOk et) (TyOk (MTVec et))))))
+              ((equal hd "pair")
+               (if (not (= (len items) 3))
+                 (TyErr (p/AM-ERR-INVALID) "pair type expects 2 type arguments")
+                 (match (parse-type (car (cdr items)) types)
+                   ((TyErr c m) (TyErr c m))
+                   ((TyOk t1)
+                    (match (parse-type (car (cdr (cdr items))) types)
+                      ((TyErr c m) (TyErr c m))
+                      ((TyOk t2) (TyOk (MTPair t1 t2))))))))
+              ((or (equal hd "fn") (equal hd "lambda"))
+               (TyErr (p/AM-ERR-INVALID) "closure/function types are forbidden in Mobile Pure Profile"))
+              ((equal hd "map")
+               (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Mobile Pure Profile"))
+              (t (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unsupported type constructor: " hd)))))
+           (_ (TyErr (p/AM-ERR-INVALID) "malformed type expression")))))
+      (_ (TyErr (p/AM-ERR-INVALID) "invalid type expression"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical AMSD v1 schema descriptor builder & serializability verifier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode unsigned 16-bit integer as 2-byte little-endian string.
+  (def- wr-u16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode an AMSD name (len:u16 + utf8 bytes), checking 1..255 byte length.
+  (def- enc-sd-name ((name str)) -> (res/Result str str)
+    (let ((n (len name)))
+      (cond
+        ((or (< n 1) (> n 255)) (res/Err (cat "AMSD name length invalid: " name)))
+        ((not (c/utf8-valid? name)) (res/Err (cat "AMSD name invalid UTF-8: " name)))
+        (t (res/Ok (cat (wr-u16 n) name))))))
+
+  ;; Encode an AMSD type expression and verify serializability against AMST v1 grammar.
+  (def- enc-sd-texpr ((ty MirType) (depth i64)) -> (res/Result str str)
+    (if (> depth 64)
+      (res/Err "State schema exceeds max nesting depth 64")
+      (match ty
+        ((MTNil) (res/Ok (bytes-byte 0)))
+        ((MTBool) (res/Ok (bytes-byte 1)))
+        ((MTI59) (res/Ok (bytes-byte 2)))
+        ((MTStr) (res/Ok (bytes-byte 3)))
+        ((MTList et)
+         (match (enc-sd-texpr et (+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok b) (res/Ok (cat (bytes-byte 4) b)))))
+        ((MTVec et)
+         (match (enc-sd-texpr et (+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok b) (res/Ok (cat (bytes-byte 5) b)))))
+        ((MTRef idx _)
+         (res/Ok (cat (bytes-byte 8) (wr-u16 idx))))
+        ((MTVNode) (res/Err "State cannot contain non-serializable VNode"))
+        ((MTStyle) (res/Err "State cannot contain non-serializable Style"))
+        ((MTEffect) (res/Err "State cannot contain non-serializable Effect"))
+        ((MTEvent) (res/Err "State cannot contain non-serializable Event"))
+        ((MTAmstVal) (res/Err "State cannot contain AmstVal directly"))
+        ((MTViewTree) (res/Err "State cannot contain non-serializable ViewTree"))
+        ((MTPair _ _) (res/Err "State cannot contain raw pair (use struct or list)"))
+        ((MTAny) (res/Err "State cannot contain untyped any")))))
+
+  ;; Encode struct fields for AMSD v1 descriptor.
+  (def- enc-sd-struct-fields ((fs (list MirField)) (acc (list str))) -> (res/Result str str)
+    (if (null fs)
+      (res/Ok (bytes-concat (reverse acc)))
+      (let ((f (car fs)))
+        (match (enc-sd-name (mirfield-name f))
+          ((res/Err e) (res/Err e))
+          ((res/Ok nb)
+           (match (enc-sd-texpr (mirfield-ty f) 1)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tb)
+              (enc-sd-struct-fields (cdr fs) (cons (cat nb tb) acc)))))))))
+
+  ;; Encode ADT constructor field types for AMSD v1 descriptor.
+  (def- enc-sd-ctor-fields ((fs (list MirField)) (acc (list str))) -> (res/Result str str)
+    (if (null fs)
+      (res/Ok (bytes-concat (reverse acc)))
+      (match (enc-sd-texpr (mirfield-ty (car fs)) 1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tb) (enc-sd-ctor-fields (cdr fs) (cons tb acc))))))
+
+  ;; Encode ADT constructors for AMSD v1 descriptor.
+  (def- enc-sd-adt-ctors ((cs (list MirCtor)) (acc (list str))) -> (res/Result str str)
+    (if (null cs)
+      (res/Ok (bytes-concat (reverse acc)))
+      (let* ((ct (car cs))
+             (fs (mirctor-fields ct))
+             (fc (len fs)))
+        (if (> fc 255)
+          (res/Err "ADT constructor has >255 fields")
+          (match (enc-sd-name (mirctor-name ct))
+            ((res/Err e) (res/Err e))
+            ((res/Ok nb)
+             (match (enc-sd-ctor-fields fs nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok fb)
+                (enc-sd-adt-ctors (cdr cs) (cons (cat nb (wr-u16 fc) fb) acc))))))))))
+
+  ;; Encode all named struct/ADT definitions into AMSD v1 named table bytes.
+  (def- enc-sd-types ((ts (list MirTypeDef)) (acc (list str))) -> (res/Result str str)
+    (if (null ts)
+      (res/Ok (bytes-concat (reverse acc)))
+      (let ((td (car ts)))
+        (match (enc-sd-name (mirtypedef-name td))
+          ((res/Err e) (res/Err e))
+          ((res/Ok nb)
+           (if (mirtypedef-is-adt td)
+             (let ((cs (mirtypedef-ctors td)))
+               (if (or (= (len cs) 0) (> (len cs) 255))
+                 (res/Err "ADT must have 1..255 constructors")
+                 (match (enc-sd-adt-ctors cs nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok cb)
+                    (enc-sd-types (cdr ts)
+                                  (cons (cat (bytes-byte 7) nb (wr-u16 (len cs)) cb) acc))))))
+             (let ((fs (mirtypedef-fields td)))
+               (if (> (len fs) 255)
+                 (res/Err "struct must have <=255 fields")
+                 (match (enc-sd-struct-fields fs nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok fb)
+                    (enc-sd-types (cdr ts)
+                                  (cons (cat (bytes-byte 6) nb (wr-u16 (len fs)) fb) acc))))))))))))
+
+  ;; Verify that a State root type and all transitively reachable named types are AMST-serializable.
+  (def- check-state-serializable ((ty MirType) (types (list MirTypeDef))
+                                  (seen (list i64)) (depth i64)) -> (res/Result bool str)
+    (if (> depth 64)
+      (res/Err "State schema depth exceeds 64")
+      (match ty
+        ((MTNil) (res/Ok t))
+        ((MTBool) (res/Ok t))
+        ((MTI59) (res/Ok t))
+        ((MTStr) (res/Ok t))
+        ((MTList et) (check-state-serializable et types seen (+ depth 1)))
+        ((MTVec et) (check-state-serializable et types seen (+ depth 1)))
+        ((MTRef idx _)
+         (if (int-in-list? idx seen)
+           (res/Ok t)
+           (match (find-typedef-idx types idx)
+             ((res/None) (res/Err "dangling type reference in State"))
+             ((res/Some td)
+              (let ((seen1 (cons idx seen)))
+                (if (mirtypedef-is-adt td)
+                  (check-ctors-serializable (mirtypedef-ctors td) types seen1 (+ depth 1))
+                  (check-fields-serializable (mirtypedef-fields td) types seen1 (+ depth 1))))))))
+        (_ (res/Err "State type contains non-serializable component")))))
+
+  ;; Return true iff integer x appears in integer list xs.
+  (def- int-in-list? ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((= x (car xs)) t)
+      (t (int-in-list? x (cdr xs)))))
+
+  ;; Verify every field in a struct or constructor is AMST-serializable.
+  (def- check-fields-serializable ((fs (list MirField)) (types (list MirTypeDef))
+                                   (seen (list i64)) (depth i64)) -> (res/Result bool str)
+    (if (null fs)
+      (res/Ok t)
+      (match (check-state-serializable (mirfield-ty (car fs)) types seen depth)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (check-fields-serializable (cdr fs) types seen depth)))))
+
+  ;; Verify every constructor in an ADT has AMST-serializable fields.
+  (def- check-ctors-serializable ((cs (list MirCtor)) (types (list MirTypeDef))
+                                  (seen (list i64)) (depth i64)) -> (res/Result bool str)
+    (if (null cs)
+      (res/Ok t)
+      (match (check-fields-serializable (mirctor-fields (car cs)) types seen depth)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (check-ctors-serializable (cdr cs) types seen depth)))))
+
+  ;; Build complete canonical AMSD v1 descriptor bytes for types and root State type.
+  (def- build-schema-desc ((types (list MirTypeDef)) (root MirType)) -> (res/Result str str)
+    (match (check-state-serializable root types nil 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (if (> (len types) 28672)
+         (res/Err "schema type count exceeds 0x7000")
+         (match (enc-sd-types types nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tb)
+            (match (enc-sd-texpr root 1)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rb)
+               (let ((desc (cat (wr-u16 (len types)) tb rb)))
+                 (if (> (len desc) 65536)
+                   (res/Err "AMSD schema descriptor exceeds 64 KiB")
+                   (res/Ok desc)))))))))))
+
+  ;; Format one nibble 0..15 as lowercase ASCII hex character.
+  (def- hex-nibble ((n i64)) -> str
+    (bytes-byte (if (< n 10) (+ 48 n) (+ 87 n))))
+
+  ;; Convert 8-byte LE schema_hash into canonical 16-char lowercase hex (MSB first as u64).
+  (def- hash-bytes-to-hex-loop ((bs str) (i i64) (acc (list str))) -> str
+    (if (< i 0)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte bs i))
+             (hi (fxand (fxshr b 4) 15))
+             (lo (fxand b 15)))
+        (hash-bytes-to-hex-loop bs (- i 1) (cons (cat (hex-nibble hi) (hex-nibble lo)) acc)))))
+
+  ;; Return the 16-char lowercase ASCII hex representation of a MirMod's 64-bit schema_hash.
+  (def fe-schema-hash-hex ((m MirMod)) -> str
+    (hash-bytes-to-hex-loop (mirmod-schema-hash-bytes m) 7 nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 1: Collect type stubs, parse struct/data fields, collect fn signatures
+  ;; ---------------------------------------------------------------------------
+
+  (data Pass1Res
+    (P1Ok (env FeEnv))
+    (P1Err (code i64) (msg str)))
+
+  ;; Collect type names first so structs/ADTs may reference each other recursively.
+  (def- collect-type-stubs ((forms (list SExpr)) (idx i64) (acc (list MirTypeDef))) -> (res/Result (list MirTypeDef) str)
+    (if (null forms)
+      (res/Ok (reverse acc))
+      (match (car forms)
+        ((SList items)
+         (if (null items)
+           (collect-type-stubs (cdr forms) idx acc)
+           (match (car items)
+             ((SSym hd)
+              (cond
+                ((or (equal hd "struct") (equal hd "data"))
+                 (if (< (len items) 2)
+                   (res/Err (cat hd ": missing type name"))
+                   (match (car (cdr items))
+                     ((SSym tname)
+                      (match (find-typedef acc tname)
+                        ((res/Some _) (res/Err (cat "duplicate type name: " tname)))
+                        ((res/None)
+                         (let ((td (make-mirtypedef tname idx (equal hd "data") nil nil)))
+                           (collect-type-stubs (cdr forms) (+ idx 1) (cons td acc))))))
+                     (_ (res/Err (cat hd ": type name must be a symbol"))))))
+                (t (collect-type-stubs (cdr forms) idx acc))))
+             (_ (collect-type-stubs (cdr forms) idx acc)))))
+        (_ (collect-type-stubs (cdr forms) idx acc)))))
+
+  ;; Parse a list of (field-name Type) specifications.
+  (def- parse-field-specs ((specs (list SExpr)) (types (list MirTypeDef))
+                           (acc (list MirField))) -> (res/Result (list MirField) str)
+    (if (null specs)
+      (res/Ok (reverse acc))
+      (match (car specs)
+        ((SList pair)
+         (if (not (= (len pair) 2))
+           (res/Err "field spec must be (name Type)")
+           (match (car pair)
+             ((SSym fname)
+              (match (parse-type (car (cdr pair)) types)
+                ((TyErr _ m) (res/Err m))
+                ((TyOk fty)
+                 (parse-field-specs (cdr specs) types (cons (make-mirfield fname fty) acc)))))
+             (_ (res/Err "field name must be a symbol")))))
+        (_ (res/Err "field spec must be a list")))))
+
+  ;; Parse ADT constructor clauses: ((CtorName (f1 T1) ...) ...).
+  (def- parse-adt-ctors ((clauses (list SExpr)) (cid i64) (types (list MirTypeDef))
+                         (acc (list MirCtor))) -> (res/Result (list MirCtor) str)
+    (if (null clauses)
+      (res/Ok (reverse acc))
+      (match (car clauses)
+        ((SList items)
+         (if (null items)
+           (res/Err "empty ADT constructor clause")
+           (match (car items)
+             ((SSym cname)
+              (match (parse-field-specs (cdr items) types nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok fs)
+                 (parse-adt-ctors (cdr clauses) (+ cid 1) types
+                                  (cons (make-mirctor cname cid fs) acc)))))
+             (_ (res/Err "ADT constructor name must be a symbol")))))
+        (_ (res/Err "ADT constructor clause must be a list")))))
+
+  ;; Populate struct fields, ADT constructors, and derived ctor/accessor/pred tables.
+  (def- register-struct-helpers ((tname str) (tidx i64) (fs (list MirField))
+                                 (fidx i64) (accs (list AccessorInfo))) -> (list AccessorInfo)
+    (if (null fs)
+      accs
+      (let* ((fnm (mirfield-name (car fs)))
+             (a1 (make-accessorinfo (cat tname "-" fnm) tidx fidx))
+             (a2 (make-accessorinfo (cat (ascii-lower tname) "-" fnm) tidx fidx)))
+        (register-struct-helpers tname tidx (cdr fs) (+ fidx 1) (cons a2 (cons a1 accs))))))
+
+  ;; Register constructors and predicates for all ADT variants.
+  (def- register-adt-ctors ((tidx i64) (cs (list MirCtor)) (ctors (list CtorInfo))
+                            (preds (list PredInfo))) -> (pair (list CtorInfo) (list PredInfo))
+    (if (null cs)
+      (cons ctors preds)
+      (let* ((ct (car cs))
+             (cnm (mirctor-name ct))
+             (cid (mirctor-ctor-id ct))
+             (arity (len (mirctor-fields ct)))
+             (ci (make-ctorinfo cnm tidx cid arity))
+             (p1 (make-predinfo (cat cnm "-p") tidx cid))
+             (p2 (make-predinfo (cat (ascii-lower cnm) "-p") tidx cid)))
+        (register-adt-ctors tidx (cdr cs) (cons ci ctors) (cons p2 (cons p1 preds))))))
+
+  ;; Parse capability mask bit from a (caps ...) declaration symbol.
+  (def- cap-sym-bit ((nm str)) -> i64
+    (cond
+      ((equal nm "none") 0)
+      ((equal nm "timer") (p/AM-CAP-TIMER))
+      ((equal nm "log") (p/AM-CAP-LOG))
+      ((equal nm "haptic") (p/AM-CAP-HAPTIC))
+      ((equal nm "net") (p/AM-CAP-NET))
+      ((equal nm "storage") (p/AM-CAP-STORAGE))
+      (t -1)))
+
+  ;; Fold capability symbols into a bitmask, returning -1 on unknown cap.
+  (def- parse-caps-list ((xs (list SExpr)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (match (car xs)
+        ((SSym nm)
+         (let ((b (cap-sym-bit nm)))
+           (if (< b 0) -1 (parse-caps-list (cdr xs) (fxor acc b)))))
+        (_ -1))))
+
+  ;; Parse function parameter list ((x i64) ...) or untyped (x y).
+  (def- parse-params ((ps SExpr) (types (list MirTypeDef))) -> (res/Result (list MirParam) str)
+    (match ps
+      ((SNil) (res/Ok nil))
+      ((SList items) (parse-params-loop items types nil))
+      (_ (res/Err "function parameter list must be a list or nil"))))
+
+  ;; Helper loop parsing each parameter specification.
+  (def- parse-params-loop ((items (list SExpr)) (types (list MirTypeDef))
+                           (acc (list MirParam))) -> (res/Result (list MirParam) str)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (match (car items)
+        ((SSym pnm)
+         (if (effect-tag? pnm)
+           (res/Err (cat "effect tag forbidden in params: " pnm))
+           (parse-params-loop (cdr items) types (cons (make-mirparam pnm (MTAny)) acc))))
+        ((SList pair)
+         (if (not (= (len pair) 2))
+           (res/Err "typed parameter must be (name Type)")
+           (match (car pair)
+             ((SSym pnm)
+              (match (parse-type (car (cdr pair)) types)
+                ((TyErr _ m) (res/Err m))
+                ((TyOk pty)
+                 (parse-params-loop (cdr items) types (cons (make-mirparam pnm pty) acc)))))
+             (_ (res/Err "parameter name must be a symbol")))))
+        (_ (res/Err "invalid parameter specification")))))
+
+  ;; Check whether any symbol in a def header tail is an effect tag like !io or !dyn.
+  (def- scan-forbidden-effects ((xs (list SExpr))) -> (res/Option str)
+    (if (null xs)
+      (res/None)
+      (match (car xs)
+        ((SSym nm)
+         (if (effect-tag? nm)
+           (res/Some nm)
+           (scan-forbidden-effects (cdr xs))))
+        (_ (scan-forbidden-effects (cdr xs))))))
+
+  ;; Parse a single top-level (def ...) or (def- ...) header into FnSig.
+  (def- parse-def-form ((items (list SExpr)) (is-priv bool) (fidx i64)
+                        (types (list MirTypeDef))) -> (res/Result FnSig str)
+    (if (< (len items) 4)
+      (res/Err "def requires name, params, and body")
+      (match (car (cdr items))
+        ((SSym fname)
+         (let ((params-e (car (cdr (cdr items))))
+               (rest (cdr (cdr (cdr items)))))
+           (match (parse-params params-e types)
+             ((res/Err e) (res/Err e))
+             ((res/Ok params)
+              (if (> (len params) 16)
+                (res/Err (cat "function arity exceeds 16: " fname))
+                (parse-def-ret-and-body fname is-priv fidx params rest types))))))
+        (_ (res/Err "def name must be a symbol")))))
+
+  ;; Parse optional -> RetType and body expressions of a top-level def.
+  (def- parse-def-ret-and-body ((fname str) (is-priv bool) (fidx i64)
+                                (params (list MirParam)) (rest (list SExpr))
+                                (types (list MirTypeDef))) -> (res/Result FnSig str)
+    (if (null rest)
+      (res/Err (cat "def missing body: " fname))
+      (match (car rest)
+        ((SSym s)
+         (if (equal s "->")
+           (if (< (len rest) 3)
+             (res/Err (cat "def missing return type or body: " fname))
+             (match (parse-type (car (cdr rest)) types)
+               ((TyErr _ m) (res/Err m))
+               ((TyOk rty)
+                (let ((after (cdr (cdr rest))))
+                  (match (scan-forbidden-effects after)
+                    ((res/Some ef) (res/Err (cat "effects are forbidden in Mobile Pure Profile: " ef)))
+                    ((res/None)
+                     (let ((body (if (= (len after) 1)
+                                   (car after)
+                                   (SList (cons (SSym "progn") after)))))
+                       (res/Ok (make-fnsig fname fidx is-priv params rty body)))))))))
+           (match (scan-forbidden-effects rest)
+             ((res/Some ef) (res/Err (cat "effects are forbidden in Mobile Pure Profile: " ef)))
+             ((res/None)
+              (let ((body (if (= (len rest) 1)
+                            (car rest)
+                            (SList (cons (SSym "progn") rest)))))
+                (res/Ok (make-fnsig fname fidx is-priv params (MTAny) body)))))))
+        (_
+         (match (scan-forbidden-effects rest)
+           ((res/Some ef) (res/Err (cat "effects are forbidden in Mobile Pure Profile: " ef)))
+           ((res/None)
+            (let ((body (if (= (len rest) 1)
+                          (car rest)
+                          (SList (cons (SSym "progn") rest)))))
+              (res/Ok (make-fnsig fname fidx is-priv params (MTAny) body)))))))))
+
+  ;; Seed built-in Event and AmstVal constructor info for pattern matching.
+  (def- builtin-ctors () -> (list CtorInfo)
+    (list
+      (make-ctorinfo "AmstNil" 32512 0 0)
+      (make-ctorinfo "AmstBool" 32512 1 1)
+      (make-ctorinfo "AmstI59" 32512 2 1)
+      (make-ctorinfo "AmstUtf8" 32512 3 1)
+      (make-ctorinfo "AmstList" 32512 4 1)
+      (make-ctorinfo "AmstVec" 32512 5 1)
+      (make-ctorinfo "AmstStruct" 32512 6 2)
+      (make-ctorinfo "AmstAdt" 32512 7 3)
+      (make-ctorinfo "EvViewport" 32000 1 8)
+      (make-ctorinfo "EvTap" 32000 2 8)
+      (make-ctorinfo "EvLongPress" 32000 3 8)
+      (make-ctorinfo "EvTextChange" 32000 4 8)
+      (make-ctorinfo "EvToggle" 32000 5 8)
+      (make-ctorinfo "EvScroll" 32000 6 8)
+      (make-ctorinfo "EvNavPop" 32000 7 8)
+      (make-ctorinfo "EvTimer" 32000 8 8)
+      (make-ctorinfo "EvEffectResult" 32000 9 8)))
+
+  ;; Seed built-in Event accessor info (fields 0..7 of AM_EVENT_TYPE_ID).
+  (def- builtin-accessors () -> (list AccessorInfo)
+    (list
+      (make-accessorinfo "ev-target-node-id" 32000 0)
+      (make-accessorinfo "ev-handler-id" 32000 1)
+      (make-accessorinfo "ev-arg0" 32000 2)
+      (make-accessorinfo "ev-arg1" 32000 3)
+      (make-accessorinfo "ev-arg2" 32000 4)
+      (make-accessorinfo "ev-arg3" 32000 5)
+      (make-accessorinfo "ev-arg4" 32000 6)
+      (make-accessorinfo "ev-text" 32000 7)))
+
+  ;; Run Pass 1 over all top-level forms, building types, helpers, caps, and fn signatures.
+  (def- run-pass1-loop ((forms (list SExpr)) (stubs (list MirTypeDef)) (cap-mask i64)
+                        (types (list MirTypeDef)) (ctors (list CtorInfo))
+                        (accs (list AccessorInfo)) (preds (list PredInfo))
+                        (fns (list FnSig)) (fidx i64)) -> Pass1Res
+    (if (null forms)
+      (P1Ok (make-feenv cap-mask (reverse types) ctors accs preds (reverse fns) ""))
+      (match (car forms)
+        ((SList items)
+         (if (null items)
+           (P1Err (p/AM-ERR-INVALID) "empty top-level form")
+           (match (car items)
+             ((SSym hd)
+              (cond
+                ((equal hd "defmacro")
+                 (P1Err (p/AM-ERR-INVALID) "user defmacro is forbidden in Mobile Pure Profile"))
+                ((equal hd "caps")
+                 (let ((cm (parse-caps-list (cdr items) 0)))
+                   (if (< cm 0)
+                     (P1Err (p/AM-ERR-CAP-DENIED) "unknown capability in (caps ...)")
+                     (run-pass1-loop (cdr forms) stubs (fxor cap-mask cm)
+                                     types ctors accs preds fns fidx))))
+                ((equal hd "struct")
+                 (match (car (cdr items))
+                   ((SSym tname)
+                    (match (find-typedef stubs tname)
+                      ((res/None) (P1Err (p/AM-ERR-INVALID) "internal: missing struct stub"))
+                      ((res/Some stub)
+                       (let ((tidx (mirtypedef-type-idx stub)))
+                         (match (parse-field-specs (cdr (cdr items)) stubs nil)
+                           ((res/Err e) (P1Err (p/AM-ERR-SCHEMA-MISMATCH) e))
+                           ((res/Ok fs)
+                            (let* ((td (make-mirtypedef tname tidx nil fs nil))
+                                   (c1 (make-ctorinfo (cat "make-" tname) tidx 0 (len fs)))
+                                   (c2 (make-ctorinfo (cat "make-" (ascii-lower tname)) tidx 0 (len fs)))
+                                   (p1 (make-predinfo (cat tname "-p") tidx 0))
+                                   (p2 (make-predinfo (cat (ascii-lower tname) "-p") tidx 0))
+                                   (accs1 (register-struct-helpers tname tidx fs 0 accs)))
+                              (run-pass1-loop (cdr forms) stubs cap-mask
+                                              (cons td types)
+                                              (cons c2 (cons c1 ctors))
+                                              accs1
+                                              (cons p2 (cons p1 preds))
+                                              fns fidx))))))))
+                   (_ (P1Err (p/AM-ERR-INVALID) "struct name must be a symbol"))))
+                ((equal hd "data")
+                 (match (car (cdr items))
+                   ((SSym tname)
+                    (match (find-typedef stubs tname)
+                      ((res/None) (P1Err (p/AM-ERR-INVALID) "internal: missing data stub"))
+                      ((res/Some stub)
+                       (let ((tidx (mirtypedef-type-idx stub)))
+                         (match (parse-adt-ctors (cdr (cdr items)) 0 stubs nil)
+                           ((res/Err e) (P1Err (p/AM-ERR-SCHEMA-MISMATCH) e))
+                           ((res/Ok cs)
+                            (if (null cs)
+                              (P1Err (p/AM-ERR-SCHEMA-MISMATCH) (cat "data must have >=1 ctor: " tname))
+                              (let* ((td (make-mirtypedef tname tidx t nil cs))
+                                     (p1 (make-predinfo (cat tname "-p") tidx -1))
+                                     (p2 (make-predinfo (cat (ascii-lower tname) "-p") tidx -1))
+                                     (res-cp (register-adt-ctors tidx cs ctors (cons p2 (cons p1 preds)))))
+                                (run-pass1-loop (cdr forms) stubs cap-mask
+                                                (cons td types)
+                                                (car res-cp)
+                                                accs
+                                                (cdr res-cp)
+                                                fns fidx)))))))))
+                   (_ (P1Err (p/AM-ERR-INVALID) "data name must be a symbol"))))
+                ((or (equal hd "def") (equal hd "def-"))
+                 (match (parse-def-form items (equal hd "def-") fidx stubs)
+                   ((res/Err e)
+                    (let ((code (if (str-starts-with? e "effects")
+                                  (p/AM-ERR-CAP-DENIED)
+                                  (p/AM-ERR-INVALID))))
+                      (P1Err code e)))
+                   ((res/Ok sig)
+                    (match (find-fn fns (fnsig-name sig))
+                      ((res/Some _)
+                       (P1Err (p/AM-ERR-INVALID) (cat "duplicate function: " (fnsig-name sig))))
+                      ((res/None)
+                       (run-pass1-loop (cdr forms) stubs cap-mask
+                                       types ctors accs preds
+                                       (cons sig fns) (+ fidx 1)))))))
+                (t (P1Err (p/AM-ERR-INVALID) (cat "unsupported top-level form: " hd)))))
+             (_ (P1Err (p/AM-ERR-INVALID) "top-level form head must be a symbol")))))
+        (_ (P1Err (p/AM-ERR-INVALID) "top-level item must be a list form")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 2: Expression lowering and profile validation (fail-closed)
+  ;; ---------------------------------------------------------------------------
+
+  (data ExprRes
+    (ExOk (expr MirExpr))
+    (ExErr (code i64) (msg str)))
+
+  (data ExprListRes
+    (ExLOk (exprs (list MirExpr)))
+    (ExLErr (code i64) (msg str)))
+
+  ;; Return true iff symbol name is a forbidden float operator.
+  (def- forbidden-float-op? ((nm str)) -> bool
+    (str-in-list? nm (list "f64+" "f64-" "f64*" "f64/" "f64=" "f64<" "f64<=" "f64>" "f64>="
+                           "float" "to-f64" "f64-abs" "f64-sqrt" "f64-floor" "f64-ceil")))
+
+  ;; Return true iff symbol name is a forbidden unordered map operator.
+  (def- forbidden-map-op? ((nm str)) -> bool
+    (str-in-list? nm (list "make-map" "map" "map-get" "map-put" "map-set" "map-has"
+                           "map-del" "map-keys" "map-vals" "map-len" "put" "get" "has" "del")))
+
+  ;; Return true iff symbol name is a forbidden effectful builtin.
+  (def- forbidden-effect-op? ((nm str)) -> bool
+    (str-in-list? nm (list "print" "println" "say" "write-file" "read-file" "sys-exec"
+                           "spawn" "send" "recv" "xa-try" "error" "exit" "sleep-ms"
+                           "tcp-connect" "tcp-listen" "eval" "jit-eval")))
+
+  ;; Lower a list of argument expressions left-to-right (never in tail position).
+  (def- lower-expr-list ((es (list SExpr)) (env FeEnv) (locals (list str))
+                         (acc (list MirExpr))) -> ExprListRes
+    (if (null es)
+      (ExLOk (reverse acc))
+      (match (lower-expr (car es) env locals nil)
+        ((ExErr c m) (ExLErr c m))
+        ((ExOk me) (lower-expr-list (cdr es) env locals (cons me acc))))))
+
+  ;; Fold binary operator left-associatively over >= 2 operands.
+  (def- fold-binop ((op str) (first MirExpr) (rest (list MirExpr))) -> MirExpr
+    (if (null rest)
+      first
+      (fold-binop op (MEBinOp op first (car rest)) (cdr rest))))
+
+  ;; Fold string concatenation left-associatively over >= 2 operands.
+  (def- fold-str-cat ((first MirExpr) (rest (list MirExpr))) -> MirExpr
+    (if (null rest)
+      first
+      (fold-str-cat (MEStrOp "cat" (list first (car rest))) (cdr rest))))
+
+  ;; Build nested cons list from MirExpr elements.
+  (def- build-cons-list ((xs (list MirExpr))) -> MirExpr
+    (if (null xs)
+      (MENil)
+      (MEPrim "cons" (list (car xs) (build-cons-list (cdr xs))))))
+
+  ;; Lower a sequence of body expressions into a single MirExpr (or MEProgn).
+  (def- lower-body ((es (list SExpr)) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes
+    (cond
+      ((null es) (ExErr (p/AM-ERR-INVALID) "empty body"))
+      ((null (cdr es)) (lower-expr (car es) env locals in-tail))
+      (t (lower-progn-loop es env locals in-tail nil))))
+
+  ;; Helper lowering progn expressions with tail flag only on the final expression.
+  (def- lower-progn-loop ((es (list SExpr)) (env FeEnv) (locals (list str))
+                          (in-tail bool) (acc (list MirExpr))) -> ExprRes
+    (if (null (cdr es))
+      (match (lower-expr (car es) env locals in-tail)
+        ((ExErr c m) (ExErr c m))
+        ((ExOk last-e) (ExOk (MEProgn (reverse (cons last-e acc))))))
+      (match (lower-expr (car es) env locals nil)
+        ((ExErr c m) (ExErr c m))
+        ((ExOk e) (lower-progn-loop (cdr es) env locals in-tail (cons e acc))))))
+
+  ;; Lower sequential let* bindings and body.
+  (def- lower-let-star ((bs (list SExpr)) (body (list SExpr)) (env FeEnv)
+                        (locals (list str)) (in-tail bool) (acc (list MirBind))) -> ExprRes
+    (if (null bs)
+      (match (lower-body body env locals in-tail)
+        ((ExErr c m) (ExErr c m))
+        ((ExOk be) (ExOk (MELet (reverse acc) be))))
+      (match (car bs)
+        ((SList pair)
+         (if (not (= (len pair) 2))
+           (ExErr (p/AM-ERR-INVALID) "let binding must be (var expr)")
+           (match (car pair)
+             ((SSym vnm)
+              (match (lower-expr (car (cdr pair)) env locals nil)
+                ((ExErr c m) (ExErr c m))
+                ((ExOk ve)
+                 (lower-let-star (cdr bs) body env (cons vnm locals) in-tail
+                                 (cons (make-mirbind vnm ve) acc)))))
+             (_ (ExErr (p/AM-ERR-INVALID) "let binding name must be a symbol")))))
+        (_ (ExErr (p/AM-ERR-INVALID) "let binding must be a list")))))
+
+  ;; Lower parallel let bindings by evaluating all RHS expressions against outer locals.
+  (def- lower-let-par ((bs (list SExpr)) (body (list SExpr)) (env FeEnv)
+                       (outer-locals (list str)) (new-locals (list str))
+                       (in-tail bool) (idx i64)
+                       (tmp-binds (list MirBind)) (var-binds (list MirBind))) -> ExprRes
+    (if (null bs)
+      (match (lower-body body env new-locals in-tail)
+        ((ExErr c m) (ExErr c m))
+        ((ExOk be)
+         (ExOk (MELet (append (reverse tmp-binds) (reverse var-binds)) be))))
+      (match (car bs)
+        ((SList pair)
+         (if (not (= (len pair) 2))
+           (ExErr (p/AM-ERR-INVALID) "let binding must be (var expr)")
+           (match (car pair)
+             ((SSym vnm)
+              (match (lower-expr (car (cdr pair)) env outer-locals nil)
+                ((ExErr c m) (ExErr c m))
+                ((ExOk ve)
+                 (let ((tnm (cat "__let_tmp_" (str idx) "_" vnm)))
+                   (lower-let-par (cdr bs) body env outer-locals (cons vnm new-locals)
+                                  in-tail (+ idx 1)
+                                  (cons (make-mirbind tnm ve) tmp-binds)
+                                  (cons (make-mirbind vnm (MEVar tnm)) var-binds))))))
+             (_ (ExErr (p/AM-ERR-INVALID) "let binding name must be a symbol")))))
+        (_ (ExErr (p/AM-ERR-INVALID) "let binding must be a list")))))
+
+  ;; Lower cond clauses into nested MEIf expressions.
+  (def- lower-cond ((clauses (list SExpr)) (env FeEnv) (locals (list str))
+                    (in-tail bool)) -> ExprRes
+    (if (null clauses)
+      (ExOk (MENil))
+      (match (car clauses)
+        ((SList cl)
+         (if (< (len cl) 2)
+           (ExErr (p/AM-ERR-INVALID) "cond clause requires test and body")
+           (match (car cl)
+             ((SBool tv)
+              (if tv
+                (lower-body (cdr cl) env locals in-tail)
+                (lower-cond (cdr clauses) env locals in-tail)))
+             (_
+              (match (lower-expr (car cl) env locals nil)
+                ((ExErr c m) (ExErr c m))
+                ((ExOk ce)
+                 (match (lower-body (cdr cl) env locals in-tail)
+                   ((ExErr c m) (ExErr c m))
+                   ((ExOk te)
+                    (match (lower-cond (cdr clauses) env locals in-tail)
+                      ((ExErr c m) (ExErr c m))
+                      ((ExOk ee) (ExOk (MEIf ce te ee))))))))))))
+        (_ (ExErr (p/AM-ERR-INVALID) "cond clause must be a list")))))
+
+  ;; Parse integer keys for a case arm.
+  (def- parse-case-keys ((ks (list SExpr)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null ks)
+      (res/Ok (reverse acc))
+      (match (car ks)
+        ((SInt v) (parse-case-keys (cdr ks) (cons v acc)))
+        (_ (res/Err "case keys must be I_MOB integers")))))
+
+  ;; Lower case arms and default branch.
+  (def- lower-case-arms ((arms (list SExpr)) (env FeEnv) (locals (list str))
+                         (in-tail bool) (acc (list MirCaseArm))
+                         (def-e MirExpr)) -> ExprRes
+    (if (null arms)
+      (ExOk (MECase (MENil) (reverse acc) def-e))
+      (match (car arms)
+        ((SList cl)
+         (if (< (len cl) 2)
+           (ExErr (p/AM-ERR-INVALID) "case arm requires key and body")
+           (match (lower-body (cdr cl) env locals in-tail)
+             ((ExErr c m) (ExErr c m))
+             ((ExOk be)
+              (match (car cl)
+                ((SBool tv)
+                 (if tv
+                   (lower-case-arms (cdr arms) env locals in-tail acc be)
+                   (ExErr (p/AM-ERR-INVALID) "invalid false key in case")))
+                ((SSym s)
+                 (if (or (equal s "else") (equal s "_"))
+                   (lower-case-arms (cdr arms) env locals in-tail acc be)
+                   (ExErr (p/AM-ERR-INVALID) (cat "case key must be integer or t: " s))))
+                ((SInt k)
+                 (lower-case-arms (cdr arms) env locals in-tail
+                                  (cons (make-mircasearm (list k) be) acc) def-e))
+                ((SList ks)
+                 (match (parse-case-keys ks nil)
+                   ((res/Err e) (ExErr (p/AM-ERR-INVALID) e))
+                   ((res/Ok iks)
+                    (lower-case-arms (cdr arms) env locals in-tail
+                                     (cons (make-mircasearm iks be) acc) def-e))))
+                (_ (ExErr (p/AM-ERR-INVALID) "invalid case arm key")))))))
+        (_ (ExErr (p/AM-ERR-INVALID) "case arm must be a list")))))
+
+  ;; Extract pattern variable names from a match constructor pattern.
+  (def- extract-pat-vars ((ps (list SExpr)) (acc (list str))) -> (res/Result (list str) str)
+    (if (null ps)
+      (res/Ok (reverse acc))
+      (match (car ps)
+        ((SSym v) (extract-pat-vars (cdr ps) (cons v acc)))
+        (_ (res/Err "match pattern bindings must be variable symbols")))))
+
+  ;; Extend locals list with non-wildcard pattern variables.
+  (def- add-pat-locals ((vs (list str)) (locals (list str))) -> (list str)
+    (if (null vs)
+      locals
+      (let ((v (car vs)))
+        (add-pat-locals (cdr vs) (if (equal v "_") locals (cons v locals))))))
+
+  ;; Lower match arms over user ADTs, structs, Event, or AmstVal.
+  (def- lower-match-arms ((arms (list SExpr)) (env FeEnv) (locals (list str))
+                          (in-tail bool) (acc (list MirMatchArm))) -> (res/Result (list MirMatchArm) str)
+    (if (null arms)
+      (res/Ok (reverse acc))
+      (match (car arms)
+        ((SList cl)
+         (if (< (len cl) 2)
+           (res/Err "match arm requires pattern and body")
+           (let ((pat (car cl))
+                 (body (cdr cl)))
+             (match pat
+               ((SSym w)
+                (if (equal w "_")
+                  (match (lower-body body env locals in-tail)
+                    ((ExErr _ m) (res/Err m))
+                    ((ExOk be)
+                     (lower-match-arms (cdr arms) env locals in-tail
+                                       (cons (make-mirmatcharm "_" -1 -1 nil be) acc))))
+                  (match (lower-body body env (cons w locals) in-tail)
+                    ((ExErr _ m) (res/Err m))
+                    ((ExOk be)
+                     (lower-match-arms (cdr arms) env locals in-tail
+                                       (cons (make-mirmatcharm "_" -1 -1 (list w) be) acc))))))
+               ((SList pitems)
+                (if (null pitems)
+                  (res/Err "empty match pattern")
+                  (match (car pitems)
+                    ((SSym cnm)
+                     (match (find-ctor (feenv-ctors env) cnm)
+                       ((res/None) (res/Err (cat "unknown constructor in match: " cnm)))
+                       ((res/Some ci)
+                        (match (extract-pat-vars (cdr pitems) nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok bvs)
+                           (if (not (= (len bvs) (ctorinfo-arity ci)))
+                             (res/Err (cat "constructor arity mismatch in match: " cnm))
+                             (match (lower-body body env (add-pat-locals bvs locals) in-tail)
+                               ((ExErr _ m) (res/Err m))
+                               ((ExOk be)
+                                (lower-match-arms
+                                  (cdr arms) env locals in-tail
+                                  (cons (make-mirmatcharm cnm (ctorinfo-type-idx ci)
+                                                          (ctorinfo-ctor-id ci) bvs be)
+                                        acc))))))))))
+                    (_ (res/Err "match pattern head must be a constructor symbol")))))
+               (_ (res/Err "unsupported match pattern"))))))
+        (_ (res/Err "match arm must be a list")))))
+
+  ;; Lower UI VNode constructor call into MEMkVNode matching am_val.h convention.
+  (def- lower-ui-ctor ((hd str) (args (list MirExpr))) -> ExprRes
+    (let ((n (len args)))
+      (cond
+        ((equal hd "default-style")
+         (if (= n 0) (ExOk (MENil)) (ExErr (p/AM-ERR-INVALID) "default-style expects 0 args")))
+        ((equal hd "make-style")
+         (if (= n 17)
+           (ExOk (MEPrim "vec" args))
+           (ExErr (p/AM-ERR-INVALID) "make-style expects 17 args")))
+        ((equal hd "make-bind")
+         (if (= n 2)
+           (ExOk (MEPrim "cons" args))
+           (ExErr (p/AM-ERR-INVALID) "make-bind expects 2 args")))
+        ((equal hd "make-prop")
+         (if (= n 2)
+           (ExOk (MEPrim "cons" args))
+           (ExErr (p/AM-ERR-INVALID) "make-prop expects 2 args")))
+        ((equal hd "make-effect")
+         (cond
+           ((= n 2) (ExOk (MEPrim "make-effect" args)))
+           ((= n 3) (ExOk (MEPrim "make-effect" (cdr args))))
+           (t (ExErr (p/AM-ERR-INVALID) "make-effect expects 2 or 3 args"))))
+        ((equal hd "make-present")
+         (if (= n 4)
+           (ExOk (MEPrim "vec" args))
+           (ExErr (p/AM-ERR-INVALID) "make-present expects 4 args")))
+        ((equal hd "view-tree")
+         (cond
+           ((= n 1) (ExOk (car args)))
+           ((>= n 2) (ExOk (MEPrim "vec" args)))
+           (t (ExErr (p/AM-ERR-INVALID) "view-tree expects >=1 args"))))
+        ((equal hd "v-node")
+         (if (= n 7)
+           (match (car args)
+             ((MEInt k)
+              (ExOk (MEMkVNode k (nth 1 args) (nth 2 args) (nth 3 args)
+                               (nth 4 args) (nth 5 args) (nth 6 args))))
+             (_ (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..11")))
+           (ExErr (p/AM-ERR-INVALID) "v-node expects 7 args")))
+        ((equal hd "v-box")
+         (if (= n 3)
+           (ExOk (MEMkVNode (p/AM-VIEW-BOX) (nth 0 args) (MENil) (MENil)
+                            (nth 2 args) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-box expects 3 args")))
+        ((equal hd "v-vstack")
+         (if (= n 3)
+           (ExOk (MEMkVNode (p/AM-VIEW-VSTACK) (nth 0 args) (MENil) (MENil)
+                            (nth 2 args) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-vstack expects 3 args")))
+        ((equal hd "v-hstack")
+         (if (= n 3)
+           (ExOk (MEMkVNode (p/AM-VIEW-HSTACK) (nth 0 args) (MENil) (MENil)
+                            (nth 2 args) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-hstack expects 3 args")))
+        ((equal hd "v-zstack")
+         (if (= n 3)
+           (ExOk (MEMkVNode (p/AM-VIEW-ZSTACK) (nth 0 args) (MENil) (MENil)
+                            (nth 2 args) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-zstack expects 3 args")))
+        ((equal hd "v-text")
+         (if (= n 3)
+           (ExOk (MEMkVNode (p/AM-VIEW-TEXT) (nth 0 args)
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) (nth 2 args)))))
+                            (MENil) (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-text expects 3 args")))
+        ((equal hd "v-button")
+         (if (= n 4)
+           (ExOk (MEMkVNode (p/AM-VIEW-BUTTON) (nth 0 args)
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) (nth 2 args)))))
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-TAP)) (nth 3 args)))))
+                            (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-button expects 4 args")))
+        ((equal hd "v-text-field")
+         (if (= n 5)
+           (ExOk (MEMkVNode (p/AM-VIEW-TEXT-FIELD) (nth 0 args)
+                            (MEPrim "vec"
+                                    (list (MEPrim "cons" (list (MEInt (p/AM-PROP-FIELD-ID)) (nth 2 args)))
+                                          (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) (nth 3 args)))))
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-TEXT-CHANGE)) (nth 4 args)))))
+                            (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-text-field expects 5 args")))
+        ((equal hd "v-image")
+         (if (= n 3)
+           (ExOk (MEMkVNode (p/AM-VIEW-IMAGE) (nth 0 args)
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-ASSET-ID)) (nth 2 args)))))
+                            (MENil) (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-image expects 3 args")))
+        ((equal hd "v-scroll-view")
+         (cond
+           ((= n 3)
+            (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil)
+                             (nth 2 args) (nth 1 args) (MENil))))
+           ((= n 5)
+            (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil)
+                             (nth 2 args) (nth 1 args)
+                             (MEPrim "vec" (list (nth 3 args) (nth 4 args))))))
+           (t (ExErr (p/AM-ERR-INVALID) "v-scroll-view expects 3 or 5 args"))))
+        ((equal hd "v-lazy-list")
+         (if (= n 10)
+           (ExOk (MEMkVNode (p/AM-VIEW-LAZY-LIST) (nth 0 args) (MENil)
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-SCROLL)) (nth 9 args)))))
+                            (MENil) (nth 1 args)
+                            (MEPrim "vec" (list (nth 2 args) (nth 3 args) (nth 4 args)
+                                                (nth 5 args) (nth 6 args) (nth 7 args)
+                                                (nth 8 args)))))
+           (ExErr (p/AM-ERR-INVALID) "v-lazy-list expects 10 args")))
+        ((equal hd "v-toggle")
+         (if (= n 4)
+           (ExOk (MEMkVNode (p/AM-VIEW-TOGGLE) (nth 0 args)
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-CHECKED)) (nth 2 args)))))
+                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-TOGGLE)) (nth 3 args)))))
+                            (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-toggle expects 4 args")))
+        ((equal hd "v-spacer")
+         (if (= n 2)
+           (ExOk (MEMkVNode (p/AM-VIEW-SPACER) (nth 0 args) (MENil) (MENil)
+                            (MENil) (nth 1 args) (MENil)))
+           (ExErr (p/AM-ERR-INVALID) "v-spacer expects 2 args")))
+        (t (ExErr (p/AM-ERR-INVALID) (cat "unknown ui constructor: " hd))))))
+
+  ;; Return true iff symbol name is a supported ui.aln constructor.
+  (def- ui-ctor? ((nm str)) -> bool
+    (str-in-list? nm (list "default-style" "make-style" "make-bind" "make-prop"
+                           "make-effect" "make-present" "view-tree" "v-node"
+                           "v-box" "v-vstack" "v-hstack" "v-zstack"
+                           "v-text" "v-button" "v-text-field" "v-image"
+                           "v-scroll-view" "v-lazy-list" "v-toggle" "v-spacer")))
+
+  ;; Lower a call form (hd args...) after its arguments have been lowered.
+  (def- lower-call ((hd str) (args (list MirExpr)) (env FeEnv) (in-tail bool)) -> ExprRes
+    (let ((n (len args)))
+      (cond
+        ((or (equal hd "+") (equal hd "mob+"))
+         (cond
+           ((= n 0) (ExOk (MEInt 0)))
+           ((= n 1) (ExOk (car args)))
+           (t (ExOk (fold-binop "+" (car args) (cdr args))))))
+        ((or (equal hd "-") (equal hd "mob-"))
+         (cond
+           ((= n 1) (ExOk (MEBinOp "-" (MEInt 0) (car args))))
+           ((>= n 2) (ExOk (fold-binop "-" (car args) (cdr args))))
+           (t (ExErr (p/AM-ERR-INVALID) "- expects >=1 args"))))
+        ((or (equal hd "*") (equal hd "mob*"))
+         (cond
+           ((= n 0) (ExOk (MEInt 1)))
+           ((= n 1) (ExOk (car args)))
+           (t (ExOk (fold-binop "*" (car args) (cdr args))))))
+        ((or (equal hd "/") (equal hd "mob-div-trunc"))
+         (if (= n 2) (ExOk (MEBinOp "/" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "/ expects 2 args")))
+        ((or (equal hd "%") (equal hd "mod") (equal hd "mob-mod-trunc"))
+         (if (= n 2) (ExOk (MEBinOp "%" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "% expects 2 args")))
+        ((equal hd "mob-shl")
+         (if (= n 2) (ExOk (MEBinOp "shl" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "mob-shl expects 2 args")))
+        ((equal hd "mob-shr-arith")
+         (if (= n 2) (ExOk (MEBinOp "shr-a" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "mob-shr-arith expects 2 args")))
+        ((equal hd "mob-shr-log")
+         (if (= n 2) (ExOk (MEBinOp "shr-l" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "mob-shr-log expects 2 args")))
+        ((or (equal hd "bit-and") (equal hd "fxand"))
+         (if (= n 2) (ExOk (MEBinOp "bit-and" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "bit-and expects 2 args")))
+        ((or (equal hd "bit-or") (equal hd "fxior") (equal hd "fxor"))
+         (if (= n 2) (ExOk (MEBinOp "bit-or" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "bit-or expects 2 args")))
+        ((or (equal hd "bit-xor") (equal hd "fxxor"))
+         (if (= n 2) (ExOk (MEBinOp "bit-xor" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "bit-xor expects 2 args")))
+        ((or (equal hd "=") (equal hd "equal") (equal hd "eq"))
+         (if (= n 2) (ExOk (MEBinOp "=" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "= expects 2 args")))
+        ((equal hd "!=")
+         (if (= n 2) (ExOk (MENot (MEBinOp "=" (nth 0 args) (nth 1 args))))
+           (ExErr (p/AM-ERR-INVALID) "!= expects 2 args")))
+        ((equal hd "<")
+         (if (= n 2) (ExOk (MEBinOp "<" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "< expects 2 args")))
+        ((equal hd "<=")
+         (if (= n 2) (ExOk (MEBinOp "<=" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "<= expects 2 args")))
+        ((equal hd ">")
+         (if (= n 2) (ExOk (MEBinOp ">" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) "> expects 2 args")))
+        ((equal hd ">=")
+         (if (= n 2) (ExOk (MEBinOp ">=" (nth 0 args) (nth 1 args)))
+           (ExErr (p/AM-ERR-INVALID) ">= expects 2 args")))
+        ((equal hd "not")
+         (if (= n 1) (ExOk (MENot (nth 0 args)))
+           (ExErr (p/AM-ERR-INVALID) "not expects 1 arg")))
+        ((equal hd "str-byte-len")
+         (if (= n 1) (ExOk (MEStrOp "byte-len" args))
+           (ExErr (p/AM-ERR-INVALID) "str-byte-len expects 1 arg")))
+        ((equal hd "str-codepoints")
+         (if (= n 1) (ExOk (MEStrOp "codepoints" args))
+           (ExErr (p/AM-ERR-INVALID) "str-codepoints expects 1 arg")))
+        ((equal hd "str-eq")
+         (if (= n 2) (ExOk (MEStrOp "eq" args))
+           (ExErr (p/AM-ERR-INVALID) "str-eq expects 2 args")))
+        ((equal hd "str-cat")
+         (cond
+           ((= n 0) (ExOk (MEStr "")))
+           ((= n 1) (ExOk (car args)))
+           (t (ExOk (fold-str-cat (car args) (cdr args))))))
+        ((equal hd "str-slice-bytes")
+         (if (= n 3) (ExOk (MEStrOp "slice" args))
+           (ExErr (p/AM-ERR-INVALID) "str-slice-bytes expects 3 args")))
+        ((equal hd "int->str")
+         (if (= n 1) (ExOk (MEStrOp "from-int" args))
+           (ExErr (p/AM-ERR-INVALID) "int->str expects 1 arg")))
+        ((equal hd "vec") (ExOk (MEPrim "vec" args)))
+        ((equal hd "vec-len")
+         (if (= n 1) (ExOk (MEPrim "vec-len" args))
+           (ExErr (p/AM-ERR-INVALID) "vec-len expects 1 arg")))
+        ((or (equal hd "vec-get") (equal hd "vec-ref"))
+         (if (= n 2) (ExOk (MEPrim "vec-get" args))
+           (ExErr (p/AM-ERR-INVALID) "vec-get expects 2 args")))
+        ((equal hd "vec-set")
+         (if (= n 3) (ExOk (MEPrim "vec-set" args))
+           (ExErr (p/AM-ERR-INVALID) "vec-set expects 3 args")))
+        ((equal hd "vec-push")
+         (if (= n 2) (ExOk (MEPrim "vec-push" args))
+           (ExErr (p/AM-ERR-INVALID) "vec-push expects 2 args")))
+        ((equal hd "vec-slice")
+         (if (= n 3) (ExOk (MEPrim "vec-slice" args))
+           (ExErr (p/AM-ERR-INVALID) "vec-slice expects 3 args")))
+        ((equal hd "cons")
+         (if (= n 2) (ExOk (MEPrim "cons" args))
+           (ExErr (p/AM-ERR-INVALID) "cons expects 2 args")))
+        ((equal hd "car")
+         (if (= n 1) (ExOk (MEPrim "car" args))
+           (ExErr (p/AM-ERR-INVALID) "car expects 1 arg")))
+        ((equal hd "cdr")
+         (if (= n 1) (ExOk (MEPrim "cdr" args))
+           (ExErr (p/AM-ERR-INVALID) "cdr expects 1 arg")))
+        ((equal hd "list") (ExOk (build-cons-list args)))
+        ((or (equal hd "nilp") (equal hd "null"))
+         (if (= n 1) (ExOk (MEPrim "nilp" args))
+           (ExErr (p/AM-ERR-INVALID) "nilp expects 1 arg")))
+        ((equal hd "pairp")
+         (if (= n 1) (ExOk (MEPrim "pairp" args))
+           (ExErr (p/AM-ERR-INVALID) "pairp expects 1 arg")))
+        ((equal hd "vecp")
+         (if (= n 1) (ExOk (MEPrim "vecp" args))
+           (ExErr (p/AM-ERR-INVALID) "vecp expects 1 arg")))
+        ((equal hd "strp")
+         (if (= n 1) (ExOk (MEPrim "strp" args))
+           (ExErr (p/AM-ERR-INVALID) "strp expects 1 arg")))
+        ((equal hd "intp")
+         (if (= n 1) (ExOk (MEPrim "intp" args))
+           (ExErr (p/AM-ERR-INVALID) "intp expects 1 arg")))
+        ((equal hd "structp")
+         (if (= n 1) (ExOk (MEPrim "structp" args))
+           (ExErr (p/AM-ERR-INVALID) "structp expects 1 arg")))
+        ((equal hd "mob-clamp")
+         (if (= n 3) (ExOk (MEPrim "mob-clamp" args))
+           (ExErr (p/AM-ERR-INVALID) "mob-clamp expects 3 args")))
+        ((equal hd "mob-min")
+         (if (= n 2) (ExOk (MEPrim "mob-min" args))
+           (ExErr (p/AM-ERR-INVALID) "mob-min expects 2 args")))
+        ((equal hd "mob-max")
+         (if (= n 2) (ExOk (MEPrim "mob-max" args))
+           (ExErr (p/AM-ERR-INVALID) "mob-max expects 2 args")))
+        ((equal hd "mob-abs")
+         (if (= n 1) (ExOk (MEPrim "mob-abs" args))
+           (ExErr (p/AM-ERR-INVALID) "mob-abs expects 1 arg")))
+        ((equal hd "freeze")
+         (if (= n 1) (ExOk (MEPrim "freeze" args))
+           (ExErr (p/AM-ERR-INVALID) "freeze expects 1 arg")))
+        ((equal hd "ev-kind")
+         (if (= n 1)
+           (ExOk (MEBinOp "bit-and" (MEStructGet (car args) 255) (MEInt 65535)))
+           (ExErr (p/AM-ERR-INVALID) "ev-kind expects 1 arg")))
+        ((ui-ctor? hd) (lower-ui-ctor hd args))
+        (t
+         (match (find-ctor (feenv-ctors env) hd)
+           ((res/Some ci)
+            (if (not (= n (ctorinfo-arity ci)))
+              (ExErr (p/AM-ERR-INVALID) (cat "constructor arity mismatch: " hd))
+              (ExOk (MEMkStruct (ctorinfo-type-idx ci) (ctorinfo-ctor-id ci) args))))
+           ((res/None)
+            (match (find-accessor (feenv-accessors env) hd)
+              ((res/Some ai)
+               (if (= n 1)
+                 (ExOk (MEStructGet (car args) (accessorinfo-field-idx ai)))
+                 (ExErr (p/AM-ERR-INVALID) (cat "accessor expects 1 arg: " hd))))
+              ((res/None)
+               (match (find-pred (feenv-preds env) hd)
+                 ((res/Some pi)
+                  (if (= n 1)
+                    (ExOk (MEStructPred (car args) (predinfo-type-idx pi) (predinfo-ctor-id pi)))
+                    (ExErr (p/AM-ERR-INVALID) (cat "predicate expects 1 arg: " hd))))
+                 ((res/None)
+                  (match (find-fn (feenv-fns env) hd)
+                    ((res/Some fs)
+                     (if (not (= n (len (fnsig-params fs))))
+                       (ExErr (p/AM-ERR-INVALID) (cat "call arity mismatch: " hd))
+                       (let ((self-tail (and in-tail (equal hd (feenv-current-fn env)))))
+                         (ExOk (MECall hd (fnsig-fn-idx fs) args in-tail self-tail)))))
+                    ((res/None)
+                     (ExErr (p/AM-ERR-INVALID) (cat "unknown function or operator: " hd))))))))))))))
+
+  ;; Validate and lower a single SExpr into MirExpr under Mobile Pure Profile §2.1.
+  (def- lower-expr ((e SExpr) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes
+    (match e
+      ((SNil) (ExOk (MENil)))
+      ((SBool v) (ExOk (MEBool v)))
+      ((SInt v)
+       (if (p/am-i-mob-in-range v)
+         (ExOk (MEInt v))
+         (ExErr (p/AM-ERR-OVERFLOW) "integer literal outside I_MOB")))
+      ((SBigInt raw)
+       (ExErr (p/AM-ERR-OVERFLOW) (cat "integer literal outside I_MOB: " raw)))
+      ((SFloat raw)
+       (ExErr (p/AM-ERR-INVALID) (cat "float literal forbidden in Mobile Pure Profile: " raw)))
+      ((SStr s)
+       (if (c/utf8-valid? s)
+         (ExOk (MEStr s))
+         (ExErr (p/AM-ERR-UTF8) "invalid UTF-8 string literal")))
+      ((SDotted)
+       (ExErr (p/AM-ERR-INVALID) "dotted pair syntax forbidden in expression"))
+      ((SVec items)
+       (match (lower-expr-list items env locals nil)
+         ((ExLErr c m) (ExErr c m))
+         ((ExLOk es) (ExOk (MEPrim "vec" es)))))
+      ((SSym nm)
+       (cond
+         ((effect-tag? nm) (ExErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " nm)))
+         ((str-in-list? nm locals) (ExOk (MEVar nm)))
+         (t (ExErr (p/AM-ERR-INVALID) (cat "unbound variable: " nm)))))
+      ((SList items)
+       (if (null items)
+         (ExOk (MENil))
+         (match (car items)
+           ((SSym hd)
+            (cond
+              ((or (equal hd "fn") (equal hd "lambda"))
+               (ExErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Mobile Pure Profile"))
+              ((equal hd "defmacro")
+               (ExErr (p/AM-ERR-INVALID) "defmacro is forbidden in Mobile Pure Profile"))
+              ((forbidden-float-op? hd)
+               (ExErr (p/AM-ERR-INVALID) (cat "float op forbidden in Mobile Pure Profile: " hd)))
+              ((forbidden-map-op? hd)
+               (ExErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Mobile Pure Profile: " hd)))
+              ((forbidden-effect-op? hd)
+               (ExErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Mobile Pure Profile: " hd)))
+              ((equal hd "let*")
+               (if (< (len items) 3)
+                 (ExErr (p/AM-ERR-INVALID) "let* requires bindings and body")
+                 (match (car (cdr items))
+                   ((SNil) (lower-body (cdr (cdr items)) env locals in-tail))
+                   ((SList bs) (lower-let-star bs (cdr (cdr items)) env locals in-tail nil))
+                   (_ (ExErr (p/AM-ERR-INVALID) "let* bindings must be a list")))))
+              ((equal hd "let")
+               (if (< (len items) 3)
+                 (ExErr (p/AM-ERR-INVALID) "let requires bindings and body")
+                 (match (car (cdr items))
+                   ((SNil) (lower-body (cdr (cdr items)) env locals in-tail))
+                   ((SList bs)
+                    (lower-let-par bs (cdr (cdr items)) env locals locals in-tail 0 nil nil))
+                   (_ (ExErr (p/AM-ERR-INVALID) "let bindings must be a list")))))
+              ((equal hd "if")
+               (let ((n (len items)))
+                 (if (and (not (= n 3)) (not (= n 4)))
+                   (ExErr (p/AM-ERR-INVALID) "if expects 2 or 3 arguments")
+                   (match (lower-expr (nth 1 items) env locals nil)
+                     ((ExErr c m) (ExErr c m))
+                     ((ExOk ce)
+                      (match (lower-expr (nth 2 items) env locals in-tail)
+                        ((ExErr c m) (ExErr c m))
+                        ((ExOk te)
+                         (if (= n 3)
+                           (ExOk (MEIf ce te (MENil)))
+                           (match (lower-expr (nth 3 items) env locals in-tail)
+                             ((ExErr c m) (ExErr c m))
+                             ((ExOk ee) (ExOk (MEIf ce te ee))))))))))))
+              ((equal hd "cond")
+               (lower-cond (cdr items) env locals in-tail))
+              ((equal hd "case")
+               (if (< (len items) 3)
+                 (ExErr (p/AM-ERR-INVALID) "case requires scrutinee and arms")
+                 (match (lower-expr (nth 1 items) env locals nil)
+                   ((ExErr c m) (ExErr c m))
+                   ((ExOk sc)
+                    (match (lower-case-arms (cdr (cdr items)) env locals in-tail nil (MENil))
+                      ((ExErr c m) (ExErr c m))
+                      ((ExOk ce)
+                       (match ce
+                         ((MECase _ arms def-e) (ExOk (MECase sc arms def-e)))
+                         (_ (ExErr (p/AM-ERR-INVALID) "internal case error")))))))))
+              ((equal hd "match")
+               (if (< (len items) 3)
+                 (ExErr (p/AM-ERR-INVALID) "match requires scrutinee and arms")
+                 (match (lower-expr (nth 1 items) env locals nil)
+                   ((ExErr c m) (ExErr c m))
+                   ((ExOk sc)
+                    (match (lower-match-arms (cdr (cdr items)) env locals in-tail nil)
+                      ((res/Err m) (ExErr (p/AM-ERR-INVALID) m))
+                      ((res/Ok arms) (ExOk (MEMatch sc arms))))))))
+              ((equal hd "and")
+               (match (lower-expr-list (cdr items) env locals nil)
+                 ((ExLErr c m) (ExErr c m))
+                 ((ExLOk es) (ExOk (MEAnd es)))))
+              ((equal hd "or")
+               (match (lower-expr-list (cdr items) env locals nil)
+                 ((ExLErr c m) (ExErr c m))
+                 ((ExLOk es) (ExOk (MEOr es)))))
+              ((equal hd "progn")
+               (lower-body (cdr items) env locals in-tail))
+              (t
+               (match (lower-expr-list (cdr items) env locals nil)
+                 ((ExLErr c m) (ExErr c m))
+                 ((ExLOk args) (lower-call hd args env in-tail))))))
+           (_ (ExErr (p/AM-ERR-INVALID) "dynamic/higher-order call head forbidden in Mobile Pure Profile")))))))
+
+  ;; Collect parameter names into initial local scope list.
+  (def- param-names ((ps (list MirParam)) (acc (list str))) -> (list str)
+    (if (null ps)
+      (reverse acc)
+      (param-names (cdr ps) (cons (mirparam-name (car ps)) acc))))
+
+  ;; Lower all top-level functions into MirFn list.
+  (def- lower-all-fns ((sigs (list FnSig)) (env FeEnv)
+                       (acc (list MirFn))) -> (res/Result (list MirFn) (pair i64 str))
+    (if (null sigs)
+      (res/Ok (reverse acc))
+      (let* ((sg (car sigs))
+             (fn-env (make-feenv (feenv-cap-mask env) (feenv-types env)
+                                 (feenv-ctors env) (feenv-accessors env)
+                                 (feenv-preds env) (feenv-fns env) (fnsig-name sg)))
+             (locals (param-names (fnsig-params sg) nil)))
+        (match (lower-expr (fnsig-body-sexpr sg) fn-env locals t)
+          ((ExErr c m) (res/Err (cons c (cat (fnsig-name sg) ": " m))))
+          ((ExOk body-me)
+           (let ((mf (make-mirfn (fnsig-name sg) (fnsig-fn-idx sg)
+                                 (fnsig-is-private sg) (fnsig-params sg)
+                                 (fnsig-ret-ty sg) body-me)))
+             (lower-all-fns (cdr sigs) env (cons mf acc))))))))
+
+  ;; Infer root State type from init's lowered body when not annotated or named State.
+  (def- infer-expr-type ((e MirExpr) (types (list MirTypeDef))) -> MirType
+    (match e
+      ((MENil) (MTNil))
+      ((MEBool _) (MTBool))
+      ((MEInt _) (MTI59))
+      ((MEStr _) (MTStr))
+      ((MEMkStruct tidx _ _)
+       (match (find-typedef-idx types tidx)
+         ((res/Some td) (MTRef tidx (mirtypedef-name td)))
+         ((res/None) (MTAny))))
+      ((MELet _ body) (infer-expr-type body types))
+      ((MEIf _ te _) (infer-expr-type te types))
+      ((MEProgn es) (if (null es) (MTNil) (infer-expr-type (car (reverse es)) types)))
+      ((MEBinOp op _ _)
+       (if (str-in-list? op (list "=" "<" "<=" ">" ">=")) (MTBool) (MTI59)))
+      ((MEStrOp op _)
+       (cond
+         ((or (equal op "byte-len") (equal op "codepoints")) (MTI59))
+         ((equal op "eq") (MTBool))
+         (t (MTStr))))
+      ((MEMkVNode _ _ _ _ _ _ _) (MTVNode))
+      (_ (MTAny))))
+
+  ;; Resolve the root State MirType from State type def, init return annotation, or init body.
+  (def- resolve-state-type ((types (list MirTypeDef)) (init-fn MirFn)) -> MirType
+    (let ((rty (mirfn-ret-ty init-fn)))
+      (match rty
+        ((MTAny)
+         (match (find-typedef types "State")
+           ((res/Some td) (MTRef (mirtypedef-type-idx td) "State"))
+           ((res/None) (infer-expr-type (mirfn-body init-fn) types))))
+        (_ rty))))
+
+  ;; Find MirFn by index in list.
+  (def- find-mirfn-idx ((fns (list MirFn)) (idx i64)) -> (res/Option MirFn)
+    (cond
+      ((null fns) (res/None))
+      ((= (mirfn-fn-idx (car fns)) idx) (res/Some (car fns)))
+      (t (find-mirfn-idx (cdr fns) idx))))
+
+  ;; Validate required and optional entrypoint signatures and return indices.
+  (def- validate-entrypoints ((env FeEnv) (fns (list MirFn))) -> FeResult
+    (let ((o-init (find-fn (feenv-fns env) "init"))
+          (o-upd (find-fn (feenv-fns env) "update"))
+          (o-view (find-fn (feenv-fns env) "view"))
+          (o-mig (find-fn (feenv-fns env) "migrate"))
+          (o-rrow (find-fn (feenv-fns env) "render-row")))
+      (cond
+        ((res/none-p o-init)
+         (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: init/0"))
+        ((res/none-p o-upd)
+         (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: update/2"))
+        ((res/none-p o-view)
+         (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: view/1"))
+        (t
+         (let ((fi (res/some-val o-init))
+               (fu (res/some-val o-upd))
+               (fv (res/some-val o-view)))
+           (cond
+             ((not (= (len (fnsig-params fi)) 0))
+              (FeErr (p/AM-ERR-INVALID) "init must have arity 0"))
+             ((not (= (len (fnsig-params fu)) 2))
+              (FeErr (p/AM-ERR-INVALID) "update must have arity 2"))
+             ((not (= (len (fnsig-params fv)) 1))
+              (FeErr (p/AM-ERR-INVALID) "view must have arity 1"))
+             ((and (res/some-p o-mig) (not (= (len (fnsig-params (res/some-val o-mig))) 2)))
+              (FeErr (p/AM-ERR-INVALID) "migrate must have arity 2"))
+             ((and (res/some-p o-rrow) (not (= (len (fnsig-params (res/some-val o-rrow))) 3)))
+              (FeErr (p/AM-ERR-INVALID) "render-row must have arity 3"))
+             (t
+              (let* ((e-init (fnsig-fn-idx fi))
+                     (e-upd (fnsig-fn-idx fu))
+                     (e-view (fnsig-fn-idx fv))
+                     (e-mig (match o-mig
+                              ((res/None) (p/AM-BC-ENTRY-ABSENT))
+                              ((res/Some fm) (fnsig-fn-idx fm))))
+                     (e-rrow (match o-rrow
+                               ((res/None) (p/AM-BC-ENTRY-ABSENT))
+                               ((res/Some fr) (fnsig-fn-idx fr))))
+                     (init-mf (res/some-val (find-mirfn-idx fns e-init)))
+                     (st-ty (resolve-state-type (feenv-types env) init-mf)))
+                (match (build-schema-desc (feenv-types env) st-ty)
+                  ((res/Err msg) (FeErr (p/AM-ERR-SCHEMA-MISMATCH) msg))
+                  ((res/Ok desc)
+                   (let ((h8 (sub (sha256 desc) 0 8)))
+                     (FeOk (make-mirmod (feenv-cap-mask env) (feenv-types env) st-ty
+                                        desc h8 fns e-init e-upd e-view e-mig e-rrow)))))))))))))
+
+  ;; Parse, validate, and lower Mobile Pure Profile source string into MIR-Mob.
+  (def fe-compile ((src str)) -> FeResult
+    (match (parse-source-forms src)
+      ((res/Err e) (FeErr (p/AM-ERR-INVALID) (cat "parse error: " e)))
+      ((res/Ok raw-forms)
+       (let ((forms (expand-list raw-forms nil)))
+         (match (collect-type-stubs forms 0 nil)
+           ((res/Err e) (FeErr (p/AM-ERR-INVALID) e))
+           ((res/Ok stubs)
+            (match (run-pass1-loop forms stubs 0 nil (builtin-ctors)
+                                   (builtin-accessors) nil nil 0)
+              ((P1Err c m) (FeErr c m))
+              ((P1Ok env)
+               (match (lower-all-fns (feenv-fns env) env nil)
+                 ((res/Err ep) (FeErr (car ep) (cdr ep)))
+                 ((res/Ok fns) (validate-entrypoints env fns)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Normalized checked Alien emitter (fe-emit-native-alien)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Render a MirType back into normalized Alien type syntax.
+  (def- emit-type ((ty MirType)) -> str
+    (match ty
+      ((MTNil) "nil")
+      ((MTBool) "bool")
+      ((MTI59) "i64")
+      ((MTStr) "str")
+      ((MTList et) (cat "(list " (emit-type et) ")"))
+      ((MTVec et) (cat "(vec " (emit-type et) ")"))
+      ((MTPair a b) (cat "(pair " (emit-type a) " " (emit-type b) ")"))
+      ((MTRef _ nm) nm)
+      ((MTVNode) "VNode")
+      ((MTStyle) "Style")
+      ((MTEffect) "Effect")
+      ((MTEvent) "Event")
+      ((MTAmstVal) "AmstVal")
+      ((MTViewTree) "ViewTree")
+      ((MTAny) "i64")))
+
+  ;; Escape a string literal for normalized Alien source output.
+  (def- escape-str-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (cat "\"" (bytes-concat (reverse acc)) "\"")
+      (let* ((b (byte s i))
+             (ch (cond
+                   ((= b 34) "\\\"")
+                   ((= b 92) "\\\\")
+                   ((= b 10) "\\n")
+                   ((= b 13) "\\r")
+                   ((= b 9) "\\t")
+                   (t (bytes-byte b)))))
+        (escape-str-loop s (+ i 1) n (cons ch acc)))))
+
+  ;; Join a list of strings with a single separator string.
+  (def- join-strs ((xs (list str)) (sep str) (acc (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse acc)))
+      ((null (cdr xs)) (bytes-concat (reverse (cons (car xs) acc))))
+      (t (join-strs (cdr xs) sep (cons sep (cons (car xs) acc))))))
+
+  ;; Render a list of MirExpr values separated by spaces.
+  (def- emit-expr-list ((es (list MirExpr)) (acc (list str))) -> str
+    (if (null es)
+      (join-strs (reverse acc) " " nil)
+      (emit-expr-list (cdr es) (cons (emit-expr (car es)) acc))))
+
+  ;; Render MirBind list for normalized let* emission.
+  (def- emit-binds ((bs (list MirBind)) (acc (list str))) -> str
+    (if (null bs)
+      (join-strs (reverse acc) " " nil)
+      (let ((b (car bs)))
+        (emit-binds (cdr bs)
+                    (cons (cat "(" (mirbind-name b) " " (emit-expr (mirbind-val b)) ")") acc)))))
+
+  ;; Render MirExpr into normalized checked Alien source syntax.
+  (def- emit-expr ((e MirExpr)) -> str
+    (match e
+      ((MENil) "nil")
+      ((MEBool v) (if v "t" "nil"))
+      ((MEInt v) (str v))
+      ((MEStr s) (escape-str-loop s 0 (len s) nil))
+      ((MEVar nm) nm)
+      ((MELet bs body) (cat "(let* (" (emit-binds bs nil) ") " (emit-expr body) ")"))
+      ((MEIf ce te ee) (cat "(if " (emit-expr ce) " " (emit-expr te) " " (emit-expr ee) ")"))
+      ((MECase sc _ def-e) (cat "(progn " (emit-expr sc) " " (emit-expr def-e) ")"))
+      ((MEMatch sc _) (cat "(match " (emit-expr sc) ")"))
+      ((MEAnd es) (cat "(and " (emit-expr-list es nil) ")"))
+      ((MEOr es) (cat "(or " (emit-expr-list es nil) ")"))
+      ((MENot a) (cat "(not " (emit-expr a) ")"))
+      ((MEProgn es) (cat "(progn " (emit-expr-list es nil) ")"))
+      ((MEBinOp op l r)
+       (let ((fn-op (cond
+                      ((equal op "+") "mob+")
+                      ((equal op "-") "mob-")
+                      ((equal op "*") "mob*")
+                      ((equal op "/") "mob-div-trunc")
+                      ((equal op "%") "mob-mod-trunc")
+                      ((equal op "shl") "mob-shl")
+                      ((equal op "shr-a") "mob-shr-arith")
+                      ((equal op "shr-l") "mob-shr-log")
+                      (t op))))
+         (cat "(" fn-op " " (emit-expr l) " " (emit-expr r) ")")))
+      ((MEStrOp op args) (cat "(str-" op " " (emit-expr-list args nil) ")"))
+      ((MEPrim op args) (cat "(" op (if (null args) "" (cat " " (emit-expr-list args nil))) ")"))
+      ((MEMkStruct tidx cid args)
+       (cat "(make-struct-" (str tidx) "-" (str cid)
+            (if (null args) "" (cat " " (emit-expr-list args nil))) ")"))
+      ((MEStructGet obj fidx) (cat "(struct-get " (emit-expr obj) " " (str fidx) ")"))
+      ((MEStructPred obj tidx cid)
+       (cat "(struct-pred " (emit-expr obj) " " (str tidx) " " (str cid) ")"))
+      ((MEMkVNode kind key props binds children style extra)
+       (cat "(v-node " (str kind) " " (emit-expr key) " " (emit-expr props) " "
+            (emit-expr binds) " " (emit-expr children) " " (emit-expr style) " "
+            (emit-expr extra) ")"))
+      ((MECall nm _ args _ _)
+       (cat "(" nm (if (null args) "" (cat " " (emit-expr-list args nil))) ")"))
+      ((METrap code) (cat "(trap " (str code) ")"))))
+
+  ;; Render struct fields for normalized Alien emission.
+  (def- emit-fields ((fs (list MirField)) (acc (list str))) -> str
+    (if (null fs)
+      (join-strs (reverse acc) " " nil)
+      (let ((f (car fs)))
+        (emit-fields (cdr fs) (cons (cat "(" (mirfield-name f) " " (emit-type (mirfield-ty f)) ")") acc)))))
+
+  ;; Render ADT constructors for normalized Alien emission.
+  (def- emit-ctors ((cs (list MirCtor)) (acc (list str))) -> str
+    (if (null cs)
+      (join-strs (reverse acc) " " nil)
+      (let* ((ct (car cs))
+             (fs (mirctor-fields ct)))
+        (emit-ctors (cdr cs)
+                    (cons (cat "(" (mirctor-name ct)
+                               (if (null fs) "" (cat " " (emit-fields fs nil))) ")")
+                          acc)))))
+
+  ;; Render all MirTypeDef declarations.
+  (def- emit-typedefs ((ts (list MirTypeDef)) (acc (list str))) -> (list str)
+    (if (null ts)
+      (reverse acc)
+      (let* ((td (car ts))
+             (line (if (mirtypedef-is-adt td)
+                     (cat "(data " (mirtypedef-name td) " " (emit-ctors (mirtypedef-ctors td) nil) ")")
+                     (cat "(struct " (mirtypedef-name td) " " (emit-fields (mirtypedef-fields td) nil) ")"))))
+        (emit-typedefs (cdr ts) (cons line acc)))))
+
+  ;; Render function parameters for normalized Alien emission.
+  (def- emit-params ((ps (list MirParam)) (acc (list str))) -> str
+    (if (null ps)
+      (join-strs (reverse acc) " " nil)
+      (let ((pm (car ps)))
+        (emit-params (cdr ps)
+                     (cons (cat "(" (mirparam-name pm) " " (emit-type (mirparam-ty pm)) ")") acc)))))
+
+  ;; Render all MirFn definitions.
+  (def- emit-fns ((fns (list MirFn)) (acc (list str))) -> (list str)
+    (if (null fns)
+      (reverse acc)
+      (let* ((f (car fns))
+             (kw (if (mirfn-is-private f) "def-" "def"))
+             (line (cat "(" kw " " (mirfn-name f) " (" (emit-params (mirfn-params f) nil) ") "
+                        (emit-expr (mirfn-body f)) ")")))
+        (emit-fns (cdr fns) (cons line acc)))))
+
+  ;; Emit a normalized checked Alien source string from a verified MirMod.
+  (def fe-emit-native-alien ((m MirMod)) -> str
+    (let ((tlines (emit-typedefs (mirmod-types m) nil))
+          (flines (emit-fns (mirmod-fns m) nil)))
+      (join-strs (append tlines flines) "\n" nil))))

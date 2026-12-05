@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 87 fns, 7 structs | 14 effectful]
+// [Alien pure view (go) | 89 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 package acr_pg
 
@@ -335,23 +335,22 @@ func u32Rotl(v int64, n int64) int64 {
 	return u32((alWrap(alShl(v, n)) | alShr(u32(v), alWrap((32 - n)))))
 }
 
-// Encode an integer as 2 big-endian bytes.
+// Encode an integer as 2 big-endian bytes via a single bytes-u32 slice.
 // local
 func encodeI16Be(v int64) string {
-	return alCat(bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255)))
+	return alSub(bytesU32(((alShr(v, 8) & 255) | alWrap(alShl((v & 255), 8)))), 0, 2)
 }
 
-// Encode an integer as 4 big-endian bytes.
+// Encode an integer as 4 big-endian bytes in one allocation via bytes-u32.
 // local
 func encodeI32Be(v int64) string {
-	return bytesConcat(
-		[]any{
-			bytesByte((alShr(v, 24) & 255)),
-			bytesByte((alShr(v, 16) & 255)),
-			bytesByte((alShr(v, 8) & 255)),
-			bytesByte((v & 255)),
-		},
-	)
+	return bytesU32(((alShr(v, 24) & 255) | (alWrap(alShl((alShr(v, 16) & 255), 8)) | (alWrap(alShl((alShr(v, 8) & 255), 16)) | alWrap(alShl((v & 255), 24))))))
+}
+
+// Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64.
+// local
+func encodeMsgHdr(tag int64, mlen int64) string {
+	return alSub(bytesU64(((tag & 255) | (alWrap(alShl((alShr(mlen, 24) & 255), 8)) | (alWrap(alShl((alShr(mlen, 16) & 255), 16)) | (alWrap(alShl((alShr(mlen, 8) & 255), 24)) | alWrap(alShl((mlen & 255), 32))))))), 0, 5)
 }
 
 // Decode an unsigned 16-bit big-endian integer at pos.
@@ -738,20 +737,24 @@ func pgEncodeStartup(user string, database string, params []struct{ Head string;
 // frame would exceed PG-MAX-MSG-LEN (so the 32-bit length can never wrap).
 // local
 func encodeTaggedMsg(tag int64, body string) Result[string, string] {
-	if (alLen(body) > 16777212) {
+	blen := alLen(body)
+	if (blen > 16777212) {
 		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
-		return ok(bytesConcat([]any{bytesByte(tag), encodeI32Be(alWrap((4 + alLen(body)))), body}))
+		return ok(alCat(encodeMsgHdr(tag, alWrap((4 + blen))), body))
 	}
 }
 
-// Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs.
+// Encode a tagged message whose body is one NUL-terminated C-string in a single copy, rejecting embedded NULs.
 // local
 func encodeCstrMsg(tag int64, s string, what string) Result[string, string] {
+	slen := alLen(s)
 	if alTruthy(hasNul(s)) {
 		return err(alCat("protocol: NUL byte in Postgres ", what))
+	} else if (slen > 16777211) {
+		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
-		return encodeTaggedMsg(tag, alCat(s, bytesByte(0)))
+		return ok(alCat(encodeMsgHdr(tag, alWrap((5 + slen))), s, bytesByte(0)))
 	}
 }
 
@@ -767,7 +770,7 @@ func pgEncodeQuery(sql string) Result[string, string] {
 
 // Encode a PostgreSQL Terminate ('X') message.
 func pgEncodeTerminate() string {
-	return alCat(bytesByte(88), encodeI32Be(4))
+	return encodeMsgHdr(88, 4)
 }
 
 // Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
@@ -777,12 +780,12 @@ func pgEncodeCopyFail(reason string) Result[string, string] {
 
 // Encode a backend AuthenticationOk ('R', code=0) message.
 func pgEncodeAuthOk() string {
-	return alCat(bytesByte(82), encodeI32Be(8), encodeI32Be(0))
+	return alCat(encodeMsgHdr(82, 8), bytesU32(0))
 }
 
 // Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
 func pgEncodeAuthCleartext() string {
-	return alCat(bytesByte(82), encodeI32Be(8), encodeI32Be(3))
+	return alCat(encodeMsgHdr(82, 8), encodeI32Be(3))
 }
 
 // Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
@@ -790,23 +793,26 @@ func pgEncodeAuthMd5(salt string) Result[string, string] {
 	if (!(alLen(salt) == 4)) {
 		return err("protocol: AuthenticationMD5Password salt must be 4 bytes")
 	} else {
-		return encodeTaggedMsg(82, alCat(encodeI32Be(5), salt))
+		return ok(alCat(encodeMsgHdr(82, 12), encodeI32Be(5), salt))
 	}
 }
 
 // Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
 func pgEncodeParamStatus(name string, val string) Result[string, string] {
+	blen := alWrap((alWrap((alLen(name) + alLen(val))) + 2))
 	if (alTruthy(hasNul(name)) || alTruthy(hasNul(val))) {
 		return err("protocol: NUL byte in Postgres ParameterStatus")
+	} else if (blen > 16777212) {
+		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
-		return encodeTaggedMsg(83, bytesConcat([]any{name, bytesByte(0), val, bytesByte(0)}))
+		return ok(alCat(encodeMsgHdr(83, alWrap((4 + blen))), name, bytesByte(0), val, bytesByte(0)))
 	}
 }
 
 // Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
 func pgEncodeBackendKey(pid int64, secret int64) Result[string, string] {
 	if (alTruthy(i32P(pid)) && alTruthy(i32P(secret))) {
-		return encodeTaggedMsg(75, alCat(encodeI32Be(pid), encodeI32Be(secret)))
+		return ok(alCat(encodeMsgHdr(75, 12), encodeI32Be(pid), encodeI32Be(secret)))
 	} else {
 		return err("protocol: BackendKeyData pid/secret outside signed 32-bit range")
 	}
@@ -815,17 +821,19 @@ func pgEncodeBackendKey(pid int64, secret int64) Result[string, string] {
 // Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
 func pgEncodeReady(status int64) Result[string, string] {
 	if ((status == 73) || (status == 84) || (status == 69)) {
-		return encodeTaggedMsg(90, bytesByte(status))
+		return ok(alSub(bytesU64((90 | (alWrap(alShl(5, 32)) | alWrap(alShl(status, 40))))), 0, 6))
 	} else {
 		return err("protocol: ReadyForQuery status must be I, T, or E")
 	}
 }
 
-// Return t iff every column descriptor has a NUL-free name and in-range wire fields.
+// Validate all column descriptors and compute total RowDescription body bytes (-1 on invalid column, -2 on > 4096 cols).
 // local
-func colDescsOkP(cols []PgColDesc) bool {
-	if (cols == nil) {
-		return true
+func colDescsMeasure(cols []PgColDesc, cnt int64, blen int64) struct{ Head int64; Tail int64 } {
+	if (cnt > 4096) {
+		return alCons(-2, 0)
+	} else if (cols == nil) {
+		return alCons(cnt, blen)
 	} else {
 		c := alHead(cols)
 		if ((!alTruthy(hasNul(pgcoldescName(c)))) &&
@@ -835,65 +843,97 @@ func colDescsOkP(cols []PgColDesc) bool {
 			alTruthy(i16P(pgcoldescTypeSize(c))) &&
 			alTruthy(i32P(pgcoldescTypeMod(c))) &&
 			alTruthy(i16P(pgcoldescFmtCode(c)))) {
-			return colDescsOkP(alTail(cols))
+			return colDescsMeasure(
+				alTail(cols),
+				alWrap((cnt + 1)),
+				alWrap((blen + alWrap((alLen(pgcoldescName(c)) + 19)))),
+			)
 		} else {
-			panic("non-exhaustive")
+			return alCons(-1, 0)
 		}
 	}
 }
 
-// Encode all PgColDesc entries for a RowDescription body.
+// Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat.
 // local
-func encodeColDescs(cols []PgColDesc, acc []string) string {
+func pushColDescs(cols []PgColDesc, acc []string) []string {
 	if (cols == nil) {
-		return bytesConcat(reverse(acc))
+		return acc
 	} else {
 		c := alHead(cols)
-		entry := bytesConcat(
-			[]any{
-				pgcoldescName(c),
-				bytesByte(0),
-				encodeI32Be(pgcoldescTableOid(c)),
-				encodeI16Be(pgcoldescAttrNum(c)),
-				encodeI32Be(pgcoldescTypeOid(c)),
-				encodeI16Be(pgcoldescTypeSize(c)),
-				encodeI32Be(pgcoldescTypeMod(c)),
-				encodeI16Be(pgcoldescFmtCode(c)),
-			},
+		toid := pgcoldescTableOid(c)
+		anum := pgcoldescAttrNum(c)
+		tyoid := pgcoldescTypeOid(c)
+		tsize := pgcoldescTypeSize(c)
+		tmod := pgcoldescTypeMod(c)
+		fcode := pgcoldescFmtCode(c)
+		nulB := bytesByte(0)
+		return pushColDescs(
+			alTail(cols),
+			alCons(encodeI16Be(fcode), alCons(encodeI32Be(tmod), alCons(encodeI16Be(tsize), alCons(encodeI32Be(tyoid), alCons(encodeI16Be(anum), alCons(encodeI32Be(toid), alCons(nulB, alCons(pgcoldescName(c), acc)))))))),
 		)
-		return encodeColDescs(alTail(cols), alCons(entry, acc))
 	}
 }
 
-// Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
+// Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy.
 func pgEncodeRowDesc(cols []PgColDesc) Result[string, string] {
-	if (alLen(cols) > 4096) {
+	m := colDescsMeasure(cols, 0, 2)
+	cnt := alHead(m)
+	blen := alTail(m)
+	if (cnt == -2) {
 		return err("limit: RowDescription exceeds 4096 columns")
-	} else if (!alTruthy(colDescsOkP(cols))) {
+	} else if (cnt == -1) {
 		return err("protocol: invalid RowDescription column descriptor")
+	} else if (blen > 16777212) {
+		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
-		return encodeTaggedMsg(84, alCat(encodeI16Be(alLen(cols)), encodeColDescs(cols, nil)))
+		return ok(bytesConcat(reverse(pushColDescs(cols, alCons(encodeI16Be(cnt), []any{encodeMsgHdr(84, alWrap((4 + blen)))})))))
 	}
 }
 
-// Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL).
+// Count DataRow fields and compute total body byte length in one pass.
 // local
-func encodeRowFields(fields []*string, acc []string) string {
-	if (fields == nil) {
-		return bytesConcat(reverse(acc))
+func dataRowMeasure(fields []*string, cnt int64, blen int64) struct{ Head int64; Tail int64 } {
+	if (cnt > 4096) {
+		return alCons(-2, 0)
+	} else if (fields == nil) {
+		return alCons(cnt, blen)
 	} else {
 		f := alHead(fields)
-		chunk := func() any { if (f == nil) { return encodeI32Be(-1) }; return alCat(encodeI32Be(alLen(f)), f) }()
-		return encodeRowFields(alTail(fields), alCons(chunk, acc))
+		return dataRowMeasure(
+			alTail(fields),
+			alWrap((cnt + 1)),
+			alWrap((blen + alWrap((4 + func() any { if (f == nil) { return 0 }; return alLen(f) }())))),
+		)
 	}
 }
 
-// Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields.
-func pgEncodeDataRow(fields []*string) Result[string, string] {
-	if (alLen(fields) > 4096) {
-		return err("limit: DataRow exceeds 4096 fields")
+// Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
+// local
+func pushRowFields(fields []*string, acc []string) []string {
+	if (fields == nil) {
+		return acc
 	} else {
-		return encodeTaggedMsg(68, alCat(encodeI16Be(alLen(fields)), encodeRowFields(fields, nil)))
+		f := alHead(fields)
+		if (f == nil) {
+			return pushRowFields(alTail(fields), alCons(bytesU32(4294967295), acc))
+		} else {
+			return pushRowFields(alTail(fields), alCons(f, alCons(encodeI32Be(alLen(f)), acc)))
+		}
+	}
+}
+
+// Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy.
+func pgEncodeDataRow(fields []*string) Result[string, string] {
+	m := dataRowMeasure(fields, 0, 2)
+	cnt := alHead(m)
+	blen := alTail(m)
+	if (cnt == -2) {
+		return err("limit: DataRow exceeds 4096 fields")
+	} else if (blen > 16777212) {
+		return err("limit: Postgres message body exceeds 16 MiB")
+	} else {
+		return ok(bytesConcat(reverse(pushRowFields(fields, alCons(encodeI16Be(cnt), []any{encodeMsgHdr(68, alWrap((4 + blen)))})))))
 	}
 }
 
@@ -963,19 +1003,19 @@ func decodeRowDescCols(buf string, pos int64, end int64, rem int64, acc []PgColD
 		} else {
 			return err("protocol: trailing bytes in RowDescription")
 		}
+	} else if (pos >= end) {
+		return err("protocol: missing NUL terminator in Postgres string")
 	} else {
-		_ = readCstr(buf, pos, end)
-		if false {
-			return err(e)
-		}
-		if false {
-			name := alHead(np)
-			p := alTail(np)
+		nul := bytesFindByte(buf, pos, 0)
+		if ((nul < 0) || (nul >= end)) {
+			return err("protocol: unterminated C-string in Postgres message")
+		} else {
+			p := alWrap((nul + 1))
 			if (alWrap((p + 18)) > end) {
 				return err("protocol: truncated RowDescription column metadata")
 			} else {
 				col := makePgcoldesc(
-					name,
+					alSub(buf, pos, nul),
 					decodeU32Be(buf, p),
 					decodeI16Be(buf, alWrap((p + 4))),
 					decodeU32Be(buf, alWrap((p + 6))),
@@ -986,7 +1026,6 @@ func decodeRowDescCols(buf string, pos int64, end int64, rem int64, acc []PgColD
 				return decodeRowDescCols(buf, alWrap((p + 18)), end, alWrap((rem - 1)), alCons(col, acc))
 			}
 		}
-		panic("non-exhaustive")
 	}
 }
 
@@ -1155,18 +1194,18 @@ func decodePgBody(tag int64, buf string, bstart int64, bend int64) Result[PgMsg,
 			}
 		}
 	} else if (tag == 67) {
-		_ = readCstr(buf, bstart, bend)
-		if false {
-			return err(e)
-		}
-		if false {
-			if (alTail(tp) == bend) {
-				return ok(PgCmdComplete{Tag: alHead(tp)})
+		if (bstart >= bend) {
+			return err("protocol: missing NUL terminator in Postgres string")
+		} else {
+			nul := bytesFindByte(buf, bstart, 0)
+			if ((nul < 0) || (nul >= bend)) {
+				return err("protocol: unterminated C-string in Postgres message")
+			} else if (alWrap((nul + 1)) == bend) {
+				return ok(PgCmdComplete{Tag: alSub(buf, bstart, nul)})
 			} else {
 				return err("protocol: trailing bytes in CommandComplete")
 			}
 		}
-		panic("non-exhaustive")
 	} else if (tag == 73) {
 		if (blen == 0) {
 			return ok(PgEmptyQuery{})

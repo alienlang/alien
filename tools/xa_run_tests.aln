@@ -1868,7 +1868,7 @@
           (sh/rm-rf test-config)
           st2)))))
 
-;; Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+;; Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 (def xrt-run-examples-work (st cfg work jobs) (!io !fs !exec !actors !try)
   (let* ((repo (get cfg "repo"))
          (need-cd (get cfg "need-cd"))
@@ -1881,6 +1881,9 @@
                     (xrt-cmd-job "example: macros_demo.aln" ""
                       (list "build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "--run" "demo")
                       env-s wd nil)
+                    (xrt-cmd-job "example: traits_demo.aln" ""
+                      (list "build/alien" "--strict-types" "--caps" "none"
+                            "--file" "examples/traits_demo.aln" "--run" "main") env-s wd nil)
                     (xrt-cmd-job "example: multicore_actors.aln" ""
                       (list "build/alien" "--strict-types" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
                     (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path work))

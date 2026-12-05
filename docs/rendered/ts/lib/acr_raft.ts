@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 14 structs | 55 effectful]
+// [Alien pure view (ts) | 114 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -186,7 +186,7 @@ export namespace acr_raft {
     readonly ticker: Pid<RaftTickMsg> | null;
   }
 
-  /** Transport router state: replica pids, partition labels, liveness, discovery table, and chaos. */
+  /** Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos. */
   export interface RaftRouterSt {
     readonly n: bigint;
     readonly nodes: ReadonlyMap<bigint, Pid<RaftNodeMsg>>;
@@ -194,6 +194,7 @@ export namespace acr_raft {
     readonly alive: ReadonlyMap<bigint, boolean>;
     readonly terms: ReadonlyMap<bigint, bigint>;
     readonly roles: ReadonlyMap<bigint, string>;
+    readonly cachedLeader: bigint;
     readonly nextRef: bigint;
     readonly dropEvery: bigint;
     readonly dupEvery: bigint;
@@ -202,7 +203,10 @@ export namespace acr_raft {
     readonly heldFrom: bigint;
     readonly heldTo: bigint;
     readonly held: RaftRpc | null;
-    readonly stats: ReadonlyMap<bigint, bigint>;
+    readonly statFwd: bigint;
+    readonly statDrop: bigint;
+    readonly statDup: bigint;
+    readonly statReord: bigint;
   }
 
   /** Logical clock period in milliseconds: one heartbeat per tick on leaders. */
@@ -285,6 +289,16 @@ export namespace acr_raft {
   /** Return every retained entry of a replica as a chronological list (tests and inspection). */
   export function raftLogEntries(st: RaftNodeState): readonly RaftLogEntry[] {
     return logRange(raftnodestateLog(st), al_wrap((raftnodestateSnapshotIndex(st) + 1n)), raftnodestateLastIndex(st), null);
+  }
+
+  /** Copy retained entries in [from, to] into a fresh indexed map (faster than dropping a large prefix). */
+  // local
+  function logCopyRange(src: ReadonlyMap<bigint, RaftLogEntry>, from: bigint, to: bigint, acc: ReadonlyMap<bigint, RaftLogEntry>): ReadonlyMap<bigint, RaftLogEntry> {
+    if ((from > to)) {
+      return acc;
+    } else {
+      return logCopyRange(src, al_wrap((from + 1n)), to, (src.has(from) ? mapPut(acc, from, src.get(from)) : acc));
+    }
   }
 
   /** Remove every entry with index in [from, to] from the indexed log. */
@@ -506,49 +520,42 @@ export namespace acr_raft {
   }
 
   /**
-   * Merge AppendEntries entries: skip snapshot-covered or matching entries, truncate only at the
-   * first term conflict, and refuse (nil) to overwrite a committed index or open a gap.
+   * Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
+   * or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
    */
   // local
-  function mergeEntries(st: RaftNodeState, entries: readonly RaftLogEntry[]): RaftNodeState | null {
+  function mergeContiguous(st: RaftNodeState, entries: readonly RaftLogEntry[], expectedIndex: bigint): [RaftNodeState, bigint] | null {
     if ((entries === null)) {
-      return st;
+      return cons(st, al_wrap((expectedIndex - 1n)));
     } else {
       const e = head(entries);
       const i = raftlogentryIndex(e);
-      const snap = raftnodestateSnapshotIndex(st);
-      const last = raftnodestateLastIndex(st);
-      if ((i < snap)) {
-        return mergeEntries(st, tail(entries));
-      } else if ((i === snap)) {
-        if ((raftlogentryTerm(e) === raftnodestateSnapshotTerm(st))) {
-          return mergeEntries(st, tail(entries));
-        } else {
-          return null;
-        }
-      } else if ((i > al_wrap((last + 1n)))) {
-        return null;
-      } else if ((i === al_wrap((last + 1n)))) {
-        return mergeEntries(stAppend(st, e), tail(entries));
-      } else if ((raftTermAt(st, i) === raftlogentryTerm(e))) {
-        return mergeEntries(st, tail(entries));
-      } else if ((i <= raftnodestateCommitIndex(st))) {
+      if ((!(i === expectedIndex))) {
         return null;
       } else {
-        return mergeEntries(stAppend(stTruncateAfter(st, al_wrap((i - 1n))), e), tail(entries));
+        const snap = raftnodestateSnapshotIndex(st);
+        const last = raftnodestateLastIndex(st);
+        const nextExp = al_wrap((expectedIndex + 1n));
+        if ((i < snap)) {
+          return mergeContiguous(st, tail(entries), nextExp);
+        } else if ((i === snap)) {
+          if ((raftlogentryTerm(e) === raftnodestateSnapshotTerm(st))) {
+            return mergeContiguous(st, tail(entries), nextExp);
+          } else {
+            return null;
+          }
+        } else if ((i > al_wrap((last + 1n)))) {
+          return null;
+        } else if ((i === al_wrap((last + 1n)))) {
+          return mergeContiguous(stAppend(st, e), tail(entries), nextExp);
+        } else if ((raftTermAt(st, i) === raftlogentryTerm(e))) {
+          return mergeContiguous(st, tail(entries), nextExp);
+        } else if ((i <= raftnodestateCommitIndex(st))) {
+          return null;
+        } else {
+          return mergeContiguous(stAppend(stTruncateAfter(st, al_wrap((i - 1n))), e), tail(entries), nextExp);
+        }
       }
-    }
-  }
-
-  /** Verify incoming entries are strictly consecutive starting at expected-index. */
-  // local
-  function entriesContiguous(entries: readonly RaftLogEntry[], expectedIndex: bigint): boolean {
-    if ((entries === null)) {
-      return true;
-    } else if ((raftlogentryIndex(head(entries)) === expectedIndex)) {
-      return entriesContiguous(tail(entries), al_wrap((expectedIndex + 1n)));
-    } else {
-      return null;
     }
   }
 
@@ -561,20 +568,31 @@ export namespace acr_raft {
       return cons(st, null);
     } else {
       const st1 = becomeFollower(stepDownIfHigher(st, term));
-      if (((prevIndex < 0n) || (!(al_truthy(entriesContiguous(entries, al_wrap((prevIndex + 1n)))))))) {
+      if ((prevIndex < 0n)) {
         return cons(st1, null);
       } else if (((prevIndex >= raftnodestateSnapshotIndex(st1)) && (!(raftTermAt(st1, prevIndex) === prevTerm)))) {
         return cons(st1, null);
+      } else if ((entries === null)) {
+        const oldCommit = raftnodestateCommitIndex(st1);
+        const cand = ((leaderCommit < prevIndex) ? leaderCommit : prevIndex);
+        const newCommit = ((cand > oldCommit) ? cand : oldCommit);
+        if ((newCommit > oldCommit)) {
+          return cons(raftApplyCommitted(raftnodestateWithCommitIndex(st1, newCommit)), true);
+        } else {
+          return cons(((oldCommit > raftnodestateLastApplied(st1)) ? raftApplyCommitted(st1) : st1), true);
+        }
       } else {
-        const merged = mergeEntries(st1, entries);
-        if ((merged === null)) {
+        const res = mergeContiguous(st1, entries, al_wrap((prevIndex + 1n)));
+        if ((res === null)) {
           return cons(st1, null);
         } else {
-          const lastNew = al_wrap((prevIndex + al_len(entries)));
+          const merged = head(res);
+          const lastNew = tail(res);
           const oldCommit = raftnodestateCommitIndex(merged);
           const cand = ((leaderCommit < lastNew) ? leaderCommit : lastNew);
           const newCommit = ((cand > oldCommit) ? cand : oldCommit);
-          return cons(raftApplyCommitted(raftnodestateWithCommitIndex(merged, newCommit)), true);
+          const st2 = ((newCommit > oldCommit) ? raftnodestateWithCommitIndex(merged, newCommit) : merged);
+          return cons(((newCommit > raftnodestateLastApplied(st2)) ? raftApplyCommitted(st2) : st2), true);
         }
       }
     }
@@ -592,8 +610,8 @@ export namespace acr_raft {
   }
 
   /**
-   * Scan current-term entries downward for the highest majority-replicated index (Figure 8);
-   * entries from older terms are never committed by counting replicas.
+   * Scan current-term entries downward from start-idx for the highest majority-replicated index
+   * (Figure 8); entries from older terms are never committed by counting replicas.
    */
   // local
   function findFigure8Commit(st: RaftNodeState, n: bigint, curTerm: bigint, curCommit: bigint, idx: bigint): bigint {
@@ -608,20 +626,26 @@ export namespace acr_raft {
     }
   }
 
-  /** Raise a leader's commit-index under the Figure 8 rule without applying entries. */
+  /** Raise a leader's commit-index under Figure 8 scanning downward from start-idx. */
   // local
-  function advanceCommitIndex(st: RaftNodeState, n: bigint): RaftNodeState {
-    if ((!(al_eq(raftnodestateRole(st), sym("leader"))))) {
+  function advanceCommitFrom(st: RaftNodeState, n: bigint, startIdx: bigint): RaftNodeState {
+    const curCommit = raftnodestateCommitIndex(st);
+    if (((!(al_eq(raftnodestateRole(st), sym("leader")))) || (startIdx <= curCommit))) {
       return st;
     } else {
-      const curCommit = raftnodestateCommitIndex(st);
-      const best = findFigure8Commit(st, n, raftnodestateTerm(st), curCommit, raftnodestateLastIndex(st));
+      const best = findFigure8Commit(st, n, raftnodestateTerm(st), curCommit, startIdx);
       if ((best > curCommit)) {
         return raftnodestateWithCommitIndex(st, best);
       } else {
         return st;
       }
     }
+  }
+
+  /** Raise a leader's commit-index under the Figure 8 rule without applying entries. */
+  // local
+  function advanceCommitIndex(st: RaftNodeState, n: bigint): RaftNodeState {
+    return advanceCommitFrom(st, n, raftnodestateLastIndex(st));
   }
 
   /** Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries. */
@@ -643,10 +667,15 @@ export namespace acr_raft {
       const oldMatch = al_map_get_or(raftnodestateMatchIndex(st), peer, 0n);
       const newMatch = ((matchIdx > oldMatch) ? matchIdx : oldMatch);
       const capped = ((newMatch > raftnodestateLastIndex(st)) ? raftnodestateLastIndex(st) : newMatch);
-      return advanceCommitIndex(raftnodestateWithMatchIndex(
+      const st1 = raftnodestateWithMatchIndex(
         raftnodestateWithNextIndex(st, mapPut(raftnodestateNextIndex(st), peer, al_wrap((capped + 1n)))),
         mapPut(raftnodestateMatchIndex(st), peer, capped)
-      ), n);
+      );
+      if (((capped > oldMatch) && (capped > raftnodestateCommitIndex(st1)))) {
+        return advanceCommitFrom(st1, n, capped);
+      } else {
+        return st1;
+      }
     } else {
       const oldNext = al_map_get_or(raftnodestateNextIndex(st), peer, al_wrap((raftnodestateLastIndex(st) + 1n)));
       const floor = al_wrap((al_map_get_or(raftnodestateMatchIndex(st), peer, 0n) + 1n));
@@ -678,7 +707,11 @@ export namespace acr_raft {
         const sameEntry = al_bool((raftTermAt(st1, lastIncludedIndex) === lastIncludedTerm));
         const newLog = (
           al_truthy(sameEntry)
-            ? logDropRange(raftnodestateLog(st1), al_wrap((raftnodestateSnapshotIndex(st1) + 1n)), lastIncludedIndex)
+            ? (
+              (lastIncludedIndex === raftnodestateLastIndex(st1))
+                ? new Map()
+                : logDropRange(raftnodestateLog(st1), al_wrap((raftnodestateSnapshotIndex(st1) + 1n)), lastIncludedIndex)
+            )
             : new Map()
         );
         const lastIndex = (al_truthy(sameEntry) ? raftnodestateLastIndex(st1) : lastIncludedIndex);
@@ -722,11 +755,18 @@ export namespace acr_raft {
       return st;
     } else {
       const oldMatch = al_map_get_or(raftnodestateMatchIndex(st), peer, 0n);
-      const newMatch = ((snapIndex > oldMatch) ? snapIndex : oldMatch);
-      return advanceCommitIndex(raftnodestateWithMatchIndex(
-        raftnodestateWithNextIndex(st, mapPut(raftnodestateNextIndex(st), peer, al_wrap((newMatch + 1n)))),
-        mapPut(raftnodestateMatchIndex(st), peer, newMatch)
-      ), n);
+      const lastIdx = raftnodestateLastIndex(st);
+      const rawMatch = ((snapIndex > oldMatch) ? snapIndex : oldMatch);
+      const capped = ((rawMatch < lastIdx) ? rawMatch : lastIdx);
+      const st1 = raftnodestateWithMatchIndex(
+        raftnodestateWithNextIndex(st, mapPut(raftnodestateNextIndex(st), peer, al_wrap((capped + 1n)))),
+        mapPut(raftnodestateMatchIndex(st), peer, capped)
+      );
+      if (((capped > oldMatch) && (capped > raftnodestateCommitIndex(st1)))) {
+        return advanceCommitFrom(st1, n, capped);
+      } else {
+        return st1;
+      }
     }
   }
 
@@ -735,21 +775,23 @@ export namespace acr_raft {
     return raftApplyCommitted(snapshotReplyCore(st, peer, replyTerm, success, snapIndex, clusterSize));
   }
 
-  /** Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix. */
+  /**
+   * Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
+   * O(1) when all retained entries are compacted, or O(min(prefix, suffix)) otherwise.
+   */
   export function raftCompactLog(st: RaftNodeState): RaftNodeState {
-    const st1 = raftApplyCommitted(st);
+    const st1 = ((raftnodestateCommitIndex(st) > raftnodestateLastApplied(st)) ? raftApplyCommitted(st) : st);
     const idx = raftnodestateLastApplied(st1);
     const snap = raftnodestateSnapshotIndex(st1);
     const tm = raftTermAt(st1, idx);
     if (((idx <= snap) || (tm < 0n))) {
       return st1;
     } else {
+      const last = raftnodestateLastIndex(st1);
+      const newLog = ((idx === last) ? new Map() : ((al_wrap((last - idx)) < al_wrap((idx - snap))) ? logCopyRange(raftnodestateLog(st1), al_wrap((idx + 1n)), last, new Map()) : logDropRange(raftnodestateLog(st1), al_wrap((snap + 1n)), idx)));
       return raftnodestateWithSnapshotKv(
         raftnodestateWithSnapshotTerm(
-          raftnodestateWithSnapshotIndex(
-            raftnodestateWithLog(st1, logDropRange(raftnodestateLog(st1), al_wrap((snap + 1n)), idx)),
-            idx
-          ),
+          raftnodestateWithSnapshotIndex(raftnodestateWithLog(st1, newLog), idx),
           tm
         ),
         raftnodestateKv(st1)
@@ -829,19 +871,71 @@ export namespace acr_raft {
     }
   }
 
-  /** Send every peer the replication RPC it is owed in the current round. */
+  /** Send every peer the replication RPC it is owed, sharing a prebuilt RPC for peers at fast-ni. */
   // local
   /** @caps !actors */
-  function broadcastAppend(rt: RaftNodeRt, peer: bigint): boolean {
+  function broadcastAppendFast(rt: RaftNodeRt, peer: bigint, fastNi: bigint, fastRpc: RaftRpc | null): boolean {
     const st = raftnodertSt(rt);
     if ((peer >= raftnodertN(rt))) {
       return true;
     } else if ((peer === raftnodestateId(st))) {
-      return broadcastAppend(rt, al_wrap((peer + 1n)));
+      return broadcastAppendFast(rt, al_wrap((peer + 1n)), fastNi, fastRpc);
     } else {
-      rtSend(rt, peer, replicateRpc(st, peer, raftnodertRound(rt)));
-      return broadcastAppend(rt, al_wrap((peer + 1n)));
+      const last = raftnodestateLastIndex(st);
+      const rawNi = al_map_get_or(raftnodestateNextIndex(st), peer, al_wrap((last + 1n)));
+      const ni = ((rawNi > al_wrap((last + 1n))) ? al_wrap((last + 1n)) : rawNi);
+      const rpc = (
+        ((!(fastRpc === null)) && (ni === fastNi))
+          ? fastRpc
+          : replicateRpc(st, peer, raftnodertRound(rt))
+      );
+      rtSend(rt, peer, rpc);
+      return broadcastAppendFast(rt, al_wrap((peer + 1n)), fastNi, fastRpc);
     }
+  }
+
+  /**
+   * Send every peer the replication RPC it is owed in the current round, prebuilding the common
+   * caught-up RPC once (heartbeat or single new entry) to avoid per-peer log-range allocations.
+   */
+  // local
+  /** @caps !actors */
+  function broadcastAppend(rt: RaftNodeRt, peer: bigint): boolean {
+    const st = raftnodertSt(rt);
+    const last = raftnodestateLastIndex(st);
+    const snap = raftnodestateSnapshotIndex(st);
+    const round = raftnodertRound(rt);
+    const fastNi = ((last > snap) ? last : al_wrap((last + 1n)));
+    const fastRpc = (
+      (last > snap)
+        ? (() => {
+          const prev = al_wrap((last - 1n));
+          return RpcAppendReq(
+            raftnodestateTerm(st),
+            prev,
+            raftTermAt(st, prev),
+            (() => {
+              const m = raftnodestateLog(st);
+              if (m.has(last)) {
+                return [m.get(last)];
+              } else {
+                return null;
+              }
+            })(),
+            raftnodestateCommitIndex(st),
+            round
+          );
+        })()
+        : RpcAppendReq(
+          raftnodestateTerm(st),
+          last,
+          raftnodestateLastTerm(st),
+          null,
+          raftnodestateCommitIndex(st),
+          round
+        )
+    );
+    return broadcastAppendFast(rt, peer, fastNi, fastRpc);
   }
 
   /** Send RequestVote for the candidate's current term to every peer. */
@@ -1164,25 +1258,24 @@ export namespace acr_raft {
   }
 
   /**
-   * After each event: commit and apply, answer or fail pending client calls, auto-compact, and
-   * announce term/role changes.
+   * After each event: commit (for 1-node clusters), apply newly committed entries, answer or fail
+   * pending client calls, auto-compact, and announce term/role changes.
    */
   // local
   /** @caps !actors */
   function nodeProgress(old: RaftNodeState, rt: RaftNodeRt): RaftNodeRt {
-    const st = advanceCommitIndex(raftnodertSt(rt), raftnodertN(rt));
-    const ap = applyCollect(st, null);
-    const rt1 = answerWrites(raftnodertWithSt(rt, head(ap)), tail(ap));
+    const st0 = raftnodertSt(rt);
+    const st = ((raftnodertN(rt) === 1n) ? advanceCommitIndex(st0, 1n) : st0);
+    const rt1 = ((raftnodestateCommitIndex(st) > raftnodestateLastApplied(st)) ? (() => {
+      const ap = applyCollect(st, null);
+      return answerWrites(raftnodertWithSt(rt, head(ap)), tail(ap));
+    })() : (al_eq(st, st0) ? rt : raftnodertWithSt(rt, st)));
     const leader = al_eq(raftnodestateRole(raftnodertSt(rt1)), sym("leader"));
-    const rt2 = (
-      al_truthy(leader)
-        ? answerReads(rt1, raftnodertPendR(rt1), null)
-        : (() => {
-          failWrites(mapKeys(raftnodertPendW(rt1)), raftnodertPendW(rt1));
-          failReads(raftnodertPendR(rt1));
-          return raftnodertWithPendR(raftnodertWithPendW(rt1, new Map()), null);
-        })()
-    );
+    const rt2 = (al_truthy(leader) ? ((raftnodertPendR(rt1) === null) ? rt1 : answerReads(rt1, raftnodertPendR(rt1), null)) : (((al_len(raftnodertPendW(rt1)) === 0n) && (raftnodertPendR(rt1) === null)) ? rt1 : (() => {
+      failWrites(mapKeys(raftnodertPendW(rt1)), raftnodertPendW(rt1));
+      failReads(raftnodertPendR(rt1));
+      return raftnodertWithPendR(raftnodertWithPendW(rt1, new Map()), null);
+    })()));
     const st2 = raftnodertSt(rt2);
     const rt3 = (
       (al_wrap((raftnodestateLastApplied(st2) - raftnodestateSnapshotIndex(st2))) >= compactThreshold())
@@ -1476,6 +1569,12 @@ export namespace acr_raft {
     }
   }
 
+  /** Recompute and cache the discovered majority-backed leader id after topology/role changes. */
+  // local
+  function routerRefreshLeader(rs: RaftRouterSt): RaftRouterSt {
+    return raftrouterstWithCachedLeader(rs, routerBestLeader(rs, 0n, -1n, -1n));
+  }
+
   /** Deliver one RPC to a node when the link is currently up. */
   // local
   /** @caps !actors */
@@ -1486,13 +1585,6 @@ export namespace acr_raft {
     } else {
       return null;
     }
-  }
-
-  /** Bump one chaos statistic slot (0 forwarded, 1 dropped, 2 duplicated, 3 reordered). */
-  // local
-  function bumpStat(rs: RaftRouterSt, slot: bigint): RaftRouterSt {
-    const s = raftrouterstStats(rs);
-    return raftrouterstWithStats(rs, mapPut(s, slot, al_wrap((al_map_get_or(s, slot, 0n) + 1n))));
   }
 
   /** Return true when a chaos period is enabled and divides the message counter. */
@@ -1514,29 +1606,50 @@ export namespace acr_raft {
     }
   }
 
-  /** Forward one peer RPC, applying partitions, liveness, and deterministic drop/dup/reorder chaos. */
+  /**
+   * Forward one peer RPC, applying partitions, liveness, and deterministic drop/dup/reorder chaos.
+   * Fast-paths the common zero-chaos case without modulo arithmetic or HAMT stat updates.
+   */
   // local
   /** @caps !actors */
   function routerForward(rs: RaftRouterSt, from: bigint, to: bigint, rpc: RaftRpc): RaftRouterSt {
     if ((!(al_truthy(routerLinkP(rs, from, to))))) {
-      return bumpStat(rs, 1n);
+      return raftrouterstWithStatDrop(rs, al_wrap((raftrouterstStatDrop(rs) + 1n)));
+    } else if (((raftrouterstDropEvery(rs) === 0n) &&
+      (raftrouterstDupEvery(rs) === 0n) &&
+      (raftrouterstReorderEvery(rs) === 0n) &&
+      (raftrouterstHeld(rs) === null))) {
+      send(raftrouterstNodes(rs).get(to), NodeRpc(from, rpc));
+      return raftrouterstWithStatFwd(
+        raftrouterstWithCounter(rs, al_wrap((raftrouterstCounter(rs) + 1n))),
+        al_wrap((raftrouterstStatFwd(rs) + 1n))
+      );
     } else {
       const c = al_wrap((raftrouterstCounter(rs) + 1n));
       const rs1 = raftrouterstWithCounter(rs, c);
       if (al_truthy(chaosHit(raftrouterstDropEvery(rs1), c))) {
-        return bumpStat(rs1, 1n);
+        return raftrouterstWithStatDrop(rs1, al_wrap((raftrouterstStatDrop(rs1) + 1n)));
       } else if (al_truthy(chaosHit(raftrouterstDupEvery(rs1), c))) {
         routerDeliver(rs1, from, to, rpc);
         routerDeliver(rs1, from, to, rpc);
-        return releaseHeld(bumpStat(bumpStat(rs1, 0n), 2n));
+        return releaseHeld(raftrouterstWithStatDup(
+          raftrouterstWithStatFwd(rs1, al_wrap((raftrouterstStatFwd(rs1) + 1n))),
+          al_wrap((raftrouterstStatDup(rs1) + 1n))
+        ));
       } else if ((al_truthy(chaosHit(raftrouterstReorderEvery(rs1), c)) && (raftrouterstHeld(rs1) === null))) {
         return raftrouterstWithHeld(
-          raftrouterstWithHeldTo(raftrouterstWithHeldFrom(bumpStat(rs1, 3n), from), to),
+          raftrouterstWithHeldTo(
+            raftrouterstWithHeldFrom(
+              raftrouterstWithStatReord(rs1, al_wrap((raftrouterstStatReord(rs1) + 1n))),
+              from
+            ),
+            to
+          ),
           rpc
         );
       } else {
         routerDeliver(rs1, from, to, rpc);
-        return releaseHeld(bumpStat(rs1, 0n));
+        return releaseHeld(raftrouterstWithStatFwd(rs1, al_wrap((raftrouterstStatFwd(rs1) + 1n))));
       }
     }
   }
@@ -1601,10 +1714,10 @@ export namespace acr_raft {
       const id = __xar_msg.id;
       const term = __xar_msg.term;
       const role = __xar_msg.role;
-      return routerLoop(raftrouterstWithRoles(
+      return routerLoop(routerRefreshLeader(raftrouterstWithRoles(
         raftrouterstWithTerms(rs, mapPut(raftrouterstTerms(rs), id, term)),
         mapPut(raftrouterstRoles(rs), id, role)
-      ));
+      )));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterAttach")) {
       const nodes = __xar_msg.nodes;
@@ -1620,7 +1733,7 @@ export namespace acr_raft {
       const ref = __xar_msg.ref;
       const target = __xar_msg.target;
       const req = __xar_msg.req;
-      const tgt = ((target >= 0n) ? target : routerBestLeader(rs, 0n, -1n, -1n));
+      const tgt = ((target >= 0n) ? target : raftrouterstCachedLeader(rs));
       if (al_truthy(routerAliveP(rs, tgt))) {
         routerToNode(rs, tgt, NodeClient(replyTo, ref, req), replyTo, ref, ResNotLeader(-1n));
       } else {
@@ -1639,7 +1752,7 @@ export namespace acr_raft {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterLeader")) {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
-      send(replyTo, RaftReply(ref, ResLeader(routerBestLeader(rs, 0n, -1n, -1n))));
+      send(replyTo, RaftReply(ref, ResLeader(raftrouterstCachedLeader(rs))));
       return routerLoop(rs);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterPartition")) {
@@ -1650,13 +1763,13 @@ export namespace acr_raft {
       const n = raftrouterstN(rs);
       const g = labelGroup(b, 1n, labelGroup(a, 0n, fillGroups(0n, n, 2n, new Map()), n), n);
       send(replyTo, RaftReply(ref, ResBool(true)));
-      return routerLoop(raftrouterstWithGroups(rs, g));
+      return routerLoop(routerRefreshLeader(raftrouterstWithGroups(rs, g)));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterHeal")) {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
       send(replyTo, RaftReply(ref, ResBool(true)));
-      return routerLoop(raftrouterstWithGroups(rs, fillGroups(0n, raftrouterstN(rs), 0n, new Map())));
+      return routerLoop(routerRefreshLeader(raftrouterstWithGroups(rs, fillGroups(0n, raftrouterstN(rs), 0n, new Map()))));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterAlive")) {
       const replyTo = __xar_msg.replyTo;
@@ -1666,7 +1779,7 @@ export namespace acr_raft {
       if (((id >= 0n) && (id < raftrouterstN(rs)) && raftrouterstNodes(rs).has(id))) {
         send(raftrouterstNodes(rs).get(id), (al_truthy(alive) ? NodeRestart() : NodeCrash()));
         send(replyTo, RaftReply(ref, ResBool(true)));
-        return routerLoop(raftrouterstWithAlive(rs, mapPut(raftrouterstAlive(rs), id, alive)));
+        return routerLoop(routerRefreshLeader(raftrouterstWithAlive(rs, mapPut(raftrouterstAlive(rs), id, alive))));
       } else {
         send(replyTo, RaftReply(ref, ResBool(null)));
         return routerLoop(rs);
@@ -1675,7 +1788,7 @@ export namespace acr_raft {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterSnapshot")) {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
-      const lid = routerBestLeader(rs, 0n, -1n, -1n);
+      const lid = raftrouterstCachedLeader(rs);
       routerToNode(rs, lid, NodeCompact(replyTo, ref), replyTo, ref, ResBool(null));
       return routerLoop(rs);
     }
@@ -1696,16 +1809,15 @@ export namespace acr_raft {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RouterStats")) {
       const replyTo = __xar_msg.replyTo;
       const ref = __xar_msg.ref;
-      const s = raftrouterstStats(rs);
       send(
         replyTo,
         RaftReply(
           ref,
           ResStats(
-            al_map_get_or(s, 0n, 0n),
-            al_map_get_or(s, 1n, 0n),
-            al_map_get_or(s, 2n, 0n),
-            al_map_get_or(s, 3n, 0n)
+            raftrouterstStatFwd(rs),
+            raftrouterstStatDrop(rs),
+            raftrouterstStatDup(rs),
+            raftrouterstStatReord(rs)
           )
         )
       );
@@ -1731,6 +1843,7 @@ export namespace acr_raft {
       aliveAll(0n, n, new Map()),
       new Map(),
       new Map(),
+      -1n,
       1n,
       0n,
       0n,
@@ -1739,7 +1852,10 @@ export namespace acr_raft {
       -1n,
       -1n,
       null,
-      new Map()
+      0n,
+      0n,
+      0n,
+      0n
     );
   }
 
