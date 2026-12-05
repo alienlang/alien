@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 422 fns, 12 structs | 63 effectful]
+// [Alien pure view (go) | 423 fns, 12 structs | 64 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -182,7 +182,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -8195,19 +8195,26 @@ func acrTlsRead[R any](conn TLSConnection, timeoutMs int64) *struct{ Head TLSCon
 	return tlsReadLoop(conn, tlsDeadline(timeoutMs), nil, 0, -1, 32)
 }
 
-// Send close_notify when the write sequence is still usable, then release the socket once.
+// Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
+// pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
 // !caps: !io
-func acrTlsClose(conn TLSConnection) bool {
-	fd := tlsconnectionFd(conn)
+func acrTlsCloseNotify(conn TLSConnection) bool {
 	client := tlsconnectionClient(conn)
-	tlsWriteEnc(
-		fd,
+	return (!(tlsWriteEnc(
+		tlsconnectionFd(conn),
 		func() any { if alTruthy(client) { return tlsconnectionCKey(conn) }; return tlsconnectionSKey(conn) }(),
 		func() any { if alTruthy(client) { return tlsconnectionCIv(conn) }; return tlsconnectionSIv(conn) }(),
 		tlsWriteSeq(conn),
 		21,
 		bytesU16Be(256),
-	)
+	) == nil))
+}
+
+// Send close_notify when the write sequence is still usable, then release the socket once.
+// !caps: !io
+func acrTlsClose(conn TLSConnection) bool {
+	fd := tlsconnectionFd(conn)
+	acrTlsCloseNotify(conn)
 	return acrTcpClose(fd)
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 188 fns, 9 structs | 103 effectful]
+% [Alien pure view (erlang) | 190 fns, 9 structs | 105 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -3283,12 +3283,56 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
             end
     end.
 
-%% Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
+%% RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
+%% response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
+%% some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
+%% is graceful. Returns nil only when that budget ran out.
+% local
+% !caps: !io
+% -spec linger_drain(integer(), integer()) -> boolean().
+linger_drain(Fd, FirstMs) ->
+    First = acr_net:acr_tcp_read_opt(Fd, 65536, FirstMs),
+    case ((First =:= nil orelse First =:= []) orelse (al_len(First) =:= 0)) of
+        true -> true;
+        false -> linger_drain_loop(Fd, al_wrap((sys_time_ns() + 1000000000)))
+    end.
+
+%% Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
+% local
+% !caps: !io
+% -spec linger_drain_loop(integer(), integer()) -> boolean().
+linger_drain_loop(Fd, DeadlineNs) ->
+    LeftMs = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
+    case (LeftMs =< 0) of
+        true -> nil;
+        false ->
+            Chunk = acr_net:acr_tcp_read_opt(
+                Fd,
+                65536,
+                case (LeftMs < 100) of
+                    true -> LeftMs;
+                    false -> 100
+                end
+            ),
+            case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
+                true -> true;
+                false -> linger_drain_loop(Fd, DeadlineNs)
+            end
+    end.
+
+%% Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
+%% answer unless the client already closed), and notifies reaper before exiting.
 % local
 % !caps: (!io !actors !e)
 % -spec conn_actor(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
 conn_actor(Fd, Handler, Cfg, Reaper) ->
-    conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
+    begin
+        Tag = conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
+        case ((Tag =:= eof) orelse (Tag =:= 'eof-partial')) of
+            true -> nil;
+            false -> linger_drain(Fd, 0)
+        end
+    end,
     acr_net:acr_tcp_close(Fd),
     (Reaper ! [closed | [self()]]),
     ok.
@@ -3942,7 +3986,7 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
 
 %% Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
 %% already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-%% keep-alive requests, sends close_notify, and notifies the reaper.
+%% keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 % local
 % !caps: (!io !fs-ro !actors !e)
 % -spec https_conn_actor(integer(), string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
@@ -3964,9 +4008,12 @@ https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, Reaper) ->
                 1
             ),
             case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
-                true -> acr_tls:acr_tls_close(FinalConn);
-                false -> acr_net:acr_tcp_close(Cfd)
+                true ->
+                    acr_tls:acr_tls_close_notify(FinalConn),
+                    linger_drain(Cfd, 20);
+                false -> nil
             end,
+            acr_net:acr_tcp_close(Cfd),
             (Reaper ! [closed | [self()]]),
             ok
     end.
