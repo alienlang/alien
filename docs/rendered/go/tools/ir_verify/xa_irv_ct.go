@@ -693,11 +693,8 @@ func xcbStepAlu(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 				return r0
 			}
 		}()
-		st2 := xcbSetFlags(
-			xcbSetVn(st, d, r, xcbFresh(idx)),
-			alOr(xctS(a), func() any { return xctS(b) }),
-			src,
-		)
+		fs := func() any { if (op == 37) { return alOr(alAt(xcbFlags(st), 0), func() any { return alOr(xctS(a), func() any { return xctS(b) }) }) }; return alOr(xctS(a), func() any { return xctS(b) }) }()
+		st2 := xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), fs, src)
 		return c, st2, 0, nil
 	}
 }
@@ -722,7 +719,15 @@ func xcbStepShiftK(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any)
 	nvn := func() any { if (orig == nil) { return xcbFresh(idx) }; return orig }()
 	st1 := xcbSetVn(st, d, r, nvn)
 	st2 := func() any { if ((op == 34) && (k == 3) && alTruthy(xctFx(a)) && (!(vn == nil))) { return xcbSetSh3(st1, nvn, vn) }; return st1 }()
-	return c, func() any { if (k == 0) { return st2 }; return xcbSetFlags(st2, xctS(a), xcbArithSrc(r)) }(), 0, nil
+	return c, func() any {
+		if (k == 0) {
+			return st2
+		} else if (k > 1) {
+			return xcbSetFlags(st2, alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }), nil)
+		} else {
+			return xcbSetFlags(st2, xctS(a), xcbArithSrc(r))
+		}
+	}(), 0, nil
 }
 
 // Variable shifts by cl: a secret count is a sink.
@@ -888,7 +893,11 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 		b := xcbReg(st, nth(1, ins))
 		lo := xctMul(a, b)
 		hi := xctData([]any{a, b})
-		return alValues(c, xcbSetFlags(xcbSet(xcbSet(st, 0, lo), 2, hi), xctS(hi), nil), 0, nil)
+		return alValues(c, xcbSetFlags(
+			xcbSet(xcbSet(st, 0, lo), 2, hi),
+			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(hi) }),
+			nil,
+		), 0, nil)
 	} else if ((op == 65) || (op == 66)) {
 		avs := []any{xcbReg(st, 0), xcbReg(st, 2), xcbReg(st, nth(1, ins))}
 		r := xctData(avs)
@@ -902,13 +911,17 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 				return c
 			}
 		}()
-		return alValues(c1, xcbSetFlags(xcbSet(xcbSet(st, 0, r), 2, r), xctS(r), nil), 0, nil)
+		return alValues(c1, xcbSetFlags(
+			xcbSet(xcbSet(st, 0, r), 2, r),
+			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(r) }),
+			nil,
+		), 0, nil)
 	} else if (op == 52) {
 		return alValues(c, xcbSet(st, 2, xctMk(xctS(xcbReg(st, 0)), 0, 0, nil, true, nil, nil)), 0, nil)
 	} else if (op == 77) {
 		return alValues(c, xcbSetFlags(
 			xcbSet(st, nth(1, ins), xctMul(xcbReg(st, nth(2, ins)), xctConst(nth(3, ins)))),
-			xctS(xcbReg(st, nth(2, ins))),
+			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(xcbReg(st, nth(2, ins))) }),
 			nil,
 		), 0, nil)
 	} else if (op == 69) {
@@ -924,7 +937,7 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 		r := func() any { if (xctKo(a) == 0) { return xctJoin(old, xctMk(xctS(a), 65408, 0, true, true, nil, nil)) }; return xctMk(xctS(a), 65408, 0, true, true, nil, nil) }()
 		return alValues(c, xcbSetFlags(
 			xcbSet(st, nth(1, ins), xctWithS(r, alOr(xctS(r), func() any { return xctS(a) }))),
-			xctS(a),
+			alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }),
 			nil,
 		), 0, nil)
 	} else {
@@ -1106,7 +1119,7 @@ func xcbStepGlobal(c XaiCfgMap, st any, ins any, idx int64) any {
 			c,
 			[]any{alCat("g:", alStr(nth(1, ins)))},
 			nil,
-			xctS(xcbReg(st, nth(2, ins))),
+			xctStoreTaint(c, xcbReg(st, nth(2, ins))),
 			nil,
 		), st, 0, nil)
 	}

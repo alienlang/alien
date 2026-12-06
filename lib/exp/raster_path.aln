@@ -381,27 +381,36 @@
            ((PClose)
             (count-edges-loop (cdr cmds) sx sy sx sy nil tol cap (if has-sub (fx+ tot 1) tot)))))))
 
+  ;; Folds one edge's extent [lo, hi] into header slots s (minimum) and s + 2 (maximum), keeping exactly the
+  ;; f64-min / f64-max results (an old bound survives only when strictly better); first sets both outright.
+  (defmacro bbox-lohi! (ebuf s lo hi first)
+    `(let ((blo ,lo) (bhi ,hi) (bs ,s))
+       (if ,first
+         (f64-vec-set (f64-vec-set ,ebuf bs blo) (fx+ bs 2) bhi)
+         (let (((bb !f64-vec) (if (f64< (f64-vec-ref ,ebuf bs) blo) ,ebuf (f64-vec-set ,ebuf bs blo))))
+           (if (f64> (f64-vec-ref bb (fx+ bs 2)) bhi) bb (f64-vec-set bb (fx+ bs 2) bhi))))))
+
+  ;; Folds the extent of a and b along one axis into slots s / s + 2 with f64-min (a < b ? a : b) and
+  ;; f64-max (a > b ? a : b) semantics, branching instead of joining f64 values.
+  (def- bbox-axis! ((ebuf !f64-vec) (s i64) (a f64) (b f64) (first bool)) -> !f64-vec
+    (cond
+      ((f64< a b) (bbox-lohi! ebuf s a b first))
+      ((f64> a b) (bbox-lohi! ebuf s b a first))
+      (t (bbox-lohi! ebuf s b b first))))
+
   ;; Appends one non-horizontal edge (ax, ay) -> (bx, by) into packed affine ebuf, updating header slots 0..4.
   (def- emit-edge! ((ebuf !f64-vec) (ax f64) (ay f64) (bx f64) (by f64)) -> !f64-vec
     (if (f64= ay by)
       ebuf
       (let* ((k (f64->int (f64-vec-ref ebuf 0)))
              (base (fx+ 5 (fxshl k 2)))
-             (lo-x (m/f64-min ax bx)) (hi-x (m/f64-max ax bx))
-             (lo-y (m/f64-min ay by)) (hi-y (m/f64-max ay by))
-             (mnx (if (fx= k 0) lo-x (m/f64-min (f64-vec-ref ebuf 1) lo-x)))
-             (mny (if (fx= k 0) lo-y (m/f64-min (f64-vec-ref ebuf 2) lo-y)))
-             (mxx (if (fx= k 0) hi-x (m/f64-max (f64-vec-ref ebuf 3) hi-x)))
-             (mxy (if (fx= k 0) hi-y (m/f64-max (f64-vec-ref ebuf 4) hi-y)))
              ((ebuf !f64-vec) (f64-vec-set ebuf base ax))
              ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) ay))
              ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) bx))
              ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) by))
              ((ebuf !f64-vec) (f64-vec-set ebuf 0 (f64 (fx+ k 1))))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx)))
-        (f64-vec-set ebuf 4 mxy))))
+             ((ebuf !f64-vec) (bbox-axis! ebuf 1 ax bx (fx= k 0))))
+        (bbox-axis! ebuf 2 ay by (fx= k 0)))))
 
   ;; Flattens a quadratic Bezier directly into packed ebuf using n uniform chord steps.
   (def- emit-quad-edges! ((ebuf !f64-vec) (x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64)

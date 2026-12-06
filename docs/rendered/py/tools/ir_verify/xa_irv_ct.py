@@ -484,7 +484,12 @@ def xcb_step_alu(c: XaiCfgMap, st, ins, idx: int):
     else:
         r0, src = xcb_alu(op, a, b)
         r = (xcb_so_imm(r0, a, nth(2, ins)) if al_num_eq(op, 11) else (xcb_so_imm(r0, a, al_wrap((0 - nth(2, ins)))) if al_num_eq(op, 12) else r0))
-        st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), al_or(xct_s(a), lambda: xct_s(b)), src)
+        fs = (
+            al_or(al_at(xcb_flags(st), 0), lambda: al_or(xct_s(a), lambda: xct_s(b)))
+            if al_num_eq(op, 37)
+            else al_or(xct_s(a), lambda: xct_s(b))
+        )
+        st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), fs, src)
         return (c, st2, 0, None)
 
 # Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
@@ -507,7 +512,7 @@ def xcb_step_shift_k(c: XaiCfgMap, st, ins, idx: int):
         if (al_num_eq(op, 34) and al_num_eq(k, 3) and al_truthy(xct_fx(a)) and (not (vn is None)))
         else st1
     )
-    return (c, (st2 if al_num_eq(k, 0) else xcb_set_flags(st2, xct_s(a), xcb_arith_src(r))), 0, None)
+    return (c, (st2 if al_num_eq(k, 0) else (xcb_set_flags(st2, al_or(al_at(xcb_flags(st), 0), lambda: xct_s(a)), None) if (k > 1) else xcb_set_flags(st2, xct_s(a), xcb_arith_src(r)))), 0, None)
 
 # Variable shifts by cl: a secret count is a sink.
 def xcb_step_shift_cl(c: XaiCfgMap, st, ins, idx: int):
@@ -626,7 +631,7 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
         b = xcb_reg(st, nth(1, ins))
         lo = xct_mul(a, b)
         hi = xct_data([a, b])
-        return (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), xct_s(hi), None), 0, None)
+        return (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(hi)), None), 0, None)
     elif (al_num_eq(op, 65) or al_num_eq(op, 66)):
         avs = [xcb_reg(st, 0), xcb_reg(st, 2), xcb_reg(st, nth(1, ins))]
         r = xct_data(avs)
@@ -638,11 +643,11 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
             if al_truthy(xct_s(r))
             else c
         )
-        return (c1, xcb_set_flags(xcb_set(xcb_set(st, 0, r), 2, r), xct_s(r), None), 0, None)
+        return (c1, xcb_set_flags(xcb_set(xcb_set(st, 0, r), 2, r), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(r)), None), 0, None)
     elif al_num_eq(op, 52):
         return (c, xcb_set(st, 2, xct_mk(xct_s(xcb_reg(st, 0)), 0, 0, None, True, None, None)), 0, None)
     elif al_num_eq(op, 77):
-        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), xct_s(xcb_reg(st, nth(2, ins))), None), 0, None)
+        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(xcb_reg(st, nth(2, ins)))), None), 0, None)
     elif al_num_eq(op, 69):
         a = xcb_reg(st, nth(2, ins))
         return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, True, True, None, None)), xct_s(a), None), 0, None)
@@ -654,7 +659,7 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
             if al_num_eq(xct_ko(a), 0)
             else xct_mk(xct_s(a), 65408, 0, True, True, None, None)
         )
-        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_with_s(r, al_or(xct_s(r), lambda: xct_s(a)))), xct_s(a), None), 0, None)
+        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_with_s(r, al_or(xct_s(r), lambda: xct_s(a)))), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(a)), None), 0, None)
     else:
         return xcb_step_rot(c, st, ins, idx)
 
@@ -793,7 +798,13 @@ def xcb_step_global(c: XaiCfgMap, st, ins, idx: int):
         s, fx = xct_rg_read_loop(c, [("g:" + str(nth(2, ins)))], None, None, True)
         return (c, xcb_set_vn(st, al_wrap((nth(1, ins) + (16 if al_num_eq(op, 180) else 0))), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
     else:
-        return (xct_rg_write_loop(c, [("g:" + str(nth(1, ins)))], None, xct_s(xcb_reg(st, nth(2, ins))), None), st, 0, None)
+        return (xct_rg_write_loop(
+            c,
+            [("g:" + str(nth(1, ins)))],
+            None,
+            xct_store_taint(c, xcb_reg(st, nth(2, ins))),
+            None
+        ), st, 0, None)
 
 # SSE/AVX register forms: integer SIMD is data flow; floating-point arithmetic on secrets is a sink.
 def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
