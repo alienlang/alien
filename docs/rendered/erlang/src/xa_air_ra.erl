@@ -1972,11 +1972,7 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
                     end
             end
     end,
-    FlagDefP = case InNursP of
-        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-        _ ->
-            xa_air_ra_bridge_is_flag_def_op_p(Opstr)
-    end,
+    FlagDefP = xa_air_ra_bridge_is_flag_def_op_p(Opstr),
     FlagUseP = (Opstr =:= "l.select"),
     F0 = case al_truthy(SafepointP) of
         true -> 1;
@@ -2028,7 +2024,7 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
             al_truthy(ArenaEnterP)) of
             true -> xa_air_ra_tgt_all_caller(Target);
             false -> case al_truthy(InNursP) of
-                true -> ["r10"];
+                true -> ["r10", "flags"];
                 false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
                     true -> ["rax", "rcx", "r11"];
                     false -> case al_truthy(SysP) of
