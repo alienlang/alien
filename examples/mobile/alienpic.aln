@@ -85,14 +85,15 @@
 
 ;; Build one world filter capsule in the horizontal editorial category strip.
 (def filter-chip ((id i64) (label str) (active i64))
-  (let* ((bg (if (= active 1) (if (= (is-dark) 1) 886282751 253176575) (th-chip)))
-         (fg (if (= active 1) (if (= (is-dark) 1) 151587839 -1) (th-ink)))
-         (st (make-style -1 448 0 536870911 0 536870911 48 192 48 192 0 0 1 -1 1 1 255)))
+  (let* ((bg (if (= active 1) 8126463 (th-chip)))
+         (fg (if (= active 1) -1 (th-ink)))
+         (role (if (= active 1) "chrome:chip_active" "chrome:chip"))
+         (st (make-style -1 464 0 536870911 0 536870911 48 144 48 144 0 0 0 -1 1 1 255)))
     (v-node 1 id
-      (vec (make-prop 1 bg) (make-prop 5 224) (make-prop 104 (if (= active 1) "chrome:chip_active" "")))
+      (vec (make-prop 1 bg) (make-prop 5 240) (make-prop 104 role))
       nil
       (vec (v-node 4 (+ id 1)
-             (vec (make-prop 2 fg) (make-prop 3 192) (make-prop 4 600) (make-prop 100 label))
+             (vec (make-prop 2 fg) (make-prop 3 176) (make-prop 4 600) (make-prop 14 1) (make-prop 100 label))
              nil nil (default-style) nil))
       st nil)))
 
@@ -127,35 +128,43 @@
           brand-st nil)
         (v-node 2 7 nil nil
           (vec
-            (v-node 7 8 (vec (make-prop 2 ink) (make-prop 102 "icon:camera")) nil nil ico-st nil)
-            (v-node 7 9 (vec (make-prop 2 ink) (make-prop 102 "icon:sparkles")) nil nil ico-st nil))
+            (v-node 1 80 (vec (make-prop 1 (th-chip)) (make-prop 5 272) (make-prop 104 "chrome:action_btn")) nil
+              (vec (v-node 7 8 (vec (make-prop 2 ink) (make-prop 102 "icon:camera")) nil nil ico-st nil))
+              (make-style 544 544 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255) nil)
+            (v-node 1 81 (vec (make-prop 1 (th-chip)) (make-prop 5 272) (make-prop 104 "chrome:action_btn")) nil
+              (vec (v-node 7 9 (vec (make-prop 2 ink) (make-prop 102 "icon:sparkles")) nil nil ico-st nil))
+              (make-style 544 544 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255) nil))
           act-st nil))
       nav-st nil)))
 
 ;; Build the original 4-tab platform-native bottom bar (Feed / Worlds / Albums / Studio).
+(def tab-item ((id i64) (icon str) (label str) (active i64))
+  (let* ((fg (if (= active 1) (th-ink) (th-sub)))
+         (ico-st (make-style 320 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
+         (col-st (make-style 1120 832 0 536870911 0 536870911 0 0 0 0 48 0 1 -1 1 1 255))
+         (pill-st (make-style 960 480 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255)))
+    (v-node 1 id nil nil
+      (vec
+        (v-node 1 (+ id 1)
+          (if (= active 1) (vec (make-prop 5 240) (make-prop 104 "chrome:tab_active")) nil)
+          nil
+          (vec (v-node 7 (+ id 2) (vec (make-prop 2 fg) (make-prop 102 icon)) nil nil ico-st nil))
+          pill-st nil)
+        (v-node 4 (+ id 3)
+          (vec (make-prop 2 fg) (make-prop 3 168) (make-prop 4 (if (= active 1) 700 500)) (make-prop 100 label))
+          nil nil (default-style) nil))
+      col-st nil)))
+
 (def bottom-tab-bar ()
-  (let* ((ink (th-ink))
-         (sub (th-sub))
-         (ico-st (make-style 336 336 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
-         (tab-st (make-style -1 816 0 536870911 0 536870911 80 144 80 144 0 0 1 -1 1 4 255))
-         (tpill-st (make-style 960 512 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
-         (tslot-st (make-style 800 512 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255)))
+  (let ((tab-st (make-style -1 1056 0 536870911 0 536870911 96 192 96 192 0 0 1 -1 1 4 255)))
     (v-node 2 15
       (vec (make-prop 1 (th-nav)) (make-prop 104 "chrome:tabbar"))
       nil
       (vec
-        (v-node 1 16 (vec (make-prop 5 256) (make-prop 104 "chrome:tab_active")) nil
-          (vec (v-node 7 17 (vec (make-prop 2 ink) (make-prop 102 "icon:feed")) nil nil ico-st nil))
-          tpill-st nil)
-        (v-node 1 18 nil nil
-          (vec (v-node 7 19 (vec (make-prop 2 sub) (make-prop 102 "icon:worlds")) nil nil ico-st nil))
-          tslot-st nil)
-        (v-node 1 21 nil nil
-          (vec (v-node 7 22 (vec (make-prop 2 sub) (make-prop 102 "icon:albums")) nil nil ico-st nil))
-          tslot-st nil)
-        (v-node 1 23 nil nil
-          (vec (v-node 7 24 (vec (make-prop 2 sub) (make-prop 102 "icon:studio")) nil nil ico-st nil))
-          tslot-st nil))
+        (tab-item 90 "icon:feed" "Feed" 1)
+        (tab-item 94 "icon:worlds" "Worlds" 0)
+        (tab-item 98 "icon:albums" "Albums" 0)
+        (tab-item 102 "icon:studio" "Studio" 0))
       tab-st nil)))
 
 ;; Build the root navigation bar, world filter strip, 10,000-photo gallery, and bottom bar.
@@ -164,7 +173,7 @@
          (sep (th-sep))
          (root-st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255))
          (sep-st (make-style -1 16 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255))
-         (bar-st (make-style -1 704 0 536870911 0 536870911 128 192 96 192 128 0 1 -1 1 0 255))
+         (bar-st (make-style -1 752 0 536870911 0 536870911 128 160 96 160 96 0 1 -1 1 0 255))
          (list-st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 3 0 255)))
     (v-node 1 1
       (vec (make-prop 1 bg) (make-prop 12 1) (make-prop 104 "chrome:root"))
