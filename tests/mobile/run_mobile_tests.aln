@@ -19,6 +19,7 @@
   (list
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienJniBridge.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienMobileHost.java"
+    "ext/mobile/android/src/main/java/com/alien/mobile/AlienNativeRegistries.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienViewBackend.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AlienViewReconciler.java"
     "ext/mobile/android/src/main/java/com/alien/mobile/AmProtocol.java"
@@ -139,9 +140,12 @@
           (+ (run "emit r15_textfield.ambc"
                (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
                      "tests/mobile/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
-             (run "emit r72_mcache_thrash.ambc"
-               (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
-                     "tests/mobile/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc"))))))))
+             (+ (run "emit r72_mcache_thrash.ambc"
+                  (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+                        "tests/mobile/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
+                (run "emit ui_v1_native_fixture.ambc"
+                  (list "build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln"
+                        "tests/mobile/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -373,9 +377,11 @@
                  (append (java-srcs)
                    (list "tests/mobile/AndroidCounterSmoke.java"
                          "tests/mobile/AndroidPulseFeedSmoke.java"
-                         "tests/mobile/AndroidBridgeHardening.java")))))
+                         "tests/mobile/AndroidBridgeHardening.java"
+                         "tests/mobile/AndroidUiV1Test.java")))))
          (counter (cat assets "/counter.ambc"))
          (pulse (cat assets "/pulse_feed.ambc"))
+         (uiv1 (cat assets "/ui_v1_native_fixture.ambc"))
          (f5 (if (and (= f1 0) (= f4 0))
                (run "AndroidCounterSmoke DEV -Xcheck:jni"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
@@ -413,8 +419,18 @@
                 1))
          (f12 (if (and (= f2 0) (= f4 0))
                 (android-hardening java classes rel-dir counter)
+                1))
+         (f13 (if (and (= f1 0) (= f4 0))
+                (run "AndroidUiV1Test DEV -Xcheck:jni"
+                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
+                        "-cp" classes "com.alien.mobile.AndroidUiV1Test" uiv1))
+                1))
+         (f14 (if (and (= f2 0) (= f4 0))
+                (run "AndroidUiV1Test RELEASE -Xcheck:jni"
+                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
+                        "-cp" classes "com.alien.mobile.AndroidUiV1Test" uiv1))
                 1)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 f14)))))))))))))))
 
 ;; Exercise malformed frames and callback rollback with JNI checking enabled for each build.
 (def- android-hardening ((java str) (classes str) (dir str) (counter str)) -> i64 (!io !exec)
@@ -494,6 +510,7 @@
       "tests/mobile/test_r48_identity_regress.aln"
       "tests/mobile/test_r79_aot_branch_work.aln"
       "tests/mobile/test_ui_v1_dsl.aln"
+      "tests/mobile/ui_v1_native_fixture.aln"
       "lib/exp/mobile/gen_proto_ids.aln"
       "tests/mobile/r15_textfield.aln"
       "tests/mobile/r72_mcache_thrash.aln"
@@ -544,6 +561,7 @@
         (list "tests/mobile/test_compact_slab.c")
         (list "tests/mobile/test_r72_mcache_thrash.c")
         (list "tests/mobile/test_ui_v1_core.c")
+        (list "tests/mobile/test_ios_ui_v1.c")
         (list "bench/mobile/am_napi_addon.c")
         (list "ext/mobile/android/am_jni_bridge.c" "-DALIEN_MOBILE_ANDROID_SHIM")))
 
@@ -700,8 +718,20 @@
                                  "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core"
                                  "tests/mobile/test_ui_v1_core.c")
                            (append (core-srcs) (list "-o" rel)))))
-             (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1)))
-        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+             (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1))
+             (ios-srcs (append (list "tests/mobile/test_ios_ui_v1.c"
+                                     "ext/mobile/ios/am_ios_reconciler.c"
+                                     "ext/mobile/ios/AMUIKitMockRuntime.c")
+                               (core-srcs)))
+             (f6 (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
+                   ios-srcs (list "-lm") nil))
+             (irel (cat dir "/ui-v1-ios-release"))
+             (f7 (run "UI v1 iOS host release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core" "-Iext/mobile/ios")
+                           (append ios-srcs (list "-lm" "-o" irel)))))
+             (f8 (if (= f7 0) (run "UI v1 iOS host release run" (list irel)) 1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
