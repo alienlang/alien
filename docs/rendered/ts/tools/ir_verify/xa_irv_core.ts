@@ -704,8 +704,9 @@ export function xavSetEqP<K>(a: ReadonlyMap<K, boolean>, b: ReadonlyMap<K, boole
 }
 
 /**
- * Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
- * or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+ * Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
+ * or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
+ * spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
  */
 // local
 function xavRsEnc(v: unknown): bigint {
@@ -721,12 +722,14 @@ function xavRsEnc(v: unknown): bigint {
     return 4n;
   } else if (al_eq(v, sym("alloc"))) {
     return 5n;
+  } else if (al_eq(v, sym("clob"))) {
+    return 6n;
   } else {
     return -1n;
   }
 }
 
-/** Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag. */
+/** Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag. */
 // local
 function xavRsDec(c: bigint): unknown {
   switch (c) {
@@ -750,6 +753,10 @@ function xavRsDec(c: bigint): unknown {
     {
       return sym("alloc");
     }
+    case 6n:
+    {
+      return sym("clob");
+    }
     default:
     {
       return true;
@@ -757,7 +764,7 @@ function xavRsDec(c: bigint): unknown {
   }
 }
 
-/** Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`). */
+/** Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`). */
 // local
 function xavRsSetLane(w: bigint, slot: bigint, c: bigint): bigint {
   const sh = al_wrap((slot * 3n));
@@ -902,7 +909,9 @@ export function xavRsDel(rs: XaiRslotsMap, off: bigint): XaiRslotsMap {
 /** Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice. */
 // local
 function xavRsMergeCode(ca: bigint, cb: bigint): bigint {
-  if (((ca === 4n) || (cb === 4n))) {
+  if (((ca === 6n) || (cb === 6n))) {
+    return 6n;
+  } else if (((ca === 4n) || (cb === 4n))) {
     return 4n;
   } else if (((ca === 5n) && (cb === 5n))) {
     return 5n;
@@ -935,9 +944,14 @@ function xavRsMergeWord(wa: bigint, wb: bigint, diff: bigint, sh: bigint): bigin
   }
 }
 
-/** Join stack-slot taints. An allocation pointer survives only when both paths agree. */
+/**
+ * Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
+ * both paths agree.
+ */
 export function xavRslotsMergeVal(va: unknown, vb: unknown): unknown {
-  if ((al_eq(va, true) || al_eq(vb, true))) {
+  if ((al_eq(va, sym("clob")) || al_eq(vb, sym("clob")))) {
+    return sym("clob");
+  } else if ((al_eq(va, true) || al_eq(vb, true))) {
     return true;
   } else if ((al_eq(va, sym("alloc")) && al_eq(vb, sym("alloc")))) {
     return sym("alloc");
@@ -1061,13 +1075,13 @@ export function xavRslotsMerge(a: XaiRslotsMap, b: XaiRslotsMap): XaiRslotsMap {
   }
 }
 
-/** True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`. */
+/** True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`. */
 export function xavRsWordBadP(w: bigint, slot: bigint, rem: bigint, lo: bigint, hi: bigint): boolean {
   if (((w === 0n) || (rem <= 0n) || (slot >= hi))) {
     return null;
   } else {
     const c = (w & 7n);
-    if (((c === 4n) || (c === 5n) || ((c === 3n) && (slot < lo)))) {
+    if (((c >= 4n) || ((c === 3n) && (slot < lo)))) {
       return true;
     } else {
       return xavRsWordBadP((w >> 3n), al_wrap((slot + 1n)), al_wrap((rem - 1n)), lo, hi);
@@ -1989,19 +2003,25 @@ export function xavCallClobberMasks(lbl: unknown, rtTbls: readonly unknown[], fn
   }
 }
 
-/** Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15. */
+/** Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64). */
 export function xavRegOkP(x: unknown): boolean {
-  return (numberp(x) && (al_bool((x >= 0n)) && al_bool((x <= 15n))));
+  return (al_truthy(fixnump(x)) ? (al_bool((x >= 0n)) && al_bool((x <= 15n))) : null);
 }
 
-/** Check that a displacement or immediate fits in a signed 32-bit integer. */
+/** Check that a displacement or immediate is an exact integer (never an f64) fitting in a signed 32-bit integer. */
 export function xavI32OkP(x: unknown): boolean {
-  return (numberp(x) && (al_bool((x >= -2147483648n)) && al_bool((x <= 2147483647n))));
+  return (al_truthy(fixnump(x)) ? (al_bool((x >= -2147483648n)) && al_bool((x <= 2147483647n))) : null);
 }
 
-/** Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds. */
+/** Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds. */
 export function xavI64OkP(x: unknown): boolean {
-  return (numberp(x) && (al_bool((x >= -9223372036854775808n)) && al_bool((x <= 18446744073709551615n))));
+  return (
+    numberp(x) &&
+    (
+      al_bool((!f64p(x))) &&
+      (al_bool((x >= -9223372036854775808n)) && al_bool((x <= 18446744073709551615n)))
+    )
+  );
 }
 
 /** Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID. */
@@ -2527,11 +2547,19 @@ export function xavIsTermInstP(ins: readonly unknown[]): boolean {
   );
 }
 
-/** True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call). */
+/**
+ * True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
+ * address (`lea-rip` of an `xjtbl_*` label, whose loads are bounded), a staged-array call, or a multi-value count store.
+ */
 // local
 function xavInstNeedsUbndP(ins: readonly unknown[], op: bigint): boolean {
   if ((op === 60n)) {
     return true;
+  } else if ((op === 15n)) {
+    const l = xavI2(ins);
+    return (stringp(l) ? xavStrContainsP(l, "xjtbl_") : null);
+  } else if ((op === 71n)) {
+    return al_equal(xavI1(ins), 216n);
   } else if ((((op === 5n) || (op === 6n)) && pairp(tail(ins)) && pairp(tail(tail(ins))))) {
     const tgt = xavI2(ins);
     return (stringp(tgt) ? (al_equal(tgt, "rt_call_clo") ? true : xavRtVariadicNameP(tgt)) : null);

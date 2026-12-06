@@ -92,9 +92,9 @@ fn xav_air_mir_pos_group_01() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2, true, vec![0, "xfn_apos10"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 2, 7], vec![1, 0, 2], vec![28, 2, 2], vec![5, "ne", 9], vec![148, 1, 0, 2, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-frame-copy-fixed", "xfn_frame_fixed", 1, true, vec![0, "xfn_frame_fixed"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![14, 1, 5, -16], vec![4, 7, 7], vec![3, 1, 0, 7], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-frame-copy-overwritten", "xfn_frame_overwritten", 0, true, vec![0, "xfn_frame_overwritten"], vec![1, 1, 4], vec![1, 1, 7], vec![45, 1, 2, 6], vec![21]),
-        xav_amir_pos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0, true, vec![0, "xfn_frame_catch_enter"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 10], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 10], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![15, 0, 12], vec![3, 2, 24, 0], vec![71, 208, 2], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![7, 13], vec![0, 12], vec![7, 13], vec![0, 13], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0, true, vec![0, "xfn_frame_catch_enter"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 10], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 10], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![15, 0, 12], vec![3, 2, 24, 0], vec![71, 208, 2], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![4, 0, 7], vec![7, 13], vec![0, 12], vec![7, 13], vec![0, 13], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-tc-extra-args", "xfn_tc_extra_args", 0, true, vec![0, "xfn_tc_extra_args"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![70, 11, 0], vec![3, 11, 520, 7], vec![97, 2, 11, 520], vec![70, 11, 0], vec![14, 1, 11, 512], vec![3, 1, 16, 7], vec![2, 6, 11, 528], vec![1, 8, 11], vec![76, "e", 8, 11], vec![3, 8, 536, 7], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_pos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0, true, vec![0, "xfn_catch_enter_sched"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 10], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 10], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![15, 0, 12], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![3, 2, 24, 0], vec![71, 208, 2], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![7, 13], vec![0, 12], vec![7, 13], vec![0, 13], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0, true, vec![0, "xfn_catch_enter_sched"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 10], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 10], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![15, 0, 12], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![3, 2, 24, 0], vec![71, 208, 2], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![4, 0, 7], vec![7, 13], vec![0, 12], vec![7, 13], vec![0, 13], vec![2, 3, 5, -16], vec![2, 14, 5, -24], vec![2, 15, 5, -32], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-frame-mv-marker", "xfn_frame_mv_marker", 0, true, vec![0, "xfn_frame_mv_marker"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![4, 11, 2], vec![71, 216, 11], vec![14, 11, 5, 16], vec![71, 224, 11], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-frame-mv-marker-unframed", "xfn_frame_mv_marker_unframed", 0, true, vec![0, "xfn_frame_mv_marker_unframed"], vec![4, 11, 2], vec![71, 216, 11], vec![14, 11, 4, 8], vec![71, 224, 11], vec![21]),
         xav_amir_pos("air-mir-pos-r48-setcc-movzx-tc", "xfn_r48_pos_setcc_movzx_tc", 0, true, vec![0, "xfn_r48_pos_setcc_movzx_tc"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![20, 7], vec![70, 2, 0], vec![10, 7, 0], vec![140, "e", 2], vec![141, 2], vec![3, 5, -16, 2], vec![1, 4, 5], vec![19, 5], vec![21]),
@@ -510,7 +510,7 @@ fn xav_air_mir_pos_group_02() -> Vec<Val> {
 // local
 fn xav_air_mir_pos_group_03() -> Vec<Val> {
     vec![
-        xav_amir_pos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1, true, vec![0, "xfn_r28_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 7], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 9], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 9], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![15, 0, 12], vec![3, 2, 24, 0], vec![71, 208, 2], vec![4, 7, 7], vec![9, "rt_b_cons"], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![1, 4, 5], vec![19, 5], vec![21], vec![0, 12], vec![4, 11, 7], vec![3, 5, -16, 11], vec![1, 7, 0], vec![9, "rt_b_cons"], vec![9, "rt_type_err"]),
+        xav_amir_pos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1, true, vec![0, "xfn_r28_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 7], vec![70, 1, 208], vec![10, 1, 0], vec![5, "e", 9], vec![14, 2, 1, 32], vec![70, 0, 0], vec![11, 0, 63392], vec![22, 2, 0], vec![5, "ae", "rt_err_catch_depth"], vec![7, 11], vec![0, 9], vec![70, 2, 0], vec![11, 2, 8704], vec![0, 11], vec![3, 2, 0, 1], vec![3, 2, 8, 5], vec![3, 2, 16, 4], vec![15, 0, 12], vec![3, 2, 24, 0], vec![71, 208, 2], vec![4, 7, 7], vec![9, "rt_b_cons"], vec![70, 11, 208], vec![2, 11, 11, 0], vec![71, 208, 11], vec![1, 4, 5], vec![19, 5], vec![21], vec![0, 12], vec![4, 11, 7], vec![3, 5, -16, 11], vec![1, 7, 0], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![9, "rt_type_err"]),
         cons(
             "air-mir-pos-r28-jtbl-dispatch-arms",
             vec![
@@ -571,6 +571,7 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
                             vec![4, 2, 0],
                             vec![4, 1, 7],
                             vec![9, "rt_alloc_clo"],
+                            vec![4, 7, 7],
                             vec![15, 11, "xfn_r31_pos_1b"],
                             vec![1, 10, 11],
                             vec![14, 9, 10, 0],
@@ -777,7 +778,7 @@ fn xav_air_neg_expected_group_01() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-jtbl-clobber-spoof",
-            "xfn_aneg25@9: R3 violation: indirect tail jmp-r with rsp=-88"
+            "xfn_aneg25@10: R3 violation: indirect tail jmp-r with rsp=-88"
         ),
         cons(
             "air-mir-neg-fx-guard-self-fallthrough",
@@ -1813,7 +1814,7 @@ fn xav_air_neg_expected_group_03() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r48-h3-handler-rbx-root",
-            "xfn_r48_350@36: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+            "xfn_r48_350@37: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
         ),
         cons(
             "air-mir-neg-r48-h3-handler-ret-dirty",
@@ -2052,7 +2053,7 @@ fn xav_air_neg_expected_group_04() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r34-h3-running-count-uaf",
-            "xfn_r34_408@37: read of a GC slot never written or left unscanned across a GC call"
+            "xfn_r34_408@38: read of a GC slot never written or left unscanned across a GC call"
         ),
         cons(
             "air-mir-neg-r34-h3-ret-record-installed",
@@ -2076,7 +2077,7 @@ fn xav_air_neg_expected_group_04() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r34-h3-trap-throw-raw-root",
-            "xfn_r34_414@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+            "xfn_r34_414@36: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons(
             "air-mir-neg-r34-h4-ctop32-null-record",
@@ -2261,7 +2262,7 @@ fn xav_air_neg_expected_group_04() -> XaiStrPairList {
         ),
         cons(
             "air-mir-neg-r28-h1-handler-recurse-after-call",
-            "xfn_r28_461@37: forbidden indirect call-r to local code label"
+            "xfn_r28_461@38: forbidden indirect call-r to local code label"
         ),
         cons(
             "air-mir-neg-r28-h1-handler-r11-callr",
