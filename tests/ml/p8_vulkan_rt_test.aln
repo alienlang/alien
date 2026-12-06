@@ -83,7 +83,7 @@
         t))))
 
 ;; Tests CPU unconditionally and makes Vulkan a live gate whenever a compute device initializes.
-(def- daemon-parity! ((exe str) (expect-live bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- daemon-parity! ((exe str) (expect-live bool) (darwin bool)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((cpu (ok! (rt/rt-start exe "cpu"))))
     (parity! cpu "cpu")
     (ok! (rt/rt-stop cpu)))
@@ -92,10 +92,11 @@
       (let ((sess (cdr r)))
         (parity! sess "vulkan")
         (let ((info (ok! (mtl/mtl-info sess))))
-          (if (and (equal (get-or info "vulkan_device_type" "") "4")
+          (if (and (or darwin (member (get-or info "vulkan_device_type" "") (list "3" "4")))
                    (equal (sh/getenv-or "ALIEN_ML_DEVICE_ID" "") ""))
             (let ((auto (ok! (rt/rt-start exe "auto"))))
-              (check! "auto does not select the CPU Vulkan ICD" (not (equal (rt/rtsession-backend auto) "vulkan")))
+              (check! "auto skips Vulkan on macOS and skips virtual or CPU ICDs elsewhere"
+                (not (equal (rt/rtsession-backend auto) "vulkan")))
               (ok! (rt/rt-stop auto)))
             nil))
         (ok! (rt/rt-stop sess))
@@ -121,8 +122,9 @@
     (if (fx= (at r 0) 0) (at r 1) (error (cat (format-sexp argv) ": " (at r 1) (at r 2))))))
 
 ;; Builds one strict runtime matrix entry, then probes the resulting daemon and shared library.
-(def- matrix! ((tmp str) (make-bin str) (cc str) (tag str) (flags str) (linux bool)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((dir (sh/path-join tmp tag))
+(def- matrix! ((tmp str) (make-bin str) (cc str) (tag str) (flags str) (host str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((linux (equal host "Linux"))
+         (dir (sh/path-join tmp tag))
          (exe (sh/path-join dir "alien-ml-rt"))
          (lib (sh/path-join dir "libalien_ml_rt.so"))
          (probe (sh/path-join dir "ffi"))
@@ -133,8 +135,11 @@
     (run! 60 (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I."
                          "tests/ml/fixtures/p8_vulkan_ffi_driver.c" "-o" probe)
                 (if linux (list "-ldl") nil)) nil)
-    (check! "invalid Vulkan ordinal is not unavailability"
-      (fx= (at (timed 20 (list exe "--device" "vulkan:1") nil) 0) 1))
+    (let ((bad-device (timed 20 (list exe "--device" "vulkan:99") nil)))
+      (check! "invalid Vulkan ordinal fails closed before READY"
+        (and (fx= (at bad-device 0) 1)
+             (s/contains (at bad-device 2) "only vulkan:0")
+             (not (s/starts-with (at bad-device 1) "READY")))))
     (if linux
       (let ((unavailable (timed 20 (list exe "--device" "vulkan") no-icd)))
         (check! "explicit --device vulkan without ICD exits 4 before READY"
@@ -148,7 +153,7 @@
       (if (s/contains out "P8_FFI_LIVE_PASSED")
         (print (cat "[PASS] " tag ": dlopen FFI Vulkan staging and DLPack lifetime"))
         (print (cat "[SKIP] " tag ": live FFI Vulkan staging: no usable Vulkan device")))
-      (daemon-parity! exe (s/contains out "P8_FFI_LIVE_PASSED")))
+      (daemon-parity! exe (s/contains out "P8_FFI_LIVE_PASSED") (equal host "Darwin")))
     (print (cat "[PASS] " tag ": strict daemon and shared library build"))
     t))
 
@@ -184,13 +189,13 @@
       (print "[SKIP-SUITE] Vulkan runtime matrix: make, timeout, uname and a C compiler are required")
       (progn
         (sh/with-temp-dir "p8-vulkan" (lambda ((tmp str))
-          (let ((linux (equal (s/trim (run! 10 (list (str uname) "-s") nil)) "Linux")))
-            (if (or (null gcc) (not linux))
+          (let ((host (s/trim (run! 10 (list (str uname) "-s") nil))))
+            (if (or (null gcc) (not (equal host "Linux")))
               (print "[SKIP] gcc runtime build: Linux gcc not available")
-              (matrix! tmp (str make-bin) (str gcc) "gcc" "-O1 -fsanitize=undefined -fsanitize-undefined-trap-on-error" linux))
+              (matrix! tmp (str make-bin) (str gcc) "gcc" "-O1 -fsanitize=undefined -fsanitize-undefined-trap-on-error" host))
             (if (null clang)
               (print "[SKIP] clang runtime build: clang not found")
-              (matrix! tmp (str make-bin) (str clang) "clang" "-O1 -fsanitize=undefined -fsanitize-trap=undefined" linux))
+              (matrix! tmp (str make-bin) (str clang) "clang" "-O1 -fsanitize=undefined -fsanitize-trap=undefined" host))
             (cross! tmp clang))))
         (print "P8_VULKAN_RT_PASSED")))
     0))
