@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; Section 13: Level B Constant-Time Taint Verifier (post-RA x86-64 MIR) & CT Driver
 ;;; ============================================================================
@@ -310,8 +309,11 @@
       (values c (xcb-set-flags (xcb-set-vn st d (xct-const 0) (xcb-fresh idx)) nil (list "eq")) 0 nil)
       (bind (r0 src) (xcb-alu op a b)
         (let* ((r (cond ((fx= op 11) (xcb-so-imm r0 a (nth 2 ins))) ((fx= op 12) (xcb-so-imm r0 a (fx- 0 (nth 2 ins)))) (t r0)))
-               (st2 (xcb-set-flags (xcb-set-vn st d r (xcb-fresh idx))
-                                  (or (xct-s a) (xct-s b)) src)))
+               (fs
+                 (if (fx= op 37)
+                   (or (at (xcb-flags st) 0) (xct-s a) (xct-s b))
+                   (or (xct-s a) (xct-s b))))
+               (st2 (xcb-set-flags (xcb-set-vn st d r (xcb-fresh idx)) fs src)))
           (values c st2 0 nil))))))
 
 ;; Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
@@ -326,7 +328,10 @@
          (nvn (if (null orig) (xcb-fresh idx) orig))
          (st1 (xcb-set-vn st d r nvn))
          (st2 (if (and (fx= op 34) (fx= k 3) (xct-fx a) (not (null vn))) (xcb-set-sh3 st1 nvn vn) st1)))
-    (values c (if (fx= k 0) st2 (xcb-set-flags st2 (xct-s a) (xcb-arith-src r))) 0 nil)))
+    (values c (cond ((fx= k 0) st2)
+                    ((fx> k 1) (xcb-set-flags st2 (or (at (xcb-flags st) 0) (xct-s a)) nil))
+                    (t (xcb-set-flags st2 (xct-s a) (xcb-arith-src r))))
+            0 nil)))
 
 ;; Variable shifts by cl: a secret count is a sink.
 (def xcb-step-shift-cl ((c xai-cfg-map) st ins (idx i64))
@@ -419,16 +424,16 @@
               (b (xcb-reg st (nth 1 ins)))
               (lo (xct-mul a b))
               (hi (xct-data (list a b))))
-         (values c (xcb-set-flags (xcb-set (xcb-set st 0 lo) 2 hi) (xct-s hi) nil) 0 nil)))
+         (values c (xcb-set-flags (xcb-set (xcb-set st 0 lo) 2 hi) (or (at (xcb-flags st) 0) (xct-s hi)) nil) 0 nil)))
       ((or (fx= op 65) (fx= op 66))
        (let* ((avs (list (xcb-reg st 0) (xcb-reg st 2) (xcb-reg st (nth 1 ins))))
               (r (xct-data avs))
               (c1 (if (xct-s r) (xct-viol c (cat (xcb-where c idx) ": secret operand to variable-latency " (if (fx= op 65) "div" "idiv"))) c)))
-         (values c1 (xcb-set-flags (xcb-set (xcb-set st 0 r) 2 r) (xct-s r) nil) 0 nil)))
+         (values c1 (xcb-set-flags (xcb-set (xcb-set st 0 r) 2 r) (or (at (xcb-flags st) 0) (xct-s r)) nil) 0 nil)))
       ((fx= op 52) (values c (xcb-set st 2 (xct-mk (xct-s (xcb-reg st 0)) 0 0 nil t nil nil)) 0 nil))
       ((fx= op 77)
        (values c (xcb-set-flags (xcb-set st (nth 1 ins) (xct-mul (xcb-reg st (nth 2 ins)) (xct-const (nth 3 ins))))
-                                (xct-s (xcb-reg st (nth 2 ins))) nil)
+                                (or (at (xcb-flags st) 0) (xct-s (xcb-reg st (nth 2 ins)))) nil)
                0 nil))
       ((fx= op 69)
        (let ((a (xcb-reg st (nth 2 ins))))
@@ -437,7 +442,7 @@
        (let* ((a (xcb-reg st (nth 2 ins)))
               (old (xcb-reg st (nth 1 ins)))
               (r (if (fx= (xct-ko a) 0) (xct-join old (xct-mk (xct-s a) 65408 0 t t nil nil)) (xct-mk (xct-s a) 65408 0 t t nil nil))))
-         (values c (xcb-set-flags (xcb-set st (nth 1 ins) (xct-with-s r (or (xct-s r) (xct-s a)))) (xct-s a) nil) 0 nil)))
+         (values c (xcb-set-flags (xcb-set st (nth 1 ins) (xct-with-s r (or (xct-s r) (xct-s a)))) (or (at (xcb-flags st) 0) (xct-s a)) nil) 0 nil)))
       (t (xcb-step-rot c st ins idx)))))
 
 ;; ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
@@ -536,7 +541,7 @@
       ((or (fx= op 16) (fx= op 180))
        (bind (s fx) (xct-rg-read-loop c (list (cat "g:" (str (nth 2 ins)))) nil nil t)
          (values c (xcb-set-vn st (fx+ (nth 1 ins) (if (fx= op 180) 16 0)) (xct-mk s 0 0 nil fx (xct-unk-rs) nil) (xcb-fresh idx)) 0 nil)))
-      (t (values (xct-rg-write-loop c (list (cat "g:" (str (nth 1 ins)))) nil (xct-s (xcb-reg st (nth 2 ins))) nil) st 0 nil)))))
+      (t (values (xct-rg-write-loop c (list (cat "g:" (str (nth 1 ins)))) nil (xct-store-taint c (xcb-reg st (nth 2 ins))) nil) st 0 nil)))))
 
 ;; SSE/AVX register forms: integer SIMD is data flow; floating-point arithmetic on secrets is a sink.
 (def xcb-step-simd ((c xai-cfg-map) st ins (idx i64))
