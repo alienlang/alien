@@ -2369,7 +2369,7 @@
       (cond
         ((or (fx= op 70) (fx= op 71)) 7)
         ((fx= op 150) 11)
-        ((fx= op 180) 8)
+        ((fx= op 182) 8)
         (t (xa-inst-size ins pos))))
     (xa-inst-size ins pos)))
 
@@ -2387,7 +2387,7 @@
        (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
       ((and tc-r15-p (fx= op 150))
        (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
-      ((and win64-p (fx= op 180))
+      ((and win64-p (fx= op 182))
        (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
       (t (xa-enc-inst-raw ins vaddr lbls acc)))))
 
@@ -2623,7 +2623,7 @@
                ((fx= op 20)
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
                   (cons (list 'alloc rel 8) ops) nk acc))
-               ((fx= op 180)
+               ((fx= op 182)
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp pro ops nk acc))
                ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done rel
@@ -2645,11 +2645,11 @@
                (t
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro ops 0 acc))))))))))
 
-;; Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+;; Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 (def xa-obj-x64-win64-probes (k n acc)
   (if (fx> k n)
-    (if (fx= (fxand n 4095) 0) acc (cons (list 180 (fx- 0 n)) acc))
-    (xa-obj-x64-win64-probes (fx+ k 4096) n (cons (list 180 (fx- 0 k)) acc))))
+    (if (fx= (fxand n 4095) 0) acc (cons (list 182 (fx- 0 n)) acc))
+    (xa-obj-x64-win64-probes (fx+ k 4096) n (cons (list 182 (fx- 0 k)) acc))))
 
 ;; Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
 ;; skip the thread's guard page on a partially committed stack.
