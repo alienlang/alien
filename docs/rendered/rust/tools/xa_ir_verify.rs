@@ -28,8 +28,9 @@ pub fn xav_print_help() -> Val {
     print("Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker");
     print("");
     print("Usage: alien-ir-verify [options]");
-    print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");
-    print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
+    print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2");
+    print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64");
+    print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file");
     print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)");
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
     print("  --ct-check <fn>:<i,j,...>");
@@ -115,11 +116,12 @@ pub fn xav_default_cfg() -> XaiCfgMap {
     let m_7 = map_put(m_6, "jobs", 8);
     let m_8 = map_put(m_7, "verbose", None);
     let m_9 = map_put(m_8, "strict-unpriv", None);
-    let m_10 = map_put(m_9, "help", None);
-    let m_11 = map_put(m_10, "ct-specs", None);
-    let m_12 = map_put(m_11, "ct-declass", None);
-    let m_13 = map_put(m_12, "ct-level", "both");
-    m_13
+    let m_10 = map_put(m_9, "arch", "x86-64");
+    let m_11 = map_put(m_10, "help", None);
+    let m_12 = map_put(m_11, "ct-specs", None);
+    let m_13 = map_put(m_12, "ct-declass", None);
+    let m_14 = map_put(m_13, "ct-level", "both");
+    m_14
 }
 
 /// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -151,6 +153,12 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             xav_parse_args_loop(rem, map_put(cfg, "verbose", true))
         } else if (a == "--strict-unpriv") {
             xav_parse_args_loop(rem, map_put(cfg, "strict-unpriv", true))
+        } else if (a == "--arch") {
+            if (rem.is_none() || (!((head(rem) == "x86-64") || (head(rem) == "aarch64")))) {
+                cons(None, "invalid --arch value (expected x86-64 or aarch64)")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "arch", head(rem)))
+            }
         } else if (a == "--check-encoder") {
             xav_parse_args_loop(rem, map_put(cfg, "check-encoder", true))
         } else if (a == "--self-test") {
@@ -302,7 +310,7 @@ pub fn xa_cli_main() -> Val {
         } else if (!cfg.get("air-file").is_none()) {
             let ap = cfg.get("air-file");
             let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
-            let (ok, msg, af, mf, mi) = xav_verify_air_file_rt(ap, rt_tbls);
+            let (ok, msg, af, mf, mi) = xav_a64_verify_air_file_rt(ap, rt_tbls);
             if al_truthy(&(ok)) {
                 xav_finish(None, t0, true, concat("air-file=", ap, " air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string()))
             } else {
@@ -326,6 +334,8 @@ pub fn xa_cli_main() -> Val {
                     } else if al_truthy(&(cfg.get("check-encoder"))) {
                         let (ok, msg) = xav_run_check_encoder(comp, td);
                         xav_finish(td, t0, ok, msg)
+                    } else if (cfg.get("arch") == "aarch64") {
+                        xav_a64_run_file_mode(cfg, td, t0)
                     } else {
                         xav_run_file_mode(cfg, td, t0)
                     }

@@ -139,8 +139,9 @@ func xavPrintHelp() any {
 	print("Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker")
 	print("")
 	print("Usage: alien-ir-verify [options]")
-	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")
-	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
+	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
+	print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
+	print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
 	print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
 	print("  --ct-check <fn>:<i,j,...>")
@@ -222,11 +223,12 @@ func xavDefaultCfg() XaiCfgMap {
 	m_7 := alPut(m_6, "jobs", 8)
 	m_8 := alPut(m_7, "verbose", nil)
 	m_9 := alPut(m_8, "strict-unpriv", nil)
-	m_10 := alPut(m_9, "help", nil)
-	m_11 := alPut(m_10, "ct-specs", nil)
-	m_12 := alPut(m_11, "ct-declass", nil)
-	m_13 := alPut(m_12, "ct-level", "both")
-	return m_13
+	m_10 := alPut(m_9, "arch", "x86-64")
+	m_11 := alPut(m_10, "help", nil)
+	m_12 := alPut(m_11, "ct-specs", nil)
+	m_13 := alPut(m_12, "ct-declass", nil)
+	m_14 := alPut(m_13, "ct-level", "both")
+	return m_14
 }
 
 // Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -258,6 +260,12 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			return xavParseArgsLoop(rem, alPut(cfg, "verbose", true))
 		} else if alEqual(a, "--strict-unpriv") {
 			return xavParseArgsLoop(rem, alPut(cfg, "strict-unpriv", true))
+		} else if alEqual(a, "--arch") {
+			if ((rem == nil) || (!(alEqual(alHead(rem), "x86-64") || alEqual(alHead(rem), "aarch64")))) {
+				return alCons(nil, "invalid --arch value (expected x86-64 or aarch64)")
+			} else {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", alHead(rem)))
+			}
 		} else if alEqual(a, "--check-encoder") {
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
 		} else if alEqual(a, "--self-test") {
@@ -421,7 +429,7 @@ func xaCliMain() any {
 		} else if (!(alGet(cfg, "air-file") == nil)) {
 			ap := alGet(cfg, "air-file")
 			rtTbls := xavMakeRtTablesOpts(alGet(cfg, "strict-unpriv"))
-			ok, msg, af, mf, mi := xavVerifyAirFileRt(ap, rtTbls)
+			ok, msg, af, mf, mi := xavA64VerifyAirFileRt(ap, rtTbls)
 			if alTruthy(ok) {
 				return xavFinish(
 					nil,
@@ -450,6 +458,8 @@ func xaCliMain() any {
 					} else if alTruthy(alGet(cfg, "check-encoder")) {
 						ok, msg := xavRunCheckEncoder(comp, td)
 						return xavFinish(td, t0, ok, msg)
+					} else if alEqual(alGet(cfg, "arch"), "aarch64") {
+						return xavA64RunFileMode(cfg, td, t0)
 					} else {
 						return xavRunFileMode(cfg, td, t0)
 					}

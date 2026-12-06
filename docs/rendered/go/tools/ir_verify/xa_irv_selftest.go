@@ -2590,7 +2590,10 @@ func xavAirSelfTestTargets() XaiStrPairList {
 
 // Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 func xavStCrashRes(kind any, msg string) any {
-	if (alEq(kind, alSym("neg-air")) || alEq(kind, alSym("gcd")) || alEq(kind, alSym("sh"))) {
+	if (alEq(kind, alSym("neg-air")) ||
+		alEq(kind, alSym("gcd")) ||
+		alEq(kind, alSym("sh")) ||
+		alEq(kind, alSym("a64"))) {
 		return []any{nil, 0, 0, nil, msg}
 	} else if alEq(kind, alSym("enc")) {
 		return []any{nil, msg, nil}
@@ -2673,6 +2676,8 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 	} else if alEq(kind, alSym("enc")) {
 		ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
 		return []any{ok, msg, skipMsg}
+	} else if alEq(kind, alSym("a64")) {
+		return xavRunA64Selftest(comp, td, rtTbls, verbose)
 	} else if alEq(kind, alSym("neg-air")) {
 		negs := xavAirNegativeTests()
 		extras := xavAirExtraNegResults(rtTbls)
@@ -3556,6 +3561,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		},
 		[]any{alSym("gcd"), "gcd"},
 		[]any{alSym("sh"), "sh"},
+		[]any{alSym("a64"), "a64"},
 		[]any{alSym("neg-air"), "neg:air"},
 	}
 	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
@@ -3587,12 +3593,24 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 						if (alAt(renc, 0) == nil) {
 							return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
 						} else {
-							return xavStGcdSummary(
-								alGet(rmap, "gcd"),
-								alGet(rmap, "sh"),
-								alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
-								alAt(renc, 1),
-							)
+							ra64 := alGet(rmap, "a64")
+							if (ra64 == nil) {
+								return nil, "AArch64 MIR verifier: missing worker result"
+							} else {
+								if pairp(alAt(ra64, 3)) {
+									xavPrintLines(alAt(ra64, 3))
+								}
+								if (alAt(ra64, 0) == nil) {
+									return nil, alCat("AArch64 MIR verification failed: ", alStr(alAt(ra64, 4)))
+								} else {
+									return xavStGcdSummary(
+										alGet(rmap, "gcd"),
+										alGet(rmap, "sh"),
+										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4))),
+										alAt(renc, 1),
+									)
+								}
+							}
 						}
 					}
 				}
