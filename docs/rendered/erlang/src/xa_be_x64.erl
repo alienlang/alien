@@ -350,7 +350,7 @@ xa_be_x64_ffi_nogc_p(Nm) ->
 xa_be_x64_rt_nogc_p(RtName) ->
     case (al_len(RtName) < 6) of
         true -> nil;
-        false -> case (RtName =:= "rt_w1d_in_nursery") of
+        false -> case ((RtName =:= "rt_w1d_in_nursery") orelse (RtName =:= "rt_w1d_vec_writable")) of
             true -> true;
             false -> case al_truthy(xa_word_rt_nogc_p(RtName)) of
                 true -> true;
@@ -3632,7 +3632,7 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
             end,
             InNursP = case al_truthy(RtCallP) of
                 true ->
-                    ((RtCallee =:= "rt_w1d_in_nursery") andalso
+                    (((RtCallee =:= "rt_w1d_in_nursery") orelse (RtCallee =:= "rt_w1d_vec_writable")) andalso
                         (xa_list_len(RawArgs) =:= 2) andalso
                         (xa_list_len(DefVids) =:= 1));
                 false -> nil

@@ -2734,7 +2734,8 @@ export function xaO2CseBi2P(hn: unknown, args: unknown, rtenv: unknown, mset: un
         "=",
         "bytes-skip-ws",
         "bytes-scan-atom",
-        "bytes-u32-at"
+        "bytes-u32-at",
+        "bytes-crc32c"
       )
     );
   }

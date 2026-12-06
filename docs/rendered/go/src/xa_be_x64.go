@@ -501,7 +501,7 @@ func xaBeX64FfiNogcP(nm any) any {
 func xaBeX64RtNogcP(rtName string) bool {
 	if (alLen(rtName) < 6) {
 		return nil
-	} else if alEqual(rtName, "rt_w1d_in_nursery") {
+	} else if (alEqual(rtName, "rt_w1d_in_nursery") || alEqual(rtName, "rt_w1d_vec_writable")) {
 		return true
 	} else if alTruthy(xaWordRtNogcP(rtName)) {
 		return true
@@ -3685,7 +3685,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		inNursP := alAnd(
 			rtCallP,
 			func() any {
-				return (alEqual(rtCallee, "rt_w1d_in_nursery") &&
+				return ((alEqual(rtCallee, "rt_w1d_in_nursery") || alEqual(rtCallee, "rt_w1d_vec_writable")) &&
 					(xaListLen(rawArgs) == 2) &&
 					(xaListLen(defVids) == 1))
 			},

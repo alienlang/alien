@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3135,6 +3135,56 @@ fn xa_be_x64_emit_in_nursery(d0: Val, op_obj: Val, loc_map: Val, vmap: Val, fr: 
     xa_be_x64_store_gpr(dloc, rd, __th_15)
 }
 
+/// Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
+/// (`obj >=u gs:[16] && obj >=u gs:[65488] && obj <u r13`) OR thread-local old space
+/// (`gs:[65488] == 0 && gs:[65496] == 0 && gs:[320] == 0 && gs:[40] <=u obj <u gs:[56]`).
+// local
+fn xa_be_x64_emit_vec_writable(d0: Val, op_obj: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let dloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr);
+    let dg = xa_be_x64_op_gpr_id(dloc);
+    let rd = (if (dg >= 0) { dg } else { 11 });
+    let lold_r = xa_be_x64_new_lbl(".Lvw_o_", st);
+    let lold = head(lold_r);
+    let lno_r = xa_be_x64_new_lbl(".Lvw_n_", tail(lold_r));
+    let lno = head(lno_r);
+    let ldn_r = xa_be_x64_new_lbl(".Lvw_d_", tail(lno_r));
+    let ldn = head(ldn_r);
+    let __th_1 = tail(ldn_r);
+    let __th_2 = xa_be_x64_load_op_gpr(op_obj, 11, loc_map, vmap, fr, None, data_map, __th_1);
+    let __th_3 = xa_be_x64_emit(vec![70, 10, 16], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![22, 11, 10], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![5, "b", lold], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![70, 10, 65488], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![22, 11, 10], __th_6);
+    let __th_8 = xa_be_x64_emit(vec![5, "b", lold], __th_7);
+    let __th_9 = xa_be_x64_emit(vec![22, 11, 13], __th_8);
+    let __th_10 = xa_be_x64_emit(vec![5, "ae", lold], __th_9);
+    let __th_11 = xa_be_x64_emit(vec![4, rd, 1], __th_10);
+    let __th_12 = xa_be_x64_emit(vec![7, ldn], __th_11);
+    let __th_13 = xa_be_x64_emit(vec![0, lold], __th_12);
+    let __th_14 = xa_be_x64_emit(vec![70, 10, 65488], __th_13);
+    let __th_15 = xa_be_x64_emit(vec![28, 10, 10], __th_14);
+    let __th_16 = xa_be_x64_emit(vec![5, "ne", lno], __th_15);
+    let __th_17 = xa_be_x64_emit(vec![70, 10, 65496], __th_16);
+    let __th_18 = xa_be_x64_emit(vec![28, 10, 10], __th_17);
+    let __th_19 = xa_be_x64_emit(vec![5, "ne", lno], __th_18);
+    let __th_20 = xa_be_x64_emit(vec![70, 10, 320], __th_19);
+    let __th_21 = xa_be_x64_emit(vec![28, 10, 10], __th_20);
+    let __th_22 = xa_be_x64_emit(vec![5, "ne", lno], __th_21);
+    let __th_23 = xa_be_x64_emit(vec![70, 10, 40], __th_22);
+    let __th_24 = xa_be_x64_emit(vec![22, 11, 10], __th_23);
+    let __th_25 = xa_be_x64_emit(vec![5, "b", lno], __th_24);
+    let __th_26 = xa_be_x64_emit(vec![70, 10, 56], __th_25);
+    let __th_27 = xa_be_x64_emit(vec![22, 11, 10], __th_26);
+    let __th_28 = xa_be_x64_emit(vec![5, "ae", lno], __th_27);
+    let __th_29 = xa_be_x64_emit(vec![4, rd, 1], __th_28);
+    let __th_30 = xa_be_x64_emit(vec![7, ldn], __th_29);
+    let __th_31 = xa_be_x64_emit(vec![0, lno], __th_30);
+    let __th_32 = xa_be_x64_emit(vec![4, rd, 0], __th_31);
+    let __th_33 = xa_be_x64_emit(vec![0, ldn], __th_32);
+    xa_be_x64_store_gpr(dloc, rd, __th_33)
+}
+
 pub fn xa_be_x64_emit_call_rt(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, st: Val) -> Val {
     let rt_name = xa_air_v_callee_name(args);
     let cargs = tail(args);
@@ -3142,6 +3192,8 @@ pub fn xa_be_x64_emit_call_rt(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr:
     let st0 = (if (xa_list_len(dsts) > 1) { xa_be_x64_emit(vec![150, 224, 0], st) } else { st });
     if ((rt_name == "rt_w1d_in_nursery") && (xa_list_len(cargs) == 1) && (xa_list_len(dsts) == 1)) {
         xa_be_x64_emit_in_nursery(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
+    } else if ((rt_name == "rt_w1d_vec_writable") && (xa_list_len(cargs) == 1) && (xa_list_len(dsts) == 1)) {
+        xa_be_x64_emit_vec_writable(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
     } else if al_truthy(&(var_p)) {
         let argc = xa_list_len(cargs);
         let st1 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0);

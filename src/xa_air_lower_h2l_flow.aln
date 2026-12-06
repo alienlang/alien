@@ -435,8 +435,8 @@
       (let* ((vn (xa-air-v-op-arg1 opnd))
              (db (xa-sb-get-val vn def-blk)))
         (cond
-          ;; A box of a raw f64 block parameter (`pbox`) is unboxed from that parameter in every block.
-          ((and (or (null db) (not (fx= db b))) (not (xa-sb-has-p vn pbox)))
+          ;; Valid SSA guarantees def-blk[vn] dominates every use in b; db <= b ensures db is lowered into f64map first.
+          ((and (or (null db) (fx> db b)) (not (xa-sb-has-p vn pbox)))
            (xa-sb-put vn t mb0))
           ((and is-bin
                 (not (or (xa-air-h2l-op-is-kind-p other-orig-op kmap "f64")
@@ -483,8 +483,9 @@
     (let* ((a (car args))
            (q (if (pairp qs) (car qs) nil))
            (rv (if (eq (xa-air-v-op-tag a) 'var) (xa-air-h2l-resolve-var (xa-air-v-op-arg1 a) subst 0) nil))
+           (db (if (null rv) nil (xa-sb-get-val rv def-blk)))
            (keep (and (not (null rv)) (pairp q) (xa-sb-has-p (nth 0 q) conv)
-                      (equal (xa-sb-get-val rv def-blk) b))))
+                      (not (null db)) (fx<= db b))))
       (xa-air-h2l-fp-mark-edge-args (cdr args) (if (pairp qs) (cdr qs) nil) b subst def-blk conv
         (if keep must-box (xa-air-h2l-mark-vars-stk (list a) subst must-box))))))
 
@@ -921,7 +922,8 @@
            (battrs (xa-air-blk-attrs blk))
            (insts (xa-air-blk-insts blk))
            (term (xa-air-blk-term blk))
-           (st1 (xa-air-h2l-st-set-f64map (xa-air-h2l-open-blk bname bparams battrs (xa-air-h2l-vs-enter b st)) seed))
+           (st0 (xa-air-h2l-open-blk bname bparams battrs (xa-air-h2l-vs-enter b st)))
+           (st1 (if (fx= b 0) (xa-air-h2l-st-set-f64map st0 seed) st0))
            (vs1 (xa-air-h2l-st-vs st1))
            (fz (if (null vs1) nil (xa-sb-get-val b (vec-ref vs1 7)))))
       (if (not (null fz))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 34 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 37 fns, 0 structs | 0 effectful]
 
 /// Returns static data forms for uring/mmap error strings.
 /// The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
@@ -994,6 +994,178 @@ pub fn xa_air_rt_w1u_fd_mmap_read_f64_vec_routine() -> Val {
                 ]
             ]
         ]
+    ]
+}
+
+/// Shared 4-byte-element bulk mmap reader into fresh i32-vec (subtag 184) or f32-vec (subtag 88).
+pub fn xa_air_rt_w1u_mmap_read_vec4_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_w1u_mmap_read_vec4",
+        vec![
+            vec![sym("handle_v"), sym("val")],
+            vec![sym("boff_v"), sym("val")],
+            vec![sym("count_v"), sym("val")],
+            vec![sym("subtag"), sym("i64")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("call-void"), "rt_w1s_chk_cap", 2],
+        vec![
+            sym("if"),
+            vec![
+                sym("or"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("handle_v")], 7], 0],
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("boff_v")], 7], 0],
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("count_v")], 7], 0]
+            ],
+            vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+        ],
+        vec![
+            sym("let*"),
+            vec![
+                vec![sym("handle"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("handle_v")], 3]],
+                vec![sym("boff"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("boff_v")], 3]],
+                vec![sym("count"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("count_v")], 3]]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![sym("<="), sym("handle"), 0],
+                    vec![sym("<"), sym("boff"), 0],
+                    vec![sym("<"), sym("count"), 0],
+                    vec![sym("u>"), sym("count"), 16777216]
+                ],
+                vec![sym("progn"), vec![sym("call-void"), "rt_w1s_io_err"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("nbytes"), sym("i64"), vec![sym("shl"), sym("count"), 2]]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("=="),
+                        vec![sym("call"), "rt_w1u_check_range", sym("handle"), sym("boff"), sym("nbytes")],
+                        0
+                    ],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_w1s_io_err"], vec![sym("ret"), vec![None]]]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![
+                            sym("totb"),
+                            sym("i64"),
+                            vec![sym("and"), vec![sym("+"), vec![sym("+"), 16, sym("nbytes")], 7], -8]
+                        ],
+                        vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", sym("totb")]],
+                        vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
+                    ],
+                    vec![
+                        sym("store"),
+                        sym("i64"),
+                        sym("pp"),
+                        0,
+                        vec![sym("or"), vec![sym("shl"), sym("totb"), 8], sym("subtag")]
+                    ],
+                    vec![sym("store"), sym("i64"), sym("pp"), 8, sym("count")],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("nbytes"), 0],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("p"), vec![sym("-"), sym("totb"), 8]]],
+                            0,
+                            0
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("vv"), sym("val"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]],
+                        vec![sym("if"), vec![sym("=="), sym("nbytes"), 0], vec![sym("ret"), sym("vv")]],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("info"), sym("ptr"), vec![sym("alloca"), 8]]],
+                            vec![
+                                sym("let"),
+                                vec![
+                                    vec![
+                                        sym("base"),
+                                        sym("i64"),
+                                        vec![sym("call"), "rt_w1u_acquire_reader", sym("handle"), sym("info")]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("base"), 0],
+                                    vec![sym("progn"), vec![sym("call-void"), "rt_w1s_io_err"], vec![sym("ret"), vec![None]]]
+                                ],
+                                vec![
+                                    sym("let"),
+                                    vec![vec![sym("mlen"), sym("i64"), vec![sym("load"), sym("i64"), sym("info"), 0]]],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("u>"), sym("boff"), sym("mlen")],
+                                            vec![sym("u>"), sym("nbytes"), vec![sym("-"), sym("mlen"), sym("boff")]]
+                                        ],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("call-void"), "rt_w1u_release_reader", sym("handle")],
+                                            vec![sym("call-void"), "rt_w1s_io_err"],
+                                            vec![sym("ret"), vec![None]]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("memcpy"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("vv")], 5], 16]],
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("base"), sym("boff")]],
+                                        sym("nbytes")
+                                    ],
+                                    vec![sym("call-void"), "rt_w1u_release_reader", sym("handle")],
+                                    vec![sym("ret"), sym("vv")]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// fd-mmap-read-i32-vec: bulk copy count little-endian i32s from mapped region into fresh i32-vec (subtag 184).
+pub fn xa_air_rt_w1u_fd_mmap_read_i32_vec_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_fd_mmap_read_i32_vec",
+        vec![
+            vec![sym("handle_v"), sym("val")],
+            vec![sym("boff_v"), sym("val")],
+            vec![sym("count_v"), sym("val")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("tailcall"), "rt_w1u_mmap_read_vec4", sym("handle_v"), sym("boff_v"), sym("count_v"), 184]
+    ]
+}
+
+/// fd-mmap-read-f32-vec: bulk copy count IEEE-754 f32s from mapped region into fresh f32-vec (subtag 88).
+pub fn xa_air_rt_w1u_fd_mmap_read_f32_vec_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_fd_mmap_read_f32_vec",
+        vec![
+            vec![sym("handle_v"), sym("val")],
+            vec![sym("boff_v"), sym("val")],
+            vec![sym("count_v"), sym("val")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("tailcall"), "rt_w1u_mmap_read_vec4", sym("handle_v"), sym("boff_v"), sym("count_v"), 88]
     ]
 }
 
@@ -3893,6 +4065,9 @@ pub fn xa_air_rt_w1u_routines() -> Val {
         xa_air_rt_w1u_fd_mmap_read_i64_routine(),
         xa_air_rt_w1u_fd_mmap_read_i64_vec_routine(),
         xa_air_rt_w1u_fd_mmap_read_f64_vec_routine(),
+        xa_air_rt_w1u_mmap_read_vec4_routine(),
+        xa_air_rt_w1u_fd_mmap_read_i32_vec_routine(),
+        xa_air_rt_w1u_fd_mmap_read_f32_vec_routine(),
         xa_air_rt_w1u_uring_probe_routine(),
         xa_air_rt_w1u_pwrite_fallback_routine(),
         xa_air_rt_w1u_pread_fallback_routine(),

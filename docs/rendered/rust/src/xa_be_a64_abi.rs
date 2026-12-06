@@ -334,7 +334,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                 )
             }
             19 => {
-                ((rt_name == "rt_b_recv_stash_put") || (rt_name == "rt_b_shm_ring_close"))
+                (
+                    (rt_name == "rt_b_recv_stash_put") ||
+                    ((rt_name == "rt_b_shm_ring_close") || (rt_name == "rt_w1d_vec_writable"))
+                )
             }
             20 => {
                 (
