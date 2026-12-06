@@ -167,8 +167,10 @@
          (f4 (cond
                ((null clang-opt) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
-               (t 1))))
-    (+ f1 (+ f2 (+ f3 f4)))))
+               (t 1)))
+         (f5 (run "Phase 0 protocol codegen drift check"
+               (list "build/alien-run" "--no-cache" "lib/exp/mobile/gen_proto_ids.aln" "--check"))))
+    (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
 
 ;; Return the clang binary path from PATH or nil. Used as a preflight probe
 ;; so every clang-dependent gate transparently prints [SKIP] on hosts where
