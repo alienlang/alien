@@ -903,6 +903,10 @@ export function xaAirRtSysPalName(sname: unknown): unknown {
     return "rt_pal_sys_enosys1";
   } else if (al_equal(sname, "flock")) {
     return "rt_pal_sys_enosys2";
+  } else if (al_equal(sname, "io_uring_setup")) {
+    return "rt_pal_sys_enosys2";
+  } else if (al_equal(sname, "io_uring_enter")) {
+    return "rt_pal_sys_enosys6";
   } else {
     return "rt_pal_sys_enosys0";
   }

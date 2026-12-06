@@ -3388,6 +3388,10 @@ func xaBeX64SysNum(sname any) any {
 		return 74
 	} else if alEqual(sname, "fdatasync") {
 		return 75
+	} else if alEqual(sname, "io_uring_setup") {
+		return 425
+	} else if alEqual(sname, "io_uring_enter") {
+		return 426
 	} else if alEqual(sname, "ftruncate") {
 		return 77
 	} else if alEqual(sname, "getcwd") {
