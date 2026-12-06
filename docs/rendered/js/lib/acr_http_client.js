@@ -83,7 +83,12 @@ function acr_http_client__formatHttpRequestWire(host, port, method, reqPath, hea
   const hasConn = al_at(ft, 2n);
   const hasTe = al_at(ft, 3n);
   const hasHost = al_at(ft, 4n);
-  const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + al_str(port) + "\r\n"), h1));
+  const hostHdr = (
+    ((al_len(host) > 0n) && (bytesFindByte(host, 0n, 58n) >= 0n) && (!(al_at(host, 0n) === 91n)))
+      ? ("[" + host + "]")
+      : host
+  );
+  const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + hostHdr + ":" + al_str(port) + "\r\n"), h1));
   const h3 = (
     al_truthy(hasConn)
       ? h2
@@ -116,7 +121,11 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
     const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
     const sline = ((firstCrlf >= 0n) ? al_sub(hdrBlock, 0n, firstCrlf) : hdrBlock);
     const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
-    const sl = parseStatusLine(sline);
+    const sl = (
+      al_truthy(httpHeadFramingOkP(hdrBlock))
+        ? parseStatusLine(sline)
+        : [sym("err"), "invalid header framing", 0n, ""]
+    );
     if ((!(al_eq(al_at(sl, 0n), sym("ok"))))) {
       return cons(null, null);
     } else {
@@ -138,14 +147,14 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
           ? upgrade
           : (al_equal(method, "HEAD") || (al_bool((status === 204n)) || al_bool((status === 304n))))
       );
-      if (al_truthy(isInterim)) {
+      if ((headers0 === null)) {
+        return cons(null, null);
+      } else if (al_truthy(isInterim)) {
         if ((rem1xx <= 0n)) {
           return cons(null, null);
         } else {
           return acr_http_client__readHttpResponseLoop(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)));
         }
-      } else if ((headers0 === null)) {
-        return cons(null, null);
       } else if (al_truthy(noBody)) {
         return cons(
           acr_http_client__hrec(new Map([
@@ -259,7 +268,11 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
     const firstCrlf = stringFind(hdrBlock, "\r\n", 0n);
     const sline = ((firstCrlf >= 0n) ? al_sub(hdrBlock, 0n, firstCrlf) : hdrBlock);
     const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
-    const sl = parseStatusLine(sline);
+    const sl = (
+      al_truthy(httpHeadFramingOkP(hdrBlock))
+        ? parseStatusLine(sline)
+        : [sym("err"), "invalid header framing", 0n, ""]
+    );
     if ((!(al_eq(al_at(sl, 0n), sym("ok"))))) {
       return [sym("err"), null, "", c1];
     } else {
@@ -272,11 +285,18 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
       const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
       const hasCl = al_bool(headers.has("content-length"));
       const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
-      const noBody = (
-        al_equal(method, "HEAD") ||
-        (al_bool((status === 101n)) || (al_bool((status === 204n)) || al_bool((status === 304n))))
+      const upgrade = (
+        al_bool((status === 101n)) ||
+        (al_equal(method, "CONNECT") && (al_bool((status >= 200n)) && al_bool((status < 300n))))
       );
-      if (al_truthy(isInterim)) {
+      const noBody = (
+        al_truthy(upgrade)
+          ? upgrade
+          : (al_equal(method, "HEAD") || (al_bool((status === 204n)) || al_bool((status === 304n))))
+      );
+      if ((headers0 === null)) {
+        return [sym("err"), null, "", c1];
+      } else if (al_truthy(isInterim)) {
         if ((rem1xx <= 0n)) {
           return [sym("err"), null, "", c1];
         } else {

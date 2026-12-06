@@ -1033,15 +1033,39 @@ def xa_air_rt_w1s_rt_gc_run_path_c_form():
             [
                 sym("if"),
                 [sym("u>="), sym("new_sz"), 4294967296],
-                [sym("progn"), [sym("tc-store"), sym("is-major"), 0], [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
-            ],
-            [
-                sym("let"),
-                [[sym("dbl"), sym("i64"), [sym("shl"), sym("new_sz"), 1]]],
                 [
-                    sym("set!"),
-                    sym("new_sz"),
-                    [sym("if"), [sym("u>"), sym("dbl"), 4294967296], 4294967296, sym("dbl")]
+                    sym("if"),
+                    [sym("u>"), sym("need"), 8589934592],
+                    [sym("progn"), [sym("tc-store"), sym("is-major"), 0], [sym("call-void"), "rt_gc_oom"], [sym("ret")]],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("ns_need"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("arch-id")], 1],
+                                    [sym("and"), [sym("+"), sym("need"), 16383], -16384],
+                                    [sym("and"), [sym("+"), sym("need"), 4095], -4096]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("set!"),
+                            sym("new_sz"),
+                            [sym("if"), [sym("u>"), sym("ns_need"), 8589934592], 8589934592, sym("ns_need")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [[sym("dbl"), sym("i64"), [sym("shl"), sym("new_sz"), 1]]],
+                    [
+                        sym("set!"),
+                        sym("new_sz"),
+                        [sym("if"), [sym("u>"), sym("dbl"), 4294967296], 4294967296, sym("dbl")]
+                    ]
                 ]
             ]
         ],

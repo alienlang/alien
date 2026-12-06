@@ -43,10 +43,15 @@ pub mod acr_http_client {
         let has_conn = al_at(ft, 2);
         let has_te = al_at(ft, 3);
         let has_host = al_at(ft, 4);
+        let host_hdr = if ((host.len() > 0) && (bytes_find_byte(host, 0, 58) >= 0) && (!(al_at(host, 0) == 91))) {
+            concat("[", host, "]")
+        } else {
+            host
+        };
         let h2 = if al_truthy(&(has_host)) {
             h1
         } else {
-            cons(concat("Host: ", host, ":", port.to_string(), "\r\n"), h1)
+            cons(concat("Host: ", host_hdr, ":", port.to_string(), "\r\n"), h1)
         };
         let h3 = if al_truthy(&(has_conn)) {
             h2
@@ -85,7 +90,11 @@ pub mod acr_http_client {
                 hdr_block
             };
             let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
-            let sl = parse_status_line(sline);
+            let sl = if al_truthy(&(http_head_framing_ok_p(hdr_block))) {
+                parse_status_line(sline)
+            } else {
+                vec![sym("err"), "invalid header framing", 0, ""]
+            };
             if (!(al_eq(al_at(sl, 0), sym("ok")))) {
                 cons(None, None)
             } else {
@@ -104,14 +113,14 @@ pub mod acr_http_client {
                 } else {
                     ((method == "HEAD") || ((status == 204) || (status == 304)))
                 };
-                if al_truthy(&(is_interim)) {
+                if headers0.is_none() {
+                    cons(None, None)
+                } else if al_truthy(&(is_interim)) {
                     if (rem_1xx <= 0) {
                         cons(None, None)
                     } else {
                         read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
                     }
-                } else if headers0.is_none() {
-                    cons(None, None)
                 } else if al_truthy(&(no_body)) {
                     cons(
                         hrec(HashMap::from([
@@ -226,7 +235,11 @@ pub mod acr_http_client {
                 hdr_block
             };
             let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
-            let sl = parse_status_line(sline);
+            let sl = if al_truthy(&(http_head_framing_ok_p(hdr_block))) {
+                parse_status_line(sline)
+            } else {
+                vec![sym("err"), "invalid header framing", 0, ""]
+            };
             if (!(al_eq(al_at(sl, 0), sym("ok")))) {
                 vec![sym("err"), None, "", c1]
             } else {
@@ -239,8 +252,15 @@ pub mod acr_http_client {
                 let te = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
                 let has_cl = headers.contains_key("content-length");
                 let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
-                let no_body = ((method == "HEAD") || ((status == 101) || ((status == 204) || (status == 304))));
-                if al_truthy(&(is_interim)) {
+                let upgrade = ((status == 101) || ((method == "CONNECT") && ((status >= 200) && (status < 300))));
+                let no_body = if al_truthy(&(upgrade)) {
+                    upgrade
+                } else {
+                    ((method == "HEAD") || ((status == 204) || (status == 304)))
+                };
+                if headers0.is_none() {
+                    vec![sym("err"), None, "", c1]
+                } else if al_truthy(&(is_interim)) {
                     if (rem_1xx <= 0) {
                         vec![sym("err"), None, "", c1]
                     } else {
