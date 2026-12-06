@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 37 fns, 1 structs | 24 effectful]
+% [Alien pure view (erlang) | 40 fns, 1 structs | 27 effectful]
 % effects: spawn=2
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, acr_child_spec/2, start_supervisor_typed_opts/4, start_supervisor_typed/3, start_supervisor_opts/4, start_supervisor/3]).
@@ -7,6 +7,18 @@
 %% Statically typed supervised child: an id plus the nullary entry thunk the supervisor starts and
 %% restarts. The !e parameter publishes that thunk's capabilities, so starting it needs no dynamic call.
 -record(childspec, {id, start}).
+
+%% Closed set of restart strategies; sup-check-strategy narrows a caller's sym into it, so the
+%% supervisor loop dispatches with an exhaustive case and an unknown strategy never reaches it.
+%% -type supstrategy() :: one_for_one | one_for_all | rest_for_one.
+
+%% Validated restart budget: max-restarts in the intensity window is never negative.
+% refine n: (>= n 0)
+%% -type suprestarts() :: integer().
+
+%% Validated intensity window length in seconds (or nanoseconds once scaled): always at least 1.
+% refine n: (>= n 1)
+%% -type supwindow() :: integer().
 
 %% Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
 %% (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
@@ -329,15 +341,15 @@ sup_prune_ts(TsList, Now, WindowNs, Acc) ->
             end
     end.
 
-%% Validate supervision restart strategy symbol, aborting on unsupported strategy names.
+%% Narrow a caller-supplied strategy symbol into SupStrategy, aborting on unsupported strategy names.
 % local
-% -spec sup_check_strategy(atom()) -> atom().
+% -spec sup_check_strategy(atom()) -> supstrategy().
 sup_check_strategy(Strategy) ->
-    case ((Strategy =:= 'one-for-one') orelse
-        (Strategy =:= 'one-for-all') orelse
-        (Strategy =:= 'rest-for-one')) of
-        true -> Strategy;
-        false -> error(("supervisor: unsupported strategy: " ++ al_str(Strategy)))
+    case Strategy of
+        'one-for-one' -> 'one-for-one';
+        'one-for-all' -> 'one-for-all';
+        'rest-for-one' -> 'rest-for-one';
+        _ -> error(("supervisor: unsupported strategy: " ++ al_str(Strategy)))
     end.
 
 %% Build a typed parent notice as cons cells, preserving the wire order without a runtime builder.
@@ -349,11 +361,52 @@ sup_send_notice(Parent, Tag, Fields) ->
         end end,
     [send, Parent, [cons, Tag, Cells(Cells, lists:reverse(Fields), nil)]].
 
+%% one-for-one: respawn only the crashed entry in place and report child-restarted to the parent.
+% local
+% !caps: (!actors !e)
+% -spec sup_restart_one(pid(), childentry(I, R), list(childentry(I, R)), list(childentry(I, R)), integer()) -> list(childentry(I, R)).
+sup_restart_one(Parent, Entry, PrefixRev, Suffix, RecentCount) ->
+    Spec = al_at(Entry, 2),
+    NewPid = sup_spawn_child(Spec),
+    NextChildren = sup_rev_append(PrefixRev, al_cons(al_vec([NewPid, al_at(Entry, 1), Spec]), Suffix)),
+    sup_send_notice(Parent, 'child-restarted', [al_at(Entry, 1), al_at(Entry, 0), NewPid, RecentCount]),
+    NextChildren.
+
+%% one-for-all: kill every surviving sibling (newest first), respawn all children in spec order,
+%% and report children-restarted with the fresh child summary.
+% local
+% !caps: (!actors !e)
+% -spec sup_restart_all(pid(), list(childentry(I, R)), childentry(I, R), list(childentry(I, R)), list(childentry(I, R)), integer()) -> list(childentry(I, R)).
+sup_restart_all(Parent, Children, Entry, PrefixRev, Suffix, RecentCount) ->
+    sup_kill_all(sup_rev_append(Suffix, PrefixRev)),
+    NextChildren = sup_respawn_all(Children, nil),
+    sup_send_notice(
+        Parent,
+        'children-restarted',
+        ['one-for-all', al_at(Entry, 1), al_at(Entry, 0), sup_child_summary(NextChildren, nil), RecentCount]
+    ),
+    NextChildren.
+
+%% rest-for-one: kill the siblings started after the crashed child (newest first), respawn the crashed
+%% child and those siblings in spec order, and report children-restarted with the fresh child summary.
+% local
+% !caps: (!actors !e)
+% -spec sup_restart_rest(pid(), childentry(I, R), list(childentry(I, R)), list(childentry(I, R)), integer()) -> list(childentry(I, R)).
+sup_restart_rest(Parent, Entry, PrefixRev, Suffix, RecentCount) ->
+    sup_kill_all(lists:reverse(Suffix)),
+    NextChildren = sup_rev_append(PrefixRev, sup_respawn_all(al_cons(Entry, Suffix), nil)),
+    sup_send_notice(
+        Parent,
+        'children-restarted',
+        ['rest-for-one', al_at(Entry, 1), al_at(Entry, 0), sup_child_summary(NextChildren, nil), RecentCount]
+    ),
+    NextChildren.
+
 %% Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 %% Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 % local
 % !caps: (!io !actors !e)
-% -spec sup_loop(pid(), atom(), list(childentry(I, R)), list(integer()), integer(), integer()) -> atom().
+% -spec sup_loop(pid(), supstrategy(), list(childentry(I, R)), list(integer()), suprestarts(), supwindow()) -> atom().
 sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case (Msg =:= stop) of
@@ -396,30 +449,19 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
                                             true -> sup_kill_all(sup_rev_append(Suffix, PrefixRev)),
                                             sup_send_notice(Parent, 'sup-max-restarts', [Cid, ChildPid, al_wrap((RecentCount - 1))]),
                                             'max-restarts';
-                                            false -> case ((Strategy =:= 'one-for-all') orelse (Strategy =:= 'rest-for-one')) of
-                                                true -> WholeP = (Strategy =:= 'one-for-all'),
-                                                Victims = case al_truthy(WholeP) of
-                                                    true -> sup_rev_append(Suffix, PrefixRev);
-                                                    false -> lists:reverse(Suffix)
+                                            false -> sup_loop(
+                                                Parent,
+                                                Strategy,
+                                                case Strategy of
+                                                    'one-for-one' -> sup_restart_one(Parent, Entry, PrefixRev, Suffix, RecentCount);
+                                                    'one-for-all' -> sup_restart_all(Parent, Children, Entry, PrefixRev, Suffix, RecentCount);
+                                                    'rest-for-one' -> sup_restart_rest(Parent, Entry, PrefixRev, Suffix, RecentCount);
+                                                    _ -> nil
                                                 end,
-                                                _Kill = sup_kill_all(Victims),
-                                                NextChildren = case al_truthy(WholeP) of
-                                                    true -> sup_respawn_all(Children, nil);
-                                                    false -> sup_rev_append(PrefixRev, sup_respawn_all(al_cons(Entry, Suffix), nil))
-                                                end,
-                                                sup_send_notice(
-                                                    Parent,
-                                                    'children-restarted',
-                                                    [Strategy, Cid, ChildPid, sup_child_summary(NextChildren, nil), RecentCount]
-                                                ),
-                                                sup_loop(Parent, Strategy, NextChildren, Recent, MaxRestarts, WindowNs);
-                                                false -> Spec = al_at(Entry, 2),
-                                                NewPid = sup_spawn_child(Spec),
-                                                NewEntry = al_vec([NewPid, Cid, Spec]),
-                                                NextChildren_1 = sup_rev_append(PrefixRev, al_cons(NewEntry, Suffix)),
-                                                sup_send_notice(Parent, 'child-restarted', [Cid, ChildPid, NewPid, RecentCount]),
-                                                sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, WindowNs)
-                                            end
+                                                Recent,
+                                                MaxRestarts,
+                                                WindowNs
+                                            )
                                         end
                                 end
                         end
@@ -455,7 +497,7 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, WindowNs) ->
 %% children, notifies parent, and loops.
 % local
 % !caps: (!io !actors !e)
-% -spec sup_entry(pid(), atom(), list(childspec(I, R)), integer(), integer()) -> atom().
+% -spec sup_entry(pid(), supstrategy(), list(childspec(I, R)), suprestarts(), supwindow()) -> atom().
 sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     trap_exit(true),
     WinSec = case (MaxSeconds < 1) of
@@ -473,7 +515,7 @@ sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
 %% Spawn the supervisor actor itself, which owns starting and restarting the given specs.
 % local
 % !caps: (!io !actors !e)
-% -spec sup_start(pid(), atom(), list(childspec(I, R)), integer(), integer()) -> pid().
+% -spec sup_start(pid(), supstrategy(), list(childspec(I, R)), suprestarts(), supwindow()) -> pid().
 sup_start(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     spawn(fun() -> al_apply(fun() -> sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) end, nil) end).
 
@@ -561,7 +603,7 @@ legacy_child_specs(Specs, Acc) ->
 %% typed specs.
 % local
 % !caps: (!io !actors !dyn)
-% -spec sup_start_legacy(pid(), atom(), list(E), integer(), integer()) -> pid().
+% -spec sup_start_legacy(pid(), supstrategy(), list(E), integer(), integer()) -> pid().
 sup_start_legacy(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     sup_check_intensity(MaxRestarts, MaxSeconds),
     sup_validate_specs(ChildSpecs, nil),
