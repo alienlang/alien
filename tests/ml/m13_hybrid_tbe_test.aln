@@ -682,6 +682,12 @@
           (assert-err "sparse-stale-fwd" (fwd-err sess table ids offs))
           (print "  [OK] sparse RO, truncate SIGBUS guard, stale handle"))))))
 
+;; Counts daemon descriptors when procfs is readable, without opening any of them.
+(def- daemon-fd-count ((sess rt/RtSession)) -> (? i64) !fs-ro
+  (let* ((pid (parse-daemon-pid (rt/rtsession-dir sess)))
+         (dir (if (null pid) "" (cat "/proc/" (str pid) "/fd"))))
+    (if (sh/dir-p dir) (len (sys-readdir dir)) nil)))
+
 ;; Exercises dirty mmap writebacks after a fault and explicit recoverable teardown.
 (def test-broken-backing! (sess tmpdir) (!io !fs !fs-ro !net !exec !try)
   (let ((trunc (sh/which "truncate")))
@@ -689,6 +695,9 @@
       (skip-log "dirty mmap fault and discard" "truncate")
       (let* ((path (sh/path-join tmpdir "hybrid_broken.bin"))
              (_write (write-file path (pack-table-bytes (make-zeros 16) 'f32)))
+             (before (daemon-fd-count sess))
+             (bad (ht/make-hybridtbeconfig 8 2 2 'f32 'rw path (sh/path-join tmpdir "missing-acc.bin")))
+             (_bad (assert-err-contains "failed accumulator open" (hrt/hybrid-tbe-create! sess bad) "ERR_IO"))
              (cfg (ht/make-hybridtbeconfig 8 2 2 'f32 'rw path "-"))
              (h (assert-ok "broken-create" (hrt/hybrid-tbe-create! sess cfg)))
              (ids (upload-ids! sess (list 0) nil))
@@ -699,11 +708,44 @@
         (assert-err-contains "dirty mmap flush" (hrt/hybrid-tbe-flush! sess h) "ERR_IO")
         (assert-err-contains "dirty mmap strict free" (hrt/hybrid-tbe-free! sess h) "ERR_IO")
         (assert-ok "broken discard" (hrt/hybrid-tbe-discard! sess h))
+        (if (null before)
+          (skip-log "hybrid backing descriptor cleanup" "readable /proc/PID/fd")
+          (assert-eq "failed create and discard release backing descriptors" before (daemon-fd-count sess)))
         (assert-err-contains "discard stales handle" (hrt/hybrid-tbe-stats! sess h) "ERR_STALE_HANDLE")
         (rt/rt-free sess grad)
         (rt/rt-free sess offs)
         (rt/rt-free sess ids)
         (print "  [OK] dirty mmap IO failure, discard and stale handle")))))
+
+;; Shrinking within a page must neither fill a cold row with zeros nor lose a dirty row on flush.
+(def- test-partial-page-backing! ((sess rt/RtSession) (tmpdir str) (writeback bool)) (!io !fs !fs-ro !net !exec !try)
+  (let ((trunc (sh/which "truncate")))
+    (if (null trunc)
+      (skip-log "partial-page backing shrink" "truncate")
+      (let* ((path (sh/path-join tmpdir (if writeback "partial-rw.bin" "partial-ro.bin")))
+             (_file (write-file path (pack-table-bytes (f32-vec-make 4 1.0) 'f32)))
+             (cfg (ht/make-hybridtbeconfig 2 2 1 'f32 (if writeback 'rw 'ro) path "-"))
+             (table (assert-ok "partial-page create" (hrt/hybrid-tbe-create! sess cfg)))
+             (ids (upload-ids! sess (list 1) nil))
+             (offs (upload-offs! sess (list 0 1) nil)))
+        (if writeback
+          (let ((grad (assert-ok "partial-page grad" (rt/rt-upload-f32 sess (f32-vec-make 2 1.0)))))
+            (assert-ok "partial-page backward" (hrt/hybrid-tbe-bwd-adagrad! sess table ids offs 'sum grad 0.25 1.0))
+            (assert-ok "partial-page free grad" (rt/rt-free sess grad))))
+        (assert-eq "partial-page shrink" 0 (at (sh/exec-cmd (list trunc "-s" "12" path) "") 0))
+        (if writeback
+          (progn
+            (assert-err-contains "partial-page flush" (hrt/hybrid-tbe-flush! sess table) "ERR_IO")
+            (let ((stats (assert-ok "partial-page stats" (hrt/hybrid-tbe-stats! sess table))))
+              (assert-eq "partial-page failed flush keeps row dirty" 0 (ht/hybridtbestats-dirty-writebacks stats)))
+            (assert-eq "partial-page restore" 0 (at (sh/exec-cmd (list trunc "-s" "16" path) "") 0))
+            (assert-ok "partial-page retry" (hrt/hybrid-tbe-flush! sess table))
+            (assert-eq "partial-page retry restores both dirty lanes" (pack-table-bytes (f32-vec-make 2 0.875) 'f32)
+                       (sub (read-file path) 8 16)))
+          (assert-err-contains "partial-page cold forward" (hrt/hybrid-tbe-fwd! sess table ids offs 'sum) "ERR_IO"))
+        (assert-ok "partial-page free table" (hrt/hybrid-tbe-free! sess table))
+        (assert-ok "partial-page free offsets" (rt/rt-free sess offs))
+        (assert-ok "partial-page free IDs" (rt/rt-free sess ids))))))
 
 ;; An accumulator on the second page faults after an earlier dirty row has
 ;; been copied. The failed eviction/flush must leave all cache rows dirty.
@@ -1083,6 +1125,8 @@
   (test-skew-churn! sess tmpdir backend)
   (test-sparse-ro! sess tmpdir backend)
   (test-broken-backing! sess tmpdir)
+  (test-partial-page-backing! sess tmpdir nil)
+  (test-partial-page-backing! sess tmpdir t)
   (test-batched-writeback! sess tmpdir)
   (test-hot-row! sess tmpdir 32 'f32 'mean)
   (test-hot-row! sess tmpdir 64 'f32 'mean)
@@ -1096,15 +1140,20 @@
     (print "[SKIP] QComms world-size-1: CUDA backend only"))
   (assert-no-handles! sess "hybrid-tbe final"))
 
-;; Resolves the daemon path from --daemon, the environment, or the default.
-(def resolve-daemon (argv) (!exec)
-  (let* ((flag (cli-flag-or argv "--daemon" ""))
-         (env (sh/getenv "CR3_HYBRID_RT_BIN"))
-         (chosen (cond
-                   ((fx> (len flag) 0) flag)
-                   ((and (stringp env) (fx> (len env) 0)) env)
-                   (t "build/cr3-hybrid-rt"))))
-    chosen))
+;; Uses an explicit override or builds a daemon keyed to the current runtime sources.
+(def- resolve-daemon ((argv (list str))) -> str (!io !fs !fs-ro !exec)
+  (let ((flag (cli-flag-or argv "--daemon" ""))
+        (env (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "CR3_HYBRID_RT_BIN" ""))))
+    (cond
+      ((not (equal flag "")) flag)
+      ((not (equal env "")) env)
+      (t
+       (let ((r (rt/rt-build-daemon "." nil)))
+         (cond
+           ((eq (car r) 'ok) (cdr r))
+           ((equal (cdr r) "rt-build-daemon: no C11 compiler found")
+            (progn (skip-log "hybrid-tbe" "C11 compiler") ""))
+           (t (error (cdr r)))))))))
 
 ;; Checks that nvidia-smi can enumerate CUDA devices.
 (def cuda-preflight! (device) (!io !fs-ro !exec)
@@ -1138,10 +1187,10 @@
          (backend (cli-flag-or argv "--backend" "cpu"))
          (device-str (cli-flag-or argv "--device" "0"))
          (device (s/parse-int-strict device-str))
-         (daemon (resolve-daemon argv)))
+         (daemon (if (cli-has-flag argv "--help") "" (resolve-daemon argv))))
     (cond
       ((cli-has-flag argv "--help")
-       (print "usage: alien-run --lib-dir lib tests/ml/m13_hybrid_tbe_test.aln -- --backend cpu|cuda --daemon build/cr3-hybrid-rt [--device 0]")
+       (print "usage: alien-run --lib-dir lib tests/ml/m13_hybrid_tbe_test.aln -- --backend cpu|cuda [--daemon PATH] [--device 0]")
        0)
       ((and (not (equal backend "cpu")) (not (equal backend "cuda")))
        (error (cat "invalid --backend: " backend " (expected cpu or cuda)")))

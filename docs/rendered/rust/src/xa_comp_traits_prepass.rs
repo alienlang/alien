@@ -2147,9 +2147,13 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "unix-write-bounded") ||
                     (nm == "unix-close")) {
                     "net"
-                } else if ((nm == "uring-probe") || (nm == "uring-batch-pread-u8")) {
+                } else if ((nm == "uring-probe") ||
+                    (nm == "uring-batch-pread-u8") ||
+                    (nm == "uring-open") ||
+                    (nm == "uring-close") ||
+                    (nm == "uring-ring-pread-u8")) {
                     "fs-ro"
-                } else if (nm == "uring-batch-pwrite-sync") {
+                } else if ((nm == "uring-batch-pwrite-sync") || (nm == "uring-ring-pwrite-sync")) {
                     "fs-rw"
                 } else {
                     None
@@ -2842,40 +2846,43 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
             if ((!(xa_sb_has_p(hn, pfix)).is_none()) || al_truthy(&(xa_sb_has_p(hn, funs)))) {
                 None
             } else {
-                xa_str_in(
-                    hn,
-                    "fx+",
-                    "fx-",
-                    "fx*",
-                    "fx/",
-                    "fxmod",
-                    "fxand",
-                    "fxor",
-                    "fxxor",
-                    "fxshl",
-                    "fxshr",
-                    "string-length",
-                    "char-code",
-                    "char-code-at",
-                    "byte",
-                    "length",
-                    "len",
-                    "vec-len",
-                    "map-len",
-                    "string-find",
-                    "bytes-skip-ws",
-                    "bytes-scan-atom",
-                    "bytes-find-byte",
-                    "slice-len",
-                    "slice-ref",
-                    "f64-vec-len",
-                    "i64-vec-len",
-                    "f32-vec-len",
-                    "i32-vec-len",
-                    "i32-vec-ref",
-                    "u8-vec-len",
-                    "u8-vec-ref",
-                    "u8-vec-sum"
+                al_or(
+                    xa_word_pure2_p(hn),
+                    || xa_str_in(
+                        hn,
+                        "fx+",
+                        "fx-",
+                        "fx*",
+                        "fx/",
+                        "fxmod",
+                        "fxand",
+                        "fxor",
+                        "fxxor",
+                        "fxshl",
+                        "fxshr",
+                        "string-length",
+                        "char-code",
+                        "char-code-at",
+                        "byte",
+                        "length",
+                        "len",
+                        "vec-len",
+                        "map-len",
+                        "string-find",
+                        "bytes-skip-ws",
+                        "bytes-scan-atom",
+                        "bytes-find-byte",
+                        "slice-len",
+                        "slice-ref",
+                        "f64-vec-len",
+                        "i64-vec-len",
+                        "f32-vec-len",
+                        "i32-vec-len",
+                        "i32-vec-ref",
+                        "u8-vec-len",
+                        "u8-vec-ref",
+                        "u8-vec-sum"
+                    )
                 )
             }
         }

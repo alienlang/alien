@@ -589,7 +589,7 @@
      (list 3 "rt_b_string_eq_at" "rt_clo_string_eq_at"))
     ((equal name "bytes-i64-at")
      (list 2 "rt_b_bytes_i64_at" "rt_clo_bytes_i64_at"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 (def xa-builtin-info-c (name)
@@ -635,7 +635,7 @@
     ((equal name "fxxor") (list 2 "rt_b_fxxor" "rt_clo_fxxor"))
     ((equal name "fxshl") (list 2 "rt_b_fxshl" "rt_clo_fxshl"))
     ((equal name "fxshr") (list 2 "rt_b_fxshr" "rt_clo_fxshr"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 (def xa-builtin-info-f64 (name)
@@ -862,7 +862,7 @@
      (list 3 "rt_b_string_find" "rt_clo_string_find"))
     ((equal name "string-join")
      (list 2 "rt_b_string_join" "rt_clo_string_join"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 (def xa-builtin-info-sy (name)
@@ -1013,6 +1013,10 @@
     ((equal name "uring-probe") (list 0 "rt_b_uring_probe" "rt_clo_uring_probe"))
     ((equal name "uring-batch-pwrite-sync") (list 4 "rt_b_uring_batch_pwrite_sync" "rt_clo_uring_batch_pwrite_sync"))
     ((equal name "uring-batch-pread-u8") (list 3 "rt_b_uring_batch_pread_u8" "rt_clo_uring_batch_pread_u8"))
+    ((equal name "uring-open") (list 1 "rt_b_uring_open" "rt_clo_uring_open"))
+    ((equal name "uring-close") (list 1 "rt_b_uring_close" "rt_clo_uring_close"))
+    ((equal name "uring-ring-pwrite-sync") (list 5 "rt_b_uring_ring_pwrite_sync" "rt_clo_uring_ring_pwrite_sync"))
+    ((equal name "uring-ring-pread-u8") (list 4 "rt_b_uring_ring_pread_u8" "rt_clo_uring_ring_pread_u8"))
     (t (xa-builtin-info-u8 name))))
 
 ;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.
@@ -2225,9 +2229,9 @@
            "i32-vec-len" "u8-vec-len" "u8-vec-sum" "strbuf-len" "ffi-alloc-buf")
        1 0))
     ((equal argc 2)
-     (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
+     (if (or (xa-word-pure2-p hname) (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
            "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64" "ffi-read-u8")
+           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64" "ffi-read-u8"))
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes"
@@ -11420,6 +11424,7 @@
                   (xa-mod-chk-priv-loop-ex (cons (car args) (xa-mod-push-clause-bodies (cdr args) rem)) privmap ownmod chk-types-p))
                  ((equal hn "__xa_setq")
                   (xa-mod-chk-priv-loop-ex (cons (car args) (cons (nth 1 args) rem)) privmap ownmod chk-types-p))
+                 ((equal hn "__xa_uniq") (xa-mod-chk-priv-uniq args rem privmap ownmod chk-types-p))
                  (t
                   (xa-mod-chk-priv-loop-ex (cons hd (xa-rev-prepend-safe args rem)) privmap ownmod chk-types-p))))
              (xa-mod-chk-priv-loop-ex (cons hd (xa-rev-prepend-safe args rem)) privmap ownmod chk-types-p))))))))
@@ -11520,7 +11525,7 @@
 (def xa-mod-own-of-def (lowfn hassl privmap)
   (if hassl
     (xa-mod-priv-of-fn lowfn)
-    (let ((hit (if (xa-tr-impl-helper-p lowfn) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
+    (let ((hit (if (or (xa-tr-impl-helper-p lowfn) (xa-tr-bimpl-name-p lowfn)) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
       (if (null hit) nil (cdr hit)))))
 
 ;; Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.

@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 101 fns, 0 structs | 10 effectful]
-// effects: sys-exec=1
+// [Alien pure view (js) | 103 fns, 0 structs | 11 effectful]
+// effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1825,8 +1825,41 @@ function xatPhase0SizeLintSelfcheck() {
 }
 
 /**
+ * Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
+ * the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
+ * quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
+ */
+function xatPhase0InitPrefixBudget() {
+  return 1572864n;
+}
+
+/**
+ * Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
+ * ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
+ * other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+ */
+/** @caps (!fs-ro !exec) */
+function xatPhase0InitPrefix(comp) {
+  if (((!al_truthy(xatStatExists(comp))) ||
+    (!(al_equal(head(tail(sysExec(["uname", "-sm"], ""))), "Linux x86_64\n"))))) {
+    return -1n;
+  } else {
+    const res = sysExec([comp, "--gc-stats", "--call", "xa-qs-min-cells"], "");
+    const ab = xatExtractIntAfter(nth(2n, res), "ALLOC_BYTES=");
+    if (((!(head(res) === 0n)) || (ab < 0n))) {
+      return ("probe `" + comp + " --gc-stats --call xa-qs-min-cells` failed (rc " + al_str(head(res)) + "): " + xatTrunc(xatTrim(nth(2n, res)), 200n));
+    } else if ((ab > xatPhase0InitPrefixBudget())) {
+      return ("compiler init prefix " + al_str(ab) + " B exceeds the " + al_str(xatPhase0InitPrefixBudget()) + " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)");
+    } else {
+      return ab;
+    }
+  }
+}
+
+/**
  * Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
- * collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, and module-list parity.
+ * collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+ * compiler init-prefix budget.
  */
 /** @caps (!io !fs-ro !exec) */
 function xatRunPhase0(cfg) {
@@ -1972,6 +2005,23 @@ function xatRunPhase0(cfg) {
               : xatPhase0SizeLint(root)
           );
           const slMs = xatMsSince(tSl);
+          const ip = (
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
+              al_truthy(t9cSc) ||
+              al_truthy(t11Sc) ||
+              al_truthy(slSc) ||
+              al_truthy(objErr) ||
+              al_truthy(embedErr) ||
+              al_truthy(rgErr) ||
+              al_truthy(mlErr) ||
+              al_truthy(sizeErr))
+              ? null
+              : xatPhase0InitPrefix(comp)
+          );
           const ms = xatMsSince(t0);
           if ((!(dups === null))) {
             return ("Phase 0 tools/src name collision: " + head(dups));
@@ -1999,11 +2049,17 @@ function xatRunPhase0(cfg) {
             return ("Phase 0 compiler module-list parity: " + mlErr);
           } else if (al_truthy(sizeErr)) {
             return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + sizeErr);
+          } else if (stringp(ip)) {
+            return ("Phase 0 init-prefix budget (docs/internals.md): " + ip);
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + al_str(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
             print(
               ("  [PASS] Phase 0 (" + al_str(ms) + " ms): " + al_str(ndefs) + " defuns (" + al_str(al_len(assembled)) + " B), " + al_str(xatListLen(xatCompilerModules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + al_str(al_len(sibMap)) + " tool defuns (" + al_str(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (
+                (ip < 0n)
+                  ? "init prefix skipped (Linux x86-64 compiler only), "
+                  : ("init prefix " + al_str(ip) + " B <= " + al_str(xatPhase0InitPrefixBudget()) + " B, ")
+              ) + (
                 al_truthy(xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp")))
                   ? "module lists in sync + size ratchet OK ("
                   : "module lists + size ratchet skipped (scratch --dir without a Makefile) ("

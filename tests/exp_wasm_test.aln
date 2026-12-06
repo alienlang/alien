@@ -656,10 +656,58 @@
   (wmod (list (ft nil (list 127)) (ft (list 127) nil)) nil (list 0) nil nil (list (list 0 1)) nil (list (ex "f" 0 0)) -1 nil -1
     (list (fbody nil code)) nil))
 
+;; A decrement, local.tee and br_if form the tightest fused suffix; every iteration still costs five.
+(def- perf-tee-loop () -> str
+  (fmod0 (list 127) (list 127) nil (list 3 64 32 0 65 1 107 34 0 13 0 11 32 0)))
+
+;; Returns the loaded word or traps; the same memarg is used on the store and fused local-address load.
+(def- perf-word ((offset i64)) -> str
+  (let ((off (uleb offset)))
+    (fmod (list 127 127) (list 127) nil (append (list 32 0 32 1 54 2) off (list 32 0 40 2) off))))
+
+;; A taken branch enters the second local.get of a sequence that is fused on the fallthrough path.
+(def- perf-interior () -> str
+  (fmod0 (list 127 127 127) (list 127) nil
+    (list 2 127 32 0 32 2 13 0 26 32 1 11 32 0 106)))
+
+;; Builds one constant-RHS ALU plus local.set fixture for each fusion-eligible arithmetic opcode.
+(def- perf-alu-cases ((ops (list (pair i64 i64))) (acc (list Case))) -> (list Case)
+  (if (null ops) (reverse acc)
+    (let* ((op (car (car ops))) (want (cdr (car ops)))
+           (m (fmod0 (list 127) (list 127) (list 127) (append (list 32 0) (i32c 37) (list op 33 1 32 1)))))
+      (perf-alu-cases (cdr ops)
+        (cons (make-case (cat "perf ALU " (str op)) m "f" (list (w/wasm-i32 -2147483647)) (cat "i32:" (str want))) acc)))))
+
+;; Cases added for the optimized dispatch, memory lanes and IEEE exponent hints. Replayable against a second engine.
+(def- perf-cases () -> (list Case)
+  (let* ((bits (w/wasm-i32 -19088744)) (mem (perf-word 0)) (interior (perf-interior))
+         (oob "wasm: trap: out of bounds memory access"))
+    (append
+      (perf-alu-cases
+        (list (cons 70 0) (cons 71 1) (cons 72 1) (cons 73 0) (cons 74 0) (cons 75 1) (cons 76 1) (cons 77 0)
+              (cons 78 0) (cons 79 1) (cons 106 -2147483610) (cons 107 2147483612) (cons 108 -2147483611) (cons 113 1)
+              (cons 114 -2147483611) (cons 115 -2147483612) (cons 116 32) (cons 117 -67108864) (cons 118 67108864)
+              (cons 119 48) (cons 120 201326592)) nil)
+      (list
+        (make-case "perf branch interior taken" interior "f" (list (w/wasm-i32 5) (w/wasm-i32 11) (w/wasm-i32 1)) "i32:10")
+        (make-case "perf branch interior fallen" interior "f" (list (w/wasm-i32 5) (w/wasm-i32 11) (w/wasm-i32 0)) "i32:16")
+        (make-case "perf local tee loop" (perf-tee-loop) "f" (list (w/wasm-i32 3)) "i32:0")
+        (make-case "perf word last aligned" mem "f" (list (w/wasm-i32 65532) bits) "i32:-19088744")
+        (make-case "perf word shift 1" mem "f" (list (w/wasm-i32 65529) bits) "i32:-19088744")
+        (make-case "perf word shift 2" mem "f" (list (w/wasm-i32 65530) bits) "i32:-19088744")
+        (make-case "perf word shift 3" mem "f" (list (w/wasm-i32 65531) bits) "i32:-19088744")
+        (make-case "perf word boundary trap" mem "f" (list (w/wasm-i32 65533) bits) oob)
+        (make-case "perf word unsigned offset" (perf-word 4294967295) "f" (list (w/wasm-i32 1) bits) oob)
+        (bf64case "perf f64 cancel past hint" 161 1072693248 1 1072693248 0 "f64:0x3cb0000000000000")
+        (bf64case "perf f64 subnormal hint" 162 1048576 0 1071644672 0 "f64:0x0008000000000000")
+        (bf64case "perf f64 high exponent hint" 162 2146435071 4294967295 1073741824 0 "f64:0x7ff0000000000000")
+        (bf32case "perf f32 ties to even hint" 146 1065353216 864026624 "f32:0x3f800000")
+        (bf32case "perf f32 subnormal hint" 149 8388608 1073741824 "f32:0x00400000")))))
+
 ;; Every execution case.
 (def- all-cases () -> (list Case)
   (append (i32-cases) (i64-cases) (float-cases) (convert-cases) (memory-cases) (data-cases) (control-cases) (call-cases)
-          (state-cases)))
+          (state-cases) (perf-cases)))
 
 ;; Runs every execution case.
 (def- t-cases ((cs (list Case)) (tl Tally)) -> Tally
@@ -1200,6 +1248,28 @@
     ((r/Ok o) (str (w/wasmoutcome-fuel o)))
     ((r/Err e) e)))
 
+;; Sweeps every cut point, including partial execution of the fused tee/branch and exact-fuel return.
+(def- perf-fuel-sweep ((inst w/WasmInstance) (fuel i64) (tl Tally)) -> Tally
+  (if (> fuel 18) tl
+    (let* ((got (match (w/wasm-invoke-fuel inst "f" (list (w/wasm-i32 3)) fuel)
+                  ((r/Ok out) (cat (w/wasm-vals-str (w/wasmoutcome-vals out)) "/" (str (w/wasmoutcome-fuel out))))
+                  ((r/Err e) e)))
+           (want (if (< fuel 17) "wasm: out of fuel" (cat "i32:0/" (str (- fuel 17))))))
+      (perf-fuel-sweep inst (+ fuel 1) (ck (cat "perf tee fuel " (str fuel)) want got tl)))))
+
+;; Checks fuel-vs-trap priority and exact memory bytes after unaligned updates.
+(def- t-perf ((tl Tally)) -> Tally
+  (let* ((code (fmod (list 127) (list 127) nil (list 32 0 40 2 0)))
+         (bad (list (w/wasm-i32 -1)))
+         (mem (inst-of (perf-word 0) (map)))
+         (updated (next-inst (w/wasm-invoke mem "f" (list (w/wasm-i32 17) (w/wasm-i32 -19088744)))))
+         (bytes (match (w/wasm-memory-read updated 16 6) ((r/Ok s) s) ((r/Err e) e))))
+    (->> tl
+      (ck "perf load lacking fuel" "wasm: out of fuel" (fuel-left code "f" bad 1))
+      (ck "perf load traps with sufficient fuel" "wasm: trap: out of bounds memory access" (fuel-left code "f" bad 2))
+      (ck "perf unaligned store preserves neighbor bytes" (bstr (list 1 152 186 220 254 255)) bytes)
+      (perf-fuel-sweep (inst-of (perf-tee-loop) (map)) 0))))
+
 ;; Fuel and value-stack bounds match the interpreter's work and space: a call zeroing its locals, a branch, return or
 ;; catch exit moving its operands, a host call passing its argument and result slots, a throw passing enclosing try
 ;; regions and a handler copying its payload cost one more unit of fuel per 64 slots or per region, and neither a
@@ -1383,6 +1453,10 @@
 (def fixtures () -> str
   (string-join (append (case-lines (all-cases) nil) (vcase-lines (all-vcases) nil)) "\n"))
 
+;; The optimization-specific fixtures, separated so external engine replay cannot silently omit one.
+(def perf-fixtures () -> str
+  (string-join (case-lines (perf-cases) nil) "\n"))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1391,6 +1465,7 @@
               (t-limits)
               (t-api)
               (t-review)
+              (t-perf)
               (t-work-bounds))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")

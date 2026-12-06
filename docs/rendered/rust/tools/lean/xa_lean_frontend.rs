@@ -1050,13 +1050,30 @@ pub fn xal_builtin_arity_problem(hd: Val, args: Val) -> Val {
     }
 }
 
-/// Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+/// Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
+/// bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
 // local
 fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
-    (
-        al_eq(op, sym("bytes-find-non-ascii")) ||
-        (al_eq(op, sym("u8-vec-copy-str")) || al_eq(op, sym("strbuf-push-backref!")))
-    )
+    if al_eq(op, sym("bytes-find-non-ascii")) {
+        true
+    } else {
+        if al_eq(op, sym("u8-vec-copy-str")) {
+            true
+        } else {
+            if al_eq(op, sym("strbuf-push-backref!")) {
+                true
+            } else {
+                {
+                    let __xar_case_k = op;
+                    if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") {
+                        true
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
@@ -2008,7 +2025,7 @@ fn xal_check_pure_regular_call(hd: Val, expr: Val, bnd: Val, rem: Val, ctx: Val,
             concat("purity violation in ", ctx, ": pure code cannot call effectful function ", hd.to_string(), " (", effects.get(hd), ")")
         )
     } else if (al_truthy(&(xal_unmodeled_bytes_p(hd))) && (!bnd.contains_key(hd))) {
-        cons(None, concat("No Lean model for native byte primitive ", hd.to_string(), " in ", ctx))
+        cons(None, concat("No Lean model for native primitive ", hd.to_string(), " in ", ctx))
     } else if (al_eq(hd, sym("ffi-callback")) && (!bnd.contains_key(hd))) {
         cons(
             None,

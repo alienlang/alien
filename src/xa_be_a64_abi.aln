@@ -33,7 +33,7 @@
 
 ;; Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 (def xa-be-a64-rt-nogc-p ((rt-name str)) -> bool
-  (case (len rt-name)
+  (if (xa-word-rt-nogc-p rt-name) t (case (len rt-name)
     (6 (equal rt-name "rt_cmp"))
     (7 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_lt") (equal rt-name "rt_b_gt")
            (equal rt-name "rt_b_le") (equal rt-name "rt_b_ge")))
@@ -78,11 +78,11 @@
     (22 (equal rt-name "rt_sha256_blocks_shani"))
     (24 (equal rt-name "rt_arena_unwind_to_depth"))
     (25 (equal rt-name "rt_b_bytes_find_non_ascii"))
-    (else nil)))
+    (else nil))))
 
 ;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
-  (case (len rt-name)
+  (if (xa-word-rt-arity2-p rt-name) 2 (case (len rt-name)
     (6
      (cond
        ((equal rt-name "rt_neg") 1)
@@ -216,7 +216,7 @@
             (equal rt-name "rt_b_xa_jit_call"))
         3)
        (t -1)))
-    (else (xa-be-a64-rt-fixed-arity-1-g2 rt-name))))
+    (else (xa-be-a64-rt-fixed-arity-1-g2 rt-name)))))
 
 ;; Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.

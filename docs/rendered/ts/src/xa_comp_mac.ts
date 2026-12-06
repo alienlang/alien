@@ -947,7 +947,7 @@ export function xaBuiltinInfoB(name: unknown): unknown {
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1028,7 +1028,7 @@ export function xaBuiltinInfoFx(name: unknown): unknown {
   } else if (al_equal(name, "fxshr")) {
     return [2n, "rt_b_fxshr", "rt_clo_fxshr"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1447,7 +1447,7 @@ export function xaBuiltinInfoSt(name: unknown): unknown {
   } else if (al_equal(name, "string-join")) {
     return [2n, "rt_b_string_join", "rt_clo_string_join"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1701,6 +1701,14 @@ export function xaBuiltinInfoU(name: unknown): unknown {
     return [4n, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
   } else if (al_equal(name, "uring-batch-pread-u8")) {
     return [3n, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
+  } else if (al_equal(name, "uring-open")) {
+    return [1n, "rt_b_uring_open", "rt_clo_uring_open"];
+  } else if (al_equal(name, "uring-close")) {
+    return [1n, "rt_b_uring_close", "rt_clo_uring_close"];
+  } else if (al_equal(name, "uring-ring-pwrite-sync")) {
+    return [5n, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"];
+  } else if (al_equal(name, "uring-ring-pread-u8")) {
+    return [4n, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"];
   } else {
     return xaBuiltinInfoU8(name);
   }
@@ -3567,7 +3575,8 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
+    if ((al_truthy(xaWordPure2P(hname)) ||
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
       return 1n;
     } else {
       return 0n;
@@ -17087,6 +17096,8 @@ export function xaModChkPrivLoopEx(stk: unknown, privmap: unknown, ownmod: unkno
           return xaModChkPrivLoopEx(cons(head(args), xaModPushClauseBodies(tail(args), rem)), privmap, ownmod, chkTypesP);
         } else if (al_equal(hn, "__xa_setq")) {
           return xaModChkPrivLoopEx(cons(head(args), cons(nth(1n, args), rem)), privmap, ownmod, chkTypesP);
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaModChkPrivUniq(args, rem, privmap, ownmod, chkTypesP);
         } else {
           return xaModChkPrivLoopEx(cons(hd, xaRevPrependSafe(args, rem)), privmap, ownmod, chkTypesP);
         }
@@ -17246,7 +17257,11 @@ export function xaModOwnOfDef(lowfn: unknown, hassl: unknown, privmap: unknown):
   if (al_truthy(hassl)) {
     return xaModPrivOfFn(lowfn);
   } else {
-    const hit = (al_truthy(xaTrImplHelperP(lowfn)) ? xaAvlGet(("__xat_own:" + lowfn), privmap) : null);
+    const hit = (
+      (al_truthy(xaTrImplHelperP(lowfn)) || al_truthy(xaTrBimplNameP(lowfn)))
+        ? xaAvlGet(("__xat_own:" + lowfn), privmap)
+        : null
+    );
     if ((hit === null)) {
       return null;
     } else {

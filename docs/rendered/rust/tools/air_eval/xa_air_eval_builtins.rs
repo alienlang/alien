@@ -426,7 +426,7 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "cons" => {
             "rt_b_cons"
         }
-        "numberp" => {
+        "numberp" | "integerp" => {
             "rt_b_numberp"
         }
         "strbufp" => {
@@ -446,6 +446,18 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         }
         "strbuf-push-backref!" => {
             "rt_b_strbuf_push_backref"
+        }
+        "strbuf-push-u16!" => {
+            "rt_b_strbuf_push_u16"
+        }
+        "strbuf-push-u32!" => {
+            "rt_b_strbuf_push_u32"
+        }
+        "strbuf-push-u56!" => {
+            "rt_b_strbuf_push_u56"
+        }
+        "strbuf-push-u64!" => {
+            "rt_b_strbuf_push_u64"
         }
         "strbuf-clear!" => {
             "rt_b_strbuf_clear"
@@ -710,7 +722,7 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
                     )
                 )
             }
-            "pairp" | "stringp" | "symbolp" | "vecp" | "mapp" | "f64p" | "slicep" | "functionp" | "pidp" | "futurep" => {
+            "pairp" | "stringp" | "symbolp" | "vecp" | "mapp" | "f64p" | "slicep" | "functionp" | "pidp" | "futurep" | "fixnump" => {
                 xaire_req_arity(
                     1,
                     bname,
@@ -727,6 +739,9 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
                                 "mapp" => {
                                     "map"
                                 }
+                                "fixnump" => {
+                                    "fix"
+                                }
                                 _ => {
                                     (&bname[0..al_wrap((bname.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                                 }
@@ -739,7 +754,7 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
                     }
                 )
             }
-            "fx+" | "fx-" | "fx*" | "fx/" | "fxmod" | "fx<" | "fx>" | "fx<=" | "fx>=" | "fx=" | "fxand" | "fxor" | "fxxor" | "fxshl" | "fxshr" => {
+            "fx+" | "fx-" | "fx*" | "fx/" | "fxmod" | "fx<" | "fx>" | "fx<=" | "fx>=" | "fx=" | "fxand" | "fxor" | "fxxor" | "fxshl" | "fxshr" | "fxmulhi" => {
                 xaire_rt_fx(bname, vals, dgen)
             }
             _ => {

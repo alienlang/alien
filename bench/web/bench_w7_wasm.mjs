@@ -1,11 +1,12 @@
 // bench/web/bench_w7_wasm.mjs -- W7: end-to-end wasm32-web Browser RPC vs Node JSON
 // Usage: /usr/bin/node bench/web/bench_w7_wasm.mjs <parent-dir> <3|5>
 // Creates a unique mkdtempSync scratch directory under <parent-dir> and
-// removes only that directory when done. Both arms are live end-to-end HTTP
-// requests at matched 16-way concurrency, not codec-only measurements:
+// removes only that directory when done. Both arms are live end-to-end HTTP/1.1
+// keep-alive requests at matched 16-way concurrency (1 HTTP POST per RPC):
 // the wasm arm encodes/decodes with the pure-Alien wasm32-web client and
-// calls the live native ACR server, while the JSON arm uses Node fetch
-// against a live local Node HTTP server serving the same triple operation.
+// calls the live native ACR server, while the JSON arm uses a matched
+// persistent HTTP/1.1 keep-alive client against a live local Node HTTP
+// server serving the same triple operation.
 // Latencies are in microseconds (us), server peak memory in KiB (VmHWM).
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -13,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -39,8 +41,9 @@ const root = path.resolve(path.dirname(scriptPath), '..', '..');
 // as an exact tracked child PID. Decimal strings preserve >53-bit values.
 async function serveJson() {
   const send = (res, code, obj) => {
-    res.writeHead(code, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(obj));
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    res.writeHead(code, { 'content-type': 'application/json', 'content-length': body.byteLength });
+    res.end(body);
   };
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== RPC_PATH) return send(res, 404, { code: 5, message: 'Not Found' });
@@ -239,7 +242,7 @@ async function drive(inputs, callOne, count, lat, results) {
       for (let i = w; i < count; i += CONCURRENCY) {
         const input = inputs[i];
         const t0 = performance.now() * 1000;
-        const got = await callOne(input);
+        const got = await callOne(w, input);
         const elapsed = performance.now() * 1000 - t0;
         const expected = (input * 3n).toString();
         if (got !== expected) throw new Error(`[FAIL] wrong answer: input=${input} expected=${expected} got=${String(got)}`);
@@ -250,33 +253,150 @@ async function drive(inputs, callOne, count, lat, results) {
   await Promise.all(workers);
 }
 
+// Matched persistent HTTP/1.1 keep-alive pool for the Node JSON arm (16 sockets,
+// 1 HTTP POST per RPC, validating status, content-type, <= 1 MiB cap, and decimal string).
+function parseJsonRespHeader(hdrStr) {
+  const firstEnd = hdrStr.indexOf('\r\n');
+  const statusLine = firstEnd >= 0 ? hdrStr.slice(0, firstEnd) : hdrStr;
+  const sp1 = statusLine.indexOf(' ');
+  const statusStr = sp1 >= 0 ? statusLine.slice(sp1 + 1, sp1 + 4) : '';
+  const status = /^[0-9]{3}$/.test(statusStr) ? Number(statusStr) : 0;
+  let cl = -1;
+  let seenCl = false;
+  let badCl = false;
+  let ct = '';
+  let pos = firstEnd >= 0 ? firstEnd + 2 : hdrStr.length;
+  while (pos < hdrStr.length) {
+    const next = hdrStr.indexOf('\r\n', pos);
+    const end = next >= 0 ? next : hdrStr.length;
+    const colon = hdrStr.indexOf(':', pos);
+    if (colon > pos && colon < end) {
+      const name = hdrStr.slice(pos, colon).trim().toLowerCase();
+      const val = hdrStr.slice(colon + 1, end).trim();
+      if (name === 'content-length') {
+        if (seenCl || !/^[0-9]+$/.test(val)) {
+          badCl = true;
+        } else {
+          seenCl = true;
+          const n = Number(val);
+          if (!Number.isSafeInteger(n)) badCl = true;
+          else cl = n;
+        }
+      } else if (name === 'content-type') {
+        ct = val.split(';')[0].trim().toLowerCase();
+      }
+    }
+    if (next < 0) break;
+    pos = next + 2;
+  }
+  if (badCl) cl = -1;
+  return { status, cl, ct };
+}
+
+async function createJsonKeepAlivePool(port, poolSize) {
+  const prefix = `POST ${RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: `;
+  function openSlot() {
+    return new Promise((resolve, reject) => {
+      const sock = createConnection({ host: '127.0.0.1', port });
+      sock.setNoDelay(true);
+      let rxBuf = Buffer.alloc(0);
+      let pending = null;
+      let dead = false;
+      let connected = false;
+      const killSlot = (err) => {
+        dead = true;
+        rxBuf = Buffer.alloc(0);
+        sock.destroy();
+        if (!pending) return;
+        const p = pending;
+        pending = null;
+        clearTimeout(p.timer);
+        p.reject(err);
+      };
+      const tryParse = () => {
+        if (!pending) return;
+        const hdrEnd = rxBuf.indexOf('\r\n\r\n');
+        if (hdrEnd < 0) {
+          if (rxBuf.length > 65536) killSlot(new Error('[FAIL] JSON baseline response header exceeds 64 KiB'));
+          return;
+        }
+        if (hdrEnd > 65536) return killSlot(new Error('[FAIL] JSON baseline response header exceeds 64 KiB'));
+        const { status, cl, ct } = parseJsonRespHeader(rxBuf.subarray(0, hdrEnd).toString('latin1'));
+        if (cl < 0 || cl > 1024 * 1024) return killSlot(new Error(`[FAIL] JSON baseline invalid content-length ${cl}`));
+        const total = hdrEnd + 4 + cl;
+        if (rxBuf.length < total) return;
+        if (rxBuf.length > total) return killSlot(new Error('[FAIL] JSON baseline unsolicited trailing bytes'));
+        const body = rxBuf.subarray(hdrEnd + 4, total);
+        rxBuf = Buffer.alloc(0);
+        const p = pending;
+        pending = null;
+        clearTimeout(p.timer);
+        if (status < 200 || status >= 300) return p.reject(new Error(`[FAIL] JSON baseline HTTP ${status}`));
+        if (ct !== 'application/json') return p.reject(new Error(`[FAIL] JSON baseline unexpected content-type ${ct}`));
+        try {
+          const data = JSON.parse(body.toString('utf8'));
+          if (!data || typeof data.result !== 'string' || !/^-?[0-9]+$/.test(data.result)) {
+            return p.reject(new Error('[FAIL] JSON baseline result is not a decimal string'));
+          }
+          p.resolve(data.result);
+        } catch (e) {
+          p.reject(e);
+        }
+      };
+      sock.on('data', (chunk) => {
+        if (dead || !pending) return killSlot(new Error('[FAIL] JSON baseline unsolicited data on idle socket'));
+        rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+        tryParse();
+      });
+      sock.on('error', (err) => { dead = true; if (pending) killSlot(err); else if (!connected) reject(err); });
+      sock.on('close', () => { dead = true; if (pending) killSlot(new Error('[FAIL] JSON baseline keep-alive closed')); else if (!connected) reject(new Error('[FAIL] JSON baseline closed before connect')); });
+      sock.on('connect', () => {
+        connected = true;
+        resolve({
+          call(val) {
+            if (dead || sock.destroyed) return Promise.reject(new Error('[FAIL] JSON baseline keep-alive slot is closed'));
+            if (pending) return Promise.reject(new Error('[FAIL] JSON baseline slot already busy'));
+            const b = JSON.stringify({ value: val.toString() });
+            const reqStr = `${prefix}${Buffer.byteLength(b)}\r\n\r\n${b}`;
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => killSlot(new Error('[FAIL] JSON baseline deadline exceeded')), 30000);
+              pending = { resolve: res, reject: rej, timer };
+              sock.write(reqStr);
+            });
+          },
+          close() {
+            killSlot(new Error('[FAIL] JSON baseline keep-alive pool closed'));
+          },
+        });
+      });
+    });
+  }
+  const slots = await Promise.all(Array.from({ length: poolSize }, () => openSlot()));
+  return {
+    callSlot(slotIdx, val) {
+      if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= slots.length) {
+        return Promise.reject(new RangeError(`[FAIL] JSON baseline invalid slot index ${slotIdx}`));
+      }
+      return slots[slotIdx].call(val);
+    },
+    close() { for (const s of slots) s.close(); },
+  };
+}
+
 async function runArm(kind, inputs, ctx) {
   const isWasm = kind === 'wasm';
   const label = isWasm ? 'Alien ACR server' : 'Node JSON server';
   const { child, port, schemaHash } = isWasm
     ? await startChild(ctx.srvBin, [], label)
     : await startChild(NODE_BIN, [scriptPath, '--serve-json'], label);
+  let pool = null;
   try {
     if (isWasm && !schemaHash) throw new Error('[FAIL] Alien server READY line had no schema hash');
     const url = `http://127.0.0.1:${port}${RPC_PATH}`;
-    const callOne = isWasm
-      ? (input) => ctx.wasmClient.callHttpUnaryI61(url, input, schemaHash)
-      : async (input) => {
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ value: input.toString() }),
-            signal: AbortSignal.timeout(30000),
-          });
-          if (!resp.ok) { await resp.body?.cancel().catch(() => {}); throw new Error(`[FAIL] JSON baseline HTTP ${resp.status}`); }
-          const ct = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-          if (ct !== 'application/json') { await resp.body?.cancel().catch(() => {}); throw new Error(`[FAIL] JSON baseline unexpected content-type ${ct}`); }
-          const data = await resp.json();
-          if (!data || typeof data.result !== 'string' || !/^-?[0-9]+$/.test(data.result)) {
-            throw new Error('[FAIL] JSON baseline result is not a decimal string');
-          }
-          return data.result;
-        };
+    pool = isWasm
+      ? await ctx.wasmClient.createHttpKeepAlivePool(url, schemaHash, CONCURRENCY)
+      : await createJsonKeepAlivePool(port, CONCURRENCY);
+    const callOne = (w, input) => pool.callSlot(w, input);
     // Repeated warmup, identical for both arms on every run.
     await drive(inputs, callOne, WARMUP_TOTAL);
     const lat = new Array(TOTAL);
@@ -295,6 +415,7 @@ async function runArm(kind, inputs, ctx) {
       hwmKiB,
     };
   } finally {
+    if (pool) pool.close();
     await stopChild(child, label);
   }
 }
@@ -341,6 +462,7 @@ async function main() {
     if (!WebAssembly.validate(wasmBytes)) throw new Error('[FAIL] compiled .wasm failed WebAssembly.validate');
     const { createAlienRpcWasmClient } = await import(pathToFileURL(path.join(root, 'lib/exp/web/wasm_bridge.mjs')).href);
     const ctx = { srvBin, wasmClient: await createAlienRpcWasmClient(wasmBytes) };
+    try {
 
     // Pair arms by run and alternate which arm runs first, so neither arm
     // systematically benefits from cache/thermal ordering.
@@ -387,14 +509,17 @@ async function main() {
       `| wasm bridge (\`lib/exp/web/wasm_bridge.mjs\`) | ${statSync(path.join(root, 'lib/exp/web/wasm_bridge.mjs')).size} |`,
       `| Native ACR server ELF (\`tests/web/wasm_rpc_srv.aln\`, --acr -O2) | ${statSync(srvBin).size} |`, '',
       '#### Results (median)', '', '| Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) | Verified |', '| --- | ---: | ---: | ---: | ---: | ---: |',
-      `| Wasm ALNR bridge + Alien ACR server | ${fmt(wasmMed.throughput, 1)} | ${fmt(wasmMed.p50, 0)} | ${fmt(wasmMed.p99, 0)} | ${fmt(wasmMed.hwmKiB, 0)} | ${verified} |`,
-      `| Node fetch JSON (decimal strings) + local Node HTTP server | ${fmt(jsonMed.throughput, 1)} | ${fmt(jsonMed.p50, 0)} | ${fmt(jsonMed.p99, 0)} | ${fmt(jsonMed.hwmKiB, 0)} | ${verified} |`, '',
+      `| Wasm ALNR bridge (HTTP/1.1 keep-alive) + Alien ACR server | ${fmt(wasmMed.throughput, 1)} | ${fmt(wasmMed.p50, 0)} | ${fmt(wasmMed.p99, 0)} | ${fmt(wasmMed.hwmKiB, 0)} | ${verified} |`,
+      `| Node JSON (HTTP/1.1 keep-alive, decimal strings) + local Node HTTP server | ${fmt(jsonMed.throughput, 1)} | ${fmt(jsonMed.p50, 0)} | ${fmt(jsonMed.p99, 0)} | ${fmt(jsonMed.hwmKiB, 0)} | ${verified} |`, '',
       `Speedup (wasm throughput / JSON throughput): **${(wasmMed.throughput / jsonMed.throughput).toFixed(2)}x**`, '',
       '#### Per-run samples', '', '| Run | Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) | Checksum (SHA-256, input order) | Result sum |', '| ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |', perRun, '',
       '#### Raw samples (run 1, first 5 inputs, identical for both arms)', '',
       ...inputsForRun(0).slice(0, 5).map((input, i) => `- ${input} -> ${wasmRuns[0].results[i]}`), '',
       `[PASS] W7: ${verified} verified requests per arm, ${runs} runs, checksums agree on every run.`,
     ].join('\n'));
+    } finally {
+      ctx.wasmClient.close();
+    }
   } finally {
     await stopAllChildren();
     removeWorkdir();

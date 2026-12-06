@@ -200,7 +200,30 @@
     (next-tmp i64)
     (indent i64)
     (in-self-tail bool)
-    (cur-fn-name str))
+    (cur-fn-name str)
+    (str-pool (list (pair str i64)))
+    (str-count i64))
+
+  ;; Look up string s in the module constant pool; return -1 if absent.
+  (def- str-pool-lookup ((pool (list (pair str i64))) (s str)) -> i64
+    (cond
+      ((null pool) -1)
+      ((equal (car (car pool)) s) (cdr (car pool)))
+      (t (str-pool-lookup (cdr pool) s))))
+
+  ;; Intern string literal s in EmitSt's deduplicated module string pool.
+  (def- intern-str ((st EmitSt) (s str)) -> (pair EmitSt i64)
+    (let ((hit (str-pool-lookup (emitst-str-pool st) s)))
+      (if (>= hit 0)
+        (cons st hit)
+        (let* ((idx (emitst-str-count st))
+               (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                                 (emitst-stmts st) (emitst-next-tmp st)
+                                 (emitst-indent st) (emitst-in-self-tail st)
+                                 (emitst-cur-fn-name st)
+                                 (cons (cons s idx) (emitst-str-pool st))
+                                 (+ idx 1))))
+          (cons st1 idx)))))
 
   ;; Generate a fresh C identifier `tN` for a temporary.
   (def- fresh-tmp ((st EmitSt)) -> (pair EmitSt str)
@@ -209,7 +232,8 @@
            (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
                              (emitst-stmts st) (+ n 1)
                              (emitst-indent st) (emitst-in-self-tail st)
-                             (emitst-cur-fn-name st))))
+                             (emitst-cur-fn-name st)
+                             (emitst-str-pool st) (emitst-str-count st))))
       (cons st1 nm)))
 
   ;; Indentation string for current depth.
@@ -226,7 +250,8 @@
                    (emitst-next-tmp st)
                    (emitst-indent st)
                    (emitst-in-self-tail st)
-                   (emitst-cur-fn-name st))))
+                   (emitst-cur-fn-name st)
+                   (emitst-str-pool st) (emitst-str-count st))))
 
   ;; Increase indentation one level.
   (def- indent+1 ((st EmitSt)) -> EmitSt
@@ -234,7 +259,8 @@
                  (emitst-stmts st) (emitst-next-tmp st)
                  (+ (emitst-indent st) 1)
                  (emitst-in-self-tail st)
-                 (emitst-cur-fn-name st)))
+                 (emitst-cur-fn-name st)
+                 (emitst-str-pool st) (emitst-str-count st)))
 
   ;; Decrease indentation one level.
   (def- indent-1 ((st EmitSt)) -> EmitSt
@@ -242,14 +268,16 @@
                  (emitst-stmts st) (emitst-next-tmp st)
                  (- (emitst-indent st) 1)
                  (emitst-in-self-tail st)
-                 (emitst-cur-fn-name st)))
+                 (emitst-cur-fn-name st)
+                 (emitst-str-pool st) (emitst-str-count st)))
 
   ;; Set the in-self-tail flag for the current call context.
   (def- with-self-tail ((st EmitSt) (f bool)) -> EmitSt
     (make-emitst (emitst-sym-prefix st) (emitst-fns st)
                  (emitst-stmts st) (emitst-next-tmp st)
                  (emitst-indent st) f
-                 (emitst-cur-fn-name st)))
+                 (emitst-cur-fn-name st)
+                 (emitst-str-pool st) (emitst-str-count st)))
 
   ;; Emit a check that propagates runtime helper errors and returns from the
   ;; current C function. Every am_rt_* helper sets *err alongside ctx->trap on
@@ -289,7 +317,8 @@
            (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
                              (emitst-stmts st) (+ n 1)
                              (emitst-indent st) (emitst-in-self-tail st)
-                             (emitst-cur-fn-name st))))
+                             (emitst-cur-fn-name st)
+                             (emitst-str-pool st) (emitst-str-count st))))
       (cons st1 nm)))
 
   ;; Emit an `am_val_get_i64(val-expr, &tn-name)` extraction into a freshly
@@ -647,18 +676,19 @@
        (let ((st1 (emit-line st (cat "{ am_ctx_fail(ctx, " (d code) "); am_aot_leave_fn(ctx); return " (d code) "; }"))))
          (LowOk st1 "AM_NIL")))))
 
-  ;; Emit a string literal as a reference to a pre-generated static byte array.
+  ;; Emit a string literal via per-code-slot interning (am_rt_const_str) so
+  ;; repeated loop evaluations allocate 0 frame-arena bytes, matching VM parity.
   (def- lower-str-literal ((s str) (st EmitSt)) -> LowRes
     (let* ((n (len s))
-           (fr (fresh-tmp st))
-           (st1 (car fr))
+           (ir (intern-str st s))
+           (st1 (car ir))
+           (idx (cdr ir))
+           (fr (fresh-tmp st1))
+           (st2 (car fr))
            (tn (cdr fr))
-           (arr (cat "__str_" tn))
-           (decl (cat "static const uint8_t " arr "[" (if (= n 0) "1" (d n)) "] = {"
-                      (emit-byte-array s) " };"))
-           (st2 (emit-line st1 decl))
-           (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_mk_str(ctx, " arr ", "
-                                    (cu32 n) ", &err);")))
+           (arr (cat "__am_cstr_" (d idx)))
+           (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_const_str(ctx, " (cu32 idx)
+                                    ", " arr ", " (cu32 n) ", &err);")))
            (st4 (emit-err-check st3)))
       (LowOk st4 tn)))
 
@@ -1647,15 +1677,16 @@
       (join (reverse (cons "AmVal *out" acc)) ", " nil)
       (fn-param-decls (cdr env) (cons (cat "AmVal " (cdr (car env))) acc))))
 
-  ;; Emit a single C static function definition from a MirFn. Functions with a
-  ;; self-tail call wrap their body in `for (;;) { ... }` so parameter rebinds
-  ;; can `continue` safely; non-self-tail functions emit a flat body directly.
-  (def- emit-fn ((f fe/MirFn) (sym-prefix str) (fns (list fe/MirFn))) -> (res/Result (list str) (pair i64 str))
+  ;; Emit a single C static function definition from a MirFn, threading the
+  ;; module-wide interned string pool across functions.
+  (def- emit-fn ((f fe/MirFn) (sym-prefix str) (fns (list fe/MirFn))
+                 (str-pool (list (pair str i64))) (str-count i64))
+        -> (res/Result (pair (list str) (pair (list (pair str i64)) i64)) (pair i64 str))
     (let* ((name (cat sym-prefix "_fn_" (d (fe/mirfn-fn-idx f))))
            (arity (len (fe/mirfn-params f)))
            (env (init-env (fe/mirfn-params f) 0 nil))
            (has-loop (expr-has-self-tail? (fe/mirfn-body f)))
-           (st0 (make-emitst sym-prefix fns nil 0 1 nil (fe/mirfn-name f)))
+           (st0 (make-emitst sym-prefix fns nil 0 1 nil (fe/mirfn-name f) str-pool str-count))
            (st1 (emit-line st0 (cat "/* " (c-comment-text (fe/mirfn-name f)) "/" (d arity) " */")))
            (st2 (emit-line st1 "int __rc = am_aot_enter_fn(ctx); if (__rc != AM_OK) return __rc;"))
            (st3 (emit-line st2 "int err = 0; (void)err;"))
@@ -1675,7 +1706,7 @@
                 (pdecl (fn-param-decls env (list "AmExecCtx *ctx")))
                 (sig (cat "static int " name "(" pdecl ") {"))
                 (lines (cons sig (append body (list "}" "")))))
-           (res/Ok lines))))))
+           (res/Ok (cons lines (cons (emitst-str-pool st13) (emitst-str-count st13)))))))))
 
   ;; Emit explicit `(void)<param>;` for every parameter so unused-parameter
   ;; warnings never fire under `-Wall -Wextra -Werror` when a function body
@@ -1686,15 +1717,32 @@
       (let ((st1 (emit-line st (cat "(void)" (cdr (car env)) ";"))))
         (emit-void-params (cdr env) st1))))
 
-  ;; Emit all MirFn definitions.
+  ;; Emit all MirFn definitions and return (lines . deduplicated-str-pool).
   (def- emit-all-fns ((fns (list fe/MirFn)) (sym-prefix str) (all-fns (list fe/MirFn))
-                      (acc (list str))) -> (res/Result (list str) (pair i64 str))
+                      (str-pool (list (pair str i64))) (str-count i64)
+                      (acc (list str)))
+        -> (res/Result (pair (list str) (list (pair str i64))) (pair i64 str))
     (if (null fns)
-      (res/Ok (reverse acc))
-      (match (emit-fn (car fns) sym-prefix all-fns)
+      (res/Ok (cons (reverse acc) (reverse str-pool)))
+      (match (emit-fn (car fns) sym-prefix all-fns str-pool str-count)
         ((res/Err ep) (res/Err ep))
-        ((res/Ok lines)
-         (emit-all-fns (cdr fns) sym-prefix all-fns (append (reverse lines) acc))))))
+        ((res/Ok pair-res)
+         (let* ((lines (car pair-res))
+                (ps (cdr pair-res)))
+           (emit-all-fns (cdr fns) sym-prefix all-fns (car ps) (cdr ps)
+                         (append (reverse lines) acc)))))))
+
+  ;; Emit module-scoped static byte arrays for every interned string literal.
+  (def- emit-const-str-decls ((pool (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null pool)
+      (if (null acc) nil (append (reverse acc) (list "")))
+      (let* ((e (car pool))
+             (s (car e))
+             (idx (cdr e))
+             (n (len s))
+             (decl (cat "static const uint8_t __am_cstr_" (d idx) "["
+                        (if (= n 0) "1" (d n)) "] = {" (emit-byte-array s) " };")))
+        (emit-const-str-decls (cdr pool) (cons decl acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; VTable wrapper functions for fn_init/fn_update/fn_view/fn_render_row/fn_migrate
@@ -1860,17 +1908,24 @@
                    (emit-metering-helpers fns)
                    (list (cat "/* Forward declarations for " (d (len fns)) " user functions. */")))))
              (forward-decls (emit-forward-decls fns sym-prefix nil)))
-        (match (emit-all-fns fns sym-prefix fns nil)
+        (match (emit-all-fns fns sym-prefix fns nil 0 nil)
           ((res/Err ep) (AotErr (car ep) (cdr ep)))
-          ((res/Ok fn-lines)
-           (let* ((wrappers (emit-vtable-wrappers m sym-prefix))
-                  (tail (emit-tail-sections m sym-prefix))
-                  (all-lines (append header
-                              (append forward-decls
-                               (append (list "")
-                                (append fn-lines
-                                 (append wrappers tail)))))))
-             (AotOk (join all-lines "\n" nil))))))))
+          ((res/Ok fn-and-strs)
+           (let* ((fn-lines (car fn-and-strs))
+                  (pool (cdr fn-and-strs))
+                  (n-strs (len pool)))
+             (if (> n-strs 65536)
+               (AotErr (p/AM-ERR-VERIFY) "AOT string literal pool exceeds AM_BC_MAX_STRS (65536)")
+               (let* ((str-decls (emit-const-str-decls pool nil))
+                      (wrappers (emit-vtable-wrappers m sym-prefix))
+                      (tail (emit-tail-sections m sym-prefix))
+                      (all-lines (append header
+                                  (append forward-decls
+                                   (append (list "")
+                                    (append str-decls
+                                     (append fn-lines
+                                      (append wrappers tail))))))))
+                 (AotOk (join all-lines "\n" nil))))))))))
 
   ;; Emit forward declarations for every user helper function.
   (def- emit-forward-decls ((fns (list fe/MirFn)) (sym-prefix str)

@@ -8496,7 +8496,7 @@ func xavAirNegGroup37() []any {
 	}
 }
 
-// Negative suite group 38, suite entries 675-684 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+// Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
 func xavAirNegGroup38() []any {
 	return []any{
@@ -8673,6 +8673,42 @@ func xavAirNegGroup38() []any {
 			[]any{0, ".Ldat_o2r37_672"},
 			[]any{47, 99999},
 			[]any{0, 30},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r16-strbuf-writable-raw-root",
+			"xfn_r16w_673",
+			1,
+			true,
+			[]any{0, "xfn_r16w_673"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{142, 5, -16, 7},
+			[]any{9, "rt_w1d_strbuf_writable"},
+			[]any{3, 5, -16, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r16-in-nursery-raw-root",
+			"xfn_r16w_674",
+			1,
+			true,
+			[]any{0, "xfn_r16w_674"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{142, 5, -16, 7},
+			[]any{9, "rt_w1d_in_nursery"},
+			[]any{3, 5, -16, 0},
+			[]any{9, "rt_b_cons"},
 			[]any{1, 4, 5},
 			[]any{19, 5},
 			[]any{21},

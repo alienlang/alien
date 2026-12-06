@@ -1783,6 +1783,20 @@ xa_air_rt_core_num_part_2() ->
         ],
         [
             routine,
+            "rt_b_fxmulhi",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_err_not_num_val"]],
+                [ret, ['fix-word', ['and', [shl, [mulh, wa, wb], 1], -8]]]
+            ]
+        ],
+        [
+            routine,
             "rt_b_numberp",
             [[x, val]],
             '->',

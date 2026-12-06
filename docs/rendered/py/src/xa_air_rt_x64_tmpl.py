@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -463,6 +463,47 @@ def xa_air_m4b_tmpl_link_info(index, k, names, als):
             e = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((lk + 1)))
             return xa_air_m4b_tmpl_link_info(index, al_wrap((k + 1)), xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((lk + 1)), e, names), xa_air_m4b_tmpl_link_aliases(al_at(index, 4), al_at(sub, 1), s, e, als))
 
+# Fail back to live runtime lowering until all alternatives are represented in the template shards.
+# local
+def xa_air_m4b_tmpl_have_jit_alts_p(alts, recs):
+    return (
+        True
+        if (alts is None)
+        else (
+            xa_air_m4b_tmpl_have_jit_alts_p(tail(alts), recs)
+            if al_truthy(xa_sb_has_p(cdar(alts), recs))
+            else None
+        )
+    )
+
+# Return (routine-names aliases records), optionally binding the compact static alternatives.
+def xa_air_m4b_tmpl_standalone_link_info(index, compact_p):
+    li = xa_air_m4b_tmpl_link_info(index, 0, None, {})
+    recs = al_at(index, 3)
+    alts = xa_air_rt_standalone_jit_alts()
+    if (li is None):
+        return None
+    elif (not al_truthy(compact_p)):
+        return [head(li), tail(li), recs]
+    elif al_truthy(xa_air_m4b_tmpl_have_jit_alts_p(alts, recs)):
+        link = xa_air_rt_standalone_jit_aliases(alts, recs, tail(li))
+        return [head(li), tail(link), head(link)]
+    else:
+        return None
+
+# Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
+def xa_air_m4b_standalone_jit_stubs(alts, rt_names, acc):
+    if (alts is None):
+        return acc
+    else:
+        edge = head(alts)
+        a = (
+            xa_asm(acc, label(head(edge)), jmp(tail(edge)))
+            if al_truthy(xa_sb_has_p(tail(edge), rt_names))
+            else acc
+        )
+        return xa_air_m4b_standalone_jit_stubs(tail(alts), rt_names, a)
+
 # Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
 def xa_air_m4b_tmpl_err_roots(names, acc):
     if (names is None):
@@ -629,10 +670,13 @@ def xa_air_m4b_mod_uses_jit_p(lmod, bclos):
 
 # Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
 # A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
-def xa_air_m4b_unbacked_jit_roots(refs, bclos, roots):
+def xa_air_m4b_unbacked_jit_roots(refs, bclos, roots, compact_p):
     if (al_truthy(xa_air_rt_m4b_str_in_p("rt_b_xa_jit_call", refs)) or
         al_truthy(xa_air_rt_m4b_str_in_p("rt_clo_xa_jit_call", bclos))):
-        return cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots))
+        return cons(
+            "rt_w2s_jit_cli_exec",
+            (roots if al_truthy(compact_p) else cons("rt_w2s_jit_cli_cleanup", roots))
+        )
     else:
         return roots
 

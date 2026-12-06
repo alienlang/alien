@@ -2207,9 +2207,13 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "unix-write-bounded") ||
           al_equal(nm, "unix-close"))) {
           return "net";
-        } else if ((al_equal(nm, "uring-probe") || al_equal(nm, "uring-batch-pread-u8"))) {
+        } else if ((al_equal(nm, "uring-probe") ||
+          al_equal(nm, "uring-batch-pread-u8") ||
+          al_equal(nm, "uring-open") ||
+          al_equal(nm, "uring-close") ||
+          al_equal(nm, "uring-ring-pread-u8"))) {
           return "fs-ro";
-        } else if (al_equal(nm, "uring-batch-pwrite-sync")) {
+        } else if ((al_equal(nm, "uring-batch-pwrite-sync") || al_equal(nm, "uring-ring-pwrite-sync"))) {
           return "fs-rw";
         } else {
           return null;
@@ -2929,40 +2933,43 @@ function xaStaticFixExprP(expr, pfix, funs) {
       if (((!(xaSbHasP(hn, pfix) === null)) || al_truthy(xaSbHasP(hn, funs)))) {
         return null;
       } else {
-        return xaStrIn(
-          hn,
-          "fx+",
-          "fx-",
-          "fx*",
-          "fx/",
-          "fxmod",
-          "fxand",
-          "fxor",
-          "fxxor",
-          "fxshl",
-          "fxshr",
-          "string-length",
-          "char-code",
-          "char-code-at",
-          "byte",
-          "length",
-          "len",
-          "vec-len",
-          "map-len",
-          "string-find",
-          "bytes-skip-ws",
-          "bytes-scan-atom",
-          "bytes-find-byte",
-          "slice-len",
-          "slice-ref",
-          "f64-vec-len",
-          "i64-vec-len",
-          "f32-vec-len",
-          "i32-vec-len",
-          "i32-vec-ref",
-          "u8-vec-len",
-          "u8-vec-ref",
-          "u8-vec-sum"
+        return al_or(
+          xaWordPure2P(hn),
+          () => xaStrIn(
+            hn,
+            "fx+",
+            "fx-",
+            "fx*",
+            "fx/",
+            "fxmod",
+            "fxand",
+            "fxor",
+            "fxxor",
+            "fxshl",
+            "fxshr",
+            "string-length",
+            "char-code",
+            "char-code-at",
+            "byte",
+            "length",
+            "len",
+            "vec-len",
+            "map-len",
+            "string-find",
+            "bytes-skip-ws",
+            "bytes-scan-atom",
+            "bytes-find-byte",
+            "slice-len",
+            "slice-ref",
+            "f64-vec-len",
+            "i64-vec-len",
+            "f32-vec-len",
+            "i32-vec-len",
+            "i32-vec-ref",
+            "u8-vec-len",
+            "u8-vec-ref",
+            "u8-vec-sum"
+          )
         );
       }
     }

@@ -8466,7 +8466,7 @@ fn xav_air_neg_group_37() -> Vec<Val> {
     ]
 }
 
-/// Negative suite group 38, suite entries 675-684 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+/// Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
 fn xav_air_neg_group_38() -> Vec<Val> {
     vec![
@@ -8643,6 +8643,42 @@ fn xav_air_neg_group_38() -> Vec<Val> {
             vec![0, ".Ldat_o2r37_672"],
             vec![47, 99999],
             vec![0, 30],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-strbuf-writable-raw-root",
+            "xfn_r16w_673",
+            1,
+            true,
+            vec![0, "xfn_r16w_673"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 8],
+            vec![142, 5, -16, 7],
+            vec![9, "rt_w1d_strbuf_writable"],
+            vec![3, 5, -16, 0],
+            vec![9, "rt_b_cons"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-in-nursery-raw-root",
+            "xfn_r16w_674",
+            1,
+            true,
+            vec![0, "xfn_r16w_674"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 8],
+            vec![142, 5, -16, 7],
+            vec![9, "rt_w1d_in_nursery"],
+            vec![3, 5, -16, 0],
+            vec![9, "rt_b_cons"],
             vec![1, 4, 5],
             vec![19, 5],
             vec![21]

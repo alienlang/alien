@@ -687,6 +687,7 @@ xav_amir_rt_data_globals() ->
         "rt_rl_stdin_poison",
         "rt_proc_tab",
         "rt_mmap_tab",
+        "rt_uring_tab",
         "rt_pal_futex_table"
     ].
 
@@ -1205,7 +1206,8 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask) ->
             end
         end
     end,
-    Fx1 = case ((Op =:= 34) andalso (al_nth(2, Ins) =:= 3)) of
+    Fx1 = case ((Op =:= 34) andalso
+        (((al_nth(2, Ins) band 63) >= 3) orelse al_truthy(xav_amir_fx_has_p(Aux, al_nth(1, Ins))))) of
         true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
         false -> case ((Op =:= 4) andalso (al_mod(al_nth(2, Ins), 8) =:= 0)) of
             true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
@@ -1214,7 +1216,8 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask) ->
                 false -> case (((Op =:= 24) orelse (Op =:= 27) orelse (Op =:= 163)) andalso
                     (al_nth(1, Ins) =:= al_nth(2, Ins))) of
                     true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                    false -> case ((Op =:= 77) andalso (al_nth(3, Ins) =:= 8)) of
+                    false -> case ((Op =:= 77) andalso
+                        ((al_mod(al_nth(3, Ins), 8) =:= 0) orelse al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins))))) of
                         true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
                         false -> case ((Op =:= 1) andalso al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins)))) of
                             true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
@@ -1238,23 +1241,29 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask) ->
                                                 ((al_nth(3, Ins) band 7) =:= 0) andalso
                                                 al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins)))) of
                                                 true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                                false -> case ((Op =:= 12) andalso
-                                                    (al_nth(2, Ins) =:= 8) andalso
-                                                    (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
-                                                    (al_car(PrevIns) =:= 35) andalso
-                                                    (al_nth(1, PrevIns) =:= al_nth(1, Ins)) andalso
-                                                    (al_nth(2, PrevIns) =:= 8) andalso
-                                                    al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(1, Ins)))) of
+                                                false -> case ((Op =:= 148) andalso
+                                                    ((al_nth(5, Ins) band 7) =:= 0) andalso
+                                                    al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins))) andalso
+                                                    ((al_nth(4, Ins) =:= 3) orelse al_truthy(xav_amir_fx_has_p(Aux, al_nth(3, Ins))))) of
                                                     true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                                    false -> case ((Op =:= 14) andalso
-                                                        (al_nth(3, Ins) =:= -8) andalso
+                                                    false -> case ((Op =:= 12) andalso
+                                                        (al_nth(2, Ins) =:= 8) andalso
                                                         (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
                                                         (al_car(PrevIns) =:= 35) andalso
-                                                        (al_nth(1, PrevIns) =:= al_nth(2, Ins)) andalso
+                                                        (al_nth(1, PrevIns) =:= al_nth(1, Ins)) andalso
                                                         (al_nth(2, PrevIns) =:= 8) andalso
-                                                        al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(2, Ins)))) of
+                                                        al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(1, Ins)))) of
                                                         true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                                        false -> Fx0
+                                                        false -> case ((Op =:= 14) andalso
+                                                            (al_nth(3, Ins) =:= -8) andalso
+                                                            (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
+                                                            (al_car(PrevIns) =:= 35) andalso
+                                                            (al_nth(1, PrevIns) =:= al_nth(2, Ins)) andalso
+                                                            (al_nth(2, PrevIns) =:= 8) andalso
+                                                            al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(2, Ins)))) of
+                                                            true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
+                                                            false -> Fx0
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1812,13 +1821,21 @@ xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPu
         148 -> Dst = al_nth(1, Ins),
         Base_2 = al_nth(2, Ins),
         Idx = al_nth(3, Ins),
+        Scale = al_nth(4, Ins),
         Disp = al_nth(5, Ins),
         Bk = xav_vk_get(Vk, Base_2),
-        Ik = xav_vk_get(Vk, Idx),
+        Ik = case (Scale =:= 3) of
+            true -> 1;
+            false -> xav_vk_get(Vk, Idx)
+        end,
+        Infx = case (Scale =:= 3) of
+            true -> nil;
+            false -> xav_nfx_p(Nfx, Idx)
+        end,
         K = case ((Bk =:= 2) orelse
             (Ik =:= 2) orelse
             al_truthy(xav_nfx_p(Nfx, Base_2)) orelse
-            al_truthy(xav_nfx_p(Nfx, Idx)) orelse
+            al_truthy(Infx) orelse
             (not ((Disp band 7) =:= 0))) of
             true -> 2;
             false -> case ((Bk =:= 1) andalso (Ik =:= 1)) of

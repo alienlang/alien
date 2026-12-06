@@ -1944,7 +1944,7 @@ function xaO2SfFxOpP(hn, argc) {
   } else {
     return (
       al_equal(argc, 2n)
-        ? xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr")
+        ? xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi")
         : null
     );
   }
@@ -1955,7 +1955,11 @@ function xaO2SfSmallIntBiP(hn, argc) {
   return (
     (al_equal(argc, 1n) && al_equal(hn, "char-code"))
       ? true
-      : (al_equal(argc, 2n) ? xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte") : null)
+      : (
+        al_equal(argc, 2n)
+          ? al_or(xaWordPure2P(hn), () => xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte"))
+          : null
+      )
   );
 }
 
@@ -2244,7 +2248,8 @@ function xaO2TfFxOpP(hn, argc) {
           "fxor",
           "fxxor",
           "fxshl",
-          "fxshr"
+          "fxshr",
+          "fxmulhi"
         )
         : null
     );
@@ -2693,41 +2698,44 @@ function xaO2CseBi2P(hn, args, rtenv, mset, ctxinfo) {
         : xaO2CseBoxedStructOrAdtP(t0, nth(3n, ctxinfo))
     );
   } else {
-    return xaStrIn(
-      hn,
-      "char-code-at",
-      "byte",
-      "i32-vec-ref",
-      "u8-vec-ref",
-      "map-get",
-      "get",
-      "map-has",
-      "has",
-      "fx+",
-      "fx-",
-      "fx*",
-      "fx/",
-      "fxmod",
-      "fx<",
-      "fx>",
-      "fx<=",
-      "fx>=",
-      "fx=",
-      "fxand",
-      "fxor",
-      "fxxor",
-      "fxshl",
-      "fxshr",
-      "eq",
-      "equal",
-      "<",
-      ">",
-      "<=",
-      ">=",
-      "=",
-      "bytes-skip-ws",
-      "bytes-scan-atom",
-      "bytes-u32-at"
+    return al_or(
+      xaWordPure2P(hn),
+      () => xaStrIn(
+        hn,
+        "char-code-at",
+        "byte",
+        "i32-vec-ref",
+        "u8-vec-ref",
+        "map-get",
+        "get",
+        "map-has",
+        "has",
+        "fx+",
+        "fx-",
+        "fx*",
+        "fx/",
+        "fxmod",
+        "fx<",
+        "fx>",
+        "fx<=",
+        "fx>=",
+        "fx=",
+        "fxand",
+        "fxor",
+        "fxxor",
+        "fxshl",
+        "fxshr",
+        "eq",
+        "equal",
+        "<",
+        ">",
+        "<=",
+        ">=",
+        "=",
+        "bytes-skip-ws",
+        "bytes-scan-atom",
+        "bytes-u32-at"
+      )
     );
   }
 }

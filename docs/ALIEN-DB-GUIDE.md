@@ -81,6 +81,10 @@ All AlienDB library code lives under `lib/exp/db/` as opt-in modules, split clea
 | `lib/exp/db/acr_pg_srv.aln` | `!actors !net !fs !try` | Loopback (`127.0.0.1`) PostgreSQL v3.0 Simple + Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`) TCP server with DML (`INSERT`/`UPDATE`/`DELETE`) and SI `BEGIN`/`COMMIT`/`ROLLBACK` (`40001` conflict detection). |
 | `lib/exp/db/graph_acr.aln` | `!actors` | Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair. |
 | `lib/exp/db/embed_c.aln` | Pure (`--caps none`, `--lib`) | Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64. |
+| `lib/exp/db/tier25.aln` | `!fs !fs-ro !try !actors` | Tier 2.5 Larger-than-RAM engine: `ACOL` mmap cold columnar segments + zone maps, `ACZ4` LZ4 checkpoints (>5x ratio), `ADLT` incremental deltas, and async ACR background compactor. |
+| `lib/exp/db/sql_exec.aln` | Pure (`--caps none`) | Bounded relational SQL execution (`INNER`/`LEFT` hash `JOIN`, `GROUP BY`/`HAVING`/aggregates, `ORDER BY`/`LIMIT`/`OFFSET`/`DISTINCT`). |
+| `lib/exp/db/dw_bridge.aln` | Pure + `!actors` | Zero-ETL AlienDB <-> AlienDW `ColSegment` fast path (72x-83x vs row ingest) and live concurrent ACR HTAP view (178k tx/s OLTP + 1.1k rollups/s OLAP). |
+| `lib/exp/db/acr_2pc.aln` | `!io !fs !fs-ro !try !actors` | Cross-shard 2PC coordinator/participant over TCP with `fdatasync` CRC32C decision/prepare logs, CAS `expected-ver`, participant log replay, and strict `LogComplete` gating. |
 
 ---
 
@@ -204,12 +208,18 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 - **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
 - **Torn tail vs mid-log corruption**: `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly; any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`). For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption.
 
-### Shared Low-Level `fd-*`, Read-Only `mmap`, and `io_uring` Builtins (Linux x86-64 & AArch64)
+### Shared Low-Level `fd-*`, Read-Only `mmap`, and Persistent `io_uring` Builtins (Linux x86-64 & AArch64)
 
-Alien provides 22 portable storage I/O builtins shared across AlienDB and AlienDW:
+Alien provides 26 portable storage I/O builtins shared across AlienDB and AlienDW:
 - **12 fd syscalls (`src/xa_air_rt_w1_fd.aln`)**: `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock` (a descriptor outside `0..2^31-1` fails with `-9` (`-EBADF`) before reaching the kernel, or raises in `fd-pread`/`fd-pread-u8`, preventing 32-bit truncation aliasing).
-- **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**: `fd-mmap-ro` (fstat-guarded `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, `fd-mmap-read-i64`, and zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` (allocating genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes).
-- **3 `io_uring` batch I/O builtins (`src/xa_air_rt_w1_uring.aln`)**: `uring-probe`, `uring-batch-pwrite-sync`, and `uring-batch-pread-u8` submitting real Linux `io_uring` `IORING_OP_WRITE`/`IORING_OP_READ` SQEs (with transparent `pwrite64`/`pread64` fallback whenever `io_uring_setup` is unavailable). In `exp.db.storage`, `disk-db-read-ckpt-mmap` and `disk-db-exec-batch-uring` (returning `DiskTxnOut`) build directly on these primitives.
+- **7 read-only `mmap` handle builtins (`src/xa_air_rt_w1_uring.aln`)**: `fd-mmap-ro` (`S_IFREG` + `fstat` EOF guard `offset + len <= st_size` against `SIGBUS`, returning an opaque spinlock-protected generation-checked handle `(gen << 8) | slot_idx`), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-u8`, `fd-mmap-read-i64`, and zero-decode bulk typed readers `fd-mmap-read-i64-vec` & `fd-mmap-read-f64-vec` (allocating genuine `i64-vec`/`f64-vec` slices for checkpoints and columnar stripes).
+- **7 `io_uring` batch & persistent-ring builtins (`src/xa_air_rt_w1_uring.aln`)**: ephemeral `uring-probe`, `uring-batch-pwrite-sync`, `uring-batch-pread-u8`, plus 64-slot persistent mapped ring handles `uring-open` (maps SQ/CQ/SQEs once with `IORING_FEAT_SINGLE_MMAP` & transparent fallback), `uring-close` (drains active users before unmap/close while preserving monotonic generation), `uring-ring-pwrite-sync`, and `uring-ring-pread-u8` (zero-GC direct `io_uring_enter` submission with `-EBUSY` concurrency guard and `>sq_entries` chunking). In `exp.db.storage`, `disk-db-read-ckpt-mmap`, `disk-db-put-row-fast`, and `disk-db-exec-batch-uring` build directly on these primitives.
+
+### Tier 2.5 Larger-than-RAM Cold Segments, LZ4/Delta Checkpoints & Background Compactor (`exp.db.tier25`)
+
+- **Mmap cold columnar segments (`ACOL` v1)**: `tier25-write-cold-segment` writes 8-byte-aligned columnar payloads with per-column `(min, max)` zone maps and trailing Castagnoli CRC32C atomically (`fdatasync` + `sys-rename` + `fd-fsync-dir`). `tier25-open-cold-segment` maps via `fd-mmap-ro` without hydrating columns onto the GC heap; `tier25-cold-read-i64-slice`, `tier25-cold-read-f64-slice`, `tier25-cold-sum-i64`, `tier25-cold-range-sum-i64`, and `tier25-cold-batch-read-pages` stream cold chunks on demand.
+- **LZ4-compressed checkpoints (`ACZ4` v1)**: `tier25-encode-ckpt-lz4` / `tier25-decode-ckpt-lz4` compress `DbSnap` via native `exp.lz4` (>5x ratio on realistic OLTP tables: `132,668 B -> 26,066 B`) with 64 MiB hard cap, pre-decompression CRC32C verification, and post-decompression `xxh32` validation.
+- **Incremental delta checkpoints (`ADLT` v1) & async ACR compactor**: `tier25-diff-snap` / `tier25-apply-delta` produce bit-exact deltas; `tier25-compactor-start` / `tier25-compactor-submit-snap` / `tier25-compactor-status` / `tier25-compactor-stop` compact epochs off the writer critical path.
 
 ---
 
@@ -292,9 +302,15 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 - `sc/db-sql-query` executes parameterized `SELECT` queries against any immutable `DbSnap`, using a direct `DbSnap` fast path for hot filtered integer aggregates and falling back seamlessly to `exp.sql` (`sql-bulk-insert`) for arbitrary SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries).
 - `sc/db-sql-exec` routes SQL `INSERT`/`UPDATE`/`DELETE` through the authoritative single-writer `DbEngine` lane with diff-only WAL staging.
 
-### Live PostgreSQL v3.0 Wire Server (`exp.db.acr_pg_srv`)
+### Cross-Shard 2PC & Zero-ETL AlienDW HTAP (`exp.db.acr_2pc`, `exp.db.dw_bridge`)
+
+- **Cross-shard 2PC (`exp.db.acr_2pc`)**: `coord-open`, `coord-run-2pc`, `coord-recover-from-log`, and `part-start` execute atomic multi-shard transactions over loopback TCP with durable CRC32C + `fdatasync` coordinator decision logs (`2pc_coord.log`), participant prepare logs (`2pc_part.log`, replayed on restart), CAS `expected-ver` checks, 4 MiB frame caps, and strict `LogComplete` gating requiring `PartAck` from all shards (`tests/db/jepsen_2pc_test.aln` verifies `SIGKILL` crashes before/after `COMMIT_DECISION`, asymmetric partition + heal, delayed/dropping relay, linearizability, and participant restart).
+- **Zero-ETL AlienDB <-> AlienDW HTAP (`exp.db.dw_bridge`)**: `db-colseg->dw-stripe` and `db-snap->dw-table-fast` hand AlienDB's packed `ColSegment` vectors directly into AlienDW `DwStripe`/`DwTable` (**71.8x-82.7x faster** than row-by-row ingest: `1.48-1.63 ms` vs `117-123 ms` for 50k rows), while `htap-actor-start` / `htap-actor-push-cdc` / `htap-actor-query-agg` stream committed CDC deltas to lock-free analytical snapshots (**178,312 tx/s** OLTP + **1,099 rollups/s** OLAP concurrently with bit-exact checksum parity).
+
+### Live PostgreSQL v3.0 Wire Server & Relational SQL (`exp.db.sql_exec`, `exp.db.acr_pg_srv`)
 Bind a loopback `127.0.0.1` PostgreSQL v3.0 wire endpoint directly onto any `DbShard`:
-- **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap (a larger result is an error with SQLSTATE `54000`).
+- **Relational SQL (`exp.db.sql_exec`, `exp.db.sql_compat`)**: `INNER` / `LEFT` hash `JOIN`, `GROUP BY` / `HAVING` + aggregates (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`), multi-column `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `INSERT ... RETURNING`, and `CREATE [UNIQUE] INDEX`.
+- **Protocol & `pg_catalog` parity**: `SSLRequest` (`'N'` same-connection plaintext fallback), `CancelRequest`, `ParameterStatus` + `BackendKeyData`, `SET` / `SHOW` / `DEALLOCATE ALL` / `DISCARD ALL`, `pg_catalog` introspection (`version()`, `current_database()`, `pg_tables`, `pg_class`, `pg_attribute`), constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap (SQLSTATE `54000`), and 12 distinct PostgreSQL SQLSTATE codes.
 - **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (full multi-digit `$1`..`$9999` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
 - **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`. Autocommit DML runs as a one-statement SI transaction that re-evaluates on a fresh snapshot after a write-write conflict (SQLSTATE `40001` once its retries run out). As in PostgreSQL, an error inside `BEGIN` leaves the block in the failed-transaction (`'E'`) state until `ROLLBACK` (a `COMMIT` there also rolls back), while a `COMMIT` that loses a write-write conflict returns `40001` and ends the block; every session exit releases the block's snapshot lease.
 
@@ -331,9 +347,9 @@ From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` fu
 |---|---|---|
 | **Native Certifying Verifier** (`--verify-native`) | `tests/db/verify_txns.aln` | **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, AlienGraph refill-version fencing, O(1) `edge_count` non-negativity, overflow-safe shard modulo. |
 | **Extracted Lean 4 Proofs** (`--verify`) | `tests/db/verify_txns.aln` | **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST. |
-| **Hand-Modeled Lean 4 Safety Proofs** (`--verify-acr-file`) | `bench/verify/db/AlienDbSafety.lean` | **38 public theorems (`0 sorry`, standard kernel axioms only)** covering secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards, relational optimizer rewrites, AlienGraph count exactness (`add`/`overwrite`/`del`), same-shard distinct & self-inverse symmetry, refill fencing, and post-`GraphFFlushAll` refill safety. |
-| **Deterministic Crash Simulation** | `tests/db/run_db_tests.aln` (`ChaosDisk`) | **100 deterministic crash seeds** injecting power loss, torn WAL tails at arbitrary byte offsets, mid-log bit flips, and EIO write fencing. |
-| **Differential Chaos Fuzzer** | `tests/db/fuzz_db_test.aln` | **1,400+ seeded fuzz cases** testing packed B+Tree vs sorted oracle, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` asserts 0 uncaught traps), 200 concurrent SI schedules, 200 adversarial SQL queries, and 200 AlienGraph/refill-fence permutations. |
+| **Hand-Modeled Lean 4 Safety Proofs** (`--verify-acr-file`) | `bench/verify/db/AlienDbSafety.lean` | **68 public theorems (`0 sorry`, standard kernel axioms only; 78 total with `--verify`)** covering secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards, relational optimizer rewrites, AlienGraph count exactness & post-`GraphFFlushAll` refill safety, stateful cross-shard 2PC `CoordLog` recovery & conservation, stateful `MmapTable` lifecycle ABA immunity & reader/close mutual exclusion, and multi-key delta+WAL replay equivalence & LZ4 fail-closed decoding. |
+| **Deterministic Crash Simulation & Jepsen 2PC** | `tests/db/run_db_tests.aln`, `tests/db/jepsen_2pc_test.aln` | **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) + **7 Jepsen 2PC chaos tests** (real `SIGKILL` coordinator crashes before/after `COMMIT_DECISION`, asymmetric partition + heal, delayed/dropping relay, CAS concurrent linearizability, participant log replay). |
+| **Differential & Storage/Wire Chaos Fuzzers** | `tests/db/fuzz_db_test.aln`, `tests/db/fuzz_storage_wire_test.aln` | **2,000+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL & PG v3 binary codecs (`xa-try` 0 traps), multi-table SI schedules, SQL quoting/escaping, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`. |
 
 ---
 
@@ -358,7 +374,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 | Engine | G0: Load 200k | G1: `obj_get` 200k | G2: `edge_range` 50k | G3: `edge_count` 200k | G4: 2-Hop 5k |
 |---|---:|---:|---:|---:|---:|
-| **AlienDB AlienGraph `-O2`** | **24.38** | **3.28** | **6.88** | **4.97** | **2.44** |
+| **AlienDB AlienGraph `-O2`** | **21.83** | **3.24** | **6.03** | **4.96** | **2.42** |
 | **LMDB 0.9.33 Graph** | 56.69 | 44.22 | 28.49 | 42.19 | 13.91 |
 | **SQLite3 Graph (`:memory:`)** | 200.79 | 82.86 | 66.70 | 239.94 | 29.43 |
 | **RocksDB 9.7.3 Graph** | 105.42 | 103.03 | 73.97 | 104.34 | 34.59 |
@@ -367,6 +383,8 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 ### Distributed ACR & Real Mobile Hardware
 
+- **Multi-Shard ACR Scaling (`bench/db/bench_aliendb_acr.aln`, 1 -> 32 shards)**: **55.2M reads/s** (1 shard) -> **214.1M reads/s** (4 shards) and **3.43M writes/s** (1 shard) -> **11.43M writes/s** (4 shards), **10.03M writes/s** at 32 shards.
+- **Zero-ETL AlienDB <-> AlienDW HTAP (`bench/db/bench_htap_dw.aln`)**: 50,000-row zero-copy `ColSegment` handoff in **1.48-1.63 ms** (**71.8x-82.7x** vs row ingest); live concurrent ACR HTAP sustains **178,312 tx/s** OLTP + **1,099 rollups/s** OLAP on the same snapshot with bit-exact checksum parity (`dw=243513136 == db=243513136`).
 - **8-Shard ACR Cluster (`W5`, 160k parallel reads)**: AlienDB ACR (`8` workers) **0.36 ms** vs 8-file SQLite3 pthreads **65 ms** (**~180x**).
 - **Apple Silicon M4 Pro (`arm64` macOS, Apple `clang -O3`, same-process `--lib` vs system `-lsqlite3`, 3-run median)**:
   - `W1` 500k PK (AlienDB includes table build): **13.01 ms** vs SQLite3 **158.26 ms** (**12.2x**).

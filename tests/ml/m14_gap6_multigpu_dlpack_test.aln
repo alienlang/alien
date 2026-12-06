@@ -70,14 +70,14 @@
     (let ((_r (rt/rt-free sess (car hs))))
       (free-all! sess (cdr hs)))))
 
-;; Resolves the alien-ml-rt daemon binary path, building it if absent.
+;; Resolves the alien-ml-rt daemon binary path via env override or source-hash-checked rt-build-daemon.
 (def- ensure-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((env-rt (sh/getenv "ALIEN_ML_RT_BIN")))
+  (let ((env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+        (env-rt2 (sh/getenv "ALIEN_ML_RT")))
     (cond
       ((and (stringp env-rt) (fx> (len env-rt) 0) (sh/exec-p env-rt)) env-rt)
-      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-      ((sh/exec-p "build/alien-ml-rt") "build/alien-ml-rt")
-      (t (str (ok! "build daemon" (rt/rt-build-daemon "ext/ml/build/alien-ml-rt" nil)))))))
+      ((and (stringp env-rt2) (fx> (len env-rt2) 0) (sh/exec-p env-rt2)) env-rt2)
+      (t (str (ok! "build daemon" (rt/rt-build-daemon "." nil)))))))
 
 ;; Builds deterministic f64 list of length n for rank r: (r + 1) * 0.5 + ((i mod 13) - 6) * 0.25.
 (def- mk-vals ((r i64) (i i64) (n i64) (acc (list f64))) -> (list f64)

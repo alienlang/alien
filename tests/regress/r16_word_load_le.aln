@@ -1,0 +1,61 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Fixnum little-endian word loads (bytes-u16-at, bytes-u32-at, bytes-u56-at) on the typed inline, constant-offset,
+;; untyped runtime and first-class paths, at the first and last valid offsets of bytes that all have the top bit set.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; Nine bytes F1 82 E3 94 A5 B6 C7 D8 E9 (every top bit set).
+(def- hi-bytes () -> str
+  (bytes-concat (list (bytes-byte 241) (bytes-byte 130) (bytes-byte 227) (bytes-byte 148) (bytes-byte 165)
+                      (bytes-byte 182) (bytes-byte 199) (bytes-byte 216) (bytes-byte 233))))
+
+;; Deterministic 64-byte pseudo-random string (LCG high bytes).
+(def- noise ((i i64) (x i64) (acc (list str))) -> str
+  (if (fx= i 64) (bytes-concat (reverse acc))
+    (let ((nx (fxand (fx+ (fx* x 6364136223) 1442695040) 1152921504606846975)))
+      (noise (fx+ i 1) nx (cons (bytes-byte (fxshr nx 52)) acc)))))
+
+;; Typed loads lower inline on a proven string.
+(def- t16 ((s str) (i i64)) -> i64 (bytes-u16-at s i))
+(def- t32 ((s str) (i i64)) -> i64 (bytes-u32-at s i))
+(def- t56 ((s str) (i i64)) -> i64 (bytes-u56-at s i))
+
+;; Constant offsets fold into the load displacement.
+(def- c16 ((s str)) -> i64 (bytes-u16-at s 7))
+(def- c56 ((s str)) -> i64 (bytes-u56-at s 2))
+(def- c56z ((s str)) -> i64 (bytes-u56-at s 0))
+
+;; Untyped calls go through the runtime routines.
+(def- u16 (s i) (bytes-u16-at (dyn s) (dyn i)))
+(def- u32 (s i) (bytes-u32-at (dyn s) (dyn i)))
+(def- u56 (s i) (bytes-u56-at (dyn s) (dyn i)))
+
+;; Sum every valid load of width w over s (typed and untyped must agree).
+(def- sum-typed ((s str) (w i64) (i i64) (acc i64)) -> i64
+  (if (fx> (fx+ i w) (len s)) acc
+    (sum-typed s w (fx+ i 1)
+      (fxand (fx+ acc (cond ((fx= w 2) (t16 s i)) ((fx= w 4) (t32 s i)) (t (t56 s i)))) 1152921504606846975))))
+
+(def- sum-untyped (s w i acc)
+  (if (fx> (fx+ i w) (len s)) acc
+    (sum-untyped s w (fx+ i 1)
+      (fxand (fx+ acc (cond ((fx= w 2) (u16 s i)) ((fx= w 4) (u32 s i)) (t (u56 s i)))) 1152921504606846975))))
+
+(def main () !try
+  (let ((s (hi-bytes))
+        (r (noise 0 12345 nil)))
+    (list (t16 s 0) (t16 s 7) (t32 s 0) (t32 s 5) (t56 s 0) (t56 s 2)
+          (c16 s) (c56 s) (c56z s) (c56z "abcdefg")
+          (u16 s 0) (u16 s 7) (u32 s 5) (u56 s 2)
+          (funcall (dyn bytes-u16-at) s 3) (funcall (dyn bytes-u56-at) s 1)
+          (list (sum-typed r 2 0 0) (sum-typed r 4 0 0) (sum-typed r 7 0 0))
+          (list (sum-untyped r 2 0 0) (sum-untyped r 4 0 0) (sum-untyped r 7 0 0))
+          (xa-try (lambda () (t16 s 8)))
+          (xa-try (lambda () (t56 s 3)))
+          (xa-try (lambda () (t56 (dyn "abcdef") 0)))
+          (xa-try (lambda () (u56 s -1)))
+          (xa-try (lambda () (u16 s "x")))
+          (xa-try (lambda () (u16 s 1152921504606846976)))
+          (xa-try (lambda () (u56 5 0)))
+          (xa-try (lambda () (u16 "" 0))))))

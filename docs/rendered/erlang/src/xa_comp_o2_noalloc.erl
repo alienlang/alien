@@ -78,31 +78,35 @@ xa_o2_noalloc_builtin2_p(Hn, Args, Hasraw) ->
     case (Hn =:= "vec-ref") of
         true -> (al_nth(1, Args) =:= 0);
         false ->
-            xa_str_in(
-                Hn,
-                "eq",
-                "fx+",
-                "fx-",
-                "fx*",
-                "fx/",
-                "fxmod",
-                "fx<",
-                "fx>",
-                "fx<=",
-                "fx>=",
-                "fx=",
-                "fxand",
-                "fxor",
-                "fxxor",
-                "fxshl",
-                "fxshr",
-                "char-code-at",
-                "byte",
-                "bytes-skip-ws",
-                "bytes-scan-atom",
-                "i32-vec-ref",
-                "u8-vec-ref"
-            )
+            case xa_word_pure2_p(Hn) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_str_in(
+                        Hn,
+                        "eq",
+                        "fx+",
+                        "fx-",
+                        "fx*",
+                        "fx/",
+                        "fxmod",
+                        "fx<",
+                        "fx>",
+                        "fx<=",
+                        "fx>=",
+                        "fx=",
+                        "fxand",
+                        "fxor",
+                        "fxxor",
+                        "fxshl",
+                        "fxshr",
+                        "char-code-at",
+                        "byte",
+                        "bytes-skip-ws",
+                        "bytes-scan-atom",
+                        "i32-vec-ref",
+                        "u8-vec-ref"
+                    )
+            end
     end.
 
 %% Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).

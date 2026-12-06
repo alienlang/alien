@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 137 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 180 fns, 0 structs | 25 effectful]
 % effects: sys-exec=9
 -module(alien_mod).
--export([xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_constrained_p/1, xac_impl_clauses/1, xac_def_clause_p/1, xac_super_kw_p/1, xac_is_trait_form_p/1, xac_trait_defs_loop/2, xac_trait_clauses/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_p/1, xac_prune_candidate_p/1, xac_prune_split_loop/3, xac_prune_split_body/3, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/4, xac_prune_forms_loop/4, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2]).
+-export([xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_constrained_p/1, xac_impl_clauses/1, xac_def_clause_p/1, xac_super_kw_p/1, xac_is_trait_form_p/1, xac_trait_defs_loop/2, xac_trait_clauses/1, xac_count_contracts_loop/8, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_p/1, xac_prune_candidate_p/1, xac_prune_all_defs/2, xac_prune_tdecl_p/1, xac_prune_put_name/2, xac_prune_variant_names/2, xac_prune_tdecl_add/3, xac_prune_tdecls/2, xac_prune_head_arity/1, xac_prune_plain_type_p/2, xac_prune_plain_types_p/2, xac_prune_pa_pass/5, xac_prune_pa_fix/3, xac_prune_obl_tnames/3, xac_prune_params_plain_p/2, xac_prune_sig_plain_p/2, xac_prune_strip_suffix/2, xac_prune_tname_ends/5, xac_prune_tname_starts/4, xac_prune_any_tname_p/2, xac_prune_any_in_p/2, xac_prune_binds_plain_p/2, xac_prune_lambda_obl_p/2, xac_prune_def_obl_p/2, xac_prune_node_obl_p/3, xac_prune_has_quoted_sym_p/1, xac_prune_walk_obl_p/3, xac_prune_def_infos/4, xac_prune_obl_pass/3, xac_prune_obl_fix/2, xac_prune_obligated_names/1, xac_refined_alias_body_p/2, xac_ra_pass/5, xac_ra_fix/3, xac_refined_alias_names/1, xac_params_alias_p/2, xac_def_alias_refined_p/3, xac_prune_lib_mod_p/2, xac_prune_cand_in_p/4, xac_prune_split_loop/6, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/7, xac_prune_dropped/3, xac_prune_verify_forms/2, xac_prune_lib_filter/4, xac_prune_str_set/2, xac_prune_entry_part/1, xac_prune_lib_mods_text/2, xac_prune_lib_mods/2, xac_verify_lib_mods/2, xac_prune_verify_file/4, xac_verify_runtime_source/2, xac_count_native_loop/9, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/11, xac_verify_file/12, xac_verify_snapshot/10, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/13, xac_verify_native_snapshot/9, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2]).
 
 %% Return the length of a proper list, or -1 if the list is dotted/improper.
 % -spec xac_proper_list_len_loop(any(), integer()) -> integer().
@@ -895,8 +895,8 @@ xac_trait_clauses(F) ->
     end.
 
 %% Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
-% -spec xac_count_contracts_loop(list(any()), integer(), any(), xac_strintmap(), xac_strintmap(), xac_opts(), xac_modtypemap()) -> integer().
-xac_count_contracts_loop(Forms, Acc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) ->
+% -spec xac_count_contracts_loop(list(any()), integer(), any(), xac_strintmap(), xac_strintmap(), xac_opts(), xac_modtypemap(), xac_strset()) -> integer().
+xac_count_contracts_loop(Forms, Acc, CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
         false ->
@@ -913,20 +913,21 @@ xac_count_contracts_loop(Forms, Acc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) ->
                     true -> BaseTmap;
                     false -> xac_bind_imported_tkeys(maps:keys(Mt), Mname, nil, true, BaseTmap)
                 end,
-                SubCnt = xac_count_contracts_loop(al_cdr(al_cdr(F)), 0, Mname, ModT, ModT, Mexps, Mtyps),
-                xac_count_contracts_loop(Rem, (Acc + SubCnt), CurMod, BaseTmap, Tmap, Mexps, Mtyps);
+                SubCnt = xac_count_contracts_loop(al_cdr(al_cdr(F)), 0, Mname, ModT, ModT, Mexps, Mtyps, Ra),
+                xac_count_contracts_loop(Rem, (Acc + SubCnt), CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra);
                 false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= import)) of
                     true -> Nt = xac_apply_imp_types(F, CurMod, Tmap, Mexps, Mtyps),
-                    xac_count_contracts_loop(Rem, Acc, CurMod, BaseTmap, Nt, Mexps, Mtyps);
+                    xac_count_contracts_loop(Rem, Acc, CurMod, BaseTmap, Nt, Mexps, Mtyps, Ra);
                     false -> case al_truthy(xac_is_impl_form_p(F)) of
-                        true -> SubCnt_1 = xac_count_contracts_loop(xac_impl_clauses(F), 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps),
-                        xac_count_contracts_loop(Rem, (Acc + SubCnt_1), CurMod, BaseTmap, Tmap, Mexps, Mtyps);
+                        true -> SubCnt_1 = xac_count_contracts_loop(xac_impl_clauses(F), 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra),
+                        xac_count_contracts_loop(Rem, (Acc + SubCnt_1), CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra);
                         false -> case al_truthy(xac_is_trait_form_p(F)) of
-                            true -> SubCnt_2 = xac_count_contracts_loop(xac_trait_clauses(F), 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps),
-                            xac_count_contracts_loop(Rem, (Acc + SubCnt_2), CurMod, BaseTmap, Tmap, Mexps, Mtyps);
+                            true -> SubCnt_2 = xac_count_contracts_loop(xac_trait_clauses(F), 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra),
+                            xac_count_contracts_loop(Rem, (Acc + SubCnt_2), CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra);
                             false -> xac_count_contracts_loop(
                                 Rem,
-                                case al_truthy(xac_defun_has_ensures_with(F, Tmap)) of
+                                case (al_truthy(xac_defun_has_ensures_with(F, Tmap)) orelse
+                                    al_truthy(xac_def_alias_refined_p(F, Ra, nil))) of
                                     true -> (Acc + 1);
                                     false -> Acc
                                 end,
@@ -934,7 +935,8 @@ xac_count_contracts_loop(Forms, Acc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) ->
                                 BaseTmap,
                                 Tmap,
                                 Mexps,
-                                Mtyps
+                                Mtyps,
+                                Ra
                             )
                         end
                     end
@@ -992,7 +994,7 @@ xac_count_contracts_file(Path) ->
             St = xac_collect_mod_tdecls_state(forms, nil, #{}, #{}),
             BaseT = al_car(St),
             Mtyps = al_cdr(St),
-            al_cons(true, xac_count_contracts_loop(forms, 0, nil, BaseT, BaseT, #{}, Mtyps))
+            al_cons(true, xac_count_contracts_loop(forms, 0, nil, BaseT, BaseT, #{}, Mtyps, xac_refined_alias_names(forms)))
         end
     ).
 
@@ -1264,32 +1266,669 @@ xac_prune_maybe_contract_p(F) ->
 xac_prune_candidate_p(F) ->
     ((not al_null(xac_prune_def_name(F))) andalso (not al_truthy(xac_prune_maybe_contract_p(F)))).
 
-%% Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
-%% (module ...) forms; roots are every other form (module export lists excluded).
-% -spec xac_prune_split_loop(list(any()), list(any()), list(any())) -> {list(any()), list(any())}.
-xac_prune_split_loop(Forms, Cands, Roots) ->
+%% Gather every def form of a program: top level, module bodies, and impl and trait method clauses.
+% -spec xac_prune_all_defs(any(), list(any())) -> list(any()).
+xac_prune_all_defs(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            Rem = al_cdr(Forms),
+            case (not al_null(xac_prune_def_name(F))) of
+                true -> xac_prune_all_defs(Rem, al_cons(F, Acc));
+                false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module) andalso al_pairp(al_cdr(F))) of
+                    true -> xac_prune_all_defs(Rem, xac_prune_all_defs(al_cdr(al_cdr(F)), Acc));
+                    false -> case al_truthy(xac_is_impl_form_p(F)) of
+                        true -> xac_prune_all_defs(Rem, xac_prune_all_defs(xac_impl_clauses(F), Acc));
+                        false -> case al_truthy(xac_is_trait_form_p(F)) of
+                            true -> xac_prune_all_defs(Rem, xac_prune_all_defs(xac_trait_clauses(F), Acc));
+                            false -> xac_prune_all_defs(Rem, Acc)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Is `f` a type declaration (struct, defstruct, data, type, enum or newtype) with a header?
+% -spec xac_prune_tdecl_p(any()) -> boolean().
+xac_prune_tdecl_p(F) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case is_atom(al_car(F)) of
+                true ->
+                    case al_pairp(al_cdr(F)) of
+                        true ->
+                            begin
+                                H = string:lowercase(al_str(al_car(F))),
+                                ((H =:= "struct") orelse
+                                    (H =:= "defstruct") orelse
+                                    (H =:= "data") orelse
+                                    (H =:= "type") orelse
+                                    (H =:= "enum") orelse
+                                    (H =:= "newtype"))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Add a declared name to `acc` both as written and with trailing '?'/'!' stripped, the two spellings
+%% xac-prune-any-tname-p compares mentioned symbols against.
+% -spec xac_prune_put_name(xac_strset(), string()) -> xac_strset().
+xac_prune_put_name(Acc, Nm) ->
+    al_put(al_put(Acc, Nm, true), xac_prune_strip_suffix(Nm, al_len(Nm)), true).
+
+%% Add the variant names of an ADT or enum body (bare symbols and clause heads) to `acc`.
+% -spec xac_prune_variant_names(any(), xac_strset()) -> xac_strset().
+xac_prune_variant_names(Vs, Acc) ->
+    case (not (is_list(Vs) andalso Vs =/= [])) of
+        true -> Acc;
+        false -> case is_atom(al_car(Vs)) of
+            true -> xac_prune_variant_names(al_cdr(Vs), xac_prune_put_name(Acc, xac_sym_base_name(al_car(Vs))));
+            false -> case (al_pairp(al_car(Vs)) andalso is_atom(al_car(al_car(Vs)))) of
+                true -> xac_prune_variant_names(al_cdr(Vs), xac_prune_put_name(Acc, xac_sym_base_name(al_car(al_car(Vs)))));
+                false -> xac_prune_variant_names(al_cdr(Vs), Acc)
+            end
+        end
+    end.
+
+%% Record one type declaration: an unparameterized `(type NAME body)` alias seen once goes to the alias map;
+%% every other declared name (structs, ADTs, enums, newtypes, their variants, parameterized or repeated
+%% aliases) goes to `others`. Returns (aliases . others).
+% -spec xac_prune_tdecl_add(any(), #{string() => any()}, xac_strset()) -> {#{string() => any()}, xac_strset()}.
+xac_prune_tdecl_add(F, Al, Others) ->
+    H = string:lowercase(al_str(al_car(F))),
+    Raw = xac_type_hdr_name(al_car(al_cdr(F))),
+    Nm = case (Raw =:= nil orelse Raw =:= []) of
+        true -> nil;
+        false -> xac_sym_base_name(Raw)
+    end,
+    O1 = case ((H =:= "data") orelse (H =:= "enum")) of
+        true -> xac_prune_variant_names(al_cdr(al_cdr(F)), Others);
+        false -> Others
+    end,
+    case (Nm =:= nil orelse Nm =:= []) of
+        true -> al_cons(Al, O1);
+        false -> case ((H =:= "type") andalso
+            is_atom(al_car(al_cdr(F))) andalso
+            (xac_proper_list_len_loop(F, 0) =:= 3) andalso
+            (not maps:is_key(Nm, Al))) of
+            true -> al_cons(al_put(Al, Nm, al_nth(2, F)), O1);
+            false -> al_cons(Al, xac_prune_put_name(O1, Nm))
+        end
+    end.
+
+%% Collect the type declarations of a program at any nesting as (aliases . others) (xac-prune-tdecl-add).
+% -spec xac_prune_tdecls(any(), {#{string() => any()}, xac_strset()}) -> {#{string() => any()}, xac_strset()}.
+xac_prune_tdecls(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            Rem = al_cdr(Forms),
+            case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module) andalso al_pairp(al_cdr(F))) of
+                true -> xac_prune_tdecls(Rem, xac_prune_tdecls(al_cdr(al_cdr(F)), Acc));
+                false -> case al_truthy(xac_prune_tdecl_p(F)) of
+                    true -> xac_prune_tdecls(Rem, xac_prune_tdecl_add(F, al_car(Acc), al_cdr(Acc)));
+                    false -> xac_prune_tdecls(Rem, Acc)
+                end
+            end
+    end.
+
+%% Arity a compound plain type head takes: 1 for list/pvec/?/future/vec (a second `vec` argument is a
+%% length index), 2 for pair/map, -1 (one or more) for tuple, -2 (two or more) for or, and 0 for every other
+%% head (scalars, typed vectors, fn, values, user types), which is never plain.
+% -spec xac_prune_head_arity(any()) -> integer().
+xac_prune_head_arity(H) ->
+    case (not is_atom(H)) of
+        true -> 0;
+        false ->
+            S = xac_unbang_str(H),
+            case ((S =:= "list") orelse
+                (S =:= "pvec") orelse
+                (S =:= "?") orelse
+                (S =:= "future") orelse
+                (S =:= "vec") orelse
+                (S =:= "vector")) of
+                true -> 1;
+                false -> case ((S =:= "pair") orelse (S =:= "map")) of
+                    true -> 2;
+                    false -> case (S =:= "tuple") of
+                        true -> -1;
+                        false -> case (S =:= "or") of
+                            true -> -2;
+                            false -> 0
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Is a type expression built purely from builtin type names, well-formed unions, lists, pairs, maps, tuples
+%% and options of them, and the plain aliases `pa` (no refinement, struct, ADT, singleton symbol, literal,
+%% function type or length index)?
+% -spec xac_prune_plain_type_p(any(), xac_strset()) -> boolean().
+xac_prune_plain_type_p(Ty, Pa) ->
+    case is_atom(Ty) of
+        true -> case xac_known_prim_type_p(Ty) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                maps:is_key(xac_sym_base_name(Ty), Pa)
+        end;
+        false -> case (is_list(Ty) andalso Ty =/= []) of
+            true -> Ar = xac_prune_head_arity(al_car(Ty)),
+            N = xac_proper_list_len_loop(al_cdr(Ty), 0),
+            case (not (Ar =:= 0)) of
+                true ->
+                    case al_truthy(case (Ar > 0) of
+                        true -> (N =:= Ar);
+                        false -> (N >= al_wrap((0 - Ar)))
+                    end) of
+                        true ->
+                            xac_prune_plain_types_p(al_cdr(Ty), Pa);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Is every element of a proper list a plain type (xac-prune-plain-type-p)?
+% -spec xac_prune_plain_types_p(any(), xac_strset()) -> boolean().
+xac_prune_plain_types_p(Ts, Pa) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> true;
+        false -> case (is_list(Ts) andalso Ts =/= []) of
+            true -> case al_truthy(xac_prune_plain_type_p(al_car(Ts), Pa)) of
+                true ->
+                    xac_prune_plain_types_p(al_cdr(Ts), Pa);
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% One pass of the plain-alias fixpoint: add each alias outside `others` whose body is plain under `pa`.
+%% Returns (changed . pa).
+% -spec xac_prune_pa_pass(list(string()), #{string() => any()}, xac_strset(), xac_strset(), boolean()) -> {boolean(), xac_strset()}.
+xac_prune_pa_pass(Names, Al, Others, Pa, Changed) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Changed, Pa);
+        false -> case ((not maps:is_key(al_car(Names), Pa)) andalso
+            (not maps:is_key(al_car(Names), Others)) andalso
+            al_truthy(xac_prune_plain_type_p(maps:get(al_car(Names), Al, nil), Pa))) of
+            true -> xac_prune_pa_pass(al_cdr(Names), Al, Others, al_put(Pa, al_car(Names), true), true);
+            false -> xac_prune_pa_pass(al_cdr(Names), Al, Others, Pa, Changed)
+        end
+    end.
+
+%% Iterate xac-prune-pa-pass to its fixpoint: the aliases that only rename plain types.
+% -spec xac_prune_pa_fix(#{string() => any()}, xac_strset(), xac_strset()) -> xac_strset().
+xac_prune_pa_fix(Al, Others, Pa) ->
+    R = xac_prune_pa_pass(maps:keys(Al), Al, Others, Pa, nil),
+    case al_truthy(al_car(R)) of
+        true -> xac_prune_pa_fix(Al, Others, al_cdr(R));
+        false -> al_cdr(R)
+    end.
+
+%% Declared type names that may carry an obligation: every name in `others` plus each alias not in `pa`.
+% -spec xac_prune_obl_tnames(list(string()), xac_strset(), xac_strset()) -> xac_strset().
+xac_prune_obl_tnames(Names, Pa, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> case maps:is_key(al_car(Names), Pa) of
+            true -> xac_prune_obl_tnames(al_cdr(Names), Pa, Acc);
+            false -> xac_prune_obl_tnames(al_cdr(Names), Pa, xac_prune_put_name(Acc, al_car(Names)))
+        end
+    end.
+
+%% Is every parameter of a def either bare or a two-element `(name type)` with a plain type?
+% -spec xac_prune_params_plain_p(any(), xac_strset()) -> boolean().
+xac_prune_params_plain_p(Ps, Pa) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case (not (is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> case is_atom(al_car(Ps)) of
+                true -> xac_prune_params_plain_p(al_cdr(Ps), Pa);
+                false -> case (al_pairp(al_car(Ps)) andalso
+                    al_pairp(al_cdr(al_car(Ps))) andalso
+                    al_null(al_cdr(al_cdr(al_car(Ps))))) of
+                    true -> case al_truthy(xac_prune_plain_type_p(al_car(al_cdr(al_car(Ps))), Pa)) of
+                        true ->
+                            xac_prune_params_plain_p(al_cdr(Ps), Pa);
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Are the parameter annotations and the declared return type (if any) of def `f` all plain?
+% -spec xac_prune_sig_plain_p(any(), xac_strset()) -> boolean().
+xac_prune_sig_plain_p(F, Pa) ->
+    After = al_cdr(al_cdr(al_cdr(F))),
+    case al_truthy(xac_prune_params_plain_p(al_nth(2, F), Pa)) of
+        true ->
+            case (not ((is_list(After) andalso After =/= []) andalso
+    al_truthy(xac_arrow_sym_p(al_car(After))) andalso
+    al_pairp(al_cdr(After)))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xac_prune_plain_type_p(al_car(al_cdr(After)), Pa)
+            end;
+        false -> nil
+    end.
+
+%% Drop trailing '?' and '!' bytes from the first `n` bytes of `s`.
+% -spec xac_prune_strip_suffix(string(), integer()) -> string().
+xac_prune_strip_suffix(S, N) ->
+    case ((N > 0) andalso
+        ((al_at(S, al_wrap((N - 1))) =:= 63) orelse (al_at(S, al_wrap((N - 1))) =:= 33))) of
+        true -> xac_prune_strip_suffix(S, al_wrap((N - 1)));
+        false -> al_sub(S, 0, N)
+    end.
+
+%% Is some run of '-'-separated components of `s` starting at byte `i` (ending at or after `j`) in `tn`?
+% -spec xac_prune_tname_ends(string(), integer(), integer(), integer(), xac_strset()) -> boolean().
+xac_prune_tname_ends(S, I, J, N, Tn) ->
+    D = string_find(S, "-", J),
+    case (D < 0) of
+        true -> maps:is_key(al_sub(S, I, N), Tn);
+        false ->
+            case maps:is_key(al_sub(S, I, D), Tn) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xac_prune_tname_ends(S, I, al_wrap((D + 1)), N, Tn)
+            end
+    end.
+
+%% Try every component start of `s` at or after byte `i` for xac-prune-tname-ends.
+% -spec xac_prune_tname_starts(string(), integer(), integer(), xac_strset()) -> boolean().
+xac_prune_tname_starts(S, I, N, Tn) ->
+    case (I > N) of
+        true -> nil;
+        false -> case al_truthy(xac_prune_tname_ends(S, I, I, N, Tn)) of
+            true -> true;
+            false -> D = string_find(S, "-", I),
+            case (D < 0) of
+                true -> nil;
+                false -> xac_prune_tname_starts(S, al_wrap((D + 1)), N, Tn)
+            end
+        end
+    end.
+
+%% Does any mentioned symbol name a declared type or contain one as a run of '-'-separated components (after
+%% trailing '?'/'!'), the way struct/ADT constructors, accessors and predicates (make-s, s-a, s?) do?
+% -spec xac_prune_any_tname_p(list(string()), xac_strset()) -> boolean().
+xac_prune_any_tname_p(Syms, Tn) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> nil;
+        false -> case al_truthy(xac_prune_tname_starts(al_car(Syms), 0, al_len(al_car(Syms)), Tn)) of
+            true -> true;
+            false -> case al_truthy(begin
+                Core = xac_prune_strip_suffix(al_car(Syms), al_len(al_car(Syms))),
+                xac_prune_tname_starts(Core, 0, al_len(Core), Tn)
+            end) of
+                true -> true;
+                false -> xac_prune_any_tname_p(al_cdr(Syms), Tn)
+            end
+        end
+    end.
+
+%% Is any string of `xs` in the set `s`?
+% -spec xac_prune_any_in_p(list(string()), xac_strset()) -> boolean().
+xac_prune_any_in_p(Xs, S) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case maps:is_key(al_car(Xs), S) of
+            true -> true;
+            false -> xac_prune_any_in_p(al_cdr(Xs), S)
+        end
+    end.
+
+%% Is a `let`-family binding list free of non-plain `((name type) value)` annotations?
+% -spec xac_prune_binds_plain_p(any(), xac_strset()) -> boolean().
+xac_prune_binds_plain_p(Bs, Pa) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> true;
+        false -> case (al_pairp(al_car(Bs)) andalso al_pairp(al_car(al_car(Bs)))) of
+            true -> case al_truthy(xac_prune_params_plain_p([al_car(al_car(Bs))], Pa)) of
+                true ->
+                    xac_prune_binds_plain_p(al_cdr(Bs), Pa);
+                false -> nil
+            end;
+            false -> xac_prune_binds_plain_p(al_cdr(Bs), Pa)
+        end
+    end.
+
+%% Does a lambda/fn form carry a non-plain parameter or `-> type` annotation?
+% -spec xac_prune_lambda_obl_p(any(), xac_strset()) -> boolean().
+xac_prune_lambda_obl_p(E, Pa) ->
+    case (not al_pairp(al_cdr(E))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_truthy(xac_prune_params_plain_p(al_car(al_cdr(E)), Pa))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case al_pairp(al_cdr(al_cdr(E))) of
+                        true ->
+                            case al_truthy(xac_arrow_sym_p(al_car(al_cdr(al_cdr(E))))) of
+                                true ->
+                                    ((not al_pairp(al_cdr(al_cdr(al_cdr(E))))) orelse
+                                        (not al_truthy(xac_prune_plain_type_p(al_car(al_cdr(al_cdr(al_cdr(E)))), Pa))));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Does a def/def-/defun/defun-local form carry an own obligation: a possible contract, a generic header (type
+%% or length parameters), or a non-plain signature?
+% -spec xac_prune_def_obl_p(any(), xac_strset()) -> boolean().
+xac_prune_def_obl_p(E, Pa) ->
+    case xac_prune_maybe_contract_p(E) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (al_pairp(al_car(al_cdr(E))) orelse (not al_truthy(xac_prune_sig_plain_p(E, Pa))))
+    end.
+
+%% Does one subform of a def carry a Wave-T12 annotation: a non-plain lambda/let/bind/nested-def annotation,
+%% a typed-vector head `(i64-vec ...)`, a `(vec T N)` whose element is a type name, or an `or` with a quoted
+%% singleton symbol? Over-approximates on ordinary code (only keeps more defs).
+% -spec xac_prune_node_obl_p(any(), xac_strset(), xac_strset()) -> boolean().
+xac_prune_node_obl_p(E, Pa, Tn) ->
+    H = case is_atom(al_car(E)) of
+        true -> xac_unbang_str(al_car(E));
+        false -> ""
+    end,
+    case (not al_null(xac_prune_def_name(E))) of
+        true -> xac_prune_def_obl_p(E, Pa);
+        false -> case ((H =:= "lambda") orelse (H =:= "fn")) of
+            true -> xac_prune_lambda_obl_p(E, Pa);
+            false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "letrec") orelse (H =:= "letrec*")) of
+                true -> (al_pairp(al_cdr(E)) andalso (not al_truthy(xac_prune_binds_plain_p(al_car(al_cdr(E)), Pa))));
+                false -> case (H =:= "bind") of
+                    true -> (al_pairp(al_cdr(E)) andalso (not al_truthy(xac_prune_params_plain_p(al_car(al_cdr(E)), Pa))));
+                    false -> case ((H =:= "i64-vec") orelse
+                        (H =:= "f64-vec") orelse
+                        (H =:= "f32-vec") orelse
+                        (H =:= "i32-vec") orelse
+                        (H =:= "u8-vec")) of
+                        true -> true;
+                        false -> case ((H =:= "vec") orelse (H =:= "vector")) of
+                            true -> case al_pairp(al_cdr(E)) of
+                                true ->
+                                    case al_pairp(al_cdr(al_cdr(E))) of
+                                        true ->
+                                            case is_atom(al_car(al_cdr(E))) of
+                                                true ->
+                                                    case xac_known_prim_type_p(al_car(al_cdr(E))) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            (maps:is_key(xac_sym_base_name(al_car(al_cdr(E))), Pa) orelse
+                                                                maps:is_key(xac_sym_base_name(al_car(al_cdr(E))), Tn))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                            false -> case (H =:= "or") of
+                                true -> xac_prune_has_quoted_sym_p(al_cdr(E));
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Does a list contain a quoted symbol element `'s`?
+% -spec xac_prune_has_quoted_sym_p(any()) -> boolean().
+xac_prune_has_quoted_sym_p(Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Xs)) andalso
+            (al_car(al_car(Xs)) =:= quote) andalso
+            al_pairp(al_cdr(al_car(Xs))) andalso
+            is_atom(al_car(al_cdr(al_car(Xs))))) of
+            true -> true;
+            false -> xac_prune_has_quoted_sym_p(al_cdr(Xs))
+        end
+    end.
+
+%% Walk every subform (lists, improper tails and vector literals) on an explicit stack, reporting whether any
+%% carries a Wave-T12 annotation (xac-prune-node-obl-p).
+% -spec xac_prune_walk_obl_p(list(any()), xac_strset(), xac_strset()) -> boolean().
+xac_prune_walk_obl_p(Stk, Pa, Tn) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            E = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (is_list(E) andalso E =/= []) of
+                true -> case al_truthy(xac_prune_node_obl_p(E, Pa, Tn)) of
+                    true -> true;
+                    false -> xac_prune_walk_obl_p([al_car(E) | al_cons(al_cdr(E), Rem)], Pa, Tn)
+                end;
+                false -> case (is_tuple(E) andalso element(1, E) =:= al_vec) of
+                    true -> xac_prune_walk_obl_p(xac_push_vec_elems(E, al_wrap((al_len(E) - 1)), Rem), Pa, Tn);
+                    false -> xac_prune_walk_obl_p(Rem, Pa, Tn)
+                end
+            end
+    end.
+
+%% Per-def facts for the obligation fixpoint: (vec base-name mentioned-symbols self-obligated), where a def is
+%% self-obligated when it or any subform carries an own obligation or annotation (xac-prune-walk-obl-p) or it
+%% mentions an obligation-bearing declared type name `tn`.
+% -spec xac_prune_def_infos(list(any()), xac_strset(), xac_strset(), list(any())) -> list(any()).
+xac_prune_def_infos(Defs, Pa, Tn, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Defs),
+            Syms = maps:keys(xac_prune_scan_syms([F], #{})),
+            Self = case xac_prune_walk_obl_p([F], Pa, Tn) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xac_prune_any_tname_p(Syms, Tn)
+            end,
+            xac_prune_def_infos(al_cdr(Defs), Pa, Tn, al_cons(al_vec([xac_prune_def_name(F), Syms, Self]), Acc))
+    end.
+
+%% One propagation pass: add each def that is self-obligated or mentions an obligated name. Returns (changed . set).
+% -spec xac_prune_obl_pass(list(any()), xac_strset(), boolean()) -> {boolean(), xac_strset()}.
+xac_prune_obl_pass(Infos, Obl, Changed) ->
+    case (Infos =:= nil orelse Infos =:= []) of
+        true -> al_cons(Changed, Obl);
+        false ->
+            Inf = al_car(Infos),
+            Nm = al_at(Inf, 0),
+            case ((not maps:is_key(Nm, Obl)) andalso
+                (al_truthy(al_at(Inf, 2)) orelse al_truthy(xac_prune_any_in_p(al_at(Inf, 1), Obl)))) of
+                true -> xac_prune_obl_pass(al_cdr(Infos), al_put(Obl, Nm, true), true);
+                false -> xac_prune_obl_pass(al_cdr(Infos), Obl, Changed)
+            end
+    end.
+
+%% Iterate xac-prune-obl-pass to its fixpoint.
+% -spec xac_prune_obl_fix(list(any()), xac_strset()) -> xac_strset().
+xac_prune_obl_fix(Infos, Obl) ->
+    R = xac_prune_obl_pass(Infos, Obl, nil),
+    case al_truthy(al_car(R)) of
+        true -> xac_prune_obl_fix(Infos, al_cdr(R));
+        false -> al_cdr(R)
+    end.
+
+%% Base names of every def that carries, or reaches by mention, a contract or a derived Wave-T12 obligation.
+% -spec xac_prune_obligated_names(list(any())) -> xac_strset().
+xac_prune_obligated_names(Forms) ->
+    Td = xac_prune_tdecls(Forms, al_cons(#{}, #{})),
+    Pa = xac_prune_pa_fix(al_car(Td), al_cdr(Td), #{}),
+    Tn = xac_prune_obl_tnames(maps:keys(al_car(Td)), Pa, al_cdr(Td)),
+    xac_prune_obl_fix(xac_prune_def_infos(xac_prune_all_defs(Forms, nil), Pa, Tn, nil), #{}).
+
+%% Is an alias body a refinement `(base binder pred)` over a scalar base or a refined alias in `ra` (with a
+%% comparison/logical predicate head), or a plain rename of a refined alias?
+% -spec xac_refined_alias_body_p(any(), xac_strset()) -> boolean().
+xac_refined_alias_body_p(B, Ra) ->
+    case is_atom(B) of
+        true -> maps:is_key(xac_sym_base_name(B), Ra);
+        false -> case ((is_list(B) andalso B =/= []) andalso
+            (xac_proper_list_len_loop(B, 0) =:= 3) andalso
+            is_atom(al_car(B)) andalso
+            is_atom(al_car(al_cdr(B)))) of
+            true -> H = xac_unbang_str(al_car(B)),
+            case ((H =:= "i64") orelse
+                (H =:= "int") orelse
+                (H =:= "integer") orelse
+                (H =:= "fixnum") orelse
+                (H =:= "num") orelse
+                (H =:= "number") orelse
+                (H =:= "f64") orelse
+                (H =:= "float") orelse
+                maps:is_key(xac_sym_base_name(al_car(B)), Ra)) of
+                true ->
+                    xac_ret_pred_head_p(al_nth(2, B));
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% One pass of the refined-alias fixpoint over the unique aliases outside `others`. Returns (changed . ra).
+% -spec xac_ra_pass(list(string()), #{string() => any()}, xac_strset(), xac_strset(), boolean()) -> {boolean(), xac_strset()}.
+xac_ra_pass(Names, Al, Others, Ra, Changed) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Changed, Ra);
+        false -> case ((not maps:is_key(al_car(Names), Ra)) andalso
+            (not maps:is_key(al_car(Names), Others)) andalso
+            al_truthy(xac_refined_alias_body_p(maps:get(al_car(Names), Al, nil), Ra))) of
+            true -> xac_ra_pass(al_cdr(Names), Al, Others, al_put(Ra, al_car(Names), true), true);
+            false -> xac_ra_pass(al_cdr(Names), Al, Others, Ra, Changed)
+        end
+    end.
+
+%% Iterate xac-ra-pass to its fixpoint.
+% -spec xac_ra_fix(#{string() => any()}, xac_strset(), xac_strset()) -> xac_strset().
+xac_ra_fix(Al, Others, Ra) ->
+    R = xac_ra_pass(maps:keys(Al), Al, Others, Ra, nil),
+    case al_truthy(al_car(R)) of
+        true -> xac_ra_fix(Al, Others, al_cdr(R));
+        false -> al_cdr(R)
+    end.
+
+%% Base names of the uniquely declared refined type aliases of a program (`(type Port (i64 p (>= p 1)))`,
+%% chains of them, and renames of them), whose uses synthesize contracts the verifiers report as specs.
+% -spec xac_refined_alias_names(any()) -> xac_strset().
+xac_refined_alias_names(Forms) ->
+    Td = xac_prune_tdecls(Forms, al_cons(#{}, #{})),
+    xac_ra_fix(al_car(Td), al_cdr(Td), #{}).
+
+%% Does some `(name type)` parameter of a def use a refined alias in `ra` as its type?
+% -spec xac_params_alias_p(any(), xac_strset()) -> boolean().
+xac_params_alias_p(Ps, Ra) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Ps)) andalso
+            al_pairp(al_cdr(al_car(Ps))) andalso
+            is_atom(al_car(al_cdr(al_car(Ps)))) andalso
+            maps:is_key(xac_sym_base_name(al_car(al_cdr(al_car(Ps)))), Ra)) of
+            true -> true;
+            false -> xac_params_alias_p(al_cdr(Ps), Ra)
+        end
+    end.
+
+%% Does def `f` declare a refined alias (`ra`) as its return type or, when `params` is set, as a parameter
+%% type? The counters add such defs so a verifier that silently drops their synthesized contract is caught.
+% -spec xac_def_alias_refined_p(any(), xac_strset(), boolean()) -> boolean().
+xac_def_alias_refined_p(F, Ra, Params) ->
+    case (not al_null(xac_prune_def_name(F))) of
+        true ->
+            begin
+                After = al_cdr(al_cdr(al_cdr(F))),
+                case case (is_list(After) andalso After =/= []) of
+                    true ->
+                        case al_truthy(xac_arrow_sym_p(al_car(After))) of
+                            true ->
+                                (al_pairp(al_cdr(After)) andalso
+                                    is_atom(al_car(al_cdr(After))) andalso
+                                    maps:is_key(xac_sym_base_name(al_car(al_cdr(After))), Ra));
+                            false -> nil
+                        end;
+                    false -> nil
+                end of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case al_truthy(Params) of true -> xac_params_alias_p(al_nth(2, F), Ra); false -> nil end
+                end
+            end;
+        false -> nil
+    end.
+
+%% Is a top-level form a `(module NAME ...)` bundled from an imported library (a member of `libs`)?
+% -spec xac_prune_lib_mod_p(any(), xac_strset()) -> boolean().
+xac_prune_lib_mod_p(F, Libs) ->
+    ((is_list(F) andalso F =/= []) andalso
+        (al_car(F) =:= module) andalso
+        al_pairp(al_cdr(F)) andalso
+        is_atom(al_car(al_cdr(F))) andalso
+        maps:is_key(al_str(al_car(al_cdr(F))), Libs)).
+
+%% Is `f` prunable in its module: a contract-free def that, outside library modules, also carries no derived
+%% obligation (its base name is not in the obligated-name set `obl`)?
+%% Under both rules a def using a refined alias in its signature stays, like an inline refinement, so the
+%% anti-skip counters (which count such defs) never exceed what the verifiers see.
+% -spec xac_prune_cand_in_p(any(), boolean(), xac_strset(), xac_strset()) -> boolean().
+xac_prune_cand_in_p(F, Lib, Obl, Ra) ->
+    case al_truthy(xac_prune_candidate_p(F)) of
+        true ->
+            case (not al_truthy(xac_def_alias_refined_p(F, Ra, true))) of
+                true ->
+                    case Lib of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            (not maps:is_key(xac_prune_def_name(F), Obl))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Split top-level forms into (candidates . roots): candidates are the prunable defs directly inside
+%% (module ...) forms (xac-prune-cand-in-p); roots are every other form (module export lists excluded).
+% -spec xac_prune_split_loop(list(any()), xac_strset(), xac_strset(), xac_strset(), list(any()), list(any())) -> {list(any()), list(any())}.
+xac_prune_split_loop(Forms, Libs, Obl, Ra, Cands, Roots) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> al_cons(Cands, Roots);
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module) andalso al_pairp(al_cdr(F))) of
                 true ->
-                    Sub = xac_prune_split_body(al_cdr(al_cdr(F)), Cands, Roots),
-                    xac_prune_split_loop(al_cdr(Forms), al_car(Sub), al_cdr(Sub));
-                false -> xac_prune_split_loop(al_cdr(Forms), Cands, al_cons(F, Roots))
+                    Sub = xac_prune_split_body(al_cdr(al_cdr(F)), xac_prune_lib_mod_p(F, Libs), Obl, Ra, Cands, Roots),
+                    xac_prune_split_loop(al_cdr(Forms), Libs, Obl, Ra, al_car(Sub), al_cdr(Sub));
+                false -> xac_prune_split_loop(al_cdr(Forms), Libs, Obl, Ra, Cands, al_cons(F, Roots))
             end
     end.
 
 %% Classify the forms of one module body for xac-prune-split-loop.
-% -spec xac_prune_split_body(any(), list(any()), list(any())) -> {list(any()), list(any())}.
-xac_prune_split_body(Body, Cands, Roots) ->
+% -spec xac_prune_split_body(any(), boolean(), xac_strset(), xac_strset(), list(any()), list(any())) -> {list(any()), list(any())}.
+xac_prune_split_body(Body, Lib, Obl, Ra, Cands, Roots) ->
     case (not (is_list(Body) andalso Body =/= [])) of
         true -> al_cons(Cands, Roots);
-        false -> case al_truthy(xac_prune_candidate_p(al_car(Body))) of
-            true -> xac_prune_split_body(al_cdr(Body), al_cons(al_car(Body), Cands), Roots);
+        false -> case al_truthy(xac_prune_cand_in_p(al_car(Body), Lib, Obl, Ra)) of
+            true -> xac_prune_split_body(al_cdr(Body), Lib, Obl, Ra, al_cons(al_car(Body), Cands), Roots);
             false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= export)) of
-                true -> xac_prune_split_body(al_cdr(Body), Cands, Roots);
-                false -> xac_prune_split_body(al_cdr(Body), Cands, al_cons(al_car(Body), Roots))
+                true -> xac_prune_split_body(al_cdr(Body), Lib, Obl, Ra, Cands, Roots);
+                false -> xac_prune_split_body(al_cdr(Body), Lib, Obl, Ra, Cands, al_cons(al_car(Body), Roots))
             end
         end
     end.
@@ -1346,38 +1985,44 @@ xac_prune_export_syms(Xs, Dropped, Acc) ->
     end.
 
 %% Rewrite one module body, dropping pruned candidate defs and their export entries.
-% -spec xac_prune_body(any(), xac_strset(), xac_strset(), list(any())) -> list(any()).
-xac_prune_body(Body, Kept, Dropped, Acc) ->
+% -spec xac_prune_body(any(), boolean(), xac_strset(), xac_strset(), xac_strset(), xac_strset(), list(any())) -> list(any()).
+xac_prune_body(Body, Lib, Obl, Ra, Kept, Dropped, Acc) ->
     case (not (is_list(Body) andalso Body =/= [])) of
         true -> lists:reverse(Acc);
-        false -> case (al_truthy(xac_prune_candidate_p(al_car(Body))) andalso
+        false -> case (al_truthy(xac_prune_cand_in_p(al_car(Body), Lib, Obl, Ra)) andalso
             (not maps:is_key(xac_prune_def_name(al_car(Body)), Kept))) of
-            true -> xac_prune_body(al_cdr(Body), Kept, Dropped, Acc);
+            true -> xac_prune_body(al_cdr(Body), Lib, Obl, Ra, Kept, Dropped, Acc);
             false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= export)) of
                 true -> xac_prune_body(
                     al_cdr(Body),
+                    Lib,
+                    Obl,
+                    Ra,
                     Kept,
                     Dropped,
                     al_cons(al_cons(export, xac_prune_export_syms(al_cdr(al_car(Body)), Dropped, nil)), Acc)
                 );
-                false -> xac_prune_body(al_cdr(Body), Kept, Dropped, al_cons(al_car(Body), Acc))
+                false -> xac_prune_body(al_cdr(Body), Lib, Obl, Ra, Kept, Dropped, al_cons(al_car(Body), Acc))
             end
         end
     end.
 
 %% Rewrite top-level forms with every module body pruned.
-% -spec xac_prune_forms_loop(list(any()), xac_strset(), xac_strset(), list(any())) -> list(any()).
-xac_prune_forms_loop(Forms, Kept, Dropped, Acc) ->
+% -spec xac_prune_forms_loop(list(any()), xac_strset(), xac_strset(), xac_strset(), xac_strset(), xac_strset(), list(any())) -> list(any()).
+xac_prune_forms_loop(Forms, Libs, Obl, Ra, Kept, Dropped, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
             F = al_car(Forms),
             xac_prune_forms_loop(
                 al_cdr(Forms),
+                Libs,
+                Obl,
+                Ra,
                 Kept,
                 Dropped,
                 al_cons(case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module) andalso al_pairp(al_cdr(F))) of
-                    true -> [module | al_cons(al_car(al_cdr(F)), xac_prune_body(al_cdr(al_cdr(F)), Kept, Dropped, nil))];
+                    true -> [module | al_cons(al_car(al_cdr(F)), xac_prune_body(al_cdr(al_cdr(F)), xac_prune_lib_mod_p(F, Libs), Obl, Ra, Kept, Dropped, nil))];
                     false -> F
                 end, Acc)
             )
@@ -1394,29 +2039,126 @@ xac_prune_dropped(Names, Kept, Acc) ->
         end
     end.
 
-%% Prune a parsed program: returns (cons pruned-forms dropped-count).
-% -spec xac_prune_verify_forms(list(any())) -> {list(any()), integer()}.
-xac_prune_verify_forms(Forms) ->
-    Sp = xac_prune_split_loop(Forms, nil, nil),
+%% Prune a parsed program whose library modules are `libs`: returns (cons pruned-forms dropped-count).
+% -spec xac_prune_verify_forms(list(any()), xac_strset()) -> {list(any()), integer()}.
+xac_prune_verify_forms(Forms, Libs) ->
+    Obl = xac_prune_obligated_names(Forms),
+    Ra = xac_refined_alias_names(Forms),
+    Sp = xac_prune_split_loop(Forms, Libs, Obl, Ra, nil, nil),
     Cands = al_car(Sp),
     Names0 = xac_prune_scan_syms(al_cdr(Sp), #{}),
     Kept = xac_prune_fix(Cands, #{}, Names0),
     Dropped = xac_prune_dropped(maps:keys(xac_prune_cand_names(Cands, #{})), Kept, #{}),
     case al_null(maps:keys(Dropped)) of
         true -> al_cons(Forms, 0);
-        false -> al_cons(xac_prune_forms_loop(Forms, Kept, Dropped, nil), al_len(maps:keys(Dropped)))
+        false -> al_cons(xac_prune_forms_loop(Forms, Libs, Obl, Ra, Kept, Dropped, nil), al_len(maps:keys(Dropped)))
     end.
 
-%% Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
-%% failing closed unless the pruned program round-trips through the reader.
+%% Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry.
+% -spec xac_prune_lib_filter(list(string()), xac_strset(), xac_strset(), xac_strset()) -> xac_strset().
+xac_prune_lib_filter(Mods, EntryMods, Imported, Acc) ->
+    case (Mods =:= nil orelse Mods =:= []) of
+        true -> Acc;
+        false -> case (maps:is_key(al_car(Mods), Imported) andalso (not maps:is_key(al_car(Mods), EntryMods))) of
+            true -> xac_prune_lib_filter(al_cdr(Mods), EntryMods, Imported, al_put(Acc, al_car(Mods), true));
+            false -> xac_prune_lib_filter(al_cdr(Mods), EntryMods, Imported, Acc)
+        end
+    end.
+
+%% Set of the strings in a list.
+% -spec xac_prune_str_set(list(string()), xac_strset()) -> xac_strset().
+xac_prune_str_set(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xac_prune_str_set(al_cdr(Xs), al_put(Acc, al_car(Xs), true))
+    end.
+
+%% The exact text the bundler appends for an entry file `raw`: a shebang line blanked to a newline and a
+%% final newline added when missing (mirrors xac-concat-pair-contents-loop).
+% -spec xac_prune_entry_part(string()) -> string().
+xac_prune_entry_part(Raw) ->
+    N = al_len(Raw),
+    Sb = xac_skip_shebang(Raw, N),
+    Txt = case (Sb > 0) of
+        true -> ("\n" ++ al_sub(Raw, Sb, N));
+        false -> Raw
+    end,
+    Tn = al_len(Txt),
+    case ((Tn > 0) andalso (al_at(Txt, al_wrap((Tn - 1))) =:= 10)) of
+        true -> Txt;
+        false -> (Txt ++ "\n")
+    end.
+
+%% Library module names from the bundle text and the entry part it ends with: declared in the bundle,
+%% imported by some bundled form, and not declared by the entry part. Empty when either side fails to parse.
+% -spec xac_prune_lib_mods_text(string(), string()) -> xac_strset().
+xac_prune_lib_mods_text(Btxt, Part) ->
+    Er = xac_parse_lisp(Part),
+    Br = xac_parse_lisp(Btxt),
+    Es = case al_truthy(al_car(Er)) of
+        true -> xac_scan_ast_mods_imports(al_cdr(Er));
+        false -> [nil]
+    end,
+    Bs = case al_truthy(al_car(Br)) of
+        true -> xac_scan_ast_mods_imports(al_cdr(Br));
+        false -> [nil]
+    end,
+    case (al_truthy(al_car(Es)) andalso al_truthy(al_car(Bs))) of
+        true ->
+            xac_prune_lib_filter(
+                maps:keys(al_at(al_cdr(Bs), 0)),
+                al_at(al_cdr(Es), 0),
+                xac_prune_str_set(al_at(al_cdr(Bs), 1), #{}),
+                #{}
+            );
+        false -> #{}
+    end.
+
+%% Names of the modules a bundled verification input took from imported library files. `bundle` is the
+%% private staged bundle and `entry-raw` the entry source the bundler held in memory when it wrote that
+%% bundle (slot 3 of its record), so no re-read of the entry file is involved. A bundle that does not end
+%% with the entry part, an unreadable bundle, or a parse failure yields the empty set (no module is treated
+%% as a library; every module gets the obligation-aware rule).
+% !caps: (!fs-ro !try)
+% -spec xac_prune_lib_mods(string(), any()) -> xac_strset().
+xac_prune_lib_mods(Bundle, EntryRaw) ->
+    Rb = al_try(fun() -> read_file(Bundle) end),
+    case ((al_at(Rb, 0) =:= ok) andalso is_list(al_at(Rb, 1)) andalso is_list(EntryRaw)) of
+        true ->
+            Btxt = al_at(Rb, 1),
+            Part = xac_prune_entry_part(EntryRaw),
+            Lb = al_len(Btxt),
+            Lp = al_len(Part),
+            case ((Lb >= Lp) andalso (al_sub(Btxt, al_wrap((Lb - Lp)), Lb) =:= Part)) of
+                true -> xac_prune_lib_mods_text(Btxt, Part);
+                false -> #{}
+            end;
+        false -> #{}
+    end.
+
+%% Library module names for a verify run: empty for a self-contained entry (no bundle record), otherwise
+%% xac-prune-lib-mods over the staged bundle and the bundler's in-memory entry text.
+% !caps: (!fs-ro !try)
+% -spec xac_verify_lib_mods(string(), any()) -> xac_strset().
+xac_verify_lib_mods(Bundle, Bpair) ->
+    case ((is_list(Bpair) andalso Bpair =/= []) andalso
+        al_vecp(al_car(Bpair)) andalso
+        (al_len(al_car(Bpair)) >= 4)) of
+        true -> xac_prune_lib_mods(Bundle, al_at(al_car(Bpair), 3));
+        false -> #{}
+    end.
+
+%% Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned), with
+%% `libs` the library module names (xac-prune-lib-mods), failing closed unless the pruned program
+%% round-trips through the reader.
 % !caps: !fs
-% -spec xac_prune_verify_file(string(), string(), string()) -> xac_result(any()).
-xac_prune_verify_file(Src, Dir, Tag) ->
+% -spec xac_prune_verify_file(string(), xac_strset(), string(), string()) -> xac_result(any()).
+xac_prune_verify_file(Src, Libs, Dir, Tag) ->
     xac_let_ok_with(
         e(al_cons(nil, ("parse error in " ++ Src ++ ": " ++ e))),
         (forms(xac_parse_lisp(read_file(Src))))(),
         begin
-            Pr = xac_prune_verify_forms(forms),
+            Pr = xac_prune_verify_forms(forms, Libs),
             case (al_cdr(Pr) =:= 0) of
                 true -> al_cons(true, Src);
                 false ->
@@ -1467,8 +2209,8 @@ xac_verify_runtime_source(Source, Dir) ->
     ).
 
 %% Count functions with any contract/refinement and top-level law declarations across a parsed program.
-% -spec xac_count_native_loop(list(any()), integer(), integer(), any(), xac_strintmap(), xac_strintmap(), xac_opts(), xac_modtypemap()) -> {integer(), integer()}.
-xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) ->
+% -spec xac_count_native_loop(list(any()), integer(), integer(), any(), xac_strintmap(), xac_strintmap(), xac_opts(), xac_modtypemap(), xac_strset()) -> {integer(), integer()}.
+xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> al_cons(SAcc, LAcc);
         false ->
@@ -1486,7 +2228,7 @@ xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) -
                     false -> xac_bind_imported_tkeys(maps:keys(Mt), Mname, nil, true, BaseTmap)
                 end,
                 ModT = xac_resolve_imp_tmap_loop(al_cdr(al_cdr(F)), Mname, ModT0, Mexps, Mtyps),
-                Sub = xac_count_native_loop(al_cdr(al_cdr(F)), 0, 0, Mname, ModT, ModT, Mexps, Mtyps),
+                Sub = xac_count_native_loop(al_cdr(al_cdr(F)), 0, 0, Mname, ModT, ModT, Mexps, Mtyps, Ra),
                 xac_count_native_loop(
                     Rem,
                     (SAcc + al_car(Sub)),
@@ -1495,15 +2237,16 @@ xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) -
                     BaseTmap,
                     Tmap,
                     Mexps,
-                    Mtyps
+                    Mtyps,
+                    Ra
                 );
                 false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= import)) of
                     true -> Nt = xac_apply_imp_types(F, CurMod, Tmap, Mexps, Mtyps),
-                    xac_count_native_loop(Rem, SAcc, LAcc, CurMod, BaseTmap, Nt, Mexps, Mtyps);
+                    xac_count_native_loop(Rem, SAcc, LAcc, CurMod, BaseTmap, Nt, Mexps, Mtyps, Ra);
                     false -> case al_truthy(xac_is_law_form_p(F)) of
-                        true -> xac_count_native_loop(Rem, SAcc, (LAcc + 1), CurMod, BaseTmap, Tmap, Mexps, Mtyps);
+                        true -> xac_count_native_loop(Rem, SAcc, (LAcc + 1), CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra);
                         false -> case al_truthy(xac_is_impl_form_p(F)) of
-                            true -> Sub_1 = xac_count_native_loop(xac_impl_clauses(F), 0, 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps),
+                            true -> Sub_1 = xac_count_native_loop(xac_impl_clauses(F), 0, 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra),
                             xac_count_native_loop(
                                 Rem,
                                 (SAcc + al_car(Sub_1)),
@@ -1512,10 +2255,11 @@ xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) -
                                 BaseTmap,
                                 Tmap,
                                 Mexps,
-                                Mtyps
+                                Mtyps,
+                                Ra
                             );
                             false -> case al_truthy(xac_is_trait_form_p(F)) of
-                                true -> Sub_2 = xac_count_native_loop(xac_trait_clauses(F), 0, 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps),
+                                true -> Sub_2 = xac_count_native_loop(xac_trait_clauses(F), 0, 0, CurMod, BaseTmap, Tmap, Mexps, Mtyps, Ra),
                                 xac_count_native_loop(
                                     Rem,
                                     (SAcc + al_car(Sub_2)),
@@ -1524,11 +2268,13 @@ xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) -
                                     BaseTmap,
                                     Tmap,
                                     Mexps,
-                                    Mtyps
+                                    Mtyps,
+                                    Ra
                                 );
                                 false -> xac_count_native_loop(
                                     Rem,
-                                    case al_truthy(xac_defun_has_any_contract_with(F, Tmap)) of
+                                    case (al_truthy(xac_defun_has_any_contract_with(F, Tmap)) orelse
+                                        al_truthy(xac_def_alias_refined_p(F, Ra, true))) of
                                         true -> (SAcc + 1);
                                         false -> SAcc
                                     end,
@@ -1537,7 +2283,8 @@ xac_count_native_loop(Forms, SAcc, LAcc, CurMod, BaseTmap, Tmap, Mexps, Mtyps) -
                                     BaseTmap,
                                     Tmap,
                                     Mexps,
-                                    Mtyps
+                                    Mtyps,
+                                    Ra
                                 )
                             end
                         end
@@ -1558,7 +2305,7 @@ xac_count_native_specs_and_laws_file(Path) ->
             BaseT = al_car(St),
             Mtyps = al_cdr(St),
             TopT = xac_resolve_imp_tmap_loop(forms, nil, BaseT, #{}, Mtyps),
-            al_cons(true, xac_count_native_loop(forms, 0, 0, nil, BaseT, TopT, #{}, Mtyps))
+            al_cons(true, xac_count_native_loop(forms, 0, 0, nil, BaseT, TopT, #{}, Mtyps, xac_refined_alias_names(forms)))
         end
     ).
 
@@ -2460,14 +3207,14 @@ xac_emit_verify_ok(Opts, Path, Source, Contracts, Theorems, OptThms, LeanLines, 
 
 %% Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
 % !caps: (!io !fs !exec !try)
-% -spec xac_verify_lean_kernel(xac_opts(), string(), string(), string(), string(), integer(), integer(), integer(), integer(), boolean()) -> integer().
-xac_verify_lean_kernel(Opts, FileP, LeanBin, LeanExe, WorkSrc, ContractsCnt, LawsCnt, OptThms, T0, EmitOk) ->
+% -spec xac_verify_lean_kernel(xac_opts(), string(), string(), string(), string(), xac_strset(), integer(), integer(), integer(), integer(), boolean()) -> integer().
+xac_verify_lean_kernel(Opts, FileP, LeanBin, LeanExe, WorkSrc, Libs, ContractsCnt, LawsCnt, OptThms, T0, EmitOk) ->
     xac_let_ok_with(
         e(xac_err_opts(Opts, "verify", e, 1, T0)),
         (lean_dir(xac_mktemp_dir("xa_ver_lean")))(),
         begin
             TmpLean = xac_path_join('lean-dir', "verify.lean"),
-            Pr = xac_prune_verify_file(WorkSrc, 'lean-dir', "lean_input"),
+            Pr = xac_prune_verify_file(WorkSrc, Libs, 'lean-dir', "lean_input"),
             ExGen = case al_truthy(al_car(Pr)) of
                 true -> sys_exec([LeanBin, "--file", al_cdr(Pr), "--out", TmpLean, "--stats"], "");
                 false -> [1, "", al_cdr(Pr)]
@@ -2591,8 +3338,8 @@ xac_verify_lean_kernel(Opts, FileP, LeanBin, LeanExe, WorkSrc, ContractsCnt, Law
 
 %% Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot.
 % !caps: (!io !fs !exec !try)
-% -spec xac_verify_file(xac_opts(), string(), string(), string(), string(), string(), string(), integer(), integer(), integer(), boolean()) -> integer().
-xac_verify_file(Opts, Compiler, LeanBin, LeanExe, Source, Label, Dir, ContractsCnt, OptThms, T0, EmitOk) ->
+% -spec xac_verify_file(xac_opts(), string(), string(), string(), string(), xac_strset(), string(), string(), integer(), integer(), integer(), boolean()) -> integer().
+xac_verify_file(Opts, Compiler, LeanBin, LeanExe, Source, Libs, Label, Dir, ContractsCnt, OptThms, T0, EmitOk) ->
     xac_let_ok_with(
         e(xac_err_opts(Opts, "verify", e, 1, T0)),
         (runtime_source(xac_verify_runtime_source(Source, Dir)))(),
@@ -2621,6 +3368,7 @@ xac_verify_file(Opts, Compiler, LeanBin, LeanExe, Source, Label, Dir, ContractsC
                         LeanBin,
                         LeanExe,
                         Source,
+                        Libs,
                         ContractsCnt,
                         al_cdr('runtime-source'),
                         OptThms,
@@ -2633,8 +3381,8 @@ xac_verify_file(Opts, Compiler, LeanBin, LeanExe, Source, Label, Dir, ContractsC
 
 %% Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 % !caps: (!io !fs !exec !try)
-% -spec xac_verify_snapshot(xac_opts(), string(), string(), string(), string(), string(), string(), string(), integer()) -> integer().
-xac_verify_snapshot(Opts, SelfDir, Compiler, LeanBin, LeanExe, SrcFile, OrigLabel, Dir, T0) ->
+% -spec xac_verify_snapshot(xac_opts(), string(), string(), string(), string(), string(), xac_strset(), string(), string(), integer()) -> integer().
+xac_verify_snapshot(Opts, SelfDir, Compiler, LeanBin, LeanExe, SrcFile, Libs, OrigLabel, Dir, T0) ->
     Source = xac_path_join(Dir, "source.aln"),
     _ = write_file(Source, read_file(SrcFile)),
     xac_let_ok_with(
@@ -2648,6 +3396,7 @@ xac_verify_snapshot(Opts, SelfDir, Compiler, LeanBin, LeanExe, SrcFile, OrigLabe
                     LeanBin,
                     LeanExe,
                     Source,
+                    Libs,
                     OrigLabel,
                     Dir,
                     'contracts-cnt',
@@ -2677,6 +3426,7 @@ xac_verify_snapshot(Opts, SelfDir, Compiler, LeanBin, LeanExe, SrcFile, OrigLabe
                                     LeanBin,
                                     LeanExe,
                                     al_cdr(OptPair),
+                                    Libs,
                                     OrigLabel,
                                     Dir,
                                     'contracts-cnt',
@@ -2693,6 +3443,7 @@ xac_verify_snapshot(Opts, SelfDir, Compiler, LeanBin, LeanExe, SrcFile, OrigLabe
                                             LeanBin,
                                             LeanExe,
                                             Source,
+                                            Libs,
                                             OrigLabel,
                                             Dir,
                                             'contracts-cnt',
@@ -2855,8 +3606,8 @@ xac_emit_verify_native_ok(Opts, Path, Source, Contracts, Specs, Laws, Vcs, Certs
 
 %% Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts.
 % !caps: (!io !fs !exec !try)
-% -spec xac_verify_native_file(xac_opts(), string(), string(), string(), string(), string(), integer(), integer(), integer(), integer(), integer(), boolean()) -> integer().
-xac_verify_native_file(Opts, Compiler, VerifyBin, Source, Label, Dir, ContractsCnt, LawsCnt, OptRw, OptCerts, T0, EmitOk) ->
+% -spec xac_verify_native_file(xac_opts(), string(), string(), string(), xac_strset(), string(), string(), integer(), integer(), integer(), integer(), integer(), boolean()) -> integer().
+xac_verify_native_file(Opts, Compiler, VerifyBin, Source, Libs, Label, Dir, ContractsCnt, LawsCnt, OptRw, OptCerts, T0, EmitOk) ->
     xac_let_ok_with(
         e(xac_err_opts(Opts, "verify-native", e, 1, T0)),
         (runtime_source(xac_verify_runtime_source(Source, Dir)))(),
@@ -2879,7 +3630,7 @@ xac_verify_native_file(Opts, Compiler, VerifyBin, Source, Label, Dir, ContractsC
                         T0
                     );
                 false ->
-                    Pr = xac_prune_verify_file(Source, Dir, "native_input"),
+                    Pr = xac_prune_verify_file(Source, Libs, Dir, "native_input"),
                     ExV = case al_truthy(al_car(Pr)) of
                         true -> sys_exec([VerifyBin, "--file", al_cdr(Pr), "--stats"], "");
                         false -> [1, "", al_cdr(Pr)]
@@ -2949,8 +3700,8 @@ xac_verify_native_file(Opts, Compiler, VerifyBin, Source, Label, Dir, ContractsC
 
 %% Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 % !caps: (!io !fs !exec !try)
-% -spec xac_verify_native_snapshot(xac_opts(), string(), string(), string(), string(), string(), string(), integer()) -> integer().
-xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, OrigLabel, Dir, T0) ->
+% -spec xac_verify_native_snapshot(xac_opts(), string(), string(), string(), string(), xac_strset(), string(), string(), integer()) -> integer().
+xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, Libs, OrigLabel, Dir, T0) ->
     Source = xac_path_join(Dir, "source.aln"),
     _ = write_file(Source, read_file(SrcFile)),
     xac_let_ok_with(
@@ -2966,6 +3717,7 @@ xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, OrigLabe
                         Compiler,
                         VerifyBin,
                         Source,
+                        Libs,
                         OrigLabel,
                         Dir,
                         ContractsCnt,
@@ -2988,6 +3740,7 @@ xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, OrigLabe
                                 Compiler,
                                 VerifyBin,
                                 al_cdr(OptPair),
+                                Libs,
                                 OrigLabel,
                                 Dir,
                                 ContractsCnt,
@@ -3005,6 +3758,7 @@ xac_verify_native_snapshot(Opts, SelfDir, Compiler, VerifyBin, SrcFile, OrigLabe
                                         Compiler,
                                         VerifyBin,
                                         Source,
+                                        Libs,
                                         OrigLabel,
                                         Dir,
                                         ContractsCnt,
@@ -3121,6 +3875,7 @@ xac_do_verify_native(Opts, SelfDir, T0) ->
                                     compiler,
                                     'verify-bin',
                                     'work-src',
+                                    xac_verify_lib_mods('work-src0', bpair),
                                     xac_orig_label(Opts, "file"),
                                     td,
                                     T0
@@ -3231,6 +3986,7 @@ xac_do_verify(Opts, SelfDir, T0) ->
                                                                                 'lean-bin',
                                                                                 LeanExe,
                                                                                 'work-src',
+                                                                                xac_verify_lib_mods('work-src0', bpair),
                                                                                 xac_orig_label(Opts, "file"),
                                                                                 td,
                                                                                 T0
@@ -3515,4 +4271,7 @@ al_pairp(_) -> false.
 al_null(nil) -> true;
 al_null([]) -> true;
 al_null(_) -> false.
+
+al_vecp({al_vec, _}) -> true;
+al_vecp(_) -> false.
 

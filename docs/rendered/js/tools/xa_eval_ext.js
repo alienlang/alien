@@ -28272,7 +28272,7 @@ function xaeDispatchPure2(bname, argVals, genv) {
     }
     default:
     {
-      return xaeRaise(("Unknown builtin: " + al_str(bname)));
+      return xaeDispatchWord(bname, argVals, genv);
     }
   }
 }
@@ -28859,6 +28859,10 @@ function xaeDispatchBuiltin(bname, argVals, genv) {
     case sym("strbuf-push-backref!"):
     case sym("strbuf-to-str"):
     case sym("strbuf-clear!"):
+    case sym("strbuf-push-u16!"):
+    case sym("strbuf-push-u32!"):
+    case sym("strbuf-push-u56!"):
+    case sym("strbuf-push-u64!"):
     {
       return xaeDispatchStrbuf(bname, argVals, genv);
     }
@@ -29255,7 +29259,7 @@ function xaeMakeEnvEx(isChild) {
     sym("sys-fd-write-bytes")
   ]);
   return [
-    m2,
+    xaeWordRegBuiltins(m2),
     0n,
     new Map(),
     new Map(),

@@ -801,7 +801,7 @@ def xa_builtin_info_b(name):
     elif al_equal(name, "bytes-i64-at"):
         return [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 def xa_builtin_info_c(name):
@@ -876,7 +876,7 @@ def xa_builtin_info_fx(name):
     elif al_equal(name, "fxshr"):
         return [2, "rt_b_fxshr", "rt_clo_fxshr"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 def xa_builtin_info_f64(name):
@@ -1253,7 +1253,7 @@ def xa_builtin_info_st(name):
     elif al_equal(name, "string-join"):
         return [2, "rt_b_string_join", "rt_clo_string_join"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 def xa_builtin_info_sy(name):
@@ -1470,6 +1470,14 @@ def xa_builtin_info_u(name):
         return [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
     elif al_equal(name, "uring-batch-pread-u8"):
         return [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
+    elif al_equal(name, "uring-open"):
+        return [1, "rt_b_uring_open", "rt_clo_uring_open"]
+    elif al_equal(name, "uring-close"):
+        return [1, "rt_b_uring_close", "rt_clo_uring_close"]
+    elif al_equal(name, "uring-ring-pwrite-sync"):
+        return [5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"]
+    elif al_equal(name, "uring-ring-pread-u8"):
+        return [4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"]
     else:
         return xa_builtin_info_u8(name)
 
@@ -3006,7 +3014,8 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")):
+        if (al_truthy(xa_word_pure2_p(hname)) or
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))):
             return 1
         else:
             return 0
@@ -14456,6 +14465,8 @@ def xa_mod_chk_priv_loop_ex(stk, privmap, ownmod, chk_types_p):
                     return xa_mod_chk_priv_loop_ex(cons(head(args), xa_mod_push_clause_bodies(tail(args), rem)), privmap, ownmod, chk_types_p)
                 elif al_equal(hn, "__xa_setq"):
                     return xa_mod_chk_priv_loop_ex(cons(head(args), cons(nth(1, args), rem)), privmap, ownmod, chk_types_p)
+                elif al_equal(hn, "__xa_uniq"):
+                    return xa_mod_chk_priv_uniq(args, rem, privmap, ownmod, chk_types_p)
                 else:
                     return xa_mod_chk_priv_loop_ex(cons(hd, xa_rev_prepend_safe(args, rem)), privmap, ownmod, chk_types_p)
             else:
@@ -14588,7 +14599,11 @@ def xa_mod_own_of_def(lowfn, hassl, privmap):
     if al_truthy(hassl):
         return xa_mod_priv_of_fn(lowfn)
     else:
-        hit = (xa_avl_get(("__xat_own:" + lowfn), privmap) if al_truthy(xa_tr_impl_helper_p(lowfn)) else None)
+        hit = (
+            xa_avl_get(("__xat_own:" + lowfn), privmap)
+            if (al_truthy(xa_tr_impl_helper_p(lowfn)) or al_truthy(xa_tr_bimpl_name_p(lowfn)))
+            else None
+        )
         if (hit is None):
             return None
         else:

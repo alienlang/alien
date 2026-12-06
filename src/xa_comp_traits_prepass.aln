@@ -1457,8 +1457,9 @@
            ((or (equal nm "unix-listen") (equal nm "unix-accept") (equal nm "unix-connect")
                 (equal nm "unix-read-line") (equal nm "unix-read-line-bounded")
                 (equal nm "unix-write") (equal nm "unix-write-bounded") (equal nm "unix-close")) "net")
-           ((or (equal nm "uring-probe") (equal nm "uring-batch-pread-u8")) "fs-ro")
-           ((equal nm "uring-batch-pwrite-sync") "fs-rw")
+           ((or (equal nm "uring-probe") (equal nm "uring-batch-pread-u8")
+                (equal nm "uring-open") (equal nm "uring-close") (equal nm "uring-ring-pread-u8")) "fs-ro")
+           ((or (equal nm "uring-batch-pwrite-sync") (equal nm "uring-ring-pwrite-sync")) "fs-rw")
            (t nil)))
         (119
          (cond
@@ -1947,7 +1948,7 @@
          (let ((hn (str hd)))
            (if (or (not (null (xa-sb-has-p hn pfix))) (xa-sb-has-p hn funs))
              nil
-             (xa-str-in hn
+             (or (xa-word-pure2-p hn) (xa-str-in hn
                "fx+" "fx-" "fx*" "fx/" "fxmod"
                "fxand" "fxor" "fxxor" "fxshl" "fxshr"
                "string-length" "char-code" "char-code-at" "byte" "length" "len"
@@ -1955,7 +1956,7 @@
                "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte"
                "slice-len" "slice-ref" "f64-vec-len"
                "i64-vec-len" "f32-vec-len"
-               "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum"))))))))
+               "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum")))))))))
 
 ;; Identifies runtime-invoked stdlib hook functions excluded from internal fixnum-parameter specialization.
 (def xa-fp-std-hook-p (fn)

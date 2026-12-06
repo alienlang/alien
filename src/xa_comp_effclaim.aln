@@ -13,7 +13,7 @@
 
 ;; True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
 (def xa-gtyp-eff-claim-neg-p (t0 subst)
-  (and (not (null t0)) (not (equal t0 "__err__"))
+  (and (pairp t0)
     (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0)))
 
 ;; Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
@@ -91,3 +91,27 @@
     ((and (null d1) (xa-gtyp-eff-claim-neg-p d2 subst)) d2)
     ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
     (t nil)))
+
+;; Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+;; under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+(def xa-gtyp-or-refine-mem (bn m)
+  (cond
+    ((and (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
+    ((and (equal bn "integerp") (equal m "num")) "int")
+    ((and (equal bn "f64p") (equal m "num")) "f64")
+    (t m)))
+
+;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+(def xa-gtyp-chk-any-args (hn args state dyn)
+  (if (null args)
+    dyn
+    (let ((ta (car args)))
+      (if (and (pairp ta) (xa-gtyp-eff-claim-neg-p ta (car dyn)))
+        (error
+          (cat "Type error in "
+            (cat (vec-ref state 0)
+              (cat ": argument to "
+                (cat hn
+                  (cat " expected any, got "
+                    (xa-gtyp-fmt-eval ta (car dyn) nil)))))))
+        (xa-gtyp-chk-any-args hn (cdr args) state dyn)))))

@@ -2277,7 +2277,7 @@
       (list 0 "xfn_o2r37_662") (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 "std_xclo:foo_xfn_1")
       (list 59 11) (list 1 4 5) (list 19 5) (list 21))))
 
-;; Negative suite group 38, suite entries 675-684 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+;; Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-38 () -> list
   (list
     ;; 663. ... and the closure of a function named foo_xstr_1 takes no string tag (it stays a raw address)
@@ -2321,7 +2321,16 @@
     ;; 672. ... and no numeric label the function does not define
     (xav-amir-neg "air-mir-neg-o2r37-l2-quad-undefined-numeric" "xfn_o2r37_672" 0 t
       (list 0 "xfn_o2r37_672") (list 18 5) (list 1 5 4) (list 20 0) (list 7 30) (list 0 ".Ldat_o2r37_672")
-      (list 47 99999) (list 0 30) (list 1 4 5) (list 19 5) (list 21))))
+      (list 47 99999) (list 0 30) (list 1 4 5) (list 19 5) (list 21))
+    ;; 673. word-builtins R16 MEDIUM-1: the inline FBIP probe rt_w1d_strbuf_writable returns a raw 0/1, so its
+    ;;      result stored in a GC-root slot live across rt_b_cons is an R1 violation
+    (xav-amir-neg "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673" 1 t
+      (list 0 "xfn_r16w_673") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
+      (list 9 "rt_w1d_strbuf_writable") (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    ;; 674. ... as is rt_w1d_in_nursery's
+    (xav-amir-neg "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674" 1 t
+      (list 0 "xfn_r16w_674") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
+      (list 9 "rt_w1d_in_nursery") (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()

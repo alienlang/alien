@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 allnil fix: a monomorphic callee whose parameters are all `any` (`(at mono 5)` = t) must still reject
+;; arguments carrying a negative effect obligation, matching a callee with a typed sibling parameter.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+(def io-cb ((x i64)) -> i64 !io (progn (print "LIVE-IO-IN-PURE") (+ x 1)))
+
+(def take-any ((g any)) -> (list i64) (!io !dyn) (list (funcall g io-cb)))
+
+(def main () -> i64 (!io !dyn) (car (take-any pure-g)))

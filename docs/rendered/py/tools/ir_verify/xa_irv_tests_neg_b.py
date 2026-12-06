@@ -8146,7 +8146,7 @@ def xav_air_neg_group_37() -> list[Any]:
         )
     ]
 
-# Negative suite group 38, suite entries 675-684 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+# Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 # local
 def xav_air_neg_group_38() -> list[Any]:
     return [
@@ -8323,6 +8323,42 @@ def xav_air_neg_group_38() -> list[Any]:
             [0, ".Ldat_o2r37_672"],
             [47, 99999],
             [0, 30],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-strbuf-writable-raw-root",
+            "xfn_r16w_673",
+            1,
+            True,
+            [0, "xfn_r16w_673"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [12, 4, 8],
+            [142, 5, -16, 7],
+            [9, "rt_w1d_strbuf_writable"],
+            [3, 5, -16, 0],
+            [9, "rt_b_cons"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-in-nursery-raw-root",
+            "xfn_r16w_674",
+            1,
+            True,
+            [0, "xfn_r16w_674"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [12, 4, 8],
+            [142, 5, -16, 7],
+            [9, "rt_w1d_in_nursery"],
+            [3, 5, -16, 0],
+            [9, "rt_b_cons"],
             [1, 4, 5],
             [19, 5],
             [21]

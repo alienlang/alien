@@ -13,7 +13,7 @@
     (cond
       ((fx<= k 0) (strbuf-to-str sb))
       ((fx< k 4) (strbuf-to-str (strbuf-push-slice! sb (bytes-u32 (i64-vec-ref v i)) 0 k)))
-      (t (append-words v (fx- k 4) (fx+ i 1) (strbuf-push-str! sb (bytes-u32 (i64-vec-ref v i)))))))
+      (t (append-words v (fx- k 4) (fx+ i 1) (strbuf-push-u32! sb (i64-vec-ref v i))))))
 
   ;; Snapshots only the written part of the current page as an immutable string for the output and history ring.
   (def page-str ((v i64-vec) (k i64)) -> str

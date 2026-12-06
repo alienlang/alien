@@ -396,6 +396,34 @@
               (xa-air-m4b-tmpl-push-deps (at index 4) (at sub 1) s (fx+ lk 1) e names)
               (xa-air-m4b-tmpl-link-aliases (at index 4) (at sub 1) s e als))))))))
 
+;; Fail back to live runtime lowering until all alternatives are represented in the template shards.
+(def- xa-air-m4b-tmpl-have-jit-alts-p (alts recs)
+  (or (null alts)
+      (and (xa-sb-has-p (cdar alts) recs) (xa-air-m4b-tmpl-have-jit-alts-p (cdr alts) recs))))
+
+;; Return (routine-names aliases records), optionally binding the compact static alternatives.
+(def xa-air-m4b-tmpl-standalone-link-info (index compact-p)
+  (let* ((li (xa-air-m4b-tmpl-link-info index 0 nil (map)))
+         (recs (at index 3))
+         (alts (xa-air-rt-standalone-jit-alts)))
+    (cond
+      ((null li) nil)
+      ((not compact-p) (list (car li) (cdr li) recs))
+      ((xa-air-m4b-tmpl-have-jit-alts-p alts recs)
+       (let ((link (xa-air-rt-standalone-jit-aliases alts recs (cdr li))))
+         (list (car li) (cdr link) (car link))))
+      (t nil))))
+
+;; Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
+(def xa-air-m4b-standalone-jit-stubs (alts rt-names acc)
+  (if (null alts)
+    acc
+    (let* ((edge (car alts))
+           (a (if (xa-sb-has-p (cdr edge) rt-names)
+                (xa-asm acc (label (car edge)) (jmp (cdr edge)))
+                acc)))
+      (xa-air-m4b-standalone-jit-stubs (cdr alts) rt-names a))))
+
 ;; Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
 (def xa-air-m4b-tmpl-err-roots (names acc)
   (if (null names)
@@ -535,7 +563,7 @@
 
 ;; Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
 ;; A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
-(def xa-air-m4b-unbacked-jit-roots (refs bclos roots)
+(def xa-air-m4b-unbacked-jit-roots (refs bclos roots compact-p)
   (if (or (xa-air-rt-m4b-str-in-p "rt_b_xa_jit_call" refs) (xa-air-rt-m4b-str-in-p "rt_clo_xa_jit_call" bclos))
-    (cons "rt_w2s_jit_cli_exec" (cons "rt_w2s_jit_cli_cleanup" roots))
+    (cons "rt_w2s_jit_cli_exec" (if compact-p roots (cons "rt_w2s_jit_cli_cleanup" roots)))
     roots))

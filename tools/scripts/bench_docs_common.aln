@@ -1165,7 +1165,11 @@
                  (get-conc-param-int conc "fanout" "expected_green_checksum" 0)
                  (get-conc-param-int conc "fanout" "expected_os_checksum" 0))
                (conc-wl-checksums-ok-p conc "churn" langs (get-conc-param-int conc "churn" "expected_checksum" 0) 0)
-               (conc-wl-checksums-ok-p conc "http_ka" langs (get-conc-param-int conc "http_ka" "expected_checksum" 0) 0))
+               (conc-wl-checksums-ok-p conc "http_ka" langs (get-conc-param-int conc "http_ka" "expected_checksum" 0) 0)
+               ;; http_ka_varied (a unique X-Request-Id per request) is absent from older results files.
+               (or (not (conc-has-lang-any-p conc (list "http_ka_varied") "alien"))
+                   (conc-wl-checksums-ok-p conc "http_ka_varied" langs
+                     (get-conc-param-int conc "http_ka_varied" "expected_checksum" 0) 0)))
         (if has-node 6 5)
         0)))
 

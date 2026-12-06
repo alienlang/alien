@@ -461,7 +461,7 @@ void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot) {
     ctx->spaces[n++] = &app->frame;
     ctx->spaces[n++] = &app->nursery[app->state_active];
     ctx->spaces[n++] = &app->old_gen[app->old_active];
-    if (slot != NULL && slot->loaded && !slot->is_aot) ctx->spaces[n++] = &slot->str_arena;
+    if (slot != NULL && slot->loaded) ctx->spaces[n++] = &slot->str_arena;
     ctx->nspaces = n;
     ctx->cap_mask = slot != NULL ? (slot->cap_mask & app->host_policy_mask) : 0U;
 }
@@ -488,7 +488,7 @@ static void ctx_use_staged(AmApp *app) {
     ctx->spaces[n++] = &app->frame;
     ctx->spaces[n++] = &app->nursery[sn];
     ctx->spaces[n++] = &app->old_gen[so];
-    if (slot->loaded && !slot->is_aot) ctx->spaces[n++] = &slot->str_arena;
+    if (slot->loaded) ctx->spaces[n++] = &slot->str_arena;
     ctx->nspaces = n;
     ctx->cap_mask = slot->cap_mask & app->host_policy_mask;
 }
@@ -1319,6 +1319,7 @@ int am_app_register_aot(AmApp *app, const AmAotVTable *vt) {
         slot->desc_len = vt->schema_desc_len;
         slot->bc_len = 0;
         am_arena_reset(&slot->str_arena);
+        am_memset(slot->strs, 0, (size_t)app->cfg.bc_max_strs * sizeof(AmVal));
         slot->loaded = true;
         rc = boot_init(app, slot);
         if (rc != AM_OK) slot->loaded = false;

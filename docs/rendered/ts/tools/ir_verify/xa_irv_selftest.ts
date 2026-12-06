@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 50 fns, 0 structs | 20 effectful]
+// [Alien pure view (ts) | 51 fns, 0 structs | 20 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2828,7 +2828,7 @@ function xavAirNegExpectedGroup05(): XaiStrPairList {
   ];
 }
 
-/** Expected rejection reasons 06, entries 623-686 of xav-air-neg-expected, in original suite order. */
+/** Expected rejection reasons 06, entries 623-688 of xav-air-neg-expected, in original suite order. */
 // local
 function xavAirNegExpectedGroup06(): XaiStrPairList {
   return [
@@ -3087,6 +3087,14 @@ function xavAirNegExpectedGroup06(): XaiStrPairList {
     cons(
       "air-mir-neg-o2r37-l2-quad-undefined-numeric",
       "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"
+    ),
+    cons(
+      "air-mir-neg-r16-strbuf-writable-raw-root",
+      "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r16-in-nursery-raw-root",
+      "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     )
   ];
 }
@@ -3217,6 +3225,14 @@ export function xavAirFuncallMvPath(): string {
  */
 export function xavAirMulfxPath(): string {
   return "tests/regress/sol4_r28_mul_const_trusted_ok.aln";
+}
+
+/**
+ * Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
+ * across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
+ */
+export function xavAirWordfxPath(): string {
+  return "tests/regress/r16_word_live_gc.aln";
 }
 
 /** Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression. */
@@ -3637,7 +3653,10 @@ export function xavCollectAirRegTailfall(rmap: unknown, af: bigint, mf: bigint, 
   }
 }
 
-/** Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals. */
+/**
+ * Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_tailfall) into the running
+ * AIR totals.
+ */
 /** @caps !io */
 export function xavCollectAirRegs(rmap: unknown, af: bigint, mf: bigint, mi: bigint, verbose: unknown): unknown {
   const [ok1, af1, mf1, mi1, err1] = xavCollectAirReg(rmap, "reg_n22", af, mf, mi, verbose);
@@ -3652,7 +3671,12 @@ export function xavCollectAirRegs(rmap: unknown, af: bigint, mf: bigint, mi: big
       if ((ok3 === null)) {
         return [null, af3, mf3, mi3, err3];
       } else {
-        return xavCollectAirRegTailfall(rmap, af3, mf3, mi3, verbose);
+        const [ok4, af4, mf4, mi4, err4] = xavCollectAirReg(rmap, "reg_wordfx", af3, mf3, mi3, verbose);
+        if ((ok4 === null)) {
+          return [null, af4, mf4, mi4, err4];
+        } else {
+          return xavCollectAirRegTailfall(rmap, af4, mf4, mi4, verbose);
+        }
       }
     }
   }
@@ -4085,9 +4109,9 @@ export function xavRunShUnitsRtLoop(cases: unknown, comp: string, rtTbls: readon
 }
 
 /**
- * Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
- * AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
- * cross-check in parallel LPT order.
+ * Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tailfall
+ * regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
+ * encoder cross-check in parallel LPT order.
  */
 /** @caps (!io !fs !exec !actors !try) */
 export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs: bigint): unknown {
@@ -4137,6 +4161,9 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
     [sym("air"), "air:reg_mulfx:air", xavAirMulfxPath(), "reg_mulfx_air", null],
     [sym("air"), "air:reg_mulfx:m4b", xavAirMulfxPath(), "reg_mulfx_m4b", true],
     [sym("air-o2"), "air:reg_mulfx:o2", xavAirMulfxPath(), "reg_mulfx_air_o2"],
+    [sym("air"), "air:reg_wordfx:air", xavAirWordfxPath(), "reg_wordfx_air", null],
+    [sym("air"), "air:reg_wordfx:m4b", xavAirWordfxPath(), "reg_wordfx_m4b", true],
+    [sym("air-o2"), "air:reg_wordfx:o2", xavAirWordfxPath(), "reg_wordfx_air_o2"],
     [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
     [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],

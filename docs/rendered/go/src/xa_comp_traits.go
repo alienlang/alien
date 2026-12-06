@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -201,22 +201,38 @@ func xaTrZdecLoop(s any, i any, n any, acc any) any {
 	}
 }
 
-// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
-// (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
-// the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
-func xaTrHelperTrait(nm any) any {
+// Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
+// (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
+func xaTrHelperTraitOff(nm any) any {
 	if ((alLen(nm) > 11) &&
 		alEqual(alAt(nm, 0), 95) &&
 		alEqual(alAt(nm, 4), 116) &&
 		alEqual(alSub(nm, 0, 11), "__xat_impl_")) {
-		e := stringFind(nm, "_", 11)
-		if (e < 12) {
+		return 11
+	} else if ((alLen(nm) > 12) &&
+		alEqual(alAt(nm, 0), 95) &&
+		alEqual(alAt(nm, 4), 116) &&
+		alEqual(alSub(nm, 0, 12), "__xat_bimpl_")) {
+		return 12
+	} else {
+		return 0
+	}
+}
+
+// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` or parameterized-impl template
+// `__xat_bimpl_<trait>_<ctor>_<method>` implements a method of, decoded from the first component (`mz2ford` -> `m/ord`),
+// or nil for any other name. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+func xaTrHelperTrait(nm any) any {
+	off := xaTrHelperTraitOff(nm)
+	if (off == 0) {
+		return nil
+	} else {
+		e := stringFind(nm, "_", off)
+		if (e <= off) {
 			return nil
 		} else {
-			return xaTrZdecLoop(alSub(nm, 11, e), 0, (e - 11), "")
+			return xaTrZdecLoop(alSub(nm, off, e), 0, (e - off), "")
 		}
-	} else {
-		return nil
 	}
 }
 

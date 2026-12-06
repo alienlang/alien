@@ -1,0 +1,51 @@
+;;; Private peephole pass on validated exp.wasm instruction words.
+(module exp.wasm_opt
+  (export fuse-code)
+
+  ;; Word count of an emitted (not binary Wasm) instruction, including any branch table entries.
+  (def- width ((op i64) (cnt i64)) -> i64
+    (case op
+      (7 (fx+ 7 (fx* 3 cnt)))
+      (225 5)
+      ((3 4 14) 4)
+      ((10 12 13 17 18 66) 3)
+      ((2 5 6 8 9 11 15 16 32 33 34 35 36 37 38 39 40 41 44 45 46 47 48 49 50 51 52 53 54 55 58 59 60 61 62
+          65 197 198 216 217 220 221 222 223 224) 2)
+      (else 1)))
+
+  ;; Only scalar integer ALUs that are total on u32 words may be combined with either producer.
+  (def- alu? ((op i64)) -> bool
+    (or (and (fx>= op 70) (fx<= op 79)) (and (fx>= op 106) (fx<= op 108)) (and (fx>= op 113) (fx<= op 120))))
+
+  ;; Simple conditionals consume only their condition; relocating branches and returns do not qualify.
+  (def- simple-branch? ((op i64)) -> bool
+    (or (fx= op 5) (fx= op 6)))
+
+  ;; Chooses the longest eligible ALU suffix. Keeping all suffix words enables entry at an interior instruction.
+  (def- alu-form ((post i64) (tee-next i64)) -> i64
+    (cond
+      ((simple-branch? tee-next) 230)
+      ((or (fx= post 33) (fx= post 34)) 227)
+      ((simple-branch? post) 228)
+      (t 226)))
+
+  ;; Only the first opcode changes. Relative positions, branch/handler targets and low-fuel fallback remain valid.
+  (def- fused-local ((code !i64-vec) (p i64) (end i64)) -> !i64-vec
+    (let ((next (if (fx< (fx+ p 2) end) (i64-vec-ref code (fx+ p 2)) 0)))
+      (cond
+        ((fx= next 40) (i64-vec-set code p 229))
+        ((and (or (fx= next 32) (fx= next 65)) (fx< (fx+ p 4) end) (alu? (i64-vec-ref code (fx+ p 4))))
+         (let* ((post (if (fx< (fx+ p 5) end) (i64-vec-ref code (fx+ p 5)) 0))
+                (tee-next (if (and (fx= post 34) (fx< (fx+ p 7) end)) (i64-vec-ref code (fx+ p 7)) 0)))
+           (i64-vec-set code p (alu-form post tee-next))))
+        (t code))))
+
+  ;; Scans original boundaries even after replacement, and records whether any instruction needs IEEE arithmetic.
+  (def fuse-code ((code !i64-vec) (p i64) (end i64) (needs-fp bool)) -> (values i64-vec bool)
+    (if (fx>= p end)
+      (values code needs-fp)
+      (let* ((op (i64-vec-ref code p))
+             (cnt (if (fx= op 7) (i64-vec-ref code (fx+ p 1)) 0))
+             (next (fx+ p (width op cnt)))
+             ((updated !i64-vec) (if (fx= op 32) (fused-local code p end) code)))
+        (fuse-code updated next end (or needs-fp (and (fx>= op 139) (fx<= op 166))))))))

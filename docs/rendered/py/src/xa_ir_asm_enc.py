@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 227 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1189,6 +1189,14 @@ def xa_enc_movdqu_xrip_dst(xmm, lbl, dst, vaddr, acc):
 # Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
 def xa_enc_movdqu_xrip_raw(xmm, lbl, vaddr, lbls, acc):
     return xa_enc_movdqu_xrip_dst(xmm, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+
+# Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15).
+def xa_enc_movdqu_xrip_ext(xmm, acc):
+    x = xa_chk_reg16(xmm, "movdqu-xrip")
+    hi = xa_reg_hi(x)
+    mrm = xa_modrm(0, xa_reg_lo(x), 5)
+    pfx = (xa_pk5(243, 68, 15, 111, mrm) if al_num_eq(hi, 1) else xa_pk4(243, 15, 111, mrm))
+    return cons(xa_pk_u32(0), cons(pfx, acc))
 
 # Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
 def xa_enc_movri_raw(dst, imm, acc):
@@ -2540,7 +2548,10 @@ def xa_rt_bss_buffer_p(lbl):
                                         al_equal(lbl, "rt_proc_tab") or
                                         (
                                             al_equal(lbl, "rt_mmap_tab") or
-                                            (al_equal(lbl, "rt_pal_futex_table") or al_equal(lbl, "rt_lib_init_errbuf"))
+                                            (
+                                                al_equal(lbl, "rt_uring_tab") or
+                                                (al_equal(lbl, "rt_pal_futex_table") or al_equal(lbl, "rt_lib_init_errbuf"))
+                                            )
                                         )
                                     )
                                 )
@@ -3104,7 +3115,7 @@ def xa_inst_size_opts(ins, pos, tc_r15_p):
             return 7
         elif al_num_eq(op, 150):
             return 11
-        elif al_num_eq(op, 180):
+        elif al_num_eq(op, 182):
             return 8
         else:
             return xa_inst_size(ins, pos)
@@ -3124,7 +3135,7 @@ def xa_enc_inst_raw_opts(ins, vaddr, lbls, acc, tc_r15_p, win64_p):
         return xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
     elif (al_truthy(tc_r15_p) and al_num_eq(op, 150)):
         return xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
-    elif (al_truthy(win64_p) and al_num_eq(op, 180)):
+    elif (al_truthy(win64_p) and al_num_eq(op, 182)):
         return cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
     else:
         return xa_enc_inst_raw(ins, vaddr, lbls, acc)
@@ -3406,7 +3417,7 @@ def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, n
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
                 elif al_num_eq(op, 20):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8], ops), nk, acc)
-                elif al_num_eq(op, 180):
+                elif al_num_eq(op, 182):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), pro, ops, nk, acc)
                 elif (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, ins), 4)):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
@@ -3431,15 +3442,15 @@ def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, n
                 else:
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, ops, 0, acc)
 
-# Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+# Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 def xa_obj_x64_win64_probes(k, n, acc):
     if (k > n):
         if al_num_eq((n & 4095), 0):
             return acc
         else:
-            return cons([180, al_wrap((0 - n))], acc)
+            return cons([182, al_wrap((0 - n))], acc)
     else:
-        return xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons([180, al_wrap((0 - k))], acc))
+        return xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons([182, al_wrap((0 - k))], acc))
 
 # Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
 # skip the thread's guard page on a partially committed stack.

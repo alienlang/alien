@@ -1637,7 +1637,7 @@ def xa_o2_sf_fx_op_p(hn, argc):
         return (al_equal(argc, 1) or al_equal(argc, 2))
     else:
         return (
-            xa_str_in(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr")
+            xa_str_in(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi")
             if al_equal(argc, 2)
             else None
         )
@@ -1648,7 +1648,10 @@ def xa_o2_sf_small_int_bi_p(hn, argc):
         True
         if (al_equal(argc, 1) and al_equal(hn, "char-code"))
         else (
-            xa_str_in(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+            al_or(
+                xa_word_pure2_p(hn),
+                lambda: xa_str_in(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+            )
             if al_equal(argc, 2)
             else None
         )
@@ -1904,7 +1907,8 @@ def xa_o2_tf_fx_op_p(hn, argc):
                 "fxor",
                 "fxxor",
                 "fxshl",
-                "fxshr"
+                "fxshr",
+                "fxmulhi"
             )
             if al_equal(argc, 2)
             else None
@@ -2297,41 +2301,44 @@ def xa_o2_cse_bi2_p(hn, args, rtenv, mset, ctxinfo):
             else xa_o2_cse_boxed_struct_or_adt_p(t0, nth(3, ctxinfo))
         )
     else:
-        return xa_str_in(
-            hn,
-            "char-code-at",
-            "byte",
-            "i32-vec-ref",
-            "u8-vec-ref",
-            "map-get",
-            "get",
-            "map-has",
-            "has",
-            "fx+",
-            "fx-",
-            "fx*",
-            "fx/",
-            "fxmod",
-            "fx<",
-            "fx>",
-            "fx<=",
-            "fx>=",
-            "fx=",
-            "fxand",
-            "fxor",
-            "fxxor",
-            "fxshl",
-            "fxshr",
-            "eq",
-            "equal",
-            "<",
-            ">",
-            "<=",
-            ">=",
-            "=",
-            "bytes-skip-ws",
-            "bytes-scan-atom",
-            "bytes-u32-at"
+        return al_or(
+            xa_word_pure2_p(hn),
+            lambda: xa_str_in(
+                hn,
+                "char-code-at",
+                "byte",
+                "i32-vec-ref",
+                "u8-vec-ref",
+                "map-get",
+                "get",
+                "map-has",
+                "has",
+                "fx+",
+                "fx-",
+                "fx*",
+                "fx/",
+                "fxmod",
+                "fx<",
+                "fx>",
+                "fx<=",
+                "fx>=",
+                "fx=",
+                "fxand",
+                "fxor",
+                "fxxor",
+                "fxshl",
+                "fxshr",
+                "eq",
+                "equal",
+                "<",
+                ">",
+                "<=",
+                ">=",
+                "=",
+                "bytes-skip-ws",
+                "bytes-scan-atom",
+                "bytes-u32-at"
+            )
         )
 
 # Limits `-O2` CSE to scalar, pure non-allocating calls so a temporary cannot drop secondary values.

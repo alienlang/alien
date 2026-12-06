@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 21 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5382,6 +5382,67 @@ func xaAirRtW2sSbPart01() any {
 	}
 }
 
+// Provide the original argument validation and diagnostics in standalone ELFs with no embedded JIT compiler.
+// local
+func xaAirRtW2sUnbackedJitRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_aot_jit_call",
+			[]any{
+				[]any{alSym("forms"), alSym("val")},
+				[]any{alSym("fn_name"), alSym("val")},
+				[]any{alSym("args"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2s_msg_sb_jitcall"}},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("fn_name")}, 7}, 2},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_err_not_str"},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{alSym("call-void"), "rt_w2s_check_no_nul", alSym("fn_name")},
+			[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2s_msg_nojit"}},
+			[]any{alSym("ret"), []any{nil}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_aot_jit_cli_exec",
+			[]any{
+				[]any{alSym("forms"), alSym("val")},
+				[]any{alSym("fn_name"), alSym("i64")},
+				[]any{alSym("args"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2s_msg_nojit"}},
+			[]any{alSym("ret"), []any{nil}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_aot_jit_unwind",
+			[]any{[]any{alSym("msg"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), alSym("msg")},
+		},
+	}
+}
+
 // Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call.
 // local
 func xaAirRtW2sSbPart02() any {
@@ -7760,6 +7821,7 @@ func xaAirRtW2sSbRoutines() any {
 	return xaAirRtW2sConcat(
 		[]any{
 			xaAirRtW2sSbPart01(),
+			xaAirRtW2sUnbackedJitRoutines(),
 			xaAirRtW2sSbPart02(),
 			xaAirRtW2sSbPart03(),
 			xaAirRtW2sSbPart04(),

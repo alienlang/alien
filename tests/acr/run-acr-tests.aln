@@ -684,6 +684,7 @@
                                  "t51_acr_churn_fastpath"
                                  "t52_acr_timers_mbox_scale"
                                  "t58_acr_http_crown"
+                                 "t_r16_acr_tcp_rbuf"
                                  "t59_acr_ring_handoff"
                                  "t61_acr_darwin_kqueue"
                                  "t54_acr_dio_hol_isolation"
@@ -718,6 +719,9 @@
                                  "t_r15_acr_conc_send_pin"
                                  "t_r28_acr_idle_reclaim"
                                  "t_r16_acr_madvise_inward"
+                                 "t_w9d_cblk_msg_leak"
+                                 "t_w9b_runtime_perf"
+                                 "t_w9a_sched_chain"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"

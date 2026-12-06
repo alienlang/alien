@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -129,7 +129,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     else xaire_trap("type", "rt_i64_to_val expects i64")
                 )
         )(xaire_unwrap_int(nth(0, vals)))
-    ) if al_equal(__xar_k, "rt_i64_to_val") else (xaire_req_arity(1, "rt_w1d_in_nursery", vals, (True, [xaire_mk_i64(0)])) if al_equal(__xar_k, "rt_w1d_in_nursery") else (xaire_req_arity(
+    ) if al_equal(__xar_k, "rt_i64_to_val") else (xaire_req_arity(1, rname, vals, (True, [xaire_mk_i64(0)])) if al_equal(__xar_k, "rt_w1d_in_nursery") or al_equal(__xar_k, "rt_w1d_strbuf_writable") else (xaire_req_arity(
         2,
         rname,
         vals,
@@ -868,6 +868,12 @@ def xaire_host_load_shortcut(op: str, mty: Any, base: Any, off: Any, dgen: XaaeG
                 return (None, None)
         elif (stringp(dv) and al_equal(mty, "i64") and (off >= 14) and ((off - 14) < al_len(dv))):
             return (True, xaire_mk_i64(xaire_str_word(dv, (off - 14), 0, 1, 0)))
+        elif (stringp(dv) and (al_equal(mty, "i16") or al_equal(mty, "i32") or al_equal(mty, "i64"))):
+            word = xaire_host_str_load(dv, (off + 2), xaire_type_bytes(mty), 0, 0)
+            if (word is None):
+                return (None, None)
+            else:
+                return (True, xaire_mk_int_typed(word, mty))
         elif (mapp(dv) and al_num_eq(off, 3)):
             return (True, xaire_mk_i64(xaire_map_count(dv)))
         elif (mapp(dv) and al_num_eq(off, 11)):
@@ -897,7 +903,37 @@ def xaire_host_load_shortcut(op: str, mty: Any, base: Any, off: Any, dgen: XaaeG
         else:
             return (None, None)
 
-# Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
+# Byte at object offset `o` of a host string's heap image (header word, length word, payload, NUL terminator), or nil
+# outside the object.
+# local
+def xaire_host_str_byte(s: str, o: int):
+    n = al_len(s)
+    if ((o < 0) or (o > (16 + n))):
+        return None
+    elif (o < 8):
+        return (al_div(((((n + 24) - ((n + 24) % 8)) * 256) + 16), xaire_pow2((8 * o))) % 256)
+    elif (o < 16):
+        return (al_div(n, xaire_pow2((8 * (o - 8)))) % 256)
+    elif (o < (16 + n)):
+        return al_at(s, (o - 16))
+    else:
+        return 0
+
+# Little-endian `w`-byte word at object offset `o` of a host string's heap image (the unaligned word loads read the
+# length word and payload), or nil when any byte lies outside the object.
+# local
+def xaire_host_str_load(s: str, o: int, w: int, k: int, acc: Any):
+    if (k >= w):
+        return acc
+    else:
+        b = xaire_host_str_byte(s, (o + k))
+        if (b is None):
+            return None
+        else:
+            return xaire_host_str_load(s, o, w, (k + 1), (acc + (b * xaire_pow2((8 * k)))))
+
+# Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
+# words anywhere in the string object).
 def xaire_host_loadx_shortcut(base: Any, idx: Any, scale: Any, disp: Any, mty: Any, dgen: XaaeGenSet):
     okd, dv = xaire_deref(base, dgen)
     if (okd is None):
@@ -930,6 +966,12 @@ def xaire_host_loadx_shortcut(base: Any, idx: Any, scale: Any, disp: Any, mty: A
         (idx >= 0) and
         (idx <= al_len(dv))):
         return (True, xaire_mk_int_typed((al_at(dv, idx) if (idx < al_len(dv)) else 0), "i8"))
+    elif (stringp(dv) and (al_equal(mty, "i16") or al_equal(mty, "i32") or al_equal(mty, "i64"))):
+        word = xaire_host_str_load(dv, ((idx * scale) + (disp + 2)), xaire_type_bytes(mty), 0, 0)
+        if (word is None):
+            return (sym("err"), [sym("trap"), "bounds", ("l.loadx " + str(mty) + " outside the string object")])
+        else:
+            return (True, xaire_mk_int_typed(word, mty))
     else:
         return (None, None)
 

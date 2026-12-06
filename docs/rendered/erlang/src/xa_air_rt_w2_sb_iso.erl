@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w2s_guard_routines/0, xa_air_rt_w2s_jev_routines/0, xa_air_rt_w2s_sb_routines/0]).
 
@@ -2510,6 +2510,42 @@ xa_air_rt_w2s_sb_part_01() ->
         ]
     ].
 
+%% Provide the original argument validation and diagnostics in standalone ELFs with no embedded JIT compiler.
+% local
+xa_air_rt_w2s_unbacked_jit_routines() ->
+    [
+        [
+            routine,
+            "rt_aot_jit_call",
+            [[forms, val], [fn_name, val], [args, val]],
+            '->',
+            [val],
+            [
+                'if',
+                ['==', ['tc-load', sandbox], 2],
+                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_sb_jitcall"]], [ret, [nil]]]
+            ],
+            [
+                'if',
+                ['!=', ['and', ['val->i64', fn_name], 7], 2],
+                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+            ],
+            ['call-void', "rt_w2s_check_no_nul", fn_name],
+            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
+            [ret, [nil]]
+        ],
+        [
+            routine,
+            "rt_aot_jit_cli_exec",
+            [[forms, val], [fn_name, i64], [args, val]],
+            '->',
+            [val],
+            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_nojit"]],
+            [ret, [nil]]
+        ],
+        [routine, "rt_aot_jit_unwind", [[msg, val]], '->', [val], [attrs, noguard], [ret, msg]]
+    ].
+
 %% Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call.
 % local
 xa_air_rt_w2s_sb_part_02() ->
@@ -3416,6 +3452,7 @@ xa_air_rt_w2s_sb_routines() ->
     xa_air_rt_w2s_concat(
         [
             xa_air_rt_w2s_sb_part_01(),
+            xa_air_rt_w2s_unbacked_jit_routines(),
             xa_air_rt_w2s_sb_part_02(),
             xa_air_rt_w2s_sb_part_03(),
             xa_air_rt_w2s_sb_part_04(),

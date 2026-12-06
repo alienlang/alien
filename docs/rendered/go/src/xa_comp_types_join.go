@@ -855,7 +855,7 @@ func xaGtypOrFilterMay(bn any, ms any, acc any) any {
 		return xaGtypOrFilterMay(
 			bn,
 			alTail(ms),
-			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(alHead(ms)))) { return alCons(alHead(ms), acc) }; return acc }(),
+			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(alHead(ms)))) { return alCons(xaGtypOrRefineMem(bn, alHead(ms)), acc) }; return acc }(),
 		)
 	}
 }
@@ -1086,7 +1086,6 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 				(alEqual(bn, "f64p") && alEqual(inner, "f64")) ||
 				(alEqual(bn, "numberp") && (alEqual(inner, "i64") || alEqual(inner, "int"))) ||
 				(alEqual(bn, "integerp") && (alEqual(inner, "i64") || alEqual(inner, "int"))) ||
-				(alEqual(bn, "fixnump") && alEqual(inner, "i64")) ||
 				(alEqual(bn, "symbolp") && alEqual(inner, "sym")) ||
 				(alEqual(bn, "slicep") && alEqual(inner, "slice")) ||
 				(alEqual(bn, "strbufp") && alEqual(inner, "strbuf")) ||

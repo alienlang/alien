@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -330,6 +330,8 @@ pub fn xa_be_a64_rt_data_globals_base() -> Val {
         vec![sym("zeros"), 2048],
         vec![sym("lbl"), "rt_mmap_tab"],
         vec![sym("zeros"), 8208],
+        vec![sym("lbl"), "rt_uring_tab"],
+        vec![sym("zeros"), 8208],
         vec![sym("lbl"), "rt_opt_sbworker"],
         vec![sym("u64"), 0],
         vec![sym("lbl"), "a64_opt_call_cstr"],
@@ -514,25 +516,37 @@ pub fn xa_be_a64_rt_data() -> Val {
 /// Emit the Linux AArch64 `_start` entrypoint and raw CLI helpers: parses `--gc-size`/`--sandbox-worker`,
 /// mmaps TC (`x28`/TPIDR_EL0) and 4 MiB nursery, runs `xa_init_program`, and dispatches `xa-cli-main` or `--call`/`--jit-aln`/`--bench`/`--gc-stats`.
 pub fn xa_be_a64_tramp_start_ir() -> Val {
+    xa_be_a64_tramp_start_ir_opts(None)
+}
+
+/// Omit generic dispatch when the export table is known to contain the custom CLI entry.
+pub fn xa_be_a64_tramp_start_ir_opts(cli_main_p: Val) -> Val {
     xa_append_fast(
         xa_be_a64_tramp_start_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_start_ir_p2(),
             xa_append_fast(
-                xa_be_a64_tramp_start_ir_p3(),
-                xa_append_fast(
-                    xa_be_a64_tramp_start_ir_p4(),
+                xa_be_a64_tramp_start_ir_p3(cli_main_p),
+                if al_truthy(&(cli_main_p)) {
+                    xa_be_a64_tramp_start_exit_ir()
+                } else {
                     xa_append_fast(
-                        xa_be_a64_tramp_start_ir_p5(),
+                        xa_be_a64_tramp_start_cli_scan_ir(),
                         xa_append_fast(
-                            xa_be_a64_tramp_start_ir_p6(),
+                            xa_be_a64_tramp_start_ir_p4(),
                             xa_append_fast(
-                                xa_be_a64_tramp_start_ir_p7(),
-                                xa_append_fast(xa_be_a64_tramp_start_ir_p8(), xa_be_a64_tramp_start_ir_p9())
+                                xa_be_a64_tramp_start_ir_p5(),
+                                xa_append_fast(
+                                    xa_be_a64_tramp_start_ir_p6(),
+                                    xa_append_fast(
+                                        xa_be_a64_tramp_start_ir_p7(),
+                                        xa_append_fast(xa_be_a64_tramp_start_ir_p8(), xa_be_a64_tramp_start_ir_p9())
+                                    )
+                                )
                             )
                         )
                     )
-                )
+                }
             )
         )
     )
@@ -769,9 +783,9 @@ fn xa_be_a64_tramp_start_ir_p2() -> Val {
     ]
 }
 
-/// Part 3 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Runtime init: SIGPIPE, main stack guard, env telemetry, symbol 't, us...
+/// Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 // local
-fn xa_be_a64_tramp_start_ir_p3() -> Val {
+fn xa_be_a64_tramp_start_ir_p3(cli_main_p: Val) -> Val {
     vec![
         vec![sym("bl"), "rt_sigaction_ign_pipe"],
         vec![sym("bl"), "rt_init_main_stk"],
@@ -841,12 +855,19 @@ fn xa_be_a64_tramp_start_ir_p3() -> Val {
         vec![sym("adr-lbl"), 1, "a64_cstr_xa_cli_main"],
         vec![sym("bl"), "rt_find_export"],
         vec![sym("cmp-i"), 0, 0],
-        vec![sym("bcond"), "eq", ".La_cli_nocli"],
+        vec![sym("bcond"), "eq", (if al_truthy(&(cli_main_p)) { ".La_cli_exit0" } else { ".La_cli_nocli" })],
         vec![sym("movz"), 1, 0, 0],
         vec![sym("mov-rr"), 2, 31],
         vec![sym("bl"), "rt_call_clo"],
         vec![sym("mov-rr"), 25, 0],
-        vec![sym("b"), ".La_cli_after_call"],
+        vec![sym("b"), ".La_cli_after_call"]
+    ]
+}
+
+/// Without a custom CLI, validate and scan the native runtime options.
+// local
+fn xa_be_a64_tramp_start_cli_scan_ir() -> Val {
+    vec![
         vec![sym("lbl"), ".La_cli_nocli"],
         vec![sym("bl"), "rt_cli_validate_flags"],
         vec![sym("movz"), 23, 1, 0],
@@ -1443,9 +1464,15 @@ fn xa_be_a64_tramp_start_ir_p8() -> Val {
     ]
 }
 
-/// Part 9 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Emit/print result via portable helper and clean up CLI JIT buffer if any.
+/// Emit/print the generic call result, clean up any JIT buffer, then emit the common epilogue.
 // local
 fn xa_be_a64_tramp_start_ir_p9() -> Val {
+    xa_append_fast(xa_be_a64_tramp_start_result_ir(), xa_be_a64_tramp_start_exit_ir())
+}
+
+/// Emit the generic dispatcher's result and release any CLI-owned JIT buffer.
+// local
+fn xa_be_a64_tramp_start_result_ir() -> Val {
     vec![
         vec![sym("lbl"), ".La_cli_print_res"],
         vec![sym("ldur-x"), 0, 29, -24],
@@ -1466,7 +1493,14 @@ fn xa_be_a64_tramp_start_ir_p9() -> Val {
         vec![sym("adr-lbl"), 16, "a64_opt_outelfhex_cstr"],
         vec![sym("ldr-x"), 4, 16, 0],
         vec![sym("bl"), "rt_cli_emit_result"],
-        vec![sym("bl"), "rt_w2s_jit_cli_cleanup"],
+        vec![sym("bl"), "rt_w2s_jit_cli_cleanup"]
+    ]
+}
+
+/// Share profile/GC reports, process exit, and startup failure handling across CLI layouts.
+// local
+fn xa_be_a64_tramp_start_exit_ir() -> Val {
+    vec![
         vec![sym("lbl"), ".La_cli_after_call"],
         vec![sym("adr-lbl"), 16, "a64_opt_profile"],
         vec![sym("ldr-x"), 0, 16, 0],

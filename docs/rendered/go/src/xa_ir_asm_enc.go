@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1442,6 +1442,15 @@ func xaEncMovdquXripDst(xmm any, lbl any, dst any, vaddr any, acc any) any {
 // Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
 func xaEncMovdquXripRaw(xmm any, lbl any, vaddr any, lbls any, acc any) any {
 	return xaEncMovdquXripDst(xmm, lbl, xaLookupLabel(lbl, lbls), vaddr, acc)
+}
+
+// Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15).
+func xaEncMovdquXripExt(xmm any, acc any) any {
+	x := xaChkReg16(xmm, "movdqu-xrip")
+	hi := xaRegHi(x)
+	mrm := xaModrm(0, xaRegLo(x), 5)
+	pfx := func() any { if (hi == 1) { return xaPk5(243, 68, 15, 111, mrm) }; return xaPk4(243, 15, 111, mrm) }()
+	return alCons(xaPkU32(0), alCons(pfx, acc))
 }
 
 // Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
@@ -3554,6 +3563,7 @@ func xaRtBssBufferP(lbl any) any {
 		alEqual(lbl, "rt_shm_tab") ||
 		alEqual(lbl, "rt_proc_tab") ||
 		alEqual(lbl, "rt_mmap_tab") ||
+		alEqual(lbl, "rt_uring_tab") ||
 		alEqual(lbl, "rt_pal_futex_table") ||
 		alEqual(lbl, "rt_lib_init_errbuf"))
 }
@@ -4339,7 +4349,7 @@ func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 			return 7
 		} else if (op == 150) {
 			return 11
-		} else if (op == 180) {
+		} else if (op == 182) {
 			return 8
 		} else {
 			return xaInstSize(ins, pos)
@@ -4362,7 +4372,7 @@ func xaEncInstRawOpts(ins any, vaddr any, lbls any, acc any, tcR15P any, win64P 
 		return xaEncR15opRaw(137, nth(2, ins), nth(1, ins), acc)
 	} else if (alTruthy(tcR15P) && (op == 150)) {
 		return xaEncMovR15i64Raw(nth(1, ins), nth(2, ins), acc)
-	} else if (alTruthy(win64P) && (op == 180)) {
+	} else if (alTruthy(win64P) && (op == 182)) {
 		return alCons(xaPkU32(xaChkI32(nth(1, ins), "win64-probe")), alCons(xaPk4(72, 133, 164, 36), acc))
 	} else {
 		return xaEncInstRaw(ins, vaddr, lbls, acc)
@@ -4887,7 +4897,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 						nk,
 						acc,
 					)
-				} else if (op == 180) {
+				} else if (op == 182) {
 					return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, fn, start, alSym("nofp"), pro, ops, nk, acc)
 				} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
 					return xaObjX64CollectUnwind(
@@ -4958,16 +4968,16 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 	}
 }
 
-// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+// Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 func xaObjX64Win64Probes(k any, n any, acc any) any {
 	if (k > n) {
 		if ((n & 4095) == 0) {
 			return acc
 		} else {
-			return alCons([]any{180, alWrap((0 - n))}, acc)
+			return alCons([]any{182, alWrap((0 - n))}, acc)
 		}
 	} else {
-		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{180, alWrap((0 - k))}, acc))
+		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{182, alWrap((0 - k))}, acc))
 	}
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 83 fns, 8 structs | 27 effectful]
+% [Alien pure view (erlang) | 86 fns, 8 structs | 29 effectful]
 % effects: spawn=1
 -module(acr_swim).
 -export([swim_incarnation_max/0, swim_dead_cap/0, swim_relay_cap/0, swim_dead_retention_ns/1, swim_default_config/0, swim_state_tick/2, swim_state_handle/3, swim_state_new/4, swim_state_members/1, swim_state_member/2, swim_state_incarnation/1, swim_state_probe_phase/1, swim_state_probe_target/1, swim_state_probe_seq/1, swim_state_relay_count/1, swim_state_next_tick_ns/1, swim_start_opts/2, swim_start/1, swim_join/2, swim_members/1, swim_alive_members/1, swim_gossip_state/3, swim_get_state/2, swim_inject_suspect/3, swim_crash_node/1, swim_stop/1]).
@@ -13,7 +13,7 @@
 %% Compact membership rumor piggybacked on SWIM protocol messages.
 -record(swimrumor, {id, node_pid, status, incarnation}).
 
-%% Active failure-detector probe tracking (phase is 'idle, 'direct, or 'indirect).
+%% Active failure-detector probe tracking for the current probe phase.
 -record(swimprobe, {phase, seq, target_id, target_pid, deadline_ns}).
 
 %% Outstanding ping-req relay accepted by this node as an indirect-probe helper.
@@ -21,6 +21,24 @@
 
 %% Full immutable state threaded through the tail-recursive SWIM actor loop.
 -record(swimstate, {id, me, cfg, incarnation, members, crdts, probe, next_seq, next_probe_ns, rng, relays, next_tick_ns, probe_cursor}).
+
+%% Membership state of one node; a closed union so member dispatch is exhaustive and typo-proof.
+%% -type swimstatus() :: alive | suspect | dead.
+
+%% Failure-detector probe phase: no probe in flight, awaiting a direct ACK, or awaiting an indirect ACK.
+%% -type swimphase() :: idle | direct | indirect.
+
+%% Positive protocol timing in milliseconds (a zero period or timeout would spin the detector).
+% refine ms: (> ms 0)
+%% -type swimms() :: integer().
+
+%% Non-negative peer count for indirect-probe helpers and gossip fanout.
+% refine k: (>= k 0)
+%% -type swimfanout() :: integer().
+
+%% Admissible incarnation number in [0, 2^60 - 1] (see swim-incarnation-max).
+% refine n: (and (>= n 0) (<= n 1152921504606846975))
+%% -type swiminc() :: integer().
 
 %% Synchronous replies sent by a SWIM node actor back to API callers.
 %% -type swimreply() :: {swimok, pid()} | {swimrejected, pid(), string()} | {swimmembersans, pid(), list(swimmember())} | {swimaliveans, pid(), list(string())} | {swimstateans, pid(), acr_crdt:crdtval() | nil} | {swimstopped, pid()}.
@@ -254,19 +272,26 @@ hash_str_loop(S, I, N, Acc) ->
             )
     end.
 
-%% Map SWIM member status symbol to precedence rank (alive < suspect < dead), -1 if unknown.
+%% Narrow a wire rumor status into SwimStatus, or nil for an unknown status (such rumors are ignored).
 % local
-% -spec status_rank(atom()) -> integer().
+% -spec rumor_status(atom()) -> swimstatus() | nil.
+rumor_status(St) ->
+    case St of
+        alive -> alive;
+        suspect -> suspect;
+        dead -> dead;
+        _ -> nil
+    end.
+
+%% Precedence rank of a member status (alive < suspect < dead) for equal-incarnation merges.
+% local
+% -spec status_rank(swimstatus()) -> integer().
 status_rank(St) ->
-    case (St =:= dead) of
-        true -> 2;
-        false -> case (St =:= suspect) of
-            true -> 1;
-            false -> case (St =:= alive) of
-                true -> 0;
-                false -> -1
-            end
-        end
+    case St of
+        alive -> 0;
+        suspect -> 1;
+        dead -> 2;
+        _ -> nil
     end.
 
 %% Convert milliseconds to nanoseconds.
@@ -510,41 +535,48 @@ refute_self(St, Rinc) ->
 % !caps: !actors
 % -spec apply_rumor(swimstate(), swimrumor(), integer()) -> swimstate().
 apply_rumor(St, R, Now) ->
+    Rst = rumor_status(swimrumor_status(R)),
+    Rinc = swimrumor_incarnation(R),
+    case ((Rst =:= nil orelse Rst =:= []) orelse (Rinc < 0) orelse (Rinc > swim_incarnation_max())) of
+        true -> St;
+        false -> apply_known_rumor(St, R, Rst, Rinc, Now)
+    end.
+
+%% Merge a rumor whose status and incarnation were already validated by apply-rumor.
+% local
+% !caps: !actors
+% -spec apply_known_rumor(swimstate(), swimrumor(), swimstatus(), swiminc(), integer()) -> swimstate().
+apply_known_rumor(St, R, Rst, Rinc, Now) ->
     MyId = swimstate_id(St),
     Rid = swimrumor_id(R),
     Rpid = swimrumor_node_pid(R),
-    Rst = swimrumor_status(R),
-    Rinc = swimrumor_incarnation(R),
-    case ((Rinc < 0) orelse (Rinc > swim_incarnation_max()) orelse (status_rank(Rst) < 0)) of
-        true -> St;
-        false -> case (Rid =:= MyId) of
-            true -> case ((not (Rst =:= alive)) andalso
-                (Rinc >= swimstate_incarnation(St)) andalso
-                (Rinc < swim_incarnation_max())) of
-                true -> refute_self(St, Rinc);
-                false -> St
-            end;
-            false -> Members = swimstate_members(St),
-            Since = case (Rst =:= alive) of
-                true -> 0;
-                false -> Now
-            end,
-            case (not maps:is_key(Rid, Members)) of
-                true ->
-                    case (Rst =:= dead) of
-                        true -> St;
-                        false -> with_members(St, al_put(Members, Rid, make_swimmember(Rid, Rpid, Rst, Rinc, Since)))
-                    end;
-                false ->
-                    Cur = maps:get(Rid, Members, nil),
-                    CurInc = swimmember_incarnation(Cur),
-                    Wins = ((Rinc > CurInc) orelse
-                        ((Rinc =:= CurInc) andalso (status_rank(Rst) > status_rank(swimmember_status(Cur))))),
-                    case al_truthy(Wins) of
-                        true -> with_members(St, al_put(Members, Rid, make_swimmember(Rid, Rpid, Rst, Rinc, Since)));
-                        false -> St
-                    end
-            end
+    case (Rid =:= MyId) of
+        true -> case ((not (Rst =:= alive)) andalso
+            (Rinc >= swimstate_incarnation(St)) andalso
+            (Rinc < swim_incarnation_max())) of
+            true -> refute_self(St, Rinc);
+            false -> St
+        end;
+        false -> Members = swimstate_members(St),
+        Since = case (Rst =:= alive) of
+            true -> 0;
+            false -> Now
+        end,
+        case (not maps:is_key(Rid, Members)) of
+            true ->
+                case (Rst =:= dead) of
+                    true -> St;
+                    false -> with_members(St, al_put(Members, Rid, make_swimmember(Rid, Rpid, Rst, Rinc, Since)))
+                end;
+            false ->
+                Cur = maps:get(Rid, Members, nil),
+                CurInc = swimmember_incarnation(Cur),
+                Wins = ((Rinc > CurInc) orelse
+                    ((Rinc =:= CurInc) andalso (status_rank(Rst) > status_rank(swimmember_status(Cur))))),
+                case al_truthy(Wins) of
+                    true -> with_members(St, al_put(Members, Rid, make_swimmember(Rid, Rpid, Rst, Rinc, Since)));
+                    false -> St
+                end
         end
     end.
 
@@ -700,6 +732,47 @@ expire_relays(St, Now) ->
         false -> with_relays(St, live_relays(swimstate_relays(St), Now, nil))
     end.
 
+%% Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
+%% target at once when no helper (or no target pid) is available.
+% local
+% !caps: !actors
+% -spec escalate_direct_probe(swimstate(), swimprobe(), integer()) -> swimstate().
+escalate_direct_probe(St, Pr, Now) ->
+    Tid = swimprobe_target_id(Pr),
+    Tpid = swimprobe_target_pid(Pr),
+    Cfg = swimstate_cfg(St),
+    Helpers = collect_peers_loop(
+        maps:keys(swimstate_members(St)),
+        swimstate_members(St),
+        swimstate_id(St),
+        Tid,
+        true,
+        nil
+    ),
+    Picked = pick_k_members(Helpers, swimconfig_indirect_k(Cfg), swimstate_rng(St), nil),
+    Chosen = al_car(Picked),
+    case ((Chosen =:= nil orelse Chosen =:= []) orelse (Tpid =:= nil orelse Tpid =:= [])) of
+        true -> with_probe(mark_suspect(St, Tid, Now), idle_probe());
+        false ->
+            send_to_members(
+                Chosen,
+                {swimpingreq, swimprobe_seq(Pr), Tid, Tpid, swimstate_me(St), state_rumors(St)}
+            ),
+            with_rng(
+                with_probe(
+                    St,
+                    make_swimprobe(
+                        indirect,
+                        swimprobe_seq(Pr),
+                        Tid,
+                        Tpid,
+                        al_wrap((Now + ms_to_ns(swimconfig_indirect_timeout_ms(Cfg))))
+                    )
+                ),
+                al_cdr(Picked)
+            )
+    end.
+
 %% Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
 %% target is already SUSPECT, DEAD, or retired, so failure detection can never stall.
 % local
@@ -707,49 +780,18 @@ expire_relays(St, Now) ->
 % -spec check_probe_timeout(swimstate(), integer()) -> swimstate().
 check_probe_timeout(St, Now) ->
     Pr = swimstate_probe(St),
-    Ph = swimprobe_phase(Pr),
-    case (Ph =:= idle) of
-        true -> St;
-        false -> case (Now < swimprobe_deadline_ns(Pr)) of
+    Pending = (Now < swimprobe_deadline_ns(Pr)),
+    case swimprobe_phase(Pr) of
+        idle -> St;
+        direct -> case al_truthy(Pending) of
             true -> St;
-            false -> case (Ph =:= direct) of
-                true -> Tid = swimprobe_target_id(Pr),
-                Tpid = swimprobe_target_pid(Pr),
-                Cfg = swimstate_cfg(St),
-                Helpers = collect_peers_loop(
-                    maps:keys(swimstate_members(St)),
-                    swimstate_members(St),
-                    swimstate_id(St),
-                    Tid,
-                    true,
-                    nil
-                ),
-                Picked = pick_k_members(Helpers, swimconfig_indirect_k(Cfg), swimstate_rng(St), nil),
-                Chosen = al_car(Picked),
-                case ((Chosen =:= nil orelse Chosen =:= []) orelse (Tpid =:= nil orelse Tpid =:= [])) of
-                    true -> with_probe(mark_suspect(St, Tid, Now), idle_probe());
-                    false ->
-                        send_to_members(
-                            Chosen,
-                            {swimpingreq, swimprobe_seq(Pr), Tid, Tpid, swimstate_me(St), state_rumors(St)}
-                        ),
-                        with_rng(
-                            with_probe(
-                                St,
-                                make_swimprobe(
-                                    indirect,
-                                    swimprobe_seq(Pr),
-                                    Tid,
-                                    Tpid,
-                                    al_wrap((Now + ms_to_ns(swimconfig_indirect_timeout_ms(Cfg))))
-                                )
-                            ),
-                            al_cdr(Picked)
-                        )
-                end;
-                false -> with_probe(mark_suspect(St, swimprobe_target_id(Pr), Now), idle_probe())
-            end
-        end
+            false -> escalate_direct_probe(St, Pr, Now)
+        end;
+        indirect -> case al_truthy(Pending) of
+            true -> St;
+            false -> with_probe(mark_suspect(St, swimprobe_target_id(Pr), Now), idle_probe())
+        end;
+        _ -> nil
     end.
 
 %% Compare two strings bytewise starting at index i; returns t iff a < b.
@@ -1061,7 +1103,7 @@ swim_state_incarnation(St) ->
     swimstate_incarnation(St).
 
 %% Phase of the active probe in st ('idle, 'direct, or 'indirect).
-% -spec swim_state_probe_phase(swimstate()) -> atom().
+% -spec swim_state_probe_phase(swimstate()) -> swimphase().
 swim_state_probe_phase(St) ->
     swimprobe_phase(swimstate_probe(St)).
 

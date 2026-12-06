@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 101 fns, 0 structs | 10 effectful]
-% effects: sys-exec=1
+% [Alien pure view (erlang) | 103 fns, 0 structs | 11 effectful]
+% effects: sys-exec=3
 -module(alien_mod).
--export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_modlist_sync/1, xat_phase0_size_lint_selfcheck/0, xat_run_phase0/1, xat_ir_test_args_str/0]).
+-export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_modlist_sync/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0]).
 
 %% Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 xat_phase0_t7_selfcheck() ->
@@ -2062,8 +2062,35 @@ xat_phase0_size_lint_selfcheck() ->
         ]
     ).
 
+%% Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
+%% the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
+%% quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
+xat_phase0_init_prefix_budget() ->
+    1572864.
+
+%% Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
+%% ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
+%% other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+% !caps: (!fs-ro !exec)
+xat_phase0_init_prefix(Comp) ->
+    case ((not al_truthy(xat_stat_exists(Comp))) orelse
+        (not (al_car(al_cdr(sys_exec(["uname", "-sm"], ""))) =:= "Linux x86_64\n"))) of
+        true -> -1;
+        false ->
+            Res = sys_exec([Comp, "--gc-stats", "--call", "xa-qs-min-cells"], ""),
+            Ab = xat_extract_int_after(al_nth(2, Res), "ALLOC_BYTES="),
+            case ((not (al_car(Res) =:= 0)) orelse (Ab < 0)) of
+                true -> ("probe `" ++ Comp ++ " --gc-stats --call xa-qs-min-cells` failed (rc " ++ al_str(al_car(Res)) ++ "): " ++ xat_trunc(xat_trim(al_nth(2, Res)), 200));
+                false -> case (Ab > xat_phase0_init_prefix_budget()) of
+                    true -> ("compiler init prefix " ++ al_str(Ab) ++ " B exceeds the " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)");
+                    false -> Ab
+                end
+            end
+    end.
+
 %% Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
-%% collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, and module-list parity.
+%% collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+%% compiler init-prefix budget.
 % !caps: (!io !fs-ro !exec)
 xat_run_phase0(Cfg) ->
     T0 = sys_time_ns(),
@@ -2208,6 +2235,22 @@ xat_run_phase0(Cfg) ->
                                                     false -> xat_phase0_size_lint(Root)
                                                 end,
                                                 SlMs = xat_ms_since(TSl),
+                                                Ip = case (al_truthy(Dups) orelse
+                                                    al_truthy(W12Sc) orelse
+                                                    al_truthy(T7Sc) orelse
+                                                    al_truthy(T9aSc) orelse
+                                                    al_truthy(T9bSc) orelse
+                                                    al_truthy(T9cSc) orelse
+                                                    al_truthy(T11Sc) orelse
+                                                    al_truthy(SlSc) orelse
+                                                    al_truthy(ObjErr) orelse
+                                                    al_truthy(EmbedErr) orelse
+                                                    al_truthy(RgErr) orelse
+                                                    al_truthy(MlErr) orelse
+                                                    al_truthy(SizeErr)) of
+                                                    true -> nil;
+                                                    false -> xat_phase0_init_prefix(Comp)
+                                                end,
                                                 Ms = xat_ms_since(T0),
                                                 case (not (Dups =:= nil orelse Dups =:= [])) of
                                                     true -> ("Phase 0 tools/src name collision: " ++ al_car(Dups));
@@ -2235,15 +2278,21 @@ xat_run_phase0(Cfg) ->
                                                                                                 true -> ("Phase 0 compiler module-list parity: " ++ MlErr);
                                                                                                 false -> case al_truthy(SizeErr) of
                                                                                                     true -> ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " ++ SizeErr);
-                                                                                                    false -> case (Fcnt < 8) of
-                                                                                                        true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                                                        false -> print(
-                                                                                                            ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
-                                                                                                                true -> "module lists in sync + size ratchet OK (";
-                                                                                                                false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
-                                                                                                            end ++ al_str(SlMs) ++ " ms)")
-                                                                                                        ),
-                                                                                                        nil
+                                                                                                    false -> case is_list(Ip) of
+                                                                                                        true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
+                                                                                                        false -> case (Fcnt < 8) of
+                                                                                                            true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
+                                                                                                            false -> print(
+                                                                                                                ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
+                                                                                                                    true -> "init prefix skipped (Linux x86-64 compiler only), ";
+                                                                                                                    false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
+                                                                                                                end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
+                                                                                                                    true -> "module lists in sync + size ratchet OK (";
+                                                                                                                    false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
+                                                                                                                end ++ al_str(SlMs) ++ " ms)")
+                                                                                                            ),
+                                                                                                            nil
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 10 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 12 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -18,14 +18,19 @@ function al_equal(a: any, b: any): any { // equal: structural; returns true or n
   }
   return null;
 }
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 
 /** True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. */
 export function xaGtypEffClaimNegP(t0: unknown, subst: unknown): unknown {
-  return (
-    (!(t0 === null))
-      ? ((!(al_equal(t0, "__err__"))) ? xaGtypEffClaimPolP([cons(t0, null)], subst, 0n) : null)
-      : null
-  );
+  return (pairp(t0) ? xaGtypEffClaimPolP([cons(t0, null)], subst, 0n) : null);
 }
 
 /** Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms. */
@@ -159,6 +164,36 @@ export function xaGtypJoinAnyClaim(d1: unknown, d2: unknown, subst: unknown): un
     return d1;
   } else {
     return null;
+  }
+}
+
+/**
+ * Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+ * under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+ */
+export function xaGtypOrRefineMem(bn: unknown, m: unknown): unknown {
+  if ((al_equal(bn, "fixnump") && (al_equal(m, "int") || al_equal(m, "num")))) {
+    return "i64";
+  } else if ((al_equal(bn, "integerp") && al_equal(m, "num"))) {
+    return "int";
+  } else if ((al_equal(bn, "f64p") && al_equal(m, "num"))) {
+    return "f64";
+  } else {
+    return m;
+  }
+}
+
+/** Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots. */
+export function xaGtypChkAnyArgs(hn: unknown, args: unknown, state: unknown, dyn: unknown): unknown {
+  if ((args === null)) {
+    return dyn;
+  } else {
+    const ta = head(args);
+    if ((pairp(ta) && al_truthy(xaGtypEffClaimNegP(ta, head(dyn))))) {
+      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected any, got " + xaGtypFmtEval(ta, head(dyn), null)))))));
+    } else {
+      return xaGtypChkAnyArgs(hn, tail(args), state, dyn);
+    }
   }
 }
 

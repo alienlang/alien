@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for Wave-T12 (`lib/acr_qos.aln` `qos-pick-lane` under `--strict-types`): a closed singleton symbol
+;; union in a `pair` slot widens into any `sym`-accepting target, a nullable `(? sym)` and a union listing `sym`
+;; included, and a nullable union `(? (or 'a 'b))` widens into `(? sym)`. Strict-clean (no `any`), so the same
+;; source also compiles with `--strict-types`.
+(def pick ((n i64)) -> (pair (? sym) sym)
+  (let ((lower (cond ((> n 1) ':low) ((> n 0) ':normal) (t nil))))
+    (if (not (null lower)) (cons lower ':burst) (cons nil ':strict))))
+(def tag ((c bool)) -> (pair (or sym str) i64) (cons (if c 'a 'b) 1))
+(def opt ((x (? (or 'a 'b)))) -> (pair (? sym) i64) (cons x 2))
+(def main () -> (list (? sym))
+  (list (car (pick 2)) (cdr (pick 1)) (car (pick 0)) (car (opt 'a)) (car (opt nil))
+    (if (eq (car (tag t)) 'a) 'yes 'no)))

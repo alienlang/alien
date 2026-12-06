@@ -627,22 +627,27 @@ pub fn xae_t12_reject_quoted_key(k: Val) -> Val {
 }
 
 /// Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
-/// duplicates, whether they repeat across arms or inside one arm's key list.
-pub fn xae_t12_chk_case_keys(keys: Val, mems: Val, seen: Val) -> Val {
+/// duplicates, whether they repeat across arms or inside one arm's key list. `open` (a catch-all over a lone
+/// singleton, matching the compiler's open dispatch) skips the reachability test but still rejects quoted
+/// and repeated keys.
+pub fn xae_t12_chk_case_keys(keys: Val, mems: Val, seen: Val, open: Val) -> Val {
     if (!pairp(keys)) {
         true
     } else {
         let k = head(keys);
         if al_truthy(&(xae_t12_quote_type_p(k))) {
             xae_t12_reject_quoted_key(k)
+        } else if (al_truthy(&(open)) && (!(symbolp(k) && (!k.is_none())))) {
+            xae_t12_chk_case_keys(tail(keys), mems, seen, open)
         } else if (!(symbolp(k) && (!k.is_none()))) {
             xae_raise(concat("Type error: unreachable case arm key ", xae_format_sexp(k), ": not a member of ", xae_t12_mems_name(mems, "")))
-        } else if (!(al_truthy(&(xae_t12_mem_p(string_downcase(k.to_string()), mems))))) {
-            xae_raise(concat("Type error: unreachable case arm key '", string_downcase(k.to_string()), ": not a member of ", xae_t12_mems_name(mems, "")))
         } else if seen.contains_key(string_downcase(k.to_string())) {
             xae_raise(concat("Type error: duplicate case arm key '", string_downcase(k.to_string())))
+        } else if ((!al_truthy(&(open))) &&
+            (!(al_truthy(&(xae_t12_mem_p(string_downcase(k.to_string()), mems)))))) {
+            xae_raise(concat("Type error: unreachable case arm key '", string_downcase(k.to_string()), ": not a member of ", xae_t12_mems_name(mems, "")))
         } else {
-            xae_t12_chk_case_keys(tail(keys), mems, map_put(seen, string_downcase(k.to_string()), true))
+            xae_t12_chk_case_keys(tail(keys), mems, map_put(seen, string_downcase(k.to_string()), true), open)
         }
     }
 }
@@ -657,10 +662,11 @@ pub fn xae_t12_key_names(keys: Val, acc: Val) -> Val {
 }
 
 /// Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-/// absorbs the remaining members.
+/// absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+/// (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
 pub fn xae_t12_chk_case_arms(mems: Val, cls: Val) -> Val {
     let (keys, dflt) = xae_t12_case_keys(cls, None, None);
-    xae_t12_chk_case_keys(keys, mems, HashMap::new());
+    xae_t12_chk_case_keys(keys, mems, HashMap::new(), (if al_truthy(&(dflt)) { (!pairp(tail(mems))) } else { None }));
     if al_truthy(&(dflt)) {
         true
     } else {

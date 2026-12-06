@@ -3301,6 +3301,26 @@ function xairePackedRtSpec(rname) {
     {
       return cons(2n, strbufPushI64Bang);
     }
+    case "rt_b_strbuf_push_u16":
+    case "rt_fbip_strbuf_push_u16":
+    {
+      return cons(2n, strbufPushU16Bang);
+    }
+    case "rt_b_strbuf_push_u32":
+    case "rt_fbip_strbuf_push_u32":
+    {
+      return cons(2n, strbufPushU32Bang);
+    }
+    case "rt_b_strbuf_push_u56":
+    case "rt_fbip_strbuf_push_u56":
+    {
+      return cons(2n, strbufPushU56Bang);
+    }
+    case "rt_b_strbuf_push_u64":
+    case "rt_fbip_strbuf_push_u64":
+    {
+      return cons(2n, strbufPushU64Bang);
+    }
     case "rt_b_strbuf_clear":
     case "rt_fbip_strbuf_clear":
     {
@@ -3558,6 +3578,26 @@ function xaireByteOp(key) {
     {
       return ["rt_b_bytes_u32_at", 2n, sym("u32-at"), 4n];
     }
+    case "bytes-u16-at":
+    case "rt_b_bytes_u16_at":
+    {
+      return ["rt_b_bytes_u16_at", 2n, sym("u16-at"), 2n];
+    }
+    case "bytes-u56-at":
+    case "rt_b_bytes_u56_at":
+    {
+      return ["rt_b_bytes_u56_at", 2n, sym("u56-at"), 7n];
+    }
+    case "bytes-u16be-at":
+    case "rt_b_bytes_u16be_at":
+    {
+      return ["rt_b_bytes_u16be_at", 2n, sym("u16be-at"), 2n];
+    }
+    case "bytes-u32be-at":
+    case "rt_b_bytes_u32be_at":
+    {
+      return ["rt_b_bytes_u32be_at", 2n, sym("u32be-at"), 4n];
+    }
     case "bytes-u64-at":
     case "rt_b_bytes_u64_at":
     {
@@ -3587,6 +3627,11 @@ function xaireByteOp(key) {
     case "rt_b_bytes_find_byte":
     {
       return ["rt_b_bytes_find_byte", 3n, sym("find")];
+    }
+    case "bytes-find-non-ascii":
+    case "rt_b_bytes_find_non_ascii":
+    {
+      return ["rt_b_bytes_find_non_ascii", 2n, sym("non-ascii")];
     }
     case "bytes-find-byte-in":
     case "rt_b_bytes_find_byte_in":
@@ -3650,6 +3695,12 @@ function xaireByteIndexed(op, width, text, args, dgen, astk, mem) {
     return [true, [bytesSkipWs(text, i)]];
   } else if (al_eq(op, sym("atom"))) {
     return [true, [bytesScanAtom(text, i)]];
+  } else if (al_eq(op, sym("non-ascii"))) {
+    if (((i < 0n) || (i > al_len(text)))) {
+      return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+    } else {
+      return [true, [bytesFindNonAscii(text, i)]];
+    }
   } else if (al_eq(op, sym("patch"))) {
     const [okValue, n] = xaireDerefMem(head(tail(args)), dgen, mem);
     if ((okValue === null)) {
@@ -3698,6 +3749,22 @@ function xaireByteIndexed(op, width, text, args, dgen, astk, mem) {
         case sym("u64-at"):
         {
           return bytesU64At(text, i);
+        }
+        case sym("u16-at"):
+        {
+          return bytesU16At(text, i);
+        }
+        case sym("u56-at"):
+        {
+          return bytesU56At(text, i);
+        }
+        case sym("u16be-at"):
+        {
+          return bytesU16beAt(text, i);
+        }
+        case sym("u32be-at"):
+        {
+          return bytesU32beAt(text, i);
         }
         default:
         {
@@ -4644,7 +4711,7 @@ function xaireRtFx(op, vals, dgen) {
       } else if (((b === 0n) && (al_equal(op, "fx/") || al_equal(op, "fxmod")))) {
         return [null, [sym("trap"), "div0", "Division by zero\n"]];
       } else {
-        return [true, [(al_equal(op, "fx+") ? al_wrap((a + b)) : (al_equal(op, "fx-") ? al_wrap((a - b)) : (al_equal(op, "fx*") ? al_wrap((a * b)) : (al_equal(op, "fx/") ? al_wrap(al_div(a, b)) : (al_equal(op, "fxmod") ? al_mod(a, b) : (al_equal(op, "fx<") ? al_bool((a < b)) : (al_equal(op, "fx>") ? al_bool((a > b)) : (al_equal(op, "fx<=") ? al_bool((a <= b)) : (al_equal(op, "fx>=") ? al_bool((a >= b)) : (al_equal(op, "fx=") ? al_bool((a === b)) : (al_equal(op, "fxand") ? (a & b) : (al_equal(op, "fxor") ? (a | b) : (al_equal(op, "fxxor") ? (a ^ b) : (al_equal(op, "fxshl") ? al_wrap((a << (b & 63n))) : (a >> (b & 63n))))))))))))))))]];
+        return [true, [(al_equal(op, "fx+") ? al_wrap((a + b)) : (al_equal(op, "fx-") ? al_wrap((a - b)) : (al_equal(op, "fx*") ? al_wrap((a * b)) : (al_equal(op, "fx/") ? al_wrap(al_div(a, b)) : (al_equal(op, "fxmod") ? al_mod(a, b) : (al_equal(op, "fx<") ? al_bool((a < b)) : (al_equal(op, "fx>") ? al_bool((a > b)) : (al_equal(op, "fx<=") ? al_bool((a <= b)) : (al_equal(op, "fx>=") ? al_bool((a >= b)) : (al_equal(op, "fx=") ? al_bool((a === b)) : (al_equal(op, "fxand") ? (a & b) : (al_equal(op, "fxor") ? (a | b) : (al_equal(op, "fxxor") ? (a ^ b) : (al_equal(op, "fxshl") ? al_wrap((a << (b & 63n))) : (al_equal(op, "fxmulhi") ? fxmulhi(a, b) : (a >> (b & 63n)))))))))))))))))]];
       }
     }
   }
@@ -4683,6 +4750,8 @@ function xaireRtFxName(rname) {
     return "fxshl";
   } else if (al_equal(rname, "rt_b_fxshr")) {
     return "fxshr";
+  } else if (al_equal(rname, "rt_b_fxmulhi")) {
+    return "fxmulhi";
   } else {
     return null;
   }
