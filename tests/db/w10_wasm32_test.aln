@@ -1,0 +1,139 @@
+#!/usr/bin/env alien-run
+;;; tests/db/w10_wasm32_test.aln -- Live wasm32 E2E test for pure AlienQL embed_wasm.aln
+;;; Compiles lib/exp/db/embed_wasm.aln with --target wasm32 --caps none --strict-types -O2,
+;;; then verifies all 10 Wasm exports against independent JS ground-truth checksums on
+;;; both Node.js and Bun (when present), plus fail-closed bounds checks and cleanup.
+
+;; Trim trailing ASCII whitespace (\n, \r, space, tab) from a command output string.
+(def- trim-end ((s str) (n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (let ((b (byte s (fx- n 1))))
+      (if (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9))
+        (trim-end s (fx- n 1))
+        (sub s 0 n)))))
+
+;; Trim trailing whitespace from s.
+(def- rtrim ((s str)) -> str
+  (trim-end s (len s)))
+
+;; True when needle occurs as a substring inside hay.
+(def- contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Locate a host executable by checking PATH first and then $HOME/bin/<name>.
+(def- find-tool ((name str)) -> str (!exec)
+  (let* ((cmd (cat "command -v " name " 2>/dev/null || (test -x \"$HOME/bin/" name
+                   "\" && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (r (sys-exec (list "sh" "-c" cmd) "")))
+    (rtrim (at r 1))))
+
+;; Build the inline JS verification script verifying all 10 exports and independent checksums.
+(def- verify-js-src () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const wasmPath = process.argv[2];\n"
+    "const bytes = fs.readFileSync(wasmPath);\n"
+    "function genBal(id) { return ((id * 7919) + 13) % 100000; }\n"
+    "function genCode(id) { return ((id * 31337) + 7) % 5000; }\n"
+    "function probeKey(i, n) { return (((i % n) * (2654435761 % n)) % n); }\n"
+    "const N = 1000, PK_N = 5000, IDX_N = 1000;\n"
+    "let wantPk = 0n;\n"
+    "for (let i = 0; i < PK_N; i++) wantPk += BigInt(genBal(probeKey(i, N)));\n"
+    "const byCode = new Map();\n"
+    "for (let id = 0; id < N; id++) {\n"
+    "  const c = genCode(id);\n"
+    "  if (!byCode.has(c)) byCode.set(c, []);\n"
+    "  byCode.get(c).push(genBal(id));\n"
+    "}\n"
+    "let wantIdx = 0n;\n"
+    "for (let i = 0; i < IDX_N; i++) {\n"
+    "  const c = genCode(probeKey(i, N));\n"
+    "  for (const b of (byCode.get(c) || [])) wantIdx += BigInt(b);\n"
+    "}\n"
+    "let wantSumGe = 0n;\n"
+    "for (let id = 0; id < N; id++) {\n"
+    "  const b = genBal(id);\n"
+    "  if (b >= 50000) wantSumGe += BigInt(b);\n"
+    "}\n"
+    "let reactBals = new Array(256);\n"
+    "for (let id = 0; id < 256; id++) reactBals[id] = genBal(id);\n"
+    "for (let i = 0; i < 1000; i++) {\n"
+    "  const pk = (i * 37) % 256;\n"
+    "  reactBals[pk] = (i * 7919 + 101) % 100000;\n"
+    "}\n"
+    "let wantReact = 0n;\n"
+    "for (let id = 0; id < 256; id++) if (reactBals[id] >= 50000) wantReact += BigInt(reactBals[id]);\n"
+    "WebAssembly.instantiate(bytes, {}).then(({instance}) => {\n"
+    "  const e = instance.exports;\n"
+    "  const chk = (name, got, want) => {\n"
+    "    if (got !== want) { console.error('FAIL', name, 'got=' + got, 'want=' + want); process.exit(1); }\n"
+    "  };\n"
+    "  chk('ping', e.alndb_wasm_ping(42n), BigInt(genBal(42)));\n"
+    "  chk('build_10k', e.alndb_wasm_build_10k(BigInt(N)), BigInt(N));\n"
+    "  chk('pk_batch', e.alndb_wasm_pk_batch(BigInt(N), BigInt(PK_N)), wantPk);\n"
+    "  chk('idx_batch', e.alndb_wasm_idx_batch(BigInt(N), BigInt(IDX_N)), wantIdx);\n"
+    "  chk('sum_ge', e.alndb_wasm_sum_ge(BigInt(N), 50000n, 5n), wantSumGe);\n"
+    "  const hq = e.alndb_wasm_hnsw_query(200n, 32n, 10n, 10n);\n"
+    "  if (hq < 0n) { console.error('FAIL hnsw_query', hq); process.exit(1); }\n"
+    "  const recall = e.alndb_wasm_hnsw_recall_bps(200n, 32n, 20n, 10n);\n"
+    "  if (recall < 9500n) { console.error('FAIL hnsw_recall_bps', recall); process.exit(1); }\n"
+    "  const fq = e.alndb_wasm_fts_bench(500n, 20n, 5n);\n"
+    "  if (fq < 0n) { console.error('FAIL fts_bench', fq); process.exit(1); }\n"
+    "  chk('fts_verify', e.alndb_wasm_fts_verify(2000n), 1n);\n"
+    "  chk('reactive', e.alndb_wasm_reactive_bench(256n, 1000n, 50000n), wantReact);\n"
+    "  chk('bounds_build', e.alndb_wasm_build_10k(0n), -1n);\n"
+    "  chk('bounds_pk', e.alndb_wasm_pk_batch(10n, -1n), -1n);\n"
+    "  chk('bounds_sum', e.alndb_wasm_sum_ge(10n, 0n, 0n), -1n);\n"
+    "  chk('bounds_hnsw', e.alndb_wasm_hnsw_query(0n, 32n, 1n, 1n), -1n);\n"
+    "  chk('bounds_fts', e.alndb_wasm_fts_verify(100n), 0n);\n"
+    "  chk('bounds_react', e.alndb_wasm_reactive_bench(0n, 10n, 0n), -1n);\n"
+    "  console.log('WASM32_VERIFY_OK recall_bps=' + recall + ' bytes=' + bytes.length);\n"
+    "}).catch(err => { console.error(err); process.exit(1); });\n"))
+
+;; Run the verification script under one JS runtime binary and return 0 on PASS, 1 on FAIL.
+(def- run-runtime ((label str) (bin str) (js-path str) (wasm-path str)) -> i64 (!exec !io)
+  (if (fx= (len bin) 0)
+    (progn
+      (print (cat "[SKIP] " label ": runtime not found"))
+      0)
+    (let* ((r (sys-exec (list bin js-path wasm-path) ""))
+           (rc (at r 0))
+           (out (rtrim (at r 1)))
+           (err (rtrim (at r 2))))
+      (if (and (fx= rc 0) (contains-p out "WASM32_VERIFY_OK"))
+        (progn
+          (print (cat "[PASS] " label ": " out))
+          0)
+        (progn
+          (print (cat "[FAIL] " label ": rc=" (str rc) " out=" out " err=" err))
+          1)))))
+
+;; Compile embed_wasm.aln to wasm32, run E2E checks on Node.js and Bun, and clean up temp dir.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndb_w10_wasm_XXXXXX") ""))
+         (tdir (rtrim (at mk 1))))
+    (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+      (progn (print "[FAIL] mktemp -d failed") 1)
+      (let* ((wasm-path (cat tdir "/alndb_aql.wasm"))
+             (js-path (cat tdir "/verify.js"))
+             (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "none"
+                                 "--strict-types" "-O2" "--lib-dir" "lib"
+                                 "--file" "lib/exp/db/embed_wasm.aln"
+                                 "--out-obj" wasm-path) ""))
+             (rc-build (at bc 0)))
+        (if (not (fx= rc-build 0))
+          (let ((_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+            (print (cat "[FAIL] wasm32 compile failed: " (at bc 1) " " (at bc 2)))
+            1)
+          (let* ((_w (write-file js-path (verify-js-src)))
+                 (node-bin (find-tool "node"))
+                 (bun-bin (find-tool "bun"))
+                 (f-node (run-runtime "node wasm32 E2E" node-bin js-path wasm-path))
+                 (f-bun (run-runtime "bun wasm32 E2E" bun-bin js-path wasm-path))
+                 (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+            (if (and (fx= f-node 0) (fx= f-bun 0))
+              (progn
+                (print "W10_WASM32_TEST_OK")
+                0)
+              1)))))))
