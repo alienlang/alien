@@ -407,7 +407,19 @@ function xaAirRtW1dPvecPart01() {
             [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
             [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]
           ],
-          [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("p"), 8n]],
+            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+            [sym("-"), sym("totb"), 8n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), sym("p")],
+            0n,
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+          ],
           [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("p")], sym("i"), 8n, 16n, sym("nv")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
         ]
@@ -482,7 +494,19 @@ function xaAirRtW1dPvecPart02() {
                       [
                         sym("progn"),
                         [sym("hp-set"), sym("nxt")],
-                        [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                        [
+                          sym("memcpy"),
+                          [sym("i64->ptr"), [sym("+"), sym("cur"), 8n]],
+                          [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+                          [sym("-"), sym("totb"), 8n]
+                        ],
+                        [
+                          sym("store"),
+                          sym("i64"),
+                          [sym("i64->ptr"), sym("cur")],
+                          0n,
+                          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+                        ],
                         [
                           sym("storex"),
                           sym("i64"),
@@ -959,7 +983,19 @@ function xaAirRtW1dPvecPart03() {
             [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
             [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]
           ],
-          [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("p"), 8n]],
+            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+            [sym("-"), sym("totb"), 8n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), sym("p")],
+            0n,
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+          ],
           [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("p")], sym("i"), 8n, 16n, sym("fv")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
         ]
@@ -1048,7 +1084,19 @@ function xaAirRtW1dPvecPart03() {
                         [
                           sym("progn"),
                           [sym("hp-set"), sym("nxt")],
-                          [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                          [
+                            sym("memcpy"),
+                            [sym("i64->ptr"), [sym("+"), sym("cur"), 8n]],
+                            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+                            [sym("-"), sym("totb"), 8n]
+                          ],
+                          [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("cur")],
+                            0n,
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+                          ],
                           [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("cur")], sym("i"), 8n, 16n, sym("fv")],
                           [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
                         ]
@@ -3482,7 +3530,19 @@ function xaAirRtW1dPvecPart10() {
             [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
             [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]
           ],
-          [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("p"), 8n]],
+            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+            [sym("-"), sym("totb"), 8n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), sym("p")],
+            0n,
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+          ],
           [sym("storex"), sym("i32"), [sym("i64->ptr"), sym("p")], sym("i"), 4n, 16n, sym("fb")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
         ]
@@ -3564,7 +3624,19 @@ function xaAirRtW1dPvecPart10() {
                       [
                         sym("progn"),
                         [sym("hp-set"), sym("nxt")],
-                        [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                        [
+                          sym("memcpy"),
+                          [sym("i64->ptr"), [sym("+"), sym("cur"), 8n]],
+                          [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+                          [sym("-"), sym("totb"), 8n]
+                        ],
+                        [
+                          sym("store"),
+                          sym("i64"),
+                          [sym("i64->ptr"), sym("cur")],
+                          0n,
+                          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+                        ],
                         [sym("storex"), sym("i32"), [sym("i64->ptr"), sym("cur")], sym("i"), 4n, 16n, sym("fb")],
                         [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
                       ]
@@ -5352,7 +5424,19 @@ function xaAirRtW1dPvecPart15() {
             [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
             [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]
           ],
-          [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("p"), 8n]],
+            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+            [sym("-"), sym("totb"), 8n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), sym("p")],
+            0n,
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+          ],
           [sym("storex"), sym("i32"), [sym("i64->ptr"), sym("p")], sym("i"), 4n, 16n, sym("iv")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
         ]
@@ -5435,7 +5519,19 @@ function xaAirRtW1dPvecPart15() {
                         [
                           sym("progn"),
                           [sym("hp-set"), sym("nxt")],
-                          [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                          [
+                            sym("memcpy"),
+                            [sym("i64->ptr"), [sym("+"), sym("cur"), 8n]],
+                            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+                            [sym("-"), sym("totb"), 8n]
+                          ],
+                          [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("cur")],
+                            0n,
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+                          ],
                           [
                             sym("storex"),
                             sym("i32"),
@@ -6552,7 +6648,19 @@ function xaAirRtW1dPvecPart19() {
             [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
             [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]
           ],
-          [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+          [
+            sym("memcpy"),
+            [sym("i64->ptr"), [sym("+"), sym("p"), 8n]],
+            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+            [sym("-"), sym("totb"), 8n]
+          ],
+          [
+            sym("store"),
+            sym("i64"),
+            [sym("i64->ptr"), sym("p")],
+            0n,
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+          ],
           [sym("storex"), sym("i8"), [sym("i64->ptr"), sym("p")], sym("i"), 1n, 16n, sym("bv")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
         ]
@@ -6627,7 +6735,19 @@ function xaAirRtW1dPvecPart19() {
                         [
                           sym("progn"),
                           [sym("hp-set"), sym("nxt")],
-                          [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                          [
+                            sym("memcpy"),
+                            [sym("i64->ptr"), [sym("+"), sym("cur"), 8n]],
+                            [sym("i64->ptr"), [sym("+"), sym("ov"), 8n]],
+                            [sym("-"), sym("totb"), 8n]
+                          ],
+                          [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("cur")],
+                            0n,
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0n], -5n]
+                          ],
                           [
                             sym("storex"),
                             sym("i8"),
@@ -6857,10 +6977,21 @@ function xaAirRtW1dPvecPart19() {
               ],
               [sym("set!"), sym("obj"), [sym("call"), "rt_alloc", sym("total")]],
               [
-                sym("memcpy"),
-                [sym("i64->ptr"), sym("obj")],
-                [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]],
-                sym("total")
+                sym("let"),
+                [[sym("src"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5n]]],
+                [
+                  sym("memcpy"),
+                  [sym("i64->ptr"), [sym("+"), sym("obj"), 8n]],
+                  [sym("i64->ptr"), [sym("+"), sym("src"), 8n]],
+                  [sym("-"), sym("total"), 8n]
+                ],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), sym("obj")],
+                  0n,
+                  [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0n], -5n]
+                ]
               ]
             ]
           ],
