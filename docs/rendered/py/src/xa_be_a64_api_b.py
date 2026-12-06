@@ -3035,8 +3035,8 @@ def xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, funs, top_fn, prof, sv_m,
             else al_or(
                 xa_air_rt_jit_fn_name_p(xa_air_fn_name(afn4)),
                 lambda: al_or(
-                    xa_air_rt_any_jit_ref_p(fn_refs),
-                    lambda: (xa_air_rt_any_jit_ref_p(nb_acc) if (not al_eq(nb_acc, bclo_acc)) else None)
+                    xa_air_m4b_any_full_runtime_ref_p(fn_refs),
+                    lambda: (xa_air_m4b_any_full_runtime_ref_p(nb_acc) if (not al_eq(nb_acc, bclo_acc)) else None)
                 )
             )
         )
@@ -3111,7 +3111,7 @@ def xa_be_a64_par_fused_chunk(task):
             else xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(mf), bclo_tbl, head(b2), tail(b2))
         )
         bclo_refs = (None if al_truthy(jit0) else reverse(tail(b3)))
-        uses_jit_p = (jit0 if al_truthy(jit0) else xa_air_rt_any_jit_ref_p(bclo_refs))
+        uses_jit_p = (jit0 if al_truthy(jit0) else xa_air_m4b_any_full_runtime_ref_p(bclo_refs))
         u_refs = (None if al_truthy(uses_jit_p) else rt_refs)
         return xa_air_ok([chunk, mf, u_refs, bclo_refs, uses_jit_p])
 

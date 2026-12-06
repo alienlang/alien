@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 57 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -727,6 +727,50 @@ func xaAirM4bTmplLinkInfo(index any, k any, names any, als any) any {
 	}
 }
 
+// Fail back to live runtime lowering until all alternatives are represented in the template shards.
+// local
+func xaAirM4bTmplHaveJitAltsP(alts any, recs any) any {
+	return alOr(
+		(alts == nil),
+		func() any {
+			return alAnd(
+				xaSbHasP(cdar(alts), recs),
+				func() any {
+					return xaAirM4bTmplHaveJitAltsP(alTail(alts), recs)
+				},
+			)
+		},
+	)
+}
+
+// Return (routine-names aliases records), optionally binding the compact static alternatives.
+func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
+	li := xaAirM4bTmplLinkInfo(index, 0, nil, map[any]any{})
+	recs := alAt(index, 3)
+	alts := xaAirRtStandaloneJitAlts()
+	if (li == nil) {
+		return nil
+	} else if (!alTruthy(compactP)) {
+		return []any{alHead(li), alTail(li), recs}
+	} else if alTruthy(xaAirM4bTmplHaveJitAltsP(alts, recs)) {
+		link := xaAirRtStandaloneJitAliases(alts, recs, alTail(li))
+		return []any{alHead(li), alTail(link), alHead(link)}
+	} else {
+		return nil
+	}
+}
+
+// Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
+func xaAirM4bStandaloneJitStubs(alts any, rtNames any, acc any) any {
+	if (alts == nil) {
+		return acc
+	} else {
+		edge := alHead(alts)
+		a := func() any { if alTruthy(xaSbHasP(alTail(edge), rtNames)) { return xaAsm(acc, label(alHead(edge)), jmp(alTail(edge))) }; return acc }()
+		return xaAirM4bStandaloneJitStubs(alTail(alts), rtNames, a)
+	}
+}
+
 // Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
 func xaAirM4bTmplErrRoots(names any, acc any) any {
 	if (names == nil) {
@@ -973,10 +1017,10 @@ func xaAirM4bModUsesJitP(lmod any, bclos any) any {
 
 // Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
 // A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
-func xaAirM4bUnbackedJitRoots(refs any, bclos any, roots any) any {
+func xaAirM4bUnbackedJitRoots(refs any, bclos any, roots any, compactP any) any {
 	if (alTruthy(xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) ||
 		alTruthy(xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos))) {
-		return alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", roots))
+		return alCons("rt_w2s_jit_cli_exec", func() any { if alTruthy(compactP) { return roots }; return alCons("rt_w2s_jit_cli_cleanup", roots) }())
 	} else {
 		return roots
 	}

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 57 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -595,6 +595,48 @@ export function xaAirM4bTmplLinkInfo(index: unknown, k: unknown, names: unknown,
   }
 }
 
+/** Fail back to live runtime lowering until all alternatives are represented in the template shards. */
+// local
+function xaAirM4bTmplHaveJitAltsP(alts: unknown, recs: unknown): unknown {
+  return (
+    (alts === null)
+      ? true
+      : (al_truthy(xaSbHasP(cdar(alts), recs)) ? xaAirM4bTmplHaveJitAltsP(tail(alts), recs) : null)
+  );
+}
+
+/** Return (routine-names aliases records), optionally binding the compact static alternatives. */
+export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown): unknown {
+  const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
+  const recs = al_at(index, 3n);
+  const alts = xaAirRtStandaloneJitAlts();
+  if ((li === null)) {
+    return null;
+  } else if ((!al_truthy(compactP))) {
+    return [head(li), tail(li), recs];
+  } else if (al_truthy(xaAirM4bTmplHaveJitAltsP(alts, recs))) {
+    const link = xaAirRtStandaloneJitAliases(alts, recs, tail(li));
+    return [head(li), tail(link), head(link)];
+  } else {
+    return null;
+  }
+}
+
+/** Emit original runtime entry labels for the alternatives reached by the standalone dependency walk. */
+export function xaAirM4bStandaloneJitStubs(alts: unknown, rtNames: unknown, acc: unknown): unknown {
+  if ((alts === null)) {
+    return acc;
+  } else {
+    const edge = head(alts);
+    const a = (
+      al_truthy(xaSbHasP(tail(edge), rtNames))
+        ? xaAsm(acc, label(head(edge)), jmp(tail(edge)))
+        : acc
+    );
+    return xaAirM4bStandaloneJitStubs(tail(alts), rtNames, a);
+  }
+}
+
 /** Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc. */
 export function xaAirM4bTmplErrRoots(names: unknown, acc: unknown): unknown {
   if ((names === null)) {
@@ -799,10 +841,10 @@ export function xaAirM4bModUsesJitP(lmod: unknown, bclos: unknown): unknown {
  * Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
  * A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
  */
-export function xaAirM4bUnbackedJitRoots(refs: unknown, bclos: unknown, roots: unknown): unknown {
+export function xaAirM4bUnbackedJitRoots(refs: unknown, bclos: unknown, roots: unknown, compactP: unknown): unknown {
   if ((al_truthy(xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) ||
     al_truthy(xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos)))) {
-    return cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots));
+    return cons("rt_w2s_jit_cli_exec", (al_truthy(compactP) ? roots : cons("rt_w2s_jit_cli_cleanup", roots)));
   } else {
     return roots;
   }
