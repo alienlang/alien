@@ -926,6 +926,42 @@ static void mock_exec_vec_bin_f32(const MockGraphNode *n, int op) {
 }
 /* CR2-W3 end */
 
+/* CR3-W1 begin */
+/* Descending order of unique (key << 32 | ~index) composites. */
+static int mock_topk_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? 1 : (x > y ? -1 : 0);
+}
+
+/* alien_topk_f32_radix(x, vals, idx, N, K, sortn), one row per grid x block: the reference
+ * order (NaN first, -0 == +0, lowest index among ties, original value bits) by a full sort. */
+static void mock_exec_topk_f32(const MockGraphNode *n) {
+    const uint32_t *x = (const uint32_t *)(uintptr_t)n->params[0];
+    uint32_t *vals = (uint32_t *)(uintptr_t)n->params[1];
+    int64_t *idx = (int64_t *)(uintptr_t)n->params[2];
+    uint32_t N = (uint32_t)n->params[3], K = (uint32_t)n->params[4];
+    if (!x || !vals || !idx || K > N || N == 0) return;
+    uint64_t *c = (uint64_t *)malloc((size_t)N * sizeof(uint64_t));
+    if (!c) return;
+    for (uint32_t r = 0; r < n->gx; ++r) {
+        const uint32_t *row = x + (size_t)r * N;
+        for (uint32_t i = 0; i < N; ++i) {
+            uint32_t u = row[i], a = u & 0x7FFFFFFFu, k;
+            if (a > 0x7F800000u) k = 0xFFFFFFFFu;
+            else { if (a == 0) u = 0; k = (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+            c[i] = ((uint64_t)k << 32) | (uint32_t)~i;
+        }
+        qsort(c, N, sizeof(uint64_t), mock_topk_cmp);
+        for (uint32_t j = 0; j < K; ++j) {
+            uint32_t i = ~(uint32_t)c[j];
+            vals[(size_t)r * K + j] = row[i];
+            idx[(size_t)r * K + j] = (int64_t)i;
+        }
+    }
+    free(c);
+}
+/* CR3-W1 end */
+
 static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n) {
     if (!func) return;
     const char *name = func->name;
@@ -952,6 +988,7 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     else if (strcmp(name, "alien_pr_hstu_fwd") == 0) mock_exec_pr_hstu(n, 0);
     else if (strcmp(name, "alien_pr_hstu_dq") == 0) mock_exec_pr_hstu(n, 1);
     else if (strcmp(name, "alien_pr_hstu_dkv") == 0) mock_exec_pr_hstu(n, 2);
+    else if (strcmp(name, "alien_topk_f32_radix") == 0) mock_exec_topk_f32(n); /* CR3-W1 */
     else if (strcmp(name, "alien_vec_add_f32") == 0) mock_exec_vec_bin_f32(n, 0);
     else if (strcmp(name, "alien_vec_sub_f32") == 0) mock_exec_vec_bin_f32(n, 1);
     else if (strcmp(name, "alien_vec_mul_f32") == 0) mock_exec_vec_bin_f32(n, 2);
@@ -985,6 +1022,7 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     static const int PR_HS[23] = {8,8,8,8,8,8,8,8, 8, 4,4,4,4,4,4,4,4,4,4,4,4,4, 4};
     static const int PR_VB[4] = {8,8,8,8};
     /* CR2-W3 end */
+    static const int TOPK[6] = {8,8,8, 4,4,4}; /* CR3-W1 */
     const int *src = NULL; int n = 0;
     if (strcmp(name, "alien_plan_embedding_bag_f32") == 0 ||
         strcmp(name, "alien_plan_embedding_bag_bwd_f32") == 0) { src = K1; n = 13; }
@@ -1009,6 +1047,7 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     else if (strncmp(name, "alien_pr_hstu_", 14) == 0) { src = PR_HS; n = 23; }
     else if (strcmp(name, "alien_vec_add_f32") == 0 || strcmp(name, "alien_vec_sub_f32") == 0 ||
              strcmp(name, "alien_vec_mul_f32") == 0 || strcmp(name, "alien_vec_div_f32") == 0) { src = PR_VB; n = 4; }
+    else if (strcmp(name, "alien_topk_f32_radix") == 0) { src = TOPK; n = 6; } /* CR3-W1 */
     /* CR2-W3 end */
     else return 0;
     if (n > max_sizes) n = max_sizes;
@@ -1504,6 +1543,39 @@ CUresult cuModuleUnload(CUmodule hmod) {
     return CUDA_SUCCESS;
 }
 
+/* CR3-W1: sticky device fault (an illegal address in a kernel): every later synchronization fails,
+ * like a real faulted context. */
+static int g_mock_ctx_fault;
+
+/* CR3-W1: opt-in emulation of alien_plan_batch_copy (ALIEN_ML_MOCK_CUDA_BCOPY=1) so the daemon's
+ * batched replay copies run on the mock: params[0] is the by-value {dst, src, nbytes} table,
+ * params[1] the u32 entry count. A null address, or ALIEN_ML_MOCK_CUDA_BCOPY_FAULT=1, faults the
+ * context instead of copying. Returns 0 (leave the launch to the generic no-op path) when the
+ * emulation is off or the stream captures (the daemon never captures this kernel). */
+static int mock_bcopy_launch(CUstream s, void **kernelParams) {
+    if (!mock_fault("ALIEN_ML_MOCK_CUDA_BCOPY") || mock_capturing(s) || !kernelParams || !kernelParams[0] ||
+        !kernelParams[1])
+        return 0;
+    const unsigned char *tab = (const unsigned char *)kernelParams[0];
+    uint32_t m = 0;
+    memcpy(&m, kernelParams[1], sizeof(m));
+    if (m > 128 || mock_fault("ALIEN_ML_MOCK_CUDA_BCOPY_FAULT")) {
+        g_mock_ctx_fault = 1;
+        return 1;
+    }
+    for (uint32_t i = 0; i < m; ++i) {
+        uint64_t e[3];
+        memcpy(e, tab + (size_t)i * sizeof(e), sizeof(e));
+        if (e[2] == 0) continue;
+        if (e[0] == 0 || e[1] == 0) {
+            g_mock_ctx_fault = 1;
+            return 1;
+        }
+        memmove((void *)(uintptr_t)e[0], (const void *)(uintptr_t)e[1], (size_t)e[2]);
+    }
+    return 1;
+}
+
 CUresult cuLaunchKernel(CUfunction f,
                         unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
@@ -1514,6 +1586,9 @@ CUresult cuLaunchKernel(CUfunction f,
     mock_log_call("cuLaunchKernel");
     if (!f || !hStream || hStream != g_stream) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (strcmp(f->name, "alien_plan_batch_copy") == 0 && mock_bcopy_launch(hStream, kernelParams)) {
+        return CUDA_SUCCESS;
     }
     MockGraphNode n = {0};
     n.kind = MOCK_NODE_LAUNCH;
@@ -1670,7 +1745,7 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
 
 CUresult cuStreamSynchronize(CUstream hStream) {
     mock_log_call("cuStreamSynchronize");
-    if ((hStream && hStream != g_stream) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC")) {
+    if ((hStream && hStream != g_stream) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     /* NULL is the legacy default stream. Mock work completes synchronously, so draining it only
