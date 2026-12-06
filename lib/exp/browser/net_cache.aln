@@ -1,0 +1,467 @@
+;;; lib/exp/browser/net_cache.aln -- Origin-Partitioned HTTP Cache, Strict First-Party Cookie Jar,
+;;; Protocol Capability Gates (HTTP/2, HTTP/3, WS, SSE) & Bounded SSE Parser for AlienBrowser.
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Security invariants:
+;;;   1. HTTP Cache keys ALWAYS include top-level origin tuple + canonical URL + Accept header
+;;;      (blocks cross-site cache-probing side channels and .amlb/HTML Vary:Accept cache poisoning).
+;;;   2. Cookie Jar keys ALWAYS include top-level origin tuple (ZERO third-party cookies by construction),
+;;;      enforce Secure/HttpOnly/SameSite=Strict/__Host- prefix rules, and reject CRLF header smuggling.
+;;;   3. SSE parser enforces strict line/event/byte budgets under BrowserLimits.
+
+(module exp.browser.net_cache
+  (export CAP-NET-WS CAP-NET-SSE CAP-WASM
+          CacheEntry make-cacheentry cacheentry-p
+          cacheentry-key cacheentry-top-origin cacheentry-url cacheentry-accept
+          cacheentry-status cacheentry-content-type cacheentry-etag cacheentry-body
+          cacheentry-expires-ms cacheentry-no-store
+          HttpCache make-httpcache httpcache-p httpcache-entries httpcache-order
+          httpcache-bytes httpcache-max-entries httpcache-max-bytes
+          http-cache-new http-cache-key http-cache-lookup http-cache-lookup-stale http-cache-put
+          http-cache-conditional-headers http-cache-parse-max-age http-cache-has-no-store?
+          CookieEntry make-cookieentry cookieentry-p
+          cookieentry-top-origin cookieentry-host cookieentry-path cookieentry-name
+          cookieentry-value cookieentry-secure cookieentry-http-only cookieentry-same-site
+          cookieentry-expires-ms
+          CookieJar make-cookiejar cookiejar-p cookiejar-entries cookiejar-count
+          cookie-jar-new cookie-jar-set-header cookie-jar-set-header-at
+          cookie-jar-build-header cookie-jar-build-header-at
+          SseEvent make-sseevent sseevent-p sseevent-id sseevent-event sseevent-data
+          sse-parse-events
+          ws-url-allowed? sse-url-allowed?)
+
+  (import result :as res)
+  (import exp.browser.verify_sec :as vs)
+  (import exp.browser.limits :as lim)
+  (import exp.browser.sec_url :as u)
+
+  ;; Extended V3 capability bitmask constants (disjoint from V1/V2 bits 0..8).
+  (def CAP-NET-WS () -> i64 512)
+  (def CAP-NET-SSE () -> i64 1024)
+  (def CAP-WASM () -> i64 2048)
+
+  ;; Cached HTTP response partitioned strictly by (top-origin, url, accept).
+  (struct CacheEntry
+    (key str)
+    (top-origin str)
+    (url str)
+    (accept str)
+    (status i64)
+    (content-type str)
+    (etag str)
+    (body str)
+    (expires-ms i64)
+    (no-store bool))
+
+  ;; Bounded FIFO origin-partitioned HTTP cache.
+  (struct HttpCache
+    (entries (map str CacheEntry))
+    (order (list str))
+    (bytes i64)
+    (max-entries i64)
+    (max-bytes i64))
+
+  ;; First-party partitioned cookie record (always scoped to top-level origin tuple; expires-ms=0 means session).
+  (struct CookieEntry
+    (top-origin str)
+    (host str)
+    (path str)
+    (name str)
+    (value str)
+    (secure bool)
+    (http-only bool)
+    (same-site str)
+    (expires-ms i64))
+
+  ;; Origin-partitioned CookieJar (ZERO third-party cookies by construction).
+  (struct CookieJar
+    (entries (map str CookieEntry))
+    (count i64))
+
+  ;; Parsed Server-Sent Event frame.
+  (struct SseEvent
+    (id str)
+    (event str)
+    (data str))
+
+  ;; ASCII helpers.
+  (def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
+  (def- trim-s ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (fx>= a b) "" (sub s a b))))
+
+  ;; Reject CR, LF, NUL, or control bytes (< 32 or 127) to prevent HTTP header/cookie smuggling.
+  (def- has-ctl-bytes? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctl-bytes? s (fx+ i 1) n)))))
+
+  ;; Find byte `ch` in string `s` starting at `i`; returns -1 when absent.
+  (def- find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (byte s i) ch) i) (t (find-byte s ch (fx+ i 1) n))))
+
+  ;; Case-insensitive substring probe (needle must be lowercase ASCII).
+  (def- has-sub-ci-at? ((s str) (o i64) (pat str) (i i64) (pn i64)) -> bool
+    (if (fx>= i pn)
+      t
+      (let* ((b0 (byte s (fx+ o i)))
+             (b (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+        (if (fx= b (byte pat i)) (has-sub-ci-at? s o pat (fx+ i 1) pn) nil))))
+
+  (def- find-sub-ci ((s str) (pat str) (i i64) (n i64) (pn i64)) -> i64
+    (cond
+      ((fx> (fx+ i pn) n) -1)
+      ((has-sub-ci-at? s i pat 0 pn) i)
+      (t (find-sub-ci s pat (fx+ i 1) n pn))))
+
+  ;; Parse non-negative decimal digits starting at `i` (clamped at 31536000 = 1 year).
+  (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (let ((nxt (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (parse-uint s (fx+ i 1) n (if (fx> nxt 31536000) 31536000 nxt)))
+      acc))
+
+  ;; --- Origin-Partitioned HTTP Cache ---
+
+  ;; Construct empty bounded origin-partitioned HTTP cache.
+  (def http-cache-new ((max-entries i64) (max-bytes i64)) -> HttpCache
+    (let ((me (cond ((fx< max-entries 1) 1) ((fx> max-entries 2048) 2048) (t max-entries)))
+          (mb (cond ((fx< max-bytes 4096) 4096) ((fx> max-bytes 67108864) 67108864) (t max-bytes))))
+      (make-httpcache (map) nil 0 me mb)))
+
+  ;; Deterministic origin partition key string (opaque origins use distinct prefix so they never collide).
+  (def- orig-key ((o u/Origin)) -> str
+    (if (u/origin-opaque o)
+      "opaque:null"
+      (cat (u/origin-scheme o) "://" (u/origin-host o) ":" (str (u/origin-port o)))))
+
+  ;; Length-prefixed collision-free cache key binding (top-origin, url, accept).
+  (def http-cache-key ((top-origin u/Origin) (canonical-url str) (accept str)) -> str
+    (let ((ok (orig-key top-origin)))
+      (cat (str (len ok)) ":" ok "|" (str (len accept)) ":" accept "|" canonical-url)))
+
+  ;; True when Cache-Control header contains `no-store` or `private` disallowing shared storage.
+  (def http-cache-has-no-store? ((cc str)) -> bool
+    (or (fx>= (find-sub-ci cc "no-store" 0 (len cc) 8) 0)
+        (fx>= (find-sub-ci cc "private" 0 (len cc) 7) 0)))
+
+  ;; Parse `max-age=N` seconds from Cache-Control (returns 0 if absent or negative).
+  (def http-cache-parse-max-age ((cc str)) -> i64
+    (let ((pos (find-sub-ci cc "max-age=" 0 (len cc) 8)))
+      (if (fx< pos 0) 0 (parse-uint cc (fx+ pos 8) (len cc) 0))))
+
+  ;; Lookup fresh cache entry for `(top-origin, canonical-url, accept)` at `now-ms`.
+  ;; Opaque top-origins NEVER share cache slots (always return nil -- Neon M6 / Opus L fix!).
+  (def http-cache-lookup ((c HttpCache) (top-origin u/Origin) (canonical-url str)
+                          (accept str) (now-ms i64)) -> (? CacheEntry)
+    (if (u/origin-opaque top-origin)
+      nil
+      (let* ((k (http-cache-key top-origin canonical-url accept))
+             (es (httpcache-entries c)))
+        (if (not (has es k))
+          nil
+          (let ((ce (get es k)))
+            (if (and (not (cacheentry-no-store ce)) (fx< now-ms (cacheentry-expires-ms ce)))
+              ce
+              nil))))))
+
+  ;; Lookup stale (or fresh) cache entry for 304 Not Modified revalidation (opaque origins always return nil).
+  (def http-cache-lookup-stale ((c HttpCache) (top-origin u/Origin) (canonical-url str)
+                                (accept str)) -> (? CacheEntry)
+    (if (u/origin-opaque top-origin)
+      nil
+      (let* ((k (http-cache-key top-origin canonical-url accept))
+             (es (httpcache-entries c)))
+        (if (has es k) (get es k) nil))))
+
+  ;; Build conditional revalidation headers (`If-None-Match`) when a stale ETag entry exists for this origin.
+  (def http-cache-conditional-headers ((c HttpCache) (top-origin u/Origin) (canonical-url str)
+                                       (accept str)) -> (list (pair str str))
+    (if (u/origin-opaque top-origin)
+      nil
+      (let* ((k (http-cache-key top-origin canonical-url accept))
+             (es (httpcache-entries c)))
+        (if (not (has es k))
+          nil
+          (let ((et (cacheentry-etag (get es k))))
+            (if (and (fx> (len et) 0) (not (has-ctl-bytes? et 0 (len et))))
+              (list (cons "If-None-Match" et))
+              nil))))))
+
+  ;; Remove all occurrences of `key` from FIFO `order` list (prevents duplicate keys & premature eviction on overwrite!).
+  (def- remove-key-go ((xs (list str)) (k str) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) k) (remove-key-go (cdr xs) k acc))
+      (t (remove-key-go (cdr xs) k (cons (car xs) acc)))))
+
+  ;; Evict oldest FIFO entries until `count < max-entries` and `bytes + add-bytes <= max-bytes`.
+  (def- cache-evict ((es (map str CacheEntry)) (ord (list str)) (bytes i64)
+                     (add-bytes i64) (max-e i64) (max-b i64)) -> (tuple (map str CacheEntry) (list str) i64)
+    (if (or (null ord) (and (fx< (len es) max-e) (fx<= (fx+ bytes add-bytes) max-b)))
+      (vec es ord bytes)
+      (let* ((old-k (car ord))
+             (rem-ord (cdr ord)))
+        (if (has es old-k)
+          (let* ((old-e (get es old-k))
+                 (nb (fx- bytes (len (cacheentry-body old-e)))))
+            (cache-evict (del es old-k) rem-ord (if (fx< nb 0) 0 nb) add-bytes max-e max-b))
+          (cache-evict es rem-ord bytes add-bytes max-e max-b)))))
+
+  ;; Insert a cacheable response strictly partitioned by `(top-origin, canonical-url, accept)`.
+  ;; Opaque top-origins are never cached; overwrites deduplicate `order` (Opus M8 / Neon M6 fix!).
+  (def http-cache-put ((c HttpCache) (top-origin u/Origin) (canonical-url str) (accept str)
+                       (status i64) (content-type str) (etag str) (cache-ctrl str)
+                       (body str) (now-ms i64)) -> HttpCache
+    (let ((blen (len body))
+          (max-age (http-cache-parse-max-age cache-ctrl)))
+      (if (or (u/origin-opaque top-origin)
+              (http-cache-has-no-store? cache-ctrl)
+              (and (fx<= max-age 0) (fx= (len etag) 0))
+              (fx> blen (httpcache-max-bytes c))
+              (has-ctl-bytes? etag 0 (len etag)))
+        c
+        (let* ((k (http-cache-key top-origin canonical-url accept))
+               (es0 (httpcache-entries c))
+               (existed? (has es0 k))
+               (b0 (if existed? (fx- (httpcache-bytes c) (len (cacheentry-body (get es0 k)))) (httpcache-bytes c)))
+               (es1 (if existed? (del es0 k) es0))
+               (ord0 (if existed? (remove-key-go (httpcache-order c) k nil) (httpcache-order c)))
+               (ev (cache-evict es1 ord0 (if (fx< b0 0) 0 b0) blen
+                     (httpcache-max-entries c) (httpcache-max-bytes c)))
+               (ce (make-cacheentry k (orig-key top-origin) canonical-url accept status
+                     content-type etag body (fx+ now-ms (fx* max-age 1000)) nil)))
+          (make-httpcache (put (at ev 0) k ce) (append (at ev 1) (list k)) (fx+ (at ev 2) blen)
+            (httpcache-max-entries c) (httpcache-max-bytes c))))))
+
+  ;; --- Strict First-Party Partitioned Cookie Jar (ZERO Third-Party Cookies!) ---
+
+  ;; Construct empty first-party CookieJar.
+  (def cookie-jar-new () -> CookieJar
+    (make-cookiejar (map) 0))
+
+  ;; Split `;`-separated cookie attributes.
+  (def- split-semi ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((p (find-byte s 59 pos n)))
+        (if (fx< p 0)
+          (reverse (cons (trim-s (sub s pos n)) acc))
+          (split-semi s (fx+ p 1) n (cons (trim-s (sub s pos p)) acc))))))
+
+  ;; Parse signed integer seconds for cookie `Max-Age=` (returns -2 when absent, <= 0 triggers immediate delete).
+  (def- parse-cookie-max-age ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) -2)
+        ((fx= (byte s 0) 45) 0)
+        ((and (fx>= (byte s 0) 48) (fx<= (byte s 0) 57)) (parse-uint s 0 n 0))
+        (t -2))))
+
+  ;; Parse Set-Cookie attribute flags (Secure, HttpOnly, Path=..., Domain=..., SameSite=..., Max-Age=...).
+  (def- parse-cookie-attrs ((ps (list str)) (path str) (dom str) (sec bool) (ho bool) (ss str) (ma i64))
+      -> (tuple str str bool bool str i64)
+    (if (null ps)
+      (vec path dom sec ho ss ma)
+      (let* ((a (car ps))
+             (al (bytes-ascii-downcase a)))
+        (cond
+          ((equal al "secure") (parse-cookie-attrs (cdr ps) path dom t ho ss ma))
+          ((equal al "httponly") (parse-cookie-attrs (cdr ps) path dom sec t ss ma))
+          ((and (fx>= (len al) 5) (equal (sub al 0 5) "path="))
+           (parse-cookie-attrs (cdr ps) (sub a 5 (len a)) dom sec ho ss ma))
+          ((and (fx>= (len al) 7) (equal (sub al 0 7) "domain="))
+           (parse-cookie-attrs (cdr ps) path (sub a 7 (len a)) sec ho ss ma))
+          ((and (fx>= (len al) 9) (equal (sub al 0 9) "samesite="))
+           (parse-cookie-attrs (cdr ps) path dom sec ho (sub al 9 (len al)) ma))
+          ((and (fx>= (len al) 8) (equal (sub al 0 8) "max-age="))
+           (parse-cookie-attrs (cdr ps) path dom sec ho ss (parse-cookie-max-age (trim-s (sub a 8 (len a))))))
+          (t (parse-cookie-attrs (cdr ps) path dom sec ho ss ma))))))
+
+  ;; Count how many cookies are currently stored for `top-origin-key` (enforces 64/origin quota -- Opus M9 fix!).
+  (def- count-origin-cookies ((ks (list str)) (es (map str CookieEntry)) (tok str) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let ((ce (get es (car ks))))
+        (count-origin-cookies (cdr ks) es tok (if (equal (cookieentry-top-origin ce) tok) (fx+ acc 1) acc)))))
+
+  ;; Store a `Set-Cookie` header strictly partitioned to `top-origin` at timestamp `now-ms`.
+  ;; Enforces: (1) first-party ONLY; (2) zero CRLF/control smuggling; (3) `__Host-` & `__Secure-` invariants;
+  ;; (4) Secure requires HTTPS; (5) `Max-Age <= 0` deletes existing cookie; (6) 64/origin & 512 total caps.
+  (def cookie-jar-set-header-at ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
+                                 (set-cookie-hdr str) (now-ms i64)) -> (res/Result CookieJar str)
+    (cond
+      ((or (u/origin-opaque top-origin) (not (u/origin-same? top-origin (u/safeurl-origin req-url))))
+       (res/Err "ERR_COOKIE_3P: third-party or opaque-origin cookies unconditionally blocked"))
+      ((or (fx= (len set-cookie-hdr) 0) (fx> (len set-cookie-hdr) 4096)
+           (has-ctl-bytes? set-cookie-hdr 0 (len set-cookie-hdr)))
+       (res/Err "ERR_COOKIE_SYNTAX: invalid or oversized Set-Cookie header"))
+      (t
+       (let* ((parts (split-semi set-cookie-hdr 0 (len set-cookie-hdr) nil))
+              (nv (if (null parts) "" (car parts)))
+              (eqp (find-byte nv 61 0 (len nv))))
+         (if (fx<= eqp 0)
+           (res/Err "ERR_COOKIE_SYNTAX: missing cookie name=value")
+           (let* ((cname (trim-s (sub nv 0 eqp)))
+                  (cval (trim-s (sub nv (fx+ eqp 1) (len nv))))
+                  (attrs (parse-cookie-attrs (cdr parts) "/" "" nil nil "strict" -2))
+                  (cpath (at attrs 0)) (cdom (at attrs 1)) (csec (at attrs 2))
+                  (cho (at attrs 3)) (css (at attrs 4)) (cma (at attrs 5))
+                  (is-https (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)))
+                  (is-host-pfx (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__Host-")))
+                  (is-sec-pfx (and (fx>= (len cname) 9) (equal (sub cname 0 9) "__Secure-")))
+                  (host (u/safeurl-host req-url)))
+             (cond
+               ((fx= (len cname) 0) (res/Err "ERR_COOKIE_SYNTAX: empty cookie name"))
+               ((and csec (not is-https)) (res/Err "ERR_COOKIE_SECURE: Secure cookie refused on non-HTTPS"))
+               ((and is-sec-pfx (or (not csec) (not is-https)))
+                (res/Err "ERR_COOKIE_PREFIX: __Secure- requires HTTPS and Secure"))
+               ((and is-host-pfx (or (not csec) (not is-https) (not (equal cpath "/")) (fx> (len cdom) 0)))
+                (res/Err "ERR_COOKIE_PREFIX: __Host- requires HTTPS, Secure, Path=/, and no Domain"))
+               ((and (fx> (len cdom) 0) (not (equal (bytes-ascii-downcase cdom) host)))
+                (res/Err "ERR_COOKIE_DOMAIN: cross-host cookie domain rejected"))
+               (t
+                (let* ((tok (orig-key top-origin))
+                       (k (cat (str (len tok)) ":" tok "|" (str (len host)) ":" host "|"
+                               (str (len cpath)) ":" cpath "|" cname))
+                       (es (cookiejar-entries jar))
+                       (existed? (has es k)))
+                  (if (fx= cma 0)
+                    ;; Max-Age <= 0 deletes cookie cleanly.
+                    (if existed?
+                      (res/Ok (make-cookiejar (del es k) (fx- (cookiejar-count jar) 1)))
+                      (res/Ok jar))
+                    (let ((orig-cnt (count-origin-cookies (map-keys es) es tok 0))
+                          (exp-ms (if (fx> cma 0) (fx+ now-ms (fx* cma 1000)) 0)))
+                      (cond
+                        ((and (not existed?) (fx>= orig-cnt 64))
+                         (res/Err "ERR_LIMIT: per-origin cookie quota (64) exceeded"))
+                        ((and (not existed?) (fx>= (cookiejar-count jar) 512))
+                         (res/Err "ERR_LIMIT: total CookieJar capacity (512) exceeded"))
+                        (t
+                         (let ((ce (make-cookieentry tok host cpath cname cval csec cho css exp-ms)))
+                           (res/Ok (make-cookiejar (put es k ce)
+                                     (if existed? (cookiejar-count jar) (fx+ (cookiejar-count jar) 1))))))))))))))))))
+
+  ;; Convenience wrapper using now-ms=0 (session cookies or explicit Max-Age relative to 0).
+  (def cookie-jar-set-header ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
+                              (set-cookie-hdr str)) -> (res/Result CookieJar str)
+    (cookie-jar-set-header-at jar top-origin req-url set-cookie-hdr 0))
+
+  ;; True when request path matches cookie path prefix cleanly (`/` or exact or followed by `/`).
+  (def- path-matches? ((req-path str) (cpath str)) -> bool
+    (let ((rn (len req-path)) (cn (len cpath)))
+      (cond
+        ((equal cpath "/") t)
+        ((fx< rn cn) nil)
+        ((not (equal (sub req-path 0 cn) cpath)) nil)
+        (t (or (fx= rn cn) (fx= (byte req-path cn) 47))))))
+
+  ;; Collect non-expired matching first-party cookies for `(top-origin, req-url)` at `now-ms`.
+  (def- collect-cookies ((ks (list str)) (es (map str CookieEntry)) (tok str) (host str)
+                         (rpath str) (is-https bool) (now-ms i64) (acc (list str))) -> str
+    (if (null ks)
+      (string-join (reverse acc) "; ")
+      (let* ((ce (get es (car ks)))
+             (exp-ms (cookieentry-expires-ms ce))
+             (fresh? (or (fx<= exp-ms 0) (fx< now-ms exp-ms))))
+        (if (and fresh?
+                 (equal (cookieentry-top-origin ce) tok)
+                 (equal (cookieentry-host ce) host)
+                 (path-matches? rpath (cookieentry-path ce))
+                 (or (not (cookieentry-secure ce)) is-https))
+          (collect-cookies (cdr ks) es tok host rpath is-https now-ms
+            (cons (cat (cookieentry-name ce) "=" (cookieentry-value ce)) acc))
+          (collect-cookies (cdr ks) es tok host rpath is-https now-ms acc)))))
+
+  ;; Build `Cookie` header string at timestamp `now-ms` (returns `""` for ANY third-party or opaque origin!).
+  (def cookie-jar-build-header-at ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
+                                   (now-ms i64)) -> str
+    (if (or (u/origin-opaque top-origin) (not (u/origin-same? top-origin (u/safeurl-origin req-url))))
+      ""
+      (collect-cookies (map-keys (cookiejar-entries jar)) (cookiejar-entries jar)
+        (orig-key top-origin) (u/safeurl-host req-url) (u/safeurl-path req-url)
+        (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)) now-ms nil)))
+
+  ;; Convenience wrapper building Cookie header at now-ms=0.
+  (def cookie-jar-build-header ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)) -> str
+    (cookie-jar-build-header-at jar top-origin req-url 0))
+
+  ;; --- Bounded Server-Sent Events (SSE) Parser ---
+
+  ;; O(N) SSE line parser tracking `out-cnt` in O(1) (eliminates quadratic `(len out)` DoS -- Opus M7 / Neon M7 fix!).
+  (def- sse-loop ((s str) (pos i64) (n i64) (cur-id str) (cur-ev str) (cur-data (list str))
+                  (out (list SseEvent)) (out-cnt i64) (max-ev i64)) -> (list SseEvent)
+    (if (or (fx>= pos n) (fx>= out-cnt max-ev))
+      (let ((fin (if (null cur-data)
+                   out
+                   (cons (make-sseevent cur-id (if (fx= (len cur-ev) 0) "message" cur-ev)
+                           (string-join (reverse cur-data) "\n")) out))))
+        (reverse fin))
+      (let* ((nl (find-byte s 10 pos n))
+             (end (if (fx< nl 0) n nl))
+             (end1 (if (and (fx> end pos) (fx= (byte s (fx- end 1)) 13)) (fx- end 1) end))
+             (line (sub s pos end1))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (cond
+          ((fx= (len line) 0)
+           (if (null cur-data)
+             (sse-loop s nxt n cur-id "" nil out out-cnt max-ev)
+             (sse-loop s nxt n cur-id "" nil
+               (cons (make-sseevent cur-id (if (fx= (len cur-ev) 0) "message" cur-ev)
+                       (string-join (reverse cur-data) "\n")) out) (fx+ out-cnt 1) max-ev)))
+          ((fx= (byte line 0) 58)
+           (sse-loop s nxt n cur-id cur-ev cur-data out out-cnt max-ev))
+          (t
+           (let* ((col (find-byte line 58 0 (len line)))
+                  (fld (if (fx< col 0) line (sub line 0 col)))
+                  (v0 (if (fx< col 0) "" (sub line (fx+ col 1) (len line))))
+                  (val (if (and (fx> (len v0) 0) (fx= (byte v0 0) 32)) (sub v0 1 (len v0)) v0)))
+             (cond
+               ((equal fld "data") (sse-loop s nxt n cur-id cur-ev (cons val cur-data) out out-cnt max-ev))
+               ((equal fld "event") (sse-loop s nxt n cur-id val cur-data out out-cnt max-ev))
+               ((equal fld "id") (sse-loop s nxt n val cur-ev cur-data out out-cnt max-ev))
+               (t (sse-loop s nxt n cur-id cur-ev cur-data out out-cnt max-ev)))))))))
+
+  ;; Parse SSE `text/event-stream` response body under BrowserLimits (max 1024 events, O(N) time).
+  (def sse-parse-events ((body str) (limits lim/BrowserLimits)) -> (res/Result (list SseEvent) str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (if (fx> (len body) (lim/browserlimits-max-response-bytes l))
+        (res/Err "ERR_LIMIT: SSE stream exceeds max_response_bytes")
+        (res/Ok (sse-loop body 0 (len body) "" "" nil nil 0 1024)))))
+
+  ;; --- Protocol Capability Gates (WS / SSE) ---
+
+  (def- orig-in-list? ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (orig-in-list? x (cdr xs)))))
+
+  ;; Validate whether a tab with `cap-mask`, `tab-origin`, and `allow-origins` may open a WebSocket to `target`.
+  ;; Enforces: (1) CAP_NET_WS bit; (2) directional CAP_NET_SAME_ORIGIN or (CAP_NET_ALLOWLIST + allowlist membership);
+  ;; (3) mixed-content block (HTTPS tab NEVER opens plaintext HTTP WS! -- Opus H1 & M1 fix!).
+  (def ws-url-allowed? ((cap-mask i64) (tab-origin u/Origin) (target u/SafeUrl)
+                        (allow-origins (list str))) -> bool
+    (let* ((same? (u/origin-same? tab-origin (u/safeurl-origin target)))
+           (tsid (u/safeurl-scheme-id target))
+           (mixed? (and (fx= (u/origin-scheme-id tab-origin) (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP))))
+           (has-ws (not (fx= (fxand cap-mask (CAP-NET-WS)) 0)))
+           (has-dir (if same?
+                      (not (fx= (fxand cap-mask (lim/CAP-NET-SAME-ORIGIN)) 0))
+                      (and (not (fx= (fxand cap-mask (lim/CAP-NET-ALLOWLIST)) 0))
+                           (orig-in-list? (u/origin-to-str (u/safeurl-origin target)) allow-origins)))))
+      (and has-ws has-dir (not mixed?)
+           (or (fx= tsid (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP))))))
+
+  ;; Validate whether a tab with `cap-mask`, `tab-origin`, and `allow-origins` may subscribe to SSE at `target`.
+  ;; Enforces: (1) CAP_NET_SSE bit; (2) directional CAP_NET + allowlist; (3) HTTPS->HTTP mixed-content block!
+  (def sse-url-allowed? ((cap-mask i64) (tab-origin u/Origin) (target u/SafeUrl)
+                         (allow-origins (list str))) -> bool
+    (let* ((same? (u/origin-same? tab-origin (u/safeurl-origin target)))
+           (tsid (u/safeurl-scheme-id target))
+           (mixed? (and (fx= (u/origin-scheme-id tab-origin) (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP))))
+           (has-sse (not (fx= (fxand cap-mask (CAP-NET-SSE)) 0)))
+           (has-dir (if same?
+                      (not (fx= (fxand cap-mask (lim/CAP-NET-SAME-ORIGIN)) 0))
+                      (and (not (fx= (fxand cap-mask (lim/CAP-NET-ALLOWLIST)) 0))
+                           (orig-in-list? (u/origin-to-str (u/safeurl-origin target)) allow-origins)))))
+      (and has-sse has-dir (not mixed?)
+           (or (fx= tsid (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP)))))))

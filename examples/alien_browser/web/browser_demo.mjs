@@ -96,6 +96,7 @@ function callBytes(exp, fn, payloadBytes, outCap = 1024 * 1024, extraArgs = null
       const needed = -nn - 1;
       if (needed > 16 * 1024 * 1024) return null;
       exp.alien_wasm_free(outPtr, cap);
+      outPtr = 0;
       cap = needed;
       outPtr = exp.alien_wasm_alloc(cap);
       nn = invoke(outPtr, cap);
@@ -103,8 +104,8 @@ function callBytes(exp, fn, payloadBytes, outCap = 1024 * 1024, extraArgs = null
     if (nn < 0) return null;
     return new Uint8Array(exp.memory.buffer, outPtr, nn).slice();
   } finally {
-    exp.alien_wasm_free(outPtr, cap);
-    if (payloadBytes !== null) exp.alien_wasm_free(inPtr, inAlloc);
+    if (outPtr) exp.alien_wasm_free(outPtr, cap);
+    if (payloadBytes !== null && inPtr) exp.alien_wasm_free(inPtr, inAlloc);
   }
 }
 
@@ -124,15 +125,29 @@ async function boot() {
 
   const osBytes = callBytes(exp, exp.browser_os_status_json, null, 4096);
   const osInfo = osBytes ? JSON.parse(TD.decode(osBytes)) : { ok: false };
+  const chkHeatmap = document.getElementById("chk-heatmap");
+  const chkDark = document.getElementById("chk-dark");
+  const session = { stateN: 0, scrollY: 0, dirtyMask: 0, dirtyCount: 0, back: [], fwd: [], lastUrl: urlInput.value.trim() };
 
-  function runAll() {
+  function pushHistory(nextUrl) {
+    if (nextUrl && nextUrl !== session.lastUrl) {
+      session.back.push({ url: session.lastUrl, mode: modeSel.value, src: editor.value });
+      session.fwd = [];
+      session.lastUrl = nextUrl;
+    }
+  }
+
+  function runAll(recordHist = false) {
     const t0 = performance.now();
     const urlStr = urlInput.value.trim();
+    if (recordHist) pushHistory(urlStr);
     const urlBytes = callBytes(exp, exp.browser_audit_url_json, TE.encode(urlStr), 4096);
     const urlRep = urlBytes ? JSON.parse(TD.decode(urlBytes)) : { ok: false, error: "URL audit failed" };
 
     const srcBytes = TE.encode(editor.value);
     const mode = modeSel.value;
+    const darkFlag = chkDark && chkDark.checked ? 1 : 0;
+    const overlayMask = chkHeatmap && chkHeatmap.checked ? session.dirtyMask : 0;
     let rep = null;
     let rendered = false;
 
@@ -145,7 +160,10 @@ async function boot() {
       const audBytes = callBytes(exp, exp.browser_audit_aml_json, srcBytes, 65536);
       rep = audBytes ? JSON.parse(TD.decode(audBytes)) : { ok: false, error: "Audit trap" };
       if (rep.ok) {
-        const rgba = callBytes(exp, exp.browser_render_aml_rgba, srcBytes, 640 * 360 * 4 + 64);
+        const rgba = exp.browser_interactive_render_rgba
+          ? callBytes(exp, exp.browser_interactive_render_rgba, srcBytes, 640 * 360 * 4 + 64,
+              [session.stateN, session.scrollY, darkFlag, overlayMask])
+          : callBytes(exp, exp.browser_render_aml_rgba, srcBytes, 640 * 360 * 4 + 64);
         if (rgba && rgba.length === 640 * 360 * 4) {
           ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer), 640, 360), 0, 0);
           rendered = true;
@@ -170,7 +188,7 @@ async function boot() {
           } finally {
             bmp.close();
           }
-        });
+        }).catch(() => {});
         rendered = true;
         tierPill.textContent = safeFlag ? "Safe Reader (Tier 0)" : "Legacy Tier-2";
         tierPill.className = "pill ok";
@@ -182,24 +200,86 @@ async function boot() {
     }
 
     const dt = (performance.now() - t0).toFixed(2);
-    renderTime.textContent = `${dt} ms (${rendered ? "rendered" : "blocked"})`;
-    logEl.textContent = JSON.stringify({ url_audit: urlRep, document_audit: rep, alien_os: osInfo }, null, 2);
+    renderTime.textContent = `${dt} ms (${rendered ? "rendered" : "blocked"}, state=${session.stateN}, dirty=${session.dirtyCount}/6)`;
+    logEl.textContent = JSON.stringify({
+      url_audit: urlRep,
+      document_audit: rep,
+      interactive_session: {
+        state_n: session.stateN,
+        scroll_y: session.scrollY,
+        dirty_tiles: session.dirtyCount,
+        dirty_mask: session.dirtyMask,
+        history_back: session.back.length,
+        history_fwd: session.fwd.length,
+      },
+      alien_os: osInfo,
+    }, null, 2);
   }
 
-  document.getElementById("btn-render").addEventListener("click", runAll);
-  document.getElementById("btn-audit-url").addEventListener("click", runAll);
+  // Live canvas click -> Wasm HitIndex -> AMLV1 handler -> exact 256x256 dirty-tile mask repaint!
+  canvas.addEventListener("click", (ev) => {
+    if (modeSel.value !== "aml" || !exp.browser_interactive_click_json) return;
+    const rect = canvas.getBoundingClientRect();
+    const cx = Math.floor(((ev.clientX - rect.left) * canvas.width) / rect.width);
+    const cy = Math.floor(((ev.clientY - rect.top) * canvas.height) / rect.height);
+    const resBytes = callBytes(exp, exp.browser_interactive_click_json, TE.encode(editor.value), 8192,
+      [session.stateN, session.scrollY, cx, cy]);
+    if (!resBytes) return;
+    const cr = JSON.parse(TD.decode(resBytes));
+    if (cr.ok) {
+      session.stateN = cr.state_n;
+      session.dirtyCount = cr.dirty_count;
+      session.dirtyMask = cr.dirty_mask;
+      if (cr.nav_url && cr.nav_url !== urlInput.value.trim()) {
+        urlInput.value = cr.nav_url;
+        pushHistory(cr.nav_url);
+      }
+      runAll(false);
+    }
+  });
+
+  // Mouse wheel scrolling on canvas
+  canvas.addEventListener("wheel", (ev) => {
+    if (modeSel.value !== "aml") return;
+    ev.preventDefault();
+    session.scrollY = Math.max(0, Math.min(2000, session.scrollY + Math.round(ev.deltaY * 0.5)));
+    session.dirtyMask = 0;
+    runAll(false);
+  }, { passive: false });
+
+  document.getElementById("btn-back")?.addEventListener("click", () => {
+    if (session.back.length === 0) return;
+    session.fwd.push({ url: urlInput.value.trim(), mode: modeSel.value, src: editor.value });
+    const prev = session.back.pop();
+    urlInput.value = prev.url; modeSel.value = prev.mode; editor.value = prev.src;
+    session.lastUrl = prev.url; session.stateN = 0; session.scrollY = 0; session.dirtyMask = 0;
+    runAll(false);
+  });
+  document.getElementById("btn-fwd")?.addEventListener("click", () => {
+    if (session.fwd.length === 0) return;
+    session.back.push({ url: urlInput.value.trim(), mode: modeSel.value, src: editor.value });
+    const nxt = session.fwd.pop();
+    urlInput.value = nxt.url; modeSel.value = nxt.mode; editor.value = nxt.src;
+    session.lastUrl = nxt.url; session.stateN = 0; session.scrollY = 0; session.dirtyMask = 0;
+    runAll(false);
+  });
+  chkHeatmap?.addEventListener("change", () => runAll(false));
+  chkDark?.addEventListener("change", () => runAll(false));
+  document.getElementById("btn-render").addEventListener("click", () => { session.dirtyMask = 0; runAll(true); });
+  document.getElementById("btn-audit-url").addEventListener("click", () => runAll(false));
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const p = PRESETS[btn.dataset.preset];
       modeSel.value = p.mode;
       urlInput.value = p.url;
       editor.value = p.src;
-      runAll();
+      session.stateN = 0; session.scrollY = 0; session.dirtyMask = 0; session.dirtyCount = 0;
+      runAll(true);
     });
   });
 
   editor.value = PRESETS.dashboard.src;
-  runAll();
+  runAll(false);
 }
 
 boot().catch((e) => {
