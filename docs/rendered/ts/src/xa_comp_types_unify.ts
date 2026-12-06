@@ -1352,7 +1352,7 @@ export function xaGtypStripVecTpEv(t0: unknown, kstk: unknown): unknown {
     return xaGtypStripVecTpEv(head(ts), cons([5n, null, tail(ts), expl], kstk));
   } else if (al_truthy(xaGtypOrP(t0))) {
     const ms = nth(1n, t0);
-    return xaGtypStripVecTpEv(head(ms), cons([9n, null, tail(ms), xaNthSafe(2n, t0)], kstk));
+    return xaGtypStripVecTpEv(head(ms), cons([9n, null, tail(ms)], kstk));
   } else if (al_equal(head(t0), "?")) {
     return xaGtypStripVecTpEv(nth(1n, t0), cons([6n, xaNthSafe(2n, t0)], kstk));
   } else if (al_equal(head(t0), "fn")) {
@@ -1433,11 +1433,10 @@ export function xaGtypStripVecTpCont(val: unknown, kstk: unknown): unknown {
     } else if (al_equal(kind, 9n)) {
       const ndone = cons(val, nth(1n, fr));
       const rest = nth(2n, fr);
-      const inf = nth(3n, fr);
       if ((rest === null)) {
-        return xaGtypStripVecTpCont(xaGtypMkOrK(reverse(ndone), inf), rem);
+        return xaGtypStripVecTpCont(xaGtypMkOr(reverse(ndone)), rem);
       } else {
-        return xaGtypStripVecTpEv(head(rest), cons([9n, ndone, tail(rest), inf], rem));
+        return xaGtypStripVecTpEv(head(rest), cons([9n, ndone, tail(rest)], rem));
       }
     } else if (al_equal(kind, 10n)) {
       return xaGtypStripVecTpCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), rem);

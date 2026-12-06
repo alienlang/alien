@@ -1257,8 +1257,7 @@ func xaeEvalBindD(hd any, args any, lenv any, genv any, d int64) any {
 		mvals := func() any { if alTruthy(xaeMvp(prod)) { return alTail(prod) }; return []any{prod} }()
 		nlenv := xaeBindMvVars(vars, mvals, lenv)
 		ng2 := func() any { if ((xaeGenvHotRedef(ng1) == 0) && alTruthy(xaeAnyHotBiP(vars))) { return alPut(ng1, 16, 1) }; return ng1 }()
-		_ok, ng3 := xaeT12CheckBindList(alHead(args), nlenv, ng2, stringDowncase(alStr(hd)))
-		return xaeEvalSeqD(body, nlenv, ng3, d)
+		return xaeEvalSeqD(body, nlenv, ng2, d)
 	}
 }
 

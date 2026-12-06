@@ -40,7 +40,6 @@ typedef struct {
     uint64_t alloc_bytes;
     uint64_t gen;
     bool in_use;
-    bool retired; /* freed handle whose buffer may still be referenced by a failed submission */
 } RtVkSlot;
 
 /* Dynamically resolved Vulkan entry points (X-macro: one row per function). */
@@ -93,7 +92,6 @@ struct RtVulkanCtx {
     char loader_path[128];
     char last_err[256];
     bool lost;
-    bool wait_failed;
     uint32_t max_allocs;
     uint32_t group_cap[2];
     uint64_t active_handles;
@@ -135,7 +133,7 @@ static RtVkSlot *rt_vk_resolve(RtVulkanCtx *ctx, uint64_t handle) {
     uint32_t idx = (uint32_t)(handle & RT_VK_SLOT_MASK);
     uint64_t gen = (handle >> RT_VK_SLOT_BITS) & RT_VK_GEN_MASK;
     RtVkSlot *s = &ctx->slots[idx];
-    if (!s->in_use || s->retired || s->gen != gen || s->buf == VK_NULL_HANDLE) return NULL;
+    if (!s->in_use || s->gen != gen || s->buf == VK_NULL_HANDLE) return NULL;
     return s;
 }
 
@@ -544,15 +542,9 @@ RtVulkanStatus rt_vulkan_alloc(RtVulkanCtx *ctx, size_t nbytes, uint64_t *out_ha
 RtVulkanStatus rt_vulkan_free(RtVulkanCtx *ctx, uint64_t handle) {
     RtVkSlot *s = rt_vk_resolve(ctx, handle);
     if (!s) return RT_VULKAN_ERR_BAD_HANDLE;
+    ctx->live_bytes -= s->alloc_bytes;
     ctx->active_handles--;
-    /* A failed wait may leave the buffer in use by the queue. Invalidate the
-     * handle now, but defer resource destruction (and keep counting its bytes)
-     * until teardown has drained the queue. */
-    if (ctx->wait_failed) s->retired = true;
-    else {
-        ctx->live_bytes -= s->alloc_bytes;
-        rt_vk_release_slot(ctx, s); /* retains its generation */
-    }
+    rt_vk_release_slot(ctx, s); /* keeps s->gen so the stale handle never resolves again */
     return RT_VULKAN_OK;
 }
 
@@ -741,16 +733,10 @@ static RtVulkanStatus rt_vk_dispatch(RtVulkanCtx *ctx, int k, RtVkSlot *const *b
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     vr = ctx->fn.vkQueueSubmit(ctx->queue, 1, &si, ctx->fence);
-    if (vr != VK_SUCCESS) {
-        /* DEVICE_LOST is treated as a successful submission for resource lifetime. */
-        if (vr == VK_ERROR_DEVICE_LOST) ctx->lost = ctx->wait_failed = true;
-        rt_vk_set_err(ctx, "vkQueueSubmit failed", vr);
-        return RT_VULKAN_ERR_EXEC;
-    }
+    if (vr != VK_SUCCESS) { rt_vk_set_err(ctx, "vkQueueSubmit failed", vr); return RT_VULKAN_ERR_EXEC; }
     vr = ctx->fn.vkWaitForFences(dev, 1, &ctx->fence, 1u, RT_VK_FENCE_TIMEOUT_NS);
     if (vr != VK_SUCCESS) {
-        ctx->lost = true; /* fence may still be pending: context is unusable */
-        ctx->wait_failed = true;
+        ctx->lost = true; /* fence still pending (timeout / device lost): context is unusable */
         rt_vk_set_err(ctx, "vkWaitForFences failed; Vulkan context marked lost", vr);
         return RT_VULKAN_ERR_EXEC;
     }

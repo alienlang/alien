@@ -160,11 +160,8 @@ function xanStT12BadRefine(port: unknown, ep: unknown): unknown {
     "(type Bad (i64 p)) (def f ((x Bad)) -> i64 x)",
     "(type (Bad a) (i64 p (> p 0))) (def f ((x i64)) -> i64 x)",
     (port + " (def f ((x (vec Port))) -> i64 1)"),
-    (port + " (def f ((x (list Port))) -> i64 1)"),
+    (port + " (def f ((x (? Port))) -> i64 1)"),
     (port + " (def f ((x i64)) -> (vec Port) (vec-make 1 x))"),
-    (port + " (def f ((p (? Port))) -> i64 (ensures (>= result 2)) (if (null p) 2 p))"),
-    (port + " (def f ((x i64)) -> (? Port) x)"),
-    "(type M3 (or 'get 'post 'put)) (def f ((x M3)) -> i64 (if (eq x 'get) 0 (case x ((post) 2))))",
     "(type Q (i64 p (> p lo))) (def f ((lo Q)) -> i64 lo)",
     "(type A (B p (> p 0))) (type B (A q (< q 9))) (def f ((x A)) -> i64 x)",
     (ep + " (def f () -> Endpoint (make-Endpoint \"ok\" 0))"),
@@ -190,15 +187,7 @@ function xanStT12GoodReview(port: unknown, meth2: unknown): unknown {
     (meth2 + " (struct S (m Method)) (def f ((s S)) -> Method (S-m s))"),
     (meth2 + " (struct S (m Method)) (def f ((s S)) -> i64 (ensures (>= result 200))" + " (case (S-m s) ((get) 200) ((post) 201)))"),
     "(struct P (a i64)) (def ok () (!io) -> P (make-P 1))",
-    "(type NES (str s (> (len s) 0))) (def f ((x NES)) -> i64 (ensures (> result 0)) (len x))",
-    "(def f ((c bool)) -> i64 (ensures (>= result 0)) (let ((m (if c 'get 'post))) (case m ((get) 1) ((post) 2) ((put) 3) (t 0))))",
-    "(type M3 (or 'get 'post 'put)) (def f ((x M3)) -> i64 (ensures (>= result 0)) (if (eq x 'get) 0 (case x ((post) 2) ((put) 3))))",
-    "(type M3 (or 'get 'post 'put)) (def f ((x M3)) -> i64 (ensures (>= result 0)) (if (not (eq 'get x)) (case x ((post) 2) ((put) 3)) 0))",
-    "(type M3 (or 'get 'post 'put)) (def f ((x M3)) -> i64 (ensures (>= result 1)) (cond ((eq x 'get) 1) ((eq x 'post) 2) (t (case x ((put) 3)))))",
-    (port + " (def f ((p (? Port))) -> i64 (ensures (>= result 0)) (if (null p) 0 p))"),
-    (port + " (def f ((x i64)) -> (? Port) (if (and (>= x 1) (<= x 65535)) x nil))"),
-    "(type P (i64 p (>= p 1))) (type Q (i64 p (<= p 10))) (def f ((x P) (y Q)) -> int (ensures (and (>= x 1) (<= y 10))) (+ x y))",
-    "(type P (i64 p (>= p 1))) (type Q (P p (<= p 10))) (def f ((x Q)) -> i64 (ensures (and (>= result 1) (<= result 10))) x)"
+    "(type NES (str s (> (len s) 0))) (def f ((x NES)) -> i64 (ensures (> result 0)) (len x))"
   ];
 }
 

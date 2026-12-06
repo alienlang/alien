@@ -1757,7 +1757,6 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "uring-probe",
         "vec",
         "vec-len",
-        "vec-make",
         "vec-ref",
         "vec-set",
         "vecp",

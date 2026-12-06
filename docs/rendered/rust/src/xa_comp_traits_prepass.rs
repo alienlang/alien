@@ -671,9 +671,8 @@ pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
             } else if (pairp(f) && (head(f) == sym("defvar"))) {
                 xa_scan_defvar(f, rem, mod_)
             } else {
-                let f1 = xa_ref_lower_asserts(f, xa_cmod_contracts_p(mod_));
                 let v = tail(tail(tail(mod_)));
-                let mod2 = xa_cmod_with_v(mod_, map_put(v, 4, cons(f1, al_at(v, 4))));
+                let mod2 = xa_cmod_with_v(mod_, map_put(v, 4, cons(f, al_at(v, 4))));
                 xa_scan_top_raw(rem, mod2)
             }
         }
@@ -1426,7 +1425,7 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let reqs = xa_append_fast(preqs, head(cr));
     let enss = (if retpred.is_none() { nth(1, cr) } else { cons(retpred, nth(1, cr)) });
     let decs = nth(2, cr);
-    let real_body = xa_ref_lower_asserts(nth(3, cr), xa_cmod_contracts_p(mod_));
+    let real_body = nth(3, cr);
     let hascon = ((!reqs.is_none()) || ((!enss.is_none()) || (!decs.is_none())));
     let decl_rc = (if al_truthy(&(head(sig))) { xa_air_l_ret_count_from_type(rawret) } else { None });
     let puniq = (if al_truthy(&(tail(pu))) { head(pu) } else { None });

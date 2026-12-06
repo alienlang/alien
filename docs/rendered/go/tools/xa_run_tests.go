@@ -2815,8 +2815,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/pdf/run_pdf_bench.aln",
 		"bench/linalg_fft/alien_arm.aln",
 		"bench/linalg_fft/run_bench.aln",
-		"bench/bzip2_xz/run.aln",
-		"bench/bzip2_xz/worker.aln",
 		"bench/audio/run.aln",
 		"bench/audio/bench_audio.aln",
 		"bench/tsdb/run.aln",
@@ -2825,8 +2823,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/search/run.aln",
 		"bench/search/bm25_alien.aln",
 		"bench/search/hnsw_alien.aln",
-		"bench/raster/scene.aln",
-		"bench/raster/run.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -2852,9 +2848,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/air_m6_selfhost.aln",
 		"tests/run_exp_pkg_test.aln",
 		"tests/run_exp_fs_safe_test.aln",
-		"tests/exp_bzip2_xz_test.aln",
-		"tests/exp_bzip2_xz_edge_test.aln",
-		"tests/run_exp_bzip2_xz_oracle.aln",
 		"tests/exp_script_pure_test.aln",
 		"tests/exp_script_os_test.aln",
 		"tests/exp_script_raises_test.aln",
@@ -2990,8 +2983,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_xlsx_regress_test.aln",
 		"tests/exp_xlsx_hostile_test.aln",
 		"tests/exp_xlsx_oracle_test.aln",
-		"tests/exp_raster_test.aln",
-		"tests/exp_raster_hostile_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3285,14 +3276,6 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-deflate-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"deflate"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
-			"exp-bzip2-xz-test",
-			"",
-			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"bzip2xz"}),
 			envS,
 			wd,
 			nil,
@@ -3693,14 +3676,6 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-xlsx-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"xlsx"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
-			"exp-raster-test",
-			"",
-			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"raster"}),
 			envS,
 			wd,
 			nil,

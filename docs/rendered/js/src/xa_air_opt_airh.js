@@ -505,7 +505,7 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_f64_vec_make"))) {
     return ["kind", "f64-vec"];
   } else {
-    return xaWordRtKindFact(rtn);
+    return null;
   }
 }
 

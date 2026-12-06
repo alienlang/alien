@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -197,6 +197,8 @@ def xal_t12_resolve_refine(ty: Any, amap: dict[Any, Any], tmap: Any, active: dic
         own = tail(tail(ty))
         if (base in active):
             return xal_t12_err(("Type error: cyclic refinement type alias involving " + str(base)))
+        elif al_eq(base, binder):
+            return xal_t12_err(("Type error: refinement type alias " + str(base) + " refines itself; its base may not be its own name"))
         elif ((base in amap) and al_eq(head(amap.get(base)), sym("refine"))):
             inner = xal_t12_resolve_refine(tail(amap.get(base)), amap, tmap, map_put(active, base, True), al_wrap((depth - 1)))
             if (head(inner) is None):
@@ -255,29 +257,6 @@ def xal_t12_rw_type(ty: Any, subject: Any, amap: dict[Any, Any], tmap: Any, sref
                 sym("ok"),
                 head(tail(r)),
                 xal_t12_conj(xal_t12_subst_list(tail(tail(r)), head(tail(tail(al))), subject, None))
-            ]
-    elif (pairp(ty) and
-        al_truthy(xal_proper_list_p(ty)) and
-        al_num_eq(xal_proper_list_len(ty), 2) and
-        symbolp(head(ty)) and
-        al_equal(string_downcase(str(head(ty))), "?") and
-        (not (xal_t12_lookup_alias(head(tail(ty)), amap, tmap) is None)) and
-        al_eq(head(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)), sym("refine"))):
-        inner = head(tail(ty))
-        ial = xal_t12_lookup_alias(inner, amap, tmap)
-        r = xal_t12_resolve_refine(tail(ial), amap, tmap, map_put({}, inner, True), 32)
-        if (head(r) is None):
-            return [None, tail(r)]
-        else:
-            return [
-                sym("ok"),
-                [sym("?"), head(tail(r))],
-                [
-                    sym("if"),
-                    [sym("null"), subject],
-                    True,
-                    xal_t12_conj(xal_t12_subst_list(tail(tail(r)), head(tail(tail(ial))), subject, None))
-                ]
             ]
     elif (not (xal_t12_symset_kind(ty) is None)):
         return xal_t12_sym_subject(ty, subject)
@@ -350,25 +329,6 @@ def xal_t12_rw_field_type(ty: Any, amap: dict[Any, Any], tmap: Any) -> list[Any]
             return [None, tail(r)]
         else:
             return [sym("ok"), head(tail(r)), head(tail(tail(al))), tail(tail(r))]
-    elif (pairp(ty) and
-        al_truthy(xal_proper_list_p(ty)) and
-        al_num_eq(xal_proper_list_len(ty), 2) and
-        symbolp(head(ty)) and
-        al_equal(string_downcase(str(head(ty))), "?") and
-        (not (xal_t12_lookup_alias(head(tail(ty)), amap, tmap) is None)) and
-        al_eq(head(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)), sym("refine"))):
-        inner = head(tail(ty))
-        ial = xal_t12_lookup_alias(inner, amap, tmap)
-        r = xal_t12_resolve_refine(tail(ial), amap, tmap, map_put({}, inner, True), 32)
-        if (head(r) is None):
-            return [None, tail(r)]
-        else:
-            return [
-                sym("ok"),
-                [sym("?"), head(tail(r))],
-                head(tail(tail(ial))),
-                [[sym("if"), [sym("null"), head(tail(tail(ial)))], True, xal_t12_conj(tail(tail(r)))]]
-            ]
     elif (not (xal_t12_symset_kind(ty) is None)):
         return [sym("ok"), ty, b, [xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(ty)), b, None)]]
     elif (al_truthy(xal_t12_refine_form_p(ty, tmap)) and
@@ -937,14 +897,11 @@ def xal_t12_first_uncovered(members: Any, seen: dict[str, bool]) -> str | None:
     else:
         return head(members)
 
-# Checks one `case` whose scrutinee is a symbol-kinded local: a closed union must be covered by its arms
-# or by a catch-all, and a plain `sym` scrutinee always needs a catch-all. A narrowed closed union (`inf` = t)
-# stays open under a catch-all while enforcing exact coverage without one.
+# Checks one `case` whose scrutinee is a symbol-kinded parameter: a closed union must be covered
+# by its arms or by a catch-all, and a plain `sym` scrutinee always needs a catch-all.
 # local
-def xal_t12_check_one_case(e: Any, members: Any, closed: bool, inf: bool) -> str | None:
-    hasdef = xal_t12_case_has_default_p(tail(tail(e)))
-    strict_keys = (al_bool((not (al_truthy(hasdef) and al_truthy(inf)))) if al_truthy(closed) else None)
-    r = xal_t12_case_arms(tail(tail(e)), members, strict_keys, {}, None)
+def xal_t12_check_one_case(e: Any, members: Any, closed: bool) -> str | None:
+    r = xal_t12_case_arms(tail(tail(e)), members, closed, {}, None)
     if (head(r) is None):
         return tail(r)
     elif al_truthy(tail(tail(r))):
@@ -958,192 +915,22 @@ def xal_t12_check_one_case(e: Any, members: Any, closed: bool, inf: bool) -> str
         else:
             return ("Lean verify error: case over a closed singleton symbol union does not cover member " + miss + " and has no t/else arm")
 
-# True when any clause of a `case` form is a `t`/`else` catch-all.
+# Validates every `case` in a body whose scrutinee is a parameter of symbol or closed-union kind.
 # local
-def xal_t12_case_has_default_p(cls: Any) -> bool:
-    if (not pairp(cls)):
-        return None
-    elif (pairp(head(cls)) and (al_eq(head(head(cls)), True) or al_eq(head(head(cls)), sym("else")))):
-        return True
-    else:
-        return xal_t12_case_has_default_p(tail(cls))
-
-# Narrows `symof` (mapping local -> `(vec closed-p members inf-p)`) under a branch condition and polarity.
-# local
-def xal_t12_narrow_symof(cond_e: Any, pol: bool, symof: dict[Any, Any]) -> dict[Any, Any]:
-    if (not (pairp(cond_e) and al_truthy(xal_proper_list_p(cond_e)) and symbolp(head(cond_e)))):
-        return symof
-    else:
-        hd = head(cond_e)
-        args = tail(cond_e)
-        n = xal_proper_list_len(tail(cond_e))
-        if (al_eq(hd, sym("not")) and al_num_eq(n, 1)):
-            return xal_t12_narrow_symof(head(args), al_bool((not al_truthy(pol))), symof)
-        elif (al_eq(hd, sym("and")) and al_truthy(pol)):
-            return xal_t12_narrow_symof_list(args, True, symof)
-        elif (al_eq(hd, sym("or")) and (not al_truthy(pol))):
-            return xal_t12_narrow_symof_list(args, None, symof)
-        elif ((al_eq(hd, sym("eq")) or al_eq(hd, sym("equal"))) and al_num_eq(n, 2)):
-            a = nth(0, args)
-            b = nth(1, args)
-            an = xal_t12_symlit_name(a)
-            bn = xal_t12_symlit_name(b)
-            v = (a if (symbolp(a) and (not (bn is None))) else (b if (symbolp(b) and (not (an is None))) else None))
-            nm = (bn if (an is None) else an)
-            if ((v is None) or (nm is None) or (not (v in symof))):
-                return symof
-            else:
-                ent = symof.get(v)
-                if (al_at(ent, 0) is None):
-                    if al_truthy(pol):
-                        return map_put(symof, v, [True, [nm], True])
-                    else:
-                        return symof
-                else:
-                    ms = al_at(ent, 1)
-                    if al_truthy(pol):
-                        if al_truthy(xal_t12_member_p(nm, ms)):
-                            return map_put(symof, v, [True, [nm], True])
-                        else:
-                            return symof
-                    else:
-                        rest = xal_t12_drop_member(nm, ms, None)
-                        if (rest is None):
-                            return symof
-                        else:
-                            return map_put(symof, v, [True, rest, True])
-        else:
-            return symof
-
-# Folds `xal-t12-narrow-symof` across a list of conjuncts or negated disjuncts.
-# local
-def xal_t12_narrow_symof_list(cs: Any, pol: bool, symof: dict[Any, Any]) -> dict[Any, Any]:
-    if (not pairp(cs)):
-        return symof
-    else:
-        return xal_t12_narrow_symof_list(tail(cs), pol, xal_t12_narrow_symof(head(cs), pol, symof))
-
-# Walks an expression list validating every `case` with flow-sensitive `symof` narrowing.
-# local
-def xal_t12_check_cases_list(es: Any, symof: dict[Any, Any]) -> str | None:
-    if (not pairp(es)):
+def xal_t12_check_cases(nodes: list[Any], symof: dict[Any, Any]) -> str | None:
+    if (nodes is None):
         return None
     else:
-        m = xal_t12_check_cases_expr(head(es), symof)
-        if (m is None):
-            return xal_t12_check_cases_list(tail(es), symof)
+        e = head(nodes)
+        if (not (al_truthy(xal_t12_case_form_p(e)) and symbolp(head(tail(e))) and (head(tail(e)) in symof))):
+            return xal_t12_check_cases(tail(nodes), symof)
         else:
-            return m
-
-# Walks `cond` clauses sequentially, propagating negated test narrowings to subsequent clauses.
-# local
-def xal_t12_check_cases_cond(cls: Any, symof: dict[Any, Any]) -> str | None:
-    if (not pairp(cls)):
-        return None
-    else:
-        cl = head(cls)
-        if (not pairp(cl)):
-            return xal_t12_check_cases_cond(tail(cls), symof)
-        else:
-            test = head(cl)
-            m1 = xal_t12_check_cases_expr(test, symof)
-            if (not (m1 is None)):
-                return m1
+            ent = symof.get(head(tail(e)))
+            msg = xal_t12_check_one_case(e, tail(ent), head(ent))
+            if (msg is None):
+                return xal_t12_check_cases(tail(nodes), symof)
             else:
-                m2 = xal_t12_check_cases_list(tail(cl), xal_t12_narrow_symof(test, True, symof))
-                if (not (m2 is None)):
-                    return m2
-                else:
-                    return xal_t12_check_cases_cond(tail(cls), xal_t12_narrow_symof(test, None, symof))
-
-# Walks `case` clause bodies without descending into datum key lists.
-# local
-def xal_t12_check_cases_cls(cls: Any, symof: dict[Any, Any]) -> str | None:
-    if (not pairp(cls)):
-        return None
-    else:
-        cl = head(cls)
-        if (pairp(cl) and pairp(tail(cl))):
-            m = xal_t12_check_cases_list(tail(cl), symof)
-            if (m is None):
-                return xal_t12_check_cases_cls(tail(cls), symof)
-            else:
-                return m
-        else:
-            return xal_t12_check_cases_cls(tail(cls), symof)
-
-# Walks `match` clause guards and bodies, skipping patterns.
-# local
-def xal_t12_check_cases_match(cls: Any, symof: dict[Any, Any]) -> str | None:
-    if (not pairp(cls)):
-        return None
-    else:
-        sr = xal_split_match_clause(head(cls))
-        if (al_at(sr, 0) is None):
-            return xal_t12_check_cases_match(tail(cls), symof)
-        else:
-            m1 = (xal_t12_check_cases_expr(al_at(sr, 3), symof) if al_truthy(al_at(sr, 2)) else None)
-            if (not (m1 is None)):
-                return m1
-            else:
-                m2 = xal_t12_check_cases_list(al_at(sr, 4), symof)
-                if (m2 is None):
-                    return xal_t12_check_cases_match(tail(cls), symof)
-                else:
-                    return m2
-
-# Flow-sensitive `case` audit over one expression, narrowing `symof` across `if`, `cond`, `and` and `or`.
-# local
-def xal_t12_check_cases_expr(e: Any, symof: dict[Any, Any]) -> str | None:
-    if (not (pairp(e) and al_truthy(xal_proper_list_p(e)))):
-        return None
-    else:
-        hd = head(e)
-        args = tail(e)
-        if (not symbolp(hd)):
-            return xal_t12_check_cases_list(e, symof)
-        elif al_eq(hd, sym("quote")):
-            return None
-        elif (al_eq(hd, sym("if")) and (xal_proper_list_len(args) >= 2)):
-            c = nth(0, args)
-            m1 = xal_t12_check_cases_expr(c, symof)
-            if (not (m1 is None)):
-                return m1
-            else:
-                m2 = xal_t12_check_cases_expr(nth(1, args), xal_t12_narrow_symof(c, True, symof))
-                if (not (m2 is None)):
-                    return m2
-                elif (xal_proper_list_len(args) >= 3):
-                    return xal_t12_check_cases_expr(nth(2, args), xal_t12_narrow_symof(c, None, symof))
-                else:
-                    return None
-        elif al_eq(hd, sym("cond")):
-            return xal_t12_check_cases_cond(args, symof)
-        elif al_truthy(xal_t12_case_form_p(e)):
-            m1 = xal_t12_check_cases_expr(head(tail(e)), symof)
-            if (not (m1 is None)):
-                return m1
-            else:
-                m2 = (
-                    (
-                        lambda ent:
-                            xal_t12_check_one_case(e, al_at(ent, 1), al_at(ent, 0), al_at(ent, 2))
-                    )(symof.get(head(tail(e))))
-                    if (symbolp(head(tail(e))) and (head(tail(e)) in symof))
-                    else None
-                )
-                if (not (m2 is None)):
-                    return m2
-                else:
-                    return xal_t12_check_cases_cls(tail(tail(e)), symof)
-        elif al_truthy(xal_t12_match_form_p(e)):
-            m1 = xal_t12_check_cases_expr(head(tail(e)), symof)
-            if (m1 is None):
-                return xal_t12_check_cases_match(tail(tail(e)), symof)
-            else:
-                return m1
-        else:
-            return xal_t12_check_cases_list(args, symof)
+                return msg
 
 # Statically known length descriptor of one argument: `(lit . k)` when the caller's declared type
 # carries a literal length, `(var . M)` for a rigid caller length variable, nil when unknown.
@@ -1235,19 +1022,19 @@ def xal_t12_type_env(names: Any, types: Any, acc: dict[Any, Any]) -> dict[Any, A
     else:
         return xal_t12_type_env(tail(names), tail(types), (acc if (head(types) is None) else map_put(acc, head(names), head(types))))
 
-# Resolves one parameter's symbol-kind entry: `(vec t members nil)` for a closed singleton symbol
-# union, `(vec nil nil nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
+# Resolves one parameter's symbol-kind entry: `(t . members)` for a closed singleton symbol
+# union, `(nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
 # local
 def xal_t12_sym_entry(ty: Any, amap: dict[Any, Any], tmap: Any) -> Any:
     al = xal_t12_lookup_alias(ty, amap, tmap)
     eff = (tail(al) if ((not (al is None)) and al_eq(head(al), sym("symset"))) else ty)
     k = xal_t12_symset_kind(eff)
     if (not (k is None)):
-        return [True, xal_t12_symset_members(k), None]
+        return cons(True, xal_t12_symset_members(k))
     elif (symbolp(ty) and
         (not (ty is None)) and
         al_truthy((lambda s: (al_equal(s, "sym") or al_equal(s, "symbol")))(xal_unbang_type_str(ty)))):
-        return [None, None, None]
+        return cons(None, None)
     else:
         return None
 
@@ -1280,11 +1067,11 @@ def xal_t12_contract_forms(kw: str, xs: Any, acc: list[Any]) -> list[Any]:
     else:
         return xal_t12_contract_forms(kw, tail(xs), cons([kw, head(xs)], acc))
 
-# Runs the three body audits of one function: flow-sensitive `case` well-formedness over symbol scrutinees,
+# Runs the three body audits of one function: `case` well-formedness over symbol scrutinees,
 # the raw positional write guard, and static call-site length agreement.
 # local
-def xal_t12_body_audits(bforms: Any, nodes: list[Any], symof: dict[Any, Any], tyof: dict[Any, Any], decls: dict[Any, bool], lvsigs: dict[Any, Any], tparams: Any, denv: dict[Any, Any]) -> str | None:
-    m1 = xal_t12_check_cases_list(bforms, symof)
+def xal_t12_body_audits(nodes: list[Any], symof: dict[Any, Any], tyof: dict[Any, Any], decls: dict[Any, bool], lvsigs: dict[Any, Any], tparams: Any, denv: dict[Any, Any]) -> str | None:
+    m1 = xal_t12_check_cases(nodes, symof)
     if (not (m1 is None)):
         return m1
     else:
@@ -1345,7 +1132,7 @@ def xal_t12_rw_defun_in(f: Any, hr: Any, praw: Any, tparams: Any, hasret: bool, 
         tyof = xal_t12_scope_env(xal_t12_type_env(names, types, {}), counts, als, 4)
         denv = xal_t12_scope_env(xal_t12_decl_env(names, types, {}), counts, als, 4)
         symof = xal_t12_scope_env(xal_t12_sym_env(names, types, amap, tmap, {}), counts, als, 4)
-        audit = xal_t12_body_audits(bforms, nodes, symof, tyof, decls, lvsigs, tparams, denv)
+        audit = xal_t12_body_audits(nodes, symof, tyof, decls, lvsigs, tparams, denv)
         ctor = (xal_t12_collect_ctor_ens(nodes, crefs, pset, None) if (audit is None) else cons(True, None))
         if (not (audit is None)):
             return xal_t12_err(audit)
@@ -1669,8 +1456,8 @@ def xal_t12_scope_env_loop(env: dict[Any, Any], als: dict[Any, Any], counts: dic
     else:
         return xal_t12_scope_env_loop(xal_t12_add_aliases(map_keys(als), env, als, counts), als, counts, al_wrap((n - 1)))
 
-# Names a refinement binder may not shadow: declared nominal `struct`/`data` names plus every
-# `data` variant name. Type aliases are per-declaration and do not block binders in sibling aliases.
+# Names a refinement binder may not shadow: every declared type, struct and ADT name plus every
+# data variant name.  Builtin operations are tested separately, from the operator tables.
 # local
 def xal_t12_collect_blocked(forms: Any, acc: dict[Any, bool]) -> dict[Any, bool]:
     if (not pairp(forms)):
@@ -1679,7 +1466,10 @@ def xal_t12_collect_blocked(forms: Any, acc: dict[Any, bool]) -> dict[Any, bool]
         f = head(forms)
         hn = xal_t12_head_name(f)
         if (not ((xal_proper_list_len(f) >= 2) and
-            (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")))):
+            (al_equal(hn, "type") or
+                al_equal(hn, "struct") or
+                al_equal(hn, "defstruct") or
+                al_equal(hn, "data")))):
             return xal_t12_collect_blocked(tail(forms), acc)
         else:
             hdr = xal_parse_type_header(head(tail(f)))

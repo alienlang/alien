@@ -262,17 +262,6 @@ fn xaire_call_rt_num_str(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val
             "rt_b_vec" => {
                 (true, vec![xaire_wrap_arena(xaire_list_to_vec(vals), astk)])
             }
-            "rt_b_vec_make" => {
-                xaire_req_arity(
-                    2,
-                    "rt_b_vec_make",
-                    vals,
-                    xaire_ok_star_(
-                        (dn(xaire_deref_mem(nth(0, vals), dgen, mem)))(),
-                        xaire_packed_apply("rt_b_vec_make", vec_make, vec![dn, nth(1, vals)], astk, mem)
-                    )
-                )
-            }
             "rt_b_vec_len" | "rt_b_length" => {
                 xaire_req_arity(
                     1,

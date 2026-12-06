@@ -1744,13 +1744,11 @@
                          "bench/pdf/pdf_report.aln" "bench/pdf/run_pdf_bench.aln"
                          "bench/linalg_fft/alien_arm.aln"
                          "bench/linalg_fft/run_bench.aln"
-                         "bench/bzip2_xz/run.aln" "bench/bzip2_xz/worker.aln"
                          "bench/audio/run.aln" "bench/audio/bench_audio.aln"
                          "bench/tsdb/run.aln" "bench/tsdb/driver.aln" "bench/tsdb/fixtures.aln"
                          "bench/search/run.aln"
                          "bench/search/bm25_alien.aln"
-                         "bench/search/hnsw_alien.aln"
-                         "bench/raster/scene.aln" "bench/raster/run.aln"))
+                         "bench/search/hnsw_alien.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1763,7 +1761,6 @@
                         "tests/run_air_m5a_selftest.aln" "tests/run_air_m5b_selftest.aln"
                         "tests/air_m6_features_test.aln" "tests/air_m6_selfhost.aln"
                         "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
-                        "tests/exp_bzip2_xz_test.aln" "tests/exp_bzip2_xz_edge_test.aln" "tests/run_exp_bzip2_xz_oracle.aln"
                         "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
                         "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
@@ -1809,8 +1806,7 @@
                         "tests/exp_search_test.aln" "tests/exp_search_hostile_test.aln"
                         "tests/exp_geo_test.aln" "tests/exp_geo_hostile_test.aln" "tests/exp_geo_regress_test.aln"
                         "tests/exp_xlsx_test.aln" "tests/exp_xlsx_regress_test.aln"
-                        "tests/exp_xlsx_hostile_test.aln" "tests/exp_xlsx_oracle_test.aln"
-                        "tests/exp_raster_test.aln" "tests/exp_raster_hostile_test.aln")))
+                        "tests/exp_xlsx_hostile_test.aln" "tests/exp_xlsx_oracle_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1919,8 +1915,6 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "regex")) env-s wd nil)
     (xrt-cmd-job "exp-deflate-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "deflate")) env-s wd nil)
-    (xrt-cmd-job "exp-bzip2-xz-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bzip2xz")) env-s wd nil)
     (xrt-cmd-job "exp-crypto-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "crypto")) env-s wd nil)
     (xrt-cmd-job "exp-webauth-test" ""
@@ -2005,8 +1999,7 @@
     (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)
     (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)
     (xrt-cmd-job "exp-geo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geo")) env-s wd nil)
-    (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
-    (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)))
+    (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)

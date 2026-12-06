@@ -61,15 +61,15 @@
 
   ;; Unsigned 16-bit big-endian value at p.
   (def be16 ((s str) (p i64)) -> i64
-    (bytes-u16be-at s p))
+    (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
 
   ;; Unsigned 24-bit big-endian value at p.
   (def be24 ((s str) (p i64)) -> i64
-    (fxor (fxshl (bytes-u16be-at s p) 8) (byte s (fx+ p 2))))
+    (fxor (fxshl (byte s p) 16) (fxor (fxshl (byte s (fx+ p 1)) 8) (byte s (fx+ p 2)))))
 
   ;; Unsigned 32-bit big-endian value at p.
   (def be32 ((s str) (p i64)) -> i64
-    (bytes-u32be-at s p))
+    (fxor (fxshl (byte s p) 24) (fxor (fxshl (byte s (fx+ p 1)) 16) (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3))))))
 
   ;; Signed 32-bit big-endian value at p.
   (def be32s ((s str) (p i64)) -> i64
@@ -103,20 +103,12 @@
                  (values (fxor (fxshl acc 7) b) (fx+ p 1))
                  (varint-more s (fx+ p 1) end (fxor (fxshl acc 7) (fxand b 127)) (fx+ n 1)))))))
 
-  ;; Decode the common one- and two-byte forms in the caller before entering the general loop.
-  (defmacro short-varint (s p end more)
-    `(if (fx>= ,p ,end) (values 0 -1)
-       (let* ((b# (byte ,s ,p)) (q# (fx+ ,p 1)))
-         (cond ((fx< b# 128) (values b# q#))
-               ((fx>= q# ,end) (values 0 -1))
-               (t (let* ((c# (byte ,s q#)) (v# (fxor (fxshl (fxand b# 127) 7) (fxand c# 127)))
-                         (r# (fx+ q# 1)))
-                    (if (fx< c# 128) (values v# r#) (,more ,s r# ,end v# 2))))))))
-
   ;; SQLite big-endian varint at p (1 to 9 bytes, the ninth contributing 8 bits) as an exact signed
   ;; 64-bit integer; returns (value next) or (0 -1) when it runs past end.
   (def varint ((s str) (p i64) (end i64)) -> (values int i64)
-    (short-varint s p end varint-more))
+    (if (fx>= p end) (values 0 -1)
+      (let ((b (byte s p)))
+        (if (fx< b 128) (values b (fx+ p 1)) (varint-more s (fx+ p 1) end (fxand b 127) 1)))))
 
   ;; Continues a size varint; any value of 2^47 or more saturates to 2^47 so callers reject it.
   (def- size-more ((s str) (p i64) (end i64) (acc i64) (n i64)) -> (values i64 i64)
@@ -128,7 +120,9 @@
   ;; Unsigned varint used as a size or serial type, saturated at 2^47 (never a BigInt);
   ;; returns (value next) or (0 -1) when truncated.
   (def varint-size ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (short-varint s p end size-more))
+    (if (fx>= p end) (values 0 -1)
+      (let ((b (byte s p)))
+        (if (fx< b 128) (values b (fx+ p 1)) (size-more s (fx+ p 1) end (fxand b 127) 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact IEEE-754 binary64 conversions

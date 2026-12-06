@@ -50,7 +50,7 @@
 
   ;; Encodes one pre-token at a time, then resumes special scanning after this ordinary range.
   (def- encode-range ((b BpeModel) (s str) (i i64) (end i64) (n i64) (size i64) (id i64)
-                      (matches i32-vec) (out !strbuf) (memo (!map str str))) -> (res/Result str str)
+                      (matches i32-vec) (out !strbuf) (memo (map str str))) -> (res/Result str str)
     (if (fx= i end)
       (if (fx= size 0) (res/Ok (strbuf-to-str out))
         (encode-specials b s (fx+ end size) n matches (strbuf-push-u32! out id) memo))
@@ -76,7 +76,7 @@
 
   ;; Alternates ordinary spans and the longest special at each next leftmost start.
   (def- encode-specials ((b BpeModel) (s str) (i i64) (n i64) (matches i32-vec)
-                        (out !strbuf) (memo (!map str str))) -> (res/Result str str)
+                        (out !strbuf) (memo (map str str))) -> (res/Result str str)
     (let* ((j (first-match matches i n)) (code (if (fx= j n) 0 (i32-vec-ref matches j))))
       (encode-range b s i j n (special/code-size code) (special/code-id code) matches out memo)))
 
@@ -90,7 +90,7 @@
   ;; Fast path that does not inspect special literals at all.
   (def- ordinary-packed ((b BpeModel) (s str)) -> (res/Result str str)
     (let ((n (len s)))
-      (encode-range b s 0 n n 0 -1 (i32-vec-make 0 0) (strbuf-new (if (fx< n 65536) n 65536)) (map))))
+      (encode-range b s 0 n n 0 -1 (i32-vec-make 0 0) (strbuf-new (if (fx< n 4096) n 4096)) (map))))
 
   ;; Checks forbidden literals before producing any text or special IDs, including overlapping shorter literals.
   (def- checked-packed ((b BpeModel) (s str) (bad u8-vec) (reject bool)) -> (res/Result str str)

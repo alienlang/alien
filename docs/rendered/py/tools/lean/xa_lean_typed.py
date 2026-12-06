@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -188,8 +188,6 @@ def xal_vt_add_nz_from_pred(pred, vt):
                     return xal_vt_add_nz_from_pred(head(iargs), vt)
                 elif al_eq(ihd, sym("or")):
                     return xal_vt_add_nz_from_not_or(iargs, vt)
-                elif ((al_eq(ihd, sym("eq")) or al_eq(ihd, sym("equal"))) and al_num_eq(ilen, 2)):
-                    return xal_t12_vt_narrow_sym_eq(nth(0, iargs), nth(1, iargs), None, vt)
                 elif ((al_eq(ihd, sym("=")) or al_eq(ihd, sym("fx="))) and al_num_eq(ilen, 2)):
                     a = nth(0, iargs)
                     b = nth(1, iargs)
@@ -222,7 +220,7 @@ def xal_vt_add_nz_from_pred(pred, vt):
             a = nth(0, args)
             b = nth(1, args)
             is_fx = xal_fx_cmp_op_p(hd)
-            vt1 = ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b >= 0)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a <= 0)) else vt)) if (al_eq(hd, sym(">")) or al_eq(hd, sym("fx>"))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b <= 0)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a >= 0)) else vt)) if (al_eq(hd, sym("<")) or al_eq(hd, sym("fx<"))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b >= 1)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a <= -1)) else vt)) if (al_eq(hd, sym(">=")) or al_eq(hd, sym("fx>="))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b <= -1)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a >= 1)) else vt)) if (al_eq(hd, sym("<=")) or al_eq(hd, sym("fx<="))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_nonzero_lit_p(b, is_fx))) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_nonzero_lit_p(a, is_fx))) else vt)) if (al_eq(hd, sym("=")) or al_eq(hd, sym("fx="))) else (xal_t12_vt_narrow_sym_eq(a, b, True, vt) if (al_eq(hd, sym("eq")) or al_eq(hd, sym("equal"))) else vt))))))
+            vt1 = ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b >= 0)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a <= 0)) else vt)) if (al_eq(hd, sym(">")) or al_eq(hd, sym("fx>"))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b <= 0)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a >= 0)) else vt)) if (al_eq(hd, sym("<")) or al_eq(hd, sym("fx<"))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b >= 1)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a <= -1)) else vt)) if (al_eq(hd, sym(">=")) or al_eq(hd, sym("fx>="))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_safe_const_for_cmp(b, is_fx)) and (b <= -1)) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_safe_const_for_cmp(a, is_fx)) and (a >= 1)) else vt)) if (al_eq(hd, sym("<=")) or al_eq(hd, sym("fx<="))) else ((xal_vt_mark_nz(vt, a, is_fx) if (symbolp(a) and al_truthy(xal_nonzero_lit_p(b, is_fx))) else (xal_vt_mark_nz(vt, b, is_fx) if (symbolp(b) and al_truthy(xal_nonzero_lit_p(a, is_fx))) else vt)) if (al_eq(hd, sym("=")) or al_eq(hd, sym("fx="))) else vt)))))
             return xal_vt_add_cmp_bounds(hd, a, b, is_fx, vt1)
         else:
             return vt
@@ -2608,56 +2606,15 @@ def xal_typed_match(scrut, clauses, vt, tsigs, tenv, expected_k):
             else:
                 return cr
 
-# Identifies typed packed-vector and length-indexed boxed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`.
+# Identifies typed packed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`.
 def xal_typed_vec_len_kind_p(k):
     return (
         al_eq(k, sym("i64vec")) or
         (
             al_eq(k, sym("f64vec")) or
-            (
-                al_eq(k, sym("f32vec")) or
-                (al_eq(k, sym("i32vec")) or (al_eq(k, sym("u8vec")) or al_eq(k, sym("bvec"))))
-            )
+            (al_eq(k, sym("f32vec")) or (al_eq(k, sym("i32vec")) or al_eq(k, sym("u8vec"))))
         )
     )
-
-# Wraps a translated non-optional value of kind `ik` into `(some ...)` when expected kind is `(opt ik)`.
-def xal_opt_coerce_res(r, exp_k):
-    if (r is None):
-        return None
-    elif (al_truthy(xal_opt_kind_p(exp_k)) and
-        (not al_truthy(xal_opt_kind_p(xal_strip_utd(head(r))))) and
-        al_truthy(xal_kind_boundary_ok_p(head(r), head(tail(exp_k)), None))):
-        return cons(exp_k, ("(some " + tail(r) + ")"))
-    else:
-        return r
-
-# Recognizes an `if` condition testing nullness of an `(opt ik)` variable in `vt`, returning `(vec var ik null-is-then)` or nil.
-def xal_opt_if_var(cond_e, vt):
-    if (symbolp(cond_e) and
-        (not (cond_e is None)) and
-        (cond_e in vt) and
-        al_truthy(xal_opt_kind_p(vt.get(cond_e)))):
-        return [cond_e, head(tail(vt.get(cond_e))), None]
-    elif (pairp(cond_e) and
-        al_truthy(xal_proper_list_p(cond_e)) and
-        al_num_eq(xal_proper_list_len(cond_e), 2) and
-        al_eq(head(cond_e), sym("null")) and
-        symbolp(head(tail(cond_e))) and
-        (head(tail(cond_e)) in vt) and
-        al_truthy(xal_opt_kind_p(vt.get(head(tail(cond_e)))))):
-        return [head(tail(cond_e)), head(tail(vt.get(head(tail(cond_e))))), True]
-    elif (pairp(cond_e) and
-        al_truthy(xal_proper_list_p(cond_e)) and
-        al_num_eq(xal_proper_list_len(cond_e), 2) and
-        al_eq(head(cond_e), sym("not"))):
-        in_ = xal_opt_if_var(head(tail(cond_e)), vt)
-        if (in_ is None):
-            return None
-        else:
-            return [al_at(in_, 0), al_at(in_, 1), al_bool((not al_truthy(al_at(in_, 2))))]
-    else:
-        return None
 
 # Translates an f32 operation's input, rounding integers to f32 before widening for the typed model.
 def xal_typed_as_float(expr, vt, tsigs, tenv):
@@ -2778,8 +2735,7 @@ def xal_emit_par_let_temps(pnames, vstrs, bstr, idx, tnames):
 
 # Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
 def xal_typed_expr(expr, vt, tsigs, tenv, prop_ctx, expected_k):
-    ek = xal_strip_utd(expected_k)
-    return xal_opt_coerce_res(xal_taint_result(expr, tsigs, xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, ek)), ek)
+    return xal_taint_result(expr, tsigs, xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, xal_strip_utd(expected_k)))
 
 # Verify argument kinds and emit the selected ADT constructor.
 # local
@@ -3284,20 +3240,12 @@ def xal_typed_expr_u8_vectors(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expect
 def xal_typed_expr_control(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expected_k, vmap, sop, smap, dmap):
     if (al_eq(hd, sym("null")) and al_num_eq(len_2, 1)):
         r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None)
-        if (r is None):
-            return None
-        elif al_truthy(xal_list_kind_p(head(r))):
+        if ((not (r is None)) and al_truthy(xal_list_kind_p(head(r)))):
             em = ("(" + tail(r) + ").isEmpty")
-            return cons(sym("bool"), ((em + " = true") if al_truthy(prop_ctx) else em))
-        elif al_truthy(xal_opt_kind_p(head(r))):
-            em = ("(" + tail(r) + ").isNone")
             return cons(sym("bool"), ((em + " = true") if al_truthy(prop_ctx) else em))
         else:
             return None
-    elif ((al_eq(hd, sym("length")) or
-            al_eq(hd, sym("len")) or
-            al_eq(hd, sym("string-length")) or
-            al_eq(hd, sym("vec-len"))) and
+    elif ((al_eq(hd, sym("length")) or al_eq(hd, sym("len")) or al_eq(hd, sym("string-length"))) and
         al_num_eq(len_2, 1)):
         r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None)
         if (r is None):
@@ -3305,8 +3253,6 @@ def xal_typed_expr_control(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expected_
         elif (al_truthy(xaln_tag_p(r, sym("str"))) and
             (al_eq(hd, sym("len")) or al_eq(hd, sym("string-length")))):
             return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"))
-        elif (al_eq(hd, sym("vec-len")) and al_eq(head(r), sym("bvec"))):
-            return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
         elif (((al_eq(hd, sym("length")) or al_eq(hd, sym("len"))) and al_truthy(xal_list_kind_p(head(r)))) or
             (al_eq(hd, sym("len")) and al_truthy(xal_typed_vec_len_kind_p(head(r))))):
             return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
@@ -3354,55 +3300,28 @@ def xal_typed_expr_control(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expected_
                 )
     elif (al_eq(hd, sym("if")) and al_num_eq(len_2, 3)):
         cond_e = nth(0, args)
-        ov = xal_opt_if_var(cond_e, vt)
-        if (not (ov is None)):
-            v = al_at(ov, 0)
-            ik = al_at(ov, 1)
-            null_then = al_at(ov, 2)
-            lv = xal_lean_var(v)
-            e_none = (nth(1, args) if al_truthy(null_then) else nth(2, args))
-            e_some = (nth(2, args) if al_truthy(null_then) else nth(1, args))
-            vt_some = map_put(vt, v, ik)
-            rn0 = xal_typed_expr(e_none, vt, tsigs, tenv, None, expected_k)
-            exp_s = (expected_k if (not (expected_k is None)) else (None if (rn0 is None) else head(rn0)))
-            rs = xal_typed_expr(e_some, vt_some, tsigs, tenv, None, exp_s)
-            rn = (
-                xal_typed_expr(e_none, vt, tsigs, tenv, None, head(rs))
-                if ((rn0 is None) and (not (rs is None)) and (expected_k is None))
-                else rn0
+        rc = xal_typed_expr(cond_e, vt, tsigs, tenv, True, sym("bool"))
+        vt_t = xal_vt_add_nz_from_pred(cond_e, vt)
+        vt_f = xal_vt_add_nz_from_pred([sym("not"), cond_e], vt)
+        rt0 = xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, expected_k)
+        exp_b = (expected_k if (not (expected_k is None)) else (None if (rt0 is None) else head(rt0)))
+        rf = xal_typed_expr(nth(2, args), vt_f, tsigs, tenv, None, exp_b)
+        rt = (
+            xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, head(rf))
+            if ((rt0 is None) and (not (rf is None)) and (expected_k is None))
+            else rt0
+        )
+        if ((not (rc is None)) and
+            (not (rt is None)) and
+            (not (rf is None)) and
+            al_truthy(xal_boolish_p(rc)) and
+            (not (xal_kind_join(head(rt), head(rf)) is None))):
+            return cons(
+                xal_kind_join(head(rt), head(rf)),
+                ("(if _h : " + tail(rc) + " then " + tail(rt) + " else " + tail(rf) + ")")
             )
-            if ((not (rn is None)) and
-                (not (rs is None)) and
-                (not (xal_kind_join(head(rn), head(rs)) is None))):
-                return cons(
-                    xal_kind_join(head(rn), head(rs)),
-                    ("(match " + lv + " with | none => " + tail(rn) + " | some " + lv + " => " + tail(rs) + ")")
-                )
-            else:
-                return None
         else:
-            rc = xal_typed_expr(cond_e, vt, tsigs, tenv, True, sym("bool"))
-            vt_t = xal_vt_add_nz_from_pred(cond_e, vt)
-            vt_f = xal_vt_add_nz_from_pred([sym("not"), cond_e], vt)
-            rt0 = xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, expected_k)
-            exp_b = (expected_k if (not (expected_k is None)) else (None if (rt0 is None) else head(rt0)))
-            rf = xal_typed_expr(nth(2, args), vt_f, tsigs, tenv, None, exp_b)
-            rt = (
-                xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, head(rf))
-                if ((rt0 is None) and (not (rf is None)) and (expected_k is None))
-                else rt0
-            )
-            if ((not (rc is None)) and
-                (not (rt is None)) and
-                (not (rf is None)) and
-                al_truthy(xal_boolish_p(rc)) and
-                (not (xal_kind_join(head(rt), head(rf)) is None))):
-                return cons(
-                    xal_kind_join(head(rt), head(rf)),
-                    ("(if _h : " + tail(rc) + " then " + tail(rt) + " else " + tail(rf) + ")")
-                )
-            else:
-                return None
+            return None
     elif (al_eq(hd, sym("progn")) or al_eq(hd, sym("with-arena"))):
         return xal_typed_progn(args, vt, tsigs, tenv, expected_k)
     elif al_eq(hd, sym("cond")):
@@ -3466,10 +3385,7 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
     elif al_eq(expr, True):
         return cons(sym("bool"), "true")
     elif (expr is None):
-        if al_truthy(xal_opt_kind_p(expected_k)):
-            return cons(expected_k, ("(none : " + xal_kind_lean_type(expected_k) + ")"))
-        else:
-            return cons(sym("bool"), "false")
+        return cons(sym("bool"), "false")
     elif stringp(expr):
         return cons(sym("str"), xal_lean_str(expr))
     elif (not (xal_t12_symlit_name(expr) is None)):
@@ -3611,8 +3527,8 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
                 )
                 if ((not (r0 is None)) and
                     (not (r1 is None)) and
-                    (al_truthy(xal_t12_sym_cmp_ok_p(head(r0), head(r1))) or
-                        (al_equal(head(r0), head(r1)) and al_truthy(xal_comparison_kind_p(hd, head(r0), tenv))))):
+                    al_equal(head(r0), head(r1)) and
+                    al_truthy(xal_comparison_kind_p(hd, head(r0), tenv))):
                     cmp = (tail(r0) + " = " + tail(r1))
                     return cons(sym("bool"), (cmp if al_truthy(prop_ctx) else ("(decide (" + cmp + "))")))
                 else:

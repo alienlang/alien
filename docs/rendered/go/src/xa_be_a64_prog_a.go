@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,48 +11,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
-func alEq(a, b any) (eq bool) {
-	switch a.(type) {
-	case []any, map[any]any:
-		return false
-	}
-	defer func() {
-		if recover() != nil {
-			eq = false
-		}
-	}()
-	return a == b
-}
-func alEqual(a, b any) bool { // structural equality
-	switch x := a.(type) {
-	case []any:
-		y, ok := b.([]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if !alEqual(x[i], y[i]) {
-				return false
-			}
-		}
-		return true
-	case map[any]any:
-		y, ok := b.(map[any]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for k, v := range x {
-			yv, exists := y[k]
-			if !exists || !alEqual(v, yv) {
-				return false
-			}
-		}
-		return true
-	default:
-		return alEq(a, b)
-	}
-}
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -260,150 +218,9 @@ func xaBeA64RtDataStrs() any {
 	)
 }
 
-// Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
-// local
-func xaBeA64U32ListBytesLoop(ws any, acc any) any {
-	if (ws == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		return xaBeA64U32ListBytesLoop(alTail(ws), alCons(bytesU32(alHead(ws)), acc))
-	}
-}
-
-// Return the 256-byte packed SHA-256 K64 round constant table in little-endian u32 order for ARMv8 SHA2.
-// local
-func xaBeA64Sha256K64Bytes() any {
-	return xaBeA64U32ListBytesLoop(
-		[]any{
-			1116352408,
-			1899447441,
-			3049323471,
-			3921009573,
-			961987163,
-			1508970993,
-			2453635748,
-			2870763221,
-			3624381080,
-			310598401,
-			607225278,
-			1426881987,
-			1925078388,
-			2162078206,
-			2614888103,
-			3248222580,
-			3835390401,
-			4022224774,
-			264347078,
-			604807628,
-			770255983,
-			1249150122,
-			1555081692,
-			1996064986,
-			2554220882,
-			2821834349,
-			2952996808,
-			3210313671,
-			3336571891,
-			3584528711,
-			113926993,
-			338241895,
-			666307205,
-			773529912,
-			1294757372,
-			1396182291,
-			1695183700,
-			1986661051,
-			2177026350,
-			2456956037,
-			2730485921,
-			2820302411,
-			3259730800,
-			3345764771,
-			3516065817,
-			3600352804,
-			4094571909,
-			275423344,
-			430227734,
-			506948616,
-			659060556,
-			883997877,
-			958139571,
-			1322822218,
-			1537002063,
-			1747873779,
-			1955562222,
-			2024104815,
-			2227730452,
-			2361852424,
-			2428436474,
-			2756734187,
-			3204031479,
-			3329325298,
-		},
-		nil,
-	)
-}
-
-// Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
-// (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
-// local
-func xaBeA64StaticCrc32P(tgtDesc any, minos any) any {
-	if (tgtDesc == nil) {
-		return nil
-	} else {
-		os := xaTgtOs(tgtDesc)
-		if (alEqual(os, "darwin") || alEqual(os, "ios-sim")) {
-			return true
-		} else if alEqual(os, "ios") {
-			return (xaBeA64MinosMajor(minos) >= 16)
-		} else {
-			return nil
-		}
-	}
-}
-
-// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
-// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
-// local
-func xaBeA64RtDataHwTail(tgtDesc any, minos any) any {
-	appleP := alAnd((!(tgtDesc == nil)), func() any { return xaTgtAppleP(tgtDesc) })
-	crc32P := xaBeA64StaticCrc32P(tgtDesc, minos)
-	return xaAppendFast(
-		[]any{
-			[]any{alSym("lbl"), "rt_has_avx2_fma"},
-			[]any{alSym("u64"), 1},
-			[]any{alSym("lbl"), "rt_has_sha_ni"},
-			[]any{alSym("u64"), func() any { if alTruthy(appleP) { return 1 }; return 0 }()},
-			[]any{alSym("lbl"), "rt_has_sse42"},
-			[]any{alSym("u64"), func() any { if alTruthy(crc32P) { return 1 }; return 2 }()},
-			[]any{alSym("align16")},
-			[]any{alSym("lbl"), "a64_sha256_k64"},
-			[]any{alSym("bytes"), xaBeA64Sha256K64Bytes()},
-		},
-		xaAppendFast(
-			xaBeA64RtCstrData("a64_env_crc32", "ALIEN_A64_CRC32="),
-			xaAppendFast(
-				xaBeA64RtCstrData("a64_env_sha2", "ALIEN_A64_SHA2="),
-				xaBeA64RtCstrData("a64_env_noshani", "ALIEN_NO_SHA_NI="),
-			),
-		),
-	)
-}
-
-// Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
-func xaBeA64RtDataGlobalsBaseTgt(tgtDesc any, minos any) any {
-	return xaAppendFast(xaBeA64RtDataGlobalsBaseCore(), xaBeA64RtDataHwTail(tgtDesc, minos))
-}
-
-// Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
-func xaBeA64RtDataGlobalsBase() any {
-	return xaBeA64RtDataGlobalsBaseTgt(nil, nil)
-}
-
 // Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
 // symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
-// local
-func xaBeA64RtDataGlobalsBaseCore() any {
+func xaBeA64RtDataGlobalsBase() any {
 	return []any{
 		[]any{alSym("align8")},
 		[]any{alSym("lbl"), "a64_static_roots_start"},
@@ -595,6 +412,12 @@ func xaBeA64RtDataGlobalsBaseCore() any {
 		[]any{alSym("zeros"), 16},
 		[]any{alSym("lbl"), "a64_bench_t1"},
 		[]any{alSym("zeros"), 16},
+		[]any{alSym("lbl"), "rt_has_avx2_fma"},
+		[]any{alSym("u64"), 1},
+		[]any{alSym("lbl"), "rt_has_sha_ni"},
+		[]any{alSym("u64"), 0},
+		[]any{alSym("lbl"), "rt_has_sse42"},
+		[]any{alSym("u64"), 2},
 	}
 }
 
@@ -644,9 +467,8 @@ func xaBeA64RtJitSymtabData(syms any) any {
 	return xaAppendFast(s1, xaAppendFast(hdr, ents))
 }
 
-// Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
-// with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
-func xaBeA64RtDataForOptsTgt(bcloRefs any, jitSyms any, tgtDesc any, minos any) any {
+// Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab).
+func xaBeA64RtDataForOpts(bcloRefs any, jitSyms any) any {
 	bcloData := func() any { if (bcloRefs == nil) { return nil }; return xaBeA64RtBcloDataLoop(bcloRefs, xaAirRtBcloTable(), map[any]any{}, nil) }()
 	symtabData := func() any { if (jitSyms == nil) { return []any{[]any{alSym("lbl"), "rt_jit_symtab"}, []any{alSym("u64"), 0}, []any{alSym("u64"), 0}} }; return xaBeA64RtJitSymtabData(jitSyms) }()
 	return xaAppendFast(
@@ -670,14 +492,9 @@ func xaBeA64RtDataForOptsTgt(bcloRefs any, jitSyms any, tgtDesc any, minos any) 
 		},
 		xaAppendFast(
 			xaBeA64RtDataStrs(),
-			xaAppendFast(xaBeA64RtDataGlobalsBaseTgt(tgtDesc, minos), xaAppendFast(bcloData, symtabData)),
+			xaAppendFast(xaBeA64RtDataGlobalsBase(), xaAppendFast(bcloData, symtabData)),
 		),
 	)
-}
-
-// Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
-func xaBeA64RtDataForOpts(bcloRefs any, jitSyms any) any {
-	return xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, nil, nil)
 }
 
 // Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -853,7 +670,6 @@ func xaBeA64TrampStartIrP1() any {
 		[]any{alSym("add-r-lsl"), 0, 20, 0, 3},
 		[]any{alSym("adr-lbl"), 16, "rt_cli_envp"},
 		[]any{alSym("str-x"), 0, 16, 0},
-		[]any{alSym("bl"), "a64_detect_cpu_features"},
 		[]any{alSym("movz"), 21, 64, 1},
 		[]any{alSym("movz"), 23, 0, 0},
 		[]any{alSym("movz"), 22, 1, 0},
@@ -2740,24 +2556,12 @@ func xaBeA64TrampTryIrC() any {
 	}
 }
 
-// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
-// `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
+// Emit AArch64 JIT/sandbox invocation and unwind trampolines: `rt_jit_invoke_tramp` (raw + sandboxed modes
+// with fuel/memory/stack isolation), `rt_sb_catch_a64`, and `rt_sb_longjmp`.
 func xaBeA64TrampSbIr() any {
 	return xaAppendFast(
 		xaBeA64TrampSbIrP1(),
-		xaAppendFast(
-			xaBeA64TrampSbIrP2(),
-			xaAppendFast(
-				xaBeA64TrampSbIrP3(),
-				xaAppendFast(
-					xaBeA64TrampSbIrP4(),
-					xaAppendFast(
-						xaBeA64TrampSha256HwIr(),
-						xaAppendFast(xaBeA64TrampCrc32cHwIr(), xaBeA64TrampCpuDetectIr()),
-					),
-				),
-			),
-		),
+		xaAppendFast(xaBeA64TrampSbIrP2(), xaAppendFast(xaBeA64TrampSbIrP3(), xaBeA64TrampSbIrP4())),
 	)
 }
 
@@ -3151,224 +2955,9 @@ func xaBeA64TrampSbIrP4() any {
 		[]any{alSym("ldr-x"), 25, 28, 392},
 		[]any{alSym("ldr-x"), 16, 28, 360},
 		[]any{alSym("br"), 16},
-	}
-}
-
-// Emit the 16 unrolled 4-round groups (64 rounds) of ARMv8 hardware SHA-256 compression.
-// local
-func xaBeA64Sha256RoundsIr(g any, acc any) any {
-	if (g >= 16) {
-		return reverse(acc)
-	} else {
-		vm := alWrap((4 + (g & 3)))
-		a1 := func() any {
-			__th_1 := acc
-			__th_2 := alCons([]any{alSym("ldr-q"), 18, 3, alWrap((g * 16))}, __th_1)
-			__th_3 := alCons([]any{alSym("v-add"), alSym("s4"), 16, vm, 18}, __th_2)
-			__th_4 := alCons([]any{alSym("v-mov"), 17, 0}, __th_3)
-			__th_5 := alCons([]any{alSym("v-sha256h"), 0, 1, 16}, __th_4)
-			return alCons([]any{alSym("v-sha256h2"), 1, 17, 16}, __th_5)
-		}()
-		a2 := func() any {
-			if (g < 12) {
-				vm1 := alWrap((4 + (alWrap((g + 1)) & 3)))
-				vm2 := alWrap((4 + (alWrap((g + 2)) & 3)))
-				vm3 := alWrap((4 + (alWrap((g + 3)) & 3)))
-				return alCons([]any{alSym("v-sha256su1"), vm, vm2, vm3}, alCons([]any{alSym("v-sha256su0"), vm, vm1}, a1))
-			} else {
-				return a1
-			}
-		}()
-		return xaBeA64Sha256RoundsIr(alWrap((g + 1)), a2)
-	}
-}
-
-// Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
-// local
-func xaBeA64TrampSha256HwIr() any {
-	return xaAppendFast(
-		[]any{
-			[]any{alSym("lbl"), "rt_sha256_blocks_shani"},
-			[]any{alSym("cmp-i"), 2, 0},
-			[]any{alSym("bcond"), "le", ".La_sha256_done"},
-			[]any{alSym("adr-lbl"), 3, "a64_sha256_k64"},
-			[]any{alSym("ldr-q"), 0, 0, 0},
-			[]any{alSym("ldr-q"), 1, 0, 16},
-			[]any{alSym("lbl"), ".La_sha256_blk"},
-			[]any{alSym("v-mov"), 2, 0},
-			[]any{alSym("v-mov"), 3, 1},
-			[]any{alSym("ldr-q"), 4, 1, 0},
-			[]any{alSym("v-rev32"), 4, 4},
-			[]any{alSym("ldr-q"), 5, 1, 16},
-			[]any{alSym("v-rev32"), 5, 5},
-			[]any{alSym("ldr-q"), 6, 1, 32},
-			[]any{alSym("v-rev32"), 6, 6},
-			[]any{alSym("ldr-q"), 7, 1, 48},
-			[]any{alSym("v-rev32"), 7, 7},
-			[]any{alSym("add-i"), 1, 1, 64},
-		},
-		xaAppendFast(
-			xaBeA64Sha256RoundsIr(0, nil),
-			[]any{
-				[]any{alSym("v-add"), alSym("s4"), 0, 0, 2},
-				[]any{alSym("v-add"), alSym("s4"), 1, 1, 3},
-				[]any{alSym("subs-i"), 2, 2, 1},
-				[]any{alSym("bcond"), "ne", ".La_sha256_blk"},
-				[]any{alSym("str-q"), 0, 0, 0},
-				[]any{alSym("str-q"), 1, 0, 16},
-				[]any{alSym("lbl"), ".La_sha256_done"},
-				[]any{alSym("ret")},
-			},
-		),
-	)
-}
-
-// Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
-// local
-func xaBeA64TrampCrc32cHwIr() any {
-	return []any{
+		[]any{alSym("lbl"), "rt_sha256_blocks_shani"},
+		[]any{alSym("ret")},
 		[]any{alSym("lbl"), "rt_crc32c_hw"},
-		[]any{alSym("tbnz"), 2, 63, ".La_crc32c_probe"},
-		[]any{alSym("mvn-r"), 0, 0},
-		[]any{alSym("cmp-i"), 2, 8},
-		[]any{alSym("bcond"), "lo", ".La_crc32c_t4"},
-		[]any{alSym("lbl"), ".La_crc32c_q"},
-		[]any{alSym("ldr-x"), 3, 1, 0},
-		[]any{alSym("crc32cx"), 0, 0, 3},
-		[]any{alSym("add-i"), 1, 1, 8},
-		[]any{alSym("sub-i"), 2, 2, 8},
-		[]any{alSym("cmp-i"), 2, 8},
-		[]any{alSym("bcond"), "hs", ".La_crc32c_q"},
-		[]any{alSym("lbl"), ".La_crc32c_t4"},
-		[]any{alSym("tbz"), 2, 2, ".La_crc32c_t2"},
-		[]any{alSym("ldr-w"), 3, 1, 0},
-		[]any{alSym("crc32cw"), 0, 0, 3},
-		[]any{alSym("add-i"), 1, 1, 4},
-		[]any{alSym("lbl"), ".La_crc32c_t2"},
-		[]any{alSym("tbz"), 2, 1, ".La_crc32c_t1"},
-		[]any{alSym("ldr-h"), 3, 1, 0},
-		[]any{alSym("crc32ch"), 0, 0, 3},
-		[]any{alSym("add-i"), 1, 1, 2},
-		[]any{alSym("lbl"), ".La_crc32c_t1"},
-		[]any{alSym("tbz"), 2, 0, ".La_crc32c_done"},
-		[]any{alSym("ldr-b"), 3, 1, 0},
-		[]any{alSym("crc32cb"), 0, 0, 3},
-		[]any{alSym("lbl"), ".La_crc32c_done"},
-		[]any{alSym("mvn-r"), 0, 0},
-		[]any{alSym("ubfm"), 0, 0, 0, 31},
-		[]any{alSym("ret")},
-		[]any{alSym("lbl"), ".La_crc32c_probe"},
-		[]any{alSym("adr-lbl"), 16, "rt_has_sse42"},
-		[]any{alSym("ldr-x"), 0, 16, 0},
-		[]any{alSym("cbnz"), 0, ".La_crc32c_pret"},
-		[]any{alSym("movz"), 0, 2, 0},
-		[]any{alSym("str-x"), 0, 16, 0},
-		[]any{alSym("lbl"), ".La_crc32c_pret"},
-		[]any{alSym("ret")},
-	}
-}
-
-// Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
-// `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
-// honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
-// local
-func xaBeA64TrampCpuDetectIr() any {
-	return []any{
-		[]any{alSym("lbl"), "a64_env_prefix_val"},
-		[]any{alSym("lbl"), ".La_epv_lp"},
-		[]any{alSym("ldr-b"), 2, 1, 0},
-		[]any{alSym("cbz"), 2, ".La_epv_val"},
-		[]any{alSym("ldr-b"), 3, 0, 0},
-		[]any{alSym("cmp-r"), 3, 2},
-		[]any{alSym("bcond"), "ne", ".La_epv_no"},
-		[]any{alSym("add-i"), 0, 0, 1},
-		[]any{alSym("add-i"), 1, 1, 1},
-		[]any{alSym("b"), ".La_epv_lp"},
-		[]any{alSym("lbl"), ".La_epv_val"},
-		[]any{alSym("ldr-b"), 2, 0, 0},
-		[]any{alSym("ldr-b"), 3, 0, 1},
-		[]any{alSym("cbnz"), 3, ".La_epv_no"},
-		[]any{alSym("cmp-i"), 2, 48},
-		[]any{alSym("bcond"), "eq", ".La_epv_z"},
-		[]any{alSym("cmp-i"), 2, 49},
-		[]any{alSym("bcond"), "eq", ".La_epv_o"},
-		[]any{alSym("lbl"), ".La_epv_no"},
-		[]any{alSym("movn"), 0, 0, 0},
-		[]any{alSym("ret")},
-		[]any{alSym("lbl"), ".La_epv_z"},
-		[]any{alSym("movz"), 0, 0, 0},
-		[]any{alSym("ret")},
-		[]any{alSym("lbl"), ".La_epv_o"},
-		[]any{alSym("movz"), 0, 1, 0},
-		[]any{alSym("ret")},
-		[]any{alSym("lbl"), "a64_detect_cpu_features"},
-		[]any{alSym("cbz"), 0, ".La_cpu_ret_imm"},
-		[]any{alSym("mov-rr"), 4, 0},
-		[]any{alSym("movn"), 5, 0, 0},
-		[]any{alSym("movn"), 6, 0, 0},
-		[]any{alSym("movz"), 9, 0, 0},
-		[]any{alSym("mov-rr"), 7, 30},
-		[]any{alSym("lbl"), ".La_cpu_env_lp"},
-		[]any{alSym("ldr-x"), 8, 4, 0},
-		[]any{alSym("add-i"), 4, 4, 8},
-		[]any{alSym("cbz"), 8, ".La_cpu_auxv"},
-		[]any{alSym("mov-rr"), 0, 8},
-		[]any{alSym("adr-lbl"), 1, "a64_env_crc32"},
-		[]any{alSym("bl"), "a64_env_prefix_val"},
-		[]any{alSym("cmp-i"), 0, 0},
-		[]any{alSym("bcond"), "lt", ".La_cpu_chk_sha"},
-		[]any{alSym("movz"), 5, 1, 0},
-		[]any{alSym("cbnz"), 0, ".La_cpu_env_lp"},
-		[]any{alSym("movz"), 5, 2, 0},
-		[]any{alSym("b"), ".La_cpu_env_lp"},
-		[]any{alSym("lbl"), ".La_cpu_chk_sha"},
-		[]any{alSym("mov-rr"), 0, 8},
-		[]any{alSym("adr-lbl"), 1, "a64_env_sha2"},
-		[]any{alSym("bl"), "a64_env_prefix_val"},
-		[]any{alSym("cmp-i"), 0, 0},
-		[]any{alSym("bcond"), "lt", ".La_cpu_chk_noshani"},
-		[]any{alSym("mov-rr"), 6, 0},
-		[]any{alSym("b"), ".La_cpu_env_lp"},
-		[]any{alSym("lbl"), ".La_cpu_chk_noshani"},
-		[]any{alSym("mov-rr"), 0, 8},
-		[]any{alSym("adr-lbl"), 1, "a64_env_noshani"},
-		[]any{alSym("bl"), "a64_env_prefix_val"},
-		[]any{alSym("cmp-i"), 0, 1},
-		[]any{alSym("bcond"), "ne", ".La_cpu_env_lp"},
-		[]any{alSym("movz"), 9, 1, 0},
-		[]any{alSym("b"), ".La_cpu_env_lp"},
-		[]any{alSym("lbl"), ".La_cpu_auxv"},
-		[]any{alSym("movz"), 8, 0, 0},
-		[]any{alSym("lbl"), ".La_cpu_aux_lp"},
-		[]any{alSym("ldr-x"), 0, 4, 0},
-		[]any{alSym("ldr-x"), 1, 4, 8},
-		[]any{alSym("add-i"), 4, 4, 16},
-		[]any{alSym("cbz"), 0, ".La_cpu_apply"},
-		[]any{alSym("cmp-i"), 0, 16},
-		[]any{alSym("bcond"), "ne", ".La_cpu_aux_lp"},
-		[]any{alSym("mov-rr"), 8, 1},
-		[]any{alSym("b"), ".La_cpu_aux_lp"},
-		[]any{alSym("lbl"), ".La_cpu_apply"},
-		[]any{alSym("cmp-i"), 5, 2},
-		[]any{alSym("bcond"), "eq", ".La_cpu_crc_st"},
-		[]any{alSym("movz"), 5, 2, 0},
-		[]any{alSym("tbz"), 8, 7, ".La_cpu_crc_st"},
-		[]any{alSym("movz"), 5, 1, 0},
-		[]any{alSym("lbl"), ".La_cpu_crc_st"},
-		[]any{alSym("adr-lbl"), 16, "rt_has_sse42"},
-		[]any{alSym("str-x"), 5, 16, 0},
-		[]any{alSym("cbnz"), 9, ".La_cpu_sha_off"},
-		[]any{alSym("cbz"), 6, ".La_cpu_sha_st"},
-		[]any{alSym("tbz"), 8, 6, ".La_cpu_sha_off"},
-		[]any{alSym("movz"), 6, 1, 0},
-		[]any{alSym("b"), ".La_cpu_sha_st"},
-		[]any{alSym("lbl"), ".La_cpu_sha_off"},
-		[]any{alSym("movz"), 6, 0, 0},
-		[]any{alSym("lbl"), ".La_cpu_sha_st"},
-		[]any{alSym("adr-lbl"), 16, "rt_has_sha_ni"},
-		[]any{alSym("str-x"), 6, 16, 0},
-		[]any{alSym("mov-rr"), 30, 7},
-		[]any{alSym("lbl"), ".La_cpu_ret_imm"},
 		[]any{alSym("ret")},
 	}
 }

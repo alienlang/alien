@@ -427,7 +427,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f64_vec_make")):
         return ["kind", "f64-vec"]
     else:
-        return xa_word_rt_kind_fact(rtn)
+        return None
 
 # Derives the proven output kind/fixnum/tag fact of an AIR-H defining instruction via prefix-char dispatch.
 def xa_air_opt_h_def_proven_fact(opstr, args):

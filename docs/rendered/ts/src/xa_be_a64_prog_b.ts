@@ -2784,7 +2784,7 @@ export function xaBeA64LeafCheckArgs(ps: unknown, i: unknown, slow: unknown, acc
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(ps));
-    const a = ((al_equal(fty, "i64") || al_equal(fty, "int")) ? cons(
+    const a = (al_equal(fty, "i64") ? cons(
       [sym("bcond"), "ne", slow],
       cons([sym("cmp-r"), i, 9n], cons([sym("sbfm"), 9n, i, 0n, 60n], acc))
     ) : ((al_equal(fty, "u64") || al_equal(fty, "c-ptr")) ? cons([sym("cbnz"), 9n, slow], cons([sym("ubfm"), 9n, i, 60n, 63n], acc)) : acc));
@@ -3488,31 +3488,29 @@ export function xaBeA64EmitLinuxCMain(entryFnLbl: unknown, nurseryBytes: unknown
     const __th_3 = xaBeA64TrampSaveRegs(sym("x"), savedRegs, __th_2);
     const __th_4 = cons([sym("mov-rr"), 19n, 0n], __th_3);
     const __th_5 = cons([sym("mov-rr"), 20n, 1n], __th_4);
-    const __th_6 = cons([sym("mov-rr"), 0n, 2n], __th_5);
-    const __th_7 = cons([sym("bl"), "a64_detect_cpu_features"], __th_6);
-    const __th_8 = xaBeA64EmitImm64Onto(0n, 131072n, __th_7);
-    const __th_9 = cons([sym("bl"), "rt_pal_mmap_anon_raw"], __th_8);
-    const __th_10 = cons([sym("cmp-i"), 0n, 0n], __th_9);
-    const __th_11 = cons([sym("bcond"), "le", failLbl], __th_10);
-    const __th_12 = cons([sym("mov-rr"), 28n, 0n], __th_11);
-    const __th_13 = cons([sym("str-x"), 28n, 28n, 0n], __th_12);
-    const __th_14 = cons([sym("bl"), "rt_pal_stack_limit_raw"], __th_13);
-    const __th_15 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 28n, 504n, 17n, __th_14);
-    const __th_16 = cons([sym("mov-rr"), 0n, 19n], __th_15);
-    const __th_17 = cons([sym("mov-rr"), 1n, 20n], __th_16);
-    const __th_18 = xaBeA64EmitImm64Onto(2n, nurseryBytes, __th_17);
-    const __th_19 = cons([sym("bl"), "rt_init_main_tc"], __th_18);
-    const __th_20 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_19);
-    const __th_21 = xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_20);
-    const __th_22 = cons([sym("movz"), 19n, 7n, 0n], __th_21);
-    const __th_23 = cons([sym("movz"), 20n, 7n, 0n], __th_22);
-    const __th_24 = cons([sym("movz"), 21n, 7n, 0n], __th_23);
-    const __th_25 = cons([sym("movz"), 22n, 7n, 0n], __th_24);
-    const __th_26 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_25);
-    const __th_27 = cons([sym("str-x"), 31n, 29n, 0n], __th_26);
-    const __th_28 = cons([sym("stur-x"), 31n, 29n, -8n], __th_27);
-    const __th_29 = cons([sym("bl"), "xa_init_program"], __th_28);
-    return cons([sym("bl"), "rt_freeze_const_globals"], __th_29);
+    const __th_6 = xaBeA64EmitImm64Onto(0n, 131072n, __th_5);
+    const __th_7 = cons([sym("bl"), "rt_pal_mmap_anon_raw"], __th_6);
+    const __th_8 = cons([sym("cmp-i"), 0n, 0n], __th_7);
+    const __th_9 = cons([sym("bcond"), "le", failLbl], __th_8);
+    const __th_10 = cons([sym("mov-rr"), 28n, 0n], __th_9);
+    const __th_11 = cons([sym("str-x"), 28n, 28n, 0n], __th_10);
+    const __th_12 = cons([sym("bl"), "rt_pal_stack_limit_raw"], __th_11);
+    const __th_13 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 28n, 504n, 17n, __th_12);
+    const __th_14 = cons([sym("mov-rr"), 0n, 19n], __th_13);
+    const __th_15 = cons([sym("mov-rr"), 1n, 20n], __th_14);
+    const __th_16 = xaBeA64EmitImm64Onto(2n, nurseryBytes, __th_15);
+    const __th_17 = cons([sym("bl"), "rt_init_main_tc"], __th_16);
+    const __th_18 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_17);
+    const __th_19 = xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_18);
+    const __th_20 = cons([sym("movz"), 19n, 7n, 0n], __th_19);
+    const __th_21 = cons([sym("movz"), 20n, 7n, 0n], __th_20);
+    const __th_22 = cons([sym("movz"), 21n, 7n, 0n], __th_21);
+    const __th_23 = cons([sym("movz"), 22n, 7n, 0n], __th_22);
+    const __th_24 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_23);
+    const __th_25 = cons([sym("str-x"), 31n, 29n, 0n], __th_24);
+    const __th_26 = cons([sym("stur-x"), 31n, 29n, -8n], __th_25);
+    const __th_27 = cons([sym("bl"), "xa_init_program"], __th_26);
+    return cons([sym("bl"), "rt_freeze_const_globals"], __th_27);
   })();
   const a2 = (
     (stringp(entryFnLbl) && (al_len(entryFnLbl) > 0n))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_t12_symlit_name/1, xal_t12_max_union_arms/0, xal_t12_max_preds/0, xal_t12_symset_kind/1, xal_t12_symset_kind_p/1, xal_t12_symset_members/1, xal_t12_member_p/2, xal_t12_symset_subset_p/2, xal_t12_symset_flow_ok_p/2, xal_t12_symset_join/2, xal_t12_symtype_error/1, xal_t12_nested_symlit_p/2, xal_t12_nested_symlit_top_list/1, xal_t12_nested_symlit_list/1, xal_t12_binder_hygiene_error/3, xal_t12_pred_cap_error/1, xal_t12_builtin_base_p/1, xal_t12_refine_form_p/2, xal_t12_all_pairs_p/1, xal_t12_refine_zero_pred_p/2, xal_t12_syms_loop/2, xal_t12_pred_closed_p/2, xal_t12_pred_closed_list/2, xal_t12_refine_open_error/1, xal_t12_subst/3, xal_t12_subst_list/4, xal_t12_conj/1, xal_t12_vec_family/1, xal_t12_family_lenop/1, xal_t12_vec_type_parts/1, xal_t12_vec_elem_type/1, xal_t12_type_lenvar/2, xal_t12_free_lenvar/2, xal_t12_ty_nonlen_mentions_p/2, xal_t12_ty_nonlen_list/2, xal_t12_len_slot_of/1, xal_t12_len_term/2, xal_t12_len_sym_p/1, xal_t12_vlen_slot_ok_p/2, xal_t12_symish_p/1, xal_t12_sym_cmp_ok_p/2, xal_t12_drop_member/3, xal_t12_vt_narrow_sym_eq/4, xal_t12_case_exhaustive_else/2]).
+-export([xal_t12_symlit_name/1, xal_t12_max_union_arms/0, xal_t12_max_preds/0, xal_t12_symset_kind/1, xal_t12_symset_kind_p/1, xal_t12_symset_members/1, xal_t12_member_p/2, xal_t12_symset_subset_p/2, xal_t12_symset_flow_ok_p/2, xal_t12_symset_join/2, xal_t12_symtype_error/1, xal_t12_nested_symlit_p/2, xal_t12_nested_symlit_top_list/1, xal_t12_nested_symlit_list/1, xal_t12_binder_hygiene_error/3, xal_t12_pred_cap_error/1, xal_t12_builtin_base_p/1, xal_t12_refine_form_p/2, xal_t12_all_pairs_p/1, xal_t12_refine_zero_pred_p/2, xal_t12_syms_loop/2, xal_t12_pred_closed_p/2, xal_t12_pred_closed_list/2, xal_t12_refine_open_error/1, xal_t12_subst/3, xal_t12_subst_list/4, xal_t12_conj/1, xal_t12_vec_family/1, xal_t12_family_lenop/1, xal_t12_vec_type_parts/1, xal_t12_vec_elem_type/1, xal_t12_type_lenvar/2, xal_t12_free_lenvar/2, xal_t12_ty_nonlen_mentions_p/2, xal_t12_ty_nonlen_list/2, xal_t12_len_slot_of/1, xal_t12_len_term/2, xal_t12_len_sym_p/1, xal_t12_vlen_slot_ok_p/2, xal_t12_symish_p/1, xal_t12_sym_cmp_ok_p/2, xal_t12_case_exhaustive_else/2]).
 
 %% Byte-wise `<` on two strings, used to canonicalize symbol-union member lists so
 %% two spellings of one closed union produce the identical internal kind.
@@ -1034,61 +1034,6 @@ xal_t12_last_as_else(Cls, Acc) ->
             true -> xal_rev_append(Acc, [al_cons('else', al_cdr(al_car(Cls)))]);
             false -> xal_t12_last_as_else(al_cdr(Cls), al_cons(al_car(Cls), Acc))
         end
-    end.
-
-%% Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing.
-% -spec xal_t12_drop_member(string(), list(string()), list(string())) -> list(string()).
-xal_t12_drop_member(Nm, Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (al_car(Xs) =:= Nm) of
-            true -> xal_t12_drop_member(Nm, al_cdr(Xs), Acc);
-            false -> xal_t12_drop_member(Nm, al_cdr(Xs), al_cons(al_car(Xs), Acc))
-        end
-    end.
-
-%% Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity.
-% -spec xal_t12_vt_narrow_sym_eq(any(), any(), boolean(), #{any() => any()}) -> #{any() => any()}.
-xal_t12_vt_narrow_sym_eq(A, B, Truth, Vt) ->
-    An = xal_t12_symlit_name(A),
-    Bn = xal_t12_symlit_name(B),
-    V = case (is_atom(A) andalso (not (Bn =:= nil orelse Bn =:= []))) of
-        true -> A;
-        false -> case (is_atom(B) andalso (not (An =:= nil orelse An =:= []))) of
-            true -> B;
-            false -> nil
-        end
-    end,
-    Nm = case (An =:= nil orelse An =:= []) of
-        true -> Bn;
-        false -> An
-    end,
-    case ((V =:= nil orelse V =:= []) orelse
-        (Nm =:= nil orelse Nm =:= []) orelse
-        (not maps:is_key(V, Vt))) of
-        true -> Vt;
-        false ->
-            K = maps:get(V, Vt, nil),
-            case al_truthy(xal_t12_symset_kind_p(K)) of
-                true -> Ms = xal_t12_symset_members(K),
-                case al_truthy(Truth) of
-                    true ->
-                        case al_truthy(xal_t12_member_p(Nm, Ms)) of
-                            true -> al_put(Vt, V, [symset, Nm]);
-                            false -> Vt
-                        end;
-                    false ->
-                        Rest = xal_t12_drop_member(Nm, Ms, nil),
-                        case (Rest =:= nil orelse Rest =:= []) of
-                            true -> Vt;
-                            false -> al_put(Vt, V, al_cons(symset, Rest))
-                        end
-                end;
-                false -> case (al_truthy(Truth) andalso (K =:= sym)) of
-                    true -> al_put(Vt, V, [symset, Nm]);
-                    false -> Vt
-                end
-            end
     end.
 
 %% Turns the LAST arm of a `case` that is exhaustive over a closed singleton symbol union into the

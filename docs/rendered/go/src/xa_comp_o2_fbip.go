@@ -855,7 +855,7 @@ func xaO2LinFinalize(names any, funs any, rawtbl any, out any) any {
 	}
 }
 
-// Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+// Verifies an external argument expression allocates a fresh, unaliased vector (`vec`,
 // `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
 func xaO2FreshVecP(expr any, shad any, mod any) any {
 	uexpr := func() any {
@@ -879,10 +879,6 @@ func xaO2FreshVecP(expr any, shad any, mod any) any {
 			argc := xaListLen(alTail(uexpr))
 			if alEqual(hn, "vec") {
 				return true
-			} else if (alEqual(hn, "apply") && (argc >= 2) && symbolp(nth(1, uexpr))) {
-				fnm := alStr(nth(1, uexpr))
-				return (alEqual(fnm, "__xa_b_vec") ||
-					(alEqual(fnm, "vec") && (xaSbHasP(fnm, shad) == nil) && (xaSbGet(fnm, funs) == nil)))
 			} else if alEqual(argc, 1) {
 				return xaStrIn(
 					hn,
@@ -895,7 +891,6 @@ func xaO2FreshVecP(expr any, shad any, mod any) any {
 			} else if alEqual(argc, 2) {
 				return xaStrIn(
 					hn,
-					"vec-make",
 					"i64-vec-make",
 					"f64-vec-make",
 					"f64-vec-add",

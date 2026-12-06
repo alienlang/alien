@@ -777,8 +777,6 @@ def xan_vc_narrow_nonnull_ests(cond_e, polarity, ests):
                 return xan_vc_narrow_fixnum_in_ests(head(args), polarity, ests, None)
             else:
                 return xan_vc_narrow_var_pred_in_ests(head(args), hd, polarity, ests, None)
-        elif ((al_eq(hd, sym("eq")) or al_eq(hd, sym("equal"))) and al_num_eq(n, 2) and (not (hd in env0))):
-            return xan_t12_narrow_sym_eq_ests(head(args), head(tail(args)), polarity, ests, None)
         else:
             return ests
 

@@ -1006,23 +1006,6 @@ fn xao_st_test_t12_binder_shadow(laws: Val) -> bool {
                 ]
             ],
             laws
-        ),
-        xao_st_check_prog(
-            "t14-refine-per-decl-binder-scoping",
-            "(type P (i64 p (>= p 1))) (type Q (i64 p (<= p 10))) (def h ((x P) (y Q)) -> i64 (fx* (fx+ x 1) 8))",
-            vec![
-                vec![sym("type"), sym("p"), vec![sym("i64"), sym("p"), vec![sym(">="), sym("p"), 1]]],
-                vec![sym("type"), sym("q"), vec![sym("i64"), sym("p"), vec![sym("<="), sym("p"), 10]]],
-                vec![
-                    sym("def"),
-                    sym("h"),
-                    vec![vec![sym("x"), sym("p")], vec![sym("y"), sym("q")]],
-                    sym("->"),
-                    sym("i64"),
-                    vec![sym("fxshl"), vec![sym("fx+"), sym("x"), 1], 3]
-                ]
-            ],
-            laws
         )
     )
 }

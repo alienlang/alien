@@ -974,8 +974,7 @@ def xae_eval_bind_d(hd, args, lenv, genv, d: int):
             if (al_num_eq(xae_genv_hot_redef(ng1), 0) and al_truthy(xae_any_hot_bi_p(vars)))
             else ng1
         )
-        _ok, ng3 = xae_t12_check_bind_list(head(args), nlenv, ng2, string_downcase(str(hd)))
-        return xae_eval_seq_d(body, nlenv, ng3, d)
+        return xae_eval_seq_d(body, nlenv, ng2, d)
 
 # Evaluate the key once, then dispatch to a matching clause in tail position.
 # local

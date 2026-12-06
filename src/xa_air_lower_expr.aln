@@ -509,7 +509,7 @@
 (def xa-air-l-uniq-fresh-base (bn argc)
   (cond
     ((and (fx= argc 1) (equal bn "strbuf-new")) "strbuf")
-    ((or (equal bn "vec") (and (fx= argc 2) (equal bn "vec-make"))) "vec")
+    ((equal bn "vec") "vec")
     ((and (or (equal bn "make-map") (equal bn "map")) (fx= argc 0)) "map")
     ((or (and (fx= argc 2) (or (equal bn "i64-vec-make") (equal bn "ffi-read-i64-vec")))
          (and (fx= argc 1) (equal bn "i64-vec-from-list")))
@@ -577,16 +577,7 @@
             (cond
               ((not (null fp)) fp)
               ((fx>= ui 0) (xa-air-l-uniq-expr-base (nth ui args) env st))
-              ((xa-air-l-apply-vec-p bn args env st) "vec")
               (t nil)))))))))
-
-;; `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
-;; shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
-(def xa-air-l-apply-vec-p (bn args env st)
-  (and (equal bn "apply") (pairp args) (pairp (cdr args)) (symbolp (car args)) (not (null (car args)))
-       (let ((fnm (symbol-to-string (car args))))
-         (or (equal fnm "__xa_b_vec")
-             (and (equal fnm "vec") (not (xa-sb-has-p fnm env)) (not (xa-sb-has-p fnm (xa-air-l-st-fnsigs st))))))))
 
 ;; Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
 ;; uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.

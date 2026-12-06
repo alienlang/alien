@@ -491,9 +491,8 @@
          (xa-scan-export-c f rem mod))
         ((and (pairp f) (equal (car f) 'defvar)) (xa-scan-defvar f rem mod))
         (t
-         (let* ((f1 (xa-ref-lower-asserts f (xa-cmod-contracts-p mod)))
-                (v (cdr (cdr (cdr mod))))
-                (mod2 (xa-cmod-with-v mod (put v 4 (cons f1 (at v 4))))))
+         (let* ((v (cdr (cdr (cdr mod))))
+                (mod2 (xa-cmod-with-v mod (put v 4 (cons f (at v 4))))))
            (xa-scan-top-raw rem mod2)))))))))
 
 ;; Zero-allocation spine-walking step for `xa-scan-has-ffi-cb-p`, pushing only nested compound subforms.
@@ -989,7 +988,7 @@
          (reqs (xa-append-fast preqs (car cr)))
          (enss (if (null retpred) (nth 1 cr) (cons retpred (nth 1 cr))))
          (decs (nth 2 cr))
-         (real-body (xa-ref-lower-asserts (nth 3 cr) (xa-cmod-contracts-p mod)))
+         (real-body (nth 3 cr))
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
          (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
          (puniq (if (cdr pu) (car pu) nil))

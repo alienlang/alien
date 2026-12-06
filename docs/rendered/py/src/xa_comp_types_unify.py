@@ -1129,7 +1129,7 @@ def xa_gtyp_strip_vec_tp_ev(t0, kstk):
         return xa_gtyp_strip_vec_tp_ev(head(ts), cons([5, None, tail(ts), expl], kstk))
     elif al_truthy(xa_gtyp_or_p(t0)):
         ms = nth(1, t0)
-        return xa_gtyp_strip_vec_tp_ev(head(ms), cons([9, None, tail(ms), xa_nth_safe(2, t0)], kstk))
+        return xa_gtyp_strip_vec_tp_ev(head(ms), cons([9, None, tail(ms)], kstk))
     elif al_equal(head(t0), "?"):
         return xa_gtyp_strip_vec_tp_ev(nth(1, t0), cons([6, xa_nth_safe(2, t0)], kstk))
     elif al_equal(head(t0), "fn"):
@@ -1202,11 +1202,10 @@ def xa_gtyp_strip_vec_tp_cont(val, kstk):
         elif al_equal(kind, 9):
             ndone = cons(val, nth(1, fr))
             rest = nth(2, fr)
-            inf = nth(3, fr)
             if (rest is None):
-                return xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), rem)
+                return xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_or(reverse(ndone)), rem)
             else:
-                return xa_gtyp_strip_vec_tp_ev(head(rest), cons([9, ndone, tail(rest), inf], rem))
+                return xa_gtyp_strip_vec_tp_ev(head(rest), cons([9, ndone, tail(rest)], rem))
         elif al_equal(kind, 10):
             return xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), rem)
         else:

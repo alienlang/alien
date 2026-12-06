@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T14-6: a generic call `(id m)` preserves declared closed symbol union provenance across unification and
-;; catches typo arms under a catch-all.
-(def (id a) ((x a)) -> a x)
-(def f ((m (or 'get 'post))) -> i64
-  (case (id m) ((get) 1) ((geet) 2) (t 0)))
-(def main () -> i64 (f 'get))

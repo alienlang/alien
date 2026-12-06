@@ -107,24 +107,20 @@
 (def xan-t12-symset-kind (names)
   (if (null names) nil (cons 'symset names)))
 
-;; True for a singleton-symbol-union semantic kind: declared `(symset "a" ...)` or inferred/narrowed `(symset-inf "a" ...)`.
+;; True for the singleton-symbol-union semantic kind (symset "a" "b" ...).
 (def xan-t12-symset-k-p (k)
-  (and (pairp k) (or (eq (car k) 'symset) (eq (car k) 'symset-inf)) (pairp (cdr k)) (stringp (cadr k))))
-
-;; True when a singleton-symbol-union kind comes from inference or flow narrowing rather than a declared annotation.
-(def xan-t12-symset-inf-p (k)
-  (and (pairp k) (eq (car k) 'symset-inf) (pairp (cdr k)) (stringp (cadr k))))
+  (and (pairp k) (eq (car k) 'symset) (pairp (cdr k)) (stringp (cadr k))))
 
 ;; A singleton-symbol-union value is exactly a symbol at runtime, so every runtime value-shape query views one as
 ;; a plain sym; the closed membership refinement rides on the implicit requires fact, never on the runtime shape.
 (def xan-t12-sym-view (k)
   (if (xan-t12-symset-k-p k) 'sym k))
 
-;; Semantic kind of a quoted symbol literal VALUE: an inferred singleton set holding that symbol, so a literal
-;; flows into a declared singleton or closed-union type while staying open under a catch-all `case`.
+;; Semantic kind of a quoted symbol literal VALUE: the singleton set holding exactly that symbol, so a literal
+;; flows into a declared singleton or closed-union type without widening to the open sym kind.
 (def xan-t12-sym-lit-kind (qv)
   (if (xan-name-sym-p qv)
-    (cons 'symset-inf (list (string-downcase (str qv))))
+    (cons 'symset (list (string-downcase (str qv))))
     'sym))
 
 ;; True when every member of one sorted name list also appears in the other, the only direction along which a
@@ -263,82 +259,21 @@
     ((member (car names) cov) (xan-t12-case-missing (cdr names) cov))
     (t (car names))))
 
-;; Enforce feature #4's case rules on a scrutinee of symbol kind: declared 2+ member unions keep the
-;; unreachable-arm check even under a `t`/`else` catch-all, while inferred/narrowed unions (`symset-inf`) and
-;; lone singletons stay open under a catch-all (still rejecting quoted keys and enforcing coverage without one).
+;; Enforce feature #4's case rules on a scrutinee of symbol kind: no unreachable or never-matching key, and full
+;; coverage of a closed union unless a t/else arm is present. A plain sym scrutinee keeps today's sound
+;; fallthrough model (an unmatched case yields nil, which no contract can then silently satisfy).
 (def xan-t12-case-symset-check (cls sk)
   (let ((k (xan-strip-utd sk)))
     (cond
       ((xan-t12-symset-k-p k)
-       (let* ((hasdef (xan-t12-case-has-default-p cls))
-              (isopen (and hasdef (or (xan-t12-symset-inf-p k) (not (pairp (cdr (cdr k)))))))
-              (chk-names (if isopen nil (cdr k))))
-         (xan-let-ok ((cv (xan-t12-case-scan-clauses cls chk-names nil)))
-           (let ((miss (if hasdef nil (xan-t12-case-missing (cdr k) cv))))
-             (if (null miss)
-               (cons t nil)
-               (cons nil (cat "Non-exhaustive case over closed symbol union: no arm covers '" miss
-                              "' and there is no t/else arm")))))))
+       (xan-let-ok ((cv (xan-t12-case-scan-clauses cls (cdr k) nil)))
+         (let ((miss (if (xan-t12-case-has-default-p cls) nil (xan-t12-case-missing (cdr k) cv))))
+           (if (null miss)
+             (cons t nil)
+             (cons nil (cat "Non-exhaustive case over closed symbol union: no arm covers '" miss
+                            "' and there is no t/else arm"))))))
       ((eq k 'sym) (xan-t12-case-scan-clauses cls nil nil))
       (t (cons t nil)))))
-
-;; Drop one symbol name from a sorted symset member list, used by false-branch `(eq x 'nm)` narrowing.
-(def xan-t12-drop-sym-name (ms nm acc)
-  (cond
-    ((null ms) (reverse acc))
-    ((equal (car ms) nm) (xan-t12-drop-sym-name (cdr ms) nm acc))
-    (t (xan-t12-drop-sym-name (cdr ms) nm (cons (car ms) acc)))))
-
-;; Narrow one symbol-kinded variable binding under `(eq v 'nm)` / `(equal v 'nm)` and branch polarity.
-(def xan-t12-narrow-sym-kind (k nm polarity)
-  (let* ((utd (xan-utd-p k))
-         (bk (xan-strip-utd k))
-         (isopt (and (pairp bk) (eq (car bk) 'opt)))
-         (in (if isopt (cdr bk) bk)))
-    (cond
-      ((xan-t12-symset-k-p in)
-       (let ((ms (cdr in)))
-         (if polarity
-           (if (member nm ms)
-             (let ((nk (list 'symset-inf nm))) (if utd (cons 'utd nk) nk))
-             k)
-           (let ((rest (xan-t12-drop-sym-name ms nm nil)))
-             (if (null rest)
-               k
-               (let* ((nk0 (cons 'symset-inf rest))
-                      (nk1 (if isopt (cons 'opt nk0) nk0)))
-                 (if utd (cons 'utd nk1) nk1)))))))
-      ((and polarity (eq in 'sym))
-       (let ((nk (list 'symset-inf nm))) (if utd (cons 'utd nk) nk)))
-      (t k))))
-
-;; Narrow a local variable in `(env . state)` pairs through an `(eq v 's)` / `(equal 's v)` test.
-(def xan-t12-narrow-sym-eq-ests (a b polarity ests acc)
-  (let* ((v (cond
-              ((and (symbolp a) (xan-t12-symlit-p b)) a)
-              ((and (symbolp b) (xan-t12-symlit-p a)) b)
-              (t nil)))
-         (nm (cond
-               ((and (symbolp a) (xan-t12-symlit-p b)) (xan-t12-symlit-name b))
-               ((and (symbolp b) (xan-t12-symlit-p a)) (xan-t12-symlit-name a))
-               (t nil))))
-    (if (or (null v) (null nm))
-      ests
-      (xan-t12-narrow-sym-eq-loop v nm polarity ests acc))))
-
-;; Worker rewriting `v`'s kind in each `(env . state)` pair.
-(def xan-t12-narrow-sym-eq-loop (v nm polarity ests acc)
-  (if (null ests)
-    (reverse acc)
-    (let* ((es (car ests))
-           (env (car es))
-           (st (cdr es)))
-      (if (not (has env v))
-        (xan-t12-narrow-sym-eq-loop v nm polarity (cdr ests) (cons es acc))
-        (let* ((bk (get env v))
-               (nk (xan-t12-narrow-sym-kind (cdr bk) nm polarity)))
-          (xan-t12-narrow-sym-eq-loop v nm polarity (cdr ests)
-            (cons (cons (put env v (cons (car bk) nk)) st) acc)))))))
 
 ;;; ============================================================================
 ;;; Shared implicit-contract entry points
@@ -711,7 +646,7 @@
 
 ;; Validate and split one refined alias target into its base type, binder and predicate list, rejecting the
 ;; parameterized and zero-predicate forms the grammar lock excludes.
-(def xan-t12-split-refine (an tps ty tmap amap)
+(def xan-t12-split-refine (an tps ty tmap)
   (let ((bad (xan-t12-pred-free-bad (cddr ty) (cadr ty))))
     (cond
       ((not (null tps))
@@ -721,7 +656,7 @@
       ((fx> (xan-proper-list-len (cddr ty)) (xan-t12-max-ref-preds))
        (cons nil (cat "Refinement type alias '" (str an) "' declares more than "
                       (str (xan-t12-max-ref-preds)) " predicates")))
-      ((xan-t12-bad-binder-p (cadr ty) tmap amap an)
+      ((xan-t12-bad-binder-p (cadr ty) tmap an)
        (cons nil (cat "Refinement binder '" (str (cadr ty)) "' of type alias '" (str an)
                       "' shadows a declared type or a builtin operation")))
       ((not (null bad))
@@ -756,7 +691,7 @@
            (tgt (at arec 1)))
       (if (not (xan-t12-refine-shape-p tgt tmap))
         (xan-t12-collect-refines (cdr anames) tmap amap rawmap)
-        (xan-let-ok ((sp (xan-t12-split-refine an tps tgt tmap amap)))
+        (xan-let-ok ((sp (xan-t12-split-refine an tps tgt tmap)))
           (xan-t12-collect-refines (cdr anames) tmap
             (put amap an (vec tps (at sp 2))) (put rawmap an sp)))))))
 
@@ -885,32 +820,17 @@
         ((pairp e) (xan-t12-mentions-refine-loop (cons (car e) (cons (cdr e) rem)) norm-amap))
         (t (xan-t12-mentions-refine-loop rem norm-amap))))))
 
-;; The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one.
-(def xan-t12-opt-type-refine (ty norm-amap)
-  (if (and (pairp ty) (xan-proper-list-p ty) (fx= (xan-proper-list-len ty) 2)
-           (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?"))
-    (xan-t12-type-refine (cadr ty) norm-amap)
-    nil))
-
-;; Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`.
-(def xan-t12-opt-wrap-facts (fs subj)
-  (cond
-    ((null fs) nil)
-    ((null (cdr fs)) (list (list 'or (list 'null subj) (car fs))))
-    (t (list (list 'or (list 'null subj) (cons 'and fs))))))
-
-;; A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
-;; of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
+;; A refined alias is admitted only where the caller discharges its predicate: the whole type of a parameter or
+;; of a def return type. Anywhere else (nested in a container, a let annotation, a field until field invariants
+;; model it) the predicate would be silently dropped, so it fails closed.
 (def xan-t12-check-refine-pos (ty norm-amap ctx allow-top)
-  (let ((top (and allow-top
-                  (or (not (null (xan-t12-type-refine ty norm-amap)))
-                      (not (null (xan-t12-opt-type-refine ty norm-amap)))))))
+  (let ((top (and allow-top (not (null (xan-t12-type-refine ty norm-amap))))))
     (if (or top (not (xan-t12-mentions-refine-loop (list ty) norm-amap)))
       (cons t ty)
       (cons nil (cat "Refinement type alias in " ctx " where nothing discharges its predicate: " (str ty))))))
 
-;; Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
-;; reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
+;; Collect the implicit requires a function's refined parameter types contribute, reading the RAW parameter
+;; specs so the alias name, and therefore its predicate, is still visible before alias expansion.
 (def xan-t12-refine-param-facts (ps norm-amap ctx acc)
   (if (not (pairp ps))
     (cons t (reverse acc))
@@ -918,30 +838,18 @@
       (cond
         ((and (symbolp p) (equal (string-downcase (str p)) "&rest")) (cons t (reverse acc)))
         ((and (pairp p) (xan-proper-list-p p) (fx>= (xan-proper-list-len p) 2) (xan-name-sym-p (car p)))
-         (let ((ref (xan-t12-type-refine (cadr p) norm-amap))
-               (oref (xan-t12-opt-type-refine (cadr p) norm-amap)))
-           (cond
-             ((not (null ref))
-              (xan-let-ok ((fs (xan-t12-refine-facts ref (car p) ctx nil)))
-                (xan-t12-refine-param-facts (cdr ps) norm-amap ctx (xan-rev-append fs acc))))
-             ((not (null oref))
-              (xan-let-ok ((fs (xan-t12-refine-facts oref (car p) ctx nil)))
-                (xan-t12-refine-param-facts (cdr ps) norm-amap ctx
-                  (xan-rev-append (xan-t12-opt-wrap-facts fs (car p)) acc))))
-             (t (xan-t12-refine-param-facts (cdr ps) norm-amap ctx acc)))))
+         (let ((ref (xan-t12-type-refine (cadr p) norm-amap)))
+           (if (null ref)
+             (xan-t12-refine-param-facts (cdr ps) norm-amap ctx acc)
+             (xan-let-ok ((fs (xan-t12-refine-facts ref (car p) ctx nil)))
+               (xan-t12-refine-param-facts (cdr ps) norm-amap ctx (xan-rev-append fs acc))))))
         (t (xan-t12-refine-param-facts (cdr ps) norm-amap ctx acc))))))
 
-;; The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
-;; to satisfy the predicate instead of being assumed to.
+;; The implicit ensures a refined def return type contributes, so the result is PROVEN to satisfy the predicate
+;; instead of being assumed to.
 (def xan-t12-refine-ret-ens (ty norm-amap ctx)
-  (let ((ref (xan-t12-type-refine ty norm-amap))
-        (oref (xan-t12-opt-type-refine ty norm-amap)))
-    (cond
-      ((not (null ref)) (xan-t12-refine-facts ref 'result ctx nil))
-      ((not (null oref))
-       (xan-let-ok ((fs (xan-t12-refine-facts oref 'result ctx nil)))
-         (cons t (xan-t12-opt-wrap-facts fs 'result))))
-      (t (cons t nil)))))
+  (let ((ref (xan-t12-type-refine ty norm-amap)))
+    (if (null ref) (cons t nil) (xan-t12-refine-facts ref 'result ctx nil))))
 
 ;; A raw positional write to a declared struct or ADT value could install a field violating a refinement
 ;; invariant, so it is named explicitly rather than falling through to the generic unmodelled-op message.
@@ -953,13 +861,13 @@
 
 ;; Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
 ;; The distinguished head keeps a refined field unambiguous everywhere a field type is inspected.
-(def xan-t12-mk-refined-field (base binder preds tmap amap tp-set ctx)
+(def xan-t12-mk-refined-field (base binder preds tmap tp-set ctx)
   (cond
     ((null preds) (cons nil (cat "Refined field in " ctx " declares no predicate")))
     ((fx> (xan-proper-list-len preds) (xan-t12-max-ref-preds))
      (cons nil (cat "Refined field in " ctx " declares more than "
                     (str (xan-t12-max-ref-preds)) " predicates")))
-    ((xan-t12-bad-binder-p binder tmap amap nil)
+    ((xan-t12-bad-binder-p binder tmap nil)
      (cons nil (cat "Refinement binder '" (str binder) "' in " ctx
                     " shadows a declared type or a builtin operation")))
     ((not (null (xan-t12-pred-free-bad preds binder)))
@@ -973,22 +881,19 @@
     (t (cons t (cons '__xan_ref (cons base (cons binder preds)))))))
 
 ;; Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
-;; accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
+;; accessor may ASSUME it. A refined alias and an inline `(Base binder pred ...)` field are both admitted here,
+;; and only here: every other position still fails closed.
 (def xan-t12-resolve-field-type (fty tmap norm-amap tp-set ctx)
-  (let ((ref (xan-t12-type-refine fty norm-amap))
-        (oref (xan-t12-opt-type-refine fty norm-amap)))
+  (let ((ref (xan-t12-type-refine fty norm-amap)))
     (cond
       ((not (null ref))
-       (xan-t12-mk-refined-field (at (get norm-amap fty) 1) (at ref 0) (at ref 1) tmap norm-amap tp-set ctx))
-      ((not (null oref))
-       (xan-t12-mk-refined-field (list '? (at (get norm-amap (cadr fty)) 1)) (at oref 0)
-         (xan-t12-opt-wrap-facts (at oref 1) (at oref 0)) tmap norm-amap tp-set ctx))
+       (xan-t12-mk-refined-field (at (get norm-amap fty) 1) (at ref 0) (at ref 1) tmap tp-set ctx))
       ((xan-t12-refine-shape-p fty tmap)
        (if (not (null (xan-t12-type-refine (car fty) norm-amap)))
          (cons nil (cat "Inline refined field in " ctx
                         " may not refine another refinement alias; name the chained refinement with (type ...)"))
          (xan-let-ok ((base (xan-resolve-type-expr (car fty) tmap norm-amap tp-set tp-set ctx)))
-           (xan-t12-mk-refined-field base (cadr fty) (cddr fty) tmap norm-amap tp-set ctx))))
+           (xan-t12-mk-refined-field base (cadr fty) (cddr fty) tmap tp-set ctx))))
       (t
        (xan-let-ok ((ef (xan-resolve-type-expr fty tmap norm-amap tp-set tp-set ctx)))
          (cons t (xan-t12-wrap-symset-field ef)))))))
@@ -1127,11 +1032,10 @@
         (cons nil (cat "Type alias '" (str an)
                        "' mentions a refinement type alias where its predicate would be erased: " (str tgt)))))))
 
-;; Reject a refinement binder that shadows a declared nominal struct/ADT name or a builtin operation: the
-;; predicate would then read as if it constrained that declaration rather than the refined value. Type aliases
-;; (`amap`) are scoped per declaration and do not block binders in other aliases.
-(def xan-t12-bad-binder-p (b tmap amap own)
+;; Reject a refinement binder that shadows a declared type, struct or ADT name, or a builtin operation: the
+;; predicate would then read as if it constrained that declaration rather than the refined value. The alias's
+;; OWN name is exempt, because module flattening qualifies a binder and its alias to the same symbol.
+(def xan-t12-bad-binder-p (b tmap own)
   (and (not (eq b own))
-       (or (and (not (null tmap)) (has tmap b)
-                (or (null amap) (not (has amap b))))
+       (or (and (not (null tmap)) (has tmap b))
            (xan-reserved-op-p b))))
