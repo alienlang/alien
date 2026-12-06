@@ -1743,7 +1743,7 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                         0
                     }
                 } else {
-                    0
+                    xa_word_arg_type(hn, argc, idx)
                 }
             }
             97 => {

@@ -959,8 +959,8 @@ def xal_builtin_arity_problem(hd, args):
             return xal_arity_error_text(str(hd), rng, n)
 
 # Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-# bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes and fxmulhi have no
-# AVal definition yet).
+# bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
+# boxed vec-make fill have no AVal definition yet).
 # local
 def xal_unmodeled_bytes_p(op: str) -> bool:
     return (
@@ -972,7 +972,7 @@ def xal_unmodeled_bytes_p(op: str) -> bool:
             else (
                 True
                 if al_eq(op, sym("strbuf-push-backref!"))
-                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) or al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) or al_equal(__xar_k, sym("bytes-xxh32")) or al_equal(__xar_k, sym("bytes-xxh64")) or al_equal(__xar_k, sym("bytes-xxh64-low")) or al_equal(__xar_k, sym("strbuf-push-f64!")) or al_equal(__xar_k, sym("strbuf-push-f32!")) else None))(op)
+                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) or al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) or al_equal(__xar_k, sym("bytes-xxh32")) or al_equal(__xar_k, sym("bytes-xxh64")) or al_equal(__xar_k, sym("bytes-xxh64-low")) or al_equal(__xar_k, sym("strbuf-push-f64!")) or al_equal(__xar_k, sym("strbuf-push-f32!")) or al_equal(__xar_k, sym("vec-make")) else None))(op)
             )
         )
     )

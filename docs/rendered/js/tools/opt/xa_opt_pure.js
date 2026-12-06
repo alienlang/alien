@@ -200,6 +200,10 @@ function xaoPureOpP(sym_2) {
     {
       return true;
     }
+    case sym("vec-make"):
+    {
+      return true;
+    }
     case sym("car"):
     {
       return true;
@@ -281,6 +285,10 @@ function xaoPureOpP(sym_2) {
       return true;
     }
     case sym("f64="):
+    {
+      return true;
+    }
+    case sym("f64-vec-make"):
     {
       return true;
     }

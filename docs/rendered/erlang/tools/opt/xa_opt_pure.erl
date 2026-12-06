@@ -43,6 +43,7 @@ xao_pure_op_p(Sym) ->
         cons -> true;
         list -> true;
         vec -> true;
+        'vec-make' -> true;
         car -> true;
         cdr -> true;
         len -> true;
@@ -64,6 +65,7 @@ xao_pure_op_p(Sym) ->
         'f64<' -> true;
         'f64>' -> true;
         'f64=' -> true;
+        'f64-vec-make' -> true;
         'f32-vec-make' -> true;
         'f32-vec-from-list' -> true;
         'f32-vecp' -> true;

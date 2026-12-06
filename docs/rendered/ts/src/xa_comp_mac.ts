@@ -1645,7 +1645,7 @@ export function xaBuiltinInfoV(name: unknown): unknown {
   } else if (al_equal(name, "vecp")) {
     return [1n, "rt_b_vecp", "rt_clo_vecp"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 

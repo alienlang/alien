@@ -1605,7 +1605,7 @@ pub fn xa_builtin_info_v(name: Val) -> Val {
     } else if (name == "vecp") {
         vec![1, "rt_b_vecp", "rt_clo_vecp"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
