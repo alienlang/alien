@@ -275,7 +275,9 @@
 ;; round-48 gate rejected `Tag (true || false)`), mutual blocks (one followed by a member `A.id` after its `end`),
 ;; `public` and untyped fields, a multiline helper head, tactic, dangling `:=` and `fun ... =>` bodies before the next
 ;; entry (a tactic block whose first line is a core name such as `rfl` before the next entry now fails closed, since a
-;; trailing `by` may hold an empty tactic sequence: opus1-rev-r53 CRIT-3, so the tactic controls start with `simp`), a
+;; trailing `by` may hold an empty tactic sequence: opus1-rev-r53 CRIT-3, so the tactic controls start with `simp`, and
+;; the structure control parenthesizes its tactic default, since a bare field-list `by` block fails closed after
+;; opus1-rev-r55 CRIT-1), a
 ;; parenthesized default continuation and a header binder default `(n : Nat := 0 |> id)` and a constructor named
 ;; `open`.
 (def control-fixtures ()
@@ -311,7 +313,7 @@
           (cat "def f : Nat := 0\nwhere\n  g : 1 = 1 := by\n    simp\n  h : Nat := 1\ntheorem ok : f = 0 := rfl\n"
                "#print axioms ok\n"))
     (cons "ctl_struct_tac"
-          (cat "structure P where\n  a : Nat\n  h : a = a := by\n    simp\n  b : Nat\n"
+          (cat "structure P where\n  a : Nat\n  h : a = a := (by\n    simp)\n  b : Nat\n"
                "theorem ok : ({ a := 1, b := 2 } : P).b = 2 := rfl\n#print axioms ok\n"))
     (cons "ctl_where_dangle"
           (cat "def g : Nat := 0\nwhere\n  h : Nat → Nat → Nat :=\n    max\n  k : Nat := 1\n"

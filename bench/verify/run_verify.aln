@@ -918,13 +918,25 @@
 
 ;; Blank the block or doc comment whose `/-` is at i (at a gap). Like Lean's `whitespace` (and the `/--` / `/-!`
 ;; doc-comment tokens), the body starts after the character that follows `/-`, so `/-/- -/` nests once and `/--/`
-;; does not close itself; an unterminated comment fails closed.
+;; does not close itself; an unterminated comment fails closed. A `/--` doc comment is a real Lean token that ends a
+;; structure field's type and opens the next field's modifiers, so it leaves the marker `rv-doc-mark` (a `"`, a byte no
+;; other stripped text holds) where it starts, before its newlines; `rv-strip-lean-comments-and-strings` blanks every
+;; marker again.
 (def rv-strip-block-comment (str i n acc)
   (let* ((l2 (if (fx< (fx+ i 2) n) (rv-utf8-char-len str (fx+ i 2) n) 0))
-         (ed (if (fx< (fx+ i 2) n) (rv-lean-comment-end str (fx+ (fx+ i 2) (if (fx> l2 0) l2 1)) n 1) -1)))
+         (ed (if (fx< (fx+ i 2) n) (rv-lean-comment-end str (fx+ (fx+ i 2) (if (fx> l2 0) l2 1)) n 1) -1))
+         (doc (and (fx< (fx+ i 2) n) (fx= (byte str (fx+ i 2)) 45))))
     (if (fx< ed 0)
       (rv-strip-lean-loop str n n n t (cons " xa_unclosed_lean_literal " acc))
-      (rv-strip-lean-loop str ed n ed t (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc))))))
+      (rv-strip-lean-loop str ed n ed t
+        (if doc
+          (rv-push-nl (rv-count-lf str i ed 0) (cons (rv-doc-mark) acc))
+          (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc)))))))
+
+;; The one-byte stand-in a `/--` doc comment leaves in `rv-strip-lean-keep-docs` output. Every `"` of the source opens
+;; a string or char literal, or sits in a comment, and the stripper turns all of those into other bytes, so a `"` in
+;; stripped code is always this marker.
+(def rv-doc-mark () "\"")
 
 ;; Scan a Lean string body from j, honouring `\` escapes: (end . saw-brace), end one past the closing `"` or -1.
 (def rv-lean-string-scan (str j n brace)
@@ -1082,7 +1094,16 @@
 
 ;; Strip Lean 4 comments, strings, raw strings, interpolated strings, and char literals while preserving newlines.
 (def rv-strip-lean-comments-and-strings (txt)
+  (rv-blank-doc-marks (rv-strip-lean-keep-docs txt)))
+
+;; The stripped code of `rv-strip-lean-comments-and-strings` with each `/--` doc comment still marked by
+;; `rv-doc-mark`, byte for byte aligned with it, for the structure field-list scan.
+(def rv-strip-lean-keep-docs (txt)
   (rv-strip-lean-loop txt 0 (len txt) 0 t nil))
+
+;; Blank every doc-comment marker of keep-docs stripped code, giving the code every other scanner reads.
+(def rv-blank-doc-marks (code)
+  (s/replace-all code (rv-doc-mark) " "))
 
 ;; Test whether the byte range txt[i..n) contains a guillemet («, U+00AB or », U+00BB) ident delimiter.
 (def rv-guillemet-in-range-p (txt i n)
@@ -1529,7 +1550,9 @@
                        " name or a tactic alternative): " why)))
       (t (cons 'err why)))))
 
-;; Test whether tok is a Lean 4 command keyword, so it can never be a scope name or a declaration name.
+;; Test whether tok is a Lean 4 command keyword or modifier (Lean 4.36.0's `public` visibility included, opus1-rev-r55
+;; LOW-1: `section` then `public theorem` read `public` as the section name), so it can never be a scope or
+;; declaration name.
 (def rv-lean-kw-p (tok)
   (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
       (equal tok "example") (equal tok "structure") (equal tok "inductive") (equal tok "class")
@@ -1540,7 +1563,7 @@
       (equal tok "variable") (equal tok "universe") (equal tok "deriving") (equal tok "where")
       (equal tok "local") (equal tok "elab") (equal tok "export") (equal tok "axiom")
       (equal tok "opaque") (equal tok "partial") (equal tok "unsafe") (equal tok "nonrec")
-      (equal tok "coinductive")))
+      (equal tok "coinductive") (equal tok "public")))
 
 ;; Test whether tok is a declaration modifier that keeps a pending `private` marker attached to the next declaration.
 (def rv-decl-modifier-p (tok)
@@ -1968,15 +1991,17 @@
 ;; elaborate in (every body of the block sees every member it declares), and core-members holds the full name `P.m` of
 ;; every member named after a bare-resolvable core name of rv-core-member-name-p. value-basenames holds the basename of
 ;; every declaration that is not a class or nominal type: `def` / `abbrev` / `theorem` / named `instance` names, every
-;; `where` entry and field, and every `let rec` binding.
+;; `where` entry and field, and every `let rec` binding. doc-marks (slot 9) is the keep-docs stripped code
+;; (`rv-strip-lean-keep-docs`, aligned byte for byte with the scanned code), or "" when doc comments are not marked.
 (def rv-dmaps-empty ()
-  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map)))
+  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map) ""))
 
 ;; Return dmaps with slot k replaced by v.
 (def rv-dmaps-set (dmaps k v)
   (vec (if (fx= k 0) v (at dmaps 0)) (if (fx= k 1) v (at dmaps 1)) (if (fx= k 2) v (at dmaps 2))
        (if (fx= k 3) v (at dmaps 3)) (if (fx= k 4) v (at dmaps 4)) (if (fx= k 5) v (at dmaps 5))
-       (if (fx= k 6) v (at dmaps 6)) (if (fx= k 7) v (at dmaps 7)) (if (fx= k 8) v (at dmaps 8))))
+       (if (fx= k 6) v (at dmaps 6)) (if (fx= k 7) v (at dmaps 7)) (if (fx= k 8) v (at dmaps 8))
+       (if (fx= k 9) v (at dmaps 9))))
 
 ;; Record a declared theorem's full name in dmaps slot 0.
 (def rv-dmaps-add-dcl (dmaps full)
@@ -2866,6 +2891,28 @@
            (if (rv-lean-kw-p tok) nil (rv-where-entry-head-p code ed n 0))))
         (t nil)))))
 
+;; True when the structure or class field candidate whose name ends at p is a field Lean 4.36.0 declares: its binders
+;; (names, holes and bracket groups, read across lines with no column check) end at `:` / `:=`, a standalone `|`, a
+;; keyword or modifier (rv-lean-kw-p: the next field's modifier or the next command), an `@[` or `#` command, or the end
+;; of the code. `structSimpleBinder` makes both `: T` and `:= e` optional, so a bare `Foo` before `private h : Foo = LT
+;; Nat`, before `/-- -/ (h : ...)` then `class Foo`, or alone before the next command declares the field `Foo`
+;; (opus1-rev-r55 CRIT-2); binders that run into an operator, literal or term keyword make a continuation line.
+(def rv-field-entry-head-p (code p n)
+  (let ((q (rv-skip-ws code p n)))
+    (cond
+      ((fx>= q n) t)
+      ((or (rv-field-group-open-p code q n) (rv-utf8-brace-open-p code q n))
+       (let ((ge (rv-bracket-group-end code q n 0))) (if (fx< ge 0) t (rv-field-entry-head-p code ge n))))
+      ((fx= (byte code q) 58) t)
+      ((fx= (byte code q) 124) (fx= (rv-bar-op-len code q n) 0))
+      ((and (fx= (byte code q) 64) (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 91)) t)
+      ((and (fx= (byte code q) 35) (fx< (fx+ q 1) n) (fx>= (byte code (fx+ q 1)) 97) (fx<= (byte code (fx+ q 1)) 122)) t)
+      ((fx= (byte code q) 95) (rv-field-entry-head-p code (fx+ q 1) n))
+      ((fx> (rv-lean-id-first-len code q n) 0)
+       (let ((ed (rv-lean-ident-end code q n)))
+         (if (rv-lean-kw-p (sub code q ed)) t (rv-field-entry-head-p code ed n))))
+      (t nil))))
+
 ;; Check one candidate declaration/field entry at p inside a `where` or `let rec` block against core-name shadowing; in
 ;; a structure or class field list (kw "field") a binder group such as `(False : Prop)` declares fields too. Returns
 ;; ('ok . names), the entry, helper or field names declared there (none for a non-entry line), or ('err . msg).
@@ -2884,12 +2931,15 @@
               (if (not (null why))
                 (cons 'err why)
                 (rv-check-one-where-entry code (rv-skip-ws code (fx+ q2 2) n) n comps kw))))
-           ((rv-where-entry-head-p code ed n 0)
+           ((if (equal kw "field") (rv-field-entry-head-p code ed n) (rv-where-entry-head-p code ed n 0))
             (let ((why (rv-entry-reason nm comps kw))
                   (nl (bytes-find-byte code ed 10)))
               (cond
                 ((null why) (cons 'ok (list nm)))
                 ((rv-where-entry-head-p code ed (if (fx< nl 0) n nl) 0) (cons 'err why))
+                ((equal kw "field")
+                 (cons 'err (cat why " (Lean 4.36.0 declares a structure or class field with no ':' or ':=' too,"
+                                 " reading the names and groups after it, on any line, as its binders)")))
                 (t (cons 'err (cat why " (Lean 4.36.0 reads the names on the following lines up to ':' or '|' as its"
                                    " parameters, at any column)"))))))
            (t (cons 'ok nil))))))))
@@ -2990,54 +3040,98 @@
                (and (fx= c 62) (or (fx= b 61) (fx= b 45)))
                (and (fx>= q 2) (fx= (byte code (fx- q 2)) 226) (fx= b 134) (or (fx= c 146) (fx= c 166))))))))
 
+;; True when code before p on its line holds a token (anything but spaces and tabs back to the line break).
+(def rv-mid-line-p (code p)
+  (let ((b (rv-skip-htab-back code (fx- p 1))))
+    (and (fx>= b 0) (not (fx= (byte code b) 10)))))
+
+;; Index of the last byte at or before i that is no space or tab, or -1.
+(def rv-skip-htab-back (code i)
+  (if (and (fx>= i 0) (rv-htab-sp-p (byte code i))) (rv-skip-htab-back code (fx- i 1)) i))
+
+;; Rejection message for the token at p, at bracket depth 0 of a structure or class field list (docs: the keep-docs
+;; copy of code, or ""), or nil. Lean 4.36.0's `structFields` is `manyIndent` with no separator, so a field starts
+;; wherever the previous field's type or default ends, on the same line too (opus1-rev-r55 CRIT-1): after a `/--` doc
+;; comment, an `@[...]` block or a field modifier (`private`, `public`, `protected`, `noncomputable`, `nonrec`), each of
+;; which ends a term, and inside a `by` tactic block or a `do` block (with the `for` / `try` / `unless` do-terms), which
+;; Lean ends at any token that is no tactic or `do` element (`by trivial Foo : Type`, `by\n simp Foo : Type`, `do for
+;; _ in l do break Foo : Type`). So a doc comment, attribute or modifier is accepted only first on its line, where the
+;; line is itself a field candidate, and no tactic or `do` block may sit at depth 0 of a field list (none of the
+;; audited proofs has one; a proof obligation belongs in a theorem, and a parenthesized `(by ...)` default still works).
+(def rv-field-token-reason (code docs p n)
+  (let ((c (byte code p)))
+    (cond
+      ((and (fx= c 32) (fx< p (len docs)) (fx= (byte docs p) 34))
+       (if (rv-mid-line-p code p)
+         "a '/--' doc comment after other code on its line inside a structure or class field list (Lean starts a new, unchecked field right after it)"
+         nil))
+      ((and (fx= c 64) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91))
+       (if (rv-mid-line-p code p)
+         "an '@[...]' attribute after other code on its line inside a structure or class field list (Lean starts a new, unchecked field there)"
+         nil))
+      ((fx> (rv-lean-id-first-len code p n) 0)
+       (let ((tok (sub code p (rv-lean-ident-end code p n))))
+         (cond
+           ((member tok (list "by" "do" "for" "try" "unless"))
+            (cat "a '" tok "' block at depth 0 of a structure or class field list: Lean ends it at any token that is no"
+                 " tactic or 'do' element, so a field written right after it on the same or a later line goes unchecked"
+                 " (parenthesize the default or prove it in a theorem)"))
+           ((and (member tok (list "private" "public" "protected" "noncomputable" "nonrec")) (rv-mid-line-p code p))
+            (cat "a '" tok "' modifier after other code on its line inside a structure or class field list (Lean starts"
+                 " a new, unchecked field there)"))
+           (t nil))))
+      (t nil))))
+
 ;; Scan subsequent entries of a `where` (or comma-separated mutual `let rec`) block at bracket depth 0 up to the
 ;; next top-level command, rejecting any field or helper shadowing a core Lean symbol. Every line is an entry
 ;; candidate (stripped code keeps no column Lean measures), except a line right after a token Lean must continue with
 ;; a term (rv-dangling-before-p), which holds a value, body or step and never a new entry; the line after a `by` is a
 ;; candidate too. Returns ('ok . names) with the entry names declared so far prepended to acc, or ('err . msg).
-(def rv-scan-where-rest (code p n comps depth kw sep-comma acc)
+(def rv-scan-where-rest (code p n comps depth kw sep-comma acc docs)
   (if (fx>= p n)
     (cons 'ok acc)
-    (let ((c (byte code p)))
+    (let* ((c (byte code p))
+           (bad (if (and (fx= depth 0) (equal kw "field")) (rv-field-token-reason code docs p n) nil)))
       (cond
+        ((not (null bad)) (cons 'err (cat "forbidden " bad)))
         ((or (fx= c 40) (fx= c 91) (fx= c 123))
-         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma acc))
+         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma acc docs))
         ((or (fx= c 41) (fx= c 93) (fx= c 125))
          (if (fx<= depth 0)
            (cons 'ok acc)
-           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma acc)))
+           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma acc docs)))
         ((rv-utf8-brace-open-p code p n)
-         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma acc))
+         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma acc docs))
         ((rv-utf8-brace-close-p code p n)
          (if (fx<= depth 0)
            (cons 'ok acc)
-           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma acc)))
+           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma acc docs)))
         ((and (fx= depth 0)
               (or (fx= c 10) (fx= c 59) (and sep-comma (fx= c 44))))
          (let ((q (if (fx= c 10) (rv-skip-htab code (fx+ p 1) n) (rv-skip-ws code (fx+ p 1) n))))
            (cond
              ((fx>= q n) (cons 'ok acc))
-             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma acc))
+             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma acc docs))
              ((rv-where-stop-at-p code q n) (cons 'ok acc))
-             ((and (fx= c 10) (rv-dangling-before-p code p)) (rv-scan-where-rest code q n comps 0 kw sep-comma acc))
+             ((and (fx= c 10) (rv-dangling-before-p code p)) (rv-scan-where-rest code q n comps 0 kw sep-comma acc docs))
              (t
               (let ((chk (rv-check-one-where-entry code q n comps kw)))
                 (if (not (eq (car chk) 'ok))
                   chk
-                  (rv-scan-where-rest code q n comps 0 kw sep-comma (append (cdr chk) acc))))))))
+                  (rv-scan-where-rest code q n comps 0 kw sep-comma (append (cdr chk) acc) docs)))))))
         ((rv-digit-p c)
-         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma acc))
+         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma acc docs))
         ((fx= c 46)
          (let ((de (rv-scan-dots code p n)))
            (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma acc)
-             (rv-scan-where-rest code de n comps depth kw sep-comma acc))))
+             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma acc docs)
+             (rv-scan-where-rest code de n comps depth kw sep-comma acc docs))))
         ((fx> (rv-lean-id-first-len code p n) 0)
          (let ((ed (rv-lean-ident-end code p n)))
            (if (and (fx= depth 0) (rv-where-stop-at-p code p n))
              (cons 'ok acc)
-             (rv-scan-where-rest code ed n comps depth kw sep-comma acc))))
-        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma acc))))))
+             (rv-scan-where-rest code ed n comps depth kw sep-comma acc docs))))
+        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma acc docs))))))
 
 ;; Validate all field/helper declaration names inside a `where` block (outside inductive constructor lists) via
 ;; pure lookahead, record each name declared there in dmaps slot 3 (every helper, field and structure-instance entry,
@@ -3054,7 +3148,7 @@
                        (cons 'ok nil)
                        (rv-check-one-where-entry code p0 n comps kw)))
            (rest-ok (if (and (eq (car first-ok) 'ok) (not (rv-where-stop-at-p code p0 n)))
-                      (rv-scan-where-rest code p0 n comps 0 kw nil (cdr first-ok))
+                      (rv-scan-where-rest code p0 n comps 0 kw nil (cdr first-ok) (at dmaps 9))
                       first-ok)))
       (if (not (eq (car rest-ok) 'ok))
         rest-ok
@@ -3079,7 +3173,7 @@
                     nil))
              (rest-ok (if (not (null why))
                         (cons 'err why)
-                        (rv-scan-where-rest code p2 n comps 0 "let rec" t (if (fx> ed2 q2) (list nm2) nil)))))
+                        (rv-scan-where-rest code p2 n comps 0 "let rec" t (if (fx> ed2 q2) (list nm2) nil) ""))))
         (if (not (eq (car rest-ok) 'ok))
           rest-ok
           (rv-scan-decls-loop code ed1 n st nil ind pub prv aud (rv-dmaps-add-vals dmaps (cdr rest-ok))))))))
@@ -3188,14 +3282,16 @@
     (rv-static-quote-body-end code (fx+ j 9) n 1)
     -1))
 
-;; Test whether tok is a Lean command keyword that can never continue a term, so a term ends right before it.
+;; Test whether tok is a Lean command keyword or modifier (`public` included) that can never continue a term, so a term
+;; ends right before it.
 (def rv-lean-command-kw-p (tok)
   (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
       (equal tok "example") (equal tok "structure") (equal tok "inductive") (equal tok "class")
       (equal tok "namespace") (equal tok "section") (equal tok "end") (equal tok "mutual")
       (equal tok "private") (equal tok "protected") (equal tok "noncomputable") (equal tok "open")
       (equal tok "set_option") (equal tok "macro") (equal tok "notation") (equal tok "variable")
-      (equal tok "universe") (equal tok "deriving") (equal tok "attribute") (equal tok "coinductive")))
+      (equal tok "universe") (equal tok "deriving") (equal tok "attribute") (equal tok "coinductive")
+      (equal tok "public")))
 
 ;; True when p (just past whitespace) is the end of the stripped code or starts a new command: a command keyword read
 ;; as a whole identifier (`theorem'` is a name, not a keyword), an `@[...]` attribute block or the `#print` audit
@@ -3516,8 +3612,11 @@
 
 ;; Scan stripped Lean 4 source into ('ok . #(public-theorems private-theorems audited-names)) or ('err . msg).
 ;; Audited names are resolved in source order against the declarations seen so far, exactly as Lean resolves them.
+;; stripped may keep its doc-comment markers (`rv-strip-lean-keep-docs`): the scan reads the blanked code and hands the
+;; marked copy to the structure field-list check (dmaps slot 9).
 (def rv-scan-lean-decls (stripped)
-  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil nil (rv-dmaps-empty)))
+  (let ((code (rv-blank-doc-marks stripped)))
+    (rv-scan-decls-loop code 0 (len code) nil nil nil nil nil nil (rv-dmaps-set (rv-dmaps-empty) 9 stripped))))
 
 ;; Return the ordered list of fully-qualified public theorem names declared in stripped Lean 4 source, or nil on error.
 (def rv-list-public-theorems (stripped)
@@ -4619,7 +4718,7 @@
 
 ;; Scan the comments-and-strings-stripped Lean text txt with the declaration scanner, returning 'ok or 'err.
 (def rv-st-scan-tag (txt)
-  (car (rv-scan-lean-decls (rv-strip-lean-comments-and-strings txt))))
+  (car (rv-scan-lean-decls (rv-strip-lean-keep-docs txt))))
 
 ;; opus1-rev-r51 bypass fixtures for the self-test units, each `(label . text)`; every one compiles under
 ;; `lean -DwarningAsError=true` with exit 0 and no axioms, and passed the round-50 gate.
@@ -4745,6 +4844,60 @@
                                     (list "add_decl_doc"))
                "add_decl_doc (indexed under the '/--' token) must be a forbidden command word")))
     (rv-st-r51-scan-all (rv-st-r53-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r53-bad-fixtures) 'err ok))))
+
+;; opus1-rev-r55 bypass fixtures the declaration scanner must reject, each `(label . text)`: a second field on the line
+;; of a `by` block, after a `/--` doc comment or a field modifier, and untyped fields before a modifier, a doc-commented
+;; group or the next command (CRIT-1 / CRIT-2).
+(def rv-st-r55-bad-fixtures ()
+  (list
+    (cons "field after a one-line by block" "class Foo where\nstructure S where\n  a : True := by trivial Foo : Type\n")
+    (cons "field on a simp line of a by block"
+          "namespace T\nstructure S where\n  a : 1 = 1 := by\n    simp False : Prop\nend T\n")
+    (cons "group field after a by block"
+          "namespace T\nstructure S where\n  a : True := by trivial {False : Prop}\nend T\n")
+    (cons "field after a doc comment" "class Foo where\nstructure S where\n  a : Nat /-- -/ Foo : Type\n")
+    (cons "core names after doc comments" "structure S where\n  a : Nat /-- -/ id : Prop /-- -/ max : Nat\n")
+    (cons "doc comment after the constructor"
+          "namespace T\nstructure S where\n  mk :: a : Nat /-- -/ False : Prop\nend T\n")
+    (cons "same-line private field" "class Foo where\nstructure S where\n  a : Nat private Foo : Type\n")
+    (cons "same-line nonrec field" "namespace T\nstructure S where\n  a : Nat nonrec False : Prop\nend T\n")
+    (cons "class field after a by block" "namespace T\nclass C where\n  a : True := by trivial False : Prop\nend T\n")
+    (cons "untyped field before a private one"
+          "namespace T\nstructure S where\n  False\n  private h : False = True\nend T\n")
+    (cons "untyped field before a doc-commented group"
+          "namespace T\nstructure S where\n  False\n  /-- -/ (h : False = True)\nend T\n")
+    (cons "untyped core name before the next command"
+          "namespace T\nclass C where\n  id\ntheorem t : True := trivial\nend T\n")
+    (cons "untyped field with a hole binder"
+          "namespace T\nstructure S where\n  False _\n  public h : False 0 = True\nend T\n")))
+
+;; opus1-rev-r55 controls the units must keep accepted: own-line (also multi-line) doc comments before fields, a
+;; multi-line field type, a parenthesized tactic default, a doc comment before the next command and Lean 4.36.0's
+;; `public` before a theorem, a `def`, `section` and `end` (LOW-1).
+(def rv-st-r55-good-fixtures ()
+  (list
+    (cons "own-line doc comments and a multi-line type"
+          (cat "structure St where\n  /-- the count\n      (two lines) -/\n  count : Nat := 0\n  /-- flag -/\n"
+               "  flag : Bool := false\n  inv : count = count ∨\n    count + 1 = count + 1\n  deriving Repr\n"))
+    (cons "parenthesized tactic default" "structure P where\n  a : Nat\n  h : a = a := (by rfl)\n  b : Nat\n")
+    (cons "doc comment before the next command"
+          "structure S where\n  a : Nat\n/-- doc -/\ntheorem t : True := trivial\n")
+    (cons "public commands"
+          "section\npublic theorem t : True := trivial\nend\nsection A\npublic def f : Nat := 0\nend A\n")))
+
+;; opus1-rev-r55 units: a `/--` doc comment leaves exactly one marker that blanks back to the old stripped
+;; bytes, a public theorem inside an unnamed section is recorded, and the bypass fixtures and controls scan as
+;; expected.
+(def rv-st-r55-units (ok) !io
+  (let* ((src "structure S where\n  /-- a\n  b -/\n  x : Nat\n")
+         (marked (rv-strip-lean-keep-docs src))
+         (ok (rv-st-check ok (and (fx= (rv-count-substr marked (rv-doc-mark) 0 0) 1)
+                                  (equal (rv-blank-doc-marks marked) (rv-strip-lean-comments-and-strings src))
+                                  (fx= (len marked) (len (rv-strip-lean-comments-and-strings src))))
+               "a doc comment must leave one aligned marker that blanks back to the plain stripped code"))
+         (pub (rv-list-public-theorems (rv-strip-lean-keep-docs "section\npublic theorem t : True := trivial\nend\n")))
+         (ok (rv-st-check ok (equal pub (list "t")) "'public theorem' inside an unnamed section must be recorded")))
+    (rv-st-r51-scan-all (rv-st-r55-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r55-bad-fixtures) 'err ok))))
 
 ;; Write each `#(label flag expected-rc text)` gate fixture under tdir, run it through `flag`
 ;; (`--audit-lean-file` or `--scan-lean-file`) and check the exit code.
@@ -5669,6 +5822,7 @@
                         (string-join pr-ok ", ") ")")))
              (ok (rv-st-r51-units ok))
              (ok (rv-st-r53-units ok))
+             (ok (rv-st-r55-units ok))
              ;; make verify-acr: an ACR file that audits nothing must make Lean print nothing; one that audits must
              ;; print exactly its reports (wrapped lists included) and no other line.
              (acr-two (list "A.t" "A.u"))
@@ -7236,7 +7390,8 @@
 ;; `set_option`, macro/notation shape and `#` command checks. Returns ('ok . #(public private audited)) or ('err . msg).
 (def rv-static-gate (raw label no-macro)
   (let* ((gw (rv-raw-import-guard raw label))
-         (stripped (rv-strip-lean-comments-and-strings raw))
+         (marked (rv-strip-lean-keep-docs raw))
+         (stripped (rv-blank-doc-marks marked))
          (bad (append (rv-find-forbidden-tokens stripped)
                       (if (and no-macro (rv-has-macro-word-p stripped 0 (len stripped)))
                         (list "macro")
@@ -7247,7 +7402,7 @@
        (cons 'err (cat label ": forbidden token(s) ["
                        (string-join (s/uniq-sorted (s/sort-strings bad)) ", ") "]")))
       (t
-       (let ((sc (rv-scan-lean-decls stripped)))
+       (let ((sc (rv-scan-lean-decls marked)))
          (if (eq (car sc) 'ok) sc (cons 'err (cat label ": " (cdr sc)))))))))
 
 ;; Run the static Lean 4 proof-gate audit on one file (`rv-static-gate`) plus one exact `#print axioms` command per
