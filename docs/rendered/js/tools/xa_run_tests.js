@@ -2680,6 +2680,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_prop_cli_test.aln",
     "tests/exp_regex_test.aln",
     "tests/exp_regex_redos_test.aln",
+    "tests/exp_regex_diff_test.aln",
+    "tests/exp_regex_perf_time.aln",
     "tests/exp_deflate_test.aln",
     "tests/exp_deflate_bomb_time.aln",
     "tests/exp_crypto_test.aln",
