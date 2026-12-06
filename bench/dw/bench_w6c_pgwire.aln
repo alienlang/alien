@@ -1,0 +1,53 @@
+;;; bench/dw/bench_w6c_pgwire.aln -- Wave 6C Live Loopback PostgreSQL v3.0 Wire Protocol Server & E2E Driver
+;;; Launches a live loopback 127.0.0.1 PostgreSQL v3.0 TCP server loaded with `sales`, `events`, and `quotes`,
+;;; prints `PGWIRE_LISTEN_PORT=<port>`, serves external clients for up to 15 seconds (or until sentinel file
+;;; `/tmp/alien-dw-w6c-stop` appears), and shuts down cleanly!
+
+(import result :as res)
+(import exp.dw.schema :as s)
+(import exp.dw.column :as c)
+(import exp.dw.pgwire_server :as pgs)
+
+;; Build one 3-column (i64, i64, f64) row.
+(def- mk-r3 ((a i64) (b i64) (v f64)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list (list (s/DwValI64 a) (s/DwValI64 b) (s/DwValF64 v))))
+
+;; Build one 3-column table (c0:i64, c1:i64, c2:f64).
+(def- mk-tbl3 ((sbbf i64-vec) (nm str) (c0 str) (c1 str) (c2 str) (rows (list (pvec s/DwVal)))) -> c/DwTable
+  (let ((sc (match (s/dw-make-schema nm
+                     (s/dw-pvec-from-list
+                       (list (s/make-dwcoldef c0 (s/DwI64) nil)
+                             (s/make-dwcoldef c1 (s/DwI64) nil)
+                             (s/make-dwcoldef c2 (s/DwF64) nil)))
+                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e))))))
+    (c/dw-build-table-from-rows sbbf sc (s/dw-pvec-from-list rows) 0)))
+
+;; Wait up to `rem-ms` polling every 50ms until stop sentinel file exists.
+(def- wait-until-stop ((sentinel str) (rem-ms i64)) -> bool (!io !fs-ro !actors)
+  (cond
+    ((fx<= rem-ms 0) t)
+    ((not (null (sys-stat sentinel))) t)
+    (t (progn (recv-timeout 50) (wait-until-stop sentinel (fx- rem-ms 50))))))
+
+;; Start loopback PG v3 server, write port to `/tmp/alien-dw-w6c.port`, wait for external test client, stop cleanly.
+(def main () -> i64 (!io !fs !fs-ro !net !actors !try)
+  (let* ((sbbf (s/dw-sbbf-make-table))
+         (cfg (s/dw-default-config))
+         (t-sales (mk-tbl3 sbbf "sales" "id" "reg" "amt"
+                    (list (mk-r3 1 1 10.0) (mk-r3 2 1 20.0) (mk-r3 3 1 30.0)
+                          (mk-r3 4 2 50.0) (mk-r3 5 2 50.0) (mk-r3 6 3 5.0))))
+         (t-ev (mk-tbl3 sbbf "events" "sym" "ts" "qty"
+                 (list (mk-r3 1 100 1.0) (mk-r3 1 250 2.0) (mk-r3 2 50 3.0))))
+         (t-qt (mk-tbl3 sbbf "quotes" "sym" "ts" "px"
+                 (list (mk-r3 1 90 10.5) (mk-r3 1 200 11.5) (mk-r3 1 300 99.0))))
+         (cat0 (map-put (map-put (map-put (make-map) "sales" t-sales) "events" t-ev) "quotes" t-qt))
+         (srv (match (pgs/dw-pg-server-start cfg cat0 0)
+                ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (port (pgs/dwpgserver-port srv))
+         (_wp (write-file "/tmp/alien-dw-w6c.port" (str port))))
+    (print "PGWIRE_LISTEN_PORT=" port)
+    (wait-until-stop "/tmp/alien-dw-w6c.stop" 15000)
+    (let ((ok (pgs/dw-pg-server-stop srv)))
+      (print "PGWIRE_STOPPED_OK=" ok)
+      (if ok 0 1))))
