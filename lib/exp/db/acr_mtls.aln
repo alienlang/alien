@@ -83,8 +83,9 @@
   ;; Use independently generated 32-byte peer keys. ms bounds the handshake and each incoming frame separately.
   (def mtls-call ((host str) (port i64) (pin str) (peer str) (secret str) (payload str) (ms i64))
       -> (res/Result str str) (!io !fs-ro)
-    (if (or (not (timeout-ok ms)) (not (fx= (len pin) 32)) (not (fx= (len secret) 32))
-            (fx= (len peer) 0) (fx> (len peer) 255) (fx> (len payload) (fx- (limit) (fx+ 33 (len peer)))))
+    (if (or (not (timeout-ok ms)) (fx<= port 0) (fx> port 65535) (not (fx= (len pin) 32))
+            (not (fx= (len secret) 32)) (fx= (len peer) 0) (fx> (len peer) 255)
+            (fx> (len payload) (fx- (limit) (fx+ 33 (len peer)))))
       (res/Err "invalid TLS RPC configuration or payload")
       (let ((c (tls/acr-tls-connect-pinned host port pin ms)))
         (if (null c) (res/Err "TLS RPC handshake failed") (client-exchange c pin peer secret payload ms)))))
