@@ -795,7 +795,8 @@
       (equal sname "renameat") (equal sname "fchmodat") (equal sname "ppoll") (equal sname "dup3")
       (equal sname "pipe2") (equal sname "renameat2") (equal sname "getrandom") (equal sname "statx")
       (equal sname "prctl") (equal sname "accept4") (equal sname "prlimit64") (equal sname "seccomp")
-      (equal sname "close_range") (equal sname "fchmod")))
+      (equal sname "close_range") (equal sname "fchmod")
+      (equal sname "io_uring_setup") (equal sname "io_uring_enter")))
 
 ;; Checks whether an operand refers to static imm-data or an immutable SSA value.
 (def xa-air-v-op-immutable-p (op valtbl blocks)
