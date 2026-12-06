@@ -6004,7 +6004,7 @@ def xa_air_rt_w2p_pool_part_17():
                 ],
                 [sym("portable")]
             ],
-            [sym("call-void"), "rt_w2p_fut_drain_dead", [sym("tc-load"), sym("base")]],
+            [sym("call-void"), "rt_w2p_fut_gc_pressure"],
             [
                 sym("let*"),
                 [
@@ -6248,10 +6248,77 @@ def xa_air_rt_w2p_pool_part_17():
         ]
     ]
 
-# Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_can_cache .. rt_w2p_fut_cache_and_free (2 routines).
+# Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_gc_pressure .. rt_w2p_fut_cache_and_free (4 routines).
 # local
 def xa_air_rt_w2p_pool_part_18():
     return [
+        [
+            sym("routine"),
+            "rt_w2p_fut_gc_pressure",
+            None,
+            sym("->"),
+            None,
+            [
+                sym("let"),
+                [
+                    [
+                        sym("tab"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 69720]], 0]
+                    ],
+                    [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
+                ],
+                [sym("if"), [sym("=="), sym("tab"), 0], [sym("ret")]],
+                [
+                    sym("let"),
+                    [
+                        [sym("flen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8]],
+                        [sym("fhd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 24]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("!="), sym("sb"), 1],
+                            [sym("!="), sym("sb"), 2],
+                            [sym(">="), sym("flen"), 64],
+                            [sym(">="), sym("flen"), [sym("shl"), [sym("shr"), sym("fhd"), 32], 1]]
+                        ],
+                        [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
+                    ]
+                ]
+            ],
+            [sym("call-void"), "rt_w2p_fut_drain_dead", [sym("tc-load"), sym("base")]]
+        ],
+        [
+            sym("routine"),
+            "rt_w2p_hold_gc_pressure",
+            None,
+            sym("->"),
+            None,
+            [
+                sym("let"),
+                [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("!="), sym("sb"), 1], [sym("!="), sym("sb"), 2]],
+                    [
+                        sym("let"),
+                        [[sym("stats"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 69704]]]],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("u>="), [sym("load"), sym("i64"), sym("stats"), 0], 134217728],
+                                [sym("u>="), [sym("load"), sym("i64"), sym("stats"), 8], 256]
+                            ],
+                            [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
+                        ]
+                    ]
+                ]
+            ],
+            [sym("tailcall"), "rt_w2p_fut_gc_pressure"]
+        ],
         [
             sym("routine"),
             "rt_w2p_fut_can_cache",
