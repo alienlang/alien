@@ -1,5 +1,5 @@
 ;;; lib/acr_tls_crypto.aln -- TLS 1.3 crypto primitives shared by lib/acr_tls.aln
-;;; Byte helpers, field encoding for X25519, Poly1305, AES-128 key schedule and GHASH helpers, HKDF-SHA256 and the
+;;; Byte helpers, HKDF-SHA256 and the
 ;;; TLS 1.3 key schedule, SHA-512, Ed25519 table helpers, NIST P-256 ECDSA, RSA-PSS/PKCS1-SHA256 and DER builders.
 ;;; Its few macros only emit constants and lane expressions: the Ed25519 base-point comb table (computed at compile
 ;;; time with exact integers), the SHA-512 constant tables and the SHA-512 32-bit lane rotations.
@@ -7,16 +7,15 @@
 
 (module acr_tls_crypto
   (export
-    bytes-ct-eq ascii-lower-byte random32 random32-pair bytes-xor bytes-u16-be bytes-u24-be bytes-u32-be Word64 make-word64
-    word64-hi word64-lo word64-be u16-be-at u24-be-at decimal-to-le32 le32-decimal u32 zero-bytes Field
-    fp-small fp-load fp-to-bytes fp-eq fp-select-limb scalar-bit x25519-clamp-scalar tls-cipher-key-len
+    bytes-ct-eq ascii-lower-byte bytes-xor bytes-u16-be bytes-u24-be bytes-u32-be Word64 make-word64
+    word64-hi word64-lo word64-be u16-be-at u24-be-at decimal-to-le32 le32-decimal u32 zero-bytes tls-cipher-key-len
     hkdf-extract-impl hkdf-expand-impl hkdf-expand-label-impl derive-secret-impl zero-key
-    tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl ed-d2 ed-d
-    ed-By ed-sqrt-minus-one ed-Bx ed-identity ed-table-store ed-table-entry ed-comb-digits ed-comb-entry ed-expand-secret
+    tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl
+    ed-identity ed-table-store ed-table-entry ed-comb-digits ed-comb-entry ed-expand-secret
     ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
     ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
     der-bitstring ed25519-oid P256Point)
-  (import acr_net)
+  (import exp.crypto_field25519)
 
   ;; ============================================================
   ;; 1. Byte helpers and constant-time comparison
@@ -42,21 +41,6 @@
   ;; Lowercase one ASCII byte while leaving nonletters unchanged.
   (def ascii-lower-byte ((c i64)) -> i64
     (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
-
-  ;; Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-  (def- random-uuid () -> str !fs-ro
-    (let ((u (read-file "/proc/sys/kernel/random/uuid")))
-      (if (fx= (len u) 37) u (error "Could not read kernel random UUID"))))
-
-  ;; Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
-  (def random32 () -> str !fs-ro
-    (sha256 (cat (random-uuid) (random-uuid) (random-uuid))))
-
-  ;; Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-  ;; random32 seed, so a handshake reads the kernel UUID source three times instead of six.
-  (def random32-pair () -> (pair str str) !fs-ro
-    (let ((seed (random32)))
-      (cons (hkdf-expand-label-impl seed "alien key share" "" 32) (hkdf-expand-label-impl seed "alien hello random" "" 32))))
 
   ;; XOR equal-length byte strings from end to front to produce a forward byte list.
   (def- bytes-xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
@@ -91,7 +75,7 @@
 
   ;; Read 16-bit big-endian from string.
   (def u16-be-at ((s str) (i i64)) -> i64
-    (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+    (bytes-u16be-at s i))
 
   ;; Read 24-bit big-endian from string.
   (def u24-be-at ((s str) (i i64)) -> i64
@@ -124,92 +108,6 @@
 
   ;; Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
   (def zero-bytes ((n i64)) -> str (zero-bytes-run n))
-
-  ;; ============================================================
-  ;; 2. RFC 7748 X25519 field encoding
-  ;; ============================================================
-
-  ;; Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
-  ;; modulo p. Limbs are kept nonnegative.
-  (type Field (i64-vec 10))
-
-  ;; Build the public field constants smaller than one limb.
-  (def fp-small ((x i64)) -> Field (put (i64-vec-make 10 0) 0 x))
-
-  ;; Bit width of limb i.
-  (def- fp-width ((i i64)) -> i64 (if (fx= (fxand i 1) 0) 26 25))
-
-  ;; Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255.
-  (def- fp-load-bits ((s str) (b i64) (acc i64) (nbits i64) (i i64) (v (!i64-vec 10))) -> Field
-    (cond
-      ((fx= i 10) v)
-      ((fx>= nbits (fp-width i))
-       (let (((v (!i64-vec 10)) (put v i (fxand acc (fx- (fxshl 1 (fp-width i)) 1)))))
-         (fp-load-bits s b (fxshr acc (fp-width i)) (fx- nbits (fp-width i)) (fx+ i 1) v)))
-      (t (fp-load-bits s (fx+ b 1) (fxor acc (fxshl (byte s b) nbits)) (fx+ nbits 8) i v))))
-
-  ;; Load a 32-byte little-endian field element, ignoring bit 255.
-  (def fp-load ((s str)) -> Field
-    (fp-load-bits s 0 0 0 0 (i64-vec-make 10 0)))
-
-  ;; Copy limbs i.. of a into the unique vector v.
-  (def- fp-copy ((a Field) (v (!i64-vec 10)) (i i64)) -> (!i64-vec 10)
-    (if (fx= i 10) v
-      (let (((v (!i64-vec 10)) (put v i (i64-vec-ref a i))))
-        (fp-copy a v (fx+ i 1)))))
-
-  ;; One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
-  ;; added back to limb 0 times fold (19, or 0 to drop bit 255).
-  (def- fp-norm-pass ((v (!i64-vec 10)) (i i64) (c i64) (fold i64)) -> (!i64-vec 10)
-    (if (fx= i 10)
-      (let* ((x (fx+ (i64-vec-ref v 0) (fx* c fold)))
-             ((v (!i64-vec 10)) (put v 0 x)))
-        v)
-      (let* ((x (fx+ (i64-vec-ref v i) c))
-             ((v (!i64-vec 10)) (put v i (fxand x (fx- (fxshl 1 (fp-width i)) 1)))))
-        (fp-norm-pass v (fx+ i 1) (fxshr x (fp-width i)) fold))))
-
-  ;; Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
-  ;; [0, 2^255) with every limb within its width.
-  (def- fp-normalize ((a Field)) -> Field
-    (let (((v (!i64-vec 10)) (fp-norm-pass (fp-copy a (i64-vec-make 10 0) 0) 0 0 19)))
-      (fp-norm-pass v 0 0 19)))
-
-  ;; Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p.
-  (def- fp-ge-p ((v Field) (i i64) (c i64)) -> i64
-    (if (fx= i 10) c (fp-ge-p v (fx+ i 1) (fxshr (fx+ (i64-vec-ref v i) c) (fp-width i)))))
-
-  ;; Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits).
-  (def- fp-pack ((v Field) (i i64) (acc i64) (nbits i64) (out (list str))) -> str
-    (cond
-      ((fx>= nbits 8) (fp-pack v i (fxshr acc 8) (fx- nbits 8) (cons (bytes-byte (fxand acc 255)) out)))
-      ((fx= i 10) (bytes-concat (reverse (cons (bytes-byte acc) out))))
-      (t (fp-pack v (fx+ i 1) (fxor acc (fxshl (i64-vec-ref v i) nbits)) (fx+ nbits (fp-width i)) out))))
-
-  ;; Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
-  ;; (add 19, drop bit 255) exactly when the value is at least p.
-  (def fp-to-bytes ((a Field)) -> str
-    (let* ((n (fp-normalize a))
-           (x0 (fx+ (i64-vec-ref n 0) (fx* 19 (fp-ge-p n 0 19))))
-           ((v (!i64-vec 10)) (fp-copy n (i64-vec-make 10 0) 0))
-           ((v (!i64-vec 10)) (put v 0 x0)))
-      (fp-pack (fp-norm-pass v 0 0 0) 0 0 0 nil)))
-
-  ;; Public curve-point validation compares canonical field encodings.
-  (def fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
-
-  ;; One limb of a masked coordinate selection.
-  (def fp-select-limb ((a Field) (b Field) (mask i64) (i i64)) -> i64
-    (let ((x (i64-vec-ref a i))) (fxxor x (fxand mask (fxxor x (i64-vec-ref b i))))))
-
-  ;; Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt.
-  (def scalar-bit ((s str) (i i64)) -> i64
-    (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
-
-  ;; Clear the low three bits and top bit, then set bit 254 (RFC 7748).
-  (def x25519-clamp-scalar ((k str)) -> str
-    (cat (bytes-byte (fxand (byte k 0) 248)) (sub k 1 31)
-         (bytes-byte (fxor (fxand (byte k 31) 127) 64))))
 
   ;; ============================================================
   ;; 3. TLS 1.3 AEAD suite parameters
@@ -444,60 +342,25 @@
   (def sha512-impl ((msg str)) -> str
     (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-init (sha512-h0) 0 (i64-vec-make 16 0))))
 
-  ;; Twice the Edwards constant, used in the extended-coordinate addition formula.
-  (def ed-d2 () -> Field (i64-vec-from-list (list 45281625 27714825 36363642 13898781 229458 15978800 54557047 27058993 29715967 9444199)))
-
-  ;; Ed25519 curve constant d = -121665 / 121666 mod p.
-  (def ed-d () -> Field (i64-vec-from-list (list 56195235 13857412 51736253 6949390 114729 24766616 60832955 30306712 48412415 21499315)))
-
-  ;; Ed25519 base point y coordinate (4/5 mod p).
-  (def ed-By () -> Field (i64-vec-from-list (list 40265304 26843545 13421772 20132659 26843545 6710886 53687091 13421772 40265318 26843545)))
-
-  ;; RFC 8032 square root of -1, used when the first root candidate has the opposite square.
-  (def ed-sqrt-minus-one () -> Field
-    (i64-vec-from-list (list 34513072 25610706 9377949 3500415 12389472 33281959 41962654 31548777 326685 11406482)))
-
-  ;; Ed25519 base point x coordinate.
-  (def ed-Bx () -> Field (i64-vec-from-list (list 52811034 25909283 16144682 17082669 27570973 30858332 40966398 8378388 20764389 8758491)))
-
   ;; Ed25519 identity point.
   (def ed-identity () -> (list Field) (list (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
 
-  ;; Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table.
-  (def ed-table-store ((tbl (!i64-vec 640)) (pt (list Field)) (base i64) (i i64)) -> (!i64-vec 640)
-    (if (fx= i 40) tbl
-      (let (((tbl (!i64-vec 640)) (put tbl (fx+ base i) (i64-vec-ref (nth (fx/ i 10) pt) (fxmod i 10)))))
-        (ed-table-store tbl pt base (fx+ i 1)))))
+  ;; Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table.
+  (def ed-table-store ((tbl (!i64-vec 320)) (pt (list Field)) (base i64)) -> (!i64-vec 320)
+    (let* (((tbl (!i64-vec 320)) (ed-table-store-field tbl (nth 0 pt) base))
+           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (nth 1 pt) (fx+ base 5)))
+           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (nth 2 pt) (fx+ base 10))))
+      (ed-table-store-field tbl (nth 3 pt) (fx+ base 15))))
 
-  ;; Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
-  (def- ed-digit-masks ((digit i64) (m (!i64-vec 16)) (j i64)) -> (i64-vec 16)
-    (if (fx= j 16) m
-      (let (((m (!i64-vec 16)) (put m j (fx- 0 (fxand (fxshr (fx- (fxxor j digit) 1) 8) 1)))))
-        (ed-digit-masks digit m (fx+ j 1)))))
-
-  ;; OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
-  (def- ed-table-limb ((tbl (i64-vec 640)) (masks (i64-vec 16)) (off i64) (j i64) (acc i64)) -> i64
-    (if (fx= j 16) acc
-      (ed-table-limb tbl masks (fx+ off 40) (fx+ j 1)
-        (fxor acc (fxand (i64-vec-ref masks j) (i64-vec-ref tbl off))))))
-
-  ;; Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
-  (def- ed-table-coord ((tbl (i64-vec 640)) (masks (? (i64-vec 16))) (digit i64) (c i64) (v (!i64-vec 10)) (i i64)) -> Field
-    (if (fx= i 10) v
-      (let* ((off (fx+ (fx* c 10) i))
-             (x (if (null masks) (i64-vec-ref tbl (fx+ (fx* digit 40) off)) (ed-table-limb tbl masks off 0 0)))
-             ((v (!i64-vec 10)) (put v i x)))
-        (ed-table-coord tbl masks digit c v (fx+ i 1)))))
-
-  ;; Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
-  (def ed-table-entry ((tbl (i64-vec 640)) (digit i64) (secret bool)) -> (list Field)
-    (let ((masks (if secret (ed-digit-masks digit (i64-vec-make 16 0) 0) nil)))
-      (list (ed-table-coord tbl masks digit 0 (i64-vec-make 10 0) 0) (ed-table-coord tbl masks digit 1 (i64-vec-make 10 0) 0)
-            (ed-table-coord tbl masks digit 2 (i64-vec-make 10 0) 0) (ed-table-coord tbl masks digit 3 (i64-vec-make 10 0) 0))))
+  ;; Read [digit]P; secret digits use the full masked scan, public ones a direct index.
+  (def ed-table-entry ((tbl (i64-vec 320)) (digit i64) (secret bool)) -> (list Field)
+    (let ((m (ed-table-masks digit secret)))
+      (list (ed-table-coord tbl m digit 0) (ed-table-coord tbl m digit 5)
+            (ed-table-coord tbl m digit 10) (ed-table-coord tbl m digit 15))))
 
   ;; Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
   ;; string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
-  ;; ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+  ;; five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
   (defmacro ed-comb-table-lit ()
     (let* ((p 57896044618658097711785492504343953926634992332820282019728792003956564819949)
            (pow (lambda (self b e acc)
@@ -512,11 +375,9 @@
                     (cons (mod (* (+ (* x1 y2) (* y1 x2)) (- 1 k) q) p)
                           (mod (* (+ (* y1 y2) (* x1 x2)) (+ 1 k) q) p)))))
            (limbs (lambda (self v i acc)
-                    (if (= i 10) acc
-                      (let* ((w (if (= (mod i 2) 0) 67108864 33554432)) (l (mod v w)))
-                        (self self (/ v w) (+ i 1)
-                          (cons (bytes-byte (/ l 16777216)) (cons (bytes-byte (mod (/ l 65536) 256))
-                            (cons (bytes-byte (mod (/ l 256) 256)) (cons (bytes-byte (mod l 256)) acc)))))))))
+                    (if (= i 5) acc
+                      (let ((r 2251799813685248))
+                        (self self (/ v r) (+ i 1) (cons (sub (bytes-u64 (mod v r)) 0 7) acc))))))
            (niels (lambda (pt acc)
                     (let ((x (car pt)) (y (cdr pt)))
                       (limbs limbs (mod (* 2 d x y) p) 0
@@ -556,21 +417,20 @@
 
   ;; One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
   (def- ed-comb-limb ((tbl str) (off i64) (m (i64-vec 9))) -> i64
-    (fxor (fxor (fxor (fxand (i64-vec-ref m 1) (bytes-u32-at tbl off))
-                      (fxand (i64-vec-ref m 2) (bytes-u32-at tbl (fx+ off 120))))
-                (fxor (fxand (i64-vec-ref m 3) (bytes-u32-at tbl (fx+ off 240)))
-                      (fxand (i64-vec-ref m 4) (bytes-u32-at tbl (fx+ off 360)))))
-          (fxor (fxor (fxand (i64-vec-ref m 5) (bytes-u32-at tbl (fx+ off 480)))
-                      (fxand (i64-vec-ref m 6) (bytes-u32-at tbl (fx+ off 600))))
-                (fxor (fxand (i64-vec-ref m 7) (bytes-u32-at tbl (fx+ off 720)))
-                      (fxand (i64-vec-ref m 8) (bytes-u32-at tbl (fx+ off 840)))))))
+    (fxor (fxor (fxor (fxand (i64-vec-ref m 1) (bytes-u56-at tbl off))
+                      (fxand (i64-vec-ref m 2) (bytes-u56-at tbl (fx+ off 105))))
+                (fxor (fxand (i64-vec-ref m 3) (bytes-u56-at tbl (fx+ off 210)))
+                      (fxand (i64-vec-ref m 4) (bytes-u56-at tbl (fx+ off 315)))))
+          (fxor (fxor (fxand (i64-vec-ref m 5) (bytes-u56-at tbl (fx+ off 420)))
+                      (fxand (i64-vec-ref m 6) (bytes-u56-at tbl (fx+ off 525))))
+                (fxor (fxand (i64-vec-ref m 7) (bytes-u56-at tbl (fx+ off 630)))
+                      (fxand (i64-vec-ref m 8) (bytes-u56-at tbl (fx+ off 735)))))))
 
-  ;; Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0].
-  (def- ed-comb-coord ((tbl str) (off i64) (m (i64-vec 9)) (one i64) (v (!i64-vec 10)) (i i64)) -> Field
-    (if (fx= i 10) v
-      (let (((v (!i64-vec 10)) (put v i (fxor (ed-comb-limb tbl (fx+ off (fx* i 4)) m)
-                                              (if (fx= i 0) (fxand one (i64-vec-ref m 0)) 0)))))
-        (ed-comb-coord tbl off m one v (fx+ i 1)))))
+  ;; Read the five limbs of a coordinate and include the identity limb under mask m[0].
+  (def- ed-comb-coord ((tbl str) (off i64) (m (i64-vec 9)) (one i64)) -> Field
+    (make-field (fxor (ed-comb-limb tbl off m) (fxand one (i64-vec-ref m 0)))
+                (ed-comb-limb tbl (fx+ off 7) m) (ed-comb-limb tbl (fx+ off 14) m)
+                (ed-comb-limb tbl (fx+ off 21) m) (ed-comb-limb tbl (fx+ off 28) m)))
 
   ;; Masks selecting entry |digit| (0 meaning the identity) of a comb row.
   (def- ed-comb-masks ((a i64) (m (!i64-vec 9)) (j i64)) -> (i64-vec 9)
@@ -584,9 +444,9 @@
            (a (fx- digit (fx* (fx* 2 neg) digit)))
            (m (ed-comb-masks a (i64-vec-make 9 0) 0))
            (tbl (ed-comb-table))
-           (base (fx* row 960)))
-      (cons (list (ed-comb-coord tbl base m 1 (i64-vec-make 10 0) 0) (ed-comb-coord tbl (fx+ base 40) m 1 (i64-vec-make 10 0) 0)
-                  (ed-comb-coord tbl (fx+ base 80) m 0 (i64-vec-make 10 0) 0))
+           (base (fx* row 840)))
+      (cons (list (ed-comb-coord tbl base m 1) (ed-comb-coord tbl (fx+ base 35) m 1)
+                  (ed-comb-coord tbl (fx+ base 70) m 0))
             neg)))
 
   ;; Expand Ed25519 secret: returns (cons scalar prefix).

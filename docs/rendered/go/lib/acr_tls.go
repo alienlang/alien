@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 3 structs | 54 effectful]
+// [Alien pure view (go) | 159 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -188,6 +188,8 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // import acr_tls_crypto
 
+// import exp.crypto_field25519
+
 // import acr_tls_asn1
 
 // import acr_tls_msg
@@ -208,382 +210,32 @@ func acrTlsLoadSystemCa() string {
 	return pemLoadSystemCa()
 }
 
-// Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
-// of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
-// macro
-func fpReducePasses(n any) any {
-	limb := func(i any) any {
-		return alSym(alCat("v", alStr(i)))
-	}
-	width := func(i any) any {
-		if (alMod(i, 2) == 0) {
-			return 26
-		} else {
-			return 25
-		}
-	}
-	mask := func(i any) any {
-		if (alMod(i, 2) == 0) {
-			return 67108863
-		} else {
-			return 33554431
-		}
-	}
-	addPass := func(self any, i any, acc any) any {
-		if (i >= 10) {
-			return alCons([]any{alSym("v0"), []any{alSym("fx+"), alSym("v0"), []any{alSym("fx*"), alSym("c"), 19}}}, acc)
-		} else {
-			v := limb(i)
-			acc1 := func() any { if (i == 0) { return acc }; return alCons([]any{v, []any{alSym("fx+"), v, alSym("c")}}, acc) }()
-			acc2 := alCons([]any{alSym("c"), []any{alSym("fxshr"), v, width(i)}}, acc1)
-			acc3 := alCons([]any{v, []any{alSym("fxand"), v, mask(i)}}, acc2)
-			return self(self, (i + 1), acc3)
-		}
-	}
-	passes := func(self any, p any, acc any) any {
-		if (p >= n) {
-			return acc
-		} else {
-			return self(self, (p + 1), addPass(addPass, 0, acc))
-		}
-	}
-	tail := []any{
-		[]any{alSym("v0"), []any{alSym("fxand"), alSym("v0"), 67108863}},
-		[]any{alSym("v1"), []any{alSym("fx+"), alSym("v1"), []any{alSym("fxshr"), alSym("v0"), 26}}},
-	}
-	limbs := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return acc
-		} else {
-			return self(self, (i - 1), alCons(limb(i), acc))
-		}
-	}
-	bnds := reverse(
-		alCons([]any{
-			[]any{alSym("r"), []any{alSym("!i64-vec"), 10}},
-			[]any{alSym("i64-vec-from-list"), alCons(alSym("list"), limbs(limbs, 9, nil))},
-		}, append(tail, passes(passes, 0, nil))),
-	)
-	return []any{alSym("let*"), bnds, alSym("r")}
-}
-
-// Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b.
-// macro
-func fpBinopReduce(op any, a any, b any) any {
-	go_ := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return alCons(alSym("fp-reduce"), acc)
-		} else {
-			return self(
-				self,
-				(i - 1),
-				alCons([]any{op, []any{alSym("i64-vec-ref"), a, i}, []any{alSym("i64-vec-ref"), b, i}}, acc),
-			)
-		}
-	}
-	return go_(go_, 9, nil)
-}
-
-// Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
-// keep every intermediate limb nonnegative.
-// macro
-func fpSubReduce(a any, b any) any {
-	go_ := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return alCons(alSym("fp-reduce"), acc)
-		} else {
-			return self(
-				self,
-				(i - 1),
-				alCons([]any{
-					alSym("fx+"),
-					[]any{alSym("fx-"), []any{alSym("i64-vec-ref"), a, i}, []any{alSym("i64-vec-ref"), b, i}},
-					func() any {
-						if (i == 0) {
-							return 268435380
-						} else if (alMod(i, 2) == 0) {
-							return 268435452
-						} else {
-							return 134217724
-						}
-					}(),
-				}, acc),
-			)
-		}
-	}
-	return go_(go_, 9, nil)
-}
-
-// Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k.
-// macro
-func fpScaleReduce(a any, k any) any {
-	go_ := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return alCons(alSym("fp-reduce"), acc)
-		} else {
-			return self(self, (i - 1), alCons([]any{alSym("fx*"), k, []any{alSym("i64-vec-ref"), a, i}}, acc))
-		}
-	}
-	return go_(go_, 9, nil)
-}
-
-// Emit a 10-limb masked selection packed into a Field vector.
-// macro
-func fpSelectLimbs(a any, b any, mask any) any {
-	go_ := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return []any{alSym("i64-vec-from-list"), alCons(alSym("list"), acc)}
-		} else {
-			return self(self, (i - 1), alCons([]any{alSym("fp-select-limb"), a, b, mask, i}, acc))
-		}
-	}
-	return go_(go_, 9, nil)
-}
-
-// Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
-// i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
-// 19*b[j] and 2*a[i] are computed once.
-// macro
-func fpMulBody(a any, b any) any {
-	lsym := func(pfx any, i any) any {
-		return alSym(alCat(pfx, alStr(i)))
-	}
-	sumFold := func(self any, acc any, xs any) any {
-		if (xs == nil) {
-			return acc
-		} else {
-			return self(self, []any{alSym("fx+"), acc, alHead(xs)}, alTail(xs))
-		}
-	}
-	sumList := func(xs any) any {
-		return sumFold(sumFold, alHead(xs), alTail(xs))
-	}
-	term := func(i any, j any) any {
-		return []any{
-			alSym("fx*"),
-			func() any { if ((alMod(i, 2) == 1) && (alMod(j, 2) == 1)) { return lsym("a2_", i) }; return lsym("a", i) }(),
-			func() any { if ((i + j) >= 10) { return lsym("b19_", j) }; return lsym("b", j) }(),
-		}
-	}
-	terms := func(self any, k any, i any, acc any) any {
-		if (i > 9) {
-			return reverse(acc)
-		} else {
-			return self(self, k, (i + 1), alCons(term(i, alMod(((k - i) + 10), 10)), acc))
-		}
-	}
-	coeffs := func(self any, k any, acc any) any {
-		if (k < 0) {
-			return acc
-		} else {
-			return self(self, (k - 1), alCons(sumList(terms(terms, k, 0, nil)), acc))
-		}
-	}
-	loads := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return acc
-		} else {
-			return self(
-				self,
-				(i - 1),
-				alCons([]any{lsym("a", i), []any{alSym("i64-vec-ref"), a, i}}, alCons([]any{lsym("b", i), []any{alSym("i64-vec-ref"), b, i}}, acc)),
-			)
-		}
-	}
-	scaled := func(self any, i any, acc any) any {
-		if (i > 9) {
-			return acc
-		} else {
-			return self(
-				self,
-				(i + 1),
-				append(
-					acc,
-					alCons([]any{lsym("b19_", i), []any{alSym("fx*"), 19, lsym("b", i)}}, func() any { if (alMod(i, 2) == 1) { return []any{[]any{lsym("a2_", i), []any{alSym("fx*"), 2, lsym("a", i)}}} }; return nil }()),
-				),
-			)
-		}
-	}
-	bnds := scaled(scaled, 1, loads(loads, 9, nil))
-	return []any{alSym("let*"), bnds, alCons(alSym("fp-reduce"), coeffs(coeffs, 9, nil))}
-}
-
-// Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
-// i+j >= 10 fold by 19 (so 55 limb products instead of 100).
-// macro
-func fpSquareBody(a any) any {
-	asym := func(i any) any {
-		return alSym(alCat("a", alStr(i)))
-	}
-	sumFold := func(self any, acc any, xs any) any {
-		if (xs == nil) {
-			return acc
-		} else {
-			return self(self, []any{alSym("fx+"), acc, alHead(xs)}, alTail(xs))
-		}
-	}
-	sumList := func(xs any) any {
-		return sumFold(sumFold, alHead(xs), alTail(xs))
-	}
-	loads := func(self any, i any, acc any) any {
-		if (i < 0) {
-			return acc
-		} else {
-			return self(self, (i - 1), alCons([]any{asym(i), []any{alSym("i64-vec-ref"), a, i}}, acc))
-		}
-	}
-	term := func(i any, j any) any {
-		f := (func() any { if (i < j) { return 2 }; return 1 }() * func() any { if ((alMod(i, 2) == 1) && (alMod(j, 2) == 1)) { return 2 }; return 1 }() * func() any { if ((i + j) >= 10) { return 19 }; return 1 }())
-		prod := []any{alSym("fx*"), asym(i), asym(j)}
-		if (f == 1) {
-			return prod
-		} else {
-			return []any{alSym("fx*"), f, prod}
-		}
-	}
-	pairs := func(self any, k any, i any, acc any) any {
-		if (i > 9) {
-			return reverse(acc)
-		} else {
-			j := alMod(((k - i) + 10), 10)
-			return self(
-				self,
-				k,
-				(i + 1),
-				func() any { if (i <= j) { return alCons(term(i, j), acc) }; return acc }(),
-			)
-		}
-	}
-	coeffs := func(self any, k any, acc any) any {
-		if (k < 0) {
-			return acc
-		} else {
-			return self(self, (k - 1), alCons(sumList(pairs(pairs, k, 0, nil)), acc))
-		}
-	}
-	return []any{alSym("let*"), loads(loads, 9, nil), alCons(alSym("fp-reduce"), coeffs(coeffs, 9, nil))}
-}
-
-// Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
-// limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
-// 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
-// signed 61-bit fixnum range.
+// Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
 // local
-func fpReduce(v0 int64, v1 int64, v2 int64, v3 int64, v4 int64, v5 int64, v6 int64, v7 int64, v8 int64, v9 int64) Field {
-	return fpReducePasses(1)
-}
-
-// Add two field elements modulo p.
-// local
-func fpAdd(a Field, b Field) Field {
-	return fpBinopReduce(fxPlus, a, b)
-}
-
-// Subtract two field elements modulo p (adding 4p keeps every limb nonnegative).
-// local
-func fpSub(a Field, b Field) Field {
-	return fpSubReduce(a, b)
-}
-
-// Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound).
-// local
-func fpMul(a Field, b Field) Field {
-	return fpMulBody(a, b)
-}
-
-// Multiply by the public Montgomery coefficient without a full convolution.
-// local
-func fpScale(a Field, k int64) Field {
-	return fpScaleReduce(a, k)
-}
-
-// Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
-// an X25519 scalar bit.
-// local
-func fpSelect(a Field, b Field, bit int64) Field {
-	mask := alWrap((-bit))
-	var r []int64 /* len=10 */ = fpSelectLimbs(a, b, mask)
-	return r
-}
-
-// Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul.
-// local
-func fpSquare(a Field) Field {
-	return fpSquareBody(a)
-}
-
-// Repeated squares over a fixed field exponent or addition-chain segment.
-// local
-func fpSquares(a Field, count int64) Field {
-	if (count == 0) {
-		return a
+// !caps: !fs-ro
+func randomUuid() string {
+	u := readFile("/proc/sys/kernel/random/uuid")
+	if (alLen(u) == 37) {
+		return u
 	} else {
-		return fpSquares(fpSquare(a), alWrap((count - 1)))
+		panic("Could not read kernel random UUID")
 	}
 }
 
-// Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
+// Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
 // local
-func fpChain250(z Field) struct{ Head Field; Tail Field } {
-	z2 := fpSquare(z)
-	z8 := fpSquares(z2, 2)
-	z9 := fpMul(z, z8)
-	z11 := fpMul(z2, z9)
-	p5 := fpMul(fpSquare(z11), z9)
-	p10 := fpMul(fpSquares(p5, 5), p5)
-	p20 := fpMul(fpSquares(p10, 10), p10)
-	p40 := fpMul(fpSquares(p20, 20), p20)
-	p50 := fpMul(fpSquares(p40, 10), p10)
-	p100 := fpMul(fpSquares(p50, 50), p50)
-	p200 := fpMul(fpSquares(p100, 100), p100)
-	p250 := fpMul(fpSquares(p200, 50), p50)
-	return alCons(p250, z11)
+// !caps: !fs-ro
+func random32() string {
+	return sha256(alCat(randomUuid(), randomUuid(), randomUuid()))
 }
 
-// Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder.
+// Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+// random32 seed, so a handshake reads the kernel UUID source three times instead of six.
 // local
-func fpInv(z Field) Field {
-	chain := fpChain250(z)
-	return fpMul(fpSquares(alHead(chain), 5), alTail(chain))
-}
-
-// Advance the RFC 7748 Montgomery ladder in projective coordinates.
-// The ladder uses fixed-width field operations and masked swaps on every scalar bit.
-// local
-func x25519Ladder(scalar string, u Field, i int64, x2 Field, z2 Field, x3 Field, z3 Field, swap int64) string {
-	if (i < 0) {
-		x := fpSelect(x2, x3, swap)
-		z := fpSelect(z2, z3, swap)
-		return fpToBytes(fpMul(x, fpInv(z)))
-	} else {
-		bit := scalarBit(scalar, i)
-		s := (swap ^ bit)
-		nx2 := fpSelect(x2, x3, s)
-		nz2 := fpSelect(z2, z3, s)
-		nx3 := fpSelect(x3, x2, s)
-		nz3 := fpSelect(z3, z2, s)
-		a := fpAdd(nx2, nz2)
-		aa := fpSquare(a)
-		b := fpSub(nx2, nz2)
-		bb := fpSquare(b)
-		e := fpSub(aa, bb)
-		c := fpAdd(nx3, nz3)
-		d := fpSub(nx3, nz3)
-		da := fpMul(d, a)
-		cb := fpMul(c, b)
-		sum := fpAdd(da, cb)
-		diff := fpSub(da, cb)
-		return x25519Ladder(
-			scalar,
-			u,
-			alWrap((i - 1)),
-			fpMul(aa, bb),
-			fpMul(e, fpAdd(aa, fpScale(e, 121665))),
-			fpSquare(sum),
-			fpMul(u, fpSquare(diff)),
-			bit,
-		)
-	}
+// !caps: !fs-ro
+func random32Pair() struct{ Head string; Tail string } {
+	seed := random32()
+	return alCons(hkdfExpandLabelImpl(seed, "alien key share", "", 32), hkdfExpandLabelImpl(seed, "alien hello random", "", 32))
 }
 
 // Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
@@ -591,8 +243,7 @@ func x25519Scalarmult(k string, u string) string {
 	if ((!(alLen(k) == 32)) || (!(alLen(u) == 32))) {
 		panic("X25519 requires 32-byte inputs")
 	} else {
-		coord := fpLoad(u)
-		return x25519Ladder(x25519ClampScalar(k), coord, 254, fpSmall(1), fpSmall(0), coord, fpSmall(1), 0)
+		return x25519Raw(k, u)
 	}
 }
 
@@ -716,26 +367,36 @@ func chacha20UnrolledXor64(key any, ctr any, nonce any, data any, off any) any {
 	}
 	outWords := func(self any, i any, ys any, acc any) any {
 		if (ys == nil) {
-			return alCons(alSym("cat"), reverse(acc))
+			return []any{alSym("let*"), reverse(acc), []any{alSym("strbuf-to-str"), alSym("buf")}}
 		} else {
 			pos := func() any { if (i == 0) { return off }; return []any{alSym("fx+"), off, (i * 4)} }()
+			word := []any{
+				alSym("fxxor"),
+				[]any{alSym("fx+"), xsym(i), alHead(ys)},
+				[]any{alSym("bytes-u32-at"), data, pos},
+			}
 			return self(
 				self,
 				(i + 1),
 				alTail(ys),
 				alCons([]any{
-					alSym("bytes-u32"),
-					[]any{
-						alSym("fxxor"),
-						[]any{alSym("fx+"), xsym(i), alHead(ys)},
-						[]any{alSym("bytes-u32-at"), data, pos},
-					},
+					[]any{alSym("buf"), alSym("!strbuf")},
+					[]any{alSym("strbuf-push-u32!"), alSym("buf"), word},
 				}, acc),
 			)
 		}
 	}
 	allBnds := reverse(rounds(rounds, 10, reverse(initBnds)))
-	return []any{alSym("let*"), allBnds, outWords(outWords, 0, inits, nil)}
+	return []any{
+		alSym("let*"),
+		allBnds,
+		outWords(
+			outWords,
+			0,
+			inits,
+			[]any{[]any{[]any{alSym("buf"), alSym("!strbuf")}, []any{alSym("strbuf-new"), 64}}},
+		),
+	}
 }
 
 // XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
@@ -1757,27 +1418,27 @@ func edPointDouble(p []Field) []Field {
 
 // Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
 // local
-func edTableFill(tbl []int64 /* len=640 */, p []Field, prev []Field, j int64) []int64 /* len=640 */ {
+func edTableFill(tbl []int64 /* len=320 */, p []Field, prev []Field, j int64) []int64 /* len=320 */ {
 	if (j == 16) {
 		return tbl
 	} else {
 		cur := func() any { if (j == 2) { return edPointDouble(p) }; return edPointAdd(prev, p) }()
-		var tbl_2 []int64 /* len=640 */ = edTableStore(tbl, cur, alWrap((j * 40)), 0)
+		var tbl_2 []int64 /* len=320 */ = edTableStore(tbl, cur, alWrap((j * 20)))
 		return edTableFill(tbl_2, p, cur, alWrap((j + 1)))
 	}
 }
 
-// Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication.
+// Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
 // local
-func edTable(p []Field) []int64 /* len=640 */ {
-	var tbl []int64 /* len=640 */ = edTableStore(i64VecMake(640, 0), edIdentity(), 0, 0)
-	var tbl_2 []int64 /* len=640 */ = edTableStore(tbl, p, 40, 0)
+func edTable(p []Field) []int64 /* len=320 */ {
+	var tbl []int64 /* len=320 */ = edTableStore(i64VecMake(320, 0), edIdentity(), 0)
+	var tbl_2 []int64 /* len=320 */ = edTableStore(tbl, p, 20)
 	return edTableFill(tbl_2, p, p, 2)
 }
 
 // Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
 // local
-func edWindowLoop(scalar string, tbl []int64 /* len=640 */, secret bool, w int64, acc []Field) []Field {
+func edWindowLoop(scalar string, tbl []int64 /* len=320 */, secret bool, w int64, acc []Field) []Field {
 	if (w < 0) {
 		return acc
 	} else {
@@ -1795,7 +1456,7 @@ func edWindowLoop(scalar string, tbl []int64 /* len=640 */, secret bool, w int64
 
 // Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
 // local
-func edScalarmult(scalar string, tbl []int64 /* len=640 */, secret bool) []Field {
+func edScalarmult(scalar string, tbl []int64 /* len=320 */, secret bool) []Field {
 	return edWindowLoop(scalar, tbl, secret, 63, edIdentity())
 }
 
@@ -1879,11 +1540,13 @@ func edEncodePoint(pt []Field) string {
 	xn := fpToBytes(fpMul(x, zi))
 	yn := fpMul(y, zi)
 	enc := fpToBytes(yn)
-	if ((alAt(xn, 0) & 1) == 1) {
-		return alCat(alSub(enc, 0, 31), bytesByte((alAt(enc, 31) | 128)))
-	} else {
-		return enc
-	}
+	return alCat(alSub(enc, 0, 31), bytesByte((alAt(enc, 31) | alWrap(alShl((alAt(xn, 0) & 1), 7)))))
+}
+
+// Only public point validation uses this field equality helper.
+// local
+func fpEq(a Field, b Field) bool {
+	return alEqual(fpToBytes(a), fpToBytes(b))
 }
 
 // Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.

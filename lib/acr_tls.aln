@@ -10,7 +10,7 @@
 ;;; cache-timing hardened) with arithmetic MixColumns; GHASH (masked integer-multiply carry-less products),
 ;;; ChaCha20, Poly1305 and every tag/Finished comparison are table-free and branch-free over secret data.
 ;;; Record ciphers keep their state in unrolled locals and read inputs in place, so a block allocates only
-;;; its output words and an AEAD call never copies the whole record. Application records are sliced out of a read-ahead
+;;; its output buffer and an AEAD call never copies the whole record. Application records are sliced out of a read-ahead
 ;;; buffer carried in TLSConnection, so queued records cost one socket read between them instead of two per record.
 ;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln. Helpers live in
 ;;; lib/acr_tls_crypto.aln (primitives and constant tables), lib/acr_tls_asn1.aln (PEM, DER, X.509) and lib/acr_tls_msg.aln (records,
@@ -36,6 +36,7 @@
     acr-https-request acr-https-request-pinned acr-https-request-ca)
   (import acr_net)
   (import acr_tls_crypto)
+  (import exp.crypto_field25519)
   (import acr_tls_asn1)
   (import acr_tls_msg)
 
@@ -51,203 +52,30 @@
   (def acr-tls-load-system-ca () -> str (!fs-ro !try)
     (pem-load-system-ca))
 
+  ;; Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
+  (def- random-uuid () -> str !fs-ro
+    (let ((u (read-file "/proc/sys/kernel/random/uuid")))
+      (if (fx= (len u) 37) u (error "Could not read kernel random UUID"))))
+
+  ;; Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+  (def- random32 () -> str !fs-ro
+    (sha256 (cat (random-uuid) (random-uuid) (random-uuid))))
+
+  ;; Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+  ;; random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+  (def- random32-pair () -> (pair str str) !fs-ro
+    (let ((seed (random32)))
+      (cons (hkdf-expand-label-impl seed "alien key share" "" 32) (hkdf-expand-label-impl seed "alien hello random" "" 32))))
+
   ;; ============================================================
   ;; 1. RFC 7748 X25519
   ;; ============================================================
-
-  ;; Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
-  ;; of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
-  (defmacro fp-reduce-passes (n)
-    (let* ((limb (lambda (i) (sym (cat "v" (str i)))))
-           (width (lambda (i) (if (= (mod i 2) 0) 26 25)))
-           (mask (lambda (i) (if (= (mod i 2) 0) 67108863 33554431)))
-           (add-pass (lambda (self i acc)
-                       (if (>= i 10)
-                         (cons (list 'v0 (list 'fx+ 'v0 (list 'fx* 'c 19))) acc)
-                         (let* ((v (limb i))
-                                (acc1 (if (= i 0) acc (cons (list v (list 'fx+ v 'c)) acc)))
-                                (acc2 (cons (list 'c (list 'fxshr v (width i))) acc1))
-                                (acc3 (cons (list v (list 'fxand v (mask i))) acc2)))
-                           (self self (+ i 1) acc3)))))
-           (passes (lambda (self p acc)
-                     (if (>= p n) acc (self self (+ p 1) (add-pass add-pass 0 acc)))))
-           (tail (list '(v0 (fxand v0 67108863)) '(v1 (fx+ v1 (fxshr v0 26)))))
-           (limbs (lambda (self i acc)
-                    (if (< i 0) acc (self self (- i 1) (cons (limb i) acc)))))
-           (bnds (reverse (cons (list '(r (!i64-vec 10)) (list 'i64-vec-from-list (cons 'list (limbs limbs 9 nil))))
-                                (append tail (passes passes 0 nil))))))
-      (list 'let* bnds 'r)))
-
-  ;; Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b.
-  (defmacro fp-binop-reduce (op a b)
-    (let ((go (lambda (self i acc)
-                (if (< i 0)
-                  (cons 'fp-reduce acc)
-                  (self self (- i 1)
-                    (cons (list op (list 'i64-vec-ref a i) (list 'i64-vec-ref b i)) acc))))))
-      (go go 9 nil)))
-
-  ;; Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
-  ;; keep every intermediate limb nonnegative.
-  (defmacro fp-sub-reduce (a b)
-    (let ((go (lambda (self i acc)
-                (if (< i 0)
-                  (cons 'fp-reduce acc)
-                  (self self (- i 1)
-                    (cons (list 'fx+ (list 'fx- (list 'i64-vec-ref a i) (list 'i64-vec-ref b i))
-                                (cond ((= i 0) 268435380) ((= (mod i 2) 0) 268435452) (t 134217724)))
-                          acc))))))
-      (go go 9 nil)))
-
-  ;; Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k.
-  (defmacro fp-scale-reduce (a k)
-    (let ((go (lambda (self i acc)
-                (if (< i 0)
-                  (cons 'fp-reduce acc)
-                  (self self (- i 1)
-                    (cons (list 'fx* k (list 'i64-vec-ref a i)) acc))))))
-      (go go 9 nil)))
-
-  ;; Emit a 10-limb masked selection packed into a Field vector.
-  (defmacro fp-select-limbs (a b mask)
-    (let ((go (lambda (self i acc)
-                (if (< i 0)
-                  (list 'i64-vec-from-list (cons 'list acc))
-                  (self self (- i 1)
-                    (cons (list 'fp-select-limb a b mask i) acc))))))
-      (go go 9 nil)))
-
-  ;; Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
-  ;; i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
-  ;; 19*b[j] and 2*a[i] are computed once.
-  (defmacro fp-mul-body (a b)
-    (let* ((lsym (lambda (pfx i) (sym (cat pfx (str i)))))
-           (sum-fold (lambda (self acc xs)
-                       (if (null xs) acc (self self (list 'fx+ acc (car xs)) (cdr xs)))))
-           (sum-list (lambda (xs) (sum-fold sum-fold (car xs) (cdr xs))))
-           (term (lambda (i j)
-                   (list 'fx* (if (and (= (mod i 2) 1) (= (mod j 2) 1)) (lsym "a2_" i) (lsym "a" i))
-                         (if (>= (+ i j) 10) (lsym "b19_" j) (lsym "b" j)))))
-           (terms (lambda (self k i acc)
-                    (if (> i 9) (reverse acc)
-                      (self self k (+ i 1) (cons (term i (mod (+ (- k i) 10) 10)) acc)))))
-           (coeffs (lambda (self k acc)
-                     (if (< k 0) acc (self self (- k 1) (cons (sum-list (terms terms k 0 nil)) acc)))))
-           (loads (lambda (self i acc)
-                    (if (< i 0) acc
-                      (self self (- i 1)
-                        (cons (list (lsym "a" i) (list 'i64-vec-ref a i))
-                          (cons (list (lsym "b" i) (list 'i64-vec-ref b i)) acc))))))
-           (scaled (lambda (self i acc)
-                     (if (> i 9) acc
-                       (self self (+ i 1)
-                         (append acc
-                           (cons (list (lsym "b19_" i) (list 'fx* 19 (lsym "b" i)))
-                             (if (= (mod i 2) 1) (list (list (lsym "a2_" i) (list 'fx* 2 (lsym "a" i)))) nil)))))))
-           (bnds (scaled scaled 1 (loads loads 9 nil))))
-      (list 'let* bnds (cons 'fp-reduce (coeffs coeffs 9 nil)))))
-
-  ;; Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
-  ;; i+j >= 10 fold by 19 (so 55 limb products instead of 100).
-  (defmacro fp-square-body (a)
-    (let* ((asym (lambda (i) (sym (cat "a" (str i)))))
-           (sum-fold (lambda (self acc xs)
-                       (if (null xs) acc (self self (list 'fx+ acc (car xs)) (cdr xs)))))
-           (sum-list (lambda (xs) (sum-fold sum-fold (car xs) (cdr xs))))
-           (loads (lambda (self i acc)
-                    (if (< i 0) acc
-                      (self self (- i 1) (cons (list (asym i) (list 'i64-vec-ref a i)) acc)))))
-           (term (lambda (i j)
-                   (let ((f (* (if (< i j) 2 1) (if (and (= (mod i 2) 1) (= (mod j 2) 1)) 2 1)
-                               (if (>= (+ i j) 10) 19 1)))
-                         (prod (list 'fx* (asym i) (asym j))))
-                     (if (= f 1) prod (list 'fx* f prod)))))
-           (pairs (lambda (self k i acc)
-                    (if (> i 9) (reverse acc)
-                      (let ((j (mod (+ (- k i) 10) 10)))
-                        (self self k (+ i 1) (if (<= i j) (cons (term i j) acc) acc))))))
-           (coeffs (lambda (self k acc)
-                     (if (< k 0) acc (self self (- k 1) (cons (sum-list (pairs pairs k 0 nil)) acc))))))
-      (list 'let* (loads loads 9 nil) (cons 'fp-reduce (coeffs coeffs 9 nil)))))
-
-  ;; Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
-  ;; limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
-  ;; 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
-  ;; signed 61-bit fixnum range.
-  (def- fp-reduce ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64) (v9 i64)) -> Field
-    (fp-reduce-passes 1))
-
-  ;; Add two field elements modulo p.
-  (def- fp-add ((a Field) (b Field)) -> Field
-    (fp-binop-reduce fx+ a b))
-
-  ;; Subtract two field elements modulo p (adding 4p keeps every limb nonnegative).
-  (def- fp-sub ((a Field) (b Field)) -> Field
-    (fp-sub-reduce a b))
-
-  ;; Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound).
-  (def- fp-mul ((a Field) (b Field)) -> Field
-    (fp-mul-body a b))
-
-  ;; Multiply by the public Montgomery coefficient without a full convolution.
-  (def- fp-scale ((a Field) (k i64)) -> Field
-    (fp-scale-reduce a k))
-
-  ;; Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
-  ;; an X25519 scalar bit.
-  (def- fp-select ((a Field) (b Field) (bit i64)) -> Field
-    (let* ((mask (fx- bit))
-           ((r (!i64-vec 10)) (fp-select-limbs a b mask)))
-      r))
-
-  ;; Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul.
-  (def- fp-square ((a Field)) -> Field
-    (fp-square-body a))
-
-  ;; Repeated squares over a fixed field exponent or addition-chain segment.
-  (def- fp-squares ((a Field) (count i64)) -> Field
-    (if (fx= count 0) a (fp-squares (fp-square a) (fx- count 1))))
-
-  ;; Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
-  (def- fp-chain250 ((z Field)) -> (pair Field Field)
-    (let* ((z2 (fp-square z)) (z8 (fp-squares z2 2))
-           (z9 (fp-mul z z8)) (z11 (fp-mul z2 z9))
-           (p5 (fp-mul (fp-square z11) z9))
-           (p10 (fp-mul (fp-squares p5 5) p5))
-           (p20 (fp-mul (fp-squares p10 10) p10))
-           (p40 (fp-mul (fp-squares p20 20) p20))
-           (p50 (fp-mul (fp-squares p40 10) p10))
-           (p100 (fp-mul (fp-squares p50 50) p50))
-           (p200 (fp-mul (fp-squares p100 100) p100))
-           (p250 (fp-mul (fp-squares p200 50) p50)))
-      (cons p250 z11)))
-
-  ;; Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder.
-  (def- fp-inv ((z Field)) -> Field
-    (let ((chain (fp-chain250 z))) (fp-mul (fp-squares (car chain) 5) (cdr chain))))
-
-  ;; Advance the RFC 7748 Montgomery ladder in projective coordinates.
-  ;; The ladder uses fixed-width field operations and masked swaps on every scalar bit.
-  (def- x25519-ladder ((scalar str) (u Field) (i i64) (x2 Field) (z2 Field) (x3 Field) (z3 Field) (swap i64)) -> str
-    (if (fx< i 0)
-      (let ((x (fp-select x2 x3 swap)) (z (fp-select z2 z3 swap)))
-        (fp-to-bytes (fp-mul x (fp-inv z))))
-      (let* ((bit (scalar-bit scalar i)) (s (fxxor swap bit))
-             (nx2 (fp-select x2 x3 s)) (nz2 (fp-select z2 z3 s))
-             (nx3 (fp-select x3 x2 s)) (nz3 (fp-select z3 z2 s))
-             (a (fp-add nx2 nz2)) (aa (fp-square a)) (b (fp-sub nx2 nz2)) (bb (fp-square b))
-             (e (fp-sub aa bb)) (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
-             (da (fp-mul d a)) (cb (fp-mul c b)) (sum (fp-add da cb)) (diff (fp-sub da cb)))
-        (x25519-ladder scalar u (fx- i 1) (fp-mul aa bb)
-          (fp-mul e (fp-add aa (fp-scale e 121665))) (fp-square sum)
-          (fp-mul u (fp-square diff)) bit))))
 
   ;; Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
   (def x25519-scalarmult ((k str) (u str)) -> str
     (if (or (not (fx= (len k) 32)) (not (fx= (len u) 32)))
       (error "X25519 requires 32-byte inputs")
-      (let ((coord (fp-load u)))
-        (x25519-ladder (x25519-clamp-scalar k) coord 254 (fp-small 1) (fp-small 0) coord (fp-small 1) 0))))
+      (x25519-raw k u)))
 
   ;; X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
   ;; comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
@@ -294,14 +122,13 @@
                         'k0 'k1 'k2 'k3 'k4 'k5 'k6 'k7 ctr 'n0 'n1 'n2))
            (out-words (lambda (self i ys acc)
                         (if (null ys)
-                          (cons 'cat (reverse acc))
-                          (let ((pos (if (= i 0) off (list 'fx+ off (* i 4)))))
+                          (list 'let* (reverse acc) '(strbuf-to-str buf))
+                          (let* ((pos (if (= i 0) off (list 'fx+ off (* i 4))))
+                                 (word (list 'fxxor (list 'fx+ (xsym i) (car ys)) (list 'bytes-u32-at data pos))))
                             (self self (+ i 1) (cdr ys)
-                              (cons (list 'bytes-u32 (list 'fxxor (list 'fx+ (xsym i) (car ys))
-                                                           (list 'bytes-u32-at data pos)))
-                                    acc))))))
+                              (cons (list '(buf !strbuf) (list 'strbuf-push-u32! 'buf word)) acc))))))
            (all-bnds (reverse (rounds rounds 10 (reverse init-bnds)))))
-      (list 'let* all-bnds (out-words out-words 0 inits nil))))
+      (list 'let* all-bnds (out-words out-words 0 inits (list '((buf !strbuf) (strbuf-new 64)))))))
 
   ;; XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
   ;; are unrolled at compile time into flat locals so the state stays in registers/frame.
@@ -730,7 +557,7 @@
     (fp-mul (fp-squares (car (fp-chain250 v)) 2) v))
 
   ;; Ed25519 base point in extended coordinates (x, y, z, t).
-  (def- ed-B () -> (list Field) (list (ed-Bx) (ed-By) (fp-small 1) (fp-mul (ed-Bx) (ed-By))))
+  (def- ed-B () -> (list Field) (list (ed-bx) (ed-by) (fp-small 1) (fp-mul (ed-bx) (ed-by))))
 
   ;; Ed25519 extended point addition.
   (def- ed-point-add ((p1 (list Field)) (p2 (list Field))) -> (list Field)
@@ -760,27 +587,27 @@
       (list (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
 
   ;; Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-  (def- ed-table-fill ((tbl (!i64-vec 640)) (p (list Field)) (prev (list Field)) (j i64)) -> (i64-vec 640)
+  (def- ed-table-fill ((tbl (!i64-vec 320)) (p (list Field)) (prev (list Field)) (j i64)) -> (i64-vec 320)
     (if (fx= j 16) tbl
       (let* ((cur (if (fx= j 2) (ed-point-double p) (ed-point-add prev p)))
-             ((tbl (!i64-vec 640)) (ed-table-store tbl cur (fx* j 40) 0)))
+             ((tbl (!i64-vec 320)) (ed-table-store tbl cur (fx* j 20))))
         (ed-table-fill tbl p cur (fx+ j 1)))))
 
-  ;; Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication.
-  (def- ed-table ((p (list Field))) -> (i64-vec 640)
-    (let* (((tbl (!i64-vec 640)) (ed-table-store (i64-vec-make 640 0) (ed-identity) 0 0))
-           ((tbl (!i64-vec 640)) (ed-table-store tbl p 40 0)))
+  ;; Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
+  (def- ed-table ((p (list Field))) -> (i64-vec 320)
+    (let* (((tbl (!i64-vec 320)) (ed-table-store (i64-vec-make 320 0) (ed-identity) 0))
+           ((tbl (!i64-vec 320)) (ed-table-store tbl p 20)))
       (ed-table-fill tbl p p 2)))
 
   ;; Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-  (def- ed-window-loop ((scalar str) (tbl (i64-vec 640)) (secret bool) (w i64) (acc (list Field))) -> (list Field)
+  (def- ed-window-loop ((scalar str) (tbl (i64-vec 320)) (secret bool) (w i64) (acc (list Field))) -> (list Field)
     (if (fx< w 0) acc
       (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
              (acc (ed-point-double (ed-point-double (ed-point-double (ed-point-double acc))))))
         (ed-window-loop scalar tbl secret (fx- w 1) (ed-point-add acc (ed-table-entry tbl d secret))))))
 
   ;; Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-  (def- ed-scalarmult ((scalar str) (tbl (i64-vec 640)) (secret bool)) -> (list Field)
+  (def- ed-scalarmult ((scalar str) (tbl (i64-vec 320)) (secret bool)) -> (list Field)
     (ed-window-loop scalar tbl secret 63 (ed-identity)))
 
   ;; Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
@@ -832,9 +659,10 @@
            (xn (fp-to-bytes (fp-mul x zi)))
            (yn (fp-mul y zi))
            (enc (fp-to-bytes yn)))
-      (if (fx= (fxand (byte xn 0) 1) 1)
-        (cat (sub enc 0 31) (bytes-byte (fxor (byte enc 31) 128)))
-        enc)))
+      (cat (sub enc 0 31) (bytes-byte (fxor (byte enc 31) (fxshl (fxand (byte xn 0) 1) 7))))))
+
+  ;; Only public point validation uses this field equality helper.
+  (def- fp-eq ((a Field) (b Field)) -> bool (equal (fp-to-bytes a) (fp-to-bytes b)))
 
   ;; Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
   (def- ed-decode-point ((s str)) -> (? (list Field))
