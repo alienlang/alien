@@ -946,6 +946,7 @@
                  (st ptr (alloca 200)))
             (call-void "rt_w1d_keccak_absorb" (ptr->i64 st) (+ (- (val->i64 msg) 2) 16) n r d)
             (call-void "rt_w1d_keccak_squeeze" (ptr->i64 st) (+ (- (val->i64 out) 2) 16) o r)
+            (memset st (trunc i8 0) 200)
             (ret out)))))
   ))
 

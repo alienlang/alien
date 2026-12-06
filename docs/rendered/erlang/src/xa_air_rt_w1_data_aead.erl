@@ -1961,6 +1961,7 @@ xa_air_rt_w1d_keccak_builtins() ->
                             o,
                             r
                         ],
+                        [memset, st, [trunc, i8, 0], 200],
                         [ret, out]
                     ]
                 ]
