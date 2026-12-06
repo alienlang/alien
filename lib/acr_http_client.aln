@@ -32,9 +32,12 @@
            (has-conn (at ft 2))
            (has-te (at ft 3))
            (has-host (at ft 4))
+           (host-hdr (if (and (fx> (len host) 0) (fx>= (bytes-find-byte host 0 58) 0) (not (fx= (byte host 0) 91)))
+                       (cat "[" host "]")
+                       host))
            (h2 (if has-host
                  h1
-                 (cons (cat "Host: " host ":" (str port) "\r\n") h1)))
+                 (cons (cat "Host: " host-hdr ":" (str port) "\r\n") h1)))
            (h3 (if has-conn
                  h2
                  (cons (if keep-alive "Connection: keep-alive\r\n" "Connection: close\r\n") h2)))
@@ -62,7 +65,9 @@
                (first-crlf (string-find hdr-block "\r\n" 0))
                (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-               (sl (parse-status-line sline)))
+               (sl (if (http-head-framing-ok-p hdr-block)
+                     (parse-status-line sline)
+                     (vec 'err "invalid header framing" 0 ""))))
           (if (not (eq (at sl 0) 'ok))
             (cons nil nil)
             (let* ((version (at sl 1))
@@ -78,11 +83,11 @@
                                 (and (equal method "CONNECT") (fx>= status 200) (fx< status 300))))
                    (no-body (or upgrade (equal method "HEAD") (fx= status 204) (fx= status 304))))
               (cond
+                ((null headers0) (cons nil nil))
                 (is-interim
                  (if (fx<= rem-1xx 0)
                    (cons nil nil)
                    (read-http-response-loop fd rest0 method timeout-ms (fx- rem-1xx 1))))
-                ((null headers0) (cons nil nil))
                 (no-body
                  ;; Never pool bodyless responses: a forbidden body may arrive after the headers.
                  (cons (hrec (map ':status status ':reason reason ':version version ':headers headers ':body "")) nil))
@@ -154,7 +159,9 @@
               (first-crlf (string-find hdr-block "\r\n" 0))
               (sline (if (fx>= first-crlf 0) (sub hdr-block 0 first-crlf) hdr-block))
               (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
-              (sl (parse-status-line sline)))
+              (sl (if (http-head-framing-ok-p hdr-block)
+                    (parse-status-line sline)
+                    (vec 'err "invalid header framing" 0 ""))))
          (if (not (eq (at sl 0) 'ok))
            (vec 'err nil "" c1)
            (let* ((version (at sl 1))
@@ -166,8 +173,11 @@
                   (te (if has-te (get headers "transfer-encoding") ""))
                   (has-cl (has headers "content-length"))
                   (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
-                  (no-body (or (equal method "HEAD") (fx= status 101) (fx= status 204) (fx= status 304))))
+                  (upgrade (or (fx= status 101)
+                               (and (equal method "CONNECT") (fx>= status 200) (fx< status 300))))
+                  (no-body (or upgrade (equal method "HEAD") (fx= status 204) (fx= status 304))))
              (cond
+               ((null headers0) (vec 'err nil "" c1))
                (is-interim
                 (if (fx<= rem-1xx 0)
                   (vec 'err nil "" c1)
