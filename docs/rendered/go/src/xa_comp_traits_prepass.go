@@ -2203,7 +2203,11 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-read-str") ||
 				alEqual(nm, "ffi-read-cstr") ||
 				alEqual(nm, "ffi-read-i64") ||
+				alEqual(nm, "ffi-read-i64-fx") ||
 				alEqual(nm, "ffi-write-i64") ||
+				alEqual(nm, "ffi-read-i32") ||
+				alEqual(nm, "ffi-read-u32") ||
+				alEqual(nm, "ffi-write-i32") ||
 				alEqual(nm, "ffi-read-f64") ||
 				alEqual(nm, "ffi-write-f64") ||
 				alEqual(nm, "ffi-alloc-buf") ||
@@ -2218,9 +2222,17 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-find-json-special") ||
 				alEqual(nm, "ffi-skip-json-ws") ||
 				alEqual(nm, "ffi-span-eq") ||
+				alEqual(nm, "ffi-memeq") ||
 				alEqual(nm, "ffi-scan-copy-json-str") ||
 				alEqual(nm, "ffi-parse-i64-to") ||
 				alEqual(nm, "ffi-parse-f64-to") ||
+				alEqual(nm, "ffi-read-leb128-to") ||
+				alEqual(nm, "ffi-read-zigzag-to") ||
+				alEqual(nm, "ffi-read-zigzag-array") ||
+				alEqual(nm, "ffi-write-leb128") ||
+				alEqual(nm, "ffi-write-zigzag") ||
+				alEqual(nm, "ffi-write-zigzag-from") ||
+				alEqual(nm, "ffi-write-zigzag-array") ||
 				alEqual(nm, "ffi-read-f64-vec") ||
 				alEqual(nm, "ffi-read-f64-vec-into!") ||
 				alEqual(nm, "ffi-write-f64-vec") ||

@@ -371,6 +371,9 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_bytes_find_byte_in") ||
         (rtn == "rt_b_bytes_find_non_ascii") ||
         (rtn == "rt_ffi_read_u8") ||
+        (rtn == "rt_ffi_read_i64_fx") ||
+        (rtn == "rt_ffi_read_i32") ||
+        (rtn == "rt_ffi_read_u32") ||
         (rtn == "rt_ffi_memcpy") ||
         (rtn == "rt_ffi_memset") ||
         (rtn == "rt_ffi_find_json_special") ||
@@ -378,9 +381,19 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_ffi_copy_at") ||
         (rtn == "rt_ffi_scan_copy_json_str") ||
         (rtn == "rt_ffi_parse_i64_to") ||
-        (rtn == "rt_ffi_parse_f64_to")) {
+        (rtn == "rt_ffi_read_leb128_to") ||
+        (rtn == "rt_ffi_read_zigzag_to") ||
+        (rtn == "rt_ffi_read_zigzag_array") ||
+        (rtn == "rt_ffi_parse_f64_to") ||
+        (rtn == "rt_ffi_write_leb128") ||
+        (rtn == "rt_ffi_write_zigzag") ||
+        (rtn == "rt_ffi_write_zigzag_from") ||
+        (rtn == "rt_ffi_write_zigzag_array")) {
         "fix"
-    } else if ((rtn == "rt_ffi_write_i64") || (rtn == "rt_ffi_write_u8") || (rtn == "rt_ffi_write_f64")) {
+    } else if ((rtn == "rt_ffi_write_i64") ||
+        (rtn == "rt_ffi_write_i32") ||
+        (rtn == "rt_ffi_write_u8") ||
+        (rtn == "rt_ffi_write_f64")) {
         vec!["tag", 7]
     } else if ((rtn == "rt_ffi_read_i64_vec") ||
         (rtn == "rt_b_i64_vec_make") ||
@@ -2274,22 +2287,58 @@ pub fn xa_air_opt_h_inline_leaf_rt_p(rt_name: Val) -> Val {
                 (
                     (rt_name == "rt_ffi_span_eq") ||
                     (
-                        (rt_name == "rt_ffi_copy_at") ||
+                        (rt_name == "rt_ffi_memeq") ||
                         (
-                            (rt_name == "rt_ffi_memcpy") ||
+                            (rt_name == "rt_ffi_copy_at") ||
                             (
-                                (rt_name == "rt_ffi_memset") ||
+                                (rt_name == "rt_ffi_memcpy") ||
                                 (
-                                    (rt_name == "rt_ffi_read_u8") ||
+                                    (rt_name == "rt_ffi_memset") ||
                                     (
-                                        (rt_name == "rt_ffi_write_u8") ||
+                                        (rt_name == "rt_ffi_read_u8") ||
                                         (
-                                            (rt_name == "rt_ffi_write_i64") ||
+                                            (rt_name == "rt_ffi_write_u8") ||
                                             (
-                                                (rt_name == "rt_ffi_write_f64") ||
+                                                (rt_name == "rt_ffi_read_i64_fx") ||
                                                 (
-                                                    (rt_name == "rt_ffi_scan_copy_json_str") ||
-                                                    ((rt_name == "rt_ffi_parse_i64_to") || (rt_name == "rt_ffi_parse_f64_to"))
+                                                    (rt_name == "rt_ffi_read_i32") ||
+                                                    (
+                                                        (rt_name == "rt_ffi_read_u32") ||
+                                                        (
+                                                            (rt_name == "rt_ffi_write_i32") ||
+                                                            (
+                                                                (rt_name == "rt_ffi_write_i64") ||
+                                                                (
+                                                                    (rt_name == "rt_ffi_write_f64") ||
+                                                                    (
+                                                                        (rt_name == "rt_ffi_scan_copy_json_str") ||
+                                                                        (
+                                                                            (rt_name == "rt_ffi_parse_i64_to") ||
+                                                                            (
+                                                                                (rt_name == "rt_ffi_read_leb128_to") ||
+                                                                                (
+                                                                                    (rt_name == "rt_ffi_read_zigzag_to") ||
+                                                                                    (
+                                                                                        (rt_name == "rt_ffi_read_zigzag_array") ||
+                                                                                        (
+                                                                                            (rt_name == "rt_ffi_parse_f64_to") ||
+                                                                                            (
+                                                                                                (rt_name == "rt_ffi_write_leb128") ||
+                                                                                                (
+                                                                                                    (rt_name == "rt_ffi_write_zigzag") ||
+                                                                                                    ((rt_name == "rt_ffi_write_zigzag_from") || (rt_name == "rt_ffi_write_zigzag_array"))
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

@@ -2983,8 +2983,16 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [2n, 2n, "rt_ffi_read_cstr", "ffi"];
   } else if (al_equal(hn, "ffi-read-i64")) {
     return [2n, 2n, "rt_ffi_read_i64", "ffi"];
+  } else if (al_equal(hn, "ffi-read-i64-fx")) {
+    return [2n, 2n, "rt_ffi_read_i64_fx", "ffi"];
   } else if (al_equal(hn, "ffi-write-i64")) {
     return [3n, 3n, "rt_ffi_write_i64", "ffi"];
+  } else if (al_equal(hn, "ffi-read-i32")) {
+    return [2n, 2n, "rt_ffi_read_i32", "ffi"];
+  } else if (al_equal(hn, "ffi-read-u32")) {
+    return [2n, 2n, "rt_ffi_read_u32", "ffi"];
+  } else if (al_equal(hn, "ffi-write-i32")) {
+    return [3n, 3n, "rt_ffi_write_i32", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64")) {
     return [2n, 2n, "rt_ffi_read_f64", "ffi"];
   } else if (al_equal(hn, "ffi-write-f64")) {
@@ -3019,6 +3027,22 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [5n, 5n, "rt_ffi_parse_i64_to", "ffi"];
   } else if (al_equal(hn, "ffi-parse-f64-to")) {
     return [5n, 5n, "rt_ffi_parse_f64_to", "ffi"];
+  } else if (al_equal(hn, "ffi-memeq")) {
+    return [5n, 5n, "rt_ffi_memeq", "ffi"];
+  } else if (al_equal(hn, "ffi-read-leb128-to")) {
+    return [5n, 5n, "rt_ffi_read_leb128_to", "ffi"];
+  } else if (al_equal(hn, "ffi-read-zigzag-to")) {
+    return [5n, 5n, "rt_ffi_read_zigzag_to", "ffi"];
+  } else if (al_equal(hn, "ffi-read-zigzag-array")) {
+    return [5n, 5n, "rt_ffi_read_zigzag_array", "ffi"];
+  } else if (al_equal(hn, "ffi-write-leb128")) {
+    return [4n, 4n, "rt_ffi_write_leb128", "ffi"];
+  } else if (al_equal(hn, "ffi-write-zigzag")) {
+    return [4n, 4n, "rt_ffi_write_zigzag", "ffi"];
+  } else if (al_equal(hn, "ffi-write-zigzag-from")) {
+    return [5n, 5n, "rt_ffi_write_zigzag_from", "ffi"];
+  } else if (al_equal(hn, "ffi-write-zigzag-array")) {
+    return [5n, 5n, "rt_ffi_write_zigzag_array", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec")) {
     return [2n, 2n, "rt_ffi_read_f64_vec", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {
