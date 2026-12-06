@@ -239857,7 +239857,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (quad-data 0)
     (label "acr_use_fsgsbase")
     (quad-data 0)
-    ;; Page size rt_acr_tc_drop_cold_pages rounds inward to (rt_acr_probe_pagesz; 0 = unknown, drop nothing).
+    ;; Kernel page size of every ACR page drop and page move (rt_acr_pagesz: 0 unprobed, -1 probed but unknown).
     (label "acr_tc_pgsz")
     (quad-data 0)
     (label "acr_pool_cap")
@@ -241031,12 +241031,15 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
             (if (== tok 0) (ret 0))
             ;; MREMAP_MAYMOVE | MREMAP_DONTUNMAP without MREMAP_FIXED never discards an existing mapping. AArch64 copies
             ;; instead: qemu-user marks a DONTUNMAP source range free (or re-reserves it), so a later guest mmap could
-            ;; land inside this heap. Adoption still moves the pages on both targets.
+            ;; land inside this heap. Adoption still moves the pages on both targets. The lanes are 4 KiB-granular, so
+            ;; they move only on a 4 KiB page kernel (rt_acr_pagesz; x86-64 Android may emulate 16 KiB pages, and mremap
+            ;; would round len up and carry the tail bytes and the next heap object along).
             (let ((pg i64 -1))
               (impl
                 (x86-64
+                  (if (== (call "rt_acr_pagesz") 4096)
                   (if (!= (call "rt_acr_mv_pin_ok" pinned) 0)
-                    (set! pg (call "rt_acr_sys_mremap" a len len 5 0))))
+                      (set! pg (call "rt_acr_sys_mremap" a len len 5 0)))))
                 (portable (set! pg -1)))
               (if (or (<= pg 0) (u> pg -4096) (!= (and pg 4095) 0))
                 (progn
@@ -241196,10 +241199,16 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                  (tail i64 (- (+ p sz) (+ q2 totb))))
             (if (!= gap 0) (store i64 (i64->ptr p) 0 (or (shl gap 8) 16)))
             (if (!= tail 0) (store i64 (i64->ptr (+ q2 totb)) 0 (or (shl tail 8) 16)))
-            ;; A retained ring old generation (old-alt bit 0) keeps split VMAs for good, so it draws on the pin budget.
-            (let ((rc i64 (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
+            ;; A move needs dst and len in whole kernel pages (rt_acr_pagesz; 0 unknown: copy): mremap rounds len up, so
+            ;; with pages larger than the lane granularity (64 KiB AArch64, 16 KiB x86-64 Android) it would map the token's
+            ;; zero tail over the tail filler at q2+totb. A retained ring old generation (old-alt bit 0) keeps split VMAs
+            ;; for good, so it draws on the pin budget.
+            (let* ((psz i64 (call "rt_acr_pagesz"))
+                   (rc i64 (if (or (== psz 0) (!= (and (or dst len) (- psz 1)) 0))
                             -22
-                            (call "rt_acr_sys_mremap" pg len len 3 dst))))
+                             (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
+                               -22
+                               (call "rt_acr_sys_mremap" pg len len 3 dst)))))
               (if (== rc dst)
                 (store i64 (i64->ptr m) 24 0)
                 (progn
@@ -241577,6 +241586,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (list "rt_acr_tc_get" nil (list "i64"))
       (list "rt_acr_tc_alloc" nil (list "i64"))
       (list "rt_acr_madvise_pages" (list "i64" "i64" "i64") nil)
+      (list "rt_acr_pagesz" nil (list "i64"))
       (list "rt_acr_madvise_inward" (list "i64" "i64") nil)
       (list "rt_acr_tc_drop_cold_pages" (list "i64") nil)
       (list "rt_acr_tc_put" (list "i64") nil)
@@ -241649,6 +241659,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
       (list "rt_acr_wake_from_io" (list "i64") nil)
       (list "rt_acr_probe_fsgsbase" nil (list "i64"))
       (list "rt_acr_probe_pagesz" nil (list "i64"))
+      (list "rt_acr_auxv_pagesz" nil (list "i64"))
       (list "rt_acr_ensure_sched" nil nil)
       (list "rt_acr_reclaim_heap_keep_rb" (list "i64") nil)
       (list "rt_acr_actor_catch" (list "val") nil)
@@ -242226,27 +242237,30 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         (if (u< a b) (call "rt_acr_madvise" a (- b a) 4))
         (ret)))
 
-    ;; Drop the whole pages inside [lo..hi) at this platform's page size: 16 KiB on Apple, else acr_tc_pgsz. A linear
-    ;; send can run before rt_acr_ensure_sched sets it, so the first call probes and caches any known (nonzero) size and
-    ;; later sends never re-read /proc/self/auxv. Idle slab slots and linear-send lanes are only 4 KiB aligned; a raw
-    ;; range on a 16 or 64 KiB page kernel grows to whole pages (XNU rounds both ends out, Linux the length up) and would
-    ;; discard a live neighbor slot's remset, nursery tail or stack, or the heap objects next to the lanes.
+    ;; Kernel page size of all ACR page drops and page moves, probed on first use (main may linear-send before any spawn)
+    ;; into acr_tc_pgsz (release/acquire): 0 unprobed, -1 probed but unknown (returns 0, never re-reading the auxv).
+    (routine "rt_acr_pagesz" () -> (i64)
+      (attrs noguard)
+      (let ((pg i64 (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0)))
+        (if (== pg 0)
+          (progn
+            (set! pg (call "rt_acr_probe_pagesz"))
+            (store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 (if (== pg 0) -1 pg))))
+        (ret (if (< pg 0) 0 pg))))
+
+    ;; Drop the whole pages inside [lo..hi) at the platform's page size (Apple 16 KiB, else rt_acr_pagesz): slab slots
+    ;; and linear-send lanes are only 4 KiB aligned, and a raw range grows to whole 16 or 64 KiB pages (XNU rounds both
+    ;; ends out, Linux the length up) over a live neighbor slot's remset, nursery tail or stack, or the lanes' neighbors.
     (routine "rt_acr_madvise_inward" ((lo i64) (hi i64)) -> ()
       (attrs noguard)
       (let ((pg i64 0))
         (impl
           (apple (set! pg 16384))
-          (portable
-            (progn
-              (set! pg (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0))
-              (if (== pg 0)
-                (progn
-                  (set! pg (call "rt_acr_probe_pagesz"))
-                  (if (!= pg 0) (store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 pg)))))))
+          (portable (set! pg (call "rt_acr_pagesz"))))
         (call-void "rt_acr_madvise_pages" lo hi pg)
         (ret)))
 
-    ;; Drop a pooled TC's cold physical pages: the whole pages of the probed size (acr_tc_pgsz; 16 KiB on Apple) inside
+    ;; Drop a pooled TC's cold physical pages: the whole pages of the probed size (rt_acr_pagesz, Apple: 16 KiB) inside
     ;; [0..122880), never a page holding any of TC+122880..131072 (scheduler fields, pool links TC+122944/122952, direct
     ;; message TC+122960, cold flag TC+122992). Pooled TCs sit at a 132 KiB stride, so a base is only 4 KiB aligned and
     ;; each range shrinks to the whole pages inside it (rt_acr_madvise_pages) instead of using fixed page offsets. A TC
@@ -242261,7 +242275,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
         (impl
           ;; Apple Silicon pages are 16 KiB.
           (apple (set! pg 16384))
-          (portable (set! pg (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0))))
+          (portable (set! pg (call "rt_acr_pagesz"))))
         (if (== pg 0) (ret))
         (if (!= room 0)
           (progn
@@ -244948,35 +244962,41 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (sys-void close afd)
           (ret use_fsgs))))
 
-    ;; Page size for rt_acr_tc_drop_cold_pages: 4096 on x86-64, 16384 on Apple Silicon, and on Linux / Android AArch64
-    ;; (4, 16 or 64 KiB kernels) AT_PAGESZ (6) from /proc/self/auxv. An unreadable auxv yields 65536, since whole aligned
-    ;; 64 KiB blocks are whole pages at every AArch64 Linux page size; any other AT_PAGESZ yields 0 (drop nothing).
+    ;; Raw kernel page size for rt_acr_pagesz, which probes once and caches it: 16384 on Apple Silicon, 4096 on x86-64
+    ;; Linux, and AT_PAGESZ (rt_acr_auxv_pagesz) on Linux AArch64 (4, 16 or 64 KiB kernels) and on Android, whose x86-64
+    ;; kernels may emulate 16 KiB pages.
     (routine "rt_acr_probe_pagesz" () -> (i64)
       (attrs noguard)
       (impl
         (apple (ret 16384))
+        (android (tailcall "rt_acr_auxv_pagesz"))
         (portable
           (if (== (arch-id) 0) (ret 4096))
+          (tailcall "rt_acr_auxv_pagesz"))))
+
+    ;; AT_PAGESZ (6) from /proc/self/auxv when it is 4, 16 or 64 KiB; any other value (an explicit 0 too) is 0: drop and
+    ;; move nothing. An unreadable auxv or one without AT_PAGESZ yields 65536, since whole aligned 64 KiB blocks are
+    ;; whole pages at each of those sizes. Each read takes one 16-byte entry, so an auxv of any length is scanned.
+    (routine "rt_acr_auxv_pagesz" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple (ret 0))
+        (portable
           (let ((afd i64 (sys openat -100 (val->i64 (data "acr_d_auxv_path")) 524288 0)))
             (if (< afd 0) (ret 65536))
-            ;; The whole auxv (about 25 16-byte entries) fits in 1024 bytes.
-            (let ((abuf ptr (alloca 1024))
-                  (tot i64 0)
-                  (pg i64 0))
-              (while (< tot 1024)
-                (let ((nr i64 (sys read afd (+ (ptr->i64 abuf) tot) (- 1024 tot))))
+            (let ((ent ptr (alloca 16))
+                  (got i64 0)
+                  (pg i64 65536))
+              (while (< got 16)
+                (let ((nr i64 (sys read afd (+ (ptr->i64 ent) got) (- 16 got))))
                   (if (== nr -4) (continue))
                   (if (<= nr 0) (break))
-                  (set! tot (+ tot nr))))
+                  (set! got (+ got nr))
+                  (if (== got 16)
+                    (let ((at i64 (load i64 ent 0)))
+                      (if (== at 6) (set! pg (load i64 ent 8)))
+                      (if (and (!= at 0) (!= at 6)) (set! got 0))))))
               (sys-void close afd)
-              (let ((off i64 0))
-                (while (<= (+ off 16) tot)
-                  (let ((at i64 (load i64 abuf off)))
-                    (if (== at 0) (break))
-                    (if (== at 6)
-                      (progn (set! pg (load i64 abuf (+ off 8))) (break))))
-                  (set! off (+ off 16))))
-              (if (== pg 0) (ret 65536))
               (if (or (== pg 4096) (== pg 16384) (== pg 65536)) (ret pg))
               (ret 0))))))))
 
@@ -245172,10 +245192,10 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                ;; recv park detaches the TC into the actor's compact in-slot block (0 = always detach).
                (tc_cache i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_tc_cache")) 19 1024 0 1000000))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
-               (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0))
-               (tc_pgsz i64 (call "rt_acr_probe_pagesz")))
+               (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_use_fsgsbase")) 0 use_fsgs)
-          (store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 tc_pgsz)
+          ;; Probe and publish the page size (acr_tc_pgsz) before any worker runs.
+          (call "rt_acr_pagesz")
           (store-rel i64 (i64->ptr (sym-addr "acr_sim_seed")) 0 sim_seed)
           (store i64 (i64->ptr (sym-addr "acr_sim_rng")) 0 sim_seed)
           (store i64 (i64->ptr (sym-addr "acr_sim_started")) 0 0)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 292 fns, 25 structs | 46 effectful]
+# [Alien pure view (python) | 293 fns, 25 structs | 46 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -3034,8 +3034,8 @@ def acr_quic__stream_rx(c: AcrQuic__QConn, sid: int, off: int, d: str, fin: bool
     elif (al_truthy(fin) and (end < high)):
         return acr_quic__fail(c, 6, "final size below received data")
     else:
-        rxd = al_wrap((acr_quic__qflow_rx_data(fl) + acr_quic__imax(0, al_wrap((end - high)))))
-        if (rxd > acr_quic__qflow_rx_max_data(fl)):
+        delta = acr_quic__imax(0, al_wrap((end - high)))
+        if (delta > al_wrap((acr_quic__qflow_rx_max_data(fl) - acr_quic__qflow_rx_data(fl)))):
             return acr_quic__fail(c, 3, "connection flow control exceeded")
         else:
             ins = acr_quic__reasm_insert(acr_quic__qstream_rx_chunks(st), acr_quic__qstream_rx_off(st), off, d, acr_quic__stream_chunk_cap())
@@ -3062,7 +3062,10 @@ def acr_quic__stream_rx(c: AcrQuic__QConn, sid: int, off: int, d: str, fin: bool
                     -1,
                     acr_quic__qstream_fin_delivered(st)
                 )
-                return acr_quic__qconn_with_flow(acr_quic__put_stream(c, st2), acr_quic__qflow_with_rx_data(fl, rxd))
+                return acr_quic__qconn_with_flow(
+                    acr_quic__put_stream(c, st2),
+                    acr_quic__qflow_with_rx_data(fl, al_wrap((acr_quic__qflow_rx_data(fl) + delta)))
+                )
 
 # Route a STREAM frame, opening peer streams implicitly and enforcing direction and limits.
 # local
@@ -3117,7 +3120,7 @@ def acr_quic__on_reset(c: AcrQuic__QConn, sid: int, code: int, final: int) -> Ac
     else:
         st = acr_quic__qconn_streams(c).get(sid)
         fl = acr_quic__qconn_flow(c)
-        rxd = al_wrap((acr_quic__qflow_rx_data(fl) + acr_quic__imax(0, al_wrap((final - acr_quic__qstream_rx_high(st))))))
+        delta = acr_quic__imax(0, al_wrap((final - acr_quic__qstream_rx_high(st))))
         if (acr_quic__qstream_rx_reset(st) >= 0):
             if al_num_eq(final, acr_quic__qstream_rx_fin(st)):
                 return c
@@ -3129,7 +3132,7 @@ def acr_quic__on_reset(c: AcrQuic__QConn, sid: int, code: int, final: int) -> Ac
             return acr_quic__fail(c, 6, "reset final size changed")
         elif (final > acr_quic__qstream_rx_max(st)):
             return acr_quic__fail(c, 3, "reset final size exceeds stream flow control")
-        elif (rxd > acr_quic__qflow_rx_max_data(fl)):
+        elif (delta > al_wrap((acr_quic__qflow_rx_max_data(fl) - acr_quic__qflow_rx_data(fl)))):
             return acr_quic__fail(c, 3, "reset final size exceeds connection flow control")
         else:
             st2 = acr_quic__qstream_with_rx_chunks(
@@ -3142,7 +3145,10 @@ def acr_quic__on_reset(c: AcrQuic__QConn, sid: int, code: int, final: int) -> Ac
                 ),
                 AcrQuic__CkTip()
             )
-            c1 = acr_quic__qconn_with_flow(acr_quic__put_stream(c, st2), acr_quic__qflow_with_rx_data(fl, rxd))
+            c1 = acr_quic__qconn_with_flow(
+                acr_quic__put_stream(c, st2),
+                acr_quic__qflow_with_rx_data(fl, al_wrap((acr_quic__qflow_rx_data(fl) + delta)))
+            )
             c2 = acr_quic__consume_credit(c1, st2, acr_quic__imax(0, al_wrap((final - acr_quic__qstream_rx_read(st)))))
             return acr_quic__maybe_gc(c2, sid)
 
@@ -3490,9 +3496,9 @@ def acr_quic__stream_totals(c: AcrQuic__QConn, ks: list[int], b: int, n: int, of
 
 # Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 # starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-# contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-# stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-# and app-pending the number of frames queued in the application space.
+# contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+# stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+# app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
 def acr_quic__quic_debug_frames(cfg: AcrQuic__QuicConfig, client: bool, i: int, fs: list[AcrQuic__QFrame]) -> list[int]:
     c0 = acr_quic__new_conn(client, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None)
     c = acr_quic__frames_loop((acr_quic__qconn_with_state(c0, 1) if al_num_eq(i, 2) else c0), i, fs, 0)
@@ -3508,7 +3514,8 @@ def acr_quic__quic_debug_frames(cfg: AcrQuic__QuicConfig, client: bool, i: int, 
         al_wrap((nth(1, tot) + acr_quic__ck_count(cr))),
         al_wrap((nth(2, tot) + acr_quic__qspace_crypto_rx_off(sp))),
         al_len(acr_quic__qconn_new_streams(c)),
-        al_len(acr_quic__qspace_pending(acr_quic__qconn_sp2(c)))
+        al_len(acr_quic__qspace_pending(acr_quic__qconn_sp2(c))),
+        acr_quic__qflow_rx_max_data(acr_quic__qconn_flow(c))
     ]
 
 # Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
@@ -3893,34 +3900,51 @@ class AcrQuic__RdRes:
     data: str
     fin: bool
 
-# Raise the stream and connection receive windows after the application consumed n bytes.
+# Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+# local
+def acr_quic__window_end(consumed: int, w: int) -> int:
+    if (w > al_wrap((acr_quic__vlq_ceiling() - consumed))):
+        return acr_quic__vlq_ceiling()
+    else:
+        return al_wrap((consumed + w))
+
+# Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+# varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
 # local
 def acr_quic__consume_credit(c: AcrQuic__QConn, st: AcrQuic__QStream, n: int) -> AcrQuic__QConn:
     w = acr_quic__quicconfig_max_stream_data(acr_quic__qconn_cfg(c))
     cw = acr_quic__quicconfig_max_data(acr_quic__qconn_cfg(c))
     read = al_wrap((acr_quic__qstream_rx_read(st) + n))
+    smax = acr_quic__window_end(read, w)
     bump = (
         al_bool((acr_quic__qstream_rx_fin(st) < 0)) and
-        al_bool((al_wrap((acr_quic__qstream_rx_max(st) - read)) < acr_quic__imax(1, al_wrap((w // 2)))))
+        (
+            al_bool((al_wrap((acr_quic__qstream_rx_max(st) - read)) < acr_quic__imax(1, al_wrap((w // 2))))) and
+            al_bool((smax > acr_quic__qstream_rx_max(st)))
+        )
     )
     st2 = acr_quic__qstream_with_rx_max(
         acr_quic__qstream_with_rx_read(st, read),
-        (al_wrap((read + w)) if al_truthy(bump) else acr_quic__qstream_rx_max(st))
+        (smax if al_truthy(bump) else acr_quic__qstream_rx_max(st))
     )
     c1 = (
-        acr_quic__queue_frame(acr_quic__put_stream(c, st2), 2, AcrQuic__FMaxStreamData(acr_quic__qstream_id(st), al_wrap((read + w))))
+        acr_quic__queue_frame(acr_quic__put_stream(c, st2), 2, AcrQuic__FMaxStreamData(acr_quic__qstream_id(st), smax))
         if al_truthy(bump)
         else acr_quic__put_stream(c, st2)
     )
     fl = acr_quic__qconn_flow(c1)
     tot = al_wrap((acr_quic__qflow_rx_read(fl) + n))
-    cbump = al_bool((al_wrap((acr_quic__qflow_rx_max_data(fl) - tot)) < acr_quic__imax(1, al_wrap((cw // 2)))))
+    cmax = acr_quic__window_end(tot, cw)
+    cbump = (
+        al_bool((al_wrap((acr_quic__qflow_rx_max_data(fl) - tot)) < acr_quic__imax(1, al_wrap((cw // 2))))) and
+        al_bool((cmax > acr_quic__qflow_rx_max_data(fl)))
+    )
     fl2 = acr_quic__qflow_with_rx_max_data(
         acr_quic__qflow_with_rx_read(fl, tot),
-        (al_wrap((tot + cw)) if al_truthy(cbump) else acr_quic__qflow_rx_max_data(fl))
+        (cmax if al_truthy(cbump) else acr_quic__qflow_rx_max_data(fl))
     )
     if al_truthy(cbump):
-        return acr_quic__queue_frame(acr_quic__qconn_with_flow(c1, fl2), 2, AcrQuic__FMaxData(al_wrap((tot + cw))))
+        return acr_quic__queue_frame(acr_quic__qconn_with_flow(c1, fl2), 2, AcrQuic__FMaxData(cmax))
     else:
         return acr_quic__qconn_with_flow(c1, fl2)
 

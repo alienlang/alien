@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 292 fns, 25 structs | 46 effectful]
+% [Alien pure view (erlang) | 293 fns, 25 structs | 46 effectful]
 % effects: spawn=5
 -module(acr_quic).
 -export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_debug_acks/6, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
@@ -3287,8 +3287,8 @@ stream_rx(C, Sid, Off, D, Fin) ->
                                 true -> fail(C, 6, "final size changed");
                                 false -> case (al_truthy(Fin) andalso (End < High)) of
                                     true -> fail(C, 6, "final size below received data");
-                                    false -> Rxd = al_wrap((qflow_rx_data(Fl) + imax(0, al_wrap((End - High))))),
-                                    case (Rxd > qflow_rx_max_data(Fl)) of
+                                    false -> Delta = imax(0, al_wrap((End - High))),
+                                    case (Delta > al_wrap((qflow_rx_max_data(Fl) - qflow_rx_data(Fl)))) of
                                         true -> fail(C, 3, "connection flow control exceeded");
                                         false ->
                                             Ins = reasm_insert(qstream_rx_chunks(St), qstream_rx_off(St), Off, D, stream_chunk_cap()),
@@ -3318,7 +3318,7 @@ stream_rx(C, Sid, Off, D, Fin) ->
                                                         -1,
                                                         qstream_fin_delivered(St)
                                                     ),
-                                                    qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl, Rxd))
+                                                    qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))))
                                             end
                                     end
                                 end
@@ -3404,7 +3404,7 @@ on_reset(C, Sid, Code, Final) ->
             end;
             false -> St = maps:get(Sid, qconn_streams(C), nil),
             Fl_1 = qconn_flow(C),
-            Rxd = al_wrap((qflow_rx_data(Fl_1) + imax(0, al_wrap((Final - qstream_rx_high(St)))))),
+            Delta = imax(0, al_wrap((Final - qstream_rx_high(St)))),
             case (qstream_rx_reset(St) >= 0) of
                 true -> case (Final =:= qstream_rx_fin(St)) of
                     true -> C;
@@ -3416,7 +3416,7 @@ on_reset(C, Sid, Code, Final) ->
                         true -> fail(C, 6, "reset final size changed");
                         false -> case (Final > qstream_rx_max(St)) of
                             true -> fail(C, 3, "reset final size exceeds stream flow control");
-                            false -> case (Rxd > qflow_rx_max_data(Fl_1)) of
+                            false -> case (Delta > al_wrap((qflow_rx_max_data(Fl_1) - qflow_rx_data(Fl_1)))) of
                                 true -> fail(C, 3, "reset final size exceeds connection flow control");
                                 false -> St2 = qstream_with_rx_chunks(
                                     qstream_with_rx_ready_len(
@@ -3425,7 +3425,10 @@ on_reset(C, Sid, Code, Final) ->
                                     ),
                                     {cktip}
                                 ),
-                                C1 = qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl_1, Rxd)),
+                                C1 = qconn_with_flow(
+                                    put_stream(C, St2),
+                                    qflow_with_rx_data(Fl_1, al_wrap((qflow_rx_data(Fl_1) + Delta)))
+                                ),
                                 C2 = consume_credit(C1, St2, imax(0, al_wrap((Final - qstream_rx_read(St))))),
                                 maybe_gc(C2, Sid)
                             end
@@ -3840,9 +3843,9 @@ stream_totals(C, Ks, B, N, Off) ->
 
 %% Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 %% starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-%% contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-%% stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-%% and app-pending the number of frames queued in the application space.
+%% contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+%% stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+%% app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
 % -spec quic_debug_frames(quicconfig(), boolean(), integer(), list(qframe())) -> list(integer()).
 quic_debug_frames(Cfg, Client, I, Fs) ->
     C0 = new_conn(
@@ -3879,7 +3882,8 @@ quic_debug_frames(Cfg, Client, I, Fs) ->
         al_wrap((al_nth(1, Tot) + ck_count(Cr))),
         al_wrap((al_nth(2, Tot) + qspace_crypto_rx_off(Sp))),
         al_len(qconn_new_streams(C)),
-        al_len(qspace_pending(qconn_sp2(C)))
+        al_len(qspace_pending(qconn_sp2(C))),
+        qflow_rx_max_data(qconn_flow(C))
     ].
 
 %% Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
@@ -4376,38 +4380,52 @@ rdres_with_data(Rec, Val) -> Rec#rdres{data = Val}.
 rdres_fin(#rdres{fin = Val}) -> Val.
 rdres_with_fin(Rec, Val) -> Rec#rdres{fin = Val}.
 
-%% Raise the stream and connection receive windows after the application consumed n bytes.
+%% Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+% local
+% -spec window_end(integer(), integer()) -> integer().
+window_end(Consumed, W) ->
+    case (W > al_wrap((vlq_ceiling() - Consumed))) of
+        true -> vlq_ceiling();
+        false -> al_wrap((Consumed + W))
+    end.
+
+%% Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+%% varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
 % local
 % -spec consume_credit(qconn(), qstream(), integer()) -> qconn().
 consume_credit(C, St, N) ->
     W = quicconfig_max_stream_data(qconn_cfg(C)),
     Cw = quicconfig_max_data(qconn_cfg(C)),
     Read = al_wrap((qstream_rx_read(St) + N)),
+    Smax = window_end(Read, W),
     Bump = ((qstream_rx_fin(St) < 0) andalso
-        (al_wrap((qstream_rx_max(St) - Read)) < imax(1, al_wrap(al_div(W, 2))))),
+        (al_wrap((qstream_rx_max(St) - Read)) < imax(1, al_wrap(al_div(W, 2)))) andalso
+        (Smax > qstream_rx_max(St))),
     St2 = qstream_with_rx_max(
         qstream_with_rx_read(St, Read),
         case al_truthy(Bump) of
-            true -> al_wrap((Read + W));
+            true -> Smax;
             false -> qstream_rx_max(St)
         end
     ),
     C1 = case al_truthy(Bump) of
-        true -> queue_frame(put_stream(C, St2), 2, {fmaxstreamdata, qstream_id(St), al_wrap((Read + W))});
+        true -> queue_frame(put_stream(C, St2), 2, {fmaxstreamdata, qstream_id(St), Smax});
         false -> put_stream(C, St2)
     end,
     Fl = qconn_flow(C1),
     Tot = al_wrap((qflow_rx_read(Fl) + N)),
-    Cbump = (al_wrap((qflow_rx_max_data(Fl) - Tot)) < imax(1, al_wrap(al_div(Cw, 2)))),
+    Cmax = window_end(Tot, Cw),
+    Cbump = ((al_wrap((qflow_rx_max_data(Fl) - Tot)) < imax(1, al_wrap(al_div(Cw, 2)))) andalso
+        (Cmax > qflow_rx_max_data(Fl))),
     Fl2 = qflow_with_rx_max_data(
         qflow_with_rx_read(Fl, Tot),
         case al_truthy(Cbump) of
-            true -> al_wrap((Tot + Cw));
+            true -> Cmax;
             false -> qflow_rx_max_data(Fl)
         end
     ),
     case al_truthy(Cbump) of
-        true -> queue_frame(qconn_with_flow(C1, Fl2), 2, {fmaxdata, al_wrap((Tot + Cw))});
+        true -> queue_frame(qconn_with_flow(C1, Fl2), 2, {fmaxdata, Cmax});
         false -> qconn_with_flow(C1, Fl2)
     end.
 
