@@ -723,12 +723,15 @@ pub fn xa_dw_line_key(name: Val) -> Val {
     }
 }
 
-/// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
-/// the trampoline continuation labels entered inside an established rbp frame, else 0.
+/// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+/// entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+/// frame, else 0.
 pub fn xa_dw_seed_kind(lbls: Val) -> Val {
     if lbls.is_none() {
         0
-    } else if (head(lbls) == "_start") {
+    } else if ((head(lbls) == "_start") ||
+        (head(lbls) == "rt_acr_ctx_trampoline") ||
+        (head(lbls) == "rt_acr_a64_ctx_trampoline")) {
         2
     } else if ((head(lbls) == "rt_tail_guard_ret") || (head(lbls) == "rt_try_catch")) {
         1

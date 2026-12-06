@@ -427,12 +427,19 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
 - **Covered**: x86-64 and AArch64 Linux static ELF (`-O1`, `-O2`, `--caps`, `--check-contracts`, `--trace`,
   `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux objects and `--link-*` builds, single files with
   imports, and manifests.
+- **`--acr` green-actor builds** (x86-64 and AArch64 Linux static ELF, with `-O2`, `--acr-coop`, `--acr-rt-qos`,
+  `--caps`, `--check-contracts`): the same sections over the unchanged ACR image. The ACR runtime routines are
+  lined to their `src/xa_acr_*.aln` sources, and the green-stack entry trampolines (`rt_acr_ctx_trampoline`,
+  `rt_acr_a64_ctx_trampoline`) are outermost CFI frames like `_start`, so `bt` inside an actor ends there:
+  `worker-sum (lo=1, hi=50, acc=0)`, `worker-loop (parent=..., scale=2)`, `rt_acr_apply_list_entry`,
+  `rt_acr_actor_entry`, `rt_acr_ctx_trampoline` ([`tests/acr/t64_acr_dwarf_caps.aln`](../tests/acr/t64_acr_dwarf_caps.aln)).
+  `--acr --lib` and Apple / Android ACR objects reject `-g`.
 - **Statement-level lines** on x86-64 static ELF; AArch64 and objects carry function-level lines.
 - **Parameters** on x86-64 static ELF, over the straight-line entry region; none for functions with `f64` parameters;
   no let-bound locals, frame-slot homes or types beyond `aln_value`.
 - **Callee-saved CFI** for the x86-64 root registers; not yet for AArch64 `x19`..`x28` or the C callee-saved
   registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
-- **Rejected with a clear message**: `--target` other than `x86-64-linux` and `aarch64-linux`, `--acr`,
+- **Rejected with a clear message**: `--target` other than `x86-64-linux` and `aarch64-linux`, `--acr` objects,
   `--xao-cache` / `--auto-xao`, and `-g` in any mode that builds nothing (`--render`, `--lean`, `--verify`,
   `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`, `--jit-aln`, `--compile-daemon`, `--daemon-*`,
   `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves `-g`).
