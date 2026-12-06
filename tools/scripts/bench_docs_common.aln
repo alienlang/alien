@@ -782,7 +782,7 @@
     (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
       (if (mapp entry) (valid-nonneg-int (jget-raw entry "bin_bytes")) nil)))
 
-  ;; Returns sanitized dependency/runtime label for arm with +meta suffixes removed, or default when blank or unsafe (meta-safe-p).
+  ;; Returns sanitized dependency/runtime label for arm with vendor +build metadata suffixes removed, or default when blank or unsafe (meta-safe-p).
   (def get-compile-ldd (results arm default)
     (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
       (if (not (mapp entry))

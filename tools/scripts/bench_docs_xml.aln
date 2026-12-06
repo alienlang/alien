@@ -797,7 +797,6 @@
                    (lseg (if (fx> s1 s0) (ascii-lower-str (sub hay s0 s1)) "")))
               (cond
                 ((fx<= s1 s0) (svg-has-local-home-leak-loop hay s0 n))
-                ((equal lseg "yariv") t)
                 ((svg-preceded-by-http-url-p hay hit)
                  (svg-has-local-home-leak-loop hay s0 n))
                 ((and (fx< s1 n)
@@ -808,7 +807,7 @@
                  t)
                 (t (svg-has-local-home-leak-loop hay s0 n)))))))))
 
-  ;; Returns t when hay contains a leaked local /home/ path (always /home/yariv, or non-URL non-placeholder /home/<user>/<subpath>).
+  ;; Returns t when hay contains a leaked local /home/<user>/<subpath> path outside HTTP URLs and generic placeholders.
   (def- svg-has-local-home-leak-p (hay)
     (svg-has-local-home-leak-loop hay 0 (len hay)))
 
@@ -837,11 +836,10 @@
           tok
           (svg-find-ip-loop svg-text decoded-svg texts (cdr toks))))))
 
-  ;; Checks generated SVG content, entity-decoded full SVG, and decoded text nodes for internal OSS IP tokens.
+  ;; Checks generated SVG content, entity-decoded full SVG, and decoded text nodes for generic internal-domain and /home/ leaks.
   (def- svg-find-oss-ip-token (svg-text decoded-svg texts)
     (let ((hit (svg-find-ip-loop svg-text decoded-svg texts
-                 (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
-                       "fwdproxy" "agent:yariv." "+meta"))))
+                 (list ".internal." ".corp." "corp.local" "intranet."))))
       (cond
         ((not (null hit)) hit)
         ((or (svg-has-local-home-leak-p svg-text)
