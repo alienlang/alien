@@ -2,6 +2,7 @@
 #define ALIEN_ML_RT_CUDA_PLAN_OPS_H
 
 #include "rt_common.h"
+#include "rt_fp8.h"
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 GPU Plan Op Kernels (sm_80 / sm_86 / sm_90 / sm_100, 0 register spills)
@@ -1352,7 +1353,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "\n"
     /* 6. alien_pr_tbe_quant_fwd: fused in-register row-wise affine INT8 (bits 8) / INT4 (bits 4, low nibble = even */
     /*    column) dequant + SUM / MEAN bag pooling, deq = q * scale + bias (f64 when qmax * scale overflows), same */
-    /*    (bag, d) grid and skip-invalid contract as alien_pr_tbe_fwd. Params rows hold [scale, bias] f32 pairs. */
+    /*    (bag, d) grid and skip-invalid contract as alien_pr_tbe_fwd. FP8 uses a single scale, no bias. */
     ".visible .entry alien_pr_tbe_quant_fwd(\n"
     "  .param .u64 p_q, .param .u64 p_qp, .param .u64 p_ro, .param .u64 p_idx, .param .u64 p_bo, .param .u64 p_psw, .param .u64 p_out,\n"
     "  .param .s64 p_B, .param .s64 p_T, .param .s64 p_D, .param .s64 p_L, .param .s64 p_R, .param .s64 p_qstride,\n"
@@ -1365,7 +1366,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  ld.param.s64 %rd15, [p_qstride];\n"
     "  ld.param.s32 %r1, [p_bits]; ld.param.s32 %r0, [p_mode]; ld.param.s32 %r2, [p_idx64]; ld.param.s32 %r3, [p_ro64]; ld.param.s32 %r4, [p_bo64];\n"
     "  setp.ne.s32 %p1, %r2, 0; setp.ne.s32 %p2, %r3, 0; setp.ne.s32 %p3, %r4, 0; setp.ne.u64 %p4, %rd4, 0;\n"
-    "  setp.eq.s32 %p7, %r1, 8;\n"
+    "  setp.ne.s32 %p7, %r1, 4; setp.eq.s32 %p10, %r1, 9;\n"
     "  selp.f32 %f9, 0f437F0000, 0f41700000, %p7;\n"
     "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ntid.y; mov.u32 %r7, %tid.y;\n"
     "  mul.wide.u32 %rd11, %r5, %r6; cvt.u64.u32 %rd12, %r7; add.s64 %rd11, %rd11, %rd12;\n"
@@ -1422,17 +1423,23 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  @%p1 ld.global.s64 %rd29, [%rd30];\n"
     "  @!%p1 ld.global.s32 %r20, [%rd30];\n"
     "  @!%p1 cvt.s64.s32 %rd29, %r20;\n"
+    /* The local-row bound also skips all indices of a zero-row table. */
     "  setp.lt.s64 %p5, %rd29, 0; setp.ge.s64 %p6, %rd29, %rd27; or.pred %p5, %p5, %p6; @%p5 bra TQ_NEXT;\n"
     "  add.s64 %rd29, %rd29, %rd25;\n"
     "  mad.lo.s64 %rd30, %rd29, %rd15, %rd16; add.s64 %rd30, %rd0, %rd30; ld.global.u8 %r9, [%rd30];\n"
     "  @!%p7 shr.b32 %r9, %r9, %r8;\n"
     "  @!%p7 and.b32 %r9, %r9, 15;\n"
+    "  @%p10 bra TQ_FP8;\n"
     "  shl.b64 %rd30, %rd29, 3; add.s64 %rd30, %rd14, %rd30; ld.global.v2.f32 {%f1, %f2}, [%rd30];\n"
     "  mul.rn.f32 %f3, %f9, %f1; abs.f32 %f3, %f3; setp.lt.f32 %p6, %f3, 0f7F800000; @!%p6 bra TQ_WIDE;\n"
     "  cvt.rn.f32.u32 %f4, %r9; mul.rn.f32 %f4, %f4, %f1; add.rn.f32 %f4, %f4, %f2; bra TQ_DEQ;\n"
     "TQ_WIDE:\n"
     "  cvt.rn.f64.u32 %fd0, %r9; cvt.f64.f32 %fd1, %f1; cvt.f64.f32 %fd2, %f2;\n"
-    "  mul.rn.f64 %fd0, %fd0, %fd1; add.rn.f64 %fd0, %fd0, %fd2; cvt.rn.f32.f64 %f4, %fd0;\n"
+    "  mul.rn.f64 %fd0, %fd0, %fd1; add.rn.f64 %fd0, %fd0, %fd2; cvt.rn.f32.f64 %f4, %fd0; bra TQ_DEQ;\n"
+    "TQ_FP8:\n"
+    RT_FP8_PTX_DECODE("%r9", "%f4")
+    "  shl.b64 %rd30, %rd29, 2; add.s64 %rd30, %rd14, %rd30; ld.global.f32 %f1, [%rd30];\n"
+    "  mul.rn.f32 %f4, %f4, %f1;\n"
     "TQ_DEQ:\n"
     "  @!%p4 bra TQ_ADD;\n"
     "  shl.b64 %rd30, %rd28, 2; add.s64 %rd30, %rd4, %rd30; ld.global.f32 %f5, [%rd30]; mul.rn.f32 %f4, %f4, %f5;\n"
@@ -4731,14 +4738,16 @@ static bool rt_cuda_op_tbe_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, c
     return true;
 }
 
-/* TBE_QUANT_FWD on CUDA: fused INT8 / INT4 row-wise dequant + bag pooling into [B, T, D] f32. */
+/* TBE_QUANT_FWD on CUDA: fused INT8 / INT4 / FP8 row-wise dequant + bag pooling into [B, T, D] f32. */
 static bool rt_cuda_op_tbe_quant_fwd(RtState *st, const RtSlot *q, const RtSlot *qp, const RtSlot *ro,
                                      const RtSlot *idx, const RtSlot *bo, const RtSlot *psw,
                                      int64_t B, int64_t T, int64_t D, int bits, int mode,
                                      uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!q || !qp || !q->is_cuda || !qp->is_cuda || q->dtype != DT_U8 || qp->dtype != DT_F32 ||
-        D <= 0 || (bits != 4 && bits != 8) || (mode != 0 && mode != 1))
+        D <= 0 || !rt_tbe_quant_valid(bits) || (mode != 0 && mode != 1))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA TBE_QUANT_FWD args");
+    if (bits == RT_TBE_FP8 && (q->numel % D != 0 || q->numel / D != qp->numel))
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_RANGE", "FP8 TBE expects W[R,D] and scale[R]");
     int64_t tb = 0, out_n = 0;
     if (!rt_pr_tbe_csr_check("TBE_QUANT_FWD", ro, idx, bo, psw, B, T, &tb, errcode, errbuf, errsz)) return false;
     if (__builtin_mul_overflow(tb, D, &out_n))
@@ -4750,8 +4759,8 @@ static bool rt_cuda_op_tbe_quant_fwd(RtState *st, const RtSlot *q, const RtSlot 
     int slot = rt_alloc_slot_ex(st, DT_F32, out_n, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
     if (out_n == 0) return true;
-    int64_t qstride = bits == 8 ? D : (D / 2) + (D & 1);
-    int64_t rq = q->numel / qstride, rp = qp->numel / 2;
+    int64_t qstride = rt_tbe_quant_stride(bits, D);
+    int64_t rq = q->numel / qstride, rp = qp->numel / rt_tbe_quant_params(bits);
     int64_t L = idx->numel, R = rq < rp ? rq : rp;
     int32_t bi = bits, mi = mode, i64 = idx->dtype == DT_I64, ro64 = ro->dtype == DT_I64, bo64 = bo->dtype == DT_I64;
     CUdeviceptr pq = q->dev_ptr, pqp = qp->dev_ptr, pro = ro->dev_ptr, pidx = idx->dev_ptr, pbo = bo->dev_ptr,
@@ -4767,17 +4776,17 @@ static bool rt_cuda_op_tbe_quant_fwd(RtState *st, const RtSlot *q, const RtSlot 
 }
 
 /* TBE_QUANT_PACK on CUDA: one-time host pack (bit-identical to the CPU packer) and upload of
- * [rows, q_stride] u8 codes + [rows, 2] f32 (scale, bias). Synchronous, never captured. */
+ * [rows, q_stride] u8 codes + f32 (scale only for FP8, scale and bias otherwise). Never captured. */
 static bool rt_cuda_op_tbe_quant_pack(RtState *st, const RtSlot *w, int64_t rows, int64_t D, int bits,
                                       uint64_t *out_q_h, uint64_t *out_p_h,
                                       char *errcode, char *errbuf, size_t errsz) {
-    if (!w || !w->is_cuda || w->dtype != DT_F32 || rows < 0 || D <= 0 || (bits != 4 && bits != 8))
+    if (!w || !w->is_cuda || w->dtype != DT_F32 || rows < 0 || D <= 0 || !rt_tbe_quant_valid(bits))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA TBE_QUANT_PACK args");
     if (st->cu.is_capturing)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "TBE_QUANT_PACK cannot run during capture");
-    int64_t q_stride = bits == 8 ? D : (D / 2) + (D & 1), w_n = 0, q_n = 0, p_n = 0;
+    int64_t q_stride = rt_tbe_quant_stride(bits, D), w_n = 0, q_n = 0, p_n = 0;
     if (__builtin_mul_overflow(rows, D, &w_n) || w->numel < w_n ||
-        __builtin_mul_overflow(rows, q_stride, &q_n) || __builtin_mul_overflow(rows, 2, &p_n))
+        __builtin_mul_overflow(rows, q_stride, &q_n) || __builtin_mul_overflow(rows, rt_tbe_quant_params(bits), &p_n))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
     float *hw = (float *)malloc((size_t)(w_n > 0 ? w_n : 1) * sizeof(float));
     uint8_t *hq = (uint8_t *)malloc((size_t)(q_n > 0 ? q_n : 1));
@@ -4792,7 +4801,7 @@ static bool rt_cuda_op_tbe_quant_pack(RtState *st, const RtSlot *w, int64_t rows
         free(hw); free(hq); free(hp);
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "TBE_QUANT_PACK weights download failed");
     }
-    for (int64_t i = 0; i < w_n; ++i) {
+    for (int64_t i = 0; bits != RT_TBE_FP8 && i < w_n; ++i) {
         if (!isfinite(hw[i])) {
             free(hw); free(hq); free(hp);
             return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");

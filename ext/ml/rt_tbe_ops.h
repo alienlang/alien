@@ -2,6 +2,7 @@
 #define ALIEN_ML_RT_TBE_OPS_H
 
 #include "rt_common.h"
+#include "rt_fp8.h"
 
 #include <float.h>
 
@@ -2708,10 +2709,33 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
     }
 }
 
+/* Preserve the legacy integer parser while keeping the FP8 enum off the wire. */
+static bool rt_parse_tbe_quant_mode(const char *tok, int64_t *kind) {
+    if (rt_is_fp8(tok)) {
+        *kind = RT_TBE_FP8;
+        return true;
+    }
+    return rt_parse_i64(tok, kind) && (*kind == 4 || *kind == 8);
+}
+
+/* Share the integer packer's scheduler and SIGBUS protection. */
+static void rt_tbe_quant_pack_dispatch(void *vctx, int tid, int nthreads) {
+    const RtTbeQuantPackCtx *c = vctx;
+    if (c->bits != RT_TBE_FP8) {
+        rt_tbe_quant_pack_worker(vctx, tid, nthreads);
+        return;
+    }
+    int64_t q = c->rows / nthreads, rem = c->rows % nthreads;
+    int64_t r0 = tid * q + (tid < rem ? tid : rem);
+    int64_t r1 = r0 + q + (tid < rem);
+    for (int64_t r = r0; r < r1; ++r)
+        rt_fp8_pack_row(c->wp + r * c->D, c->D, c->qp + r * c->D, c->pp + r);
+}
+
 static void rt_tbe_quant_pack_worker_guarded(void *vctx, int tid, int nthreads) {
     RtTbeQuantPackCtx *c = (RtTbeQuantPackCtx *)vctx;
     RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_quant_pack_worker(vctx, tid, nthreads);
+        rt_tbe_quant_pack_dispatch(vctx, tid, nthreads);
     RT_SIGBUS_CATCH()
         atomic_store_explicit(&c->sigbus_hit, true, memory_order_relaxed);
     RT_SIGBUS_TRY_END()
@@ -2728,11 +2752,11 @@ static void rt_tbe_quant_pack_rows(const float *wp, int64_t rows, int64_t D, int
     pctx.pp = pp;
     pctx.rows = rows;
     pctx.D = D;
-    pctx.q_stride = (bits == 8) ? D : ((D / 2) + (D & 1));
+    pctx.q_stride = rt_tbe_quant_stride(bits, D);
     pctx.bits = bits;
     pctx.qmax_d = (bits == 8) ? 255.0 : 15.0;
     atomic_init(&pctx.sigbus_hit, false);
-    rt_tbe_quant_pack_worker(&pctx, 0, 1);
+    rt_tbe_quant_pack_dispatch(&pctx, 0, 1);
 }
 /* CR2-W3 end */
 
@@ -2743,22 +2767,22 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
     if (st->is_cuda || (weights && weights->is_cuda)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_QUANT_PACK not supported on CUDA backend");
     }
-    if (!weights || weights->dtype != DT_F32 || rows < 0 || D <= 0 || (bits != 4 && bits != 8)) {
+    if (!weights || weights->dtype != DT_F32 || rows < 0 || D <= 0 || !rt_tbe_quant_valid(bits)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_QUANT_PACK args");
     }
-    int64_t w_needed = 0, q_stride = (bits == 8) ? D : ((D / 2) + (D & 1));
+    int64_t w_needed = 0, q_stride = rt_tbe_quant_stride(bits, D);
     int64_t q_numel = 0, p_numel = 0;
     if (__builtin_mul_overflow(rows, D, &w_needed) ||
         weights->numel < w_needed ||
         __builtin_mul_overflow(rows, q_stride, &q_numel) ||
-        __builtin_mul_overflow(rows, 2, &p_numel)) {
+        __builtin_mul_overflow(rows, rt_tbe_quant_params(bits), &p_numel)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
     }
 
-    /* Validate all values are finite before allocating outputs. */
+    /* Affine integer formats reject non-finites; FP8 has its own policy. */
     const float *wp = (const float *)weights->host_ptr;
-    if (weights->is_mmap) {
-        rt_sigbus_init();
+    if (weights->is_mmap) rt_sigbus_init();
+    if (bits != RT_TBE_FP8 && weights->is_mmap) {
         int fin = rt_tbe_quant_check_finite_guarded(wp, w_needed);
         if (fin < 0) {
             return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
@@ -2767,7 +2791,7 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         if (fin == 0) {
             return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
         }
-    } else if (!rt_tbe_quant_check_finite(wp, w_needed)) {
+    } else if (bits != RT_TBE_FP8 && !rt_tbe_quant_check_finite(wp, w_needed)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
     }
 
@@ -2794,7 +2818,7 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
 
     int nt = rt_tbe_choose_threads(st, w_needed, rows, 65536, 16);
     rt_pool_run(&st->pool, nt,
-                weights->is_mmap ? rt_tbe_quant_pack_worker_guarded : rt_tbe_quant_pack_worker,
+                weights->is_mmap ? rt_tbe_quant_pack_worker_guarded : rt_tbe_quant_pack_dispatch,
                 &pctx);
     if (weights->is_mmap && atomic_load_explicit(&pctx.sigbus_hit, memory_order_relaxed)) {
         rt_free_slot_idx(st, pslot);
@@ -2808,7 +2832,7 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
 }
 
 /* -------------------------------------------------------------------------
- * 4. Fused Quantized INT8 / INT4 TBE Forward (TBE_QUANT_FWD)
+ * 4. Fused Quantized INT8 / INT4 / FP8 TBE Forward (TBE_QUANT_FWD)
  * ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -3230,6 +3254,59 @@ static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
 }
 #endif
 
+#if defined(__AVX512F__)
+/* Decode 16 codes exactly using the same bit arithmetic as the scalar codec. */
+static inline __m512 rt_tbe_fp8_lanes(const uint8_t *q) {
+    __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128((const void *)q));
+    __m512i mag = _mm512_and_si512(bytes, _mm512_set1_epi32(127));
+    __m512i sign = _mm512_slli_epi32(_mm512_and_si512(bytes, _mm512_set1_epi32(128)), 24);
+    __mmask16 sub = _mm512_cmplt_epu32_mask(mag, _mm512_set1_epi32(8));
+    __mmask16 nan = _mm512_cmpeq_epi32_mask(mag, _mm512_set1_epi32(127));
+    __m512i normal = _mm512_slli_epi32(_mm512_add_epi32(mag, _mm512_set1_epi32(960)), 20);
+    __m512 tiny = _mm512_mul_ps(_mm512_cvtepi32_ps(mag), _mm512_set1_ps(0x1p-9f));
+    normal = _mm512_mask_mov_epi32(normal, sub, _mm512_castps_si512(tiny));
+    normal = _mm512_mask_mov_epi32(normal, nan, _mm512_set1_epi32(0x7fc00000));
+    return _mm512_castsi512_ps(_mm512_or_si512(normal, sign));
+}
+#endif
+
+/* FP8 has one scale per row and no bias. Accumulate in index order as on CUDA. */
+static void rt_tbe_quant_bag(const RtTbeQuantFwdCtx *c, const int64_t *idx64, const int32_t *idx32,
+                             int64_t row_base, int64_t s0, int64_t s1, int64_t pf_end, float *dst) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    if (c->bits != RT_TBE_FP8) {
+        rt_tbe_quant_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, pf_end, dst);
+        return;
+    }
+    memset(dst, 0, (size_t)c->D * sizeof(float));
+    for (int64_t k = s0; k < s1; ++k) {
+        int64_t row = row_base + rt_tbe_idx_at(idx64, idx32, k);
+        const uint8_t *src = c->q_data + row * c->D;
+        float scale = c->q_params[row];
+        float w = c->psw ? c->psw[k] : 1.0f;
+        int64_t d = 0;
+#if defined(__AVX512F__)
+        __m512 vs = _mm512_set1_ps(scale), vw = _mm512_set1_ps(w);
+        for (; d + 16 <= c->D; d += 16) {
+            __m512 v = _mm512_mul_ps(rt_tbe_fp8_lanes(src + d), vs);
+            if (c->psw) v = _mm512_mul_ps(v, vw);
+            _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), v));
+        }
+#endif
+        for (; d < c->D; ++d) {
+            float v = rt_fp8_decode(src[d]) * scale;
+            if (c->psw) v *= w;
+            dst[d] += v;
+        }
+    }
+    if (c->mode == 1 && s1 - s0 > 1) {
+        float inv = 1.0f / (float)(s1 - s0);
+        for (int64_t d = 0; d < c->D; ++d) dst[d] *= inv;
+    }
+}
+
 static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
     const RtTbeQuantFwdCtx *c = (const RtTbeQuantFwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D;
@@ -3241,7 +3318,7 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t b_start = (int64_t)tid * qb + ((int64_t)tid < remb ? (int64_t)tid : remb);
         int64_t b_end = b_start + qb + ((int64_t)tid < remb ? 1 : 0);
 #if defined(__AVX512F__)
-        if (D == 32 && !c->psw) {
+        if (D == 32 && !c->psw && c->bits != RT_TBE_FP8) {
             rt_tbe_quant_fwd_d32_fast_avx512(c, b_start, b_end);
             return;
         }
@@ -3254,7 +3331,7 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
                 int64_t tb_idx = tb_base + b;
                 int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
                 int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-                rt_tbe_quant_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, pf_end,
+                rt_tbe_quant_bag(c, idx64, idx32, row_base, s0, s1, pf_end,
                                          c->out + (b * T + t) * D);
             }
         }
@@ -3275,7 +3352,7 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
         int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
         int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
         /* Output order interleaves tables here, so look only within this bag. */
-        rt_tbe_quant_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, -1,
+        rt_tbe_quant_bag(c, idx64, idx32, row_base, s0, s1, -1,
                                  c->out + (b * T + t) * D);
     }
 }
@@ -3298,9 +3375,11 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_QUANT_FWD not supported on CUDA backend");
     }
     if (!q_data || !q_params || q_data->dtype != DT_U8 || q_params->dtype != DT_F32 ||
-        D <= 0 || (bits != 4 && bits != 8) || (mode != 0 && mode != 1)) {
+        D <= 0 || !rt_tbe_quant_valid(bits) || (mode != 0 && mode != 1)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_QUANT_FWD args");
     }
+    if (bits == RT_TBE_FP8 && (q_data->numel % D != 0 || q_data->numel / D != q_params->numel))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "FP8 TBE expects W[R,D] and scale[R]");
 
     int64_t total_rows = 0, active_nnz = 0;
     if (!rt_tbe_validate_csr(row_offs, indices, bag_offs, psw, B, T,
@@ -3308,11 +3387,11 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
         return false;
     }
 
-    int64_t q_stride = (bits == 8) ? D : ((D / 2) + (D & 1));
+    int64_t q_stride = rt_tbe_quant_stride(bits, D);
     int64_t q_needed = 0, p_needed = 0, tb = 0, out_numel = 0;
     if (__builtin_mul_overflow(total_rows, q_stride, &q_needed) ||
         q_data->numel < q_needed ||
-        __builtin_mul_overflow(total_rows, 2, &p_needed) ||
+        __builtin_mul_overflow(total_rows, rt_tbe_quant_params(bits), &p_needed) ||
         q_params->numel < p_needed ||
         __builtin_mul_overflow(B, T, &tb) ||
         __builtin_mul_overflow(tb, D, &out_numel)) {
