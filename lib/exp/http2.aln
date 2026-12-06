@@ -401,6 +401,17 @@
   (def- idle-id ((c H2Conn) (sid i64)) -> bool
     (if (peer-id c sid) (fx> sid (h2ids-last-peer (h2conn-ids c))) (fx>= sid (h2ids-next-local (h2conn-ids c)))))
 
+  ;; True for a peer stream above the last-stream id of a GOAWAY we sent: RFC 9113 Section 6.8 lets its frames be
+  ;; discarded (after HPACK decoding and connection flow-control accounting), so a request racing our GOAWAY never
+  ;; turns into a connection error that would kill the streams we promised to finish.
+  (def- above-goaway ((c H2Conn) (sid i64)) -> bool
+    (and (fx= (fxand (h2conn-goaway c) 1) 1) (peer-id c sid) (fx> sid (h2ids-sent-goaway-last (h2conn-ids c)))))
+
+  ;; True when sid has no table entry but may be a stream we reset whose tombstone was pruned (late frames on it are
+  ;; ignored rather than treated as frames on a closed stream).
+  (def- pruned-id ((c H2Conn) (sid i64)) -> bool
+    (and (not (idle-id c sid)) (fx<= sid (h2ids-pruned (h2conn-ids c)))))
+
   ;; State of stream sid (h2-state-*).
   (def h2-stream-state ((c H2Conn) (sid i64)) -> i64
     (let ((st (get (h2conn-streams c) sid)))
@@ -582,31 +593,73 @@
                  (cons (fr/h2-encode-window-update sid inc) out)))
         (t (values (h2stream-with-recv-pending st p) out)))))
 
+  ;; c with auto-window on, for returning octets with conn-replenish or stream-replenish when it is off.
+  (def- auto-on ((c H2Conn)) -> H2Conn
+    (h2conn-with-limits c (h2limits-with-auto-window (h2conn-limits c) t)))
+
+  ;; With auto-window off, returns n received octets the application never sees (DATA the state machine drops, and
+  ;; padding) to the connection window, batched like auto-window: the application only consumes the data it receives,
+  ;; so these octets would never come back and the window would drain to zero. With auto-window on, on-data has
+  ;; already returned them.
+  (def- conn-discard ((c H2Conn) (n i64) (out (list str))) -> (values H2Conn (list str))
+    (if (or (h2limits-auto-window (h2conn-limits c)) (fx<= n 0))
+      (values c out)
+      (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (auto-on c) n out)
+        (values (h2conn-with-limits c1 (h2conn-limits c)) out1))))
+
+  ;; Stream st after a delivered DATA frame of flow octets, pad of them padding: auto-window returns them all, otherwise
+  ;; only the padding goes back (the application returns the data it consumes with h2-conn-consume).
+  (def- stream-delivered ((c H2Conn) (sid i64) (st H2Stream) (flow i64) (pad i64) (out (list str))) -> (values H2Stream (list str))
+    (cond
+      ((h2limits-auto-window (h2conn-limits c)) (stream-replenish c sid st flow out))
+      ((fx> pad 0) (stream-replenish (auto-on c) sid st pad out))
+      (t (values st out))))
+
   ;; ---------------------------------------------------------------------------
   ;; DATA
   ;; ---------------------------------------------------------------------------
 
+  ;; A DATA frame the state machine drops (above our GOAWAY, on a stream we reset or a pruned tombstone): no event, and
+  ;; its octets go back with conn-discard.
+  (def- data-dropped ((c H2Conn) (flow i64) (ev (list H2Event)) (out (list str))) -> Step
+    (bind ((c1 H2Conn) (out1 (list str))) (conn-discard c flow out)
+      (values c1 ev out1)))
+
+  ;; Stream error caused by a DATA frame, whose octets never reach the application: reset-stream, then (while the
+  ;; connection stays open) the octets go back with conn-discard.
+  (def- data-reset ((c H2Conn) (sid i64) (code i64) (msg str) (flow i64) (ev (list H2Event)) (out (list str))) -> Step
+    (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (reset-stream c sid code msg ev out)
+      (if (fx= (h2conn-phase c2) 3)
+        (values c2 ev2 out2)
+        (bind ((c3 H2Conn) (out3 (list str))) (conn-discard c2 flow out2)
+          (values c3 ev2 out3)))))
+
   ;; Applies a DATA frame to an existing receiving stream: stream window, Content-Length and END_STREAM (a stream that
-  ;; ends gets no WINDOW_UPDATE).
+  ;; ends gets no WINDOW_UPDATE). Padding (flow beyond the data) is returned like dropped octets (stream-delivered,
+  ;; conn-discard), so a padding peer cannot drain the windows of an application that consumes data manually.
   (def- data-on-stream ((c H2Conn) (sid i64) (st H2Stream) (es bool) (d str) (flow i64) (ev (list H2Event))
                         (out (list str))) -> Step
     (let* ((rw (fx- (h2stream-recv-window st) flow))
-           (rem (if (fx< (h2stream-remaining st) 0) -1 (fx- (h2stream-remaining st) (len d)))))
+           (rem (if (fx< (h2stream-remaining st) 0) -1 (fx- (h2stream-remaining st) (len d))))
+           (st1 (h2stream-with-remaining (h2stream-with-recv-window st rw) rem))
+           (pad (fx- flow (len d))))
       (cond
-        ((fx< (h2stream-phase st) 2) (reset-stream c sid 1 "http2: DATA before the final HEADERS" ev out))
-        ((fx< rw 0) (reset-stream c sid 3 "http2: DATA exceeds the stream flow-control window" ev out))
-        ((and (h2stream-head st) (fx> (len d) 0)) (reset-stream c sid 1 "http2: DATA in a response to HEAD" ev out))
-        ((and (fx>= (h2stream-remaining st) 0) (fx< rem 0))
-         (reset-stream c sid 1 "http2: DATA exceeds content-length" ev out))
-        ((and es (fx> rem 0)) (reset-stream c sid 1 "http2: DATA shorter than content-length" ev out))
-        (es (values (set-stream c sid (h2stream-with-state (h2stream-with-remaining (h2stream-with-recv-window st rw) rem)
-                                                           (after-remote-end (h2stream-state st))))
-                    (cons (EvData sid d es) ev) out))
-        (t (bind ((st2 H2Stream) (out2 (list str))) (stream-replenish c sid (h2stream-with-remaining (h2stream-with-recv-window st rw) rem) flow out)
-             (values (set-stream c sid st2) (cons (EvData sid d es) ev) out2))))))
+        ((fx< (h2stream-phase st) 2) (data-reset c sid 1 "http2: DATA before the final HEADERS" flow ev out))
+        ((fx< rw 0) (data-reset c sid 3 "http2: DATA exceeds the stream flow-control window" flow ev out))
+        ((and (h2stream-head st) (fx> (len d) 0)) (data-reset c sid 1 "http2: DATA in a response to HEAD" flow ev out))
+        ((and (fx>= (h2stream-remaining st) 0) (fx< rem 0)) (data-reset c sid 1 "http2: DATA exceeds content-length" flow ev out))
+        ((and es (fx> rem 0)) (data-reset c sid 1 "http2: DATA shorter than content-length" flow ev out))
+        (es (bind ((c2 H2Conn) (out2 (list str)))
+                  (conn-discard (set-stream c sid (h2stream-with-state st1 (after-remote-end (h2stream-state st)))) pad out)
+              (values c2 (cons (EvData sid d es) ev) out2)))
+        (t (bind ((st2 H2Stream) (out2 (list str))) (stream-delivered c sid st1 flow pad out)
+             (bind ((c3 H2Conn) (out3 (list str))) (conn-discard (set-stream c sid st2) pad out2)
+               (values c3 (cons (EvData sid d es) ev) out3)))))))
 
   ;; DATA frame: connection window first (padding counts), then the stream's state. DATA on a closed stream is a
-  ;; connection STREAM_CLOSED error unless the stream may be one we reset whose tombstone was pruned (then ignored).
+  ;; connection STREAM_CLOSED error unless the stream may be one we reset whose tombstone was pruned, or a peer stream
+  ;; above the last-stream id of our GOAWAY (both ignored). Octets that never reach the application, from dropped
+  ;; frames and frames reset as stream errors, still go back to the connection window (conn-discard).
   (def- on-data ((c H2Conn) (sid i64) (es bool) (d str) (flow i64) (ev (list H2Event)) (out (list str))) -> Step
     (let ((cw (fx- (h2win-recv (h2conn-win c)) flow)))
       (if (fx< cw 0)
@@ -615,13 +668,14 @@
           (let ((st (get (h2conn-streams c1) sid)))
             (cond
               ((null st) (cond
+                           ((above-goaway c1 sid) (data-dropped c1 flow ev out1))
                            ((idle-id c1 sid) (fail c1 1 "http2: DATA on an idle stream" ev out1))
-                           ((fx<= sid (h2ids-pruned (h2conn-ids c1))) (values c1 ev out1))
+                           ((pruned-id c1 sid) (data-dropped c1 flow ev out1))
                            (t (fail c1 5 "http2: DATA on a closed stream" ev out1))))
-              ((h2stream-reset-local st) (values c1 ev out1))
+              ((h2stream-reset-local st) (data-dropped c1 flow ev out1))
               ((or (fx= (h2stream-state st) 1) (fx= (h2stream-state st) 2)) (fail c1 1 "http2: DATA on a reserved stream" ev out1))
               ((or (fx= (h2stream-state st) 5) (fx= (h2stream-state st) 6))
-               (reset-stream c1 sid 5 "http2: DATA on a half-closed (remote) stream" ev out1))
+               (data-reset c1 sid 5 "http2: DATA on a half-closed (remote) stream" flow ev out1))
               (t (data-on-stream c1 sid st es d flow ev out1))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -682,17 +736,18 @@
                (values (set-stream c sid (if es (h2stream-with-state st2 (after-remote-end (h2stream-state st2))) st2))
                        (cons (EvHeaders sid fs es) ev) out)))))))
 
-  ;; Routes a decoded HEADERS block by role and stream state.
+  ;; Routes a decoded HEADERS block by role and stream state (late blocks on streams we reset are ignored, pruned
+  ;; tombstones included, and so are blocks on peer streams above the last-stream id of our GOAWAY, on either role:
+  ;; requests racing a server's GOAWAY and responses to pushes racing a client's).
   (def- headers-route ((c H2Conn) (sid i64) (es bool) (dep i64) (fs (list hp/HpackField)) (ev (list H2Event))
                        (out (list str))) -> Step
     (let ((st (get (h2conn-streams c) sid)))
       (cond
         ((and (not (null st)) (h2stream-reset-local st)) (values c ev out))
-        ((and (null st) (h2conn-server c) (peer-id c sid) (idle-id c sid))
-         (if (and (fx= (fxand (h2conn-goaway c) 1) 1) (fx> sid (h2ids-sent-goaway-last (h2conn-ids c))))
-           (values c ev out)
-           (open-request c sid es dep fs ev out)))
+        ((and (null st) (above-goaway c sid)) (values c ev out))
+        ((and (null st) (h2conn-server c) (peer-id c sid) (idle-id c sid)) (open-request c sid es dep fs ev out))
         ((and (null st) (idle-id c sid)) (fail c 1 "http2: HEADERS on an idle stream" ev out))
+        ((and (null st) (pruned-id c sid)) (values c ev out))
         ((null st) (fail c 1 "http2: HEADERS on a closed or skipped stream" ev out))
         ((fx= dep sid) (reset-stream c sid 1 "http2: stream depends on itself" ev out))
         ((fx= (h2stream-state st) 1) (fail c 1 "http2: HEADERS on a reserved (local) stream" ev out))
@@ -710,24 +765,45 @@
           (ids (h2conn-ids c)))
       (and (fx>= mcs 0) (fx>= (fx+ (h2ids-reserved ids) (h2ids-peer-open ids)) mcs))))
 
-  ;; Client: a PUSH_PROMISE reserving an even stream (refused with REFUSED_STREAM beyond the reservation cap).
+  ;; True when the associated stream of a PUSH_PROMISE is one of our streams that we reset (a live tombstone, or a
+  ;; pruned one): RFC 9113 Section 6.6 requires handling the PUSH_PROMISE frames the peer created before our RST_STREAM
+  ;; reached it.
+  (def- reset-assoc ((c H2Conn) (sid i64) (st (? H2Stream))) -> bool
+    (and (not (peer-id c sid)) (if (null st) (pruned-id c sid) (h2stream-reset-local st))))
+
+  ;; True for a request that may be pushed (RFC 9113 Section 8.4): a safe and cacheable GET or HEAD without content.
+  (def- push-safe ((method str) (clen i64)) -> bool
+    (and (or (equal method "GET") (equal method "HEAD")) (fx<= clen 0)))
+
+  ;; True for a push-associated stream that is open for the peer to push on: open or half-closed (local).
+  (def- assoc-open ((st (? H2Stream))) -> bool
+    (and (not (null st)) (or (fx= (h2stream-state st) 3) (fx= (h2stream-state st) 4))))
+
+  ;; Client: a PUSH_PROMISE reserving an even stream (refused with REFUSED_STREAM beyond the reservation cap; a
+  ;; malformed or unsafe pushed request is a PROTOCOL_ERROR on the promised stream; promised on a stream we reset, it
+  ;; is cancelled at once with RST_STREAM CANCEL instead of failing the connection; promised above the last-stream id
+  ;; of our GOAWAY, it is ignored after HPACK decoding, like the frames on that stream). A pushed HEAD keeps its HEAD
+  ;; flag, so its response may announce a content-length without content and may not carry DATA.
   (def- push-route ((c H2Conn) (sid i64) (promised i64) (fs (list hp/HpackField)) (ev (list H2Event)) (out (list str)))
     -> Step
     (let ((st (get (h2conn-streams c) sid))
           (ids (h2conn-ids c)))
-      (bind ((err str) (_m str) (_cl i64)) (fv/h2-validate-request fs nil)
+      (bind ((err str) (m str) (cl i64)) (fv/h2-validate-request fs nil)
         (cond
           ((h2conn-server c) (fail c 1 "http2: PUSH_PROMISE received by a server" ev out))
           ((fx= (h2settings-enable-push (h2conn-local c)) 0) (fail c 1 "http2: PUSH_PROMISE with push disabled" ev out))
           ((or (fx= (fxand promised 1) 1) (fx<= promised (h2ids-last-peer ids)))
            (fail c 1 "http2: PUSH_PROMISE with an invalid promised stream identifier" ev out))
-          ((or (null st) (not (or (fx= (h2stream-state st) 3) (fx= (h2stream-state st) 4))))
-           (fail c 1 "http2: PUSH_PROMISE on a stream that is not open" ev out))
+          ((not (or (reset-assoc c sid st) (assoc-open st))) (fail c 1 "http2: PUSH_PROMISE on a stream that is not open" ev out))
+          ((above-goaway c promised) (values c ev out))
+          ((reset-assoc c sid st) (reset-raw c promised 8 "http2: push promised on a stream we reset" ev out))
           (t (let ((c1 (h2conn-with-ids c (h2ids-with-last-peer ids promised))))
                (cond
                  ((reserve-full c) (reset-stream c1 promised 7 "http2: reserved (remote) streams exceed SETTINGS_MAX_CONCURRENT_STREAMS" ev out))
-                 ((equal err "") (values (set-stream c1 promised (new-stream c1 2)) (cons (EvPushPromise sid promised fs) ev) out))
-                 (t (reset-stream c1 promised 1 (cat "http2: malformed pushed request: " err) ev out)))))))))
+                 ((not (equal err "")) (reset-stream c1 promised 1 (cat "http2: malformed pushed request: " err) ev out))
+                 ((not (push-safe m cl)) (reset-stream c1 promised 1 "http2: pushed request is not a GET or HEAD without content" ev out))
+                 (t (values (set-stream c1 promised (h2stream-with-head (new-stream c1 2) (equal m "HEAD")))
+                            (cons (EvPushPromise sid promised fs) ev) out)))))))))
 
   ;; Processes a complete header block of kind 1 (HEADERS) or 5 (PUSH_PROMISE).
   (def- block-done ((c H2Conn) (b H2Block) (block str) (ev (list H2Event)) (out (list str))) -> Step
@@ -879,7 +955,8 @@
         (fail c 1 "http2: SETTINGS ACK without pending SETTINGS" ev out)
         (values (refresh-local c (car pend) (cdr pend)) (cons (EvSettingsAck) ev) out))))
 
-  ;; WINDOW_UPDATE on the connection or a stream (overflow past 2^31-1 is a FLOW_CONTROL_ERROR).
+  ;; WINDOW_UPDATE on the connection or a stream (overflow past 2^31-1 is a FLOW_CONTROL_ERROR; idle and reserved
+  ;; (remote) streams are a PROTOCOL_ERROR, peer streams above the last-stream id of our GOAWAY are ignored).
   (def- on-window ((c H2Conn) (sid i64) (inc i64) (ev (list H2Event)) (out (list str))) -> Step
     (if (fx= sid 0)
       (let ((w (fx+ (h2win-send (h2conn-win c)) inc)))
@@ -888,19 +965,20 @@
           (values (h2conn-with-win c (h2win-with-send (h2conn-win c) w)) (cons (EvWindowUpdate 0 inc) ev) out)))
       (let ((st (get (h2conn-streams c) sid)))
         (cond
-          ((null st) (if (idle-id c sid) (fail c 1 "http2: WINDOW_UPDATE on an idle stream" ev out) (values c ev out)))
+          ((null st) (if (and (idle-id c sid) (not (above-goaway c sid))) (fail c 1 "http2: WINDOW_UPDATE on an idle stream" ev out) (values c ev out)))
           ((or (h2stream-reset-local st) (fx= (h2stream-state st) 6)) (values c ev out))
+          ((fx= (h2stream-state st) 2) (fail c 1 "http2: WINDOW_UPDATE on a reserved (remote) stream" ev out))
           ((fx> (fx+ (h2stream-send-window st) inc) 2147483647)
            (reset-stream c sid 3 "http2: stream send window exceeds 2^31-1" ev out))
           (t (values (set-stream c sid (h2stream-with-send-window st (fx+ (h2stream-send-window st) inc)))
                      (cons (EvWindowUpdate sid inc) ev) out))))))
 
-  ;; RST_STREAM from the peer: idle streams are a PROTOCOL_ERROR, closed ones are ignored, and resetting one of its own
-  ;; live streams is charged to the rapid-reset budget.
+  ;; RST_STREAM from the peer: idle streams are a PROTOCOL_ERROR, closed ones (and peer streams above the last-stream
+  ;; id of our GOAWAY) are ignored, and resetting one of its own live streams is charged to the rapid-reset budget.
   (def- on-rst ((c H2Conn) (sid i64) (code i64) (ev (list H2Event)) (out (list str))) -> Step
     (let ((st (get (h2conn-streams c) sid)))
       (cond
-        ((null st) (if (idle-id c sid) (fail c 1 "http2: RST_STREAM on an idle stream" ev out) (values c ev out)))
+        ((null st) (if (and (idle-id c sid) (not (above-goaway c sid))) (fail c 1 "http2: RST_STREAM on an idle stream" ev out) (values c ev out)))
         ((or (h2stream-reset-local st) (fx= (h2stream-state st) 6)) (values c ev out))
         (t (charge-reset (set-stream c sid (h2stream-with-state st 6)) sid (cons (EvReset sid code) ev) out)))))
 
@@ -1005,15 +1083,18 @@
   ;; A frame the codec rejected for one stream (PRIORITY of the wrong length or depending on itself, WINDOW_UPDATE
   ;; with a zero increment), typed by its header octet ty: inside a header block or before SETTINGS it is a
   ;; connection error; on an idle stream WINDOW_UPDATE is a connection PROTOCOL_ERROR while PRIORITY is dropped (no
-  ;; RST_STREAM on an idle stream, and the stream stays idle); on a closed stream it is ignored; otherwise the stream
-  ;; is reset.
+  ;; RST_STREAM on an idle stream, and the stream stays idle); on a closed stream or a peer stream above the
+  ;; last-stream id of our GOAWAY it is ignored; WINDOW_UPDATE on a reserved (remote) stream is a connection
+  ;; PROTOCOL_ERROR whatever its increment (RFC 9113 Section 5.1); otherwise the stream is reset.
   (def- on-frame-error ((c H2Conn) (ty i64) (sid i64) (code i64) (msg str) (ev (list H2Event)) (out (list str))) -> Step
     (let ((st (get (h2conn-streams c) sid)))
       (cond
         ((or (fx> (h2block-stream (h2conn-hb c)) 0) (fx= (h2conn-phase c) 1)) (fail c 1 "http2: unexpected frame" ev out))
+        ((and (null st) (above-goaway c sid)) (values c ev out))
         ((and (null st) (idle-id c sid))
          (if (fx= ty 8) (fail c 1 "http2: WINDOW_UPDATE on an idle stream" ev out) (values c ev out)))
         ((or (null st) (h2stream-reset-local st) (fx= (h2stream-state st) 6)) (values c ev out))
+        ((and (fx= ty 8) (fx= (h2stream-state st) 2)) (fail c 1 "http2: WINDOW_UPDATE on a reserved (remote) stream" ev out))
         (t (reset-stream c sid code msg ev out)))))
 
   ;; Octets of the frames a handler consed onto out (the prefix of out2 before the shared tail out).
@@ -1259,13 +1340,14 @@
 
   ;; Acknowledges that the application consumed n octets of stream sid's data: returns them to the stream and
   ;; connection windows (WINDOW_UPDATE once half a window is pending, never past 2^31-1). Use with auto-window
-  ;; disabled; a closed connection ignores it.
+  ;; disabled, for the data of EvData events only: octets the application never receives (padding, and DATA dropped
+  ;; or reset as a stream error) are returned by h2-conn-feed itself. A closed connection ignores it.
   (def h2-conn-consume ((c H2Conn) (sid i64) (n0 i64)) -> (pair H2Conn str)
     (let ((n (imin n0 2147483647)))
       (if (or (fx<= n 0) (fx= (h2conn-phase c) 3))
         (cons c "")
         (let ((lim (h2conn-limits c)))
-          (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (h2conn-with-limits c (h2limits-with-auto-window lim t)) n nil)
+          (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (auto-on c) n nil)
             (let ((st (get (h2conn-streams c1) sid)))
               (if (null st)
                 (cons (h2conn-with-limits c1 lim) (bytes-concat (reverse out1)))
@@ -1290,7 +1372,7 @@
         (cons (refresh-local c (h2conn-acked c) pend) (fr/h2-encode-settings (settings-diff prev s (h2conn-server c)))))))
 
   ;; Server push: promises stream `promised` (the next even identifier) on peer stream sid with request fields
-  ;; (refused on a closed connection or after the peer's GOAWAY).
+  ;; (refused on a closed connection, after the peer's GOAWAY, or for anything but a GET or HEAD without content).
   (def h2-send-push-promise ((c H2Conn) (sid i64) (promised i64) (fs (list hp/HpackField))) -> (res/Result (pair H2Conn str) str)
     (progressed (send-push c sid promised fs)))
 
@@ -1298,7 +1380,7 @@
   (def- send-push ((c H2Conn) (sid i64) (promised i64) (fs (list hp/HpackField))) -> (res/Result (pair H2Conn str) str)
     (let ((st (get (h2conn-streams c) sid))
           (ids (h2conn-ids c)))
-      (bind ((err str) (_m str) (_cl i64)) (fv/h2-validate-request fs nil)
+      (bind ((err str) (m str) (cl i64)) (fv/h2-validate-request fs nil)
         (cond
           ((fx= (h2conn-phase c) 3) (res/Err "http2: connection is closed"))
           ((not (h2conn-server c)) (res/Err "http2: only servers push"))
@@ -1307,6 +1389,7 @@
           ((or (null st) (not (or (fx= (h2stream-state st) 3) (fx= (h2stream-state st) 5)))) (res/Err "http2: stream is not open"))
           ((not (fx= promised (h2ids-next-local ids))) (res/Err "http2: promised stream is not the next server stream"))
           ((not (equal err "")) (res/Err (cat "http2: invalid pushed request fields: " err)))
+          ((not (push-safe m cl)) (res/Err "http2: pushed requests must be GET or HEAD without content"))
           (t (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode (h2conn-enc c) fs)
                (let* ((mx (fx- (h2settings-max-frame-size (h2conn-remote c)) 4))
                       (first (fr/h2-encode-push-promise sid promised (if (fx<= (len block) mx) block (sub block 0 mx)) (fx<= (len block) mx)))
