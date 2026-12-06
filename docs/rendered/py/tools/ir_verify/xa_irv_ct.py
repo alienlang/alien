@@ -211,6 +211,13 @@ def xcb_decide(cc0: str, src) -> int:
             return al_wrap((1 - nth(1, src)))
         else:
             return -1
+    elif al_equal(k, "no-ovf"):
+        if al_equal(cc, "o"):
+            return 0
+        elif al_equal(cc, "no"):
+            return 1
+        else:
+            return -1
     elif al_equal(k, "vals"):
         return xcb_decide_vals(cc, nth(1, src), nth(2, src))
     else:
@@ -663,7 +670,11 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     elif al_num_eq(op, 52):
         return (c, xcb_set(st, 2, xct_mk(xct_s(xcb_reg(st, 0)), 0, 0, None, True, None, None)), 0, None)
     elif al_num_eq(op, 77):
-        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(xcb_reg(st, nth(2, ins)))), None), 0, None)
+        a = xcb_reg(st, nth(2, ins))
+        imm = nth(3, ins)
+        no_ovf = ((al_bool((imm >= 0)) and al_bool((imm <= 8))) if al_truthy(xct_fx(a)) else None)
+        res = (xct_shl_k(a, 3) if al_num_eq(imm, 8) else xct_mul(a, xct_const(imm)))
+        return (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(a)), (["no-ovf"] if al_truthy(no_ovf) else None)), 0, None)
     elif al_num_eq(op, 69):
         a = xcb_reg(st, nth(2, ins))
         return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, True, True, None, None)), xct_s(a), None), 0, None)
