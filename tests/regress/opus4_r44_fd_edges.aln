@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k
+;;; Opus-4 round 44 edge cases for the fd-* builtins after the round 42 descriptor range check (src/xa_air_rt_w1_fd.aln):
+;;; the largest descriptor the check admits (2^31-1) still reaches the kernel and fails with -EBADF, the fixnum
+;;; extremes fail before it, BigInt descriptors raise, argument checks keep their errors (flock op, negative offsets and
+;;; sizes, oversized reads, u8-vec slices checked before the descriptor), zero-length transfers on a live descriptor
+;;; succeed, and none of the refused calls changes the file. eval is not listed: alien-eval has no fd-* builtins.
+
+;; True when an xa-try result vector records a raise.
+(def r44-raised-p (r)
+  (not (eq (vec-ref r 0) 'ok)))
+
+;; Results of fd-size, fd-fdatasync, fd-ftruncate, fd-flock, fd-write-append and fd-pwrite on descriptor bad, whether
+;; fd-pread and fd-pread-u8 raise on it, and the result of fd-close.
+(def r44-fd-row (bad) (!fs-ro !fs-rw !try)
+  (list (fd-size bad) (fd-fdatasync bad) (fd-ftruncate bad 0) (fd-flock bad 2) (fd-write-append bad "z")
+        (fd-pwrite bad "z" 0) (r44-raised-p (xa-try (lambda () (fd-pread bad 1 0))))
+        (r44-raised-p (xa-try (lambda () (fd-pread-u8 bad 1 0)))) (fd-close bad)))
+
+;; Whether each descriptor-taking fd-* builtin raises on the BigInt descriptor big instead of passing it on.
+(def r44-bigint-row (big) (!fs-ro !fs-rw !try)
+  (list (r44-raised-p (xa-try (lambda () (fd-size big)))) (r44-raised-p (xa-try (lambda () (fd-fdatasync big))))
+        (r44-raised-p (xa-try (lambda () (fd-ftruncate big 0)))) (r44-raised-p (xa-try (lambda () (fd-flock big 2))))
+        (r44-raised-p (xa-try (lambda () (fd-write-append big "z"))))
+        (r44-raised-p (xa-try (lambda () (fd-pwrite big "z" 0))))
+        (r44-raised-p (xa-try (lambda () (fd-pread big 1 0)))) (r44-raised-p (xa-try (lambda () (fd-close big))))))
+
+;; Argument checks on the live descriptor fd: invalid flock ops, a negative write offset and truncate size, zero-length
+;; transfers, reads with a negative length, a negative offset or a length past 64 MiB, and out-of-range u8-vec slices.
+(def r44-arg-row (fd) (!fs-ro !fs-rw !try)
+  (list (fd-flock fd 0) (fd-flock fd 16) (fd-flock fd -1) (fd-pwrite fd "x" -1) (fd-ftruncate fd -1)
+        (fd-pwrite fd "" 3) (fd-pread fd 0 0) (len (fd-pread-u8 fd 0 0))
+        (r44-raised-p (xa-try (lambda () (fd-pread fd -1 0)))) (r44-raised-p (xa-try (lambda () (fd-pread fd 1 -1))))
+        (r44-raised-p (xa-try (lambda () (fd-pread fd 67108865 0))))
+        (r44-raised-p (xa-try (lambda () (fd-pwrite-u8 fd (u8-vec-make 2 65) 1 2 0))))
+        (r44-raised-p (xa-try (lambda () (fd-pwrite-u8 2147483648 (u8-vec-make 2 65) 1 2 0))))
+        (fd-pwrite-u8 2147483648 (u8-vec-make 2 65) 0 2 0)))
+
+;; Runs every row against a fresh 6-byte scratch file and returns the results, the file afterwards and both closes.
+(def main () (!io !fs-ro !fs-rw !try)
+  (let* ((p (cat "/tmp/alien_r44_fdedge_" (str (sys-time-ns)) ".bin"))
+         (fd (fd-open p 22 384))
+         (w (fd-pwrite fd "abcdef" 0))
+         (kmax (r44-fd-row 2147483647))
+         (hi (r44-fd-row 1152921504606846975))
+         (lo (r44-fd-row -1152921504606846976))
+         (big (r44-bigint-row 4611686018427387904))
+         (args (r44-arg-row fd))
+         (after (list (fd-size fd) (fd-pread fd 16 0)))
+         (c1 (fd-close fd))
+         (c2 (fd-close fd))
+         (_u (sys-unlink p)))
+    (list w kmax hi lo big args after c1 c2)))
