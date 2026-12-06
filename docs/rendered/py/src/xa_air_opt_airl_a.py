@@ -3209,29 +3209,32 @@ def xa_air_opt_l_sbpos_map_inter_loop(ks, other, acc):
         k = head(ks)
         return xa_air_opt_l_sbpos_map_inter_loop(tail(ks), other, (map_put(acc, k, True) if (k in other) else acc))
 
-# Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+# True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`.
+def xa_air_opt_l_sbpos_sub_p(m1, m2):
+    return (al_eq(m1, m2) or al_bool(al_num_eq(al_len(map_merge(m2, m1)), al_len(m2))))
+
+# Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+# the result as is; otherwise the smaller map's keys are scanned.
 def xa_air_opt_l_sbpos_map_inter(m1, m2):
     n1 = al_len(m1)
     n2 = al_len(m2)
-    if (al_num_eq(n1, 0) or al_num_eq(n2, 0)):
+    if al_eq(m1, m2):
+        return m1
+    elif (al_num_eq(n1, 0) or al_num_eq(n2, 0)):
         return {}
     elif (n1 <= n2):
-        return xa_air_opt_l_sbpos_map_inter_loop(map_keys(m1), m2, {})
+        if al_truthy(xa_air_opt_l_sbpos_sub_p(m1, m2)):
+            return m1
+        else:
+            return xa_air_opt_l_sbpos_map_inter_loop(map_keys(m1), m2, {})
+    elif al_truthy(xa_air_opt_l_sbpos_sub_p(m2, m1)):
+        return m2
     else:
         return xa_air_opt_l_sbpos_map_inter_loop(map_keys(m2), m1, {})
 
-# True when every key in `ks` is present in `other`.
-def xa_air_opt_l_sbpos_keys_in_p(ks, other):
-    if (ks is None):
-        return True
-    elif (not (head(ks) in other)):
-        return None
-    else:
-        return xa_air_opt_l_sbpos_keys_in_p(tail(ks), other)
-
 # True when two boolean fact maps contain the exact same key set.
 def xa_air_opt_l_sbpos_map_eq_p(m1, m2):
-    return (xa_air_opt_l_sbpos_keys_in_p(map_keys(m1), m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
+    return (xa_air_opt_l_sbpos_sub_p(m1, m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
 
 # Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
 def xa_air_opt_l_sbpos_bot():
@@ -3239,7 +3242,7 @@ def xa_air_opt_l_sbpos_bot():
 
 # Lattice meet of two dataflow states (`'top` is the identity element).
 def xa_air_opt_l_sbpos_meet(s1, s2):
-    if al_eq(s1, sym("top")):
+    if (al_eq(s1, sym("top")) or al_eq(s1, s2)):
         return s2
     elif al_eq(s2, sym("top")):
         return s1
@@ -3338,11 +3341,7 @@ def xa_air_opt_l_sbpos_bind_params_loop(params, eargs, old_fix, cur_fix):
             xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"),
             lambda: xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_fix)
         )
-        nf = (
-            map_put(cur_fix, pn, True)
-            if al_truthy(ok)
-            else (map_del(cur_fix, pn) if (pn in cur_fix) else cur_fix)
-        )
+        nf = (map_put(cur_fix, pn, True) if al_truthy(ok) else (map_del(cur_fix, pn) if (pn in cur_fix) else cur_fix))
         return xa_air_opt_l_sbpos_bind_params_loop(tail(params), tail(eargs), old_fix, nf)
 
 # Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
