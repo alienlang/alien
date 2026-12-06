@@ -715,3 +715,9 @@ Phase 0 (Contract Freeze: Slice U + Slice M review):
 | **Native extension privilege escalation / XSS** | Trusted host-compiled factories, per-instance default-deny view & service allowlists, dual CSP profiles, zero `innerHTML`/`eval`, raw-text surrogate/duplicate-key JSON checks, component `https_url` validation, `<a rel="noopener noreferrer">`. |
 | **Leaked `UIHostingController` / `ComposeView` / stuck gestures** | Separated `mount_gen` + `bind_gen`, unconditional pre-publish gesture ledger + non-reentrant valid synthetic cancels (`PINCH arg0=256`, matching live `(node_id, kind)`), exception-safe cleanup scope, exact UIKit VC containment & Compose disposal. |
 | **Personal Apple signing secrets leaked to OSS git** | Gitignored `LocalSigning.xcconfig`, separated build/install/archive scripts (`ExportOptions.plist`), log redaction, and pre-push staged-content secret/IP scanner. |
+
+---
+
+## Building Multi-Platform Apps with Universal AlienMVC
+
+Alien-UI (`AM_PROFILE_UI_V1`) serves as the interactive UI engine underneath **[Universal AlienMVC](ALIEN-MVC-GUIDE.md)**: shared `defschema` / `Changeset` / `UniversalRoute` / `SyncDelta` domain logic and `defui-view` views compile directly to AlienTouch `VNode`s on iOS, Android, and Web PWA, and to validated `DisplayList` frames on Native Desktop (`exp.mvc.desktop`) and AlienOS (`exp.mvc.os`). See the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and **[Universal AlienPic (`examples/alienpic/mvc/`)](../examples/alienpic/mvc/README.md)**.

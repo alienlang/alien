@@ -337,3 +337,9 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 | `xa-be-x64-switch-masked-p` emits an unmodeled instruction before `xjtbl_*` (e.g. spill/reload or `movsx`) | Sweep every `xjtbl_*` function in the repo corpus; if any masked switch lacks a provable `ubnds[idx] <= span`, either model that exact safe pattern or tighten `xa-be-x64-switch-masked-p` so backend and verifier agree |
 | `call-leaf` on AArch64 acquires `safepoint-p = t` if lowered as plain `call` | Lower `call-leaf` as `call.rt` with `(nogc t)` and zero GC effects, and assert `safepoint-p = nil` on both x86-64 and AArch64 in self-tests |
 | Peer merges in `tools/ir_verify/` (`alien crypto` CT-taint, `alien perf` op 183) cause rebase conflicts | Isolate V1 policy & tests in new files `xa_irv_mir_policy.aln` and `xa_irv_tests_policy.aln` with minimal hooks in existing files, and rebase onto latest `origin/main` before merging |
+
+---
+
+## Building Userspace Apps on AlienOS with AlienMVC
+
+Userspace applications on AlienOS can adopt **[Universal AlienMVC (`exp.mvc.os`)](ALIEN-MVC-GUIDE.md#95-alienos-capability-isolated-domains-expmvcos)** to share pure `--caps none` domain schemas, AlienDB state snapshots, `Changeset` validators, and `defui-view` screens with Web, AlienTouch, and Native Desktop targets while preserving strict capability isolation across disjoint `app` and `compositor` domains. See the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[AlienOS App API](ALIEN-OS-API.md#building-capability-isolated-alienos-apps-with-alienmvc-expmvcos)**, and **[Universal AlienPic on AlienOS](../examples/alienpic/mvc/alienos_app.aln)**.

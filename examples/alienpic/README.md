@@ -49,3 +49,11 @@ Launch the live GitHub Pages deployment at **[https://yariv.github.io/alien/play
 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground
 node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground
 ```
+
+## 5. Multi-Platform Universal AlienMVC + AlienDB Reference (`examples/alienpic/mvc/`)
+
+To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`](./mvc/alienpic_schema.aln)) and **one checked AlienDB store** ([`mvc/alienpic_store.aln`](./mvc/alienpic_store.aln)) across **Web SSR/REST/SyncBroker**, **AlienTouch (`AM_PROFILE_UI_V1`)**, **Native Desktop (`DiskDb` + `DisplayList` PNG)**, and **AlienOS (2-domain capability isolation + compositor IPC)**, see [`examples/alienpic/mvc/README.md`](./mvc/README.md), the **[Alien App Builder Guide](../../docs/ALIEN-APP-BUILDER-GUIDE.md)**, and the **[AlienMVC User Guide](../../docs/ALIEN-MVC-GUIDE.md)**.
+
+```sh
+./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
+```
