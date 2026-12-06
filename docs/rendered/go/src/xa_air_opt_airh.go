@@ -457,6 +457,9 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f64_sqrt") ||
 		alEqual(rtn, "rt_f64_box") ||
 		alEqual(rtn, "rt_b_f64_vec_ref") ||
+		alEqual(rtn, "rt_b_f32_vec_ref") ||
+		alEqual(rtn, "rt_b_f32_vec_sum") ||
+		alEqual(rtn, "rt_b_f32_vec_dot") ||
 		alEqual(rtn, "rt_b_f64_vec_sum") ||
 		alEqual(rtn, "rt_b_f64_vec_dot") ||
 		alEqual(rtn, "rt_ffi_read_f64")) {
@@ -487,6 +490,12 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_char_code_at") ||
 		alEqual(rtn, "rt_b_map_len") ||
 		alEqual(rtn, "rt_b_f64_vec_len") ||
+		alEqual(rtn, "rt_b_i64_vec_len") ||
+		alEqual(rtn, "rt_b_i32_vec_len") ||
+		alEqual(rtn, "rt_b_f32_vec_len") ||
+		alEqual(rtn, "rt_b_u8_vec_len") ||
+		alEqual(rtn, "rt_b_i32_vec_ref") ||
+		alEqual(rtn, "rt_b_u8_vec_ref") ||
 		alEqual(rtn, "rt_b_len") ||
 		alEqual(rtn, "rt_b_length") ||
 		alEqual(rtn, "rt_b_string_find") ||
@@ -512,8 +521,32 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_write_u8") ||
 		alEqual(rtn, "rt_ffi_write_f64")) {
 		return []any{"tag", 7}
-	} else if alEqual(rtn, "rt_ffi_read_i64_vec") {
+	} else if (alEqual(rtn, "rt_ffi_read_i64_vec") ||
+		alEqual(rtn, "rt_b_i64_vec_make") ||
+		alEqual(rtn, "rt_b_i64_vec_from_list") ||
+		alEqual(rtn, "rt_b_i64_vec_set") ||
+		alEqual(rtn, "rt_fbip_i64_vec_set")) {
 		return []any{"kind", "i64-vec"}
+	} else if (alEqual(rtn, "rt_b_i32_vec_make") ||
+		alEqual(rtn, "rt_b_i32_vec_from_list") ||
+		alEqual(rtn, "rt_b_i32_vec_set") ||
+		alEqual(rtn, "rt_fbip_i32_vec_set") ||
+		alEqual(rtn, "rt_b_i32_vec_add")) {
+		return []any{"kind", "i32-vec"}
+	} else if (alEqual(rtn, "rt_b_f32_vec_make") ||
+		alEqual(rtn, "rt_b_f32_vec_from_list") ||
+		alEqual(rtn, "rt_b_f32_vec_set") ||
+		alEqual(rtn, "rt_fbip_f32_vec_set") ||
+		alEqual(rtn, "rt_b_f32_vec_add") ||
+		alEqual(rtn, "rt_b_f32_vec_scale")) {
+		return []any{"kind", "f32-vec"}
+	} else if (alEqual(rtn, "rt_b_u8_vec_make") ||
+		alEqual(rtn, "rt_b_u8_vec_from_list") ||
+		alEqual(rtn, "rt_b_u8_vec_set") ||
+		alEqual(rtn, "rt_fbip_u8_vec_set") ||
+		alEqual(rtn, "rt_b_u8_vec_copy_str") ||
+		alEqual(rtn, "rt_fbip_u8_vec_copy_str")) {
+		return []any{"kind", "u8-vec"}
 	} else if (alEqual(rtn, "rt_b_make_map") ||
 		alEqual(rtn, "rt_b_map_put") ||
 		alEqual(rtn, "rt_fbip_map_put") ||
