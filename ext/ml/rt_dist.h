@@ -2588,7 +2588,7 @@ static bool rt_dist_quant_pack_buf(const float *src, int64_t nelem, int qmode, i
             if (mn == 0.0f) mn = 0.0f;
             double range = (double)mx - (double)mn;
             double scale_d = (range > 0.0) ? (range / 255.0) : 0.0;
-            float scale_f = (float)scale_d;
+            float scale_f = rt_tbe_quant_stored_scale(scale_d, 255.0, mn, mx);
             uint8_t *dst_row = dst + (size_t)r * row_bytes;
             memcpy(dst_row, &scale_f, 4);
             memcpy(dst_row + 4, &mn, 4);
@@ -2671,9 +2671,9 @@ static void rt_dist_quant_unpack_buf(const uint8_t *src, int64_t nelem, int qmod
             memcpy(&bias, src_row + 4, 4);
             const uint8_t *qrow = src_row + 8;
             float *out_row = dst + r * row_dim;
-            float max_prod = 255.0f * scale;
+            double max_prod = 255.0 * fabs((double)scale);
             int64_t d = 0;
-            if (!isfinite(max_prod)) {
+            if (!(max_prod <= FLT_MAX)) {
                 double sd = (double)scale, bd = (double)bias;
                 for (; d < row_dim; ++d) {
                     out_row[d] = (float)((double)qrow[d] * sd + bd);
