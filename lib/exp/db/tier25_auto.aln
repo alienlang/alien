@@ -7,7 +7,7 @@
     Tier25Write Tier25Ok Tier25Err RangeAgg rangeagg-sum rangeagg-count rangeagg-segments-pruned
     tier25-db-create tier25-db-open tier25-db-create-table tier25-db-put tier25-db-exec-batch
     tier25-db-checkpoint! tier25-db-range-sum tier25-db-range-count tier25-db-close
-    Tier25SqlAgg tier25sqlagg-value tier25sqlagg-segments-pruned tier25-db-sql-range)
+    Tier25AqlAgg tier25aqlagg-value tier25aqlagg-segments-pruned tier25-db-aql-range)
   (import result :as res)
   (import exp.sh :as sh)
   (import exp.db.types :as dbt)
@@ -15,9 +15,6 @@
   (import exp.db.storage :as disk)
   (import exp.db.wal :as wal)
   (import exp.db.tier25 :as cold)
-  (import exp.db.sql_exec :as sql)
-  (import exp.sql_parse :as p)
-  (import exp.sql_num :as num)
 
   ;; Own the hot WAL and mmap catalog; anchor is the last checkpoint, not the current hot snapshot.
   (struct Tier25Db
@@ -31,8 +28,8 @@
   ;; Shared result for inclusive integer range aggregates, including zone-map skips.
   (struct RangeAgg (sum int) (count i64) (segments-pruned i64))
 
-  ;; SQL reports NULL for SUM over no rows and zero for COUNT over no rows.
-  (struct Tier25SqlAgg (value (? int)) (segments-pruned i64))
+  ;; AQL range aggregate: NULL (nil) SUM over no rows, zero COUNT over no rows, plus cold segments pruned.
+  (struct Tier25AqlAgg (value (? int)) (segments-pruned i64))
 
   ;; Expose only the resident snapshot; cold rows are not hydrated on recovery.
   (def tier25db-snap ((db Tier25Db)) -> st/DbSnap (disk/diskdb-snap (tier25db-hot db)))
@@ -571,36 +568,13 @@
       -> (res/Result RangeAgg dbt/DbErr) (!fs-ro !try)
     (range-query db tid col lo hi nil))
 
-  ;; Refuse unsupported SQL instead of silently executing against only the resident snapshot.
-  (def- unsupported-sql () -> dbt/DbErr
-    (dbt/DbErrSql "Tier 2.5 expects SELECT SUM(column) or COUNT(*) FROM table WHERE column BETWEEN integer AND integer"))
-
-  ;; Resolve a bare column name from a SQL expression; aliases and qualifiers are outside this subset.
-  (def- bare-col ((expr p/Expr)) -> (? str)
-    (match expr ((p/ECol qualified _ name) (if qualified nil name)) (_ nil)))
-
-  ;; Extract a SQL integer literal, checking the signed domain before it can reach a fixnum operation.
-  (def- integer-bound ((expr p/Expr)) -> (? i64)
-    (match expr
-      ((p/ELit v)
-       (match v
-         ((p/LInt n) (let ((i (num/box64-v n)))
-                       (if (and (>= i (dbt/DB-I61-MIN)) (<= i (dbt/DB-I61-MAX))) i nil)))
-         (_ nil)))
-      ((p/EUn op value)
-       (if (or (fx= op 1) (fx= op 2))
-         (let ((n (integer-bound value)))
-           (cond ((null n) nil) ((fx= op 2) n) ((fx= n (dbt/DB-I61-MIN)) nil) (t (fx- 0 n))))
-         nil))
-      (_ nil)))
-
-  ;; Reconcile parser-folded identifiers with native schema spelling, refusing ambiguous matches.
+  ;; Reconcile case-folded identifiers with native schema spelling, refusing ambiguous matches.
   (def- table-name ((names (list str)) (want str) (found (? str))) -> (res/Result str dbt/DbErr)
     (cond
       ((null names) (if (null found) (res/Err (dbt/DbErrNotFound (cat "table not found: " want))) (res/Ok found)))
       ((not (equal (string-downcase (car names)) want)) (table-name (cdr names) want found))
       ((null found) (table-name (cdr names) want (car names)))
-      (t (res/Err (dbt/DbErrSql (cat "ambiguous table: " want))))))
+      (t (res/Err (dbt/DbErrConflict (cat "ambiguous table: " want))))))
 
   ;; Resolve a folded column to its physical index, or refuse absent and ambiguous names.
   (def- column-pos ((cols (list dbt/ColDef)) (name str) (idx i64) (found i64)) -> (res/Result i64 dbt/DbErr)
@@ -608,11 +582,11 @@
       ((null cols) (if (fx< found 0) (res/Err (dbt/DbErrNotFound (cat "column not found: " name))) (res/Ok found)))
       ((not (equal (string-downcase (dbt/coldef-name (car cols))) name)) (column-pos (cdr cols) name (fx+ idx 1) found))
       ((fx< found 0) (column-pos (cdr cols) name (fx+ idx 1) idx))
-      (t (res/Err (dbt/DbErrSql (cat "ambiguous column: " name))))))
+      (t (res/Err (dbt/DbErrConflict (cat "ambiguous column: " name))))))
 
-  ;; Dispatch a validated aggregate to the shared zone-map path and supply SQL empty-set semantics.
-  (def- sql-aggregate ((db Tier25Db) (table str) (col str) (lo i64) (hi i64) (sum-p bool))
-      -> (res/Result Tier25SqlAgg dbt/DbErr) (!fs-ro !try)
+  ;; Dispatch a validated aggregate to the shared zone-map path with empty-set SUM = nil semantics.
+  (def- aql-aggregate ((db Tier25Db) (table str) (col str) (lo i64) (hi i64) (sum-p bool))
+      -> (res/Result Tier25AqlAgg dbt/DbErr) (!fs-ro !try)
     (let ((snap (tier25db-snap db)))
       (match (match (table-name (map-keys (st/dbsnap-name-to-id snap)) table nil)
                ((res/Err e) (res/Err e)) ((res/Ok name) (st/db-table-by-name snap name)))
@@ -624,50 +598,15 @@
              ((res/Ok i)
               (match (range-query db (dbt/tableschema-id sc) i lo hi sum-p)
                 ((res/Err e) (res/Err e))
-                ((res/Ok a) (res/Ok (make-tier25sqlagg
+                ((res/Ok a) (res/Ok (make-tier25aqlagg
                   (if sum-p (if (fx= (rangeagg-count a) 0) nil (rangeagg-sum a)) (rangeagg-count a))
                   (rangeagg-segments-pruned a))))))))))))
 
-  ;; Match only COUNT(*) or SUM of the predicate column, so no other columns need to be read.
-  (def- sql-predicate ((db Tier25Db) (table str) (expr p/Expr) (pred p/Expr))
-      -> (res/Result Tier25SqlAgg dbt/DbErr) (!fs-ro !try)
-    (match pred
-      ((p/EBetween value low high neg)
-       (let ((col (bare-col value)) (lo (integer-bound low)) (hi (integer-bound high)))
-         (if (or neg (null col) (null lo) (null hi)) (res/Err (unsupported-sql))
-           (match expr
-             ((p/EFunc name args distinct star)
-              (cond ((and (not distinct) star (equal name "count")) (sql-aggregate db table col lo hi nil))
-                    ((and (not distinct) (not star) (equal name "sum") (fx= (len args) 1)
-                          (equal (bare-col (car args)) col)) (sql-aggregate db table col lo hi t))
-                    (t (res/Err (unsupported-sql)))))
-             (_ (res/Err (unsupported-sql)))))))
-      (_ (res/Err (unsupported-sql)))))
-
-  ;; Reject joins, aliases, grouping and any additional filters; they require a full relational planner.
-  (def- sql-core ((db Tier25Db) (core p/Core)) -> (res/Result Tier25SqlAgg dbt/DbErr) (!fs-ro !try)
-    (match core
-      ((p/Core distinct cols from where groupby having vals)
-       (if (or distinct (not (null groupby)) (not (null having)) (not (null vals))
-               (not (fx= (len cols) 1)) (not (fx= (len from) 1)) (not (fx= (len where) 1)))
-         (res/Err (unsupported-sql))
-         (match (car from)
-           ((p/FTable name aliased _)
-            (if aliased (res/Err (unsupported-sql))
-              (match (car cols)
-                ((p/ResCol expr _ _ named)
-                 (if named (res/Err (unsupported-sql)) (sql-predicate db name expr (car where)))))))
-           (_ (res/Err (unsupported-sql))))))))
-
-  ;; Parse exactly one supported SELECT and push its bounded range into both storage tiers.
-  (def tier25-db-sql-range ((db Tier25Db) (statement str)) -> (res/Result Tier25SqlAgg dbt/DbErr) (!fs-ro !try)
-    (match (sql/sql-command statement)
-      ((res/Err e) (res/Err e))
-      ((res/Ok cmd)
-       (match (sql/sqlcommand-stmt cmd)
-         ((p/SSelect query)
-          (match query
-            ((p/Query ctes cores ops order limit offset)
-             (if (and (null ctes) (fx= (len cores) 1) (null ops) (null order) (null limit) (null offset))
-               (sql-core db (car cores)) (res/Err (unsupported-sql))))))
-         (_ (res/Err (unsupported-sql))))))))
+  ;; Typed AlienQL (AQL) range aggregate: SUM (kind 'sum) or COUNT (kind 'count) of integer column col over
+  ;; lo <= col <= hi, resolving table and column names case-insensitively and pushing the range into both tiers.
+  (def tier25-db-aql-range ((db Tier25Db) (table str) (col str) (kind sym) (lo i64) (hi i64))
+      -> (res/Result Tier25AqlAgg dbt/DbErr) (!fs-ro !try)
+    (cond
+      ((eq kind 'sum) (aql-aggregate db (string-downcase table) (string-downcase col) lo hi t))
+      ((eq kind 'count) (aql-aggregate db (string-downcase table) (string-downcase col) lo hi nil))
+      (t (res/Err (dbt/DbErrUnsupported "Tier 2.5 AQL range aggregates are 'sum or 'count"))))))

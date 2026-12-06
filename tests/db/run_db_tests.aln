@@ -10,7 +10,6 @@
 (import exp.db.chaos_disk :as cd)
 (import exp.db.sql_render :as sr)
 (import exp.db.dsl :as dsl)
-(import exp.db.sql_compat :as sc)
 (import exp.db.storage :as stor)
 (import acr_crdt :as crdt)
 
@@ -381,8 +380,8 @@
          (chk "wal-strict-rejects-trailing-corrupt-header" strict-rej)
          (chk "wal-salvage-recovers-committed-prefix" salv-ok))))
 
-;; 5. Test SQL renderer (PG & SQLite), optimizer EXPLAIN, SQLi defense, and SQL compat differential.
-(def- test-sql-render-and-compat () -> bool !io
+;; 5. Test SQL rendering only (PG & SQLite DDL / queries), EXPLAIN, SQLi defense, and the native DSL SIMD sum.
+(def- test-sql-render-only () -> bool !io
   (let* ((sc (account-schema))
          (ddl-pg (sr/db-render-ddl (sr/DialectPostgres) sc))
          (ddl-sq (sr/db-render-ddl (sr/DialectSqlite) sc))
@@ -395,19 +394,7 @@
          (ok-sqli (and (match bad-id1 ((res/Err (dbt/DbErrSql _)) t) (_ nil))
                        (match bad-id2 ((res/Err (dbt/DbErrSql _)) t) (_ nil))
                        (match q-evil ((res/Ok s) (equal s "\"a\"\"b; DROP TABLE x;--\"")) (_ nil))))
-         ;; Differential: native query vs SQL compat query agree identically
-         (s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") sc) (st/db-empty-snap "0123456789abcdef")))
-         (s1 (res/result-unwrap-or (st/db-snap-put s0 1 (account->dbrow (make-account 1 "a" 150 1))) s0))
-         (s2 (res/result-unwrap-or (st/db-snap-put s1 1 (account->dbrow (make-account 2 "b" 350 2))) s1))
-         (s3 (res/result-unwrap-or (st/db-snap-put s2 1 (account->dbrow (make-account 3 "c" 250 3))) s2))
-         (s4 (res/result-unwrap-or (st/db-snap-put s3 1 (account->dbrow (make-account 4 "d" 500 1))) s3))
          (nat-sum (q-sum-rich (i64-vec-from-list (list 150 350 250 500)) 200))
-         (sql-sum (match (sc/db-sql-query s4 "SELECT SUM(balance) FROM account WHERE balance >= ?" (list (dbt/DbInt 200)))
-                    ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt n) n) (_ -1)))
-                    (_ -2)))
-         (quoted-sum (match (sc/db-sql-query s4 "SELECT SUM(\"balance\") FROM \"account\" WHERE \"balance\" >= 500" nil)
-                       ((res/Ok qr) (match (car (car (sc/sqlcompatresult-rows qr))) ((dbt/DbInt n) n) (_ -1)))
-                       (_ -2)))
          (exp-pk (sr/db-render-explain sc (q-get-account-ast 1))))
     (and (chk "ddl-pg-ok" (match ddl-pg ((res/Ok s) (>= (string-find s "CHECK (balance >= 0)" 0) 0)) (_ nil)))
          (chk "ddl-sqlite-ok" (match ddl-sq ((res/Ok s) (>= (string-find s "INTEGER PRIMARY KEY" 0) 0)) (_ nil)))
@@ -415,8 +402,7 @@
          (chk "query-sqlite-param" (match q-sq ((res/Ok r) (>= (string-find (sr/renderedsql-sql r) "?1" 0) 0)) (_ nil)))
          (chk "sqli-defense" ok-sqli)
          (chk "explain-pk-seek" (equal exp-pk "PkSeek(account)"))
-         (chk "quoted-table-sum-falls-back" (= quoted-sum 500))
-         (chk "native-vs-sql-parity" (and (= nat-sum 1100) (= sql-sum 1100))))))
+         (chk "native-dsl-sum" (= nat-sum 1100)))))
 
 ;; 6. Test real host-disk Tier 1 persistence, auto-checkpointing, and torn-tail reopen rollover under dir.
 (def- host-storage-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
@@ -1065,7 +1051,7 @@
          (t2b (test-iord-btree-stress))
          (t3 (test-mvcc-and-si))
          (t4 (test-chaos-100))
-         (t5 (test-sql-render-and-compat))
+         (t5 (test-sql-render-only))
          (t6 (test-host-storage))
          (t7 (test-crdt-merge))
          (t8 (test-fd-builtins))

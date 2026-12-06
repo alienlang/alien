@@ -1,7 +1,7 @@
 ;;; tests/db/w7_bugswarm_c3_test.aln -- Wave 7 Track 4 Bug Swarm Cycle 3 Regression & Fuzz Suite
-;;; Covers all 9 Wave 6 DB modules: ssi, sql_win, sql_plan, fts, jsonb, acr_elastic,
+;;; Covers the Wave 6 DB modules kept after the AlienQL-only pivot: ssi, fts, jsonb, acr_elastic,
 ;;; acr_cdc_durable, acr_mtls, and embed_reactive, with regression tests for every bug found
-;;; and 850+ deterministic fuzz seeds across AFTS, AJNB, SSI, sql_win, and embed_reactive.
+;;; and 800+ deterministic fuzz seeds across AFTS, AJNB, SSI, and embed_reactive.
 ;;;
 ;;; Run: build/alien --lib-dir lib --file tests/db/w7_bugswarm_c3_test.aln --run main -O2 --caps all
 
@@ -10,9 +10,6 @@
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.ssi :as ssi)
-(import exp.db.sql_compat :as sqlc)
-(import exp.db.sql_win :as sw)
-(import exp.db.sql_plan :as sp)
 (import exp.db.fts :as fts)
 (import exp.db.jsonb :as jb)
 (import exp.db.acr_mtls :as mtls)
@@ -180,243 +177,7 @@
       (fuzz-ssi-loop (fx+ i 1) n (prng-next s3)))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. SQL Window, Subqueries, FK/CHECK & Cost Planner Regressions + Fuzz
-;; ---------------------------------------------------------------------------
-
-;; Build a test snapshot with table t (id, v, g), empty table e, and lookup table s.
-(def- make-sql-test-snap () -> st/DbSnap
-  (let* ((s0 (st/db-empty-snap "w7-sql"))
-         (sc-t (dbt/make-tableschema 1 "t" 1 "id"
-                 (list (dbt/make-coldef "id" 'i64 nil "")
-                       (dbt/make-coldef "v" 'i64 t "")
-                       (dbt/make-coldef "g" 'i64 t ""))
-                 nil 'local))
-         (sc-e (dbt/make-tableschema 2 "empty_t" 1 "id"
-                 (list (dbt/make-coldef "id" 'i64 nil "")
-                       (dbt/make-coldef "v" 'i64 t ""))
-                 nil 'local))
-         (sc-s (dbt/make-tableschema 3 "s" 1 "id"
-                 (list (dbt/make-coldef "id" 'i64 nil "")
-                       (dbt/make-coldef "v" 'i64 t ""))
-                 nil 'local))
-         (s1 (ok-snap (st/db-create-table s0 sc-t)))
-         (s2 (ok-snap (st/db-create-table s1 sc-e)))
-         (s3 (ok-snap (st/db-create-table s2 sc-s)))
-         (s4 (ok-snap (st/db-snap-put s3 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 10) (dbt/DbInt 1))))))
-         (s5 (ok-snap (st/db-snap-put s4 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 20) (dbt/DbInt 1))))))
-         (s6 (ok-snap (st/db-snap-put s5 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbNull) (dbt/DbInt 1))))))
-         (s7 (ok-snap (st/db-snap-put s6 1 (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbInt 5) (dbt/DbInt 2))))))
-         (s8 (ok-snap (st/db-snap-put s7 3 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 10))))))
-         (s9 (ok-snap (st/db-snap-put s8 3 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbNull)))))))
-    s9))
-
-;; Helper to extract i64 from DbInt or -999999 on mismatch.
-(def- db-int-or ((v dbt/DbVal) (def-v i64)) -> i64
-  (match v ((dbt/DbInt n) n) (_ def-v)))
-
-;; Regressions W1-W4: NULLS FIRST/LAST, COUNT(*) OVER (), LAG/LEAD neg & float defaults, empty tables, NOT IN NULL.
-(def- test-sql-win-regressions () -> bool !io
-  (let ((snap (make-sql-test-snap)))
-    ;; W1a: ORDER BY v ASC NULLS LAST inside OVER -> id=4(5), id=1(10), id=2(20), id=3(NULL)
-    (match (sw/sql-win-query snap
-             "SELECT id, ROW_NUMBER() OVER (ORDER BY v ASC NULLS LAST) AS rn FROM t ORDER BY rn")
-      ((res/Err e) (error (cat "W1a failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (let ((rs (sqlc/sqlcompatresult-rows qr)))
-         (assert! (and (fx= (len rs) 4)
-                       (fx= (db-int-or (car (nth 0 rs)) -1) 4)
-                       (fx= (db-int-or (car (nth 1 rs)) -1) 1)
-                       (fx= (db-int-or (car (nth 2 rs)) -1) 2)
-                       (fx= (db-int-or (car (nth 3 rs)) -1) 3))
-                  "W1a: ASC NULLS LAST order"))))
-    ;; W1b: ORDER BY v NULLS LAST (bare, no ASC) inside OVER
-    (match (sw/sql-win-query snap
-             "SELECT id, ROW_NUMBER() OVER (ORDER BY v NULLS LAST) AS rn FROM t ORDER BY rn")
-      ((res/Err e) (error (cat "W1b failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (let ((rs (sqlc/sqlcompatresult-rows qr)))
-         (assert! (fx= (db-int-or (car (nth 3 rs)) -1) 3) "W1b: bare NULLS LAST puts NULL last"))))
-    ;; W1c: ORDER BY v DESC NULLS FIRST -> id=3(NULL), id=2(20), id=1(10), id=4(5)
-    (match (sw/sql-win-query snap
-             "SELECT id, ROW_NUMBER() OVER (ORDER BY v DESC NULLS FIRST) AS rn FROM t ORDER BY rn")
-      ((res/Err e) (error (cat "W1c failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (let ((rs (sqlc/sqlcompatresult-rows qr)))
-         (assert! (and (fx= (db-int-or (car (nth 0 rs)) -1) 3)
-                       (fx= (db-int-or (car (nth 1 rs)) -1) 2))
-                  "W1c: DESC NULLS FIRST puts NULL first"))))
-    ;; W2: SELECT COUNT(*) OVER () AS cnt FROM t (no non-* base exprs!)
-    (match (sw/sql-win-query snap "SELECT COUNT(*) OVER () AS cnt FROM t")
-      ((res/Err e) (error (cat "W2 failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (let ((rs (sqlc/sqlcompatresult-rows qr)))
-         (assert! (and (fx= (len rs) 4) (fx= (db-int-or (car (car rs)) -1) 4))
-                  "W2: COUNT(*) OVER () returns 4 on 4 rows"))))
-    ;; W3: a negative LAG/LEAD offset must not index out of bounds. SQLite 3.34.1 reads it as the opposite
-    ;; direction (LAG(v, -1) is LEAD(v, 1)), which R70's offset handling implements, so check those values.
-    (assert! (match (sw/sql-win-query snap "SELECT LAG(v, -1, 0) OVER (ORDER BY id) AS x FROM t ORDER BY id")
-               ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr)
-                                   (list (list (dbt/DbInt 20)) (list (dbt/DbNull)) (list (dbt/DbInt 5)) (list (dbt/DbInt 0)))))
-               (_ nil))
-             "W3a: negative LAG offset looks forward like SQLite")
-    (assert! (match (sw/sql-win-query snap "SELECT LEAD(v, -2, 0) OVER (ORDER BY id) AS x FROM t ORDER BY id")
-               ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr)
-                                   (list (list (dbt/DbInt 0)) (list (dbt/DbInt 0)) (list (dbt/DbInt 10)) (list (dbt/DbInt 20)))))
-               (_ nil))
-             "W3b: negative LEAD offset looks backward like SQLite")
-    ;; W4: Float default in LAG/LEAD
-    (match (sw/sql-win-query snap "SELECT id, LAG(v, 1, 0.5) OVER (ORDER BY id) AS lv FROM t ORDER BY id")
-      ((res/Err e) (error (cat "W4 failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (let ((first-lv (nth 1 (car (sqlc/sqlcompatresult-rows qr)))))
-         (assert! (match first-lv ((dbt/DbReal r) (f64= r 0.5)) (_ nil))
-                  "W4: LAG float default 0.5 parsed as DbReal"))))
-    ;; L1: Invalid bare word default in LAG/LEAD rejected with DbErrSql
-    (assert! (match (sw/sql-win-query snap "SELECT LAG(v, 1, def) OVER (ORDER BY id) AS lv FROM t")
-               ((res/Err (dbt/DbErrSql _)) t) (_ nil))
-             "L1: invalid bare word LAG default rejected with DbErrSql")
-    ;; L4: Incomplete ORDER BY ... NULLS (without FIRST or LAST) rejected with DbErrSql
-    (assert! (match (sw/sql-win-query snap "SELECT ROW_NUMBER() OVER (ORDER BY v NULLS) AS rn FROM t")
-               ((res/Err (dbt/DbErrSql _)) t) (_ nil))
-             "L4a: incomplete OVER ORDER BY NULLS rejected with DbErrSql")
-    (assert! (match (sw/sql-win-query snap "SELECT id, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM t ORDER BY id NULLS")
-               ((res/Err (dbt/DbErrSql _)) t) (_ nil))
-             "L4b: incomplete outer ORDER BY NULLS rejected with DbErrSql")
-    ;; Empty table with window functions -> 0 rows, no crash
-    (match (sw/sql-win-query snap
-             "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, SUM(v) OVER () AS sm, COUNT(*) OVER () AS cn FROM empty_t")
-      ((res/Err e) (error (cat "empty window failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr) (assert! (fx= (len (sqlc/sqlcompatresult-rows qr)) 0) "empty table window returns 0 rows")))
-    ;; Multiple different window specs in the same SELECT
-    (match (sw/sql-win-query snap
-             "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id ASC) AS r1, ROW_NUMBER() OVER (ORDER BY id DESC) AS r2 FROM t ORDER BY id")
-      ((res/Err e) (error (cat "multi-win failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (let ((rs (sqlc/sqlcompatresult-rows qr)))
-         (assert! (and (fx= (db-int-or (nth 1 (nth 0 rs)) -1) 1)
-                       (fx= (db-int-or (nth 2 (nth 0 rs)) -1) 4)
-                       (fx= (db-int-or (nth 1 (nth 3 rs)) -1) 1)
-                       (fx= (db-int-or (nth 2 (nth 3 rs)) -1) 1))
-                  "multi-window different PARTITION/ORDER"))))
-    ;; SQL 3-valued logic: NOT IN (SELECT v FROM s) when s contains NULL MUST return 0 rows!
-    (match (sw/sql-win-query snap "SELECT id FROM t WHERE v NOT IN (SELECT v FROM s)")
-      ((res/Err e) (error (cat "NOT IN NULL failed: " (dbt/db-err-msg e))))
-      ((res/Ok qr)
-       (assert! (fx= (len (sqlc/sqlcompatresult-rows qr)) 0) "NOT IN with NULL returns 0 rows (3VL)")))
-    t))
-
-;; Regression W5 + FK ON DELETE SET NULL vs NOT NULL + CHECK on UPDATE.
-(def- test-sql-fk-check-regressions () -> bool !io
-  (let* ((s0 (st/db-empty-snap "w7-fk"))
-         (sc-p (dbt/make-tableschema 1 "parent" 1 "id"
-                 (list (dbt/make-coldef "id" 'i64 nil "")
-                       (dbt/make-coldef "code" 'i64 t ""))
-                 nil 'local))
-         (sc-c (dbt/make-tableschema 2 "child" 1 "id"
-                 (list (dbt/make-coldef "id" 'i64 nil "")
-                       (dbt/make-coldef "pcode" 'i64 t ""))
-                 nil 'local))
-         (sc-nn (dbt/make-tableschema 3 "child_nn" 1 "id"
-                  (list (dbt/make-coldef "id" 'i64 nil "")
-                        (dbt/make-coldef "pid" 'i64 nil ""))
-                  nil 'local))
-         (s1 (ok-snap (st/db-create-table s0 sc-p)))
-         (s2 (ok-snap (st/db-create-table s1 sc-c)))
-         (s3 (ok-snap (st/db-create-table s2 sc-nn)))
-         (cc0 (sw/cc-empty))
-         (cc1 (sw/cc-add-fk cc0 (sw/make-fkdef "child" "pcode" "parent" "code" (sw/FkCascade))))
-         (cc2 (sw/cc-add-fk cc1 (sw/make-fkdef "child_nn" "pid" "parent" "id" (sw/FkSetNull))))
-         (cc3 (sw/cc-add-check cc2 (sw/make-checkdef "parent" "id > 0")))
-         ;; Insert parent(1, NULL), parent(2, 100), child(10, NULL), child_nn(20, 2)
-         (s4 (ok-snap (sw/sql-win-insert s3 cc3 "parent" (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbNull))))))
-         (s5 (ok-snap (sw/sql-win-insert s4 cc3 "parent" (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 100))))))
-         (s6 (ok-snap (sw/sql-win-insert s5 cc3 "child" (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbNull))))))
-         (s7 (ok-snap (sw/sql-win-insert s6 cc3 "child_nn" (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbInt 2))))))
-         ;; W5: Deleting parent(1, NULL) MUST NOT cascade-delete child(10, NULL)!
-         (s8 (ok-snap (sw/sql-win-delete s7 cc3 "parent" 1)))
-         (_ (assert! (match (st/db-snap-get s8 2 10) ((res/Ok _) t) (_ nil))
-                     "W5: deleting parent with NULL fk col must not cascade to child with NULL"))
-         ;; ON DELETE SET NULL against NOT NULL child_nn.pid MUST fail with DbErrConstraint!
-         (_ (assert! (match (sw/sql-win-delete s8 cc3 "parent" 2) ((res/Err _) t) (_ nil))
-                     "FK ON DELETE SET NULL against NOT NULL column must fail"))
-         ;; M1: Short-row sql-win-insert must return DbErrConstraint cleanly (no OOB crash!)
-         (_ (assert! (match (sw/sql-win-insert s8 cc3 "parent" (dbt/make-dbrow 99 (vec (dbt/DbInt 99))))
-                       ((res/Err (dbt/DbErrConstraint _)) t) (_ nil))
-                     "M1: short-row sql-win-insert returns DbErrConstraint cleanly"))
-         ;; CHECK constraint on UPDATE must reject invalid update!
-         (cc4 (sw/cc-add-check cc3 (sw/make-checkdef "parent" "code >= 10"))))
-    (assert! (match (sw/sql-win-update s8 cc4 "parent" (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 5))))
-               ((res/Err _) t) (_ nil))
-             "CHECK constraint on UPDATE must reject code=5")))
-
-;; Regressions P1-P4: sql_plan 61-bit wide range overflow, 0-row table, huge ColdZone, huge literal, neg elapsed.
-(def- test-sql-plan-regressions () -> bool !io
-  (let* ((lo -1000000000000000000)
-         (hi 1000000000000000000)
-         (s0 (st/db-empty-snap "w7-plan"))
-         (sc (dbt/make-tableschema 1 "big" 1 "id"
-               (list (dbt/make-coldef "id" 'i64 nil "")
-                     (dbt/make-coldef "v" 'i64 t ""))
-               (list (dbt/make-indexdef "idx_v" "v" t)) 'local))
-         (sc0 (dbt/make-tableschema 2 "zero" 1 "id"
-                (list (dbt/make-coldef "id" 'i64 nil "")
-                      (dbt/make-coldef "v" 'i64 t ""))
-                (list (dbt/make-indexdef "idx_zv" "v" t)) 'local))
-         (s1 (ok-snap (st/db-create-table s0 sc)))
-         (s2 (ok-snap (st/db-create-table s1 sc0)))
-         (s3 (ok-snap (st/db-snap-put s2 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt lo))))))
-         (s4 (ok-snap (st/db-snap-put s3 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt hi))))))
-         ;; P1: wide signed range [-10^18, +10^18] must not overflow fx-
-         (r1 (sp/explain-sql s4 "SELECT id FROM big WHERE v >= 0" nil))
-         (_ (assert! (match r1 ((res/Ok txt) (fx> (len txt) 0)) (_ nil))
-                     "P1: wide 61-bit range selectivity must not overflow"))
-         ;; P2: negative elapsed-us in explain-analyze-sql must clamp ms to 0.00 (never "0.0-5")
-         (r2 (sp/explain-analyze-sql s4 "SELECT id FROM big WHERE v >= 0" nil -500))
-         (_ (assert! (match r2 ((res/Ok pr) (fx>= (string-find (car pr) "actual time=0.000..0.00 ms" 0) 0)) (_ nil))
-                     "P2: negative elapsed-us clamped to 0.00"))
-         ;; P3: huge >18-digit literal in WHERE must not crash int parser
-         (r3 (sp/explain-sql s4 "SELECT id FROM big WHERE id = 99999999999999999999999999" nil))
-         (_ (assert! (match r3 ((res/Ok _) t) (_ nil)) "P3: >18-digit literal handled safely"))
-         ;; P4: 0-row table + huge ColdZoneInfo.nrows (2^59)
-         (cz (sp/make-coldzoneinfo "big" "v" lo hi 576460752303423488 "cold.acol"))
-         (r4 (sp/explain-sql s4 "SELECT id FROM big WHERE v > 0" (list cz)))
-         (r5 (sp/explain-sql s4 "SELECT id FROM zero WHERE v > 0" nil)))
-    (assert! (and (match r4 ((res/Ok _) t) (_ nil))
-                  (match r5 ((res/Ok _) t) (_ nil)))
-             "P4: 0-row table and huge cold zone handled safely")))
-
-;; 50-seed deterministic sql_win fuzz loop over randomized tables with NULLs & NULLS FIRST/LAST.
-(def- fuzz-sql-win-loop ((i i64) (n i64) (seed i64)) -> bool !io
-  (if (fx>= i n)
-    t
-    (let* ((s0 (st/db-empty-snap "fz"))
-           (sc (dbt/make-tableschema 1 "ft" 1 "id"
-                 (list (dbt/make-coldef "id" 'i64 nil "")
-                       (dbt/make-coldef "v" 'i64 t ""))
-                 nil 'local))
-           (s1 (ok-snap (st/db-create-table s0 sc)))
-           (s2 (fuzz-seed-sql-rows s1 1 8 seed))
-           (q (if (fx= (fxmod i 2) 0)
-                "SELECT id, ROW_NUMBER() OVER (ORDER BY v ASC NULLS LAST) AS rn FROM ft ORDER BY rn"
-                "SELECT id, ROW_NUMBER() OVER (ORDER BY v DESC NULLS FIRST) AS rn FROM ft ORDER BY rn")))
-      (match (sw/sql-win-query s2 q)
-        ((res/Err e) (error (cat "sql_win fuzz seed " (str i) ": " (dbt/db-err-msg e))))
-        ((res/Ok qr)
-         (assert! (fx= (len (sqlc/sqlcompatresult-rows qr)) 8) "sql_win fuzz row count")
-         (fuzz-sql-win-loop (fx+ i 1) n (prng-next seed)))))))
-
-;; Insert k randomized rows (some NULL) into table 1 for sql_win fuzzing.
-(def- fuzz-seed-sql-rows ((s st/DbSnap) (pk i64) (k i64) (seed i64)) -> st/DbSnap
-  (if (fx> pk k)
-    s
-    (let* ((s1 (prng-next seed))
-           (val (if (fx= (fxmod s1 3) 0) (dbt/DbNull) (dbt/DbInt (fx- (fxmod s1 40) 20)))))
-      (fuzz-seed-sql-rows
-        (ok-snap (st/db-snap-put s 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) val))))
-        (fx+ pk 1) k s1))))
-
-;; ---------------------------------------------------------------------------
-;; 3. FTS & JSONB Regressions + 600-Seed Binary Codec Fuzzers
+;; 2. FTS & JSONB Regressions + 600-Seed Binary Codec Fuzzers
 ;; ---------------------------------------------------------------------------
 
 ;; Recompute and stamp trailing CRC32C on a u8-vec payload (len >= 4).
@@ -584,7 +345,7 @@
         ((res/Err _) (fuzz-ajnb-loop base (fx+ i 1) n (prng-next seed)))))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Elastic Split, Durable CDC, mTLS Bounds & Embed Reactive Regressions + Fuzz
+;; 3. Elastic Split, Durable CDC, mTLS Bounds & Embed Reactive Regressions + Fuzz
 ;; ---------------------------------------------------------------------------
 
 ;; Generate standalone --acr driver for acr_elastic and acr_cdc_durable edge-case tests.
@@ -754,11 +515,6 @@
   (test-ssi-cycles-and-ranges)
   (fuzz-ssi-loop 0 100 1337)
   (print "  [PASS] SSI regressions (S1) + 3-txn cycle + 61-bit ranges + 100-seed fuzzer")
-  (test-sql-win-regressions)
-  (test-sql-fk-check-regressions)
-  (test-sql-plan-regressions)
-  (fuzz-sql-win-loop 0 50 4242)
-  (print "  [PASS] sql_win (W1-W5) + sql_plan (P1-P4) regressions + 50-seed fuzzer")
   (test-fts-regressions)
   (let* ((base-fts (fts/fts-encode (fts/fts-build (fts/fts-config-default)
                                      (vec "alpha beta gamma" "beta delta" "alpha epsilon"))))

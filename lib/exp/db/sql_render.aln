@@ -1,4 +1,5 @@
-;;; lib/exp/db/sql_render.aln -- Pure relational query optimizer & parameterized SQL renderer
+;;; lib/exp/db/sql_render.aln -- SQL rendering ONLY (emits parameterized SQL strings from AlienDB schemas/AQL for
+;;; external databases/exports; AlienDB itself executes AlienQL only)
 ;;; 100% pure (--caps none --strict-types). Follows alien-render's philosophy: projects closed typed
 ;;; AlienDB schemas and queries into clean, SQLi-immune PostgreSQL and SQLite DDL/SQL with numbered
 ;;; placeholders ($1 / ?1), strict identifier quoting, and optimized EXPLAIN plans.
@@ -113,8 +114,7 @@
       (t nil)))
 
   ;; Keywords PostgreSQL, SQLite or exp.sql reserve as identifiers; an unquoted one (a column named to, left, with,
-  ;; if or raise) breaks the rendered statement and every exp.sql projection in exp.db.sql_compat, so these are
-  ;; always quoted.
+  ;; if or raise) breaks the rendered statement in an external database, so these are always quoted.
   (def- sql-reserved-words () -> str
     (cat "|select|from|where|table|index|order|group|limit|offset|default|desc|asc|in|as|set|case|end|join|on|by"
          "|having|distinct|all|union|exists|between|like|is|into|alter|begin|commit|rollback|insert|update|delete"
@@ -259,10 +259,10 @@
          (t (res/Err (dbt/DbErrSql (cat "unsupported column type: " (str ty)))))))))
 
   ;; Value of one CHECK AST literal: an integer inside 61 bits, a finite f64, a UTF-8 string without NUL bytes or
-  ;; backslashes, or the booleans t and nil; Err for any other atom. render-check-sexp renders and exp.db.sql_compat
-  ;; evaluates exactly this set, so exported DDL never carries a CHECK that AlienDB itself refuses to enforce, or the
-  ;; reverse. A backslash is refused because PostgreSQL with standard_conforming_strings off reads \' inside '...' as
-  ;; an escaped quote, so no single rendering of such a string is unambiguous in both dialects.
+  ;; backslashes, or the booleans t and nil; Err for any other atom. render-check-sexp renders exactly this set, so
+  ;; exported DDL never carries a CHECK literal an external database could read differently. A backslash is refused
+  ;; because PostgreSQL with standard_conforming_strings off reads \' inside '...' as an escaped quote, so no single
+  ;; rendering of such a string is unambiguous in both dialects.
   ;; A rigid type parameter is never narrowed by a predicate, so each branch re-reads e through the identity
   ;; conversion its predicate guarantees (int on a fixnum, f64 on an f64, str on a string).
   (def (check-literal a) ((e a)) -> (res/Result dbt/DbVal str)
