@@ -1590,8 +1590,30 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             return true;
         }
+#if defined(__AVX512F__)
+        if (sa && sa->dtype == DT_F32 && !ta && tb && M >= 2 && M <= 8)
+            return rt_op_gemm(st, sa, sb, M, N, K, false, true, out_h, errcode, errbuf, errsz);
+#endif
         return rt_gemm2_op(st, sa, sb, M, N, K, ta != 0, tb != 0,
                            out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "GEMV_ROWS") == 0) {
+        if (ntoks != 6) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "GEMV_ROWS expects 5 args");
+            return false;
+        }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        int64_t M = 0, N = 0, K = 0;
+        if (!rt_parse_i64(toks[3], &M) || !rt_parse_i64(toks[4], &N) || !rt_parse_i64(toks[5], &K)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "bad GEMV_ROWS dims");
+            return false;
+        }
+        return rt_op_gemv_rows(st, rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                               M, N, K, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "BMM") == 0) {
         if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "BMM expects 8 args"); return false; }
@@ -2385,7 +2407,8 @@ static bool is_compute_verb(const char *v) {
         case 'F':
             return strcmp(v, "FILL") == 0;
         case 'G':
-            return strcmp(v, "GEMM") == 0 || strcmp(v, "GEMM_EPI") == 0 || strcmp(v, "GATHER") == 0;
+            return strcmp(v, "GEMM") == 0 || strcmp(v, "GEMM_EPI") == 0 ||
+                   strcmp(v, "GEMV_ROWS") == 0 || strcmp(v, "GATHER") == 0;
         case 'H':
             return strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0 ||
                    fp_verb(v);

@@ -1906,9 +1906,13 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "unix-write-bounded") or
                 al_equal(nm, "unix-close")):
                 return "net"
-            elif (al_equal(nm, "uring-probe") or al_equal(nm, "uring-batch-pread-u8")):
+            elif (al_equal(nm, "uring-probe") or
+                al_equal(nm, "uring-batch-pread-u8") or
+                al_equal(nm, "uring-open") or
+                al_equal(nm, "uring-close") or
+                al_equal(nm, "uring-ring-pread-u8")):
                 return "fs-ro"
-            elif al_equal(nm, "uring-batch-pwrite-sync"):
+            elif (al_equal(nm, "uring-batch-pwrite-sync") or al_equal(nm, "uring-ring-pwrite-sync")):
                 return "fs-rw"
             else:
                 return None

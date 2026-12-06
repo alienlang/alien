@@ -2147,9 +2147,13 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "unix-write-bounded") ||
                     (nm == "unix-close")) {
                     "net"
-                } else if ((nm == "uring-probe") || (nm == "uring-batch-pread-u8")) {
+                } else if ((nm == "uring-probe") ||
+                    (nm == "uring-batch-pread-u8") ||
+                    (nm == "uring-open") ||
+                    (nm == "uring-close") ||
+                    (nm == "uring-ring-pread-u8")) {
                     "fs-ro"
-                } else if (nm == "uring-batch-pwrite-sync") {
+                } else if ((nm == "uring-batch-pwrite-sync") || (nm == "uring-ring-pwrite-sync")) {
                     "fs-rw"
                 } else {
                     None

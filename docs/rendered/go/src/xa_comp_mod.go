@@ -15553,6 +15553,8 @@ func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
 		zeroBytes(2048),
 		label("rt_mmap_tab"),
 		zeroBytes(8208),
+		label("rt_uring_tab"),
+		zeroBytes(8208),
 		align8(),
 		label("m4b_shani_shuf"),
 		xaRtActEmitU32sOnto([]any{66051, 67438087, 134810123, 202182159}),

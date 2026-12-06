@@ -1895,7 +1895,10 @@
     ((equal hn "write-stdout")     (list 1 1  "rt_b_write_stdout" "io"))
     ((equal hn "xa-try")           (list 1 1  "rt_b_xa_try" "try"))
     ((equal hn "uring-probe") (list 0 0 "rt_b_uring_probe" "fs-ro")) ((equal hn "uring-batch-pwrite-sync") (list 4 4 "rt_b_uring_batch_pwrite_sync" "fs-rw"))
-    ((equal hn "uring-batch-pread-u8") (list 3 3 "rt_b_uring_batch_pread_u8" "fs-ro")) (t nil)))
+    ((equal hn "uring-batch-pread-u8") (list 3 3 "rt_b_uring_batch_pread_u8" "fs-ro"))
+    ((equal hn "uring-open") (list 1 1 "rt_b_uring_open" "fs-ro")) ((equal hn "uring-close") (list 1 1 "rt_b_uring_close" "fs-ro"))
+    ((equal hn "uring-ring-pwrite-sync") (list 5 5 "rt_b_uring_ring_pwrite_sync" "fs-rw"))
+    ((equal hn "uring-ring-pread-u8") (list 4 4 "rt_b_uring_ring_pread_u8" "fs-ro")) (t nil)))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` or nil, dispatched by first character before general fallback.
 (def xa-air-l-rt-builtin (hn)
