@@ -73,6 +73,8 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 import * as expDotcrypto_field25519 from "./exp/crypto_field25519";
 
+import * as expDotcrypto_scalar25519 from "./exp/crypto_scalar25519";
+
 export namespace acr_tls_crypto {
   // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
@@ -160,8 +162,8 @@ export namespace acr_tls_crypto {
   }
 
   /**
-   * Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
-   * local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+   * Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
+   * (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
    */
   export function decimalToLe32(dec: string): string {
     const number = al_int(dec);
@@ -531,9 +533,12 @@ export namespace acr_tls_crypto {
     return cons(a, al_sub(h, 32n, 64n));
   }
 
-  /** Reduce the 64-byte little-endian hash modulo the group order. */
+  /**
+   * Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
+   * exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
+   */
   export function edHashToScalar(h: string): string {
-    return decimalToLe32(al_str(al_mod((al_int(le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+    return edReduce64Ct(h);
   }
 
   /** Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits. */

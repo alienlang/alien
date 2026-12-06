@@ -115,6 +115,8 @@ pub mod acr_tls_crypto {
 
     use exp::crypto_field25519::*;
 
+    use exp::crypto_scalar25519::*;
+
     /// Accumulate differences in four lanes where possible; the trip count depends only on length.
     // local
     fn bytes_ct_eq_loop(a: String, b: String, i: i64, n: i64, diff: i64) -> bool {
@@ -202,8 +204,8 @@ pub mod acr_tls_crypto {
         (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
     }
 
-    /// Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
-    /// local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+    /// Encode the exact integer written in decimal text as 32 little-endian bytes, for public constants in self-checks
+    /// (strict typing has no BigInt type; secret Ed25519 scalars use exp.crypto_scalar25519 instead).
     pub fn decimal_to_le32(dec: String) -> String {
         let number = (dec as i64);
         let radix = 18446744073709551616i128;
@@ -586,9 +588,10 @@ pub mod acr_tls_crypto {
         cons(a, (&h[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     }
 
-    /// Reduce the 64-byte little-endian hash modulo the group order.
+    /// Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb
+    /// exp.crypto_scalar25519 reduction (no BigInt or decimal-string conversion of secret nonces).
     pub fn ed_hash_to_scalar(h: String) -> String {
-        decimal_to_le32((al_mod((((le32_decimal((&h[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) as i64) + (compile_error!("Alien integer literal 115792089237316195423570985008687907853269984665640564039457584007913129639936 exceeds the Rust view's i128 range") * ((le32_decimal((&h[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) as i64))), compile_error!("Alien integer literal 7237005577332262213973186563042994240857116359379907606001950938285454250989 exceeds the Rust view's i128 range"))).to_string())
+        ed_reduce64_ct(h)
     }
 
     /// Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
