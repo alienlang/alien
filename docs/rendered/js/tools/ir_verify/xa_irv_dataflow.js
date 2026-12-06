@@ -294,11 +294,11 @@ function xavTcCatchStackOverlapP(off, w) {
  * holds a stack address, a TC pointer or a pointer to runtime memory holding either (docs/internals.md lists the
  * audit of the whole 128 KiB TC block): nursery-start gs:[16] (a GC heap address), nursery-size gs:[32], extra-argc
  * gs:[200], mv-count gs:[216], the GC-scanned value slots mv-roots gs:[232..264), root-stash gs:[65480] and the reader
- * cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-depth gs:[65496]
- * and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch chain and both
- * catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox unwind record, stack
- * limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything outside the block)
- * fails closed: its load is a frame address and a TC pointer of unknown offset.
+ * cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-base/depth
+ * gs:[65488..65504) and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch
+ * chain and both catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox
+ * unwind record, stack limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything
+ * outside the block) fails closed: its load is a frame address and a TC pointer of unknown offset.
  */
 /** @param {bigint} off @param {bigint} w @returns {boolean} */
 function xavTcCleanP(off, w) {
@@ -318,13 +318,10 @@ function xavTcCleanP(off, w) {
               (
                 (al_bool((off >= 512n)) && al_bool((end <= 8704n))) ||
                 (
-                  (al_bool((off >= 65480n)) && al_bool((end <= 65488n))) ||
+                  (al_bool((off >= 65480n)) && al_bool((end <= 65504n))) ||
                   (
-                    (al_bool((off >= 65496n)) && al_bool((end <= 65504n))) ||
-                    (
-                      (al_bool((off >= 69744n)) && al_bool((end <= 69800n))) ||
-                      (al_bool((off >= 70016n)) && al_bool((end <= 70032n)))
-                    )
+                    (al_bool((off >= 69744n)) && al_bool((end <= 69800n))) ||
+                    (al_bool((off >= 70016n)) && al_bool((end <= 70032n)))
                   )
                 )
               )
@@ -1079,10 +1076,6 @@ function xavInstRwMasks(ins) {
     {
       return [xavBit(nth(2n, ins)), 0n, 0n, xavBit(nth(1n, ins))];
     }
-    case 180n:
-    {
-      return [0n, 0n, 0n, xavBit(nth(1n, ins))];
-    }
     case 82n:
     case 83n:
     case 85n:
@@ -1103,7 +1096,6 @@ function xavInstRwMasks(ins) {
     case 159n:
     case 160n:
     case 179n:
-    case 181n:
     {
       const d = nth(1n, ins);
       const s = nth(2n, ins);
@@ -2265,8 +2257,6 @@ function xavGprWriteSuperset(ins) {
     case 176n:
     case 178n:
     case 179n:
-    case 180n:
-    case 181n:
     {
       return 0n;
     }

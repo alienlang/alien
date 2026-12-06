@@ -758,6 +758,7 @@
                                     "t44_acr_linear_send"
                                     "t45_acr_hot_reload"
                                     "t47_acr_grpc_h2_tls"
+                                    "t_r16_acr_grpc_handler_isolation"
                                     "t48_acr_http_fastpath"
                                     "t53_acr_tls_crypto_perf"
                                     "t55_acr_proto_hotpath"

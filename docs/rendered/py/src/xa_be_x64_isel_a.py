@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 115 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2065,6 +2065,12 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
                 ([sib_op, bg, ig, 11] if al_num_eq(disp_val, 0) else [sib_op, bg, ig, 11, disp_val]),
                 __th_2
             )
+    elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
+        al_truthy(v_var_p) and
+        (xa_be_x64_op_xmm_id(v_xloc) >= 0)):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit_idx_addr_clean(11, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, __th_1)
+        return xa_be_x64_store_to_mem(mty, 11, 0, op_val, None, loc_map, vmap, fr, data_map, __th_2)
     else:
         areg = xa_be_x64_pick_gpr_temp(([vg] if (vg >= 0) else None))
         tmp0 = xa_be_x64_fr_tmp0(fr)
@@ -3370,12 +3376,46 @@ def xa_be_x64_emit_call_clo(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
         return xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, __th_2)
 
 # Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
+# Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
+# `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
+# `obj <u r13` (pinned heap limit == nursery-end) using only clean TC slots
+# (`xav-tc-clean-p`) and scratch regs r10/r11 (zero call, zero XMM/GPR spills).
+# local
+def xa_be_x64_emit_in_nursery(d0, op_obj, loc_map, vmap, fr, data_map, st):
+    dloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)
+    dg = xa_be_x64_op_gpr_id(dloc)
+    rd = (dg if (dg >= 0) else 11)
+    lno_r = xa_be_x64_new_lbl(".Linn_", st)
+    lno = head(lno_r)
+    ldn_r = xa_be_x64_new_lbl(".Lind_", tail(lno_r))
+    ldn = head(ldn_r)
+    __th_1 = tail(ldn_r)
+    __th_2 = xa_be_x64_load_op_gpr(op_obj, 11, loc_map, vmap, fr, None, data_map, __th_1)
+    __th_3 = xa_be_x64_emit([70, 10, 16], __th_2)
+    __th_4 = xa_be_x64_emit([22, 11, 10], __th_3)
+    __th_5 = xa_be_x64_emit([5, "b", lno], __th_4)
+    __th_6 = xa_be_x64_emit([70, 10, 65488], __th_5)
+    __th_7 = xa_be_x64_emit([22, 11, 10], __th_6)
+    __th_8 = xa_be_x64_emit([5, "b", lno], __th_7)
+    __th_9 = xa_be_x64_emit([22, 11, 13], __th_8)
+    __th_10 = xa_be_x64_emit([5, "ae", lno], __th_9)
+    __th_11 = xa_be_x64_emit([4, rd, 1], __th_10)
+    __th_12 = xa_be_x64_emit([7, ldn], __th_11)
+    __th_13 = xa_be_x64_emit([0, lno], __th_12)
+    __th_14 = xa_be_x64_emit([4, rd, 0], __th_13)
+    __th_15 = xa_be_x64_emit([0, ldn], __th_14)
+    return xa_be_x64_store_gpr(dloc, rd, __th_15)
+
 def xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
     rt_name = xa_air_v_callee_name(args)
     cargs = tail(args)
     var_p = xa_be_x64_rt_variadic_p(rt_name)
     st0 = (xa_be_x64_emit([150, 224, 0], st) if (xa_list_len(dsts) > 1) else st)
-    if al_truthy(var_p):
+    if (al_equal(rt_name, "rt_w1d_in_nursery") and
+        al_num_eq(xa_list_len(cargs), 1) and
+        al_num_eq(xa_list_len(dsts), 1)):
+        return xa_be_x64_emit_in_nursery(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
+    elif al_truthy(var_p):
         argc = xa_list_len(cargs)
         st1 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0)
         __th_1 = (

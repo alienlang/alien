@@ -26,7 +26,7 @@ From the repository root:
 ./examples/alienpic/ios/build_ios_bundle.sh
 ```
 
-This compiles `examples/alienpic/alienpic.aln` into `alienpic.ambc` and generates the deterministic `photo_0.png .. photo_5.png` assets from `examples/mobile/alienpic_gen_assets.c`.
+This compiles `examples/alienpic/alienpic.aln` into `alienpic.ambc` and packages `photo_0.jpg .. photo_11.jpg` + the `1024x1024` AppIcon into `GeneratedResources/Assets.xcassets/`.
 
 ## 2. Build, Sign & Install Directly to Your iPhone
 

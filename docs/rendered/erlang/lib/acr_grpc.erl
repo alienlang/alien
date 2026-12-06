@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 189 fns, 28 structs | 113 effectful]
-% effects: spawn=12
+% [Alien pure view (erlang) | 185 fns, 27 structs | 114 effectful]
+% effects: spawn=11
 -module(acr_grpc).
--export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, make_grpcroutes/2, grpcroutes_unary/1, grpcroutes_stream/1, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
+-export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpctlskeyupdate/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, make_grpcroutes/2, grpcroutes_unary/1, grpcroutes_stream/1, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
 -export_type([gsdispatchof/0, gshs/0]).
 
 %% An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
@@ -57,8 +57,9 @@
 
 %% Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
 %% first), progress-at the last progress event, activity its count, rx-progress the body bytes since
-%% the last unit, and watchers every live handler watcher, cancelled ones included.
--record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers}).
+%% the last unit, and watchers every live handler watcher (cancelled ones included) with the stream it runs (0 once
+%% its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
+-record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers, idle}).
 
 %% Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 -record(gsset, {err, st}).
@@ -70,8 +71,9 @@
 %% accept loop or the TLS handshake pool) that have not reported done.
 -record(gsmgr, {routes_dispatch, routes_paths, opts, conns, loops}).
 
-%% Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol.
-%% -type grpctlsctl() :: {grpctlskeyupdate, boolean()} | {grpctlspeerupdated}.
+%% Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol (defined with
+%% the split-direction TLS actors in lib/acr_grpc_tls.aln).
+%% -type grpctlsctl() :: acr_grpc_tls:grpctlsctl().
 
 %% Unary method implementation: (request bytes, metadata) -> GrpcReply, publishing its own effects !e.
 %% -type grpcunaryfnof() :: fun((string(), #{string() => string()}) -> grpcreply()).
@@ -88,18 +90,19 @@
 %% Route table at the default ACR handler effects.
 %% -type grpcroutes() :: grpcroutesof().
 
+%% Messages to a pooled handler watcher: run stream sid in a fresh handler actor, or cancel stream sid (0 stops
+%% the watcher; a stale id is ignored).
+%% -type gswatchmsg() :: {gswatchrun, integer(), string(), string(), #{string() => string()}} | {gswatchcancel, integer()}.
+
 %% Messages handled by a server connection coordinator: frames and end-of-input from its reader,
-%% streamed messages and final statuses from handler actors, and the stop signal.
-%% -type gsmsg() :: {gsinframe, acr_h2:h2frame(), integer()} | {gsinend, integer(), string()} | {gsemit, integer(), string(), pid(), integer()} | {gsemitcancel, integer(), integer()} | {gsfinish, integer(), integer(), string(), string(), boolean(), #{string() => string()}} | {gsstop}.
+%% streamed messages and final statuses from handler actors, idle reports from watchers, and the stop signal.
+%% -type gsmsg() :: {gsinframe, acr_h2:h2frame(), integer()} | {gsinend, integer(), string()} | {gsemit, integer(), string(), pid(), integer()} | {gsemitcancel, integer(), integer()} | {gsfinish, integer(), integer(), string(), string(), boolean(), #{string() => string()}} | {gswatchidle, pid()} | {gsstop}.
 
 %% Acknowledgement to a streaming handler's emit: t once the message is queued within the bound.
 %% -type gsack() :: {gsackok, integer(), boolean()}.
 
 %% The coordinator admits just one frame at a time from the reader.
 %% -type gsreadack() :: {gsreadnext}.
-
-%% Messages to a handler watcher: the handler finished, or the stream was cancelled.
-%% -type gswatchmsg() :: {gshandlerfin} | {gswatchcancel}.
 
 %% Messages handled by the server manager actor that owns every live connection.
 %% -type gsmgrmsg() :: {gsmgraccept, acr_h2:h2transport(), string(), pid(), integer()} | {gsmgracceptordone} | {gsmgrstop, pid()}.
@@ -113,8 +116,11 @@
 %% Reply from the server manager once shutdown completed.
 %% -type gsmgrreply() :: {gsmgrstopped, boolean()}.
 
-%% Dispatch thunk of a running server: starts the method registered at path for one stream, in the
-%% handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
+%% Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
+%% stream's fresh handler actor. Its !e publishes the handler capabilities, so no dispatch here is dynamic. It should
+%% end by tail-calling grpc-dispatch-unary or grpc-dispatch-stream: work after the final status still holds an
+%% in-flight handler slot, with no stream deadline left to cancel it. A top-level function is spawned directly, so no
+%% closure is copied per call.
 -type gsdispatchof() :: fun((pid(), integer(), string(), string(), #{string() => string()}) -> boolean()).
 
 %% Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes).
@@ -276,6 +282,11 @@ code_index(Names, Name, I) ->
             false -> code_index(al_cdr(Names), Name, al_wrap((I + 1)))
         end
     end.
+
+%% Ask a TLS transport writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys).
+% -spec grpctlskeyupdate(boolean()) -> grpctlsctl().
+grpctlskeyupdate(RequestPeer) ->
+    acr_grpc_tls:grpctlskeyupdate(RequestPeer).
 
 make_grpctlslink(Transport, Ctl, Cipher, Alpn, PeerCert) -> #grpctlslink{transport = Transport, ctl = Ctl, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert}.
 grpctlslink_p(X) -> is_record(X, grpctlslink).
@@ -453,7 +464,7 @@ gsdisp_with_routes(Rec, Val) -> Rec#gsdisp{routes = Val}.
 gsdisp_use_routes(#gsdisp{use_routes = Val}) -> Val.
 gsdisp_with_use_routes(Rec, Val) -> Rec#gsdisp{use_routes = Val}.
 
-make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, Watchers) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, watchers = Watchers}.
+make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, Watchers, Idle) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, watchers = Watchers, idle = Idle}.
 gsconn_p(X) -> is_record(X, gsconn).
 gsconn_tr(#gsconn{tr = Val}) -> Val.
 gsconn_with_tr(Rec, Val) -> Rec#gsconn{tr = Val}.
@@ -507,6 +518,8 @@ gsconn_rx_progress(#gsconn{rx_progress = Val}) -> Val.
 gsconn_with_rx_progress(Rec, Val) -> Rec#gsconn{rx_progress = Val}.
 gsconn_watchers(#gsconn{watchers = Val}) -> Val.
 gsconn_with_watchers(Rec, Val) -> Rec#gsconn{watchers = Val}.
+gsconn_idle(#gsconn{idle = Val}) -> Val.
+gsconn_with_idle(Rec, Val) -> Rec#gsconn{idle = Val}.
 
 make_gsset(Err, St) -> #gsset{err = Err, st = St}.
 gsset_p(X) -> is_record(X, gsset).
@@ -699,276 +712,6 @@ gs_norm_opts(O) ->
         clamp_opt(grpcserveropts_idle_ms(O), 15000, 1, 86400000)
     ).
 
-%% Give each authenticated requested KeyUpdate priority over the next application record.
-% local
-% !caps: (!io !actors)
-% -spec tls_write_owed(integer(), acr_grpc_tls:grpctlsdir(), integer()) -> acr_grpc_tls:grpctlsdir() | nil.
-tls_write_owed(Fd, D, Until) ->
-    receive
-        {grpctlspeerupdated} -> Next = acr_grpc_tls:tls_write_update(Fd, D, nil, Until),
-        case (Next =:= nil orelse Next =:= []) of
-            true -> nil;
-            false -> tls_write_owed(Fd, Next, Until)
-        end
-    after 0 ->
-        D
-    end.
-
-%% Chunk a transport write into TLS records, sharing the same deadline throughout.
-% local
-% !caps: (!io !actors)
-% -spec tls_write_data(integer(), acr_grpc_tls:grpctlsdir(), string(), integer(), integer()) -> acr_grpc_tls:grpctlsdir() | nil.
-tls_write_data(Fd, D, Data, Off, Until) ->
-    case (Off =:= al_len(Data)) of
-        true -> D;
-        false ->
-            End = acr_grpc_codec:imin(al_len(Data), al_wrap((Off + 16384))),
-            Ready = tls_write_owed(Fd, D, Until),
-            case ((not (Ready =:= nil orelse Ready =:= [])) andalso
-                al_truthy(acr_grpc_tls:tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
-                true -> tls_write_data(Fd, acr_grpc_tls:tls_dir_next(Ready), Data, End, Until);
-                false -> nil
-            end
-    end.
-
-%% Serialize all writes and close_notify. A failed or partial record write closes the socket
-%% without attempting another encrypted record at that record number.
-% local
-% !caps: (!io !actors !try)
-% -spec tls_writer_loop(integer(), acr_grpc_tls:grpctlsdir() | nil, boolean()) -> atom().
-tls_writer_loop(Fd, D, Closed) ->
-    Me = self(),
-    receive
-        _ -> Next = case (D =:= nil orelse D =:= []) of
-            true -> nil;
-            false -> tls_write_data(Fd, D, data, 0, acr_grpc_tls:tls_until(ms))
-        end,
-        Done = case ((D =:= nil orelse D =:= []) orelse (not (Next =:= nil orelse Next =:= []))) of
-            true -> Closed;
-            false -> acr_net:acr_tcp_close(Fd)
-        end,
-        case al_truthy(acr_grpc_tls:grpc_send(
-            reply,
-            acr_h2:h2trwriteres(
-                Me,
-                case (Next =:= nil orelse Next =:= []) of
-                    true -> nil;
-                    false -> al_len(data)
-                end
-            )
-        )) of
-            true -> tls_writer_loop(Fd, Next, Done);
-            false ->
-                case (Next =:= nil orelse Next =:= []) of
-                    true -> nil;
-                    false -> acr_net:acr_tcp_close(Fd)
-                end,
-                'reply-failed'
-        end;
-        {grpctlskeyupdate, Request} -> tls_writer_update(Fd, D, Closed, Request);
-        {grpctlspeerupdated} -> tls_writer_update(Fd, D, Closed, nil);
-        _ -> acr_grpc_tls:grpc_send(reply, acr_h2:h2trreadres(Me, nil)),
-        tls_writer_loop(Fd, D, Closed);
-        _ -> Done_1 = case (D =:= nil orelse D =:= []) of
-            true -> Closed;
-            false ->
-                acr_grpc_tls:tls_record_write(Fd, D, 21, acr_grpc_codec:u16_be(256), acr_grpc_tls:tls_until(500)),
-                acr_net:acr_tcp_close(Fd)
-        end,
-        acr_grpc_tls:grpc_send(reply, acr_h2:h2trcloseres(Me, Done_1)),
-        case al_truthy(Done_1) of
-            true -> closed;
-            false -> error("TLS socket close unconfirmed")
-        end;
-        _ -> tls_writer_loop(Fd, D, Closed)
-    end.
-
-%% An explicit or peer-requested update follows the same failure-to-close rule as application writes.
-% local
-% !caps: (!io !actors !try)
-% -spec tls_writer_update(integer(), acr_grpc_tls:grpctlsdir() | nil, boolean(), boolean()) -> atom().
-tls_writer_update(Fd, D, Closed, Request) ->
-    case (D =:= nil orelse D =:= []) of
-        true -> tls_writer_loop(Fd, nil, Closed);
-        false ->
-            Next = acr_grpc_tls:tls_write_update(Fd, D, Request, acr_grpc_tls:tls_until(1500)),
-            tls_writer_loop(
-                Fd,
-                Next,
-                case (Next =:= nil orelse Next =:= []) of
-                    true -> acr_net:acr_tcp_close(Fd);
-                    false -> nil
-                end
-            )
-    end.
-
-%% Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
-%% queues exactly one write notification for each update_requested, never for an unrequested update.
-% local
-% !caps: (!actors !try)
-% -spec tls_post_read(acr_grpc_tls:grpctlsdir(), string(), integer(), acr_grpc_tls:grpctlspost(), boolean(), pid()) -> a__p().
-tls_post_read(D, Body, Off, P, Client, Writer) ->
-    Result_1 = case (Off =:= al_len(Body)) of
-        true -> al_cons(D, P);
-        false ->
-            Have = acr_grpc_tls:grpctlspost_have(P),
-            Need = acr_grpc_tls:grpctlspost_need(P),
-            N = acr_grpc_codec:imin(al_wrap((Need - Have)), al_wrap((al_len(Body) - Off))),
-            End = al_wrap((Off + N)),
-            Parts = al_cons(al_sub(Body, Off, End), acr_grpc_tls:grpctlspost_parts(P)),
-            Total = al_wrap((Have + N)),
-            case (Total < Need) of
-                true -> al_cons(D, acr_grpc_tls:make_grpctlspost(Parts, Total, Need));
-                false -> case (Need =:= 4) of
-                    true -> Hdr = bytes_concat(lists:reverse(Parts)),
-                    Typ = al_at(Hdr, 0),
-                    Size = al_wrap((4 + (acr_grpc_codec:rd_u32(Hdr, 0) band 16777215))),
-                    case ((al_truthy(Client) andalso (Typ =:= 4) andalso (Size >= 17) andalso (Size =< 131850)) orelse
-                        ((Typ =:= 24) andalso (Size =:= 5))) of
-                        true -> tls_post_read(D, Body, End, acr_grpc_tls:make_grpctlspost([Hdr], 4, Size), Client, Writer);
-                        false -> nil
-                    end;
-                    false -> Msg = bytes_concat(lists:reverse(Parts)),
-                    Empty = acr_grpc_tls:make_grpctlspost(nil, 0, 4),
-                    case (al_at(Msg, 0) =:= 4) of
-                        true ->
-                            case al_truthy(acr_grpc_tls:tls_ticket_ok(Msg)) of
-                                true -> tls_post_read(D, Body, End, Empty, Client, Writer);
-                                false -> nil
-                            end;
-                        false ->
-                            Request = al_at(Msg, 4),
-                            case ((End =:= al_len(Body)) andalso
-                                (Request =< 1) andalso
-                                ((Request =:= 0) orelse al_truthy(acr_grpc_tls:grpc_send(Writer, {grpctlspeerupdated})))) of
-                                true -> al_cons(acr_grpc_tls:tls_dir_rotate(D), Empty);
-                                false -> nil
-                            end
-                    end
-                end
-            end
-    end,
-    al_assert(al_truthy(pair('gt/grpctlsdir', 'gt/grpctlspost')), "ensures"),
-    Result_1.
-
-%% Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
-% local
-% !caps: (!io !actors !try)
-% -spec tls_read_data(integer(), acr_grpc_tls:grpctlsdir(), boolean(), pid(), integer(), acr_grpc_tls:grpctlspost(), integer()) -> a__p().
-tls_read_data(Fd, D, Client, Writer, Until, P, Budget) ->
-    Result_1 = begin
-        R = case (Budget > 0) of
-            true -> acr_grpc_tls:tls_record_read(Fd, D, Until);
-            false -> nil
-        end,
-        case (R =:= nil orelse R =:= []) of
-            true -> nil;
-            false ->
-                Next = acr_grpc_tls:tls_dir_next(D),
-                Typ = al_car(R),
-                Body = al_cdr(R),
-                case (Typ =:= 22) of
-                    true -> Up = tls_post_read(Next, Body, 0, P, Client, Writer),
-                    case (Up =:= nil orelse Up =:= []) of
-                        true -> nil;
-                        false -> tls_read_data(Fd, al_car(Up), Client, Writer, Until, al_cdr(Up), al_wrap((Budget - 1)))
-                    end;
-                    false -> case (not (acr_grpc_tls:grpctlspost_have(P) =:= 0)) of
-                        true -> nil;
-                        false -> case ((Typ =:= 23) andalso (al_len(Body) > 0)) of
-                            true -> al_cons(Next, Body);
-                            false -> case (Typ =:= 23) of
-                                true -> tls_read_data(Fd, Next, Client, Writer, Until, P, al_wrap((Budget - 1)));
-                                false -> case (Body =:= acr_grpc_codec:u16_be(256)) of
-                                    true -> al_cons(Next, "");
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end
-                end
-        end
-    end,
-    al_assert(al_truthy(pair('gt/grpctlsdir', str)), "ensures"),
-    Result_1.
-
-%% Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
-% local
-% !caps: (!io !actors !try)
-% -spec tls_reader_loop(integer(), acr_grpc_tls:grpctlsdir(), string(), boolean(), pid()) -> atom().
-tls_reader_loop(Fd, D, Buf, Client, Writer) ->
-    Me = self(),
-    receive
-        _ -> R = case (al_len(Buf) > 0) of
-            true -> al_cons(D, Buf);
-            false ->
-                tls_read_data(
-                    Fd,
-                    D,
-                    Client,
-                    Writer,
-                    acr_grpc_tls:tls_until(ms),
-                    acr_grpc_tls:make_grpctlspost(nil, 0, 4),
-                    32
-                )
-        end,
-        case ((R =:= nil orelse R =:= []) orelse (al_len(al_cdr(R)) =:= 0)) of
-            true ->
-                acr_grpc_tls:grpc_send(
-                    reply,
-                    acr_h2:h2trreadres(
-                        Me,
-                        case (R =:= nil orelse R =:= []) of
-                            true -> nil;
-                            false -> ""
-                        end
-                    )
-                ),
-                'input-ended';
-            false ->
-                Data = al_cdr(R),
-                N = al_len(Data),
-                Take = case ('max-bytes' > 0) of
-                    true -> acr_grpc_codec:imin(N, 'max-bytes');
-                    false -> N
-                end,
-                case al_truthy(acr_grpc_tls:grpc_send(reply, acr_h2:h2trreadres(Me, al_sub(Data, 0, Take)))) of
-                    true -> tls_reader_loop(Fd, al_car(R), al_sub(Data, Take, N), Client, Writer);
-                    false -> 'reply-failed'
-                end
-        end;
-        _ -> acr_grpc_tls:grpc_send(reply, acr_h2:h2trcloseres(Me, true)),
-        closed;
-        _ -> acr_grpc_tls:grpc_send(reply, acr_h2:h2trwriteres(Me, nil)),
-        tls_reader_loop(Fd, D, Buf, Client, Writer);
-        _ -> tls_reader_loop(Fd, D, Buf, Client, Writer)
-    end.
-
-%% Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
-%% structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
-% local
-% !caps: (!io !actors !try)
-% -spec tls_split(acr_tls:tlsconnection()) -> {acr_h2:h2transport(), pid()}.
-tls_split(Conn) ->
-    case Conn of
-        _ -> C = acr_grpc_tls:make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
-        S = acr_grpc_tls:make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
-        Out = case al_truthy(client) of
-            true -> C;
-            false -> S
-        end,
-        In = case al_truthy(client) of
-            true -> S;
-            false -> C
-        end,
-        Wp = spawn(fun() -> al_apply(fun() -> tls_writer_loop(fd, Out, nil) end, nil) end),
-        WCmd = Wp,
-        WCtl = Wp,
-        RCmd = spawn(fun() -> al_apply(fun() -> tls_reader_loop(fd, In, "", client, WCtl) end, nil) end),
-        al_cons(acr_h2:h2actortransport(RCmd, WCmd), WCtl);
-        _ -> nil
-    end.
-
 %% Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
 %% cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
 % !caps: (!io !actors !try)
@@ -976,7 +719,7 @@ tls_split(Conn) ->
 grpc_h2_tls_transport(Conn) ->
     case ((acr_tls:acr_tls_alpn(Conn) =:= "h2") andalso
         (not al_truthy(acr_tls:acr_tls_update_owed(Conn)))) of
-        true -> al_car(tls_split(Conn));
+        true -> al_car(acr_grpc_tls:tls_split(Conn));
         false ->
             case Conn of
                 _ -> acr_net:acr_tcp_close(fd),
@@ -996,7 +739,7 @@ tls_link(Conn) ->
         false -> case (not (acr_tls:acr_tls_alpn(Conn) =:= "h2")) of
             true -> acr_tls:acr_tls_close(Conn),
             nil;
-            false -> Sp = tls_split(Conn),
+            false -> Sp = acr_grpc_tls:tls_split(Conn),
             make_grpctlslink(
                 al_car(Sp),
                 al_cdr(Sp),
@@ -1025,7 +768,7 @@ grpc_h2_connect_tls(Host, Port, Sni, Opts) ->
 % !caps: !actors
 % -spec grpc_h2_tls_rekey(pid(), boolean()) -> boolean().
 grpc_h2_tls_rekey(Ctl, RequestPeer) ->
-    (Ctl ! {grpctlskeyupdate, RequestPeer}),
+    (Ctl ! acr_grpc_tls:grpctlskeyupdate(RequestPeer)),
     true.
 
 %% Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
@@ -1138,35 +881,6 @@ gs_emit_bound() ->
 gs_push(St, Wire) ->
     gsconn_with_wbuf(St, al_cons(Wire, gsconn_wbuf(St))).
 
-%% Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
-% local
-% -spec gs_header_frames(integer(), string(), integer(), integer(), boolean(), boolean(), list(string())) -> string().
-gs_header_frames(Sid, Block, Off, MaxFrame, Es, First, Acc) ->
-    N = al_len(Block),
-    Take = acr_grpc_codec:imin(al_wrap((N - Off)), MaxFrame),
-    Last = (al_wrap((Off + Take)) >= N),
-    Flags = (case (al_truthy(First) andalso al_truthy(Es)) of
-    true -> 1;
-    false -> 0
-end bor case al_truthy(Last) of
-    true -> 4;
-    false -> 0
-end),
-    Frame = acr_h2:acr_h2_encode_frame(
-        case al_truthy(First) of
-            true -> 1;
-            false -> 9
-        end,
-        Flags,
-        Sid,
-        al_sub(Block, Off, al_wrap((Off + Take)))
-    ),
-    Acc1 = al_cons(Frame, Acc),
-    case al_truthy(Last) of
-        true -> bytes_concat(lists:reverse(Acc1));
-        false -> gs_header_frames(Sid, Block, al_wrap((Off + Take)), MaxFrame, Es, nil, Acc1)
-    end.
-
 %% HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
 % local
 % !caps: !e
@@ -1175,34 +889,8 @@ gs_emit_headers(St, Sid, Pairs, Es) ->
     Enc = acr_h2:acr_h2_hpack_encode(gsconn_enc(St), Pairs, true),
     gs_push(
         gsconn_with_enc(St, al_cdr(Enc)),
-        gs_header_frames(Sid, al_car(Enc), 0, gsconn_peer_max_frame(St), Es, true, nil)
+        acr_grpc_codec:header_frames(Sid, al_car(Enc), 0, gsconn_peer_max_frame(St), Es, true, nil)
     ).
-
-%% Validated custom trailer pairs from handler metadata (same rules as client metadata).
-% local
-% -spec gs_custom_pairs(#{string() => string()}) -> list({string(), string()}).
-gs_custom_pairs(Md) ->
-    acr_grpc_codec:md_to_wire(Md, maps:keys(Md), nil).
-
-%% Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
-% local
-% -spec gs_status_pairs(integer(), string(), #{string() => string()}) -> list({string(), string()}).
-gs_status_pairs(Status, Message, Md) ->
-    Base = case (al_len(Message) =:= 0) of
-        true -> [al_cons("grpc-status", al_str(Status))];
-        false -> [al_cons("grpc-status", al_str(Status)), al_cons("grpc-message", grpc_pct_encode(Message))]
-    end,
-    (Base ++ gs_custom_pairs(Md)).
-
-%% Initial response header pairs for a gRPC response.
-% local
-% -spec gs_resp_pairs() -> list({string(), string()}).
-gs_resp_pairs() ->
-    [
-        al_cons(":status", "200"),
-        al_cons("content-type", "application/grpc"),
-        al_cons("grpc-accept-encoding", "identity")
-    ].
 
 %% Tell a waiting streaming handler whether its emit succeeded.
 % local
@@ -1228,7 +916,7 @@ gs_drop(St, Sid) ->
             W = gsstream_watcher(S),
             case (W =:= nil orelse W =:= []) of
                 true -> nil;
-                false -> (W ! {gswatchcancel})
+                false -> (W ! {gswatchcancel, Sid})
             end,
             gs_ack(gsstream_waiter(S), nil),
             gsconn_with_streams(St, maps:remove(Sid, Ss))
@@ -1258,7 +946,12 @@ gs_http_error(St, Sid, Status) ->
 % !caps: !e
 % -spec gs_trailers_only(gsconn(), integer(), integer(), string(), #{string() => string()}) -> gsconn().
 gs_trailers_only(St, Sid, Status, Message, Md) ->
-    gs_emit_headers(St, Sid, (gs_resp_pairs() ++ gs_status_pairs(Status, Message, Md)), true).
+    gs_emit_headers(
+        St,
+        Sid,
+        (acr_grpc_codec:resp_pairs() ++ acr_grpc_codec:status_pairs(Status, Message, Md)),
+        true
+    ).
 
 %% Reject a new stream before its body: answer with a trailers-only status, and when the client is
 %% still sending, reset with NO_ERROR so it stops (the stream is then forgotten).
@@ -1460,7 +1153,7 @@ gs_sendable_p(St, Ks) ->
 gs_queue_msg(St, Sid, S, Wire) ->
     St1 = case al_truthy(gsstream_resp_started(S)) of
         true -> St;
-        false -> gs_emit_headers(St, Sid, gs_resp_pairs(), nil)
+        false -> gs_emit_headers(St, Sid, acr_grpc_codec:resp_pairs(), nil)
     end,
     S1 = make_gsstream(
         gsstream_path(S),
@@ -1564,7 +1257,10 @@ gs_on_finish(St, Sid, Status, Message, Payload, Unary, Md) ->
                         gs_put(
                             St1,
                             Sid,
-                            gsstream_with_finished(gsstream_with_trailers(S1, gs_status_pairs(Status1, Message1, Md)), true)
+                            gsstream_with_finished(
+                                gsstream_with_trailers(S1, acr_grpc_codec:status_pairs(Status1, Message1, Md)),
+                                true
+                            )
                         )
                     )
             end
@@ -1650,16 +1346,6 @@ gs_run_handler(Coord, Sid, Routes, Path, Req, Md) ->
 gs_no_dispatch(Coord, Sid, Path, Req, Md) ->
     nil.
 
-%% Start the method a dispatch source names for stream sid, in the handler actor itself.
-% local
-% !caps: (!io !actors !e)
-% -spec gs_run_disp(gsdisp(), pid(), integer(), string(), string(), #{string() => string()}) -> boolean().
-gs_run_disp(Disp, Coord, Sid, Path, Req, Md) ->
-    case al_truthy(gsdisp_use_routes(Disp)) of
-        true -> gs_run_handler(Coord, Sid, gsdisp_routes(Disp), Path, Req, Md);
-        false -> (gsdisp_thunk(Disp))(Coord, Sid, Path, Req, Md)
-    end.
-
 %% Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
 %% watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
 % local
@@ -1671,34 +1357,173 @@ gs_kill_handler(Hp) ->
         [down, P, _] when (P =:= Hp) -> cancelled
     end.
 
-%% Translate handler crashes and cancel the handler if its stream or coordinator goes away.
-% local
-% !caps: (!actors !try)
-% -spec gs_watch(pid(), integer(), pid()) -> atom().
-gs_watch(Coord, Sid, Hp) ->
-    receive
-        {gshandlerfin} -> done;
-        {gswatchcancel} -> gs_kill_handler(Hp);
-        [down, P, _] when (P =:= Coord) -> gs_kill_handler(Hp);
-        [down, P_1, _] when (P_1 =:= Hp) -> case al_truthy(acr_grpc_tls:grpc_send(Coord, {gsfinish, Sid, 2, "handler crashed", "", nil, #{}})) of
-            true -> nil;
-            false -> acr_supervisor:exit_actor(Coord, kill)
-        end,
-        crashed
-    end.
-
-%% Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
+%% Supervise the fresh handler of stream sid: kill it when the stream is cancelled or the coordinator exits.
+%% Once it is gone, report the watcher idle after a normal exit (its final status was sent first), or report
+%% any other exit as a crash and exit.
 % local
 % !caps: (!io !actors !e !try)
-% -spec gs_spawn_handler(pid(), integer(), gsdisp(), string(), string(), #{string() => string()}) -> pid().
-gs_spawn_handler(Coord, Sid, Dispatch, Path, Req, Md) ->
-    spawn(fun() -> al_apply(fun() -> Wme = self(),
-    Hp = spawn(fun() -> al_apply(fun() -> gs_run_disp(Dispatch, Coord, Sid, Path, Req, Md),
-    (Wme ! {gshandlerfin}),
-    done end, nil) end),
-    erlang:monitor(process, Hp),
-    erlang:monitor(process, Coord),
-    gs_watch(Coord, Sid, Hp) end, nil) end).
+% -spec gs_watch(pid(), gsdisp(), integer(), pid()) -> atom().
+gs_watch(Coord, Dispatch, Sid, Hp) ->
+    receive
+        {gswatchcancel, C} when ((C =:= Sid) orelse (C =:= 0)) -> gs_kill_handler(Hp);
+        {gswatchcancel, _} -> gs_watch(Coord, Dispatch, Sid, Hp);
+        [down, P, _] when (P =:= Coord) -> gs_kill_handler(Hp);
+        [down, P_1, Reason] when (P_1 =:= Hp) -> case (not (Reason =:= normal)) of
+            true -> case al_truthy(acr_grpc_tls:grpc_send(Coord, {gsfinish, Sid, 2, "handler crashed", "", nil, #{}})) of
+                true -> nil;
+                false -> acr_supervisor:exit_actor(Coord, kill)
+            end,
+            crashed;
+            false -> case al_truthy(acr_grpc_tls:grpc_send(Coord, {gswatchidle, self()})) of
+                true -> gs_watch_idle(Coord, Dispatch);
+                false -> acr_supervisor:exit_actor(Coord, kill),
+                crashed
+            end
+        end
+    end.
+
+%% An idle pooled watcher: run the next stream in a fresh handler actor (so no mailbox, link or monitor of one
+%% call reaches the next), or exit when stopped or when the coordinator exits.
+% local
+% !caps: (!io !actors !e !try)
+% -spec gs_watch_idle(pid(), gsdisp()) -> atom().
+gs_watch_idle(Coord, Dispatch) ->
+    receive
+        {gswatchrun, Sid, Path, Req, Md} -> Hp = gs_spawn_handler(Coord, Dispatch, Sid, Path, Req, Md),
+        erlang:monitor(process, Hp),
+        gs_watch(Coord, Dispatch, Sid, Hp);
+        {gswatchcancel, C} when (C =:= 0) -> stopped;
+        {gswatchcancel, _} -> gs_watch_idle(Coord, Dispatch);
+        [down, P, _] when (P =:= Coord) -> 'coordinator-down'
+    end.
+
+%% Spawn a dispatch thunk as the entry of a fresh handler actor with plain arguments: a top-level function is
+%% spawned without copying any closure (a capturing lambda still has its captures copied).
+% local
+% !caps: (!io !actors !e)
+% -spec gs_spawn_thunk(gsdispatchof(), pid(), integer(), string(), string(), #{string() => string()}) -> pid().
+gs_spawn_thunk(Thunk, Coord, Sid, Path, Req, Md) ->
+    spawn(fun() -> (Thunk)(Coord, Sid, Path, Req, Md) end).
+
+%% Spawn the fresh handler actor of one stream: the server's dispatch thunk itself, or a closure over its route
+%% table (spawning a closure copies what it captures). Watchers run no user code.
+% local
+% !caps: (!io !actors !e !try)
+% -spec gs_spawn_handler(pid(), gsdisp(), integer(), string(), string(), #{string() => string()}) -> pid().
+gs_spawn_handler(Coord, Disp, Sid, Path, Req, Md) ->
+    case al_truthy(gsdisp_use_routes(Disp)) of
+        true ->
+            Routes = gsdisp_routes(Disp),
+            spawn(fun() -> al_apply(fun() -> gs_run_handler(Coord, Sid, Routes, Path, Req, Md) end, nil) end);
+        false -> gs_spawn_thunk(gsdisp_thunk(Disp), Coord, Sid, Path, Req, Md)
+    end.
+
+%% Spawn a pooled watcher. Watchers outlive their streams (only their handlers are per call), so a busy
+%% connection spawns one actor per RPC rather than two.
+% local
+% !caps: (!io !actors !e !try)
+% -spec gs_spawn_watcher(pid(), gsdisp()) -> pid().
+gs_spawn_watcher(Coord, Dispatch) ->
+    spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Coord),
+    gs_watch_idle(Coord, Dispatch) end, nil) end).
+
+%% Idle watchers a connection keeps for reuse (never more than max-streams); a watcher reporting idle past this
+%% bound is stopped.
+% local
+% -spec gs_pool_cap() -> integer().
+gs_pool_cap() ->
+    64.
+
+%% Live watchers that are not idle: running a handler, finishing one, or being cancelled.
+% local
+% !caps: !e
+% -spec gs_busy_handlers(gsconn()) -> integer().
+gs_busy_handlers(St) ->
+    al_wrap((al_len(gsconn_watchers(St)) - al_len(gsconn_idle(St)))).
+
+%% Run stream sid through an idle watcher, or a new monitored one, and record it on the stream.
+% local
+% !caps: (!io !actors !e !try)
+% -spec gs_start_handler(gsconn(), integer(), gsstream(), string(), #{string() => string()}) -> gsconn().
+gs_start_handler(St, Sid, S0, Req, Md) ->
+    Idle = gsconn_idle(St),
+    W = case (Idle =:= nil orelse Idle =:= []) of
+        true -> gs_spawn_watcher(self(), gsconn_routes_dispatch(St));
+        false -> al_car(Idle)
+    end,
+    case (Idle =:= nil orelse Idle =:= []) of
+        true -> erlang:monitor(process, W);
+        false -> nil
+    end,
+    (W ! {gswatchrun, Sid, gsstream_path(S0), Req, Md}),
+    gs_put(
+        gs_bump(
+            gsconn_with_watchers(
+                gsconn_with_idle(
+                    St,
+                    case (Idle =:= nil orelse Idle =:= []) of
+                        true -> Idle;
+                        false -> al_cdr(Idle)
+                    end
+                ),
+                al_put(gsconn_watchers(St), W, Sid)
+            )
+        ),
+        Sid,
+        gsstream_with_watcher(S0, W)
+    ).
+
+%% Unlink watcher w from stream sid, if the stream still names it, so completing or dropping the stream no
+%% longer cancels a watcher whose handler already finished.
+% local
+% !caps: !e
+% -spec gs_detach(gsconn(), integer(), pid()) -> gsconn().
+gs_detach(St, Sid, W) ->
+    S = al_map_get_or(gsconn_streams(St), Sid, nil),
+    case ((S =:= nil orelse S =:= []) orelse (not (gsstream_watcher(S) =:= W))) of
+        true -> St;
+        false -> gs_put(St, Sid, gsstream_with_watcher(S, nil))
+    end.
+
+%% A handler reported stream sid's final status: unlink the stream's watcher first (it reports idle once the
+%% handler is gone).
+% local
+% !caps: !e
+% -spec gs_finished_by(gsconn(), integer()) -> gsconn().
+gs_finished_by(St, Sid) ->
+    S = al_map_get_or(gsconn_streams(St), Sid, nil),
+    W = case (S =:= nil orelse S =:= []) of
+        true -> nil;
+        false -> gsstream_watcher(S)
+    end,
+    case ((W =:= nil orelse W =:= []) orelse (not (al_map_get_or(gsconn_watchers(St), W, 0) =:= Sid))) of
+        true -> St;
+        false -> gs_detach(gsconn_with_watchers(St, al_put(gsconn_watchers(St), W, 0)), Sid, W)
+    end.
+
+%% A watcher's handler exited normally: fail its stream if no final status arrived first (a handler that ended
+%% itself early), then pool the watcher, or stop it past the pool bound.
+% local
+% !caps: (!actors !e)
+% -spec gs_watcher_idle(gsconn(), pid()) -> gsconn().
+gs_watcher_idle(St, W) ->
+    Sid = al_map_get_or(gsconn_watchers(St), W, -1),
+    case (Sid < 0) of
+        true -> St;
+        false ->
+            S = al_map_get_or(gsconn_streams(St), Sid, nil),
+            St0 = gsconn_with_watchers(St, al_put(gsconn_watchers(St), W, 0)),
+            St1 = case ((S =:= nil orelse S =:= []) orelse (not (gsstream_watcher(S) =:= W))) of
+                true -> St0;
+                false -> gs_on_finish(gs_detach(St0, Sid, W), Sid, 2, "handler exited without a status", "", nil, #{})
+            end,
+            case (al_len(gsconn_idle(St1)) >= acr_grpc_codec:imin(gs_pool_cap(), grpcserveropts_max_streams(gsconn_opts(St1)))) of
+                true ->
+                    (W ! {gswatchcancel, 0}),
+                    St1;
+                false -> gsconn_with_idle(St1, al_cons(W, gsconn_idle(St1)))
+            end
+    end.
 
 %% Handler metadata: request headers with "-bin" values decoded, client-sent grpc-peer-cert-bin
 %% removed, and the verified mTLS client certificate (DER) added under grpc-peer-cert-bin.
@@ -1757,7 +1582,10 @@ gs_expire(St, Sid, S) ->
         true -> gs_reject(St, Sid, gsstream_remote_closed(S), 4, "deadline exceeded");
         false -> case (gsstream_out_off(S) > 0) of
             true -> gs_reset(St, Sid, 8);
-            false -> gs_drop(gs_emit_headers(St, Sid, gs_status_pairs(4, "deadline exceeded", #{}), true), Sid)
+            false -> gs_drop(
+                gs_emit_headers(St, Sid, acr_grpc_codec:status_pairs(4, "deadline exceeded", #{}), true),
+                Sid
+            )
         end
     end.
 
@@ -1784,26 +1612,12 @@ gs_dispatch_body(St, Sid, S0, Body) ->
                 true -> gs_drop(gs_trailers_only(St, Sid, 13, "compressed message without grpc-encoding", #{}), Sid);
                 false -> case (al_len(acr_proto:grpcframe_payload(al_car(frames))) > grpcserveropts_max_recv(gsconn_opts(St))) of
                     true -> gs_drop(gs_trailers_only(St, Sid, 8, "request exceeds max receive message size", #{}), Sid);
-                    false -> case (al_len(gsconn_watchers(St)) >= grpcserveropts_max_streams(gsconn_opts(St))) of
+                    false -> case (gs_busy_handlers(St) >= grpcserveropts_max_streams(gsconn_opts(St))) of
                         true -> gs_drop(gs_trailers_only(St, Sid, 14, "too many in-flight handlers", #{}), Sid);
                         false -> Md = gs_handler_md(St, gsstream_headers(S0)),
                         case al_truthy(gs_expired_p(S0, acr_net:acr_monotonic_ns())) of
                             true -> gs_expire(St, Sid, S0);
-                            false ->
-                                W = gs_spawn_handler(
-                                    self(),
-                                    Sid,
-                                    gsconn_routes_dispatch(St),
-                                    gsstream_path(S0),
-                                    acr_proto:grpcframe_payload(al_car(frames)),
-                                    Md
-                                ),
-                                erlang:monitor(process, W),
-                                gs_put(
-                                    gs_bump(gsconn_with_watchers(St, al_put(gsconn_watchers(St), W, true))),
-                                    Sid,
-                                    gsstream_with_watcher(S0, W)
-                                )
+                            false -> gs_start_handler(St, Sid, S0, acr_proto:grpcframe_payload(al_car(frames)), Md)
                         end
                     end
                 end
@@ -1921,7 +1735,7 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
                     case al_truthy(gsconn_goaway_in(St2)) of
                         true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
                         false -> case ((al_len(gsconn_streams(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2))) orelse
-                            (al_len(gsconn_watchers(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2)))) of
+                            (gs_busy_handlers(St2) >= grpcserveropts_max_streams(gsconn_opts(St2)))) of
                             true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
                             false -> gs_open_stream(St2, Sid, pairs, Es, AtNs)
                         end
@@ -2344,13 +2158,26 @@ gs_write_out(St) ->
         end
     ).
 
-%% Tear the connection down: cancel handlers and close the transport exactly once.
+%% Tear the connection down: cancel handlers, stop idle watchers and close the transport exactly once.
 % local
 % !caps: (!io !actors !try !e)
 % -spec gs_shutdown(gsconn()) -> boolean().
 gs_shutdown(St) ->
     gs_cancel_all(St, maps:keys(gsconn_streams(St))),
+    gs_stop_idle(gsconn_idle(St)),
     acr_grpc_tls:tr_close(gsconn_tr(St)).
+
+%% Stop every idle pooled watcher.
+% local
+% !caps: !actors
+% -spec gs_stop_idle(list(pid())) -> boolean().
+gs_stop_idle(Ws) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> true;
+        false ->
+            (al_car(Ws) ! {gswatchcancel, 0}),
+            gs_stop_idle(al_cdr(Ws))
+    end.
 
 %% Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
 %% reason the connection is going away), and tear down (always nil).
@@ -2467,12 +2294,38 @@ gs_cancel_emit(St, Sid, Token) ->
             end
     end.
 
-%% Forget a handler watcher that exited, freeing its in-flight handler slot.
+%% Forget a watcher that exited, freeing its in-flight slot. A stream it was still running fails with UNKNOWN,
+%% so a stream handed to a watcher that died first never waits for its deadline.
 % local
-% !caps: !e
+% !caps: (!actors !e)
 % -spec gs_watcher_down(gsconn(), pid()) -> gsconn().
 gs_watcher_down(St, W) ->
-    gsconn_with_watchers(St, maps:remove(W, gsconn_watchers(St))).
+    case (not maps:is_key(W, gsconn_watchers(St))) of
+        true -> St;
+        false ->
+            Sid = maps:get(W, gsconn_watchers(St), nil),
+            St1 = gsconn_with_idle(
+                gsconn_with_watchers(St, maps:remove(W, gsconn_watchers(St))),
+                gs_without(gsconn_idle(St), W, nil)
+            ),
+            S = al_map_get_or(gsconn_streams(St1), Sid, nil),
+            case ((S =:= nil orelse S =:= []) orelse (not (gsstream_watcher(S) =:= W))) of
+                true -> St1;
+                false -> gs_on_finish(gs_detach(St1, Sid, W), Sid, 2, "handler crashed", "", nil, #{})
+            end
+    end.
+
+%% ws without w.
+% local
+% -spec gs_without(list(pid()), pid(), list(pid())) -> list(pid()).
+gs_without(Ws, W, Acc) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ws) =:= W) of
+            true -> gs_without(al_cdr(Ws), W, Acc);
+            false -> gs_without(al_cdr(Ws), W, al_cons(al_car(Ws), Acc))
+        end
+    end.
 
 %% Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
 %% activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
@@ -2545,7 +2398,16 @@ gs_loop(St, Reader, Seen) ->
                         [down, P_1, _] -> gs_watcher_down(S1, P_1);
                         {gsemit, Sid, Data, ReplyTo, Token} -> gs_on_emit(gs_check_deadlines(S1), Sid, Data, ReplyTo, Token);
                         {gsemitcancel, Sid_1, Token_1} -> gs_cancel_emit(S1, Sid_1, Token_1);
-                        {gsfinish, Sid_2, Status, Message, Payload, Unary, Md} -> gs_on_finish(gs_check_deadlines(S1), Sid_2, Status, Message, Payload, Unary, Md);
+                        {gsfinish, Sid_2, Status, Message, Payload, Unary, Md} -> gs_on_finish(
+                            gs_finished_by(gs_check_deadlines(S1), Sid_2),
+                            Sid_2,
+                            Status,
+                            Message,
+                            Payload,
+                            Unary,
+                            Md
+                        );
+                        {gswatchidle, W} -> gs_watcher_idle(S1, W);
                         {gsstop} -> gs_fatal(S1, 0, "server shutdown")
                     after acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) ->
                         S1
@@ -2603,7 +2465,8 @@ gs_conn_run(Tr, Dispatch, Paths, Opts, PeerCert) ->
         Now,
         0,
         0,
-        #{}
+        #{},
+        nil
     ),
     erlang:monitor(process, Reader),
     gs_loop(St, Reader, 0).
@@ -3072,32 +2935,6 @@ end ++ ":" ++ al_str(Port)),
             end
     end.
 
-%% Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
-%% and validated custom metadata.
-% local
-% -spec call_headers(#{string() => string()}, integer()) -> #{string() => string()}.
-call_headers(Md, TimeoutMs) ->
-    Base = #{"content-type" => "application/grpc", "te" => "trailers", "user-agent" => "alien-grpc/1.0"},
-    B1 = case (TimeoutMs > 0) of
-        true -> al_put(Base, "grpc-timeout", grpc_format_timeout(TimeoutMs));
-        false -> Base
-    end,
-    acr_grpc_codec:pairs_to_map(acr_grpc_codec:md_to_wire(Md, maps:keys(Md), nil), B1).
-
-%% Parse a grpc-status value: a decimal code, or -1 when malformed.
-% local
-% -spec parse_status(string()) -> integer().
-parse_status(S) ->
-    case ((al_len(S) =:= 0) orelse (al_len(S) > 2)) of
-        true -> -1;
-        false ->
-            V = acr_grpc_codec:parse_digits(S, 0, al_len(S), 0),
-            case (V > 16) of
-                true -> -1;
-                false -> V
-            end
-    end.
-
 %% Build a failed response for paths that have neither messages nor response metadata.
 % @macro
 grpc_stream_error(Code, Detail) ->
@@ -3115,7 +2952,7 @@ interpret(Res) ->
             true -> hdrs;
             false -> trl
         end,
-        Code = parse_status(al_map_get_or(Src, "grpc-status", "")),
+        Code = acr_grpc_codec:parse_status(al_map_get_or(Src, "grpc-status", "")),
         Msg = grpc_pct_decode(al_map_get_or(Src, "grpc-message", "")),
         case ((not (status =:= 200)) andalso ((Code < 0) orelse (Code =:= 0))) of
             true -> make_grpcstreamresponse(
@@ -3194,7 +3031,7 @@ call_h2(Client, Path, Body, Md, TimeoutP, Until) ->
                 Client,
                 "POST",
                 Path,
-                call_headers(
+                acr_grpc_codec:call_headers(
                     Md,
                     case al_truthy(TimeoutP) of
                         true -> Left;
@@ -3218,31 +3055,6 @@ call_h2(Client, Path, Body, Md, TimeoutP, Until) ->
                 _ -> nil
             end,
             R
-    end.
-
-%% Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
-% local
-% -spec path_ok_loop(string(), integer(), integer()) -> boolean().
-path_ok_loop(S, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case al_truthy(begin
-            C = al_at(S, I),
-            ((C >= 33) andalso (C =< 126))
-        end) of
-            true -> path_ok_loop(S, al_wrap((I + 1)), N);
-            false -> nil
-        end
-    end.
-
-%% True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
-% local
-% -spec grpc_path_ok(string()) -> boolean().
-grpc_path_ok(Path) ->
-    case (al_len(Path) > 0) of
-        true ->
-            case (al_at(Path, 0) =:= 47) of true -> path_ok_loop(Path, 0, al_len(Path)); false -> nil end;
-        false -> nil
     end.
 
 %% Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
@@ -3294,13 +3106,26 @@ call_await(Proxy, Until) ->
         call_wind_down(Proxy)
     end.
 
+%% Proxy body of one call: reply once if the result made the deadline, then exit. It is spawned with plain
+%% arguments (all serializable), so no closure capture is copied for each call.
+% local
+% !caps: (!io !actors)
+% -spec call_proxy(pid(), acr_h2:h2client(), string(), string(), #{string() => string()}, boolean(), integer()) -> atom().
+call_proxy(Me, Client, Path, Body, Md, TimeoutP, Until) ->
+    R = call_h2(Client, Path, Body, Md, TimeoutP, Until),
+    case (acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) > 0) of
+        true -> (Me ! {grpccalldone, self(), R});
+        false -> nil
+    end,
+    done.
+
 %% Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
 %% reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
 %% reply and down notice are both consumed.
 % !caps: (!io !actors)
 % -spec grpc_call_raw(grpcclient(), string(), string(), #{string() => string()}, integer()) -> grpcstreamresponse().
 grpc_call_raw(C, Path, Body, Md, TimeoutMs) ->
-    case (not al_truthy(grpc_path_ok(Path))) of
+    case (not al_truthy(acr_grpc_codec:grpc_path_ok(Path))) of
         true -> grpc_stream_error(3, "invalid grpc request path");
         false ->
             Wait = case (TimeoutMs > 0) of
@@ -3309,12 +3134,7 @@ grpc_call_raw(C, Path, Body, Md, TimeoutMs) ->
             end,
             Until = al_wrap((acr_net:acr_monotonic_ns() + al_wrap((Wait * 1000000)))),
             Me = self(),
-            Proxy = spawn(fun() -> al_apply(fun() -> R = call_h2(grpcclient_h2(C), Path, Body, Md, (TimeoutMs > 0), Until),
-    case (acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) > 0) of
-        true -> (Me ! {grpccalldone, self(), R});
-        false -> nil
-    end,
-    done end, nil) end),
+            Proxy = spawn(fun() -> call_proxy(Me, grpcclient_h2(C), Path, Body, Md, (TimeoutMs > 0), Until) end),
             erlang:monitor(process, Proxy),
             interpret(call_await(Proxy, Until))
     end.
@@ -3387,12 +3207,6 @@ grpc_close(C) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
-
-al_assert(Cond, Kind) ->
-    case al_truthy(Cond) of
-        true -> ok;
-        false -> erlang:error({contract_failed, Kind})
-    end.
 
 al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     Q = A div B,
