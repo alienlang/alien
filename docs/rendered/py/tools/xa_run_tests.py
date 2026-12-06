@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2304,17 +2304,10 @@ def xrt_tool_shard_files(repo_root):
     else:
         return xrt_tool_shard_files_loop(repo_root, tools_abs, s.sort_strings(sys_readdir(tools_abs)), None)
 
-# Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-# !caps: !fs-ro
-def xrt_fmt_check_files(repo_root):
-    src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln")
-    tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
-    tool_shard_fs = xrt_tool_shard_files(repo_root)
-    lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
-    exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None)
-    ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None)
-    ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
-    bench_fs = [
+# Static benchmark source paths checked by alien-fmt --check.
+# local
+def xrt_fmt_check_bench_files():
+    return [
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
         "bench/f64_bench_run.aln",
@@ -2389,8 +2382,11 @@ def xrt_fmt_check_files(repo_root):
         "bench/datalog/datalog_alien.aln",
         "bench/datalog/run.aln"
     ]
-    script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
-    test_fs = [
+
+# Static test source paths checked by alien-fmt --check.
+# local
+def xrt_fmt_check_test_files():
+    return [
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2629,6 +2625,20 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_datalog_test.aln",
         "tests/exp_datalog_hostile_test.aln"
     ]
+
+# Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+# !caps: !fs-ro
+def xrt_fmt_check_files(repo_root):
+    src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln")
+    tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
+    tool_shard_fs = xrt_tool_shard_files(repo_root)
+    lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
+    exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None)
+    ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None)
+    ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
+    bench_fs = xrt_fmt_check_bench_files()
+    script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
+    test_fs = xrt_fmt_check_test_files()
     return append(
         src_fs,
         append(
