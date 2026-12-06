@@ -1,0 +1,598 @@
+;;; tests/db/fts_jsonb_test.aln -- Comprehensive Test Suite for exp.db.fts & exp.db.jsonb
+;;; Verifies BM25 math, AND/OR/phrase/prefix, stemming/stopwords, incremental add/delete/compact,
+;;; AFTS v1 roundtrip & CRC32C rejection, Hybrid HNSW/Flat/DbSnap RRF, AJNB v1 JSONB parse/render,
+;;; PostgreSQL operators (->, ->>, #>, #>>, @>, ?, ?|, ?&, jsonb-set, delete), and GIN parity.
+;;; Run: build/alien --lib-dir lib --file tests/db/fts_jsonb_test.aln --run main -O2 --caps io --strict-types
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.vector :as vec)
+(import exp.db.fts :as fts)
+(import exp.db.jsonb :as jb)
+
+;; Return absolute difference between two f64 values.
+(def- f64-abs-diff ((a f64) (b f64)) -> f64
+  (let ((d (f64- a b)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Assert predicate ok?, printing failure message and returning 1 on failure or 0 on pass.
+(def- check ((name str) (ok? bool)) -> i64 !io
+  (if ok?
+    0
+    (progn
+      (print (cat "[FAIL] " name "\n"))
+      1)))
+
+;; Parse JSONB or fail with a default null Jsonb (only used in test fixtures).
+(def- must-jsonb ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s)
+    ((res/Ok j) j)
+    ((res/Err _e)
+     (match (jb/jsonb-parse "null")
+       ((res/Ok n) n)
+       ((res/Err _e2) (jb/make-jsonb ""))))))
+
+;; Collect doc_ids from a (doc_id . score) list.
+(def- res-ids ((xs (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (res-ids (cdr xs) (cons (car (car xs)) acc))))
+
+;; True when x is in list xs.
+(def- list-has-i64? ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (list-has-i64? x (cdr xs)))))
+
+;; Test 1: BM25 exact math, multi-term AND/OR/phrase/prefix, stemming & stopwords.
+(def- test-fts-bm25 () -> i64 !io
+  (let* ((docs (vec
+                 "alien database engine fast search"
+                 "alien alien database fast"
+                 "search engine with vector index"
+                 "fast vector database search engine queries"
+                 "completely unrelated document about gardening"))
+         (idx (fts/fts-build (fts/fts-config-default) docs))
+         ;; Exact BM25 math check for term "alien" (df=2, N=5, avgdl=(5+4+5+6+5)/5 = 5.0)
+         ;; idf = ln(1 + (5 - 2 + 0.5) / (2 + 0.5)) = ln(1 + 1.4) = ln(2.4) = 0.8754687373538999
+         ;; doc 1 has tf=2, dl=4 -> norm = 1.2 * (0.25 + 0.75 * 4 / 5) = 1.02
+         ;; score(doc 1) = idf * (2 * 2.2) / (2 + 1.02) = 0.8754687373538999 * 4.4 / 3.02 = 1.275517...
+         (idf-exp 0.8754687373538999)
+         (idf-got (fts/fts-bm25-idf 5 2))
+         (sc1-exp (f64/ (f64* idf-exp 4.4) 3.02))
+         (r-alien (fts/fts-search-bm25 idx "alien" 5))
+         (top-id (car (car r-alien)))
+         (top-sc (cdr (car r-alien)))
+         ;; AND search: "+vector +database" -> only doc 3
+         (r-and (fts/fts-search-bm25 idx "+vector +database" 5))
+         ;; OR search: "gardening vector" -> docs 2, 3, 4
+         (r-or (fts/fts-search-bm25 idx "gardening vector" 5))
+         ;; Phrase search: "fast search" -> only doc 0 (doc 3 has "fast vector database search")
+         (r-phr (fts/fts-search-bm25 idx "\"fast search\"" 5))
+         ;; Prefix search: "datab*" -> docs 0, 1, 3
+         (r-pref (fts/fts-search-bm25 idx "datab*" 5))
+         ;; English stemming & stopwords
+         (eng-docs (vec "The databases are running quickly" "A database runs fast"))
+         (eng-idx (fts/fts-build (fts/fts-config-english) eng-docs))
+         (r-stem (fts/fts-search-bm25 eng-idx "database" 5))
+         (r-stop (fts/fts-search-bm25 eng-idx "the" 5)))
+    (+ (check "fts-doc-count" (fx= (fts/fts-doc-count idx) 5))
+       (check "fts-avgdl" (f64< (f64-abs-diff (fts/fts-avgdl idx) 5.0) 1.0e-9))
+       (check "fts-bm25-idf-exact" (f64< (f64-abs-diff idf-got idf-exp) 1.0e-9))
+       (check "fts-bm25-top-doc" (fx= top-id 1))
+       (check "fts-bm25-score-exact" (f64< (f64-abs-diff top-sc sc1-exp) 1.0e-9))
+       (check "fts-and-exact" (and (fx= (len r-and) 1) (fx= (car (car r-and)) 3)))
+       (check "fts-or-count" (fx= (len r-or) 3))
+       (check "fts-phrase-exact" (and (fx= (len r-phr) 1) (fx= (car (car r-phr)) 0)))
+       (check "fts-prefix-count" (fx= (len r-pref) 3))
+       (check "fts-english-stem" (fx= (len r-stem) 2))
+       (check "fts-english-stopword" (fx= (len r-stop) 0)))))
+
+;; Test 2: Incremental add, tombstone deletion, compaction, and AFTS v1 binary codec + CRC32C.
+(def- test-fts-lifecycle-codec () -> i64 !io
+  (let* ((idx0 (fts/fts-build (fts/fts-config-default) (vec "alpha beta" "beta gamma" "alpha gamma")))
+         (add1 (fts/fts-add-doc idx0 "alpha delta epsilon"))
+         (idx1 (car add1))
+         (new-id (cdr add1))
+         (r-delta (fts/fts-search-bm25 idx1 "delta" 5))
+         (r-alpha1 (fts/fts-search-bm25 idx1 "alpha" 5))
+         ;; Tombstone delete doc 0
+         (idx2 (fts/fts-delete-doc idx1 0))
+         (idx2b (fts/fts-delete-doc idx2 0))
+         (r-alpha2 (fts/fts-search-bm25 idx2b "alpha" 5))
+         ;; Compact
+         (idx3 (fts/fts-compact idx2b))
+         (r-alpha3 (fts/fts-search-bm25 idx3 "alpha" 5))
+         ;; AFTS v1 encode/decode roundtrip
+         (enc (fts/fts-encode idx3))
+         (dec-ok (match (fts/fts-decode enc)
+                   ((res/Err _e) nil)
+                   ((res/Ok dec)
+                    (and (fx= (fts/fts-doc-count dec) 4)
+                         (fx= (fts/fts-live-count dec) 3)
+                         (equal (res-ids (fts/fts-search-bm25 dec "alpha" 5) nil)
+                                (res-ids r-alpha3 nil))
+                         (not (list-has-i64? 0 (res-ids (fts/fts-search-bm25 dec "alpha" 5) nil)))))))
+         ;; Corrupt byte in encoded payload -> must reject via CRC32C
+         (corrupt-byte (u8-vec-set enc 10 (fxxor (u8-vec-ref enc 10) 255)))
+         (corrupt-rej (match (fts/fts-decode corrupt-byte) ((res/Err _e) t) ((res/Ok _x) nil)))
+         ;; Bad magic -> must reject
+         (bad-magic (u8-vec-set enc 0 88))
+         (magic-rej (match (fts/fts-decode bad-magic) ((res/Err _e) t) ((res/Ok _x) nil)))
+         ;; Truncated -> must reject
+         (trunc-rej (match (fts/fts-decode (u8-vec-make 12 0)) ((res/Err _e) t) ((res/Ok _x) nil))))
+    (+ (check "fts-add-id" (fx= new-id 3))
+       (check "fts-add-searchable" (and (fx= (len r-delta) 1) (fx= (car (car r-delta)) 3)))
+       (check "fts-add-merges-base" (fx= (len r-alpha1) 3))
+       (check "fts-delete-live-count" (fx= (fts/fts-live-count idx2b) 3))
+       (check "fts-delete-excludes" (and (fx= (len r-alpha2) 2)
+                                         (not (list-has-i64? 0 (res-ids r-alpha2 nil)))))
+       (check "fts-compact-parity" (equal (res-ids r-alpha3 nil) (res-ids r-alpha2 nil)))
+       (check "fts-afts-roundtrip" dec-ok)
+       (check "fts-afts-crc-reject" corrupt-rej)
+       (check "fts-afts-magic-reject" magic-rej)
+       (check "fts-afts-trunc-reject" trunc-rej))))
+
+;; Test 3: Hybrid Vector (HNSW + Flat) + BM25 RRF and DbSnap metadata filtering.
+(def- test-fts-hybrid-rrf () -> i64 !io
+  (let* ((docs (vec
+                 "quantum computing neural networks"
+                 "quantum physics optics"
+                 "neural networks deep learning"
+                 "gardening roses tulips"))
+         (fts-idx (fts/fts-build (fts/fts-config-default) docs))
+         (v0 (f32-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 0.2 0.9 0.0 0.0)))
+         (v2 (f32-vec-from-list (list 0.95 0.1 0.0 0.0)))
+         (v3 (f32-vec-from-list (list 0.0 0.0 1.0 0.0)))
+         (vecs (vec v0 v1 v2 v3))
+         (hnsw (vec/hnsw-build-batch (vec/VecDistCosine) 4 8 32 vecs))
+         (flat (vec/flat-vec-build (vec/VecDistCosine) 4 (i64-vec-from-list (list 0 1 2 3)) vecs))
+         (qvec (f32-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         ;; Doc 0 is #1 in BOTH vector (exact match) and FTS ("quantum neural") -> must rank #1!
+         (rh (fts/fts-hybrid-rrf fts-idx hnsw "quantum neural" qvec 3 60.0 1.0 1.0 16))
+         (rf (fts/fts-hybrid-rrf-flat fts-idx flat "quantum neural" qvec 3 60.0 1.0 1.0))
+         ;; Build a DbSnap with a table where doc 0 has active=false and doc 2 has active=true
+         (cols (list (dbt/make-coldef "id" 'int nil "") (dbt/make-coldef "active" 'bool nil "")))
+         (schema (dbt/make-tableschema 1 "docs" 1 "id" cols nil 'full))
+         (snap0 (st/db-empty-snap "test-db"))
+         (snap1 (match (st/db-create-table snap0 schema) ((res/Ok s) s) ((res/Err _e) snap0)))
+         (snap2 (match (st/db-snap-put snap1 1 (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbBool nil))))
+                  ((res/Ok s) s) ((res/Err _e) snap1)))
+         (snap3 (match (st/db-snap-put snap2 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool t))))
+                  ((res/Ok s) s) ((res/Err _e) snap2)))
+         (snap4 (match (st/db-snap-put snap3 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbBool t))))
+                  ((res/Ok s) s) ((res/Err _e) snap3)))
+         (snap5 (match (st/db-snap-put snap4 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbBool t))))
+                  ((res/Ok s) s) ((res/Err _e) snap4)))
+         (only-active (lambda ((r dbt/DbRow))
+                        (match (at (dbt/dbrow-vals r) 1)
+                          ((dbt/DbBool b) b)
+                          (_ nil))))
+         (rsnap (fts/fts-hybrid-rrf-snap snap5 1 fts-idx hnsw "quantum neural" qvec 3 60.0 1.0 1.0 16 only-active))
+         (snap-top-pk (if (null rsnap) -1 (dbt/dbrow-pk (car (car rsnap)))))
+         (rrf-bad-k (fts/fts-hybrid-rrf fts-idx hnsw "quantum" qvec 3 0.0 1.0 1.0 16))
+         (rrf-bad-w (fts/fts-hybrid-rrf-flat fts-idx flat "quantum" qvec 3 60.0 -1.0 1.0)))
+    (+ (check "rrf-hnsw-top0" (and (not (null rh)) (fx= (car (car rh)) 0)))
+       (check "rrf-flat-top0" (and (not (null rf)) (fx= (car (car rf)) 0)))
+       (check "rrf-score-positive" (f64> (cdr (car rh)) (f64/ 2.0 62.0)))
+       (check "rrf-snap-filters-inactive" (fx= snap-top-pk 2))
+       (check "rrf-reject-nonpos-k" (null rrf-bad-k))
+       (check "rrf-reject-neg-weight" (null rrf-bad-w)))))
+
+;; Test 4: JSONB parse/render/escape/nesting, AJNB v1 u8-vec codec, and PostgreSQL operators.
+(def- test-jsonb-ops () -> i64 !io
+  (let* ((j1 (must-jsonb "{\"z\":true,\"a\":42,\"s\":\"hi\\n\\\"there\\\"\\u0041\",\"arr\":[10,{\"k\":99},null],\"f\":3.5}"))
+         (canon (jb/jsonb-to-json j1))
+         ;; Duplicate keys keep last value; keys sorted
+         (jdup (must-jsonb "{\"b\":1,\"a\":2,\"b\":3}"))
+         ;; UTF-16 surrogate pair \uD83D\uDE00 (U+1F600 = 4 UTF-8 bytes)
+         (jsur (must-jsonb "{\"e\":\"\\uD83D\\uDE00\"}"))
+         (sur-txt (jb/jsonb-get-text jsur "e"))
+         ;; AJNB v1 u8-vec roundtrip & corruption rejection
+         (u8b (jb/jsonb-to-u8-vec j1))
+         (rt-ok (match (jb/jsonb-from-u8-vec u8b)
+                  ((res/Ok j2) (equal (jb/jsonb-to-json j2) canon))
+                  ((res/Err _e) nil)))
+         (bad-ajnb (match (jb/jsonb-from-u8-vec (u8-vec-set u8b 0 90))
+                     ((res/Err _e) t) ((res/Ok _x) nil)))
+         ;; Operators: ->, ->>, #>, #>>, ?, ?|, ?&, @>, set, delete
+         (got-a (jb/jsonb-get-text j1 "a"))
+         (got-z (jb/jsonb-get-text j1 "z"))
+         (got-path (jb/jsonb-get-path-text j1 (list "arr" "1" "k")))
+         (got-null (jb/jsonb-get-path-text j1 (list "arr" "2")))
+         (got-neg (match (jb/jsonb-get j1 "arr")
+                    (nil nil)
+                    (arr (jb/jsonb-get-idx arr -2))))
+         (neg-ok (if (null got-neg) nil (equal (jb/jsonb-to-json got-neg) "{\"k\":99}")))
+         ;; @> structural containment
+         (hay (must-jsonb "{\"a\":1,\"b\":[2,3,{\"x\":10,\"y\":20}]}"))
+         (n1 (must-jsonb "{\"b\":[3]}"))
+         (n2 (must-jsonb "{\"b\":[{\"x\":10}]}"))
+         (n3 (must-jsonb "{\"b\":[{\"x\":10,\"y\":99}]}"))
+         ;; Immutable jsonb-set & jsonb-delete-key
+         (jset-ok (match (jb/jsonb-set j1 (list "arr" "1" "k") (must-jsonb "123"))
+                    ((res/Err _e) nil)
+                    ((res/Ok j2)
+                     (and (equal (jb/jsonb-get-path-text j2 (list "arr" "1" "k")) "123")
+                          (equal (jb/jsonb-get-path-text j1 (list "arr" "1" "k")) "99")))))
+         (jdel (jb/jsonb-delete-key j1 "z"))
+         ;; Malformed JSON rejection
+         (bad1 (match (jb/jsonb-parse "{\"a\":1") ((res/Err _e) t) ((res/Ok _x) nil)))
+         (bad2 (match (jb/jsonb-parse "{\"a\":1} extra") ((res/Err _e) t) ((res/Ok _x) nil))))
+    (+ (check "jsonb-sorted-canon" (equal (jb/jsonb-to-json jdup) "{\"a\":2,\"b\":3}"))
+       (check "jsonb-surrogate-utf8" (and (not (null sur-txt)) (fx= (len sur-txt) 4)))
+       (check "jsonb-ajnb-roundtrip" rt-ok)
+       (check "jsonb-ajnb-bad-magic" bad-ajnb)
+       (check "jsonb-get-text-int" (equal got-a "42"))
+       (check "jsonb-get-text-bool" (equal got-z "true"))
+       (check "jsonb-get-path-text" (equal got-path "99"))
+       (check "jsonb-get-path-null" (null got-null))
+       (check "jsonb-neg-arr-idx" neg-ok)
+       (check "jsonb-contains-arr" (jb/jsonb-contains? hay n1))
+       (check "jsonb-contains-nested-obj" (jb/jsonb-contains? hay n2))
+       (check "jsonb-contains-neg" (not (jb/jsonb-contains? hay n3)))
+       (check "jsonb-has-key" (and (jb/jsonb-has-key? j1 "a") (not (jb/jsonb-has-key? j1 "nope"))))
+       (check "jsonb-has-any-key" (jb/jsonb-has-any-key? j1 (list "nope" "z")))
+       (check "jsonb-has-all-keys" (and (jb/jsonb-has-all-keys? j1 (list "a" "z"))
+                                        (not (jb/jsonb-has-all-keys? j1 (list "a" "nope")))))
+       (check "jsonb-set-immutable" jset-ok)
+       (check "jsonb-delete-key" (and (not (jb/jsonb-has-key? jdel "z")) (jb/jsonb-has-key? j1 "z")))
+       (check "jsonb-parse-bad1" bad1)
+       (check "jsonb-parse-bad2" bad2))))
+
+;; Linear ground-truth @> scan for GIN parity verification.
+(def- linear-contains ((docs (vec jb/Jsonb)) (i i64) (n i64) (needle jb/Jsonb) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (linear-contains docs (fx+ i 1) n needle
+      (if (jb/jsonb-contains? (vec-ref docs i) needle) (cons i acc) acc))))
+
+;; Linear ground-truth ? scan for GIN key parity verification.
+(def- linear-has-key ((docs (vec jb/Jsonb)) (i i64) (n i64) (key str) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (linear-has-key docs (fx+ i 1) n key
+      (if (jb/jsonb-has-key? (vec-ref docs i) key) (cons i acc) acc))))
+
+;; Generate 300 diverse JSONB docs including array-of-objects correlation edge cases.
+(def- gen-gin-docs ((i i64) (n i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (let ((s (cond
+               ((fx= i 0) "{\"items\":[{\"a\":1},{\"b\":2}]}")
+               ((fx= i 1) "{\"items\":[{\"a\":1,\"b\":2}]}")
+               (t (cat "{\"cat\":\"c" (str (fxmod i 10))
+                       "\",\"tier\":" (str (fxmod i 4))
+                       ",\"ok\":" (if (fx= (fxand i 1) 1) "true" "false")
+                       ",\"tags\":[\"t" (str (fxmod i 15)) "\",\"t" (str (fxmod (fx+ i 5) 15)) "\"]"
+                       ",\"meta\":{\"r\":\"r" (str (fxmod i 6)) "\"}"
+                       (if (fx= (fxmod i 7) 0) ",\"extra\":1" "")
+                       "}")))))
+      (gen-gin-docs (fx+ i 1) n (cons (must-jsonb s) acc)))))
+
+;; Check GIN containment parity across a list of JSON query strings.
+(def- check-gin-queries ((gin jb/JsonbGinIndex) (docs (vec jb/Jsonb)) (qs (list str)) (fails i64)) -> i64 !io
+  (if (null qs)
+    fails
+    (let* ((q (car qs))
+           (nd (must-jsonb q))
+           (got (jb/jsonb-gin-contains gin nd))
+           (exp (linear-contains docs 0 (len docs) nd nil))
+           (f (check (cat "gin-parity: " q) (equal got exp))))
+      (check-gin-queries gin docs (cdr qs) (+ fails f)))))
+
+;; Test 5: JsonbGinIndex 100% parity with linear scan (including array-object correlation edge case).
+(def- test-jsonb-gin-parity () -> i64 !io
+  (let* ((docs (gen-gin-docs 0 300 nil))
+         (gin (jb/jsonb-gin-build docs))
+         (qs (list
+               "{}"
+               "{\"cat\":\"c3\"}"
+               "{\"cat\":\"c3\",\"tier\":3}"
+               "{\"cat\":\"c3\",\"meta\":{\"r\":\"r3\"}}"
+               "{\"tags\":[\"t4\"]}"
+               "{\"tags\":[\"t4\",\"t9\"]}"
+               "{\"ok\":true,\"tier\":1,\"meta\":{\"r\":\"r5\"}}"
+               "{\"items\":[{\"a\":1,\"b\":2}]}"
+               "{\"items\":[{\"a\":1}]}"
+               "{\"cat\":\"missing\"}"
+               "{\"extra\":1}"))
+         (f1 (check-gin-queries gin docs qs 0))
+         (f2 (check "gin-has-key-parity"
+               (equal (jb/jsonb-gin-has-key gin "extra") (linear-has-key docs 0 300 "extra" nil))))
+         (f3 (check "gin-doc-count" (fx= (jb/jsonb-gin-doc-count gin) 300))))
+    (+ f1 f2 f3)))
+
+;; Append a valid Castagnoli CRC32C trailer to a crafted AFTS body string.
+(def- afts-with-crc ((body str)) -> u8-vec
+  (let* ((blen (len body))
+         (tbl (dbt/crc32c-make-table))
+         (crc (dbt/crc32c-with-table tbl body 0 blen))
+         ((out !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ blen 4) 0) 0 body)))
+    (u8-vec-copy-str out blen (dbt/enc-u32 crc))))
+
+;; Build a raw AJNB v1 u8-vec from header + raw node bytes.
+(def- make-ajnb-raw ((node-bytes str)) -> u8-vec
+  (let* (((sb0 !strbuf) (strbuf-new (fx+ 8 (len node-bytes))))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "AJNB"))
+         ((sb2 !strbuf) (strbuf-push-byte! sb1 1))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 0))
+         ((sb4 !strbuf) (strbuf-push-u16! sb3 0))
+         ((sb5 !strbuf) (strbuf-push-str! sb4 node-bytes))
+         (s (strbuf-to-str sb5)))
+    (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s)))
+
+;; True when a Result is Err.
+(def- (is-err? a e) ((r (res/Result a e))) -> bool
+  (match r ((res/Err _e) t) ((res/Ok _x) nil)))
+
+;; Build the exact 553-byte depth-32 AJNB DAG bomb (cnt=2, rel=[17,17] at each level -> null).
+(def- build-ajnb-dag-bomb ((levels i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= levels 0)
+    (strbuf-push-byte! sb 0)
+    (let* ((tlen (fx+ 1 (fx* levels 17)))
+           ((sb1 !strbuf) (strbuf-push-byte! sb 6))
+           ((sb2 !strbuf) (strbuf-push-u32! sb1 tlen))
+           ((sb3 !strbuf) (strbuf-push-u32! sb2 2))
+           ((sb4 !strbuf) (strbuf-push-u32! sb3 17))
+           ((sb5 !strbuf) (strbuf-push-u32! sb4 17)))
+      (build-ajnb-dag-bomb (fx- levels 1) sb5))))
+
+;; Test 6: Adversarial AJNB v1 & RFC 8259 parser hardening (CRITICAL-1, HIGH-1/3, M1/M2).
+(def- test-jsonb-security-hardening () -> i64 !io
+  (let* (;; 1. Self-referential array (offset 0)
+         (p-self-ref (make-ajnb-raw
+                       (strbuf-to-str
+                         (strbuf-push-u32!
+                           (strbuf-push-u32!
+                             (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 13) 6) 13) 1) 0))))
+         ;; 2. Array count=1000 without table
+         (p-huge-cnt (make-ajnb-raw
+                       (strbuf-to-str
+                         (strbuf-push-u32!
+                           (strbuf-push-u32!
+                             (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 13) 6) 13) 1000) 9))))
+         ;; 3. Array child offset past end (offset 100)
+         (p-past-end (make-ajnb-raw
+                       (strbuf-to-str
+                         (strbuf-push-u32!
+                           (strbuf-push-u32!
+                             (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 13) 6) 13) 1) 100))))
+         ;; 4. Object key offset 200 (OOB)
+         (p-obj-key (make-ajnb-raw
+                      (strbuf-to-str
+                        (strbuf-push-u32!
+                          (strbuf-push-u32!
+                            (strbuf-push-u32!
+                              (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 17) 7) 17) 1) 200) 17))))
+         ;; 5. HIGH-1: Depth-32 exponential DAG bomb (553 bytes, cnt=2, rel=[17,17] at each level)
+         (p-dag-bomb (make-ajnb-raw (strbuf-to-str (build-ajnb-dag-bomb 32 (strbuf-new 545)))))
+         (t0 (sys-time-ns))
+         (dag-res (jb/jsonb-from-u8-vec p-dag-bomb))
+         (dag-ns (fx- (sys-time-ns) t0))
+         ;; 6. Non-zero reserved header byte (byte 5 = 1)
+         (p-bad-hdr (u8-vec-set (jb/jsonb-to-u8-vec (must-jsonb "null")) 5 1))
+         ;; HIGH-3 & MEDIUM-1: GIN numeric canonicalization (1 == 1.0, -0.0 == 0.0, >= 2^53) and top-level ["k"]
+         (gdocs (vec (must-jsonb "{\"a\":1}")
+                     (must-jsonb "{\"a\":1.0}")
+                     (must-jsonb "{\"z\":-0.0}")
+                     (must-jsonb "{\"z\":0.0}")
+                     (must-jsonb "[\"k\",\"m\"]")
+                     (must-jsonb "{\"k\":99}")
+                     (must-jsonb "{\"b\":9007199254740993}")
+                     (must-jsonb "{\"b\":9007199254740992.0}")
+                     (must-jsonb "{\"c\":10000000000000000}")
+                     (must-jsonb "{\"c\":1e16}")))
+         (gin (jb/jsonb-gin-build gdocs))
+         (g-int (jb/jsonb-gin-contains gin (must-jsonb "{\"a\":1}")))
+         (g-flt (jb/jsonb-gin-contains gin (must-jsonb "{\"a\":1.0}")))
+         (g-negz (jb/jsonb-gin-contains gin (must-jsonb "{\"z\":-0.0}")))
+         (g-posz (jb/jsonb-gin-contains gin (must-jsonb "{\"z\":0.0}")))
+         (g-zero (jb/jsonb-gin-contains gin (must-jsonb "{\"z\":0}")))
+         (g-hask (jb/jsonb-gin-has-key gin "k"))
+         (l-hask (linear-has-key gdocs 0 10 "k" nil))
+         ;; MEDIUM-1: Exact numeric parity for >= 2^53
+         (q-b-int (must-jsonb "{\"b\":9007199254740993}"))
+         (q-b-flt (must-jsonb "{\"b\":9007199254740992.0}"))
+         (q-c-int (must-jsonb "{\"c\":10000000000000000}"))
+         (q-c-flt (must-jsonb "{\"c\":1e16}"))
+         (gb-int (jb/jsonb-gin-contains gin q-b-int))
+         (lb-int (linear-contains gdocs 0 10 q-b-int nil))
+         (gb-flt (jb/jsonb-gin-contains gin q-b-flt))
+         (lb-flt (linear-contains gdocs 0 10 q-b-flt nil))
+         (gc-int (jb/jsonb-gin-contains gin q-c-int))
+         (lc-int (linear-contains gdocs 0 10 q-c-int nil))
+         (gc-flt (jb/jsonb-gin-contains gin q-c-flt))
+         (lc-flt (linear-contains gdocs 0 10 q-c-flt nil)))
+    (+ (check "ajnb-reject-self-ref" (is-err? (jb/jsonb-from-u8-vec p-self-ref)))
+       (check "ajnb-reject-huge-count" (is-err? (jb/jsonb-from-u8-vec p-huge-cnt)))
+       (check "ajnb-reject-child-oob" (is-err? (jb/jsonb-from-u8-vec p-past-end)))
+       (check "ajnb-reject-obj-key-oob" (is-err? (jb/jsonb-from-u8-vec p-obj-key)))
+       (check "ajnb-dag-bomb-size-553" (fx= (u8-vec-len p-dag-bomb) 553))
+       (check "ajnb-reject-dag-bomb" (is-err? dag-res))
+       (check "ajnb-dag-bomb-under-5ms" (fx< dag-ns 5000000))
+       (check "ajnb-reject-reserved-hdr" (is-err? (jb/jsonb-from-u8-vec p-bad-hdr)))
+       (check "jsonb-reject-12-3" (is-err? (jb/jsonb-parse "12-3")))
+       (check "jsonb-reject-1+" (is-err? (jb/jsonb-parse "1+")))
+       (check "jsonb-reject-1.2.3" (is-err? (jb/jsonb-parse "1.2.3")))
+       (check "jsonb-reject-1e" (is-err? (jb/jsonb-parse "1e")))
+       (check "jsonb-reject-007" (is-err? (jb/jsonb-parse "007")))
+       (check "jsonb-reject-lone-low-surrogate" (is-err? (jb/jsonb-parse "\"\\uDC00\"")))
+       (check "gin-1-vs-1.0-int" (equal g-int (list 0 1)))
+       (check "gin-1-vs-1.0-flt" (equal g-flt (list 0 1)))
+       (check "gin-neg-zero" (equal g-negz (list 2 3)))
+       (check "gin-pos-zero" (equal g-posz (list 2 3)))
+       (check "gin-int-zero" (equal g-zero (list 2 3)))
+       (check "gin-has-key-array-parity" (and (equal g-hask (list 4 5)) (equal g-hask l-hask)))
+       (check "gin-2p53-plus1-no-collision-int" (and (equal gb-int (list 6)) (equal gb-int lb-int)))
+       (check "gin-2p53-no-collision-flt" (and (equal gb-flt (list 7)) (equal gb-flt lb-flt)))
+       (check "gin-1e16-exact-parity-int" (and (equal gc-int (list 8 9)) (equal gc-int lc-int)))
+       (check "gin-1e16-exact-parity-flt" (and (equal gc-flt (list 8 9)) (equal gc-flt lc-flt))))))
+
+;; Build a crafted AFTS v1 blob with two 1-byte terms t0, t1 (for unsorted/duplicate term tests).
+(def- make-afts-two-terms ((b0 i64) (b1 i64)) -> u8-vec
+  (let* (((sb0 !strbuf) (strbuf-new 64))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "AFTS"))
+         ((sb2 !strbuf) (strbuf-push-u32! sb1 1))
+         ((sb3 !strbuf) (strbuf-push-u32! sb2 4))
+         ((sb4 !strbuf) (strbuf-push-u32! sb3 1))
+         ((sb5 !strbuf) (strbuf-push-u32! sb4 1))
+         ((sb6 !strbuf) (strbuf-push-u32! sb5 2))
+         ((sb7 !strbuf) (strbuf-push-u64! sb6 2))
+         ((sb8 !strbuf) (strbuf-push-byte! sb7 2))
+         ((sb9 !strbuf) (strbuf-push-byte! sb8 0))
+         ((sb10 !strbuf) (strbuf-push-byte! sb9 1))
+         ((sb11 !strbuf) (strbuf-push-byte! sb10 b0))
+         ((sb12 !strbuf) (strbuf-push-byte! sb11 1))
+         ((sb13 !strbuf) (strbuf-push-byte! sb12 0))
+         ((sb14 !strbuf) (strbuf-push-byte! sb13 1))
+         ((sb15 !strbuf) (strbuf-push-byte! sb14 1))
+         ((sb16 !strbuf) (strbuf-push-byte! sb15 b1))
+         ((sb17 !strbuf) (strbuf-push-byte! sb16 1))
+         ((sb18 !strbuf) (strbuf-push-byte! sb17 0))
+         ((sb19 !strbuf) (strbuf-push-byte! sb18 1))
+         ((sb20 !strbuf) (strbuf-push-byte! sb19 1))
+         ((sb21 !strbuf) (strbuf-push-byte! sb20 97)))
+    (afts-with-crc (strbuf-to-str sb21))))
+
+;; Build an empty AFTS v1 blob (nd=0, live=0, nt=0, tot=0) with arbitrary flags.
+(def- make-afts-empty-flags ((flags i64)) -> u8-vec
+  (afts-with-crc
+    (strbuf-to-str
+      (strbuf-push-u64!
+        (strbuf-push-u32!
+          (strbuf-push-u32!
+            (strbuf-push-u32!
+              (strbuf-push-u32!
+                (strbuf-push-u32! (strbuf-push-str! (strbuf-new 32) "AFTS") 1)
+                flags) 0) 0) 0) 0))))
+
+;; Test 7: Adversarial AFTS v1 codec hardening + FTS correctness regressions (CRITICAL-2, HIGH-1/2/4, M1-M3).
+(def- test-fts-security-and-regressions () -> i64 !io
+  (let* (;; CRITICAL-2a: nd=200000000 with valid CRC32C -> must reject before allocation
+         (b-dos (afts-with-crc
+                  (strbuf-to-str
+                    (strbuf-push-u64!
+                      (strbuf-push-u32!
+                        (strbuf-push-u32!
+                          (strbuf-push-u32!
+                            (strbuf-push-u32!
+                              (strbuf-push-u32!
+                                (strbuf-push-str! (strbuf-new 32) "AFTS")
+                                1) 4) 200000000) 200000000) 0) 0))))
+         ;; CRITICAL-2b: Varint overflow in doc_lens (9 bytes with high bits at shift 56)
+         (b-vovf (afts-with-crc
+                   (strbuf-to-str
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte!
+                               (strbuf-push-byte!
+                                 (strbuf-push-byte!
+                                   (strbuf-push-byte!
+                                     (strbuf-push-byte!
+                                       (strbuf-push-byte!
+                                         (strbuf-push-u64!
+                                           (strbuf-push-u32!
+                                             (strbuf-push-u32!
+                                               (strbuf-push-u32!
+                                                 (strbuf-push-u32!
+                                                   (strbuf-push-u32!
+                                                     (strbuf-push-str! (strbuf-new 48) "AFTS")
+                                                     1) 4) 1) 1) 0) 1)
+                                         128) 128) 128) 128) 128) 128) 128) 128) 16) 0))))
+         ;; CRITICAL-2c: OOB doc_id (nd=2, nt=1, term="a", df=1, delta=5 >= nd, tf=1)
+         (b-oob (afts-with-crc
+                  (strbuf-to-str
+                    (strbuf-push-byte!
+                      (strbuf-push-byte!
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte!
+                                    (strbuf-push-byte!
+                                      (strbuf-push-u64!
+                                        (strbuf-push-u32!
+                                          (strbuf-push-u32!
+                                            (strbuf-push-u32!
+                                              (strbuf-push-u32!
+                                                (strbuf-push-u32!
+                                                  (strbuf-push-str! (strbuf-new 48) "AFTS")
+                                                  1) 4) 2) 2) 1) 2)
+                                      1) 1) 0) 0) 1) 97) 1) 5) 1))))
+         ;; MEDIUM-2: Missing doc texts flag (flags=0), unknown flag (flags=12), unsorted & duplicate terms
+         (b-no-docs (make-afts-empty-flags 0))
+         (b-unk-flag (make-afts-empty-flags 12))
+         (b-unsorted (make-afts-two-terms 98 97))
+         (b-dupterm (make-afts-two-terms 97 97))
+         ;; HIGH-1: encode -> decode -> phrase search -> add-doc -> encode -> decode
+         (pdocs (vec "apple banana" "banana cherry" "cherry date" "date elderberry"))
+         (pidx0 (fts/fts-build (fts/fts-config-default) pdocs))
+         (h1-ok (match (fts/fts-decode (fts/fts-encode pidx0))
+                  ((res/Err _e) nil)
+                  ((res/Ok d1)
+                   (let* ((r-phr1 (res-ids (fts/fts-search-phrase d1 "cherry date" 5) nil))
+                          (d2 (car (fts/fts-add-doc d1 "fig grape"))))
+                     (match (fts/fts-decode (fts/fts-encode d2))
+                       ((res/Err _e2) nil)
+                       ((res/Ok d3)
+                        (and (equal r-phr1 (list 2))
+                             (equal (res-ids (fts/fts-search-phrase d3 "cherry date" 5) nil) (list 2))
+                             (equal (res-ids (fts/fts-search-bm25 d3 "apple" 5) nil) (list 0))
+                             (equal (res-ids (fts/fts-search-bm25 d3 "fig" 5) nil) (list 4)))))))))
+         ;; HIGH-2: OR search when first term is absent
+         (odocs (vec "apple banana" "banana cherry" "apple date"))
+         (oidx (fts/fts-build (fts/fts-config-default) odocs))
+         (or-ids1 (res-ids (fts/fts-search-or oidx (list "zzz" "apple") 5) nil))
+         (or-ids2 (res-ids (fts/fts-search-bm25 oidx "zzz apple" 5) nil))
+         ;; HIGH-4 & MEDIUM-3: Consistent English stemming (statements == statement) & no double-stemming
+         (edocs (vec "These are final statements about databases" "Completely unrelated text"))
+         (eidx (fts/fts-build (fts/fts-config-english) edocs))
+         (e-phr (res-ids (fts/fts-search-phrase eidx "final statements" 5) nil))
+         (e-pref (res-ids (fts/fts-search-prefix eidx "stat" 5) nil))
+         (e-bm-phr (res-ids (fts/fts-search-bm25 eidx "\"final statements\"" 5) nil))
+         (e-bm-pref (res-ids (fts/fts-search-bm25 eidx "stat*" 5) nil))
+         (e-sing (res-ids (fts/fts-search-bm25 eidx "statement" 5) nil))
+         ;; M1: Mixed query "+foo bar*" honors prefix boost and requires +foo
+         (mdocs (vec "foo baz" "foo barbara" "barbara"))
+         (midx (fts/fts-build (fts/fts-config-default) mdocs))
+         (m-res (res-ids (fts/fts-search-bm25 midx "+foo bar*" 5) nil)))
+    (+ (check "afts-reject-nd-dos" (is-err? (fts/fts-decode b-dos)))
+       (check "afts-reject-varint-overflow" (is-err? (fts/fts-decode b-vovf)))
+       (check "afts-reject-oob-doc-id" (is-err? (fts/fts-decode b-oob)))
+       (check "afts-reject-missing-doc-flag" (is-err? (fts/fts-decode b-no-docs)))
+       (check "afts-reject-unknown-flags" (is-err? (fts/fts-decode b-unk-flag)))
+       (check "afts-reject-unsorted-terms" (is-err? (fts/fts-decode b-unsorted)))
+       (check "afts-reject-duplicate-terms" (is-err? (fts/fts-decode b-dupterm)))
+       (check "fts-decode-phrase-and-add-roundtrip" h1-ok)
+       (check "fts-or-first-absent-direct" (and (fx= (len or-ids1) 2)
+                                                (list-has-i64? 0 or-ids1) (list-has-i64? 2 or-ids1)))
+       (check "fts-or-first-absent-bm25" (and (fx= (len or-ids2) 2)
+                                              (list-has-i64? 0 or-ids2) (list-has-i64? 2 or-ids2)))
+       (check "fts-english-phrase-no-double-stem" (equal e-phr (list 0)))
+       (check "fts-english-prefix-no-double-stem" (equal e-pref (list 0)))
+       (check "fts-english-bm25-phrase" (equal e-bm-phr (list 0)))
+       (check "fts-english-bm25-prefix" (equal e-bm-pref (list 0)))
+       (check "fts-stem-statements-eq-statement"
+         (equal (fts/fts-stem "statements") (fts/fts-stem "statement")))
+       (check "fts-stem-idempotent-statements"
+         (equal (fts/fts-stem (fts/fts-stem "statements")) (fts/fts-stem "statements")))
+       (check "fts-english-search-singular-matches-plural" (equal e-sing (list 0)))
+       (check "fts-mixed-req-prefix-boost" (equal m-res (list 1 0))))))
+
+;; Test entrypoint returning 0 on all pass, non-zero on failure.
+(def main () -> i64 !io
+  (let* ((f1 (test-fts-bm25))
+         (f2 (test-fts-lifecycle-codec))
+         (f3 (test-fts-hybrid-rrf))
+         (f4 (test-jsonb-ops))
+         (f5 (test-jsonb-gin-parity))
+         (f6 (test-jsonb-security-hardening))
+         (f7 (test-fts-security-and-regressions))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) f7))))
+    (progn
+      (if (fx= tot 0)
+        (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")
+        (print (cat "FAIL: " (str tot) " failures\n")))
+      tot)))
