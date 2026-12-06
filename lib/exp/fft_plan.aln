@@ -14,6 +14,7 @@
           FftPlan fftplan-p make-fftplan
           fftplan-n fftplan-kind fftplan-tw-re fftplan-tw-im fftplan-bitrev
           fftplan-aux-len fftplan-chirp-re fftplan-chirp-im fftplan-bfft-re fftplan-bfft-im
+          fftplan-real-cos fftplan-real-sin build-real-twiddles
           f64-finite-p f64-vec-all-finite-p
           alloc-zeros-f64 alloc-filled-f64 copy-f64-range copy-f64-into
           checked-mul-max is-pow2-p next-pow2 log2-exact
@@ -55,7 +56,8 @@
     (re f64-vec)
     (im f64-vec))
 
-  ;; Reusable FFT tables. The last pair stores the Bluestein filter or, for 'pow2, optional packed four-step twiddles.
+  ;; Complex FFT tables plus optional first-quadrant angles for the scalar real transforms.
+  ;; The bfft pair stores the Bluestein filter or, for 'pow2, packed four-step twiddles.
   (struct FftPlan
     (n i64)
     (kind sym)
@@ -66,7 +68,9 @@
     (chirp-re f64-vec)
     (chirp-im f64-vec)
     (bfft-re f64-vec)
-    (bfft-im f64-vec))
+    (bfft-im f64-vec)
+    (real-cos f64-vec)
+    (real-sin f64-vec))
 
   ;; Returns t iff x is finite (neither NaN nor +/-inf).
   (def f64-finite-p ((x f64)) -> bool
@@ -214,6 +218,21 @@
               (oct (fxshr q 1))
               (step (f64/ (fft-two-pi) (f64 n))))
          (twiddle-oct-loop tre tim 0 oct q (fxshl q 1) (fx+ q (fxshl q 1)) n step)))))
+
+  ;; Caches the direct first-quadrant values used by scalar real transforms without changing rounding at pi/2.
+  (def- real-twiddle-loop ((cosines !f64-vec) (sines !f64-vec) (k i64) (count i64) (step f64))
+    -> (pair f64-vec f64-vec)
+    (if (fx>= k count)
+      (cons cosines sines)
+      (let ((angle (f64* (f64 k) step)))
+        (real-twiddle-loop (f64-vec-set cosines k (mp/cos angle)) (f64-vec-set sines k (mp/sin angle))
+          (fx+ k 1) count step))))
+
+  ;; Builds only the angles for the bins a symmetric-pair loop visits, including the self-paired middle bin.
+  (def build-real-twiddles ((m i64)) -> (pair f64-vec f64-vec)
+    (let ((count (fx+ (fxshr m 1) 1)))
+      (real-twiddle-loop (f64-vec-make count 0.0) (f64-vec-make count 0.0)
+        1 count (f64/ (fft-two-pi) (f64 (fxshl m 1))))))
 
   ;; Fills Bluestein chirp table exp(-i * pi * (k^2 mod 2n) / n) for k = 0..n-1.
   (def- chirp-fill-loop ((cre !f64-vec) (cim !f64-vec) (k i64) (n i64) (two-n i64) (pi-over-n f64))
