@@ -9,7 +9,7 @@
 ;;;      `Field25519Extracted.lean`, `bench/verify/crypto/check-mldsa-extraction.aln`,
 ;;;      `bench/verify/crypto/check-crypto-extraction.aln --check`, and
 ;;;      `bench/verify/crypto/check-aes-poly-extraction.aln --check`. Fails closed without `lean`.
-;;;   2. `tests/run_exp_pkg_test.aln crypto`: 13 zero-capability module compiles, exp.crypto, codec memory/scale
+;;;   2. `tests/run_exp_pkg_test.aln crypto`: 14 zero-capability module compiles, exp.crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, Wycheproof/ACVP, SHA-256 HW parity and
 ;;;      linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
