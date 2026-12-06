@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 Feature B: inside its own body a row variable is rigid and absorbs no label, so a closed literal never
+;; satisfies `(record (:a i64) &open r)`.
+(def (mk r) ((c (record (:a i64) &open r))) -> (record (:a i64) &open r) (map ':a 1))
+(def main () 0)

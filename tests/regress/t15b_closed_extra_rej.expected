@@ -1,0 +1,1 @@
+COMPILE-ERROR: closed record does not accept key :x

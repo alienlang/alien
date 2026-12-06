@@ -308,7 +308,7 @@
         ((or (xa-ret-user-type-head-p (car a) ctx)
              (xa-str-in (string-downcase (str (car a))) "list" "vec" "pvec" "!vec" "map" "!map" "pair" "tuple" "fn"
                "?" "pid" "future" "slice" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"
-               "!i64-vec" "!f64-vec" "!f32-vec" "!i32-vec" "!u8-vec"))
+               "!i64-vec" "!f64-vec" "!f32-vec" "!i32-vec" "!u8-vec" "record" "!record"))
          (xa-ret-or-type-args-loop rem ctx))
         (t nil)))))
 
@@ -344,7 +344,8 @@
         ((null (pairp p0)) (cons rawret nil))
         ((symbolp t0)
          (let ((ts (string-downcase (str t0))))
-           (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
+           (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple")
+                 (equal ts "record") (equal ts "!record"))
              (cons rawret nil)
              (let ((td (xa-lookup-tdecl-info ts stbl isstypes)))
                (cond
@@ -1051,9 +1052,10 @@
 ;; Rejects a user `struct`/`data` name that is empty, starts with `!`, or is a builtin type name, which annotations
 ;; would never resolve to (`i64` stays the builtin) yet generated constructors and guards would silently use.
 (def xa-chk-user-type-name (nm pfx)
-  (if (or (equal (len nm) 0) (equal (at nm 0) 33) (xa-builtin-type-name-p nm))
-    (error (cat pfx (cat ": cannot redefine builtin type " nm)))
-    t))
+  (cond
+    ((or (equal (len nm) 0) (equal (at nm 0) 33) (xa-builtin-type-name-p nm))
+     (error (cat pfx (cat ": cannot redefine builtin type " nm))))
+    (t (xa-rec-chk-decl-name nm))))
 
 ;; Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
 (def xa-mac-shad-bi-p (nm)
