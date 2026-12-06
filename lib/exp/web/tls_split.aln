@@ -254,7 +254,10 @@
                                      (match (wt/webresp-body resp)
                                        ((wt/RespAssetId _) (tls-write-err-and-close c2 501))
                                        (_
-                                         (match (srv/web-serialize-h1-response resp is-head ka)
+                                         ;; Handler-emitted 1xx/out-of-range statuses would desync H1 framing: fail closed 500.
+                                         (match (if (wt/resp-status-final-p (wt/webresp-status resp))
+                                                  (srv/web-serialize-h1-response resp is-head ka)
+                                                  (res/Err "invalid final status"))
                                            ((res/Err _) (tls-write-err-and-close c2 500))
                                            ((res/Ok wire)
                                              (let ((c3 (tls/acr-tls-write c2 wire)))

@@ -29,7 +29,7 @@
     ascii-lower ascii-tchar-p trim-ows valid-header-name-p valid-header-val-p valid-media-type-p forbidden-html-mime-p
     req-header-get req-headers-all req-param-get req-query-get
     validate-resp-headers validate-asset-resp-headers resp-empty resp-text resp-json resp-bytes resp-html resp-html-safe resp-asset-id resp-raw-html-unsafe
-    resp-with-header resp-add-header resp-status-bodyless-p
+    resp-with-header resp-add-header resp-status-bodyless-p resp-status-final-p
     http-status-reason parse-nonneg-i64-strict)
 
   (import result :as res)
@@ -412,8 +412,19 @@
            (res/Err "active HTML/XML/SVG Content-Type requires RespHtml or explicit resp-raw-html-unsafe"))
           (t (validate-hdrs-loop (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt)))))))
 
-  ;; Validate response headers and enforce the end-to-end safe HTML sink policy across all RespBody variants.
+  ;; True iff status is a final (non-1xx) RFC 9110 status code a handler may emit (200..599); 1xx/out-of-range
+  ;; codes would desync the HTTP/1.1 framing (e.g. a handler-emitted 101 followed by keep-alive bytes).
+  (def resp-status-final-p ((st i64)) -> bool
+    (and (fx>= st 200) (fx<= st 599)))
+
+  ;; Validate response status/headers and enforce the end-to-end safe HTML sink policy across all RespBody variants.
   (def validate-resp-headers ((resp WebResp)) -> (res/Result bool str)
+    (if (not (resp-status-final-p (webresp-status resp)))
+      (res/Err (cat "invalid final response status: " (str (webresp-status resp))))
+      (validate-resp-headers-body resp)))
+
+  ;; Header/sink validation for validate-resp-headers once the status is known to be a final 200..599 code.
+  (def- validate-resp-headers-body ((resp WebResp)) -> (res/Result bool str)
     (let ((allow-html
             (match (webresp-body resp)
               ((RespHtml _) t)
@@ -428,7 +439,9 @@
 
   ;; Validate response headers for a startup-manifest VerifiedAsset response, honoring asset.allow-html and rejecting CRLF/bad headers.
   (def validate-asset-resp-headers ((resp WebResp) (asset VerifiedAsset)) -> (res/Result bool str)
-    (validate-hdrs-loop (webresp-headers resp) (verifiedasset-allow-html asset) t 0))
+    (if (not (resp-status-final-p (webresp-status resp)))
+      (res/Err (cat "invalid final response status: " (str (webresp-status resp))))
+      (validate-hdrs-loop (webresp-headers resp) (verifiedasset-allow-html asset) t 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Request Accessors, Response Builders & Strict Numeric Parsing
