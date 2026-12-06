@@ -322,7 +322,19 @@ fn xa_acr_dio_data_forms() -> Val {
         vec![sym("data"), "acr_d_dio_nl", "string", "\n"],
         vec![sym("data"), "acr_d_dio_rl_toolarge", "string", "read-line exceeded 16 MiB limit\n"],
         vec![sym("data"), "acr_d_dio_proc_handle", "string", "proc: invalid or closed handle\n"],
-        vec![sym("data"), "acr_d_dio_proc_full", "string", "proc-spawn: process table full\n"]
+        vec![sym("data"), "acr_d_dio_proc_full", "string", "proc-spawn: process table full\n"],
+        vec![
+            sym("data"),
+            "acr_d_dio_argv_big",
+            "string",
+            "sys-exec/proc-spawn: argv exceeds 1048576 entries\n"
+        ],
+        vec![
+            sym("data"),
+            "acr_d_dio_argv_bytes",
+            "string",
+            "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n"
+        ]
     ]
 }
 

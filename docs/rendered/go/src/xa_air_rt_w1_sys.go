@@ -61,6 +61,18 @@ func xaAirRtW1sData() any {
 		[]any{alSym("data"), "rt_d_w1s_proc_full", "string", "proc-spawn: process table full\n"},
 		[]any{
 			alSym("data"),
+			"rt_d_w1s_argv_big",
+			"string",
+			"sys-exec/proc-spawn: argv exceeds 1048576 entries\n",
+		},
+		[]any{
+			alSym("data"),
+			"rt_d_w1s_argv_bytes",
+			"string",
+			"sys-exec/proc-spawn: argv exceeds 16777216 bytes\n",
+		},
+		[]any{
+			alSym("data"),
 			"rt_d_w1s_sexec_post",
 			"string",
 			"' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)",
@@ -1852,70 +1864,14 @@ func xaAirRtW1sProcRoutinesPart02() any {
 				[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_pair"}, []any{alSym("ret"), []any{nil}}},
 			},
 			[]any{
-				alSym("let"),
+				alSym("let*"),
 				[]any{
-					[]any{alSym("av_buf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 2064}}},
-					[]any{alSym("cur"), alSym("val"), alSym("argv")},
-					[]any{alSym("argc"), alSym("i64"), 0},
-				},
-				[]any{
-					alSym("while"),
-					[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1},
+					[]any{alSym("av_stk"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 2064}}},
 					[]any{
-						alSym("if"),
-						[]any{alSym(">="), alSym("argc"), 256},
-						[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+						alSym("av_buf"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_w1s_argv_build", alSym("argv"), alSym("av_stk")},
 					},
-					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("elem"),
-								alSym("val"),
-								[]any{
-									alSym("load"),
-									alSym("val"),
-									[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}},
-									8,
-								},
-							},
-						},
-						[]any{alSym("call-void"), "rt_w1s_str_check_no_nul", alSym("elem")},
-						[]any{
-							alSym("storex"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), alSym("av_buf")},
-							alSym("argc"),
-							8,
-							0,
-							[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("elem")}, 2}, 16},
-						},
-						[]any{alSym("set!"), alSym("argc"), []any{alSym("+"), alSym("argc"), 1}},
-						[]any{
-							alSym("set!"),
-							alSym("cur"),
-							[]any{
-								alSym("load"),
-								alSym("val"),
-								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}},
-								16,
-							},
-						},
-					},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("!="), []any{alSym("val->i64"), alSym("cur")}, 7},
-					[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_pair"}, []any{alSym("ret"), []any{nil}}},
-				},
-				[]any{
-					alSym("storex"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), alSym("av_buf")},
-					alSym("argc"),
-					8,
-					0,
-					0,
 				},
 				[]any{
 					alSym("let"),
