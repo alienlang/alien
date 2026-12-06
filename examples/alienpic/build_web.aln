@@ -1,0 +1,215 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/build_web.aln -- Build verified content-addressed AlienPic
+;;; static Web & GitHub Pages PWA bundle (ALIEN-UI-DESIGN §1.4 & §7.3).
+;;; Produces zero-backend ./v/<bundleSha12>/... + index.html (Profile B CSP) +
+;;; manifest.webmanifest + sw.js (exact SHA-256 RELEASE_MANIFEST), omitting
+;;; am_web_dev_client.mjs and auditing every cold-shell gzip budget.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.mobile.bc_emit :as bc)
+
+;; Abort build with diagnostic message if an invariant or budget fails.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_web: " msg))))
+
+;; Execute a subprocess and return stdout, aborting on nonzero exit.
+(def- run-cmd ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat "build_web: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Measure gzip-9 byte size of a file on disk.
+(def- gz-bytes ((path str)) -> i64 !exec
+  (len (run-cmd (list "gzip" "-9nc" path))))
+
+;; Compute lowercase hex SHA-256 of raw byte string b.
+(def- sha-hex ((b str)) -> str
+  (s/bytes-to-hex (sha256 b)))
+
+;; Copy a list of files from src-dir into dst-dir, returning (rel . bytes) pairs.
+(def- copy-files ((src-dir str) (dst-dir str) (rel-prefix str)
+                  (names (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !fs !try)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names))
+           (raw (read-file (cat src-dir "/" nm)))
+           (dst (cat dst-dir "/" nm)))
+      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
+      (copy-files src-dir dst-dir rel-prefix (cdr names)
+                  (cons (cons (cat rel-prefix nm) raw) acc)))))
+
+;; Sum gzip-9 sizes across a list of file paths.
+(def- sum-gz ((dir str) (names (list str)) (acc i64)) -> i64 !exec
+  (if (null names) acc
+    (sum-gz dir (cdr names) (+ acc (gz-bytes (cat dir "/" (car names)))))))
+
+;; Concatenate deterministic manifest digest lines ("rel:sha256\n").
+(def- hash-lines ((entries (list (pair str str))) (acc str)) -> str
+  (if (null entries) acc
+    (let ((e (car entries)))
+      (hash-lines (cdr entries) (cat acc (car e) ":" (sha-hex (cdr e)) "\n")))))
+
+;; Render a JSON object mapping "./rel" -> "sha256" for sw.js RELEASE_MANIFEST.
+(def- manifest-json-body ((entries (list (pair str str))) (first bool) (acc str)) -> str
+  (if (null entries) acc
+    (let* ((e (car entries))
+           (sep (if first "" ","))
+           (line (cat sep "\"" (car e) "\":\"" (sha-hex (cdr e)) "\"")))
+      (manifest-json-body (cdr entries) nil (cat acc line)))))
+
+;; Build Profile B <meta> CSP index.html pointing at ./v/<gen>/...
+(def- render-index-html ((gen str)) -> str
+  (let ((base (cat "./v/" gen "/")))
+    (cat "<!doctype html>\n"
+         "<html lang=\"en\">\n"
+         "<head>\n"
+         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self'; style-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'\">\n"
+         "<meta charset=\"utf-8\">\n"
+         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+         "<meta name=\"theme-color\" content=\"#0b1120\">\n"
+         "<meta name=\"alien-gen\" content=\"" gen "\">\n"
+         "<meta name=\"alienpic-wasm\" content=\"" base "alien_mobile_vm.wasm\">\n"
+         "<meta name=\"alienpic-ambc\" content=\"" base "alienpic.ambc\">\n"
+         "<meta name=\"alienpic-assets\" content=\"" base "assets/\">\n"
+         "<title>AlienPic</title>\n"
+         "<link rel=\"manifest\" href=\"./manifest.webmanifest\">\n"
+         "<link rel=\"stylesheet\" href=\"" base "styles.css\">\n"
+         "<script type=\"module\" src=\"" base "alienpic_web.mjs\"></script>\n"
+         "</head>\n"
+         "<body>\n"
+         "<div id=\"app\"></div>\n"
+         "<noscript>AlienPic needs JavaScript and WebAssembly.</noscript>\n"
+         "</body>\n"
+         "</html>\n")))
+
+;; Build relative-scope manifest.webmanifest referencing content-addressed icon.
+(def- render-manifest ((gen str)) -> str
+  (cat "{\n"
+       "  \"name\": \"AlienPic\",\n"
+       "  \"short_name\": \"AlienPic\",\n"
+       "  \"start_url\": \"./\",\n"
+       "  \"scope\": \"./\",\n"
+       "  \"display\": \"standalone\",\n"
+       "  \"background_color\": \"#0b1120\",\n"
+       "  \"theme_color\": \"#0b1120\",\n"
+       "  \"icons\": [\n"
+       "    {\"src\": \"./v/" gen "/assets/icon-192.png\", \"sizes\": \"192x192\", \"type\": \"image/png\", \"purpose\": \"any maskable\"},\n"
+       "    {\"src\": \"./v/" gen "/assets/icon-512.png\", \"sizes\": \"512x512\", \"type\": \"image/png\", \"purpose\": \"any maskable\"}\n"
+       "  ]\n"
+       "}\n"))
+
+;; Inject concrete RELEASE_MANIFEST into ext/mobile/web/sw.js template.
+(def- render-sw-js ((template str) (gen str) (entries (list (pair str str)))) -> str
+  (let* ((needle "self.__ALIEN_RELEASE__ || { gen: \"000000000000\", files: {} }")
+         (pos (s/index-of template needle)))
+    (need (>= pos 0) "sw.js RELEASE_MANIFEST placeholder not found")
+    (let* ((before (sub template 0 pos))
+           (after (sub template (+ pos (len needle)) (len template)))
+           (obj (cat "self.__ALIEN_RELEASE__ || {\"gen\":\"" gen "\",\"files\":{"
+                     (manifest-json-body entries t "") "}}")))
+      (cat before obj after))))
+
+;; Prefix every (rel . bytes) entry with "./v/<gen>/" for sw.js RELEASE_MANIFEST.
+(def- prefix-entries ((prefix str) (xs (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) nil
+    (cons (cons (cat prefix (car (car xs))) (cdr (car xs)))
+          (prefix-entries prefix (cdr xs)))))
+
+;; Build all static assets, enforce §1.4 budgets, and write dist/alienpic atomically.
+(def- build-static ((root str) (out-dir str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((web-core (cat root "/ext/mobile/web"))
+         (app-dir (cat root "/examples/alienpic"))
+         (stage (cat tmp "/stage"))
+         (assets-tmp (cat tmp "/assets"))
+         (host-js (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
+                        "am_web_native.mjs" "am_web_reconciler.mjs" "am_web_gestures.mjs"
+                        "am_web_host.mjs"))
+         (photos (list "photo_0.png" "photo_1.png" "photo_2.png"
+                       "photo_3.png" "photo_4.png" "photo_5.png"
+                       "icon-192.png" "icon-512.png")))
+    (need (and (sh/mkdir-p stage) (sh/mkdir-p assets-tmp)) "mkdir staging failed")
+    ;; 1. Build audited Release alien_mobile_vm.wasm
+    (let* ((alien-run (let ((b (cat root "/build/alien-run")))
+                        (if (sh/file-p b) b "alien-run"))))
+      (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
+                     (cat web-core "/build_wasm.aln") "--release" "--out-dir" stage)))
+    ;; 2. Compile examples/alienpic/alienpic.aln -> alienpic.ambc
+    (let ((ambc (match (bc/bc-compile-src (read-file (cat app-dir "/alienpic.aln")))
+                  ((bc/BcErr code msg) (error (cat "alienpic compile failed (" (str code) "): " msg)))
+                  ((bc/BcOk bytes) bytes))))
+      (need (sh/write-atomic (cat stage "/alienpic.ambc") ambc 420) "write ambc failed"))
+    ;; 3. Generate deterministic 640x480 alien artwork photo_0..5.png and square PWA icons
+    (let ((gen-bin (cat tmp "/gen_assets"))
+          (icon-bin (cat tmp "/gen_icons")))
+      (run-cmd (list "cc" "-O2" (cat root "/examples/mobile/alienpic_gen_assets.c")
+                     "-lm" "-lz" "-o" gen-bin))
+      (run-cmd (list gen-bin assets-tmp))
+      (run-cmd (list "cc" "-O2" (cat app-dir "/gen_icons.c")
+                     "-lm" "-lz" "-o" icon-bin))
+      (run-cmd (list icon-bin assets-tmp)))
+    ;; 4. Copy core ES modules + AlienPic Web glue into staging and compute bundleSha12
+    (let* ((js-entries (copy-files web-core stage "" host-js nil))
+           (app-entries (copy-files (cat app-dir "/web") stage ""
+                                    (list "alienpic_web.mjs" "styles.css") nil))
+           (wasm-raw (read-file (cat stage "/alien_mobile_vm.wasm")))
+           (ambc-raw (read-file (cat stage "/alienpic.ambc")))
+           (core-list (append (list (cons "alien_mobile_vm.wasm" wasm-raw)
+                                    (cons "alienpic.ambc" ambc-raw))
+                              (append js-entries app-entries)))
+           (photo-entries (copy-files assets-tmp stage "assets/" photos nil))
+           (all-v (append core-list photo-entries))
+           (gen (sub (sha-hex (hash-lines all-v "")) 0 12))
+           (v-dir (cat out-dir "/v/" gen))
+           (v-assets (cat v-dir "/assets")))
+      ;; 5. Stage root files and enforce ALL §1.4 cold-shell gzip budgets BEFORE writing out-dir
+      (let* ((idx-html (render-index-html gen))
+             (man-json (render-manifest gen))
+             (prefixed (prefix-entries (cat "./v/" gen "/") all-v))
+             (sw-entries (append (list (cons "./index.html" idx-html)
+                                       (cons "./manifest.webmanifest" man-json))
+                                 prefixed))
+             (sw-src (render-sw-js (read-file (cat web-core "/sw.js")) gen sw-entries)))
+        (need (sh/write-atomic (cat stage "/index.html") idx-html 420) "stage index.html")
+        (need (sh/write-atomic (cat stage "/manifest.webmanifest") man-json 420) "stage manifest")
+        (let* ((wasm-gz (gz-bytes (cat stage "/alien_mobile_vm.wasm")))
+               (ambc-gz (gz-bytes (cat stage "/alienpic.ambc")))
+               (js-gz (sum-gz stage host-js 0))
+               (glue-gz (+ (gz-bytes (cat stage "/index.html"))
+                           (+ (gz-bytes (cat stage "/manifest.webmanifest"))
+                              (+ (gz-bytes (cat stage "/styles.css"))
+                                 (gz-bytes (cat stage "/alienpic_web.mjs"))))))
+               (total-gz (+ wasm-gz (+ ambc-gz (+ js-gz glue-gz)))))
+          (need (not (sh/file-p (cat stage "/am_web_dev_client.mjs"))) "dev client leaked")
+          (need (<= wasm-gz 49152) (cat "wasm gzip > 48 KiB: " (str wasm-gz)))
+          (need (<= js-gz 25088) (cat "core JS gzip > 24.5 KiB: " (str js-gz)))
+          (need (<= ambc-gz 5120) (cat "ambc gzip > 5 KiB: " (str ambc-gz)))
+          (need (<= glue-gz 5120) (cat "shell glue gzip > 5 KiB: " (str glue-gz)))
+          (need (<= total-gz 87040) (cat "cold shell gzip > 85 KiB: " (str total-gz)))
+          ;; 6. All gates passed: materialize ./v/<gen>/... and root files into out-dir
+          (need (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets)) "mkdir out-dir failed")
+          (copy-files stage v-dir "" (append (list "alien_mobile_vm.wasm" "alienpic.ambc"
+                                                   "alienpic_web.mjs" "styles.css") host-js) nil)
+          (copy-files assets-tmp v-assets "" photos nil)
+          (need (sh/write-atomic (cat out-dir "/index.html") idx-html 420) "write index.html")
+          (need (sh/write-atomic (cat out-dir "/manifest.webmanifest") man-json 420) "write manifest")
+          (need (sh/write-atomic (cat out-dir "/sw.js") sw-src 420) "write sw.js")
+          (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll")
+          (print (cat "AlienPic Web bundle built: gen=" gen " out=" out-dir))
+          (print (cat "  wasm=" (str wasm-gz) "B  core-js=" (str js-gz)
+                      "B  ambc=" (str ambc-gz) "B  glue=" (str glue-gz)
+                      "B  total-cold-shell=" (str total-gz) "B (<= 87040 B PASS)"))
+          0)))))
+
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (out-dir (cond
+                    ((null args) "dist/alienpic")
+                    ((and (= (len args) 2) (equal (car args) "--out-dir")) (car (cdr args)))
+                    (t ""))))
+    (cond
+      ((equal script "") (progn (print-err "build_web: ALIEN_SCRIPT_PATH not set (run via alien-run)") 2))
+      ((equal out-dir "") (progn (print-err "usage: build_web.aln [--out-dir DIR]") 2))
+      (t (let ((root (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+           (sh/with-temp-dir "alienpic-web" (lambda ((tmp str)) (build-static root out-dir tmp))))))))

@@ -1,0 +1,6 @@
+// Copy to LocalSigning.xcconfig (gitignored) and fill in your personal Apple Developer Team ID.
+// Never commit LocalSigning.xcconfig, provisioning profiles, or signing certificates.
+
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = com.example.alienpic
+CODE_SIGN_STYLE = Automatic
