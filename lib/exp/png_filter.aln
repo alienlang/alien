@@ -99,20 +99,11 @@
       dst
       (copy-u8-range (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- k 1))))
 
-  ;; Absolute value of a fixnum.
-  (def- iabs ((x i64)) -> i64
-    (if (fx< x 0) (fx- 0 x) x))
-
-  ;; PNG spec Paeth predictor (exact tie-breaking: a, then b, then c).
+  ;; Compare 3*c-a-b to the sorted neighbors. Equality chooses the same left, then up, ties as PNG.
   (def- paeth ((a i64) (b i64) (c i64)) -> i64
-    (let* ((p (fx- (fx+ a b) c))
-           (pa (iabs (fx- p a)))
-           (pb (iabs (fx- p b)))
-           (pc (iabs (fx- p c))))
-      (cond
-        ((and (fx<= pa pb) (fx<= pa pc)) a)
-        ((fx<= pb pc) b)
-        (t c))))
+    (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+           (t3 (fx- (fx* c 3) (fx+ a b))))
+      (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
 
   ;; ---------------------------------------------------------------------------
   ;; Scanline unfiltering (generic row buffer and zero-copy fast path)
@@ -613,7 +604,7 @@
               (r2 (fxand (fx+ (fxand (fxshr w 16) 255) r1) 255))
               (r3 (fxand (fx+ (fxshr w 24) r2) 255))
               (outw (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
-         (s-sub1-sb raw (fx+ si 4) end r3 (strbuf-push-str! sb (bytes-u32 outw)))))
+         (s-sub1-sb raw (fx+ si 4) end r3 (strbuf-push-u32! sb outw))))
       ((fx< si end)
        (let ((r0 (fxand (fx+ (byte raw si) a0) 255)))
          (s-sub1-sb raw (fx+ si 1) end r0 (strbuf-push-byte! sb r0))))
@@ -642,27 +633,23 @@
          (s-sub3-sb raw (fx+ si 3) end r0 r1 r2 (strbuf-push-byte! s2 r2))))
       (t (strbuf-to-str sb))))
 
-  ;; Register-carried Sub unfilter for bpp=4 (RGBA8) into affine strbuf (4 bytes per step via bytes-u32).
-  (def- s-sub4-sb ((raw str) (si i64) (end i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (sb !strbuf)) -> str
+  ;; Combines four lane sums modulo 256 without cross-byte carries.
+  (defmacro add-bytes4 (a b)
+    `(fxxor (fx+ (fxand ,a 2139062143) (fxand ,b 2139062143)) (fxand (fxxor ,a ,b) 2155905152)))
+
+  ;; Register-carried Sub for RGBA8: reconstructs and appends one packed pixel at a time.
+  (def- s-sub4-sb ((raw str) (si i64) (end i64) (left i64) (sb !strbuf)) -> str
     (if (fx>= si end)
       (strbuf-to-str sb)
-      (let* ((w (bytes-u32-at raw si))
-             (r0 (fxand (fx+ (fxand w 255) a0) 255))
-             (r1 (fxand (fx+ (fxand (fxshr w 8) 255) a1) 255))
-             (r2 (fxand (fx+ (fxand (fxshr w 16) 255) a2) 255))
-             (r3 (fxand (fx+ (fxshr w 24) a3) 255))
-             (outw (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
-        (s-sub4-sb raw (fx+ si 4) end r0 r1 r2 r3 (strbuf-push-str! sb (bytes-u32 outw))))))
+      (let* ((w (bytes-u32-at raw si)) (outw (add-bytes4 w left)))
+        (s-sub4-sb raw (fx+ si 4) end outw (strbuf-push-u32! sb outw)))))
 
-  ;; SWAR 4-byte Up unfilter from flat raw[si..end) + prev[x..] into affine strbuf (zero u8-vec-ref calls!).
+  ;; SWAR Up unfilter from flat raw[si..end) + prev[x..] without temporary word strings.
   (def- s-up-swar-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (sb !strbuf)) -> str
     (cond
       ((fx<= (fx+ si 4) end)
-       (let* ((w1 (bytes-u32-at raw si))
-              (w2 (bytes-u32-at prev x))
-              (lo (fx+ (fxand w1 2139062143) (fxand w2 2139062143)))
-              (res (fxxor lo (fxand (fxxor w1 w2) 2155905152))))
-         (s-up-swar-sb raw (fx+ si 4) prev (fx+ x 4) end (strbuf-push-str! sb (bytes-u32 res)))))
+       (let* ((w1 (bytes-u32-at raw si)) (w2 (bytes-u32-at prev x)) (outw (add-bytes4 w1 w2)))
+         (s-up-swar-sb raw (fx+ si 4) prev (fx+ x 4) end (strbuf-push-u32! sb outw))))
       ((fx< si end)
        (s-up-swar-sb raw (fx+ si 1) prev (fx+ x 1) end
                      (strbuf-push-byte! sb (fxand (fx+ (byte raw si) (byte prev x)) 255))))
@@ -693,19 +680,14 @@
          (s-avg3-sb raw (fx+ si 3) prev (fx+ x 3) end r0 r1 r2 (strbuf-push-byte! s2 r2))))
       (t (strbuf-to-str sb))))
 
-  ;; Register-carried Average unfilter for bpp=4 (RGBA8) reading prev str via inlined bytes-u32-at.
-  (def- s-avg4-sb ((raw str) (si i64) (prev str) (x i64) (end i64)
-                   (a0 i64) (a1 i64) (a2 i64) (a3 i64) (sb !strbuf)) -> str
+  ;; Register-carried Average for RGBA8: (a & b) + ((a ^ b) >> 1) per byte, with no cross-byte shifts.
+  (def- s-avg4-sb ((raw str) (si i64) (prev str) (x i64) (end i64) (left i64) (sb !strbuf)) -> str
     (if (fx>= si end)
       (strbuf-to-str sb)
-      (let* ((w (bytes-u32-at raw si))
-             (p (bytes-u32-at prev x))
-             (r0 (fxand (fx+ (fxand w 255) (fxshr (fx+ a0 (fxand p 255)) 1)) 255))
-             (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (fxshr (fx+ a1 (fxand (fxshr p 8) 255)) 1)) 255))
-             (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (fxshr (fx+ a2 (fxand (fxshr p 16) 255)) 1)) 255))
-             (r3 (fxand (fx+ (fxshr w 24) (fxshr (fx+ a3 (fxshr p 24)) 1)) 255))
-             (outw (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
-        (s-avg4-sb raw (fx+ si 4) prev (fx+ x 4) end r0 r1 r2 r3 (strbuf-push-str! sb (bytes-u32 outw))))))
+      (let* ((w (bytes-u32-at raw si)) (above (bytes-u32-at prev x))
+             (pred (fx+ (fxand left above) (fxand (fxshr (fxxor left above) 1) 2139062143)))
+             (outw (add-bytes4 w pred)))
+        (s-avg4-sb raw (fx+ si 4) prev (fx+ x 4) end outw (strbuf-push-u32! sb outw)))))
 
   ;; Register-carried Paeth unfilter for bpp=3 (RGB8) reading prev str via inlined byte/bytes-u32-at (2px/step).
   (def- s-paeth3-sb ((raw str) (si i64) (prev str) (x i64) (end i64)
@@ -749,7 +731,7 @@
              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (paeth a2 b2 c2)) 255))
              (r3 (fxand (fx+ (fxshr w 24) (paeth a3 b3 c3)) 255))
              (outw (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
-        (s-paeth4-sb raw (fx+ si 4) prev (fx+ x 4) end r0 r1 r2 r3 b0 b1 b2 b3 (strbuf-push-str! sb (bytes-u32 outw))))))
+        (s-paeth4-sb raw (fx+ si 4) prev (fx+ x 4) end r0 r1 r2 r3 b0 b1 b2 b3 (strbuf-push-u32! sb outw)))))
 
   ;; Generic Sub/Avg/Paeth unfilter writing into a scratch row u8-vec, then converting to str for rare bpp (2/6/8).
   (def- u8-to-str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
@@ -790,14 +772,14 @@
                      ((or (fx= ft 1) (and (fx= ft 4) (not has-prev)))
                       (cond
                         ((fx= bpp 3) (s-sub3-sb raw si (fx+ si rb) 0 0 0 (strbuf-new rb)))
-                        ((fx= bpp 4) (s-sub4-sb raw si (fx+ si rb) 0 0 0 0 (strbuf-new rb)))
+                        ((fx= bpp 4) (s-sub4-sb raw si (fx+ si rb) 0 (strbuf-new rb)))
                         ((fx= bpp 1) (s-sub1-sb raw si (fx+ si rb) 0 (strbuf-new rb)))
                         (t (s-gen-row raw si prev nil rb bpp 1 0 (u8-vec-make rb 0)))))
                      ((fx= ft 2) (s-up-swar-sb raw si prev 0 (fx+ si rb) (strbuf-new rb)))
                      ((fx= ft 3)
                       (cond
                         ((and has-prev (fx= bpp 3)) (s-avg3-sb raw si prev 0 (fx+ si rb) 0 0 0 (strbuf-new rb)))
-                        ((and has-prev (fx= bpp 4)) (s-avg4-sb raw si prev 0 (fx+ si rb) 0 0 0 0 (strbuf-new rb)))
+                        ((and has-prev (fx= bpp 4)) (s-avg4-sb raw si prev 0 (fx+ si rb) 0 (strbuf-new rb)))
                         (t (s-gen-row raw si prev has-prev rb bpp 3 0 (u8-vec-make rb 0)))))
                      (t (cond
                           ((fx= bpp 3) (s-paeth3-sb raw si prev 0 (fx+ si rb) 0 0 0 0 0 0 (strbuf-new rb)))
