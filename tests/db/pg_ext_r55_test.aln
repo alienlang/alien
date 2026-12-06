@@ -1,0 +1,293 @@
+;;; tests/db/pg_ext_r55_test.aln -- PostgreSQL wire regressions for lib/exp/db/acr_pg_srv.aln (R55)
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/pg_ext_r55_test.aln --run main
+;;; Covers transaction lifetime (lease release on disconnect/Terminate, failed COMMIT, COMMIT/BEGIN
+;;; edge cases), concurrent autocommit DML atomicity, and Extended Query parameter/Describe conformance.
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.storage :as stor)
+(import exp.db.acr_shard :as sh)
+(import exp.db.acr_pg_srv :as pgsrv)
+(import acr_pg :as pg)
+(import acr_net :as net)
+
+;; Print a PASS/FAIL line for one named check and return ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+
+;; Sleep for ms milliseconds using ACR recv-timeout.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (let ((_ (recv-timeout ms))) t))
+
+;; Encode v as two PostgreSQL big-endian bytes.
+(def- be16 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode v as four PostgreSQL big-endian bytes.
+(def- be32 ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Decode an unsigned big-endian 32-bit length.
+(def- rd32 ((s str) (off i64)) -> i64
+  (fxor (fxshl (at s off) 24) (fxor (fxshl (at s (fx+ off 1)) 16) (fxor (fxshl (at s (fx+ off 2)) 8) (at s (fx+ off 3))))))
+
+;; Encode one tagged PostgreSQL frontend frame.
+(def- frame ((tag i64) (body str)) -> str
+  (cat (bytes-byte tag) (be32 (fx+ 4 (len body))) body))
+
+;; NUL-terminate s.
+(def- z ((s str)) -> str
+  (cat s (bytes-byte 0)))
+
+;; Count backend messages with tag in a complete response buffer.
+(def- count-tag ((s str) (pos i64) (tag i64) (acc i64)) -> i64
+  (if (fx> (fx+ pos 5) (len s))
+    acc
+    (let ((n (rd32 s (fx+ pos 1))))
+      (if (or (fx< n 4) (fx> n (fx- (len s) (fx+ pos 1))))
+        acc
+        (count-tag s (fx+ pos (fx+ n 1)) tag (if (fx= (at s pos) tag) (fx+ acc 1) acc))))))
+
+;; Read bounded TCP chunks until a ReadyForQuery ('Z') is framed, or nil on EOF/timeout.
+(def- read-ready ((fd i64) (buf str) (steps i64)) -> (? str) !io
+  (cond
+    ((or (fx>= steps 64) (fx> (len buf) 16777216)) nil)
+    ((fx> (count-tag buf 0 90 0) 0) buf)
+    (t (let ((chunk (net/acr-tcp-read-opt fd 65536 3000)))
+         (if (or (null chunk) (fx= (len chunk) 0)) nil (read-ready fd (cat buf chunk) (fx+ steps 1)))))))
+
+;; Connect a raw socket and finish the cleartext-password startup, returning the fd or nil.
+(def- raw-connect ((port i64)) -> (? i64) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      nil
+      (match (pg/pg-encode-startup "aliendb" "aliendb" nil)
+        ((res/Err _) (let ((_ (net/acr-tcp-close fd))) nil))
+        ((res/Ok startup)
+         (let ((_w (net/acr-tcp-write-opt fd startup 2000))
+               (auth (net/acr-tcp-read-opt fd 4096 2000)))
+           (match (pg/pg-encode-password "secretpw")
+             ((res/Err _) (let ((_ (net/acr-tcp-close fd))) nil))
+             ((res/Ok pw)
+              (let ((_p (net/acr-tcp-write-opt fd pw 2000)))
+                (if (or (null auth) (null (read-ready fd "" 0))) (let ((_ (net/acr-tcp-close fd))) nil) fd))))))))))
+
+;; Write frames to fd and return the response through ReadyForQuery ("" on failure).
+(def- roundtrip ((fd i64) (frames (list str))) -> str !io
+  (let* ((_w (net/acr-tcp-write-opt fd (bytes-concat frames) 2000))
+         (r (read-ready fd "" 0)))
+    (if (null r) "" r)))
+
+;; Simple Query frame for sql.
+(def- q ((sql str)) -> str
+  (frame 81 (z sql)))
+
+;; Encode parameter type OIDs as consecutive big-endian u32 values.
+(def- enc-oids ((oids (list i64)) (acc (list str))) -> str
+  (if (null oids) (bytes-concat (reverse acc)) (enc-oids (cdr oids) (cons (be32 (car oids)) acc))))
+
+;; Parse frame for statement name with explicit parameter type OIDs.
+(def- parse-f ((name str) (sql str) (oids (list i64))) -> str
+  (frame 80 (bytes-concat (list (z name) (z sql) (be16 (length oids)) (enc-oids oids nil)))))
+
+;; Encode text Bind values (nil = SQL NULL).
+(def- bind-vals ((vs (list (? str))) (acc (list str))) -> str
+  (if (null vs)
+    (bytes-concat (reverse acc))
+    (let ((v (car vs)))
+      (bind-vals (cdr vs) (cons (if (null v) (be32 -1) (cat (be32 (len v)) v)) acc)))))
+
+;; Bind frame binding text values to portal from statement.
+(def- bind-f ((portal str) (stmt str) (vs (list (? str)))) -> str
+  (frame 66 (bytes-concat (list (z portal) (z stmt) (be16 0) (be16 (length vs)) (bind-vals vs nil) (be16 0)))))
+
+;; Execute (all rows) and Sync frames for portal.
+(def- exec-sync ((portal str)) -> (list str)
+  (list (frame 69 (cat (z portal) (be32 0))) (frame 83 "")))
+
+;; Run sql on a client connection and return the command tag, or "ERR".
+(def- tag-of ((c pg/PgConn) (sql str)) -> str (!io !actors)
+  (match (pg/pg-query c sql)
+    ((res/Ok r) (pg/pgqueryresult-command-tag r))
+    ((res/Err _) "ERR")))
+
+;; Run a one-row one-column SELECT and return its text value, or "ERR"/"NONE".
+(def- val-of ((c pg/PgConn) (sql str)) -> str (!io !actors)
+  (match (pg/pg-query c sql)
+    ((res/Ok r) (let ((rows (pg/pgqueryresult-rows r)))
+                  (if (null rows) "NONE" (let ((v (car (car rows)))) (if (null v) "NULL" v)))))
+    ((res/Err _) "ERR")))
+
+;; Open a password-authenticated client connection, or nil.
+(def- open-conn ((port i64)) -> (? pg/PgConn) (!io !actors)
+  (match (pg/pg-connect "127.0.0.1" port "aliendb" "secretpw" "aliendb" 3000)
+    ((res/Ok c) c)
+    ((res/Err _) nil)))
+
+;; Poll the shard until no SI lease is pinned or the attempts run out, returning the final count.
+(def- wait-leases-zero ((shard sh/DbShard) (tries i64)) -> i64 !actors
+  (let ((n (sh/db-shard-si-lease-count shard 2000)))
+    (if (or (fx= n 0) (fx<= tries 0)) n (let ((_ (sleep-ms 20))) (wait-leases-zero shard (fx- tries 1))))))
+
+;; L: an explicit transaction abandoned by abrupt disconnect or by Terminate must release its SI lease.
+(def- test-lease-release ((port i64) (shard sh/DbShard)) -> bool (!io !actors)
+  (let* ((fd (raw-connect port))
+         (r0 (if (null fd) "" (roundtrip fd (list (q "BEGIN")))))
+         (r1 (if (null fd) "" (roundtrip fd (list (q "UPDATE account SET balance = 5 WHERE id = 12")))))
+         (pinned (sh/db-shard-si-lease-count shard 2000))
+         (_c (if (null fd) nil (net/acr-tcp-close fd)))
+         (n1 (wait-leases-zero shard 50))
+         (c2 (open-conn port))
+         (_b (if (null c2) "" (tag-of c2 "BEGIN")))
+         (_u (if (null c2) "" (tag-of c2 "UPDATE account SET balance = 6 WHERE id = 12")))
+         (_x (if (null c2) nil (pg/pg-close c2)))
+         (n2 (wait-leases-zero shard 50))
+         (l0 (chk "L0 open BEGIN pins exactly one SI lease"
+                  (and (fx= (count-tag r0 0 67 0) 1) (fx= (count-tag r1 0 67 0) 1) (fx= pinned 1))))
+         (l1 (chk (cat "L1 abrupt disconnect inside BEGIN releases the SI lease (leases=" (str n1) ")") (fx= n1 0)))
+         (l2 (chk (cat "L2 Terminate inside BEGIN releases the SI lease (leases=" (str n2) ")") (fx= n2 0))))
+    (and l0 l1 l2)))
+
+;; Spawned client: run n autocommit increments on row 11 and report (vec id successes).
+(def- incr-worker ((port i64) (id i64) (n i64) (parent (pid (vec i64)))) -> bool (!io !actors)
+  (let* ((c (open-conn port))
+         (ok (if (null c) 0 (incr-loop c n 0)))
+         (_x (if (null c) nil (pg/pg-close c))))
+    (send parent (vec id ok))))
+
+;; Run n autocommit increments, counting "UPDATE 1" acknowledgements.
+(def- incr-loop ((c pg/PgConn) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    ok
+    (incr-loop c (fx- n 1) (if (equal (tag-of c "UPDATE account SET balance = balance + 1 WHERE id = 11") "UPDATE 1")
+                             (fx+ ok 1) ok))))
+
+;; Spawned client: try one autocommit INSERT of pk 77 and report (vec id 1-if-acknowledged).
+(def- insert-worker ((port i64) (id i64) (parent (pid (vec i64)))) -> bool (!io !actors)
+  (let* ((c (open-conn port))
+         (ok (if (and (not (null c)) (equal (tag-of c "INSERT INTO account VALUES (77, 'dup', 1)") "INSERT 0 1")) 1 0))
+         (_x (if (null c) nil (pg/pg-close c))))
+    (send parent (vec id ok))))
+
+;; Collect n worker reports, summing their success counts (-1 on timeout).
+(def- collect ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((m (recv-timeout 60000)))
+      (if (null m) -1 (collect (fx- n 1) (fx+ acc (vec-ref (cdr m) 1)))))))
+
+;; Spawn k increment workers of n statements each.
+(def- spawn-incr ((port i64) (k i64) (n i64) (me (pid (vec i64)))) -> bool (!io !actors)
+  (if (fx<= k 0) t (let ((_ (spawn incr-worker (list port k n me)))) (spawn-incr port (fx- k 1) n me))))
+
+;; Spawn k duplicate-insert workers.
+(def- spawn-ins ((port i64) (k i64) (me (pid (vec i64)))) -> bool (!io !actors)
+  (if (fx<= k 0) t (let ((_ (spawn insert-worker (list port k me)))) (spawn-ins port (fx- k 1) me))))
+
+;; A: concurrent autocommit DML must be atomic: no lost increments, exactly one duplicate-key winner.
+(def- test-autocommit-atomic ((port i64) (c pg/PgConn)) -> bool (!io !actors)
+  (let* ((b0 (val-of c "SELECT balance FROM account WHERE id = 11"))
+         (_s (spawn-incr port 8 15 (self)))
+         (acks (collect 8 0))
+         (b1 (val-of c "SELECT balance FROM account WHERE id = 11"))
+         (want (if (equal b0 "580") (str (fx+ 580 acks)) "?"))
+         (_i (spawn-ins port 6 (self)))
+         (wins (collect 6 0))
+         (rows (val-of c "SELECT COUNT(*) FROM account WHERE id = 77"))
+         (a0 (chk (cat "A0 8x15 concurrent autocommit increments: balance " b1 " == 580 + acks(" (str acks) ")")
+                  (and (fx> acks 0) (equal b1 want))))
+         (a1 (chk (cat "A1 6 concurrent INSERTs of one pk: exactly one acknowledged (" (str wins) ") and one row")
+                  (and (fx= wins 1) (equal rows "1")))))
+    (and a0 a1)))
+
+;; T: transaction-block edge cases must match PostgreSQL.
+(def- test-txn-edges ((port i64) (shard sh/DbShard)) -> bool (!io !actors)
+  (let* ((a (open-conn port)) (b (open-conn port)))
+    (if (or (null a) (null b))
+      (chk "T open two connections" nil)
+      (let* ((_ab (tag-of a "BEGIN")) (_bb (tag-of b "BEGIN"))
+             (_aw (tag-of a "UPDATE account SET balance = 600 WHERE id = 12"))
+             (_bw (tag-of b "UPDATE account SET balance = 700 WHERE id = 12"))
+             (ac (tag-of a "COMMIT")) (bc (tag-of b "COMMIT"))
+             (after-fail (val-of b "SELECT balance FROM account WHERE id = 12"))
+             (leases (sh/db-shard-si-lease-count shard 2000))
+             (_b1 (tag-of b "BEGIN")) (_bad (tag-of b "SELECT id FROM missing_table"))
+             (cab (tag-of b "COMMIT"))
+             (after-ab (val-of b "SELECT balance FROM account WHERE id = 12"))
+             (_b2 (tag-of a "BEGIN")) (_i (tag-of a "INSERT INTO account VALUES (40, 'nested', 4)"))
+             (nb (tag-of a "BEGIN")) (cm (tag-of a "COMMIT"))
+             (got40 (val-of b "SELECT name FROM account WHERE id = 40"))
+             (lone (tag-of a "COMMIT"))
+             (_xa (pg/pg-close a)) (_xb (pg/pg-close b))
+             (t0 (chk "T0 first committer wins, second COMMIT fails" (and (equal ac "COMMIT") (equal bc "ERR"))))
+             (t1 (chk (cat "T1 failed COMMIT ends the transaction: next SELECT runs (" after-fail
+                           ") and no lease stays pinned (" (str leases) ")")
+                      (and (equal after-fail "600") (fx= leases 0))))
+             (t2 (chk (cat "T2 COMMIT of an aborted transaction rolls back with tag ROLLBACK (" cab ") and returns to idle")
+                      (and (equal cab "ROLLBACK") (equal after-ab "600"))))
+             (t3 (chk (cat "T3 BEGIN inside a transaction keeps it open (" nb "/" cm "), row committed (" got40 ")")
+                      (and (equal nb "BEGIN") (equal cm "COMMIT") (equal got40 "nested"))))
+             (t4 (chk (cat "T4 COMMIT with no transaction in progress succeeds (" lone ")") (equal lone "COMMIT"))))
+        (and t0 t1 t2 t3 t4)))))
+
+;; X: Extended Query parameter counting, Bind arity, integer bind ranges and Describe/Execute framing.
+(def- test-extended ((port i64)) -> bool (!io !actors)
+  (let ((fd (raw-connect port)))
+    (if (null fd)
+      (chk "X raw connect" nil)
+      (let* ((sql "SELECT name FROM account WHERE id = $1")
+             (r0 (roundtrip fd (cons (parse-f "" sql nil) (cons (bind-f "" "" (list "11")) (exec-sync "")))))
+             (x0 (chk "X0 Parse with 0 declared types and $1 binds and executes"
+                      (and (fx= (count-tag r0 0 69 0) 0) (fx>= (string-find r0 "frank" 0) 0))))
+             (r1 (roundtrip fd (cons (parse-f "s1" sql (list 23)) (cons (bind-f "" "s1" nil) (exec-sync "")))))
+             (r1b (roundtrip fd (list (q "SELECT 1"))))
+             (x1 (chk "X1 Bind with too few values is an ErrorResponse and the connection stays usable"
+                      (and (fx= (count-tag r1 0 69 0) 1) (fx= (count-tag r1b 0 67 0) 1))))
+             (r2 (roundtrip fd (cons (parse-f "s8" sql (list 20)) (cons (bind-f "" "s8" (list "1500000000000000000")) (exec-sync "")))))
+             (r3 (roundtrip fd (cons (parse-f "s4" sql (list 23)) (cons (bind-f "" "s4" (list "3000000000")) (exec-sync "")))))
+             (r4 (roundtrip fd (cons (bind-f "" "s8" (list "-1152921504606846976")) (exec-sync ""))))
+             (x2 (chk "X2 out-of-range int8/int4 binds are errors, not wrapped values; the i61 minimum binds"
+                      (and (fx= (count-tag r2 0 69 0) 1) (fx= (count-tag r3 0 69 0) 1)
+                           (fx= (count-tag r4 0 69 0) 0) (fx= (count-tag r4 0 67 0) 1))))
+             (r5 (roundtrip fd (list (parse-f "sd" "SELECT name, balance FROM account WHERE id = $1" (list 23))
+                                     (frame 68 (cat "S" (z "sd"))) (frame 83 ""))))
+             (r6 (roundtrip fd (cons (bind-f "" "sd" (list "11")) (exec-sync ""))))
+             (x3 (chk "X3 Describe(statement) of a SELECT returns RowDescription; Execute never re-sends it"
+                      (and (fx= (count-tag r5 0 84 0) 1) (fx= (count-tag r5 0 110 0) 0)
+                           (fx= (count-tag r6 0 84 0) 0) (fx= (count-tag r6 0 68 0) 1))))
+             (_c (net/acr-tcp-close fd)))
+        (and x0 x1 x2 x3)))))
+
+;; Start a shard and password PG server, run every scenario, and stop both.
+(def main () -> i64 (!actors !fs !fs-ro !io !try)
+  (let* ((sc (dbt/make-tableschema 1 "account" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "name" 'str nil "")
+                     (dbt/make-coldef "balance" 'i64 nil ""))
+               nil 'raft))
+         (sh-r (sh/db-shard-start 0 (cat "/tmp/alndb_pg_r55_" (str (sys-time-ns))) "0123456789abcdef"
+                                  (stor/DurableMemory) 10000 0)))
+    (match sh-r
+      ((res/Err _) (progn (print "[FAIL] shard start") 1))
+      ((res/Ok shard)
+       (let* ((_c (sh/db-shard-create-table shard sc 2000))
+              (_1 (sh/db-shard-put shard 1 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbText "frank") (dbt/DbInt 580))) 2000))
+              (_2 (sh/db-shard-put shard 1 (dbt/make-dbrow 12 (vec (dbt/DbInt 12) (dbt/DbText "gina") (dbt/DbInt 100))) 2000))
+              (srv-r (pgsrv/pg-srv-start (pgsrv/make-pgsrvconfig "127.0.0.1" 0 nil "secretpw" 3000) shard))
+              (ok (match srv-r
+                    ((res/Err _) (chk "pg server start" nil))
+                    ((res/Ok srv)
+                     (let* ((port (pgsrv/pgserverhandle-port srv))
+                            (c (open-conn port))
+                            (r (if (null c)
+                                 (chk "client connect" nil)
+                                 (let* ((l (test-lease-release port shard))
+                                        (a (test-autocommit-atomic port c))
+                                        (tx (test-txn-edges port shard))
+                                        (x (test-extended port))
+                                        (_x (pg/pg-close c)))
+                                   (and l a tx x))))
+                            (_s (pgsrv/pg-srv-stop srv)))
+                       r))))
+              (_st (sh/db-shard-stop shard)))
+         (if ok (progn (print "[PASS] ALL pg_ext_r55 scenarios passed") 0) (progn (print "[FAIL] pg_ext_r55") 1)))))))
