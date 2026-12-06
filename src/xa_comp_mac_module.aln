@@ -2345,7 +2345,7 @@
          (need (xa-tr-needs-p forms0))
          (pa (if need (xa-tr-pass-a forms0 (xa-trat-refined-seed forms00)) nil))
          (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
-         (stbl0 (xa-mac-collect-structs forms nil))
+         (stbl0 (xa-trat-mac-assoc-map pa (xa-mac-collect-structs forms nil)))
          (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
          (res0 (xa-mac-expand-top-loop forms stbl (cons 1 (cons 'lazy forms)) nil)))
     (list res0 pa stbl)))
