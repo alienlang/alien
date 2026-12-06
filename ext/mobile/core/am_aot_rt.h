@@ -279,6 +279,7 @@ int   am_rt_charge_fuel(AmExecCtx *ctx, int64_t units);
 AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *err);
 AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
                       const uint8_t *utf8, uint32_t byte_len, int *err);
+int   am_rt_const_str_reserve(AmExecCtx *ctx, uint32_t str_count);
 AmVal am_rt_str_cat(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
 AmVal am_rt_str_slice(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, int *err);
 AmVal am_rt_str_from_int(AmExecCtx *ctx, int64_t n, int *err);
