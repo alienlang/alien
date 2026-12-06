@@ -2290,7 +2290,20 @@ function xaAcrRtSchedWorkerIdle() {
                     [sym("and"), [sym("=="), sym("short"), 0n], [sym("=="), sym("watch"), 0n]],
                     [sym("call-void"), "rt_acr_cap_reclaim_idle", sym("w"), sym("wseq_s"), sym("min_dl")]
                   ],
-                  [sym("call-void"), "rt_acr_slab_reclaim_idle", sym("w"), sym("wseq_s"), sym("min_dl")]
+                  [sym("call-void"), "rt_acr_slab_reclaim_idle", sym("w"), sym("wseq_s"), sym("min_dl")],
+                  [
+                    sym("let"),
+                    [[sym("td"), sym("i64"), [sym("call"), "rt_acr_msg_trim_due"]]],
+                    [
+                      sym("if"),
+                      [
+                        sym("and"),
+                        [sym(">"), sym("td"), 0n],
+                        [sym("or"), [sym("=="), sym("min_dl"), 0n], [sym("<"), sym("td"), sym("min_dl")]]
+                      ],
+                      [sym("set!"), sym("min_dl"), sym("td")]
+                    ]
+                  ]
                 ]
               ],
               [sym("set!"), sym("ran"), 0n],
@@ -4963,6 +4976,21 @@ function xaAcrRtSchedVdsoClock() {
             ],
             [sym("tailcall"), "rt_w1s_now_ns"]
           ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_sys_time_ns",
+      null,
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let"),
+        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
+        [
+          sym("ret"),
+          [sym("fix-word"), [sym("shl"), [sym("if"), [sym("<"), sym("now"), 0n], 0n, sym("now")], 3n]]
         ]
       ]
     ]
