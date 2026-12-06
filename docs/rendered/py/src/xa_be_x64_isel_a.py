@@ -2144,6 +2144,17 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
         __th_1 = st
         __th_2 = xa_be_x64_emit_idx_addr_clean(11, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, __th_1)
         return xa_be_x64_store_to_mem(mty, 11, 0, op_val, None, loc_map, vmap, fr, data_map, __th_2)
+    elif ((vg >= 0) and
+        (not al_num_eq(vg, 11)) and
+        al_truthy(sib_both) and
+        (not (disp_val is None)) and
+        al_truthy(xa_be_x64_lea_scale_p(sc_val)) and
+        (al_equal(mty, "i64") or
+            al_equal(mty, "val") or
+            al_equal(mty, "ptr") or
+            al_equal(mty, "i32") or
+            al_equal(mty, "i16"))):
+        return xa_be_x64_store_to_mem(mty, 11, disp_val, op_val, None, loc_map, vmap, fr, data_map, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     else:
         areg = xa_be_x64_pick_gpr_temp(([vg] if (vg >= 0) else None))
         tmp0 = xa_be_x64_fr_tmp0(fr)

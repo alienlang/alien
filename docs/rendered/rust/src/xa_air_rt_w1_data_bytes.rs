@@ -3838,7 +3838,7 @@ fn xa_air_rt_w1d_bytes_part_07() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("size"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("cap"), 31], -8]],
+                    vec![sym("size"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("cap"), 32], -8]],
                     vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", sym("size")]],
                     vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
                 ],

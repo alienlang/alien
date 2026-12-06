@@ -1811,7 +1811,7 @@
     ("rt_b_slice_eq" (cons 2 slice-eq))
     ("rt_b_strbuf_new" (cons 1 strbuf-new))
     ("rt_b_strbuf_len" (cons 1 strbuf-len))
-    ("rt_b_strbuf_to_str" (cons 1 strbuf-to-str))
+    (("rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str") (cons 1 strbuf-to-str))
     ;; Both update labels use the shared host entry so VM aliases remain immutable.
     (("rt_b_strbuf_push_byte" "rt_fbip_strbuf_push_byte") (cons 2 strbuf-push-byte!))
     (("rt_b_strbuf_push_str" "rt_fbip_strbuf_push_str") (cons 2 strbuf-push-str!))

@@ -3149,6 +3149,7 @@ export function xairePackedRtSpec(rname: string): unknown {
       return cons(1n, strbufLen);
     }
     case "rt_b_strbuf_to_str":
+    case "rt_fbip_strbuf_to_str":
     {
       return cons(1n, strbufToStr);
     }

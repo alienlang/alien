@@ -2027,6 +2027,13 @@ pub fn xa_be_x64_emit_storex(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit_idx_addr_clean(11, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, __th_1);
         xa_be_x64_store_to_mem(mty, 11, 0, op_val, None, loc_map, vmap, fr, data_map, __th_2)
+    } else if ((vg >= 0) &&
+        (!(vg == 11)) &&
+        al_truthy(&(sib_both)) &&
+        (!disp_val.is_none()) &&
+        al_truthy(&(xa_be_x64_lea_scale_p(sc_val))) &&
+        ((mty == "i64") || (mty == "val") || (mty == "ptr") || (mty == "i32") || (mty == "i16"))) {
+        xa_be_x64_store_to_mem(mty, 11, disp_val, op_val, None, loc_map, vmap, fr, data_map, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     } else {
         let areg = xa_be_x64_pick_gpr_temp((if (vg >= 0) { vec![vg] } else { None }));
         let tmp0 = xa_be_x64_fr_tmp0(fr);

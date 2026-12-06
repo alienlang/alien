@@ -1183,12 +1183,14 @@ func xaAirLStInheritUret(st any, stLam any) any {
 	}
 }
 
-// In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
+// In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
+// `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
+// dead after the call.
 func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 	bn := xaBiName(hn)
 	if (alTruthy(stringEqAt(bn, 0, "strbuf-")) &&
 		(alTruthy(xaStrbufUpdateP(bn, xaListLen(args))) ||
-			(alEqual(bn, "strbuf-clear!") && (xaListLen(args) == 1)))) {
+			((alEqual(bn, "strbuf-clear!") || alEqual(bn, "strbuf-to-str")) && (xaListLen(args) == 1)))) {
 		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "strbuf") {
 			return alCat("rt_fbip", alSub(nth(1, xaBuiltinInfo(bn)), 4, alLen(nth(1, xaBuiltinInfo(bn)))))
 		} else {

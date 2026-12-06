@@ -493,25 +493,22 @@ export function xaAirH2lGuard(cmp: unknown, args: unknown, fail: unknown, src: u
 /**
  * Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
  * current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
- * Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+ * Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
+ * fixnum check (skipped when `kf` proves it) comes first and the builder's tag and subtag guards are skipped when
+ * `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn) elides.
  */
 // local
-function xaAirH2lEmitStrbufPushByte(args: unknown, kf: unknown, dst: unknown, st: unknown): unknown {
+function xaAirH2lEmitStrbufPushByte(args: unknown, kf: unknown, ksb: unknown, dst: unknown, st: unknown): unknown {
   const sbOp = nth(1n, args);
   const bOp = nth(2n, args);
   const src = xaAirH2lStSrc(st);
   const slow = xaAirH2lFreshBlk(st);
   const fail = head(slow);
   const join = xaAirH2lFreshBlk(tail(slow));
-  const sbm = xaAirH2lEmitFresh(
-    "i64",
-    "l.tc.load",
-    [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
-    tail(join)
-  );
+  const sf = (al_truthy(kf) ? tail(join) : xaAirH2lEmitFixGuard(bOp, fail, src, tail(join)));
+  const sbm = xaAirH2lEmitFresh("i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], sf);
   const s0 = xaAirH2lGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
-  const s1 = xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0);
-  const s2 = (al_truthy(kf) ? s1 : xaAirH2lEmitFixGuard(bOp, fail, src, s1));
+  const s2 = (al_truthy(ksb) ? s0 : xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0));
   const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s2);
   const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
   const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
@@ -2462,16 +2459,19 @@ function xaAirH2lLowerRtAt(ins: unknown, dsts: unknown, origArgs: unknown, args:
   }
 }
 
-/** Skip integer validation for the buffer mutation when the byte is a known fixnum. */
+/**
+ * Skip integer validation for the buffer mutation when the byte is a known fixnum, and the builder guards when a
+ * dominating fact proves the builder.
+ */
 // local
-function xaAirH2lLowerRtPushByte(args: unknown, valtbl: unknown, blocks: unknown, st0: unknown, kmap: unknown, dst: unknown, ak2: unknown): unknown {
+function xaAirH2lLowerRtPushByte(origArgs: unknown, args: unknown, valtbl: unknown, blocks: unknown, st0: unknown, kmap: unknown, dst: unknown, ak1: unknown, ak2: unknown): unknown {
   const bOp = nth(2n, args);
   const kf = (
     al_equal(ak2, "fix")
       ? true
       : al_or(xaAirH2lOpIsKindP(bOp, kmap, "fix"), () => xaAirH2lOpKnownFixP(bOp, valtbl, blocks))
   );
-  return xaAirH2lEmitStrbufPushByte(args, kf, dst, st0);
+  return xaAirH2lEmitStrbufPushByte(args, kf, xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "strbuf"), dst, st0);
 }
 
 /** Resolve string and fixnum kind facts before entering the inline whitespace scan. */
@@ -2687,7 +2687,7 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
     al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
     al_equal(xaAirVOpType(nth(2n, args), valtbl), "val"))) {
-    return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2);
+    return xaAirH2lLowerRtPushByte(origArgs, args, valtbl, blocks, st0, kmap, dst, ak1, ak2);
   } else if (al_truthy(xaAirH2lWordF2bP(cname, args, valtbl, dst))) {
     return xaAirH2lWordEmitF2b(nth(1n, args), xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"), dst, st0);
   } else if (al_truthy(xaAirH2lWordB2fP(cname, args, valtbl))) {

@@ -5122,9 +5122,10 @@ xa_air_h2l_vs_leave(B, St) ->
         false -> xa_air_h2l_st_set_vs(St, xa_air_h2l_vs_with(Vs, 3, xa_sb_put(B, al_at(Vs, 2), al_at(Vs, 3))))
     end.
 
-%% Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
-%% elision, lower all blocks, and rebuild indices.
-xa_air_h2l_fn_with_data(Fn, DataMap) ->
+%% Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
+%% (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+xa_air_h2l_fn_with_data(Fn0, DataMap) ->
+    Fn = xa_air_sbf_fn(Fn0),
     Fparams = xa_air_fn_params(Fn),
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),

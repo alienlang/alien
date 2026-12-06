@@ -1521,6 +1521,12 @@
        (->> st
          (xa-be-x64-emit-idx-addr-clean 11 op-base op-idx op-sc op-disp loc-map vmap fr data-map)
          (xa-be-x64-store-to-mem mty 11 0 op-val nil loc-map vmap fr data-map)))
+      ;; A register value at a scale with no direct SIB store (the strbuf word appends store an i64 at n*1+19): one
+      ;; lea into r11 and a plain store, so neither the base nor a saved temporary is spilled around the store.
+      ((and (fx>= vg 0) (not (fx= vg 11)) sib-both (not (null disp-val)) (xa-be-x64-lea-scale-p sc-val)
+            (or (equal mty "i64") (equal mty "val") (equal mty "ptr") (equal mty "i32") (equal mty "i16")))
+       (xa-be-x64-store-to-mem mty 11 disp-val op-val nil loc-map vmap fr data-map
+         (xa-be-x64-emit-lea-scaled bg ig sc-val st)))
       (t
        (let* ((areg (xa-be-x64-pick-gpr-temp (if (fx>= vg 0) (list vg) nil)))
               (tmp0 (xa-be-x64-fr-tmp0 fr)))

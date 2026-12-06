@@ -4932,9 +4932,10 @@ func xaAirH2lVsLeave(b any, st any) any {
 	}
 }
 
-// Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
-// elision, lower all blocks, and rebuild indices.
-func xaAirH2lFnWithData(fn any, dataMap any) any {
+// Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
+// (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+func xaAirH2lFnWithData(fn0 any, dataMap any) any {
+	fn := xaAirSbfFn(fn0)
 	fparams := xaAirFnParams(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)

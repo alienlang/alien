@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -256,7 +256,8 @@ func xaWordRtBitsP(rtn any) any {
 }
 
 // Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-// (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
+// (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises; a builder
+// routine returns a builder or raises).
 func xaWordRtKind(rtn any) any {
 	if (alTruthy(xaWordRtF64P(rtn)) || alEqual(rtn, "rt_b_bits_to_f64")) {
 		return "f64"
@@ -271,20 +272,46 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_aes128_ecb_block",
 		"rt_b_bytes_aes128_gcm_seal",
 		"rt_b_bytes_chacha20_poly1305_seal",
+		"rt_b_strbuf_to_str",
+		"rt_fbip_strbuf_to_str",
 	)) {
 		return "string"
 	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) {
 		return "fix"
+	} else if alTruthy(xaWordStrbufRtP(rtn)) {
+		return "strbuf"
 	} else {
 		return nil
 	}
 }
 
+// Runtime labels whose every normal return is a string builder: `strbuf-new` and the shared and affine appends and
+// clears, each of which validates its builder (or allocates a fresh one) before returning it and raises otherwise.
+func xaWordStrbufRtP(rtn any) any {
+	return alAnd(
+		stringp(rtn),
+		func() any {
+			return alOr(
+				stringEqAt(rtn, 0, "rt_b_strbuf_push_"),
+				func() any {
+					return alOr(
+						stringEqAt(rtn, 0, "rt_fbip_strbuf_push_"),
+						func() any {
+							return xaStrIn(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear")
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-// fresh boxed vector), else nil.
+// fresh boxed vector, a string builder), else nil.
 func xaWordRtKindFact(rtn any) any {
-	if alEqual(xaWordRtKind(rtn), "vec") {
-		return []any{"kind", "vec"}
+	k := xaWordRtKind(rtn)
+	if (alEqual(k, "vec") || alEqual(k, "strbuf")) {
+		return []any{"kind", k}
 	} else {
 		return nil
 	}
@@ -558,11 +585,20 @@ func xaAirH2lWordEmit(cname any, args any, origArgs any, ak1 any, ak2 any, kmap 
 			xaWordPushfRtWidth(cname),
 			xaAirH2lArgKindP(2, ak2, origArgs, args, kmap, "f64"),
 			true,
+			xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "strbuf"),
 			dst,
 			st,
 		)
 	} else {
-		return xaAirH2lWordEmitPush(args, xaWordPushRtWidth(cname), kf2, nil, dst, st)
+		return xaAirH2lWordEmitPush(
+			args,
+			xaWordPushRtWidth(cname),
+			kf2,
+			nil,
+			xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "strbuf"),
+			dst,
+			st,
+		)
 	}
 }
 
@@ -674,8 +710,10 @@ func xaAirH2lWordPushStore(sbOp any, nOp any, rawOp any, k any, st any) any {
 // inline): length and capacity loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short
 // builder and a value outside the inline case (a non-fixnum for the integer appends, BigInts included; anything but
 // an f64 for the float appends, integers included) branch to the cold `rt_fbip_strbuf_push_*` routine, which owns
-// those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`).
-func xaAirH2lWordEmitPush(args any, k any, kf any, float any, dst any, st any) any {
+// those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`), and `ksb` the builder (its tag and
+// subtag guards are skipped). The value check comes first, so the sandbox check heads the checks the writable-flag
+// pass (xa-air-opt-pwf-fn) elides.
+func xaAirH2lWordEmitPush(args any, k any, kf any, float any, ksb any, dst any, st any) any {
 	sbOp := nth(1, args)
 	xOp := nth(2, args)
 	uv := func() any { if alTruthy(float) { return xaAirH2lLookupUnboxedF64(xOp, st) }; return nil }()
@@ -683,11 +721,12 @@ func xaAirH2lWordEmitPush(args any, k any, kf any, float any, dst any, st any) a
 	slow := xaAirH2lFreshBlk(st)
 	fail := alHead(slow)
 	join := xaAirH2lFreshBlk(alTail(slow))
+	xr := xaAirH2lWordPushVal(xOp, float, kf, fail, src, alTail(join))
 	sbm := xaAirH2lEmitFresh(
 		"i64",
 		"l.tc.load",
 		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
-		alTail(join),
+		alTail(xr),
 	)
 	s0 := xaAirH2lWordGuard(
 		"l.ne",
@@ -696,9 +735,8 @@ func xaAirH2lWordEmitPush(args any, k any, kf any, float any, dst any, st any) a
 		src,
 		alTail(sbm),
 	)
-	s1 := xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0)
-	xr := xaAirH2lWordPushVal(xOp, float, kf, fail, src, s1)
-	s3 := xaAirH2lWordOwnerGuard(sbOp, fail, src, alTail(xr))
+	s1 := func() any { if alTruthy(ksb) { return s0 }; return xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0) }()
+	s3 := xaAirH2lWordOwnerGuard(sbOp, fail, src, s1)
 	nr := xaAirH2lEmitFresh(
 		"i64",
 		"l.load",
