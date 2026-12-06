@@ -246,6 +246,34 @@
     (or (= kind (p/AM-VIEW-BOX)) (= kind (p/AM-VIEW-VSTACK)) (= kind (p/AM-VIEW-HSTACK))
         (= kind (p/AM-VIEW-ZSTACK)) (= kind (p/AM-VIEW-SCROLL-VIEW))))
 
+  ;; True iff a LAZY_LIST spec field leaves its am_rt_mk_vnode range (u32 list id >= 1 and jump seq, row count,
+  ;; row height, overscan budget, non-negative jump target).
+  (def- lazy-spec-bad? ((sp ui/LazySpec)) -> bool
+    (let ((lid (ui/lazyspec-list-id sp))
+          (total (ui/lazyspec-total-items sp))
+          (item-h (ui/lazyspec-item-h-q4 sp))
+          (bov (ui/lazyspec-base-overscan sp))
+          (mov (ui/lazyspec-max-overscan sp))
+          (js (ui/lazyspec-jump-seq sp)))
+      (or (<= lid 0) (> lid 4294967295) (< total 0) (> total (p/AM-MAX-LAZY-TOTAL))
+          (< item-h (p/AM-LAZY-ITEM-H-MIN)) (> item-h (p/AM-LAZY-ITEM-H-MAX))
+          (< bov 0) (< mov 0) (> (+ bov mov) (p/AM-LAZY-OVERSCAN-MAX))
+          (< (ui/lazyspec-jump-target-y-q4 sp) 0) (< js 0) (> js 4294967295))))
+
+  ;; True iff n's kind-specific spec breaks am_rt_mk_vnode's extra rules: a lazy or scroll spec on any other kind,
+  ;; a LAZY_LIST without one, or a field out of range (a SCROLL_VIEW jump needs target >= 0 and a u32 seq).
+  (def- spec-bad? ((n ui/VNode)) -> bool
+    (let ((kind (ui/vnode-kind n)))
+      (or (match (ui/vnode-lazy-spec n)
+            ((res/None) (= kind (p/AM-VIEW-LAZY-LIST)))
+            ((res/Some sp) (or (not (= kind (p/AM-VIEW-LAZY-LIST))) (lazy-spec-bad? sp))))
+          (match (ui/vnode-scroll-spec n)
+            ((res/None) nil)
+            ((res/Some sp) (or (not (= kind (p/AM-VIEW-SCROLL-VIEW)))
+                               (< (ui/scrollspec-jump-target-y-q4 sp) 0)
+                               (< (ui/scrollspec-jump-seq sp) 0)
+                               (> (ui/scrollspec-jump-seq sp) 4294967295)))))))
+
   ;; True iff every string prop is UTF-8: am_rt_mk_str rejects a bad string before am_rt_mk_vnode sees its node,
   ;; so a node holding one is left for the later AM_ERR_UTF8 check.
   (def- props-utf8? ((ps (list ui/PropStr))) -> bool
@@ -253,7 +281,7 @@
 
   ;; INVALID when n breaks an am_rt_mk_vnode shape rule, else 0: children on a non-container kind or more than
   ;; AM_MAX_CHILDREN of them, over 64 props or 16 binds (handler-0 binds included), a repeated prop id or live bind
-  ;; kind, or an app-set core-managed TEXT_REV or SCROLL_CONTENT_H (layout injects the extent itself).
+  ;; kind, an app-set core-managed TEXT_REV or SCROLL_CONTENT_H (layout injects the extent itself), or a bad spec.
   (def- vnode-admit-slow ((n ui/VNode)) -> i64
     (let* ((cs (ui/vnode-children n))
            (pi (ui/vnode-props-i32 n))
@@ -265,11 +293,13 @@
                     (> (len bs) 16)
                     (has-prop-i32? pi (p/AM-PROP-TEXT-REV))
                     (has-prop-i32? pi (p/AM-PROP-SCROLL-CONTENT-H))
-                    (vnode-dups? pi ps bs))))
+                    (vnode-dups? pi ps bs)
+                    (spec-bad? n))))
       (if (and bad (props-utf8? ps)) (p/AM-ERR-INVALID) 0)))
 
-  ;; vnode-admit-slow's verdict, skipping it for the common node with at most one scalar prop (not a core-managed
-  ;; one), one string prop and one bind, and children only on a container kind within AM_MAX_CHILDREN.
+  ;; vnode-admit-slow's verdict, skipping it for the common node with a well-formed spec (or none), at most one
+  ;; scalar prop (not a core-managed one), one string prop and one bind, and children only on a container kind within
+  ;; AM_MAX_CHILDREN.
   (def- vnode-admit-err ((n ui/VNode)) -> i64
     (let ((pi (ui/vnode-props-i32 n))
           (ps (ui/vnode-props-str n))
@@ -281,7 +311,8 @@
                    (and (null (cdr pi))
                         (not (= (ui/propi32-prop-id (car pi)) (p/AM-PROP-TEXT-REV)))
                         (not (= (ui/propi32-prop-id (car pi)) (p/AM-PROP-SCROLL-CONTENT-H)))))
-               (or (null cs) (and (container-kind? (ui/vnode-kind n)) (<= (len cs) (p/AM-MAX-CHILDREN)))))
+               (or (null cs) (and (container-kind? (ui/vnode-kind n)) (<= (len cs) (p/AM-MAX-CHILDREN))))
+               (not (spec-bad? n)))
         0
         (vnode-admit-slow n))))
 
