@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2398,8 +2398,8 @@ def xrt_fmt_check_bench_files():
         "bench/ddg/run.aln",
         "bench/slam/alien_arm.aln",
         "bench/slam/run.aln",
-        "bench/ann/alien_arm.aln",
-        "bench/ann/run.aln"
+        "bench/control/alien_arm.aln",
+        "bench/control/run.aln"
     ]
 
 # Static test source paths checked by alien-fmt --check.
@@ -2667,7 +2667,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_jsonschema_hostile_test.aln",
         "tests/exp_jsonschema_regress_test.aln",
         "tests/exp_datalog_test.aln",
-        "tests/exp_datalog_hostile_test.aln"
+        "tests/exp_datalog_hostile_test.aln",
+        "tests/exp_control_test.aln",
+        "tests/exp_control_edge_test.aln"
     ]
 
 # Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -2762,9 +2764,9 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
         xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s])
     ]
 
-# Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+# Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
 # local
-def xrt_wave1_exp_jobs(repo, env_s, wd):
+def xrt_wave1_exp_jobs_a(repo, env_s, wd):
     return [
         xrt_cmd_job("exp-pkg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pkg"]), env_s, wd, None),
         xrt_cmd_job("exp-fs-safe-test", "", xrt_aln_script(repo, "tests/run_exp_fs_safe_test.aln", None), env_s, wd, None),
@@ -2814,7 +2816,13 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), env_s, wd, None),
         xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["git"]), env_s, wd, None),
         xrt_cmd_job("exp-flatbuffers-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), env_s, wd, None),
-        xrt_cmd_job("exp-cheb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), env_s, wd, None),
+        xrt_cmd_job("exp-cheb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), env_s, wd, None)
+    ]
+
+# Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
+# local
+def xrt_wave1_exp_jobs_b(repo, env_s, wd):
+    return [
         xrt_cmd_job("exp-stats-trees-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), env_s, wd, None),
         xrt_cmd_job("exp-cfd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cfd"]), env_s, wd, None),
         xrt_cmd_job("exp-combopt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), env_s, wd, None),
@@ -2861,12 +2869,16 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
         xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
         xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["html5"]), env_s, wd, None),
-        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
-        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
         xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None),
         xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), env_s, wd, None),
-        xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["slam"]), env_s, wd, None)
+        xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["slam"]), env_s, wd, None),
+        xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["control"]), env_s, wd, None)
     ]
+
+# Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+# local
+def xrt_wave1_exp_jobs(repo, env_s, wd):
+    return append(xrt_wave1_exp_jobs_a(repo, env_s, wd), xrt_wave1_exp_jobs_b(repo, env_s, wd))
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 # local

@@ -1778,7 +1778,7 @@
                          "bench/ann/alien_arm.aln" "bench/ann/run.aln"
                          "bench/ddg/alien_arm.aln" "bench/ddg/run.aln"
                          "bench/slam/alien_arm.aln" "bench/slam/run.aln"
-                         "bench/ann/alien_arm.aln" "bench/ann/run.aln"))
+                         "bench/control/alien_arm.aln" "bench/control/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1881,7 +1881,8 @@
                         "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
                         "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
                         "tests/exp_jsonschema_regress_test.aln"
-                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"))
+                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"
+                        "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
@@ -1986,8 +1987,8 @@
       (vec repo need-cd "air-m6s"
            (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))))
 
-;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
-(def- xrt-wave1-exp-jobs (repo env-s wd)
+;; Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
+(def- xrt-wave1-exp-jobs-a (repo env-s wd)
   (list
     (xrt-cmd-job "exp-pkg-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pkg")) env-s wd nil)
@@ -2081,7 +2082,11 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "git")) env-s wd nil)
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
     (xrt-cmd-job "exp-cheb-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)))
+
+;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
+(def- xrt-wave1-exp-jobs-b (repo env-s wd)
+  (list
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-cfd-test" ""
@@ -2132,11 +2137,15 @@
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
     (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
     (xrt-cmd-job "exp-html5-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "html5")) env-s wd nil)
-    (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
-    (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
     (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)
     (xrt-cmd-job "exp-datalog-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "datalog")) env-s wd nil)
-    (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)))
+    (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)
+    (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)))
+
+;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+(def- xrt-wave1-exp-jobs (repo env-s wd)
+  (append (xrt-wave1-exp-jobs-a repo env-s wd)
+          (xrt-wave1-exp-jobs-b repo env-s wd)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
