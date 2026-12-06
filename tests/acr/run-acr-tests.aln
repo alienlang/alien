@@ -823,6 +823,7 @@
                                     "t_r16_acr_grpc_handler_isolation"
                                     "t48_acr_http_fastpath"
                                     "t53_acr_tls_crypto_perf"
+                                    "t62_acr_hw_aead_tls_psk"
                                     "t55_acr_proto_hotpath"
                                     "t57_acr_wire_raft_perf"
                                     "t_hunt_acr_w3"

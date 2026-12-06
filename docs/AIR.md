@@ -292,7 +292,7 @@ Calls and control (H and L share these):
 | `h.case` | dense/symbol switch |
 | `h.fuel` | sandbox fuel tick |
 
-Everything else (actors, [`par-let`](api-reference.md#zero-capability-pure-concurrency), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), I/O, [`sha256`](api-reference.md#6-cryptography-2)) is a `call.rt` to a runtime routine with an ABI descriptor (§7.4) and an effect mask.
+Everything else (actors, [`par-let`](api-reference.md#zero-capability-pure-concurrency), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), I/O, [`sha256`](api-reference.md#6-cryptography-7)) is a `call.rt` to a runtime routine with an ABI descriptor (§7.4) and an effect mask.
 
 ### 5.2 AIR-L (portable machine)
 

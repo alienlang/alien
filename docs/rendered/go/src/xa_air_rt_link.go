@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -258,10 +258,29 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_10 := xaSbPut("rt_lib_run_init_on_tc", []any{"rt_lib_run_init_on_tc", nil, 1}, __th_9)
 	__th_11 := xaSbPut("xa_init_program", []any{"xa_init_program", nil, 0}, __th_10)
 	__th_12 := xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
-	return xaSbPut("rt_crc32c_hw", []any{"rt_crc32c_hw", nil, 3}, __th_12)
+	__th_13 := xaSbPut("rt_crc32c_hw", []any{"rt_crc32c_hw", nil, 3}, __th_12)
+	__th_14 := xaSbPut("rt_aead_hw_probe", []any{"rt_aead_hw_probe", nil, 1}, __th_13)
+	__th_15 := xaSbPut("rt_aead_aes128_ecb_hw", []any{"rt_aead_aes128_ecb_hw", nil, 1}, __th_14)
+	__th_16 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"rt_aead_aes128_gcm_hw", nil, 1}, __th_15)
+	return xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_16)
 }
 
-// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+func xaAirRtTargetX64SysvP(target any) any {
+	return alAnd(
+		stringp(target),
+		func() any {
+			return alAnd(
+				stringEqAt(target, 0, "x86-64"),
+				func() any {
+					return (!alTruthy(xaAirRtTargetWindowsP(target)))
+				},
+			)
+		},
+	)
+}
+
+// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
 func xaAirRtFullMergedFormsFor(target any) any {
 	if alTruthy(xaAirRtTargetWindowsP(target)) {
 		dataList := []any{
@@ -280,6 +299,7 @@ func xaAirRtFullMergedFormsFor(target any) any {
 			xaAirRtCoreRoutines(),
 			xaAirRtW1nRoutines(),
 			xaAirRtW1dRoutines(),
+			xaAirRtW1dAeadNonx64Stubs(),
 			xaAirRtW1sRoutines(),
 			xaAirRtW1fRoutines(),
 			xaAirRtW1uRoutines(),
@@ -291,6 +311,8 @@ func xaAirRtFullMergedFormsFor(target any) any {
 		dlist := xaAirRtFlattenData(dataList, nil)
 		routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 		return xaAppendFast(dlist, routines)
+	} else if (!alTruthy(xaAirRtTargetX64SysvP(target))) {
+		return xaAppendFast(xaAirRtFullMergedForms(), xaAirRtW1dAeadNonx64Stubs())
 	} else {
 		return xaAirRtFullMergedForms()
 	}
@@ -738,6 +760,11 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_xxh32", 4},
 			[]any{"bytes_xxh64", 4},
 			[]any{"bytes_xxh64_low", 4},
+			[]any{"bytes_aes128_ecb_block", 2},
+			[]any{"bytes_aes128_gcm_seal", 4},
+			[]any{"bytes_aes128_gcm_open", 4},
+			[]any{"bytes_chacha20_poly1305_seal", 4},
+			[]any{"bytes_chacha20_poly1305_open", 4},
 			[]any{"strbuf_push_f64", 2},
 			[]any{"strbuf_push_f32", 2},
 		},
@@ -1667,10 +1694,9 @@ func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP
 	return alCons(xaAirMkMod("xa_rt_full", nth(0, raw), fns, []any{"privileged"}), nth(3, raw))
 }
 
-// Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
-// lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
-func xaAirRtFullRawAndLblMap() any {
-	forms := xaAirRtFullMergedForms()
+// Split the target's complete runtime without lowering it, including its platform-specific stubs.
+func xaAirRtFullRawAndLblMapFor(target any) any {
+	forms := xaAirRtFullMergedFormsFor(target)
 	sigs := xaAirRtScanModSigs(forms, xaAirRtDefaultSigs())
 	dr := xaAirRtSplitModItems(forms, nil, nil)
 	return []any{
@@ -1679,6 +1705,11 @@ func xaAirRtFullRawAndLblMap() any {
 		sigs,
 		xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(forms, map[any]any{})),
 	}
+}
+
+// Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
+func xaAirRtFullRawAndLblMap() any {
+	return xaAirRtFullRawAndLblMapFor("x86-64")
 }
 
 // Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
@@ -2121,6 +2152,10 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_sb_longjmp",
 		"rt_sha256_blocks_shani",
 		"rt_crc32c_hw",
+		"rt_aead_hw_probe",
+		"rt_aead_aes128_ecb_hw",
+		"rt_aead_aes128_gcm_hw",
+		"rt_aead_chacha20_avx2",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",
@@ -2437,21 +2472,7 @@ func xaAirRtM4bSelftest() any {
 	e0 := func() any { if alTruthy(alHead(vx64)) { return nil }; return alCons(alCat("x64 full verify failed: ", alStr(nth(1, vx64))), nil) }()
 	e1 := func() any { if alTruthy(alHead(va64)) { return e0 }; return alCons(alCat("a64 full verify failed: ", alStr(nth(1, va64))), e0) }()
 	lmap := xaAirRtFullFnLblMap()
-	loweredLmap := func() any {
-		__th_1 := xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), map[any]any{})
-		__th_2 := xaSbPut("rt_gc_entry", []any{"rt_gc_entry", nil, 0}, __th_1)
-		__th_3 := xaSbPut("rt_call_clo", []any{"rt_call_clo", nil, 3}, __th_2)
-		__th_4 := xaSbPut("rt_call_clo_vec", []any{"rt_call_clo_vec", nil, 2}, __th_3)
-		__th_5 := xaSbPut("rt_b_xa_try", []any{"rt_b_xa_try", nil, 1}, __th_4)
-		__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
-		__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
-		__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
-		__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
-		__th_10 := xaSbPut("rt_lib_run_init_on_tc", []any{"rt_lib_run_init_on_tc", nil, 1}, __th_9)
-		__th_11 := xaSbPut("xa_init_program", []any{"xa_init_program", nil, 0}, __th_10)
-		__th_12 := xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_11)
-		return xaSbPut("rt_crc32c_hw", []any{"rt_crc32c_hw", nil, 3}, __th_12)
-	}()
+	loweredLmap := xaAirRtAddTrampLbls(xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), map[any]any{}))
 	e2 := func() any {
 		if (alEqual(lmap, loweredLmap) &&
 			alEqual(alTail(xaSbGet("rt_b_sha256", lmap)), []any{"rt_b_sha256", nil, 1}) &&
@@ -2463,7 +2484,11 @@ func xaAirRtM4bSelftest() any {
 			alEqual(alTail(xaSbGet("rt_jit_invoke_tramp", lmap)), []any{"rt_jit_invoke_tramp", nil, 7}) &&
 			alEqual(alTail(xaSbGet("rt_call_clo_vec", lmap)), []any{"rt_call_clo_vec", nil, 2}) &&
 			alEqual(alTail(xaSbGet("rt_lib_run_init_on_tc", lmap)), []any{"rt_lib_run_init_on_tc", nil, 1}) &&
-			alEqual(alTail(xaSbGet("xa_init_program", lmap)), []any{"xa_init_program", nil, 0})) {
+			alEqual(alTail(xaSbGet("xa_init_program", lmap)), []any{"xa_init_program", nil, 0}) &&
+			alEqual(alTail(xaSbGet("rt_aead_hw_probe", lmap)), []any{"rt_aead_hw_probe", nil, 1}) &&
+			alEqual(alTail(xaSbGet("rt_aead_aes128_ecb_hw", lmap)), []any{"rt_aead_aes128_ecb_hw", nil, 1}) &&
+			alEqual(alTail(xaSbGet("rt_aead_aes128_gcm_hw", lmap)), []any{"rt_aead_aes128_gcm_hw", nil, 1}) &&
+			alEqual(alTail(xaSbGet("rt_aead_chacha20_avx2", lmap)), []any{"rt_aead_chacha20_avx2", nil, 1})) {
 			return e1
 		} else {
 			return alCons("full fn-lbl-map check failed", e1)
