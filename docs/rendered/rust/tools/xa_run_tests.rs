@@ -2692,7 +2692,12 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/spice/alien_arm.aln",
         "bench/spice/run.aln",
         "bench/quant/alien_arm.aln",
-        "bench/quant/run.aln"
+        "bench/quant/run.aln",
+        "bench/html5/alien_arm.aln",
+        "bench/html5/run.aln",
+        "bench/jsonschema/run.aln",
+        "bench/jsonschema/alien_arm.aln",
+        "bench/jsonschema/fixtures.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2924,7 +2929,13 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_spice_review_test.aln",
         "tests/exp_quant_test.aln",
         "tests/exp_quant_hostile_test.aln",
-        "tests/exp_quant_regress_test.aln"
+        "tests/exp_quant_regress_test.aln",
+        "tests/exp_html5_test.aln",
+        "tests/exp_html5_hostile_test.aln",
+        "tests/exp_html5_regress_test.aln",
+        "tests/exp_jsonschema_test.aln",
+        "tests/exp_jsonschema_hostile_test.aln",
+        "tests/exp_jsonschema_regress_test.aln"
     ];
     append(
         src_fs,
@@ -3104,8 +3115,11 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-dsp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["dsp"]), env_s, wd, None),
         xrt_cmd_job("exp-spice-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["spice"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None),
+        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None),
+        xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["html5"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None),
-        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None)
+        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None),
+        xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["jsonschema"]), env_s, wd, None)
     ]
 }
 

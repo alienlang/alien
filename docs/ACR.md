@@ -22,6 +22,8 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
 - **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile.aln#L1292) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
+For TLS servers using `acr-tls-accept-fd-opts`, a nonnegative `timeout-ms` gives handshake reads and server flight writes one shared deadline. Without a deadline (negative `timeout-ms`), each flight write has a 10-second timeout. After any HelloRetryRequest, the server sends ServerHello with compatibility CCS if needed, then sends the sealed encrypted handshake flight in a second write.
+
 ## 2. Architecture and runtime design
 
 ### Per-TC private ACR fields

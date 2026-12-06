@@ -827,31 +827,39 @@
            (let ((keep (and ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
              (and (write-http-response-parts fd status hdrs body keep wr-tmo head-p) keep)))))))
 
-  ;; Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-  ;; content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
-  (type WireCache (tuple i64 str str str))
+  ;; Last canonical response on this connection: #(status body content-type wire head-p headers).
+  ;; The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
+  (type WireCache (tuple i64 str (? str) str bool (? HttpRespHeaders)))
 
-  ;; Placeholder cache that never matches: an empty wire marks it unused.
+  ;; Start each connection with no response to reuse.
   (def- empty-wire-cache () -> WireCache
-    (vec 0 "" "" ""))
+    #(0 "" nil "" nil nil))
 
-  ;; Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-  ;; A response with the identical status, body string and content-type objects as the cached one reuses its wire
-  ;; bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
-  (def- (serve-repeat-request v !e) ((fd i64) (handler (fn (HttpReq) (map sym v) !e))
-                                     (req HttpReq) (head-p bool) (wr-tmo i64) (cache WireCache))
-                                    -> (? WireCache) (!io !actors !e)
+  ;; Inspect a fresh response header map only when it is not the cached single-entry map.
+  (def- (repeat-content-type h) ((headers0 h) (cache WireCache)) -> (? str)
+    (let ((headers (if (fx= 0 1) 'headers headers0)))
+      (cond
+        ((and (not (null (at cache 5))) (eq headers (at cache 5))) (at cache 2))
+        ((and (mapp headers) (fx= (len headers) 1))
+         (let ((ct (get headers "content-type"))) (if (stringp ct) ct nil)))
+        (t nil))))
+
+  ;; Always run the handler. Only reuse response framing when status, body and content-type objects
+  ;; match and both requests agree on HEAD. Returns the next cache, or nil to stop.
+  (def- (serve-keep-alive v !e) ((fd i64) (handler (fn (HttpReq) (map sym v) !e))
+                                 (req HttpReq) (head-p bool) (wr-tmo i64) (cache WireCache))
+                                -> (? WireCache) (!io !actors !e)
     (let ((resp (handler req)))
       (if (or (not (mapp resp)) (and (has resp ':streamed) (not (null (get resp ':streamed)))))
         (if (serve-response fd resp t head-p wr-tmo) cache nil)
         (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
                (status (if (and (numberp s0) (not (f64p s0))) (int s0) 200))
-               (h0 (if (has resp ':headers) (get resp ':headers) nil))
-               (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
+               (hdrs0 (if (has resp ':headers) (get resp ':headers) nil))
                (b0 (if (has resp ':body) (get resp ':body) ""))
                (body0 (if (stringp b0) b0 ""))
-               (ct (if (fx= (len hdrs) 1) (get hdrs "content-type") nil)))
-          (if (and (fx> (len (at cache 3)) 0) (fx= status (at cache 0)) (eq body0 (at cache 1)) (eq ct (at cache 2)))
+               (ct (repeat-content-type hdrs0 cache)))
+          (if (and (not (null ct)) (fx= status (at cache 0)) (eq body0 (at cache 1))
+                   (eq ct (at cache 2)) (eq head-p (at cache 4)))
             (if (write-http-wire fd (at cache 3) wr-tmo) cache nil)
             (let* ((line (cond ((fx= status 200) "HTTP/1.1 200 OK\r\n")
                                ((fx= status 404) "HTTP/1.1 404 Not Found\r\n")
@@ -861,12 +869,14 @@
                 ((and (not (null line)) (not (null type-line)) (stringp ct))
                  (let ((wire (format-simple-response line type-line "connection: keep-alive\r\n\r\n"
                                (if head-p "" body0) (len body0) nil)))
-                   (if (write-http-wire fd wire wr-tmo) (vec (if (fx= status 200) 200 404) body0 ct wire) nil)))
+                   (if (write-http-wire fd wire wr-tmo)
+                     (vec (if (fx= status 200) 200 404) body0 ct wire head-p
+                       (if (mapp hdrs0) (coerce-resp-hdrs hdrs0) nil)) nil)))
                 ((serve-response fd resp t head-p wr-tmo) cache)
                 (t nil))))))))
 
-  ;; Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-  ;; back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+  ;; Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+  ;; the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
   (def- (conn-serve-repeated v !e) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                                     (rem-reqs i64) (wire str) (req HttpReq) (head-p bool)
                                     (want i64) (rd-tmo i64) (wr-tmo i64) (cache WireCache)) -> sym (!io !actors !e)
@@ -875,15 +885,14 @@
         ((null chunk) 'timeout)
         ((fx= (len chunk) 0) 'eof)
         ((and (fx> rem-reqs 1) (equal chunk wire))
-         (let ((next (serve-repeat-request fd handler req head-p wr-tmo cache)))
-           (if (null next)
-             'done
+         (let ((next (serve-keep-alive fd handler req head-p wr-tmo cache)))
+           (if (null next) 'done
              (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) wire req head-p want rd-tmo wr-tmo next))))
-        (t (conn-serve-loop fd chunk 0 handler cfg rem-reqs)))))
+        (t (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache)))))
 
   ;; Serves sequential requests, retaining an unread pipeline suffix via its cursor.
   (def- (conn-serve-loop v !e) ((fd i64) (buf str) (start i64) (handler (fn (HttpReq) (map sym v) !e))
-                                (cfg HttpCfg) (rem-reqs i64)) -> sym (!io !actors !e)
+                                (cfg HttpCfg) (rem-reqs i64) (cache WireCache)) -> sym (!io !actors !e)
     (if (fx<= rem-reqs 0)
       'max-requests
       (let* ((rr (read-http-request fd buf start cfg))
@@ -907,13 +916,16 @@
                  (req (if (eq req-ka ka) req0 (put req0 ':keep-alive ka)))
                  (wr-tmo (get cfg ':write-timeout-ms))
                  (head-p (equal (get req ':method) "HEAD")))
-            (cond
-              ((not (serve-tcp-request fd handler req ka head-p wr-tmo)) 'done)
-              ((at rr 5)
-               (let ((lim (fx+ (get cfg ':max-header-bytes) 4)))
-                 (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) next-buf req head-p
-                   (if (fx< lim 4096) lim 4096) (get cfg ':read-timeout-ms) wr-tmo (empty-wire-cache))))
-              (t (conn-serve-loop fd next-buf next-start handler cfg (fx- rem-reqs 1)))))))))
+            (if (not ka)
+              (progn (serve-tcp-request fd handler req nil head-p wr-tmo) 'done)
+              (let ((next (serve-keep-alive fd handler req head-p wr-tmo cache)))
+                (cond
+                  ((null next) 'done)
+                  ((at rr 5)
+                   (let ((lim (fx+ (get cfg ':max-header-bytes) 4)))
+                     (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) next-buf req head-p
+                       (if (fx< lim 4096) lim 4096) (get cfg ':read-timeout-ms) wr-tmo next)))
+                  (t (conn-serve-loop fd next-buf next-start handler cfg (fx- rem-reqs 1) next))))))))))
 
   ;; RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
   ;; response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
@@ -940,7 +952,7 @@
   (def- (conn-actor v !e) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                            (reaper (pid HttpReaperMsg))) -> sym
                           (!io !actors !e)
-    (let ((tag (conn-serve-loop fd "" 0 handler cfg (get cfg ':max-keep-alive-requests))))
+    (let ((tag (conn-serve-loop fd "" 0 handler cfg (get cfg ':max-keep-alive-requests) (empty-wire-cache))))
       (if (or (eq tag 'eof) (eq tag 'eof-partial)) nil (linger-drain fd 0)))
     (net/acr-tcp-close fd)
     (send reaper (cons 'closed (cons (self) nil)))

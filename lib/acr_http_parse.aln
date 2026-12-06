@@ -105,33 +105,9 @@
   (def- ows-byte-p ((b i64)) -> bool
     (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
 
-  ;; Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n.
-  (def- find-upper-loop ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((let ((b (char-code-at s i)))
-         (and (fx>= b 65) (fx<= b 90)))
-       i)
-      (t (find-upper-loop s (fx+ i 1) n))))
-
-  ;; Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
-  (def- lower-chunks-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((u (find-upper-loop s i n)))
-        (if (fx>= u n)
-          (bytes-concat (reverse (if (fx> n i) (cons (sub s i n) acc) acc)))
-          (let* ((acc1 (if (fx> u i) (cons (sub s i u) acc) acc))
-                 (lb (bytes-byte (fx+ (char-code-at s u) 32))))
-            (lower-chunks-loop s (fx+ u 1) n (cons lb acc1)))))))
-
-  ;; Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase.
+  ;; Lowercase field bytes without building and concatenating intermediate lists of chunks.
   (def- ascii-lower ((s str)) -> str
-    (let* ((n (len s))
-           (u (find-upper-loop s 0 n)))
-      (if (fx>= u n)
-        s
-        (lower-chunks-loop s 0 n nil))))
+    (bytes-ascii-downcase s))
 
   ;; Advances index i past leading HTTP optional whitespace.
   (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
@@ -331,23 +307,21 @@
       (and (fx= (fx- hi lo) n)
            (or (string-eq-at raw lo target) (eq-ci-slice-loop raw lo target 0 n)))))
 
-  ;; Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
-  (def- intern-header-name ((raw str) (lo i64) (hi i64)) -> str
-    (let ((n (fx- hi lo)))
-      (cond
-        ((fx= n 4) (if (eq-ci-slice-p raw lo hi "host") "host" (ascii-lower (sub raw lo hi))))
-        ((fx= n 6) (if (eq-ci-slice-p raw lo hi "accept") "accept" (ascii-lower (sub raw lo hi))))
-        ((fx= n 10)
-         (cond
-           ((eq-ci-slice-p raw lo hi "connection") "connection")
-           ((eq-ci-slice-p raw lo hi "user-agent") "user-agent")
-           ((eq-ci-slice-p raw lo hi "set-cookie") "set-cookie")
-           (t (ascii-lower (sub raw lo hi)))))
-        ((fx= n 12) (if (eq-ci-slice-p raw lo hi "content-type") "content-type" (ascii-lower (sub raw lo hi))))
-        ((fx= n 14) (if (eq-ci-slice-p raw lo hi "content-length") "content-length" (ascii-lower (sub raw lo hi))))
-        ((fx= n 15) (if (eq-ci-slice-p raw lo hi "accept-encoding") "accept-encoding" (ascii-lower (sub raw lo hi))))
-        ((fx= n 17) (if (eq-ci-slice-p raw lo hi "transfer-encoding") "transfer-encoding" (ascii-lower (sub raw lo hi))))
-        (t (ascii-lower (sub raw lo hi))))))
+  ;; Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
+  (def- common-header-name ((raw str) (lo i64) (hi i64)) -> (? str)
+    (case (fx- hi lo)
+      (4 (if (eq-ci-slice-p raw lo hi "host") "host" nil))
+      (6 (if (eq-ci-slice-p raw lo hi "accept") "accept" nil))
+      (10 (cond
+            ((eq-ci-slice-p raw lo hi "user-agent") "user-agent")
+            ((eq-ci-slice-p raw lo hi "connection") "connection")
+            ((eq-ci-slice-p raw lo hi "set-cookie") "set-cookie")
+            (t nil)))
+      (12 (if (eq-ci-slice-p raw lo hi "content-type") "content-type" nil))
+      (14 (if (eq-ci-slice-p raw lo hi "content-length") "content-length" nil))
+      (15 (if (eq-ci-slice-p raw lo hi "accept-encoding") "accept-encoding" nil))
+      (17 (if (eq-ci-slice-p raw lo hi "transfer-encoding") "transfer-encoding" nil))
+      (else nil)))
 
   ;; Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
   (def- tchar-p ((b i64)) -> bool
@@ -367,6 +341,13 @@
   ;; Returns t if s[lo..hi) is a non-empty RFC 9110 token.
   (def- token-range-p ((s str) (lo i64) (hi i64)) -> bool
     (and (fx< lo hi) (token-loop s lo hi)))
+
+  ;; Validate unknown field names before normalizing; a known name already proves token syntax.
+  (def- parse-header-name ((raw str) (lo i64) (hi i64)) -> (? str)
+    (let ((known (common-header-name raw lo hi)))
+      (cond (known known)
+            ((token-range-p raw lo hi) (ascii-lower (sub raw lo hi)))
+            (t nil))))
 
   ;; Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
   (def- atom-loop ((s str) (i i64) (n i64)) -> bool
@@ -422,35 +403,32 @@
         (merge-dups-loop (put acc k nv) dups (cdr keys)))))
 
   ;; Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-  ;; fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-  ;; Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
-  ;; non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
-  ;; rejects duplicate Host fields on requests.
-  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc HttpHeaders) (dups (map str (list str)))
-                            (ndups i64) (reject-dup-host bool)) -> (? HttpHeaders)
+  ;; fields as merge-dups-loop does. Allocate the duplicate buffer only when a field repeats.
+  ;; The first CR must be followed by LF within the range; token and value checks reject bare LF and
+  ;; obs-fold. The final field line ends at n because the caller has already found the head delimiter.
+  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc HttpHeaders)
+                            (dups (? (map str (list str)))) (reject-dup-host bool)) -> (? HttpHeaders)
     (if (fx>= pos n)
-      (if (fx= ndups 0) acc (merge-dups-loop acc dups (map-keys dups)))
-      (let* ((crlf (string-find raw "\r\n" pos))
-             (eol (if (fx>= crlf 0) crlf n))
-             (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n)))
-        (if (fx= eol pos)
-          (parse-headers-loop raw next-pos n acc dups ndups reject-dup-host)
-          (let ((colon (bytes-find-byte raw pos 58)))
-            (if (or (fx< colon 0) (fx>= colon eol)
-                    (not (token-range-p raw pos colon))
-                    (not (no-ctl-loop raw (fx+ colon 1) eol)))
-              nil
-              (let* ((k (intern-header-name raw pos colon))
-                     (vlo (trim-left-idx raw (fx+ colon 1) eol))
-                     (vhi (trim-right-idx raw vlo eol))
-                     (v (if (fx< vlo vhi) (sub raw vlo vhi) "")))
-                (if (has acc k)
-                  (if (and reject-dup-host (equal k "host"))
-                    nil
-                    (parse-headers-loop raw next-pos n acc
-                      (put dups k (cons v (if (has dups k) (get dups k) nil)))
-                      (fx+ ndups 1) reject-dup-host))
-                  (parse-headers-loop raw next-pos n (put acc k v) dups ndups reject-dup-host)))))))))
+      (if (null dups) acc (merge-dups-loop acc dups (map-keys dups)))
+      (let* ((cr (bytes-find-byte raw pos 13))
+             (eol (if (and (fx>= cr 0) (fx< cr n)) cr n))
+             (next-pos (fx+ eol 2)))
+        (cond
+          ((and (fx< eol n) (or (fx>= (fx+ eol 1) n) (not (fx= (byte raw (fx+ eol 1)) 10)))) nil)
+          ((fx= eol pos) (parse-headers-loop raw next-pos n acc dups reject-dup-host))
+          (t
+           (let* ((colon (bytes-find-byte raw pos 58))
+                  (k (if (and (fx> colon pos) (fx< colon eol)) (parse-header-name raw pos colon) nil)))
+             (if (or (null k) (not (no-ctl-loop raw (fx+ colon 1) eol))) nil
+               (let* ((vlo (trim-left-idx raw (fx+ colon 1) eol))
+                      (vhi (trim-right-idx raw vlo eol))
+                      (v (if (fx< vlo vhi) (sub raw vlo vhi) "")))
+                 (cond
+                   ((null (get acc k)) (parse-headers-loop raw next-pos n (put acc k v) dups reject-dup-host))
+                   ((and reject-dup-host (equal k "host")) nil)
+                   (t
+                    (let ((extras (if (null dups) (map) dups)))
+                      (parse-headers-loop raw next-pos n acc (put extras k (cons v (get extras k))) reject-dup-host))))))))))))
 
   ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
   (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
@@ -478,30 +456,33 @@
          (let ((d (char-code-at raw (fx+ lo 7))))
            (and (fx>= d 48) (fx<= d 57)))))
 
-  ;; Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
-  ;; Other methods still require a token, and all targets and versions receive the same checks.
+  ;; Validate the bounded request target while finding its first '?'. Return end when there is no query.
+  (def- request-query-offset ((raw str) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end) end
+      (let ((b (byte raw pos)))
+        (cond
+          ((or (fx<= b 32) (fx= b 127)) -1)
+          ((fx= b 63) (if (atom-loop raw (fx+ pos 1) end) pos -1))
+          (t (request-query-offset raw (fx+ pos 1) end))))))
+
+  ;; The fixed-width HTTP version places the second space without scanning the target twice.
+  ;; GET/HEAD prove their method token by matching the literal; other methods still need validation.
   (def- parse-request-line-range ((raw str) (start i64) (n i64)) -> ReqLine
     (let* ((known (cond ((string-eq-at raw start "GET ") "GET")
                         ((string-eq-at raw start "HEAD ") "HEAD")
                         (t nil)))
-           (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (len known)))))
-      (if (or (fx<= sp1 start) (fx>= sp1 n))
+           (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (len known))))
+           (tlo (fx+ sp1 1))
+           (sp2 (fx- n 9)))
+      (if (not (and (fx> sp1 start) (fx< tlo sp2) (fx= (byte raw sp2) 32)
+                    (or known (token-range-p raw start sp1))
+                    (http1-version-range-p raw (fx+ sp2 1) n)))
         (vec 'err "bad request line" "" "" "")
-        (let ((sp2 (bytes-find-byte raw (fx+ sp1 1) 32)))
-          (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= (fx+ sp2 1) n))
-            (vec 'err "bad request line" "" "" "")
-            (let ((tlo (fx+ sp1 1)))
-              (if (not (and (or (not (null known)) (token-range-p raw start sp1))
-                            (atom-loop raw tlo sp2)
-                            (http1-version-range-p raw (fx+ sp2 1) n)))
-                (vec 'err "bad request line" "" "" "")
-                (let* ((method (if (null known) (intern-method raw start sp1) known))
-                       (qidx (bytes-find-byte raw tlo 63))
-                       (has-q (and (fx>= qidx tlo) (fx< qidx sp2)))
-                       (path (if has-q (sub raw tlo qidx) (sub raw tlo sp2)))
-                       (query (if has-q (sub raw (fx+ qidx 1) sp2) ""))
-                       (version (intern-version raw (fx+ sp2 1) n)))
-                  (vec 'ok method path query version)))))))))
+        (let ((qidx (request-query-offset raw tlo sp2)))
+          (if (fx< qidx 0) (vec 'err "bad request line" "" "" "")
+            (vec 'ok (if (null known) (intern-method raw start sp1) known)
+                 (sub raw tlo qidx) (if (fx= qidx sp2) "" (sub raw (fx+ qidx 1) sp2))
+                 (intern-version raw (fx+ sp2 1) n)))))))
 
   ;; Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999.
   (def- status-code-digits-p ((s str) (lo i64) (hi i64)) -> bool
@@ -550,10 +531,10 @@
 
   ;; Determines whether an HTTP connection should be kept alive given version and lowercased headers.
   (def- should-keep-alive-p ((version str) (headers HttpHeaders)) -> bool
-    (let* ((conn0 (if (has headers "connection") (get headers "connection") ""))
+    (let* ((conn0 (get headers "connection"))
            (conn (if (stringp conn0) conn0 "")))
       (cond
-        ((fx= (len conn) 0) (not (equal version "HTTP/1.0")))
+        ((or (null conn) (fx= (len conn) 0)) (not (equal version "HTTP/1.0")))
         ((or (equal conn "keep-alive") (equal conn "Keep-Alive")) t)
         ((or (equal conn "close") (equal conn "Close")) nil)
         ((header-has-token-ci-p conn "close") nil)
@@ -1032,7 +1013,7 @@
 
   ;; Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
   (def http-parse-headers ((raw str) (pos i64) (n i64)) -> (? HttpHeaders)
-    (parse-headers-loop raw pos n (map) (map) 0 nil))
+    (parse-headers-loop raw pos n (map) nil nil))
 
   ;; Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
   (def http-read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> RdRes !io
@@ -1077,7 +1058,7 @@
     (let* ((rline-end (string-find raw "\r\n" base))
            (rl (parse-request-line-range raw base rline-end))
            (headers (if (eq (at rl 0) 'ok)
-                      (parse-headers-loop raw (fx+ rline-end 2) end (map) (map) 0 t)
+                      (parse-headers-loop raw (fx+ rline-end 2) end (map) nil t)
                       nil)))
       (cond
         ((not (eq (at rl 0) 'ok)) (tcp-req-error 'bad-request (at rl 1)))
@@ -1138,7 +1119,7 @@
                       (parse-request-line-range hdr-block 0 rline-end)
                       (vec 'err "invalid header framing" "" "" "")))
                 (headers (if (eq (at rl 0) 'ok)
-                           (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 t)
+                           (parse-headers-loop hdr-block hdr-start hblen (map) nil t)
                            nil)))
            (cond
              ((not (eq (at rl 0) 'ok))

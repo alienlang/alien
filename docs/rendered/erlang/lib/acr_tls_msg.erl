@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 112 fns, 4 structs | 11 effectful]
+% [Alien pure view (erlang) | 116 fns, 4 structs | 11 effectful]
 -module(acr_tls_msg).
--export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
+-export([number_to_string/1, tls_header/2, tls_plain_record/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_ee_cache/1, tls_ee_cache_get/2, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
 -export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0, tlshttpreq/0, tlshttpresp/0]).
 
 %% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
@@ -90,13 +90,23 @@ tlsclientcfg_with_insecure(Rec, Val) -> Rec#tlsclientcfg{insecure = Val}.
 tls_header(Ct, N) ->
     (bytes_byte(Ct) ++ bytes_byte(3) ++ bytes_byte(3) ++ bytes_u16_be(N)).
 
+%% Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+% -spec tls_plain_record(integer(), string()) -> string() | nil.
+tls_plain_record(Ct, Body) ->
+    N = al_len(Body),
+    case ((N > 0) andalso (N =< 16384)) of
+        true -> (tls_header(Ct, N) ++ Body);
+        false -> nil
+    end.
+
 %% Write a bounded nonempty TLSPlaintext record.
 % !caps: !io
 % -spec tls_write_record(integer(), integer(), string()) -> integer() | nil.
 tls_write_record(Fd, Ct, Body) ->
-    case ((al_len(Body) =:= 0) orelse (al_len(Body) > 16384)) of
+    Wire = tls_plain_record(Ct, Body),
+    case (Wire =:= nil orelse Wire =:= []) of
         true -> nil;
-        false -> acr_tcp_write(Fd, (tls_header(Ct, al_len(Body)) ++ Body), 10000)
+        false -> acr_tcp_write(Fd, Wire, 10000)
     end.
 
 %% Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
@@ -915,6 +925,33 @@ tls_cert_msg_self_check() ->
     ((tls_extract_leaf_cert(tls_cert_msg_fixture(Der, "")) =:= Der) andalso
         al_null(tls_extract_leaf_cert(tls_cert_msg_fixture(Der, (bytes_u16_be(18) ++ bytes_u16_be(0))))) andalso
         al_null(tls_extract_cert_chain(tls_cert_msg_fixture(Der, (bytes_u16_be(5) ++ bytes_u16_be(0)))))).
+
+%% Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+%% so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+% local
+% -spec tls_ee_cache_loop(list(string()), list({string(), string()})) -> list({string(), string()}).
+tls_ee_cache_loop(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false -> tls_ee_cache_loop(al_cdr(Names), al_cons(al_cons(al_car(Names), tls_build_ee(al_car(Names))), Acc))
+    end.
+
+%% Cache the no-ALPN message as well as the server's configured ALPN choices.
+% -spec tls_ee_cache(list(string())) -> list({string(), string()}).
+tls_ee_cache(Names) ->
+    al_cons(al_cons("", tls_build_ee("")), tls_ee_cache_loop(Names, nil)).
+
+%% Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+%% selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+% -spec tls_ee_cache_get(list({string(), string()}), string()) -> string().
+tls_ee_cache_get(Cache, Alpn) ->
+    case (Cache =:= nil orelse Cache =:= []) of
+        true -> tls_build_ee(Alpn);
+        false -> case (al_car(al_car(Cache)) =:= Alpn) of
+            true -> al_cdr(al_car(Cache));
+            false -> tls_ee_cache_get(al_cdr(Cache), Alpn)
+        end
+    end.
 
 %% Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 % -spec tls_build_ee(string()) -> string().

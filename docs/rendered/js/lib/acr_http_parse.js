@@ -124,51 +124,11 @@ function acr_http_parse__owsByteP(b) {
   );
 }
 
-/** Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n. */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
-function acr_http_parse__findUpperLoop(s, i, n) {
-  if ((i >= n)) {
-    return n;
-  } else if (al_truthy((() => {
-    const b = al_at(s, i);
-    return (al_bool((b >= 65n)) && al_bool((b <= 90n)));
-  })())) {
-    return i;
-  } else {
-    return acr_http_parse__findUpperLoop(s, al_wrap((i + 1n)), n);
-  }
-}
-
-/** Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices. */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
-function acr_http_parse__lowerChunksLoop(s, i, n, acc) {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const u = acr_http_parse__findUpperLoop(s, i, n);
-    if ((u >= n)) {
-      return bytesConcat(reverse(((n > i) ? cons(al_sub(s, i, n), acc) : acc)));
-    } else {
-      const acc1 = ((u > i) ? cons(al_sub(s, i, u), acc) : acc);
-      const lb = bytesByte(al_wrap((al_at(s, u) + 32n)));
-      return acr_http_parse__lowerChunksLoop(s, al_wrap((u + 1n)), n, cons(lb, acc1));
-    }
-  }
-}
-
-/** Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase. */
+/** Lowercase field bytes without building and concatenating intermediate lists of chunks. */
 // local
 /** @param {string} s @returns {string} */
 function acr_http_parse__asciiLower(s) {
-  const n = al_len(s);
-  const u = acr_http_parse__findUpperLoop(s, 0n, n);
-  if ((u >= n)) {
-    return s;
-  } else {
-    return acr_http_parse__lowerChunksLoop(s, 0n, n, null);
-  }
+  return bytesAsciiDowncase(s);
 }
 
 /** Advances index i past leading HTTP optional whitespace. */
@@ -613,59 +573,75 @@ function acr_http_parse__eqCiSliceP(raw, lo, hi, target) {
   );
 }
 
-/** Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies. */
+/** Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. */
 // local
-/** @param {string} raw @param {bigint} lo @param {bigint} hi @returns {string} */
-function acr_http_parse__internHeaderName(raw, lo, hi) {
-  const n = al_wrap((hi - lo));
-  if ((n === 4n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "host"))) {
-      return "host";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+/** @param {string} raw @param {bigint} lo @param {bigint} hi @returns {(string | null)} */
+function acr_http_parse__commonHeaderName(raw, lo, hi) {
+  switch (al_wrap((hi - lo))) {
+    case 4n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "host"))) {
+        return "host";
+      } else {
+        return null;
+      }
     }
-  } else if ((n === 6n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "accept"))) {
-      return "accept";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    case 6n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "accept"))) {
+        return "accept";
+      } else {
+        return null;
+      }
     }
-  } else if ((n === 10n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "connection"))) {
-      return "connection";
-    } else if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "user-agent"))) {
-      return "user-agent";
-    } else if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "set-cookie"))) {
-      return "set-cookie";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    case 10n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "user-agent"))) {
+        return "user-agent";
+      } else if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "connection"))) {
+        return "connection";
+      } else if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "set-cookie"))) {
+        return "set-cookie";
+      } else {
+        return null;
+      }
     }
-  } else if ((n === 12n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "content-type"))) {
-      return "content-type";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    case 12n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "content-type"))) {
+        return "content-type";
+      } else {
+        return null;
+      }
     }
-  } else if ((n === 14n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "content-length"))) {
-      return "content-length";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    case 14n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "content-length"))) {
+        return "content-length";
+      } else {
+        return null;
+      }
     }
-  } else if ((n === 15n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
-      return "accept-encoding";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    case 15n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
+        return "accept-encoding";
+      } else {
+        return null;
+      }
     }
-  } else if ((n === 17n)) {
-    if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
-      return "transfer-encoding";
-    } else {
-      return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    case 17n:
+    {
+      if (al_truthy(acr_http_parse__eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
+        return "transfer-encoding";
+      } else {
+        return null;
+      }
     }
-  } else {
-    return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+    default:
+    {
+      return null;
+    }
   }
 }
 
@@ -739,6 +715,20 @@ function acr_http_parse__tokenLoop(s, i, n) {
 /** @param {string} s @param {bigint} lo @param {bigint} hi @returns {boolean} */
 function acr_http_parse__tokenRangeP(s, lo, hi) {
   return ((lo < hi) ? acr_http_parse__tokenLoop(s, lo, hi) : null);
+}
+
+/** Validate unknown field names before normalizing; a known name already proves token syntax. */
+// local
+/** @param {string} raw @param {bigint} lo @param {bigint} hi @returns {(string | null)} */
+function acr_http_parse__parseHeaderName(raw, lo, hi) {
+  const known = acr_http_parse__commonHeaderName(raw, lo, hi);
+  if (al_truthy(known)) {
+    return known;
+  } else if (al_truthy(acr_http_parse__tokenRangeP(raw, lo, hi))) {
+    return acr_http_parse__asciiLower(al_sub(raw, lo, hi));
+  } else {
+    return null;
+  }
 }
 
 /** Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL). */
@@ -844,46 +834,43 @@ function acr_http_parse__mergeDupsLoop(acc, dups, keys) {
 
 /**
  * Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
- * fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
- * Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
- * non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
- * rejects duplicate Host fields on requests.
+ * fields as merge-dups-loop does. Allocate the duplicate buffer only when a field repeats.
+ * The first CR must be followed by LF within the range; token and value checks reject bare LF and
+ * obs-fold. The final field line ends at n because the caller has already found the head delimiter.
  */
 // local
-/** @param {string} raw @param {bigint} pos @param {bigint} n @param {AcrHttpParse__HttpHeaders} acc @param {ReadonlyMap<string, readonly string[]>} dups @param {bigint} ndups @param {boolean} rejectDupHost @returns {(AcrHttpParse__HttpHeaders | null)} */
-function acr_http_parse__parseHeadersLoop(raw, pos, n, acc, dups, ndups, rejectDupHost) {
+/** @param {string} raw @param {bigint} pos @param {bigint} n @param {AcrHttpParse__HttpHeaders} acc @param {(ReadonlyMap<string, readonly string[]> | null)} dups @param {boolean} rejectDupHost @returns {(AcrHttpParse__HttpHeaders | null)} */
+function acr_http_parse__parseHeadersLoop(raw, pos, n, acc, dups, rejectDupHost) {
   if ((pos >= n)) {
-    if ((ndups === 0n)) {
+    if ((dups === null)) {
       return acc;
     } else {
       return acr_http_parse__mergeDupsLoop(acc, dups, mapKeys(dups));
     }
   } else {
-    const crlf = stringFind(raw, "\r\n", pos);
-    const eol = ((crlf >= 0n) ? crlf : n);
-    const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
-    if ((eol === pos)) {
-      return acr_http_parse__parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, rejectDupHost);
+    const cr = bytesFindByte(raw, pos, 13n);
+    const eol = (((cr >= 0n) && (cr < n)) ? cr : n);
+    const nextPos = al_wrap((eol + 2n));
+    if (((eol < n) && ((al_wrap((eol + 1n)) >= n) || (!(al_at(raw, al_wrap((eol + 1n))) === 10n))))) {
+      return null;
+    } else if ((eol === pos)) {
+      return acr_http_parse__parseHeadersLoop(raw, nextPos, n, acc, dups, rejectDupHost);
     } else {
       const colon = bytesFindByte(raw, pos, 58n);
-      if (((colon < 0n) ||
-        (colon >= eol) ||
-        (!(al_truthy(acr_http_parse__tokenRangeP(raw, pos, colon)))) ||
-        (!(al_truthy(acr_http_parse__noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
+      const k = (((colon > pos) && (colon < eol)) ? acr_http_parse__parseHeaderName(raw, pos, colon) : null);
+      if (((k === null) || (!(al_truthy(acr_http_parse__noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
         return null;
       } else {
-        const k = acr_http_parse__internHeaderName(raw, pos, colon);
         const vlo = acr_http_parse__trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
         const vhi = acr_http_parse__trimRightIdx(raw, vlo, eol);
         const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
-        if (acc.has(k)) {
-          if ((al_truthy(rejectDupHost) && al_equal(k, "host"))) {
-            return null;
-          } else {
-            return acr_http_parse__parseHeadersLoop(raw, nextPos, n, acc, mapPut(dups, k, cons(v, (dups.has(k) ? (dups.get(k) ?? null) : null))), al_wrap((ndups + 1n)), rejectDupHost);
-          }
+        if (((acc.get(k) ?? null) === null)) {
+          return acr_http_parse__parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, rejectDupHost);
+        } else if ((al_truthy(rejectDupHost) && al_equal(k, "host"))) {
+          return null;
         } else {
-          return acr_http_parse__parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, ndups, rejectDupHost);
+          const extras = ((dups === null) ? new Map() : dups);
+          return acr_http_parse__parseHeadersLoop(raw, nextPos, n, acc, mapPut(extras, k, cons(v, (extras.get(k) ?? null))), rejectDupHost);
         }
       }
     }
@@ -942,36 +929,57 @@ function acr_http_parse__http1VersionRangeP(raw, lo, hi) {
   );
 }
 
+/** Validate the bounded request target while finding its first '?'. Return end when there is no query. */
+// local
+/** @param {string} raw @param {bigint} pos @param {bigint} end @returns {bigint} */
+function acr_http_parse__requestQueryOffset(raw, pos, end) {
+  if ((pos >= end)) {
+    return end;
+  } else {
+    const b = al_at(raw, pos);
+    if (((b <= 32n) || (b === 127n))) {
+      return -1n;
+    } else if ((b === 63n)) {
+      if (al_truthy(acr_http_parse__atomLoop(raw, al_wrap((pos + 1n)), end))) {
+        return pos;
+      } else {
+        return -1n;
+      }
+    } else {
+      return acr_http_parse__requestQueryOffset(raw, al_wrap((pos + 1n)), end);
+    }
+  }
+}
+
 /**
- * Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
- * Other methods still require a token, and all targets and versions receive the same checks.
+ * The fixed-width HTTP version places the second space without scanning the target twice.
+ * GET/HEAD prove their method token by matching the literal; other methods still need validation.
  */
 // local
 /** @param {string} raw @param {bigint} start @param {bigint} n @returns {AcrHttpParse__ReqLine} */
 function acr_http_parse__parseRequestLineRange(raw, start, n) {
   const known = (al_truthy(stringEqAt(raw, start, "GET ")) ? "GET" : (al_truthy(stringEqAt(raw, start, "HEAD ")) ? "HEAD" : null));
   const sp1 = ((known === null) ? bytesFindByte(raw, start, 32n) : al_wrap((start + al_len(known))));
-  if (((sp1 <= start) || (sp1 >= n))) {
+  const tlo = al_wrap((sp1 + 1n));
+  const sp2 = al_wrap((n - 9n));
+  if ((!((sp1 > start) &&
+    (tlo < sp2) &&
+    (al_at(raw, sp2) === 32n) &&
+    (al_truthy(known) || al_truthy(acr_http_parse__tokenRangeP(raw, start, sp1))) &&
+    al_truthy(acr_http_parse__http1VersionRangeP(raw, al_wrap((sp2 + 1n)), n))))) {
     return [sym("err"), "bad request line", "", "", ""];
   } else {
-    const sp2 = bytesFindByte(raw, al_wrap((sp1 + 1n)), 32n);
-    if (((sp2 <= al_wrap((sp1 + 1n))) || (al_wrap((sp2 + 1n)) >= n))) {
+    const qidx = acr_http_parse__requestQueryOffset(raw, tlo, sp2);
+    if ((qidx < 0n)) {
       return [sym("err"), "bad request line", "", "", ""];
     } else {
-      const tlo = al_wrap((sp1 + 1n));
-      if ((!(((!(known === null)) || al_truthy(acr_http_parse__tokenRangeP(raw, start, sp1))) &&
-        al_truthy(acr_http_parse__atomLoop(raw, tlo, sp2)) &&
-        al_truthy(acr_http_parse__http1VersionRangeP(raw, al_wrap((sp2 + 1n)), n))))) {
-        return [sym("err"), "bad request line", "", "", ""];
-      } else {
-        const method = ((known === null) ? acr_http_parse__internMethod(raw, start, sp1) : known);
-        const qidx = bytesFindByte(raw, tlo, 63n);
-        const hasQ = (al_bool((qidx >= tlo)) && al_bool((qidx < sp2)));
-        const path = (al_truthy(hasQ) ? al_sub(raw, tlo, qidx) : al_sub(raw, tlo, sp2));
-        const query = (al_truthy(hasQ) ? al_sub(raw, al_wrap((qidx + 1n)), sp2) : "");
-        const version = acr_http_parse__internVersion(raw, al_wrap((sp2 + 1n)), n);
-        return [sym("ok"), method, path, query, version];
-      }
+      return [
+        sym("ok"),
+        ((known === null) ? acr_http_parse__internMethod(raw, start, sp1) : known),
+        al_sub(raw, tlo, qidx),
+        ((qidx === sp2) ? "" : al_sub(raw, al_wrap((qidx + 1n)), sp2)),
+        acr_http_parse__internVersion(raw, al_wrap((sp2 + 1n)), n)
+      ];
     }
   }
 }
@@ -1060,9 +1068,9 @@ function acr_http_parse__headerHasTokenCiP(val, targetLower) {
 // local
 /** @param {string} version @param {AcrHttpParse__HttpHeaders} headers @returns {boolean} */
 function acr_http_parse__shouldKeepAliveP(version, headers) {
-  const conn0 = (headers.has("connection") ? (headers.get("connection") ?? null) : "");
+  const conn0 = (headers.get("connection") ?? null);
   const conn = (stringp(conn0) ? conn0 : "");
-  if ((al_len(conn) === 0n)) {
+  if (((conn === null) || (al_len(conn) === 0n))) {
     return al_bool((!(al_equal(version, "HTTP/1.0"))));
   } else if ((al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive"))) {
     return true;
@@ -1999,7 +2007,7 @@ function acr_http_parse__httpHeadFramingOkP(blk) {
 /** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers. */
 /** @param {string} raw @param {bigint} pos @param {bigint} n @returns {(AcrHttpParse__HttpHeaders | null)} */
 function acr_http_parse__httpParseHeaders(raw, pos, n) {
-  return acr_http_parse__parseHeadersLoop(raw, pos, n, new Map(), new Map(), 0n, null);
+  return acr_http_parse__parseHeadersLoop(raw, pos, n, new Map(), null, null);
 }
 
 /** Reads exactly want body bytes starting from buf then fd (exported read-exact-body). */
@@ -2058,7 +2066,7 @@ function acr_http_parse__parseTcpRequest(fd, raw, base, end, rdTmo, cfg) {
   const rl = acr_http_parse__parseRequestLineRange(raw, base, rlineEnd);
   const headers = (
     al_eq(al_at(rl, 0n), sym("ok"))
-      ? acr_http_parse__parseHeadersLoop(raw, al_wrap((rlineEnd + 2n)), end, new Map(), new Map(), 0n, true)
+      ? acr_http_parse__parseHeadersLoop(raw, al_wrap((rlineEnd + 2n)), end, new Map(), null, true)
       : null
   );
   if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
@@ -2173,7 +2181,7 @@ function acr_http_parse__tlsReadHttpRequest(conn, buf, cfg) {
     );
     const headers = (
       al_eq(al_at(rl, 0n), sym("ok"))
-        ? acr_http_parse__parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
+        ? acr_http_parse__parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), null, true)
         : null
     );
     if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {

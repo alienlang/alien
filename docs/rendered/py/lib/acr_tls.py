@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 3 structs | 67 effectful]
+# [Alien pure view (python) | 175 fns, 3 structs | 68 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -789,9 +789,11 @@ class AcrTls__TLSConnection:
 # server preference order, client trust anchors (non-empty requests a client certificate), whether a
 # client certificate is mandatory, optional single permitted suite, enabled key exchange groups
 # (X25519MLKEM768 then X25519 by default), and optional session ticket key/lifetime.
+# The private constructor pre-encodes the Certificate (the only stored chain representation)
+# and ALPN messages. Callers cannot install or mutate individual cache entries.
 @dataclass(frozen=True)
 class AcrTls__TLSServerCfg:
-    chain: list[str]
+    cert_msg: str
     key: str
     key_kind: str
     alpn: list[str]
@@ -801,6 +803,8 @@ class AcrTls__TLSServerCfg:
     groups: list[int]
     ticket_key: str
     ticket_lifetime: int
+    cert_request_msg: str
+    ee_cache: list[tuple[str, str]]
 
 # Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
 # is exhausted or body exceeds 16 KiB. Sealing is pure: the owner of seq writes the record at most once.
@@ -914,6 +918,57 @@ def acr_tls__tls_write_hs(fd: int, key: str, iv: str, seq: Word64, msg: str, off
         else:
             return acr_tls__tls_write_hs(fd, key, iv, tls_seq_next(seq), msg, end)
 
+# Seal a handshake suffix into 16 KiB records, newest first, advancing the sequence once per record.
+# Start before transcript end so nil means sealing failed, never an empty flight.
+# local
+def acr_tls__tls_seal_hs_chunks(key: str, iv: str, seq: Word64, tr: str, off: int, acc: list[str]) -> list[str]:
+    end = tls_chunk_end(tr, off)
+    rec = acr_tls__tls_seal(key, iv, seq, 22, al_sub(tr, off, end))
+    if (rec is None):
+        return None
+    elif al_num_eq(end, al_len(tr)):
+        return cons(rec, acc)
+    else:
+        return acr_tls__tls_seal_hs_chunks(key, iv, tls_seq_next(seq), tr, end, cons(rec, acc))
+
+# RFC 8446 §5.1 allows consecutive handshake messages under the same key to share a record.
+# Seal only the suffix after ServerHello, ending at Finished (the key change remains on a record boundary).
+# Nil means an empty flight or failed sealing; callers must abort rather than writing a partial flight.
+# local
+def acr_tls__tls_seal_server_flight(hk: dict[str, str], tr: str, start: int) -> str | None:
+    if (start >= al_len(tr)):
+        return None
+    else:
+        rev = acr_tls__tls_seal_hs_chunks(hk.get(sym("s-key")), hk.get(sym("s-iv")), tls_seq_zero(), tr, start, None)
+        if (rev is None):
+            return None
+        elif (tail(rev) is None):
+            return head(rev)
+        else:
+            return bytes_concat(reverse(rev))
+
+# Send preframed handshake bytes within the remaining deadline (10 s if none is set).
+# A short write must abort; resending an already transmitted prefix corrupts the stream.
+# local
+# !caps: !io
+def acr_tls__tls_write_server_flight(fd: int, deadline: int, wire: str) -> bool:
+    left = tls_ms_left(deadline)
+    return (
+        al_bool((not al_num_eq(left, 0))) and
+        al_equal(acr_tcp_write_opt(fd, wire, (10000 if (left < 0) else left)), al_len(wire))
+    )
+
+# Send a checked ServerHello or HelloRetryRequest with the optional compatibility CCS in one write.
+# local
+# !caps: !io
+def acr_tls__tls_write_server_plain(fd: int, deadline: int, hello: str, send_ccs: bool) -> bool:
+    sh = tls_plain_record(22, hello)
+    return (
+        acr_tls__tls_write_server_flight(fd, deadline, ((sh + tls_header(20, 1) + bytes_byte(1)) if al_truthy(send_ccs) else sh))
+        if (not (sh is None))
+        else None
+    )
+
 # Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
 # local
 def acr_tls__tls_shared_secret(priv: str, peer: str) -> str | None:
@@ -922,6 +977,40 @@ def acr_tls__tls_shared_secret(priv: str, peer: str) -> str | None:
         return None
     else:
         return shared
+
+# Check coalescing across a record boundary: exclude the prefix and use consecutive nonces.
+# local
+def acr_tls__tls_server_flight_self_check() -> bool:
+    key = zero_key()
+    iv = zero_bytes(12)
+    hk = {sym("s-key"): key, sym("s-iv"): iv}
+    first = zero_bytes(16384)
+    tr = ("prefix" + first + "end")
+    wire = acr_tls__tls_seal_server_flight(hk, tr, 6)
+    split = 16406
+    seq = tls_seq_zero()
+    return (
+        al_bool((tls_plain_record(22, "") is None)) and
+        (
+            al_bool((tls_plain_record(22, (first + "x")) is None)) and
+            (
+                al_equal(tls_plain_record(22, first), (tls_header(22, 16384) + first)) and
+                (
+                    al_bool((acr_tls__tls_seal_server_flight(hk, tr, al_len(tr)) is None)) and
+                    (
+                        al_bool((not (wire is None))) and
+                        (
+                            al_bool(al_num_eq(al_len(wire), al_wrap((split + 25)))) and
+                            (
+                                al_equal(acr_tls__tls_decrypt_record([23, al_sub(wire, 0, 5), al_sub(wire, 5, split)], key, iv, seq), cons(22, first)) and
+                                al_equal(acr_tls__tls_decrypt_record([23, al_sub(wire, split, al_wrap((split + 5))), al_sub(wire, al_wrap((split + 5)), al_len(wire))], key, iv, tls_seq_next(seq)), cons(22, "end"))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
 # Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
 # Also covers the HelloRetryRequest random, maximal padded records, the masked Ed25519 window,
@@ -962,7 +1051,15 @@ def acr_tls__acr_tls_self_check() -> bool:
                                                                                                     (
                                                                                                         (
                                                                                                             (
-                                                                                                                (acr_tls__tls_limit_self_check() if al_truthy(tls_kex_self_check()) else None)
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        acr_tls__tls_server_flight_self_check()
+                                                                                                                        if al_truthy(acr_tls__tls_limit_self_check())
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_truthy(tls_kex_self_check())
+                                                                                                                    else None
+                                                                                                                )
                                                                                                                 if al_truthy(x509_self_check())
                                                                                                                 else None
                                                                                                             )
@@ -1700,7 +1797,7 @@ def acr_tls__tls_client_send_finished(fd: int, hk: dict[str, str], cfg: Tlsclien
 # local
 def acr_tls__tls_server_cfg(cert_der: str, seed: str) -> AcrTls__TLSServerCfg:
     return acr_tls__make_tlsservercfg(
-        [cert_der],
+        tls_build_cert([cert_der]),
         seed,
         sym("ed25519"),
         None,
@@ -1709,7 +1806,9 @@ def acr_tls__tls_server_cfg(cert_der: str, seed: str) -> AcrTls__TLSServerCfg:
         0,
         acr_tls__tls_server_groups_default(),
         "",
-        0
+        0,
+        "",
+        tls_ee_cache(None)
     )
 
 # Server key exchange preference: X25519MLKEM768 whenever the client offers it, else X25519.
@@ -1784,17 +1883,20 @@ def acr_tls__acr_tls_server_cfg_opts(cert_der: str, key: str, opts: dict[str, st
             tls_psk_ticket_key_32(tk_raw),
             ("alien-tls13-server-scope-v1" + bytes_u32_be(tlife) + cert_der)
         ) if (not al_equal(tk_raw, "")) else sys_random_bytes(32)))
+        alpn_list = tls_alpn_csv(alpn_s, 0, None)
         return acr_tls__make_tlsservercfg(
-            [cert_der],
+            tls_build_cert([cert_der]),
             ((key + acr_tls__ed25519_pubkey(key)) if al_eq(kind, sym("ed25519")) else key),
             kind,
-            tls_alpn_csv(alpn_s, 0, None),
+            alpn_list,
             roots,
             required,
             pref,
             groups,
             tkey,
-            tlife
+            tlife,
+            ("" if (roots is None) else tls_build_cert_request()),
+            tls_ee_cache(alpn_list)
         )
 
 # A server key is a 32-byte Ed25519 seed or P-256 scalar, or an Ed25519 seed followed by its public key as
@@ -1809,7 +1911,9 @@ def acr_tls__tls_server_key_ok(cfg: AcrTls__TLSServerCfg) -> bool:
 
 # Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
 # accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
-# timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+# A nonnegative timeout-ms is shared by handshake reads and the ServerHello and encrypted flight writes.
+# With no handshake deadline (negative timeout-ms), each of those writes uses a 10 s timeout.
+# On failure the socket is closed and nil returned.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_tls_accept_fd_opts(fd: int, cfg: AcrTls__TLSServerCfg, timeout_ms: int) -> AcrTls__TLSConnection | None:
     return acr_tls__tls_server_hs(fd, cfg, tls_deadline(timeout_ms))
@@ -1849,7 +1953,7 @@ def acr_tls__tls_server_hs(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int) ->
     rec = acr_tls__tls_read_hs(fd, deadline, "", "", tls_seq_zero(), "", 1, None)
     if ((rec is None) or
         (not al_equal(al_at(rec, 1), "")) or
-        (al_len(tls_build_cert(acr_tls__tlsservercfg_chain(cfg))) > 262144) or
+        (al_len(acr_tls__tlsservercfg_cert_msg(cfg)) > 262144) or
         (not al_truthy(acr_tls__tls_server_key_ok(cfg)))):
         return tls_abort(fd)
     else:
@@ -1875,10 +1979,7 @@ def acr_tls__tls_server_hs(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int) ->
 def acr_tls__tls_server_retry(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int, ch1: str, hello1: Tlshello, cipher: int, group: int) -> AcrTls__TLSConnection | None:
     sid = al_at(hello1, 1)
     hrr = tls_build_hrr(sid, cipher, group)
-    sent = (
-        al_bool((not (tls_write_record(fd, 22, hrr) is None))) and
-        (al_equal(sid, "") or al_bool((not (tls_write_record(fd, 20, bytes_byte(1)) is None))))
-    )
+    sent = acr_tls__tls_write_server_plain(fd, deadline, hrr, al_bool((not al_equal(sid, ""))))
     rec = (
         acr_tls__tls_read_hs(fd, deadline, "", "", tls_seq_zero(), "", 1, True)
         if al_truthy(sent)
@@ -1940,7 +2041,23 @@ def acr_tls__tls_server_try_psk(cfg: AcrTls__TLSServerCfg, hrr_pfx: str, ch: str
     assert al_truthy(pair(i64, tlsserverticket)), "ensures"
     return result
 
-# Answer with ServerHello (X25519 or X25519MLKEM768, with optional psk_dhe_ke resumption), then encrypted flight.
+# Extend the transcript through EncryptedExtensions and the server identity messages, when not resuming.
+# Certificate and other static messages are cached in the profile. Nil when signing fails.
+# local
+def acr_tls__tls_server_auth_transcript(cfg: AcrTls__TLSServerCfg, tr: str, alpn: str, resumed: bool) -> str | None:
+    ee = tls_ee_cache_get(acr_tls__tlsservercfg_ee_cache(cfg), alpn)
+    if al_truthy(resumed):
+        return (tr + ee)
+    else:
+        tr1 = (tr + ee + acr_tls__tlsservercfg_cert_request_msg(cfg) + acr_tls__tlsservercfg_cert_msg(cfg))
+        cv = acr_tls__tls_build_cv(acr_tls__tlsservercfg_key(cfg), acr_tls__tlsservercfg_key_kind(cfg), sha256(tr1), None)
+        if (cv is None):
+            return None
+        else:
+            return (tr1 + cv)
+
+# Validate the PSK binder before sending ServerHello (+ CCS, unless already sent after HRR).
+# Write it before deriving handshake keys and signing so the client can do its key exchange in parallel.
 # local
 # !caps: (!io !fs-ro)
 def acr_tls__tls_server_hello(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int, hrr_pfx: str, ch: str, hello: Tlshello, cipher: int, ccs_sent: bool, kx: tuple[int, str]) -> AcrTls__TLSConnection | None:
@@ -1951,71 +2068,36 @@ def acr_tls__tls_server_hello(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int,
         return tls_abort(fd)
     else:
         alpn = tls_alpn_select(acr_tls__tlsservercfg_alpn(cfg), al_at(hello, 3))
-        psk_sel0 = acr_tls__tls_server_try_psk(cfg, hrr_pfx, ch, cipher, alpn)
-        bad_binder = (al_bool((not (psk_sel0 is None))) and al_bool((head(psk_sel0) < 0)))
-        psk_sel = (None if al_truthy(bad_binder) else psk_sel0)
+        psk_sel = acr_tls__tls_server_try_psk(cfg, hrr_pfx, ch, cipher, alpn)
         psk_idx = (-1 if (psk_sel is None) else head(psk_sel))
-        psk = (zero_key() if (psk_sel is None) else tlsserverticket_psk(tail(psk_sel)))
-        resumed = al_bool((not (psk_sel is None)))
-        peer0 = ("" if (psk_sel is None) else tlsserverticket_peer_cert(tail(psk_sel)))
-        sh = tls_build_server_hello_psk(al_at(rnd, 1), kx[0], head(ks), sid, cipher, psk_idx)
-        tr = ((hrr_pfx + ch) + sh)
-        hk = tls_psk_derive_hs_secrets(psk, tail(ks), sha256(tr), tls_cipher_key_len(cipher))
-        if al_truthy(bad_binder):
-            return tls_abort(fd)
-        elif ((tls_write_record(fd, 22, sh) is None) or
-            ((not al_truthy(ccs_sent)) and
-                (not al_equal(sid, "")) and
-                (tls_write_record(fd, 20, bytes_byte(1)) is None))):
-            return tls_abort(fd)
-        elif al_truthy(resumed):
-            return acr_tls__tls_server_send_resumed_flight(fd, cfg, hk, tr, deadline, cipher, alpn, peer0)
-        else:
-            return acr_tls__tls_server_send_flight(fd, cfg, hk, tr, deadline, cipher, alpn)
-
-# Write resumed server flight (EncryptedExtensions + Finished only, skipping Certificate/CV).
-# local
-# !caps: (!io !fs-ro)
-def acr_tls__tls_server_send_resumed_flight(fd: int, cfg: AcrTls__TLSServerCfg, hk: dict[str, str], tr: str, deadline: int, cipher: int, alpn: str, peer: str) -> AcrTls__TLSConnection | None:
-    sk = hk.get(sym("s-key"))
-    iv = hk.get(sym("s-iv"))
-    ee = tls_build_ee(alpn)
-    tr1 = (tr + ee)
-    fin = tls_build_finished(hk.get(sym("s-hs")), sha256(tr1))
-    s1 = acr_tls__tls_write_hs(fd, sk, iv, tls_seq_zero(), ee, 0)
-    s2 = (None if (s1 is None) else acr_tls__tls_write_hs(fd, sk, iv, s1, fin, 0))
-    if (s2 is None):
-        return tls_abort(fd)
-    else:
-        tr2 = (tr1 + fin)
-        return acr_tls__tls_server_client_fin(fd, cfg, hk, tr2, tr2, deadline, tls_seq_zero(), "", True, cipher, alpn, peer, True)
-
-# Write EncryptedExtensions, CertificateRequest (when client roots are configured), Certificate,
-# CertificateVerify and Finished, splitting large messages without resetting their sequence number.
-# local
-# !caps: (!io !fs-ro)
-def acr_tls__tls_server_send_flight(fd: int, cfg: AcrTls__TLSServerCfg, hk: dict[str, str], tr: str, deadline: int, cipher: int, alpn: str) -> AcrTls__TLSConnection | None:
-    sk = hk.get(sym("s-key"))
-    iv = hk.get(sym("s-iv"))
-    ee = tls_build_ee(alpn)
-    cr = ("" if (acr_tls__tlsservercfg_client_roots(cfg) is None) else tls_build_cert_request())
-    cert = tls_build_cert(acr_tls__tlsservercfg_chain(cfg))
-    tr_2 = (tr + ee + cr + cert)
-    cv = acr_tls__tls_build_cv(acr_tls__tlsservercfg_key(cfg), acr_tls__tlsservercfg_key_kind(cfg), sha256(tr_2), None)
-    if (cv is None):
-        return tls_abort(fd)
-    else:
-        tr_3 = (tr_2 + cv)
-        fin = tls_build_finished(hk.get(sym("s-hs")), sha256(tr_3))
-        seq = acr_tls__tls_write_hs(fd, sk, iv, tls_seq_zero(), ee, 0)
-        seq_2 = (None if (seq is None) else acr_tls__tls_write_hs(fd, sk, iv, seq, cr, 0))
-        seq_3 = (None if (seq_2 is None) else acr_tls__tls_write_hs(fd, sk, iv, seq_2, cert, 0))
-        seq_4 = (None if (seq_3 is None) else acr_tls__tls_write_hs(fd, sk, iv, seq_3, cv, 0))
-        seq_5 = (None if (seq_4 is None) else acr_tls__tls_write_hs(fd, sk, iv, seq_4, fin, 0))
-        if (seq_5 is None):
+        if ((not (psk_sel is None)) and (psk_idx < 0)):
             return tls_abort(fd)
         else:
-            return acr_tls__tls_server_read_fin(fd, cfg, hk, (tr_3 + fin), deadline, cipher, alpn)
+            sh = tls_build_server_hello_psk(al_at(rnd, 1), kx[0], head(ks), sid, cipher, psk_idx)
+            if (not al_truthy(acr_tls__tls_write_server_plain(fd, deadline, sh, (al_bool((not al_truthy(ccs_sent))) and al_bool((not al_equal(sid, ""))))))):
+                return tls_abort(fd)
+            else:
+                return acr_tls__tls_server_encrypted_flight(fd, cfg, deadline, (hrr_pfx + ch + sh), tail(ks), cipher, alpn, psk_sel)
+
+# Seal the full or resumed flight before the second write, then read the peer's handshake flight.
+# Signing, sealing or a short write fails closed without retrying any encrypted sequence number.
+# local
+# !caps: (!io !fs-ro)
+def acr_tls__tls_server_encrypted_flight(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int, tr: str, shared: str, cipher: int, alpn: str, psk_sel: tuple[int, Tlsserverticket] | None) -> AcrTls__TLSConnection | None:
+    psk = (zero_key() if (psk_sel is None) else tlsserverticket_psk(tail(psk_sel)))
+    hk = tls_psk_derive_hs_secrets(psk, shared, sha256(tr), tls_cipher_key_len(cipher))
+    auth = acr_tls__tls_server_auth_transcript(cfg, tr, alpn, al_bool((not (psk_sel is None))))
+    if (auth is None):
+        return tls_abort(fd)
+    else:
+        tr_fin = (auth + tls_build_finished(hk.get(sym("s-hs")), sha256(auth)))
+        wire = acr_tls__tls_seal_server_flight(hk, tr_fin, al_len(tr))
+        if ((wire is None) or (not al_truthy(acr_tls__tls_write_server_flight(fd, deadline, wire)))):
+            return tls_abort(fd)
+        elif (psk_sel is None):
+            return acr_tls__tls_server_read_fin(fd, cfg, hk, tr_fin, deadline, cipher, alpn)
+        else:
+            return acr_tls__tls_server_client_fin(fd, cfg, hk, tr_fin, tr_fin, deadline, tls_seq_zero(), "", True, cipher, alpn, tlsserverticket_peer_cert(tail(psk_sel)), True)
 
 # Read the client's second flight. Without client authentication only Finished is expected; otherwise
 # Certificate comes first, and an empty one is accepted only when a client certificate is optional.
@@ -2094,16 +2176,19 @@ def acr_tls__tls_server_emit_ticket(conn: AcrTls__TLSConnection, cfg: AcrTls__TL
 # !caps: (!io !fs-ro)
 def acr_tls__tls_server_client_fin(fd: int, cfg: AcrTls__TLSServerCfg, hk: dict[str, str], tr: str, ftr: str, deadline: int, seq: Word64, buf: str, allow_ccs: bool, cipher: int, alpn: str, peer: str, resumed: bool) -> AcrTls__TLSConnection | None:
     fin = acr_tls__tls_read_hs(fd, deadline, hk.get(sym("c-key")), hk.get(sym("c-iv")), seq, buf, 20, allow_ccs)
-    if ((not (fin is None)) and
-        al_equal(al_at(fin, 1), "") and
-        al_truthy(tls_finished_ok(al_at(fin, 0), hk.get(sym("c-hs")), sha256(ftr)))):
-        hs = hk.get(sym("hs-secret"))
-        ak = tls13_derive_app_secrets(hs, sha256(tr), tls_cipher_key_len(cipher))
-        rms = tls_psk_resumption_master(hs, sha256((ftr + al_at(fin, 0))))
-        conn = acr_tls__tls_app_connection(fd, ak, None, cipher, alpn, peer, resumed, rms)
-        return acr_tls__tls_server_emit_ticket(conn, cfg, rms, cipher, alpn, peer)
-    else:
+    if ((fin is None) or (not al_equal(al_at(fin, 1), ""))):
         return tls_abort(fd)
+    else:
+        fin_hash = sha256(ftr)
+        if (not al_truthy(tls_finished_ok(al_at(fin, 0), hk.get(sym("c-hs")), fin_hash))):
+            return tls_abort(fd)
+        else:
+            hs = hk.get(sym("hs-secret"))
+            app_hash = (fin_hash if al_eq(tr, ftr) else sha256(tr))
+            ak = tls13_derive_app_secrets(hs, app_hash, tls_cipher_key_len(cipher))
+            rms = tls_psk_resumption_master(hs, sha256((ftr + al_at(fin, 0))))
+            conn = acr_tls__tls_app_connection(fd, ak, None, cipher, alpn, peer, resumed, rms)
+            return acr_tls__tls_server_emit_ticket(conn, cfg, rms, cipher, alpn, peer)
 
 # Whether this side still owes the peer its own KeyUpdate.
 # local
