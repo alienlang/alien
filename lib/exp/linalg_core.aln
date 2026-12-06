@@ -568,6 +568,39 @@
         (merge-flat-strips strips ranges (fx+ idx 1) nb n
           (copy-f64-into st 0 dst (fx* r0 n) 0 cnt)))))
 
+  ;; Packs only the worker's column band, keeping B as a flat leaf across the fork.
+  (def- gemm-pack-b-band ((b f64-vec) (k i64) (n i64) (j i64) (end i64) (acc (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= j end)
+      (apply vec (reverse acc))
+      (gemm-pack-b-band b k n (fx+ j 1) end (cons (gemm-copy-col b (f64-vec-make k 0.0) 0 k j n) acc))))
+
+  ;; Gathers one strided column into a contiguous dot-product operand.
+  (def- gemm-copy-col ((b f64-vec) (d !f64-vec) (i i64) (k i64) (off i64) (stride i64)) -> f64-vec
+    (if (fx>= i k)
+      d
+      (gemm-copy-col b (put d i (at b off)) (fx+ i 1) k (fx+ off stride) stride)))
+
+  ;; Scatters flat column bands back to row-major order without reordering any arithmetic.
+  (def- merge-col-bands ((bands (vec f64-vec)) (ranges (vec (pair i64 i64)))
+                         (d !f64-vec) (m i64) (n i64) (r i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= r m) d)
+      ((fx>= j (len bands)) (merge-col-bands bands ranges d m n (fx+ r 1) 0))
+      (t (let* ((span (at ranges j)) (start (car span)) (w (fx- (cdr span) start)))
+           (merge-col-bands bands ranges
+             (copy-f64-into (at bands j) (fx* r w) d (fx+ (fx* r n) start) 0 w) m n r (fx+ j 1))))))
+
+  ;; Packs A once for all column-band tasks; each worker packs only the B columns it uses.
+  (def- gemm-par-col-bands ((ad f64-vec) (bd f64-vec) (m i64) (k i64) (n i64)) -> f64-vec
+    (let* ((arows (pack-rows-loop ad (alloc-zeros-f64 k) 0 m k nil))
+           (ranges (gemm-strip-ranges 0 8 n nil))
+           (cols (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
+                            (let* ((start (car rg)) (end (cdr rg)) (w (fx- end start))
+                                   (bt (gemm-pack-b-band bd k n start end nil)))
+                              (gemm-dot-strip arows bt (f64-vec-make (fx* m w) 0.0) 0 m w 0 0)))
+                   ranges)))
+      (merge-col-bands cols ranges (f64-vec-make (fx* m n) 0.0) m n 0 0)))
+
   ;; Shared validated GEMM entrypoint supporting sequential (par-p = nil) and bit-identical pmap-vec (par-p = t) execution.
   (def- mat-mul-impl ((a Matrix) (b Matrix) (par-p bool)) -> (res/Result Matrix str)
     (match (mat-validate a)
@@ -592,6 +625,11 @@
                  (if (f64-vec-all-finite-p out)
                    (res/Ok (make-matrix m n out))
                    (res/Err "linalg: overflow in mat-mul"))))
+              ((and par-p (fx>= m 384) (fx>= n 384) (fx>= k 384))
+               (let ((out (gemm-par-col-bands ad (matrix-data b) m k n)))
+                 (if (f64-vec-all-finite-p out)
+                   (res/Ok (make-matrix m n out))
+                   (res/Err "linalg: overflow in mat-mul-par"))))
               ((and par-p (fx>= m 8) (fx>= (fx* (fx* m n) k) 262144))
                (let* ((arows (mat-to-rows a))
                       (bt (mat-to-cols b))

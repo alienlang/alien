@@ -1,48 +1,92 @@
-# Alien FFT & Dense Linear Algebra 6-Language Benchmark (`bench/linalg_fft/`)
+# Alien FFT and Dense Linear Algebra Benchmark
 
-Reproducible, checksum-verified cross-language benchmark comparing pure `--caps none --strict-types`
-`exp.fft` and `exp.linalg` (`Alien -O2`, AVX2+FMA3) against clean idiomatic **C (`gcc -O3 -mavx2 -mfma`)**,
-**Rust (`rustc -O -C target-feature=+avx2,+fma`)**, **Go (`go build`)**, **Node.js (`Float64Array`)**,
-and **NumPy (`OpenBLAS` / `pocketfft`)**.
+Checksum-verified comparison of pure `exp.fft` and `exp.linalg` on x86-64. Both Alien arms use `-O2 --strict-types`
+with the same compiler. The library tests separately enforce `--caps none`; the timer and report driver use `!io`.
+The C (`gcc -O3 -mavx2 -mfma`), Rust (`rustc -O -C target-feature=+avx2,+fma`), Go, Node.js and NumPy arms are unchanged.
 
-## Workloads
+## Results
 
-- **1D Complex FFT**: `fft_64k` (`N = 65,536`), `fft_1m` (`N = 1,048,576`)
-- **1D Real FFT**: `rfft_1m` (`N = 1,048,576`)
-- **2D Complex FFT**: `fft2_512` (`512 x 512`, 1c, cache-blocked transpose in C/Rust/Alien) and `fft2_512_8c` (Alien 8c `pmap-vec`)
-- **Dense GEMM**: `gemm_256_1c`, `gemm_256_8c`, `gemm_512_1c`, `gemm_512_8c`
-- **Dense Solvers & Decompositions**: `lu_solve_256`, `chol_256`, `qr_256`
+Seven interleaved rounds on an AMD EPYC Genoa, pinned to CPU 80 (1c) or CPUs 80-87 (8c).
+Times are medians in milliseconds. The table records the initial topic revision (`5715db70d`). The Before arm uses
+library sources at `c408b6025`. The compiler was built from `6f5eae119` for both Alien arms. Compiler and interpreter
+versions are in [results.json](results.json).
 
-## Latest Results (7 Interleaved Rounds, Pinned Cores)
+```text
+start: 00:55:24 up 1 day,  5:34,  0 users,  load average: 41.32, 41.77, 33.55
+end:   00:56:33 up 1 day,  5:35,  0 users,  load average: 56.22, 45.74, 35.50
+```
 
-| Workload | Alien -O2 (ms) | C -O3 AVX2 (ms) | Rust -O AVX2 (ms) | Go (ms) | Node (ms) | NumPy (ms) |
-|---|---:|---:|---:|---:|---:|---:|
-| `fft_64k` | 2.63 | 1.76 | 1.83 | 1.97 | 2.54 | 1.17 |
-| `fft_1m` | 88.83 | 80.10 | 79.14 | 87.19 | 89.05 | 27.50 |
-| `rfft_1m` | 53.38 | 27.77 | 26.99 | 28.60 | 34.68 | 13.04 |
-| `fft2_512` | 16.94 | 7.87 | 8.18 | 16.24 | 20.83 | 4.37 |
-| `fft2_512_8c` | 6.43 | -- | -- | -- | -- | -- |
-| `gemm_256_1c` | 3.15 | 4.07 | 6.90 | 7.69 | 20.20 | 0.60 |
-| `gemm_256_8c` | 1.40 | 1.28 | 2.00 | 2.17 | -- | 6.00 |
-| `gemm_512_1c` | 22.61 | 34.35 | 56.10 | 62.04 | 154.95 | 4.96 |
-| `gemm_512_8c` | 7.17 | 4.59 | 7.89 | 10.86 | -- | 1.30 |
-| `lu_solve_256` | 3.20 | 1.08 | 1.47 | 3.38 | 7.49 | 0.56 |
-| `chol_256` | 1.82 | 1.17 | 1.62 | 1.85 | 3.26 | 0.80 |
-| `qr_256` | 8.16 | 7.84 | 10.08 | 18.43 | 28.33 | 3.68 |
+| Workload | Alien before | Alien after | C -O3 AVX2 | Rust -O AVX2 | Go | Node | NumPy |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fft_64k` | 3.63 | 2.76 | 1.88 | 1.94 | 2.03 | 3.13 | 1.21 |
+| `fft_1m` | 96.30 | 61.04 | 90.86 | 89.80 | 83.72 | 91.91 | 30.07 |
+| `rfft_1m` | 59.59 | 41.58 | 27.01 | 26.90 | 28.43 | 35.87 | 14.94 |
+| `fft2_512` | 19.28 | 17.56 | 8.33 | 8.95 | 16.43 | 20.41 | 4.74 |
+| `fft2_512_8c` | 9.37 | 8.09 | -- | -- | -- | -- | -- |
+| `gemm_256_1c` | 3.22 | 3.90 | 4.14 | 7.87 | 8.12 | 21.04 | 0.64 |
+| `gemm_256_8c` | 1.42 | 1.65 | 1.23 | 2.08 | 2.32 | -- | 0.29 |
+| `gemm_512_1c` | 23.23 | 23.09 | 34.90 | 57.31 | 65.31 | 164.79 | 5.08 |
+| `gemm_512_8c` | 8.16 | 5.03 | 7.00 | 13.22 | 13.36 | -- | 1.32 |
+| `lu_solve_256` | 3.75 | 3.98 | 1.10 | 1.59 | 3.46 | 9.93 | 0.58 |
+| `chol_256` | 1.92 | 1.61 | 1.19 | 1.59 | 1.85 | 3.47 | 0.92 |
+| `qr_256` | 8.58 | 7.89 | 7.94 | 10.38 | 18.43 | 26.33 | 3.89 |
 
-**Summary of wins & remaining gaps (apples-to-apples AVX2+FMA3):**
-- **Alien beats C `-O3 -mavx2 -mfma`, Rust AVX2, Go, and Node** on single-core GEMM (`gemm_256_1c` 1.29x vs C, `gemm_512_1c` 1.52x vs C).
-- **Alien beats Rust AVX2 and Go** on `gemm_256_8c`, `gemm_512_8c`, and `qr_256` (within 4% of C AVX2 on `qr_256`), and beats Go and Node on `lu_solve_256` and `chol_256`.
-- **Remaining gaps vs C/Rust AVX2**: `fft2_512` 1c (2.15x slower than blocked C AVX2; 8c `fft2_512_8c` at 6.43 ms beats 1c C), `rfft_1m` (1.92x vs C, 1.54x vs Node), `lu_solve_256` (2.96x vs C), `chol_256` (1.56x vs C), `fft_64k` (1.49x vs C), and `gemm_512_8c` (1.56x vs C).
+- `fft_1m` improves 1.58x, `rfft_1m` 1.43x, and `fft_64k` 1.32x. The large complex FFT now beats all hand-written arms; RFFT and 64K FFT still trail C and Rust.
+- `gemm_512_8c` improves 1.62x; both 1c GEMMs remain faster than C. See the table for the remaining 8c comparisons.
+- Cholesky improves 1.20x but trails C. QR improves 1.09x; its difference against C is small enough that it should not be treated as a durable win. No repeatable LU gain was found.
+- The 1c 2D FFT improves 1.10x but trails C and Rust. `fft2_512_8c` has no same-core-count comparison in this suite.
+
+These are shared-host measurements, not hardware ceilings. A second seven-round run on CPUs 144-151 confirmed the
+large-transform gains (`fft_1m` 97.38 to 59.65 ms; `rfft_1m` 54.45 to 36.22 ms) and Cholesky and QR improvements.
+In that run `gemm_256_1c` was 3.20 to 3.19 ms and LU was 3.44 to 3.45 ms, so the small-to-moderate regressions
+in the main table were not reproduced. `fft2_512_8c` went the other way (6.88 to 8.72 ms), so its speedup is not
+established. `gemm_512_8c` improved from 9.18 to 7.20 ms, but the C and NumPy 8c arms also varied substantially
+with scheduling. Compare same-run medians, not absolute cross-run rankings.
+
+The review follow-up packs A once before the parallel fork. In a focused, seven-round interleaved recheck on CPUs
+80-87 with the rebuilt compiler, `gemm_512_8c` went from 6.94 to 6.47 ms with the same checksum and residual. The
+full table above was not rerun for this follow-up.
+
+## What the profiles show
+
+`perf record` (unmodified timing binary), `--profile` (instrumented inclusive cycles), and `-O2 --emit-air-l`
+agree on where the time goes. Setup, warmup, and residual checks appear in process profiles but not in timed samples.
+
+| Workload | Dominant cost and change |
+|---|---|
+| `rfft_1m` | Already reused a plan. Baseline native samples: 26% fused twiddle transpose and 14% lane copies, plus runtime vector kernels and GC. The plan packs exact twiddles in traversal order, the first pass reads even/odd pairs directly, and Stockham tiles release intermediate vectors in scoped arenas. In an eight-repetition run the GC count fell from 93 to 46. A scalar fused reconstruction was slower than the existing SIMD reconstruction and was not kept. |
+| `fft_64k`, `fft_1m` | Twiddle transpose accounted for 34% and 32% of baseline samples, respectively. Packed twiddles trade up to 16 MiB per plan for contiguous reads; capping the first dimension at 256 lanes within that budget avoids repacking for the second pass. In the 1M GC probe, collections fell from 133 to 34. |
+| `fft2_512` | The two explicit transposes totaled 32% of baseline native samples. Both axes use batched Stockham, with one twiddle table for a square transform. An arena around each serial axis reduced collections from 29 to 6 in an eight-repetition run without changing transform order; worker heaps do not use the extra arena. Remaining cost is in transposes and SIMD temporaries. |
+| `lu_solve_256` | Already uses SIMD AXPY; AIR-L calls `rt_fbip_f64_vec_axpy` from `lu-apply-prev`. The baseline had roughly 44% runtime samples, with the rest spread across pivot, update and validation loops. Shrinking the active pivot search did not improve controlled timings; the original pivot and per-column singularity logic is retained. |
+| `chol_256` | SIMD dots were processing zero tails. Padded, cache-sized prefixes keep the recurrence but shorten those dot products. Symmetry checks are unchanged. |
+| `qr_256` | Forward and reverse reflector sweeps dominated the instrumented run. Compact 64-lane panels skip leading zeros in the SIMD dot and AXPY; the two-step power-of-two scaling still applies to the live tail. |
+| `gemm_512_8c` | Baseline packs B once, not eight times. The column-band path captures A's packed rows and B's flat buffer, then each worker packs just its own B columns. A's rows are built once before the fork, avoiding up to eight separate packs of A. Increasing the original row-strip count to 16 or 32 made no consistent improvement. The dot reduction order is unchanged. |
 
 ## Reproduction
 
+Use a built toolchain. `ALIEN_BEFORE_BIN` is optional; build it from the comparison revision to report both Alien arms
+in every round. `ALIEN_BENCH_CPU_BASE` defaults to `0`; choose eight consecutive physical cores on your host.
+`ALIEN_PYTHON_BIN` selects a NumPy-enabled interpreter if the one on `PATH` has no NumPy.
+
 ```bash
-PATH="$PWD/build:$PATH" ./bench/linalg_fft/run_bench.aln --rounds 7 --out-json bench/linalg_fft/results.json
+scratch=$(mktemp -d)
+git archive c408b6025 lib bench/linalg_fft | tar -x -C "$scratch"
+build/alien -O2 --strict-types --lib-dir "$scratch/lib" \
+  --file "$scratch/bench/linalg_fft/alien_arm.aln" --bin "$scratch/alien-before"
+PATH="$PWD/build:$PATH" ALIEN_BEFORE_BIN="$scratch/alien-before" \
+  ./bench/linalg_fft/run_bench.aln --rounds 7 --out-json bench/linalg_fft/results.json
 ```
 
-Pass `ALIEN_PYTHON_BIN=/path/to/python3` if your NumPy-enabled Python interpreter is not the default `python3` on `PATH`.
-Each round interleaves all available arms (reversing arm order on odd rounds), pins 1-core workloads with
-`taskset -c 0` (`OPENBLAS_NUM_THREADS=1`) and 8-core workloads with `taskset -c 0-7` (`OPENBLAS_NUM_THREADS=8`),
-records host `uptime`, and asserts every arm's output checksum matches Alien within `1e-5` relative error
-and every residual is `< 1e-9`.
+The runner reverses the arm order on odd rounds, sets BLAS/OpenMP thread counts for NumPy, records uptime, and
+checks every sample against the Alien checksum (`1e-5` relative tolerance) and residual (`1e-9` maximum).
+
+[The zero-capability edge test](edge_cases.aln) checks IEEE-bit equality for parallel FFT2 and nonuniform GEMM bands,
+QR at `1e-200` and `1e200` across a panel boundary, and Cholesky with a partial final panel. The live NumPy suite passed;
+an additional native NumPy comparison used `max(abs(actual - reference)) / max(abs(reference))`. It found maxima of
+`5.10e-16` over power-of-two complex FFTs (262,144 through 4,194,304 points), `1.45e-15` for Bluestein at 65,537 and
+100,003 points, and `1.34e-15` for inverse real FFT at 2,097,152 points.
+
+```bash
+build/alien -O2 --strict-types --caps none --lib-dir lib \
+  --file bench/linalg_fft/edge_cases.aln --run main
+```

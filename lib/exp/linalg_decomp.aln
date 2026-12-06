@@ -1,7 +1,7 @@
 ;;; lib/exp/linalg_decomp.aln -- LU, Cholesky, and Householder QR decompositions & linear solvers
 ;;;
-;;; Pure (`--caps none --strict-types`). All O(N^3) inner loops execute via 256-bit AVX2+FMA3
-;;; `f64-vec-dot` and in-place FBIP `f64-vec-axpy` with zero inner-loop heap allocations:
+;;; Pure (`--caps none --strict-types`). The dense kernels use packed `f64-vec-dot` and
+;;; affine `f64-vec-axpy`; Cholesky and QR omit structural zeros in their working panels:
 ;;;   - Left-looking column LU with unpermuted active-set L_col (`lu`, `lu-solve`, `lu-solve-mat`, `mat-det`, `mat-inv`)
 ;;;   - Left-looking row Cholesky (`chol`, `chol-solve`) with strict symmetry and positive-definiteness checks
 ;;;   - Left-looking column Householder QR (`qr`, `qr-solve` least squares) for all m x n shapes
@@ -404,27 +404,33 @@
       dst
       (chol-pack-rows rows (lc/copy-f64-into (vec-ref rows r) 0 dst (fx* r n) 0 (fx+ r 1)) (fx+ r 1) n)))
 
-  ;; Computes off-diagonal entries L[i, 0..i-1] in place using AVX2 f64-vec-dot against prior L rows.
-  (def- chol-row-inner ((ad f64-vec) (aoff i64) (l-rows (vec f64-vec)) (li !f64-vec) (j i64) (i i64)) -> !f64-vec
-    (if (fx>= j i)
-      li
-      (let* ((lj (vec-ref l-rows j))
-             (s (f64-vec-dot li lj))
-             (val (f64/ (f64- (f64-vec-ref ad (fx+ aoff j)) s) (f64-vec-ref lj j))))
-        (chol-row-inner ad aoff l-rows (f64-vec-set li j val) (fx+ j 1) i))))
+  ;; Keeps Cholesky dot products in cache by growing each row in SIMD-aligned prefixes.
+  (def- chol-prefix-size ((i i64) (n i64)) -> i64
+    (let ((end (fxand (fx+ i 32) -32))) (if (fx< end n) end n)))
 
-  ;; Builds lower-triangular Cholesky rows L[0..n-1] left-looking with zero inner allocations.
-  (def- chol-rows-loop ((ad f64-vec) (l-rows (vec f64-vec)) (zn f64-vec) (i i64) (n i64))
+  ;; Computes L[i, 0..i-1] in place, extending the working prefix only at a panel boundary.
+  (def- chol-row-inner ((ad f64-vec) (aoff i64) (l-rows (vec f64-vec)) (li !f64-vec) (j i64) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx= j (f64-vec-len li))
+       (chol-row-inner ad aoff l-rows (lc/copy-f64-into li 0 (f64-vec-make (chol-prefix-size j n) 0.0) 0 0 j) j i n))
+      ((fx>= j i) li)
+      (t
+       (let* ((lj (at l-rows j))
+              (s (f64-vec-dot li lj))
+              (val (f64/ (f64- (f64-vec-ref ad (fx+ aoff j)) s) (f64-vec-ref lj j))))
+         (chol-row-inner ad aoff l-rows (f64-vec-set li j val) (fx+ j 1) i n)))))
+
+  ;; Builds lower-triangular Cholesky rows L[0..n-1], with only the padded nonzero prefix of each row stored.
+  (def- chol-rows-loop ((ad f64-vec) (l-rows (vec f64-vec)) (width i64) (i i64) (n i64))
     -> (res/Result (vec f64-vec) str)
     (if (fx>= i n)
       (res/Ok l-rows)
       (let* ((aoff (fx* i n))
-             ((li0 !f64-vec) (chol-row-inner ad aoff l-rows (f64-vec-scale zn 0.0) 0 i))
+             ((li0 !f64-vec) (chol-row-inner ad aoff l-rows (f64-vec-make width 0.0) 0 i n))
              (diag (f64- (f64-vec-ref ad (fx+ aoff i)) (f64-vec-dot li0 li0))))
         (if (or (not (lc/f64-finite-p diag)) (not (f64> diag 0.0)))
           (res/Err "linalg: matrix is not symmetric positive definite")
-          (let ((li (f64-vec-set li0 i (f64sqrt diag))))
-            (chol-rows-loop ad (vec-set l-rows i li) zn (fx+ i 1) n))))))
+          (chol-rows-loop ad (put l-rows i (f64-vec-set li0 i (f64sqrt diag))) width (fx+ i 1) n)))))
 
   ;; Computes Cholesky factorization A = L * L^T returning lower-triangular L (Err if non-SPD or asymmetric).
   (def chol ((a lc/Matrix)) -> (res/Result lc/Matrix str)
@@ -439,9 +445,8 @@
            ((fx= n 0) (res/Ok (lc/make-matrix 0 0 (f64-vec-from-list nil))))
            ((not (sym-check-loop ad 0 0 n)) (res/Err "linalg: matrix is not symmetric positive definite"))
            (t
-            (let* ((zn (lc/alloc-zeros-f64 n))
-                   (init-v (make-f64v-vec-loop n zn nil)))
-              (match (chol-rows-loop ad init-v zn 0 n)
+            (let ((init-v (make-f64v-vec-loop n (f64-vec-make 0 0.0) nil)))
+              (match (chol-rows-loop ad init-v (chol-prefix-size 0 n) 0 n)
                 ((res/Err msg) (res/Err msg))
                 ((res/Ok l-rows)
                  (res/Ok (lc/make-matrix n n (chol-pack-rows l-rows (f64-vec-scale ad 0.0) 0 n))))))))))))
@@ -482,7 +487,7 @@
            (t
             (let* ((zn (f64-vec-scale b 0.0))
                    (init-v (make-f64v-vec-loop n zn nil)))
-              (match (chol-rows-loop ad init-v zn 0 n)
+              (match (chol-rows-loop ad init-v n 0 n)
                 ((res/Err msg) (res/Err msg))
                 ((res/Ok l-rows)
                  (let* (((y !f64-vec) (chol-fwd-loop l-rows b (f64-vec-scale b 0.0) 0 n))
@@ -495,24 +500,39 @@
   ;; Left-Looking Column Householder QR (Zero-Alloc AVX2+FMA3)
   ;; ---------------------------------------------------------------------------
 
+  ;; Reflectors have a zero prefix; preserve SIMD lane grouping when dropping whole panels of zeros.
+  (def- qr-panel-base ((i i64)) -> i64 (fxand i -64))
+
   ;; Applies prior Householder reflectors V_col[0..limit-1] to col in place via AVX2 dot + axpy.
-  (def- qr-apply-reflectors ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
+  (def- qr-apply-band ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
     (if (fx>= i limit)
       col
       (let ((tau (f64-vec-ref taus i)))
         (if (f64= tau 0.0)
-          (qr-apply-reflectors col v-cols taus (fx+ i 1) limit)
+          (qr-apply-band col v-cols taus (fx+ i 1) limit)
           (let* ((vi (vec-ref v-cols i))
                  (sc (f64* tau (f64-vec-dot vi col))))
             (if (f64= sc 0.0)
-              (qr-apply-reflectors col v-cols taus (fx+ i 1) limit)
-              (qr-apply-reflectors (f64-vec-axpy sc vi col) v-cols taus (fx+ i 1) limit)))))))
+              (qr-apply-band col v-cols taus (fx+ i 1) limit)
+              (qr-apply-band (f64-vec-axpy sc vi col) v-cols taus (fx+ i 1) limit)))))))
 
-  ;; Zeroes col[0..cnt) in place while keeping col uniquely owned for Householder reflector construction.
-  (def- qr-zero-prefix ((col !f64-vec) (i i64) (cnt i64)) -> !f64-vec
-    (if (fx>= i cnt)
-      col
-      (qr-zero-prefix (f64-vec-set col i 0.0) (fx+ i 1) cnt)))
+  ;; Applies bands from the top down. Stow each finished prefix before dropping it from the working column.
+  (def- qr-apply-panels ((col !f64-vec) (all !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec)
+                         (i i64) (limit i64) (m i64)) -> !f64-vec
+    (let* ((next (fx+ i 64))
+           (upd (qr-apply-band col v-cols taus i (if (fx< next limit) next limit))))
+      (if (fx>= next limit)
+        (lc/copy-f64-into upd 0 all i 0 (fx- m i))
+        (qr-apply-panels
+          (lc/copy-f64-into upd 64 (f64-vec-make (fx- m next) 0.0) 0 0 (fx- m next))
+          (lc/copy-f64-into upd 0 all i 0 64) v-cols taus next limit m))))
+
+  ;; Uses an untrimmed column for one panel, otherwise only updates the live suffix in later panels.
+  (def- qr-apply-reflectors ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
+    (if (fx<= limit 64)
+      (qr-apply-band col v-cols taus i limit)
+      (let ((m (f64-vec-len col)))
+        (qr-apply-panels col (f64-vec-make m 0.0) v-cols taus i limit m))))
 
   ;; Computes overflow- and underflow-safe Householder reflector (v, tau, rjj) for tail vj0[j..m-1] (dlarfg style).
   (def- householder-reflector ((vj0 f64-vec) (j i64) (m i64)) -> (tuple f64-vec f64 f64)
@@ -551,8 +571,11 @@
           (let ((rcol (lc/copy-f64-into col1 0 (f64-vec-scale zk 0.0) 0 0 k)))
             (qr-col-loop a-cols v-cols (vec-set r-cols j rcol) taus zk (fx+ j 1) m n k))
           (let* (((rcol0 !f64-vec) (lc/copy-f64-into col1 0 (f64-vec-scale zk 0.0) 0 0 j))
-                 ((vj0 !f64-vec) (qr-zero-prefix (f64-vec-scale col1 1.0) 0 j))
-                 (hr (householder-reflector vj0 j m))
+                 (off (qr-panel-base j))
+                 (tail (fx- j off))
+                 (dim (fx- m off))
+                 (vj0 (lc/copy-f64-into col1 j (f64-vec-make dim 0.0) tail 0 (fx- m j)))
+                 (hr (householder-reflector vj0 tail dim))
                  (rjj (at hr 2)))
             (if (not (lc/f64-finite-p rjj))
               (res/Err "linalg: numerical overflow in qr")
@@ -576,26 +599,37 @@
                   (r-init (make-f64v-vec-loop n zk nil)))
              (qr-col-loop a-cols v-init r-init (f64-vec-scale zk 0.0) zk 0 m n k)))))))
 
-  ;; Applies Householder reflectors i = start down to 0 to unit vector col in place to form Q[:, j].
-  (def- qr-accum-q-col ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64)) -> f64-vec
-    (if (fx< i 0)
+  ;; Applies one reverse band, using only the live suffix of the column.
+  (def- qr-q-band ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64) (lo i64)) -> !f64-vec
+    (if (fx< i lo)
       col
       (let ((tau (f64-vec-ref taus i)))
         (if (f64= tau 0.0)
-          (qr-accum-q-col col v-cols taus (fx- i 1))
-          (let* ((vi (vec-ref v-cols i))
+          (qr-q-band col v-cols taus (fx- i 1) lo)
+          (let* ((vi (at v-cols i))
                  (sc (f64* tau (f64-vec-dot vi col))))
             (if (f64= sc 0.0)
-              (qr-accum-q-col col v-cols taus (fx- i 1))
-              (qr-accum-q-col (f64-vec-axpy sc vi col) v-cols taus (fx- i 1))))))))
+              (qr-q-band col v-cols taus (fx- i 1) lo)
+              (qr-q-band (f64-vec-axpy sc vi col) v-cols taus (fx- i 1) lo)))))))
+
+  ;; Applies reflectors in reverse, restoring a zero prefix when moving into the preceding panel.
+  (def- qr-accum-q-col ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64) (m i64)) -> f64-vec
+    (let* ((lo (qr-panel-base i))
+           (out (qr-q-band col v-cols taus i lo)))
+      (if (fx= lo 0)
+        out
+        (qr-accum-q-col (lc/copy-f64-into out 0 (f64-vec-make (fx+ (fx- m lo) 64) 0.0) 64 0 (fx- m lo))
+          v-cols taus (fx- lo 1) m))))
 
   ;; Builds all k orthonormal columns of thin Q (m x k).
   (def- qr-build-q-cols ((v-cols (vec f64-vec)) (taus f64-vec) (zm f64-vec) (j i64) (k i64)
                          (acc (list f64-vec))) -> (vec f64-vec)
     (if (fx>= j k)
       (apply vec (reverse acc))
-      (let* (((ej !f64-vec) (f64-vec-set (f64-vec-scale zm 0.0) j 1.0))
-             (qj (qr-accum-q-col ej v-cols taus j)))
+      (let* ((m (f64-vec-len zm))
+             (off (qr-panel-base j))
+             ((ej !f64-vec) (f64-vec-set (f64-vec-make (fx- m off) 0.0) (fx- j off) 1.0))
+             (qj (qr-accum-q-col ej v-cols taus j m)))
         (qr-build-q-cols v-cols taus zm (fx+ j 1) k (cons qj acc)))))
 
   ;; Computes thin Householder QR factorization A = Q*R for any finite m x n matrix (m >= n or m < n).
@@ -739,7 +773,7 @@
       (apply vec (reverse acc))
       (let* (((ej !f64-vec) (f64-vec-set (f64-vec-scale zn 0.0) j 1.0))
              (start (if (fx< (fx- j 1) (fx- n 3)) (fx- j 1) (fx- n 3)))
-             (qj (if (fx< start 0) ej (qr-accum-q-col ej v-cols taus start))))
+             (qj (if (fx< start 0) ej (qr-q-band ej v-cols taus start 0))))
         (tridiag-build-q v-cols taus zn (fx+ j 1) n (cons qj acc)))))
 
   ;; Finds smallest m >= l where e[m] is negligible relative to |d[m]| + |d[m+1]|.
