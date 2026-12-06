@@ -20,6 +20,7 @@
 
 enum { WORKERS = 4, WINDOW = 64 };
 #define STOP UINT32_MAX
+#define FUTEX_STOP ((uint32_t)INT32_MAX)
 
 struct result { uint64_t ns, checksum; };
 struct endpoint { int rx, tx; };
@@ -211,7 +212,7 @@ static void *futex_worker(void *arg)
     _Atomic uint32_t *mailbox = arg;
     for (;;) {
         uint32_t token = futex_recv(mailbox, 1);
-        if (token == INT32_MAX)
+        if (token == FUTEX_STOP)
             return NULL;
         futex_send(mailbox, token + 1, 0);
     }
@@ -219,6 +220,9 @@ static void *futex_worker(void *arg)
 
 static struct result futex_ping(uint32_t n)
 {
+    /* Reserve the sentinel across both turns of the 31-bit token field. */
+    if (n >= FUTEX_STOP)
+        fail("futex N must be below 2147483647 (reserved stop token)");
     _Atomic uint32_t mailbox = 0;
     pthread_t worker;
     start_thread(&worker, futex_worker, &mailbox);
@@ -232,7 +236,7 @@ static struct result futex_ping(uint32_t n)
         token = futex_recv(&mailbox, 0);
     }
     uint64_t elapsed = now() - start;
-    futex_send(&mailbox, INT32_MAX, 1);
+    futex_send(&mailbox, FUTEX_STOP, 1);
     join_thread(worker);
     return (struct result){elapsed, token};
 }
@@ -303,7 +307,7 @@ static void finish_child(struct child child, bool crash)
     } while (pid < 0 && errno == EINTR);
     if (pid < 0)
         sysfail("waitpid");
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != (int)crash)
+    if (pid != child.pid || !WIFEXITED(status) || WEXITSTATUS(status) != (int)crash)
         fail("unexpected child status");
 }
 
@@ -316,6 +320,7 @@ static struct result recover(uint32_t n)
     for (uint32_t i = 0; i < n; ++i) {
         finish_child(child, true);
         child = start_child();
+        /* Both waitpid and the new child's ready word succeeded. */
         ++completed;
     }
     uint64_t elapsed = now() - start;
