@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 61 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,13 +49,21 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
 }
 
 /**
+ * Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+ * its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+ */
+export function xaGtypEvalHoBi(hn: unknown, argc: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
+  return xaGtypEvalHoBiCore(hn, argc, args_orig, arg_vals, env, state, xaGtypChkApplyUnkCallee(hn, arg_vals, args_orig, env, state, dyn));
+}
+
+/**
  * Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
  * `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
  * `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
  * effectful callback extracted from a container still demands its capability instead of escaping unchecked;
  * its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
  */
-export function xaGtypEvalHoBi(hn: unknown, argc: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
+export function xaGtypEvalHoBiCore(hn: unknown, argc: unknown, args_orig: unknown, arg_vals: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
   if ((al_equal(hn, "funcall") && pairp(arg_vals))) {
     const _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([head(args_orig)], null, state, dyn) : true);
     return xaGtypCallFnType(
@@ -1073,14 +1081,14 @@ function xaGtypApcvPlain(hn: unknown, args_orig: unknown, arg_vals: unknown, env
       ? xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn)
       : true
   );
-  const dyn1 = ((al_truthy(hasf) && (argc === par) && ((fnent === null) || (al_at(fnent, 4n) === null))) ? (() => {
+  const dyn1 = (al_truthy(xaGtypGenPredCallP(hn, argc, state)) ? dyn : ((al_truthy(hasf) && (argc === par) && ((fnent === null) || (al_at(fnent, 4n) === null))) ? (() => {
     const la = (
       ((fnent === null) || al_truthy(al_at(fnent, 3n)))
         ? xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, null)
         : cons(arg_vals, dyn)
     );
     return xaGtypChkArgPairs(hn, head(la), ptypes, state, tail(la));
-  })() : (((hasf === null) || (argc === par)) ? xaGtypChkAnyArgs(hn, arg_vals, state, dyn) : dyn));
+  })() : (((hasf === null) || (argc === par)) ? xaGtypChkAnyArgs(hn, arg_vals, state, dyn) : dyn)));
   if (al_truthy(xaGtypWidenedP(grhit))) {
     return cons(null, dyn1);
   } else if ((!(grhit === null))) {

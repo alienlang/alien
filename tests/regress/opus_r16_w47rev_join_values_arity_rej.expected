@@ -1,0 +1,1 @@
+COMPILE-ERROR: cannot call non-function funcall of type (or i64 (values (fn ((fn (i64) i64)) i64) i64))

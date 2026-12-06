@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_crc32c_s8_bytes/0, xa_air_rt_w1d_mask8_bytes/0, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_in_list_p/2, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_concat/1, xa_air_rt_w1d_concat_rev/2, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_x64_ew_routine/10, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_routines/0]).
 
@@ -3522,7 +3522,7 @@ xa_air_rt_w1d_simd_part_07() ->
     ].
 
 %% Part 8 of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:
-%% `rt_w1x_find_byte_sse` .. `rt_w1x_skip_ws_avx` (2 routines), verbatim in template order.
+%% `rt_w1x_find_byte_sse`, verbatim in template order.
 % local
 xa_air_rt_w1d_simd_part_08() ->
     [
@@ -3714,7 +3714,14 @@ xa_air_rt_w1d_simd_part_08() ->
                 ],
                 [portable, [ret, ['i64->val', -8]]]
             ]
-        ],
+        ]
+    ].
+
+%% Part 8b of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:
+%% `rt_w1x_skip_ws_avx`, verbatim in template order.
+% local
+xa_air_rt_w1d_simd_part_08b() ->
+    [
         [
             routine,
             "rt_w1x_skip_ws_avx",
@@ -3778,6 +3785,61 @@ xa_air_rt_w1d_simd_part_08() ->
                             ]
                         ],
                         [vzeroupper],
+                        [ret, ['fix-word', [shl, slen, 3]]]
+                    ]
+                ],
+                [
+                    windows,
+                    [
+                        'let*',
+                        [
+                            [tb, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_simd_ws"]]]],
+                            [k0, [vec, i8, 16], [vload, [vec, i8, 16], tb, 0]],
+                            [k1, [vec, i8, 16], [vload, [vec, i8, 16], tb, 32]],
+                            [k2, [vec, i8, 16], [vload, [vec, i8, 16], tb, 64]],
+                            [k3, [vec, i8, 16], [vload, [vec, i8, 16], tb, 96]],
+                            [cur, ptr, ['ptr+', sp, pos]]
+                        ],
+                        [
+                            while,
+                            ['<=', ['+', pos, 16], slen],
+                            [
+                                'let*',
+                                [
+                                    [v, [vec, i8, 16], [vload, [vec, i8, 16], cur, 0]],
+                                    [
+                                        m,
+                                        i64,
+                                        ['xor', [vmask, [vor, [vor, [veq, v, k0], [veq, v, k1]], [vor, [veq, v, k2], [veq, v, k3]]]], 65535]
+                                    ]
+                                ],
+                                ['if', ['!=', m, 0], [ret, ['fix-word', [shl, ['+', pos, [ctz, m]], 3]]]]
+                            ],
+                            ['set!', cur, ['ptr+', cur, 16]],
+                            ['set!', pos, ['+', pos, 16]]
+                        ],
+                        [
+                            'if',
+                            ['<', pos, slen],
+                            [
+                                'let*',
+                                [
+                                    [last, i64, ['-', slen, 16]],
+                                    [hm, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_simd_hmask"]]]],
+                                    [v, [vec, i8, 16], [vload, [vec, i8, 16], sp, last]],
+                                    [
+                                        m,
+                                        i64,
+                                        [
+                                            'and',
+                                            ['xor', [vmask, [vor, [vor, [veq, v, k0], [veq, v, k1]], [vor, [veq, v, k2], [veq, v, k3]]]], 65535],
+                                            [load, i64, hm, [shl, ['-', pos, last], 3]]
+                                        ]
+                                    ]
+                                ],
+                                ['if', ['!=', m, 0], [ret, ['fix-word', [shl, ['+', last, [ctz, m]], 3]]]]
+                            ]
+                        ],
                         [ret, ['fix-word', [shl, slen, 3]]]
                     ]
                 ],
@@ -3930,6 +3992,81 @@ xa_air_rt_w1d_simd_part_09() ->
                             ]
                         ],
                         [vzeroupper],
+                        [ret, ['fix-word', [shl, slen, 3]]]
+                    ]
+                ],
+                [
+                    windows,
+                    [
+                        'let*',
+                        [
+                            [ak, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_simd_atom_k"]]]],
+                            [k211, [vec, i8, 16], [vload, [vec, i8, 16], ak, 0]],
+                            [k59, [vec, i8, 16], [vload, [vec, i8, 16], ak, 32]],
+                            [k96, [vec, i8, 16], [vload, [vec, i8, 16], ak, 64]],
+                            [lut, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_lut_delim"]]]]
+                        ],
+                        [
+                            while,
+                            ['<=', ['+', pos, 16], slen],
+                            [
+                                'let*',
+                                [
+                                    [v, [vec, i8, 16], [vload, [vec, i8, 16], sp, pos]],
+                                    [m, i64, [vmask, [vor, [vor, [vadd, v, k211], v], [vor, [veq, v, k59], [veq, v, k96]]]]]
+                                ],
+                                [
+                                    while,
+                                    ['!=', m, 0],
+                                    [
+                                        'let',
+                                        [[idx, i64, ['+', pos, [ctz, m]]]],
+                                        [
+                                            'if',
+                                            ['!=', [zext, i64, [load, i8, lut, [zext, i64, [load, i8, sp, idx]]]], 0],
+                                            [ret, ['fix-word', [shl, idx, 3]]]
+                                        ],
+                                        ['set!', m, ['and', m, ['-', m, 1]]]
+                                    ]
+                                ]
+                            ],
+                            ['set!', pos, ['+', pos, 16]]
+                        ],
+                        [
+                            'if',
+                            ['<', pos, slen],
+                            [
+                                'let*',
+                                [
+                                    [last, i64, ['-', slen, 16]],
+                                    [v, [vec, i8, 16], [vload, [vec, i8, 16], sp, last]],
+                                    [hm, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_simd_hmask"]]]],
+                                    [
+                                        m,
+                                        i64,
+                                        [
+                                            'and',
+                                            [vmask, [vor, [vor, [vadd, v, k211], v], [vor, [veq, v, k59], [veq, v, k96]]]],
+                                            [load, i64, hm, [shl, ['-', pos, last], 3]]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    while,
+                                    ['!=', m, 0],
+                                    [
+                                        'let',
+                                        [[idx, i64, ['+', last, [ctz, m]]]],
+                                        [
+                                            'if',
+                                            ['!=', [zext, i64, [load, i8, lut, [zext, i64, [load, i8, sp, idx]]]], 0],
+                                            [ret, ['fix-word', [shl, idx, 3]]]
+                                        ],
+                                        ['set!', m, ['and', m, ['-', m, 1]]]
+                                    ]
+                                ]
+                            ]
+                        ],
                         [ret, ['fix-word', [shl, slen, 3]]]
                     ]
                 ],
@@ -4392,6 +4529,46 @@ xa_air_rt_w1d_simd_mask_f64() ->
                         ]
                     ]
                 ],
+                [
+                    windows,
+                    [
+                        'let',
+                        [[bi, i64, 0]],
+                        [
+                            while,
+                            ['<', bi, nb],
+                            [
+                                'let',
+                                [
+                                    [mb, i64, [zext, i64, [loadx, i8, mp, bi, 1, 0]]],
+                                    [base, i64, ['+', lo, [shl, bi, 3]]],
+                                    [ob, i64, 0]
+                                ],
+                                [
+                                    while,
+                                    ['!=', mb, 0],
+                                    [
+                                        'let*',
+                                        [[tz, i64, [ctz, mb]], [idx, i64, ['+', base, tz]]],
+                                        ['if', ['u>=', idx, vn], [tailcall, "rt_prim_oob"]],
+                                        [
+                                            'let',
+                                            [[x, f64, [loadx, f64, vp, idx, 8, 0]]],
+                                            [
+                                                'set!',
+                                                ob,
+                                                ['or', ob, [shl, ['and', [select, ['f>=', x, mn], 1, 0], [select, ['f<=', x, mx], 1, 0]], tz]]
+                                            ]
+                                        ],
+                                        ['set!', mb, ['and', mb, ['-', mb, 1]]]
+                                    ]
+                                ],
+                                [storex, i8, dp, bi, 1, 0, [trunc, i8, ob]]
+                            ],
+                            ['set!', bi, ['+', bi, 1]]
+                        ]
+                    ]
+                ],
                 [portable, [ret]]
             ]
         ],
@@ -4480,6 +4657,7 @@ xa_air_rt_w1d_x64_simd_routines() ->
                     xa_air_rt_w1d_simd_part_06(),
                     xa_air_rt_w1d_simd_part_07(),
                     xa_air_rt_w1d_simd_part_08(),
+                    xa_air_rt_w1d_simd_part_08b(),
                     xa_air_rt_w1d_simd_part_09(),
                     xa_air_rt_w1d_simd_filter_i32(),
                     xa_air_rt_w1d_simd_mask_f64()

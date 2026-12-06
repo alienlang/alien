@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -50,7 +50,7 @@ pub fn xa_gtyp_eff_definite_p(ef: Val) -> Val {
 /// that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
 /// effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
 /// A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
-/// re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+/// re-check marks (`xa-gtyp-tp-marked-p`, or `xa-gtyp-tp-nmarked-p` in the negative reading) claim too. A function's own parameters are negative: they only constrain
 /// what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
 /// a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 pub fn xa_gtyp_eff_claim_p(stk: Val, subst: Val, n: Val) -> Val {
@@ -80,7 +80,8 @@ pub fn xa_gtyp_claim_push_g(name: Val, args: Val, pos: Val, idx: Val, subst: Val
 }
 
 /// Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
-/// and parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`).
+/// parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
+/// user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
 pub fn xa_gtyp_eff_claim_pol_p(stk: Val, subst: Val, n: Val) -> Val {
     if stk.is_none() {
         None
@@ -92,7 +93,7 @@ pub fn xa_gtyp_eff_claim_pol_p(stk: Val, subst: Val, n: Val) -> Val {
         if (n > (4 * xa_gtyp_size_lim())) {
             true
         } else if pairp(t0).is_none() {
-            if (al_truthy(&(pos)) && stringp(t0) && al_truthy(&(xa_gtyp_nom_claim_p(t0, subst)))) {
+            if (stringp(t0) && al_truthy(&(xa_gtyp_nom_pol_claim_p(t0, pos, subst)))) {
                 true
             } else {
                 xa_gtyp_eff_claim_pol_p(rem, subst, (n + 1))
@@ -110,14 +111,18 @@ pub fn xa_gtyp_eff_claim_pol_p(stk: Val, subst: Val, n: Val) -> Val {
                 xa_gtyp_eff_claim_pol_p(cons(cons(nth(2, t0), pos), xa_gtyp_claim_push_pol(nth(1, t0), (!al_truthy(&(pos))), rem)), subst, (n + 1))
             }
         } else if ((head(t0) == "g") || (head(t0) == "m")) {
-            if (al_truthy(&(pos)) && al_truthy(&(xa_gtyp_nom_claim_p(t0, subst)))) {
+            if al_truthy(&(xa_gtyp_nom_pol_claim_p(t0, pos, subst))) {
                 true
             } else {
                 let lits = xa_nth_safe(3, t0);
                 xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_g(nth(1, t0), nth(2, t0), pos, 0, subst, (if pairp(lits) { xa_gtyp_claim_push_pol(lits, pos, rem) } else { rem })), subst, (n + 1))
             }
         } else if (head(t0) == "tp") {
-            if (al_truthy(&(pos)) && al_truthy(&(xa_gtyp_tp_marked_p(nth(1, t0), subst)))) {
+            if al_truthy(&(if al_truthy(&(pos)) {
+                xa_gtyp_tp_marked_p(nth(1, t0), subst)
+            } else {
+                xa_gtyp_tp_nmarked_p(nth(1, t0), subst)
+            })) {
                 true
             } else {
                 xa_gtyp_eff_claim_pol_p(rem, subst, (n + 1))
@@ -258,11 +263,15 @@ pub fn xa_gtyp_eff_erase_args_bad_p(name: Val, mode: Val, args: Val, idx: Val, s
 }
 
 /// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-/// contravariant definite effect claim.
+/// contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+/// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 pub fn xa_gtyp_eff_erase_bad_p(t1: Val, subst: Val) -> Val {
     if pairp(t1) {
         if ((head(t1) == "g") || (head(t1) == "m")) {
-            xa_gtyp_eff_erase_args_bad_p(nth(1, t1), xa_gtyp_inv_mode(nth(1, t1)), nth(2, t1), 0, subst)
+            al_or(
+                xa_gtyp_eff_erase_args_bad_p(nth(1, t1), xa_gtyp_inv_mode(nth(1, t1)), nth(2, t1), 0, subst),
+                || xa_gtyp_erase_neg_p(t1, subst)
+            )
         } else {
             None
         }
@@ -351,7 +360,28 @@ pub fn xa_gtyp_claim_nom_name(t0: Val) -> Val {
 /// `" ?eclaims"` (`xa-gtyp-claim-noms`): one of its declared fields, such as the `r` of
 /// `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
 pub fn xa_gtyp_nom_claim_p(t0: Val, subst: Val) -> Val {
-    let tbl = (if subst.is_none() { None } else { subst.get(" ?eclaims") });
+    xa_gtyp_nom_tbl_claim_p(t0, " ?eclaims", subst)
+}
+
+/// True when the user nominal `t0` names is in the NEGATIVE effect-claim table (`" ?enclaims"`): a declared field owes
+/// an obligation its holder must supply, as `(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))` makes every caller of
+/// `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
+pub fn xa_gtyp_nom_negclaim_p(t0: Val, subst: Val) -> Val {
+    xa_gtyp_nom_tbl_claim_p(t0, " ?enclaims", subst)
+}
+
+/// The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
+pub fn xa_gtyp_nom_pol_claim_p(t0: Val, pos: Val, subst: Val) -> Val {
+    if al_truthy(&(pos)) {
+        xa_gtyp_nom_claim_p(t0, subst)
+    } else {
+        xa_gtyp_nom_negclaim_p(t0, subst)
+    }
+}
+
+/// True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
+pub fn xa_gtyp_nom_tbl_claim_p(t0: Val, key: Val, subst: Val) -> Val {
+    let tbl = (if subst.is_none() { None } else { subst.get(key) });
     if (!tbl.is_none()) {
         {
             let nm = xa_gtyp_claim_nom_name(t0);
@@ -366,6 +396,13 @@ pub fn xa_gtyp_nom_claim_p(t0: Val, subst: Val) -> Val {
 /// for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
 pub fn xa_gtyp_tp_marked_p(nm: Val, subst: Val) -> Val {
     let ms = (if subst.is_none() { None } else { subst.get(" ?efftp") });
+    (if (!ms.is_none()) { xa_sb_has_p(nm, ms) } else { None })
+}
+
+/// True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
+/// a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+pub fn xa_gtyp_tp_nmarked_p(nm: Val, subst: Val) -> Val {
+    let ms = (if subst.is_none() { None } else { subst.get(" ?effntp") });
     (if (!ms.is_none()) { xa_sb_has_p(nm, ms) } else { None })
 }
 
@@ -612,28 +649,31 @@ pub fn xa_gtyp_with_tvar_noms(keys: Val, st0: Val) -> Val {
     }
 }
 
-/// `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
-/// `" ?eclaims"` when one qualifies.
+/// `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
+/// `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
 pub fn xa_gtyp_with_claim_noms(keys: Val, st0: Val) -> Val {
-    let tbl = xa_gtyp_claim_noms(keys, st0);
-    if tbl.is_none() {
-        st0
+    let tbls = xa_gtyp_claim_noms(keys, st0);
+    let st1 = (if head(tbls).is_none() { st0 } else { map_put(st0, " ?eclaims", head(tbls)) });
+    if tail(tbls).is_none() {
+        st1
     } else {
-        map_put(st0, " ?eclaims", tbl)
+        map_put(st1, " ?enclaims", tail(tbls))
     }
 }
 
-/// Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
-/// ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
-/// type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
-/// or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+/// Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
+/// struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
+/// (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
+/// `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
+/// for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
+/// to a joint fixpoint over the finite set of declarations.
 pub fn xa_gtyp_claim_noms(keys: Val, st0: Val) -> Val {
     let decls = xa_gtyp_claim_decls(keys, st0, None);
     let tvtbl = xa_sb_get_val(" ?tvar", st0);
     if decls.is_none() {
-        None
+        cons(None, None)
     } else {
-        xa_gtyp_claim_fix(decls, None, tvtbl)
+        xa_gtyp_claim_fix(decls, None, None, tvtbl)
     }
 }
 
@@ -680,49 +720,76 @@ pub fn xa_gtyp_claim_tmap(tps: Val, acc: Val) -> Val {
     }
 }
 
-/// Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
-/// it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
-pub fn xa_gtyp_claim_fix(decls: Val, tbl: Val, tvtbl: Val) -> Val {
-    let r = xa_gtyp_claim_pass(decls, tbl, tvtbl, None, None);
+/// Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
+/// every pending declaration's fields both ways under the current tables, enters it into the table of each reading
+/// that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
+/// per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
+pub fn xa_gtyp_claim_fix(decls: Val, ptbl: Val, ntbl: Val, tvtbl: Val) -> Val {
+    let r = xa_gtyp_claim_pass(decls, ptbl, ntbl, tvtbl, None, None);
     if al_truthy(&(nth(0, r))) {
-        xa_gtyp_claim_fix(nth(2, r), nth(1, r), tvtbl)
+        xa_gtyp_claim_fix(nth(3, r), nth(1, r), nth(2, r), tvtbl)
     } else {
-        tbl
+        cons(ptbl, ntbl)
     }
 }
 
-/// One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`.
-pub fn xa_gtyp_claim_pass(decls: Val, tbl: Val, tvtbl: Val, moved: Val, pend: Val) -> Val {
+/// One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
+pub fn xa_gtyp_claim_pass(decls: Val, ptbl: Val, ntbl: Val, tvtbl: Val, moved: Val, pend: Val) -> Val {
     if decls.is_none() {
-        vec![moved, tbl, pend]
+        vec![moved, ptbl, ntbl, pend]
     } else {
         let d = head(decls);
+        let nm = head(d);
         let s0 = xa_avl_put(
-            " ?eclaims",
-            tbl,
-            (if tvtbl.is_none() { None } else { xa_avl_put(" ?tvar", tvtbl, None) })
+            " ?enclaims",
+            ntbl,
+            xa_avl_put(
+                " ?eclaims",
+                ptbl,
+                (if tvtbl.is_none() { None } else { xa_avl_put(" ?tvar", tvtbl, None) })
+            )
         );
-        if al_truthy(&(xa_gtyp_eff_claim_p(tail(d), s0, 0))) {
-            xa_gtyp_claim_pass(tail(decls), xa_avl_put(head(d), true, tbl), tvtbl, true, pend)
+        let p0 = (!(xa_sb_get_val(nm, ptbl)).is_none());
+        let n0 = (!(xa_sb_get_val(nm, ntbl)).is_none());
+        let p1 = (if al_truthy(&(p0)) { p0 } else { xa_gtyp_eff_claim_p(tail(d), s0, 0) });
+        let n1 = if al_truthy(&(n0)) {
+            n0
         } else {
-            xa_gtyp_claim_pass(tail(decls), tbl, tvtbl, moved, cons(d, pend))
-        }
+            xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_pol(tail(d), None, None), s0, 0)
+        };
+        let moved1 = if al_truthy(&(moved)) {
+            moved
+        } else {
+            al_or(
+                (if al_truthy(&(p1)) { (!al_truthy(&(p0))) } else { None }),
+                || (if al_truthy(&(n1)) { (!al_truthy(&(n0))) } else { None })
+            )
+        };
+        xa_gtyp_claim_pass(tail(decls), (if (al_truthy(&(p1)) && (!al_truthy(&(p0)))) { xa_avl_put(nm, true, ptbl) } else { ptbl }), (if (al_truthy(&(n1)) && (!al_truthy(&(n0)))) { xa_avl_put(nm, true, ntbl) } else { ntbl }), tvtbl, moved1, (if (al_truthy(&(p1)) && al_truthy(&(n1))) { pend } else { cons(d, pend) }))
     }
 }
 
 /// Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
-/// effect claim.
-pub fn xa_gtyp_eff_tp_bound(tps: Val, tmap: Val, subst: Val, acc: Val) -> Val {
+/// effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
+pub fn xa_gtyp_eff_tp_bound(tps: Val, tmap: Val, subst: Val, acc: Val, neg: Val) -> Val {
     if tps.is_none() {
         acc
     } else {
         let hit = xa_avl_get(head(tps), tmap);
         let hot = if (!hit.is_none()) {
-            (if (!tail(hit).is_none()) { xa_gtyp_eff_claim_p(vec![tail(hit)], subst, 0) } else { None })
+            if (!tail(hit).is_none()) {
+                if al_truthy(&(neg)) {
+                    xa_gtyp_eff_claim_neg_p(tail(hit), subst)
+                } else {
+                    xa_gtyp_eff_claim_p(vec![tail(hit)], subst, 0)
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        xa_gtyp_eff_tp_bound(tail(tps), tmap, subst, (if al_truthy(&(hot)) { cons(head(tps), acc) } else { acc }))
+        xa_gtyp_eff_tp_bound(tail(tps), tmap, subst, (if al_truthy(&(hot)) { cons(head(tps), acc) } else { acc }), neg)
     }
 }
 
@@ -892,17 +959,30 @@ pub fn xa_gtyp_str_list_in_avl_p(tps: Val, done: Val) -> Val {
 
 /// Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
 /// claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
-/// one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+/// one of them is refused, or with `neg` as owing a negative effect obligation (`" ?effntp"`), so a body letting one
+/// escape into `any` is refused. A generic declaring no result type is checked against the result inferred for its body
 /// (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
-/// is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
-/// (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
-/// `state` has a budget.
-pub fn xa_gtyp_eff_tp_recheck(fn_: Val, frec: Val, ghit: Val, tpavl: Val, state: Val, w: Val) -> Val {
+/// is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
+/// marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
+/// `w`, advanced by the re-check when `state` has a budget.
+pub fn xa_gtyp_eff_tp_recheck(fn_: Val, frec: Val, ghit: Val, tpavl: Val, neg: Val, state: Val, w: Val) -> Val {
     let st0a = state[3];
     let funs = state[1];
     let grtbl = state[5];
     let wlim = state[8];
-    let st0 = xa_sb_put(" ?efftp", tpavl, xa_sb_put(concat(" ?efftp-active:", fn_), tpavl, st0a));
+    let st0 = if al_truthy(&(neg)) {
+        xa_sb_put(
+            " ?efftp",
+            None,
+            xa_sb_put(" ?effntp", tpavl, xa_sb_put(concat(" ?effntp-active:", fn_), tpavl, st0a))
+        )
+    } else {
+        xa_sb_put(
+            " ?effntp",
+            None,
+            xa_sb_put(" ?efftp", tpavl, xa_sb_put(concat(" ?efftp-active:", fn_), tpavl, st0a))
+        )
+    };
     let rawps = head(ghit);
     let fntps = xa_sb_get_val(concat(" ?gfntp:", fn_), st0);
     let sktmap = xa_gtyp_ret_only_tmap(
@@ -948,10 +1028,11 @@ pub fn xa_gtyp_eff_tp_recheck(fn_: Val, frec: Val, ghit: Val, tpavl: Val, state:
 
 /// At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 /// (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
-/// instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
-/// body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
-/// so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
-/// work clock advanced in a sandbox.
+/// instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
+/// negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
+/// them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
+/// compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
+/// are inferred. Returns `dyn`, its work clock advanced in a sandbox.
 pub fn xa_gtyp_eff_tp_chk_call(hn: Val, tps: Val, tmap: Val, state: Val, dyn_: Val) -> Val {
     if (tps.is_none() || (!state[6].is_none())) {
         dyn_
@@ -962,25 +1043,40 @@ pub fn xa_gtyp_eff_tp_chk_call(hn: Val, tps: Val, tmap: Val, state: Val, dyn_: V
         let bound = if ghit.is_none() {
             None
         } else {
-            xa_gtyp_eff_tp_bound(xa_gtyp_tp_out_filter(tps, ghit, grhit, None), tmap, head(dyn_), None)
+            xa_gtyp_eff_tp_bound(xa_gtyp_tp_out_filter(tps, ghit, grhit, None), tmap, head(dyn_), None, None)
         };
+        let nbound = (if ghit.is_none() { None } else { xa_gtyp_eff_tp_bound(tps, tmap, head(dyn_), None, true) });
         let funs = state[1];
         let frec = (if funs.is_none() { None } else { funs.get(hn) });
-        if bound.is_none() {
+        if (bound.is_none() && nbound.is_none()) {
             dyn_
         } else if (frec.is_none() || (nth(3, frec)).is_none()) {
             panic!("{}", concat("Capability error in ", concat(state[0], concat(": generic ", concat(hn, concat(" is defined in a separately compiled unit, so its body cannot be re-checked for the ", "effect-carrying instantiation of its type parameters; compile the units together"))))));
         } else {
-            let prev = xa_sb_get_val(concat(" ?efftp-active:", hn), st0);
-            if al_truthy(&(xa_gtyp_str_list_in_avl_p(bound, prev))) {
+            xa_gtyp_eff_tp_recheck_if(hn, frec, ghit, nbound, true, state, xa_gtyp_eff_tp_recheck_if(hn, frec, ghit, bound, None, state, dyn_))
+        }
+    }
+}
+
+/// Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
+/// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+/// `dyn`, its work clock advanced in a sandbox.
+pub fn xa_gtyp_eff_tp_recheck_if(hn: Val, frec: Val, ghit: Val, bound: Val, neg: Val, state: Val, dyn_: Val) -> Val {
+    if bound.is_none() {
+        dyn_
+    } else {
+        let prev = xa_sb_get_val(
+            concat((if al_truthy(&(neg)) { " ?effntp-active:" } else { " ?efftp-active:" }), hn),
+            state[3]
+        );
+        if al_truthy(&(xa_gtyp_str_list_in_avl_p(bound, prev))) {
+            dyn_
+        } else {
+            let w = xa_gtyp_eff_tp_recheck(hn, frec, ghit, xa_str_list_to_avl(bound, prev), neg, state, tail(dyn_));
+            if state[8].is_none() {
                 dyn_
             } else {
-                let w = xa_gtyp_eff_tp_recheck(hn, frec, ghit, xa_str_list_to_avl(bound, prev), state, tail(dyn_));
-                if state[8].is_none() {
-                    dyn_
-                } else {
-                    cons(head(dyn_), w)
-                }
+                cons(head(dyn_), w)
             }
         }
     }
@@ -1517,7 +1613,8 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
         } else if (pairp(t1) && (head(t1) == "h") && pairp(t2) && (head(t2) == "h")) {
             xa_gtyp_unify_h_h(t1, t2, rem, subst, n)
         } else if (pairp(t1) && (head(t1) == "h") && stringp(t2)) {
-            if al_truthy(&(xa_gtyp_het_compat_str_p(t1, t2))) {
+            if (al_truthy(&(xa_gtyp_het_compat_str_p(t1, t2))) &&
+                (xa_gtyp_eff_claim_neg_p(t1, subst)).is_none()) {
                 xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
@@ -1529,7 +1626,7 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
         } else if (pairp(t1) && (head(t1) == "g") && pairp(t2) && (head(t2) == "h")) {
             xa_gtyp_unify_g_h(t1, t2, rem, subst, n)
         } else if (pairp(t1) && ((head(t1) == "g") || (head(t1) == "m")) && stringp(t2)) {
-            if al_truthy(&(xa_gtyp_gradual_compat_p(t1, t2))) {
+            if (al_truthy(&(xa_gtyp_gradual_compat_p(t1, t2))) && (xa_gtyp_erase_neg_p(t1, subst)).is_none()) {
                 xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
@@ -1650,7 +1747,8 @@ fn xa_gtyp_unify_or_t2(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
 }
 
 /// `unify-loop-n` bare-name/bare-name arm: identical, numeric-widenable, symbol-widenable, or the handful of accepted
-/// vec/struct, list/pair relations unify, and a bare `vec` never satisfies a struct's own field claims.
+/// vec/struct, list/pair relations unify; a bare `vec` never satisfies a struct's own field claims, and a struct owing
+/// a negative effect obligation never passes for a bare `vec` (whose reads are `any`).
 // local
 fn xa_gtyp_unify_strs(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     if (t1 == t2) {
@@ -1662,6 +1760,10 @@ fn xa_gtyp_unify_strs(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     } else if ((t1 == "vec") &&
         al_truthy(&(xa_typ_is_struct_p(t2))) &&
         al_truthy(&(xa_gtyp_nom_claim_p(t2, subst)))) {
+        cons(None, subst)
+    } else if ((t2 == "vec") &&
+        al_truthy(&(xa_typ_is_struct_p(t1))) &&
+        al_truthy(&(xa_gtyp_nom_negclaim_p(t1, subst)))) {
         cons(None, subst)
     } else if ((al_truthy(&(xa_typ_is_struct_p(t1))) && (t2 == "vec")) ||
         (al_truthy(&(xa_typ_is_struct_p(t2))) && (t1 == "vec")) ||
@@ -2032,22 +2134,27 @@ pub fn xa_gtyp_open_uv_p(d: Val) -> Val {
 /// Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
 /// sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
 /// (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
-/// effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
-/// `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
+/// effect-claim tables (`" ?eclaims"`, `" ?enclaims"`) and the type parameters a generic re-check marks
+/// (`" ?efftp"`, `" ?effntp"`), all read by `xa-gtyp-eff-claim-pol-p`. Unification variable ids are fixnums, so the string keys
+/// never meet a binding.
 pub fn xa_gtyp_init_dyn(st0: Val, wlim: Val, w: Val) -> Val {
     let gid = (if wlim.is_none() { 1 } else { w });
     if st0.is_none() {
         cons(None, gid)
     } else {
         let cl = xa_sb_get_val(" ?eclaims", st0);
+        let ncl = xa_sb_get_val(" ?enclaims", st0);
         let tv = xa_sb_get_val(" ?tvar", st0);
         let mk = xa_sb_get_val(" ?efftp", st0);
+        let nmk = xa_sb_get_val(" ?effntp", st0);
         let ec = xa_sb_get_val(" ?effcov", st0);
-        let s1 = xa_avl_put(" ?st0", st0, None);
+        let s0 = xa_avl_put(" ?st0", st0, None);
+        let s1 = (if ncl.is_none() { s0 } else { xa_avl_put(" ?enclaims", ncl, s0) });
         let s2 = (if cl.is_none() { s1 } else { xa_avl_put(" ?eclaims", cl, s1) });
         let s3 = (if tv.is_none() { s2 } else { xa_avl_put(" ?tvar", tv, s2) });
         let s4 = (if ec.is_none() { s3 } else { xa_avl_put(" ?effcov", ec, s3) });
-        cons((if mk.is_none() { s4 } else { xa_avl_put(" ?efftp", mk, s4) }), gid)
+        let s5 = (if nmk.is_none() { s4 } else { xa_avl_put(" ?effntp", nmk, s4) });
+        cons((if mk.is_none() { s5 } else { xa_avl_put(" ?efftp", mk, s5) }), gid)
     }
 }
 

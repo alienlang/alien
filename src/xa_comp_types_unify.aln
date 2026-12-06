@@ -22,7 +22,7 @@
 ;; that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
 ;; effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
 ;; A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
-;; re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+;; re-check marks (`xa-gtyp-tp-marked-p`, or `xa-gtyp-tp-nmarked-p` in the negative reading) claim too. A function's own parameters are negative: they only constrain
 ;; what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
 ;; a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 (def xa-gtyp-eff-claim-p (stk subst n)
@@ -46,7 +46,8 @@
       (xa-gtyp-claim-push-g name (cdr args) pos (+ idx 1) subst rem1))))
 
 ;; Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
-;; and parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`).
+;; parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
+;; user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
 (def xa-gtyp-eff-claim-pol-p (stk subst n)
   (if (null stk)
     nil
@@ -57,7 +58,7 @@
       (cond
         ((> n (* 4 (xa-gtyp-size-lim))) t)
         ((null (pairp t0))
-         (if (and pos (stringp t0) (xa-gtyp-nom-claim-p t0 subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
+         (if (and (stringp t0) (xa-gtyp-nom-pol-claim-p t0 pos subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "eff")
          (if (and pos (xa-gtyp-eff-definite-p t0)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "fn")
@@ -66,14 +67,16 @@
            (xa-gtyp-eff-claim-pol-p (cons (cons (nth 2 t0) pos) (xa-gtyp-claim-push-pol (nth 1 t0) (not pos) rem))
              subst (+ n 1))))
         ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (if (and pos (xa-gtyp-nom-claim-p t0 subst))
+         (if (xa-gtyp-nom-pol-claim-p t0 pos subst)
            t
            (let ((lits (xa-nth-safe 3 t0)))
              (xa-gtyp-eff-claim-pol-p
                (xa-gtyp-claim-push-g (nth 1 t0) (nth 2 t0) pos 0 subst (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
                subst (+ n 1)))))
         ((equal (car t0) "tp")
-         (if (and pos (xa-gtyp-tp-marked-p (nth 1 t0) subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
+         (if (if pos (xa-gtyp-tp-marked-p (nth 1 t0) subst) (xa-gtyp-tp-nmarked-p (nth 1 t0) subst))
+           t
+           (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
            (xa-gtyp-eff-claim-pol-p (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem) subst (+ n 1))))
@@ -160,10 +163,12 @@
         (xa-gtyp-eff-erase-args-bad-p name mode (cdr args) (+ idx 1) subst)))))
 
 ;; Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-;; contravariant definite effect claim.
+;; contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+;; (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 (def xa-gtyp-eff-erase-bad-p (t1 subst)
   (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
-       (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)))
+       (or (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
+           (xa-gtyp-erase-neg-p t1 subst))))
 
 ;; Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,
 ;; as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`, or `(pick x r)` of
@@ -224,7 +229,21 @@
 ;; `" ?eclaims"` (`xa-gtyp-claim-noms`): one of its declared fields, such as the `r` of
 ;; `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
 (def xa-gtyp-nom-claim-p (t0 subst)
-  (let ((tbl (if (null subst) nil (get subst " ?eclaims"))))
+  (xa-gtyp-nom-tbl-claim-p t0 " ?eclaims" subst))
+
+;; True when the user nominal `t0` names is in the NEGATIVE effect-claim table (`" ?enclaims"`): a declared field owes
+;; an obligation its holder must supply, as `(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))` makes every caller of
+;; `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
+(def xa-gtyp-nom-negclaim-p (t0 subst)
+  (xa-gtyp-nom-tbl-claim-p t0 " ?enclaims" subst))
+
+;; The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
+(def xa-gtyp-nom-pol-claim-p (t0 pos subst)
+  (if pos (xa-gtyp-nom-claim-p t0 subst) (xa-gtyp-nom-negclaim-p t0 subst)))
+
+;; True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
+(def xa-gtyp-nom-tbl-claim-p (t0 key subst)
+  (let ((tbl (if (null subst) nil (get subst key))))
     (and (not (null tbl))
       (let ((nm (xa-gtyp-claim-nom-name t0)))
         (and (not (null nm)) (not (null (get tbl nm))))))))
@@ -233,6 +252,12 @@
 ;; for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
 (def xa-gtyp-tp-marked-p (nm subst)
   (let ((ms (if (null subst) nil (get subst " ?efftp"))))
+    (and (not (null ms)) (xa-sb-has-p nm ms))))
+
+;; True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
+;; a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+(def xa-gtyp-tp-nmarked-p (nm subst)
+  (let ((ms (if (null subst) nil (get subst " ?effntp"))))
     (and (not (null ms)) (xa-sb-has-p nm ms))))
 
 ;; Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
@@ -393,20 +418,23 @@
   (let ((tbl (xa-gtyp-tvar-noms keys st0)))
     (if (null tbl) st0 (put st0 " ?tvar" tbl))))
 
-;; `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
-;; `" ?eclaims"` when one qualifies.
+;; `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
+;; `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
 (def xa-gtyp-with-claim-noms (keys st0)
-  (let ((tbl (xa-gtyp-claim-noms keys st0)))
-    (if (null tbl) st0 (put st0 " ?eclaims" tbl))))
+  (let* ((tbls (xa-gtyp-claim-noms keys st0))
+         (st1 (if (null (car tbls)) st0 (put st0 " ?eclaims" (car tbls)))))
+    (if (null (cdr tbls)) st1 (put st1 " ?enclaims" (cdr tbls)))))
 
-;; Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
-;; ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
-;; type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
-;; or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+;; Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
+;; struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
+;; (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
+;; `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
+;; for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
+;; to a joint fixpoint over the finite set of declarations.
 (def xa-gtyp-claim-noms (keys st0)
   (let ((decls (xa-gtyp-claim-decls keys st0 nil))
         (tvtbl (xa-sb-get-val " ?tvar" st0)))
-    (if (null decls) nil (xa-gtyp-claim-fix decls nil tvtbl))))
+    (if (null decls) (cons nil nil) (xa-gtyp-claim-fix decls nil nil tvtbl))))
 
 ;; `(name . field-types)` for every user nominal recorded under `" ?typmeta:<name>"` among `keys` of `st0` (an
 ;; ADT's variants flattened), its field types evaluated with `xa-gtyp-claim-tmap`.
@@ -431,21 +459,31 @@
     ((stringp (car tps)) (xa-gtyp-claim-tmap (cdr tps) (xa-avl-put (car tps) (list "tp" (car tps)) acc)))
     (t (xa-gtyp-claim-tmap (cdr tps) acc))))
 
-;; Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
-;; it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
-(def xa-gtyp-claim-fix (decls tbl tvtbl)
-  (let ((r (xa-gtyp-claim-pass decls tbl tvtbl nil nil)))
-    (if (nth 0 r) (xa-gtyp-claim-fix (nth 2 r) (nth 1 r) tvtbl) tbl)))
+;; Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
+;; every pending declaration's fields both ways under the current tables, enters it into the table of each reading
+;; that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
+;; per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
+(def xa-gtyp-claim-fix (decls ptbl ntbl tvtbl)
+  (let ((r (xa-gtyp-claim-pass decls ptbl ntbl tvtbl nil nil)))
+    (if (nth 0 r) (xa-gtyp-claim-fix (nth 3 r) (nth 1 r) (nth 2 r) tvtbl) (cons ptbl ntbl))))
 
-;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`.
-(def xa-gtyp-claim-pass (decls tbl tvtbl moved pend)
+;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
+(def xa-gtyp-claim-pass (decls ptbl ntbl tvtbl moved pend)
   (if (null decls)
-    (list moved tbl pend)
+    (list moved ptbl ntbl pend)
     (let* ((d (car decls))
-           (s0 (xa-avl-put " ?eclaims" tbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
-      (if (xa-gtyp-eff-claim-p (cdr d) s0 0)
-        (xa-gtyp-claim-pass (cdr decls) (xa-avl-put (car d) t tbl) tvtbl t pend)
-        (xa-gtyp-claim-pass (cdr decls) tbl tvtbl moved (cons d pend))))))
+           (nm (car d))
+           (s0 (xa-avl-put " ?enclaims" ntbl
+                 (xa-avl-put " ?eclaims" ptbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
+           (p0 (not (null (xa-sb-get-val nm ptbl))))
+           (n0 (not (null (xa-sb-get-val nm ntbl))))
+           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0)))
+           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)))
+           (moved1 (or moved (and p1 (not p0)) (and n1 (not n0)))))
+      (xa-gtyp-claim-pass (cdr decls)
+        (if (and p1 (not p0)) (xa-avl-put nm t ptbl) ptbl)
+        (if (and n1 (not n0)) (xa-avl-put nm t ntbl) ntbl)
+        tvtbl moved1 (if (and p1 n1) pend (cons d pend))))))
 
 ;;; Generic re-check (Wave-T9B): a generic body may cast a value of unknown type into one of its type parameters
 ;;; (`(def (sneak A) ((x A) (y any)) -> A y)`), which the body check alone accepts. A call instantiating such a
@@ -453,13 +491,14 @@
 ;;; (`xa-gtyp-tp-marked-p`), so the cast is refused exactly where it would forge a `(Router !pure)`.
 
 ;; Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
-;; effect claim.
-(def xa-gtyp-eff-tp-bound (tps tmap subst acc)
+;; effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
+(def xa-gtyp-eff-tp-bound (tps tmap subst acc neg)
   (if (null tps)
     acc
     (let* ((hit (xa-avl-get (car tps) tmap))
-           (hot (and (not (null hit)) (not (null (cdr hit))) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0))))
-      (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc)))))
+           (hot (and (not (null hit)) (not (null (cdr hit)))
+                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0)))))
+      (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc) neg))))
 
 ;; Type parameters among `tps` through which a value can flow from the generic back to its caller, judged on the
 ;; generic's raw signature `ghit` (`(params . ret)`): those occurring in the result type, in a parameter of a
@@ -566,17 +605,20 @@
 
 ;; Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
 ;; claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
-;; one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+;; one of them is refused, or with `neg` as owing a negative effect obligation (`" ?effntp"`), so a body letting one
+;; escape into `any` is refused. A generic declaring no result type is checked against the result inferred for its body
 ;; (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
-;; is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
-;; (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
-;; `state` has a budget.
-(def xa-gtyp-eff-tp-recheck (fn frec ghit tpavl state w)
+;; is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
+;; marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
+;; `w`, advanced by the re-check when `state` has a budget.
+(def xa-gtyp-eff-tp-recheck (fn frec ghit tpavl neg state w)
   (let* ((st0a (vec-ref state 3))
          (funs (vec-ref state 1))
          (grtbl (vec-ref state 5))
          (wlim (vec-ref state 8))
-         (st0 (xa-sb-put " ?efftp" tpavl (xa-sb-put (cat " ?efftp-active:" fn) tpavl st0a)))
+         (st0 (if neg
+                (xa-sb-put " ?efftp" nil (xa-sb-put " ?effntp" tpavl (xa-sb-put (cat " ?effntp-active:" fn) tpavl st0a)))
+                (xa-sb-put " ?effntp" nil (xa-sb-put " ?efftp" tpavl (xa-sb-put (cat " ?efftp-active:" fn) tpavl st0a)))))
          (rawps (car ghit))
          (fntps (xa-sb-get-val (cat " ?gfntp:" fn) st0))
          (sktmap (xa-gtyp-ret-only-tmap fn rawps st0 (if (null fntps) nil (xa-gtyp-skolem-tmap fntps nil))))
@@ -598,21 +640,23 @@
 
 ;; At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 ;; (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
-;; instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
-;; body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
-;; so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
-;; work clock advanced in a sandbox.
+;; instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
+;; negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
+;; them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
+;; compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
+;; are inferred. Returns `dyn`, its work clock advanced in a sandbox.
 (def xa-gtyp-eff-tp-chk-call (hn tps tmap state dyn)
   (if (or (null tps) (not (null (vec-ref state 6))))
     dyn
     (let* ((st0 (vec-ref state 3))
            (ghit (xa-sb-get-val (cat " ?gfn:" hn) st0))
            (grhit (if (or (null ghit) (not (null (cdr ghit)))) nil (xa-sb-get-val hn (vec-ref state 5))))
-           (bound (if (null ghit) nil (xa-gtyp-eff-tp-bound (xa-gtyp-tp-out-filter tps ghit grhit nil) tmap (car dyn) nil)))
+           (bound (if (null ghit) nil (xa-gtyp-eff-tp-bound (xa-gtyp-tp-out-filter tps ghit grhit nil) tmap (car dyn) nil nil)))
+           (nbound (if (null ghit) nil (xa-gtyp-eff-tp-bound tps tmap (car dyn) nil t)))
            (funs (vec-ref state 1))
            (frec (if (null funs) nil (get funs hn))))
       (cond
-        ((null bound) dyn)
+        ((and (null bound) (null nbound)) dyn)
         ((or (null frec) (null (nth 3 frec)))
          (error
            (cat "Capability error in "
@@ -620,12 +664,20 @@
                (cat ": generic " (cat hn
                  (cat " is defined in a separately compiled unit, so its body cannot be re-checked for the "
                    "effect-carrying instantiation of its type parameters; compile the units together")))))))
-        (t
-         (let ((prev (xa-sb-get-val (cat " ?efftp-active:" hn) st0)))
-           (if (xa-gtyp-str-list-in-avl-p bound prev)
-             dyn
-             (let ((w (xa-gtyp-eff-tp-recheck hn frec ghit (xa-str-list-to-avl bound prev) state (cdr dyn))))
-               (if (null (vec-ref state 8)) dyn (cons (car dyn) w))))))))))
+        (t (xa-gtyp-eff-tp-recheck-if hn frec ghit nbound t state
+             (xa-gtyp-eff-tp-recheck-if hn frec ghit bound nil state dyn)))))))
+
+;; Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
+;; as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+;; `dyn`, its work clock advanced in a sandbox.
+(def xa-gtyp-eff-tp-recheck-if (hn frec ghit bound neg state dyn)
+  (if (null bound)
+    dyn
+    (let ((prev (xa-sb-get-val (cat (if neg " ?effntp-active:" " ?efftp-active:") hn) (vec-ref state 3))))
+      (if (xa-gtyp-str-list-in-avl-p bound prev)
+        dyn
+        (let ((w (xa-gtyp-eff-tp-recheck hn frec ghit (xa-str-list-to-avl bound prev) neg state (cdr dyn))))
+          (if (null (vec-ref state 8)) dyn (cons (car dyn) w)))))))
 
 ;; `dyn` with an instantiation `tmap` of generic `nm` (type parameters `tps`), a direct call or a first-class
 ;; reference, recorded under `" ?efftp-refs"` in its substitution, so `xa-gtyp-eff-tp-drain` re-checks the body
@@ -1034,12 +1086,14 @@
         ((and (stringp t1) (stringp t2)) (xa-gtyp-unify-strs t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-h-h t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "h") (stringp t2))
-         (if (xa-gtyp-het-compat-str-p t1 t2) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst)))
+         (if (and (xa-gtyp-het-compat-str-p t1 t2) (null (xa-gtyp-eff-claim-neg-p t1 subst)))
+           (xa-gtyp-unify-loop-n rem subst n)
+           (cons nil subst)))
         ((and (stringp t1) (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-str-h t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "g")) (xa-gtyp-unify-h-g t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "g") (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-g-h t1 t2 rem subst n))
         ((and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m")) (stringp t2))
-         (if (xa-gtyp-gradual-compat-p t1 t2)
+         (if (and (xa-gtyp-gradual-compat-p t1 t2) (null (xa-gtyp-erase-neg-p t1 subst)))
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
         ((and (stringp t1) (pairp t2) (or (equal (car t2) "g") (equal (car t2) "m")))
@@ -1103,13 +1157,15 @@
     (if (car r) (xa-gtyp-unify-loop-n rem (cdr r) n) (cons nil subst))))
 
 ;; `unify-loop-n` bare-name/bare-name arm: identical, numeric-widenable, symbol-widenable, or the handful of accepted
-;; vec/struct, list/pair relations unify, and a bare `vec` never satisfies a struct's own field claims.
+;; vec/struct, list/pair relations unify; a bare `vec` never satisfies a struct's own field claims, and a struct owing
+;; a negative effect obligation never passes for a bare `vec` (whose reads are `any`).
 (def- xa-gtyp-unify-strs (t1 t2 rem subst n)
   (cond
     ((equal t1 t2) (xa-gtyp-unify-loop-n rem subst n))
     ((xa-gtyp-num-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
     ((xa-sym-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
     ((and (equal t1 "vec") (xa-typ-is-struct-p t2) (xa-gtyp-nom-claim-p t2 subst)) (cons nil subst))
+    ((and (equal t2 "vec") (xa-typ-is-struct-p t1) (xa-gtyp-nom-negclaim-p t1 subst)) (cons nil subst))
     ((or (and (xa-typ-is-struct-p t1) (equal t2 "vec"))
        (and (xa-typ-is-struct-p t2) (equal t1 "vec"))
        (and (equal t1 "list") (equal t2 "pair"))
@@ -1366,21 +1422,26 @@
 ;; Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
 ;; sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
 ;; (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
-;; effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
-;; `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
+;; effect-claim tables (`" ?eclaims"`, `" ?enclaims"`) and the type parameters a generic re-check marks
+;; (`" ?efftp"`, `" ?effntp"`), all read by `xa-gtyp-eff-claim-pol-p`. Unification variable ids are fixnums, so the string keys
+;; never meet a binding.
 (def xa-gtyp-init-dyn (st0 wlim w)
   (let ((gid (if (null wlim) 1 w)))
     (if (null st0)
       (cons nil gid)
       (let* ((cl (xa-sb-get-val " ?eclaims" st0))
+             (ncl (xa-sb-get-val " ?enclaims" st0))
              (tv (xa-sb-get-val " ?tvar" st0))
              (mk (xa-sb-get-val " ?efftp" st0))
+             (nmk (xa-sb-get-val " ?effntp" st0))
              (ec (xa-sb-get-val " ?effcov" st0))
-             (s1 (xa-avl-put " ?st0" st0 nil))
+             (s0 (xa-avl-put " ?st0" st0 nil))
+             (s1 (if (null ncl) s0 (xa-avl-put " ?enclaims" ncl s0)))
              (s2 (if (null cl) s1 (xa-avl-put " ?eclaims" cl s1)))
              (s3 (if (null tv) s2 (xa-avl-put " ?tvar" tv s2)))
-             (s4 (if (null ec) s3 (xa-avl-put " ?effcov" ec s3))))
-        (cons (if (null mk) s4 (xa-avl-put " ?efftp" mk s4)) gid)))))
+             (s4 (if (null ec) s3 (xa-avl-put " ?effcov" ec s3)))
+             (s5 (if (null nmk) s4 (xa-avl-put " ?effntp" nmk s4))))
+        (cons (if (null mk) s5 (xa-avl-put " ?efftp" mk s5)) gid)))))
 
 ;; True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 ;; compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).

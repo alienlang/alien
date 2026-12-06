@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4373,6 +4373,20 @@ function xaObjX64SectionPayload(chunks: unknown, flatP: unknown): unknown {
   }
 }
 
+/**
+ * Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
+ * relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
+ * old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+ */
+// local
+function xaObjX64ChkSecSize(bytes: unknown, sz: unknown, what: unknown): unknown {
+  if ((al_len(bytes) === sz)) {
+    return bytes;
+  } else {
+    throw new Error(("xa-emit-x64-obj-bundle: pass 2 emitted " + (al_str(al_len(bytes)) + (" " + (what + (" bytes but pass 1 sized " + al_str(sz)))))));
+  }
+}
+
 /** Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks. */
 // local
 function xaEmitX64ObjBundleFormat(codeInsts: unknown, dataInsts: unknown, bssSize: unknown, globalDefs: unknown, extSyms: unknown, opts: unknown, flatP: unknown): unknown {
@@ -4406,9 +4420,9 @@ function xaEmitX64ObjBundleFormat(codeInsts: unknown, dataInsts: unknown, bssSiz
   const symM = xaObjX64SymMap(localDefs, new Map());
   const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
   const cp2 = xaObjX64Pass2Code(ncode, 0n, textM, dataM, bssM, extM, null, null);
-  const textBytes = xaObjX64SectionPayload(head(cp2), flatP);
+  const textBytes = xaObjX64ChkSecSize(xaObjX64SectionPayload(head(cp2), flatP), textSz, ".text");
   const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
-  const dataBytes = xaObjX64SectionPayload(head(dp2), flatP);
+  const dataBytes = xaObjX64ChkSecSize(xaObjX64SectionPayload(head(dp2), flatP), dataSz, ".data");
   const tmap = xaObjMapNumTrelocs(tail(cp2), textM, dataM, new Map(), null, null);
   const dmap = xaObjMapNumDrelocs(tail(dp2), textM, dataM, nth(2n, tmap), nth(1n, tmap), null);
   const trelocs = nth(0n, tmap);
@@ -4457,19 +4471,18 @@ export function xaEncMovR15i64Raw(off: unknown, imm: unknown, acc: unknown): unk
   return cons(xaPkU32(i32), __th_2);
 }
 
-/** Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180. */
+/**
+ * Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
+ * pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
+ */
 export function xaInstSizeOpts(ins: unknown, pos: unknown, tcR15P: unknown): unknown {
-  if (al_truthy(tcR15P)) {
-    const op = head(ins);
-    if (((op === 70n) || (op === 71n))) {
-      return 7n;
-    } else if ((op === 150n)) {
-      return 11n;
-    } else if ((op === 182n)) {
-      return 8n;
-    } else {
-      return xaInstSize(ins, pos);
-    }
+  const op = head(ins);
+  if ((op === 182n)) {
+    return 8n;
+  } else if ((al_truthy(tcR15P) && ((op === 70n) || (op === 71n)))) {
+    return 7n;
+  } else if ((al_truthy(tcR15P) && (op === 150n))) {
+    return 11n;
   } else {
     return xaInstSize(ins, pos);
   }
@@ -5017,10 +5030,10 @@ export function xaEmitX64ObjBundleOpts(codeInsts: unknown, dataInsts: unknown, b
     const symM = xaObjX64SymMap(localDefs, new Map());
     const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
     const cp2 = xaObjX64Pass2CodeOpts(ncode, 0n, textM, dataM, bssM, extM, null, null, tcR15P, win64P);
-    const textBytes = xaObjX64SectionPayload(head(cp2), flatP);
+    const textBytes = xaObjX64ChkSecSize(xaObjX64SectionPayload(head(cp2), flatP), textSz, ".text");
     const trelocs = tail(cp2);
     const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
-    const dataBytes = xaObjX64SectionPayload(head(dp2), flatP);
+    const dataBytes = xaObjX64ChkSecSize(xaObjX64SectionPayload(head(dp2), flatP), dataSz, ".data");
     const drelocs = tail(dp2);
     const libP = xaObjX64OptGet(opts, sym("lib-p"), null);
     const libPfx = xaObjX64OptGet(opts, sym("lib-pfx"), "");

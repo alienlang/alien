@@ -152,9 +152,21 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	} else if ((d1 == nil) || (d2 == nil)) {
 		return xaGtypJoinCont(xaGtypJoinAnyClaim(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if alEqual(d1, "nil") {
-		return xaGtypJoinCont(xaGtypJoinNilWith(d2, strictP), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(
+			xaGtypJoinKeepNeg(xaGtypJoinNilWith(d2, strictP), d1, d2, subst),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
 	} else if alEqual(d2, "nil") {
-		return xaGtypJoinCont(xaGtypJoinNilWith(d1, strictP), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(
+			xaGtypJoinKeepNeg(xaGtypJoinNilWith(d1, strictP), d1, d2, subst),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
 	} else if (pairp(d1) && alEqual(alHead(d1), "?") && pairp(d2) && alEqual(alHead(d2), "?")) {
 		return xaGtypJoinEval(
 			nth(1, d1),
@@ -212,7 +224,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	} else if (alTruthy(xaGtypVnP(d1)) || alTruthy(xaGtypVnP(d2))) {
 		return xaGtypJoinCont(xaGtypJoinVn(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (stringp(d1) && stringp(d2)) {
-		return xaGtypJoinCont(xaGtypJoinStrs(d1, d2), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinStrs(d1, d2), d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) && pairp(d2) && alEqual(alHead(d1), "tp") && alEqual(alHead(d2), "tp")) {
 		return xaGtypJoinCont(xaGtypJoinTpTp(d1, d2), kstk, dyn, n1, strictP)
 	} else if ((alTruthy(xaGtypVecTpP(d1)) && alTruthy(xaGtypVecAnyP(d2, subst))) ||
@@ -276,7 +288,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		} else if alTruthy(xaGtypSubstStrictP(subst)) {
 			panic(alCat("Strict type error: branches join function types ", alCat(xaGtypFmtEval(d1, subst, nil), alCat(" and ", alCat(xaGtypFmtEval(d2, subst, nil), " whose parameter types admit no common argument")))))
 		} else {
-			return xaGtypJoinCont("fn", kstk, dyn, n1, strictP)
+			return xaGtypJoinCont(xaGtypJoinKeepNeg("fn", d1, d2, subst), kstk, dyn, n1, strictP)
 		}
 	} else if (stringp(d2) &&
 		pairp(d1) &&
@@ -358,7 +370,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		)
 	} else {
 		jr := xaGtypJoinEvalFallback(d1, d2, dyn)
-		return xaGtypJoinCont(alHead(jr), kstk, alTail(jr), n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinKeepNeg(alHead(jr), d1, d2, subst), kstk, alTail(jr), n1, strictP)
 	}
 }
 
@@ -505,14 +517,16 @@ func xaGtypJoinCont(val any, kstk any, dyn any, n any, strictP any) any {
 	}
 }
 
-// Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
+// Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+// except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
 func xaGtypJoin2(t1 any, t2 any, dyn any) any {
-	return xaGtypJoinEval(t1, t2, nil, dyn, 0, nil)
+	return xaGtypJoinTopKeepNeg(t1, t2, xaGtypJoinEval(t1, t2, nil, dyn, 0, nil))
 }
 
-// Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`).
+// Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+// negative effect obligation as `xa-gtyp-join2` does.
 func xaGtypJoin2Strict(t1 any, t2 any, dyn any, strictP any) any {
-	return xaGtypJoinEval(t1, t2, nil, dyn, 0, strictP)
+	return xaGtypJoinTopKeepNeg(t1, t2, xaGtypJoinEval(t1, t2, nil, dyn, 0, strictP))
 }
 
 // Rebinds a local and replaces its variant/alias facts while advancing the binding version.
@@ -2615,7 +2629,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 	} else if (pairp(t0) && alEqual(alHead(t0), "h")) {
 		if (alEqual(nth(1, t0), "vec") || (alEqual(hn, "at") && alEqual(nth(1, t0), "list"))) {
 			dyn1 := xaGtypChkArgPairs(hn, []any{nth(1, arg_vals)}, []any{"i64"}, state, dyn)
-			return alCons(nil, dyn1)
+			return xaGtypVecrefNegChk(hn, t0, idx, state, alCons(nil, dyn1))
 		} else {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))))
 		}
@@ -2667,14 +2681,14 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 			if ((!(tm == nil)) && (nth(3, tm) == nil) && (idx <= xaListLen(nth(2, tm)))) {
 				return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), nil, st0, nil), dyn1)
 			} else {
-				return alCons(xaGtypNormBase(xaTypStField(t0, idx, st0)), dyn1)
+				return xaGtypNomAtType(t0, idx, tm, st0, dyn1)
 			}
 		} else {
-			return xaGtypEvalVecrefPrim(t0, dyn1)
+			return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1))
 		}
 	} else {
 		dyn1 := xaGtypChkArgPairs(hn, []any{nth(1, arg_vals)}, []any{"i64"}, state, dyn)
-		return xaGtypEvalVecrefPrim(t0, dyn1)
+		return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1))
 	}
 }
 

@@ -799,13 +799,17 @@ xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn) ->
             end
     end.
 
-%% Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression.
+%% Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+%% variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
 xa_gtyp_chk_push_seq(Exprs, Env, Exp, Stk) ->
     case (Exprs =:= nil orelse Exprs =:= []) of
         true -> Stk;
         false -> case al_null(al_cdr(Exprs)) of
             true -> al_cons([al_car(Exprs), Env, Exp], Stk);
-            false -> xa_gtyp_chk_push_seq(al_cdr(Exprs), Env, Exp, al_cons([al_car(Exprs), Env, nil], Stk))
+            false -> case is_atom(al_car(Exprs)) of
+                true -> xa_gtyp_chk_push_seq(al_cdr(Exprs), Env, Exp, Stk);
+                false -> xa_gtyp_chk_push_seq(al_cdr(Exprs), Env, Exp, al_cons([al_car(Exprs), Env, nil], Stk))
+            end
         end
     end.
 
@@ -987,7 +991,9 @@ xa_gtyp_chk_loop(Stk, State, Dyn) ->
             Exp = al_nth(2, Item),
             case al_null((is_list(Expr) andalso Expr =/= [])) of
                 true ->
-                    case ((Exp =:= nil orelse Exp =:= []) andalso al_null(al_at(State, 8))) of
+                    case ((Exp =:= nil orelse Exp =:= []) andalso
+                        al_null(al_at(State, 8)) andalso
+                        al_null(is_atom(Expr))) of
                         true -> xa_gtyp_chk_loop(Rem, State, Dyn);
                         false -> xa_gtyp_chk_loop(Rem, State, xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn))
                     end;

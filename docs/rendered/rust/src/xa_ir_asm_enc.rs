@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3797,6 +3797,18 @@ fn xa_obj_x64_section_payload(chunks: Val, flat_p: Val) -> Val {
     }
 }
 
+/// Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
+/// relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
+/// old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+// local
+fn xa_obj_x64_chk_sec_size(bytes: Val, sz: Val, what: Val) -> Val {
+    if (bytes.len() == sz) {
+        bytes
+    } else {
+        panic!("{}", concat("xa-emit-x64-obj-bundle: pass 2 emitted ", concat(bytes.len().to_string(), concat(" ", concat(what, concat(" bytes but pass 1 sized ", sz.to_string()))))));
+    }
+}
+
 /// Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 // local
 fn xa_emit_x64_obj_bundle_format(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val, flat_p: Val) -> Val {
@@ -3837,9 +3849,9 @@ fn xa_emit_x64_obj_bundle_format(code_insts: Val, data_insts: Val, bss_size: Val
     let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
     let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
     let cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None);
-    let text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p);
+    let text_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(cp2), flat_p), text_sz, ".text");
     let dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None);
-    let data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p);
+    let data_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(dp2), flat_p), data_sz, ".data");
     let tmap = xa_obj_map_num_trelocs(tail(cp2), text_m, data_m, HashMap::new(), None, None);
     let dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None);
     let trelocs = nth(0, tmap);
@@ -3888,19 +3900,16 @@ pub fn xa_enc_mov_r15i64_raw(off: Val, imm: Val, acc: Val) -> Val {
     cons(xa_pk_u32(i32), __th_2)
 }
 
-/// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
+/// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
+/// pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
 pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
-    if al_truthy(&(tc_r15_p)) {
-        let op = head(ins);
-        if ((op == 70) || (op == 71)) {
-            7
-        } else if (op == 150) {
-            11
-        } else if (op == 182) {
-            8
-        } else {
-            xa_inst_size(ins, pos)
-        }
+    let op = head(ins);
+    if (op == 182) {
+        8
+    } else if (al_truthy(&(tc_r15_p)) && ((op == 70) || (op == 71))) {
+        7
+    } else if (al_truthy(&(tc_r15_p)) && (op == 150)) {
+        11
     } else {
         xa_inst_size(ins, pos)
     }
@@ -4346,10 +4355,10 @@ pub fn xa_emit_x64_obj_bundle_opts(code_insts: Val, data_insts: Val, bss_size: V
         let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());
         let gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None);
         let cp2 = xa_obj_x64_pass2_code_opts(ncode, 0, text_m, data_m, bss_m, ext_m, None, None, tc_r15_p, win64_p);
-        let text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p);
+        let text_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(cp2), flat_p), text_sz, ".text");
         let trelocs = tail(cp2);
         let dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None);
-        let data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p);
+        let data_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(dp2), flat_p), data_sz, ".data");
         let drelocs = tail(dp2);
         let lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None);
         let lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "");

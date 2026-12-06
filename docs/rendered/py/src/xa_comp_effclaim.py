@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -8,6 +8,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -27,10 +28,23 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
+# True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
+# nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
 def xa_gtyp_eff_claim_neg_p(t0, subst):
-    return (xa_gtyp_eff_claim_pol_p([cons(t0, None)], subst, 0) if pairp(t0) else None)
+    if stringp(t0):
+        return xa_gtyp_nom_negclaim_p(t0, subst)
+    else:
+        return (xa_gtyp_eff_claim_pol_p([cons(t0, None)], subst, 0) if pairp(t0) else None)
 
 # Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
 def xa_gtyp_any_claim_push(a, b, rem):
@@ -145,6 +159,142 @@ def xa_gtyp_arg_skip_p(ta, tk, dyn):
         )
     )
 
+# True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
+# obligation that its readers would then see as `any`: one owed through a covariant argument or a literal slot
+# (`(list pure-g)` as `list`), or a user nominal's own fields. Invariant and contravariant arguments are left to the
+# either-polarity erasure rule (`xa-gtyp-eff-erase-args-bad-p`), so a typed pure-protocol pid still meets a bare pid.
+def xa_gtyp_erase_neg_p(t1, subst):
+    return (
+        (
+            al_or(
+                xa_gtyp_nom_negclaim_p(t1, subst),
+                lambda: al_or(
+                    xa_gtyp_erase_neg_args_p(nth(1, t1), xa_gtyp_inv_mode(nth(1, t1)), nth(2, t1), 0, subst),
+                    lambda: xa_gtyp_any_neg_p(xa_nth_safe(3, t1), subst)
+                )
+            )
+            if (al_equal(head(t1), "g") or al_equal(head(t1), "m"))
+            else None
+        )
+        if pairp(t1)
+        else None
+    )
+
+# Worker of `xa-gtyp-erase-neg-p` over the type arguments `args` of `name` from position `idx`.
+def xa_gtyp_erase_neg_args_p(name, mode, args, idx, subst):
+    if (pairp(args) is None):
+        return None
+    else:
+        m = xa_gtyp_inv_mode_at(name, mode, idx, subst)
+        if ((not al_eq(m, sym("strict"))) and
+            (not al_eq(m, sym("contra"))) and
+            al_truthy(xa_gtyp_eff_claim_neg_p(head(args), subst))):
+            return True
+        else:
+            return xa_gtyp_erase_neg_args_p(name, mode, tail(args), (idx + 1), subst)
+
+# True when a type of the list `ts` (nil or not a list: none) owes a negative effect obligation.
+def xa_gtyp_any_neg_p(ts, subst):
+    if (pairp(ts) is None):
+        return None
+    elif al_truthy(xa_gtyp_eff_claim_neg_p(head(ts), subst)):
+        return True
+    else:
+        return xa_gtyp_any_neg_p(tail(ts), subst)
+
+# Join result `r` of two branch types, kept as their closed union when a side owes a negative effect obligation that
+# `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
+# `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
+# demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
+# so it stands.
+def xa_gtyp_join_keep_neg(r, d1, d2, subst):
+    if ((al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst)) or al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))) and
+        (xa_gtyp_eff_claim_neg_p(r, subst) is None) and
+        (xa_gtyp_bot_pos_loop([cons(r, None)], subst, 0, None) is None)):
+        return xa_gtyp_mk_or([d1, d2])
+    else:
+        return r
+
+# `xa-gtyp-join-keep-neg` over a whole branch join of `t1` and `t2`, whose `(type . dyn)` answer is `res`, so every
+# arm of `xa-gtyp-join-eval` (`values`, fixed-length vectors, failed variable joins included) keeps the obligation.
+def xa_gtyp_join_top_keep_neg(t1, t2, res):
+    subst = head(tail(res))
+    if (al_truthy(xa_gtyp_eff_claim_neg_p(t1, subst)) or al_truthy(xa_gtyp_eff_claim_neg_p(t2, subst))):
+        return cons(
+            xa_gtyp_join_keep_neg(head(res), xa_gtyp_resolve_eval(t1, subst, None), xa_gtyp_resolve_eval(t2, subst, None), subst),
+            tail(res)
+        )
+    else:
+        return res
+
+# Element type answer `res` (`(type . dyn)`) of `at`/`vec-ref` on `t0` at index form `idx`, refused when it is `any`
+# while `t0` owes a negative effect obligation: a dynamic index into a `(struct Box (f (fn ((fn (i64) i64 !pure))
+# i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
+# Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
+def xa_gtyp_vecref_neg_chk(hn, t0, idx, state, res):
+    if ((head(res) is None) and
+        (not (al_equal(idx, 0) and stringp(t0) and al_truthy(xa_typ_is_struct_p(t0)))) and
+        al_truthy(xa_gtyp_eff_claim_neg_p(t0, head(tail(res))))):
+        raise RuntimeError(("Type error in " + (state[0] + (": " + (hn + (" cannot type an element of " + (xa_gtyp_fmt_eval(t0, head(tail(res)), None) + (", which holds a value owing an effect obligation (give it a precise type, or read a struct field" + " with a literal index or its accessor)"))))))))
+    else:
+        return res
+
+# `(type . dyn1)` of `(at x idx)`, literal `idx >= 1`, on a struct or ADT `t0` the declared-field path does not type
+# (type metadata `tm`): a slot of an ADT owing a negative effect obligation is the closed union of that slot over
+# the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
+def xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1):
+    nt = (
+        xa_gtyp_adt_held_slots(nth(2, tm), idx, st0, None)
+        if ((not (tm is None)) and
+            al_truthy(nth(3, tm)) and
+            al_truthy(xa_gtyp_nom_negclaim_p(t0, head(dyn1))))
+        else None
+    )
+    return cons(
+        (xa_gtyp_norm_base(xa_typ_st_field(t0, idx, st0)) if (nt is None) else xa_gtyp_mk_or(nt)),
+        dyn1
+    )
+
+# Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
+def xa_gtyp_adt_held_slots(vars, idx, st0, acc):
+    if (vars is None):
+        return reverse(acc)
+    elif ((pairp(head(vars)) is None) or (xa_list_len(tail(head(vars))) < idx)):
+        return xa_gtyp_adt_held_slots(tail(vars), idx, st0, acc)
+    else:
+        return xa_gtyp_adt_held_slots(tail(vars), idx, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), None, st0, None), acc))
+
+# At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
+# filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
+# negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+def xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn):
+    if (al_equal(hn, "apply") and
+        pairp(arg_vals) and
+        pairp(tail(arg_vals)) and
+        al_truthy((
+            lambda ft0:
+                (al_bool((ft0 is None)) or al_equal(ft0, "fn"))
+        )(xa_gtyp_deref(head(arg_vals), head(dyn))))):
+        lo = (head(reverse(args_orig)) if pairp(args_orig) else None)
+        n = (xa_list_len(arg_vals) + (xa_list_len(lo) if (pairp(lo) and al_truthy(xa_proper_list_p(lo))) else 1))
+        return xa_gtyp_chk_apply_claims(
+            tail(arg_vals),
+            (tail(args_orig) if pairp(args_orig) else None),
+            xa_gtyp_any_params(n, None),
+            env,
+            state,
+            dyn
+        )
+    else:
+        return dyn
+
+# `n` parameters of unknown type (`any`), as a parameter type list.
+def xa_gtyp_any_params(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_gtyp_any_params((n - 1), cons(None, acc))
+
 # Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
 def xa_gtyp_join_any_claim(d1, d2, subst):
     if ((d1 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))):
@@ -175,14 +325,54 @@ def xa_gtyp_or_refine_mem(bn, m, truth):
     else:
         return m
 
-# Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+# True when `hn` called with one argument is an unmodified compiler-generated struct or ADT predicate
+# (`xa-gtyp-gen-pred-p`): it only tests its argument's tag, so a value owing a negative effect obligation may
+# reach its `any` parameter without escaping, as `(Box-p u)` does when it narrows a `(or str Box)` union.
+def xa_gtyp_gen_pred_call_p(hn, argc, state):
+    n = (al_len(hn) if stringp(hn) else 0)
+    return (
+        (
+            (
+                (
+                    (
+                        lambda st0:
+                            (
+                                lambda base:
+                                    (
+                                        xa_gtyp_gen_pred_p(hn, base, state[1], st0)
+                                        if al_truthy(al_or(xa_sb_has_p(("struct:" + base), st0), lambda: xa_sb_has_p(("data:" + base), st0)))
+                                        else None
+                                    )
+                            )(al_sub(string_downcase(hn), 0, al_wrap((n - 2))))
+                    )(state[3])
+                    if (al_num_eq(al_at(hn, al_wrap((n - 1))), 112) or al_num_eq(al_at(hn, al_wrap((n - 1))), 80))
+                    else None
+                )
+                if al_num_eq(al_at(hn, al_wrap((n - 2))), 45)
+                else None
+            )
+            if (n > 2)
+            else None
+        )
+        if al_num_eq(argc, 1)
+        else None
+    )
+
+# Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 def xa_gtyp_chk_any_args(hn, args, state, dyn):
+    if al_truthy(xa_gtyp_gen_pred_call_p(hn, xa_list_len(args), state)):
+        return dyn
+    else:
+        return xa_gtyp_chk_any_args_loop(hn, args, state, dyn)
+
+# Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual.
+def xa_gtyp_chk_any_args_loop(hn, args, state, dyn):
     if (args is None):
         return dyn
     else:
         ta = head(args)
-        if (pairp(ta) and al_truthy(xa_gtyp_eff_claim_neg_p(ta, head(dyn)))):
+        if al_truthy(xa_gtyp_eff_claim_neg_p(ta, head(dyn))):
             raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected any, got " + xa_gtyp_fmt_eval(ta, head(dyn), None)))))))
         else:
-            return xa_gtyp_chk_any_args(hn, tail(args), state, dyn)
+            return xa_gtyp_chk_any_args_loop(hn, tail(args), state, dyn)
 

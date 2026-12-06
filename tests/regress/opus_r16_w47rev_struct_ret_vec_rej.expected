@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected vec, got struct:box

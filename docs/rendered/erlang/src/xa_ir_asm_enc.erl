@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 228 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 229 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
 
@@ -3925,6 +3925,16 @@ xa_obj_x64_section_payload(Chunks, FlatP) ->
         false -> xa_obj_unpack_chunks_loop(lists:reverse(Chunks), nil)
     end.
 
+%% Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
+%% relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
+%% old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+% local
+xa_obj_x64_chk_sec_size(Bytes, Sz, What) ->
+    case (al_len(Bytes) =:= Sz) of
+        true -> Bytes;
+        false -> error(("xa-emit-x64-obj-bundle: pass 2 emitted " ++ (al_str(al_len(Bytes)) ++ (" " ++ (What ++ (" bytes but pass 1 sized " ++ al_str(Sz)))))))
+    end.
+
 %% Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 % local
 xa_emit_x64_obj_bundle_format(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts, FlatP) ->
@@ -3963,9 +3973,9 @@ xa_emit_x64_obj_bundle_format(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms
     SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
     GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
     Cp2 = xa_obj_x64_pass2_code(Ncode, 0, TextM, DataM, BssM, ExtM, nil, nil),
-    TextBytes = xa_obj_x64_section_payload(al_car(Cp2), FlatP),
+    TextBytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(al_car(Cp2), FlatP), TextSz, ".text"),
     Dp2 = xa_obj_x64_pass2_data(Ndata, 0, TextM, DataM, BssM, ExtM, nil, nil),
-    DataBytes = xa_obj_x64_section_payload(al_car(Dp2), FlatP),
+    DataBytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(al_car(Dp2), FlatP), DataSz, ".data"),
     Tmap = xa_obj_map_num_trelocs(al_cdr(Cp2), TextM, DataM, #{}, nil, nil),
     Dmap = xa_obj_map_num_drelocs(al_cdr(Dp2), TextM, DataM, al_nth(2, Tmap), al_nth(1, Tmap), nil),
     Trelocs = al_nth(0, Tmap),
@@ -4010,22 +4020,19 @@ xa_enc_mov_r15i64_raw(Off, Imm, Acc) ->
     _Th2 = al_cons(xa_pk3_u32(73, 199, 135, O32), _Th1),
     al_cons(xa_pk_u32(I32), _Th2).
 
-%% Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
+%% Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
+%% pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
 xa_inst_size_opts(Ins, Pos, TcR15P) ->
-    case al_truthy(TcR15P) of
-        true ->
-            Op = al_car(Ins),
-            case ((Op =:= 70) orelse (Op =:= 71)) of
-                true -> 7;
-                false -> case (Op =:= 150) of
-                    true -> 11;
-                    false -> case (Op =:= 182) of
-                        true -> 8;
-                        false -> xa_inst_size(Ins, Pos)
-                    end
-                end
-            end;
-        false -> xa_inst_size(Ins, Pos)
+    Op = al_car(Ins),
+    case (Op =:= 182) of
+        true -> 8;
+        false -> case (al_truthy(TcR15P) andalso ((Op =:= 70) orelse (Op =:= 71))) of
+            true -> 7;
+            false -> case (al_truthy(TcR15P) andalso (Op =:= 150)) of
+                true -> 11;
+                false -> xa_inst_size(Ins, Pos)
+            end
+        end
     end.
 
 %% Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
@@ -4717,10 +4724,10 @@ xa_emit_x64_obj_bundle_opts(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, 
             SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
             GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
             Cp2 = xa_obj_x64_pass2_code_opts(Ncode, 0, TextM, DataM, BssM, ExtM, nil, nil, TcR15P, Win64P),
-            TextBytes = xa_obj_x64_section_payload(al_car(Cp2), FlatP),
+            TextBytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(al_car(Cp2), FlatP), TextSz, ".text"),
             Trelocs = al_cdr(Cp2),
             Dp2 = xa_obj_x64_pass2_data(Ndata, 0, TextM, DataM, BssM, ExtM, nil, nil),
-            DataBytes = xa_obj_x64_section_payload(al_car(Dp2), FlatP),
+            DataBytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(al_car(Dp2), FlatP), DataSz, ".data"),
             Drelocs = al_cdr(Dp2),
             LibP = xa_obj_x64_opt_get(Opts, 'lib-p', nil),
             LibPfx = xa_obj_x64_opt_get(Opts, 'lib-pfx', ""),

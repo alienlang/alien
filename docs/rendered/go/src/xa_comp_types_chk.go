@@ -891,12 +891,15 @@ func xaGtypChkRet(expr any, env any, exp any, state any, dyn any) any {
 	}
 }
 
-// Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression.
+// Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+// variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
 func xaGtypChkPushSeq(exprs any, env any, exp any, stk any) any {
 	if (exprs == nil) {
 		return stk
 	} else if (alTail(exprs) == nil) {
 		return alCons([]any{alHead(exprs), env, exp}, stk)
+	} else if symbolp(alHead(exprs)) {
+		return xaGtypChkPushSeq(alTail(exprs), env, exp, stk)
 	} else {
 		return xaGtypChkPushSeq(alTail(exprs), env, exp, alCons([]any{alHead(exprs), env, nil}, stk))
 	}
@@ -1054,7 +1057,7 @@ func xaGtypChkLoop(stk any, state any, dyn any) any {
 		env := nth(1, item)
 		exp := nth(2, item)
 		if (pairp(expr) == nil) {
-			if ((exp == nil) && (alVecRef(state, 8) == nil)) {
+			if ((exp == nil) && (alVecRef(state, 8) == nil) && (symbolp(expr) == nil)) {
 				return xaGtypChkLoop(rem, state, dyn)
 			} else {
 				return xaGtypChkLoop(rem, state, xaGtypChkRet(expr, env, exp, state, dyn))

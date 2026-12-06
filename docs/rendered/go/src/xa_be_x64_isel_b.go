@@ -2448,8 +2448,9 @@ func xaBeX64VFastFma(args any, d0Xloc any, d0Ty any, locMap any, vmap any, fr an
 }
 
 // Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
-// vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
-// in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+// vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
+// destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
+// pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
 func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any, fr any, st any) any {
 	vi := xaBeX64VecInfo(d0Ty)
 	ety := nth(0, vi)
@@ -2470,13 +2471,15 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 		}
 	} else if ((tb == 32) && (alEqual(ety, "f64") || alEqual(ety, "f32"))) {
 		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
-		if (sx < 0) {
-			return nil
+		opc := func() any { if alEqual(ety, "f64") { return 165 }; return 166 }()
+		if (sx >= 0) {
+			return xaBeX64Emit([]any{opc, dx, sx}, st)
+		} else if alEq(tag, alSym("var")) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, nil, __th_1)
+			return xaBeX64Emit([]any{opc, dx, dx}, __th_2)
 		} else {
-			return xaBeX64Emit(
-				[]any{func() any { if alEqual(ety, "f64") { return 165 }; return 166 }(), dx, sx},
-				st,
-			)
+			return nil
 		}
 	} else if ((tb == 32) && alEqual(ety, "i8")) {
 		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
