@@ -1,0 +1,239 @@
+;;; tests/mobile/test_r79_vnode_admission.aln -- BugSwarm R79 (Opus-Rev2) exp.mobile/C core VNode admission parity.
+;;;
+;;; am_vm.c am_rt_mk_vnode is the normative VNode admission of the am_vm and aot_c11 legs; the pure mirror (the
+;;; native_alien leg: lay/layout-tree then rec/reconcile-trees) skipped six of its rules, so one view diverged:
+;;; R79-1 duplicate prop ids, or duplicate event kinds among nonzero handlers, on one node are INVALID (the pure
+;;;       sort kept the first entry);
+;;; R79-2 a handler-0 bind is dropped before that check and never emits OP_BIND_EVENT (pure emitted
+;;;       BIND_EVENT(kind, 0) on mount and again on every later frame), and more than 16 binds or 64 props are
+;;;       INVALID even when they would be dropped;
+;;; R79-3 an app-set core-managed prop (SCROLL_CONTENT_H, TEXT_REV) is INVALID on every kind (layout silently
+;;;       overwrote the app's SCROLL_CONTENT_H on a SCROLL_VIEW), unless the node also holds a non-UTF-8 string,
+;;;       which am_rt_mk_str rejects first (AM_ERR_UTF8);
+;;; R79-4 FIELD_ID and the RGBA props carry raw u32 bits: FIELD_ID -5 is the live field 4294967291 (pure rejected
+;;;       it), respelling a value emits nothing, and two live fields spelling one id both ways are DUP_KEY;
+;;; R79-5 a non-container kind with children is INVALID (pure mounted it and dropped the children).
+;;; Every case replays the frames of tests/mobile/test_r79_vnode_admission.c through the production kernels and
+;;; must reproduce the C engine's status and AMBP hex byte for byte. Build with `--lib-dir lib --strict-types
+;;; --caps io` and run `--call main` (exit 0 and a PASS line).
+
+(import exp.mobile.proto_ids :as p)
+(import exp.mobile.ui :as ui)
+(import exp.mobile.layout :as lay)
+(import exp.mobile.reconcile :as rec)
+(import exp.mobile.codec :as cod)
+(import result :as res)
+
+;; Render every byte as exactly two lowercase hex digits.
+(def- hex-loop ((bytes str) (pos i64) (acc (list str))) -> str
+  (if (= pos (len bytes))
+    (bytes-concat (reverse acc))
+    (let* ((b (byte bytes pos))
+           (digits "0123456789abcdef"))
+      (hex-loop bytes (+ pos 1)
+                (cons (bytes-byte (byte digits (fxand b 15)))
+                      (cons (bytes-byte (byte digits (fxshr b 4))) acc))))))
+
+;; Wrap by Unicode scalar count exactly like the C harness's AMMR answers.
+(def- measure-text ((txt str) (font-id i64) (weight i64) (font i64) (width-hint i64)) -> (pair i64 i64)
+  (let* ((n (cod/utf8-codepoints txt))
+         (cell (/ font 2))
+         (w (* n cell))
+         (line-h (/ (* font 5) 4)))
+    (if (or (= cell 0) (<= w width-hint))
+      (cons w line-h)
+      (let* ((cols (if (< width-hint cell) 1 (/ width-hint cell)))
+             (lines (/ (+ n (- cols 1)) cols)))
+        (cons width-hint (* lines line-h))))))
+
+;; Every row is an empty BOX, as in the C harness.
+(def- render-row ((list-id i64) (idx i64)) -> (res/Result ui/VNode i64)
+  (res/Ok (ui/v-box 0 (ui/default-style) nil)))
+
+;; Fixed-size default style (q4).
+(def- fixed ((w i64) (h i64)) -> ui/Style
+  (ui/style-with-size (ui/default-style) w h))
+
+;; Scalar prop shorthand.
+(def- pi ((id i64) (v i64)) -> ui/PropI32
+  (ui/make-propi32 id v))
+
+;; Event bind shorthand.
+(def- bd ((ev i64) (hid i64)) -> ui/EventBind
+  (ui/make-eventbind ev hid))
+
+;; n copies of x.
+(def- rep-bind ((n i64) (x ui/EventBind) (acc (list ui/EventBind))) -> (list ui/EventBind)
+  (if (<= n 0) acc (rep-bind (- n 1) x (cons x acc))))
+
+;; Scalar props with ids from..to-1, all at their default value 0.
+(def- id-props ((from i64) (to i64) (acc (list ui/PropI32))) -> (list ui/PropI32)
+  (if (>= from to) (reverse acc) (id-props (+ from 1) to (cons (pi from 0) acc))))
+
+;; A fixed 160 x 40 pt BUTTON labelled "b" with the given binds.
+(def- button ((bs (list ui/EventBind))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-BUTTON) 1 (fixed 2560 640) nil (list (ui/make-propstr (p/AM-PROP-TEXT) "b"))
+                 bs nil (res/None) (res/None)))
+
+;; A fixed 320 x 160 pt BOX with the given scalar props.
+(def- box ((key i64) (ps (list ui/PropI32))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-BOX) key (fixed 5120 2560) ps nil nil nil (res/None) (res/None)))
+
+;; A fixed 160 x 40 pt TEXT_FIELD with text "x" and the given raw FIELD_ID.
+(def- field ((key i64) (fid i64)) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-TEXT-FIELD) key (fixed 2560 640) (list (pi (p/AM-PROP-FIELD-ID) fid))
+                 (list (ui/make-propstr (p/AM-PROP-TEXT) "x")) nil nil (res/None) (res/None)))
+
+;; A fixed 320 x 160 pt SCROLL_VIEW (no jump) with the given props and no children.
+(def- scroll ((ps (list ui/PropI32)) (ss (list ui/PropStr))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-SCROLL-VIEW) 1 (fixed 5120 2560) ps ss nil nil (res/None)
+                 (res/Some (ui/make-scrollspec 0 0))))
+
+;; A fixed 320 x 160 pt VSTACK holding kids.
+(def- vstack ((kids (list ui/VNode))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-VSTACK) 1 (fixed 5120 2560) nil nil nil kids (res/None) (res/None)))
+
+;; Cases 0..12 of the shared table (test_r79_vnode_admission.c case_root).
+(def- case-root-a ((c i64) (frame i64)) -> ui/VNode
+  (let ((tap (p/AM-EV-TAP)))
+    (cond
+      ((= c 0) (box 1 (list (pi (p/AM-PROP-BG-RGBA) 5) (pi (p/AM-PROP-Z-INDEX) 2))))
+      ((= c 1) (box 1 (list (pi (p/AM-PROP-BG-RGBA) 5) (pi (p/AM-PROP-BG-RGBA) 6))))
+      ((= c 2) (ui/make-vnode (p/AM-VIEW-TEXT) 1 (fixed 2560 640) nil
+                              (list (ui/make-propstr (p/AM-PROP-TEXT) "a") (ui/make-propstr (p/AM-PROP-TEXT) "b"))
+                              nil nil (res/None) (res/None)))
+      ((= c 3) (button (list (bd tap 5) (bd tap 6))))
+      ((= c 4) (button (list (bd tap 0) (bd tap 5))))
+      ((= c 5) (button (list (bd tap 0))))
+      ((= c 6) (button (list (bd tap 0) (bd tap 0))))
+      ((= c 7) (button (cond ((= frame 0) (list (bd tap 5))) ((= frame 1) (list (bd tap 0))) (t nil))))
+      ((= c 8) (button (rep-bind 17 (bd tap 0) nil)))
+      ((= c 9) (box 1 (id-props 1000 1065 nil)))
+      ((= c 10) (scroll (list (pi (p/AM-PROP-SCROLL-CONTENT-H) 999)) nil))
+      ((= c 11) (scroll (list (pi (p/AM-PROP-SCROLL-CONTENT-H) 0)) nil))
+      (t (scroll (list (pi (p/AM-PROP-SCROLL-CONTENT-H) 5))
+                 (list (ui/make-propstr (p/AM-PROP-A11Y-LABEL) (bytes-byte 255))))))))
+
+;; Cases 13..25 of the shared table.
+(def- case-root-b ((c i64) (frame i64)) -> ui/VNode
+  (cond
+    ((= c 13) (box 1 (list (pi (p/AM-PROP-TEXT-REV) 3))))
+    ((= c 14) (field 1 -5))
+    ((= c 15) (field 1 (if (= frame 0) -5 4294967291)))
+    ((= c 16) (vstack (list (field 1 -5) (field 2 4294967291))))
+    ((= c 17) (field 1 -2147483649))
+    ((= c 18) (box 1 (list (pi (p/AM-PROP-BG-RGBA) (if (= frame 0) -1 4294967295))
+                           (pi (p/AM-PROP-BORDER-RGBA) (if (= frame 0) 4278190335 -16776961)))))
+    ((= c 19) (ui/make-vnode (p/AM-VIEW-TEXT) 1 (fixed 2560 640) nil (list (ui/make-propstr (p/AM-PROP-TEXT) "t"))
+                             nil (list (box 2 nil)) (res/None) (res/None)))
+    ((= c 20) (ui/make-vnode (p/AM-VIEW-LAZY-LIST) 1 (fixed 5120 2560) nil nil nil (list (box 2 nil))
+                             (res/Some (ui/make-lazyspec 7 0 640 0 0 0 0)) (res/None)))
+    ((= c 21) (vstack (list (box 1 (list (pi (p/AM-PROP-BG-RGBA) 1) (pi (p/AM-PROP-BG-RGBA) 2))) (box 1 nil))))
+    ((= c 22) (button (rep-bind 16 (bd (p/AM-EV-TAP) 0) nil)))
+    ((= c 23) (field 1 -2147483648))
+    ((= c 24) (field 1 4294967296))
+    (t (ui/make-vnode (p/AM-VIEW-SPACER) 1 (ui/default-style) nil nil nil (list (box 2 nil)) (res/None) (res/None)))))
+
+;; The main root of case c at frame.
+(def- case-root ((c i64) (frame i64)) -> ui/VNode
+  (if (<= c 12) (case-root-a c frame) (case-root-b c frame)))
+
+;; Frames per case: the multi-frame cases check what an incremental frame emits after a commit.
+(def- frames-in-case ((c i64)) -> i64
+  (cond ((= c 7) 3) ((or (= c 15) (= c 18)) 2) (t 1)))
+
+;; Layout state from the last committed root, as the differential replay builds it.
+(def- context ((snap rec/TreeSnapshot)) -> lay/LayoutCtx
+  (let* ((reset (= (rec/treesnapshot-view-epoch snap) 0))
+         (scrolls (match (rec/treesnapshot-root snap)
+                    ((res/None) nil)
+                    ((res/Some rn)
+                     (match (rec/mountednode-scroll-info rn)
+                       ((res/None) nil)
+                       ((res/Some si)
+                        (list (lay/make-scrollviewstate (rec/mountednode-key rn)
+                                                        (lay/scrollviewinfo-restore-scroll-y-q4 si)
+                                                        (lay/scrollviewinfo-jump-seq si)))))))))
+    (lay/make-layoutctx 32 reset measure-text (res/Some render-row) nil scrolls)))
+
+;; Lay out and reconcile one frame of case c on a 400 x 200 pt viewport at 2x.
+(def- run-frame ((c i64) (frame i64) (snap rec/TreeSnapshot)) -> (res/Result rec/ReconcileOutput i64)
+  (let ((ctx (context snap)))
+    (match (lay/layout-tree (case-root c frame) 6400 3200 ctx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ln)
+       (rec/reconcile-trees snap (res/Some ln) nil (lay/layoutctx-is-full-reset ctx)
+                            (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil)))))
+
+;; "<status> <AMBP hex>" lines of every frame of case c, keeping the last committed snapshot on an error.
+(def- case-lines ((c i64) (frame i64) (snap rec/TreeSnapshot) (acc (list str))) -> (list str)
+  (if (>= frame (frames-in-case c))
+    (reverse acc)
+    (match (run-frame c frame snap)
+      ((res/Err e) (case-lines c (+ frame 1) snap (cons (cat (str e) " ") acc)))
+      ((res/Ok out)
+       (case-lines c (+ frame 1) (rec/reconcileoutput-snapshot out)
+                   (cons (cat "0 " (hex-loop (rec/reconcileoutput-bytes out) 0 nil)) acc))))))
+
+;; C engine output per case and frame (R79_PRINT=1 tests/mobile/test_r79_vnode_admission.c prints them).
+(def- expected-a () -> (list (list str))
+  (list
+    (list "0 414d42500100010001000000010000000600000001010000000002010000000300080100000001000500000008010000000900020000000c01000000000000000000000000190000800c0000")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "0 414d42500100010001000000010000000600000001010000000502010000000300090100000064000100620b0100000002050000000c01000000000000000000000000190000800c0000")
+    (list "0 414d42500100010001000000010000000500000001010000000502010000000300090100000064000100620c01000000000000000000000000190000800c0000")
+    (list "0 414d42500100010001000000010000000500000001010000000502010000000300090100000064000100620c01000000000000000000000000190000800c0000")
+    (list "0 414d42500100010001000000010000000600000001010000000502010000000300090100000064000100620b0100000002050000000c01000000000000000000000000190000800c0000"
+          "0 414d4250010000000100000002000000010000000b010000000200000000"
+          "0 414d425001000000010000000300000000000000")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-24 ")))
+
+;; C engine output for cases 13..25.
+(def- expected-b () -> (list (list str))
+  (list
+    (list "-1 ")
+    (list "0 414d4250010001000100000001000000070000000101000000060201000000030008010000000d000100000008010000001000fbffffff090100000064000100780c01000000000000000000000000190000800c0000")
+    (list "0 414d4250010001000100000001000000070000000101000000060201000000030008010000000d000100000008010000001000fbffffff090100000064000100780c01000000000000000000000000190000800c0000"
+          "0 414d425001000000010000000200000000000000")
+    (list "-13 ")
+    (list "-1 ")
+    (list "0 414d4250010001000100000001000000060000000101000000000201000000030008010000000100ffffffff08010000000700ff0000ff0c01000000000000000000000000190000800c0000"
+          "0 414d425001000000010000000200000000000000")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "0 414d42500100010001000000010000000500000001010000000502010000000300090100000064000100620c01000000000000000000000000190000800c0000")
+    (list "0 414d4250010001000100000001000000070000000101000000060201000000030008010000000d00010000000801000000100000000080090100000064000100780c01000000000000000000000000190000800c0000")
+    (list "-1 ")
+    (list "-1 ")))
+
+;; Compare one case's frames against the C lines, printing every mismatch; returns the mismatch count.
+(def- check-frames ((c i64) (frame i64) (got (list str)) (want (list str))) -> i64 !io
+  (cond
+    ((and (null got) (null want)) 0)
+    ((or (null got) (null want))
+     (progn (print (cat "FAIL R79 case " (str c) ": frame count differs from the C engine")) 1))
+    ((equal (car got) (car want)) (check-frames c (+ frame 1) (cdr got) (cdr want)))
+    (t (progn
+         (print (cat "FAIL R79 case " (str c) " frame " (str frame) "\n  C     " (car want) "\n  Alien " (car got)))
+         (+ 1 (check-frames c (+ frame 1) (cdr got) (cdr want)))))))
+
+;; Replay cases c.. against the expected table; returns the total mismatch count.
+(def- check-cases ((c i64) (want (list (list str)))) -> i64 !io
+  (if (null want)
+    0
+    (+ (check-frames c 0 (case-lines c 0 (rec/empty-tree-snapshot) nil) (car want))
+       (check-cases (+ c 1) (cdr want)))))
+
+;; Runs all 26 cases; exits non-zero on any C/Alien mismatch.
+(def main () -> i64 !io
+  (let ((fails (check-cases 0 (append (expected-a) (expected-b)))))
+    (if (= fails 0)
+      (progn (print "[PASS] R79 exp.mobile VNode admission == C core (26 cases, byte-identical)") 0)
+      (error (cat "FAIL R79: " (str fails) " frame(s) differ from the C core")))))
