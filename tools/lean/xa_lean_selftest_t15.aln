@@ -1,0 +1,2 @@
+;;; xa_lean_selftest_t15.aln -- the Wave-T15 self-test suite for alien-lean.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): positive and kernel-refuted negative cases.
