@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 12 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1s_delim_code/1, xa_air_rt_w1s_delim_bytes_rev/2, xa_air_rt_w1s_data/0, xa_air_rt_w1s_hof_routines/0, xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_os_io_routines/0, xa_air_rt_w1s_unix_routines/0, xa_air_rt_w1s_lisp_io_routines/0, xa_air_rt_w1s_cli_routines/0, xa_air_rt_w1s_proc_routines/0, xa_air_rt_w1s_routines/0]).
+-export([xa_air_rt_w1s_delim_code/1, xa_air_rt_w1s_delim_bytes_rev/2, xa_air_rt_w1s_data/0, xa_air_rt_w1s_hof_routines/0, xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_os_io_routines/0, xa_air_rt_w1s_unix_routines/0, xa_air_rt_w1s_lisp_io_routines/0, xa_air_rt_w1s_cli_routines/0, xa_air_rt_w1s_proc_routines/0, xa_air_rt_w1s_entropy_routines/0, xa_air_rt_w1s_routines/0]).
 
 %% Classifies an ASCII byte as S-expression whitespace (2), delimiter (1), or atom byte (0).
 xa_air_rt_w1s_delim_code(B) ->
@@ -14597,12 +14597,48 @@ xa_air_rt_w1s_proc_routines() ->
         ]
     ].
 
+%% Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
+xa_air_rt_w1s_entropy_routines() ->
+    [
+        [
+            routine,
+            "rt_b_sys_random_bytes",
+            [[nv, val]],
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 2],
+            [
+                'let',
+                [[n, i64, [call, "rt_val_to_raw_i64", nv]]],
+                ['if', ['u>', n, 256], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                ['if', ['==', n, 0], [ret, [data, "rt_d_empty"]]],
+                [
+                    'let',
+                    [[buf, i64, ['ptr->i64', [alloca, 256]]], [off, i64, 0]],
+                    [
+                        while,
+                        ['<', off, n],
+                        [
+                            'let',
+                            [[got, i64, [sys, getrandom, ['+', buf, off], ['-', n, off], 0]]],
+                            ['if', ['==', got, -4], [continue]],
+                            ['if', ['<=', got, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                            ['set!', off, ['+', off, got]]
+                        ]
+                    ],
+                    [ret, [call, "rt_w1s_str_from_buf", buf, n]]
+                ]
+            ]
+        ]
+    ].
+
 %% Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 xa_air_rt_w1s_routines() ->
     append(
         xa_air_rt_w1s_hof_routines(),
         xa_air_rt_w1s_gc_arena_routines(),
         xa_air_rt_w1s_os_io_routines(),
+        xa_air_rt_w1s_entropy_routines(),
         xa_air_rt_w1s_unix_routines(),
         xa_air_rt_w1s_proc_routines(),
         xa_air_rt_w1s_lisp_io_routines(),

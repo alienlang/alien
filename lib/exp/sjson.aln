@@ -235,56 +235,74 @@
               (number-to-string v)
               (error "exp.sjson/encode: integer exceeds 4300 digits")))))))
 
-  ;; Encodes compact array elements directly onto the reversed chunk list without pretty-printing checks.
-  (def- encode-vec-compact ((v JsonArr) (i i64) (n i64) (depth i64) (chunks StrChunks)) -> StrChunks
-    (if (fx>= i n)
-      chunks
-      (->> (if (fx= i 0) chunks (cons "," chunks))
-        (encode-chunks-compact (at v i) depth)
-        (encode-vec-compact v (fx+ i 1) n depth))))
+  ;; Check a whole append before allocating or growing the compact builder.
+  (defmacro compact-room (out extra body)
+    (list 'if (list 'fx> extra (list 'fx- 67108864 (list 'strbuf-len out)))
+      (list 'error "String length limit exceeded (limit 67108864 bytes)\n") body))
 
-  ;; Encodes compact sorted map entries directly onto the reversed chunk list, requiring string keys.
-  (def- encode-map-compact ((m (map any any)) (ks (list any)) (first bool) (depth i64) (chunks StrChunks)) -> StrChunks
-    (if (null ks)
-      chunks
+  ;; Emit punctuation only if the compact JSON result still fits in an Alien string.
+  (def- compact-byte ((out !strbuf) (b i64)) -> !strbuf
+    (compact-room out 1 (strbuf-push-byte! out b)))
+
+  ;; Append a plain span and its escaped byte or suffix under one size check.
+  (def- compact-span ((s str) (start i64) (end i64) (tail str) (out !strbuf)) -> !strbuf
+    (compact-room out (fx+ (fx- end start) (len tail))
+      (let (((out !strbuf) (if (fx< start end) (strbuf-push-slice! out s start end) out)))
+        (strbuf-push-str! out tail))))
+
+  ;; Append one validated JSON string, copying spans and escaping only special bytes.
+  (def- write-str-loop ((s str) (start i64) (i i64) (n i64) (suffix str) (out !strbuf)) -> !strbuf
+    (if (fx= i n) (compact-span s start i suffix out)
+      (let ((b (byte s i)) (next (fx+ i 1)))
+        (if (fx>= b 128) (error "exp.sjson/encode: string is not valid UTF-8")
+          (write-str-loop s next (scan/scan-plain s next n) n suffix (compact-span s start i (esc-byte b) out))))))
+
+  ;; Plain strings need one size check; escaped strings check each run as it is emitted.
+  (def- write-str ((s str) (suffix str) (out !strbuf)) -> !strbuf
+    (let* ((n (len s)) (i (scan/scan-plain s 0 n)))
+      (if (fx= i n)
+        (compact-room out (fx+ 1 (fx+ n (len suffix)))
+          (let* (((out !strbuf) (strbuf-push-byte! out 34))
+                 ((out !strbuf) (strbuf-push-str! out s)))
+            (strbuf-push-str! out suffix)))
+        (write-str-loop s 0 i n suffix (compact-byte out 34)))))
+
+  ;; Encode an array directly into the shared output without staging punctuation or element chunks.
+  (def- write-vec ((v JsonArr) (i i64) (n i64) (depth i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) (compact-byte out 93)
+      (let (((out !strbuf) (if (fx= i 0) out (compact-byte out 44))))
+        (write-vec v (fx+ i 1) n depth (write-compact (at v i) depth out)))))
+
+  ;; Emit object keys in map-keys order, rejecting non-string keys before writing their values.
+  (def- write-map ((m (map any any)) (ks (list any)) (first bool) (depth i64) (out !strbuf)) -> !strbuf
+    (if (null ks) (compact-byte out 125)
       (let ((k (car ks)))
-        (if (not (stringp k))
-          (error "exp.sjson/encode: JSON object keys must be strings")
-          (->> (if first chunks (cons "," chunks))
-            (emit-strict-str k "\":")
-            (encode-chunks-compact (get m k) depth)
-            (encode-map-compact m (cdr ks) nil depth))))))
+        (if (not (stringp k)) (error "exp.sjson/encode: JSON object keys must be strings")
+          (let* (((out !strbuf) (if first out (compact-byte out 44)))
+                 ((out !strbuf) (write-str k "\":" out)))
+            (write-map m (cdr ks) nil depth (write-compact (get m k) depth out)))))))
 
-  ;; Compact encoder specialized without pretty/indent arguments or branches (depth <= 128, integers <= 4300 digits).
-  ;; v is any Alien value, not only decoded JSON: nil is JSON null; non-empty lists, other symbols, pairs and
-  ;; invalid UTF-8 strings raise errors.
-  (def- encode-chunks-compact ((v any) (depth i64) (chunks StrChunks)) -> StrChunks
-    (cond
-      ((stringp v) (emit-strict-str v "\"" chunks))
-      ((numberp v) (cons (encode-int v) chunks))
-      ((vecp v)
-       (if (fx>= depth 128)
-         (error "exp.sjson/encode: nesting depth exceeds 128")
-         (let ((n (len v)))
-           (if (fx= n 0)
-             (cons "[]" chunks)
-             (cons "]" (encode-vec-compact v 0 n (fx+ depth 1) (cons "[" chunks)))))))
-      ((mapp v)
-       (if (fx>= depth 128)
-         (error "exp.sjson/encode: nesting depth exceeds 128")
-         (let ((ks (map-keys v)))
-           (if (null ks)
-             (cons "{}" chunks)
-             (cons "}" (encode-map-compact v ks t (fx+ depth 1) (cons "{" chunks)))))))
-      ((or (eq v '__sjson_null) (null v)) (cons "null" chunks))
-      ((or (eq v '__sjson_true) (eq v t)) (cons "true" chunks))
-      ((eq v '__sjson_false) (cons "false" chunks))
-      ((f64p v)
-       (if (f64-finite-p v)
-         (cons (f64->str v) chunks)
-         (cons "null" chunks)))
-      ((pairp v) (error "exp.sjson/encode: lists are not JSON values (use vec for arrays)"))
-      (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
+  ;; Return a complete literal or raise for value kinds that have no JSON encoding.
+  (def- compact-literal ((v any)) -> str
+    (cond ((numberp v) (encode-int v))
+          ((or (eq v '__sjson_null) (null v)) "null")
+          ((or (eq v '__sjson_true) (eq v t)) "true")
+          ((eq v '__sjson_false) "false")
+          ((f64p v) (if (f64-finite-p v) (f64->str v) "null"))
+          ((pairp v) (error "exp.sjson/encode: lists are not JSON values (use vec for arrays)"))
+          (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
+
+  ;; Carry one affine output through the compact encoder, including nested values.
+  (def- write-compact ((v any) (depth i64) (out !strbuf)) -> !strbuf
+    (cond ((stringp v) (write-str v "\"" out))
+          ((vecp v)
+           (if (fx>= depth 128) (error "exp.sjson/encode: nesting depth exceeds 128")
+             (write-vec v 0 (len v) (fx+ depth 1) (compact-byte out 91))))
+          ((mapp v)
+           (if (fx>= depth 128) (error "exp.sjson/encode: nesting depth exceeds 128")
+             (write-map v (map-keys v) t (fx+ depth 1) (compact-byte out 123))))
+          (t (let ((lit (compact-literal v)))
+               (compact-room out (len lit) (strbuf-push-str! out lit))))))
 
   ;; Encodes pretty-printed array elements reusing the hoisted child indentation string.
   (def- encode-vec-pretty ((v JsonArr) (i i64) (n i64) (pad str) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
@@ -347,10 +365,9 @@
 
   ;; Encodes an Alien value into compact RFC 8259 JSON with sorted object keys.
   (def encode ((v any)) -> str
-    (let ((chunks (encode-chunks-compact v 0 nil)))
-      (if (null (cdr chunks))
-        (car chunks)
-        (bytes-concat (reverse chunks)))))
+    (if (or (stringp v) (vecp v) (mapp v))
+      (strbuf-to-str (write-compact v 0 (strbuf-new 256)))
+      (compact-literal v)))
 
   ;; Encodes an Alien value into 2-space indented RFC 8259 JSON with sorted object keys.
   (def encode-pretty ((v any)) -> str

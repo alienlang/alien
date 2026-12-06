@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 12 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -30951,12 +30951,80 @@ func xaAirRtW1sProcRoutines() any {
 	}
 }
 
+// Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
+func xaAirRtW1sEntropyRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_b_sys_random_bytes",
+			[]any{[]any{alSym("nv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 2},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_val_to_raw_i64", alSym("nv")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("u>"), alSym("n"), 256},
+					[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("n"), 0},
+					[]any{alSym("ret"), []any{alSym("data"), "rt_d_empty"}},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("buf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 256}}},
+						[]any{alSym("off"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("off"), alSym("n")},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("got"),
+									alSym("i64"),
+									[]any{
+										alSym("sys"),
+										alSym("getrandom"),
+										[]any{alSym("+"), alSym("buf"), alSym("off")},
+										[]any{alSym("-"), alSym("n"), alSym("off")},
+										0,
+									},
+								},
+							},
+							[]any{alSym("if"), []any{alSym("=="), alSym("got"), -4}, []any{alSym("continue")}},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<="), alSym("got"), 0},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("call-void"), "rt_w1s_io_err"},
+									[]any{alSym("ret"), []any{nil}},
+								},
+							},
+							[]any{alSym("set!"), alSym("off"), []any{alSym("+"), alSym("off"), alSym("got")}},
+						},
+					},
+					[]any{alSym("ret"), []any{alSym("call"), "rt_w1s_str_from_buf", alSym("buf"), alSym("n")}},
+				},
+			},
+		},
+	}
+}
+
 // Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 func xaAirRtW1sRoutines() any {
 	return append(
 		xaAirRtW1sHofRoutines(),
 		xaAirRtW1sGcArenaRoutines(),
 		xaAirRtW1sOsIoRoutines(),
+		xaAirRtW1sEntropyRoutines(),
 		xaAirRtW1sUnixRoutines(),
 		xaAirRtW1sProcRoutines(),
 		xaAirRtW1sLispIoRoutines(),

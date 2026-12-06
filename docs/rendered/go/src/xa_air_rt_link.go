@@ -211,6 +211,7 @@ func xaAirRtFullDataFormsPal(pal any) any {
 			xaAirRtW1nData(),
 			xaAirRtW1dData(),
 			xaAirRtW1sData(),
+			xaAirRtW1fData(),
 			xaAirRtW2sData(),
 			xaAirRtW2pData(),
 			pal,
@@ -227,6 +228,7 @@ func xaAirRtFullMergedForms() any {
 		xaAirRtW1nRoutines(),
 		xaAirRtW1dRoutines(),
 		xaAirRtW1sRoutines(),
+		xaAirRtW1fRoutines(),
 		xaAirRtW2sRoutines(),
 		xaAirRtW2pRoutines(),
 		xaAirRtPalRoutines(),
@@ -259,6 +261,7 @@ func xaAirRtFullMergedFormsFor(target any) any {
 			xaAirRtW1nData(),
 			xaAirRtW1dData(),
 			xaAirRtW1sData(),
+			xaAirRtW1fData(),
 			xaAirRtW2sData(),
 			xaAirRtW2pData(),
 			xaAirRtPalData(),
@@ -269,6 +272,7 @@ func xaAirRtFullMergedFormsFor(target any) any {
 			xaAirRtW1nRoutines(),
 			xaAirRtW1dRoutines(),
 			xaAirRtW1sRoutines(),
+			xaAirRtW1fRoutines(),
 			xaAirRtW2sRoutines(),
 			xaAirRtW2pRoutines(),
 			xaAirRtPalRoutines(),
@@ -607,6 +611,10 @@ func xaAirRtBcloTable() any {
 			[]any{"ffi_write_u8", 3, "rt_ffi_write_u8"},
 			[]any{"ffi_memcpy", 3, "rt_ffi_memcpy"},
 			[]any{"ffi_memset", 3, "rt_ffi_memset"},
+			[]any{"ffi_find_json_special", 3, "rt_ffi_find_json_special"},
+			[]any{"ffi_skip_json_ws", 3, "rt_ffi_skip_json_ws"},
+			[]any{"ffi_span_eq", 3, "rt_ffi_span_eq"},
+			[]any{"ffi_copy_at", 5, "rt_ffi_copy_at"},
 			[]any{"ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"},
 			[]any{"ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"},
 			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},
@@ -624,7 +632,24 @@ func xaAirRtBcloTable() any {
 		},
 		m1,
 	)
-	return m2
+	m3 := xaAirRtBcloAddSpecs(
+		[]any{
+			[]any{"fd_open", 3},
+			[]any{"fd_close", 1},
+			[]any{"fd_size", 1},
+			[]any{"fd_pread", 3},
+			[]any{"fd_pwrite", 3},
+			[]any{"fd_write_append", 2},
+			[]any{"fd_pread_u8", 3},
+			[]any{"fd_pwrite_u8", 5},
+			[]any{"fd_fdatasync", 1},
+			[]any{"fd_ftruncate", 2},
+			[]any{"fd_fsync_dir", 1},
+			[]any{"fd_flock", 2},
+		},
+		m2,
+	)
+	return m3
 }
 
 // Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).

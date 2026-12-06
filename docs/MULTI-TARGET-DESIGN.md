@@ -429,7 +429,7 @@ Verified directly against reference output from `clang --target=arm64-apple-maco
 ```text
 [0x000] mach_header_64 (32 B):
           magic=0xFEEDFACF, cputype=0x0100000C (ARM64), cpusubtype=0,
-          filetype=1 (MH_OBJECT), ncmds=4, sizeofcmds=440, flags=0
+          filetype=1 (MH_OBJECT), ncmds=4, sizeofcmds=440, flags=0x2000 (MH_SUBSECTIONS_VIA_SYMBOLS)
 [0x020] LC_SEGMENT_64 (cmd=0x19, cmdsize=312 = 72 + 3*80):
           segname="", vmaddr=0, vmsize=bss_addr + bss_size,
           fileoff=480 (align16(32+440)), filesize=(data_off + data_sz) - 480,
@@ -460,7 +460,11 @@ Verified directly against reference output from `clang --target=arm64-apple-maco
         -> strtab (starts with "\0", NUL-terminated, padded to align8)
 ```
 
-*(Note on `flags = 0` vs `MH_SUBSECTIONS_VIA_SYMBOLS`: omitting `MH_SUBSECTIONS_VIA_SYMBOLS` guarantees `ld64` never splits contiguous `rt_static_roots_start..end` and jump tables; Alien already tree-shakes unreachable functions at compile time via `--shake`.)*
+*(Note on `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`): the emitter enables Apple `ld64 -dead_strip` atom splitting safely without breaking GC root ranges or intra-section branches:
+- **Single-atom `__DATA,__data` and `__DATA,__bss`**: only offset 0 is a primary atom (`n_desc = 0`); every subsequent data/bss symbol carries `N_ALT_ENTRY` (`0x0200`), keeping contiguous GC root ranges (`rt_static_roots_start..end`, `xa_const_globals_start..end`, `xa_mut_globals_start..end`) and jump tables intact.
+- **Automatic offset-0 section anchors**: any non-empty section that has symbols only at `off > 0` receives a synthesized local `l_xa_*` primary anchor at offset 0 so `ld64` never leaves leading bytes unowned.
+- **`__TEXT,__text` atom analysis and `ARM64_RELOC_BRANCH26` synthesis**: `xa-macho-analyze-text` scans `__text` once to merge candidates across fall-throughs and non-relocatable PC-relative instructions (`B.cond`, `BC.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `LDR` literal, `ADR`, and `B`/`BL` to non-symbol targets). Every non-root or duplicate-offset text symbol is marked `N_ALT_ENTRY` (`0x0200`). Cross-atom `B`/`BL` instructions to known symbols have their `imm26` zeroed and receive synthesized `ARM64_RELOC_BRANCH26` relocations. Cross-function 19-bit `B.cond` branches to shared runtime handlers (such as `rt_stack_overflow`) legitimately merge spans because Mach-O has no 19-bit conditional branch relocation; Alien already tree-shakes unreachable functions at compile time via `--shake`.
+- **Fail-closed unaligned-text handling**: if `__text` length or any text symbol offset is not 4-byte aligned, the emitter fails closed to a single primary atom at offset 0, marks every other text symbol `N_ALT_ENTRY`, and skips `BRANCH26` patching.)*
 
 ### 7.2 Exact Mach-O ARM64 Relocations (Verified Against Clang/LLVM Reference)
 

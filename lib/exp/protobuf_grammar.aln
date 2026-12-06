@@ -5,12 +5,19 @@
           RMsg rmsg-full rmsg-line rmsg-fields rmsg-rnums rmsg-rnames
           REnum renum-full renum-line renum-values renum-alias
           RField rfield-name rfield-num rfield-label rfield-tname rfield-key rfield-packed rfield-oneof rfield-line
-          add-pkg-prefixes reg-msgs reg-enums resolve-kind map-key-kind? range-map first-reserved name-set)
+          add-pkg-prefixes reg-msgs reg-enums resolve-kind map-key-kind? range-map first-reserved name-set
+          PbEnumDef make-pbenumdef pbenumdef-name pbenumdef-values pbenumdef-names build-enums)
   (import result :as res)
   (import exp.protobuf_wire :only (clip perr scalar-kind))
 
-  ;; Lexical token: kind 0 identifier, 1 number, 2 string, 3 punctuation, 4 end of input.
-  (struct Tok (kind i64) (text str) (line i64))
+  ;; Lexical token: kind 0 identifier, 1 number, 2 string, 3 punctuation, 4 end of input; its text (a string's
+  ;; contents) and its byte offset.
+  (struct Tok (kind i64) (text str) (off i64))
+
+  ;; Token stream: the schema text, the start offset of each of its n tokens and the offsets of its nnl newlines.
+  ;; Kinds, texts and lines are derived on demand, so a token costs 4 bytes (a Tok and a string per token held 97
+  ;; bytes per input byte: 1.55 GB for 16 MB of semicolons).
+  (struct Toks (src str) (starts i32-vec) (n i64) (nls i32-vec) (nnl i64))
 
   ;; True for an identifier start byte.
   (def- ident-start? ((b i64)) -> bool
@@ -34,12 +41,14 @@
   (def- ident-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ident-byte? (byte s i))) (ident-end s (fx+ i 1) n) i))
 
-  ;; Index of the closing quote q of a string literal starting after the opening quote, or -1.
+  ;; Index of the closing quote q of a string literal starting after the opening quote, or -1. A literal cannot cross
+  ;; a line, even after a backslash (protoc: "String literals cannot cross line boundaries"), so the lexer passes
+  ;; count every newline byte.
   (def- str-end ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
       ((fx>= i n) -1)
       ((fx= (byte s i) 10) -1)
-      ((fx= (byte s i) 92) (str-end s (fx+ i 2) n q))
+      ((fx= (byte s i) 92) (if (and (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 10))) (str-end s (fx+ i 2) n q) -1))
       ((fx= (byte s i) q) i)
       (t (str-end s (fx+ i 1) n q))))
 
@@ -58,32 +67,63 @@
   (def- schema-line-error ((line i64) (msg str)) -> str
     (cat "protobuf: schema line " (str line) ": " msg))
 
-  ;; Tokenizes .proto text into a vector ending with an end-of-input token.
-  (def- lex ((s str) (i i64) (n i64) (line i64) (acc (list Tok))) -> (res/Result (vec Tok) str)
+  ;; Scans the lexical item at i < n: (values kind next) with kind 0..3 a token (identifier, number, string,
+  ;; punctuation), 5 a newline, 6 other whitespace or a line comment, 7 a block comment, and -1 an unterminated comment,
+  ;; -2 an unterminated string or -3 an unexpected character.
+  (def- lex-item ((s str) (i i64) (n i64)) -> (values i64 i64)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 10) (values 5 (fx+ i 1)))
+        ((or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 12) (fx= b 11)) (values 6 (fx+ i 1)))
+        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+         (let ((j (bytes-find-byte s i 10))) (values 6 (if (fx< j 0) n j))))
+        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+         (let ((j (block-end s (fx+ i 2) n))) (if (fx< j 0) (values -1 i) (values 7 j))))
+        ((ident-start? b) (values 0 (ident-end s i n)))
+        ((and (fx>= b 48) (fx<= b 57)) (values 1 (num-end s i n)))
+        ((or (fx= b 34) (fx= b 39))
+         (let ((j (str-end s (fx+ i 1) n b))) (if (fx< j 0) (values -2 i) (values 2 (fx+ j 1)))))
+        ((fx>= (bytes-find-byte "{}[]()<>=;,.-+:" 0 b) 0) (values 3 (fx+ i 1)))
+        (t (values -3 i)))))
+
+  ;; First lexer pass: (token count . newline count), block comments included, or the first lexical error.
+  (def- lex-count ((s str) (i i64) (n i64) (ntok i64) (nnl i64)) -> (res/Result (pair i64 i64) str)
     (if (fx>= i n)
-      (res/Ok (apply vec (reverse (cons (make-tok 4 "" line) acc))))
-      (let ((b (byte s i)))
+      (res/Ok (cons ntok nnl))
+      (bind ((k i64) (j i64)) (lex-item s i n)
         (cond
-          ((fx= b 10) (lex s (fx+ i 1) n (fx+ line 1) acc))
-          ((or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 12) (fx= b 11)) (lex s (fx+ i 1) n line acc))
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
-           (let ((j (bytes-find-byte s i 10)))
-             (if (fx< j 0) (lex s n n line acc) (lex s j n line acc))))
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
-           (let ((j (block-end s (fx+ i 2) n)))
-             (if (fx< j 0)
-               (res/Err (schema-line-error line "unterminated comment"))
-               (lex s j n (count-nl s i j line) acc))))
-          ((ident-start? b) (let ((j (ident-end s i n))) (lex s j n line (cons (make-tok 0 (sub s i j) line) acc))))
-          ((and (fx>= b 48) (fx<= b 57)) (let ((j (num-end s i n))) (lex s j n line (cons (make-tok 1 (sub s i j) line) acc))))
-          ((or (fx= b 34) (fx= b 39))
-           (let ((j (str-end s (fx+ i 1) n b)))
-             (if (fx< j 0)
-               (res/Err (schema-line-error line "unterminated string"))
-               (lex s (fx+ j 1) n line (cons (make-tok 2 (sub s (fx+ i 1) j) line) acc)))))
-          ((fx>= (string-find "{}[]()<>=;,.-+:" (sub s i (fx+ i 1)) 0) 0)
-           (lex s (fx+ i 1) n line (cons (make-tok 3 (sub s i (fx+ i 1)) line) acc)))
-          (t (res/Err (schema-line-error line "unexpected character")))))))
+          ((fx= k 5) (lex-count s j n ntok (fx+ nnl 1)))
+          ((fx= k 6) (lex-count s j n ntok nnl))
+          ((fx= k 7) (lex-count s j n ntok (count-nl s i j nnl)))
+          ((fx>= k 0) (lex-count s j n (fx+ ntok 1) nnl))
+          (t (res/Err (schema-line-error (fx+ nnl 1)
+                                         (case k
+                                           (-1 "unterminated comment")
+                                           (-2 "unterminated string")
+                                           (else "unexpected character")))))))))
+
+  ;; Second lexer pass: stores the start offset of every token (k so far) into starts.
+  (def- lex-starts ((s str) (i i64) (n i64) (starts !i32-vec) (k i64)) -> !i32-vec
+    (if (fx>= i n)
+      starts
+      (bind ((kind i64) (j i64)) (lex-item s i n)
+        (if (and (fx>= kind 0) (fx<= kind 3))
+          (lex-starts s j n (put starts k i) (fx+ k 1))
+          (lex-starts s j n starts k)))))
+
+  ;; Stores the offsets of the newline bytes of s from i (k so far) into nls (a string cannot hold a raw newline, so
+  ;; every newline byte of lexed text breaks a line).
+  (def- nl-fill ((s str) (i i64) (nls !i32-vec) (k i64)) -> !i32-vec
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0) nls (nl-fill s (fx+ j 1) (put nls k j) (fx+ k 1)))))
+
+  ;; Tokenizes .proto text in three linear passes into a token stream (16 MiB of text at most).
+  (def- lex ((s str)) -> (res/Result Toks str)
+    (match (lex-count s 0 (len s) 0 0)
+      ((res/Ok c)
+       (res/Ok (make-toks s (lex-starts s 0 (len s) (i32-vec-make (car c) 0) 0) (car c)
+                          (nl-fill s 0 (i32-vec-make (cdr c) 0) 0) (cdr c))))
+      ((res/Err e) (res/Err e))))
 
   ;; One parsed field before type resolution; label 0 plain, 1 optional, 2 repeated, 3 map; packed -1 unset.
   (struct RField (name str) (num i64) (label i64) (tname str) (key str) (packed i64) (oneof i64) (line i64))
@@ -95,8 +135,9 @@
   ;; One parsed enum: full name, (name . number) values (reversed) and the allow_alias option.
   (struct REnum (full str) (values (list (pair str i64))) (alias bool) (line i64))
 
-  ;; Parser state shared across nesting: parsed messages and enums (reversed) and the package name.
-  (struct PState (msgs (list RMsg)) (enums (list REnum)) (pkg str) (name-bytes i64))
+  ;; Parser state shared across nesting: parsed messages and enums (reversed), the package name (found before
+  ;; parsing), the total declaration name bytes and the number of package statements seen.
+  (struct PState (msgs (list RMsg)) (enums (list REnum)) (pkg str) (name-bytes i64) (pkgs i64))
 
   ;; Message body outcome: next token index, the message accumulator and the state.
   (data BR (BOk (i i64) (m RMsg) (st PState)) (BErr (e str)))
@@ -104,18 +145,59 @@
   ;; A grammar step carries the next token and its parsed payload, or a source error.
   (data (Step a) (StepOk (i i64) (val a)) (StepErr (e str)))
 
-  ;; Token i (the final end token for indices past the end).
-  (def- tok-at ((ts (vec Tok)) (i i64)) -> Tok
-    (if (fx< i (len ts)) (at ts i) (at ts (fx- (len ts) 1))))
+  ;; Start offset of token i (the text length for the end token and indices past it).
+  (def- tok-start ((ts Toks) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (toks-n ts))) (i32-vec-ref (toks-starts ts) i) (len (toks-src ts))))
 
-  ;; True when token i is punctuation or an identifier with exactly this text.
-  (def- tok-is? ((ts (vec Tok)) (i i64) (text str)) -> bool
-    (let ((t0 (tok-at ts i)))
-      (and (or (fx= (tok-kind t0) 0) (fx= (tok-kind t0) 3)) (equal (tok-text t0) text))))
+  ;; Kind of token i (4 for the end token and indices past it), from its first byte.
+  (def- tok-kind-at ((ts Toks) (i i64)) -> i64
+    (if (or (fx< i 0) (fx>= i (toks-n ts)))
+      4
+      (let ((b (byte (toks-src ts) (tok-start ts i))))
+        (cond
+          ((ident-start? b) 0)
+          ((and (fx>= b 48) (fx<= b 57)) 1)
+          ((or (fx= b 34) (fx= b 39)) 2)
+          (t 3)))))
+
+  ;; End offset of the token of kind k starting at p (rescanned; the first pass accepted it).
+  (def- tok-end ((s str) (p i64) (k i64)) -> i64
+    (case k
+      (0 (ident-end s p (len s)))
+      (1 (num-end s p (len s)))
+      (2 (fx+ (str-end s (fx+ p 1) (len s) (byte s p)) 1))
+      (3 (fx+ p 1))
+      (else p)))
+
+  ;; Token i (the final end token for indices past the end).
+  (def- tok-at ((ts Toks) (i i64)) -> Tok
+    (let* ((s (toks-src ts))
+           (k (tok-kind-at ts i))
+           (p (tok-start ts i))
+           (e (tok-end s p k)))
+      (make-tok k (if (fx= k 2) (sub s (fx+ p 1) (fx- e 1)) (sub s p e)) p)))
+
+  ;; True when token i is punctuation or an identifier with exactly this text (compared in place).
+  (def- tok-is? ((ts Toks) (i i64) (text str)) -> bool
+    (let ((k (tok-kind-at ts i)))
+      (and (or (fx= k 0) (fx= k 3))
+           (let ((p (tok-start ts i)))
+             (and (fx= (fx- (tok-end (toks-src ts) p k) p) (len text)) (string-eq-at (toks-src ts) p text))))))
+
+  ;; Number of newline offsets below p among nls[lo, hi) (sorted ascending).
+  (def- nl-below ((nls i32-vec) (p i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref nls mid) p) (nl-below nls p (fx+ mid 1) hi) (nl-below nls p lo mid)))))
+
+  ;; 1-based line of byte offset p.
+  (def- line-at ((ts Toks) (p i64)) -> i64
+    (fx+ 1 (nl-below (toks-nls ts) p 0 (toks-nnl ts))))
 
   ;; Schema error text at the line of token i.
-  (def- serr ((ts (vec Tok)) (i i64) (msg str)) -> str
-    (schema-line-error (tok-line (tok-at ts i)) msg))
+  (def- serr ((ts Toks) (i i64) (msg str)) -> str
+    (schema-line-error (line-at ts (tok-start ts i)) msg))
 
   ;; Value of a decimal, hex (0x) or octal (leading 0) integer literal, or -1 when malformed or above 2^40.
   (def- int-lit ((s str)) -> i64
@@ -139,11 +221,11 @@
         (if (or (fx>= d r) (fx> v 1099511627776)) -1 (radix-val s (fx+ i 1) r v)))))
 
   ;; Parses a possibly dotted type name (leading dot allowed) at i: at most 256 segments and 4096 bytes, joined once.
-  (def- p-type-name ((ts (vec Tok)) (i i64)) -> (Step str)
+  (def- p-type-name ((ts Toks) (i i64)) -> (Step str)
     (if (tok-is? ts i ".") (p-tn-loop ts (fx+ i 1) (list ".") 0 1) (p-tn-loop ts i nil 0 0)))
 
   ;; Segment loop of p-type-name: segs holds the pieces in reverse, nbytes their total length.
-  (def- p-tn-loop ((ts (vec Tok)) (j i64) (segs (list str)) (nseg i64) (nbytes i64)) -> (Step str)
+  (def- p-tn-loop ((ts Toks) (j i64) (segs (list str)) (nseg i64) (nbytes i64)) -> (Step str)
     (let ((t0 (tok-at ts j)))
       (cond
         ((not (fx= (tok-kind t0) 0)) (StepErr (serr ts j "expected a type name")))
@@ -153,17 +235,25 @@
          (p-tn-loop ts (fx+ j 2) (cons "." (cons (tok-text t0) segs)) (fx+ nseg 1) (fx+ nbytes (fx+ (len (tok-text t0)) 1))))
         (t (StepOk (fx+ j 1) (string-join (reverse (cons (tok-text t0) segs)) ""))))))
 
-  ;; Skips one option value (identifier, number, string, or a signed number).
-  (def- p-const ((ts (vec Tok)) (i i64)) -> (Step str)
+  ;; Contents of the string literal at token i joined with the string literals right after it (protoc concatenates
+  ;; adjacent literals, as C does), appended to one buffer: a list of 8M empty literals peaked at 404 MB live.
+  (def- p-strs ((ts Toks) (i i64) (sb !strbuf)) -> (Step str)
+    (if (fx= (tok-kind-at ts i) 2)
+      (p-strs ts (fx+ i 1) (strbuf-push-str! sb (tok-text (tok-at ts i))))
+      (StepOk i (strbuf-to-str sb))))
+
+  ;; Skips one option value (identifier, number, adjacent string literals, or a signed number).
+  (def- p-const ((ts Toks) (i i64)) -> (Step str)
     (let ((t0 (tok-at ts i)))
       (cond
+        ((fx= (tok-kind t0) 2) (p-strs ts i (strbuf-new 16)))
         ((and (tok-is? ts i "-") (fx= (tok-kind (tok-at ts (fx+ i 1))) 1)) (StepOk (fx+ i 2) (cat "-" (tok-text (tok-at ts (fx+ i 1))))))
         ((and (tok-is? ts i "-") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0)) (StepOk (fx+ i 2) (cat "-" (tok-text (tok-at ts (fx+ i 1))))))
         ((or (fx= (tok-kind t0) 0) (fx= (tok-kind t0) 1) (fx= (tok-kind t0) 2)) (StepOk (fx+ i 1) (tok-text t0)))
         (t (StepErr (serr ts i "expected an option value"))))))
 
   ;; Parses an option name: an identifier path or a parenthesized extension name followed by identifiers.
-  (def- p-opt-name ((ts (vec Tok)) (i i64)) -> (Step str)
+  (def- p-opt-name ((ts Toks) (i i64)) -> (Step str)
     (if (tok-is? ts i "(")
       (match (p-type-name ts (fx+ i 1))
         ((StepOk j nm) (if (tok-is? ts j ")")
@@ -177,7 +267,7 @@
       (p-type-name ts i)))
 
   ;; Parses field options "[name = value, ...]" into f (packed recognized, default rejected, others ignored).
-  (def- p-field-opts ((ts (vec Tok)) (i i64) (f RField)) -> (Step RField)
+  (def- p-field-opts ((ts Toks) (i i64) (f RField)) -> (Step RField)
     (match (p-opt-name ts i)
       ((StepErr e) (StepErr e))
       ((StepOk j nm)
@@ -203,14 +293,14 @@
                   (t (StepErr (serr ts k "expected , or ] in field options")))))))))))
 
   ;; Parses "name = number [options] ;" after the label and type of a field.
-  (def- p-field-rest ((ts (vec Tok)) (i i64) (label i64) (tname str) (key str) (oneof i64)) -> (Step RField)
+  (def- p-field-rest ((ts Toks) (i i64) (label i64) (tname str) (key str) (oneof i64)) -> (Step RField)
     (let ((t0 (tok-at ts i)))
       (cond
         ((not (fx= (tok-kind t0) 0)) (StepErr (serr ts i "expected a field name")))
         ((not (tok-is? ts (fx+ i 1) "=")) (StepErr (serr ts (fx+ i 1) "expected = after field name")))
         ((not (fx= (tok-kind (tok-at ts (fx+ i 2))) 1)) (StepErr (serr ts (fx+ i 2) "expected a field number")))
         (t (let* ((num (int-lit (tok-text (tok-at ts (fx+ i 2)))))
-                  (f (make-rfield (tok-text t0) num label tname key -1 oneof (tok-line t0))))
+                  (f (make-rfield (tok-text t0) num label tname key -1 oneof (line-at ts (tok-off t0)))))
              (cond
                ((fx< num 0) (StepErr (serr ts (fx+ i 2) "invalid field number")))
                ((tok-is? ts (fx+ i 3) "[")
@@ -221,7 +311,7 @@
                (t (StepErr (serr ts (fx+ i 3) "expected ; or [")))))))))
 
   ;; Parses a field starting at i (optional label, map<K,V> or type name, then the rest).
-  (def- p-field ((ts (vec Tok)) (i i64) (oneof i64)) -> (Step RField)
+  (def- p-field ((ts Toks) (i i64) (oneof i64)) -> (Step RField)
     (let* ((lab (cond
                   ((fx>= oneof 0) 1)
                   ((tok-is? ts i "optional") 1)
@@ -246,7 +336,7 @@
              ((StepErr e) (StepErr e)))))))
 
   ;; Skips "option name = value ;".
-  (def- p-option ((ts (vec Tok)) (i i64)) -> (Step str)
+  (def- p-option ((ts Toks) (i i64)) -> (Step str)
     (match (p-opt-name ts (fx+ i 1))
       ((StepErr e) (StepErr e))
       ((StepOk j nm) (if (not (tok-is? ts j "="))
@@ -256,15 +346,17 @@
                       ((StepErr e) (StepErr e)))))))
 
   ;; Parses a reserved statement into m: number ranges ("a", "a to b", "a to max") or quoted names.
-  (def- p-reserved ((ts (vec Tok)) (i i64) (m RMsg)) -> BR
+  (def- p-reserved ((ts Toks) (i i64) (m RMsg)) -> BR
     (let ((t0 (tok-at ts i)))
       (cond
         ((fx= (tok-kind t0) 2)
-         (let ((m2 (rmsg-with-rnames m (cons (tok-text t0) (rmsg-rnames m)))))
-           (cond
-             ((tok-is? ts (fx+ i 1) ",") (p-reserved ts (fx+ i 2) m2))
-             ((tok-is? ts (fx+ i 1) ";") (BOk (fx+ i 2) m2 (make-pstate nil nil "" 0)))
-             (t (BErr (serr ts (fx+ i 1) "expected , or ; in reserved"))))))
+         (match (p-strs ts i (strbuf-new 16))
+           ((StepOk j nm) (let ((m2 (rmsg-with-rnames m (cons nm (rmsg-rnames m)))))
+                            (cond
+                              ((tok-is? ts j ",") (p-reserved ts (fx+ j 1) m2))
+                              ((tok-is? ts j ";") (BOk (fx+ j 1) m2 (make-pstate nil nil "" 0 0)))
+                              (t (BErr (serr ts j "expected , or ; in reserved"))))))
+           ((StepErr e) (BErr e))))
         ((fx= (tok-kind t0) 1)
          (let* ((lo (int-lit (tok-text t0)))
                 (has-to (tok-is? ts (fx+ i 1) "to"))
@@ -278,14 +370,14 @@
            (cond
              ((or (fx< lo 1) (fx< hi lo)) (BErr (serr ts i "invalid reserved range")))
              ((tok-is? ts nx ",") (p-reserved ts (fx+ nx 1) m2))
-             ((tok-is? ts nx ";") (BOk (fx+ nx 1) m2 (make-pstate nil nil "" 0)))
+             ((tok-is? ts nx ";") (BOk (fx+ nx 1) m2 (make-pstate nil nil "" 0 0)))
              (t (BErr (serr ts nx "expected , or ; in reserved"))))))
         (t (BErr (serr ts i "expected a reserved number or name"))))))
 
   ;; Parses oneof members until "}" (group index g), adding them to m.
-  (def- p-oneof ((ts (vec Tok)) (i i64) (g i64) (m RMsg)) -> BR
+  (def- p-oneof ((ts Toks) (i i64) (g i64) (m RMsg)) -> BR
     (cond
-      ((tok-is? ts i "}") (BOk (fx+ i 1) m (make-pstate nil nil "" 0)))
+      ((tok-is? ts i "}") (BOk (fx+ i 1) m (make-pstate nil nil "" 0 0)))
       ((tok-is? ts i ";") (p-oneof ts (fx+ i 1) g m))
       ((tok-is? ts i "option") (match (p-option ts i)
                                  ((StepOk j _) (p-oneof ts j g m))
@@ -297,22 +389,19 @@
            ((StepOk j f) (p-oneof ts j g (rmsg-with-fields m (cons f (rmsg-fields m)))))
            ((StepErr e) (BErr e))))))
 
-  ;; Index just past the next ";" (or the end token).
-  (def- skip-to-semi ((ts (vec Tok)) (i i64)) -> i64
+  ;; Index just past the next close token (";" or "]") outside braces, the end token's index at the end of input, or -1
+  ;; for an unmatched "}". find-pkg counts every brace, so a skipped enum region must keep them balanced (protoc
+  ;; rejects unbalanced ones too); depth is the brace depth inside the region.
+  (def- skip-past ((ts Toks) (i i64) (close str) (depth i64)) -> i64
     (cond
-      ((fx= (tok-kind (tok-at ts i)) 4) i)
-      ((tok-is? ts i ";") (fx+ i 1))
-      (t (skip-to-semi ts (fx+ i 1)))))
-
-  ;; Index just past the next "]" (or the end token).
-  (def- skip-to-close ((ts (vec Tok)) (i i64)) -> i64
-    (cond
-      ((fx= (tok-kind (tok-at ts i)) 4) i)
-      ((tok-is? ts i "]") (fx+ i 1))
-      (t (skip-to-close ts (fx+ i 1)))))
+      ((fx= (tok-kind-at ts i) 4) i)
+      ((tok-is? ts i "{") (skip-past ts (fx+ i 1) close (fx+ depth 1)))
+      ((tok-is? ts i "}") (if (fx= depth 0) -1 (skip-past ts (fx+ i 1) close (fx- depth 1))))
+      ((and (fx= depth 0) (tok-is? ts i close)) (fx+ i 1))
+      (t (skip-past ts (fx+ i 1) close depth))))
 
   ;; Parses enum values until "}", returning the completed enum.
-  (def- p-enum-values ((ts (vec Tok)) (i i64) (e REnum)) -> (Step REnum)
+  (def- p-enum-values ((ts Toks) (i i64) (e REnum)) -> (Step REnum)
     (let ((t0 (tok-at ts i)))
       (cond
         ((tok-is? ts i "}") (StepOk (fx+ i 1) e))
@@ -322,23 +411,26 @@
          (match (p-option ts i)
            ((StepOk j o) (p-enum-values ts j (if (equal o "allow_alias=true") (renum-with-alias e t) e)))
            ((StepErr er) (StepErr er))))
-        ((tok-is? ts i "reserved") (p-enum-values ts (skip-to-semi ts i) e))
+        ((tok-is? ts i "reserved")
+         (let ((j (skip-past ts i ";" 0)))
+           (if (fx< j 0) (StepErr (serr ts i "unbalanced } in enum reserved statement")) (p-enum-values ts j e))))
         ((not (fx= (tok-kind t0) 0)) (StepErr (serr ts i "expected an enum value name")))
         ((not (tok-is? ts (fx+ i 1) "=")) (StepErr (serr ts (fx+ i 1) "expected = after enum value name")))
         (t (let* ((neg (tok-is? ts (fx+ i 2) "-"))
                   (ni (if neg (fx+ i 3) (fx+ i 2)))
                   (v (int-lit (tok-text (tok-at ts ni))))
-                  (after (if (tok-is? ts (fx+ ni 1) "[") (skip-to-close ts (fx+ ni 2)) (fx+ ni 1))))
+                  (after (if (tok-is? ts (fx+ ni 1) "[") (skip-past ts (fx+ ni 2) "]" 0) (fx+ ni 1))))
              (cond
                ((or (not (fx= (tok-kind (tok-at ts ni)) 1)) (fx< v 0) (fx> v 2147483648)
                     (and (not neg) (fx= v 2147483648)))
                 (StepErr (serr ts ni "enum value out of the int32 range")))
+               ((fx< after 0) (StepErr (serr ts ni "unbalanced } in enum value options")))
                ((not (tok-is? ts after ";")) (StepErr (serr ts after "expected ; after enum value")))
                (t (p-enum-values ts (fx+ after 1)
                                  (renum-with-values e (cons (cons (tok-text t0) (if neg (fx- 0 v) v)) (renum-values e)))))))))))
 
   ;; Parses "enum Name { ... }" at i (scope is the enclosing full name) and records it in st (same name limits).
-  (def- p-enum ((ts (vec Tok)) (i i64) (scope str) (st PState)) -> (Step PState)
+  (def- p-enum ((ts Toks) (i i64) (scope str) (st PState)) -> (Step PState)
     (let* ((t0 (tok-at ts (fx+ i 1)))
            (full (join-name scope (tok-text t0)))
            (nb (fx+ (pstate-name-bytes st) (len full))))
@@ -347,7 +439,7 @@
         ((not (tok-is? ts (fx+ i 2) "{")) (StepErr (serr ts (fx+ i 2) "expected {")))
         ((fx> (len full) 4096) (StepErr (serr ts i "full names are limited to 4096 bytes")))
         ((fx> nb 67108864) (StepErr (serr ts i "declaration names exceed 64 MiB in total")))
-        (t (match (p-enum-values ts (fx+ i 3) (make-renum full nil nil (tok-line t0)))
+        (t (match (p-enum-values ts (fx+ i 3) (make-renum full nil nil (line-at ts (tok-off t0))))
              ((StepOk j e) (StepOk j (pstate-with-name-bytes (pstate-with-enums st (cons e (pstate-enums st))) nb)))
              ((StepErr e) (StepErr e)))))))
 
@@ -356,7 +448,7 @@
     (if (equal scope "") name (cat scope "." name)))
 
   ;; Parses message body items until "}" into m, adding nested types to st.
-  (def- p-body ((ts (vec Tok)) (i i64) (m RMsg) (st PState) (nd i64)) -> BR
+  (def- p-body ((ts Toks) (i i64) (m RMsg) (st PState) (nd i64)) -> BR
     (let ((t0 (tok-at ts i)))
       (cond
         ((tok-is? ts i "}") (BOk (fx+ i 1) m st))
@@ -391,7 +483,7 @@
 
   ;; Parses "message Name { ... }" at i within scope (nd levels deep, at most 100), recording it and nested types.
   ;; Full names are limited to 4096 bytes and 64 MiB in total.
-  (def- p-message ((ts (vec Tok)) (i i64) (scope str) (st PState) (nd i64)) -> (Step PState)
+  (def- p-message ((ts Toks) (i i64) (scope str) (st PState) (nd i64)) -> (Step PState)
     (let* ((t0 (tok-at ts (fx+ i 1)))
            (full (join-name scope (tok-text t0)))
            (nb (fx+ (pstate-name-bytes st) (len full))))
@@ -399,12 +491,26 @@
         ((fx> nd 100) (StepErr (serr ts i "message declarations nested more than 100 levels")))
         ((fx> (len full) 4096) (StepErr (serr ts i "full names are limited to 4096 bytes")))
         ((fx> nb 67108864) (StepErr (serr ts i "declaration names exceed 64 MiB in total")))
-        (t (match (p-body ts (fx+ i 3) (make-rmsg full nil nil nil 0 (tok-line t0)) (pstate-with-name-bytes st nb) nd)
+        (t (match (p-body ts (fx+ i 3) (make-rmsg full nil nil nil 0 (line-at ts (tok-off t0))) (pstate-with-name-bytes st nb) nd)
              ((BOk j m st2) (StepOk j (pstate-with-msgs st2 (cons m (pstate-msgs st2)))))
              ((BErr e) (StepErr e)))))))
 
+  ;; Name of the first top-level `package` statement (a statement start at brace depth 0), or "" when there is none
+  ;; or it does not parse. protoc applies the package to the whole file, so declarations before the statement get it.
+  (def- find-pkg ((ts Toks) (i i64) (depth i64) (start bool)) -> str
+    (cond
+      ((fx= (tok-kind-at ts i) 4) "")
+      ((and start (fx= depth 0) (tok-is? ts i "package"))
+       (match (p-type-name ts (fx+ i 1))
+         ((StepOk _ nm) nm)
+         ((StepErr _) "")))
+      ((tok-is? ts i "{") (find-pkg ts (fx+ i 1) (fx+ depth 1) nil))
+      ((tok-is? ts i "}") (let ((d (if (fx> depth 0) (fx- depth 1) 0))) (find-pkg ts (fx+ i 1) d (fx= d 0))))
+      ((tok-is? ts i ";") (find-pkg ts (fx+ i 1) depth (fx= depth 0)))
+      (t (find-pkg ts (fx+ i 1) depth nil))))
+
   ;; Parses top-level statements (syntax, package, option, message, enum) until the end token.
-  (def- p-file ((ts (vec Tok)) (i i64) (st PState) (first bool)) -> (Step PState)
+  (def- p-file ((ts Toks) (i i64) (st PState) (first bool)) -> (Step PState)
     (let ((t0 (tok-at ts i)))
       (cond
         ((fx= (tok-kind t0) 4) (StepOk i st))
@@ -412,17 +518,21 @@
         ((tok-is? ts i "syntax")
          (cond
            ((not first) (StepErr (serr ts i "syntax must be the first statement")))
-           ((not (and (tok-is? ts (fx+ i 1) "=") (fx= (tok-kind (tok-at ts (fx+ i 2))) 2) (tok-is? ts (fx+ i 3) ";")))
+           ((not (and (tok-is? ts (fx+ i 1) "=") (fx= (tok-kind-at ts (fx+ i 2)) 2)))
             (StepErr (serr ts i "malformed syntax statement")))
-           ((not (equal (tok-text (tok-at ts (fx+ i 2))) "proto3")) (StepErr (serr ts i "only proto3 is supported")))
-           (t (p-file ts (fx+ i 4) st nil))))
+           (t (match (p-strs ts (fx+ i 2) (strbuf-new 16))
+                ((StepOk j v) (cond
+                                ((not (tok-is? ts j ";")) (StepErr (serr ts i "malformed syntax statement")))
+                                ((not (equal v "proto3")) (StepErr (serr ts i "only proto3 is supported")))
+                                (t (p-file ts (fx+ j 1) st nil))))
+                ((StepErr e) (StepErr e))))))
         ((tok-is? ts i "package")
          (match (p-type-name ts (fx+ i 1))
            ((StepOk j nm) (cond
-                         ((not (equal (pstate-pkg st) "")) (StepErr (serr ts i "multiple package statements")))
+                         ((fx> (pstate-pkgs st) 0) (StepErr (serr ts i "multiple package statements")))
                          ((fx= (byte nm 0) 46) (StepErr (serr ts i "package names cannot start with a dot")))
                          ((not (tok-is? ts j ";")) (StepErr (serr ts j "expected ;")))
-                         (t (p-file ts (fx+ j 1) (pstate-with-pkg st nm) nil))))
+                         (t (p-file ts (fx+ j 1) (pstate-with-pkgs (pstate-with-pkg st nm) 1) nil))))
            ((StepErr e) (StepErr e))))
         ((tok-is? ts i "option")
          (match (p-option ts i)
@@ -444,9 +554,9 @@
   (def- parse-raw ((text str)) -> (res/Result PState str)
     (if (fx> (len text) 16777216)
       (perr "schema text exceeds 16 MiB")
-      (match (lex text 0 (len text) 1 nil)
+      (match (lex text)
         ((res/Err e) (res/Err e))
-        ((res/Ok ts) (match (p-file ts 0 (make-pstate nil nil "" 0) t)
+        ((res/Ok ts) (match (p-file ts 0 (make-pstate nil nil (find-pkg ts 0 0 t) 0 0) t)
                        ((StepErr e) (res/Err e))
                        ((StepOk _ st) (res/Ok st)))))))
 
@@ -545,4 +655,32 @@
 
   ;; Set of reserved field names.
   (def- name-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
-    (if (null xs) acc (name-set (cdr xs) (map-put acc (car xs) t)))))
+    (if (null xs) acc (name-set (cdr xs) (map-put acc (car xs) t))))
+
+  ;; Enum type: value names by number (first declared wins) and numbers by name.
+  (struct PbEnumDef (name str) (values (map i64 str)) (names (map str i64)))
+
+  ;; Builds enum value maps (first name per number), checking proto3 rules: first value 0, unique names, and aliases
+  ;; only with allow_alias, which protoc also rejects when no two values share a number (aliased records one that does).
+  (def- build-enum-values ((e REnum) (vs (list (pair str i64))) (first bool) (aliased bool) (byn (map i64 str))
+                           (names (map str i64))) -> (res/Result PbEnumDef str)
+    (let ((where (cat "protobuf: schema line " (str (renum-line e)) ": enum " (clip (renum-full e)) " ")))
+      (cond
+        ((and (null vs) first) (res/Err (cat where "has no values")))
+        ((and (null vs) (renum-alias e) (not aliased)) (res/Err (cat where "sets allow_alias but no two values share a number")))
+        ((null vs) (res/Ok (make-pbenumdef (renum-full e) byn names)))
+        ((and first (not (fx= (cdr (car vs)) 0))) (res/Err (cat where "must start with a zero value in proto3")))
+        ((map-has names (car (car vs))) (res/Err (cat where "defines " (clip (car (car vs))) " twice")))
+        ((and (map-has byn (cdr (car vs))) (not (renum-alias e)))
+         (res/Err (cat where "reuses value " (str (cdr (car vs))) " without allow_alias")))
+        (t (build-enum-values e (cdr vs) nil (or aliased (map-has byn (cdr (car vs))))
+                              (if (map-has byn (cdr (car vs))) byn (map-put byn (cdr (car vs)) (car (car vs))))
+                              (map-put names (car (car vs)) (cdr (car vs))))))))
+
+  ;; Builds every enum definition into acc.
+  (def- build-enums ((es (list REnum)) (acc (map str PbEnumDef))) -> (res/Result (map str PbEnumDef) str)
+    (if (null es)
+      (res/Ok acc)
+      (match (build-enum-values (car es) (reverse (renum-values (car es))) t nil (map) (map))
+        ((res/Ok ed) (build-enums (cdr es) (map-put acc (pbenumdef-name ed) ed)))
+        ((res/Err e) (res/Err e))))))
