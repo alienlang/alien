@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1112 fns, 0 structs | 123 effectful]
+# [Alien pure view (python) | 1113 fns, 0 structs | 123 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2222,6 +2222,14 @@ def xa_xao_text_ripop_ext(opc, r, lbl, pos, rem, tbl, chs, defs, rels):
     pk = xa_pk3_u32(rex, opc, mrm, 0)
     return xa_xao_text_loop(rem, (pos + 7), tbl, cons(pk, chs), defs, cons(cons((pos + 3), lbl), rels))
 
+# Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
+def xa_xao_text_movdqu_xrip(xmm, lbl, pos, rem, tbl, chs, defs, rels):
+    sz = (9 if al_num_eq(xa_reg_hi(xa_chk_reg16(xmm, "movdqu-xrip")), 1) else 8)
+    if (not al_truthy(xa_sb_has_p(lbl, tbl))):
+        return xa_xao_text_loop(rem, (pos + sz), tbl, xa_enc_movdqu_xrip_ext(xmm, chs), defs, cons(cons((pos + (sz - 4)), lbl), rels))
+    else:
+        return xa_xao_text_loop(rem, (pos + sz), tbl, xa_enc_movdqu_xrip_raw(xmm, lbl, pos, tbl, chs), defs, rels)
+
 # Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations.
 def xa_xao_text_loop(insts, pos, tbl, chs, defs, rels):
     if (insts is None):
@@ -2244,6 +2252,8 @@ def xa_xao_text_loop(insts, pos, tbl, chs, defs, rels):
             return xa_xao_text_ripop(139, nth(1, ins), nth(2, ins), pos, rem, tbl, chs, defs, rels)
         elif al_equal(op, 17):
             return xa_xao_text_ripop(137, nth(2, ins), nth(1, ins), pos, rem, tbl, chs, defs, rels)
+        elif al_equal(op, 180):
+            return xa_xao_text_movdqu_xrip(nth(1, ins), nth(2, ins), pos, rem, tbl, chs, defs, rels)
         else:
             sz = xa_inst_size(ins, pos)
             nchs = xa_enc_inst_raw(ins, pos, tbl, chs)
