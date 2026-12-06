@@ -859,7 +859,7 @@
     (let* ((ts (rwctx-ts x)) (cr (if (null args) nil (range-colref ts (car args))))
            (q (if (or (null args) (null (cdr args)) (not (fx= (tkk ts (car (car (cdr args)))) 3))) nil (tkt ts (car (car (cdr args))))))
            (r (if (or (null cr) (null q)) nil (resolve-col (rwctx-snap x) (rwctx-am x) (car cr) (cdr cr)))))
-      (if (null r) nil
+      (if (or (null r) (null q)) nil
         (let* ((sc (tschema (colres-td r)))
                (tbl (w8/w8-logical-table-name (rwctx-snap x) (dbt/tableschema-id sc)))
                (col (string-downcase (dbt/coldef-name (nth (colres-ci r) (dbt/tableschema-cols sc)))))
@@ -896,7 +896,7 @@
            (lit (if (or (null args) (null (cdr args)) (not (fx= (tkk ts (car (car (cdr args)))) 3))) nil (tkt ts (car (car (cdr args))))))
            (vr (if (or (null vcr) (null lit)) nil (resolve-col (rwctx-snap x) (rwctx-am x) (car vcr) (cdr vcr)))))
       (cond
-        ((null vr) nil)
+        ((or (null vr) (null lit)) nil)
         ((not (equal (dbt/tableschema-id (tschema (colres-td vr))) (dbt/tableschema-id (tschema (colres-td r)))))
          (res/Err "sql: fts_hybrid text and vector columns must belong to one table"))
         (t (match (vs/vec-sql-parse-vector lit)
@@ -1204,7 +1204,7 @@
                (q (if (or (null args) (null (cdr args)) (not (fx= (tkk ts (car (car (cdr args)))) 3))) nil
                     (tkt ts (car (car (cdr args))))))
                (r (if (or (null cr) (null q)) nil (resolve-col snap am (car cr) (cdr cr)))))
-          (if (null r) (cons snap s)
+          (if (or (null r) (null q)) (cons snap s)
             (let* ((sc (tschema (colres-td r)))
                    (tbl (w8/w8-logical-table-name snap (dbt/tableschema-id sc)))
                    (col (string-downcase (dbt/coldef-name (nth (colres-ci r) (dbt/tableschema-cols sc)))))
