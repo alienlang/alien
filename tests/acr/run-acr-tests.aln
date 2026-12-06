@@ -235,6 +235,8 @@
                                (cons "T60_RETIRE" (if (equal tier "O2 uring retire") "1" ""))
                                (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if (equal tier "O2 uring retire") "1000000" "")))
                          base-env))
+                ((equal tier "O2 old-pool=0")
+                 (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 (t base-env)))
          (args (if (or budget1-p t56-p t61-p r47-p t60-ring) (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
@@ -347,6 +349,9 @@
                      (s4 (run-acr-matrix-cell (car s1) name "O2 uring pbuf=8" bin-o2 4 nil verbose (cdr s1)))
                      (x1 (run-acr-matrix-cell (car s4) name "O2 uring retire" bin-o2 1 nil verbose (cdr s4))))
                 (car (run-acr-matrix-cell (car x1) name "O2 uring retire" bin-o2 4 nil verbose (cdr x1)))))
+             ((equal name "t65_acr_oldgen_pool_inline_poll")
+              (let ((p4 (run-acr-matrix-cell (car r) name "O2 old-pool=0" bin-o2 4 nil verbose (cdr r))))
+                (car p4)))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -745,6 +750,7 @@
                                  "t_r16_iouring_shutwr_udp_rebind"
                                  "t_r47_acr_uring_close_release"
                                  "t60_acr_uring_pbuf"
+                                 "t65_acr_oldgen_pool_inline_poll"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"

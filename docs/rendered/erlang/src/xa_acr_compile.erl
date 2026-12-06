@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 13 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -93,13 +93,13 @@ xa_acr_c_peephole(IrList, Cmod, O2P) ->
         false -> xa_peephole_for_mod(IrList, Cmod)
     end.
 
-%% Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
+%% Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
 % local
-xa_acr_c_verify_user_ir(Fname, IrList, JtblMap, PreemptP) ->
+xa_acr_c_verify_user_ir(Fname, IrList, JtblMap, PreemptP, R15P) ->
     case (PreemptP =:= nil orelse PreemptP =:= []) of
         true -> true;
         false ->
-            Vr = xa_acr_verify_post_ra_cfg_norm(Fname, IrList, JtblMap),
+            Vr = xa_acr_verify_post_ra_cfg_norm(Fname, IrList, JtblMap, R15P),
             case ((is_list(Vr) andalso Vr =/= []) andalso al_truthy(al_car(Vr))) of
                 true -> true;
                 false -> error(("acr-compile: post-RA CFG verification failed in " ++ Fname))
@@ -172,7 +172,11 @@ xa_acr_c_compile_one(Afn, FnLblMap, DataMap, Cmod, O2P, PreemptP, Target) ->
         false ->
             Payload = al_cdr(Res),
             NewCmod = al_nth(1, Payload),
-            Opt = xa_acr_c_peephole(al_car(Payload), NewCmod, O2P),
+            Opt0 = xa_acr_c_peephole(al_car(Payload), NewCmod, O2P),
+            Opt = case al_truthy(PreemptP) of
+                true -> xa_acr_inline_poll_x64(Opt0, xa_air_fn_name(Afn), nil);
+                false -> Opt0
+            end,
             JtblMap = case al_truthy(PreemptP) of
                 true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
                 false -> nil
@@ -184,7 +188,8 @@ xa_acr_c_compile_one(Afn, FnLblMap, DataMap, Cmod, O2P, PreemptP, Target) ->
                     false -> xa_acr_c_drop_dbg_lbls(Opt, nil)
                 end,
                 JtblMap,
-                PreemptP
+                PreemptP,
+                nil
             ),
             al_cons(Opt, xa_par_reset_code(NewCmod))
     end.
@@ -254,6 +259,28 @@ xa_acr_c_par_compile_user_loop(Funcs, FnLblMap, DataMap, Mod, O2P, PreemptP, Tar
             )
     end.
 
+%% Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
+% local
+xa_acr_c_push_str_pk_rev(S, I, Acc) ->
+    case (I < 0) of
+        true -> Acc;
+        false -> xa_acr_c_push_str_pk_rev(S, al_wrap((I - 1)), al_cons(xa_pk1(al_at(S, I)), Acc))
+    end.
+
+%% Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+%% for xa-par-pack-cacc without modifying stock xa_comp_mod.
+% local
+xa_acr_c_norm_cacc_strs(Cacc, Acc) ->
+    case (Cacc =:= nil orelse Cacc =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            El = al_car(Cacc),
+            case is_list(El) of
+                true -> xa_acr_c_norm_cacc_strs(al_cdr(Cacc), xa_acr_c_push_str_pk_rev(El, al_wrap((al_len(El) - 1)), Acc));
+                false -> xa_acr_c_norm_cacc_strs(al_cdr(Cacc), al_cons(El, Acc))
+            end
+    end.
+
 %% Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
 xa_acr_c_par_compile_user_chunk(Task) ->
     BaseId = al_nth(0, Task),
@@ -304,7 +331,7 @@ xa_acr_c_par_compile_user_chunk(Task) ->
     Cpos0 = al_car(Csst),
     Cpad = xa_align16_pad(Cpos0),
     Cpos = al_wrap((Cpos0 + Cpad)),
-    Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
+    Cacc = xa_acr_c_norm_cacc_strs(xa_push_nops(Cpad, al_nth(2, Csst)), nil),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
     [
         Cpos,
@@ -684,6 +711,55 @@ xa_acr_c_front_lower(Cmod0, TopFn, FnLblMap0, ParP) ->
             ]
     end.
 
+%% Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+% local
+xa_acr_c_gc_run_gate_x64(Ir, Seen, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> case al_truthy(Seen) of
+            true -> lists:reverse(Acc);
+            false -> error("acr-compile: rt_gc_entry call to rt_gc_run missing")
+        end;
+        false -> case ((al_car(Ir) =:= [9, "rt_gc_run"]) orelse (al_car(Ir) =:= ["call", "rt_gc_run"])) of
+            true -> xa_acr_c_gc_run_gate_x64(al_cdr(Ir), true, al_cons([al_car(al_car(Ir)), "rt_acr_gc_run"], Acc));
+            false -> xa_acr_c_gc_run_gate_x64(al_cdr(Ir), Seen, al_cons(al_car(Ir), Acc))
+        end
+    end.
+
+%% Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+% local
+xa_acr_c_stage2_rt(URefs, Cmod0b, BcloRefs0) ->
+    BcloTbl = xa_air_rt_bclo_table(),
+    Index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()),
+    Raw = xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, nil, BcloRefs0, nil, BcloTbl, Index, nil, nil),
+    RtData = al_nth(0, Raw),
+    RtRforms = al_nth(1, Raw),
+    RtFnLblMap = al_nth(3, Raw),
+    CliMainP = xa_air_m4b_main_export_p(Cmod0b),
+    Tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(CliMainP), nil, nil),
+    Sst1a = xa_stream_add_ir(Tramp, 4194304, xa_stream_new(176, nil)),
+    Stubs = xa_air_m4b_nonjit_stubs_ir(al_nth(4, Raw)),
+    Sst1 = case (Stubs =:= nil orelse Stubs =:= []) of
+        true -> Sst1a;
+        false -> xa_stream_add_ir(Stubs, 4194304, Sst1a)
+    end,
+    Rpr = xa_air_par_lower_compile_rt(
+        RtRforms,
+        "x86-64",
+        al_nth(2, Raw),
+        BcloTbl,
+        RtData,
+        RtFnLblMap,
+        nil,
+        Cmod0b,
+        Sst1,
+        Index
+    ),
+    BcloRefs = xa_air_m4b_merge_bclos(
+        BcloRefs0,
+        xa_air_rt_bclo_refs_from_fn_lists(al_nth(2, Rpr), RtData, nil, BcloTbl)
+    ),
+    [al_nth(0, Rpr), al_nth(1, Rpr), BcloRefs].
+
 %% Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 %% Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 %% live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
@@ -725,9 +801,14 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
             DataNorm0 = al_nth(5, Vv),
             UserLfuncs = xa_air_mod_funcs(Lmod1),
             URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
-            OptUserRefs = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+            OptUserRefs0 = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
                 true -> URefs0;
                 false -> xa_rev_prepend(BcloRefs1, URefs0)
+            end,
+            OptUserRefs1 = al_cons("rt_acr_gc_run", OptUserRefs0),
+            OptUserRefs = case al_truthy(PreemptP) of
+                true -> al_cons("rt_acr_poll_slow", OptUserRefs1);
+                false -> OptUserRefs1
             end,
             AsmOptRefs = xa_acr_scan_x64_asm_refs(AsmNorm, nil),
             Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, "x86-64"),
@@ -749,7 +830,7 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
                         true -> URefs1;
                         false -> xa_append_fast(AsmRefs, URefs1)
                     end,
-                    S2 = xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, nil, BcloRefs1, nil, nil, nil),
+                    S2 = xa_acr_c_stage2_rt(URefs, Cmod0b, BcloRefs1),
                     Cmod0d = al_nth(0, S2),
                     Sst2 = al_nth(1, S2),
                     BcloRefs = al_nth(2, S2),
@@ -1163,6 +1244,7 @@ xa_acr_lib_stop_routines() ->
                                     ['call-void', "rt_acr_lib_drain_cap_list", [load, i64, ['i64->ptr', ['+', tc, 127520]], 0]],
                                     [store, i64, ['i64->ptr', ['+', tc, 127520]], 0, 0],
                                     [store, i64, ['i64->ptr', ['+', tc, 127520]], 8, 0],
+                                    ['call-void', "rt_acr_lib_drain_old_mags", tc],
                                     ['call-void', "rt_lib_tc_free", tc],
                                     ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
                                 ]
@@ -1339,6 +1421,44 @@ xa_acr_lib_free_routines() ->
         ],
         [
             routine,
+            "rt_acr_lib_drain_old_mags",
+            [[tc, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[b, i64, 0]],
+                [
+                    while,
+                    ['<', b, 4],
+                    [
+                        'let*',
+                        [
+                            [mslot, i64, ['+', tc, ['+', 127536, [shl, b, 4]]]],
+                            [hd, i64, [load, i64, ['i64->ptr', mslot], 0]],
+                            [sz, i64, [shl, 65536, b]]
+                        ],
+                        [store, i64, ['i64->ptr', mslot], 0, 0],
+                        [store, i64, ['i64->ptr', mslot], 8, 0],
+                        [
+                            while,
+                            ['!=', hd, 0],
+                            [
+                                'let',
+                                [[nx, i64, [load, i64, ['i64->ptr', hd], 0]]],
+                                ['call-void', "rt_pal_munmap_raw", hd, sz],
+                                ['set!', hd, nx]
+                            ]
+                        ]
+                    ],
+                    ['set!', b, ['+', b, 1]]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_lib_free_sched",
             nil,
             '->',
@@ -1429,6 +1549,7 @@ xa_acr_lib_free_routines() ->
                     ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 4096]]
                 ],
                 ['call-void', "rt_acr_msg_pool_drain"],
+                ['call-void', "rt_acr_old_pool_drain"],
                 [tailcall, "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -1702,6 +1823,7 @@ xa_acr_lib_expected_sigs() ->
         ["rt_acr_lib_free_reactor", nil, nil],
         ["rt_acr_lib_zero_words", ["i64", "i64"], nil],
         ["rt_acr_lib_drain_cap_list", ["i64"], nil],
+        ["rt_acr_lib_drain_old_mags", ["i64"], nil],
         ["rt_acr_lib_free_sched", nil, nil],
         ["rt_acr_lib_reset_sched", nil, nil],
         ["rt_acr_lib_precheck", nil, ["i64"]],
@@ -1758,6 +1880,13 @@ xa_acr_lib_rt_lbls(LibP, Lbls, RtLbls) ->
         false -> xa_sb_put("rt_acr_lib_init_rollback", H, RtLbls)
     end.
 
+%% Add ACR GC and preemption slow-path roots to the optional runtime shake root list.
+xa_acr_add_core_opt_roots(PreemptP, Refs) ->
+    al_cons("rt_acr_gc_run", case al_truthy(PreemptP) of
+    true -> al_cons("rt_acr_poll_slow", Refs);
+    false -> Refs
+end).
+
 %% Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
 xa_acr_lib_lbls(LibP, Lbls) ->
     case al_truthy(LibP) of
@@ -1784,12 +1913,16 @@ xa_acr_x64_obj_compile_user(Funcs, FnLblMap, DataMap, Cmod, PreemptP, RaTgt, Td,
                 false ->
                     Payload = al_cdr(Res),
                     NewCmod = al_nth(1, Payload),
-                    Ir = xa_peephole_for_mod(al_nth(0, Payload), NewCmod),
+                    Ir0 = xa_peephole_for_mod(al_nth(0, Payload), NewCmod),
+                    Ir = case al_truthy(PreemptP) of
+                        true -> xa_acr_inline_poll_x64(Ir0, xa_air_fn_name(Afn), true);
+                        false -> Ir0
+                    end,
                     JtblMap = case al_truthy(PreemptP) of
                         true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
                         false -> nil
                     end,
-                    xa_acr_c_verify_user_ir(xa_air_fn_name(Afn), Ir, JtblMap, PreemptP),
+                    xa_acr_c_verify_user_ir(xa_air_fn_name(Afn), Ir, JtblMap, PreemptP, true),
                     xa_acr_x64_obj_compile_user(
                         al_cdr(Funcs),
                         FnLblMap,
@@ -1878,11 +2011,16 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     DataNorm0 = al_nth(5, Vv),
                     UserLfuncs = xa_air_mod_funcs(Lmod1),
                     URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
-                    OptUserRefs0 = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
-                        true -> URefs0;
-                        false -> xa_rev_prepend(BcloRefs1, URefs0)
-                    end,
-                    OptUserRefs = xa_acr_lib_user_refs(LibP, OptUserRefs0),
+                    OptUserRefs = xa_acr_lib_user_refs(
+                        LibP,
+                        xa_acr_add_core_opt_roots(
+                            PreemptP,
+                            case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+                                true -> URefs0;
+                                false -> xa_rev_prepend(BcloRefs1, URefs0)
+                            end
+                        )
+                    ),
                     AsmOptRefs = xa_acr_scan_x64_asm_refs(AsmNorm, nil),
                     Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, Td1),
                     OptRforms = al_nth(0, Shaken),
@@ -1954,7 +2092,10 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
                     ),
                     T2 = xa_air_m4b_tramp_par_sb_ir_td(T1, true, true),
-                    TrampIr = xa_append_fast(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), al_cdr(Pswap)),
+                    TrampIr = xa_append_fast(
+                        xa_acr_c_gc_run_gate_x64(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), nil, nil),
+                        al_cdr(Pswap)
+                    ),
                     ExpIr = xa_be_x64_emit_export_c_tramps_td(Exps, Pfx, Td1, FnLblMap, LibP, UserLfuncs, UIrs),
                     CbIr = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(Cbs, nil), Td1, FnLblMap),
                     SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),

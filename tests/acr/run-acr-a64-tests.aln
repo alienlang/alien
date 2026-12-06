@@ -788,10 +788,18 @@
               (t129 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t128 acr-comp alien-cli qemu "t62_acr_hw_aead_tls_psk" "4" 240 verbose
                         (list "--strict-types"))
-                      (record-skip t128 "t62_acr_hw_aead_tls_psk [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t129 0))
-                     " FAIL=" (str (at t129 1)) " SKIP=" (str (at t129 2)) " ==="))
-         (if (fx= (at t129 1) 0) 0 1))))))
+                      (record-skip t128 "t62_acr_hw_aead_tls_psk [aarch64]: build/alien CLI not found")))
+              ;; Wave 10A: old-gen slab pool + inline preemption fast path + ALIEN_ACR_OLD_POOL_CAP=0 parity.
+              (t130 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t129 acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "4" 180 verbose)
+                      (record-skip t129 "t65_acr_oldgen_pool_inline_poll [aarch64]: build/alien CLI not found")))
+              (t131 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags-env t130 acr-comp alien-cli qemu "t65_acr_oldgen_pool_inline_poll" "1" 180
+                        verbose nil (list (cons "ALIEN_ACR_OLD_POOL_CAP" "0")) " old-pool=0")
+                      (record-skip t130 "t65_acr_oldgen_pool_inline_poll old-pool=0 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t131 0))
+                     " FAIL=" (str (at t131 1)) " SKIP=" (str (at t131 2)) " ==="))
+         (if (fx= (at t131 1) 0) 0 1))))))
 
 ;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
 ;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.

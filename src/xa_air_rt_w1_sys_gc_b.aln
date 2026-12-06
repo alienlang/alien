@@ -184,8 +184,8 @@
       (attrs noguard)
    ))
 
-;; Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
-(def- xa-air-rt-w1s-rt-gc-run-piece-2 ()
+;; Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form-for; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
+(def- xa-air-rt-w1s-rt-gc-run-piece-2 (acr-pool-p)
   (list
     (cons 'let*
       (cons '((tc i64 (tc-load base))
@@ -201,52 +201,74 @@
               (alt_s i64 (tc-load old-alt-start))
               (alt_e i64 (tc-load old-alt-end))
               (maj_req i64 (tc-load is-major)))
-        (append (xa-air-rt-w1s-rt-gc-run-preamble-stmts)
+        (append (xa-air-rt-w1s-rt-gc-run-preamble-stmts acr-pool-p)
           (list
             (xa-air-rt-w1s-rt-gc-run-path-a-form)
             (xa-air-rt-w1s-rt-gc-run-path-b-form)
-            (xa-air-rt-w1s-rt-gc-run-path-c-form)))))))
+            (xa-air-rt-w1s-rt-gc-run-path-c-form acr-pool-p)))))))
+
+;; Initial old-gen lazy creation statement for `rt_gc_run`; when acr-pool-p is truthy, draws from rt_acr_old_alloc and clears TC+184.
+(def- xa-air-rt-w1s-rt-gc-run-init-old-stmt (acr-pool-p)
+  (if acr-pool-p
+    '(if (and (== os 0) (!= ns 0) (== maj_req 0))
+       (let* ((init_osz i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
+                              (shl nsz 1)
+                              (if (u< nsz 65536) 65536 nsz)))
+              (m i64 (call "rt_acr_old_alloc" init_osz)))
+         (if (or (<= m 0) (u> m -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))
+         (tc-store old-start m)
+         (tc-store old-bump m)
+         (tc-store old-end (+ m init_osz))
+         (store i64 (i64->ptr (+ tc 184)) 0 0)
+         (if (== (tc-load semi-size) 0)
+           (tc-store semi-size init_osz))
+         (set! os m)
+         (set! ob m)
+         (set! oe (+ m init_osz))))
+    '(if (and (== os 0) (!= ns 0) (== maj_req 0))
+       (let* ((init_osz i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
+                              (shl nsz 1)
+                              (if (u< nsz 65536) 65536 nsz)))
+              (m i64 (sys mmap 0 init_osz 3 34 -1 0)))
+         (if (or (<= m 0) (u> m -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))
+         (tc-store old-start m)
+         (tc-store old-bump m)
+         (tc-store old-end (+ m init_osz))
+         (if (== (tc-load semi-size) 0)
+           (tc-store semi-size init_osz))
+         (set! os m)
+         (set! ob m)
+         (set! oe (+ m init_osz))))))
 
 ;; Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
-(def- xa-air-rt-w1s-rt-gc-run-preamble-stmts ()
-  '(
-    (tc-store is-major 0)
-    (if (and (!= (and alt_s 1) 0) (or (== os 0) (== (call "rt_w1s_ring_ok" ns) 0)))
-      (progn
-        (call-void "rt_w1s_ring_leave" os oe)
-        (set! alt_s 0)
-        (set! alt_e 0)))
-    (if (== maj_req 0)
-      (progn
-        (if (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0)
-          (let ((sb_bytes i64 (load i64 (i64->ptr (+ tc 69704)) 0))
-                (sb_cnt i64 (load i64 (i64->ptr (+ tc 69712)) 0))
-                (sb_thresh i64 (if (u> nsz 16777216) nsz 16777216)))
-            (if (or (u>= sb_bytes sb_thresh) (u>= sb_cnt 128))
-              (set! maj_req 1))))
-        (let ((ftab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
-          (if (and (== maj_req 0) (!= ftab 0))
-            (let ((flen i64 (load i64 (i64->ptr ftab) 8))
-                  (fhd i64 (load i64 (i64->ptr ftab) 24)))
-              (if (or (and (>= flen 64) (>= flen (shl (shr fhd 32) 1)))
-                      (>= (and fhd 4294967295) 64))
-                (set! maj_req 1)))))))
-    (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n))
-    (if (and (== os 0) (!= ns 0) (== maj_req 0))
-      (let* ((init_osz i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
-                             (shl nsz 1)
-                             (if (u< nsz 65536) 65536 nsz)))
-             (m i64 (sys mmap 0 init_osz 3 34 -1 0)))
-        (if (or (<= m 0) (u> m -4096))
-          (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))
-        (tc-store old-start m)
-        (tc-store old-bump m)
-        (tc-store old-end (+ m init_osz))
-        (if (== (tc-load semi-size) 0)
-          (tc-store semi-size init_osz))
-        (set! os m)
-        (set! ob m)
-        (set! oe (+ m init_osz))))))
+(def- xa-air-rt-w1s-rt-gc-run-preamble-stmts (acr-pool-p)
+  (append
+    '(
+      (tc-store is-major 0)
+      (if (and (!= (and alt_s 1) 0) (or (== os 0) (== (call "rt_w1s_ring_ok" ns) 0)))
+        (progn
+          (call-void "rt_w1s_ring_leave" os oe)
+          (set! alt_s 0)
+          (set! alt_e 0)))
+      (if (== maj_req 0)
+        (progn
+          (if (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0)
+            (let ((sb_bytes i64 (load i64 (i64->ptr (+ tc 69704)) 0))
+                  (sb_cnt i64 (load i64 (i64->ptr (+ tc 69712)) 0))
+                  (sb_thresh i64 (if (u> nsz 16777216) nsz 16777216)))
+              (if (or (u>= sb_bytes sb_thresh) (u>= sb_cnt 128))
+                (set! maj_req 1))))
+          (let ((ftab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+            (if (and (== maj_req 0) (!= ftab 0))
+              (let ((flen i64 (load i64 (i64->ptr ftab) 8))
+                    (fhd i64 (load i64 (i64->ptr ftab) 24)))
+                (if (or (and (>= flen 64) (>= flen (shl (shr fhd 32) 1)))
+                        (>= (and fhd 4294967295) 64))
+                  (set! maj_req 1)))))))
+      (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)))
+    (list (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p))))
 
 ;; Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
 (def- xa-air-rt-w1s-rt-gc-run-path-a-form ()
@@ -327,8 +349,38 @@
          (call-void "rt_w1s_sync_arenas" tc ns)
          (ret)))))
 
-;; Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space mmap); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
-(def- xa-air-rt-w1s-rt-gc-run-path-c-form ()
+;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-alloc (acr-pool-p)
+  (if acr-pool-p
+    '(if (== new_old 0)
+       (progn
+         (if (u<= new_sz 65536) (set! new_sz 65536)
+           (if (u<= new_sz 131072) (set! new_sz 131072)
+             (if (u<= new_sz 262144) (set! new_sz 262144)
+               (if (u<= new_sz 524288) (set! new_sz 524288)))))
+         (set! new_old (call "rt_acr_old_alloc" new_sz))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
+             (if (u< min_sz new_sz)
+               (progn
+                 (set! new_sz min_sz)
+                 (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))
+    '(if (== new_old 0)
+       (progn
+         (set! new_old (sys mmap 0 new_sz 3 34 -1 0))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
+             (if (u< min_sz new_sz)
+               (progn
+                 (set! new_sz min_sz)
+                 (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))))
+
+;; Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space allocation); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-form (acr-pool-p)
   (list 'let*
     '((old_used i64 (if (u>= ob os) (- ob os) 0))
       (extra_need i64 (if (> maj_req 1) maj_req 0))
@@ -365,37 +417,47 @@
            (progn
              (set! new_old rm)
              (set! ring_use 1)))))
-    '(if (== new_old 0)
-       (progn
-         (set! new_old (sys mmap 0 new_sz 3 34 -1 0))
-         (if (or (<= new_old 0) (u> new_old -4096))
-           (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
-             (if (u< min_sz new_sz)
-               (progn
-                 (set! new_sz min_sz)
-                 (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
-         (if (or (<= new_old 0) (u> new_old -4096))
-           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))
+    (xa-air-rt-w1s-rt-gc-run-path-c-alloc acr-pool-p)
     '(call-void "rt_w1s_thp_hint_heap" new_old new_sz)
-    (list 'progn (xa-air-rt-w1s-rt-gc-run-path-c-inner))))
+    (list 'progn (xa-air-rt-w1s-rt-gc-run-path-c-inner acr-pool-p))))
+
+;; Path C old-space release statement: stock unmaps os directly; ACR checks the VMA-split flag at TC+184 and recycles unsplit slabs via rt_acr_old_free.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-free-os (acr-pool-p)
+  (if acr-pool-p
+    '(if (== ring_keep 0)
+       (let ((os_split i64 (load i64 (i64->ptr (+ tc 184)) 0)))
+         (if (!= os_split 0)
+           (store i64 (i64->ptr (+ tc 184)) 0 0))
+         (if (and (!= os 0) (u> oe os))
+           (if (!= os_split 0)
+             (sys-void munmap os (- oe os))
+             (call-void "rt_acr_old_free" os (- oe os) (if (u>= ob os) (- ob os) (- oe os)))))))
+    '(if (and (!= os 0) (u> oe os) (== ring_keep 0))
+       (sys-void munmap os (- oe os)))))
+
+;; Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-trim (acr-pool-p)
+  (if acr-pool-p
+    '(if (or (u> new_sz 524288) (u< new_sz 65536) (!= (and new_sz (- new_sz 1)) 0))
+       (call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz))
+    '(call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz)))
 
 ;; Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
-(def- xa-air-rt-w1s-rt-gc-run-path-c-inner ()
-  '(let* ((tmp_slot ptr (alloca 8))
+(def- xa-air-rt-w1s-rt-gc-run-path-c-inner (acr-pool-p)
+  `(let* ((tmp_slot ptr (alloca 8))
           (to_slot i64 (ptr->i64 tmp_slot))
           (nsz_cur i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
           (osz_cur i64 (if (and (!= os 0) (u> oe os)) (- oe os) 0)))
      (store i64 tmp_slot 0 new_old)
      (call-void "rt_w1s_gc_scan_all_roots" tc ns ne os oe to_slot 1 0)
-     (let* ((to_p0 i64 (load i64 tmp_slot 0))
+     (let* ((to_p0 i64 ,(if acr-pool-p '(load i64 (i64->ptr to_slot) 0) '(load i64 tmp_slot 0)))
             (final_to i64 (if (== (load i64 (i64->ptr (+ tc 69648)) 0) 0)
                             (call "rt_w1s_gc_scan_major_loop" new_old to_p0 ns nsz_cur os osz_cur)
                             (call "rt_w1s_gc_scan_major_loop_sbin" new_old to_p0 ns nsz_cur os osz_cur))))
        (call-void "rt_w1s_gc_sweep_syms_2gen" tc ns ne os oe 1)
        (call-void "rt_w1s_fut_weak_sweep" tc ns ne os oe 1)
        (call-void "rt_w1s_sbin_sweep" tc)
-       (if (and (!= os 0) (u> oe os) (== ring_keep 0))
-         (sys-void munmap os (- oe os)))
+       ,(xa-air-rt-w1s-rt-gc-run-path-c-free-os acr-pool-p)
        (tc-store old-start new_old)
        (tc-store old-end (+ new_old new_sz))
        (tc-store old-bump final_to)
@@ -436,7 +498,7 @@
            (call-void "rt_w1s_sync_arenas" tc ns)))
        (let ((ysz i64 (if (!= ns 0) (- ne ns) 0)))
          (if (== ring_use 0)
-           (call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz)
+           ,(xa-air-rt-w1s-rt-gc-run-path-c-trim acr-pool-p)
            (progn
              (tc-store old-end (+ new_old (call "rt_w1s_old_keep" new_sz (- final_to new_old) extra_need ysz)))
              (if (!= ring_keep 0)
@@ -455,12 +517,16 @@
                      (if (u< te (+ new_old 1073741824))
                        (sys-void munmap te (- (+ new_old 1073741824) te)))))))))))))
 
-;; Rebuilds the oversized `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
-(def- xa-air-rt-w1s-rt-gc-run-form ()
+;; Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).
+(def xa-air-rt-w1s-rt-gc-run-form-for (acr-pool-p)
   (append
-    '(routine "rt_gc_run" () -> ())
+    (list 'routine (if acr-pool-p "rt_acr_gc_run" "rt_gc_run") nil '-> nil)
     (xa-air-rt-w1s-rt-gc-run-piece-1)
-    (xa-air-rt-w1s-rt-gc-run-piece-2)))
+    (xa-air-rt-w1s-rt-gc-run-piece-2 acr-pool-p)))
+
+;; Rebuilds the oversized stock `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
+(def- xa-air-rt-w1s-rt-gc-run-form ()
+  (xa-air-rt-w1s-rt-gc-run-form-for nil))
 
 ;; Piece 1 of the oversized `rt_w1s_parse_lisp_core` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-parse-lisp-core-form.
 (def- xa-air-rt-w1s-rt-w1s-parse-lisp-core-piece-1 ()

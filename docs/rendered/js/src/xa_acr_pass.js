@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 144 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1984,6 +1984,192 @@ function xaAcrCfgStepJtbl(op, ins, jst) {
   }
 }
 
+/** Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1. */
+function xaAcrInlineDecBytesGs() {
+  return bytesConcat([bytesU32(746801253n), bytesByte(37n), bytesU32(122880n), bytesByte(1n)]);
+}
+
+/** Exact 8-byte x86-64 tc-r15 reduction decrement: sub qword ptr [r15 + 122880], 1. */
+function xaAcrInlineDecBytesR15() {
+  return bytesConcat([bytesByte(73n), bytesByte(131n), bytesByte(175n), bytesU32(122880n), bytesByte(1n)]);
+}
+
+/** Extract the function's entry label string for globally unique inline-poll local labels, falling back to fname. */
+// local
+function xaAcrFnPollTag(ir, fname) {
+  if ((pairp(ir) &&
+    pairp(head(ir)) &&
+    (al_equal(head(head(ir)), 0n) || al_eq(head(head(ir)), sym("lbl"))) &&
+    pairp(tail(head(ir))) &&
+    stringp(nth(1n, head(ir))))) {
+    return nth(1n, head(ir));
+  } else {
+    return fname;
+  }
+}
+
+/**
+ * Rewrite every (9 "rt_acr_poll") in normalized x86-64 IR into an inline 2-instruction decrement+jcc
+ * fast path with a cold (call "rt_acr_poll_slow") stub appended at the function tail.
+ */
+// local
+function xaAcrInlinePollX64Loop(xs, tag, decB, idx, acc, stubs, orig) {
+  if ((xs === null)) {
+    if ((stubs === null)) {
+      return orig;
+    } else {
+      return xaAppendFast(reverse(acc), reverse(stubs));
+    }
+  } else {
+    const ins = head(xs);
+    if ((pairp(ins) &&
+      al_equal(head(ins), 9n) &&
+      pairp(tail(ins)) &&
+      al_equal(nth(1n, ins), "rt_acr_poll"))) {
+      const sfx = (tag + ("_" + al_str(idx)));
+      const coldLbl = (".Lacr_p_" + sfx);
+      const resLbl = (".Lacr_pr_" + sfx);
+      const acc1 = cons([0n, resLbl], cons([5n, "le", coldLbl], cons([48n, decB], acc)));
+      const st1 = cons([7n, resLbl], cons([9n, "rt_acr_poll_slow"], cons([0n, coldLbl], stubs)));
+      return xaAcrInlinePollX64Loop(tail(xs), tag, decB, al_wrap((idx + 1n)), acc1, st1, orig);
+    } else {
+      return xaAcrInlinePollX64Loop(tail(xs), tag, decB, idx, cons(ins, acc), stubs, orig);
+    }
+  }
+}
+
+/** Inline preemption fast paths in compiled x86-64 user function IR (GS mode when r15-p is nil, tc-r15 when truthy). */
+function xaAcrInlinePollX64(ir, fname, r15P) {
+  return xaAcrInlinePollX64Loop(ir, xaAcrFnPollTag(ir, fname), (al_truthy(r15P) ? xaAcrInlineDecBytesR15() : xaAcrInlineDecBytesGs()), 0n, null, null, ir);
+}
+
+/**
+ * Rewrite every (bl "rt_acr_poll") in AArch64 user IR into an inline TC+122880 decrement+bcond fast path
+ * using IP0/IP1 scratch regs (x16/x17) with a cold (bl "rt_acr_poll_slow") stub appended at the function tail.
+ */
+// local
+function xaAcrInlinePollA64Loop(xs, tag, idx, acc, stubs, orig) {
+  if ((xs === null)) {
+    if ((stubs === null)) {
+      return orig;
+    } else {
+      return xaAppendFast(reverse(acc), reverse(stubs));
+    }
+  } else {
+    const ins = head(xs);
+    if ((pairp(ins) &&
+      al_eq(head(ins), sym("bl")) &&
+      pairp(tail(ins)) &&
+      al_equal(nth(1n, ins), "rt_acr_poll"))) {
+      const sfx = (tag + ("_" + al_str(idx)));
+      const coldLbl = (".Lacr_p_" + sfx);
+      const resLbl = (".Lacr_pr_" + sfx);
+      const acc1 = cons(
+        [sym("lbl"), resLbl],
+        cons(
+          [sym("bcond"), "le", coldLbl],
+          cons(
+            [sym("str-x"), 17n, 16n, 0n],
+            cons(
+              [sym("subs-i"), 17n, 17n, 1n],
+              cons([sym("ldr-x"), 17n, 16n, 0n], cons([sym("add-i12"), 16n, 28n, 30n], acc))
+            )
+          )
+        )
+      );
+      const st1 = cons([sym("b"), resLbl], cons([sym("bl"), "rt_acr_poll_slow"], cons([sym("lbl"), coldLbl], stubs)));
+      return xaAcrInlinePollA64Loop(tail(xs), tag, al_wrap((idx + 1n)), acc1, st1, orig);
+    } else {
+      return xaAcrInlinePollA64Loop(tail(xs), tag, idx, cons(ins, acc), stubs, orig);
+    }
+  }
+}
+
+/** Inline preemption fast paths in compiled AArch64 user function IR. */
+function xaAcrInlinePollA64(ir, fname) {
+  return xaAcrInlinePollA64Loop(ir, xaAcrFnPollTag(ir, fname), 0n, null, null, ir);
+}
+
+/** True iff normalized x86-64 instruction ins is the exact active-mode reduction decrement byte sequence. */
+// local
+function xaAcrCfgInlineDecP(ins, decB) {
+  return (
+    pairp(ins) &&
+    (
+      al_bool((head(ins) === 48n)) &&
+      (pairp(tail(ins)) && (stringp(nth(1n, ins)) && al_equal(nth(1n, ins), decB)))
+    )
+  );
+}
+
+/**
+ * Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
+ * Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+ */
+// local
+function xaAcrCfgScanColdStubs(xs, addrRefs, cm) {
+  if ((xs === null)) {
+    return cm;
+  } else {
+    const ins = head(xs);
+    const rest = tail(xs);
+    if ((pairp(ins) && (head(ins) === 0n) && pairp(tail(ins)))) {
+      const lbl = nth(1n, ins);
+      if (al_truthy(xaSbHasP(lbl, cm))) {
+        return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, sym("bad"), cm));
+      } else if ((stringp(lbl) &&
+        al_truthy(xaAcrPStartsWithP(lbl, ".L")) &&
+        (!(al_truthy(xaSbHasP(lbl, addrRefs)))) &&
+        pairp(rest) &&
+        pairp(tail(rest)) &&
+        al_equal(head(rest), [9n, "rt_acr_poll_slow"]) &&
+        pairp(head(tail(rest))) &&
+        (al_equal(head(head(tail(rest))), 7n) || al_equal(head(head(tail(rest))), 8n)) &&
+        pairp(tail(head(tail(rest)))) &&
+        al_truthy(xaAcrCfgLocalLblP(nth(1n, head(tail(rest))))))) {
+        return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, cons(sym("ok"), nth(1n, head(tail(rest)))), cm));
+      } else {
+        return xaAcrCfgScanColdStubs(rest, addrRefs, xaSbPut(lbl, sym("bad"), cm));
+      }
+    } else {
+      return xaAcrCfgScanColdStubs(rest, addrRefs, cm);
+    }
+  }
+}
+
+/**
+ * Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
+ * Returns resume-lbl on exact match, or nil.
+ */
+// local
+function xaAcrCfgMatchInlinePoll(ins, rest, coldMap, decB) {
+  if ((al_truthy(xaAcrCfgInlineDecP(ins, decB)) && pairp(rest) && pairp(tail(rest)))) {
+    const jins = head(rest);
+    const lins = head(tail(rest));
+    if ((pairp(jins) &&
+      (al_equal(head(jins), 5n) || al_equal(head(jins), 6n)) &&
+      pairp(tail(jins)) &&
+      al_equal(nth(1n, jins), "le") &&
+      pairp(tail(tail(jins))) &&
+      pairp(lins) &&
+      al_equal(head(lins), 0n) &&
+      pairp(tail(lins)))) {
+      const coldLbl = nth(2n, jins);
+      const resLbl = nth(1n, lins);
+      const st = xaSbGetVal(coldLbl, coldMap);
+      if ((pairp(st) && al_eq(head(st), sym("ok")) && al_equal(tail(st), resLbl))) {
+        return resLbl;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /**
  * Construct a raw machine basic block record before local-label resolution:
  * (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
@@ -1995,10 +2181,10 @@ function xaAcrCfgMkRaw(bid, icnt, pollP, tkind, targ, fallP, lblsRev) {
 
 /**
  * Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
- * (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+ * (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
  */
 // local
-function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
+function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB) {
   if ((xs === null)) {
     if (((icnt > 0n) || (!(lblsRev === null)))) {
       return cons(
@@ -2012,48 +2198,53 @@ function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
     const ins = head(xs);
     const rest = tail(xs);
     const op = (pairp(ins) ? head(ins) : -1n);
-    if ((op === 0n)) {
+    const inRes = ((op === 48n) ? xaAcrCfgMatchInlinePoll(ins, rest, coldMap, decB) : null);
+    if ((!(inRes === null))) {
+      const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 2n)), true, sym("poll"), null, null, lblsRev);
+      const nbid = al_wrap((bid + 1n));
+      return xaAcrCfgSplit(tail(tail(rest)), nbid, 0n, null, [inRes], xaSbPut(inRes, nbid, lblMap), cons(blk, rawAcc), coldMap, decB);
+    } else if ((op === 0n)) {
       const lbl = nth(1n, ins);
       if ((icnt > 0n)) {
         const blk = xaAcrCfgMkRaw(bid, icnt, null, sym("fall"), null, true, lblsRev);
         const nbid = al_wrap((bid + 1n));
-        return xaAcrCfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc));
+        return xaAcrCfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc), coldMap, decB);
       } else {
-        return xaAcrCfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc);
+        return xaAcrCfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, coldMap, decB);
       }
     } else if (((op === 50n) || (op === 51n))) {
-      return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc);
+      return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB);
     } else if ((op === 9n)) {
       const tgt = nth(1n, ins);
       const nic = al_wrap((icnt + 1n));
       if (al_equal(tgt, "rt_acr_poll")) {
         const blk = xaAcrCfgMkRaw(bid, nic, true, sym("poll"), null, null, lblsRev);
-        return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+        return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
       } else if (al_truthy(xaAcrCfgKnownTrapP(tgt))) {
         const hasUd2 = (pairp(rest) && (pairp(head(rest)) && al_bool((head(head(rest)) === 75n))));
         const rest1 = (al_truthy(hasUd2) ? tail(rest) : rest);
         const nic1 = (al_truthy(hasUd2) ? al_wrap((nic + 1n)) : nic);
         const blk = xaAcrCfgMkRaw(bid, nic1, null, sym("trap"), tgt, null, lblsRev);
-        return xaAcrCfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+        return xaAcrCfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
       } else {
-        return xaAcrCfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc);
+        return xaAcrCfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc, coldMap, decB);
       }
     } else if (((op === 5n) || (op === 6n))) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(2n, ins), true, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
     } else if (((op === 7n) || (op === 8n))) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("jmp"), nth(1n, ins), null, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
     } else if ((op === 21n)) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("ret"), null, null, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
     } else if ((op === 60n)) {
       const r = nth(1n, ins);
       const isJtbl = (pairp(jst) && (al_eq(head(jst), sym("loaded")) && al_bool((nth(1n, jst) === r))));
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, (al_truthy(isJtbl) ? sym("jtbl") : sym("jmp-r")), (al_truthy(isJtbl) ? nth(2n, jst) : r), null, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
     } else {
-      return xaAcrCfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrCfgStepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc);
+      return xaAcrCfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrCfgStepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc, coldMap, decB);
     }
   }
 }
@@ -2417,14 +2608,18 @@ function xaAcrCfgAllPaths(b, nb, state, mx, icntV, succsV, fnName, prefix) {
 
 /**
  * Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+ * r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
  * An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
  */
-function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap) {
+function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap, r15P) {
   const insts_2 = insts;
   if ((insts_2 === null)) {
     throw new Error(("acr-cfg: empty IR for " + fnName));
   } else {
-    const sr = xaAcrCfgSplit(insts_2, 0n, 0n, null, null, new Map(), null);
+    const addrRefs = xaAcrCfgAddrRefs(insts_2, new Map());
+    const coldMap = xaAcrCfgScanColdStubs(insts_2, addrRefs, new Map());
+    const decB = (al_truthy(r15P) ? xaAcrInlineDecBytesR15() : xaAcrInlineDecBytesGs());
+    const sr = xaAcrCfgSplit(insts_2, 0n, 0n, null, null, new Map(), null, coldMap, decB);
     const rawBlks = head(sr);
     const lblMap = tail(sr);
     const rawVec = xaAirListToVec(rawBlks);
@@ -2438,7 +2633,7 @@ function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap) {
       const extV = nth(2n, rr);
       const hasIn = xaAcrCfgCollectIndeg(rawVec, succsV, 0n, nb, new Map());
       const _jcov = xaAcrCfgCheckJtblCovered(rawVec, 0n, nb, hasIn, fnName);
-      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, xaAcrCfgAddrRefs(insts_2, new Map()), null);
+      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, addrRefs, null);
       const _e = xaAcrCfgCheckEntryTail(roots, new Map(), succsV, extV, fnName);
       const mx = xaAcrCfgAllPaths(0n, nb, null, 0n, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ");
       if ((mx > 100000n)) {
@@ -2450,9 +2645,9 @@ function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap) {
   }
 }
 
-/** Normalize symbolic and mixed-opcode fixtures before using the numeric verifier. */
+/** Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode). */
 function xaAcrVerifyPostRaCfgOpts(fnName, irList, jtblMap) {
-  return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(irList), jtblMap);
+  return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(irList), jtblMap, null);
 }
 
 /** Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery. */
@@ -2635,6 +2830,22 @@ function xaAcrStAssertHookCap(fns, rtName, c, acc) {
   } else {
     const blks = xaAirFnBlocks(head(fns));
     return xaAcrStAssertHookCap(tail(fns), rtName, c, xaAcrStCapBlks(blks, 0n, xaAirVNblks(blks), rtName, c, acc));
+  }
+}
+
+/** Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgErrMode(label, fnName, ir, r15P) {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(ir), null, r15P);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-cfg reject for " + (label + ("): " + formatSexp(r)))));
   }
 }
 
@@ -3626,6 +3837,151 @@ function xaAcrStCfgCases() {
   return xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
 }
 
+/** Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection. */
+// local
+/** @caps !try */
+function xaAcrStInlinePollCases() {
+  const gsB = xaAcrInlineDecBytesGs();
+  const r15B = xaAcrInlineDecBytesR15();
+  const badOffB = bytesConcat([bytesU32(746801253n), bytesByte(37n), bytesU32(122888n), bytesByte(1n)]);
+  const badImmB = bytesConcat([bytesU32(746801253n), bytesByte(37n), bytesU32(122880n), bytesByte(0n)]);
+  const loopSrc = [
+    [0n, "xfn_ip_ok"],
+    [9n, "rt_acr_poll"],
+    [0n, ".Lhdr"],
+    [9n, "rt_acr_poll"],
+    [12n, 7n, 8n],
+    [10n, 7n, 0n],
+    [5n, "ne", ".Lhdr"],
+    [21n]
+  ];
+  const gsIr = xaAcrInlinePollX64(loopSrc, "ip_ok", null);
+  const r15Ir = xaAcrInlinePollX64(loopSrc, "ip_ok_r15", true);
+  const gsV = xaAcrVerifyPostRaCfgNorm("ip_ok", gsIr, null, null);
+  const r15V = xaAcrVerifyPostRaCfgNorm("ip_ok_r15", r15Ir, null, true);
+  xaAcrStAssert(al_eq(head(gsV), true), "valid GS inline poll loop rejected");
+  xaAcrStAssert(al_eq(head(r15V), true), "valid tc-r15 inline poll loop rejected");
+  xaAcrStExpectCfgErrMode("inline-r15-loop-in-gs-mode", "ip_r15_gs", r15Ir, null);
+  xaAcrStExpectCfgErrMode("inline-gs-loop-in-r15-mode", "ip_gs_r15", gsIr, true);
+  xaAcrStExpectCfgErrMode("inline-r15-tail-in-gs-mode", "ip_r15_t_gs", [
+    [0n, "xfn_ip_rg"],
+    [48n, r15B],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ], null);
+  xaAcrStExpectCfgErrMode("inline-gs-tail-in-r15-mode", "ip_gs_t_r15", [
+    [0n, "xfn_ip_gr"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ], true);
+  xaAcrStExpectCfgErr("inline-missing-dec", "ip_no_dec", [
+    [0n, "xfn_ip_nd"],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-off", "ip_bad_off", [
+    [0n, "xfn_ip_bo"],
+    [48n, badOffB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-imm", "ip_bad_imm", [
+    [0n, "xfn_ip_bi"],
+    [48n, badImmB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-cc", "ip_bad_cc", [
+    [0n, "xfn_ip_cc"],
+    [48n, gsB],
+    [5n, "l", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-callee", "ip_bad_callee", [
+    [0n, "xfn_ip_cal"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_self"],
+    [7n, ".Lacr_pr_0"]
+  ]);
+  xaAcrStExpectCfgErr("inline-missing-resume-jmp", "ip_no_jmp", [
+    [0n, "xfn_ip_nj"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("inline-wrong-resume-target", "ip_bad_res", [
+    [0n, "xfn_ip_br"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_other"],
+    [0n, ".Lacr_other"],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("inline-dup-cold-lbl", "ip_dup_cold", [
+    [0n, "xfn_ip_dc"],
+    [48n, gsB],
+    [5n, "le", ".Lacr_p_0"],
+    [0n, ".Lacr_pr_0"],
+    [7n, "xfn_other"],
+    [0n, ".Lacr_p_0"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_0"],
+    [0n, ".Lacr_p_0"],
+    [21n]
+  ]);
+  return xaAcrStExpectCfgErr("inline-loop-bad-cc", "ip_loop_cc", [
+    [0n, "xfn_ip_lc"],
+    [9n, "rt_acr_poll"],
+    [0n, ".Lhdr"],
+    [48n, gsB],
+    [5n, "l", ".Lacr_p_1"],
+    [0n, ".Lacr_pr_1"],
+    [12n, 7n, 8n],
+    [5n, "ne", ".Lhdr"],
+    [21n],
+    [0n, ".Lacr_p_1"],
+    [9n, "rt_acr_poll_slow"],
+    [7n, ".Lacr_pr_1"]
+  ]);
+}
+
 /** Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order. */
 /** @caps (!jit !io !try) */
 function xaAcrSelftestPass() {
@@ -3634,6 +3990,7 @@ function xaAcrSelftestPass() {
   const cv = head(r);
   const stats = tail(r);
   xaAcrStCfgCases();
+  xaAcrStInlinePollCases();
   xaAcrStFrontFastPath();
   return ("acr-pass-selftest ok: funcs=" + al_str(head(cv)) + " rewrites=" + al_str(nth(1n, stats)) + " polls=" + al_str(nth(2n, stats)) + " max_nonpoll=" + al_str(tail(cv)));
 }

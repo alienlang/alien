@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 63 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 68 fns, 0 structs | 12 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -364,10 +364,96 @@ def xa_acr_a64_add_addr_ref(op, ins, refs):
     else:
         return refs
 
-# Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
-# label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
+# Pre-scan AArch64 IR for exact cold poll stubs: (lbl .L...) (bl "rt_acr_poll_slow") (b|b-far resume-lbl).
+# Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
 # local
-def xa_acr_a64_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc, refs):
+def xa_acr_a64_scan_cold_stubs(xs, cm):
+    if (xs is None):
+        return cm
+    else:
+        ins = head(xs)
+        rest = tail(xs)
+        if (pairp(ins) and al_eq(head(ins), sym("lbl")) and pairp(tail(ins))):
+            lbl = nth(1, ins)
+            if al_truthy(xa_sb_has_p(lbl, cm)):
+                return xa_acr_a64_scan_cold_stubs(rest, xa_sb_put(lbl, sym("bad"), cm))
+            elif (stringp(lbl) and
+                al_truthy(xa_acr_a64_starts_with_p(lbl, ".L")) and
+                pairp(rest) and
+                pairp(tail(rest)) and
+                al_equal(head(rest), [sym("bl"), "rt_acr_poll_slow"]) and
+                pairp(head(tail(rest))) and
+                (al_eq(head(head(tail(rest))), sym("b")) or al_eq(head(head(tail(rest))), sym("b-far"))) and
+                pairp(tail(head(tail(rest)))) and
+                al_truthy(xa_acr_a64_local_lbl_p(nth(1, head(tail(rest)))))):
+                return xa_acr_a64_scan_cold_stubs(rest, xa_sb_put(lbl, cons(sym("ok"), nth(1, head(tail(rest)))), cm))
+            else:
+                return xa_acr_a64_scan_cold_stubs(rest, xa_sb_put(lbl, sym("bad"), cm))
+        else:
+            return xa_acr_a64_scan_cold_stubs(rest, cm)
+
+# Collect address-taken AArch64 label refs in one pre-pass so cold poll stubs cannot be address-taken.
+# local
+def xa_acr_a64_scan_addr_refs(xs, refs):
+    if (xs is None):
+        return refs
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else None)
+        return xa_acr_a64_scan_addr_refs(tail(xs), (
+            xa_sb_put(nth(1, ins), True, refs)
+            if al_eq(op, sym("bl"))
+            else xa_acr_a64_add_addr_ref(op, ins, refs)
+        ))
+
+# Match an exact verified AArch64 inline poll sequence starting at ins/rest:
+# (add-i12 16 28 30) (ldr-x 17 16 0) (subs-i 17 17 1) (str-x 17 16 0) (bcond|bcond-far "le" cold) (lbl resume)
+# where cold is not address-taken and resolves in cold-map to (ok . resume). Returns (cons resume tail) or nil.
+# local
+def xa_acr_a64_match_inline_poll(ins, rest, cold_map, addr_refs):
+    if (al_equal(ins, [sym("add-i12"), 16, 28, 30]) and
+        pairp(rest) and
+        al_equal(head(rest), [sym("ldr-x"), 17, 16, 0])):
+        r1 = tail(rest)
+        if (pairp(r1) and
+            al_equal(head(r1), [sym("subs-i"), 17, 17, 1]) and
+            pairp(tail(r1)) and
+            al_equal(head(tail(r1)), [sym("str-x"), 17, 16, 0])):
+            r2 = tail(tail(r1))
+            if (pairp(r2) and pairp(tail(r2))):
+                bi = head(r2)
+                li = head(tail(r2))
+                if (pairp(bi) and
+                    (al_eq(head(bi), sym("bcond")) or al_eq(head(bi), sym("bcond-far"))) and
+                    pairp(tail(bi)) and
+                    al_equal(nth(1, bi), "le") and
+                    pairp(tail(tail(bi))) and
+                    pairp(li) and
+                    al_eq(head(li), sym("lbl")) and
+                    pairp(tail(li))):
+                    cold_lbl = nth(2, bi)
+                    res_lbl = nth(1, li)
+                    st = xa_sb_get_val(cold_lbl, cold_map)
+                    if ((not al_truthy(xa_sb_has_p(cold_lbl, addr_refs))) and
+                        pairp(st) and
+                        al_eq(head(st), sym("ok")) and
+                        al_equal(tail(st), res_lbl)):
+                        return cons(res_lbl, tail(tail(r2)))
+                    else:
+                        return None
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
+# Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
+# label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")` or verified inline poll.
+# local
+def xa_acr_a64_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc, refs, cold_map, addr_refs):
     if (xs is None):
         if ((icnt > 0) or (not (lbls_rev is None))):
             return [
@@ -381,29 +467,39 @@ def xa_acr_a64_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc, refs):
         ins = head(xs)
         rest = tail(xs)
         op = (head(ins) if pairp(ins) else None)
-        if al_eq(op, sym("lbl")):
+        in_hit = (
+            xa_acr_a64_match_inline_poll(ins, rest, cold_map, addr_refs)
+            if al_eq(op, sym("add-i12"))
+            else None
+        )
+        if (not (in_hit is None)):
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 5)), True, sym("poll"), None, None, lbls_rev)
+            nbid = al_wrap((bid + 1))
+            res_lbl = head(in_hit)
+            return xa_acr_a64_cfg_split(tail(in_hit), nbid, 0, None, [res_lbl], xa_sb_put(res_lbl, nbid, lbl_map), cons(blk, raw_acc), refs, cold_map, addr_refs)
+        elif al_eq(op, sym("lbl")):
             lbl = nth(1, ins)
             if (icnt > 0):
                 blk = xa_acr_a64_mk_raw(bid, icnt, None, sym("fall"), None, True, lbls_rev)
                 nbid = al_wrap((bid + 1))
-                return xa_acr_a64_cfg_split(rest, nbid, 0, None, [lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc), refs)
+                return xa_acr_a64_cfg_split(rest, nbid, 0, None, [lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc), refs, cold_map, addr_refs)
             else:
-                return xa_acr_a64_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc, refs)
+                return xa_acr_a64_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc, refs, cold_map, addr_refs)
         elif al_eq(op, sym("bl")):
             tgt = nth(1, ins)
             nic = al_wrap((icnt + 1))
             refs1 = xa_sb_put(nth(1, ins), True, refs)
             if al_equal(tgt, "rt_acr_poll"):
                 blk = xa_acr_a64_mk_raw(bid, nic, True, sym("poll"), None, None, lbls_rev)
-                return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs1)
+                return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs1, cold_map, addr_refs)
             elif al_truthy(xa_acr_a64_known_trap_p(tgt)):
                 has_brk = (pairp(rest) and (pairp(head(rest)) and al_eq(head(head(rest)), sym("brk"))))
                 rest1 = (tail(rest) if al_truthy(has_brk) else rest)
                 nic1 = (al_wrap((nic + 1)) if al_truthy(has_brk) else nic)
                 blk = xa_acr_a64_mk_raw(bid, nic1, None, sym("trap"), tgt, None, lbls_rev)
-                return xa_acr_a64_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs1)
+                return xa_acr_a64_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs1, cold_map, addr_refs)
             else:
-                return xa_acr_a64_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc, refs1)
+                return xa_acr_a64_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc, refs1, cold_map, addr_refs)
         elif (al_eq(op, sym("bcond")) or
             al_eq(op, sym("bcond-far")) or
             al_eq(op, sym("cbz")) or
@@ -411,29 +507,29 @@ def xa_acr_a64_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc, refs):
             al_eq(op, sym("cbz-far")) or
             al_eq(op, sym("cbnz-far"))):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(2, ins), True, lbls_rev)
-            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs, cold_map, addr_refs)
         elif (al_eq(op, sym("tbz")) or
             al_eq(op, sym("tbnz")) or
             al_eq(op, sym("tbz-far")) or
             al_eq(op, sym("tbnz-far"))):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(3, ins), True, lbls_rev)
-            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs, cold_map, addr_refs)
         elif (al_eq(op, sym("b")) or al_eq(op, sym("b-far"))):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev)
-            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs, cold_map, addr_refs)
         elif al_eq(op, sym("ret")):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("ret"), None, None, lbls_rev)
-            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs, cold_map, addr_refs)
         elif al_eq(op, sym("brk")):
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("trap"), "brk", None, lbls_rev)
-            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs, cold_map, addr_refs)
         elif al_eq(op, sym("br")):
             r = nth(1, ins)
             is_jtbl = (pairp(jst) and (al_eq(nth(0, jst), sym("loaded")) and al_bool(al_num_eq(nth(1, jst), r))))
             blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, (sym("jtbl") if al_truthy(is_jtbl) else sym("br-ind")), (nth(2, jst) if al_truthy(is_jtbl) else r), None, lbls_rev)
-            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), refs, cold_map, addr_refs)
         else:
-            return xa_acr_a64_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_a64_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc, xa_acr_a64_add_addr_ref(op, ins, refs))
+            return xa_acr_a64_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_a64_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc, xa_acr_a64_add_addr_ref(op, ins, refs), cold_map, addr_refs)
 
 # True iff any label in lbls starts with prefix pfx.
 # local
@@ -610,7 +706,9 @@ def xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, jtbl_map):
     if (ir_list is None):
         raise RuntimeError(("acr-cfg-a64: empty IR for " + fn_name))
     else:
-        sr = xa_acr_a64_cfg_split(ir_list, 0, 0, None, None, {}, None, {})
+        cold_map = xa_acr_a64_scan_cold_stubs(ir_list, {})
+        addr_refs0 = xa_acr_a64_scan_addr_refs(ir_list, {})
+        sr = xa_acr_a64_cfg_split(ir_list, 0, 0, None, None, {}, None, {}, cold_map, addr_refs0)
         raw_blks = nth(0, sr)
         lbl_map = nth(1, sr)
         addr_refs = nth(2, sr)
@@ -764,7 +862,8 @@ def xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, t
             raise RuntimeError(tail(res))
         else:
             payload = tail(res)
-            ir_list = nth(0, payload)
+            ir_list0 = nth(0, payload)
+            ir_list = (xa_acr_inline_poll_a64(ir_list0, fname) if al_truthy(preempt_p) else ir_list0)
             new_cmod = nth(1, payload)
             jtbl_map = (
                 xa_acr_a64_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
@@ -842,6 +941,19 @@ def xa_acr_a64_compile_user_chunks(funcs, fn_lbl_map, data_map, cmod, preempt_p,
             r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None), mf, sv_m)
             return [[nth(0, r)], nth(1, r), nth(2, r)]
 
+# Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+# local
+def xa_acr_a64_gc_run_gate(ir, seen, acc):
+    if (ir is None):
+        if al_truthy(seen):
+            return reverse(acc)
+        else:
+            raise RuntimeError("acr-compile-a64: rt_gc_entry bl to rt_gc_run missing")
+    elif al_equal(head(ir), [sym("bl"), "rt_gc_run"]):
+        return xa_acr_a64_gc_run_gate(tail(ir), True, cons([sym("bl"), "rt_acr_gc_run"], acc))
+    else:
+        return xa_acr_a64_gc_run_gate(tail(ir), seen, cons(head(ir), acc))
+
 # Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
 # static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 # the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
@@ -883,7 +995,9 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
         data_norm0 = nth(5, vv)
         user_lfuncs = xa_air_mod_funcs(lmod1)
         u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
-        opt_user_refs = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+        opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+        opt_user_refs1 = cons("rt_acr_gc_run", opt_user_refs0)
+        opt_user_refs = (cons("rt_acr_poll_slow", opt_user_refs1) if al_truthy(preempt_p) else opt_user_refs1)
         asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None)
         shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, "aarch64")
         opt_rforms = nth(0, shaken)
@@ -942,7 +1056,7 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
             init_ir = tail(ipr)
             bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf))
             jit_stubs = xa_be_a64_unused_jit_cli_stubs(rt_mod)
-            pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir(), jit_stubs)
+            pfx_ir = xa_append_fast(xa_acr_a64_gc_run_gate(xa_be_a64_trampoline_ir(), None, None), jit_stubs)
             pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)))
             init_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(init_ir, 0, xa_be_a64_stream_new(0, None)))
             code_chunks = cons(
@@ -1048,7 +1162,8 @@ def xa_acr_a64_obj_compile_user(funcs, fn_lbl_map, data_map, cmod, preempt_p, ra
             raise RuntimeError(tail(res))
         else:
             payload = tail(res)
-            ir_list = nth(0, payload)
+            ir_list0 = nth(0, payload)
+            ir_list = (xa_acr_inline_poll_a64(ir_list0, fname) if al_truthy(preempt_p) else ir_list0)
             new_cmod = nth(1, payload)
             jtbl_map = (
                 xa_acr_a64_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
@@ -1138,8 +1253,13 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             data_norm0 = nth(5, vv)
             user_lfuncs = xa_air_mod_funcs(lmod1)
             u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
-            opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
-            opt_user_refs = xa_acr_lib_user_refs(lib_p1, opt_user_refs0)
+            opt_user_refs = xa_acr_lib_user_refs(
+                lib_p1,
+                xa_acr_add_core_opt_roots(
+                    preempt_p,
+                    (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+                )
+            )
             asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None)
             shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1)
             opt_rforms = nth(0, shaken)
@@ -1197,7 +1317,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             init_ir = tail(ipr)
             bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf))
             tramp_ir = xa_append_fast(
-                xa_obj_a64_rt_tramps(pthread_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
+                xa_acr_a64_gc_run_gate(xa_obj_a64_rt_tramps(pthread_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)), None, None),
                 tail(pswap)
             )
             exp_ir = xa_obj_a64_emit_tramps_indexed(
@@ -1546,6 +1666,91 @@ def xa_acr_a64_st_frame_guard():
     else:
         return True
 
+# Verify AArch64 inline preemption fast-path acceptance and fail-closed mutation rejection.
+# local
+# !caps: !try
+def xa_acr_a64_st_inline_poll():
+    loop_src = [
+        [sym("lbl"), "xfn_a64_ip"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("lbl"), ".Lhdr"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("subs-i"), 0, 0, 1],
+        [sym("bcond"), "ne", ".Lhdr"],
+        [sym("ret")]
+    ]
+    in_ir = xa_acr_inline_poll_a64(loop_src, "a64_ip")
+    ok = xa_acr_verify_post_ra_cfg_a64("a64_ip", in_ir)
+    if (not (pairp(ok) and al_eq(head(ok), True))):
+        raise RuntimeError("acr-a64-selftest: valid AArch64 inline poll loop rejected")
+    xa_acr_a64_st_expect_cfg_err("a64-inline-wrong-off", "a64_ip_off", [
+        [sym("lbl"), "xfn_a64_bo"],
+        [sym("add-i12"), 16, 28, 31],
+        [sym("ldr-x"), 17, 16, 0],
+        [sym("subs-i"), 17, 17, 1],
+        [sym("str-x"), 17, 16, 0],
+        [sym("bcond"), "le", ".Lacr_p_0"],
+        [sym("lbl"), ".Lacr_pr_0"],
+        [sym("b"), "xfn_other"],
+        [sym("lbl"), ".Lacr_p_0"],
+        [sym("bl"), "rt_acr_poll_slow"],
+        [sym("b"), ".Lacr_pr_0"]
+    ])
+    xa_acr_a64_st_expect_cfg_err("a64-inline-wrong-cc", "a64_ip_cc", [
+        [sym("lbl"), "xfn_a64_cc"],
+        [sym("add-i12"), 16, 28, 30],
+        [sym("ldr-x"), 17, 16, 0],
+        [sym("subs-i"), 17, 17, 1],
+        [sym("str-x"), 17, 16, 0],
+        [sym("bcond"), "lt", ".Lacr_p_0"],
+        [sym("lbl"), ".Lacr_pr_0"],
+        [sym("b"), "xfn_other"],
+        [sym("lbl"), ".Lacr_p_0"],
+        [sym("bl"), "rt_acr_poll_slow"],
+        [sym("b"), ".Lacr_pr_0"]
+    ])
+    xa_acr_a64_st_expect_cfg_err("a64-inline-wrong-callee", "a64_ip_cal", [
+        [sym("lbl"), "xfn_a64_cal"],
+        [sym("add-i12"), 16, 28, 30],
+        [sym("ldr-x"), 17, 16, 0],
+        [sym("subs-i"), 17, 17, 1],
+        [sym("str-x"), 17, 16, 0],
+        [sym("bcond"), "le", ".Lacr_p_0"],
+        [sym("lbl"), ".Lacr_pr_0"],
+        [sym("b"), "xfn_other"],
+        [sym("lbl"), ".Lacr_p_0"],
+        [sym("bl"), "rt_acr_self"],
+        [sym("b"), ".Lacr_pr_0"]
+    ])
+    xa_acr_a64_st_expect_cfg_err("a64-inline-missing-str", "a64_ip_str", [
+        [sym("lbl"), "xfn_a64_str"],
+        [sym("add-i12"), 16, 28, 30],
+        [sym("ldr-x"), 17, 16, 0],
+        [sym("subs-i"), 17, 17, 1],
+        [sym("bcond"), "le", ".Lacr_p_0"],
+        [sym("lbl"), ".Lacr_pr_0"],
+        [sym("b"), "xfn_other"],
+        [sym("lbl"), ".Lacr_p_0"],
+        [sym("bl"), "rt_acr_poll_slow"],
+        [sym("b"), ".Lacr_pr_0"]
+    ])
+    xa_acr_a64_st_expect_cfg_err("a64-inline-wrong-res", "a64_ip_res", [
+        [sym("lbl"), "xfn_a64_res"],
+        [sym("add-i12"), 16, 28, 30],
+        [sym("ldr-x"), 17, 16, 0],
+        [sym("subs-i"), 17, 17, 1],
+        [sym("str-x"), 17, 16, 0],
+        [sym("bcond"), "le", ".Lacr_p_0"],
+        [sym("lbl"), ".Lacr_pr_0"],
+        [sym("b"), "xfn_other"],
+        [sym("lbl"), ".Lacr_p_0"],
+        [sym("bl"), "rt_acr_poll_slow"],
+        [sym("b"), ".Lother"],
+        [sym("lbl"), ".Lother"],
+        [sym("ret")]
+    ])
+    return True
+
 # Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards.
 # !caps: (!jit !io !try)
 def xa_acr_selftest_a64():
@@ -1572,6 +1777,7 @@ def xa_acr_selftest_a64():
             raise RuntimeError(("acr-a64-selftest: AIR verify failed: " + xa_be_a64_join_errs(nth(1, ver))))
         else:
             _cfg = xa_acr_a64_st_cfg_cases()
+            _ip = xa_acr_a64_st_inline_poll()
             _frame = xa_acr_a64_st_frame_guard()
             return ("acr-a64-selftest ok (" + str(xa_list_len(opt_fns)) + " aarch64 routines, " + str(xa_list_len(xa_acr_man_asm_roots(man))) + " asm roots, CFG + frame-guard verified)")
 
