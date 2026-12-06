@@ -11,11 +11,16 @@
 ;;; The rest are exact checks: the PDF 2.0 UTF-8 byte-order mark round trips, a cross-reference stream past the
 ;;; total limit is an error in open-strict, input without a %PDF header is rejected without scanning it, and the
 ;;; tolerant Flate fallbacks (bad or truncated Adler-32, a headerless body, trailing end-of-line bytes) still decode.
+;;; Round 72 adds shown text that raised the string limit while its literal was escaped, before the cap was checked
+;;; (32 MiB of '(' through text, text-spaced, a bar-chart title, a 1 KiB cap and a failed writer, 17 MB of octal
+;;; escapes, 64 MiB of plain text), a 3.5M-length dash pattern, opacity states that the running size missed, a
+;;; 66,000,002-byte literal that must still fit, and sweeps showing the text size check is exact (it agrees with emit).
 ;;; Usage: build/alien -O2 --strict-types --caps io,try,fs-ro --lib-dir lib --file tests/exp_pdf_r70_regress_test.aln --run main
 (import exp.pdf_obj :as po)
 (import exp.pdf_read :as rd)
 (import exp.pdf_text :as tx)
 (import exp.pdf_write :as pw)
+(import exp.pdf_layout :as pl)
 (import exp.pdf_filter :as pf)
 (import exp.deflate :as z)
 (import result :as r)
@@ -257,6 +262,39 @@
                                              (cat "mismatch: " (po/hex-encode (let ((t0 (rd/info-field d "Title"))) (if (null t0) "" t0))))))))))))))
 
 ;; ---------------------------------------------------------------------------
+;; Round 72: shown text, dash patterns and opacity states
+;; ---------------------------------------------------------------------------
+
+;; The writer error after a builder ("OK" when none).
+(def- werr ((w pw/Writer)) -> str (let ((e (pw/writer-error w))) (if (fx= (len e) 0) "OK" e)))
+
+;; A writer with a small output cap.
+(def- capped ((n i64)) -> pw/Writer (pw/new-writer-with (po/limits-with-max-output (po/default-limits) n)))
+
+;; For each length in [n, hi) of byte b, text-raw and text-spaced must fail exactly when emit fails on the chunk they
+;; add (the size check is exact, not merely safe); seen collects both outcomes of both builders as bits 1, 2, 4, 8.
+(def- agree ((w0 pw/Writer) (b i64) (n i64) (hi i64) (seen i64)) -> str
+  (if (fx>= n hi) (if (fx= seen 15) "OK" (cat "byte " (str b) ": the window misses a boundary"))
+    (let* ((enc (rep (bytes-byte b) n)) (lit (po/escape-literal enc))
+           (raw (werr (pw/text-raw 0.0 0.0 enc w0))) (sp (werr (pw/text-spaced 0.0 0.0 enc 1.0 w0))))
+      (if (and (equal raw (werr (pw/emit (cat "BT /F5 12 Tf 0 0 Td " lit " Tj ET\n") w0)))
+               (equal sp (werr (pw/emit (cat "BT /F5 12 Tf 1 Tw 0 0 Td " lit " Tj 0 Tw ET\n") w0))))
+        (agree w0 b (fx+ n 1) hi (fxor seen (fxor (if (equal raw "OK") 1 2) (if (equal sp "OK") 4 8))))
+        (cat "byte " (str b) " x" (str n) ": " raw " / " sp)))))
+
+;; Boundary sweeps under a 1 KiB cap for plain bytes, backslash escapes and octal escapes.
+(def- text-boundaries () -> str
+  (let* ((w0 (capped 1024)) (a (agree w0 97 930 960 0)) (p (agree w0 40 460 490 0)) (o (agree w0 1 225 245 0)))
+    (cond ((not (equal a "OK")) a) ((not (equal p "OK")) p) (t o))))
+
+;; n copies of a real.
+(def- reals ((v f64) (n i64) (acc (list f64))) -> (list f64) (if (fx<= n 0) acc (reals v (fx- n 1) (cons v acc))))
+
+;; Sets the opacities i/1000 for i from k up to n, each one a new state.
+(def- opacities ((k i64) (n i64) (w pw/Writer)) -> pw/Writer
+  (if (fx>= k n) w (opacities (fx+ k 1) n (pw/set-opacity (f64/ (f64 k) 1000.0) 1.0 w))))
+
+;; ---------------------------------------------------------------------------
 ;; Flate tolerance
 ;; ---------------------------------------------------------------------------
 
@@ -314,11 +352,13 @@
 ;; Counts true values.
 (def- count-true ((xs (list bool)) (acc i64)) -> i64 (if (null xs) acc (count-true (cdr xs) (if (car xs) (fx+ acc 1) acc))))
 
-;; Every case under a per-case budget in ns (the writer cases, which build tens of megabytes, get 20 budgets).
+;; Every case under a per-case budget in ns (the writer cases, which build tens of megabytes, get 20 to 400 budgets).
 (def- run-all ((b i64)) -> str (!io !try)
   (let* ((fb (form-bomb)) (xf (xrefstm-fail)) (xt (xrefstm-total)) (cb (cmap-bad-predictor)) (osb (objstm-bad-predictor))
          (ct (cmap-truncated)) (sl (synth-length)) (sc (synth-copy)) (lt (length-tail)) (nh (no-header))
          (big-content (rep "q Q\n" 16777215)) (big-text (rep "a" 34000000)) (big-uri (rep "(" 40000000)) (bomb (over-stream))
+         (p32 (rep "(" 33554432)) (p33 (rep "(" 33000000)) (c17 (rep (bytes-byte 1) 17000000)) (a64 (rep "a" 67108850))
+         (dash (reals -12345678901234.5678 3500000 nil))
          (lim (tight))
          (all (list (check "R70 HIGH-1 Form stream past the stream cap drawn 1,200 times" "pdf: decoded content exceeds limit"
                            (lambda () -> str (first-text fb lim)) b)
@@ -346,7 +386,31 @@
                     (check-once "R70 MED-1 40 MB link URI escaped twofold" "pdf: output exceeds limit"
                                 (lambda () -> str (writer-link big-uri)) (fx* b 100))
                     (check "R70 LOW-1 PDF 2.0 UTF-8 byte-order mark round trip" "OK" (lambda () -> str (utf8-bom-roundtrip)) (fx* b 4))
-                    (check "R70 Flate tolerant fallbacks" "OK" (lambda () -> str (flate-tolerance bomb)) (fx* b 4))))
+                    (check "R70 Flate tolerant fallbacks" "OK" (lambda () -> str (flate-tolerance bomb)) (fx* b 4))
+                    (check-once "R72 MED-1 text of 32 MiB of '('" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/text 0.0 0.0 p32 (pw/new-writer)))) (fx* b 100))
+                    (check-once "R72 MED-1 text-raw of 17 MB of octal escapes" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/text-raw 0.0 0.0 c17 (pw/new-writer)))) (fx* b 100))
+                    (check-once "R72 MED-1 text-spaced of 32 MiB of '('" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/text-spaced 0.0 0.0 p32 1.0 (pw/new-writer)))) (fx* b 100))
+                    (check-once "R72 MED-1 text of 64 MiB minus 14 bytes" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/text 0.0 0.0 a64 (pw/new-writer)))) (fx* b 100))
+                    (check-once "R72 MED-1 text of 32 MiB of '(' under a 1 KiB cap" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/text 0.0 0.0 p32 (capped 1024)))) (fx* b 100))
+                    (check-once "R72 MED-1 text of 32 MiB of '(' on a failed writer" "pdf: earlier"
+                                (lambda () -> str (werr (pw/text 0.0 0.0 p32 (pw/fail "pdf: earlier" (pw/new-writer))))) (fx* b 100))
+                    (check-once "R72 MED-1 bar-chart title of 32 MiB of '('" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pl/bar-chart 50.0 50.0 300.0 200.0 p32 (list 1.0 2.0) (list "a" "b") (pw/new-writer))))
+                                (fx* b 100))
+                    (check-once "R72 MED-1 33,000,000 '(' (66,000,002 escaped bytes) still fit" "OK"
+                                (lambda () -> str (werr (pw/text-raw 0.0 0.0 p33 (pw/new-writer)))) (fx* b 400))
+                    (check "R72 MED-1 text-raw and text-spaced size checks agree with emit" "OK" (lambda () -> str (text-boundaries)) (fx* b 4))
+                    (check-once "R72 set-dash of 3.5M lengths" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/set-dash dash 0.0 (pw/new-writer)))) (fx* b 200))
+                    (check-once "R72 set-dash of 3.5M lengths under a 1 KiB cap" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/set-dash dash 0.0 (capped 1024)))) (fx* b 100))
+                    (check "R72 120 opacity states count against a 4 KiB cap" "pdf: output exceeds limit"
+                           (lambda () -> str (werr (opacities 0 120 (capped 4096)))) b)))
          (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "PDF_R70_OK ALL_TESTS_PASSED cases=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " R70 cases"))))
 
