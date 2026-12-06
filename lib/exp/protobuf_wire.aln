@@ -6,6 +6,7 @@
           quoted hex-pad esc-len cesc-loop put-len-str map-list stamp-nums push-all pvec-to-list pvec-rev kind64?
           small-nth small-set tx-fail tx-room tx-line tx-open tx-close tx-quoted)
   (import result :as res)
+  (import exp.json_scan :as scan)
 
   ;; Varint length of a 32-bit unsigned value (1..5).
   (def- vsize32 ((v i64)) -> i64
@@ -22,12 +23,14 @@
       ((fx< hi 2147483648) 9)
       (t 10)))
 
-  ;; Appends the varint of a (hi, lo) 64-bit value.
+  ;; Appends the common 1- and 2-byte forms without a loop, then continues by whole limbs.
   (def- put-varint ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
-    (if (and (fx= hi 0) (fx< lo 128))
-      (strbuf-push-byte! sb lo)
-      (put-varint (strbuf-push-byte! sb (fxor (fxand lo 127) 128))
-                  (fxshr hi 7) (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25)))))
+    (cond
+      ((and (fx= hi 0) (fx< lo 128)) (strbuf-push-byte! sb lo))
+      ((and (fx= hi 0) (fx< lo 16384))
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor (fxand lo 127) 128)) (fxshr lo 7)))
+      (t (put-varint (strbuf-push-byte! sb (fxor (fxand lo 127) 128))
+                     (fxshr hi 7) (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25))))))
 
   ;; Appends the 4 little-endian bytes of a 32-bit value.
   (def- put-u32 ((sb !strbuf) (v i64)) -> !strbuf
@@ -36,12 +39,26 @@
                                           (fxand (fxshr v 16) 255))
                        (fxand (fxshr v 24) 255)))
 
-  ;; Reads a varint at p: (values hi lo next), next -1 when truncated and -2 when longer than 10 bytes or past 2^64.
+  ;; Reads the common one- and two-byte varints without entering the general loop.
+  ;; Returns (values hi lo next): next -1 if truncated, -2 if malformed or past 2^64.
   (def- rd-varint ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
-    (cond
-      ((fx>= p end) (values 0 0 -1))
-      ((fx< (byte s p) 128) (values 0 (byte s p) (fx+ p 1)))
-      (t (rd-varint-loop s p end 0 0))))
+    (if (fx>= p end) (values 0 0 -1)
+      (let* ((b (byte s p)) (q (fx+ p 1)))
+        (cond
+          ((fx< b 128) (values 0 b q))
+          ((fx>= q end) (values 0 0 -1))
+          (t (let* ((b2 (byte s q)) (r (fx+ q 1))
+                    (acc (fxor (fxand b 127) (fxshl (fxand b2 127) 7))))
+               (if (fx< b2 128) (values 0 acc r) (rd-varint-word s p r end acc))))))))
+
+  ;; Peeks at bytes 3 and 4 only if the entire word fits this field's bound.
+  (def- rd-varint-word ((s str) (p i64) (q i64) (end i64) (acc i64)) -> (values i64 i64 i64)
+    (if (fx> (fx+ q 2) end) (rd-varint-loop s q end 2 acc)
+      (let* ((w (bytes-u32-at s p)) (b (fxand (fxshr w 16) 255))
+             (c (fxor acc (fxshl (fxand b 127) 14))))
+        (if (fx< b 128) (values 0 c (fx+ q 1))
+          (let* ((b2 (fxshr w 24)) (c2 (fxor c (fxshl (fxand b2 127) 21))) (r (fx+ q 2)))
+            (if (fx< b2 128) (values 0 c2 r) (rd-varint-loop s r end 4 c2)))))))
 
   ;; Accumulates up to 8 varint bytes (56 bits) in one fixnum, then hands over to the 9th and 10th byte reader.
   (def- rd-varint-loop ((s str) (p i64) (end i64) (i i64) (acc i64)) -> (values i64 i64 i64)
@@ -66,22 +83,33 @@
           ((fx> (byte s (fx+ p 1)) 1) (values 0 0 -2))
           (t (values (fxor hi (fxshl (byte s (fx+ p 1)) 31)) (fxand acc 4294967295) (fx+ p 2)))))))
 
-  ;; Reads a length prefix at p: (values start end) of the payload, or (values 0 code) when malformed or truncated.
+  ;; Reads a length prefix at p; the common one-byte length needs neither a varint nor a limb check.
+  ;; Returns (values start end), or (values 0 code) when malformed or truncated.
   (def- rd-len ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
-      (cond
-        ((fx< q 0) (values 0 q))
-        ((or (fx> hi 0) (fx> lo (fx- end q))) (values 0 -1))
-        (t (values q (fx+ q lo))))))
+    (if (fx>= p end) (values 0 -1)
+      (let* ((b (byte s p)) (q (fx+ p 1)))
+        (if (fx< b 128) (len-end 0 b q end)
+          (bind ((hi i64) (lo i64) (next i64)) (rd-varint s p end) (len-end hi lo next end))))))
+
+  ;; Bounds the claimed payload against the current message, not the backing string.
+  (def- len-end ((hi i64) (lo i64) (q i64) (end i64)) -> (values i64 i64)
+    (cond
+      ((fx< q 0) (values 0 q))
+      ((or (fx> hi 0) (fx> lo (fx- end q))) (values 0 -1))
+      (t (values q (fx+ q lo)))))
 
   ;; Reads a tag (a 32-bit varint of at most 5 bytes, as the C++ and upb parsers require) at p:
   ;; (values field-number wire-type next), next -5 for a longer tag or a field number of 0 or above 2^29 - 1.
   (def- rd-tag ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
-    (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
-      (cond
-        ((fx< q 0) (values 0 0 q))
-        ((or (fx> hi 0) (fx< lo 8) (fx> (fx- q p) 5)) (values 0 0 -5))
-        (t (values (fxshr lo 3) (fxand lo 7) q)))))
+    (if (fx>= p end) (values 0 0 -1)
+      (let ((b (byte s p)))
+        (cond ((fx< b 8) (values 0 0 -5))
+              ((fx< b 128) (values (fxshr b 3) (fxand b 7) (fx+ p 1)))
+              (t (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
+                   (cond
+                     ((fx< q 0) (values 0 0 q))
+                     ((or (fx> hi 0) (fx< lo 8) (fx> (fx- q p) 5)) (values 0 0 -5))
+                     (t (values (fxshr lo 3) (fxand lo 7) q)))))))))
 
   ;; Error text of a negative reader code.
   (def- code-msg ((c i64)) -> str
@@ -129,48 +157,10 @@
           (t (let ((q2 (skip-wire s q end wt)))
                (if (fx< q2 0) (values q2 budget) (skip-group-loop s q2 end num depth maxd (fx- budget 1)))))))))
 
-  ;; True for a UTF-8 continuation byte (0x80..0xBF).
-  (def- cont? ((b i64)) -> bool
-    (fx= (fxand b 192) 128))
-
-  ;; Length of the valid UTF-8 sequence starting with lead byte b at p, or 0 when invalid (RFC 3629 table).
-  (def- utf8-seq ((s str) (p i64) (end i64) (b i64)) -> i64
-    (cond
-      ((fx< b 194) 0)
-      ((fx< b 224) (if (and (fx< (fx+ p 1) end) (cont? (byte s (fx+ p 1)))) 2 0))
-      ((fx< b 240)
-       (if (fx>= (fx+ p 2) end)
-         0
-         (let ((b1 (byte s (fx+ p 1))))
-           (if (and (cond
-                      ((fx= b 224) (and (fx>= b1 160) (fx<= b1 191)))
-                      ((fx= b 237) (and (fx>= b1 128) (fx<= b1 159)))
-                      (t (cont? b1)))
-                    (cont? (byte s (fx+ p 2))))
-             3
-             0))))
-      ((fx< b 245)
-       (if (fx>= (fx+ p 3) end)
-         0
-         (let ((b1 (byte s (fx+ p 1))))
-           (if (and (cond
-                      ((fx= b 240) (and (fx>= b1 144) (fx<= b1 191)))
-                      ((fx= b 244) (and (fx>= b1 128) (fx<= b1 143)))
-                      (t (cont? b1)))
-                    (cont? (byte s (fx+ p 2)))
-                    (cont? (byte s (fx+ p 3))))
-             4
-             0))))
-      (t 0)))
-
-  ;; True when s[p, end) is RFC 3629 UTF-8 (no overlongs, surrogates, code points past U+10FFFF or truncation).
+  ;; True for RFC 3629 UTF-8, including when the field ends before the input does.
   (def- utf8-ok? ((s str) (p i64) (end i64)) -> bool
-    (cond
-      ((fx>= p end) t)
-      ((and (fx<= (fx+ p 4) end) (fx= (fxand (bytes-u32-at s p) 2155905152) 0)) (utf8-ok? s (fx+ p 4) end))
-      ((fx< (byte s p) 128) (utf8-ok? s (fx+ p 1) end))
-      (t (let ((k (utf8-seq s p end (byte s p))))
-           (if (fx= k 0) nil (utf8-ok? s (fx+ p k) end))))))
+    (if (and (fx= p 0) (fx= end (len s))) (scan/valid-utf8-p s)
+      (scan/valid-utf8-range-p s p end)))
 
   ;; A caller- or schema-supplied name shortened to 128 bytes for error messages (so errors stay small).
   (def- clip ((s str)) -> str
