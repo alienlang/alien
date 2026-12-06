@@ -296,7 +296,7 @@
   (def pack-cache-mark-base ((cache GitPackCache)) -> GitPackCache
     (pack-cache-set-meta cache 0 0 0 0))
 
-  ;; Record a depth-0 external base object (e.g. loose object), charging sz to last-cost, last-max-obj, and chain-bytes.
+  ;; Record a depth-0 external base object (e.g. loose object), setting last-cost/last-max-obj to sz and adding sz to chain-bytes.
   (def pack-cache-mark-base-bytes ((cache GitPackCache) (sz i64)) -> GitPackCache
     (let* ((s (cond ((fx< sz 0) 0) ((fx> sz 536870913) 536870913) (t sz)))
            (cb0 (if (fx< (gitpackcache-chain-bytes cache) 0) 0 (gitpackcache-chain-bytes cache)))
@@ -541,6 +541,27 @@
                      ((res/Ok final-o)
                       (res/Ok (vec final-o st1 (pack-cache-put-depth c1 ckey final-o my-depth my-cost my-max)))))))))))))))
 
+  ;; Inflate a delta entry payload lazily after its base is resolved and apply it onto bres.
+  (def- (inflate-and-apply-delta s)
+    ((pack-raw str) (hdr PackEntryHdr) (bres (tuple obj/GitObject s GitPackCache))
+     (expected-oid (? str)) (cl obj/GitLimits) (depth i64) (ckey i64))
+    -> (res/Result (tuple obj/GitObject s GitPackCache) str)
+    (let* ((esz (packentryhdr-size hdr))
+           (c1 (at bres 2))
+           (my-depth (fx+ (gitpackcache-last-depth c1) 1))
+           (cb1 (gitpackcache-chain-bytes c1))
+           (max-dec (obj/gitlimits-max-decompressed-bytes cl)))
+      (cond
+        ((fx> (fx+ depth my-depth) (obj/gitlimits-max-delta-depth cl))
+         (res/Err "git: delta chain exceeds max-delta-depth"))
+        ((fx> cb1 max-dec)
+         (res/Err "git: delta chain exceeds max-decompressed-bytes"))
+        (t
+         (match (inflate-entry pack-raw (packentryhdr-data-pos hdr) esz esz (gitpackcache-zctx c1))
+           ((res/Err m) (res/Err m))
+           ((res/Ok span)
+            (apply-pack-delta bres (car span) expected-oid cl depth ckey)))))))
+
   ;; Decode one pack entry at offset with OFS_DELTA/REF_DELTA resolution, depth/cycle/inflated-byte guards, and base cache.
   (def (pack-read-at-rec s !e)
     ((pack-raw str) (pack-id i64) (offset i64) (expected-oid (? str))
@@ -570,44 +591,45 @@
                    ((res/Err m) (res/Err m))
                    ((res/Ok hdr)
                     (let* ((esz (packentryhdr-size hdr))
+                           (tcode (packentryhdr-kind-code hdr))
                            (max-obj (obj/gitlimits-max-object-bytes cl))
                            (max-dec (obj/gitlimits-max-decompressed-bytes cl))
                            (cb0 (gitpackcache-chain-bytes c0))
-                           (rem-dec (fx- max-dec cb0))
-                           (cap (if (fx< max-obj rem-dec) max-obj rem-dec)))
+                           (rem-dec (fx- max-dec cb0)))
                       (cond
                         ((fx> esz max-obj) (res/Err "git: pack entry exceeds max-object-bytes"))
                         ((fx> esz rem-dec) (res/Err "git: delta chain exceeds max-decompressed-bytes"))
-                        (t
-                         (match (inflate-entry pack-raw (packentryhdr-data-pos hdr) esz cap (gitpackcache-zctx c0))
+                        ((fx<= tcode 4)
+                         (match (inflate-entry pack-raw (packentryhdr-data-pos hdr) esz esz (gitpackcache-zctx c0))
                            ((res/Err m) (res/Err m))
                            ((res/Ok span)
                             (let* ((payload (car span))
                                    (plen (len payload))
-                                   (tcode (packentryhdr-kind-code hdr))
                                    (c-inf (gitpackcache-with-chain-bytes c0 (fx+ cb0 plen))))
-                              (cond
-                                ((fx<= tcode 4)
-                                 (match (obj/obj-type-from-code tcode)
+                              (match (obj/obj-type-from-code tcode)
+                                ((res/Err m) (res/Err m))
+                                ((res/Ok kind)
+                                 (match (finish-pack-obj kind payload expected-oid cl depth)
                                    ((res/Err m) (res/Err m))
-                                   ((res/Ok kind)
-                                    (match (finish-pack-obj kind payload expected-oid cl depth)
-                                      ((res/Err m) (res/Err m))
-                                      ((res/Ok final-o)
-                                       (res/Ok (vec final-o st (pack-cache-put-depth c-inf ckey final-o 0 plen plen))))))))
-                                ((fx= tcode 6)
-                                 (match (pack-read-at-rec pack-raw pack-id (packentryhdr-ofs-base hdr) nil cl
-                                                          (fx+ depth 1) (put active-ofs ckey t) active-oids c-inf st ref-loader)
-                                   ((res/Err m) (res/Err m))
-                                   ((res/Ok bres) (apply-pack-delta bres payload expected-oid cl depth ckey))))
-                                (t
-                                 (let ((ref-oid (packentryhdr-ref-oid hdr)))
-                                   (if (has active-oids ref-oid)
-                                     (res/Err "git: ref-delta cycle detected")
-                                     (match (funcall ref-loader st ref-oid (fx+ depth 1)
-                                                     (put active-ofs ckey t) (put active-oids ref-oid t) c-inf)
-                                       ((res/Err m) (res/Err m))
-                                       ((res/Ok bres) (apply-pack-delta bres payload expected-oid cl depth ckey)))))))))))))))))))))))
+                                   ((res/Ok final-o)
+                                    (res/Ok (vec final-o st (pack-cache-put-depth c-inf ckey final-o 0 plen plen)))))))))))
+                        ((fx= tcode 6)
+                         (let ((c-res (gitpackcache-with-chain-bytes c0 (fx+ cb0 esz))))
+                           (match (pack-read-at-rec pack-raw pack-id (packentryhdr-ofs-base hdr) nil cl
+                                                    (fx+ depth 1) (put active-ofs ckey t) active-oids c-res st ref-loader)
+                             ((res/Err m) (res/Err m))
+                             ((res/Ok bres)
+                              (inflate-and-apply-delta pack-raw hdr bres expected-oid cl depth ckey)))))
+                        (t
+                         (let ((ref-oid (packentryhdr-ref-oid hdr)))
+                           (if (has active-oids ref-oid)
+                             (res/Err "git: ref-delta cycle detected")
+                             (let ((c-res (gitpackcache-with-chain-bytes c0 (fx+ cb0 esz))))
+                               (match (funcall ref-loader st ref-oid (fx+ depth 1)
+                                               (put active-ofs ckey t) (put active-oids ref-oid t) c-res)
+                                 ((res/Err m) (res/Err m))
+                                 ((res/Ok bres)
+                                  (inflate-and-apply-delta pack-raw hdr bres expected-oid cl depth ckey)))))))))))))))))))
 
   ;; Entry point for decoding a packfile object at byte offset with an external REF_DELTA resolver.
   (def (pack-read-at-with s !e)

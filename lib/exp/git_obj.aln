@@ -99,11 +99,11 @@
 
   ;; Default safe resource limits with SHA-1 checksum verification enabled.
   (def default-limits () -> GitLimits
-    (make-gitlimits 67108864 64 67108864 262144 1000000 1000000 t))
+    (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 t))
 
   ;; Default resource limits with whole-file/object SHA-1 verification disabled for read-only speed.
   (def fast-limits () -> GitLimits
-    (make-gitlimits 67108864 64 67108864 262144 1000000 1000000 nil))
+    (make-gitlimits 67108864 64 268435456 262144 1000000 1000000 nil))
 
   ;; Normalize every cap in lim into safe runtime bounds so allocations can never trap.
   (def clamp-limits ((lim GitLimits)) -> GitLimits
