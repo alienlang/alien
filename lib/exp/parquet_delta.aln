@@ -30,7 +30,9 @@
   (def- scan-blocks ((s str) (pos i64) (end i64) (bits i64) (bsize i64) (nm i64) (left i64)) -> i64
     (if (fx<= left 0) pos
       (bind ((q i64) (_l i64) (h i64)) (w/read-uvar s pos end)
-        (if (or (fx< q 0) (fx> nm (fx- end q))) -1
+        (if (or (fx< q 0) (fx> nm (fx- end q))
+                (and (fx= bits 32) (or (not (fx= h 0)) (fx> (fx- q pos) 5))))
+          -1
           (let* ((per (fx/ bsize nm)) (here (if (fx> left bsize) bsize left))
                  (need (fx/ (fx+ here (fx- per 1)) per))
                  (next (scan-minis s q (fx+ q nm) end bits per need 0)))
@@ -47,7 +49,7 @@
               (if (or (fx< q 0) (fx< z 0) (fx< a 0) (fx< first 0) (not (fx= total count))
                       (fx<= bsize 0) (fx> bsize (max-block)) (not (fx= (fxand bsize 127) 0))
                       (fx<= nm 0) (not (fx= (fxmod bsize nm) 0)) (not (fx= (fxand (fx/ bsize nm) 31) 0))
-                      (and (fx= bits 32) (fx> (fx- first a) 5)))
+                      (and (fx= bits 32) (or (not (fx= hi 0)) (fx> (fx- first a) 5))))
                 -1
                 (scan-blocks s first end bits bsize nm (fx- count 1)))))))))
 

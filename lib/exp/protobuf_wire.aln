@@ -162,9 +162,15 @@
     (if (and (fx= p 0) (fx= end (len s))) (scan/valid-utf8-p s)
       (scan/valid-utf8-range-p s p end)))
 
-  ;; A caller- or schema-supplied name shortened to 128 bytes for error messages (so errors stay small).
+  ;; Retreats cut past trailing UTF-8 continuation bytes (at most 3 bytes) so clipping never splits a code point.
+  (def- clip-cut ((s str) (cut i64)) -> i64
+    (if (and (fx> cut 125) (let ((b (byte s cut))) (and (fx>= b 128) (fx<= b 191))))
+      (clip-cut s (fx- cut 1))
+      cut))
+
+  ;; A caller- or schema-supplied name shortened to at most 128 bytes on a UTF-8 boundary for error messages.
   (def- clip ((s str)) -> str
-    (if (fx> (len s) 128) (cat (sub s 0 128) "...") s))
+    (if (fx> (len s) 128) (cat (sub s 0 (clip-cut s 128)) "...") s))
 
   ;; Error result with the "protobuf: " prefix.
   (def- (perr a) ((msg str)) -> (res/Result a str)
