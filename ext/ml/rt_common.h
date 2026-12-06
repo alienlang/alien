@@ -724,6 +724,9 @@ typedef struct {
     /* CR5-W1: block-tiled column reduction kernels (rt_cuda_colred.h RT_COLRED_FN_*). */
     CUmodule colred_mod;
     CUfunction fn_colred[5]; /* RT_COLRED_NFN */
+    /* Skinny-M GEMM, two-pass argmax and FP32 prefill plans (rt_cuda_skinny_gemm.h) + teardown link. */
+    void *skinny;
+    void (*skinny_prior_teardown)(void *st);
 } CudaApi;
 
 typedef struct {
