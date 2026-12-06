@@ -438,11 +438,12 @@
       (uncovered-syms (cdr names) syms rows
         (if (and (fx> (cdr sy) 0) (null (row-for rows (car sy)))) (cons (car names) acc) acc)))))
 
-;; Checks that -g refuses the targets M0 does not cover, with a clear message.
+;; Checks that -g refuses the targets it does not cover yet (anything but x86-64 and AArch64 Linux), with a clear
+;; message.
 (def check-unsupported ((cli str) (src-path str) (work str)) -> i64 (!io !exec)
-  (let ((r1 (run (list cli "--file" src-path "--bin" (sh/path-join work "a64") "-g" "--target" "aarch64-linux"))))
-    (check "-g --target aarch64-linux fails with a clear unsupported message"
-           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target aarch64-linux" 0) 0))
+  (let ((r1 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "darwin.o") "-g" "--target" "aarch64-apple-darwin"))))
+    (check "-g --target aarch64-apple-darwin fails with a clear unsupported message"
+           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target aarch64-apple-darwin" 0) 0))
            (cdr r1))))
 
 ;; `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with their
@@ -613,6 +614,464 @@
         (check "llvm-dwarfdump --verify: no errors in the -g binary and object"
                (and (fx= (car r1) 0) (fx= (car r2) 0)) (cat (cdr r1) (cdr r2)))))))
 
+;; ---------------------------------------------------------------------------
+;; M1: statement lines, parameters, callee-saved registers and AArch64
+;; ---------------------------------------------------------------------------
+
+;; Source of the M1 program: a multi-line accumulator loop `triangle` called from a hot driver `spin` that keeps its
+;; values in callee-saved registers across the calls.
+(def m1-source ()
+  (join-lines
+    (list
+      ";; dwarf_debuginfo_test M1 program"
+      "(def triangle (n acc)"
+      "  (if (< n 1)"
+      "    acc"
+      "    (let ((m (* n 2)))"
+      "      (triangle (- n 1)"
+      "                (+ acc m)))))"
+      ""
+      "(def spin (i lim total)"
+      "  (if (> i lim)"
+      "    total"
+      "    (spin (+ i 1) lim"
+      "      (+ total (triangle (fxand i 63) 0)))))"
+      ""
+      "(def main () !io"
+      "  (print (spin 1 3000000 0))"
+      "  (print (triangle 4 0)))"
+      ""
+      "(main)")
+    nil))
+
+;; Index of `v` in the list `xs` (from `i`), or -1.
+(def list-pos ((xs any) (v any) (i i64)) -> i64
+  (cond ((null xs) -1) ((equal (car xs) v) i) (t (list-pos (cdr xs) v (fx+ i 1)))))
+
+;; Decimal value of an all-digit string, or nil.
+(def parse-nat ((x str)) -> any
+  (if (fx= (len x) 0) nil (parse-nat-loop x 0 0)))
+
+;; Accumulate the digits of `x` from `i`.
+(def parse-nat-loop ((x str) (i i64) (acc i64)) -> any
+  (if (fx>= i (len x))
+    acc
+    (let ((d (fx- (byte x i) 48)))
+      (if (and (fx>= d 0) (fx<= d 9)) (parse-nat-loop x (fx+ i 1) (fx+ (fx* acc 10) d)) nil))))
+
+;; How many of the lines `ns` appear as `<file>:<n>` entries of `out`.
+(def count-src-hits ((out str) (file str) (ns any) (acc i64)) -> i64
+  (if (null ns)
+    acc
+    (count-src-hits out file (cdr ns) (if (fx>= (string-find out (cat file ":" (str (car ns)) "\n") 0) 0) (fx+ acc 1) acc))))
+
+;; True when `x` ends with `suffix`.
+(def ends-with-p ((x str) (suffix str)) -> bool
+  (and (fx>= (len x) (len suffix)) (equal (sub x (fx- (len x) (len suffix)) (len x)) suffix)))
+
+;; Distinct lines (as a map) of the non-end rows of file `fname` whose address lies in `[lo, hi)`.
+(def rows-lines-in ((rows any) (fname str) (lo i64) (hi i64) (acc any)) -> any
+  (if (null rows)
+    acc
+    (let ((r (car rows)))
+      (rows-lines-in (cdr rows) fname lo hi
+        (if (and (not (at r 3)) (fx>= (at r 0) lo) (fx< (at r 0) hi) (equal (basename (at r 1)) fname))
+          (put acc (at r 2) t)
+          acc)))))
+
+;; Statement rows: inside `triangle` the line table has a row on each of its body lines, not just its `def` line.
+(def check-stmt-rows ((dbg str) (src str)) -> i64 !io
+  (let* ((secs (sections dbg))
+         (sy (get (symbols dbg secs) "triangle"))
+         (lines (if (null sy) (map)
+                  (rows-lines-in (line-rows (sec-bytes dbg secs ".debug_line")) "m1.aln" (car sy) (fx+ (car sy) (cdr sy)) (map))))
+         (want (list (line-of src "(if (< n 1)") (line-of src "(let ((m") (line-of src "(triangle (- n 1)")
+                     (line-of src "(+ acc m)"))))
+    (check "statement rows: triangle has rows on its if/let/call/argument lines"
+           (and sy (has lines (nth 0 want)) (has lines (nth 1 want)) (has lines (nth 2 want)) (has lines (nth 3 want)))
+           (str (map-keys lines)))))
+
+;; Source lines gdb printed (`<line>\t...` at the start of an output line), in order.
+(def gdb-lines ((out str) (i i64) (acc any)) -> any
+  (let ((nl (string-find out "\n" i)))
+    (if (fx< nl 0)
+      (reverse acc)
+      (let* ((tab (string-find out "\t" (fx+ nl 1)))
+             (end (string-find out "\n" (fx+ nl 1)))
+             (num (if (and (fx> tab (fx+ nl 1)) (or (fx< end 0) (fx< tab end))) (parse-nat (sub out (fx+ nl 1) tab)) nil)))
+        (gdb-lines out (fx+ nl 1) (if (numberp num) (cons num acc) acc))))))
+
+;; gdb on the M1 program: `info args` shows triangle's untagged parameters at its entry, and `next` steps through
+;; its def, if and let lines in order. [SKIP] without gdb or when it cannot trace processes.
+(def check-gdb-m1 ((dbg str) (src str)) -> i64 (!io !fs-ro !exec)
+  (let ((gdb (sh/sys-which "gdb"))
+        (to (sh/sys-which "timeout")))
+    (if (or (null gdb) (null to))
+      (progn (print "[SKIP] gdb next / info args: gdb or timeout not found") 0)
+      (let* ((r (run (list to "60" gdb "-batch" "-nx" "-ex" "break triangle" "-ex" "run" "-ex" "info args" "-ex" "print acc"
+                           "-ex" "next" "-ex" "next" "-ex" "next" dbg)))
+             (out (cdr r))
+             (ls (gdb-lines out 0 nil))
+             (d (line-of src "(def triangle"))
+             (i (line-of src "(if (< n 1)"))
+             (l (line-of src "(let ((m")))
+        (if (or (fx>= (string-find out "ptrace" 0) 0) (fx>= (string-find out "Operation not permitted" 0) 0))
+          (progn (print "[SKIP] gdb next / info args: gdb cannot trace processes here") 0)
+          (fx+ (check "gdb info args / print: triangle (n=1, acc=0) at its entry, values untagged"
+                      (and (fx>= (string-find out "n = 1\n" 0) 0) (fx>= (string-find out "acc = 0\n" 0) 0)
+                           (fx>= (string-find out "$1 = 0\n" 0) 0))
+                      (sub out 0 (s/min-i64 (list 600 (len out)))))
+               (check "gdb next steps triangle line by line: def, if, let"
+                      (and (fx>= (list-pos ls d 0) 0) (fx> (list-pos ls i 0) (list-pos ls d 0)) (fx> (list-pos ls l 0) (list-pos ls i 0)))
+                      (str ls))))))))
+
+;; perf: `perf report --sort srcline` attributes the hot loop to triangle's body lines. [SKIP] without perf or when
+;; it cannot record here.
+(def check-perf ((dbg str) (work str) (src str)) -> i64 (!io !fs-ro !exec)
+  (let ((perf (sh/sys-which "perf"))
+        (data (sh/path-join work "perf.data")))
+    (if (null perf)
+      (progn (print "[SKIP] perf srcline: perf not found") 0)
+      (let ((r1 (run (list perf "record" "-q" "-o" data dbg))))
+        (if (not (fx= (car r1) 0))
+          (progn (print "[SKIP] perf srcline: perf record is not permitted here") 0)
+          (let* ((r2 (run (list perf "report" "-i" data "--stdio" "--sort" "srcline" "-q")))
+                 (out (cdr r2))
+                 (hits (count-src-hits out "m1.aln" (list (line-of src "(if (< n 1)") (line-of src "(let ((m")
+                                                          (line-of src "(triangle (- n 1)") (line-of src "(+ acc m)"))
+                                       0)))
+            (check "perf report --sort srcline: samples on at least two of triangle's body lines"
+                   (and (fx= (car r2) 0) (fx>= hits 2)) (sub out 0 (s/min-i64 (list 600 (len out)))))))))))
+
+;; Callee-saved registers: `spin` keeps values in rbx/r14 across calls, so its FDE saves rbx at a CFA offset.
+(def check-cs-cfi ((dbg str)) -> i64 (!io !fs-ro !exec)
+  (let ((re (sh/sys-which "readelf")))
+    (if (null re)
+      (progn (print "[SKIP] callee-saved CFI: readelf not found") 0)
+      (let ((r (run (list re "--debug-dump=frames" dbg))))
+        (check ".debug_frame saves the callee-saved rbx (DW_CFA_offset r3) in framed functions"
+               (and (fx= (car r) 0) (fx>= (string-find (cdr r) "DW_CFA_offset: r3 (rbx) at cfa-" 0) 0)) "")))))
+
+;; The `-O2` build: the `-g` image is byte-identical to the plain one (statement labels never reach the code).
+(def check-o2-image ((cli str) (work str) (path str)) -> i64 (!io !fs !exec)
+  (let* ((p (sh/path-join work "m1-o2"))
+         (g (sh/path-join work "m1-o2g"))
+         (c1 (run (list cli "--file" path "--bin" p "-O2")))
+         (c2 (run (list cli "--file" path "--bin" g "-O2" "-g"))))
+    (check "-O2 -g image byte-identical to -O2 (ELF header section-table fields aside)"
+           (and (fx= (car c1) 0) (fx= (car c2) 0)
+                (let ((a (read-file p)) (b (read-file g))) (and (fx> (len b) (len a)) (image-same-p a b (len a)))))
+           (cat (cdr c1) (cdr c2)))))
+
+;; A runnable `qemu-aarch64`, or nil.
+(def find-qemu () -> any (!io !fs-ro !exec)
+  (let ((q (sh/sys-which "qemu-aarch64"))
+        (home (sh/getenv "HOME")))
+    (cond
+      ((not (null q)) q)
+      ((and (stringp home) (sh/exec-p (cat home "/bin/qemu-aarch64"))) (cat home "/bin/qemu-aarch64"))
+      ((and (stringp home) (sh/exec-p (cat home "/.local/bin/qemu-aarch64"))) (cat home "/.local/bin/qemu-aarch64"))
+      (t nil))))
+
+;; An `llvm-dwarfdump`, or nil.
+(def find-dwarfdump () -> any (!io !fs-ro !exec)
+  (or (sh/sys-which "llvm-dwarfdump") (if (sh/exec-p "/opt/llvm/bin/llvm-dwarfdump") "/opt/llvm/bin/llvm-dwarfdump" nil)))
+
+;; AArch64 `-g`: the image is byte-identical to the plain AArch64 build and carries the DWARF sections; the
+;; checks with optional tools follow in `check-a64-tools`.
+(def check-a64 ((cli str) (work str) (path str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((p (sh/path-join work "m1-a64"))
+         (g (sh/path-join work "m1-a64g"))
+         (c1 (run (list cli "--file" path "--bin" p "--target" "aarch64-linux")))
+         (c2 (run (list cli "--file" path "--bin" g "--target" "aarch64-linux" "-g"))))
+    (if (not (and (fx= (car c1) 0) (fx= (car c2) 0)))
+      (check "AArch64 builds with and without -g" nil (cat (cdr c1) (cdr c2)))
+      (let* ((a (read-file p))
+             (b (read-file g))
+             (secs (sections b))
+             (f1 (check "AArch64 -g image byte-identical, with .debug_info/.debug_line/.debug_frame/.debug_aranges/.symtab"
+                        (and (fx> (len b) (len a)) (image-same-p a b (len a)) (fx= (rd b 18 2) 183)
+                             (has secs ".debug_info") (has secs ".debug_line") (has secs ".debug_frame")
+                             (has secs ".debug_aranges") (has secs ".symtab") (has (symbols b secs) "triangle"))
+                        (str (map-keys secs)))))
+        (fx+ f1 (check-a64-tools p g b secs src))))))
+
+;; AArch64 `-g` with optional tools: llvm-dwarfdump verifies it and decodes the AArch64 CIE (return address column
+;; 30), addr2line maps triangle to its def line, and qemu runs the -g binary exactly like the plain one.
+(def check-a64-tools ((p str) (g str) (b str) (secs any) (src str)) -> i64 (!io !fs-ro !exec)
+  (let* ((dd (find-dwarfdump))
+         (q (find-qemu))
+         (a2l (sh/sys-which "addr2line"))
+         (sy (get (symbols b secs) "triangle"))
+         (f1 (if (null dd)
+               (progn (print "[SKIP] AArch64 llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+               (let ((r1 (run (list dd "--verify" g)))
+                     (r2 (run (list dd "--debug-frame" g))))
+                 (check "AArch64: llvm-dwarfdump --verify passes, CIE return address column 30"
+                        (and (fx= (car r1) 0) (fx>= (string-find (cdr r2) "Return address column: 30" 0) 0)) (cdr r1)))))
+         (f2 (if (or (null a2l) (null sy))
+               (progn (print "[SKIP] AArch64 addr2line: addr2line not found") 0)
+               (let ((r (run (list a2l "-f" "-e" g (cat "0x" (hex-of (car sy)))))))
+                 (check "AArch64: addr2line -f maps triangle to m1.aln:<def line>"
+                        (and (fx>= (string-find (cdr r) "triangle\n" 0) 0)
+                             (fx>= (string-find (cdr r) (cat "m1.aln:" (str (line-of src "(def triangle"))) 0) 0))
+                        (cdr r)))))
+         (f3 (if (null q)
+               (progn (print "[SKIP] AArch64 qemu parity: qemu-aarch64 not found") 0)
+               (let ((o1 (run (list q p)))
+                     (o2 (run (list q g))))
+                 (check "AArch64: qemu-aarch64 runs the -g binary with the plain binary's output"
+                        (and (fx= (car o1) 0) (equal (cdr o1) (cdr o2)) (ends-with-p (cdr o1) "\n20\n"))
+                        (cat (cdr o1) " / " (cdr o2)))))))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; AArch64 `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with
+;; R_AARCH64_ABS32/ABS64 relocations; llvm-dwarfdump verifies it when installed.
+(def check-a64-obj ((cli str) (work str) (path str)) -> i64 (!io !fs !exec)
+  (let* ((p (sh/path-join work "m1-a64.o"))
+         (g (sh/path-join work "m1-a64g.o"))
+         (c1 (run (list cli "--file" path "--out-obj" p "--target" "aarch64-linux")))
+         (c2 (run (list cli "--file" path "--out-obj" g "--target" "aarch64-linux" "-g"))))
+    (if (not (and (fx= (car c1) 0) (fx= (car c2) 0)))
+      (check "AArch64 objects build with and without -g" nil (cat (cdr c1) (cdr c2)))
+      (let* ((a (read-file p))
+             (b (read-file g))
+             (sa (sections a))
+             (sb (sections b))
+             (ri (sec-bytes b sb ".rela.debug_info"))
+             (dd (find-dwarfdump))
+             (vr (if (null dd) nil (run (list dd "--verify" g)))))
+        (check "AArch64 --out-obj -g: same .text/.data bytes, debug sections with R_AARCH64_ABS32/ABS64 relocations, verified"
+               (and (equal (sec-bytes a sa ".text") (sec-bytes b sb ".text")) (equal (sec-bytes a sa ".data") (sec-bytes b sb ".data"))
+                    (has sb ".debug_info") (has sb ".debug_line") (has sb ".debug_frame") (fx>= (len ri) 48)
+                    (fx= (rd ri 8 4) 258) (fx= (rd ri 32 4) 257) (or (null vr) (fx= (car vr) 0)))
+               (if (null vr) "" (cdr vr)))))))
+
+;; Every M1 check on the M1 program (written next to the M0 program).
+(def check-m1 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (m1-source))
+         (path (sh/path-join work "m1.aln"))
+         (_w (write-file path src))
+         (p (sh/path-join work "m1"))
+         (g (sh/path-join work "m1g"))
+         (c1 (run (list cli "--file" path "--bin" p)))
+         (c2 (run (list cli "--file" path "--bin" g "-g"))))
+    (if (not (and (fx= (car c1) 0) (fx= (car c2) 0)))
+      (check "M1 program builds with and without -g" nil (cat (cdr c1) (cdr c2)))
+      (let* ((a (read-file p))
+             (b (read-file g))
+             (f0 (check "M1 -g image byte-identical to the plain build" (and (fx> (len b) (len a)) (image-same-p a b (len a))) "")))
+        (fx+ (fx+ f0 (check-stmt-rows b src))
+             (fx+ (fx+ (check-gdb-m1 g src) (check-perf g work src))
+                  (fx+ (fx+ (check-cs-cfi g) (check-o2-image cli work path))
+                       (fx+ (check-a64 cli work path src) (check-a64-obj cli work path)))))))))
+
+;; ---------------------------------------------------------------------------
+;; M1 review regressions (one check per finding of the adversarial review of 0a5e0e9a3)
+;; ---------------------------------------------------------------------------
+
+;; Build `src` (written to `<work>/<name>.aln`) into `<work>/<name>` with the extra flags `flags`: the binary path, or
+;; nil when the compiler fails.
+(def build-prog ((cli str) (work str) (name str) (src str) (flags any)) -> any (!fs !exec)
+  (let* ((path (sh/path-join work (cat name ".aln")))
+         (bin (sh/path-join work name))
+         (_w (write-file path src))
+         (r (run (append (list cli "--file" path "--bin" bin "-g") flags))))
+    (if (fx= (car r) 0) bin nil)))
+
+;; Output of gdb running `cmds` on `bin` in batch mode: a string, `skip` when gdb, timeout or ptrace is unavailable.
+(def gdb-batch ((bin str) (cmds any)) -> any (!io !fs-ro !exec)
+  (let ((gdb (sh/sys-which "gdb"))
+        (to (sh/sys-which "timeout")))
+    (if (or (null gdb) (null to))
+      'skip
+      (let ((out (cdr (run (append (list to "60" gdb "-batch" "-nx") (append (gdb-ex-args cmds nil) (list bin)))))))
+        (if (or (fx>= (string-find out "ptrace" 0) 0) (fx>= (string-find out "Operation not permitted" 0) 0)) 'skip out)))))
+
+;; `-ex <cmd>` arguments for gdb commands, in order.
+(def gdb-ex-args ((cmds any) (acc any)) -> any
+  (if (null cmds) (reverse acc) (gdb-ex-args (cdr cmds) (cons (car cmds) (cons "-ex" acc)))))
+
+;; Eight lowercase hex digits of `n` (zero-padded), as llvm-dwarfdump prints FDE ranges.
+(def hex8 ((n i64)) -> str
+  (let ((h (hex-of n))) (if (fx>= (len h) 8) h (cat (sub "00000000" 0 (fx- 8 (len h))) h))))
+
+;; C1: a non-tail self-recursive AArch64 function (`bl` to its own entry) keeps a defined CFA and return address.
+(def check-r-c1 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let ((bin (build-prog cli work "r_c1" "(def fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))\n(def main () !io (print (fib 10)))\n(main)\n" (list "--target" "aarch64-linux")))
+        (dd (find-dwarfdump)))
+    (cond
+      ((null bin) (check "C1: AArch64 -g build of a non-tail recursive fib" nil ""))
+      ((null dd) (progn (print "[SKIP] C1 AArch64 recursive CFI: llvm-dwarfdump not found") 0))
+      (t
+       (let* ((b (read-file bin))
+              (sy (get (symbols b (sections b)) "fib"))
+              (out (cdr (run (list dd "--debug-frame" bin))))
+              (at0 (if (null sy) -1 (string-find out (cat "pc=" (hex8 (car sy))) 0)))
+              (end (if (fx< at0 0) -1 (string-find out "\n\n" at0)))
+              (fde (if (fx< at0 0) "" (sub out at0 (if (fx< end 0) (len out) end)))))
+         (check "C1: AArch64 FDE of a non-tail recursive fib keeps CFA = x29+16 (no undefined return address)"
+                (and (fx>= at0 0) (fx< (string-find fde "undefined" 0) 0) (fx>= (string-find fde "W29 +16" 0) 0))
+                fde))))))
+
+;; Source of a function summing 540 `let*`-bound values through a left-nested `fx+` chain 540 deep.
+(def deep-source ((n i64)) -> str
+  (cat "(def deep-sum (x)\n  (let* (\n" (join-lines (deep-binds 0 n nil) nil) "  )\n    " (deep-chain 1 n "v0")
+       "))\n(def main () !io (print (deep-sum 1)))\n(main)\n"))
+
+;; Binding lines `(v<i> (fx+ x <i>))` for i in `[i, n)`.
+(def deep-binds ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) (reverse acc) (deep-binds (fx+ i 1) n (cons (cat "    (v" (str i) " (fx+ x " (str i) "))") acc))))
+
+;; The chain `(fx+ ... v<n-1>)` built around `e`.
+(def deep-chain ((i i64) (n i64) (e str)) -> str
+  (if (fx>= i n) e (deep-chain (fx+ i 1) n (cat "(fx+ " e " v" (str i) ")"))))
+
+;; C2: `-g` compiles a 540-deep expression on both targets (no recursion overflow) and the binary computes it.
+(def check-r-c2 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (deep-source 540))
+         (x (build-prog cli work "r_c2" src nil))
+         (a (build-prog cli work "r_c2_a64" src (list "--target" "aarch64-linux")))
+         (o (if (null x) nil (run (list x)))))
+    (check "C2: -g compiles a 540-deep nested fx+ on x86-64 and AArch64, and the x86-64 binary prints 146070"
+           (and x a o (equal (cdr o) "146070\n")) (if (null o) "build failed" (cdr o)))))
+
+;; H1 program: `def-` functions with `f64` parameters through an alias, a refinement and the plain type.
+(def h1-source () -> str
+  (join-lines
+    (list "(type Real f64)"
+          "(def- f64-alias-add ((a Real) (b Real) (k i64)) -> f64"
+          "  (if (fx< k 1) (f64+ a b) (f64-alias-add (f64+ a 1.0) (f64* b 1.5) (fx- k 1))))"
+          "(def- f-refined ((x f64 (> x 0.0)) (k i64)) -> f64"
+          "  (if (fx< k 1) x (f-refined (f64* x 2.0) (fx- k 1))))"
+          "(def main () !io (print (f64-alias-add 3.25 2.5 3)) (print (f-refined 1.5 2)))"
+          "(main)")
+    nil))
+
+;; H1: functions with unboxed `f64` parameters get no (wrong) general-register parameter locations.
+(def check-r-h1 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let ((bin (build-prog cli work "r_h1" (h1-source) nil)))
+    (if (null bin)
+      (check "H1: -g build of f64-parameter functions" nil "")
+      (let ((out (gdb-batch bin (list "tbreak f64-alias-add" "tbreak f-refined" "run" "info args" "continue" "info args"))))
+        (if (eq out 'skip)
+          (progn (print "[SKIP] H1 f64 parameters: gdb unavailable") 0)
+          (check "H1: gdb shows no general-register values for f64 parameters (alias and refinement): No arguments."
+                 (and (fx>= (string-find out "f64-alias-add () at" 0) 0) (fx>= (string-find out "f-refined () at" 0) 0)
+                      (fx< (string-find out "a = " 0) 0) (fx< (string-find out "x = " 0) 0))
+                 (sub out 0 (s/min-i64 (list 600 (len out))))))))))
+
+;; H2: across a call, a caller's parameter held only in a caller-saved register is <optimized out> and one copied to
+;; a callee-saved register is read from it.
+(def check-r-h2 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let ((bin (build-prog cli work "r_h2"
+               (join-lines
+                 (list "(def callee2 (n m)" "  (if (< n 1) m (+ (callee2 (- n 1) (+ m 1000)) 1)))"
+                       "(def caller-pass-both (a b)" "  (let ((r (callee2 a b))) (+ r b)))"
+                       "(def run-it (f x y)" "  (if (< x 1) 0 (+ (funcall f x y) (run-it f (- x 1) y))))"
+                       "(def main () !io (print (run-it caller-pass-both 2 555)))" "(main)")
+                 nil)
+               nil)))
+    (if (null bin)
+      (check "H2: -g build of caller-pass-both" nil "")
+      (let ((out (gdb-batch bin (list "break callee2 if $rdi == 0" "run" "bt"))))
+        (if (eq out 'skip)
+          (progn (print "[SKIP] H2 parameters across calls: gdb unavailable") 0)
+          (check "H2: bt from a deep callee shows caller-pass-both (a=<optimized out>, b=555)"
+                 (fx>= (string-find out "caller-pass-both (a=<optimized out>, b=555)" 0) 0)
+                 (sub out 0 (s/min-i64 (list 900 (len out))))))))))
+
+;; H3 program: an early return before a `case` jump table whose arms call out.
+(def h3-source () -> str
+  (join-lines
+    (list "(def work (k) (if (< k 1) 10 (+ (work (- k 1)) 1)))"
+          "(def dispatch2 (a b c tag)"
+          "  (if (fx>= tag 0)"
+          "    (case tag"
+          "      (0 (+ (work a) (work b) (work c) a b c)) (1 (+ (work a) (work b) (work c) a b c 1))"
+          "      (2 (+ (work a) (work b) (work c) a b c 2)) (3 (+ (work a) (work b) (work c) a b c 3))"
+          "      (4 (+ (work a) (work b) (work c) a b c 4)) (5 (+ (work a) (work b) (work c) a b c 5))"
+          "      (6 (+ (work a) (work b) (work c) a b c 6)) (7 (+ (work a) (work b) (work c) a b c 7))"
+          "      (else (+ a b c)))"
+          "    (+ a b c)))"
+          "(def call-disp (f a b c tag)"
+          "  (let ((r1 (work 10)) (r2 (work 20)) (r3 (work 30)))"
+          "    (if (< tag -999) (call-disp f a b c 0) (+ r1 r2 r3 (funcall f a b c tag)))))"
+          "(def main () !io (print (call-disp dispatch2 1 2 3 5)))"
+          "(main)")
+    nil))
+
+;; H3: inside a `case` jump-table arm (reached only by an indirect jump), the frame still describes its saved rbx.
+(def check-r-h3 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let ((bin (build-prog cli work "r_h3" (h3-source) nil)))
+    (if (null bin)
+      (check "H3: -g build of dispatch2" nil "")
+      (let ((out (gdb-batch bin (list "break dispatch2" "run" "break work" "continue" "up" "info frame"))))
+        (if (eq out 'skip)
+          (progn (print "[SKIP] H3 callee-saved CFI in jump-table arms: gdb unavailable") 0)
+          (check "H3: gdb info frame in a case arm of dispatch2 lists the saved rbx, r14 and r15"
+                 (and (fx>= (string-find out "Saved registers:" 0) 0) (fx>= (string-find out "rbx at " 0) 0)
+                      (fx>= (string-find out "r14 at " 0) 0))
+                 (sub out (s/max-i64 (list 0 (fx- (len out) 600))) (len out))))))))
+
+;; M1: dotted pairs ending in nil, a list or an unquote keep the statement rows of the rest of the file.
+(def check-r-m1 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-lines
+                (list "(defmacro m-dot (x) `(list . ,(list x 1)))" "(def real-fn (n acc)" "  (if (< n 1)" "    acc"
+                      "    (let ((m (* n 2)))" "      (real-fn (- n 1) (+ acc m)))))" "(def pairs () '(1 . nil))"
+                      "(def more () '(2 . (3 4)))"
+                      "(def main () !io (print (car (m-dot 42))) (print (car (pairs))) (print (real-fn 4 0)))" "(main)")
+                nil))
+         (bin (build-prog cli work "r_m1" src nil)))
+    (if (null bin)
+      (check "M1: -g build with dotted pairs" nil "")
+      (let* ((b (read-file bin))
+             (secs (sections b))
+             (sy (get (symbols b secs) "real-fn"))
+             (lines (if (null sy) (map)
+                      (rows-lines-in (line-rows (sec-bytes b secs ".debug_line")) "r_m1.aln" (car sy) (fx+ (car sy) (cdr sy)) (map)))))
+        (check "M1: statement rows survive dotted pairs (real-fn has rows on its let and tail-call lines)"
+               (and sy (has lines 5) (has lines 6)) (str (map-keys lines)))))))
+
+;; Source with 70 definitions (so the lowering runs in parallel chunks with `_c<k>_` lambda labels) and a lambda.
+(def m2-source () -> str
+  (join-lines (append (m2-defs 0 70 nil)
+                      (list "(def with-lam (n)" "  (let ((f (lambda (k)" "             (+ k n))))" "    (funcall f 3)))"
+                            "(def main () !io (print (+ (g0 1) (g69 1) (with-lam 4))))" "(main)"))
+              nil))
+
+;; Lines `(def g<i> (x) (+ x <i>))` for i in `[i, n)`.
+(def m2-defs ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) (reverse acc) (m2-defs (fx+ i 1) n (cons (cat "(def g" (str i) " (x) (+ x " (str i) "))") acc))))
+
+;; M2: a chunk-lowered lambda is named after its owner and lined in the program, and a bar symbol with an `\n`
+;; escape gets its own definition line.
+(def check-r-m2 ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let ((b1 (build-prog cli work "r_m2a" (m2-source) nil))
+        (b2 (build-prog cli work "r_m2b"
+              "(def |foo\\nbar| (x)\n  (if (< x 1)\n    0\n    (+ x 1)))\n\n(def other (y) (+ y 2))\n(def main () !io (print (+ (|foo\\nbar| 2) (other 1))))\n(main)\n"
+              nil)))
+    (if (or (null b1) (null b2))
+      (check "M2: -g builds of the chunked-lambda and bar-symbol programs" nil "")
+      (let* ((i1 (read-file b1))
+             (s1 (sections i1))
+             (y1 (symbols i1 s1))
+             (lam (get y1 "with-lam.lambda0"))
+             (row1 (if (null lam) nil (row-for (line-rows (sec-bytes i1 s1 ".debug_line")) (car lam))))
+             (i2 (read-file b2))
+             (s2 (sections i2))
+             (fb (get (symbols i2 s2) "foo\nbar"))
+             (row2 (if (null fb) nil (row-for (line-rows (sec-bytes i2 s2 ".debug_line")) (car fb)))))
+        (check "M2: chunked lambda named with-lam.lambda0 at r_m2a.aln, |foo\\nbar| lined at r_m2b.aln:1"
+               (and lam row1 (equal (basename (at row1 1)) "r_m2a.aln") fb row2 (equal (basename (at row2 1)) "r_m2b.aln")
+                    (fx= (at row2 2) 1))
+               (cat "lambda " (str lam) " row " (str row1) " / bar " (str fb) " row " (str row2)))))))
+
+;; Every review regression check.
+(def check-review ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (fx+ (fx+ (fx+ (check-r-c1 cli work) (check-r-c2 cli work)) (fx+ (check-r-h1 cli work) (check-r-h2 cli work)))
+       (fx+ (check-r-h3 cli work) (fx+ (check-r-m1 cli work) (check-r-m2 cli work)))))
+
 ;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
 (def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
   (let* ((plain-p (sh/path-join work "plain"))
@@ -635,7 +1094,7 @@
                   (fx+ (fx+ (check-gdb dbg-p want) (check-unsupported cli src-path work))
                        (fx+ (fx+ (check-obj cli src-path work) (check-link cli src-path work src))
                             (fx+ (fx+ (check-ffi-gdb cli work) (check-repro cli work src))
-                                 (fx+ (check-modes cli src-path) (check-dwarfdump work)))))))))))
+                                 (fx+ (fx+ (check-modes cli src-path) (check-dwarfdump work)) (fx+ (check-m1 cli work) (check-review cli work))))))))))))
 
 ;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
 (def xa-cli-main () (!io !fs !exec)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -231,7 +231,7 @@ func xaAirLKwFreeP(nm string, env any, fnSigs any) bool {
 	return ((xaSbHasP(nm, env) == nil) && (xaSbHasP(nm, fnSigs) == nil))
 }
 
-// State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 25-slot cold
+// State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 27-slot cold
 // Hot slots:
 //  0: next-vid          1: cur-binsts-rev    2: blk-hdr (nil or (vec bname bparams battrs))
 //  3: finished-blks-rev 4: cold (25 slots)
@@ -242,7 +242,7 @@ func xaAirLKwFreeP(nm string, env any, fnSigs any) bool {
 //  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
 //  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
 //  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-//  24: root-fn
+//  24: root-fn          25: fbip-vars        26: dbg (`-g` only: `#(current-src keymap)`, see xa_dwarf_stmt.aln)
 func xaAirLMkSt(fnSigs any, dataTbl any, dataRev any, nextDataId any) any {
 	return []any{
 		0,
@@ -274,6 +274,7 @@ func xaAirLMkSt(fnSigs any, dataTbl any, dataRev any, nextDataId any) any {
 			nil,
 			nil,
 			0,
+			nil,
 			nil,
 			nil,
 		},
@@ -501,6 +502,7 @@ func xaAirLStResetFn(st any, fname any, arity any, retcnt any, used any, fnCaps 
 			0,
 			alVecRef(c, 24),
 			nil,
+			nil,
 		},
 	}
 }
@@ -551,6 +553,7 @@ func xaAirLStSetVid(st any, vid any, used any) any {
 			alVecRef(c, 23),
 			alVecRef(c, 24),
 			alVecRef(c, 25),
+			alVecRef(c, 26),
 		},
 	}
 }
@@ -562,17 +565,43 @@ func xaAirLStSetVidOnly(st any, vid any) any {
 
 // Atomically advance the SSA value counter and prepend an emitted instruction to the open block.
 func xaAirLStSetVidInst(st any, vid any, ins any) any {
-	return []any{vid, alCons(ins, alVecRef(st, 1)), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4)}
+	return []any{
+		vid,
+		alCons(xaAirLDbgIns(st, ins), alVecRef(st, 1)),
+		alVecRef(st, 2),
+		alVecRef(st, 3),
+		alVecRef(st, 4),
+	}
 }
 
 // Prepend an instruction onto the currently open basic block's reversed instruction list.
 func xaAirLStPushInst(st any, ins any) any {
 	return []any{
 		alVecRef(st, 0),
-		alCons(ins, alVecRef(st, 1)),
+		alCons(xaAirLDbgIns(st, ins), alVecRef(st, 1)),
 		alVecRef(st, 2),
 		alVecRef(st, 3),
 		alVecRef(st, 4),
+	}
+}
+
+// The `-g` debug slot (`#(current-src keymap)`), nil in an ordinary build.
+func xaAirLStDbg(st any) any {
+	return alVecRef(alVecRef(st, 4), 26)
+}
+
+// Replace the `-g` debug slot.
+func xaAirLStSetDbg(st any, d any) any {
+	return xaAirLStWithCold(st, vecSet(alVecRef(st, 4), 26, d))
+}
+
+// Instruction `ins` stamped with the current `-g` source position (`ins` itself in an ordinary build).
+func xaAirLDbgIns(st any, ins any) any {
+	d := alVecRef(alVecRef(st, 4), 26)
+	if (d == nil) {
+		return ins
+	} else {
+		return xaDwsLStamp(ins, d)
 	}
 }
 
@@ -614,6 +643,7 @@ func xaAirLStSetData(st any, dataTbl any, dataRev any, dataId any) any {
 			alVecRef(c, 23),
 			alVecRef(c, 24),
 			alVecRef(c, 25),
+			alVecRef(c, 26),
 		},
 	)
 }
@@ -679,6 +709,7 @@ func xaAirLStSetOpts(st any, pureCloP any, isMainP any, setqNames any, rootFn an
 			alVecRef(c, 23),
 			rootFn,
 			alVecRef(c, 25),
+			alVecRef(c, 26),
 		},
 	)
 }
@@ -721,6 +752,7 @@ func xaAirLStSetMut(st any, mutKeys any, mutVals any, mutId any) any {
 			mutId,
 			alVecRef(c, 24),
 			alVecRef(c, 25),
+			alVecRef(c, 26),
 		},
 	)
 }
@@ -757,6 +789,7 @@ func xaAirLStSetLam(st any, fnSigs any, lamId any, liftedFns any) any {
 			alVecRef(c, 23),
 			alVecRef(c, 24),
 			alVecRef(c, 25),
+			alVecRef(c, 26),
 		},
 	)
 }
@@ -797,6 +830,7 @@ func xaAirLStMkLam(st any, lamName any, arity any, retcnt any, fnSigs0 any, rgua
 			0,
 			root0,
 			nil,
+			alVecRef(c, 26),
 		},
 	}
 }
@@ -834,6 +868,7 @@ func xaAirLStRestoreLam(st any, stEnd any, fnSigs1 any, nlifted any) any {
 			alVecRef(c, 23),
 			alVecRef(c, 24),
 			alVecRef(c, 25),
+			alVecRef(c, 26),
 		},
 	)
 }
@@ -951,11 +986,12 @@ func xaAirLEmitInst(ins any, st any) any {
 
 // Finalize the open basic block with a terminator, reversing its instructions into program order.
 func xaAirLCloseBlk(term any, st any) any {
+	d := xaAirLStDbg(st)
 	fblk := []any{
 		xaAirLStBname(st),
 		xaAirLStBparams(st),
 		reverse(xaAirLStBinsts(st)),
-		term,
+		func() any { if (d == nil) { return term }; return xaDwsLStampTerm(term, d) }(),
 		xaAirLStBattrs(st),
 	}
 	return xaAirLStAddFblk(st, fblk)

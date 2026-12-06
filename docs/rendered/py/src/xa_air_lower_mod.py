@@ -846,21 +846,25 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                     else None
                 )
                 return xa_air_ok(
-                    [
+                    xa_dws_def_with_info(
+                        [
+                            fname,
+                            nth(0, pinfo),
+                            1,
+                            tail(cr),
+                            body,
+                            None,
+                            nth(1, pinfo),
+                            rguards,
+                            has_ret,
+                            nth(2, pinfo),
+                            fbip_pn,
+                            kst,
+                            sgi
+                        ],
                         fname,
-                        nth(0, pinfo),
-                        1,
-                        tail(cr),
-                        body,
-                        None,
-                        nth(1, pinfo),
-                        rguards,
-                        has_ret,
-                        nth(2, pinfo),
-                        fbip_pn,
-                        kst,
-                        sgi
-                    ]
+                        cmod
+                    )
                 )
 
 # Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
@@ -2318,7 +2322,7 @@ def xa_air_l_cw_strip_defs(defs, acc):
     if (defs is None):
         return reverse(acc)
     else:
-        return xa_air_l_cw_strip_defs(tail(defs), cons(xa_air_l_cw_first_n(head(defs), 12, None), acc))
+        return xa_air_l_cw_strip_defs(tail(defs), cons(xa_dws_def_keep(head(defs), xa_air_l_cw_first_n(head(defs), 12, None)), acc))
 
 # Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
 # Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
@@ -2818,7 +2822,7 @@ def xa_air_l_cw_rewrite_defs(defs, ctx, bks, cmod, tfn, acc):
             ],
             xa_air_l_def_tail(d12, 10)
         ) if al_truthy(rg_elide) else d12))
-        return xa_air_l_cw_rewrite_defs(tail(defs), ctx, bks, cmod, tfn, cons(nd, acc))
+        return xa_air_l_cw_rewrite_defs(tail(defs), ctx, bks, cmod, tfn, cons(xa_dws_def_keep(d, nd), acc))
 
 # True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 # `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).

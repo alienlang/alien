@@ -1207,7 +1207,11 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
             xa_air_l_cont(vec![sym("err"), concat("Unbound variable: ", nm)], kstk, st)
         }
     } else if pairp(expr) {
-        xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st)
+        if xa_air_l_st_dbg(st).is_none() {
+            xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st)
+        } else {
+            xa_dws_l_eval_call(expr, env, in_tail, want_mv, kstk, st)
+        }
     } else {
         xa_air_l_cont(vec![sym("err"), "air-lower: unsupported expression form"], kstk, st)
     }
@@ -2605,7 +2609,9 @@ pub fn xa_air_l_cont(vres: Val, kstk: Val, st: Val) -> Val {
         let fr = head(kstk);
         let rem = tail(kstk);
         let tag = head(fr);
-        if (al_eq(head(vres), sym("term")) && al_truthy(&(xa_air_l_cont_term_pass_p(tag)))) {
+        if al_eq(tag, sym("dbg-src")) {
+            xa_air_l_cont(vres, rem, xa_dws_l_restore(st, nth(1, fr)))
+        } else if (al_eq(head(vres), sym("term")) && al_truthy(&(xa_air_l_cont_term_pass_p(tag)))) {
             xa_air_l_cont(vres, rem, st)
         } else if al_eq(tag, sym("restore-mkeys")) {
             let st1 = xa_air_l_st_set_mut(st, nth(1, fr), xa_air_l_st_mutvals(st), xa_air_l_st_mutid(st));
@@ -3028,7 +3034,8 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
             self_tgt,
             (if al_truthy(&(has_pguards)) { pguards } else { None })
         );
-        let st0a = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, fname);
+        let st0b = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, fname);
+        let st0a = (if (xa_list_len(def_item) > 13) { xa_air_l_st_set_dbg(st0b, nth(13, def_item)) } else { st0b });
         let st_ent = xa_air_l_open_blk("entry", eparams, None, st0a);
         let prep = if (!al_truthy(&(use_body0))) {
             {

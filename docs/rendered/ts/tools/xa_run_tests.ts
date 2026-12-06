@@ -1747,6 +1747,9 @@ export function xrtCompilerModules(): unknown {
     "src/xa_dwarf_cfi.aln",
     "src/xa_dwarf.aln",
     "src/xa_dwarf_obj.aln",
+    "src/xa_dwarf_stmt.aln",
+    "src/xa_dwarf_a64.aln",
+    "src/xa_dwarf_loc.aln",
     "src/xa_acr_driver.aln",
     "src/xa_acr_x64_switch.aln",
     "src/xa_acr_a64_switch.aln",
@@ -2763,7 +2766,13 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_image_test.aln",
     "tests/exp_png_test.aln",
     "tests/exp_jpeg_test.aln",
-    "tests/exp_image_scale_test.aln"
+    "tests/exp_image_scale_test.aln",
+    "tests/exp_sqlite_test.aln",
+    "tests/exp_sqlite_scale_test.aln",
+    "tests/exp_sqlite_oracle_test.aln",
+    "tests/exp_git_test.aln",
+    "tests/exp_git_scale_test.aln",
+    "tests/exp_git_oracle_test.aln"
   ];
   return append(
     srcFs,
@@ -2878,7 +2887,9 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-thrift-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["thrift"]), envS, wd, null),
     xrtCmdJob("exp-snappy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["snappy"]), envS, wd, null),
     xrtCmdJob("exp-parquet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), envS, wd, null),
-    xrtCmdJob("exp-image-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), envS, wd, null)
+    xrtCmdJob("exp-image-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), envS, wd, null),
+    xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null),
+    xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null)
   ];
 }
 

@@ -18571,7 +18571,7 @@ pub fn xa_air_m4b_worker_cmod(mod_: Val, prof: Val) -> Val {
         xa_cmod_xcmpure(mod_),
         xa_cmod_o2_p(mod_),
         xa_cmod_xcmqlbls(mod_),
-        None
+        xa_cmod_xcmdbg(mod_)
     )
 }
 

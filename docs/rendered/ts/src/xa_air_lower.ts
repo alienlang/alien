@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 225 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -156,7 +156,7 @@ export function xaAirLKwFreeP(nm: string, env: unknown, fnSigs: unknown): boolea
 }
 
 /**
- * State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 25-slot cold
+ * State vector: 5-slot hot (vec vid insts-rev blk-hdr fblks cold) + 27-slot cold
  * Hot slots:
  *  0: next-vid          1: cur-binsts-rev    2: blk-hdr (nil or (vec bname bparams battrs))
  *  3: finished-blks-rev 4: cold (25 slots)
@@ -167,7 +167,7 @@ export function xaAirLKwFreeP(nm: string, env: unknown, fnSigs: unknown): boolea
  *  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
  *  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
  *  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
- *  24: root-fn
+ *  24: root-fn          25: fbip-vars        26: dbg (`-g` only: `#(current-src keymap)`, see xa_dwarf_stmt.aln)
  */
 export function xaAirLMkSt(fnSigs: unknown, dataTbl: unknown, dataRev: unknown, nextDataId: unknown): unknown {
   return [
@@ -200,6 +200,7 @@ export function xaAirLMkSt(fnSigs: unknown, dataTbl: unknown, dataRev: unknown, 
       null,
       null,
       0n,
+      null,
       null,
       null
     ]
@@ -428,6 +429,7 @@ export function xaAirLStResetFn(st: unknown, fname: unknown, arity: unknown, ret
       new Map(),
       0n,
       al_vec_ref(c, 24n),
+      null,
       null
     ]
   ];
@@ -482,7 +484,8 @@ export function xaAirLStSetVid(st: unknown, vid: unknown, used: unknown): unknow
       al_vec_ref(c, 22n),
       al_vec_ref(c, 23n),
       al_vec_ref(c, 24n),
-      al_vec_ref(c, 25n)
+      al_vec_ref(c, 25n),
+      al_vec_ref(c, 26n)
     ]
   ];
 }
@@ -494,18 +497,44 @@ export function xaAirLStSetVidOnly(st: unknown, vid: unknown): unknown {
 
 /** Atomically advance the SSA value counter and prepend an emitted instruction to the open block. */
 export function xaAirLStSetVidInst(st: unknown, vid: unknown, ins: unknown): unknown {
-  return [vid, cons(ins, al_vec_ref(st, 1n)), al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n)];
+  return [
+    vid,
+    cons(xaAirLDbgIns(st, ins), al_vec_ref(st, 1n)),
+    al_vec_ref(st, 2n),
+    al_vec_ref(st, 3n),
+    al_vec_ref(st, 4n)
+  ];
 }
 
 /** Prepend an instruction onto the currently open basic block's reversed instruction list. */
 export function xaAirLStPushInst(st: unknown, ins: unknown): unknown {
   return [
     al_vec_ref(st, 0n),
-    cons(ins, al_vec_ref(st, 1n)),
+    cons(xaAirLDbgIns(st, ins), al_vec_ref(st, 1n)),
     al_vec_ref(st, 2n),
     al_vec_ref(st, 3n),
     al_vec_ref(st, 4n)
   ];
+}
+
+/** The `-g` debug slot (`#(current-src keymap)`), nil in an ordinary build. */
+export function xaAirLStDbg(st: unknown): unknown {
+  return al_vec_ref(al_vec_ref(st, 4n), 26n);
+}
+
+/** Replace the `-g` debug slot. */
+export function xaAirLStSetDbg(st: unknown, d: unknown): unknown {
+  return xaAirLStWithCold(st, vecSet(al_vec_ref(st, 4n), 26n, d));
+}
+
+/** Instruction `ins` stamped with the current `-g` source position (`ins` itself in an ordinary build). */
+export function xaAirLDbgIns(st: unknown, ins: unknown): unknown {
+  const d = al_vec_ref(al_vec_ref(st, 4n), 26n);
+  if ((d === null)) {
+    return ins;
+  } else {
+    return xaDwsLStamp(ins, d);
+  }
 }
 
 /** Update the next basic-block ID counter in the cold lowering state. */
@@ -543,7 +572,8 @@ export function xaAirLStSetData(st: unknown, dataTbl: unknown, dataRev: unknown,
     al_vec_ref(c, 22n),
     al_vec_ref(c, 23n),
     al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
+    al_vec_ref(c, 25n),
+    al_vec_ref(c, 26n)
   ]);
 }
 
@@ -607,7 +637,8 @@ export function xaAirLStSetOpts(st: unknown, pureCloP: unknown, isMainP: unknown
     al_vec_ref(c, 22n),
     al_vec_ref(c, 23n),
     rootFn,
-    al_vec_ref(c, 25n)
+    al_vec_ref(c, 25n),
+    al_vec_ref(c, 26n)
   ]);
 }
 
@@ -646,7 +677,8 @@ export function xaAirLStSetMut(st: unknown, mutKeys: unknown, mutVals: unknown, 
     mutVals,
     mutId,
     al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
+    al_vec_ref(c, 25n),
+    al_vec_ref(c, 26n)
   ]);
 }
 
@@ -679,7 +711,8 @@ export function xaAirLStSetLam(st: unknown, fnSigs: unknown, lamId: unknown, lif
     al_vec_ref(c, 22n),
     al_vec_ref(c, 23n),
     al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
+    al_vec_ref(c, 25n),
+    al_vec_ref(c, 26n)
   ]);
 }
 
@@ -720,7 +753,8 @@ export function xaAirLStMkLam(st: unknown, lamName: unknown, arity: unknown, ret
       new Map(),
       0n,
       root0,
-      null
+      null,
+      al_vec_ref(c, 26n)
     ]
   ];
 }
@@ -757,7 +791,8 @@ export function xaAirLStRestoreLam(st: unknown, stEnd: unknown, fnSigs1: unknown
     al_vec_ref(c, 22n),
     al_vec_ref(c, 23n),
     al_vec_ref(c, 24n),
-    al_vec_ref(c, 25n)
+    al_vec_ref(c, 25n),
+    al_vec_ref(c, 26n)
   ]);
 }
 
@@ -874,7 +909,14 @@ export function xaAirLEmitInst(ins: unknown, st: unknown): unknown {
 
 /** Finalize the open basic block with a terminator, reversing its instructions into program order. */
 export function xaAirLCloseBlk(term: unknown, st: unknown): unknown {
-  const fblk = [xaAirLStBname(st), xaAirLStBparams(st), reverse(xaAirLStBinsts(st)), term, xaAirLStBattrs(st)];
+  const d = xaAirLStDbg(st);
+  const fblk = [
+    xaAirLStBname(st),
+    xaAirLStBparams(st),
+    reverse(xaAirLStBinsts(st)),
+    ((d === null) ? term : xaDwsLStampTerm(term, d)),
+    xaAirLStBattrs(st)
+  ];
   return xaAirLStAddFblk(st, fblk);
 }
 

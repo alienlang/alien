@@ -672,7 +672,7 @@
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (rt-data (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms))
          (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
-    (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)))
+    (xa-dwarf-a64-link modf code-chunks rt-data udata jit-note-p)))
 
 ;; Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
 (def xa-be-a64-finish-elf-from-user (u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
@@ -712,9 +712,15 @@
 ;; End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 ;; honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (let* ((cmod0 (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
-                  (xa-be-a64-cli-lse-p)))
-         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+  (xa-be-a64-build-elf-from-cmod
+    (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+      (xa-be-a64-cli-lse-p))
+    prof))
+
+;; Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+;; fused parallel pipeline for >=64 definitions.
+(def xa-be-a64-build-elf-from-cmod (cmod0 prof) (!jit !io !try)
+  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))

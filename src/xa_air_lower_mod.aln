@@ -590,8 +590,10 @@
                             (list body3r use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil))
                             nil)))
                 (xa-air-ok
-                  (list fname (nth 0 pinfo) 1 (cdr cr) body nil
-                    (nth 1 pinfo) rguards has-ret (nth 2 pinfo) fbip-pn kst sgi)))))))))))
+                  (xa-dws-def-with-info
+                    (list fname (nth 0 pinfo) 1 (cdr cr) body nil
+                      (nth 1 pinfo) rguards has-ret (nth 2 pinfo) fbip-pn kst sgi)
+                    fname cmod)))))))))))
 
 ;; Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 ;; affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
@@ -1725,7 +1727,7 @@
 (def xa-air-l-cw-strip-defs (defs acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-l-cw-strip-defs (cdr defs) (cons (xa-air-l-cw-first-n (car defs) 12 nil) acc))))
+    (xa-air-l-cw-strip-defs (cdr defs) (cons (xa-dws-def-keep (car defs) (xa-air-l-cw-first-n (car defs) 12 nil)) acc))))
 
 ;; Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
 ;; Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
@@ -2091,7 +2093,7 @@
                     (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) (nth 4 d) (nth 5 d) (nth 6 d) nil (nth 8 d) (nth 9 d))
                     (xa-air-l-def-tail d12 10)))
                  (t d12))))
-      (xa-air-l-cw-rewrite-defs (cdr defs) ctx bks cmod tfn (cons nd acc)))))
+      (xa-air-l-cw-rewrite-defs (cdr defs) ctx bks cmod tfn (cons (xa-dws-def-keep d nd) acc)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 7b. Unboxed f64 Internal Calling Convention (xa-air-l-rcc-*)
