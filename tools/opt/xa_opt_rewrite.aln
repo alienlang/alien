@@ -971,6 +971,11 @@
           (cond
             ((and (xao-defun-head-p hd) (xao-fn-hdr-valid-p (cadr f)))
              (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (xao-fn-hdr-name (cadr f)))))
+            ;; A def whose header the optimizer cannot validate still defines its name: shadow it regardless.
+            ((and (xao-defun-head-p hd) (pairp (cadr f)) (xao-non-nil-sym-p (car (cadr f))))
+             (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (car (cadr f)))))
+            ((and (xao-defun-head-p hd) (xao-non-nil-sym-p (cadr f)))
+             (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (cadr f))))
             ((and (eq hd 'defvar) (symbolp (cadr f)))
              (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (cadr f))))
             ((or (eq hd 'defstruct) (eq hd 'struct))
