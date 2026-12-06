@@ -8,6 +8,7 @@
 (import exp.db.acr_pg_srv :as srv)
 (import acr_pg :as pg)
 (import acr_net :as net)
+(import exp.testkit :as tk)
 
 ;; Print the case label when an assertion fails.
 (def- check ((name str) (ok bool)) -> bool !io
@@ -436,4 +437,5 @@
   (let* ((tx (fixture)) (snap (st/dbtxn-staging-snap tx)) (relation (test-relational snap))
          (bounds (test-join-cap snap)) (returns (test-returning tx)) (indexes (test-index tx))
          (legacy (test-legacy-script tx)) (holes (test-index-catalog-holes tx)) (wire (test-wire)))
-    (if (and relation bounds returns indexes legacy holes wire) (progn (print "[PASS] AlienDB relational SQL and PostgreSQL v3 wire") 0) 1)))
+    (tk/finish! (and relation bounds returns indexes legacy holes wire) "[PASS] AlienDB relational SQL and PostgreSQL v3 wire"
+                "AlienDB relational SQL / PostgreSQL v3 wire checks failed")))

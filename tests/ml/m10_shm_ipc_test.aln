@@ -388,7 +388,8 @@
          (poisoned (null r-slow))
          (_slow (if poisoned
                   t
-                  (print "  [NOTE] 64 MiB FILL answered within 1 ms; desync precondition not reached")))
+                  (print (cat "[SKIP] m10 timed-out SHM call desync check: 64 MiB FILL answered within 1 ms"
+                              " (precondition not reached)"))))
          (t0 (sys-time-ns))
          (r-next (shm-ring-call shm-h "V1 9102 PING" 30000))
          (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))

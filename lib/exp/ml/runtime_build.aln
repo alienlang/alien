@@ -1,9 +1,11 @@
 ;;; Internal daemon build support for exp.ml.runtime.
-;;; Keeps compiler discovery, source fingerprinting, and cache refresh off the session hot path.
+;;; Keeps compiler discovery, source fingerprinting, and cache refresh off the session hot path; an ASan build uses
+;;; only a compiler that exp.san_probe proved can compile, link and run sanitized code.
 
 (module exp.ml.runtime_build
   (import exp.str :as s)
   (import exp.sh :as sh)
+  (import exp.san_probe :as sp)
   (export build-daemon san-cc-for)
 
   ;; Filters directory entry names to C, header, and Objective-C sources (*.c, *.h, *.m).
@@ -133,70 +135,55 @@
         ((s/contains env "/") (if (and (sh/file-p env) (sh/exec-p env)) env nil))
         (t (sh/which env)))))
 
-  ;; Collects available C11 compilers (preferring the resolved ALIEN_ML_SAN_CC for ASan/UBSan if set).
-  (def- find-c-compilers ((asan-p bool)) -> (list str) (!fs-ro !exec)
-    (let* ((g (sh/which "gcc"))
-           (c (sh/which "cc"))
-           (cl (sh/which "clang"))
-           (san-cc (env-san-cc))
-           (base (append (if (null g) nil (list g))
-                         (append (if (null c) nil (list c))
-                                 (if (null cl) nil (list cl))))))
-      (cond
-        ((null san-cc) base)
-        (asan-p (cons san-cc base))
-        (t (append base (list san-cc))))))
+  ;; Collects the distinct C11 compilers for a plain build (gcc, cc, clang, then the resolved ALIEN_ML_SAN_CC), keeping
+  ;; the first of each realpath so an alias (cc -> gcc) never repeats a failing multi-second compile.
+  (def- find-c-compilers () -> (list str) (!fs-ro !exec)
+    (dedup-by-realpath (list (sh/which "gcc") (sh/which "cc") (sh/which "clang") (env-san-cc)) nil nil))
 
-  ;; Sanitizer compiler candidates in preference order: the resolved ALIEN_ML_SAN_CC, then clang on PATH (listed once).
-  (def- san-cc-candidates () -> (list str) (!fs-ro !exec)
-    (let ((env (env-san-cc))
-          (cl (sh/which "clang")))
-      (cond
-        ((null env) (if (null cl) nil (list cl)))
-        ((or (null cl) (equal cl env)) (list env))
-        (t (list env cl)))))
+  ;; Keeps the first candidate per realpath, in order, dropping nil entries.
+  (def- dedup-by-realpath ((cands (list (? str))) (seen (list str)) (acc (list str))) -> (list str) !exec
+    (if (null cands)
+      (reverse acc)
+      (let ((c (car cands)))
+        (if (not (stringp c))
+          (dedup-by-realpath (cdr cands) seen acc)
+          (let* ((rp (sh/realpath c))
+                 (k (if (stringp rp) rp c)))
+            (if (not (null (member k seen)))
+              (dedup-by-realpath (cdr cands) seen acc)
+              (dedup-by-realpath (cdr cands) (cons k seen) (cons c acc))))))))
 
-  ;; C11 probe that, like ext/ml/rt_common.h, includes the ASan interface header when built under ASan.
-  (def- san-probe-src () -> str
-    (cat "#if defined(__has_feature)\n#if __has_feature(address_sanitizer)\n#define SAN_PROBE_ASAN 1\n#endif\n#endif\n"
-         "#if defined(__SANITIZE_ADDRESS__) && !defined(SAN_PROBE_ASAN)\n#define SAN_PROBE_ASAN 1\n#endif\n"
-         "#ifdef SAN_PROBE_ASAN\n#include <sanitizer/asan_interface.h>\n#endif\n"
-         "int main(void) { return 0; }\n"))
+  ;; True when flags enable AddressSanitizer, whose probe must also find <sanitizer/asan_interface.h>.
+  (def- asan-flags-p ((flags (list str))) -> bool
+    (cond
+      ((null flags) nil)
+      ((and (s/starts-with (car flags) "-fsanitize=") (s/contains (car flags) "address")) t)
+      (t (asan-flags-p (cdr flags)))))
 
-  ;; Returns the first compiler in ccs whose probe build of src into bin with flags links and runs to exit 0, or "".
-  ;; bin is unlinked before every compile, so a candidate that exits 0 without writing it never runs a stale binary.
-  (def- first-san-cc ((ccs (list str)) (flags (list str)) (src str) (bin str)) -> str (!fs !exec)
-    (if (null ccs)
-      ""
-      (let* ((_w (write-file src (san-probe-src)))
-             (_u (sys-unlink bin))
-             (b (sh/exec-cmd (cons (car ccs) (cons "-std=c11" (append flags (list src "-o" bin)))) ""))
-             (ok (and (fx= (at b 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
-        (if ok (car ccs) (first-san-cc (cdr ccs) flags src bin)))))
-
-  ;; Probes the sanitizer compiler candidates in directory dir, then unlinks the probe source and binary so no
-  ;; san_cc_probe file outlives the call.
-  (def- probe-san-ccs ((flags (list str)) (dir str)) -> str (!fs !fs-ro !exec)
-    (let* ((src (sh/path-join dir "san_cc_probe.c"))
-           (bin (sh/path-join dir "san_cc_probe"))
-           (cc (first-san-cc (san-cc-candidates) flags src bin))
-           (_s (sys-unlink src))
-           (_b (sys-unlink bin)))
-      cc))
-
-  ;; Returns the first candidate whose sanitizer runtime and headers work with flags, or "" (the gate reports [SKIP]),
-  ;; probing in tmpdir (caller-owned) or else a private temp dir it removes; no san_cc_probe file outlives the call.
+  ;; Returns the compiler exp.san_probe finds for the gate's sanitizer flags (it compiles, links and runs a probe with
+  ;; them, requiring the ASan interface header under ASan), or "" so the gate reports [SKIP]. tmpdir is accepted for
+  ;; compatibility: the probe always works in, and removes, a private temporary directory.
   (def san-cc-for ((flags (list str)) (tmpdir str)) -> str (!fs !fs-ro !exec)
-    (if (and (fx> (len tmpdir) 0) (sh/dir-p tmpdir))
-      (probe-san-ccs flags tmpdir)
-      (let ((d (sh/mktemp-dir "alien-san-cc")))
-        (if (null d)
-          ""
-          (let* ((cc (probe-san-ccs flags d))
-                 (_rm (sh/rm-rf d)))
-            cc)))))
+    (let ((p (sp/probe-sanitizer-flags flags (asan-flags-p flags))))
+      (if (eq (car p) 'ok) (cdr p) "")))
 
-  ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary with a matching content-hash sidecar.
+  ;; Picks the compilers of a daemon build: for ASan+UBSan only the one exp.san_probe finds (it compiles, links and
+  ;; runs a sanitized probe), else every distinct C11 compiler. Returns `(ok . ccs)`, `(no-sanitizer . reason)` when no
+  ;; compiler can build sanitized programs, or `(no-cc . msg)` when no C11 compiler is installed.
+  (def- select-compilers ((asan-p bool)) -> (pair sym any) (!fs-ro !exec)
+    (if asan-p
+      (let ((p (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+        (if (eq (car p) 'ok)
+          (cons 'ok (list (cdr p)))
+          (cons 'no-sanitizer (cat "rt-build-daemon: " (cdr p)))))
+      (let ((ccs (find-c-compilers)))
+        (if (null ccs)
+          (cons 'no-cc "rt-build-daemon: no C11 compiler found")
+          (cons 'ok ccs)))))
+
+  ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary with a matching content-hash sidecar. Returns `(ok . path)`,
+  ;; `(no-cc . msg)` without a C11 compiler, `(no-sanitizer . reason)` for an ASan build on a host whose compilers cannot
+  ;; build sanitized programs (both a [SKIP] for callers), or `(err . msg)` when the sources fail to compile.
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((is-repo (and (sh/dir-p out-or-repo)
                          (sh/file-p (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c"))))
@@ -217,11 +204,11 @@
                    (sh/file-p sidecar-path)
                    (equal (s/trim (read-file sidecar-path)) src-hash))
             (cons 'ok out-path)
-            (let ((ccs (find-c-compilers asan-p)))
-              (if (null ccs)
-                (cons 'err "rt-build-daemon: no C11 compiler found")
+            (let ((sel (select-compilers asan-p)))
+              (if (not (eq (car sel) 'ok))
+                sel
                 (let* ((_mk (if is-repo (sh/mkdir-p bdir) nil))
-                       (res (try-compile-daemon ccs src-path out-path asan-p "no compiler succeeded")))
+                       (res (try-compile-daemon (cdr sel) src-path out-path asan-p "no compiler succeeded")))
                   (if (eq (car res) 'ok)
                     (let ((_wr (write-file sidecar-path (cat src-hash "\n"))))
                       res)

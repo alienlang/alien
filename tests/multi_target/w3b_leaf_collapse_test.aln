@@ -62,9 +62,11 @@
      (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))
     (t (w3b-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) nil))))
 
+;; True when `sym`'s body in objdump -d output contains no `call <needle>`; nil when `sym` never appears, so a renamed
+;; or missing symbol cannot pass vacuously.
 (def- w3b-no-call-needle-p ((rows (list str)) (sym str) (needle str) (in bool)) -> bool
   (cond
-    ((null rows) t)
+    ((null rows) in)
     (in (cond
           ((s/blank-p (car rows)) t)
           ((and (s/contains (car rows) "call") (s/contains (car rows) needle)) nil)

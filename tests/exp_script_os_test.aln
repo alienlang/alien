@@ -6,6 +6,7 @@
 (import exp.sh :as sh)
 (import exp.bench :as bench)
 (import exp.testkit :as tk)
+(import exp.san_probe :as sp)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty-or (name fallback) !exec
@@ -1179,6 +1180,135 @@
                         (at (tk/expect-rc "rc-extra" (vec 0 "out" "err" 1.0) 0) 0) t a36)))
     a37))
 
+;; Subprocess helper: tk/fail! prints its [FAIL] line and exits nonzero, although --call never maps a return value.
+(def helper-tk-fail () !io
+  (tk/fail! "tk boom"))
+
+;; Subprocess helper: tk/finish! prints the marker and returns 0 for "ok", and fails closed otherwise.
+(def helper-tk-finish (ok-s) !io
+  (tk/finish! (equal ok-s "ok") "TK_FINISH_MARKER" "tk finish not ok"))
+
+;; Subprocess helper: prints one tk/skip! line and one tk/skip-suite! declaration, then returns normally.
+(def helper-tk-skips () !io
+  (tk/skip! "tk gate" "why")
+  (tk/skip-suite! "tk suite" "reason")
+  0)
+
+;; Subprocess helper: probes ASan twice in one process and prints both outcomes (the second must come from the cache).
+(def helper-tk-probe () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-cc 'asan nil))
+         (b (sp/probe-sanitizer-cc 'asan nil)))
+    (print (cat "PROBE1 " (str (car a)) " " (cdr a)))
+    (print (cat "PROBE2 " (str (car b)) " " (cdr b)))
+    0))
+
+;; Subprocess helper: probes ASan, makes the probed compiler world-writable, and probes again; the cached ok must be
+;; re-validated with safe-exe-p, so the second probe rejects the now-unsafe compiler instead of trusting the cache.
+(def helper-tk-probe-chmod () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-cc 'asan nil))
+         (_c (if (eq (car a) 'ok) (sys-exec (list "chmod" "0777" (cdr a)) "") nil))
+         (b (sp/probe-sanitizer-cc 'asan nil)))
+    (print (cat "PROBE1 " (str (car a)) " " (cdr a)))
+    (print (cat "PROBE2 " (str (car b)) " " (cdr b)))
+    0))
+
+;; Writes an executable fake C compiler into dir: it logs each call to log, then writes copy-from (or nothing when
+;; copy-from is "") to its -o operand, so the probe's compile, link and run outcomes are scripted.
+(def write-fake-cc (dir name log copy-from) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\necho call >> '" log "'\nout=''; prev=''\n"
+                       "for a in \"$@\"; do [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       (if (equal copy-from "") "exit 0\n" (cat "cp '" copy-from "' \"$out\"\n"))))
+    (sh/chmod 493 p)
+    p))
+
+;; Runs helper-tk-probe in a child of self-bin with ALIEN_ML_SAN_CC=cc pinned (ALIEN_ML_SAN_CC_ONLY=1).
+(def run-pinned-probe (self-bin cc) !exec
+  (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc) (cons "ALIEN_ML_SAN_CC_ONLY" "1"))
+               (list self-bin "--call" "helper-tk-probe") ""))
+
+;; Like run-pinned-probe with extra environment pairs env and helper entry name.
+(def run-pinned-probe-env (self-bin cc env name) !exec
+  (sh/exec-env (append (list (cons "ALIEN_ML_SAN_CC" cc) (cons "ALIEN_ML_SAN_CC_ONLY" "1")) env)
+               (list self-bin "--call" name) ""))
+
+;; Counts the lines of a file through wc -l (0 when it is missing).
+(def count-file-lines (p) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "[ -f \"$1\" ] && wc -l < \"$1\" || echo 0" "_" p) "")))
+    (s-chomp (at r 1))))
+
+;; Exercise exp.testkit's fail-closed helpers in child processes (fail!/finish! exit status, skip!/skip-suite! lines),
+;; the fail-lines/has-skip-suite scanners, and exp.san_probe pinning, rejection, run failure, per-process cache, the
+;; private cache directory check (a cache dir that is not 0700 disables the cache) and re-validation of a cached ok.
+(def test-testkit-failclosed (acc) (!io !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "tk-fc"))
+         (self-bin (car (sys-argv)))
+         (log (sh/path-join td "cc.log"))
+         (cc-ok (write-fake-cc td "fakecc-ok" log "/bin/true"))
+         (cc-runfail (write-fake-cc td "fakecc-runfail" (sh/path-join td "rf.log") "/bin/false"))
+         (cc-noout (write-fake-cc td "fakecc-noout" (sh/path-join td "no.log") ""))
+         (r-fail (sh/exec-cmd (list self-bin "--call" "helper-tk-fail") ""))
+         (r-fin-ok (sh/exec-cmd (list self-bin "--call" "helper-tk-finish" "--args" "(\"ok\")") ""))
+         (r-fin-bad (sh/exec-cmd (list self-bin "--call" "helper-tk-finish" "--args" "(\"no\")") ""))
+         (r-skips (sh/exec-cmd (list self-bin "--call" "helper-tk-skips") ""))
+         (p-ok1 (run-pinned-probe self-bin cc-ok))
+         (calls1 (count-file-lines log))
+         (p-ok2 (run-pinned-probe self-bin cc-ok))
+         (calls2 (count-file-lines log))
+         (p-runfail (run-pinned-probe self-bin cc-runfail))
+         (p-noout (run-pinned-probe self-bin cc-noout))
+         (p-missing (run-pinned-probe self-bin (sh/path-join td "no-such-cc")))
+         (uid (s-chomp (at (sh/exec-cmd (list "id" "-u") "") 1)))
+         (td-open (sh/path-join td "open-tmp"))
+         (_mko (sh/exec-cmd (list "mkdir" "-p" "-m" "755" (sh/path-join td-open (cat "alien-san-" uid))) ""))
+         (log-open (sh/path-join td "open.log"))
+         (cc-open (write-fake-cc td "fakecc-open" log-open "/bin/true"))
+         (p-open (run-pinned-probe-env self-bin cc-open (list (cons "TMPDIR" td-open)) "helper-tk-probe"))
+         (calls-open (count-file-lines log-open))
+         (cc-chmod (write-fake-cc td "fakecc-chmod" (sh/path-join td "chmod.log") "/bin/true"))
+         (p-chmod (run-pinned-probe-env self-bin cc-chmod nil "helper-tk-probe-chmod"))
+         (bad-kind (xa-try (lambda () (sp/probe-sanitizer-cc 'bogus nil))))
+         (fl (tk/fail-lines (cat "ok\n  [FAIL] a\nM9_X_FAILED\nY_FAILED: why\nERROR: e\nnot FAILED\n"
+                                 "[SKIP] s\nLispError: l\nFAIL: f\nRT_FAILED_CODE is expected\nFAIL t_x: rc=1\nFAILOVER ok\n")))
+         (_rm (sh/rm-rf td))
+         (a1 (check-true "fail! exits nonzero" (not (fx= (at r-fail 0) 0)) acc))
+         (a2 (check-has "fail! prints its [FAIL] line on stdout" (at r-fail 1) "[FAIL] tk boom" a1))
+         (a3 (check-rc "finish! ok exits 0" r-fin-ok 0 a2))
+         (a4 (check-has "finish! ok prints the marker" (at r-fin-ok 1) "TK_FINISH_MARKER" a3))
+         (a5 (check-true "finish! not-ok exits nonzero without the marker"
+                         (and (not (fx= (at r-fin-bad 0) 0)) (fx< (string-find (at r-fin-bad 1) "TK_FINISH_MARKER" 0) 0))
+                         a4))
+         (a6 (check-has "finish! not-ok prints [FAIL]" (at r-fin-bad 1) "[FAIL] tk finish not ok" a5))
+         (a7 (check-eq "skip!/skip-suite! lines are counted by skip-scan" (tk/skip-scan (at r-skips 1))
+                       (list "[SKIP] tk gate: why" "[SKIP] tk suite: reason") a6))
+         (a8 (check-true "skip-suite! prints the sentinel" (tk/has-skip-suite (at r-skips 1)) a7))
+         (a9 (check-eq "has-skip-suite rejects a plain [SKIP]" (tk/has-skip-suite "[SKIP] x: y\n") nil a8))
+         (a10 (check-eq "fail-lines finds [FAIL], *_FAILED banners, ERROR, LispError and FAIL:"
+                        fl (list "[FAIL] a" "M9_X_FAILED" "Y_FAILED: why" "ERROR: e" "LispError: l" "FAIL: f" "FAIL t_x: rc=1")
+                        a9))
+         (a11 (check-eq "fail-lines on clean output" (tk/fail-lines "[PASS] x\n[SKIP] y: z\nALL PASS\n") nil a10))
+         (a12 (check-eq "sanitizer-flags tsan" (sp/sanitizer-flags 'tsan) (list "-fsanitize=thread") a11))
+         (a13 (check-eq "probe-sanitizer-cc raises on an unknown kind" (at bad-kind 0) 'err a12))
+         (a14 (check-has "probe pinned to a working cc returns ok" (at p-ok1 1) (cat "PROBE1 ok " cc-ok) a13))
+         (a15 (check-has "probe repeats ok from the cache" (at p-ok1 1) (cat "PROBE2 ok " cc-ok) a14))
+         (a16 (check-eq "probe is cached per process (one compiler call for two probes)" calls1 "1" a15))
+         (a17 (check-eq "probe cache is per process (a new process probes again)" calls2 "2" a16))
+         (a18 (check-has "probe skips when the probe binary fails" (at p-runfail 1) "probe binary exited 1" a17))
+         (a19 (check-has "probe skips a compiler that writes no binary" (at p-noout 1) "without writing the probe binary" a18))
+         (a20 (check-has "probe reports a rejected ALIEN_ML_SAN_CC" (at p-missing 1) "not found or not a safe executable"
+                         a19))
+         (a21 (check-has "second process repeats the pinned ok" (at p-ok2 1) (cat "PROBE1 ok " cc-ok) a20))
+         (a22 (check-eq "has-output-line matches a whole trimmed line" (tk/has-output-line "x\n  42  \ny\n" "42") t a21))
+         (a23 (check-eq "has-output-line matches the quoted return form" (tk/has-output-line "\"t\"\n" "t") t a22))
+         (a24 (check-eq "has-output-line rejects a substring of a line" (tk/has-output-line "not_ok_broken_error\n" "t") nil a23))
+         (a25 (check-eq "has-output-line rejects an empty marker" (tk/has-output-line "\n" "") nil a24))
+         (a26 (check-has "probe still answers with a non-private cache dir" (at p-open 1) (cat "PROBE2 ok " cc-open) a25))
+         (a27 (check-eq "a cache dir that is not 0700 is never used (two compiler calls in one process)" calls-open "2" a26))
+         (a28 (check-has "first probe accepts the safe compiler" (at p-chmod 1) (cat "PROBE1 ok " cc-chmod) a27))
+         (a29 (check-has "a cached ok is re-validated (a now world-writable compiler is rejected)" (at p-chmod 1)
+                         "PROBE2 skip" a28)))
+    a29))
+
 ;; Subprocess helper verifying exec-in-dir and exec-ulimit-v preserve inherited im/iv/d env vars (R1-F4).
 (def helper-probe-env-vars (dir) (!io !exec)
   (list (at (sh/exec-in-dir dir nil (list "printenv" "im") "") 1)
@@ -1513,8 +1643,9 @@
          (a11 (test-sh-equals-env a10))
          (a12 (test-sh-mktemp-hardening a11))
          (a13 (test-sh-env-precedence a12))
-         (passed (car a13))
-         (failed (cdr a13)))
+         (a14 (test-testkit-failclosed a13))
+         (passed (car a14))
+         (failed (cdr a14)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))

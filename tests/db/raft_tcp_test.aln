@@ -4,6 +4,7 @@
 ;;;   build/alien --acr -O1 --lib-dir lib --file tests/db/raft_tcp_test.aln --run main
 
 (import result :as res)
+(import exp.testkit :as tk)
 (import acr_net :as net)
 (import exp.db.types :as dbt)
 (import exp.db.acr_raft_tcp :as rtcp)
@@ -424,9 +425,11 @@
                               (progn (print "[PASS] ALL 8 STEPS PASSED (3-process TCP Raft kill -9 + catch-up)") 0)
                               1))))))))))))))))
 
-;; Dual-mode entrypoint: runs child Raft node when --node-id is present, else runs the cluster test.
+;; Dual-mode entrypoint: runs child Raft node when --node-id is present, else runs the cluster test, whose nonzero
+;; status (each failing step prints its [FAIL] line) exits nonzero via tk/fail! instead of a silent exit 0.
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let ((args (cli-args)))
     (if (has-node-id-arg args)
       (rtcp/raft-tcp-node-main args)
-      (run-cluster-test))))
+      (let ((rc (run-cluster-test)))
+        (if (fx= rc 0) 0 (tk/fail! (cat "raft_tcp_test: cluster test failed (status " (str rc) ")")))))))

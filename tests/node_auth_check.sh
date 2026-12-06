@@ -75,14 +75,16 @@ attempt() {
   if [ "$(stat -c %s "$W/g.bin")" != 40 ]; then echo "FAIL: $name: no 40-byte greeting"; exec 3>&-; fail=1; return; fi
   ( cd "$W" && "${RUN_ARR[@]}" "$W/mac" --call resp --args "($flip)" >/dev/null )
   cat "$W/resp.bin" >&3
-  timeout 3 head -c 32 <&3 > "$W/reply.bin" || true
+  # A rejected MAC must make the server CLOSE the connection: a read that times out (124) means it hung instead.
+  rrc=0; timeout 3 head -c 32 <&3 > "$W/reply.bin" || rrc=$?
   exec 3>&-
   got=$(stat -c %s "$W/reply.bin")
   if [ "$want" = ok ]; then
     if [ "$got" = 32 ] && cmp -s "$W/reply.bin" "$W/expect.bin"; then echo "ok: $name accepted (server MAC verified)"
     else echo "FAIL: $name: expected the server MAC, got $got bytes"; fail=1; fi
   else
-    if [ "$got" = 0 ]; then echo "ok: $name rejected (connection closed, no reply)"
+    if [ "$rrc" -eq 124 ]; then echo "FAIL: $name: the server neither answered nor closed the connection within 3 s"; fail=1
+    elif [ "$got" = 0 ]; then echo "ok: $name rejected (connection closed, no reply)"
     else echo "FAIL: $name: a forged MAC was ANSWERED ($got bytes)"; fail=1; fi
   fi
 }

@@ -10,6 +10,7 @@
 (import exp.str :as s)
 (import exp.sh :as sh)
 (import exp.sjson :as j)
+(import exp.testkit :as tk)
 
 ;; Return a non-empty environment variable value or nil when unset or empty.
 (def env-nonempty-nil (name) !exec
@@ -104,8 +105,17 @@
     ((s/starts-with (s/trim (car lines)) "[SKIP]") (skip-count (cdr lines) (fx+ n 1)))
     (t (skip-count (cdr lines) n))))
 
-;; Run one test command, requiring its success marker on stdout and reporting elapsed wall time.
-;; Exit 0 without the marker is a failure unless stdout reports [SKIP] (a whole-suite skip).
+;; Counts a declared whole-suite skip: its [SKIP] lines, or one skip for a bare sentinel, so it never vanishes.
+(def- tally-suite-skip ((label str) (lines (list str)) (tally (list i64))) -> (list i64) !io
+  (if (fx> (skip-count lines 0) 0)
+    (tally-skips lines tally t)
+    (progn
+      (print (cat "[SKIP] " label ": whole-suite skip declared without a [SKIP] reason"))
+      (tally-skip tally))))
+
+;; Run one test command, requiring its success marker on stdout and reporting elapsed wall time. Exit 0 without the
+;; marker fails closed (child output shown) unless stdout declares a whole-suite skip with the tk/skip-suite! sentinel
+;; and no failure line ([FAIL], ERROR, a *_FAILED banner: tk/fail-lines) appears; any other [SKIP] never excuses it.
 (def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
   (let* ((start (sys-time-ns))
          (res (sh/exec-in-dir repo-dir env-pairs argv ""))
@@ -120,11 +130,11 @@
        (print (cat "[FAIL] " label ": exited non-zero (" (str rc) ")"))
        (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)
        (tally-skips lines (tally-fail tally) nil))
-      ;; A whole-suite [SKIP] (optional host tool absent) counts only its skips, never a [PASS].
-      ((and (stringp marker) (not (s/contains stdout marker)) (fx> (skip-count (s/split-lines stdout) 0) 0))
-       (tally-skips lines tally t))
+      ((and (stringp marker) (not (s/contains stdout marker)) (tk/has-skip-suite stdout) (null (tk/fail-lines out)))
+       (tally-suite-skip label lines tally))
       ((and (stringp marker) (not (s/contains stdout marker)))
-       (print (cat "[FAIL] " label ": missing " marker " marker"))
+       (print (cat "[FAIL] " label ": missing " marker " marker"
+                   (if (tk/has-skip-suite stdout) " (whole-suite skip declared, but a failure line was printed)" "")))
        (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)
        (tally-skips lines (tally-fail tally) nil))
       (t
@@ -888,18 +898,19 @@
 ;; own steps.
 (def- m12-cpu-tests () -> (list (list any))
   (let ((cc (list (list "cc")))
+        (cc-timeout (list (list "cc") (list "timeout")))
         (any-cc (list (list "gcc" "cc" "clang"))))
     (list (list "m12_bh1_fused_plan_test" "main" "M12_BH1_FUSED_PLAN_PASSED" any-cc nil)
           (list "m12_bh3_dist_ckpt_ag_test" "main" "M12_BH3_ALL_TESTS_PASSED" cc nil)
           (list "m12_bh4_recsys_ann_ptx_test" "main" "M12_BH4_ALL_PASSED" nil nil)
-          (list "m12_bh5_cuda_static_test" "xa-cli-main" "M12_BH5_CUDA_STATIC_PASSED" cc (list 'o1))
+          (list "m12_bh5_cuda_static_test" "xa-cli-main" "M12_BH5_CUDA_STATIC_PASSED" cc-timeout (list 'o1))
           (list "m12_bh6_cuda_flash_xform_test" "xa-cli-main" "M12_BH6_CUDA_FLASH_XFORM_PASSED" any-cc (list 'o1))
           (list "m12_bh7_pure_compiler_sim_test" "main" "M12_BH7_PURE_COMPILER_SIM_ALL_PASSED" nil nil)
           (list "m12_bh8_ptx_bpe_lora_data_test" "main" "M12_BH8_ALL_PASSED" nil nil)
           (list "m12_bh9_rt_wrappers_test" "main" "PASS: m12_bh9_rt_wrappers_test" any-cc nil)
           (list "m12_bh10_cuda_plan_cublaslt_test" "xa-cli-main" "M12_BH10_CUDA_PLAN_PASSED" cc (list 'o1 'rt))
           (list "m12_bh11_gpu_verify_ptx_emit_test" "main" "M12_BH11_GPU_VERIFY_PTX_EMIT_ALL_PASSED" nil nil)
-          (list "m12_bh12_nccl_alloc_memplan_test" "xa-cli-main" "M12_BH12_NCCL_ALLOC_MEMPLAN_PASSED" cc (list 'o1))
+          (list "m12_bh12_nccl_alloc_memplan_test" "xa-cli-main" "M12_BH12_NCCL_ALLOC_MEMPLAN_PASSED" cc-timeout (list 'o1))
           (list "m12_opt2_xform_lowering_test" "main" "M12_OPT2_XFORM_LOWERING_PASSED" any-cc nil)
           (list "m12_opt4_ann_hstu_tbe_test" "main" "M12_OPT4_ALL_PASSED" (list (list "gcc" "cc")) (list 'rt))
           (list "m12_opt6_dist_optim_ckpt_test" "main" "M12_OPT6_ALL_TESTS_PASSED" any-cc (list 'rt))
@@ -969,7 +980,8 @@
 
 ;; Preflight gaps of one m12 table entry, from its test source: building alien-ml-rt needs a group of C compilers
 ;; rt-build-daemon accepts, a compiler the test runs itself needs a group limited to the compilers it runs, and python3
-;; needs either a python3 need or the test's own [SKIP] path for a missing interpreter.
+;; needs either a python3 need or the test's own [SKIP] path (a literal [SKIP], tk/skip! or tk/skip-suite!) for a
+;; missing interpreter.
 (def- m12-needs-gaps ((repo-dir str) (tc (list any))) -> (list str) !fs-ro
   (let* ((name (nth 0 tc))
          (needs (nth 3 tc))
@@ -983,7 +995,8 @@
                       (list (cat name " runs " (s/join-nonempty direct "/") " without a need limited to them"))
                       nil)
                     (if (and (s/contains src "python3") (not (needs-has-p needs "python3"))
-                             (not (s/contains src "[SKIP]")))
+                             (not (or (s/contains src "[SKIP]") (s/contains src "(tk/skip-suite! ")
+                                      (s/contains src "(tk/skip! "))))
                       (list (cat name " runs python3 without a python3 need or its own [SKIP]"))
                       nil)))))
 
@@ -1916,10 +1929,16 @@
                               (s-cnt (at tally 2)))
                          (print "")
                          (print (cat "=== ML Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed, " (str s-cnt) " skipped ==="))
-                         (if (fx= f-cnt 0)
-                           (progn
-                             (print "All executed ML tests PASSED!")
-                             0)
-                           (progn
-                             (print "Some ML tests FAILED!")
-                             1)))))))))))))))
+                         (cond
+                           ((fx> f-cnt 0)
+                            (print "Some ML tests FAILED!")
+                            1)
+                           ((fx= p-cnt 0)
+                            (print "No ML test PASSED: every selected suite was skipped, so nothing was verified (FAIL)")
+                            1)
+                           ((fx> s-cnt 0)
+                            (print (cat "All executed ML tests PASSED-WITH-SKIPS (" (str s-cnt) " skipped)"))
+                            0)
+                           (t
+                            (print "All executed ML tests PASSED!")
+                            0)))))))))))))))

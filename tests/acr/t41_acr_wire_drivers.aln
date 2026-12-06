@@ -796,6 +796,16 @@
              ((:after 5000) nil)))))))
   t)
 
+;; Re-listens on port, retrying every 100 ms (tries times) while a stopped mock server's listener finishes closing; nil
+;; only when the port stays unavailable (a leaked listener or a missing SO_REUSEADDR), which the caller fails on.
+(def- relisten-port ((port i64) (tries i64)) -> (? (pair i64 i64)) (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (or (not (null lp)) (fx<= tries 0))
+      lp
+      (progn
+        (sleep-ms 100)
+        (relisten-port port (fx- tries 1))))))
+
 ;; Run the transient-reconnect regression (#1): a failed lazy reconnect never permanently shrinks the pool.
 (def- test-redis-pool-reconnect ((kv (pid MockKvMsg))) -> bool (!io !actors)
   (let ((lp (net/acr-tcp-listen-opt 0)))
@@ -817,10 +827,11 @@
              (check "pool2 reconnect while server down -> Err" (is-err (redis/redis-pool-cmd-opts pool (list "PING") 3000)))
              (check "pool2 reconnect failure reported promptly" (fx< (elapsed-ms t0) 2500)))
            (check "pool2 capacity not shrunk by failure" (wait-pool pool 0 0 40))
-           ;; Bring the server back on the same port: the pool reconnects lazily.
-           (let ((lp2 (net/acr-tcp-listen-opt port)))
+           ;; Bring the server back on the same port: the pool reconnects lazily. A port that cannot be re-listened
+           ;; within about 2 s means the old listener leaked, a failure rather than a skip.
+           (let ((lp2 (relisten-port port 20)))
              (if (null lp2)
-               (print "[SKIP] t41 pool2 recovery: could not re-listen on the same port")
+               (check "pool2 recovery: re-listen on the same port after the mock server stopped" nil)
                (let* ((lfd2 (car lp2))
                       (srv2 (spawn (lambda () (mock-redis-accept lfd2 kv)) nil)))
                  (check "pool2 recovers after server restart"

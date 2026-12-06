@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 0 structs | 60 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 61 effectful]
 // effects: sys-exec=23, spawn=11
 package alien
 
@@ -3108,10 +3108,28 @@ func xatVerifyOsBuiltins(td any) any {
 	}
 }
 
-// Run `alien-eval --self-test` when the evaluator binary is present.
-// !caps: (!fs-ro !exec)
-func xatVerifyEvalBin(evalBin any) (any, any) {
+// Forward each `[SKIP]` line a child self-test printed to the phase's skips.log under tool tag "=" (printed verbatim),
+// so a skipped child check makes the phase PASS-WITH-SKIPS instead of vanishing behind its PASS.
+// !caps: (!io !fs)
+func xatForwardChildSkips(lines any, td any) any {
+	if (lines == nil) {
+		return nil
+	} else {
+		ln := xatTrim(alHead(lines))
+		sk := xatTdOf(td)
+		if (alTruthy(xatStartswith(ln, "[SKIP] ")) && (!(alEqual(sk, "")))) {
+			print(alCat("  ", ln))
+			appendFile(alCat(sk, "/skips.log"), alCat("=|", alSub(ln, 7, alLen(ln)), "\n"))
+		}
+		return xatForwardChildSkips(alTail(lines), td)
+	}
+}
+
+// Run `alien-eval --self-test` when the evaluator binary is present; a missing binary is logged as a skip.
+// !caps: (!io !fs !fs-ro !exec)
+func xatVerifyEvalBin(evalBin any, td any) (any, any) {
 	if (alEqual(evalBin, "") || (xatStatExists(evalBin) == nil)) {
+		xatSkip("alien-eval", "Phase 6 alien-eval --self-test", td)
 		return nil, "eval:skip"
 	} else {
 		ok, out, err := xatExecCheck([]any{evalBin, "--self-test"}, "", "Phase6 eval --self-test")
@@ -3123,16 +3141,23 @@ func xatVerifyEvalBin(evalBin any) (any, any) {
 	}
 }
 
-// Run `alien-link --self-test` plus cold, warm, and 1-file-edit incremental XAO link verification.
-// !caps: (!fs !exec)
+// Run `alien-link --self-test` (with this phase's compiler, its [SKIP] lines forwarded) plus cold, warm, and 1-file-edit
+// incremental XAO link verification; a missing linker binary is logged as a skip.
+// !caps: (!io !fs !exec)
 func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 	if (alEqual(linkerBin, "") || (xatStatExists(linkerBin) == nil)) {
+		xatSkip("alien-link", "Phase 6 alien-link --self-test and XAO links", td)
 		return nil, "linker:skip"
 	} else {
-		ok0, out0, err0 := xatExecCheck([]any{linkerBin, "--self-test"}, "", "Phase6 linker --self-test")
+		ok0, out0, err0 := xatExecCheck(
+	[]any{linkerBin, "--self-test", "--compiler", comp},
+	"",
+	"Phase6 linker --self-test",
+)
 		if (ok0 == nil) {
 			return out0, "linker:FAIL"
 		} else {
+			_sk := xatForwardChildSkips(xatSplitLinesLoop(out0, 0, alLen(out0), nil), td)
 			xa := xatPutFile(
 				td,
 				"xao_a.aln",
@@ -3464,10 +3489,11 @@ func xatVerifyLinkerXmod(linkerBin any, comp any, td any) any {
 	}
 }
 
-// Verify the standalone `alien` CLI compiles and runs a program.
+// Verify the standalone `alien` CLI compiles and runs a program; a missing CLI binary is logged as a skip.
 // !caps: (!io !fs !exec)
 func xatVerifyCliBin(cliBin any, comp any, td any) (any, any) {
 	if (alEqual(cliBin, "") || (xatStatExists(cliBin) == nil)) {
+		xatSkip("alien", "Phase 6 alien CLI ELF run", td)
 		return nil, "cli:skip"
 	} else {
 		src := xatPutFile(
@@ -3498,7 +3524,7 @@ func xatRunPhase6(cfg any, td any) any {
 		func() any {
 			return xatBindErr(
 				eEv(sEv),
-				xatVerifyEvalBin(alGet(cfg, "eval")),
+				xatVerifyEvalBin(alGet(cfg, "eval"), td),
 				xatBindErr(
 					eLk(sLk),
 					xatVerifyLinkerBin(alGet(cfg, "linker"), comp, td),

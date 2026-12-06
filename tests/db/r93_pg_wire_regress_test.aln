@@ -30,6 +30,7 @@
 (import exp.db.acr_pg_srv :as pgsrv)
 (import acr_pg :as pg)
 (import acr_net :as net)
+(import exp.testkit :as tk)
 
 ;; Prints a failure line for name unless ok holds, returning ok.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -386,7 +387,8 @@
               (fx>= (string-find attrs (cat (field "x") (field "701")) 0) 0))
          (chk "pg_attribute still reports an int8 column as 20" (fx>= (string-find attrs (cat (field "n") (field "20")) 0) 0)))))
 
-;; Starts a memory shard with a counter table and a password PG server, runs every section, returns 0 on success.
+;; Starts a memory shard with a counter table and a password PG server, runs every section, returns 0 on success and
+;; exits nonzero via tk/finish! otherwise.
 (def main () -> i64 (!actors !io !fs !fs-ro !try)
   (match (sh/db-shard-start 0 (cat "/tmp/alndb_r93_pg_" (str (sys-time-ns))) "0123456789abcdef" (stor/DurableMemory) 100000 0)
     ((res/Err e) (progn (print (cat "[FAIL] shard start: " (dbt/db-err-msg e))) 1))
@@ -412,6 +414,6 @@
                            (_s (pgsrv/pg-srv-stop srv)))
                       (and t2 t3 t4 t5 t6 t7 t8 t9)))))
             (_st (sh/db-shard-stop shard)))
-       (if (and t1 t23)
-         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint/int-bind/bind-count/range/float-catalog regressions ALL PASSED") 0)
-         (progn (print "[FAIL] AlienDB r93 PG wire regressions had failures") 1))))))
+       (tk/finish! (and t1 t23)
+                   "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint/int-bind/bind-count/range/float-catalog regressions ALL PASSED"
+                   "AlienDB r93 PG wire regressions had failures")))))

@@ -9,6 +9,7 @@
 (import exp.db.acr_2pc :as pc)
 (import exp.db.acr_raft_tcp :as raft)
 (import exp.db.acr_raft_2pc :as ha)
+(import exp.testkit :as tk)
 
 ;; Fail the current scratch case with its original storage error.
 (def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a
@@ -250,4 +251,5 @@
       (let ((tier (in-storage-scratch "tier" tier-tests))
             (spill (in-storage-scratch "interrupted spill" interrupted-spill))
             (ha-ok (in-storage-scratch "raft" start-ha)))
-        (if (and tier spill ha-ok) 0 1)))))
+        (tk/finish! (and tier spill ha-ok) "[PASS] fullstack_tier25_raft2pc: tier, interrupted spill and raft 2PC checks passed"
+                    "fullstack_tier25_raft2pc: a tier, interrupted spill or raft 2PC check failed")))))

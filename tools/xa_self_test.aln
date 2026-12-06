@@ -192,7 +192,8 @@
     ((not (null (get cfg "phases"))) (xat-order-phase-deps (get cfg "phases") nil))
     (t (xat-all-phase-nums))))
 
-;; Pretty-print each `tool|label` record from `skips.log` in the final test summary.
+;; Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
+;; printed verbatim).
 (def xat-print-skips-loop (s idx n) (!io)
   (if (fx>= idx n)
     nil
@@ -203,7 +204,8 @@
       (if (fx< bar 0)
         nil
         (let ((tool (sub line 0 bar)) (label (sub line (fx+ bar 1) (len line))))
-          (print (cat "  [SKIP] " label (if (equal tool "Darwin") " on Darwin" (cat ": " tool " not found"))))))
+          (print (cat "  [SKIP] " label (cond ((equal tool "Darwin") " on Darwin") ((equal tool "=") "")
+                                              (t (cat ": " tool " not found")))))))
       (xat-print-skips-loop s (fx+ end 1) n))))
 
 ;; Runs selected phases sequentially, threading Phase 1 parity output into Phase 3.

@@ -249,21 +249,30 @@
 ;; Gate 1: Build alien-ml-rt, alien-ml-rt-asan, and mock_libcuda.so
 ;; ---------------------------------------------------------------------------
 
-;; Compile alien-ml-rt, alien-ml-rt-asan, and mock_libcuda.so into tmpdir, returning their paths.
-(def build-gate (tmpdir) (!fs !fs-ro !exec)
+;; Compile alien-ml-rt, alien-ml-rt-asan, and mock_libcuda.so into tmpdir, returning their paths. The ASan path is ""
+;; after a [SKIP] when no compiler can build sanitized programs (rt-build-daemon's no-sanitizer result); any other
+;; ASan build failure fails the gate.
+(def build-gate (tmpdir) (!io !fs !fs-ro !exec)
   (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt"))
          (rt-asan-bin (sh/path-join tmpdir "alien-ml-rt-asan"))
          (mock-so (sh/path-join tmpdir "mock_libcuda.so"))
          (_b1 (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))
-         (_b2 (assert-ok "build alien-ml-rt-asan" (rt/rt-build-daemon rt-asan-bin t)))
+         (b2 (rt/rt-build-daemon rt-asan-bin t))
+         (asan-ok (if (eq (car b2) 'no-sanitizer)
+                    (progn
+                      (print (cat "[SKIP] M2a-6 ASan/UBSan gate: " (cdr b2)))
+                      nil)
+                    (progn
+                      (assert-ok "build alien-ml-rt-asan" b2)
+                      t)))
          (cc-res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                     "-fPIC" "-shared" "-o" mock-so "ext/ml/mock_libcuda.c")
                               "")))
     (assert-true (cat "build mock_libcuda.so failed: " (at cc-res 2)) (fx= (at cc-res 0) 0))
     (assert-true "alien-ml-rt exists" (sh/file-p rt-bin))
-    (assert-true "alien-ml-rt-asan exists" (sh/file-p rt-asan-bin))
+    (assert-true "alien-ml-rt-asan exists" (or (not asan-ok) (sh/file-p rt-asan-bin)))
     (assert-true "mock_libcuda.so exists" (sh/file-p mock-so))
-    (list rt-bin rt-asan-bin mock-so)))
+    (list rt-bin (if asan-ok rt-asan-bin "") mock-so)))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: All 7 Alien-S-GPU Kernels x 21 Golden Cases + Atomic/OOB/Alias
@@ -1379,7 +1388,7 @@
                   (let ((stop-val (assert-ok "stop cpu daemon" (rt/rt-stop sess))))
                     (assert-true "cpu proc-wait returned integer" (numberp stop-val))
                     (assert-eq "cpu proc-wait == 0" 0 stop-val))
-                  (test-asan-ubsan-gate rt-asan-bin)
+                  (if (fx> (len rt-asan-bin) 0) (test-asan-ubsan-gate rt-asan-bin) nil)
                   0))))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))

@@ -2,6 +2,7 @@
 ;;; Exercises persistent indexes, binary recovery, SI schedules, SQL validation, and AlienGraph invariants.
 
 (import result :as res)
+(import exp.testkit :as tk)
 (import exp.db.types :as dbt)
 (import exp.db.btree :as bt)
 (import exp.db.store :as st)
@@ -736,7 +737,8 @@
          (fx= (gr/graph-edge-count s2 1 'links_to) 1)
          (fx= (gr/graph-edge-count s3 1 'links_to) 0))))
 
-;; Execute every deterministic fuzz phase and return zero only when all invariants hold.
+;; Execute every deterministic fuzz phase and return zero only when all invariants hold; otherwise exit nonzero via
+;; tk/finish!.
 (def main () -> i64 (!io !try)
   (let* ((bt-ok (check "B+Tree and OrdTree differential oracle" (fuzz-btrees)))
          (bulk-ok (check "bulk tree deletion and refill" (fuzz-bulk 4283 200)))
@@ -748,6 +750,5 @@
          (sql-ok (check "SQL renderer and compatibility validation" (fuzz-sql-loop sql-snap 0 200)))
          (quote-ok (check "SQL dialect quoting and bind ordering" (fuzz-quoting 27183 200)))
          (graph-ok (check "AlienGraph and refill fence differential" (fuzz-graph))))
-    (if (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok graph-ok)
-      (progn (print "[OK] db-fuzz: all deterministic invariants") 0)
-      1)))
+    (tk/finish! (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok graph-ok) "[OK] db-fuzz: all deterministic invariants"
+                "db-fuzz: a deterministic invariant failed")))

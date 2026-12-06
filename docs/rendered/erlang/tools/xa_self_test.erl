@@ -350,7 +350,8 @@ xat_selected_phases(Cfg) ->
         end
     end.
 
-%% Pretty-print each `tool|label` record from `skips.log` in the final test summary.
+%% Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
+%% printed verbatim).
 % !caps: (!io)
 xat_print_skips_loop(S, Idx, N) ->
     case (Idx >= N) of
@@ -371,7 +372,10 @@ xat_print_skips_loop(S, Idx, N) ->
                     print(
                         ("  [SKIP] " ++ Label ++ case (Tool =:= "Darwin") of
                             true -> " on Darwin";
-                            false -> (": " ++ Tool ++ " not found")
+                            false -> case (Tool =:= "=") of
+                                true -> "";
+                                false -> (": " ++ Tool ++ " not found")
+                            end
                         end)
                     )
             end,

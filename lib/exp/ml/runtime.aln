@@ -365,7 +365,9 @@
   ;; Daemon build, startup, shutdown, and V1 RPC transport
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds or validates the cached daemon at a binary path or under a repository root.
+  ;; Builds or validates the cached daemon at a binary path or under a repository root: `(ok . path)`, `(err . msg)`
+  ;; for a real build failure, or `(no-cc . msg)` / `(no-sanitizer . reason)` (asan-p) when the host lacks a C11
+  ;; compiler or sanitizer runtimes, which a test reports as [SKIP], never as a pass.
   (def rt-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (builder/build-daemon out-or-repo asan-p))
 

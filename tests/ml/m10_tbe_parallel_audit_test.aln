@@ -21,6 +21,8 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
+(import exp.san_probe :as sp)
 
 ;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
 (def- check ((label str) (ok bool)) -> bool
@@ -616,44 +618,53 @@
     (print (cat "  [PASS] " label " (TBE_BWD" (out-line out "coverage: TBE_BWD") ")"))
     (out-line out "DUMP_HASH=")))
 
-;; Runs one optional sanitizer build: [SKIP] when it did not build, else it must pass with no report.
-(def- run-sanitized! ((label str) (built bool) (log str) (bin str) (env (list str)) (args (list str)))
-  -> bool (!io !fs-ro !exec !try)
-  (if (not built)
-    (let ((_m (print (cat "  [SKIP] " label ": the compiler cannot build it ("
-                          (s/trim (sh/read-file-or log "")) ")")))) t)
-    (let* ((r (run-harness! bin env args))
-           (out (cat (at r 1) (at r 2))))
-      (check (cat label ": rc " (str (at r 0)) ": " out)
-             (and (fx= (at r 0) 0) (s/contains out "TBE_AUDIT_OK")
-                  (not (s/contains out "Sanitizer")) (not (s/contains out "runtime error"))))
-      (print (cat "  [PASS] " label))
-      t)))
+;; Runs one optional sanitizer build: [SKIP] when no compiler can build that sanitizer (the probe's reason), a failure
+;; when the probed compiler did not build the harness, else it must pass with no sanitizer report.
+(def- run-sanitized! ((label str) (probe (pair sym str)) (built bool) (log str) (bin str) (env (list str))
+                      (args (list str))) -> bool (!io !fs-ro !exec !try)
+  (cond
+    ((not (eq (car probe) 'ok))
+     (let ((_m (print (cat "  [SKIP] " label ": " (cdr probe))))) t))
+    ((not built)
+     (check (cat label ": the harness failed to build with " (cdr probe) ": " (s/trim (sh/read-file-or log ""))) nil))
+    (t
+     (let* ((r (run-harness! bin env args))
+            (out (cat (at r 1) (at r 2))))
+       (check (cat label ": rc " (str (at r 0)) ": " out)
+              (and (fx= (at r 0) 0) (s/contains out "TBE_AUDIT_OK")
+                   (not (s/contains out "Sanitizer")) (not (s/contains out "runtime error"))))
+       (print (cat "  [PASS] " label))
+       t))))
 
-;; Picks the sanitizer compiler: ALIEN_ML_SAN_CC, then clang, then cc.
-(def- sanitizer-cc ((cc str)) -> str (!fs-ro !exec)
-  (let ((san-env (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
-        (cl (sh/which "clang")))
-    (cond ((and (fx> (len san-env) 0) (sh/file-p san-env)) san-env) ((stringp cl) cl) (t cc))))
+;; Spawns a sanitized harness build with the compiler probe found, or returns -1 (not spawned) for a skipped probe.
+(def- spawn-san-build! ((probe (pair sym str)) (flags (list str)) (src str) (out str) (log str)) -> i64 !exec
+  (if (eq (car probe) 'ok) (spawn-build! (cdr probe) flags src out log) -1))
+
+;; True when a sanitized build was spawned (h >= 0) and exited 0.
+(def- san-built-p ((h i64)) -> bool !exec
+  (and (fx>= h 0) (fx= 0 (proc-wait h))))
 
 ;; Builds the five harness variants in parallel, runs them, and compares the ISA hashes.
 (def- audit! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join dir "tbe_audit.c"))
          (_w (check "write harness source" (sh/write-atomic src (harness-src) 384)))
-         (scc (sanitizer-cc cc))
+         (asan-p (sp/probe-sanitizer-cc 'asan-ubsan nil))
+         (tsan-p (sp/probe-sanitizer-cc 'tsan nil))
+         (msan-p (sp/probe-sanitizer-cc 'msan nil))
          (p (lambda ((n str)) -> str (sh/path-join dir n)))
          (native (spawn-build! cc (append (base-flags "-O2") (list "-march=native")) src (funcall p "ta_native") (funcall p "native.log")))
          (scalar (spawn-build! cc (append (base-flags "-O2") (list "-march=native" "-mno-avx512f")) src (funcall p "ta_scalar") (funcall p "scalar.log")))
-         (asan (spawn-build! scc (append (base-flags "-O1") (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-                             src (funcall p "ta_asan") (funcall p "asan.log")))
-         (tsan (spawn-build! scc (append (base-flags "-O1") (list "-g" "-fsanitize=thread")) src (funcall p "ta_tsan") (funcall p "tsan.log")))
-         (msan (spawn-build! scc (append (base-flags "-O1") (list "-g" "-fsanitize=memory" "-fno-omit-frame-pointer"))
-                             src (funcall p "ta_msan") (funcall p "msan.log")))
+         (asan (spawn-san-build! asan-p (append (base-flags "-O1") (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+                                 src (funcall p "ta_asan") (funcall p "asan.log")))
+         (tsan (spawn-san-build! tsan-p (append (base-flags "-O1") (list "-g" "-fsanitize=thread")) src (funcall p "ta_tsan")
+                                 (funcall p "tsan.log")))
+         (msan (spawn-san-build! msan-p (append (base-flags "-O1") (list "-g" "-fsanitize=memory" "-fno-omit-frame-pointer"))
+                                 src (funcall p "ta_msan") (funcall p "msan.log")))
          (native-ok (fx= 0 (proc-wait native)))
          (scalar-ok (fx= 0 (proc-wait scalar)))
-         (asan-ok (fx= 0 (proc-wait asan)))
-         (tsan-ok (fx= 0 (proc-wait tsan)))
-         (msan-ok (fx= 0 (proc-wait msan))))
+         (asan-ok (san-built-p asan))
+         (tsan-ok (san-built-p tsan))
+         (msan-ok (san-built-p msan)))
     (check (cat "build the harness with " cc ": " (sh/read-file-or (funcall p "native.log") "")) native-ok)
     (let ((h-native (run-required! "A1-A4 native build, 1/2/3/5/8/16 threads" (funcall p "ta_native") (list "-" "36" "--concurrent"))))
       (check "native build printed an output hash" (fx= (len h-native) 16))
@@ -663,22 +674,25 @@
                  (equal h-native h-scalar))
           (print (cat "  [PASS] A5 AVX-512F == scalar output hash " h-native)))
         (print "  [SKIP] A5 scalar build: the compiler rejects -mno-avx512f (not x86-64)")))
-    (run-sanitized! "A6 ASan+UBSan sweep" asan-ok (funcall p "asan.log") (funcall p "ta_asan")
+    (run-sanitized! "A6 ASan+UBSan sweep" asan-p asan-ok (funcall p "asan.log") (funcall p "ta_asan")
                     (list "ASAN_OPTIONS=abort_on_error=1:detect_leaks=1") (list "-" "12"))
-    (run-sanitized! "A6 MSan sweep" msan-ok (funcall p "msan.log") (funcall p "ta_msan")
+    (run-sanitized! "A6 MSan sweep" msan-p msan-ok (funcall p "msan.log") (funcall p "ta_msan")
                     (list "MSAN_OPTIONS=halt_on_error=1") (list "-" "12"))
-    (run-sanitized! "A6 TSan sweep with two concurrent sessions" tsan-ok (funcall p "tsan.log") (funcall p "ta_tsan")
+    (run-sanitized! "A6 TSan sweep with two concurrent sessions" tsan-p tsan-ok (funcall p "tsan.log") (funcall p "ta_tsan")
                     (list "TSAN_OPTIONS=halt_on_error=1") (list "-" "12" "--concurrent"))))
 
-;; Runs the audit in a scratch directory and prints the pass marker ([SKIP] without a C compiler).
+;; Runs the audit in a scratch directory and prints the pass marker; without a C compiler nothing runs, so it declares a
+;; whole-suite skip and prints no pass marker.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/which "cc")))
     (if (null cc)
-      (print "[SKIP] m10_tbe_parallel_audit: cc not found (needed to build the C harness)")
+      (progn
+        (tk/skip-suite! "m10_tbe_parallel_audit" "cc not found (needed to build the C harness)")
+        0)
       (let* ((dir (sh/mktemp-dir "m10-tbe-parallel-audit"))
              (_d (check "mktemp-dir" (stringp dir)))
              (r (xa-try (lambda () (audit! dir cc)))))
         (sh/rm-rf dir)
-        (check (cat "all checks: " (format-sexp r)) (eq 'ok (at r 0))))))
-  (print "M10_TBE_PARALLEL_AUDIT_PASSED")
-  0)
+        (check (cat "all checks: " (format-sexp r)) (eq 'ok (at r 0)))
+        (print "M10_TBE_PARALLEL_AUDIT_PASSED")
+        0))))

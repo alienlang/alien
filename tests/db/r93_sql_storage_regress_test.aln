@@ -31,6 +31,7 @@
 (import exp.db.dsl :as dsl)
 (import exp.db.sql_render :as sr)
 (import exp.db.sql_compat :as sc)
+(import exp.testkit :as tk)
 
 (dsl/deftable Account
   (:id 1)
@@ -579,7 +580,7 @@
                       (row-is-loop row (vec (dbt/DbInt 1) (dbt/DbReal 2.0) (dbt/DbReal 2.5) (dbt/DbReal -1.0)) 0)))
             (chk "f64 columns read back as reals" (match sum ((dbt/DbReal r) (f64= r 3.5)) (_ nil)))))))
 
-;; Runs every section and returns 0 only when all pass.
+;; Runs every section and returns 0 only when all pass; any failure exits nonzero via tk/finish!.
 (def main () -> i64 !io
   (let* ((t1 (test-reserved-identifiers))
          (t2 (test-sql-check-and-types))
@@ -595,6 +596,5 @@
          (t11 (test-non-finite))
          (t12 (test-write-paths))
          (t13 (test-sql-float-ddl)))
-    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9 t10 t11 t12 t13)
-      (progn (print "[PASS] AlienDB r93 SQL render/write validation regressions ALL PASSED") 0)
-      (progn (print "[FAIL] AlienDB r93 regressions had failures") 1))))
+    (tk/finish! (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9 t10 t11 t12 t13)
+                "[PASS] AlienDB r93 SQL render/write validation regressions ALL PASSED" "AlienDB r93 regressions had failures")))

@@ -12,6 +12,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.num :as num)
 (import exp.ml.philox :as ph)
 (import exp.ml.tensor :as ten)
@@ -577,7 +578,8 @@
                (fx+ fails (run-check (cat "2nd-order VJP " nm ": hinted == stripped (pure, fused) == f64 FD HVP")
                                      (lambda () -> bool (run-2nd-order! sess nm))))))))
 
-;; Builds the daemon, runs every check, and requires zero failures and zero leaked handles.
+;; Builds the daemon, runs every check, and requires zero failures and zero leaked handles (else a nonzero exit via
+;; tk/finish!, since --run main never maps a returned 1 to the exit status).
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
          (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0))
@@ -598,6 +600,5 @@
          (leaked (active-handles! sess))
          (_st (rt/rt-stop sess)))
     (print (cat "active_handles=" (str leaked) " fails=" (str f6)))
-    (if (and (fx= f6 0) (fx= leaked 0))
-      (progn (print "M12_OPT8_ALL_TESTS_PASSED") 0)
-      1)))
+    (tk/finish! (and (fx= f6 0) (fx= leaked 0)) "M12_OPT8_ALL_TESTS_PASSED"
+                (cat "M12_OPT8_FAILED: " (str f6) " failed checks, " (str leaked) " leaked handles"))))

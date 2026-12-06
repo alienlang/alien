@@ -67,12 +67,16 @@
     (assert-ok (cat label " data starts past the code pages") (fx>= data-va (fx+ code-va (fx* (fx/ (fx+ code-sz 65535) 65536) 65536))))
     (assert-ok (cat label " file ends with the data segment") (fx= (len img) (fx+ data-off data-sz)))))
 
-;; Probe whether qemu-aarch64 is available in standard PATH locations.
-(def- find-qemu-a64 () -> str (!fs-ro)
-  (cond
-    ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
-    ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
-    (t "")))
+;; Locates qemu-aarch64: $QEMU_AARCH64 when it names a safe executable (exp.sh/safe-exe-p), else exp.sh/which (the
+;; system directories, then PATH entries such as ~/bin); "" when none is found.
+(def- find-qemu-a64 () -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv-or "QEMU_AARCH64" ""))
+         (ap (if (fx> (len env) 0) (sh/abs-path env) nil))
+         (w (sh/which "qemu-aarch64")))
+    (cond
+      ((and (stringp ap) (sh/safe-exe-p ap)) ap)
+      ((stringp w) w)
+      (t ""))))
 
 ;; Generate a 24-function actor program to exercise parallel user codegen (>= 16 functions) on x86-64 and AArch64.
 (def- gen-par-user-src ((i i64) (n i64) (acc str)) -> str
@@ -191,6 +195,9 @@
                (check-par-user-codegen wd qemu)
                (check-tree-shaking wd qemu)
                (check-actor-free-delegation wd)))))
+    (if (fx= (len qemu) 0)
+      (print "[SKIP] t_perf_acr_compile AArch64 run checks: qemu-aarch64 not found (set QEMU_AARCH64 or add it to PATH)")
+      nil)
     (print (cat "PASS t_perf_acr_compile: cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
                 (if (fx> (len qemu) 0) "yes" "skip")))
     0))

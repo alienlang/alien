@@ -1085,16 +1085,20 @@
   (test-bank-check-soundness!)
   ;; copy_strided with a size-1 dim of stride INT64_MAX: the bounds proof covers it, and the
   ;; odometer must not step past the last coordinate first (signed overflow, fatal under UBSan).
-  (let* ((asan-bin (assert-ok "build ASan+UBSan daemon" (rt/rt-build-daemon "." t)))
-         (sess (assert-ok "start ASan+UBSan daemon" (rt/rt-start asan-bin "cpu")))
-         (h-in (upload-floats! sess 'f32 '(0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
-         (h-out (assert-ok "copy_strided huge size-1 stride"
-                           (rt/rt-copy-strided sess h-in 0 '(2 1 4) '(5 9223372036854775807 1) 8 0 '(4 4 1))))
-         (vals (f32v-list (assert-ok "dl copy_strided" (rt/rt-download-f32 sess h-out)))))
-    (assert-eq "copy_strided rows 0 and 5 copied" '(0.0 1.0 2.0 3.0 5.0 6.0 7.0 8.0) vals)
-    (rt/rt-free sess h-in)
-    (rt/rt-free sess h-out)
-    (assert-ok "stop ASan+UBSan daemon" (rt/rt-stop sess)))
+  ;; A host where no compiler builds sanitized programs reports [SKIP]; a real ASan build error fails.
+  (let ((ab (rt/rt-build-daemon "." t)))
+    (if (eq (car ab) 'no-sanitizer)
+      (print (cat "[SKIP] copy_strided huge-stride odometer under ASan+UBSan: " (cdr ab)))
+      (let* ((asan-bin (assert-ok "build ASan+UBSan daemon" ab))
+             (sess (assert-ok "start ASan+UBSan daemon" (rt/rt-start asan-bin "cpu")))
+             (h-in (upload-floats! sess 'f32 '(0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+             (h-out (assert-ok "copy_strided huge size-1 stride"
+                               (rt/rt-copy-strided sess h-in 0 '(2 1 4) '(5 9223372036854775807 1) 8 0 '(4 4 1))))
+             (vals (f32v-list (assert-ok "dl copy_strided" (rt/rt-download-f32 sess h-out)))))
+        (assert-eq "copy_strided rows 0 and 5 copied" '(0.0 1.0 2.0 3.0 5.0 6.0 7.0 8.0) vals)
+        (rt/rt-free sess h-in)
+        (rt/rt-free sess h-out)
+        (assert-ok "stop ASan+UBSan daemon" (rt/rt-stop sess)))))
   (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "start" (rt/rt-start rt-bin "cpu")))
          (nan (f64/ 0.0 0.0))

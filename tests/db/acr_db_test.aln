@@ -2,6 +2,7 @@
 ;;; Run with: build/alien --acr --lib-dir lib --file tests/db/acr_db_test.aln --run main
 
 (import result :as res)
+(import exp.testkit :as tk)
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.storage :as stor)
@@ -311,7 +312,8 @@
              (_c (net/acr-tcp-close fd)))
         (and basic multi-param xins xupd xsel xdel xgone malformed stmt-cap portal-cap)))))
 
-;; Run all ACR distributed database tests (8-shard cluster, CDC, dedup, PG wire, and Raft).
+;; Run all ACR distributed database tests (8-shard cluster, CDC, dedup, PG wire, and Raft); any failure exits nonzero
+;; via tk/finish!.
 (def main () -> i64 (!actors !fs !fs-ro !io !try)
   (let* ((sc (dbt/make-tableschema 1 "account" 1 "id"
                (list (dbt/make-coldef "id" 'i64 nil "")
@@ -424,6 +426,5 @@
                     (chk "pg-wire-auth-and-queries" pg-ok))))))
          ;; 3. 3-node Raft replicated shard with WAL TxnOp replication + leader failover
          (t-rf (test-raft-failover sc)))
-    (if (and t-dedup t-cl t-cdc-pg t-rf)
-      (progn (print "[PASS] AlienDB ACR cluster/CDC/dedup/PG-wire/Raft ALL PASSED") 0)
-      (progn (print "[FAIL] AlienDB ACR suite had failures") 1))))
+    (tk/finish! (and t-dedup t-cl t-cdc-pg t-rf) "[PASS] AlienDB ACR cluster/CDC/dedup/PG-wire/Raft ALL PASSED"
+                "AlienDB ACR suite had failures")))

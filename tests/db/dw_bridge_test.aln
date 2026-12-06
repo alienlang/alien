@@ -8,6 +8,7 @@
 (import exp.dw.column :as dwc)
 (import exp.dw.db_bridge :as dwb)
 (import exp.db.dw_bridge :as br)
+(import exp.testkit :as tk)
 
 ;; Print failure diagnostic and return nil when assertion ok is false.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -486,6 +487,5 @@
                  (test-cdc-stream-and-htap-queries)
                  (test-acr-htap-actor)
                  (test-acr-htap-stale-reply-isolation))))
-    (if ok
-      (progn (print "[PASS] dw_bridge_test: all AlienDB <-> AlienDW & ACR HTAP checks passed") 0)
-      (progn (print "[FAIL] dw_bridge_test") 1))))
+    (tk/finish! ok "[PASS] dw_bridge_test: all AlienDB <-> AlienDW & ACR HTAP checks passed" "dw_bridge_test"))
+)

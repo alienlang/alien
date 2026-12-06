@@ -343,7 +343,8 @@ pub fn xat_selected_phases(cfg: Val) -> Val {
     }
 }
 
-/// Pretty-print each `tool|label` record from `skips.log` in the final test summary.
+/// Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
+/// printed verbatim).
 // !caps: (!io)
 pub fn xat_print_skips_loop(s: Val, idx: Val, n: Val) -> Val {
     if (idx >= n) {
@@ -358,7 +359,7 @@ pub fn xat_print_skips_loop(s: Val, idx: Val, n: Val) -> Val {
         } else {
             let tool = (&line[0..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let label = (&line[al_wrap((bar + 1))..line.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            print(concat("  [SKIP] ", label, (if (tool == "Darwin") { " on Darwin" } else { concat(": ", tool, " not found") })));
+            print(concat("  [SKIP] ", label, (if (tool == "Darwin") { " on Darwin" } else { (if (tool == "=") { "" } else { concat(": ", tool, " not found") }) })));
         }
         xat_print_skips_loop(s, al_wrap((end + 1)), n)
     }

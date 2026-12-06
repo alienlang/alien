@@ -464,13 +464,17 @@
     (frt/ml-free-compiled! sess cg)
     (if (eq (at r 0) 'ok) (car (at r 1)) 'threw)))
 
-;; Runs the fuse_rt checks on a private CPU runtime (skipped when no C compiler can build it).
+;; Runs the fuse_rt checks on a private CPU runtime (skipped only when no C11 compiler is installed; a daemon that fails
+;; to build fails the check).
 (def- test-fuse-rt () -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[4] fuse_rt: plan const folding keeps 0.0 and -0.0 apart; failed uploads leak no handles")
   (let* ((tmp (sh/mktemp-dir "m9-r13-rt"))
-         (built (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil)))
+         (built (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))
+         (_b (if (or (eq (car built) 'ok) (eq (car built) 'no-cc))
+               t
+               (error (cat "fuse_rt signed-zero: alien-ml-rt build failed: " (format-sexp (cdr built)))))))
     (if (not (eq (car built) 'ok))
-      (print (cat "  [SKIP] fuse_rt signed-zero: alien-ml-rt build failed: " (format-sexp (cdr built))))
+      (print (cat "  [SKIP] fuse_rt signed-zero: " (format-sexp (cdr built))))
       (let* ((started (rt/rt-start (cdr built) "cpu"))
              (_s (assert-eq "alien-ml-rt starts" 'ok (car started)))
              (sess (cdr started))
