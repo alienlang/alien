@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -458,7 +458,8 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_f64_box") ||
 		alEqual(rtn, "rt_b_f64_vec_ref") ||
 		alEqual(rtn, "rt_b_f64_vec_sum") ||
-		alEqual(rtn, "rt_b_f64_vec_dot")) {
+		alEqual(rtn, "rt_b_f64_vec_dot") ||
+		alEqual(rtn, "rt_ffi_read_f64")) {
 		return []any{"kind", "f64"}
 	} else if (alEqual(rtn, "rt_b_f64_to_str") ||
 		alEqual(rtn, "rt_b_number_to_string") ||
@@ -476,7 +477,9 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_str_range_to_str") ||
 		alEqual(rtn, "rt_b_mmap_file") ||
 		alEqual(rtn, "rt_b_read_file") ||
-		alEqual(rtn, "rt_b_bytes_concat")) {
+		alEqual(rtn, "rt_b_bytes_concat") ||
+		alEqual(rtn, "rt_b_bytes_byte") ||
+		alEqual(rtn, "rt_ffi_read_str")) {
 		return []any{"kind", "string"}
 	} else if (alEqual(rtn, "rt_b_string_length") ||
 		alEqual(rtn, "rt_b_vec_len") ||
@@ -490,8 +493,24 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_bytes_skip_ws") ||
 		alEqual(rtn, "rt_b_bytes_scan_atom") ||
 		alEqual(rtn, "rt_b_bytes_find_byte") ||
-		alEqual(rtn, "rt_b_bytes_u32_at")) {
+		alEqual(rtn, "rt_b_bytes_u32_at") ||
+		alEqual(rtn, "rt_b_bytes_find_json_special") ||
+		alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
+		alEqual(rtn, "rt_b_bytes_find_byte_in") ||
+		alEqual(rtn, "rt_b_bytes_find_non_ascii") ||
+		alEqual(rtn, "rt_ffi_read_u8") ||
+		alEqual(rtn, "rt_ffi_memcpy") ||
+		alEqual(rtn, "rt_ffi_memset") ||
+		alEqual(rtn, "rt_ffi_find_json_special") ||
+		alEqual(rtn, "rt_ffi_skip_json_ws") ||
+		alEqual(rtn, "rt_ffi_copy_at")) {
 		return "fix"
+	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
+		alEqual(rtn, "rt_ffi_write_u8") ||
+		alEqual(rtn, "rt_ffi_write_f64")) {
+		return []any{"tag", 7}
+	} else if alEqual(rtn, "rt_ffi_read_i64_vec") {
+		return []any{"kind", "i64-vec"}
 	} else if (alEqual(rtn, "rt_b_make_map") ||
 		alEqual(rtn, "rt_b_map_put") ||
 		alEqual(rtn, "rt_fbip_map_put") ||
@@ -512,7 +531,8 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f64_vec_mul") ||
 		alEqual(rtn, "rt_b_f64_vec_scale") ||
 		alEqual(rtn, "rt_b_f64_vec_axpy") ||
-		alEqual(rtn, "rt_fbip_f64_vec_axpy")) {
+		alEqual(rtn, "rt_fbip_f64_vec_axpy") ||
+		alEqual(rtn, "rt_ffi_read_f64_vec")) {
 		return []any{"kind", "f64-vec"}
 	} else {
 		return nil
@@ -2714,7 +2734,7 @@ func xaAirOptHInlineAcyclicP(blocks any, blkidx any) any {
 
 // Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 // safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
-// into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+// into a jump passing all return values to the caller's split continuation block.
 func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl any, blkidx any, dataKinds any, totInsts any, retCount any, maxInsts any) any {
 	if (b >= nb) {
 		return (retCount >= 1)
@@ -2752,7 +2772,7 @@ func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl an
 // Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 // `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
 // with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-// per-callee cap and the `<= 6`-block window.
+// per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
 func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	if alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)) {
 		return nil
@@ -2762,7 +2782,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		valtbl := xaAirFnValtbl(fn)
 		nrets := xaListLen(xaAirFnRets(fn))
 		pureP := alEqual(xaAirFnCaps(fn), 0)
-		maxInsts := func() any { if alTruthy(pureP) { return 320 }; return 35 }()
+		maxInsts := func() any { if alTruthy(pureP) { return func() any { if (nrets > 1) { return 64 }; return 320 }() }; return 35 }()
 		if (nb == 1) {
 			blk0 := alVecRef(blocks, 0)
 			insts := xaAirBlkInsts(blk0)
@@ -2793,7 +2813,10 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 					)
 				},
 			)
-		} else if ((nb >= 2) && (nrets <= 1) && ((alTruthy(pureP) && (nb <= 48)) || (nb <= 6))) {
+		} else if ((nb >= 2) &&
+			(nrets <= 4) &&
+			((alTruthy(pureP) && (nb <= func() any { if (nrets > 1) { return 12 }; return 48 }())) ||
+				(nb <= 6))) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(
@@ -3303,8 +3326,22 @@ func xaAirOptHInlineCloneBlksRpo(crpo any, cblocks any, bnameMap any, postBname 
 	}
 }
 
-// Scans a caller block to inline eligible direct calls (enforcing caps, noinline, unique facts, types, and the 200-inst cap),
-// splicing single-block leaves inline and splitting the block around cloned multi-block DAG callees.
+// Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
+func xaAirOptHInlinePostParams(dsts any, facts any, acc any) any {
+	if (dsts == nil) {
+		return reverse(acc)
+	} else {
+		d0 := alHead(dsts)
+		return xaAirOptHInlinePostParams(
+			alTail(dsts),
+			nil,
+			alCons([]any{xaAirVDstName(d0), xaAirVDstType(d0), facts}, acc),
+		)
+	}
+}
+
+// Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
+// types and a caller growth budget of 360 for pure callees or 200 for impure ones.
 func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps any, candMap any, curBid any, curBname any, curBparams any, curBattrs any, origNb any, usedNames any, curVt any, cnt any, usedBnames any, bCnt any, nextBid any, retSubst any, added any, blksM any, extraBlksM any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
@@ -3339,6 +3376,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 				pairp(args) &&
 				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
 				(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))) &&
 				(!(alTruthy(xaAirVHasAttrP(attrs, "cap")))) &&
 				(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))) &&
 				(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
@@ -3395,7 +3433,6 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 			cparams := xaAirBlkParams(cblk0)
 			totCni := func() any { if (cnb == 1) { return alLen(xaAirBlkInsts(cblk0)) }; return xaAirOptHInlineCountInstsBlks(cblocks, 0, cnb, 0) }()
 			estMax := alWrap((totCni + alWrap((xaListLen(cargs) + alWrap((xaListLen(dsts) + cnb))))))
-			retsOk := func() any { if (cnb == 1) { return (xaListLen(dsts) == xaListLen(xaAirTermArgs(xaAirBlkTerm(cblk0)))) }; return ((xaListLen(dsts) <= 1) && (xaListLen(dsts) == xaListLen(xaAirFnRets(callee)))) }()
 			callerBudget := func() any { if (calleeCaps == 0) { return 360 }; return 200 }()
 			canInline := alAnd(
 				xaAirCapAllowedP(calleeCaps, callerCaps),
@@ -3406,7 +3443,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 							return alAnd(
 								xaAirOptHInlineArgsMatchP(cargs, cparams, curVt),
 								func() any {
-									return alAnd(retsOk, func() any { return xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee)) })
+									return xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee))
 								},
 							)
 						},
@@ -3527,14 +3564,11 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 				ex2 := nth(5, clb)
 				postBid := nextBid1
 				nextBid2 := alWrap((postBid + 1))
-				postParams := func() any {
-					if pairp(dsts) {
-						d0 := alHead(dsts)
-						return []any{[]any{xaAirVDstName(d0), xaAirVDstType(d0), xaAirInstFacts(ins)}}
-					} else {
-						return nil
-					}
-				}()
+				postParams := xaAirOptHInlinePostParams(
+					dsts,
+					func() any { if (alTail(dsts) == nil) { return xaAirInstFacts(ins) }; return nil }(),
+					nil,
+				)
 				netAdded := alWrap((totCni + alWrap((bpEmit + cnb))))
 				return xaAirOptHInlineInsts(
 					insts,

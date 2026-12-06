@@ -1,0 +1,63 @@
+;; regress: modes=o1,noa64
+;; Opus R16 review HIGH-1: a program whose macros keep the whole-program (Tier-2) expansion cache in play must build
+;; byte-identically warm and with `--no-macro-cache`, and must keep its modules' private struct, data and trait
+;; helpers out of the ELF exports, whichever shape sends it down the flattened printer: a top-level macro before or
+;; after the module, or a module importing the shared `macros` library.
+
+;; Runs a command, requiring exit 0, and returns its stdout.
+(def- r16t-ok ((cmd (list str))) -> str !exec
+  (let ((r (sys-exec cmd "")))
+    (if (fx= (car r) 0) (nth 1 r) (error (cat "r16 tier2: " (cat (str cmd) (cat ": " (cat (nth 1 r) (nth 2 r)))))))))
+
+;; Builds `src` with the macro cache in `cache` and the given extra flags, returning the ELF path.
+(def- r16t-build ((cache str) (src str) (out str) (extra (list str))) -> str !exec
+  (let ((_b (r16t-ok (append (list "env" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
+                                   "-u" "ALIEN_SCRIPT_NO_CACHE" (cat "ALIEN_MACRO_CACHE=" cache) "build/alien")
+                       (append extra (list "--lib-dir" "lib" "--file" src "--out-elf" out))))))
+    out))
+
+;; Requires that `bin` does not export `name`.
+(def- r16t-private ((bin str) (name str)) -> bool !exec
+  (let* ((r (sys-exec (list bin "--call" name) ""))
+         (txt (cat (nth 1 r) (nth 2 r))))
+    (if (fx>= (string-find txt "Unknown exported function" 0) 0)
+      t
+      (error (cat "r16 tier2: " (cat name (cat " is exported by " (cat bin (cat ": " txt)))))))))
+
+;; Builds one source warm, warm again and uncached, requiring identical ELFs, a working public API and private helpers.
+(def- r16t-case ((dir str) (tag str) (src str) (want str) (privs (list str))) -> bool !exec
+  (let* ((cache (cat dir (cat "/" (cat tag "_cache"))))
+         (w1 (r16t-build cache src (cat dir (cat "/" (cat tag "_w1"))) nil))
+         (w2 (r16t-build cache src (cat dir (cat "/" (cat tag "_w2"))) nil))
+         (nc (r16t-build cache src (cat dir (cat "/" (cat tag "_nc"))) (list "--no-macro-cache")))
+         (same (r16t-ok (list "/usr/bin/cmp" "-s" w2 nc)))
+         (got (r16t-ok (list w2 "--call" "main"))))
+    (if (not (equal got want))
+      (error (cat "r16 tier2: " (cat tag (cat " printed " got))))
+      (r16t-privs w2 privs))))
+
+;; Requires every name of `privs` to stay unexported.
+(def- r16t-privs ((bin str) (privs (list str))) -> bool !exec
+  (if (null privs) t (let ((_p (r16t-private bin (car privs)))) (r16t-privs bin (cdr privs)))))
+
+;; Writes the three Tier-2 shapes and checks each one.
+(def main () -> str (!fs !exec)
+  (let* ((d0 (r16t-ok (list "/usr/bin/mktemp" "-d" "/tmp/r16_tier2_XXXXXX")))
+         (dir (sub d0 0 (fx- (len d0) 1)))
+         (modsrc (cat "(module app\n  (export run)\n  (struct Pt (x i64) (y i64))\n"
+                      "  (def- hidden ((p Pt)) -> i64 (+ (pt-x p) (pt-y p)))\n"
+                      "  (def run ((k i64)) -> i64 (hidden (make-pt k 1))))\n"))
+         (mac "(defmacro twice (e) (list '+ e e))\n")
+         (use "(import app :as a)\n(def main () -> i64 (a/run 20))\n")
+         (after (cat dir "/after.aln"))
+         (before (cat dir "/before.aln"))
+         (libmac (cat dir "/libmac.aln"))
+         (_w1 (write-file after (cat modsrc (cat mac use))))
+         (_w2 (write-file before (cat mac (cat modsrc use))))
+         (_w3 (write-file libmac (cat "(import macros :only (let-result))\n" (cat modsrc use))))
+         (privs (list "app/make-pt" "app/pt-x" "app/hidden")))
+    (r16t-case dir "after" after "21\n" privs)
+    (r16t-case dir "before" before "21\n" privs)
+    (r16t-case dir "libmac" libmac "21\n" privs)
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))

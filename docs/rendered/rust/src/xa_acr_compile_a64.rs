@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 10 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1416,11 +1416,9 @@ fn xa_acr_a64_ir_bad_android_p(ir: Val, nums: Val, prev: Val) -> Val {
     }
 }
 
-/// Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
-/// live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
-/// positive/negative post-RA AArch64 preemption CFG checks.
-// !caps: (!jit !io !try)
-pub fn xa_acr_selftest_a64() -> Val {
+/// Check that Android uses permitted instructions and passes manifest and AIR verification.
+// local
+fn xa_acr_a64_st_android() -> Val {
     let and_td = xa_tgt_lookup("aarch64-linux-android");
     let and_asm_ir = xa_acr_a64_full_asm_ir_for(and_td);
     let _and_ir = if al_truthy(&(xa_acr_a64_ir_bad_android_p(and_asm_ir, vec![220, 435, 425, 426, 427, 441], None))) {
@@ -1441,6 +1439,12 @@ pub fn xa_acr_selftest_a64() -> Val {
             true
         }
     };
+    _and_ok
+}
+
+/// Check that Darwin uses no svc instructions and passes manifest and AIR verification.
+// local
+fn xa_acr_a64_st_darwin() -> Val {
     let darwin_td = xa_tgt_lookup("aarch64-apple-darwin");
     let darwin_asm_ir = xa_acr_a64_full_asm_ir_for(darwin_td);
     let _no_svc = if al_truthy(&(xa_acr_a64_ir_has_svc_p(darwin_asm_ir))) {
@@ -1461,6 +1465,233 @@ pub fn xa_acr_selftest_a64() -> Val {
             true
         }
     };
+    _d_ok
+}
+
+/// Check that polled CFGs verify and that poll bypasses fail closed.
+// local
+// !caps: !try
+fn xa_acr_a64_st_cfg_cases() -> Val {
+    let pos_ir = vec![
+        vec![sym("lbl"), "f_pos"],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("lbl"), ".Lloop"],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("subs-i"), 0, 0, 1],
+        vec![sym("bcond"), "gt", ".Lloop"],
+        vec![sym("ret")]
+    ];
+    let p_ok = xa_acr_verify_post_ra_cfg_a64("f_pos", pos_ir);
+    let _m1 = xa_acr_a64_st_expect_cfg_err("poll-free-loop", "f_bad_loop", vec![
+        vec![sym("lbl"), "f_bad_loop"],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("lbl"), ".Lloop"],
+        vec![sym("subs-i"), 0, 0, 1],
+        vec![sym("bcond"), "gt", ".Lloop"],
+        vec![sym("ret")]
+    ]);
+    let _m2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", vec![vec![sym("lbl"), "f_bad_tail"], vec![sym("b"), "other_fn"]]);
+    let _m3 = xa_acr_a64_st_expect_cfg_err("shield-bypass-dead-edge-into-pad", "f_shield", vec![
+        vec![sym("lbl"), "f_shield"],
+        vec![sym("adr-lbl"), 0, 90000002],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("ret")],
+        vec![sym("lbl"), 90000001],
+        vec![sym("b"), 90000002],
+        vec![sym("lbl"), 90000002],
+        vec![sym("b"), "other_fn"]
+    ]);
+    let _m4 = xa_acr_a64_st_expect_cfg_err("polled-edge-into-pad", "f_polled_pad", vec![
+        vec![sym("lbl"), "f_polled_pad"],
+        vec![sym("adr-lbl"), 0, 90000002],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("b"), 90000002],
+        vec![sym("lbl"), 90000002],
+        vec![sym("b"), "other_fn"]
+    ]);
+    let dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", vec![
+        vec![sym("lbl"), "f_dead_tramp"],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("subs-i"), 0, 0, 7],
+        vec![sym("bcond"), "ne", 90000040],
+        vec![sym("b"), 90000042],
+        vec![sym("lbl"), 90000039],
+        vec![sym("b"), 90000040],
+        vec![sym("lbl"), 90000042],
+        vec![sym("b"), "other_fn"],
+        vec![sym("lbl"), 90000040],
+        vec![sym("bl"), "rt_b_map_get_raw"],
+        vec![sym("b"), 90000042]
+    ]);
+    let jt_ok = xa_acr_verify_post_ra_cfg_a64_opts("f_jt", vec![
+        vec![sym("lbl"), "f_jt"],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("adr-lbl"), 16, "xjtbl_1"],
+        vec![sym("ldr-rx"), 16, 16, 0, 1],
+        vec![sym("br"), 16],
+        vec![sym("lbl"), "xjtb_2"],
+        vec![sym("b"), "other_fn"],
+        vec![sym("lbl"), "xjtb_3"],
+        vec![sym("ret")]
+    ], xa_sb_put("xjtbl_1", vec!["xjtb_2", "xjtb_3"], HashMap::new()));
+    if (!(pairp(p_ok) &&
+        al_truthy(&(head(p_ok))) &&
+        pairp(dt_ok) &&
+        al_truthy(&(head(dt_ok))) &&
+        pairp(jt_ok) &&
+        al_truthy(&(head(jt_ok))))) {
+        panic!("{}", "acr-a64-selftest: positive CFG check failed");
+    } else {
+        true
+    }
+}
+
+/// Check frame-byte accounting, max-frame patching, and object target acceptance.
+// local
+// !caps: !try
+fn xa_acr_a64_st_frame_guard() -> Val {
+    let fg_ir = vec![
+        vec![sym("lbl"), "xfn_fg"],
+        vec![sym("ldr-x"), 16, 28, 504],
+        vec![sym("cmp-sp"), 31, 16],
+        vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 4095],
+        vec![sym("sub-i12"), 31, 31, 2],
+        vec![sym("bl"), "rt_acr_poll"],
+        vec![sym("ret")]
+    ];
+    let fb = xa_acr_a64_user_frame_bytes(fg_ir, 16);
+    let expected_fb = (16 + (16 + (4095 + 8192)));
+    let mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), vec![vec![sym("ret")]]);
+    let dn = xa_norm_insts(xa_acr_rt_data_ir());
+    let pd = xa_acr_a64_patch_max_frame(dn, 54321, None);
+    let miss = xa_try(
+        (|| {
+            xa_acr_a64_patch_max_frame(vec![vec![0, "acr_other"], vec![46, 0]], 1, None)
+        })
+    );
+    let miss_nil = xa_try(
+        (|| {
+            xa_acr_a64_patch_max_frame(None, 1, None)
+        })
+    );
+    let bad_q = xa_try(
+        (|| {
+            xa_acr_a64_patch_max_frame(vec![vec![0, "acr_max_frame"], vec![0, "other"]], 1, None)
+        })
+    );
+    let bad_ext = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
+        })
+    );
+    let bad_aext = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
+        })
+    );
+    let bad_subr = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
+        })
+    );
+    let bad_subsi = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
+        })
+    );
+    let bad_subsi12 = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
+        })
+    );
+    let bad_flt = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
+        })
+    );
+    let bad_neg = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
+        })
+    );
+    let bad_ovf = xa_try(
+        (|| {
+            xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
+        })
+    );
+    let ok_and = xa_try(
+        (|| {
+            xa_acr_a64_check_obj_target("aarch64-linux-android")
+        })
+    );
+    let ok_and2 = xa_try(
+        (|| {
+            xa_acr_a64_check_obj_target("arm64-android")
+        })
+    );
+    let bad_x64 = xa_try(
+        (|| {
+            xa_acr_a64_check_obj_target("x86-64-linux")
+        })
+    );
+    let bad_wasm = xa_try(
+        (|| {
+            xa_acr_a64_check_obj_target("wasm32-wasi")
+        })
+    );
+    if (!(vecp(ok_and) &&
+        al_eq(al_at(ok_and, 0), sym("ok")) &&
+        al_truthy(&(xa_tgt_android_p(al_at(ok_and, 1)))))) {
+        panic!("{}", "acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
+    } else if (!(vecp(ok_and2) &&
+        al_eq(al_at(ok_and2, 0), sym("ok")) &&
+        al_truthy(&(xa_tgt_android_p(al_at(ok_and2, 1)))))) {
+        panic!("{}", "acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
+    } else if (vecp(bad_x64) && al_eq(al_at(bad_x64, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
+    } else if (vecp(bad_wasm) && al_eq(al_at(bad_wasm, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
+    } else if (!(fb == expected_fb)) {
+        panic!("{}", concat("acr-a64-selftest: frame bytes ", concat(fb.to_string(), concat(" != ", expected_fb.to_string()))));
+    } else if (!(mf == expected_fb)) {
+        panic!("{}", concat("acr-a64-selftest: max frame ", concat(mf.to_string(), concat(" != ", expected_fb.to_string()))));
+    } else if (!(al_truthy(&(xa_acr_c_quad_after_p(pd, "acr_max_frame", 54321))))) {
+        panic!("{}", "acr-a64-selftest: acr_max_frame was not patched");
+    } else if (vecp(miss) && al_eq(al_at(miss, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: missing acr_max_frame label accepted");
+    } else if (vecp(miss_nil) && al_eq(al_at(miss_nil, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: nil .data accepted");
+    } else if (vecp(bad_q) && al_eq(al_at(bad_q, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: non-quad successor accepted");
+    } else if (vecp(bad_ext) && al_eq(al_at(bad_ext, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: dynamic sub-ext sp update accepted");
+    } else if (vecp(bad_aext) && al_eq(al_at(bad_aext, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: dynamic add-ext sp update accepted");
+    } else if (vecp(bad_subr) && al_eq(al_at(bad_subr, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: dynamic sub-r sp update accepted");
+    } else if (vecp(bad_subsi) && al_eq(al_at(bad_subsi, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: dynamic subs-i sp update accepted");
+    } else if (vecp(bad_subsi12) && al_eq(al_at(bad_subsi12, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: dynamic subs-i12 sp update accepted");
+    } else if (vecp(bad_flt) && al_eq(al_at(bad_flt, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: fractional f64 immediate accepted");
+    } else if (vecp(bad_neg) && al_eq(al_at(bad_neg, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: negative sub-i immediate accepted");
+    } else if (vecp(bad_ovf) && al_eq(al_at(bad_ovf, 0), sym("ok"))) {
+        panic!("{}", "acr-a64-selftest: >1GiB frame overflow accepted");
+    } else {
+        true
+    }
+}
+
+/// Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards.
+// !caps: (!jit !io !try)
+pub fn xa_acr_selftest_a64() -> Val {
+    xa_acr_a64_st_android();
+    xa_acr_a64_st_darwin();
     let a64_asm_ir = xa_acr_a64_full_asm_ir();
     let man = xa_acr_a64_manifest(a64_asm_ir);
     let vr = xa_acr_validate_manifest(man);
@@ -1481,212 +1712,9 @@ pub fn xa_acr_selftest_a64() -> Val {
         if (nth(0, ver)).is_none() {
             panic!("{}", concat("acr-a64-selftest: AIR verify failed: ", xa_be_a64_join_errs(nth(1, ver))));
         } else {
-            let pos_ir = vec![
-                vec![sym("lbl"), "f_pos"],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("lbl"), ".Lloop"],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("subs-i"), 0, 0, 1],
-                vec![sym("bcond"), "gt", ".Lloop"],
-                vec![sym("ret")]
-            ];
-            let p_ok = xa_acr_verify_post_ra_cfg_a64("f_pos", pos_ir);
-            let _m1 = xa_acr_a64_st_expect_cfg_err("poll-free-loop", "f_bad_loop", vec![
-                vec![sym("lbl"), "f_bad_loop"],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("lbl"), ".Lloop"],
-                vec![sym("subs-i"), 0, 0, 1],
-                vec![sym("bcond"), "gt", ".Lloop"],
-                vec![sym("ret")]
-            ]);
-            let _m2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", vec![vec![sym("lbl"), "f_bad_tail"], vec![sym("b"), "other_fn"]]);
-            let _m3 = xa_acr_a64_st_expect_cfg_err("shield-bypass-dead-edge-into-pad", "f_shield", vec![
-                vec![sym("lbl"), "f_shield"],
-                vec![sym("adr-lbl"), 0, 90000002],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("ret")],
-                vec![sym("lbl"), 90000001],
-                vec![sym("b"), 90000002],
-                vec![sym("lbl"), 90000002],
-                vec![sym("b"), "other_fn"]
-            ]);
-            let _m4 = xa_acr_a64_st_expect_cfg_err("polled-edge-into-pad", "f_polled_pad", vec![
-                vec![sym("lbl"), "f_polled_pad"],
-                vec![sym("adr-lbl"), 0, 90000002],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("b"), 90000002],
-                vec![sym("lbl"), 90000002],
-                vec![sym("b"), "other_fn"]
-            ]);
-            let dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", vec![
-                vec![sym("lbl"), "f_dead_tramp"],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("subs-i"), 0, 0, 7],
-                vec![sym("bcond"), "ne", 90000040],
-                vec![sym("b"), 90000042],
-                vec![sym("lbl"), 90000039],
-                vec![sym("b"), 90000040],
-                vec![sym("lbl"), 90000042],
-                vec![sym("b"), "other_fn"],
-                vec![sym("lbl"), 90000040],
-                vec![sym("bl"), "rt_b_map_get_raw"],
-                vec![sym("b"), 90000042]
-            ]);
-            let jt_ok = xa_acr_verify_post_ra_cfg_a64_opts("f_jt", vec![
-                vec![sym("lbl"), "f_jt"],
-                vec![sym("bl"), "rt_acr_poll"],
-                vec![sym("adr-lbl"), 16, "xjtbl_1"],
-                vec![sym("ldr-rx"), 16, 16, 0, 1],
-                vec![sym("br"), 16],
-                vec![sym("lbl"), "xjtb_2"],
-                vec![sym("b"), "other_fn"],
-                vec![sym("lbl"), "xjtb_3"],
-                vec![sym("ret")]
-            ], xa_sb_put("xjtbl_1", vec!["xjtb_2", "xjtb_3"], HashMap::new()));
-            if (!(pairp(p_ok) &&
-                al_truthy(&(head(p_ok))) &&
-                pairp(dt_ok) &&
-                al_truthy(&(head(dt_ok))) &&
-                pairp(jt_ok) &&
-                al_truthy(&(head(jt_ok))))) {
-                panic!("{}", "acr-a64-selftest: positive CFG check failed");
-            } else {
-                let fg_ir = vec![
-                    vec![sym("lbl"), "xfn_fg"],
-                    vec![sym("ldr-x"), 16, 28, 504],
-                    vec![sym("cmp-sp"), 31, 16],
-                    vec![sym("bcond"), "ls", "rt_sb_stack_err"],
-                    vec![sym("stp-pre"), 29, 30, 31, -2],
-                    vec![sym("mov-rr"), 29, 31],
-                    vec![sym("sub-i"), 31, 31, 4095],
-                    vec![sym("sub-i12"), 31, 31, 2],
-                    vec![sym("bl"), "rt_acr_poll"],
-                    vec![sym("ret")]
-                ];
-                let fb = xa_acr_a64_user_frame_bytes(fg_ir, 16);
-                let expected_fb = (16 + (16 + (4095 + 8192)));
-                let mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), vec![vec![sym("ret")]]);
-                let dn = xa_norm_insts(xa_acr_rt_data_ir());
-                let pd = xa_acr_a64_patch_max_frame(dn, 54321, None);
-                let miss = xa_try(
-                    (|| {
-                        xa_acr_a64_patch_max_frame(vec![vec![0, "acr_other"], vec![46, 0]], 1, None)
-                    })
-                );
-                let miss_nil = xa_try(
-                    (|| {
-                        xa_acr_a64_patch_max_frame(None, 1, None)
-                    })
-                );
-                let bad_q = xa_try(
-                    (|| {
-                        xa_acr_a64_patch_max_frame(vec![vec![0, "acr_max_frame"], vec![0, "other"]], 1, None)
-                    })
-                );
-                let bad_ext = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
-                    })
-                );
-                let bad_aext = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
-                    })
-                );
-                let bad_subr = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
-                    })
-                );
-                let bad_subsi = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
-                    })
-                );
-                let bad_subsi12 = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
-                    })
-                );
-                let bad_flt = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
-                    })
-                );
-                let bad_neg = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
-                    })
-                );
-                let bad_ovf = xa_try(
-                    (|| {
-                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
-                    })
-                );
-                let ok_and = xa_try(
-                    (|| {
-                        xa_acr_a64_check_obj_target("aarch64-linux-android")
-                    })
-                );
-                let ok_and2 = xa_try(
-                    (|| {
-                        xa_acr_a64_check_obj_target("arm64-android")
-                    })
-                );
-                let bad_x64 = xa_try(
-                    (|| {
-                        xa_acr_a64_check_obj_target("x86-64-linux")
-                    })
-                );
-                let bad_wasm = xa_try(
-                    (|| {
-                        xa_acr_a64_check_obj_target("wasm32-wasi")
-                    })
-                );
-                if (!(vecp(ok_and) &&
-                    al_eq(al_at(ok_and, 0), sym("ok")) &&
-                    al_truthy(&(xa_tgt_android_p(al_at(ok_and, 1)))))) {
-                    panic!("{}", "acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
-                } else if (!(vecp(ok_and2) &&
-                    al_eq(al_at(ok_and2, 0), sym("ok")) &&
-                    al_truthy(&(xa_tgt_android_p(al_at(ok_and2, 1)))))) {
-                    panic!("{}", "acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
-                } else if (vecp(bad_x64) && al_eq(al_at(bad_x64, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
-                } else if (vecp(bad_wasm) && al_eq(al_at(bad_wasm, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
-                } else if (!(fb == expected_fb)) {
-                    panic!("{}", concat("acr-a64-selftest: frame bytes ", concat(fb.to_string(), concat(" != ", expected_fb.to_string()))));
-                } else if (!(mf == expected_fb)) {
-                    panic!("{}", concat("acr-a64-selftest: max frame ", concat(mf.to_string(), concat(" != ", expected_fb.to_string()))));
-                } else if (!(al_truthy(&(xa_acr_c_quad_after_p(pd, "acr_max_frame", 54321))))) {
-                    panic!("{}", "acr-a64-selftest: acr_max_frame was not patched");
-                } else if (vecp(miss) && al_eq(al_at(miss, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: missing acr_max_frame label accepted");
-                } else if (vecp(miss_nil) && al_eq(al_at(miss_nil, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: nil .data accepted");
-                } else if (vecp(bad_q) && al_eq(al_at(bad_q, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: non-quad successor accepted");
-                } else if (vecp(bad_ext) && al_eq(al_at(bad_ext, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: dynamic sub-ext sp update accepted");
-                } else if (vecp(bad_aext) && al_eq(al_at(bad_aext, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: dynamic add-ext sp update accepted");
-                } else if (vecp(bad_subr) && al_eq(al_at(bad_subr, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: dynamic sub-r sp update accepted");
-                } else if (vecp(bad_subsi) && al_eq(al_at(bad_subsi, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: dynamic subs-i sp update accepted");
-                } else if (vecp(bad_subsi12) && al_eq(al_at(bad_subsi12, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: dynamic subs-i12 sp update accepted");
-                } else if (vecp(bad_flt) && al_eq(al_at(bad_flt, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: fractional f64 immediate accepted");
-                } else if (vecp(bad_neg) && al_eq(al_at(bad_neg, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: negative sub-i immediate accepted");
-                } else if (vecp(bad_ovf) && al_eq(al_at(bad_ovf, 0), sym("ok"))) {
-                    panic!("{}", "acr-a64-selftest: >1GiB frame overflow accepted");
-                } else {
-                    concat("acr-a64-selftest ok (", xa_list_len(opt_fns).to_string(), " aarch64 routines, ", xa_list_len(xa_acr_man_asm_roots(man)).to_string(), " asm roots, CFG + frame-guard verified)")
-                }
-            }
+            let _cfg = xa_acr_a64_st_cfg_cases();
+            let _frame = xa_acr_a64_st_frame_guard();
+            concat("acr-a64-selftest ok (", xa_list_len(opt_fns).to_string(), " aarch64 routines, ", xa_list_len(xa_acr_man_asm_roots(man)).to_string(), " asm roots, CFG + frame-guard verified)")
         }
     }
 }

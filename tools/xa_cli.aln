@@ -1897,6 +1897,8 @@
     "xa_air_rt_core_str.aln"
     "xa_air_rt_link.aln"
     "xa_air_rt_pal.aln"
+    "xa_air_rt_pal_ffi.aln"
+    "xa_air_rt_pal_lib.aln"
     "xa_air_rt_pal_win.aln"
     "xa_air_rt_w1_num.aln"
     "xa_air_rt_w1_num_big.aln"
@@ -1911,6 +1913,9 @@
     "xa_air_rt_w1_fd.aln"
     "xa_air_rt_w2_sb.aln"
     "xa_air_rt_w2_par.aln"
+    "xa_air_rt_w2_par_lock.aln"
+    "xa_air_rt_w2_par_pool.aln"
+    "xa_air_rt_w2_par_tcp.aln"
     "xa_air_rt_x64_tmpl.aln"
     "xa_air_rt_x64_tmpl_core.aln"
     "xa_air_rt_x64_tmpl_num.aln"
@@ -1929,15 +1934,20 @@
     "xa_air_ra_alloc.aln"
     "xa_air_ra_emit.aln"
     "xa_be_x64.aln"
-    "xa_be_a64.aln"
+    "xa_be_a64.aln" "xa_be_a64_asm_a.aln" "xa_be_a64_asm_b.aln" "xa_be_a64_elf.aln" "xa_be_a64_abi.aln" "xa_be_a64_isel_a.aln" "xa_be_a64_isel_b.aln"
+    "xa_be_a64_term.aln" "xa_be_a64_api_a.aln" "xa_be_a64_api_b.aln" "xa_be_a64_prog_a.aln" "xa_be_a64_prog_b.aln" "xa_be_a64_selftest_a.aln" "xa_be_a64_selftest_b.aln"
     "xa_be_wasm.aln"
     "xa_be_wasm_isel.aln"
     "xa_comp_mac.aln"
     "xa_comp_traits.aln"
     "xa_comp_types.aln"
     "xa_comp_o2.aln"
+    "xa_comp_o2_rewrite.aln"
+    "xa_comp_o2_fbip.aln"
+    "xa_comp_o2_noalloc.aln"
     "xa_comp_caps.aln"
     "xa_comp_mod.aln"
+    "xa_comp_modscope.aln"
     "xa_acr_driver.aln"
     "xa_acr_x64_switch.aln"
     "xa_acr_a64_switch.aln"
@@ -5266,7 +5276,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
         (if (eq (at r 0) 'ok) (at r 1) (list 1 "" (format-sexp (at r 1)))))
       (list 1 "" (cdr st)))))
 
-;; Return the cached whole-program expansion or expand/publish an exact snapshot on a miss.
+;; Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
+;; compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
+;; so a later build compiles the original source instead of reusing privacy-losing text.
 (def- xac-macro-program ((runner any) (ctx any) (path str) (src str)) -> any (!fs !exec !try)
   (if (null ctx)
     (xac-macro-run runner "xa-expand-program-source" path)
@@ -5275,8 +5287,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
       (if (stringp hit)
         (list 0 hit "")
         (let ((r (xac-macro-run-snapshot runner "xa-expand-program-source" src)))
-          (if (fx= (nth 0 r) 0) (xac-macro-publish ctx entry (nth 1 r)) nil)
+          (if (and (fx= (nth 0 r) 0) (not (xac-macro-nocache-p (nth 1 r)))) (xac-macro-publish ctx entry (nth 1 r)) nil)
           r)))))
+
+;; Whether an expansion carries the compiler's non-cacheable marker line.
+(def- xac-macro-nocache-p ((txt str)) -> bool
+  (string-eq-at txt 0 ";; xa-mod-flat:"))
 
 ;; Release the staging snapshot of an expansion. It never points at a cache entry.
 (def xac-cleanup-mac ((mpair any)) -> nil (!fs !exec !try)
@@ -5304,7 +5320,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
       (let ((r (xac-macro-program runner ctx src-path src)))
         (cond
           ((fx= (nth 0 r) 0)
-           (if (and (not required) (xac-expanded-has-defmacro-p (nth 1 r)))
+           (if (and (not required)
+                    (or (xac-expanded-has-defmacro-p (nth 1 r)) (xac-macro-nocache-p (nth 1 r))))
              (cons 'direct src-path)
              (xac-let-ok-with (e (if required (cons 'err e) (cons 'direct src-path)))
                ((stage (xac-stage-source (nth 1 r))))

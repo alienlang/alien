@@ -1,7 +1,9 @@
 /* -------------------------------------------------------------------------
- * Full live Apple Silicon Metal GPU verification driver for the 11 kernels in
- * ext/ml/rt_metal_ops.{h,m}, cross-checked against exact FP64 scalar
- * references and the AArch64 NEON/SDOT CPU kernels in ext/ml/rt_neon_ops.h.
+ * Full live Apple Silicon Metal GPU verification driver for the 18 kernels in
+ * ext/ml/rt_metal_ops.{h,m} (including the simdgroup_matrix GEMM fast path and
+ * the add / embed / cast / strided-copy decode kernels), cross-checked against
+ * exact FP64 scalar references and the AArch64 NEON/SDOT CPU kernels in
+ * ext/ml/rt_neon_ops.h.
  *
  * Written in plain C11 (valid Objective-C) so the same file builds as:
  *   macOS:  clang -fobjc-arc -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
@@ -14,7 +16,8 @@
  *   - Every CPU-side reference and NEON parity check runs on every host.
  *   - Without a Metal device (non-Apple host or headless VM) the GPU checks are
  *     skipped, METAL_SKIP_NO_DEVICE is printed, and the exit code is 0.
- *   - --bench prints Metal vs NEON timings (GEMM 512/1024, Q8_0/Q4_G32 GEMV, SDPA).
+ *   - --bench prints Metal vs NEON timings (simdgroup_matrix vs 16x16 GEMM 512/1024/2048,
+ *     Q8_0/Q4_G32 GEMV, SDPA).
  *   - --dump-msl PATH writes rt_metal_msl_source() for offline `metal -c` checks.
  * Prints M13_METAL_FULL_DRIVER_PASSED on success; exits 1 on any failure.
  * ------------------------------------------------------------------------- */
@@ -642,9 +645,8 @@ static void test_quant_all(void) {
  * 6. RMSNorm, RoPE, Softmax, SwiGLU
  * ------------------------------------------------------------------------- */
 
-static void test_rmsnorm_shape(size_t rows, size_t D, bool weighted, float mag) {
+static void test_rmsnorm_shape(size_t rows, size_t D, bool weighted, float mag, float eps) {
     char tag[96];
-    const float eps = 1e-5f;
     size_t n = rows * D;
     float *x = (float *)xmalloc(n * 4u), *w = (float *)xmalloc(D * 4u), *y = (float *)xmalloc(n * 4u);
     double *ref = (double *)xmalloc(n * sizeof(double));
@@ -656,11 +658,13 @@ static void test_rmsnorm_shape(size_t rows, size_t D, bool weighted, float mag) 
     }
     ref_rmsnorm(x, weighted ? w : NULL, ref, rows, D, eps);
     rt_neon_rmsnorm_f32(x, weighted ? w : NULL, y, (int64_t)rows, (int64_t)D, eps);
-    snprintf(tag, sizeof(tag), "neon_rmsnorm rows=%zu D=%zu w=%d mag=%g", rows, D, weighted, (double)mag);
+    snprintf(tag, sizeof(tag), "neon_rmsnorm rows=%zu D=%zu w=%d mag=%g eps=%g", rows, D, weighted, (double)mag,
+             (double)eps);
     check_arr(tag, y, ref, NULL, n, 1e-6, 2e-6);
     if (g_ctx) {
         uint64_t hx = gnew(x, n * 4u), hw = weighted ? gnew(w, D * 4u) : 0, hy = gnew(NULL, n * 4u);
-        snprintf(tag, sizeof(tag), "metal_rmsnorm rows=%zu D=%zu w=%d mag=%g", rows, D, weighted, (double)mag);
+        snprintf(tag, sizeof(tag), "metal_rmsnorm rows=%zu D=%zu w=%d mag=%g eps=%g", rows, D, weighted,
+                 (double)mag, (double)eps);
         expect_status(tag, rt_metal_rmsnorm_f32(g_ctx, hx, hw, hy, (uint32_t)rows, (uint32_t)D, eps), RT_METAL_OK);
         gget(hy, y, n * 4u);
         check_arr(tag, y, ref, NULL, n, 1e-6, 1e-5);
@@ -781,12 +785,14 @@ static void test_swiglu_n(size_t n) {
 
 static void test_elementwise_all(void) {
     long mark = g_failures;
-    test_rmsnorm_shape(7, 255, true, 1.0f);
-    test_rmsnorm_shape(7, 513, true, 1.0f);
-    test_rmsnorm_shape(7, 255, false, 1.0f);
-    test_rmsnorm_shape(3, 1, true, 1.0f);
-    test_rmsnorm_shape(4, 300, true, 3e20f); /* FP32 sum of squares overflows: rescaled path */
-    section(mark, "rmsnorm_f32 (rows=7 D=255/513, no-weight, D=1, NaN/Inf rows, |x|~3e20 overflow)");
+    test_rmsnorm_shape(7, 255, true, 1.0f, 1e-5f);
+    test_rmsnorm_shape(7, 513, true, 1.0f, 1e-5f);
+    test_rmsnorm_shape(7, 255, false, 1.0f, 1e-5f);
+    test_rmsnorm_shape(3, 1, true, 1.0f, 1e-5f);
+    test_rmsnorm_shape(4, 300, true, 3e20f, 1e-5f); /* FP32 sum of squares overflows: rescaled path */
+    test_rmsnorm_shape(4, 300, true, 3e38f, 1e-5f); /* 1/max|x| is subnormal: FTZ-safe 2^-64 pre-scale */
+    test_rmsnorm_shape(3, 300, true, 1e-25f, 0.0f); /* eps=0, FP32 squares underflow: 2^64 pre-scale */
+    section(mark, "rmsnorm_f32 (rows=7 D=255/513, no-weight, D=1, NaN/Inf rows, |x|~3e20/3e38, eps=0 |x|~1e-25)");
     mark = g_failures;
     test_rope_shape(15, 5, 34);
     test_rope_shape(7, 3, 130);
@@ -873,8 +879,280 @@ static void test_sdpa_all(void) {
         SdpaShape e = { 1, 2, 1, 4, 9, 16, 0.25f, c != 0 };
         test_sdpa_case(&e, 3e38f, false, c ? "V=3e38 causal (normalized accumulation)" : "V=3e38 full");
         test_sdpa_case(&e, 0.0f, true, c ? "nan query causal" : "nan query full");
+        SdpaShape f = { 1, 2, 1, 6, 33, 40, 2.0f, c != 0 };
+        test_sdpa_case(&f, FLT_MAX, false, c ? "V=FLT_MAX causal (halved accumulation)" : "V=FLT_MAX full");
     }
-    section(mark, "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38, NaN; causal + full)");
+    section(mark, "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38/FLT_MAX, NaN; causal + full)");
+}
+
+/* -------------------------------------------------------------------------
+ * 7b. Transformer decode kernels: add, embed, casts, strided copy, RoPE pos_off, strided-KV SDPA
+ * ------------------------------------------------------------------------- */
+
+static void test_add_n(size_t n) {
+    char tag[64];
+    float *a = (float *)xmalloc(n * 4u), *b = (float *)xmalloc(n * 4u), *y = (float *)xmalloc(n * 4u);
+    double *ref = (double *)xmalloc(n * sizeof(double));
+    fill_rand(a, n, 10.0f);
+    fill_rand(b, n, 10.0f);
+    if (n > 3) { a[0] = INFINITY; b[1] = NAN; a[2] = 3e38f; b[2] = 3e38f; }
+    for (size_t i = 0; i < n; ++i) ref[i] = (double)(a[i] + b[i]);
+    if (g_ctx) {
+        uint64_t ha = gnew(a, n * 4u), hb = gnew(b, n * 4u), hy = gnew(NULL, n * 4u);
+        snprintf(tag, sizeof(tag), "metal_add n=%zu", n);
+        expect_status(tag, rt_metal_add_f32(g_ctx, ha, hb, hy, (uint32_t)n), RT_METAL_OK);
+        gget(hy, y, n * 4u);
+        check_arr(tag, y, ref, NULL, n, 0.0, 0.0);
+        snprintf(tag, sizeof(tag), "metal_add in-place n=%zu", n);
+        expect_status(tag, rt_metal_add_f32(g_ctx, ha, hb, ha, (uint32_t)n), RT_METAL_OK);
+        gget(ha, y, n * 4u);
+        check_arr(tag, y, ref, NULL, n, 0.0, 0.0);
+        expect_status("metal_add short", rt_metal_add_f32(g_ctx, ha, hb, hy, (uint32_t)n + 1u),
+                      RT_METAL_ERR_INVALID_ARG);
+        gfree(ha); gfree(hb); gfree(hy);
+    }
+    free(a); free(b); free(y); free(ref);
+}
+
+/* Packs T token ids of the given kind (little-endian) and returns the byte size. */
+static size_t pack_ids(RtMetalIdKind kind, const int64_t *ids, size_t T, uint8_t *out) {
+    size_t es = kind == RT_METAL_ID_I64 ? 8u : 4u;
+    for (size_t t = 0; t < T; ++t) {
+        if (kind == RT_METAL_ID_I64) memcpy(out + t * 8u, &ids[t], 8u);
+        else { int32_t v = (int32_t)ids[t]; memcpy(out + t * 4u, &v, 4u); }
+    }
+    return T * es;
+}
+
+static void test_embed_kind(RtMetalIdKind kind, size_t T, size_t D, size_t V) {
+    char tag[96];
+    float *table = (float *)xmalloc(V * D * 4u), *y = (float *)xmalloc(T * D * 4u);
+    int64_t *ids = (int64_t *)xmalloc(T * sizeof(int64_t));
+    uint8_t *raw = (uint8_t *)xmalloc(T * 8u);
+    double *ref = (double *)xmalloc(T * D * sizeof(double));
+    fill_rand(table, V * D, 1.0f);
+    for (size_t t = 0; t < T; ++t) ids[t] = (int64_t)((rng_next() >> 33) % V);
+    ids[0] = (int64_t)V - 1;
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t d = 0; d < D; ++d) ref[t * D + d] = (double)table[(size_t)ids[t] * D + d];
+    }
+    size_t nb = pack_ids(kind, ids, T, raw);
+    g_checks++;
+    if (!rt_metal_embed_ids_ok(raw, (uint32_t)T, (uint32_t)V, kind)) fail_msg("embed_ids_ok", "valid ids rejected");
+    if (g_ctx) {
+        uint64_t ht = gnew(table, V * D * 4u), hi = gnew(raw, nb), hy = gnew(NULL, T * D * 4u);
+        snprintf(tag, sizeof(tag), "metal_embed kind=%d T=%zu D=%zu V=%zu", (int)kind, T, D, V);
+        expect_status(tag, rt_metal_embed_f32(g_ctx, ht, hi, hy, (uint32_t)T, (uint32_t)D, (uint32_t)V, kind),
+                      RT_METAL_OK);
+        gget(hy, y, T * D * 4u);
+        check_arr(tag, y, ref, NULL, T * D, 0.0, 0.0);
+        int64_t bad[2] = { (int64_t)V, -1 };
+        for (int b = 0; b < (kind == RT_METAL_ID_U32 ? 1 : 2); ++b) {
+            size_t bn = pack_ids(kind, &bad[b], 1, raw);
+            uint64_t hb = gnew(raw, bn);
+            expect_status("metal_embed OOB id", rt_metal_embed_f32(g_ctx, ht, hb, hy, 1u, (uint32_t)D,
+                                                                   (uint32_t)V, kind), RT_METAL_ERR_INVALID_ARG);
+            gfree(hb);
+        }
+        gfree(ht); gfree(hi); gfree(hy);
+    }
+    /* Host contract (every platform): ids >= V and negative signed ids are rejected. */
+    int64_t oob = (int64_t)V, neg = -1;
+    g_checks++;
+    pack_ids(kind, &oob, 1, raw);
+    if (rt_metal_embed_ids_ok(raw, 1u, (uint32_t)V, kind)) fail_msg("embed_ids_ok", "id == V accepted");
+    pack_ids(kind, &neg, 1, raw);
+    if (kind != RT_METAL_ID_U32 && rt_metal_embed_ids_ok(raw, 1u, (uint32_t)V, kind)) {
+        fail_msg("embed_ids_ok", "negative id accepted");
+    }
+    free(table); free(y); free(ids); free(raw); free(ref);
+}
+
+static void test_cast_n(size_t n) {
+    char tag[64];
+    float *x = (float *)xmalloc(n * 4u), *y = (float *)xmalloc(n * 4u);
+    uint16_t *h = (uint16_t *)xmalloc(n * 2u), *hg = (uint16_t *)xmalloc(n * 2u);
+    double *ref = (double *)xmalloc(n * sizeof(double));
+    static const float special[] = { 1.0f, -2.0f, 65504.0f, 65520.0f, 65519.996f, 1.0009765625f,
+                                     1.00048828125f, 1.00146484375f, 6.103515625e-5f, -0.0f, INFINITY,
+                                     -INFINITY, 1e9f, -1e9f, 0.5f, 3.14159265f };
+    fill_rand(x, n, 100.0f);
+    /* Keep random inputs out of the binary16 subnormal range (GPU flushing must not matter). */
+    for (size_t i = 0; i < n; ++i) {
+        if (fabsf(x[i]) < 1e-3f) x[i] = (x[i] < 0.0f) ? -1e-3f : 1e-3f;
+    }
+    for (size_t i = 0; i < sizeof(special) / sizeof(special[0]) && i < n; ++i) x[i] = special[i];
+    for (size_t i = 0; i < n; ++i) h[i] = f32_to_f16(x[i]);
+    if (g_ctx) {
+        uint64_t hx = gnew(x, n * 4u), h16 = gnew(NULL, n * 2u), hy = gnew(NULL, n * 4u);
+        snprintf(tag, sizeof(tag), "metal_cast_f32_to_f16 n=%zu", n);
+        expect_status(tag, rt_metal_cast_f32_to_f16(g_ctx, hx, h16, (uint32_t)n), RT_METAL_OK);
+        gget(h16, hg, n * 2u);
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) bad += (hg[i] != h[i]) ? 1u : 0u;
+        g_checks++;
+        if (bad) {
+            fprintf(stderr, "[FAIL] %s: %zu binary16 bit mismatches vs host RNE\n", tag, bad);
+            g_failures++;
+        }
+        snprintf(tag, sizeof(tag), "metal_cast_f16_to_f32 n=%zu", n);
+        expect_status(tag, rt_metal_cast_f16_to_f32(g_ctx, h16, hy, (uint32_t)n), RT_METAL_OK);
+        gget(hy, y, n * 4u);
+        for (size_t i = 0; i < n; ++i) ref[i] = (double)f16_to_f32(h[i]);
+        check_arr(tag, y, ref, NULL, n, 0.0, 0.0);
+        expect_status("metal_cast alias", rt_metal_cast_f32_to_f16(g_ctx, hx, hx, (uint32_t)n),
+                      RT_METAL_ERR_INVALID_ARG);
+        gfree(hx); gfree(h16); gfree(hy);
+    }
+    free(x); free(y); free(h); free(hg); free(ref);
+}
+
+/* [S, H, D] -> [H, S, D] permute plus a KV-cache append into [Hkv, Smax, D] at position p0. */
+static void test_copy3d(void) {
+    size_t S = 5, H = 3, D = 7, Smax = 9, p0 = 2;
+    float src[5 * 3 * 7], dst[3 * 9 * 7], got[3 * 9 * 7];
+    double ref[3 * 9 * 7];
+    fill_rand(src, S * H * D, 1.0f);
+    for (size_t i = 0; i < H * Smax * D; ++i) dst[i] = -7.0f;
+    RtMetalCopy3D c = { (uint32_t)H, (uint32_t)S, (uint32_t)D, 0, D, H * D, p0 * D, Smax * D, D };
+    for (size_t i = 0; i < H * Smax * D; ++i) ref[i] = -7.0;
+    for (size_t h = 0; h < H; ++h) {
+        for (size_t s = 0; s < S; ++s) {
+            for (size_t d = 0; d < D; ++d) ref[(h * Smax + p0 + s) * D + d] = (double)src[(s * H + h) * D + d];
+        }
+    }
+    g_checks++;
+    if (rt_metal_copy3d_check(&c, S * H * D, H * Smax * D) != RT_METAL_OK) fail_msg("copy3d_check", "valid copy");
+    RtMetalCopy3D bad = c;
+    bad.dst_off = (Smax - S + 1u) * D; /* last row lands one past the cache */
+    RtMetalCopy3D ovl = c;
+    ovl.dst_s1 = D - 1u;               /* rows overlap in the destination */
+    RtMetalCopy3D wrap = c;
+    wrap.src_s0 = UINT64_MAX / 2u;     /* 64-bit index overflow */
+    if (rt_metal_copy3d_check(&bad, S * H * D, H * Smax * D) != RT_METAL_ERR_INVALID_ARG ||
+        rt_metal_copy3d_check(&ovl, S * H * D, H * Smax * D) != RT_METAL_ERR_INVALID_ARG ||
+        rt_metal_copy3d_check(&wrap, S * H * D, H * Smax * D) != RT_METAL_ERR_OVERFLOW ||
+        rt_metal_copy3d_check(NULL, 1, 1) != RT_METAL_ERR_INVALID_ARG) {
+        fail_msg("copy3d_check", "OOB / overlapping / overflowing copies must be rejected");
+    }
+    if (g_ctx) {
+        uint64_t hs = gnew(src, sizeof(src)), hd = gnew(dst, sizeof(dst));
+        expect_status("metal_copy_strided", rt_metal_copy_strided_f32(g_ctx, hs, hd, &c), RT_METAL_OK);
+        gget(hd, got, sizeof(got));
+        check_arr("metal_copy_strided permute+append", got, ref, NULL, H * Smax * D, 0.0, 0.0);
+        expect_status("metal_copy OOB", rt_metal_copy_strided_f32(g_ctx, hs, hd, &bad), RT_METAL_ERR_INVALID_ARG);
+        expect_status("metal_copy alias", rt_metal_copy_strided_f32(g_ctx, hs, hs, &c), RT_METAL_ERR_INVALID_ARG);
+        gfree(hs); gfree(hd);
+    }
+}
+
+/* RoPE with pos_off reads cos/sin rows pos_off + row % S (decode at absolute positions). */
+static void test_rope_pos_off(void) {
+    size_t rows = 6, S = 2, D = 10, half = 5, P = 4, Smax = 8;
+    float x[6 * 10], y[6 * 10], c[8 * 5], sn[8 * 5], cs[2 * 5], ss[2 * 5];
+    double ref[6 * 10];
+    fill_rand(x, rows * D, 1.0f);
+    fill_rand(c, Smax * half, 1.0f);
+    fill_rand(sn, Smax * half, 1.0f);
+    memcpy(cs, c + P * half, sizeof(cs));
+    memcpy(ss, sn + P * half, sizeof(ss));
+    ref_rope(x, cs, ss, ref, rows, S, D, false);
+    if (g_ctx) {
+        uint64_t hx = gnew(x, sizeof(x)), hc = gnew(c, sizeof(c)), hs = gnew(sn, sizeof(sn));
+        uint64_t hy = gnew(NULL, sizeof(y));
+        expect_status("metal_rope_ex pos_off=4", rt_metal_rope_ex_f32(g_ctx, hx, hc, hs, hy, (uint32_t)rows,
+                                                                      (uint32_t)S, (uint32_t)D, (uint32_t)P, false),
+                      RT_METAL_OK);
+        gget(hy, y, sizeof(y));
+        check_arr("metal_rope_ex pos_off=4", y, ref, NULL, rows * D, 1e-6, 1e-6);
+        expect_status("metal_rope_ex table OOB", rt_metal_rope_ex_f32(g_ctx, hx, hc, hs, hy, (uint32_t)rows,
+                                                                      (uint32_t)S, (uint32_t)D, 7u, false),
+                      RT_METAL_ERR_INVALID_ARG);
+        gfree(hx); gfree(hc); gfree(hs); gfree(hy);
+    }
+}
+
+/* SDPA reading the first Sk rows of a [Hkv, Skcap, D] cache equals SDPA on a packed copy. */
+static void test_sdpa_strided(void) {
+    SdpaShape sh = { 1, 4, 2, 3, 6, 16, 0.25f, true };
+    size_t Skcap = 11, nq = sh.H * sh.Sq * sh.D, nkv = sh.Hkv * sh.Sk * sh.D, ncap = sh.Hkv * Skcap * sh.D;
+    float *Q = (float *)xmalloc(nq * 4u), *K = (float *)xmalloc(nkv * 4u), *V = (float *)xmalloc(nkv * 4u);
+    float *Kc = (float *)xmalloc(ncap * 4u), *Vc = (float *)xmalloc(ncap * 4u), *O = (float *)xmalloc(nq * 4u);
+    double *ref = (double *)xmalloc(nq * sizeof(double));
+    fill_rand(Q, nq, 1.0f);
+    fill_rand(K, nkv, 1.0f);
+    fill_rand(V, nkv, 1.0f);
+    for (size_t i = 0; i < ncap; ++i) { Kc[i] = 1e30f; Vc[i] = NAN; } /* poison unused cache rows */
+    for (size_t h = 0; h < sh.Hkv; ++h) {
+        memcpy(Kc + h * Skcap * sh.D, K + h * sh.Sk * sh.D, sh.Sk * sh.D * 4u);
+        memcpy(Vc + h * Skcap * sh.D, V + h * sh.Sk * sh.D, sh.Sk * sh.D * 4u);
+    }
+    ref_sdpa(&sh, Q, K, V, ref);
+    if (g_ctx) {
+        uint64_t hq = gnew(Q, nq * 4u), hk = gnew(Kc, ncap * 4u), hv = gnew(Vc, ncap * 4u);
+        uint64_t ho = gnew(NULL, nq * 4u);
+        expect_status("metal_sdpa_strided", rt_metal_sdpa_strided_f32(g_ctx, hq, hk, hv, ho, 1, 4, 2, 3, 6,
+                                                                      (uint32_t)Skcap, 16, 0.25f, true), RT_METAL_OK);
+        gget(ho, O, nq * 4u);
+        check_arr("metal_sdpa_strided Skcap=11 Sk=6", O, ref, NULL, nq, 2e-5, 1e-4);
+        expect_status("metal_sdpa Sk>Skcap", rt_metal_sdpa_strided_f32(g_ctx, hq, hk, hv, ho, 1, 4, 2, 3, 12,
+                                                                       (uint32_t)Skcap, 16, 0.25f, true),
+                      RT_METAL_ERR_INVALID_ARG);
+        gfree(hq); gfree(hk); gfree(hv); gfree(ho);
+    }
+    free(Q); free(K); free(V); free(Kc); free(Vc); free(O); free(ref);
+}
+
+static void test_decode_ops_all(void) {
+    long mark = g_failures;
+    test_add_n(1027);
+    test_add_n(1);
+    test_cast_n(4099);
+    test_cast_n(3);
+    section(mark, "add_f32 (in-place, Inf/NaN/overflow) + cast_f32_to_f16 bit-exact RNE + cast_f16_to_f32");
+    mark = g_failures;
+    test_embed_kind(RT_METAL_ID_U32, 37, 65, 101);
+    test_embed_kind(RT_METAL_ID_I32, 5, 1, 3);
+    test_embed_kind(RT_METAL_ID_I64, 17, 300, 1000);
+    section(mark, "embed_f32 u32/i32/i64 ids (T=37 D=65 V=101, D=1, D=300 V=1000) + OOB/negative id rejection");
+    mark = g_failures;
+    test_copy3d();
+    test_rope_pos_off();
+    test_sdpa_strided();
+    section(mark, "copy_strided_f32 permute+KV append, rope pos_off, SDPA over a strided [Hkv, Skcap, D] cache");
+}
+
+/* simdgroup_matrix GEMM parity across NN/NT/TN/TT, odd and large shapes, with the path forced on and off. */
+static void test_sg_gemm_all(void) {
+    RtMetalInfo info;
+    memset(&info, 0, sizeof(info));
+    if (g_ctx) (void)rt_metal_info(g_ctx, &info);
+    if (g_ctx && !info.simdgroup_matrix) {
+        printf("[SKIP] simdgroup_matrix GEMM: pipelines unavailable on this GPU (16x16 fallback in use)\n");
+        expect_status("sg enable unavailable", rt_metal_set_simdgroup(g_ctx, true), RT_METAL_ERR_UNAVAILABLE);
+        return;
+    }
+    static const size_t shapes[][3] = { {16, 16, 16}, {65, 63, 17}, {128, 96, 200}, {257, 129, 70},
+                                        {16, 300, 33}, {300, 16, 129}, {15, 64, 64}, {64, 64, 15} };
+    for (int pass = 0; pass < (g_ctx ? 2 : 1); ++pass) {
+        long mark = g_failures;
+        bool sg = pass == 0;
+        if (g_ctx) expect_status("set_simdgroup", rt_metal_set_simdgroup(g_ctx, sg), RT_METAL_OK);
+        for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+            for (int t = 0; t < 4; ++t) {
+                test_gemm_f32_shape(shapes[s][0], shapes[s][1], shapes[s][2], (t & 1) != 0, (t & 2) != 0);
+                if (s < 5) test_gemm_f16_shape(shapes[s][0], shapes[s][1], shapes[s][2], (t & 1) != 0, (t & 2) != 0);
+            }
+        }
+        section(mark, sg ? "simdgroup_matrix gemm_f32/f16 NN/NT/TN/TT (16^3, 65x63x17, 128x96x200, 257x129x70, "
+                           "16x300x33, 300x16x129, 15/64 edge fallbacks)"
+                         : "16x16 scalar gemm_f32/f16 on the same shapes (simdgroup path disabled)");
+    }
+    if (g_ctx) {
+        expect_status("set_simdgroup restore", rt_metal_set_simdgroup(g_ctx, true), RT_METAL_OK);
+        g_checks++;
+        if (!rt_metal_simdgroup_active(g_ctx)) fail_msg("set_simdgroup", "simdgroup path not re-enabled");
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -930,6 +1208,16 @@ static void test_pool_and_errors(void) {
         check_arr("gemm K=0 zero fill", c, zref, NULL, 6, 0.0, 0.0);
         expect_status("swiglu n=UINT32_MAX", rt_metal_swiglu_f32(g_ctx, hc, hc, hc, UINT32_MAX),
                       RT_METAL_ERR_OVERFLOW);
+        /* V * D = 2^62 elements: the table byte size (2^64) must report overflow, never wrap to 0. */
+        uint64_t he = gnew(c, sizeof(c)), hid = gnew(NULL, 8u);
+        expect_status("embed V=D=2^31 T=1 byte-size overflow",
+                      rt_metal_embed_f32(g_ctx, he, hid, hc, 1u, 0x80000000u, 0x80000000u, RT_METAL_ID_U32),
+                      RT_METAL_ERR_OVERFLOW);
+        expect_status("embed V=D=2^31 T=1 i64 ids byte-size overflow",
+                      rt_metal_embed_f32(g_ctx, he, hid, hc, 1u, 0x80000000u, 0x80000000u, RT_METAL_ID_I64),
+                      RT_METAL_ERR_OVERFLOW);
+        gfree(he);
+        gfree(hid);
         gfree(hc);
     }
 
@@ -972,24 +1260,40 @@ static void bench_gemm(size_t n) {
     uint64_t ha16 = gnew(Ah, n * n * 2u), hb16 = gnew(Bh, n * n * 2u), hc16 = gnew(NULL, n * n * 2u);
     uint32_t u = (uint32_t)n;
     int iters = 10;
-    expect_status("bench gemm_f32", rt_metal_gemm_f32(g_ctx, ha, hb, hc, u, u, u, false, false), RT_METAL_OK);
-    double t0 = now_s();
-    for (int i = 0; i < iters; ++i) rt_metal_gemm_f32(g_ctx, ha, hb, hc, u, u, u, false, false);
-    double tm = (now_s() - t0) / iters;
-    expect_status("bench gemm_f16", rt_metal_gemm_f16(g_ctx, ha16, hb16, hc16, u, u, u, false, false),
-                  RT_METAL_OK);
-    t0 = now_s();
-    for (int i = 0; i < iters; ++i) rt_metal_gemm_f16(g_ctx, ha16, hb16, hc16, u, u, u, false, false);
-    double tm16 = (now_s() - t0) / iters;
+    double tm = 0.0, tm16 = 0.0, ts = 0.0, ts16 = 0.0;
+    bool have_sg = rt_metal_set_simdgroup(g_ctx, true) == RT_METAL_OK;
+    for (int pass = have_sg ? 0 : 1; pass < 2; ++pass) {
+        if (pass == 1) (void)rt_metal_set_simdgroup(g_ctx, false);
+        expect_status("bench gemm_f32", rt_metal_gemm_f32(g_ctx, ha, hb, hc, u, u, u, false, false), RT_METAL_OK);
+        double t0 = now_s();
+        for (int i = 0; i < iters; ++i) rt_metal_gemm_f32(g_ctx, ha, hb, hc, u, u, u, false, false);
+        *(pass == 0 ? &tm : &ts) = (now_s() - t0) / iters;
+        expect_status("bench gemm_f16", rt_metal_gemm_f16(g_ctx, ha16, hb16, hc16, u, u, u, false, false),
+                      RT_METAL_OK);
+        t0 = now_s();
+        for (int i = 0; i < iters; ++i) rt_metal_gemm_f16(g_ctx, ha16, hb16, hc16, u, u, u, false, false);
+        *(pass == 0 ? &tm16 : &ts16) = (now_s() - t0) / iters;
+    }
+    if (have_sg) (void)rt_metal_set_simdgroup(g_ctx, true);
+    double t0;
     int niters = n >= 1024u ? 2 : 5;
     t0 = now_s();
     for (int i = 0; i < niters; ++i) rt_neon_gemm_f32(A, B, C, (int64_t)n, (int64_t)n, (int64_t)n, false, false);
     double tn = (now_s() - t0) / niters;
     double flops = 2.0 * (double)n * (double)n * (double)n;
-    snprintf(what, sizeof(what), "gemm_f32 %zux%zux%zu", n, n, n);
-    bench_line(what, tm, tn, flops, "GFLOPS");
-    snprintf(what, sizeof(what), "gemm_f16 %zux%zux%zu (vs neon f32)", n, n, n);
-    bench_line(what, tm16, tn, flops, "GFLOPS");
+    if (have_sg) {
+        snprintf(what, sizeof(what), "gemm_f32 %zux%zux%zu simdgroup_matrix", n, n, n);
+        bench_line(what, tm, tn, flops, "GFLOPS");
+        snprintf(what, sizeof(what), "gemm_f16 %zux%zux%zu simdgroup_matrix", n, n, n);
+        bench_line(what, tm16, tn, flops, "GFLOPS");
+        printf("[BENCH] simdgroup_matrix speedup over 16x16 tiles at %zu^3: f32 %.2fx (%.1f vs %.1f GFLOPS), "
+               "f16 %.2fx (%.1f vs %.1f GFLOPS)\n", n, ts / tm, flops / tm * 1e-9, flops / ts * 1e-9,
+               ts16 / tm16, flops / tm16 * 1e-9, flops / ts16 * 1e-9);
+    }
+    snprintf(what, sizeof(what), "gemm_f32 %zux%zux%zu 16x16 tiles", n, n, n);
+    bench_line(what, ts, tn, flops, "GFLOPS");
+    snprintf(what, sizeof(what), "gemm_f16 %zux%zux%zu 16x16 (vs neon f32)", n, n, n);
+    bench_line(what, ts16, tn, flops, "GFLOPS");
     gfree(ha); gfree(hb); gfree(hc); gfree(ha16); gfree(hb16); gfree(hc16);
     free(A); free(B); free(C); free(Ah); free(Bh);
 }
@@ -1062,12 +1366,13 @@ static void bench_sdpa(void) {
 static void run_bench(void) {
     RtMetalInfo info;
     if (rt_metal_info(g_ctx, &info) == RT_METAL_OK) {
-        printf("[BENCH] device: %s (unified=%d, maxBuffer=%llu MiB, neon_dotprod=%d)\n", info.device_name,
-               info.unified_memory ? 1 : 0, (unsigned long long)(info.max_buffer_bytes >> 20),
-               rt_neon_has_dotprod() ? 1 : 0);
+        printf("[BENCH] device: %s (unified=%d, maxBuffer=%llu MiB, neon_dotprod=%d, simdgroup_matrix=%d)\n",
+               info.device_name, info.unified_memory ? 1 : 0, (unsigned long long)(info.max_buffer_bytes >> 20),
+               rt_neon_has_dotprod() ? 1 : 0, info.simdgroup_matrix ? 1 : 0);
     }
     bench_gemm(512);
     bench_gemm(1024);
+    bench_gemm(2048);
     bench_quant(4096, 4096);
     bench_sdpa();
 }
@@ -1108,7 +1413,10 @@ int main(int argc, char **argv) {
         RtMetalStatus st = rt_metal_init(&g_ctx, err, sizeof(err));
         if (st != RT_METAL_OK || !g_ctx) die("rt_metal_init", err);
         RtMetalInfo info;
-        if (rt_metal_info(g_ctx, &info) == RT_METAL_OK) printf("[INFO] Metal device: %s\n", info.device_name);
+        if (rt_metal_info(g_ctx, &info) == RT_METAL_OK) {
+            printf("[INFO] Metal device: %s (simdgroup_matrix=%d enabled=%d, %d kernels)\n", info.device_name,
+                   info.simdgroup_matrix ? 1 : 0, info.simdgroup_enabled ? 1 : 0, rt_metal_kernel_count());
+        }
     } else {
         printf("[INFO] No Metal device: running CPU reference + NEON parity checks only\n");
     }
@@ -1117,6 +1425,8 @@ int main(int argc, char **argv) {
     test_quant_all();
     test_elementwise_all();
     test_sdpa_all();
+    test_decode_ops_all();
+    test_sg_gemm_all();
     test_pool_and_errors();
     if (g_ctx && bench && g_failures == 0) run_bench();
     if (g_ctx) {

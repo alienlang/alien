@@ -12517,14 +12517,8 @@
       (xae-mod-build-privmap-loop (cdr mns) modmap
         (xae-mod-add-privs-for mn (map-keys defmap) expmap acc)))))
 
-;; Extracts the owning module prefix from a qualified function name, or nil for top-level definitions.
-(def xae-mod-priv-of-fn ((fnm str))
-  (let* ((low (string-downcase fnm))
-         (sl (xae-mod-last-slash low 0 -1)))
-    (if (fx< sl 0) nil (sub low 0 sl))))
-
 ;; Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
-;; A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
+;; Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
 (def xae-mod-chk-priv-stk ((stk (list any)) (privmap xae-str-map) ownmod) -> bool
   (if (or (fx= (len privmap) 0) (null stk))
     t
@@ -12532,14 +12526,12 @@
           (rem (cdr stk)))
       (cond
         ((symbolp x)
-         (let* ((low0 (string-downcase (str x)))
-                (tr (if (null (get privmap low0)) (xae-xat-helper-trait low0) nil))
-                (low (if (and (not (null tr)) (fx>= (string-find tr "/" 0) 0)) tr low0))
-                (pmod (get privmap low)))
-           (if (and (not (null pmod)) (or (null ownmod) (not (equal pmod ownmod))))
-             (let* ((sl (xae-mod-last-slash low 0 -1))
+         (let ((hit (xae-mod-priv-hit (string-downcase (str x)) privmap)))
+           (if (and (not (null hit)) (or (null ownmod) (not (equal (cdr hit) ownmod))))
+             (let* ((low (car hit))
+                    (sl (xae-mod-last-slash low 0 -1))
                     (mem (if (fx< sl 0) low (sub low (fx+ sl 1) (len low)))))
-               (xae-raise (cat "Module error: symbol " mem " is not exported by module " pmod)))
+               (xae-raise (cat "Module error: symbol " mem " is not exported by module " (cdr hit))))
              (xae-mod-chk-priv-stk rem privmap ownmod))))
         ((pairp x)
          (xae-mod-chk-priv-stk (cons (car x) (cons (cdr x) rem)) privmap ownmod))
@@ -12591,6 +12583,9 @@
                     (own (if hassl (xae-mod-priv-of-fn lowt) nil))
                     (_ok (xae-mod-chk-priv-stk (list (cddr f)) privmap own)))
                (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth (cdr cr) (cons f acc))))
+            ((equal hn "export")
+             (let ((_ok (xae-mod-chk-export-priv (cdr f) privmap)))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc))))
             (t
              (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
                (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc))))))
@@ -12647,9 +12642,9 @@
             (let ((typmap (at mrec 2)))
               (xae-mod-imp-add-types (map-keys typmap) (at mrec 0) typmap (at opts 1) (at opts 2) typs))))))))
 
-;; Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
-;; updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
-;; structs referencing imported types parse accurately before collision checks.
+;; Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+;; accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+;; single-field structs referencing imported types parse accurately before collision checks.
 (def xae-mod-top-decl-defs (forms modmap toptypes defs)
   (if (null forms)
     defs
@@ -12674,10 +12669,13 @@
             ((equal hn "type")
              (let ((aname (at (xae-parse-type-alias-hdr (cadr f)) 0)))
                (xae-mod-top-decl-defs (cdr forms) modmap toptypes (put defs aname t))))
+            ((and (equal hn "trait") (pairp (cadr f)) (symbolp (car (cadr f))) (not (null (car (cadr f)))))
+             (xae-mod-top-decl-defs (cdr forms) modmap toptypes (put defs (string-downcase (str (car (cadr f)))) t)))
             (t (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs))))
         (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs)))))
 
-;; Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
+;; Runs module collection, rewriting, and privacy/auth map construction, returning
+;; `#(rewritten-forms privmap top-unqual authcounts modmap)`.
 (def xae-expand-modules-with-privs-u (forms)
   (let* ((outer-types (xae-mod-prescan-types forms (map)))
          (mod-exptyps (xae-mod-prescan-mod-exptyps forms (map)))
@@ -12689,7 +12687,7 @@
          (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map)))
          (rwp (xae-mod-rw-top-list-u outer-types forms env0 nil nil))
          (authcounts (if (fx= (len modmap) 0) (map) (xae-mod-build-authcounts (car rwp) (map)))))
-    (vec (car rwp) privmap (cdr rwp) authcounts)))
+    (vec (car rwp) privmap (cdr rwp) authcounts modmap)))
 
 ;; Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
 (def xae-prescan-collect-loop (forms smap sd-seen al-seen al-names)
@@ -14586,7 +14584,8 @@
          (_tchk (if (xae-has-trait-p forms)
                   (progn
                     (if (fx> (len seen2) 0) (xae-trait-chk-macros forms seen2) t)
-                    (if (fx> (len unqual) 0) (xae-trait-chk-unqual-imports forms unqual) t))
+                    (if (fx> (len unqual) 0) (xae-trait-chk-unqual-imports forms unqual) t)
+                    (if (fx> (len unqual) 0) (xae-trait-chk-unqual-names forms unqual) t))
                   t)))
     (cond
       ((not (xae-has-defmacro-p forms)) (values forms authcounts))
@@ -14603,31 +14602,15 @@
              (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil)
                (xae-mac-run-waves-acc nforms nid (fx+ pass-num 1) seen2 unqual privmap hasauth ac2)))))))))
 
-;; Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
-(def xae-mod-chk-all-privs-pre (forms privmap)
-  (if (or (fx= (len privmap) 0) (null forms))
-    t
-    (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)))
-        (let ((hn (string-downcase (str (car f)))))
-          (cond
-            ((and (equal hn "__xa_mod_top") (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f))))
-             (progn (xae-mod-chk-priv-stk (list (nth 2 f)) privmap (cadr f))
-                    (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
-            ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro"))
-                  (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
-             (let ((chk (if (pairp (cadr f)) (cons (cdr (cadr f)) (cddr f)) (cddr f))))
-               (progn (xae-mod-chk-priv-stk (list chk) privmap (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
-                      (xae-mod-chk-all-privs-pre (cdr forms) privmap))))
-            ((and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
-                  (pairp (cdr f)) (not (null (xae-def-hdr-name (cadr f)))))
-             (progn (xae-mod-chk-priv-stk (list (cddr f)) privmap (xae-mod-priv-of-fn (str (xae-def-hdr-name (cadr f)))))
-                    (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
-            (t
-             (progn (xae-mod-chk-priv-stk (list f) privmap nil)
-                    (xae-mod-chk-all-privs-pre (cdr forms) privmap)))))
-        (progn (xae-mod-chk-priv-stk (list f) privmap nil)
-               (xae-mod-chk-all-privs-pre (cdr forms) privmap))))))
+;; Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through
+;; `xae-mod-priv-hit`) with the compiler's `xa-mod-chk-export-priv` diagnostic.
+(def xae-mod-chk-export-priv (syms (privmap xae-str-map)) -> bool
+  (cond
+    ((not (pairp syms)) t)
+    ((and (symbolp (car syms)) (not (null (car syms)))
+          (not (null (xae-mod-priv-hit (string-downcase (str (car syms))) privmap))))
+     (xae-raise (cat "Module error: cannot export private module symbol " (str (car syms)))))
+    (t (xae-mod-chk-export-priv (cdr syms) privmap))))
 
 ;; Normalize f64 literals in code position -> (quote <f64>) before macro expansion
 ;; (matching the compiler's xa-norm-vec-lits AST view while keeping vecp as vecp).
@@ -16320,6 +16303,18 @@
                               qn " in this unit")))))
         (xae-trait-chk-unqual-imports (cdr forms) unqual)))))
 
+;; Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`).
+(def xae-sym-set-loop ((stk (list any)) (acc xae-str-set)) -> xae-str-set
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x) (xae-sym-set-loop rem (if (null x) acc (put acc (string-downcase (str x)) t))))
+        ((pairp x) (xae-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xae-sym-set-loop (xae-push-vec-work x (fx- (len x) 1) rem) acc))
+        (t (xae-sym-set-loop rem acc))))))
+
 ;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 (def xae-eval-program (forms0 genv) (!io !fs !net !exec !actors !jit !try)
@@ -16329,15 +16324,17 @@
          (hasmac (xae-has-defmacro-p forms))
          (_pv0 (if hasmac (xae-pvi-forms forms) (xae-prevalidate forms)))
          (hasm (xae-mod-has-forms-p forms))
-         (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map) (map))))
+         (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map) (map) (map))))
          (expanded0 (at mres 0))
          (privmap (at mres 1))
          (unqual (at mres 2))
          (authcounts (at mres 3))
-         (_pchk0 (if hasm (xae-mod-chk-all-privs-pre expanded0 privmap) t))
+         (_pchk0 (if (or hasm (fx> (len privmap) 0)) (xae-mod-chk-all-privs-pre expanded0 privmap) t))
          (_tic (if (and (fx> (len unqual) 0) (xae-has-trait-p expanded0))
                  (xae-trait-chk-unqual-imports expanded0 unqual)
                  t))
+         (scope (if (and hasm (fx> (len (at mres 4)) 0)) (xae-mod-scope-binds-all forms (at mres 4) (map)) (map)))
+         (_msc (if (xae-has-trait-p forms) (xae-mod-chk-scope-binds forms scope) t))
          (_tmac (if (and hasmac (xae-has-trait-p expanded0))
                   (xae-trait-chk-macros expanded0 (xae-trait-macro-names expanded0 (map)))
                   t)))
@@ -16346,7 +16343,8 @@
         (bind (wout wac) (xae-mac-run-waves-acc expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0 (map) unqual privmap hasm authcounts)
           (values (xae-norm-f64-lits wout) wac))
         (values expanded0 authcounts))
-      (let* ((expanded (if hasm (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap t authcounts2 nil) expanded1))
+      (let* ((_mscw (if (fx> (len scope) 0) (xae-mod-chk-scope-binds expanded1 scope) t))
+             (expanded (if (or hasm (fx> (len privmap) 0)) (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap t authcounts2 nil) expanded1))
              (_pv1 (if hasmac (xae-prevalidate expanded) t))
              (smap1 (xae-prescan-type-decls-loop expanded (xae-genv-structs genv)))
              (_smv (xae-smv-program expanded smap1))
@@ -17380,8 +17378,8 @@
      (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
        (= p 0)))
     ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
-      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-find-json-special ffi-skip-json-ws
+      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset ffi-span-eq ffi-copy-at
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
@@ -17636,8 +17634,8 @@
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
-                 ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes
-                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-find-json-special ffi-skip-json-ws
+                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-copy-at
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
@@ -17663,8 +17661,8 @@
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
-                 ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
+                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-copy-at
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec

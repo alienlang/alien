@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 186 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -356,7 +356,7 @@ export function xaAirOptGvnOpP(op: unknown, hi: unknown): unknown {
     } else {
       return (
         (c0 === 108n)
-          ? ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null)))))))
+          ? ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null))))))))
           : null
       );
     }
@@ -437,6 +437,12 @@ export function xaAirOptGvnKey(op: unknown, args: unknown, attrs: unknown, hi: u
     }
   } else if (((!al_truthy(hi)) && (al_equal(op, "l.eq") || al_equal(op, "l.ne") || al_equal(op, "l.ult")))) {
     return xaAirOptGvnTestKey(op, a, b);
+  } else if (((!al_truthy(hi)) &&
+    (al_equal(op, "l.gt") || al_equal(op, "l.ge")) &&
+    al_eq(atag, sym("var")) &&
+    al_eq(btag, sym("imm-i")) &&
+    al_equal(xaAirVOpArg1(b), 0n))) {
+    return (op + ":i0:" + xaAirVOpArg1(a));
   } else if (((!al_truthy(hi)) &&
     (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) &&
     al_eq(atag, sym("imm-type")) &&
@@ -573,6 +579,25 @@ export function xaAirOptGvnPrefix(insts: unknown, i: unknown, end: unknown, acc:
   }
 }
 
+/**
+ * Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
+ * invalidate it (including raw stores that may alias TC), and joins require a common definition.
+ */
+export function xaAirOptGvnSandboxKey(args: unknown, attrs: unknown): unknown {
+  const a = head(args);
+  const b = head(tail(args));
+  if (((attrs === null) &&
+    (tail(tail(args)) === null) &&
+    al_eq(xaAirVOpTag(a), sym("imm-type")) &&
+    al_equal(xaAirVOpArg1(a), "i64") &&
+    al_eq(xaAirVOpTag(b), sym("imm-sym")) &&
+    al_equal(xaAirVOpArg1(b), "sandbox"))) {
+    return "l.tc.load:sandbox";
+  } else {
+    return null;
+  }
+}
+
 /** Reuses an available definition or materializes a predicate whose outcome is known on this path. */
 // local
 function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: unknown, subst: unknown, tests: unknown, acc: unknown, chg: unknown, hi: unknown, valtbl: unknown): unknown {
@@ -590,7 +615,8 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
     const id = (pairp(ic) ? tail(ic) : null);
     const ie = (pairp(id) ? tail(id) : null);
     const op = (stringp(op0) ? op0 : al_str(op0));
-    const eligible = xaAirOptGvnOpP(op, hi);
+    const sbLoad = (al_bool((!al_truthy(hi))) && al_equal(op, "l.tc.load"));
+    const eligible = (al_truthy(sbLoad) ? sbLoad : xaAirOptGvnOpP(op, hi));
     const dsts = (al_truthy(eligible) ? dsts0 : null);
     const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
     const facts = ((al_truthy(one) && pairp(id)) ? head(id) : null);
@@ -613,7 +639,11 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
         ((facts === null) ||
           (!(al_truthy(xaAirOptTagsHasP(facts, "unique")) || al_truthy(xaAirOptTagsHasP(facts, "young"))))) &&
         (!al_truthy(xaAirOptGvnSpecialAttrsP(attrs))))
-        ? xaAirOptGvnKey(op, iargs, attrs, hi, valtbl)
+        ? (
+          al_truthy(sbLoad)
+            ? xaAirOptGvnSandboxKey(iargs, attrs)
+            : xaAirOptGvnKey(op, iargs, attrs, hi, valtbl)
+        )
         : null
     );
     const subChg = (al_truthy(chg) ? chg : al_bool((!(al_eq(orig, ins)))));
@@ -632,7 +662,13 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
       const pred = (
         al_truthy(hi)
           ? (al_equal(op, "h.is") ? true : (al_equal(op, "h.null?") ? true : xaAirOptHFix2CmpP(op)))
-          : (al_equal(op, "l.eq") || (al_equal(op, "l.ne") || al_equal(op, "l.ult")))
+          : (
+            al_equal(op, "l.eq") ||
+            (
+              al_equal(op, "l.ne") ||
+              (al_equal(op, "l.ult") || (al_equal(op, "l.gt") || al_equal(op, "l.ge")))
+            )
+          )
       );
       const known = ((al_truthy(pred) && al_truthy(avNonempty)) ? nth(3n, avM.get(("?" + key))) : null);
       if ((!(known === null))) {

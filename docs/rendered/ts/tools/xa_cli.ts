@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 665 fns, 0 structs | 246 effectful]
+// [Alien pure view (ts) | 666 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2781,6 +2781,8 @@ export function xacCompilerModules(): XacStrList {
     "xa_air_rt_core_str.aln",
     "xa_air_rt_link.aln",
     "xa_air_rt_pal.aln",
+    "xa_air_rt_pal_ffi.aln",
+    "xa_air_rt_pal_lib.aln",
     "xa_air_rt_pal_win.aln",
     "xa_air_rt_w1_num.aln",
     "xa_air_rt_w1_num_big.aln",
@@ -2792,8 +2794,12 @@ export function xacCompilerModules(): XacStrList {
     "xa_air_rt_w1_data_bytes.aln",
     "xa_air_rt_w1_data_poly.aln",
     "xa_air_rt_w1_sys.aln",
+    "xa_air_rt_w1_fd.aln",
     "xa_air_rt_w2_sb.aln",
     "xa_air_rt_w2_par.aln",
+    "xa_air_rt_w2_par_lock.aln",
+    "xa_air_rt_w2_par_pool.aln",
+    "xa_air_rt_w2_par_tcp.aln",
     "xa_air_rt_x64_tmpl.aln",
     "xa_air_rt_x64_tmpl_core.aln",
     "xa_air_rt_x64_tmpl_num.aln",
@@ -2813,14 +2819,31 @@ export function xacCompilerModules(): XacStrList {
     "xa_air_ra_emit.aln",
     "xa_be_x64.aln",
     "xa_be_a64.aln",
+    "xa_be_a64_asm_a.aln",
+    "xa_be_a64_asm_b.aln",
+    "xa_be_a64_elf.aln",
+    "xa_be_a64_abi.aln",
+    "xa_be_a64_isel_a.aln",
+    "xa_be_a64_isel_b.aln",
+    "xa_be_a64_term.aln",
+    "xa_be_a64_api_a.aln",
+    "xa_be_a64_api_b.aln",
+    "xa_be_a64_prog_a.aln",
+    "xa_be_a64_prog_b.aln",
+    "xa_be_a64_selftest_a.aln",
+    "xa_be_a64_selftest_b.aln",
     "xa_be_wasm.aln",
     "xa_be_wasm_isel.aln",
     "xa_comp_mac.aln",
     "xa_comp_traits.aln",
     "xa_comp_types.aln",
     "xa_comp_o2.aln",
+    "xa_comp_o2_rewrite.aln",
+    "xa_comp_o2_fbip.aln",
+    "xa_comp_o2_noalloc.aln",
     "xa_comp_caps.aln",
     "xa_comp_mod.aln",
+    "xa_comp_modscope.aln",
     "xa_acr_driver.aln",
     "xa_acr_x64_switch.aln",
     "xa_acr_a64_switch.aln",
@@ -7689,7 +7712,11 @@ function xacMacroRunSnapshot(runner: unknown, entry: string, src: string): unkno
   }
 }
 
-/** Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. */
+/**
+ * Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
+ * compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
+ * so a later build compiles the original source instead of reusing privacy-losing text.
+ */
 // local
 /** @caps (!fs !exec !try) */
 function xacMacroProgram(runner: unknown, ctx: unknown, path: string, src: string): unknown {
@@ -7702,12 +7729,18 @@ function xacMacroProgram(runner: unknown, ctx: unknown, path: string, src: strin
       return [0n, hit, ""];
     } else {
       const r = xacMacroRunSnapshot(runner, "xa-expand-program-source", src);
-      if ((nth(0n, r) === 0n)) {
+      if (((nth(0n, r) === 0n) && (!(al_truthy(xacMacroNocacheP(nth(1n, r))))))) {
         xacMacroPublish(ctx, entry, nth(1n, r));
       }
       return r;
     }
   }
+}
+
+/** Whether an expansion carries the compiler's non-cacheable marker line. */
+// local
+function xacMacroNocacheP(txt: string): boolean {
+  return stringEqAt(txt, 0n, ";; xa-mod-flat:");
 }
 
 /** Release the staging snapshot of an expansion. It never points at a cache entry. */
@@ -7756,7 +7789,8 @@ function xacExpandMacroInput(opts: XacOpts, runner: unknown, srcPath: string, sr
   if ((al_truthy(ctx) || al_truthy(required))) {
     const r = xacMacroProgram(runner, ctx, srcPath, src);
     if ((nth(0n, r) === 0n)) {
-      if (((!al_truthy(required)) && al_truthy(xacExpandedHasDefmacroP(nth(1n, r))))) {
+      if (((!al_truthy(required)) &&
+        (al_truthy(xacExpandedHasDefmacroP(nth(1n, r))) || al_truthy(xacMacroNocacheP(nth(1n, r)))))) {
         return cons(sym("direct"), srcPath);
       } else {
         return xacLetOkWith(e((al_truthy(required) ? cons(sym("err"), e) : cons(sym("direct"), srcPath))), (stage(xacStageSource(nth(1n, r))))(), cons(sym("expanded"), stage));

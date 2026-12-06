@@ -8397,7 +8397,11 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-u8") ||
                     (nm == "ffi-write-u8") ||
                     (nm == "ffi-memcpy") ||
+                    (nm == "ffi-copy-at") ||
                     (nm == "ffi-memset") ||
+                    (nm == "ffi-find-json-special") ||
+                    (nm == "ffi-skip-json-ws") ||
+                    (nm == "ffi-span-eq") ||
                     (nm == "ffi-read-f64-vec") ||
                     (nm == "ffi-read-f64-vec-into!") ||
                     (nm == "ffi-write-f64-vec") ||

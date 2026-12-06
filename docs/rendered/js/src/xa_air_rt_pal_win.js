@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 16 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9,8 +9,9 @@ function xaAirRtPalWinData() {
   return null;
 }
 
-/** Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc. */
-function xaAirRtPalWinRoutines() {
+/** Normalize Win32 errors and provide virtual memory wrappers. */
+// local
+function xaAirRtPalWinCore() {
   return [
     [
       sym("routine"),
@@ -287,7 +288,14 @@ function xaAirRtPalWinRoutines() {
       null,
       [sym("attrs"), sym("noguard")],
       [sym("ret")]
-    ],
+    ]
+  ];
+}
+
+/** Store native handles and sockets behind PAL descriptors. */
+// local
+function xaAirRtPalWinFdTable() {
+  return [
     [
       sym("routine"),
       "rt_win_fdt",
@@ -499,7 +507,14 @@ function xaAirRtPalWinRoutines() {
         ],
         [sym("ret")]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Open, close, read, write, and stat Win32 files and console handles. */
+// local
+function xaAirRtPalWinFdIo() {
+  return [
     [
       sym("routine"),
       "rt_pal_open",
@@ -942,7 +957,14 @@ function xaAirRtPalWinRoutines() {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Wrap Windows path operations and descriptor flags; stub unsupported calls. */
+// local
+function xaAirRtPalWinPathsAndFlags() {
+  return [
     [
       sym("routine"),
       "rt_pal_mkdir",
@@ -1181,7 +1203,14 @@ function xaAirRtPalWinRoutines() {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Provide clocks, RNG, process operations, and thread stack bounds. */
+// local
+function xaAirRtPalWinProcessAndThreads() {
+  return [
     [
       sym("routine"),
       "rt_pal_clock_ns",
@@ -1432,7 +1461,14 @@ function xaAirRtPalWinRoutines() {
           [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "GetCurrentThreadId", 0n]]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Provide Win32 futex waits and wakes using SRW locks and condition variables. */
+// local
+function xaAirRtPalWinFutex() {
+  return [
     [
       sym("routine"),
       "rt_pal_futex_table_init",
@@ -1599,7 +1635,14 @@ function xaAirRtPalWinRoutines() {
           [sym("if"), [sym("<"), sym("w"), sym("count")], [sym("ret"), sym("w")], [sym("ret"), sym("count")]]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Initialize Winsock and translate PAL socket handles, addresses, and flags. */
+// local
+function xaAirRtPalWinSocketHelpers() {
+  return [
     [
       sym("routine"),
       "rt_win_wsa_ensure",
@@ -1785,7 +1828,14 @@ function xaAirRtPalWinRoutines() {
         ]
       ],
       [sym("ret")]
-    ],
+    ]
+  ];
+}
+
+/** Provide Winsock connection setup and datagram I/O. */
+// local
+function xaAirRtPalWinSocketIo() {
+  return [
     [
       sym("routine"),
       "rt_pal_socket",
@@ -2103,7 +2153,14 @@ function xaAirRtPalWinRoutines() {
           [sym("ret"), sym("rc")]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Translate socket options and provide option access and shutdown. */
+// local
+function xaAirRtPalWinSocketOptions() {
+  return [
     [
       sym("routine"),
       "rt_win_sol_opt",
@@ -2397,7 +2454,14 @@ function xaAirRtPalWinRoutines() {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Translate poll event masks and poll Win32 sockets. */
+// local
+function xaAirRtPalWinPoll() {
+  return [
     [
       sym("routine"),
       "rt_win_poll_rev",
@@ -2629,7 +2693,14 @@ function xaAirRtPalWinRoutines() {
           [sym("ret"), sym("nready")]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Bridge the legacy Linux syscall surface or report unsupported calls. */
+// local
+function xaAirRtPalWinCompat() {
+  return [
     [
       sym("routine"),
       "rt_pal_sys_mmap",
@@ -3155,7 +3226,14 @@ function xaAirRtPalWinRoutines() {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [sym("ret"), -38n]
-    ],
+    ]
+  ];
+}
+
+/** Initialize library TLS and attach caller threads under the lifecycle lock. */
+// local
+function xaAirRtPalWinInitAndAttach() {
+  return [
     [
       sym("routine"),
       "rt_lib_ensure_init_locked",
@@ -3478,7 +3556,14 @@ function xaAirRtPalWinRoutines() {
           [sym("ret"), sym("tc")]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Detach threads, tear down library TLS, and report the last error. */
+// local
+function xaAirRtPalWinShutdownAndError() {
+  return [
     [
       sym("routine"),
       "rt_lib_thread_detach",
@@ -3715,6 +3800,23 @@ function xaAirRtPalWinRoutines() {
       ]
     ]
   ];
+}
+
+/** Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc. */
+function xaAirRtPalWinRoutines() {
+  const __th_1 = xaAirRtPalWinShutdownAndError();
+  const __th_2 = xaAppendFast(xaAirRtPalWinInitAndAttach(), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtPalWinCompat(), __th_2);
+  const __th_4 = xaAppendFast(xaAirRtPalWinPoll(), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtPalWinSocketOptions(), __th_4);
+  const __th_6 = xaAppendFast(xaAirRtPalWinSocketIo(), __th_5);
+  const __th_7 = xaAppendFast(xaAirRtPalWinSocketHelpers(), __th_6);
+  const __th_8 = xaAppendFast(xaAirRtPalWinFutex(), __th_7);
+  const __th_9 = xaAppendFast(xaAirRtPalWinProcessAndThreads(), __th_8);
+  const __th_10 = xaAppendFast(xaAirRtPalWinPathsAndFlags(), __th_9);
+  const __th_11 = xaAppendFast(xaAirRtPalWinFdIo(), __th_10);
+  const __th_12 = xaAppendFast(xaAirRtPalWinFdTable(), __th_11);
+  return xaAppendFast(xaAirRtPalWinCore(), __th_12);
 }
 
 /**

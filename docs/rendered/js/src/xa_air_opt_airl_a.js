@@ -331,7 +331,7 @@ function xaAirOptLB1FoldInst(dsts, src, attrs, truthP) {
   return xaAirMkInst(dsts, "l.eq", rhs, null, src, attrs);
 }
 
-/** Checks whether a val operand carries the "fix" fact, fast-pathing direct valtbl entries without map allocation. */
+/** Recognizes values that have a fixnum fact or are made by l.fix.word, which masks off the tag bits. */
 function xaAirOptLValHasFixP(opnd, valtbl, blocks) {
   if ((!(al_eq(xaAirVOpTag(opnd), sym("var"))))) {
     return null;
@@ -345,11 +345,15 @@ function xaAirOptLValHasFixP(opnd, valtbl, blocks) {
     } else {
       const op0 = nth(5n, ent);
       const op = (stringp(op0) ? op0 : al_str(op0));
-      if ((al_equal(op, "h.refine") || al_equal(op, "h.check"))) {
-        return xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, new Map(), 0n);
-      } else {
-        return null;
-      }
+      return (
+        al_equal(op, "l.fix.word")
+          ? true
+          : (
+            (al_equal(op, "h.refine") || al_equal(op, "h.check"))
+              ? xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, new Map(), 0n)
+              : null
+          )
+      );
     }
   }
 }
@@ -1243,7 +1247,7 @@ function xaAirOptLSrValBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, not
       const next = [nth(4n, cr), allocM, fstore1];
       return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, nth(1n, cr), nth(2n, cr), cb1M, notB1M, nth(3n, cr), nth(0n, cr), next, tmpId, xaAirOptLSrAcc(insts, i, ins, acc, chg, true), true);
     } else {
-      return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep);
+      return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, mapPut(tag0M, d0, true), ci64M, cb1M, notB1M, mapPut(defM, d0, [sym("val-bits"), a0]), subst, ext1, tmpId, accKeep, nchgKeep);
     }
   } else if (((!(d === null)) && al_eq(head(d), sym("const-fix")))) {
     const w = (nth(1n, d) * 8n);
@@ -1420,18 +1424,19 @@ function xaAirOptLSrBinopFacts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, 
         : null
     ),
     () => xaAirOptLOpTag0P(a0, tag0M)
-  ) : (al_equal(opstr, "l.mul") ? al_or(xaAirOptLOpTag0P(a0, tag0M), () => xaAirOptLOpTag0P(a1, tag0M)) : (al_equal(opstr, "l.and") ? (
-    ((!(ca === null)) && (al_mod(tail(ca), 8n) === 0n))
-      ? true
-      : (
-        ((!(cb === null)) && (al_mod(tail(cb), 8n) === 0n))
-          ? true
-          : (al_truthy(xaAirOptLOpTag0P(a0, tag0M)) ? xaAirOptLOpTag0P(a1, tag0M) : null)
+  ) : ((al_equal(opstr, "l.mul") || al_equal(opstr, "l.and")) ? al_or(
+    xaAirOptLOpTag0P(a0, tag0M),
+    () => al_or(
+      xaAirOptLOpTag0P(a1, tag0M),
+      () => (
+        (al_bool((!(ca === null))) && al_bool((al_mod(tail(ca), 8n) === 0n))) ||
+        (al_bool((!(cb === null))) && al_bool((al_mod(tail(cb), 8n) === 0n)))
       )
+    )
   ) : ((al_equal(opstr, "l.add") ||
     al_equal(opstr, "l.sub") ||
     al_equal(opstr, "l.or") ||
-    al_equal(opstr, "l.xor")) ? (al_truthy(xaAirOptLOpTag0P(a0, tag0M)) ? xaAirOptLOpTag0P(a1, tag0M) : null) : null))));
+    al_equal(opstr, "l.xor")) ? (al_truthy(xaAirOptLOpTag0P(a0, tag0M)) ? xaAirOptLOpTag0P(a1, tag0M) : null) : null)));
   const ntag0 = (al_truthy(isT0) ? mapPut(tag0M, d0, true) : tag0M);
   const ndef = ((al_equal(opstr, "l.shl") && (!(cb === null)) && al_truthy(xaAirLFixnumFits(tail(cb)))) ? mapPut(defM, d0, [sym("shl"), a0, (tail(cb) & 63n)]) : ((al_equal(opstr, "l.add") &&
     al_eq(xaAirVOpTag(a0), sym("var")) &&

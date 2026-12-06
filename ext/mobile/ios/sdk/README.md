@@ -18,10 +18,29 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    - one or both emitted `.ambc` files as Copy Bundle Resources
 3. Enable ARC, target iOS 17, and add `ext/mobile/core` and `ext/mobile/ios` to Header Search Paths.
 
-`Package.swift` is a library/Xcode integration scaffold for the adapter. The app target still links the core C sources explicitly.
+Alternatively, add `ext/mobile` as a local Swift package and link its `AlienMobileUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienMobileCore` transitively. When using the package, replace the relative `AMUIKitHost.h` include in `main.m` with `@import AlienMobileUIKit;`.
 
-## Scroll benchmark
+## Simulator smoke and measurement
 
-Add `--bench-scroll` to the scheme launch arguments. After startup the app performs 500 programmatic ticks on the live `UIScrollView` and prints one JSON record containing `p50_ms`, `p95_ms`, and `p99_ms` to stdout and `NSLog`.
+From the repository root on a Mac with Xcode, an iOS simulator, and GNU `timeout` (`gtimeout` or `timeout` on `PATH`):
+
+```text
+sim_smoke <sim-udid> <pulse_feed.ambc> <out-dir>
+sim_smoke --swift-build-only <out-dir>
+```
+
+Use `alien-run --lib-dir lib ext/mobile/ios/sdk/sim_smoke.aln` with a Darwin-capable runner, or cross-compile on Linux and link the resulting object on the Mac:
+
+```sh
+build/alien --lib-dir lib --target aarch64-apple-darwin \
+  --file ext/mobile/ios/sdk/sim_smoke.aln --out-obj /tmp/SimSmoke.o
+# On Apple Silicon, with the object copied over:
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
+  /tmp/SimSmoke.o -lpthread -lm -o /tmp/sim_smoke
+```
+
+The runner builds and signs both list-only apps in a fresh output directory. It requires a key window and accepted scroll turns from each app before taking screenshots. Each run owns its bundle IDs and removes only its apps. It shuts down the selected simulator only if it successfully booted it. The bounded worker logs to `simulator.log` and can finish cleanup after the launcher receives a normal interrupt. A forced kill of the worker itself can still leave its apps installed or the simulator booted.
+
+UIKit `--bench-scroll` reports percentiles for synchronous batches of 100 offset requests (30 batches after 32 warmups), not frame times. `accepted_scroll_turns` counts committed frames during the requests. The SwiftUI smoke confirms observed scroll positions but does not time them. `cold` and `warm_module_cache` both recompile the SwiftUI source from scratch; only the SDK module cache is reused in the latter.
 
 The Linux `ALIEN_MOBILE_IOS_SHIM` build verifies Objective-C arm64 Mach-O parsing without claiming an Apple SDK link or Simulator run.

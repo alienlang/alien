@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 12 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -22738,12 +22738,69 @@ function xaAirRtW1sProcRoutines() {
   ];
 }
 
+/** Expose the OS CSPRNG to scripts without relying on a device path or a subprocess. */
+function xaAirRtW1sEntropyRoutines() {
+  return [
+    [
+      sym("routine"),
+      "rt_b_sys_random_bytes",
+      [[sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("call-void"), "rt_w1s_chk_cap", 2n],
+      [
+        sym("let"),
+        [[sym("n"), sym("i64"), [sym("call"), "rt_val_to_raw_i64", sym("nv")]]],
+        [
+          sym("if"),
+          [sym("u>"), sym("n"), 256n],
+          [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
+        ],
+        [sym("if"), [sym("=="), sym("n"), 0n], [sym("ret"), [sym("data"), "rt_d_empty"]]],
+        [
+          sym("let"),
+          [[sym("buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 256n]]], [sym("off"), sym("i64"), 0n]],
+          [
+            sym("while"),
+            [sym("<"), sym("off"), sym("n")],
+            [
+              sym("let"),
+              [
+                [
+                  sym("got"),
+                  sym("i64"),
+                  [
+                    sym("sys"),
+                    sym("getrandom"),
+                    [sym("+"), sym("buf"), sym("off")],
+                    [sym("-"), sym("n"), sym("off")],
+                    0n
+                  ]
+                ]
+              ],
+              [sym("if"), [sym("=="), sym("got"), -4n], [sym("continue")]],
+              [
+                sym("if"),
+                [sym("<="), sym("got"), 0n],
+                [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [null]]]
+              ],
+              [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("got")]]
+            ]
+          ],
+          [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("n")]]
+        ]
+      ]
+    ]
+  ];
+}
+
 /** Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly. */
 function xaAirRtW1sRoutines() {
   return append(
     xaAirRtW1sHofRoutines(),
     xaAirRtW1sGcArenaRoutines(),
     xaAirRtW1sOsIoRoutines(),
+    xaAirRtW1sEntropyRoutines(),
     xaAirRtW1sUnixRoutines(),
     xaAirRtW1sProcRoutines(),
     xaAirRtW1sLispIoRoutines(),

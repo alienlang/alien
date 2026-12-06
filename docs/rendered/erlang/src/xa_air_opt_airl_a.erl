@@ -271,7 +271,7 @@ xa_air_opt_l_b1_fold_inst(Dsts, Src, Attrs, TruthP) ->
     end,
     xa_air_mk_inst(Dsts, "l.eq", Rhs, nil, Src, Attrs).
 
-%% Checks whether a val operand carries the "fix" fact, fast-pathing direct valtbl entries without map allocation.
+%% Recognizes values that have a fixnum fact or are made by l.fix.word, which masks off the tag bits.
 xa_air_opt_l_val_has_fix_p(Opnd, Valtbl, Blocks) ->
     case (not (xa_air_v_op_tag(Opnd) =:= var)) of
         true -> nil;
@@ -287,9 +287,14 @@ xa_air_opt_l_val_has_fix_p(Opnd, Valtbl, Blocks) ->
                         true -> Op0;
                         false -> al_str(Op0)
                     end,
-                    case ((Op =:= "h.refine") orelse (Op =:= "h.check")) of
-                        true -> xa_air_v_chain_has_fact_loop(Vn, "fix", Valtbl, Blocks, #{}, 0);
-                        false -> nil
+                    case (Op =:= "l.fix.word") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case ((Op =:= "h.refine") orelse (Op =:= "h.check")) of
+                                true ->
+                                    xa_air_v_chain_has_fact_loop(Vn, "fix", Valtbl, Blocks, #{}, 0);
+                                false -> nil
+                            end
                     end
                 end
             end
@@ -1838,11 +1843,11 @@ xa_air_opt_l_sr_val_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M
                     N,
                     Valtbl,
                     Blocks,
-                    Tag0M,
+                    al_put(Tag0M, D0, true),
                     Ci64M,
                     Cb1M,
                     NotB1M,
-                    DefM,
+                    al_put(DefM, D0, ['val-bits', A0]),
                     Subst,
                     Ext1,
                     TmpId,
@@ -2393,37 +2398,27 @@ xa_air_opt_l_sr_binop_facts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, Not
             _ ->
                 xa_air_opt_l_op_tag0_p(A0, Tag0M)
         end;
-        false -> case (Opstr =:= "l.mul") of
+        false -> case ((Opstr =:= "l.mul") orelse (Opstr =:= "l.and")) of
             true -> case xa_air_opt_l_op_tag0_p(A0, Tag0M) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    xa_air_opt_l_op_tag0_p(A1, Tag0M)
+                    case xa_air_opt_l_op_tag0_p(A1, Tag0M) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            (((not (Ca =:= nil orelse Ca =:= [])) andalso (al_mod(al_cdr(Ca), 8) == 0)) orelse
+                                ((not (Cb =:= nil orelse Cb =:= [])) andalso (al_mod(al_cdr(Cb), 8) == 0)))
+                    end
             end;
-            false -> case (Opstr =:= "l.and") of
-                true -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso (al_mod(al_cdr(Ca), 8) == 0)) of
-                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                    _ ->
-                        case ((not (Cb =:= nil orelse Cb =:= [])) andalso (al_mod(al_cdr(Cb), 8) == 0)) of
-                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                            _ ->
-                                case al_truthy(xa_air_opt_l_op_tag0_p(A0, Tag0M)) of
-                                    true ->
-                                        xa_air_opt_l_op_tag0_p(A1, Tag0M);
-                                    false -> nil
-                                end
-                        end
-                end;
-                false -> case ((Opstr =:= "l.add") orelse
-                    (Opstr =:= "l.sub") orelse
-                    (Opstr =:= "l.or") orelse
-                    (Opstr =:= "l.xor")) of
-                    true -> case al_truthy(xa_air_opt_l_op_tag0_p(A0, Tag0M)) of
-                        true ->
-                            xa_air_opt_l_op_tag0_p(A1, Tag0M);
-                        false -> nil
-                    end;
+            false -> case ((Opstr =:= "l.add") orelse
+                (Opstr =:= "l.sub") orelse
+                (Opstr =:= "l.or") orelse
+                (Opstr =:= "l.xor")) of
+                true -> case al_truthy(xa_air_opt_l_op_tag0_p(A0, Tag0M)) of
+                    true ->
+                        xa_air_opt_l_op_tag0_p(A1, Tag0M);
                     false -> nil
-                end
+                end;
+                false -> nil
             end
         end
     end,
@@ -2485,12 +2480,12 @@ xa_air_opt_l_sr_binop_facts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, Not
                 true -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso
                     (al_cdr(Ca) >= 0) andalso
                     (al_cdr(Ca) =< 1152921504606846975)) of
-                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                     _ ->
                         case ((not (Cb =:= nil orelse Cb =:= [])) andalso
                             (al_cdr(Cb) >= 0) andalso
                             (al_cdr(Cb) =< 1152921504606846975)) of
-                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                             _ ->
                                 case al_truthy(xa_air_opt_l_op_fit61_p(A0, Fit61M, Valtbl)) of
                                     true ->

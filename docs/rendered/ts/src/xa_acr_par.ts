@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 20 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -86,12 +86,9 @@ function xaAcrParDataForms(): unknown {
   ];
 }
 
-/**
- * Return Alien-S v2 internal helpers: capability-free green spawn, future worker,
- * caching/cleanup helpers, and chunked par-run worker closure entry.
- */
+/** Provide green-worker startup without requiring the public actor capability. */
 // local
-function xaAcrParHelperRoutines(): unknown {
+function xaAcrParSpawnRoutines(): unknown {
   return [
     [
       sym("routine"),
@@ -446,7 +443,14 @@ function xaAcrParHelperRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect future completion, ownership and result-caching helpers. */
+// local
+function xaAcrParWorkerRoutines(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_par_fut_worker",
@@ -678,7 +682,14 @@ function xaAcrParHelperRoutines(): unknown {
           [sym("ret"), sym("res")]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect the chunk entry and vector slicing helpers for parallel thunk execution. */
+// local
+function xaAcrParChunkRoutines(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_par_run_chunk_entry",
@@ -781,9 +792,18 @@ function xaAcrParHelperRoutines(): unknown {
   ];
 }
 
-/** Return Alien-S v2 public ACR ABI routines: future, force, pmap, pmap-vec, pfold, par-run. */
+/** Return the internal parallel worker and future support routines in manifest order. */
 // local
-function xaAcrParAbiRoutines(): unknown {
+function xaAcrParHelperRoutines(): unknown {
+  return xaAppendFast(
+    xaAcrParSpawnRoutines(),
+    xaAppendFast(xaAcrParWorkerRoutines(), xaAcrParChunkRoutines())
+  );
+}
+
+/** Collect the public future creation and force routines. */
+// local
+function xaAcrParFutureAbi(): unknown {
   return [
     [
       sym("routine"),
@@ -1150,7 +1170,14 @@ function xaAcrParAbiRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Collect the vector and list parallel mapping entry points. */
+// local
+function xaAcrParMapAbi(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_pmap_vec",
@@ -1585,7 +1612,14 @@ function xaAcrParAbiRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Provide the parallel map-reduce entry point. */
+// local
+function xaAcrParFoldAbi(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_pfold",
@@ -2059,7 +2093,14 @@ function xaAcrParAbiRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Provide the parallel thunk-vector entry point. */
+// local
+function xaAcrParRunAbi(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_par_run",
@@ -2433,6 +2474,15 @@ function xaAcrParAbiRoutines(): unknown {
       ]
     ]
   ];
+}
+
+/** Return the public structured-parallelism ABI routines in manifest order. */
+// local
+function xaAcrParAbiRoutines(): unknown {
+  return xaAppendFast(
+    xaAcrParFutureAbi(),
+    xaAppendFast(xaAcrParMapAbi(), xaAppendFast(xaAcrParFoldAbi(), xaAcrParRunAbi()))
+  );
 }
 
 /** Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module. */

@@ -19999,19 +19999,8 @@ func xaeModBuildPrivmapLoop(mns XaeStrList, modmap map[string][]any, acc XaeStrM
 	}
 }
 
-// Extracts the owning module prefix from a qualified function name, or nil for top-level definitions.
-func xaeModPrivOfFn(fnm string) any {
-	low := stringDowncase(fnm)
-	sl := xaeModLastSlash(low, 0, -1)
-	if (sl < 0) {
-		return nil
-	} else {
-		return alSub(low, 0, sl)
-	}
-}
-
 // Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
-// A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
+// Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
 func xaeModChkPrivStk(stk []any, privmap XaeStrMap, ownmod any) bool {
 	if ((alLen(privmap) == 0) || (stk == nil)) {
 		return true
@@ -20019,14 +20008,12 @@ func xaeModChkPrivStk(stk []any, privmap XaeStrMap, ownmod any) bool {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
-			low0 := stringDowncase(alStr(x))
-			tr := func() any { if (alGet(privmap, low0) == nil) { return xaeXatHelperTrait(low0) }; return nil }()
-			low := func() any { if ((!(tr == nil)) && (stringFind(tr, "/", 0) >= 0)) { return tr }; return low0 }()
-			pmod := alGet(privmap, low)
-			if ((!(pmod == nil)) && ((ownmod == nil) || (!(alEqual(pmod, ownmod))))) {
+			hit := xaeModPrivHit(stringDowncase(alStr(x)), privmap)
+			if ((!(hit == nil)) && ((ownmod == nil) || (!(alEqual(alTail(hit), ownmod))))) {
+				low := alHead(hit)
 				sl := xaeModLastSlash(low, 0, -1)
 				mem := func() any { if (sl < 0) { return low }; return alSub(low, alWrap((sl + 1)), alLen(low)) }()
-				return xaeRaise(alCat("Module error: symbol ", mem, " is not exported by module ", pmod))
+				return xaeRaise(alCat("Module error: symbol ", mem, " is not exported by module ", alTail(hit)))
 			} else {
 				return xaeModChkPrivStk(rem, privmap, ownmod)
 			}
@@ -20098,6 +20085,9 @@ func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, hasauth bool, authco
 				own := func() any { if alTruthy(hassl) { return xaeModPrivOfFn(lowt) }; return nil }()
 				_ok := xaeModChkPrivStk([]any{alTail(alTail(f))}, privmap, own)
 				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, alTail(cr), alCons(f, acc))
+			} else if alEqual(hn, "export") {
+				_ok := xaeModChkExportPriv(alTail(f), privmap)
+				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, authcounts, alCons(f, acc))
 			} else {
 				_ok := xaeModChkPrivStk([]any{f}, privmap, nil)
 				return xaeModEnforcePrivsLoop(alTail(forms), privmap, hasauth, authcounts, alCons(f, acc))
@@ -20187,9 +20177,9 @@ func xaeModImpTypesStep(impform any, modmap any, typs any) any {
 	}
 }
 
-// Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
-// updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
-// structs referencing imported types parse accurately before collision checks.
+// Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+// accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+// single-field structs referencing imported types parse accurately before collision checks.
 func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 	if (forms == nil) {
 		return defs
@@ -20227,6 +20217,16 @@ func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 			} else if alEqual(hn, "type") {
 				aname := alAt(xaeParseTypeAliasHdr(alHead(alTail(f))), 0)
 				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, alPut(defs, aname, true))
+			} else if (alEqual(hn, "trait") &&
+				pairp(alHead(alTail(f))) &&
+				symbolp(alHead(alHead(alTail(f)))) &&
+				(!(alHead(alHead(alTail(f))) == nil))) {
+				return xaeModTopDeclDefs(
+					alTail(forms),
+					modmap,
+					toptypes,
+					alPut(defs, stringDowncase(alStr(alHead(alHead(alTail(f))))), true),
+				)
 			} else {
 				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, defs)
 			}
@@ -20236,7 +20236,8 @@ func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
 	}
 }
 
-// Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
+// Runs module collection, rewriting, and privacy/auth map construction, returning
+// `#(rewritten-forms privmap top-unqual authcounts modmap)`.
 func xaeExpandModulesWithPrivsU(forms any) any {
 	outerTypes := xaeModPrescanTypes(forms, map[any]any{})
 	modExptyps := xaeModPrescanModExptyps(forms, map[any]any{})
@@ -20268,7 +20269,7 @@ func xaeExpandModulesWithPrivsU(forms any) any {
 	}
 	rwp := xaeModRwTopListU(outerTypes, forms, env0, nil, nil)
 	authcounts := func() any { if (alLen(modmap) == 0) { return map[any]any{} }; return xaeModBuildAuthcounts(alHead(rwp), map[any]any{}) }()
-	return []any{alHead(rwp), privmap, alTail(rwp), authcounts}
+	return []any{alHead(rwp), privmap, alTail(rwp), authcounts, modmap}
 }
 
 // Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
@@ -23470,7 +23471,12 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 				_ = true
 			}
 			if (alLen(unqual) > 0) {
-				return xaeTraitChkUnqualImports(forms, unqual)
+				xaeTraitChkUnqualImports(forms, unqual)
+			} else {
+				_ = true
+			}
+			if (alLen(unqual) > 0) {
+				return xaeTraitChkUnqualNames(forms, unqual)
 			} else {
 				return true
 			}
@@ -23505,50 +23511,17 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 	}
 }
 
-// Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
-func xaeModChkAllPrivsPre(forms any, privmap any) any {
-	if ((alLen(privmap) == 0) || (forms == nil)) {
+// Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through
+// `xae-mod-priv-hit`) with the compiler's `xa-mod-chk-export-priv` diagnostic.
+func xaeModChkExportPriv(syms any, privmap XaeStrMap) bool {
+	if (!pairp(syms)) {
 		return true
+	} else if (symbolp(alHead(syms)) &&
+		(!(alHead(syms) == nil)) &&
+		(!(xaeModPrivHit(stringDowncase(alStr(alHead(syms))), privmap) == nil))) {
+		return xaeRaise(alCat("Module error: cannot export private module symbol ", alStr(alHead(syms))))
 	} else {
-		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f))) {
-			hn := stringDowncase(alStr(alHead(f)))
-			if (alEqual(hn, "__xa_mod_top") &&
-				pairp(alTail(f)) &&
-				pairp(alTail(alTail(f))) &&
-				(alTail(alTail(alTail(f))) == nil)) {
-				xaeModChkPrivStk([]any{nth(2, f)}, privmap, alHead(alTail(f)))
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			} else if ((alEqual(hn, "def") ||
-					alEqual(hn, "defun") ||
-					alEqual(hn, "def-") ||
-					alEqual(hn, "defun-local") ||
-					alEqual(hn, "defmacro")) &&
-				pairp(alTail(f)) &&
-				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				chk := func() any { if pairp(alHead(alTail(f))) { return alCons(alTail(alHead(alTail(f))), alTail(alTail(f))) }; return alTail(alTail(f)) }()
-				xaeModChkPrivStk([]any{chk}, privmap, xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))))
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			} else if ((alEqual(hn, "struct") ||
-					alEqual(hn, "defstruct") ||
-					alEqual(hn, "data") ||
-					alEqual(hn, "type")) &&
-				pairp(alTail(f)) &&
-				(!(xaeDefHdrName(alHead(alTail(f))) == nil))) {
-				xaeModChkPrivStk(
-					[]any{alTail(alTail(f))},
-					privmap,
-					xaeModPrivOfFn(alStr(xaeDefHdrName(alHead(alTail(f))))),
-				)
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			} else {
-				xaeModChkPrivStk([]any{f}, privmap, nil)
-				return xaeModChkAllPrivsPre(alTail(forms), privmap)
-			}
-		} else {
-			xaeModChkPrivStk([]any{f}, privmap, nil)
-			return xaeModChkAllPrivsPre(alTail(forms), privmap)
-		}
+		return xaeModChkExportPriv(alTail(syms), privmap)
 	}
 }
 
@@ -26299,6 +26272,28 @@ func xaeTraitChkUnqualImports(forms any, unqual any) bool {
 	}
 }
 
+// Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`).
+func xaeSymSetLoop(stk []any, acc XaeStrSet) XaeStrSet {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			return xaeSymSetLoop(
+				rem,
+				func() any { if (x == nil) { return acc }; return alPut(acc, stringDowncase(alStr(x)), true) }(),
+			)
+		} else if pairp(x) {
+			return xaeSymSetLoop(alCons(alHead(x), alCons(alTail(x), rem)), acc)
+		} else if vecp(x) {
+			return xaeSymSetLoop(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), acc)
+		} else {
+			return xaeSymSetLoop(rem, acc)
+		}
+	}
+}
+
 // Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 // compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -26309,13 +26304,15 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	hasmac := xaeHasDefmacroP(forms)
 	_pv0 := func() any { if alTruthy(hasmac) { return xaePviForms(forms) }; return xaePrevalidate(forms) }()
 	hasm := xaeModHasFormsP(forms)
-	mres := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivsU(forms) }; return []any{forms, map[any]any{}, map[any]any{}, map[any]any{}} }()
+	mres := func() any { if alTruthy(hasm) { return xaeExpandModulesWithPrivsU(forms) }; return []any{forms, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}} }()
 	expanded0 := alAt(mres, 0)
 	privmap := alAt(mres, 1)
 	unqual := alAt(mres, 2)
 	authcounts := alAt(mres, 3)
-	_pchk0 := func() any { if alTruthy(hasm) { return xaeModChkAllPrivsPre(expanded0, privmap) }; return true }()
+	_pchk0 := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModChkAllPrivsPre(expanded0, privmap) }; return true }()
 	_tic := func() any { if ((alLen(unqual) > 0) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkUnqualImports(expanded0, unqual) }; return true }()
+	scope := func() any { if (alTruthy(hasm) && (alLen(alAt(mres, 4)) > 0)) { return xaeModScopeBindsAll(forms, alAt(mres, 4), map[any]any{}) }; return map[any]any{} }()
+	_msc := func() any { if alTruthy(xaeHasTraitP(forms)) { return xaeModChkScopeBinds(forms, scope) }; return true }()
 	_tmac := func() any { if (alTruthy(hasmac) && alTruthy(xaeHasTraitP(expanded0))) { return xaeTraitChkMacros(expanded0, xaeTraitMacroNames(expanded0, map[any]any{})) }; return true }()
 	expanded1, authcounts2 := func() any {
 	if alTruthy(xaeHasDefmacroP(expanded0)) {
@@ -26334,7 +26331,8 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 		return alValues(expanded0, authcounts)
 	}
 }()
-	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, true, authcounts2, nil) }; return expanded1 }()
+	_mscw := func() any { if (alLen(scope) > 0) { return xaeModChkScopeBinds(expanded1, scope) }; return true }()
+	expanded := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, true, authcounts2, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
 	_smv := xaeSmvProgram(expanded, smap1)
@@ -27991,7 +27989,7 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	case alSym("sys-fd-read-ptr"), alSym("sys-fd-read-exact-ptr"), alSym("sys-fd-write-ptr"), alSym("sys-fd-read-bytes"), alSym("sys-fd-write-bytes"):
 		return xaeRaise(alCat("IO error: cannot execute raw-fd I/O builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -28627,12 +28625,16 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-ptr-add"),
 			alSym("ffi-read-bytes"),
 			alSym("ffi-write-bytes"),
+			alSym("ffi-find-json-special"),
+			alSym("ffi-skip-json-ws"),
 			alSym("ffi-read-str"),
 			alSym("ffi-read-cstr"),
 			alSym("ffi-read-i64"),
 			alSym("ffi-write-i64"),
 			alSym("ffi-read-f64"),
 			alSym("ffi-write-f64"),
+			alSym("ffi-span-eq"),
+			alSym("ffi-copy-at"),
 			alSym("ffi-read-u8"),
 			alSym("ffi-write-u8"),
 			alSym("ffi-memcpy"),
@@ -28731,10 +28733,14 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-write-bytes"),
 			alSym("ffi-read-str"),
 			alSym("ffi-read-cstr"),
+			alSym("ffi-find-json-special"),
+			alSym("ffi-skip-json-ws"),
 			alSym("ffi-read-i64"),
 			alSym("ffi-write-i64"),
 			alSym("ffi-read-f64"),
 			alSym("ffi-write-f64"),
+			alSym("ffi-span-eq"),
+			alSym("ffi-copy-at"),
 			alSym("ffi-read-u8"),
 			alSym("ffi-write-u8"),
 			alSym("ffi-memcpy"),
