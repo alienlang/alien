@@ -203,20 +203,38 @@
         ((body-end? (peek s j n) mode) (TextOk (sub s i j) j))
         (t (read-rewritten s i n mode j (strbuf-new 64))))))
 
-  ;; Read one quoted ASCII pseudo-attribute value and return its exclusive end or -1.
-  (def- decl-value-end ((s str) (i i64) (n i64) (word str) (value str) (ci bool)) -> i64
+  ;; Match a pseudo-attribute name, Eq and an opening quote, returning the offset after the quote or -1.
+  (def- decl-open ((s str) (i i64) (n i64) (word str)) -> i64
     (if (not (string-eq-at s i word)) -1
       (let ((eq-at (skip-s s (fx+ i (len word)) n)))
         (if (not (fx= (peek s eq-at n) 61)) -1
-          (let* ((q-at (skip-s s (fx+ eq-at 1) n)) (q (peek s q-at n)) (start (fx+ q-at 1))
-                 (end (fx+ start (len value))))
-            (if (and (or (fx= q 34) (fx= q 39)) (fx= (peek s end n) q)
-                     (if ci (ci-at? s start value 0) (string-eq-at s start value)))
-              (fx+ end 1) -1))))))
+          (let* ((q-at (skip-s s (fx+ eq-at 1) n)) (q (peek s q-at n)))
+            (if (or (fx= q 34) (fx= q 39)) (fx+ q-at 1) -1))))))
+
+  ;; Require the quote that opened the value at end, returning the exclusive end or -1.
+  (def- decl-close ((s str) (start i64) (end i64) (n i64)) -> i64
+    (if (fx= (peek s end n) (byte s (fx- start 1))) (fx+ end 1) -1))
+
+  ;; Read one quoted ASCII pseudo-attribute value; the closing quote is checked before the bounded compare.
+  (def- decl-value-end ((s str) (i i64) (n i64) (word str) (value str) (ci bool)) -> i64
+    (let ((start (decl-open s i n word)))
+      (if (fx< start 0) -1
+        (let ((end (decl-close s start (fx+ start (len value)) n)))
+          (if (and (fx>= end 0) (if ci (ci-at? s start value 0) (string-eq-at s start value))) end -1)))))
+
+  ;; Skip a run of ASCII decimal digits.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= (digit (peek s i n) 10) 0) (digits-end s (fx+ i 1) n) i))
+
+  ;; VersionNum is '1.' [0-9]+; XML 1.0 Fifth Edition section 2.8 processes every 1.x document as 1.0.
+  (def- version-end ((s str) (i i64) (n i64)) -> i64
+    (let ((start (decl-open s i n "version")))
+      (if (or (fx< start 0) (not (string-eq-at s start "1.")) (fx< (digit (peek s (fx+ start 2) n) 10) 0)) -1
+        (decl-close s start (digits-end s (fx+ start 3) n) n))))
 
   ;; Require XMLDecl order and spacing: version, optional UTF-8 encoding, optional standalone.
   (def- decl-end ((s str) (i i64) (n i64)) -> i64
-    (let ((v (decl-value-end s (skip-s s (fx+ i 5) n) n "version" "1.0" nil)))
+    (let ((v (version-end s (skip-s s (fx+ i 5) n) n)))
       (if (fx< v 0) -1
         (let* ((p (skip-s s v n))
                (e (if (and (fx> p v) (string-eq-at s p "encoding"))
@@ -351,7 +369,8 @@
         ((and (fx= b 47) (fx= (peek s (fx+ i 1) n) 62)) (NodeOk (XElem name attrs nil) (fx+ i 2) left))
         (t (NodeErr "xml: malformed start tag")))))
 
-  ;; Accumulate ordered unique attributes, never allocating past the per-element ceiling.
+  ;; Accumulate ordered unique attributes. Each one also draws on the shared node budget (a DOM Attr node), so
+  ;; per-element ceilings cannot multiply into an unbounded attribute DOM across many elements.
   (def- read-attrs ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
     (remaining i64) (seen (map str bool)) (rev (list XmlAttr))) -> NodeRead
     (let* ((j (skip-s s i n)) (b (peek s j n)))
@@ -359,6 +378,7 @@
         ((or (fx= b 62) (fx= b 47)) (start-tail s j n o depth left name (reverse rev)))
         ((fx= i j) (NodeErr "xml: expected whitespace before attribute"))
         ((fx= remaining 0) (NodeErr "xml: element exceeds max-attrs"))
+        ((fx= left 0) (NodeErr "xml: input exceeds max-nodes"))
         (t
          (let ((k (name-end s j n)))
            (if (fx= j k) (NodeErr "xml: invalid attribute name")
@@ -367,7 +387,7 @@
                  (match (read-attr-value s k n)
                    ((TextErr msg) (NodeErr msg))
                    ((TextOk value end)
-                    (read-attrs s (fx+ end 1) n o depth left name (fx- remaining 1)
+                    (read-attrs s (fx+ end 1) n o depth (fx- left 1) name (fx- remaining 1)
                       (put seen key t) (cons (make-xmlattr key value) rev))))))))))))
 
   ;; Enforce nesting before descending. The no-attribute path does not allocate a lookup table.
@@ -419,7 +439,7 @@
       (if (fx> n (xmlopts-bytes o)) (res/Err "xml: input exceeds max-bytes")
         (let* ((i (if (and (fx>= n 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) 3 0))
                (start (if (and (string-eq-at s i "<?xml") (ws? (peek s (fx+ i 5) n))) (decl-end s i n) i)))
-          (if (fx< start 0) (res/Err "xml: invalid XML declaration (expected version 1.0 and UTF-8)")
+          (if (fx< start 0) (res/Err "xml: invalid XML declaration (expected version 1.x and UTF-8)")
             (read-document s start n o))))))
 
   ;; Keep non-strings out of the byte scanner without raising a typed entry-point guard.
