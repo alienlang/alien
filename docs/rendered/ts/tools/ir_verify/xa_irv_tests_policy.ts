@@ -1766,6 +1766,44 @@ function xavPolPosV3Cases(): readonly unknown[] {
         [19n, 5n],
         [21n]
       ])
+    ],
+    [
+      "v3-pos-ffi-exact-arity-dead-unused",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3p5",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3p5"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3p5h"],
+            [4n, 7n, 0n],
+            [4n, 6n, 0n],
+            [9n, "rt_ffi_read_u8"],
+            [4n, 7n, 0n],
+            [4n, 6n, 0n],
+            [4n, 2n, 0n],
+            [9n, "rt_ffi_write_u8"],
+            [4n, 0n, 0n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v3p5h",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_v3p5h"], [70n, 6n, 0n], [70n, 2n, 0n], [70n, 1n, 0n], [70n, 8n, 0n], [4n, 0n, 7n], [21n]]
+        ]
+      ])
     ]
   ];
 }
@@ -2206,6 +2244,34 @@ function xavPolNegV3Cases(): readonly unknown[] {
         [21n]
       ]),
       "non-user-callable runtime routine: rt_ffi_trap_msg"
+    ],
+    [
+      "v3-neg-ffi-dead-live-arg",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n15",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n15"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3n15h"],
+            [4n, 7n, 0n],
+            [9n, "rt_ffi_read_u8"],
+            [4n, 0n, 0n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v3n15h", 0n, 80n, true, [[0n, "xfn_v3n15h"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "call-clobbered register passed in rsi to rt_ffi_read_u8"
     ]
   ];
 }

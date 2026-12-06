@@ -667,7 +667,18 @@
     (list "v3-pos-ffi-allowlisted" nil
       (xav-pol-dump "xfn_v3p4" 0
         (list (list 0 "xfn_v3p4") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_null_ptr") (list 1 4 5)
-              (list 19 5) (list 21))))))
+              (list 19 5) (list 21))))
+    ;; V3-P5: exact SysV GPR arity for rt_ffi_read_u8 (2) & rt_ffi_write_u8 (3) allows dead unused arg regs (rdx/rcx/r8)
+    (list "v3-pos-ffi-exact-arity-dead-unused" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3p5" 0 80 t
+                (list (list 0 "xfn_v3p5") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p5h")
+                      (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
+                      (list 4 7 0) (list 4 6 0) (list 4 2 0) (list 9 "rt_ffi_write_u8")
+                      (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3p5h" 0 80 t
+                (list (list 0 "xfn_v3p5h") (list 70 6 0) (list 70 2 0) (list 70 1 0) (list 70 8 0)
+                      (list 4 0 7) (list 21))))))))
 
 ;; Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
 (def- xav-pol-neg-v3-cases () -> list
@@ -792,7 +803,16 @@
       (xav-pol-dump "xfn_v3n14" 0
         (list (list 0 "xfn_v3n14") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_trap_msg") (list 1 4 5)
               (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_ffi_trap_msg")))
+      "non-user-callable runtime routine: rt_ffi_trap_msg")
+    ;; V3-N15: dead call-clobbered live argument register (rsi) to rt_ffi_read_u8 (arity 2) is still rejected
+    (list "v3-neg-ffi-dead-live-arg" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n15" 0 80 t
+                (list (list 0 "xfn_v3n15") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3n15h")
+                      (list 4 7 0) (list 9 "rt_ffi_read_u8") (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n15h" 0 80 t
+                (list (list 0 "xfn_v3n15h") (list 70 6 0) (list 4 0 7) (list 21)))))
+      "call-clobbered register passed in rsi to rt_ffi_read_u8")))
 
 ;;; ---- Deterministic Adversarial MIR Property Fuzzer (5 Families, 160 Seeds) ----
 

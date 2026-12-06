@@ -2169,6 +2169,54 @@ func xavPolPosV3Cases() []any {
 				},
 			),
 		},
+		[]any{
+			"v3-pos-ffi-exact-arity-dead-unused",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3p5",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3p5"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3p5h"},
+							[]any{4, 7, 0},
+							[]any{4, 6, 0},
+							[]any{9, "rt_ffi_read_u8"},
+							[]any{4, 7, 0},
+							[]any{4, 6, 0},
+							[]any{4, 2, 0},
+							[]any{9, "rt_ffi_write_u8"},
+							[]any{4, 0, 0},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3p5h",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3p5h"},
+							[]any{70, 6, 0},
+							[]any{70, 2, 0},
+							[]any{70, 1, 0},
+							[]any{70, 8, 0},
+							[]any{4, 0, 7},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
 	}
 }
 
@@ -2670,6 +2718,42 @@ func xavPolNegV3Cases() []any {
 				},
 			),
 			"non-user-callable runtime routine: rt_ffi_trap_msg",
+		},
+		[]any{
+			"v3-neg-ffi-dead-live-arg",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n15",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n15"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3n15h"},
+							[]any{4, 7, 0},
+							[]any{9, "rt_ffi_read_u8"},
+							[]any{4, 0, 0},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n15h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3n15h"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"call-clobbered register passed in rsi to rt_ffi_read_u8",
 		},
 	}
 }
