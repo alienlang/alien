@@ -1178,7 +1178,7 @@
                (budget (if sim 16 48))
                (max-hops (if sim 3 5)))
           (ch-witness-loop cfg ec rstep rechecks ws-next v sim e-in u w-uv max-via sc-cnt 0 budget max-hops
-            ep-i32 ep-w ns pq wws1 wh1)))
+            (i64-vec-ref wws1 (fxshl (chbcfg-n cfg) 1)) -1 0 0 -1 -1 ep-i32 ep-w ns pq wws1 wh1)))
       (let* ((eo (fx* e-out 5))
              (w (i32-vec-ref ep-i32 (fx+ eo 1)))
              (nxt (i32-vec-ref ep-i32 (fx+ eo 3))))
@@ -1275,77 +1275,54 @@
                  ((ns1 !i32-vec) (i32-vec-set (i32-vec-set ns (fx+ uo 2) do) (fx+ uo 5) (fxor (fxshl nlvl 16) ncn))))
             (ch-mark-neighbors-in cfg ec rstep wstamp v vlvl nxt hin skip-sc ep-i32 ep-w ns1 pq wws wheap))))))
 
-  ;; Bounded witness Dijkstra avoiding vertex v with hop limit, distance cutoff, and cumulative work cap.
+  ;; Bounded witness Dijkstra avoiding v. A negative ei means the current adjacency list is exhausted.
+  ;; Keep the global work remainder scalar during the search; publish it once before applying shortcuts.
   (def- ch-witness-loop ((cfg ChBCfg) (ec i64) (rstep i64) (rechecks i64) (wstamp i64)
                          (v i64) (sim bool) (e-in i64) (u i64) (w-uv i64) (max-via i64) (sc-cnt i64)
-                         (settled i64) (budget i64) (max-hops i64)
+                         (settled i64) (budget i64) (max-hops i64) (wrem i64)
+                         (x i64) (dx i64) (nhops i64) (prev-e i64) (ei i64)
                          (ep-i32 !i32-vec) (ep-w !i64-vec) (ns !i32-vec) (pq !i64-vec)
                          (wws !i64-vec) (wheap !i64-vec)) -> (res/Result ContractionHierarchy str)
     (cond
-      ((fx<= (i64-vec-ref wws (fxshl (chbcfg-n cfg) 1)) 0)
-       (res/Err "pathfind: CH build witness work limit exceeded"))
+      ((fx<= wrem 0) (res/Err "pathfind: CH build witness work limit exceeded"))
+      ((fx>= ei 0)
+       (let* ((rem (fx- wrem 1))
+              (eo (fx* ei 5))
+              (y (i32-vec-ref ep-i32 (fx+ eo 1)))
+              (nxt (i32-vec-ref ep-i32 (fx+ eo 3))))
+         (if (fx>= (i32-vec-ref ns (fx+ (fx* y 6) 4)) 0)
+           (let (((ep1 !i32-vec) (if (fx>= prev-e 0) (i32-vec-set ep-i32 (fx+ (fx* prev-e 5) 3) nxt) ep-i32))
+                 ((ns1 !i32-vec) (if (fx< prev-e 0) (i32-vec-set ns (fx* x 6) nxt) ns)))
+             (ch-witness-loop cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
+               settled budget max-hops rem x dx nhops prev-e nxt ep1 ep-w ns1 pq wws wheap))
+           (let* ((skip (fx= y v))
+                  (nd (if skip 0 (fx+ dx (i64-vec-ref ep-w ei))))
+                  (yo (fxshl y 1)))
+             (if (or skip (fx> nd max-via)
+                     (and (fx= (fxshr (i64-vec-ref wws (fx+ yo 1)) 8) wstamp) (fx>= nd (i64-vec-ref wws yo)))
+                     (fx>= (i64-vec-ref wheap 0) 16777214))
+               (ch-witness-loop cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
+                 settled budget max-hops rem x dx nhops ei nxt ep-i32 ep-w ns pq wws wheap)
+               (let* (((wws1 !i64-vec) (i64-vec-set (i64-vec-set wws yo nd) (fx+ yo 1) (fxor (fxshl wstamp 8) nhops)))
+                      ((wh1 !i64-vec) (rheap-push wheap nd y)))
+                 (ch-witness-loop cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
+                   settled budget max-hops rem x dx nhops ei nxt ep-i32 ep-w ns pq wws1 wh1)))))))
       ((or (fx<= (i64-vec-ref wheap 0) 0) (fx>= settled budget) (fx> (i64-vec-ref wheap 1) max-via))
        (ch-apply-out cfg ec rstep rechecks wstamp v sim e-in u w-uv (i32-vec-ref ns (fx* v 6)) sc-cnt
-         ep-i32 ep-w ns pq wws wheap))
+         ep-i32 ep-w ns pq (i64-vec-set wws (fxshl (chbcfg-n cfg) 1) wrem) wheap))
       (t
        (let* ((dk (i64-vec-ref wheap 1))
-              (x (i64-vec-ref wheap 2))
+              (node (i64-vec-ref wheap 2))
               ((wh1 !i64-vec) (rheap-pop wheap))
-              (xo (fxshl x 1))
-              (meta (i64-vec-ref wws (fx+ xo 1)))
-              (dx (i64-vec-ref wws xo))
-              (hops (fxand meta 255)))
-         (if (or (fx> dk dx) (fx>= hops max-hops))
+              (xo (fxshl node 1))
+              (hops (fxand (i64-vec-ref wws (fx+ xo 1)) 255))
+              (dist (i64-vec-ref wws xo)))
+         (if (or (fx> dk dist) (fx>= hops max-hops))
            (ch-witness-loop cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-             settled budget max-hops ep-i32 ep-w ns pq wws wh1)
-           (ch-witness-relax cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-             (fx+ settled 1) budget max-hops x dx (fx+ hops 1) -1 (i32-vec-ref ns (fx* x 6))
+             settled budget max-hops wrem x dx nhops prev-e ei ep-i32 ep-w ns pq wws wh1)
+           (ch-witness-loop cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
+             (fx+ settled 1) budget max-hops wrem node dist (fx+ hops 1) -1 (i32-vec-ref ns (fx* node 6))
              ep-i32 ep-w ns pq wws wh1))))))
-
-  ;; Relaxes active out-edges of x (lazily unlinking dead targets and charging cumulative work) in witness Dijkstra.
-  (def- ch-witness-relax ((cfg ChBCfg) (ec i64) (rstep i64) (rechecks i64) (wstamp i64)
-                          (v i64) (sim bool) (e-in i64) (u i64) (w-uv i64) (max-via i64) (sc-cnt i64)
-                          (settled i64) (budget i64) (max-hops i64) (x i64) (dx i64) (nhops i64)
-                          (prev-e i64) (ei i64)
-                          (ep-i32 !i32-vec) (ep-w !i64-vec) (ns !i32-vec) (pq !i64-vec)
-                          (wws !i64-vec) (wheap !i64-vec)) -> (res/Result ContractionHierarchy str)
-    (let* ((wslot (fxshl (chbcfg-n cfg) 1))
-           (wrem (i64-vec-ref wws wslot)))
-      (cond
-        ((fx<= wrem 0) (res/Err "pathfind: CH build witness work limit exceeded"))
-        ((fx< ei 0)
-         (ch-witness-loop cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-           settled budget max-hops ep-i32 ep-w ns pq wws wheap))
-        (t
-         (let* (((wws0 !i64-vec) (i64-vec-set wws wslot (fx- wrem 1)))
-                (eo (fx* ei 5))
-                (y (i32-vec-ref ep-i32 (fx+ eo 1)))
-                (nxt (i32-vec-ref ep-i32 (fx+ eo 3))))
-           (cond
-             ((fx>= (i32-vec-ref ns (fx+ (fx* y 6) 4)) 0)
-              (let (((ep1 !i32-vec) (if (fx>= prev-e 0) (i32-vec-set ep-i32 (fx+ (fx* prev-e 5) 3) nxt) ep-i32))
-                    ((ns1 !i32-vec) (if (fx< prev-e 0) (i32-vec-set ns (fx* x 6) nxt) ns)))
-                (ch-witness-relax cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-                  settled budget max-hops x dx nhops prev-e nxt ep1 ep-w ns1 pq wws0 wheap)))
-             ((fx= y v)
-              (ch-witness-relax cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-                settled budget max-hops x dx nhops ei nxt ep-i32 ep-w ns pq wws0 wheap))
-             (t
-              (let ((nd (fx+ dx (i64-vec-ref ep-w ei))))
-                (if (fx> nd max-via)
-                  (ch-witness-relax cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-                    settled budget max-hops x dx nhops ei nxt ep-i32 ep-w ns pq wws0 wheap)
-                  (let* ((yo (fxshl y 1))
-                         (st (fxshr (i64-vec-ref wws0 (fx+ yo 1)) 8)))
-                    (if (or (and (fx= st wstamp) (fx>= nd (i64-vec-ref wws0 yo)))
-                            (fx>= (i64-vec-ref wheap 0) 16777214))
-                      (ch-witness-relax cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-                        settled budget max-hops x dx nhops ei nxt ep-i32 ep-w ns pq wws0 wheap)
-                      (let* (((wws2 !i64-vec) (i64-vec-set (i64-vec-set wws0 yo nd) (fx+ yo 1)
-                                                (fxor (fxshl wstamp 8) nhops)))
-                             ((wh2 !i64-vec) (rheap-push wheap nd y)))
-                        (ch-witness-relax cfg ec rstep rechecks wstamp v sim e-in u w-uv max-via sc-cnt
-                          settled budget max-hops x dx nhops ei nxt ep-i32 ep-w ns pq wws2 wh2)))))))))))))
 
   ;; Checks each active outgoing edge v -> w against witness distances and inserts shortcuts when unwitnessed.
   (def- ch-apply-out ((cfg ChBCfg) (ec i64) (rstep i64) (rechecks i64) (wstamp i64)
