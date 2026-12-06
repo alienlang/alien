@@ -7584,6 +7584,7 @@ def xa_air_rt_w1d_pvec_filter():
                                         sym("let*"),
                                         [
                                             [sym("sbuf"), sym("ptr"), [sym("alloca"), 16416]],
+                                            [sym("sbuf_i"), sym("i64"), [sym("ptr->i64"), sym("sbuf")]],
                                             [
                                                 sym("k"),
                                                 sym("i64"),
@@ -7617,7 +7618,12 @@ def xa_air_rt_w1d_pvec_filter():
                                                     0,
                                                     0
                                                 ],
-                                                [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("p"), 16]], sym("sbuf"), sym("nb")]
+                                                [
+                                                    sym("memcpy"),
+                                                    [sym("i64->ptr"), [sym("+"), sym("p"), 16]],
+                                                    [sym("i64->ptr"), sym("sbuf_i")],
+                                                    sym("nb")
+                                                ]
                                             ]
                                         ],
                                         [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
@@ -7795,6 +7801,7 @@ def xa_air_rt_w1d_pvec_scatter():
                                 sym("let*"),
                                 [
                                     [sym("sbuf"), sym("ptr"), [sym("alloca"), 16388]],
+                                    [sym("sbuf_i"), sym("i64"), [sym("ptr->i64"), sym("sbuf")]],
                                     [sym("vp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("v")], 11]]],
                                     [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("sel")], 11]]],
                                     [sym("j"), sym("i64"), 0],
@@ -8103,7 +8110,12 @@ def xa_air_rt_w1d_pvec_scatter():
                                                 0,
                                                 0
                                             ],
-                                            [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("p"), 16]], sym("sbuf"), sym("nb")]
+                                            [
+                                                sym("memcpy"),
+                                                [sym("i64->ptr"), [sym("+"), sym("p"), 16]],
+                                                [sym("i64->ptr"), sym("sbuf_i")],
+                                                sym("nb")
+                                            ]
                                         ]
                                     ],
                                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
@@ -8700,12 +8712,16 @@ def xa_air_rt_w1d_pvec_radix():
                         ],
                         [
                             sym("let"),
-                            [[sym("cnts"), sym("ptr"), [sym("alloca"), 64]], [sym("cur"), sym("ptr"), [sym("alloca"), 64]]],
-                            [sym("memset"), sym("cnts"), [sym("trunc"), sym("i8"), 0], 64],
+                            [
+                                [sym("cnts_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 64]]],
+                                [sym("cur_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 64]]]
+                            ],
+                            [sym("memset"), [sym("i64->ptr"), sym("cnts_i")], [sym("trunc"), sym("i8"), 0], 64],
                             [
                                 sym("let"),
                                 [
                                     [sym("kp0"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("keys")], 11]]],
+                                    [sym("cnts0"), sym("ptr"), [sym("i64->ptr"), sym("cnts_i")]],
                                     [sym("i"), sym("i64"), sym("lo")]
                                 ],
                                 [
@@ -8725,11 +8741,11 @@ def xa_air_rt_w1d_pvec_radix():
                                         [
                                             sym("storex"),
                                             sym("i64"),
-                                            sym("cnts"),
+                                            sym("cnts0"),
                                             sym("b"),
                                             8,
                                             0,
-                                            [sym("+"), [sym("loadx"), sym("i64"), sym("cnts"), sym("b"), 8, 0], 1]
+                                            [sym("+"), [sym("loadx"), sym("i64"), sym("cnts0"), sym("b"), 8, 0], 1]
                                         ],
                                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                                     ]
@@ -8751,7 +8767,12 @@ def xa_air_rt_w1d_pvec_radix():
                                     ],
                                     [
                                         sym("let"),
-                                        [[sym("acc"), sym("i64"), 0], [sym("b"), sym("i64"), 0]],
+                                        [
+                                            [sym("acc"), sym("i64"), 0],
+                                            [sym("cnts1"), sym("ptr"), [sym("i64->ptr"), sym("cnts_i")]],
+                                            [sym("cur1"), sym("ptr"), [sym("i64->ptr"), sym("cur_i")]],
+                                            [sym("b"), sym("i64"), 0]
+                                        ],
                                         [
                                             sym("while"),
                                             [sym("<"), sym("b"), 8],
@@ -8764,11 +8785,11 @@ def xa_air_rt_w1d_pvec_radix():
                                                 0,
                                                 sym("acc")
                                             ],
-                                            [sym("storex"), sym("i64"), sym("cur"), sym("b"), 8, 0, sym("acc")],
+                                            [sym("storex"), sym("i64"), sym("cur1"), sym("b"), 8, 0, sym("acc")],
                                             [
                                                 sym("set!"),
                                                 sym("acc"),
-                                                [sym("+"), sym("acc"), [sym("loadx"), sym("i64"), sym("cnts"), sym("b"), 8, 0]]
+                                                [sym("+"), sym("acc"), [sym("loadx"), sym("i64"), sym("cnts1"), sym("b"), 8, 0]]
                                             ],
                                             [sym("set!"), sym("b"), [sym("+"), sym("b"), 1]]
                                         ],
@@ -8803,6 +8824,7 @@ def xa_air_rt_w1d_pvec_radix():
                                                             [sym("vp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("vals")], 11]]],
                                                             [sym("dk"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("pks_v")], 11]]],
                                                             [sym("dv"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("val->i64"), sym("pvs_v")], 11]]],
+                                                            [sym("cur2"), sym("ptr"), [sym("i64->ptr"), sym("cur_i")]],
                                                             [sym("i"), sym("i64"), sym("lo")]
                                                         ],
                                                         [
@@ -8818,9 +8840,9 @@ def xa_air_rt_w1d_pvec_radix():
                                                                         [sym("*"), [sym("xor"), sym("k"), [sym("shr"), sym("k"), 32]], -7046029254386353131]
                                                                     ],
                                                                     [sym("b"), sym("i64"), [sym("shr"), sym("h"), 61]],
-                                                                    [sym("pos"), sym("i64"), [sym("loadx"), sym("i64"), sym("cur"), sym("b"), 8, 0]]
+                                                                    [sym("pos"), sym("i64"), [sym("loadx"), sym("i64"), sym("cur2"), sym("b"), 8, 0]]
                                                                 ],
-                                                                [sym("storex"), sym("i64"), sym("cur"), sym("b"), 8, 0, [sym("+"), sym("pos"), 1]],
+                                                                [sym("storex"), sym("i64"), sym("cur2"), sym("b"), 8, 0, [sym("+"), sym("pos"), 1]],
                                                                 [sym("storex"), sym("i64"), sym("dk"), sym("pos"), 8, 0, sym("k")],
                                                                 [
                                                                     sym("storex"),

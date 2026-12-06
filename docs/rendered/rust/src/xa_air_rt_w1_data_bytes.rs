@@ -7279,7 +7279,7 @@ fn xa_air_rt_w1d_bytes_crc_pvec() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("!="), vec![sym("and"), sym("wv0"), 7], 5],
-                    vec![sym("tailcall"), "rt_w1d_err_len_type_val"]
+                    vec![sym("tailcall"), "rt_w1d_err_len_type_val", sym("v")]
                 ],
                 vec![
                     sym("let*"),
@@ -7302,7 +7302,11 @@ fn xa_air_rt_w1d_bytes_crc_pvec() -> Val {
                         vec![sym("set!"), sym("sh"), 2]
                     ],
                     vec![sym("if"), vec![sym("=="), sym("sub"), 248], vec![sym("set!"), sym("sh"), 0]],
-                    vec![sym("if"), vec![sym("<"), sym("sh"), 0], vec![sym("tailcall"), "rt_w1d_err_len_type_val"]],
+                    vec![
+                        sym("if"),
+                        vec![sym("<"), sym("sh"), 0],
+                        vec![sym("tailcall"), "rt_w1d_err_len_type_val", sym("v")]
+                    ],
                     vec![
                         sym("if"),
                         vec![
@@ -7855,6 +7859,7 @@ fn xa_air_rt_w1d_pvec_sel2() -> Val {
                                 sym("let*"),
                                 vec![
                                     vec![sym("sbuf"), sym("ptr"), vec![sym("alloca"), 16388]],
+                                    vec![sym("sbuf_i"), sym("i64"), vec![sym("ptr->i64"), sym("sbuf")]],
                                     vec![
                                         sym("vp"),
                                         sym("ptr"),
@@ -7938,7 +7943,12 @@ fn xa_air_rt_w1d_pvec_sel2() -> Val {
                                                 0,
                                                 0
                                             ],
-                                            vec![sym("memcpy"), vec![sym("i64->ptr"), vec![sym("+"), sym("p"), 16]], sym("sbuf"), sym("nb")]
+                                            vec![
+                                                sym("memcpy"),
+                                                vec![sym("i64->ptr"), vec![sym("+"), sym("p"), 16]],
+                                                vec![sym("i64->ptr"), sym("sbuf_i")],
+                                                sym("nb")
+                                            ]
                                         ]
                                     ],
                                     vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]

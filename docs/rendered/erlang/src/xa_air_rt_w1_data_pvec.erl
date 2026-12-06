@@ -4674,6 +4674,7 @@ xa_air_rt_w1d_pvec_filter() ->
                                         'let*',
                                         [
                                             [sbuf, ptr, [alloca, 16416]],
+                                            [sbuf_i, i64, ['ptr->i64', sbuf]],
                                             [
                                                 k,
                                                 i64,
@@ -4692,7 +4693,7 @@ xa_air_rt_w1d_pvec_filter() ->
                                             [
                                                 progn,
                                                 [store, i64, ['i64->ptr', ['+', p, ['-', totb, 8]]], 0, 0],
-                                                [memcpy, ['i64->ptr', ['+', p, 16]], sbuf, nb]
+                                                [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', sbuf_i], nb]
                                             ]
                                         ],
                                         [ret, ['i64->val', ['or', p, 5]]]
@@ -4818,6 +4819,7 @@ xa_air_rt_w1d_pvec_scatter() ->
                                 'let*',
                                 [
                                     [sbuf, ptr, [alloca, 16388]],
+                                    [sbuf_i, i64, ['ptr->i64', sbuf]],
                                     [vp, ptr, ['i64->ptr', ['+', ['val->i64', v], 11]]],
                                     [sp, ptr, ['i64->ptr', ['+', ['val->i64', sel], 11]]],
                                     [j, i64, 0],
@@ -4974,7 +4976,7 @@ xa_air_rt_w1d_pvec_scatter() ->
                                         [
                                             progn,
                                             [store, i64, ['i64->ptr', ['+', p, ['-', totb, 8]]], 0, 0],
-                                            [memcpy, ['i64->ptr', ['+', p, 16]], sbuf, nb]
+                                            [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', sbuf_i], nb]
                                         ]
                                     ],
                                     [ret, ['i64->val', ['or', p, 5]]]
@@ -5314,11 +5316,15 @@ xa_air_rt_w1d_pvec_radix() ->
                         ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, n, 4]]]],
                         [
                             'let',
-                            [[cnts, ptr, [alloca, 64]], [cur, ptr, [alloca, 64]]],
-                            [memset, cnts, [trunc, i8, 0], 64],
+                            [[cnts_i, i64, ['ptr->i64', [alloca, 64]]], [cur_i, i64, ['ptr->i64', [alloca, 64]]]],
+                            [memset, ['i64->ptr', cnts_i], [trunc, i8, 0], 64],
                             [
                                 'let',
-                                [[kp0, ptr, ['i64->ptr', ['+', ['val->i64', keys], 11]]], [i, i64, lo]],
+                                [
+                                    [kp0, ptr, ['i64->ptr', ['+', ['val->i64', keys], 11]]],
+                                    [cnts0, ptr, ['i64->ptr', cnts_i]],
+                                    [i, i64, lo]
+                                ],
                                 [
                                     while,
                                     ['<', i, hi],
@@ -5329,7 +5335,7 @@ xa_air_rt_w1d_pvec_radix() ->
                                             [h, i64, ['*', ['xor', k, [shr, k, 32]], -7046029254386353131]],
                                             [b, i64, [shr, h, 61]]
                                         ],
-                                        [storex, i64, cnts, b, 8, 0, ['+', [loadx, i64, cnts, b, 8, 0], 1]],
+                                        [storex, i64, cnts0, b, 8, 0, ['+', [loadx, i64, cnts0, b, 8, 0], 1]],
                                         ['set!', i, ['+', i, 1]]
                                     ]
                                 ]
@@ -5344,13 +5350,13 @@ xa_air_rt_w1d_pvec_radix() ->
                                     [[offs_v, val, ['i64->val', ['or', po, 5]]], [tot_b, i64, ['+', 16, [shl, n, 3]]]],
                                     [
                                         'let',
-                                        [[acc, i64, 0], [b, i64, 0]],
+                                        [[acc, i64, 0], [cnts1, ptr, ['i64->ptr', cnts_i]], [cur1, ptr, ['i64->ptr', cur_i]], [b, i64, 0]],
                                         [
                                             while,
                                             ['<', b, 8],
                                             [storex, i64, ['i64->ptr', ['+', po, 16]], b, 8, 0, acc],
-                                            [storex, i64, cur, b, 8, 0, acc],
-                                            ['set!', acc, ['+', acc, [loadx, i64, cnts, b, 8, 0]]],
+                                            [storex, i64, cur1, b, 8, 0, acc],
+                                            ['set!', acc, ['+', acc, [loadx, i64, cnts1, b, 8, 0]]],
                                             ['set!', b, ['+', b, 1]]
                                         ],
                                         [store, i64, ['i64->ptr', ['+', po, 16]], 64, acc]
@@ -5378,6 +5384,7 @@ xa_air_rt_w1d_pvec_radix() ->
                                                             [vp, ptr, ['i64->ptr', ['+', ['val->i64', vals], 11]]],
                                                             [dk, ptr, ['i64->ptr', ['+', ['val->i64', pks_v], 11]]],
                                                             [dv, ptr, ['i64->ptr', ['+', ['val->i64', pvs_v], 11]]],
+                                                            [cur2, ptr, ['i64->ptr', cur_i]],
                                                             [i, i64, lo]
                                                         ],
                                                         [
@@ -5389,9 +5396,9 @@ xa_air_rt_w1d_pvec_radix() ->
                                                                     [k, i64, [loadx, i64, kp, i, 8, 0]],
                                                                     [h, i64, ['*', ['xor', k, [shr, k, 32]], -7046029254386353131]],
                                                                     [b, i64, [shr, h, 61]],
-                                                                    [pos, i64, [loadx, i64, cur, b, 8, 0]]
+                                                                    [pos, i64, [loadx, i64, cur2, b, 8, 0]]
                                                                 ],
-                                                                [storex, i64, cur, b, 8, 0, ['+', pos, 1]],
+                                                                [storex, i64, cur2, b, 8, 0, ['+', pos, 1]],
                                                                 [storex, i64, dk, pos, 8, 0, k],
                                                                 [storex, f64, dv, pos, 8, 0, [loadx, f64, vp, i, 8, 0]],
                                                                 ['set!', i, ['+', i, 1]]

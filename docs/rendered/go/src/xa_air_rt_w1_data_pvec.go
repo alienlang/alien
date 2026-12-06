@@ -10720,6 +10720,7 @@ func xaAirRtW1dPvecFilter() any {
 										alSym("let*"),
 										[]any{
 											[]any{alSym("sbuf"), alSym("ptr"), []any{alSym("alloca"), 16416}},
+											[]any{alSym("sbuf_i"), alSym("i64"), []any{alSym("ptr->i64"), alSym("sbuf")}},
 											[]any{
 												alSym("k"),
 												alSym("i64"),
@@ -10766,7 +10767,7 @@ func xaAirRtW1dPvecFilter() any {
 												[]any{
 													alSym("memcpy"),
 													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), 16}},
-													alSym("sbuf"),
+													[]any{alSym("i64->ptr"), alSym("sbuf_i")},
 													alSym("nb"),
 												},
 											},
@@ -11010,6 +11011,7 @@ func xaAirRtW1dPvecScatter() any {
 								alSym("let*"),
 								[]any{
 									[]any{alSym("sbuf"), alSym("ptr"), []any{alSym("alloca"), 16388}},
+									[]any{alSym("sbuf_i"), alSym("i64"), []any{alSym("ptr->i64"), alSym("sbuf")}},
 									[]any{
 										alSym("vp"),
 										alSym("ptr"),
@@ -11557,7 +11559,7 @@ func xaAirRtW1dPvecScatter() any {
 											[]any{
 												alSym("memcpy"),
 												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), 16}},
-												alSym("sbuf"),
+												[]any{alSym("i64->ptr"), alSym("sbuf_i")},
 												alSym("nb"),
 											},
 										},
@@ -12380,10 +12382,15 @@ func xaAirRtW1dPvecRadix() any {
 						[]any{
 							alSym("let"),
 							[]any{
-								[]any{alSym("cnts"), alSym("ptr"), []any{alSym("alloca"), 64}},
-								[]any{alSym("cur"), alSym("ptr"), []any{alSym("alloca"), 64}},
+								[]any{alSym("cnts_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 64}}},
+								[]any{alSym("cur_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 64}}},
 							},
-							[]any{alSym("memset"), alSym("cnts"), []any{alSym("trunc"), alSym("i8"), 0}, 64},
+							[]any{
+								alSym("memset"),
+								[]any{alSym("i64->ptr"), alSym("cnts_i")},
+								[]any{alSym("trunc"), alSym("i8"), 0},
+								64,
+							},
 							[]any{
 								alSym("let"),
 								[]any{
@@ -12392,6 +12399,7 @@ func xaAirRtW1dPvecRadix() any {
 										alSym("ptr"),
 										[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("val->i64"), alSym("keys")}, 11}},
 									},
+									[]any{alSym("cnts0"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cnts_i")}},
 									[]any{alSym("i"), alSym("i64"), alSym("lo")},
 								},
 								[]any{
@@ -12419,11 +12427,11 @@ func xaAirRtW1dPvecRadix() any {
 										[]any{
 											alSym("storex"),
 											alSym("i64"),
-											alSym("cnts"),
+											alSym("cnts0"),
 											alSym("b"),
 											8,
 											0,
-											[]any{alSym("+"), []any{alSym("loadx"), alSym("i64"), alSym("cnts"), alSym("b"), 8, 0}, 1},
+											[]any{alSym("+"), []any{alSym("loadx"), alSym("i64"), alSym("cnts0"), alSym("b"), 8, 0}, 1},
 										},
 										[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
 									},
@@ -12455,7 +12463,12 @@ func xaAirRtW1dPvecRadix() any {
 									},
 									[]any{
 										alSym("let"),
-										[]any{[]any{alSym("acc"), alSym("i64"), 0}, []any{alSym("b"), alSym("i64"), 0}},
+										[]any{
+											[]any{alSym("acc"), alSym("i64"), 0},
+											[]any{alSym("cnts1"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cnts_i")}},
+											[]any{alSym("cur1"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur_i")}},
+											[]any{alSym("b"), alSym("i64"), 0},
+										},
 										[]any{
 											alSym("while"),
 											[]any{alSym("<"), alSym("b"), 8},
@@ -12468,14 +12481,14 @@ func xaAirRtW1dPvecRadix() any {
 												0,
 												alSym("acc"),
 											},
-											[]any{alSym("storex"), alSym("i64"), alSym("cur"), alSym("b"), 8, 0, alSym("acc")},
+											[]any{alSym("storex"), alSym("i64"), alSym("cur1"), alSym("b"), 8, 0, alSym("acc")},
 											[]any{
 												alSym("set!"),
 												alSym("acc"),
 												[]any{
 													alSym("+"),
 													alSym("acc"),
-													[]any{alSym("loadx"), alSym("i64"), alSym("cnts"), alSym("b"), 8, 0},
+													[]any{alSym("loadx"), alSym("i64"), alSym("cnts1"), alSym("b"), 8, 0},
 												},
 											},
 											[]any{alSym("set!"), alSym("b"), []any{alSym("+"), alSym("b"), 1}},
@@ -12557,6 +12570,7 @@ func xaAirRtW1dPvecRadix() any {
 																alSym("ptr"),
 																[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("val->i64"), alSym("pvs_v")}, 11}},
 															},
+															[]any{alSym("cur2"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cur_i")}},
 															[]any{alSym("i"), alSym("i64"), alSym("lo")},
 														},
 														[]any{
@@ -12583,13 +12597,13 @@ func xaAirRtW1dPvecRadix() any {
 																	[]any{
 																		alSym("pos"),
 																		alSym("i64"),
-																		[]any{alSym("loadx"), alSym("i64"), alSym("cur"), alSym("b"), 8, 0},
+																		[]any{alSym("loadx"), alSym("i64"), alSym("cur2"), alSym("b"), 8, 0},
 																	},
 																},
 																[]any{
 																	alSym("storex"),
 																	alSym("i64"),
-																	alSym("cur"),
+																	alSym("cur2"),
 																	alSym("b"),
 																	8,
 																	0,
