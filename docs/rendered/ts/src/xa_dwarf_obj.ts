@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 41 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 42 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -320,24 +320,37 @@ export function xaDwoFrameRel(locs: unknown, acc: unknown): unknown {
 /**
  * The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
  * `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
+ * Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
  */
+export function xaDwoBytes(p: unknown): unknown {
+  const s = head(p);
+  if (stringp(s)) {
+    return s;
+  } else {
+    return "";
+  }
+}
+
 export function xaDwoDebugSections(ufs: unknown, usrcs: unknown, rfs: unknown, rsrcs: unknown, compDir: unknown, rtCompDir: unknown): unknown {
   const l1 = xaDwoLine(ufs, usrcs, 0n);
-  const l2 = xaDwoLine(rfs, rsrcs, al_len(head(l1)));
+  const l1b = xaDwoBytes(l1);
+  const l2 = xaDwoLine(rfs, rsrcs, al_len(l1b));
   const uRuns = xaDwoRelRuns(ufs);
   const rRuns = xaDwoRelRuns(rfs);
   const rg1 = xaDwRanges(uRuns, null);
   const i1 = xaDwoCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, 0n);
-  const i2 = xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(head(l1)), al_len(head(i1)));
+  const i1b = xaDwoBytes(i1);
+  const i2 = xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1b), al_len(i1b));
   const a1 = xaDwoAranges(xaDwRuns(ufs, 0n, null, null), 0n, 0n);
-  const a2 = xaDwoAranges(xaDwRuns(rfs, 0n, null, null), al_len(head(i1)), al_len(head(a1)));
+  const a1b = xaDwoBytes(a1);
+  const a2 = xaDwoAranges(xaDwRuns(rfs, 0n, null, null), al_len(i1b), al_len(a1b));
   return [
-    xaDwoZero((head(i1) + head(i2)), append(tail(i1), tail(i2))),
+    xaDwoZero((i1b + xaDwoBytes(i2)), append(tail(i1), tail(i2))),
     append(tail(i1), tail(i2)),
-    xaDwoZero((head(l1) + head(l2)), append(tail(l1), tail(l2))),
+    xaDwoZero((l1b + xaDwoBytes(l2)), append(tail(l1), tail(l2))),
     append(tail(l1), tail(l2)),
     (rg1 + xaDwRanges(rRuns, null)),
-    xaDwoZero((head(a1) + head(a2)), append(tail(a1), tail(a2))),
+    xaDwoZero((a1b + xaDwoBytes(a2)), append(tail(a1), tail(a2))),
     append(tail(a1), tail(a2))
   ];
 }
