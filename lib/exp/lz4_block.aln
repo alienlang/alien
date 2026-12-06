@@ -2,7 +2,7 @@
 (module exp.lz4_block
   (export extend-length)
 
-  ;; Uses 27 bits for the input cursor (a string is at most 2^26 bytes), leaving room for the decoded length.
+  ;; Packs the decoded length above a 32-bit input cursor: inputs reach 256 MiB, and lengths stay below 2^27.
   (def extend-length ((s str) (p i64) (end i64) (n i64) (max i64)) -> i64
     (cond ((fx> n max) -2)
           ((fx>= p end) -1)
@@ -11,4 +11,4 @@
           (t (let* ((x (byte s p)) (sum (fx+ n x)))
                (cond ((fx= x 255) (extend-length s (fx+ p 1) end sum max))
                      ((fx> sum max) -2)
-                     (t (fxor (fxshl sum 27) (fx+ p 1)))))))))
+                     (t (fxor (fxshl sum 32) (fx+ p 1)))))))))
