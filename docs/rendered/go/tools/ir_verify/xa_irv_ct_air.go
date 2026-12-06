@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1061,6 +1061,10 @@ func xctRtKind(name string) any {
 		return "vmake"
 	} else if (alEqual(name, "rt_b_i64_vec_ntt") || alEqual(name, "rt_fbip_i64_vec_ntt")) {
 		return "vntt"
+	} else if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
+		alEqual(name, "rt_b_bytes_keccak_absorb") ||
+		alEqual(name, "rt_b_bytes_keccak_sponge")) {
+		return "keccak"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if (alEqual(name, "rt_fbip_strbuf_push_u56") ||
@@ -1162,6 +1166,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return alValues(xctRgWriteLoop(c2, xctBaseIds(a0), 16, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0)
 	} else if alEqual(kind, "vntt") {
 		return xctRtNtt(c, name, args, site, where)
+	} else if alEqual(kind, "keccak") {
+		return xctRtKeccak(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
 		c1 := xctNeedFixnum(
 			xctNeedPub(c, a0, alCat("allocation length passed to ", name), where),
@@ -1226,6 +1232,46 @@ func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (
 	} else {
 		return xctRgPut(c2, site, nil, s, true, "i64vec"), xctPtrAv(site, "i64vec")
 	}
+}
+
+// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+// rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+// permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	na := func() any {
+		if alEqual(name, "rt_b_bytes_keccak_f1600") {
+			return 1
+		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
+			return 3
+		} else {
+			return 4
+		}
+	}()
+	c1 := xctNeedPub(c, a0, alCat("string pointer passed to ", name), where)
+	c2 := func() any {
+		if (na < 3) {
+			return c1
+		} else {
+			return xctNeedPub(
+				xctNeedPub(c1, xctArg(args, 1), alCat("rate passed to ", name), where),
+				xctArg(args, 2),
+				alCat("domain byte passed to ", name),
+				where,
+			)
+		}
+	}()
+	c3 := func() any { if (na < 4) { return c2 }; return xctNeedPub(c2, xctArg(args, 3), alCat("output length passed to ", name), where) }()
+	ms, _ := xctRgReadLoop(c3, xctBaseIds(a0), 8, nil, true)
+	cs, _ := xctRgReadLoop(c3, xctBaseIds(a0), 16, nil, true)
+	return xctRgPut(
+		func() any { if alTruthy(ms) { return xctViol(c3, alCat(where, ": secret message length passed to ", name)) }; return c3 }(),
+		site,
+		nil,
+		cs,
+		nil,
+		"str",
+	), xctPtrAv(site, "str")
 }
 
 // Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.

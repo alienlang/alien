@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -770,6 +770,10 @@ pub fn xct_rt_kind(name: String) -> Val {
         "vmake"
     } else if ((name == "rt_b_i64_vec_ntt") || (name == "rt_fbip_i64_vec_ntt")) {
         "vntt"
+    } else if ((name == "rt_b_bytes_keccak_f1600") ||
+        (name == "rt_b_bytes_keccak_absorb") ||
+        (name == "rt_b_bytes_keccak_sponge")) {
+        "keccak"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if ((name == "rt_fbip_strbuf_push_u56") ||
@@ -862,6 +866,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         (xct_rg_write_loop(c2, xct_base_ids(a0), 16, xct_store_taint(c2, a2), xct_fixnum_p(a2)), a0)
     } else if (kind == "vntt") {
         xct_rt_ntt(c, name, args, site, where_)
+    } else if (kind == "keccak") {
+        xct_rt_keccak(c, name, args, site, where_)
     } else if (kind == "vmake") {
         let c1 = xct_need_fixnum(xct_need_pub(c, a0, concat("allocation length passed to ", name), where_), a1, name, where_);
         (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -896,6 +902,32 @@ pub fn xct_rt_ntt(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wher
     } else {
         (xct_rg_put(c2, site, None, s, true, "i64vec"), xct_ptr_av(site, "i64vec"))
     }
+}
+
+/// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+/// rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+/// permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let na = (if (name == "rt_b_bytes_keccak_f1600") { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
+    let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
+    let c2 = if (na < 3) {
+        c1
+    } else {
+        xct_need_pub(xct_need_pub(c1, xct_arg(args, 1), concat("rate passed to ", name), where_), xct_arg(args, 2), concat("domain byte passed to ", name), where_)
+    };
+    let c3 = if (na < 4) {
+        c2
+    } else {
+        xct_need_pub(c2, xct_arg(args, 3), concat("output length passed to ", name), where_)
+    };
+    let (ms, mfx) = xct_rg_read_loop(c3, xct_base_ids(a0), 8, None, true);
+    let (cs, cfx) = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, true);
+    (xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c3, concat(where_, ": secret message length passed to ", name))
+    } else {
+        c3
+    }, site, None, cs, None, "str"), xct_ptr_av(site, "str"))
 }
 
 /// Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.

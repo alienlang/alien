@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -656,6 +656,10 @@ def xct_rt_kind(name: str):
         return "vmake"
     elif (al_equal(name, "rt_b_i64_vec_ntt") or al_equal(name, "rt_fbip_i64_vec_ntt")):
         return "vntt"
+    elif (al_equal(name, "rt_b_bytes_keccak_f1600") or
+        al_equal(name, "rt_b_bytes_keccak_absorb") or
+        al_equal(name, "rt_b_bytes_keccak_sponge")):
+        return "keccak"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif (al_equal(name, "rt_fbip_strbuf_push_u56") or
@@ -730,6 +734,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, xct_store_taint(c2, a2), xct_fixnum_p(a2)), a0)
     elif al_equal(kind, "vntt"):
         return xct_rt_ntt(c, name, args, site, where)
+    elif al_equal(kind, "keccak"):
+        return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
         c1 = xct_need_fixnum(xct_need_pub(c, a0, ("allocation length passed to " + name), where), a1, name, where)
         return (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -761,6 +767,27 @@ def xct_rt_ntt(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
         return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, s, True), a0)
     else:
         return (xct_rg_put(c2, site, None, s, True, "i64vec"), xct_ptr_av(site, "i64vec"))
+
+# CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+# rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+# permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    na = (1 if al_equal(name, "rt_b_bytes_keccak_f1600") else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
+    c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
+    c2 = (
+        c1
+        if (na < 3)
+        else xct_need_pub(xct_need_pub(c1, xct_arg(args, 1), ("rate passed to " + name), where), xct_arg(args, 2), ("domain byte passed to " + name), where)
+    )
+    c3 = (
+        c2
+        if (na < 4)
+        else xct_need_pub(c2, xct_arg(args, 3), ("output length passed to " + name), where)
+    )
+    ms, mfx = xct_rg_read_loop(c3, xct_base_ids(a0), 8, None, True)
+    cs, cfx = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, True)
+    return (xct_rg_put((xct_viol(c3, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c3), site, None, cs, None, "str"), xct_ptr_av(site, "str"))
 
 # Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 # Helpers without a summary fail closed when any input (or anything it points to) is secret.

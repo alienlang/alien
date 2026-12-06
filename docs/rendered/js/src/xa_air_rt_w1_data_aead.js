@@ -4254,6 +4254,17 @@ function xaAirRtW1dPqNttBuiltins() {
           sym("totb")
         ],
         [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), sym("pc")],
+          0n,
+          [
+            sym("and"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]], 0n],
+            -5n
+          ]
+        ],
+        [
           sym("call-void"),
           "rt_w1d_pq_ntt_run",
           [

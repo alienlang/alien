@@ -33,7 +33,7 @@
   (def- le16 ((x i64)) -> str
     (cat (bytes-byte (fxand x 255)) (bytes-byte (fxshr x 8))))
 
-;; ---------------------------------------------------------------------------
+  ;; ---------------------------------------------------------------------------
   ;; Fixed-work oblivious samplers. Candidates are packed as value | mark << vb | shift << (vb + 1), where shift is
   ;; the number of unmarked candidates before this one, then moved left by an order-preserving compaction network:
   ;; pass b shifts every marked candidate whose shift has bit b set by 2^b. Processing bits from low to high keeps
@@ -180,7 +180,7 @@
     (let ((v (ball-public (i64-vec-make 257 0) buf (fx- 256 tau) 8 (fx- 256 tau))))
       (if (fx= (i64-vec-ref v 256) 0) (res/Ok v) (res/Err "mldsa: SampleInBall budget exhausted"))))
 
-    ;; Sample a public matrix entry from successive SHAKE128 blocks (three bytes per candidate).
+  ;; Sample a public matrix entry from successive SHAKE128 blocks (three bytes per candidate).
   (def- matrix-poly ((a !i64-vec) (o i64) (cnt i64) (x sha3/Xof) (buf str) (pos i64)) -> !i64-vec
     (cond
       ((fx= cnt 256) a)
