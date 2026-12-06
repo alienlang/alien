@@ -643,16 +643,18 @@ Dependency-free Lean 4.36.0 (Init core only, 0 `sorry`, 0 `admit`, 0 custom axio
 
 ### 10.1 Full-Stack MVC Benchmark (`bench/web/mvc/`)
 
-Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; identical security posture: AEAD session, CSRF, validation, preloaded comments, identical semantic HTML/JSON checksums; same `loadgen.go` harness, `W = 4` workers, quiet window, median of 5 runs):
+Feature-matched **Multi-User Board MVC App** (`Post`, `Comment`; 50 seeded posts + 100 comments; authenticated session cookies, 3-check Origin/Fetch-Metadata, 64-byte BREACH-masked CSRF, validation, preloaded comments, HS256 Bearer JWT; same `mvc_loadgen.go` harness, 12 conformance requests / 28 checks verified before timing, `W = 4` workers pinned to disjoint `SERVER_CPUS` / `CLIENT_CPUS`, `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` reqs/sample, median and `[min-max]` spread of 5 rotated runs; results and auto-generated SVG in [`bench/web/mvc/README.md`](../bench/web/mvc/README.md) and [`bench/web/mvc/results.json`](../bench/web/mvc/results.json)):
 
-| Stack | Workloads Measured | Metrics Recorded |
+| Stack (Delivered Stdlib-Only Arms) | Workloads Measured | Metrics Recorded |
 |---|---|---|
-| **AlienMVC (`--acr --strict-types -O2`)** | M1: SSR Index (50 posts + preloaded comments)<br>M2: JSON REST API (`GET /api/v1/posts`)<br>M3: Form POST Create (CSRF + Changeset + AlienDB commit)<br>M4: Validation Error (`422` SSR form re-render)<br>+ `SafeHtmlBuilder` microbenchmark vs deferred `TablePage` | **Throughput (req/s)**<br>**p50 / p99 latency (µs)**<br>**Peak RSS (MB)**<br>**App LOC & cold/warm compile ms** |
-| **Raw AlienWeb (`exp.web` + `exp.db`)** | Identical M1–M4 (same session, CSRF, validation, DB durability) | **Like-for-like tax gate (`AlienMVC / Raw AlienWeb >= 0.95×`)** |
-| **Go (`net/http` + `html/template`)** | M1–M4 | Baseline comparison |
-| **Node.js (Fastify / Express, `process.execPath`)** | M1–M4 | Baseline comparison |
-| **Python (`/usr/bin/python3` FastAPI / Django + Jinja2)** | M1–M4 | Baseline comparison |
-| **Ruby (Sinatra/Rack if installed)** | M1–M4 | Baseline comparison |
+| **AlienMVC (`--acr --strict-types -O2`, AlienDB MVCC)** | M1: SSR Index (50 posts + preloaded comments)<br>M2: JSON REST API (`GET /api/v1/posts`)<br>M3: Form POST Create (CSRF + Changeset + AlienDB commit)<br>M4: Validation Error (`422` SSR form re-render)<br>+ `SafeHtmlBuilder` microbenchmark vs deferred `TablePage` | **Median + min-max/IQR throughput (req/s)**<br>**p50 / p99 latency (us)**<br>**Peak RSS across all workloads (MB)**<br>**App LOC, cold compile ms, reconnects** |
+| **Raw AlienWeb (`exp.web` + `exp.db`, AlienDB MVCC)** | Identical M1-M4 (same session, CSRF, validation, MVCC) | **Abstraction-overhead comparison (M1 2.78x, M2 0.85x, M3 0.43x, M4 0.57x; target `>= 0.95x` still open on M2-M4)** |
+| **Go (`net/http` + `html/template`, `RWMutex` slices)** | M1-M4 | Stdlib baseline comparison |
+| **Bun (`worker_threads` + `SO_REUSEPORT`)** | M1-M4 | Stdlib baseline comparison |
+| **Node.js (`worker_threads` + `SO_REUSEPORT`, `process.execPath`)** | M1-M4 | Stdlib baseline comparison |
+| **Python (`/usr/bin/python3` asyncio + SQLite WAL `synchronous=OFF`)** | M1-M4 | Stdlib baseline comparison |
+
+*(Note: per-arm storage and session-cookie internals differ by stdlib -- AlienDB MVCC vs `RWMutex` slices vs `worker_threads` vs SQLite WAL; Python uses stdlib SHA-256-CTR + HMAC-SHA256 cookies -- and response byte lengths vary slightly on M1/M2/M4 due to Go `html/template` / `encoding/json` escaping and AlienMVC's two inline error paragraphs; see `bench/web/mvc/README.md` for full disclosure.)*
 
 ### 10.2 Closing Remaining AlienWeb/ACR & Compiler Runtime Gaps
 
@@ -703,5 +705,5 @@ Matched feature-parity **Multi-User Board MVC App** (`User`, `Post`, `Comment`; 
 - **Phase 0 (Design Convergence)**: Tripartite cross-model review of `docs/ALIEN-MVC-DESIGN.md` iterated to unanimous 3/3 `APPROVE (0C/0H/0M)`, landed cleanly on `origin/main`.
 - **Phase 1 (Core Pure MVC, Pure Schema & Zero-Tax Views)**: Additive `SafeHtmlBuilder` / `SafeHtmlFragment` extensions in `lib/exp/web/html.aln` + `lib/exp/mvc/{core,changeset,schema,types,params,view,form,session,router,controller,test_pure}.aln` + comprehensive unit/adversarial/multi-module/`.xao`/`wasm32` test suite (`tests/mvc/mvc_core_test.aln`) + cross-model review + merge.
 - **Phase 2 (AmortizedLease, Delta-Replicated `MvcRepo`, Forward-Only Migrations, Typed Live Streams, Expiry-Fenced Jobs, App Boot & Showcase)**: Prereq Wave 5 `lib/exp/web/proxy.aln` + additive `AmortizedLease` in `lib/exp/web/data.aln` + `lib/exp/mvc/{migrate,model,stream,job,app,test_acr}.aln` + `examples/mvc/alienmvc_board.aln` (~150 LOC full-stack real-time app) + integration/crash/fence/stale-lease tests (`tests/mvc/mvc_fullstack_test.aln`) + cross-model review + merge.
-- **Phase 3 (CLI Scaffolder, Lean 4.36.0 Proofs, User Guide & MVC Benchmarks)**: `tools/mvc/alien_mvc.aln`, `bench/verify/mvc/AlienMvcSafety.lean` (verified live with Lean 4.36.0, 0 `sorry`), `docs/ALIEN-MVC-GUIDE.md`, and `bench/web/mvc/` matched feature-parity benchmarks (`AlienMVC >= 0.95× Raw AlienWeb`, vs Go, Node, Python, Ruby).
-- **Phase 4 (Runtime & Compiler Gap Closing)**: Coordinated with the acr owner, `acr-tcp-peer-addr` (`getpeername`), profile-guided runtime/compiler fixes for W1/W5/W8a, H2 streaming & signal drain hooks, and AlienMVC hot paths, verified Before vs After with interleaved A/B harnesses and cross-model review.
+- **Phase 3 (CLI Scaffolder, Lean 4.36.0 Proofs, User Guide & MVC Benchmarks)**: Delivered `tools/mvc/alien_mvc.aln`, `bench/verify/mvc/AlienMvcSafety.lean` (128 public theorems over abstract state-transition models, Lean 4.36.0 Init-only, 0 `sorry`), `docs/ALIEN-MVC-GUIDE.md`, and the 6-arm stdlib `bench/web/mvc/` suite (`AlienMVC`, `Raw AlienWeb`, `Go`, `Bun`, `Node.js`, `Python`; pinned `RUNS=5` with `[min-max]` spread and auto-generated SVG via `bench/web/mvc/render_svg.aln`).
+- **Phase 4 (Performance Pass & Runtime Gap Closing)**: Landed pure-library HTTP/1.1 keep-alive (1,000-req cap), compiled `html-sb-run` builder programs (`defview` M1 2.4x faster), single-pass `<n>s->json!`, dense FK range-scan preload, zero-gate fast path, and batched per-connection CSPRNG draws (`exp.mvc` + `exp.web.html`); remaining coordinated `src/xa_acr_*` / `lib/acr_net.aln` work (`acr-tcp-peer-addr`, vDSO clock, parked-actor memory, H2 streaming & signal drain hooks, and closing the M2-M4 `AlienMVC / Raw AlienWeb` gap) remains staged with the acr owner.
