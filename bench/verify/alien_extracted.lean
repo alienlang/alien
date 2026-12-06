@@ -8,7 +8,7 @@ inductive AVal where
   | nil : AVal
   | int : Int -> AVal
   | float : UInt64 -> AVal
-  | str : String -> AVal
+  | str : List UInt8 -> AVal
   | sym : String -> AVal
   | pair : AVal -> AVal -> AVal
   | vec : List AVal -> AVal
@@ -20,8 +20,13 @@ inductive AVal where
   | u8vec : List Int -> AVal
   | map : List (AVal × AVal) -> AVal
   | err : String -> AVal
+  | strbuf : List UInt8 -> AVal
   deriving Repr, BEq
 
+-- Alien strings are byte strings: source text enters as its exact UTF-8 bytes.
+@[simp] def aUtf8 (s : String) : List UInt8 := s.toUTF8.toList
+-- A UTF-8 reading of a byte string; none for bytes that are not UTF-8 (their text form stays unmodelled).
+def aDecodeUtf8 (bs : List UInt8) : Option String := String.fromUTF8? (ByteArray.mk bs.toArray)
 mutual
 def decAVal : (a b : AVal) -> Decidable (a = b)
   | .nil, .nil => isTrue rfl
@@ -56,6 +61,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
     | isTrue h => isTrue (by subst h; rfl)
     | isFalse h => isFalse (by intro he; cases he; exact h rfl)
   | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
+  | .strbuf a, .strbuf b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)
   | .nil, .int _ => isFalse (by intro h; cases h)
   | .nil, .float _ => isFalse (by intro h; cases h)
   | .nil, .str _ => isFalse (by intro h; cases h)
@@ -70,6 +76,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .nil, .u8vec _ => isFalse (by intro h; cases h)
   | .nil, .map _ => isFalse (by intro h; cases h)
   | .nil, .err _ => isFalse (by intro h; cases h)
+  | .nil, .strbuf _ => isFalse (by intro h; cases h)
   | .int _, .nil => isFalse (by intro h; cases h)
   | .int _, .float _ => isFalse (by intro h; cases h)
   | .int _, .str _ => isFalse (by intro h; cases h)
@@ -84,6 +91,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .int _, .u8vec _ => isFalse (by intro h; cases h)
   | .int _, .map _ => isFalse (by intro h; cases h)
   | .int _, .err _ => isFalse (by intro h; cases h)
+  | .int _, .strbuf _ => isFalse (by intro h; cases h)
   | .float _, .nil => isFalse (by intro h; cases h)
   | .float _, .int _ => isFalse (by intro h; cases h)
   | .float _, .str _ => isFalse (by intro h; cases h)
@@ -98,6 +106,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .float _, .u8vec _ => isFalse (by intro h; cases h)
   | .float _, .map _ => isFalse (by intro h; cases h)
   | .float _, .err _ => isFalse (by intro h; cases h)
+  | .float _, .strbuf _ => isFalse (by intro h; cases h)
   | .str _, .nil => isFalse (by intro h; cases h)
   | .str _, .int _ => isFalse (by intro h; cases h)
   | .str _, .float _ => isFalse (by intro h; cases h)
@@ -112,6 +121,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .str _, .u8vec _ => isFalse (by intro h; cases h)
   | .str _, .map _ => isFalse (by intro h; cases h)
   | .str _, .err _ => isFalse (by intro h; cases h)
+  | .str _, .strbuf _ => isFalse (by intro h; cases h)
   | .sym _, .nil => isFalse (by intro h; cases h)
   | .sym _, .int _ => isFalse (by intro h; cases h)
   | .sym _, .float _ => isFalse (by intro h; cases h)
@@ -126,6 +136,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .sym _, .u8vec _ => isFalse (by intro h; cases h)
   | .sym _, .map _ => isFalse (by intro h; cases h)
   | .sym _, .err _ => isFalse (by intro h; cases h)
+  | .sym _, .strbuf _ => isFalse (by intro h; cases h)
   | .pair _ _, .nil => isFalse (by intro h; cases h)
   | .pair _ _, .int _ => isFalse (by intro h; cases h)
   | .pair _ _, .float _ => isFalse (by intro h; cases h)
@@ -140,6 +151,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .pair _ _, .u8vec _ => isFalse (by intro h; cases h)
   | .pair _ _, .map _ => isFalse (by intro h; cases h)
   | .pair _ _, .err _ => isFalse (by intro h; cases h)
+  | .pair _ _, .strbuf _ => isFalse (by intro h; cases h)
   | .vec _, .nil => isFalse (by intro h; cases h)
   | .vec _, .int _ => isFalse (by intro h; cases h)
   | .vec _, .float _ => isFalse (by intro h; cases h)
@@ -154,6 +166,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .vec _, .u8vec _ => isFalse (by intro h; cases h)
   | .vec _, .map _ => isFalse (by intro h; cases h)
   | .vec _, .err _ => isFalse (by intro h; cases h)
+  | .vec _, .strbuf _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .nil => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .int _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .float _ => isFalse (by intro h; cases h)
@@ -168,6 +181,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .rawStruct _ _ _, .u8vec _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .map _ => isFalse (by intro h; cases h)
   | .rawStruct _ _ _, .err _ => isFalse (by intro h; cases h)
+  | .rawStruct _ _ _, .strbuf _ => isFalse (by intro h; cases h)
   | .i64vec _, .nil => isFalse (by intro h; cases h)
   | .i64vec _, .int _ => isFalse (by intro h; cases h)
   | .i64vec _, .float _ => isFalse (by intro h; cases h)
@@ -182,6 +196,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .i64vec _, .u8vec _ => isFalse (by intro h; cases h)
   | .i64vec _, .map _ => isFalse (by intro h; cases h)
   | .i64vec _, .err _ => isFalse (by intro h; cases h)
+  | .i64vec _, .strbuf _ => isFalse (by intro h; cases h)
   | .f64vec _, .nil => isFalse (by intro h; cases h)
   | .f64vec _, .int _ => isFalse (by intro h; cases h)
   | .f64vec _, .float _ => isFalse (by intro h; cases h)
@@ -196,6 +211,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .f64vec _, .u8vec _ => isFalse (by intro h; cases h)
   | .f64vec _, .map _ => isFalse (by intro h; cases h)
   | .f64vec _, .err _ => isFalse (by intro h; cases h)
+  | .f64vec _, .strbuf _ => isFalse (by intro h; cases h)
   | .f32vec _, .nil => isFalse (by intro h; cases h)
   | .f32vec _, .int _ => isFalse (by intro h; cases h)
   | .f32vec _, .float _ => isFalse (by intro h; cases h)
@@ -210,6 +226,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .f32vec _, .u8vec _ => isFalse (by intro h; cases h)
   | .f32vec _, .map _ => isFalse (by intro h; cases h)
   | .f32vec _, .err _ => isFalse (by intro h; cases h)
+  | .f32vec _, .strbuf _ => isFalse (by intro h; cases h)
   | .i32vec _, .nil => isFalse (by intro h; cases h)
   | .i32vec _, .int _ => isFalse (by intro h; cases h)
   | .i32vec _, .float _ => isFalse (by intro h; cases h)
@@ -224,6 +241,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .i32vec _, .u8vec _ => isFalse (by intro h; cases h)
   | .i32vec _, .map _ => isFalse (by intro h; cases h)
   | .i32vec _, .err _ => isFalse (by intro h; cases h)
+  | .i32vec _, .strbuf _ => isFalse (by intro h; cases h)
   | .u8vec _, .nil => isFalse (by intro h; cases h)
   | .u8vec _, .int _ => isFalse (by intro h; cases h)
   | .u8vec _, .float _ => isFalse (by intro h; cases h)
@@ -238,6 +256,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .u8vec _, .i32vec _ => isFalse (by intro h; cases h)
   | .u8vec _, .map _ => isFalse (by intro h; cases h)
   | .u8vec _, .err _ => isFalse (by intro h; cases h)
+  | .u8vec _, .strbuf _ => isFalse (by intro h; cases h)
   | .map _, .nil => isFalse (by intro h; cases h)
   | .map _, .int _ => isFalse (by intro h; cases h)
   | .map _, .float _ => isFalse (by intro h; cases h)
@@ -252,6 +271,7 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .map _, .i32vec _ => isFalse (by intro h; cases h)
   | .map _, .u8vec _ => isFalse (by intro h; cases h)
   | .map _, .err _ => isFalse (by intro h; cases h)
+  | .map _, .strbuf _ => isFalse (by intro h; cases h)
   | .err _, .nil => isFalse (by intro h; cases h)
   | .err _, .int _ => isFalse (by intro h; cases h)
   | .err _, .float _ => isFalse (by intro h; cases h)
@@ -266,6 +286,22 @@ def decAVal : (a b : AVal) -> Decidable (a = b)
   | .err _, .i32vec _ => isFalse (by intro h; cases h)
   | .err _, .u8vec _ => isFalse (by intro h; cases h)
   | .err _, .map _ => isFalse (by intro h; cases h)
+  | .err _, .strbuf _ => isFalse (by intro h; cases h)
+  | .strbuf _, .nil => isFalse (by intro h; cases h)
+  | .strbuf _, .int _ => isFalse (by intro h; cases h)
+  | .strbuf _, .float _ => isFalse (by intro h; cases h)
+  | .strbuf _, .str _ => isFalse (by intro h; cases h)
+  | .strbuf _, .sym _ => isFalse (by intro h; cases h)
+  | .strbuf _, .pair _ _ => isFalse (by intro h; cases h)
+  | .strbuf _, .vec _ => isFalse (by intro h; cases h)
+  | .strbuf _, .rawStruct _ _ _ => isFalse (by intro h; cases h)
+  | .strbuf _, .i64vec _ => isFalse (by intro h; cases h)
+  | .strbuf _, .f64vec _ => isFalse (by intro h; cases h)
+  | .strbuf _, .f32vec _ => isFalse (by intro h; cases h)
+  | .strbuf _, .i32vec _ => isFalse (by intro h; cases h)
+  | .strbuf _, .u8vec _ => isFalse (by intro h; cases h)
+  | .strbuf _, .map _ => isFalse (by intro h; cases h)
+  | .strbuf _, .err _ => isFalse (by intro h; cases h)
 def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)
   | [], [] => isTrue rfl
   | x :: xs, y :: ys =>
@@ -324,6 +360,8 @@ abbrev aFxHalf   : Int := 1152921504606846976
 @[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)
 @[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)
 @[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)
+-- rt_b_fxmulhi: floor(a * b / 2^60) of the exact product, wrapped like fx* (only -2^60 * -2^60 wraps).
+@[simp] def aFxMulHiInt (a b : Int) : Int := aFxWrap (Int.fdiv (aFxWrap a * aFxWrap b) aFxHalf)
 @[simp] def aFxDivInt (a b : Int) : Int :=
   let b' := aFxWrap b
   if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')
@@ -345,6 +383,7 @@ abbrev aFxHalf   : Int := 1152921504606846976
 @[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
 @[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
 @[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
+@[simp] def aFxMulHi : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulHiInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
 @[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err "not-fixnum" else if b == 0 then AVal.err "div0" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err "not-fixnum"
 @[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err "not-fixnum" else if b == 0 then AVal.err "div0" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err "not-fixnum"
 @[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err "not-fixnum" | _, _ => AVal.err "not-fixnum"
@@ -430,8 +469,11 @@ end
   | [] => false
   | x :: xs => aF32IsNaN x || aF32ListHasNaN xs
 mutual
+-- A builder is also opaque here: runtime `equal` on a strbuf is unspecified, so every comparison with one
+-- (equal, case, assoc, member, map keys) stays model-dependent.
 @[simp] def aHasNaN : AVal -> Bool
   | .float b => aF64IsNaN b
+  | .strbuf _ => true
   | .f64vec xs => aF64ListHasNaN xs
   | .f32vec xs => aF32ListHasNaN xs
   | .pair a b => aHasNaN a || aHasNaN b
@@ -473,12 +515,19 @@ end
   if aHasNaN a || aHasNaN b then aUnmodelled "equal-nan" (AVal.pair a b)
   else if aHasDataTagIntCmp a b then aUnmodelled "equal-data-tag" (AVal.pair a b)
   else aBool (aValEq a b)
+-- An undecidable key comparison yields a marker over the scrutinee AND every remaining key: a 1-element list
+-- keeps the single-key "case-opaque" form expected by `alien-fuzz`'s `aCaseHit_int`, while multi-key lists use
+-- "case-opaque-list" over the remaining vector so neither later keys nor a 1-key vector can collide.
 @[simp] def aCaseHit (sc : AVal) : List AVal -> AVal
   | [] => AVal.nil
-  | k :: rest =>
+  | [k] =>
     if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled "case-opaque" (AVal.pair sc k)
     else if aValEq sc k then aTrue
-    else aCaseHit sc rest
+    else AVal.nil
+  | k :: k2 :: rest =>
+    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled "case-opaque-list" (AVal.pair sc (AVal.vec (k :: k2 :: rest)))
+    else if aValEq sc k then aTrue
+    else aCaseHit sc (k2 :: rest)
 @[simp] def aPatEq (a b : AVal) : Option Bool :=
   if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)
 @[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool
@@ -511,6 +560,9 @@ end
 @[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)
 @[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil
 @[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil
+@[simp] def aIsFix61 : AVal -> AVal
+  | AVal.int n => if decide (-1152921504606846976 ≤ n ∧ n ≤ 1152921504606846975) then aTrue else AVal.nil
+  | _ => AVal.nil
 @[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil
 @[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil
 @[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | AVal.rawStruct _ _ _ => aTrue | _ => AVal.nil
@@ -523,7 +575,8 @@ end
 
 -- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.
 @[simp] def aKeyEq : AVal -> AVal -> Bool
-  | .sym x, .sym y | .str x, .str y => decide (x = y)
+  | .sym x, .sym y => decide (x = y)
+  | .str x, .str y => decide (x = y)
   | .int x, .int y => decide (x = y)
   | .nil, .nil => true
   | x, y => aValEq x y
@@ -534,7 +587,7 @@ end
 @[simp] theorem aMapAnyDataTagCmp_sym (s : String) (kvs : List (AVal × AVal)) :
     aMapAnyDataTagCmp (AVal.sym s) kvs = false := by
   induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]
-@[simp] theorem aMapAnyDataTagCmp_str (s : String) (kvs : List (AVal × AVal)) :
+@[simp] theorem aMapAnyDataTagCmp_str (s : List UInt8) (kvs : List (AVal × AVal)) :
     aMapAnyDataTagCmp (AVal.str s) kvs = false := by
   induction kvs with | nil => rfl | cons hd tl ih => simp [aMapAnyDataTagCmp, aHasDataTagIntCmp, ih]
 @[simp] theorem aMapAnyDataTagCmp_nil (kvs : List (AVal × AVal)) :
@@ -654,6 +707,13 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
 @[simp] def aIn64 : AVal -> Bool
   | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)
   | _ => false
+-- Wave-T11 exact `int` and numeric `num`: an `int` is an arbitrary-precision mathematical integer with NO
+-- fix61 range (a typed `int` parameter / return / field only has to BE an integer at runtime), and a `num`
+-- is the numeric union i64 | int | f64.  Neither carries a 61-bit assumption, so no fx wrap/trap fact is
+-- ever available from them; the extractor fails closed on every fx op over `int` and on all arithmetic
+-- over `num` instead of modelling it.
+@[simp] def aIsInt : AVal -> Bool | AVal.int _ => true | _ => false
+@[simp] def aIsNum : AVal -> Bool | AVal.int _ => true | AVal.float _ => true | _ => false
 @[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err "i64-range"
 @[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err "i64-range"
 @[simp] def aGuardTy (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled "type" (AVal.pair x v)
@@ -980,7 +1040,7 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil
 @[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n
 -- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)
-@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1) | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)
+@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1) | AVal.str s => AVal.int (Int.ofNat s.length) | xs => AVal.int (aLenAcc xs 0)
 @[simp] def aNthNat : Nat -> AVal -> AVal
   | 0, AVal.pair h _ => h
   | n + 1, AVal.pair _ t => aNthNat n t
@@ -988,6 +1048,8 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aNth : AVal -> AVal -> AVal
   | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs
   | _, _ => AVal.nil
+-- A key whose comparison with an element pairs a data-constructor tag with an integer (equal at runtime when the
+-- integer is the tag's numeric id) makes the rest of the search kernel-opaque, exactly like `equal` and `case`.
 @[simp] def aAssocList (k : AVal) : AVal -> AVal
   | AVal.pair (AVal.pair k' v') rest =>
     if aHasDataTagIntCmp k k' then aUnmodelled "assoc-data-tag" (AVal.pair k (AVal.pair (AVal.pair k' v') rest))
@@ -1003,39 +1065,107 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
   | _ => AVal.nil
 @[simp] def aMember (x xs : AVal) : AVal :=
   if aHasNaN x then aUnmodelled "member-nan" (AVal.pair x xs) else aMemberList x xs
-@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err "not-str"
+@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.length) | _ => AVal.err "not-str"
 @[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err "not-str"
 -- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).
 @[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)
-@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str "nil" | _ => AVal.err "not-sym"
-@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.err "not-str"
+-- A symbol name is text: interning a byte string that is not UTF-8 is model-dependent.
+@[simp] def aBytesToSym (bs : List UInt8) : AVal :=
+  match aDecodeUtf8 bs with
+  | some s => AVal.sym (aFoldSym s)
+  | none => aUnmodelled "non-utf8-sym" (AVal.str bs)
+@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str (aUtf8 s) | AVal.nil => AVal.str (aUtf8 "nil") | _ => AVal.err "not-sym"
+@[simp] def aStrToSym : AVal -> AVal | AVal.str s => aBytesToSym s | _ => AVal.err "not-str"
 @[simp] def aNumToStr : AVal -> AVal
-  | AVal.int n => AVal.str (toString n)
+  | AVal.int n => AVal.str (aUtf8 (toString n))
   | AVal.float b => aUnmodelled "number-to-string-float" (AVal.float b)
   | _ => AVal.err "not-num"
+-- rt_b_substring: negative indices count from the end, both ends clamp to [0, n]; exact on every byte string.
 @[simp] def aSubstring : AVal -> AVal -> AVal -> AVal
   | AVal.str s, AVal.int i, AVal.int j =>
-    let bs := s.toUTF8
-    let n := Int.ofNat bs.size
+    if !(aIsFix i && aIsFix j) then AVal.err "not-fixnum" else
+    let n := Int.ofNat s.length
     let s0 := if i < 0 then i + n else i
     let s1 := if s0 < 0 then 0 else if s0 > n then n else s0
     let e0 := if j < 0 then j + n else j
     let e1 := if e0 < 0 then 0 else if e0 > n then n else e0
-    if e1 <= s1 then AVal.str ""
-    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with
-      | some r => AVal.str r
-      | none => aUnmodelled "non-utf8-sub" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))
-  | _, _, _ => AVal.nil
+    if e1 <= s1 then AVal.str [] else AVal.str ((s.drop s1.toNat).take (e1 - s1).toNat)
+  | _, _, _ => AVal.err "type"
+-- rt_b_char_code_at (byte / char-code-at): a string and a fixnum index; a negative index counts from the end
+-- once; the byte 0..255 in bounds, else a trap.
 @[simp] def aCharCodeAt : AVal -> AVal -> AVal
   | AVal.str s, AVal.int i =>
-    let bs := s.toUTF8
-    let ridx := if i < 0 then i + Int.ofNat bs.size else i
-    if ridx < 0 then AVal.nil
-    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)
-    else AVal.nil
-  | _, _ => AVal.nil
+    if !aIsFix i then AVal.err "not-fixnum" else
+    let ridx := if i < 0 then i + Int.ofNat s.length else i
+    if ridx < 0 then AVal.err "oob"
+    else match s[ridx.toNat]? with
+      | some b => AVal.int (Int.ofNat b.toNat)
+      | none => AVal.err "oob"
+  | AVal.str _, _ => AVal.err "not-fixnum"
+  | _, _ => AVal.err "not-str"
+-- Unsigned little-endian value of a byte list.
+@[simp] def aLeNat : List UInt8 -> Nat
+  | [] => 0
+  | b :: bs => b.toNat + 256 * aLeNat bs
+-- rt_b_bytes_uN_at: a string, then a fixnum offset with 0 <= off and off + w <= length, else a trap.
+@[simp] def aBytesLoad (w : Nat) (be : Bool) : AVal -> AVal -> AVal
+  | AVal.str bs, AVal.int o =>
+    if !aIsFix o then AVal.err "not-fixnum"
+    else if o < 0 ∨ bs.length < o.toNat + w then AVal.err "oob"
+    else
+      let ws := (bs.drop o.toNat).take w
+      AVal.int (Int.ofNat (aLeNat (if be then ws.reverse else ws)))
+  | AVal.str _, _ => AVal.err "not-fixnum"
+  | _, _ => AVal.err "not-str"
+@[simp] def aBytesU16At (s o : AVal) : AVal := aBytesLoad 2 false s o
+@[simp] def aBytesU32At (s o : AVal) : AVal := aBytesLoad 4 false s o
+@[simp] def aBytesU56At (s o : AVal) : AVal := aBytesLoad 7 false s o
+-- A value >= 2^60 is a BigInt at runtime: the model's Int is the same exact integer in [0, 2^64).
+@[simp] def aBytesU64At (s o : AVal) : AVal := aBytesLoad 8 false s o
+@[simp] def aBytesU16BeAt (s o : AVal) : AVal := aBytesLoad 2 true s o
+@[simp] def aBytesU32BeAt (s o : AVal) : AVal := aBytesLoad 4 true s o
+-- The first k little-endian bytes of n.
+@[simp] def aLeBytes : Nat -> Nat -> List UInt8
+  | 0, _ => []
+  | k + 1, n => UInt8.ofNat (n % 256) :: aLeBytes k (n / 256)
+-- The low k bytes of an exact integer in two's complement (a BigInt contributes its low 64 bits, a fixnum
+-- its sign-extended word), i.e. x mod 2^(8k).
+@[simp] def aLowBytes (k : Nat) (x : Int) : List UInt8 := aLeBytes k (Int.toNat (x % ((2 : Int) ^ (8 * k))))
+@[simp] def aBytesOfInt (k : Nat) : AVal -> AVal
+  | AVal.int x => AVal.str (aLowBytes k x)
+  | _ => AVal.err "not-num"
+@[simp] def aBytesByte (x : AVal) : AVal := aBytesOfInt 1 x
+@[simp] def aBytesU32 (x : AVal) : AVal := aBytesOfInt 4 x
+@[simp] def aBytesU64 (x : AVal) : AVal := aBytesOfInt 8 x
+abbrev aStrbufMax : Nat := 268435456
+@[simp] def aIsStrbuf : AVal -> Bool | AVal.strbuf _ => true | _ => false
+-- rt_w1d_strbuf_reserve: a builder whose new length stays within the cap, else a trap.
+@[simp] def aStrbufAppend (bs : List UInt8) : AVal -> AVal
+  | AVal.strbuf xs => if xs.length + bs.length ≤ aStrbufMax then AVal.strbuf (xs ++ bs) else AVal.err "oob"
+  | _ => AVal.err "not-strbuf"
+-- rt_b_strbuf_new: a fixnum capacity in [0, 2^28]; the capacity is not observable.
+@[simp] def aStrbufNew : AVal -> AVal
+  | AVal.int n => if 0 ≤ n ∧ n ≤ 268435456 then AVal.strbuf [] else AVal.err "oob"
+  | _ => AVal.err "oob"
+@[simp] def aStrbufLen : AVal -> AVal | AVal.strbuf xs => AVal.int xs.length | _ => AVal.err "not-strbuf"
+@[simp] def aStrbufToStr : AVal -> AVal | AVal.strbuf xs => AVal.str xs | _ => AVal.err "not-strbuf"
+-- push-byte! wraps a fixnum mod 256 like bytes-byte; the value is checked before the builder.
+@[simp] def aStrbufPushByte (sb : AVal) : AVal -> AVal
+  | AVal.int b => if aIsFix b then aStrbufAppend [UInt8.ofNat (Int.toNat (b % 256))] sb else AVal.err "not-num"
+  | _ => AVal.err "not-num"
+-- push-uN! appends the low N/8 bytes of any exact integer; a non-integer traps before the builder is read.
+@[simp] def aStrbufPushWord (k : Nat) (sb : AVal) : AVal -> AVal
+  | AVal.int x => aStrbufAppend (aLowBytes k x) sb
+  | _ => AVal.err "not-num"
+@[simp] def aStrbufPushU16 (sb x : AVal) : AVal := aStrbufPushWord 2 sb x
+@[simp] def aStrbufPushU32 (sb x : AVal) : AVal := aStrbufPushWord 4 sb x
+@[simp] def aStrbufPushU56 (sb x : AVal) : AVal := aStrbufPushWord 7 sb x
+@[simp] def aStrbufPushU64 (sb x : AVal) : AVal := aStrbufPushWord 8 sb x
+@[simp] def aStrbufPushStr (sb : AVal) : AVal -> AVal
+  | AVal.str bs => aStrbufAppend bs sb
+  | _ => AVal.err "not-str"
 @[simp] def aLen : AVal -> AVal
-  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)
+  | AVal.str s => AVal.int (Int.ofNat s.length)
   | AVal.vec xs => AVal.int xs.length
   | AVal.rawStruct _ _ fs => AVal.int (fs.length + 1)
   | AVal.i64vec xs => AVal.int xs.length
@@ -1108,6 +1238,8 @@ mutual
 @[simp] def aHasUnprintable : AVal -> Bool
   | .float _ => true
   | .err _ => true
+  | .strbuf _ => true
+  | .str s => (aDecodeUtf8 s).isNone
   | .pair a b => aHasUnprintable a || aHasUnprintable b
   | .vec xs => aHasUnprintableList xs
   | .rawStruct k _ xs => k == 1 || aHasUnprintableList xs
@@ -1121,7 +1253,7 @@ mutual
   | .nil => "nil"
   | .int n => toString n
   | .float _ => "#<float>"
-  | .str s => "\"" ++ String.ofList (aEscList s.toList) ++ "\""
+  | .str s => match aDecodeUtf8 s with | some t => "\"" ++ String.ofList (aEscList t.toList) ++ "\"" | none => "#<bytes>"
   | .sym s => aSymRepr s
   | .pair (.sym "quote") (.pair x .nil) => "'" ++ aPrint x
   | .pair h t => "(" ++ aPrint h ++ aPrintTail t ++ ")"
@@ -1134,6 +1266,7 @@ mutual
   | .u8vec xs => "#<u8-vec:" ++ toString xs.length ++ ">"
   | .map kvs => "#<map:" ++ toString kvs.length ++ ">"
   | .err _ => "#<err>"
+  | .strbuf _ => "#<strbuf>"
 @[simp] def aPrintTail : AVal -> String
   | .nil => ""
   | .pair h t => " " ++ aPrint h ++ aPrintTail t
@@ -1147,29 +1280,29 @@ mutual
 end
 @[simp] def aStr : AVal -> AVal
   | AVal.str s => AVal.str s
-  | AVal.sym s => AVal.str s
-  | AVal.int n => AVal.str (toString n)
-  | AVal.nil => AVal.str "nil"
-  | v => if aHasUnprintable v then aUnmodelled "str" v else AVal.str (aPrint v)
+  | AVal.sym s => AVal.str (aUtf8 s)
+  | AVal.int n => AVal.str (aUtf8 (toString n))
+  | AVal.nil => AVal.str (aUtf8 "nil")
+  | v => if aHasUnprintable v then aUnmodelled "str" v else AVal.str (aUtf8 (aPrint v))
 @[simp] def aSym : AVal -> AVal
   | AVal.sym s => AVal.sym s
-  | AVal.str s => AVal.sym (aFoldSym s)
+  | AVal.str s => aBytesToSym s
   | _ => AVal.err "type"
 -- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),
 -- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.
-@[simp] def aSkipWs : List Char -> List Char
-  | c :: t => if c = ' ' || c = '\n' || c = '\r' || c = '\t' then aSkipWs t else c :: t
+@[simp] def aSkipWs : List UInt8 -> List UInt8
+  | c :: t => if c = 32 || c = 10 || c = 13 || c = 9 then aSkipWs t else c :: t
   | [] => []
-@[simp] def aDigitsAcc : List Char -> Int -> Int
+@[simp] def aDigitsAcc : List UInt8 -> Int -> Int
   | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc
   | [], acc => acc
-@[simp] def aParseIntChars : List Char -> Int
-  | '-' :: t => - aDigitsAcc t 0
-  | '+' :: t => aDigitsAcc t 0
+@[simp] def aParseIntChars : List UInt8 -> Int
+  | 45 :: t => - aDigitsAcc t 0
+  | 43 :: t => aDigitsAcc t 0
   | t => aDigitsAcc t 0
 @[simp] def aInt : AVal -> AVal
   | AVal.int n => AVal.int n
-  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))
+  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s))
   | AVal.float b => aUnmodelled "int-float" (AVal.float b)
   | _ => AVal.err "not-num"
 

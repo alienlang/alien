@@ -550,13 +550,13 @@
 ;; string-append and map accept any count).
 (def xal-builtin-arity-range (op)
   (case op
-    ((/ mod fx+ fx* fx/ fxmod fxand fxor fxxor fxshl fxshr < > <= >= = fx< fx> fx<= fx>= fx= eq equal cons nth assoc member vec-ref i64-vec-make i64-vec-ref f32-vec-make f32-vec-ref f32-vec-add f32-vec-scale i32-vec-make i32-vec-ref i32-vec-add i32-vec-dot u8-vec-make u8-vec-ref map-get map-has map-del get has del char-code-at byte at list-head-or) (cons 2 2))
+    ((/ mod fx+ fx* fx/ fxmod fxand fxor fxxor fxshl fxshr fxmulhi < > <= >= = fx< fx> fx<= fx>= fx= eq equal cons nth assoc member vec-ref i64-vec-make i64-vec-ref f32-vec-make f32-vec-ref f32-vec-add f32-vec-scale i32-vec-make i32-vec-ref i32-vec-add i32-vec-dot u8-vec-make u8-vec-ref map-get map-has map-del get has del char-code-at byte at list-head-or) (cons 2 2))
     ((car cdr cadr cddr caar cdar reverse length null not pairp numberp fixnump symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len i64-vec-from-list i64-vec-len i64-vec-sum f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len) (cons 1 1))
     ((vec-set i64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-find map-put put substring sub map-get-or get-or vec-get-or) (cons 3 3))
     (make-map (cons 0 0))
     (- (cons 1 -1))
     (fx- (cons 1 2))
-    (else nil)))
+    (else (xal-bytes-builtin-arity op))))
 
 ;; Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range.
 (def xal-arity-error-text ((name str) (rng (pair i64 i64)) (argc i64)) -> str
@@ -579,15 +579,13 @@
           nil
           (xal-arity-error-text (str hd) rng n))))))
 
-;; Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-;; bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
-;; boxed vec-make fill have no AVal definition yet).
+;; Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
+;; ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
+;; integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 (def- xal-unmodeled-bytes-p ((op sym)) -> bool
   (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)
       (case op
-        ((bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
-          strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
-          bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase
+        ((bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase
           bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make) t)
         (else nil))))
 
@@ -596,7 +594,7 @@
   (case op
     (+ t) (- t) (* t) (/ t) (mod t)
     (fx+ t) (fx- t) (fx* t) (fx/ t) (fxmod t)
-    (fxand t) (fxor t) (fxxor t) (fxshl t) (fxshr t)
+    (fxand t) (fxor t) (fxxor t) (fxshl t) (fxshr t) (fxmulhi t)
     (< t) (> t) (<= t) (>= t) (= t)
     (fx< t) (fx> t) (fx<= t) (fx>= t) (fx= t)
     (eq t) (equal t)
@@ -623,7 +621,7 @@
     (symbol-to-string t) (string-to-symbol t) (sym t)
     (number-to-string t) (str t) (string-to-number t) (int t)
     (len t) (at t)
-    (else nil)))
+    (else (xal-bytes-builtin-p op))))
 
 ;; Recognizes the variadic `&rest` parameter delimiter symbol (case-insensitively).
 (def xal-rest-sym-p (x)
@@ -1155,7 +1153,7 @@
   (or (equal s "vec") (equal s "map")
       (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec")
-      (equal s "u8-vec")))
+      (equal s "u8-vec") (equal s "strbuf")))
 
 ;; Recognizes packed numeric vector base type names supporting length-indexed `(T N)` syntax.
 (def- xal-packed-vec-base-p ((s str)) -> bool
@@ -1210,7 +1208,7 @@
           (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
           (equal s "i32-vec") (equal s "u8-vec") (equal s "vec")
           (equal s "vector") (equal s "pvec") (equal s "map")
-          (equal s "pid") (equal s "any") (equal s "val")
+          (equal s "pid") (equal s "any") (equal s "val") (equal s "strbuf")
           (equal s "list") (equal s "pair") (equal s "fn")
           (equal s "function") (equal s "future")))))
 
