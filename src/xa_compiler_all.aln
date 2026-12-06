@@ -210890,7 +210890,7 @@ uE U2 ^ !uE0 xA8w
               (xa-o2-f64abi-count-f64 (cdr params) rpt (xa-avl-put p t seen) (+ nf64 1)))
             (xa-o2-f64abi-count-f64 (cdr params) rpt (xa-avl-put p t seen) nf64)))))))
 
-;;; xa_comp_caps.aln -- Per-function effect/capability verification, affine uniqueness & with-arena purity, &rest runtime lowering
+;;; xa_comp_caps.aln -- Per-function effect/capability inference, scan, init, fixpoint & pass-1 ind analysis (pass-2 verification, module entry, uniqueness and &rest lowering live in src/xa_comp_caps_check.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
@@ -211317,6 +211317,7 @@ uE U2 ^ !uE0 xA8w
      (xa-fncap-evars-all-in-p (cdr evs) target))
     (t nil)))
 
+;; Collect declared effect-parameter indices for a generic function signature.
 (def xa-fncap-eff-params-loop (rawps idx decl acc)
   (if (null rawps)
     (reverse acc)
@@ -213423,6 +213424,14 @@ uE U2 ^ !uE0 xA8w
                                (t 'bad)))))
                         (t
                          (xa-fncap-param-ind-loop (xa-push-exprs-with sh rem args) pmap pset funs info globs stypes pidxs)))))))))))))))
+
+
+;;; xa_comp_caps_check.aln -- Caps pass-2 verification, module entry, affine uniqueness & &rest lowering
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; ============================================================================
+;;; Caps Pass-2 (Candidate-Based `ind` Verification) & `xa-check-fn-caps-mod` Entry
+;;; ============================================================================
 
 ;; Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 ;; (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
