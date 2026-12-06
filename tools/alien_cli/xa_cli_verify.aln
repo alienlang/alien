@@ -639,9 +639,12 @@
 
 ;; ---- V-10: prune unreferenced, contract-free helper defs inside module forms before extraction ----
 ;; Extractors fail closed on whole files, so an imported library's unmodellable helpers (higher-order
-;; combinators, `error` paths) would reject every importer. Pruning only removes module defs that carry
-;; no contract and are unreachable (by base name, conservatively) from the rest of the program; the pure
-;; --caps none compile and the contract count still run on the unpruned snapshot.
+;; combinators, `error` paths) would reject every importer. Pruning only removes defs that carry no
+;; syntactic contract and are unreachable (by base name, conservatively) from the rest of the program, and
+;; only inside modules bundled from imported library files: every form of the entry file itself (exported
+;; or not, inside or outside a module) is a verification root, because its obligations may come from
+;; refined aliases, struct/ADT field invariants, length-indexed vectors or callee contracts that no
+;; syntactic test sees. The pure --caps none compile and the contract count run on the unpruned snapshot.
 
 ;; Lowercased base name of a symbol after its last '/' module qualifier.
 (def xac-sym-base-name ((s any)) -> str
@@ -697,16 +700,21 @@
 (def xac-prune-candidate-p ((f any)) -> bool
   (and (not (null (xac-prune-def-name f))) (not (xac-prune-maybe-contract-p f))))
 
+;; Is a top-level form a `(module NAME ...)` bundled from an imported library (a member of `libs`)?
+(def xac-prune-lib-mod-p ((f any) (libs xac-StrSet)) -> bool
+  (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (has libs (str (cadr f)))))
+
 ;; Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
-;; (module ...) forms; roots are every other form (module export lists excluded).
-(def xac-prune-split-loop ((forms (list any)) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
+;; library modules (`libs`); roots are every other form (library export lists excluded), so entry-file
+;; modules are kept whole.
+(def xac-prune-split-loop ((forms (list any)) (libs xac-StrSet) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
   (if (null forms)
     (cons cands roots)
     (let ((f (car forms)))
-      (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+      (if (xac-prune-lib-mod-p f libs)
         (let ((sub (xac-prune-split-body (cddr f) cands roots)))
-          (xac-prune-split-loop (cdr forms) (car sub) (cdr sub)))
-        (xac-prune-split-loop (cdr forms) cands (cons f roots))))))
+          (xac-prune-split-loop (cdr forms) libs (car sub) (cdr sub)))
+        (xac-prune-split-loop (cdr forms) libs cands (cons f roots))))))
 
 ;; Classify the forms of one module body for xac-prune-split-loop.
 (def xac-prune-split-body ((body any) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
@@ -762,13 +770,13 @@
        (cons (cons 'export (xac-prune-export-syms (cdr (car body)) dropped nil)) acc)))
     (t (xac-prune-body (cdr body) kept dropped (cons (car body) acc)))))
 
-;; Rewrite top-level forms with every module body pruned.
-(def xac-prune-forms-loop ((forms (list any)) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
+;; Rewrite top-level forms with every library module body pruned; entry-file forms pass through unchanged.
+(def xac-prune-forms-loop ((forms (list any)) (libs xac-StrSet) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
-      (xac-prune-forms-loop (cdr forms) kept dropped
-        (cons (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+      (xac-prune-forms-loop (cdr forms) libs kept dropped
+        (cons (if (xac-prune-lib-mod-p f libs)
                 (cons 'module (cons (cadr f) (xac-prune-body (cddr f) kept dropped nil)))
                 f)
               acc)))))
@@ -780,23 +788,51 @@
     ((has kept (car names)) (xac-prune-dropped (cdr names) kept acc))
     (t (xac-prune-dropped (cdr names) kept (put acc (car names) t)))))
 
-;; Prune a parsed program: returns (cons pruned-forms dropped-count).
-(def xac-prune-verify-forms ((forms (list any))) -> (pair (list any) i64)
-  (let* ((sp (xac-prune-split-loop forms nil nil))
+;; Prune the library modules `libs` of a parsed program: returns (cons pruned-forms dropped-count).
+(def xac-prune-verify-forms ((forms (list any)) (libs xac-StrSet)) -> (pair (list any) i64)
+  (let* ((sp (xac-prune-split-loop forms libs nil nil))
          (cands (car sp))
          (names0 (xac-prune-scan-syms (cdr sp) (map)))
          (kept (xac-prune-fix cands (map) names0))
          (dropped (xac-prune-dropped (map-keys (xac-prune-cand-names cands (map))) kept (map))))
     (if (null (map-keys dropped))
       (cons forms 0)
-      (cons (xac-prune-forms-loop forms kept dropped nil) (len (map-keys dropped))))))
+      (cons (xac-prune-forms-loop forms libs kept dropped nil) (len (map-keys dropped))))))
+
+;; Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry.
+(def xac-prune-lib-filter ((mods (list str)) (entry-mods xac-StrSet) (imported xac-StrSet) (acc xac-StrSet)) -> xac-StrSet
+  (cond
+    ((null mods) acc)
+    ((and (has imported (car mods)) (not (has entry-mods (car mods))))
+     (xac-prune-lib-filter (cdr mods) entry-mods imported (put acc (car mods) t)))
+    (t (xac-prune-lib-filter (cdr mods) entry-mods imported acc))))
+
+;; Set of the strings in a list.
+(def xac-prune-str-set ((xs (list str)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null xs) acc (xac-prune-str-set (cdr xs) (put acc (car xs) t))))
+
+;; Names of the bundled modules that came from imported library files rather than the entry file `entry`
+;; (the user's --file). Empty, so nothing is pruned, when the entry cannot be read, parsed or scanned.
+(def xac-prune-lib-mods ((forms (list any)) (entry any)) -> xac-StrSet (!fs-ro !try)
+  (if (not (and (stringp entry) (xac-regular-file-p entry)))
+    (map)
+    (let* ((raw (read-file entry))
+           (n (len raw))
+           (er (xac-parse-lisp (sub raw (xac-skip-shebang raw n) n)))
+           (es (if (car er) (xac-scan-ast-mods-imports (cdr er)) (cons nil nil)))
+           (bs (xac-scan-ast-mods-imports forms)))
+      (if (and (car es) (car bs))
+        (xac-prune-lib-filter (map-keys (at (cdr bs) 0)) (at (cdr es) 0)
+                              (xac-prune-str-set (at (cdr bs) 1) (map)) (map))
+        (map)))))
 
 ;; Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
-;; failing closed unless the pruned program round-trips through the reader.
-(def xac-prune-verify-file ((src str) (dir str) (tag str)) -> (xac-Result any) !fs
+;; pruning only library modules not declared in `entry`, and failing closed unless the pruned program
+;; round-trips through the reader.
+(def xac-prune-verify-file ((src str) (entry any) (dir str) (tag str)) -> (xac-Result any) (!fs !try)
   (xac-let-ok-with (e (cons nil (cat "parse error in " src ": " e)))
     ((forms (xac-parse-lisp (read-file src))))
-    (let ((pr (xac-prune-verify-forms forms)))
+    (let ((pr (xac-prune-verify-forms forms (xac-prune-lib-mods forms entry))))
       (if (fx= (cdr pr) 0)
         (cons t src)
         (let ((text (format-program (car pr)))
@@ -1392,7 +1428,7 @@
   (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
     ((lean-dir (xac-mktemp-dir "xa_ver_lean")))
     (let* ((tmp-lean (xac-path-join lean-dir "verify.lean"))
-           (pr (xac-prune-verify-file work-src lean-dir "lean_input"))
+           (pr (xac-prune-verify-file work-src (get opts "file") lean-dir "lean_input"))
            (ex-gen (if (car pr)
                      (sys-exec (list lean-bin "--file" (cdr pr) "--out" tmp-lean "--stats") "")
                      (list 1 "" (cdr pr))))
@@ -1616,7 +1652,7 @@
         (xac-err-opts opts "verify-native"
           (xac-pick-err-msg (cadr ex) (nth 2 ex) "pure compilation failed")
           (if (fx= rc 0) 1 (xac-norm-rc rc)) t0)
-        (let* ((pr (xac-prune-verify-file source dir "native_input"))
+        (let* ((pr (xac-prune-verify-file source (get opts "file") dir "native_input"))
                (ex-v (if (car pr)
                        (sys-exec (list verify-bin "--file" (cdr pr) "--stats") "")
                        (list 1 "" (cdr pr))))
