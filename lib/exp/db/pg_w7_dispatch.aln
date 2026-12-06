@@ -12,11 +12,12 @@
     w7-hub-start w7-hub-stop w7-ssi-begin w7-ssi-commit
     W7Q make-w7q w7q-cols w7q-rows w7q-tag w7q-sess
     w7-query w7-describe w7-static-oids w7-write-kind w7-stage w7-validate w7-strip-casts
-    w7-iso-code w7-select-reads w7-dml-reads)
+    w7-iso-code w7-select-reads w7-dml-reads w7-w9-admin-exec w7-w9-pager-exec)
 
   (import result :as res)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
+  (import exp.db.storage :as stor)
   (import exp.db.sql_exec :as se)
   (import exp.db.sql_compat :as sqlc)
   (import exp.db.sql_render :as sr)
@@ -30,6 +31,7 @@
   (import exp.db.ssi :as ssi)
   (import exp.db.acr_shard :as sh)
   (import exp.db.pg_w8_ext :as w8)
+  (import exp.db.sql_w9_engine :as w9)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Coordinator protocol and per-connection session state
@@ -1416,21 +1418,24 @@
                   (fx>= (string-find " vector halfvec jsonb json references foreign check " (cat " " (tkt ts i) " ") 0) 0))
              (table-ddl-p ts (fx+ i 1)))))
 
-  ;; Command kind of a W7/W8 write ("CREATE TABLE", "CREATE INDEX", "ALTER TABLE", "CREATE VIEW", "DROP VIEW",
-  ;; "insert", "update", "delete"), or "" when the statement needs no W7/W8 handling.
+  ;; Command kind of a W7/W8/W9 write ("CREATE TABLE", "CREATE INDEX", "ALTER TABLE", "CREATE VIEW", "DROP VIEW",
+  ;; "CREATE MATERIALIZED VIEW", "REFRESH MATERIALIZED VIEW", "DROP MATERIALIZED VIEW", "ANALYZE",
+  ;; "insert", "update", "delete"), or "" when the statement needs no W7/W8/W9 handling.
   (def w7-write-kind ((sql str)) -> str
     (let ((w8k (w8/w8-ddl-kind sql)))
       (if (not (equal w8k "")) w8k
-        (let ((ts (lexv sql)))
-          (cond
-            ((isw ts 0 "create")
-             (cond
-               ((and (isw ts 1 "fts") (isw ts 2 "index")) "CREATE INDEX")
-               ((and (or (isw ts 1 "index") (and (isw ts 1 "unique") (isw ts 2 "index"))) (vec-using-p ts 2)) "CREATE INDEX")
-               ((and (isw ts 1 "table") (table-ddl-p ts 2)) "CREATE TABLE")
-               (t "")))
-            ((or (isw ts 0 "insert") (isw ts 0 "update") (isw ts 0 "delete")) (if (w7-only-p ts 0) (tkt ts 0) ""))
-            (t ""))))))
+        (let ((w9k (w9/w9-pure-ddl-kind sql)))
+          (if (not (equal w9k "")) w9k
+            (let ((ts (lexv sql)))
+              (cond
+                ((isw ts 0 "create")
+                 (cond
+                   ((and (isw ts 1 "fts") (isw ts 2 "index")) "CREATE INDEX")
+                   ((and (or (isw ts 1 "index") (and (isw ts 1 "unique") (isw ts 2 "index"))) (vec-using-p ts 2)) "CREATE INDEX")
+                   ((and (isw ts 1 "table") (table-ddl-p ts 2)) "CREATE TABLE")
+                   (t "")))
+                ((or (isw ts 0 "insert") (isw ts 0 "update") (isw ts 0 "delete")) (if (w7-only-p ts 0) (tkt ts 0) ""))
+                (t ""))))))))
 
   ;; Empty statement result.
   (def- empty-qr () -> sqlc/SqlCompatResult (sqlc/make-sqlcompatresult nil nil 0))
@@ -1578,16 +1583,18 @@
     (match (se/sql-w7-inline-params sql0 params)
       ((res/Err m) (res/Err (dbt/DbErrSql m)))
       ((res/Ok sql)
-       (if (not (equal (w8/w8-ddl-kind sql) ""))
-         (w8/w8-stage-ddl tx sql)
-         (let ((ts (lexv sql)))
-           (cond
-             ((and (isw ts 0 "create") (isw ts 1 "fts")) (stage-fts-index tx ts))
-             ((and (isw ts 0 "create") (not (isw ts 1 "table"))) (stage-vec-index tx sql ts))
-             ((isw ts 0 "create") (stage-table tx sql ts))
-             (t (match (prep-sql (st/dbtxn-staging-snap tx) s sql nil)
-                  ((res/Err m) (res/Err (dbt/DbErrSql m)))
-                  ((res/Ok o) (sqlc/db-sql-stage-cmd tx (at o 0) nil nil))))))))))
+       (cond
+         ((not (equal (w8/w8-ddl-kind sql) "")) (w8/w8-stage-ddl tx sql))
+         ((not (equal (w9/w9-pure-ddl-kind sql) "")) (w9/w9-stage-pure-ddl tx sql))
+         (t
+          (let ((ts (lexv sql)))
+            (cond
+              ((and (isw ts 0 "create") (isw ts 1 "fts")) (stage-fts-index tx ts))
+              ((and (isw ts 0 "create") (not (isw ts 1 "table"))) (stage-vec-index tx sql ts))
+              ((isw ts 0 "create") (stage-table tx sql ts))
+              (t (match (prep-sql (st/dbtxn-staging-snap tx) s sql nil)
+                   ((res/Err m) (res/Err (dbt/DbErrSql m)))
+                   ((res/Ok o) (sqlc/db-sql-stage-cmd tx (at o 0) nil nil)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 10. FOREIGN KEY (RESTRICT / CASCADE / SET NULL) and CHECK enforcement after every staged statement
@@ -1764,13 +1771,26 @@
            ((fx>= depth 32) (res/Err (dbt/DbErrConstraint "FOREIGN KEY cascade depth exceeds 32")))
            (t (validate-round after tx3 fks chks (fx+ depth 1))))))))
 
-  ;; Enforce the catalog's FOREIGN KEY and CHECK constraints on the operations one statement staged from before to
-  ;; after (O(1) when the catalog does not exist, so constraint-free workloads pay one map lookup).
+  ;; Enforce the catalog's FOREIGN KEY, CHECK constraints, and composite B+Tree index maintenance on the operations
+  ;; one statement staged from before to after (O(1) when the catalog does not exist).
   (def w7-validate ((before st/DbTxn) (after st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
     (let ((snap (st/dbtxn-staging-snap after)))
       (if (not (has (st/dbsnap-name-to-id snap) (CAT-NAME))) (res/Ok after)
-        (let* ((crows (cat-rows snap)) (fks (cat-fks crows nil)) (chks (cat-checks crows nil)))
-          (if (and (null fks) (null chks)) (res/Ok after) (validate-round before after fks chks 0))))))
+        (let* ((crows (cat-rows snap)) (fks (cat-fks crows nil)) (chks (cat-checks crows nil))
+               (r1 (if (and (null fks) (null chks)) (res/Ok after) (validate-round before after fks chks 0))))
+          (match r1
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx2) (w9/w9-maintain-cidxs before tx2)))))))
+
+  ;; Execute a Wave 9 SQL admin command (BACKUP TO, VACUUM, CHECKPOINT, ANALYZE) wired to exp.db.pitr.
+  (def w7-w9-admin-exec ((snap st/DbSnap) (ddb (? stor/DiskDb)) (sql str))
+      -> (res/Result sqlc/SqlCompatResult dbt/DbErr) (!fs !fs-ro !try !io)
+    (w9/w9-exec-admin snap ddb sql))
+
+  ;; Execute a Wave 9 paged SQL table statement (CREATE TABLE ... USING pager, DML, SELECT).
+  (def w7-w9-pager-exec ((env w9/W9PagerEnv) (sql str))
+      -> (res/Result (pair w9/W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (w9/w9-pager-exec env sql))
 
   ;; ---------------------------------------------------------------------------
   ;; 11. Isolation statements and SIREAD lock derivation
