@@ -3565,7 +3565,7 @@ xa_be_a64_ast_sv_expr_loop(Stk, FnSigs, FnLblMap, Deps) ->
                 true -> xa_be_a64_ast_sv_expr_loop(Rem, FnSigs, FnLblMap, Deps);
                 false -> case (not is_atom(al_car(E))) of
                     true -> [nil];
-                    false -> Hn0 = symbol_to_string(al_car(E)),
+                    false -> Hn0 = al_str(al_car(E)),
                     IsAli = xa_bi_alias_p(Hn0),
                     Hn = case al_truthy(IsAli) of
                         true -> xa_bi_name(Hn0);
@@ -3674,7 +3674,7 @@ xa_be_a64_ast_sv_expr_loop(Stk, FnSigs, FnLblMap, Deps) ->
                                                                 true -> case ((is_list(Args) andalso Args =/= []) andalso
                                                                     is_atom(al_car(Args)) andalso
                                                                     al_truthy(begin
-                                                                        An0 = symbol_to_string(al_car(Args)),
+                                                                        An0 = al_str(al_car(Args)),
                                                                         AAli = xa_bi_alias_p(An0),
                                                                         An = case al_truthy(AAli) of
                                                                             true -> xa_bi_name(An0);

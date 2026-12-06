@@ -763,7 +763,7 @@ export function xacEmitJsonErr(stage: string, msg: string, rc: bigint, t0: bigin
 /** Report a CLI error as structured JSON when --json is set, or as a stderr message otherwise. */
 /** @caps (!io !fs) */
 export function xacErrOpts(opts: XacOpts, stage: string, msg: string, rc: bigint, t0: bigint): bigint {
-  if (al_truthy(opts.get("json"))) {
+  if (al_truthy((opts.get("json") ?? null))) {
     return xacEmitJsonErr(stage, msg, rc, t0);
   } else {
     xacWriteStderr(("xa_cli: error: " + msg + "\n"));
@@ -1643,7 +1643,7 @@ export function xacExecOkP(path: string): boolean {
 /** Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH. */
 /** @caps (!fs-ro !exec !try) */
 export function xacResolveTool(opts: XacOpts, key: string, selfDir: string, names: XacStrList, label: string, flag: string): XacResult<string> {
-  const explicit = xacExplicitPath(opts.get(key));
+  const explicit = xacExplicitPath((opts.get(key) ?? null));
   if ((!(explicit === null))) {
     if ((al_len(explicit) === 0n)) {
       return cons(null, (label + " binary path cannot be empty"));
@@ -1668,7 +1668,7 @@ export function xacResolveTool(opts: XacOpts, key: string, selfDir: string, name
 // local
 /** @caps (!fs-ro !exec !try) */
 function xacResolveCompilerSt(opts: XacOpts, selfDir: string): XacResult<unknown> {
-  const explicit = xacExplicitPath(opts.get("compiler"));
+  const explicit = xacExplicitPath((opts.get("compiler") ?? null));
   if ((!(explicit === null))) {
     if ((al_len(explicit) === 0n)) {
       return cons(null, "compiler binary path cannot be empty");
@@ -2011,7 +2011,7 @@ export function xacTargetName(opts: XacOpts): string {
 
 /** Check whether the parsed CLI options target aarch64-linux. */
 export function xacA64TargetP(opts: XacOpts): boolean {
-  return al_equal(opts.get("target"), "aarch64-linux");
+  return al_equal((opts.get("target") ?? null), "aarch64-linux");
 }
 
 /** Check whether the parsed CLI options target any AArch64 platform (Linux, Android, Darwin, iOS, or iOS Simulator). */
@@ -2021,14 +2021,14 @@ export function xacAnyA64TargetP(opts: XacOpts): boolean {
 
 /** Check whether the parsed CLI options target aarch64-apple-darwin. */
 export function xacDarwinTargetP(opts: XacOpts): boolean {
-  return al_equal(opts.get("target"), "aarch64-apple-darwin");
+  return al_equal((opts.get("target") ?? null), "aarch64-apple-darwin");
 }
 
 /** Check whether the parsed CLI options target iOS or iOS Simulator. */
 export function xacIosTargetP(opts: XacOpts): boolean {
   return (
-    al_equal(opts.get("target"), "aarch64-apple-ios") ||
-    al_equal(opts.get("target"), "aarch64-apple-ios-sim")
+    al_equal((opts.get("target") ?? null), "aarch64-apple-ios") ||
+    al_equal((opts.get("target") ?? null), "aarch64-apple-ios-sim")
   );
 }
 
@@ -2039,7 +2039,7 @@ export function xacAppleTargetP(opts: XacOpts): boolean {
 
 /** Check whether the parsed CLI options explicitly select a non-x86-64-linux target. */
 export function xacNonX64TargetP(opts: XacOpts): boolean {
-  const tgt = opts.get("target");
+  const tgt = (opts.get("target") ?? null);
   return (al_bool((!(tgt === null))) && al_bool((!(al_equal(tgt, "x86-64-linux")))));
 }
 
@@ -2049,15 +2049,15 @@ export function xacNonX64TargetP(opts: XacOpts): boolean {
  */
 export function xacObjModeP(opts: XacOpts): boolean {
   return (
-    (!(opts.get("out-obj") === null))
+    (!((opts.get("out-obj") ?? null) === null))
       ? true
       : al_or(
-        opts.get("darwin-tmp-link"),
+        (opts.get("darwin-tmp-link") ?? null),
         () => (
-          al_bool((!(opts.get("link-exe") === null))) ||
+          al_bool((!((opts.get("link-exe") ?? null) === null))) ||
           (
-            al_bool((!(opts.get("link-shared") === null))) ||
-            al_bool((!(opts.get("link-staticlib") === null)))
+            al_bool((!((opts.get("link-shared") ?? null) === null))) ||
+            al_bool((!((opts.get("link-staticlib") ?? null) === null)))
           )
         )
       )
@@ -2067,13 +2067,13 @@ export function xacObjModeP(opts: XacOpts): boolean {
 /** Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib). */
 export function xacEffectiveLibP(opts: XacOpts): boolean {
   return (
-    (!(opts.get("lib") === null))
+    (!((opts.get("lib") ?? null) === null))
       ? true
       : al_or(
         xacIosTargetP(opts),
         () => (
-          al_bool((!(opts.get("link-shared") === null))) ||
-          al_bool((!(opts.get("link-staticlib") === null)))
+          al_bool((!((opts.get("link-shared") ?? null) === null))) ||
+          al_bool((!((opts.get("link-staticlib") ?? null) === null)))
         )
       )
   );
@@ -2156,21 +2156,21 @@ export function xacAndroidApi(opts: XacOpts): string {
 /** Check whether the parsed CLI options target Android (aarch64-linux-android or x86-64-linux-android). */
 export function xacAndroidTargetP(opts: XacOpts): boolean {
   return (
-    al_equal(opts.get("target"), "aarch64-linux-android") ||
-    al_equal(opts.get("target"), "x86-64-linux-android")
+    al_equal((opts.get("target") ?? null), "aarch64-linux-android") ||
+    al_equal((opts.get("target") ?? null), "x86-64-linux-android")
   );
 }
 
 /** Check whether the parsed CLI options target Windows x64 (x86-64-pc-windows-msvc). */
 export function xacWindowsTargetP(opts: XacOpts): boolean {
-  return al_equal(opts.get("target"), "x86-64-pc-windows-msvc");
+  return al_equal((opts.get("target") ?? null), "x86-64-pc-windows-msvc");
 }
 
 /** Check whether the parsed CLI options target WebAssembly (wasm32-unknown-unknown or wasm32-wasi). */
 export function xacWasmTargetP(opts: XacOpts): boolean {
   return (
-    al_equal(opts.get("target"), "wasm32-unknown-unknown") ||
-    al_equal(opts.get("target"), "wasm32-wasi")
+    al_equal((opts.get("target") ?? null), "wasm32-unknown-unknown") ||
+    al_equal((opts.get("target") ?? null), "wasm32-wasi")
   );
 }
 
@@ -2787,17 +2787,17 @@ export function xacPushOptFlag(rev: XacStrList, flag: string, on: unknown): XacS
 /** Append execution-time flags (--args, --file-arg, --bench, GC, profiling) to a compiled binary command. */
 export function xacAppendRunFlags(baseCmd: XacStrList, opts: XacOpts): XacStrList {
   const r0 = reverse(baseCmd);
-  const r1 = xacPushOptKv(r0, "--args", opts.get("args"));
-  const r2 = xacPushOptKv(r1, "--file-arg", opts.get("file-arg"));
-  const r3 = xacPushOptKv(r2, "--aln-file-arg", opts.get("aln-file-arg"));
-  const r4 = xacPushOptFlag(r3, "--raw", opts.get("raw"));
-  const r5 = xacPushOptFlag(r4, "--format-program", opts.get("format-program"));
-  const benchS = opts.get("bench");
+  const r1 = xacPushOptKv(r0, "--args", (opts.get("args") ?? null));
+  const r2 = xacPushOptKv(r1, "--file-arg", (opts.get("file-arg") ?? null));
+  const r3 = xacPushOptKv(r2, "--aln-file-arg", (opts.get("aln-file-arg") ?? null));
+  const r4 = xacPushOptFlag(r3, "--raw", (opts.get("raw") ?? null));
+  const r5 = xacPushOptFlag(r4, "--format-program", (opts.get("format-program") ?? null));
+  const benchS = (opts.get("bench") ?? null);
   const r6 = (al_truthy(xacPosUintStr(benchS)) ? xacPushOptKv(r5, "--bench", benchS) : r5);
-  const r7 = xacPushOptFlag(r6, "--gc-stats", opts.get("gc-stats"));
-  const gcszS = opts.get("gc-size");
+  const r7 = xacPushOptFlag(r6, "--gc-stats", (opts.get("gc-stats") ?? null));
+  const gcszS = (opts.get("gc-size") ?? null);
   const r8 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r7, "--gc-size", gcszS) : r7);
-  const r9 = (al_truthy(opts.get("profile-json")) ? xacPushOptFlag(r8, "--profile-json", true) : (al_truthy(opts.get("profile")) ? xacPushOptFlag(r8, "--profile", true) : r8));
+  const r9 = (al_truthy((opts.get("profile-json") ?? null)) ? xacPushOptFlag(r8, "--profile-json", true) : (al_truthy((opts.get("profile") ?? null)) ? xacPushOptFlag(r8, "--profile", true) : r8));
   return reverse(r9);
 }
 

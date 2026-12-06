@@ -2688,7 +2688,7 @@ xao_st_test_t9c(Laws, TmpDir) ->
         [
             [impl, [ord], [def, c1, [[x, i64]], '->', i64, ['fx+', x, 0]]],
             [impl, [i64, i64], [def, c2, [[x, i64]], '->', i64, ['fx+', x, 0]]],
-            [impl, [ord, i64, extra], [def, c3, [[x, i64]], '->', i64, ['fx+', x, 0]]],
+            [impl, [ord, i64, extra], [def, c3, [[x, i64]], '->', i64, x]],
             [impl, [ord, i64], "doc", [def, c4, [[x, i64]], '->', i64, x]]
         ],
         Laws
@@ -3930,6 +3930,7 @@ xao_run_self_test_in(TmpDir) ->
             (BadVer =:= nil orelse BadVer =:= [])
         end,
         xao_st_test_t12(Laws, TmpDir),
+        xao_st_test_t15(Laws),
         xao_st_finish_lean_chain(Chain, Certs)
     ),
     Ms = xao_format_ms((sys_time_ns() - T0)),

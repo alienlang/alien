@@ -2231,7 +2231,7 @@ function acr_h3__budgetDrop(b, p) {
   if (charged.has(p)) {
     return acr_h3__makeH3budget(
       acr_h3__h3budgetCap(b),
-      al_wrap((acr_h3__h3budgetHeld(b) - charged.get(p))),
+      al_wrap((acr_h3__h3budgetHeld(b) - (charged.get(p) ?? null))),
       mapDel(charged, p)
     );
   } else {
@@ -2352,7 +2352,7 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       const p = head(tail(__xar_m));
       const reason = head(tail(tail(__xar_m)));
       if ((active.has(p) && (!(al_eq(reason, sym("normal")))))) {
-        q.quicStreamReset(c, active.get(p), 258n);
+        q.quicStreamReset(c, (active.get(p) ?? null), 258n);
       }
       return acr_h3__serverConn(c, handler, ctlSid, tag, acr_h3__untrack(active, p), maxBidi, claimed, acr_h3__budgetDrop(bud, p));
     }

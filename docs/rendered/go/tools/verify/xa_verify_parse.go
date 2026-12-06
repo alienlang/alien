@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -116,13 +116,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -142,10 +166,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
@@ -1683,6 +1709,29 @@ func xanParseDefHeader(hdr any) any {
 	}
 }
 
+// Split a def header's parameter tail at a Wave-T15 `:where` keyword into `(cons pre post)`: `post` is nil
+// without one and the `(:where c ...)` tail with one, so module flattening can read both halves.
+func xanModWhereSplit(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return alCons(reverse(acc), nil)
+	} else if alEq(alHead(ps), alSym(":where")) {
+		return alCons(reverse(acc), ps)
+	} else {
+		return xanModWhereSplit(alTail(ps), alCons(alHead(ps), acc))
+	}
+}
+
+// Read a def header that may carry a `:where` tail: `(cons hdr post)` with `hdr` the pre-`:where` header as
+// xan-parse-def-header reads it (nil when unreadable) and `post` the `(:where ...)` tail or nil.
+func xanModParseWhereHdr(h any) any {
+	if (pairp(h) && alTruthy(xanProperListP(h))) {
+		sp := xanModWhereSplit(alTail(h), nil)
+		return alCons(xanParseDefHeader(func() any { if (alHead(sp) == nil) { return alHead(h) }; return alCons(alHead(h), alHead(sp)) }()), alTail(sp))
+	} else {
+		return alCons(xanParseDefHeader(h), nil)
+	}
+}
+
 // Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
 // admitting Wave-T9B effect binders (!e) alongside value type parameters.
 func xanValidateTparamsLoop(tps any, seen any, ctx any) any {
@@ -2125,7 +2174,7 @@ func xanModAddDataVars(tname any, vars any, defmap any, adtset any) any {
 	}
 }
 
-// Collect and validate symbol names from an (export ...) declaration, rejecting duplicates.
+// Collect and validate symbol names from an (export ...) declaration, keeping each distinct name once.
 func xanModCollectExps(syms any, mname any, exps any, seen any) any {
 	if (syms == nil) {
 		return alCons(true, alCons(exps, seen))
@@ -2136,11 +2185,32 @@ func xanModCollectExps(syms any, mname any, exps any, seen any) any {
 		} else {
 			nm := stringDowncase(alStr(s))
 			if alHas(seen, nm) {
-				return alCons(nil, alCat("Module error: duplicate export '", nm, "' in module ", mname))
+				return xanModCollectExps(alTail(syms), mname, exps, seen)
 			} else {
 				return xanModCollectExps(alTail(syms), mname, alCons(nm, exps), alPut(seen, nm, true))
 			}
 		}
+	}
+}
+
+// A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+func xanModAssocEntryP(e any) any {
+	return (pairp(e) &&
+		symbolp(alHead(e)) &&
+		(!(alHead(e) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(e))), ":type"))
+}
+
+// Lowercased name an associated type declaration `(:type Name Bound ...)` introduces into its module's type
+// scope (exported and imported as `m/Name`, like the compiler); a missing, qualified or builtin name fails.
+func xanModAssocName(e any, mname any) any {
+	nm := func() any { if pairp(alTail(e)) { return alHead(alTail(e)) }; return nil }()
+	if ((!symbolp(nm)) || (nm == nil) || alEq(nm, true) || alTruthy(xanHasSlashP(alStr(nm)))) {
+		return xanErrCat("Module error: malformed associated type in module ", mname)
+	} else if alTruthy(xanDeclReservedTypeNameP(stringDowncase(alStr(nm)))) {
+		return alCons(nil, alCat("Module error: associated type '", stringDowncase(alStr(nm)), "' shadows a builtin type name in module ", mname))
+	} else {
+		return alCons(true, stringDowncase(alStr(nm)))
 	}
 }
 
@@ -2157,6 +2227,11 @@ func xanModScanTraitItems(items any, mname any, defmap any, typmap any) any {
 		alTruthy(xanProperListP(alHead(items))) &&
 		symbolp(alHead(alHead(items))))) {
 		return xanErrCat("Module error: malformed trait member in module ", mname)
+	} else if alTruthy(xanModAssocEntryP(alHead(items))) {
+		return xanLetOk(
+			(an(xanModAssocName(alHead(items), mname)))(),
+			xanModScanTraitItems(alTail(items), mname, defmap, alPut(typmap, an, true)),
+		)
 	} else {
 		it := alHead(items)
 		msym := func() any { if alTruthy(xanDefHeadP(alHead(it))) { return func() any { if pairp(alTail(it)) { return alHead(alTail(it)) }; return nil }() }; return alHead(it) }()
@@ -2177,16 +2252,29 @@ func xanModScanTraitItems(items any, mname any, defmap any, typmap any) any {
 	}
 }
 
+// True when every entry of a trait header's parameter list is a non-nil symbol; the Wave-T15 trait pass still
+// checks distinctness, keywords and reserved spellings after flattening, as it does for a top-level trait.
+func xanModTyvarListP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (!(pairp(xs) && symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && (!(alEq(alHead(xs), true))))) {
+		return nil
+	} else {
+		return xanModTyvarListP(alTail(xs))
+	}
+}
+
 // Validate a module-scoped trait header and index the names it contributes to its module's scope.
 func xanModScanTrait(f any, mname any, defmap any, typmap any) any {
 	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
 	if (!(pairp(hdr) &&
 		alTruthy(xanProperListP(hdr)) &&
-		(xanProperListLen(hdr) == 2) &&
+		(xanProperListLen(hdr) >= 2) &&
 		symbolp(alHead(hdr)) &&
 		(!(alHead(hdr) == nil)) &&
 		(!(alEq(alHead(hdr), true))) &&
-		(!alTruthy(xanHasSlashP(alStr(alHead(hdr))))))) {
+		(!alTruthy(xanHasSlashP(alStr(alHead(hdr))))) &&
+		alTruthy(xanModTyvarListP(alTail(hdr))))) {
 		return xanErrCat("Module error: malformed trait header in module ", mname)
 	} else {
 		tn := stringDowncase(alStr(alHead(hdr)))
@@ -2224,7 +2312,7 @@ func xanModScanBody(body any, mname any, exps any, expseen any, defmap any, typm
 					xanModScanBody(alTail(body), mname, alHead(er), alTail(er), defmap, typmap, adtset, imps),
 				)
 			} else if alTruthy(xanDefHeadP(hd)) {
-				hdr := func() any { if pairp(alTail(f)) { return xanParseDefHeader(alHead(alTail(f))) }; return nil }()
+				hdr := func() any { if pairp(alTail(f)) { return alHead(xanModParseWhereHdr(alHead(alTail(f)))) }; return nil }()
 				if ((xanProperListLen(f) < 4) ||
 					(hdr == nil) ||
 					alTruthy(xanHasSlashP(alStr(alHead(hdr)))) ||
@@ -3773,6 +3861,11 @@ func xanModRwTraitItems(items any, curMod any, ldefs any, ltyps any, impenv any,
 		alTruthy(xanProperListP(alHead(items))) &&
 		symbolp(alHead(alHead(items))))) {
 		return alCons(nil, "Module error: malformed trait member")
+	} else if alTruthy(xanModAssocEntryP(alHead(items))) {
+		return xanLetOk(
+			(ar(xanModRwAssocDecl(alHead(items), curMod, ltyps, impenv, mods)))(),
+			xanModRwTraitItems(alTail(items), curMod, ldefs, ltyps, impenv, mods, tps, alCons(ar, acc)),
+		)
 	} else if alTruthy(xanDefHeadP(alHead(alHead(items)))) {
 		return xanLetOk(
 			(dr(xanModRwTraitDef(alHead(items), curMod, ldefs, ltyps, impenv, mods, tps, nil)))(),
@@ -3786,62 +3879,82 @@ func xanModRwTraitItems(items any, curMod any, ldefs any, ltyps any, impenv any,
 	}
 }
 
-// Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
-// module m becomes m's own trait with m's own method names and no two modules can collide on either.
+// Flatten a trait's `(:type Name Bound ...)` declaration: the name becomes the module member `m__name` (the
+// spelling every reference in the module's type scope resolves to) and each bound resolves as a trait name.
+func xanModRwAssocDecl(e any, curMod any, ltyps any, impenv any, mods any) any {
+	return xanLetOk(
+		(an(xanModAssocName(e, func() any { if (curMod == nil) { return "<top>" }; return curMod }())))(bs(xanModRwTraitNames(alTail(alTail(e)), curMod, ltyps, impenv, mods, nil))),
+		alCons(true, alCons(alHead(e), alCons(func() any { if (curMod == nil) { return alHead(alTail(e)) }; return xanModQualSym(curMod, an) }(), bs))),
+	)
+}
+
+// Flatten an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports to
+// the trait's own `m__name` member (an unresolvable name stays bare, so the trait pass refuses it) and `T` is
+// rewritten as a type with the impl's own type parameters kept.
+func xanModRwAssocBind(e any, curMod any, ltyps any, impenv any, mods any, tps any) any {
+	if (!(alTruthy(xanProperListP(e)) &&
+		(xanProperListLen(e) == 3) &&
+		symbolp(alHead(alTail(e))) &&
+		(!(alHead(alTail(e)) == nil)))) {
+		return alCons(nil, "Module error: malformed associated type binding, expected (:type Name T)")
+	} else {
+		return xanLetOk(
+			(nr(xanModRewriteSym(alHead(alTail(e)), curMod, map[any]any{}, ltyps, impenv, mods, tps)))(tr(xanModRwType(nth(2, e), curMod, ltyps, impenv, mods, tps))),
+			alCons(true, []any{alHead(e), nr, tr}),
+		)
+	}
+}
+
+// Flatten a module-scoped `(trait (Name tv ...) ...)` into a qualified top-level trait, so a trait declared in
+// module m becomes m's own trait with m's own method and associated type names and no two modules collide.
+// A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 func xanModRwTrait(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
 	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
 	if (!(pairp(hdr) &&
 		alTruthy(xanProperListP(hdr)) &&
-		(xanProperListLen(hdr) == 2) &&
+		(xanProperListLen(hdr) >= 2) &&
 		symbolp(alHead(hdr)) &&
-		symbolp(nth(1, hdr)) &&
 		(!(alHead(hdr) == nil)) &&
-		(!(nth(1, hdr) == nil)))) {
-		return alCons(nil, "Module error: malformed trait header, expected (trait (Name a) method ...)")
+		alTruthy(xanModTyvarListP(alTail(hdr))))) {
+		return alCons(nil, "Module error: malformed trait header, expected (trait (Name a ...) method ...)")
 	} else {
 		tn := alHead(hdr)
-		tv := nth(1, hdr)
+		tvs := alTail(hdr)
 		ntn := func() any { if (curMod == nil) { return tn }; return xanModQualSym(curMod, stringDowncase(alStr(tn))) }()
-		tps := xanModBindSyms([]any{tv}, map[any]any{})
+		tps := xanModBindSyms(tvs, map[any]any{})
 		return xanLetOk(
 			(mr(xanModRwTraitItems(alTail(alTail(f)), curMod, ldefs, ltyps, impenv, mods, tps, nil)))(),
-			alCons(true, []any{alCons(alSym("trait"), alCons([]any{ntn, tv}, mr))}),
+			alCons(true, []any{alCons(alSym("trait"), alCons(alCons(ntn, tvs), mr))}),
 		)
 	}
 }
 
 // Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
-// declaration used, so an impl's lowered method is the one its trait declares.
+// declaration used, so an impl's lowered method is the one its trait declares; a Wave-T15 `(:type Name T)`
+// binding resolves its name in the type scope instead.
 func xanModRwImplDefs(ds any, curMod any, ldefs any, ltyps any, impenv any, mods any, tps any, nmfx any, acc any) any {
 	if (ds == nil) {
 		return alCons(true, reverse(acc))
 	} else {
 		return xanLetOk(
-			(dr(xanModRwTraitDef(alHead(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx)))(),
+			(dr(func() any { if alTruthy(xanModAssocEntryP(alHead(ds))) { return xanModRwAssocBind(alHead(ds), curMod, ltyps, impenv, mods, tps) }; return xanModRwTraitDef(alHead(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx) }()))(),
 			xanModRwImplDefs(alTail(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx, alCons(dr, acc)),
 		)
 	}
 }
 
-// Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
-// `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+// Flatten a module-scoped `(impl (Trait T ...) def ...)`, including the parameterized
+// `(impl ((a Ord)) (Ord (list a)) def ...)` and bare `(impl (a b) (C a (list b)) ...)` shapes, into a qualified
+// top-level impl block. The parameterized shape is told apart by the trait pass's own rule (`xan-t15-pimpl-p`),
+// so flattening and trait lowering never disagree about a form, and an N-ary header rewrites every type.
 func xanModRwImpl(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
+	parm := xanT15PimplP(f)
 	a1 := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
-	parm := alAnd(
-		pairp(a1),
-		func() any {
-			return alAnd(xanProperListP(a1), func() any { return pairp(alHead(a1)) })
-		},
-	)
-	hdr := func() any { if alTruthy(parm) { return func() any { if pairp(alTail(alTail(f))) { return nth(2, f) }; return nil }() }; return a1 }()
+	hdr := func() any { if alTruthy(parm) { return nth(2, f) }; return a1 }()
 	consPs := func() any { if alTruthy(parm) { return a1 }; return nil }()
 	ds := func() any {
 		if alTruthy(parm) {
-			if pairp(alTail(alTail(f))) {
-				return alTail(alTail(alTail(f)))
-			} else {
-				return nil
-			}
+			return alTail(alTail(alTail(f)))
 		} else if pairp(alTail(f)) {
 			return alTail(alTail(f))
 		} else {
@@ -3850,16 +3963,18 @@ func xanModRwImpl(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 	}()
 	if (!(pairp(hdr) &&
 		alTruthy(xanProperListP(hdr)) &&
-		(xanProperListLen(hdr) == 2) &&
+		(xanProperListLen(hdr) >= 2) &&
 		symbolp(alHead(hdr)) &&
-		(!(alHead(hdr) == nil)))) {
-		return alCons(nil, "Module error: malformed impl header, expected (impl (Trait Type) def ...)")
+		(!(alHead(hdr) == nil)) &&
+		alTruthy(xanProperListP(ds)) &&
+		((!alTruthy(parm)) || alTruthy(xanProperListP(consPs))))) {
+		return alCons(nil, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
 	} else {
 		tps := xanModBindSyms(xanModImplTyvars(consPs, nil), map[any]any{})
 		return xanLetOk(
 			(trn(xanModRewriteSym(alHead(hdr), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(
 				cps(xanModRwHdrParams(consPs, curMod, ltyps, impenv, mods, nil)),
-				tyr(xanModRwType(nth(1, hdr), curMod, ltyps, impenv, mods, tps)),
+				tyr(xanModRwTypeList(alTail(hdr), curMod, ltyps, impenv, mods, tps, nil)),
 				dr(
 					xanModRwImplDefs(
 						ds,
@@ -3874,7 +3989,7 @@ func xanModRwImpl(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 					),
 				),
 			),
-			alCons(true, []any{alCons(alSym("impl"), func() any { if alTruthy(parm) { return alCons(cps, alCons([]any{trn, tyr}, dr)) }; return alCons([]any{trn, tyr}, dr) }())}),
+			alCons(true, []any{alCons(alSym("impl"), func() any { if alTruthy(parm) { return alCons(cps, alCons(alCons(trn, tyr), dr)) }; return alCons(alCons(trn, tyr), dr) }())}),
 		)
 	}
 }
@@ -3903,6 +4018,114 @@ func xanModQualTypeHdr(tn any, tps any, curMod any) any {
 	}
 }
 
+// Qualify the constraints of a Wave-T15 `:where` tail in module scope, exactly as the compiler's module pass
+// does: each trait name resolves through the module's own declarations and imports, and every type argument
+// and both sides of an `(= (m/Elem c) T)` equality are rewritten as types with the header's parameters `tps` kept.
+func xanModRwWhereCons(cs any, curMod any, ltyps any, impenv any, mods any, tps any, acc any) any {
+	if (cs == nil) {
+		return alCons(true, reverse(acc))
+	} else if (!pairp(cs)) {
+		return alCons(nil, "Module error: malformed :where constraint list")
+	} else {
+		c := alHead(cs)
+		if (pairp(c) && alTruthy(xanProperListP(c)) && alEq(alHead(c), alSym("="))) {
+			return xanLetOk(
+				(r(xanModRwTypeList(alTail(c), curMod, ltyps, impenv, mods, tps, nil)))(),
+				xanModRwWhereCons(
+					alTail(cs),
+					curMod,
+					ltyps,
+					impenv,
+					mods,
+					tps,
+					alCons(alCons(alHead(c), r), acc),
+				),
+			)
+		} else if (pairp(c) && alTruthy(xanProperListP(c)) && symbolp(alHead(c)) && (!(alHead(c) == nil))) {
+			return xanLetOk(
+				(tn(xanModRewriteSym(alHead(c), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(r(xanModRwTypeList(alTail(c), curMod, ltyps, impenv, mods, tps, nil))),
+				xanModRwWhereCons(alTail(cs), curMod, ltyps, impenv, mods, tps, alCons(alCons(tn, r), acc)),
+			)
+		} else {
+			return xanModRwWhereCons(alTail(cs), curMod, ltyps, impenv, mods, tps, alCons(c, acc))
+		}
+	}
+}
+
+// Flatten one def/defun/def-/defun-local form into qualified top-level form: its name, its generic header (the
+// Wave-T9C constraint entries and a Wave-T15 `:where` tail alike), its parameters, return spec and body.
+func xanModRwDefForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
+	hd := alHead(f)
+	hw := func() any { if pairp(alTail(f)) { return xanModParseWhereHdr(alHead(alTail(f))) }; return alCons(nil, nil) }()
+	hdr := alHead(hw)
+	wtail := alTail(hw)
+	if ((xanProperListLen(f) < 4) || (hdr == nil) || (!(alTruthy(xanProperListP(nth(2, f)))))) {
+		return alCons(nil, "Module error: malformed def/defun form")
+	} else {
+		nm := alHead(hdr)
+		rawPs := alTail(hdr)
+		nnm := func() any { if (curMod == nil) { return nm }; return xanModQualSym(curMod, stringDowncase(alStr(nm))) }()
+		ps := nth(2, f)
+		return xanLetOk(
+			(sp(xanSplitDefParams(rawPs, alCat("def ", alStr(nm)))))(rps(xanModRwHdrParams(rawPs, curMod, ltyps, impenv, mods, nil))),
+			func() any {
+				tpSet := xanModBindSyms(alHead(sp), map[any]any{})
+				return xanLetOk(
+					(wr(xanModRwWhereCons(alTail(wtail), curMod, ltyps, impenv, mods, tpSet, nil)))(),
+					func() any {
+						nhdr := func() any {
+							if (!(wtail == nil)) {
+								return alCons(nnm, xanAppendFast(rps, alCons(alHead(wtail), wr)))
+							} else if (rawPs == nil) {
+								return nnm
+							} else {
+								return alCons(nnm, rps)
+							}
+						}()
+						return xanLetOk(
+							(pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, map[any]any{}, nil)))(),
+							xanModRwDefTail(f, hd, nhdr, alHead(pr), alTail(pr), curMod, ldefs, ltyps, impenv, mods, tpSet),
+						)
+					}(),
+				)
+			}(),
+		)
+	}
+}
+
+// Rewrite the `-> R [cap] contracts... body...` tail of a def being flattened and assemble the qualified form.
+func xanModRwDefTail(f any, hd any, nhdr any, ps1 any, bnd any, curMod any, ldefs any, ltyps any, impenv any, mods any, tpSet any) any {
+	rest0 := alTail(alTail(alTail(f)))
+	hasRet := alAnd(
+		pairp(rest0),
+		func() any {
+			return alAnd(xanArrowSymP(alHead(rest0)), func() any { return pairp(alTail(rest0)) })
+		},
+	)
+	return xanLetOk(
+		(rr(func() any { if alTruthy(hasRet) { return xanModRwRetSpec(alHead(alTail(rest0)), curMod, ldefs, ltyps, impenv, mods, tpSet, bnd) }; return alCons(true, nil) }()))(),
+		func() any {
+			rest1 := func() any { if alTruthy(hasRet) { return alTail(alTail(rest0)) }; return rest0 }()
+			hasCap := alAnd(
+				pairp(rest1),
+				func() any {
+					return alAnd(xanCapFormP(alHead(rest1)), func() any { return pairp(alTail(rest1)) })
+				},
+			)
+			capTok := func() any { if alTruthy(hasCap) { return alHead(rest1) }; return nil }()
+			rest2 := func() any { if alTruthy(hasCap) { return alTail(rest1) }; return rest1 }()
+			return xanLetOk(
+				(br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tpSet, bnd, nil)))(),
+				func() any {
+					tail1 := func() any { if alTruthy(hasCap) { return alCons(capTok, br) }; return br }()
+					tail2 := func() any { if alTruthy(hasRet) { return alCons(alSym("->"), alCons(rr, tail1)) }; return tail1 }()
+					return alCons(true, []any{alCons(hd, alCons(nhdr, alCons(ps1, tail2)))})
+				}(),
+			)
+		}(),
+	)
+}
+
 // Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
 func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
 	if ((!pairp(f)) || (!alTruthy(xanProperListP(f))) || (!symbolp(alHead(f)))) {
@@ -3916,58 +4139,7 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 		} else if alEq(hd, alSym("impl")) {
 			return xanModRwImpl(f, curMod, ldefs, ltyps, impenv, mods)
 		} else if alTruthy(xanDefHeadP(hd)) {
-			hdr := func() any { if pairp(alTail(f)) { return xanParseDefHeader(alHead(alTail(f))) }; return nil }()
-			if ((xanProperListLen(f) < 4) || (hdr == nil) || (!(alTruthy(xanProperListP(nth(2, f)))))) {
-				return alCons(nil, "Module error: malformed def/defun form")
-			} else {
-				nm := alHead(hdr)
-				rawPs := alTail(hdr)
-				nnm := func() any { if (curMod == nil) { return nm }; return xanModQualSym(curMod, stringDowncase(alStr(nm))) }()
-				ps := nth(2, f)
-				return xanLetOk(
-					(sp(xanSplitDefParams(rawPs, alCat("def ", alStr(nm)))))(rps(xanModRwHdrParams(rawPs, curMod, ltyps, impenv, mods, nil))),
-					func() any {
-						tpSet := xanModBindSyms(alHead(sp), map[any]any{})
-						nhdr := func() any { if (rawPs == nil) { return nnm }; return alCons(nnm, rps) }()
-						return xanLetOk(
-							(pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, map[any]any{}, nil)))(),
-							func() any {
-								ps1 := alHead(pr)
-								bnd := alTail(pr)
-								rest0 := alTail(alTail(alTail(f)))
-								hasRet := alAnd(
-									pairp(rest0),
-									func() any {
-										return alAnd(xanArrowSymP(alHead(rest0)), func() any { return pairp(alTail(rest0)) })
-									},
-								)
-								return xanLetOk(
-									(rr(func() any { if alTruthy(hasRet) { return xanModRwRetSpec(alHead(alTail(rest0)), curMod, ldefs, ltyps, impenv, mods, tpSet, bnd) }; return alCons(true, nil) }()))(),
-									func() any {
-										rest1 := func() any { if alTruthy(hasRet) { return alTail(alTail(rest0)) }; return rest0 }()
-										hasCap := alAnd(
-											pairp(rest1),
-											func() any {
-												return alAnd(xanCapFormP(alHead(rest1)), func() any { return pairp(alTail(rest1)) })
-											},
-										)
-										capTok := func() any { if alTruthy(hasCap) { return alHead(rest1) }; return nil }()
-										rest2 := func() any { if alTruthy(hasCap) { return alTail(rest1) }; return rest1 }()
-										return xanLetOk(
-											(br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tpSet, bnd, nil)))(),
-											func() any {
-												tail1 := func() any { if alTruthy(hasCap) { return alCons(capTok, br) }; return br }()
-												tail2 := func() any { if alTruthy(hasRet) { return alCons(alSym("->"), alCons(rr, tail1)) }; return tail1 }()
-												return alCons(true, []any{alCons(hd, alCons(nhdr, alCons(ps1, tail2)))})
-											}(),
-										)
-									}(),
-								)
-							}(),
-						)
-					}(),
-				)
-			}
+			return xanModRwDefForm(f, curMod, ldefs, ltyps, impenv, mods)
 		} else if alEq(hd, alSym("type")) {
 			hdr := func() any { if (xanProperListLen(f) == 3) { return xanParseTypeHeader(alHead(alTail(f))) }; return nil }()
 			if (hdr == nil) {
@@ -4112,7 +4284,8 @@ func xanModCollectAll(forms any, mods any, modOrder any, topImps any, topForms a
 	}
 }
 
-// Method names one trait declaration introduces, in declaration order.
+// Member names one trait declaration introduces, in declaration order: its methods and, as in the compiler's
+// module pass, its associated types, so exporting a trait exports `m/Elem` with it.
 func xanModTraitMethodNames(items any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
@@ -4126,7 +4299,7 @@ func xanModTraitMethodNames(items any, acc any) any {
 		return reverse(acc)
 	} else {
 		it := alHead(items)
-		msym := func() any { if alTruthy(xanDefHeadP(alHead(it))) { return func() any { if pairp(alTail(it)) { return alHead(alTail(it)) }; return nil }() }; return alHead(it) }()
+		msym := func() any { if (alTruthy(xanDefHeadP(alHead(it))) || alTruthy(xanModAssocEntryP(it))) { return func() any { if pairp(alTail(it)) { return alHead(alTail(it)) }; return nil }() }; return alHead(it) }()
 		return xanModTraitMethodNames(
 			alTail(items),
 			func() any { if symbolp(msym) { return alCons(stringDowncase(alStr(msym)), acc) }; return acc }(),
@@ -4211,13 +4384,33 @@ func xanModFlattenMods(morder any, mods any, acc any) any {
 	}
 }
 
-// Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads.
+// Add the associated type names a top-level trait body declares to the top-level type scope.
+func xanModTopAssocTyps(items any, acc any) any {
+	if (!pairp(items)) {
+		return acc
+	} else if (alTruthy(xanModAssocEntryP(alHead(items))) &&
+		pairp(alTail(alHead(items))) &&
+		symbolp(alHead(alTail(alHead(items)))) &&
+		(!(alHead(alTail(alHead(items))) == nil))) {
+		return xanModTopAssocTyps(
+			alTail(items),
+			alPut(acc, stringDowncase(alStr(alHead(alTail(alHead(items))))), true),
+		)
+	} else {
+		return xanModTopAssocTyps(alTail(items), acc)
+	}
+}
+
+// Collect top-level struct, data, type alias and associated type names so top-level signatures recognize local
+// type heads, and an unqualified import never captures a name the program itself declares.
 func xanModCollectTopTyps(forms any, acc any) any {
 	if (forms == nil) {
 		return acc
 	} else {
 		f := alHead(forms)
-		if (pairp(f) &&
+		if (pairp(f) && alTruthy(xanProperListP(f)) && alEq(alHead(f), alSym("trait"))) {
+			return xanModCollectTopTyps(alTail(forms), xanModTopAssocTyps(alTail(alTail(f)), acc))
+		} else if (pairp(f) &&
 			alTruthy(xanProperListP(f)) &&
 			pairp(alTail(f)) &&
 			symbolp(alHead(f)) &&
@@ -4248,7 +4441,7 @@ func xanModCollectTopDefs(forms any, acc any) any {
 			pairp(alTail(f)) &&
 			symbolp(alHead(f)) &&
 			alTruthy(xanDefHeadP(alHead(f)))) {
-			hdr := xanParseDefHeader(alHead(alTail(f)))
+			hdr := alHead(xanModParseWhereHdr(alHead(alTail(f))))
 			if (hdr == nil) {
 				return xanModCollectTopDefs(alTail(forms), acc)
 			} else {

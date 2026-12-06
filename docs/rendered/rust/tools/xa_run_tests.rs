@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 170 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1668,6 +1670,8 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_traits.aln",
         "src/xa_comp_traits_mono.aln",
         "src/xa_comp_traits_prepass.aln",
+        "src/xa_comp_traits_mp.aln",
+        "src/xa_comp_traits_at.aln",
         "src/xa_comp_types.aln",
         "src/xa_comp_types_unify.aln",
         "src/xa_comp_types_join.aln",
@@ -1684,6 +1688,8 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_sym.aln",
         "src/xa_comp_vecn.aln",
         "src/xa_comp_refine.aln",
+        "src/xa_comp_rec.aln",
+        "src/xa_comp_rec_ty.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_mod_xao.aln",
         "src/xa_comp_mod_iface.aln",

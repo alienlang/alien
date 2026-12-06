@@ -1318,7 +1318,7 @@ function xaO2BcePurgeKeys(ks, tr, islt, badset, acc) {
     return acc;
   } else {
     const k = head(ks);
-    const val = tr.get(k);
+    const val = (tr.get(k) ?? null);
     if ((val === null)) {
       return xaO2BcePurgeKeys(tail(ks), tr, islt, badset, acc);
     } else {

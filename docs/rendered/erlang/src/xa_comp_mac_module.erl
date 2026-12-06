@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 166 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_decl_own/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
+-export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_decl_own/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
 
 %% Merges local module type arities with unqualified imported exported types into one lookup map.
 xa_mod_all_types_env(Env) ->
@@ -224,8 +224,50 @@ xa_mod_rw_hdr_tcons(Ps, Env, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (not (is_list(Ps) andalso Ps =/= [])) of
             true -> xa_rev_prepend(Acc, Ps);
-            false -> xa_mod_rw_hdr_tcons(al_cdr(Ps), Env, al_cons(xa_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+            false -> case al_truthy(xa_trmp_kw_p(al_car(Ps))) of
+                true -> xa_rev_prepend(
+                    Acc,
+                    al_cons(al_car(Ps), xa_mod_rw_where_cons(
+                        al_cdr(Ps),
+                        xa_mod_pimpl_tp_set(lists:reverse(Acc), xa_nth_safe(11, Env)),
+                        Env,
+                        nil
+                    ))
+                );
+                false -> xa_mod_rw_hdr_tcons(al_cdr(Ps), Env, al_cons(xa_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+            end
         end
+    end.
+
+%% Resolves the Wave-T15 `:where` constraints of a generic header in the module's scope: each trait name, and
+%% the associated type names and types of their arguments, with the header's own type parameters `tpset` kept.
+xa_mod_rw_where_cons(Cs, Tpset, Env, Acc) ->
+    case al_null((is_list(Cs) andalso Cs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            C = al_car(Cs),
+            xa_mod_rw_where_cons(
+                al_cdr(Cs),
+                Tpset,
+                Env,
+                al_cons(case al_truthy(xa_trmp_eq_con_p(C)) of
+                    true -> al_cons(al_car(C), xa_mod_rw_type_all(al_cdr(C), Tpset, Env, nil));
+                    false -> case ((is_list(C) andalso C =/= []) andalso
+                        al_truthy(xa_proper_list_p(C)) andalso
+                        is_atom(al_car(C)) andalso
+                        (not al_null(al_car(C)))) of
+                        true -> al_cons(xa_mod_rw_sym(al_car(C), nil, nil, Env), xa_mod_rw_type_all(al_cdr(C), Tpset, Env, nil));
+                        false -> C
+                    end
+                end, Acc)
+            )
+    end.
+
+%% Qualifies every type of a list in the module's scope.
+xa_mod_rw_type_all(Ts, Tpset, Env, Acc) ->
+    case al_null((is_list(Ts) andalso Ts =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_mod_rw_type_all(al_cdr(Ts), Tpset, Env, al_cons(xa_mod_rw_type(al_car(Ts), Tpset, Env), Acc))
     end.
 
 %% Resolves the trait constraints of a definition header before it is qualified.
@@ -562,14 +604,24 @@ xa_mod_rw_trait_methods(Ms, Curmod, Tpset, Env, Tdisp, Acc) ->
                 Tdisp,
                 [xa_mod_rw_super_spec(al_nth(1, Ms), Env) | al_cons(al_car(Ms), Acc)]
             );
-            false -> xa_mod_rw_trait_methods(
-                al_cdr(Ms),
-                Curmod,
-                Tpset,
-                Env,
-                Tdisp,
-                al_cons(xa_mod_rw_trait_method(al_car(Ms), Curmod, Tpset, Env, Tdisp), Acc)
-            )
+            false -> case al_truthy(xa_trmp_assoc_entry_p(al_car(Ms))) of
+                true -> xa_mod_rw_trait_methods(
+                    al_cdr(Ms),
+                    Curmod,
+                    Tpset,
+                    Env,
+                    Tdisp,
+                    al_cons(xa_mod_rw_assoc_decl(al_car(Ms), Curmod, Env, Tdisp), Acc)
+                );
+                false -> xa_mod_rw_trait_methods(
+                    al_cdr(Ms),
+                    Curmod,
+                    Tpset,
+                    Env,
+                    Tdisp,
+                    al_cons(xa_mod_rw_trait_method(al_car(Ms), Curmod, Tpset, Env, Tdisp), Acc)
+                )
+            end
         end
     end.
 
@@ -638,7 +690,7 @@ xa_mod_rw_impl_method(D, Curmod, Env, Tdisp) ->
                 true ->
                     case al_truthy(xa_proper_list_p(D)) of
                         true ->
-                            case al_truthy(xa_str_in(string:lowercase(al_str(al_car(D))), "def", "defun")) of
+                            case al_truthy(xa_str_in(string:lowercase(al_str(al_car(D))), "def", "defun", "def-", "defun-local")) of
                                 true ->
                                     (al_pairp(al_cdr(D)) andalso
                                         is_atom(al_nth(1, D)) andalso
@@ -686,8 +738,38 @@ xa_mod_rw_impl_methods(Ds, Curmod, Env, Tdisp, Acc) ->
                 Curmod,
                 Env,
                 Tdisp,
-                al_cons(xa_mod_rw_impl_method(al_car(Ds), Curmod, Env, Tdisp), Acc)
+                al_cons(case al_truthy(xa_trmp_assoc_entry_p(al_car(Ds))) of
+                    true -> xa_mod_rw_assoc_bind(al_car(Ds), Env);
+                    false -> xa_mod_rw_impl_method(al_car(Ds), Curmod, Env, Tdisp)
+                end, Acc)
             )
+    end.
+
+%% Qualifies a trait's `(:type Name Bound ...)` entry inside a module: the name becomes the member `m/Name` (the
+%% spelling the module's type scope resolves `Name` to) and each bound resolves as a trait.
+xa_mod_rw_assoc_decl(E, Curmod, Env, Tdisp) ->
+    case (al_truthy(xa_proper_list_p(E)) andalso
+        al_pairp(al_cdr(E)) andalso
+        is_atom(al_nth(1, E)) andalso
+        (not al_null(al_nth(1, E)))) of
+        true -> [al_car(E) | al_cons(xa_mod_rw_method_name(al_nth(1, E), Curmod, Tdisp), xa_mod_rw_hdr_tnames(al_cdr(al_cdr(E)), Env, nil))];
+        false -> E
+    end.
+
+%% Qualifies an impl's `(:type Name T)` binding: the name resolves as a type-scope member, `T` as a type (the
+%% impl's own type parameters are already in the environment's type-parameter scope).
+xa_mod_rw_assoc_bind(E, Env) ->
+    case (al_truthy(xa_proper_list_p(E)) andalso
+        (xa_list_len(E) =:= 3) andalso
+        is_atom(al_nth(1, E)) andalso
+        (not al_null(al_nth(1, E)))) of
+        true ->
+            [
+                al_car(E),
+                xa_mod_rw_sym(al_nth(1, E), xa_nth_safe(11, Env), true, Env),
+                xa_mod_rw_type(al_nth(2, E), xa_nth_safe(11, Env), Env)
+            ];
+        false -> E
     end.
 
 %% Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
@@ -713,16 +795,15 @@ xa_mod_rw_cimpl_form(F, Env) ->
         (is_list(Hdr) andalso Hdr =/= []) andalso
         al_truthy(xa_proper_list_p(Hdr)) andalso
         is_atom(al_car(Hdr)) andalso
-        al_pairp(al_cdr(Hdr)) andalso
-        al_null(al_cdr(al_cdr(Hdr)))) of
+        al_pairp(al_cdr(Hdr))) of
         true -> true;
         false -> error("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
     end,
     Tdisp = string:lowercase(al_str(al_car(Hdr))),
     Ntr = xa_mod_rw_sym(al_car(Hdr), nil, nil, Env),
-    Nty = xa_mod_rw_type(al_nth(1, Hdr), nil, Env),
+    Ntys = xa_mod_rw_type_all(al_cdr(Hdr), nil, Env, nil),
     Nds = xa_mod_rw_impl_methods(al_cdr(al_cdr(F)), Curmod, Env, Tdisp, nil),
-    [al_car(F) | al_cons([Ntr, Nty], Nds)].
+    [al_car(F) | al_cons(al_cons(Ntr, Ntys), Nds)].
 
 %% Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
 %% bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
@@ -737,8 +818,7 @@ xa_mod_rw_pimpl_form(F, Env) ->
         al_truthy(xa_proper_list_p(Tpsraw)) andalso
         al_truthy(xa_proper_list_p(Hdr)) andalso
         is_atom(al_car(Hdr)) andalso
-        al_pairp(al_cdr(Hdr)) andalso
-        al_null(al_cdr(al_cdr(Hdr)))) of
+        al_pairp(al_cdr(Hdr))) of
         true -> true;
         false -> error("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
     end,
@@ -747,9 +827,9 @@ xa_mod_rw_pimpl_form(F, Env) ->
     Tdisp = string:lowercase(al_str(al_car(Hdr))),
     Ntps = xa_mod_rw_pimpl_tps(Tpsraw, Env, nil),
     Ntr = xa_mod_rw_sym(al_car(Hdr), nil, nil, Env),
-    Nty = xa_mod_rw_type(al_nth(1, Hdr), Tpset, Env1),
+    Ntys = xa_mod_rw_type_all(al_cdr(Hdr), Tpset, Env1, nil),
     Nds = xa_mod_rw_impl_methods(al_cdr(al_cdr(al_cdr(F))), Curmod, Env1, Tdisp, nil),
-    [al_car(F) | [Ntps | al_cons([Ntr, Nty], Nds)]].
+    [al_car(F) | [Ntps | al_cons(al_cons(Ntr, Ntys), Nds)]].
 
 %% Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
 %% `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
@@ -2785,18 +2865,21 @@ xa_ta_collect_aliases(Forms, Sdmap, Tamap, Order) ->
                             _Effok = xa_validate_tdecl_effs([Tgt], xa_hdr_effparams_only(Tps, nil)),
                             case ((al_len(Tname) =:= 0) orelse (al_at(Tname, 0) =:= 33)) of
                                 true -> error(("Type error: invalid type alias name " ++ Tname));
-                                false -> case al_truthy(xa_builtin_type_name_p(Tname)) of
-                                    true -> error(("Type error: cannot redefine builtin type " ++ Tname));
-                                    false -> case (not al_null(xa_sb_has_p(Tname, Tamap))) of
-                                        true -> error(("Type error: duplicate type alias " ++ Tname));
-                                        false -> case (not al_null(xa_sb_has_p(Tname, Sdmap))) of
-                                            true -> error(("Type error: type alias " ++ (Tname ++ " conflicts with struct/data definition")));
-                                            false -> xa_ta_collect_aliases(
-                                                al_cdr(Forms),
-                                                Sdmap,
-                                                xa_avl_put(Tname, [Ar, Tps, Tgt], Tamap),
-                                                al_cons(Tname, Order)
-                                            )
+                                false -> case (al_at(Tname, 0) =:= 32) of
+                                    true -> xa_rec_chk_decl_name(Tname);
+                                    false -> case al_truthy(xa_builtin_type_name_p(Tname)) of
+                                        true -> error(("Type error: cannot redefine builtin type " ++ Tname));
+                                        false -> case (not al_null(xa_sb_has_p(Tname, Tamap))) of
+                                            true -> error(("Type error: duplicate type alias " ++ Tname));
+                                            false -> case (not al_null(xa_sb_has_p(Tname, Sdmap))) of
+                                                true -> error(("Type error: type alias " ++ (Tname ++ " conflicts with struct/data definition")));
+                                                false -> xa_ta_collect_aliases(
+                                                    al_cdr(Forms),
+                                                    Sdmap,
+                                                    xa_avl_put(Tname, [Ar, Tps, Tgt], Tamap),
+                                                    al_cons(Tname, Order)
+                                                )
+                                            end
                                         end
                                     end
                                 end
@@ -3898,7 +3981,7 @@ xa_expand_macros_pre_b(Forms00, Nodelim) ->
     _Pre = xa_mod_chk_privs_pre(Forms0),
     Need = xa_tr_needs_p(Forms0),
     Pa = case al_truthy(Need) of
-        true -> xa_tr_pass_a(Forms0, nil);
+        true -> xa_tr_pass_a(Forms0, xa_trat_refined_seed(Forms00));
         false -> nil
     end,
     Forms = xa_expand_type_aliases_lim(
@@ -3909,7 +3992,7 @@ xa_expand_macros_pre_b(Forms00, Nodelim) ->
         nil,
         Nodelim
     ),
-    Stbl0 = xa_mac_collect_structs(Forms, nil),
+    Stbl0 = xa_trat_mac_assoc_map(Pa, xa_mac_collect_structs(Forms, nil)),
     Stbl = case (Nodelim > 0) of
         true -> xa_avl_put("__sbx_nodelim", Nodelim, Stbl0);
         false -> Stbl0

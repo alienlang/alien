@@ -116,7 +116,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -147,7 +171,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
@@ -537,6 +561,8 @@ func xaoFnHdrParamsValidLoop(xs any, seen any) bool {
 			low := stringDowncase(alStr(p))
 			if (alLen(low) == 0) {
 				return nil
+			} else if (alAt(low, 0) == 58) {
+				return nil
 			} else if alTruthy(xaoStrHasSlash(low)) {
 				return nil
 			} else if alHas(seen, low) {
@@ -573,7 +599,7 @@ func xaoFnHdrFilterParamsLoop(xs any, wantEff bool, acc any) any {
 }
 
 // Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
-// `(tyvar TraitName)`, and effect params.
+// `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
 func xaoFnHdrValidP(hdr any) any {
 	if (alTruthy(xaoNonNilSymP(hdr)) && (alLen(alStr(hdr)) > 0)) {
 		return true
@@ -582,7 +608,9 @@ func xaoFnHdrValidP(hdr any) any {
 		alTruthy(xaoNonNilSymP(alHead(hdr))) &&
 		(alLen(alStr(alHead(hdr))) > 0) &&
 		pairp(alTail(hdr)) &&
-		alTruthy(xaoFnHdrParamsValidLoop(alTail(hdr), map[any]any{}))) {
+		pairp(xaoT15HdrPre(alTail(hdr))) &&
+		alTruthy(xaoFnHdrParamsValidLoop(xaoT15HdrPre(alTail(hdr)), map[any]any{})) &&
+		alTruthy(xaoT15HdrWhereOkP(alTail(hdr)))) {
 		return true
 	} else {
 		return nil
@@ -606,7 +634,7 @@ func xaoFnHdrName(hdr any) any {
 // parameterized function header, or nil.
 func xaoFnHdrTparams(hdr any) any {
 	if (pairp(hdr) && alTruthy(xaoFnHdrValidP(hdr))) {
-		return xaoFnHdrFilterParamsLoop(alTail(hdr), nil, nil)
+		return xaoFnHdrFilterParamsLoop(xaoT15HdrPre(alTail(hdr)), nil, nil)
 	} else {
 		return nil
 	}
@@ -615,7 +643,7 @@ func xaoFnHdrTparams(hdr any) any {
 // Extract !e effect parameters from a parameterized function header, or nil.
 func xaoFnHdrEparams(hdr any) any {
 	if (pairp(hdr) && alTruthy(xaoFnHdrValidP(hdr))) {
-		return xaoFnHdrFilterParamsLoop(alTail(hdr), true, nil)
+		return xaoFnHdrFilterParamsLoop(xaoT15HdrPre(alTail(hdr)), true, nil)
 	} else {
 		return nil
 	}
@@ -873,7 +901,7 @@ func xaoProgAstSize(forms any) any {
 // f64 atoms by xao-fl-dec before anything is printed. No built-in law rewrites an f64 expression: every arithmetic law
 // demands a proven fixnum/integer operand, and the folder only folds integer literals.
 func xaoFlEnc(s any) any {
-	return []any{alSym("%f64"), f64ToStr(f64(s))}
+	return []any{alSym("%f64"), alStr(f64(s))}
 }
 
 // Recognize the internal (%f64 "<text>") wrapper used to keep float leaves distinct in the e-graph.
@@ -1243,7 +1271,7 @@ func xaoEncCore(x any) any {
 	} else if vecp(x) {
 		return xaoEncVec(x, alWrap((alLen(x) - 1)), nil)
 	} else if f64p(x) {
-		return []any{alSym("%f64"), f64ToStr(x)}
+		return []any{alSym("%f64"), alStr(x)}
 	} else if symbolp(x) {
 		return xaoEscSym(x)
 	} else {
@@ -1482,9 +1510,9 @@ func xaoLcFirst(msg any) any {
 func xaoParseLisp(src string) struct{ Head bool; Tail any } {
 	r := tryParseLisp(src)
 	if alEq(alAt(r, 0), alSym("ok")) {
-		return alCons(true, xaoEncWithHint(alAt(r, 1), (bytesFindByte(src, 0, 37) >= 0)))
+		return struct{ Head bool; Tail any }{Head: true, Tail: xaoEncWithHint(alAt(r, 1), (bytesFindByte(src, 0, 37) >= 0))}
 	} else {
-		return alCons(nil, xaoLcFirst(alAt(r, 1)))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: xaoLcFirst(alAt(r, 1))}
 	}
 }
 
@@ -1990,7 +2018,7 @@ func xaoParseProgramRaw(src string) struct{ Head bool; Tail any } {
 		if (bad == nil) {
 			return r
 		} else {
-			return alCons(nil, xaoImproperMsg(bad))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: xaoImproperMsg(bad)}
 		}
 	}
 }
@@ -2087,7 +2115,7 @@ func xaoParseProgram(src string) struct{ Head bool; Tail any } {
 		if (err == nil) {
 			return r
 		} else {
-			return alCons(nil, err)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: err}
 		}
 	}
 }

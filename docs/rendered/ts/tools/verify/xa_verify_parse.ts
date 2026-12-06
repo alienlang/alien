@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 189 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 200 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -2381,6 +2384,33 @@ export function xanParseDefHeader(hdr: unknown): unknown {
 }
 
 /**
+ * Split a def header's parameter tail at a Wave-T15 `:where` keyword into `(cons pre post)`: `post` is nil
+ * without one and the `(:where c ...)` tail with one, so module flattening can read both halves.
+ */
+export function xanModWhereSplit(ps: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return cons(reverse(acc), null);
+  } else if (al_eq(head(ps), sym(":where"))) {
+    return cons(reverse(acc), ps);
+  } else {
+    return xanModWhereSplit(tail(ps), cons(head(ps), acc));
+  }
+}
+
+/**
+ * Read a def header that may carry a `:where` tail: `(cons hdr post)` with `hdr` the pre-`:where` header as
+ * xan-parse-def-header reads it (nil when unreadable) and `post` the `(:where ...)` tail or nil.
+ */
+export function xanModParseWhereHdr(h: unknown): unknown {
+  if ((pairp(h) && al_truthy(xanProperListP(h)))) {
+    const sp = xanModWhereSplit(tail(h), null);
+    return cons(xanParseDefHeader(((head(sp) === null) ? head(h) : cons(head(h), head(sp)))), tail(sp));
+  } else {
+    return cons(xanParseDefHeader(h), null);
+  }
+}
+
+/**
  * Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
  * admitting Wave-T9B effect binders (!e) alongside value type parameters.
  */
@@ -2457,7 +2487,7 @@ export function xanTmapEntryData(tps: unknown): unknown {
 
 /** Read the declared arity of a type name whose tmap entry may be a bare count, a pair, or a tagged data vector. */
 export function xanTmapArity(tmap: unknown, tn: unknown): unknown {
-  const v = tmap.get(tn);
+  const v = (tmap.get(tn) ?? null);
   if (vecp(v)) {
     return al_at(v, 1n);
   } else if (pairp(v)) {
@@ -2469,7 +2499,7 @@ export function xanTmapArity(tmap: unknown, tn: unknown): unknown {
 
 /** Read the positional effect-binder flags of a declared type name, or nil when it binds only value parameters. */
 export function xanTmapEpflags(tmap: unknown, tn: unknown): unknown {
-  const v = tmap.get(tn);
+  const v = (tmap.get(tn) ?? null);
   if (vecp(v)) {
     return al_at(v, 2n);
   } else if (pairp(v)) {
@@ -2483,7 +2513,10 @@ export function xanTmapEpflags(tmap: unknown, tn: unknown): unknown {
 export function xanTmapDataP(tmap: unknown, tn: unknown): unknown {
   return (
     al_bool((!(tmap === null))) &&
-    (al_bool(tmap.has(tn)) && (vecp(tmap.get(tn)) && al_eq(al_at(tmap.get(tn), 0n), sym("data"))))
+    (
+      al_bool(tmap.has(tn)) &&
+      (vecp((tmap.get(tn) ?? null)) && al_eq(al_at((tmap.get(tn) ?? null), 0n), sym("data")))
+    )
   );
 }
 
@@ -2794,7 +2827,7 @@ export function xanModAddDataVars(tname: unknown, vars: unknown, defmap: unknown
   }
 }
 
-/** Collect and validate symbol names from an (export ...) declaration, rejecting duplicates. */
+/** Collect and validate symbol names from an (export ...) declaration, keeping each distinct name once. */
 export function xanModCollectExps(syms: unknown, mname: unknown, exps: unknown, seen: unknown): unknown {
   if ((syms === null)) {
     return cons(true, cons(exps, seen));
@@ -2805,11 +2838,40 @@ export function xanModCollectExps(syms: unknown, mname: unknown, exps: unknown, 
     } else {
       const nm = stringDowncase(al_str(s));
       if (seen.has(nm)) {
-        return cons(null, ("Module error: duplicate export '" + nm + "' in module " + mname));
+        return xanModCollectExps(tail(syms), mname, exps, seen);
       } else {
         return xanModCollectExps(tail(syms), mname, cons(nm, exps), mapPut(seen, nm, true));
       }
     }
+  }
+}
+
+/** A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body. */
+export function xanModAssocEntryP(e: unknown): unknown {
+  return (
+    pairp(e) &&
+    (
+      symbolp(head(e)) &&
+      (al_bool((!(head(e) === null))) && al_equal(stringDowncase(al_str(head(e))), ":type"))
+    )
+  );
+}
+
+/**
+ * Lowercased name an associated type declaration `(:type Name Bound ...)` introduces into its module's type
+ * scope (exported and imported as `m/Name`, like the compiler); a missing, qualified or builtin name fails.
+ */
+export function xanModAssocName(e: unknown, mname: unknown): unknown {
+  const nm = (pairp(tail(e)) ? head(tail(e)) : null);
+  if (((!symbolp(nm)) || (nm === null) || al_eq(nm, true) || al_truthy(xanHasSlashP(al_str(nm))))) {
+    return xanErrCat("Module error: malformed associated type in module ", mname);
+  } else if (al_truthy(xanDeclReservedTypeNameP(stringDowncase(al_str(nm))))) {
+    return cons(
+      null,
+      ("Module error: associated type '" + stringDowncase(al_str(nm)) + "' shadows a builtin type name in module " + mname)
+    );
+  } else {
+    return cons(true, stringDowncase(al_str(nm)));
   }
 }
 
@@ -2826,6 +2888,8 @@ export function xanModScanTraitItems(items: unknown, mname: unknown, defmap: unk
     return xanModScanTraitItems(tail(tail(items)), mname, defmap, typmap);
   } else if ((!(pairp(head(items)) && al_truthy(xanProperListP(head(items))) && symbolp(head(head(items)))))) {
     return xanErrCat("Module error: malformed trait member in module ", mname);
+  } else if (al_truthy(xanModAssocEntryP(head(items)))) {
+    return xanLetOk((an(xanModAssocName(head(items), mname)))(), xanModScanTraitItems(tail(items), mname, defmap, mapPut(typmap, an, true)));
   } else {
     const it = head(items);
     const msym = (al_truthy(xanDefHeadP(head(it))) ? (pairp(tail(it)) ? head(tail(it)) : null) : head(it));
@@ -2841,16 +2905,31 @@ export function xanModScanTraitItems(items: unknown, mname: unknown, defmap: unk
   }
 }
 
+/**
+ * True when every entry of a trait header's parameter list is a non-nil symbol; the Wave-T15 trait pass still
+ * checks distinctness, keywords and reserved spellings after flattening, as it does for a top-level trait.
+ */
+export function xanModTyvarListP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!(pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null)) && (!(al_eq(head(xs), true)))))) {
+    return null;
+  } else {
+    return xanModTyvarListP(tail(xs));
+  }
+}
+
 /** Validate a module-scoped trait header and index the names it contributes to its module's scope. */
 export function xanModScanTrait(f: unknown, mname: unknown, defmap: unknown, typmap: unknown): unknown {
   const hdr = (pairp(tail(f)) ? head(tail(f)) : null);
   if ((!(pairp(hdr) &&
     al_truthy(xanProperListP(hdr)) &&
-    (xanProperListLen(hdr) === 2n) &&
+    (xanProperListLen(hdr) >= 2n) &&
     symbolp(head(hdr)) &&
     (!(head(hdr) === null)) &&
     (!(al_eq(head(hdr), true))) &&
-    (!al_truthy(xanHasSlashP(al_str(head(hdr)))))))) {
+    (!al_truthy(xanHasSlashP(al_str(head(hdr))))) &&
+    al_truthy(xanModTyvarListP(tail(hdr)))))) {
     return xanErrCat("Module error: malformed trait header in module ", mname);
   } else {
     const tn = stringDowncase(al_str(head(hdr)));
@@ -2885,7 +2964,7 @@ export function xanModScanBody(body: unknown, mname: unknown, exps: unknown, exp
       } else if (al_eq(hd, sym("export"))) {
         return xanLetOk((er(xanModCollectExps(tail(f), mname, exps, expseen)))(), xanModScanBody(tail(body), mname, head(er), tail(er), defmap, typmap, adtset, imps));
       } else if (al_truthy(xanDefHeadP(hd))) {
-        const hdr = (pairp(tail(f)) ? xanParseDefHeader(head(tail(f))) : null);
+        const hdr = (pairp(tail(f)) ? head(xanModParseWhereHdr(head(tail(f)))) : null);
         if (((xanProperListLen(f) < 4n) ||
           (hdr === null) ||
           al_truthy(xanHasSlashP(al_str(head(hdr)))) ||
@@ -3025,7 +3104,7 @@ export function xanModIsNullaryOrigP(orig: unknown, mods: unknown): unknown {
     pairp(orig) &&
     (
       al_bool(mods.has(head(orig))) &&
-      al_eq((al_at(mods.get(head(orig)), 3n)).get(tail(orig)), sym("nullary"))
+      al_eq(((al_at((mods.get(head(orig)) ?? null), 3n)).get(tail(orig)) ?? null), sym("nullary"))
     )
   );
 }
@@ -3040,7 +3119,7 @@ export function xanModAddUnqualExps(exps: unknown, target: unknown, onlySet: unk
       return xanModAddUnqualExps(tail(exps), target, onlySet, hasOnly, mods, umap, amb, uorig);
     } else {
       const q = xanModQualSym(target, nm);
-      if ((umap.has(nm) && (!(al_eq(umap.get(nm), q))))) {
+      if ((umap.has(nm) && (!(al_eq((umap.get(nm) ?? null), q))))) {
         const oldO = al_map_get_or(uorig, nm, null);
         const anyNull = (
           al_eq(oldO, sym("amb-null"))
@@ -3072,7 +3151,7 @@ export function xanModBuildImpenv(imps: unknown, curMod: unknown, mods: unknown,
         const alias = al_at(ov, 0n);
         const onlys = al_at(ov, 1n);
         const hasOnly = al_at(ov, 2n);
-        const minfo = mods.get(target);
+        const minfo = (mods.get(target) ?? null);
         const exps = al_at(minfo, 0n);
         const expset = al_at(minfo, 5n);
         return xanLetOk((cr((al_truthy(hasOnly) ? xanModCheckOnlyExported(onlys, expset, target) : cons(true, null))))(), (() => {
@@ -3098,7 +3177,7 @@ export function xanModCycleDfs(mname: unknown, mods: unknown, visiting: unknown,
   } else if (visited.has(mname)) {
     return cons(true, visited);
   } else {
-    const minfo = mods.get(mname);
+    const minfo = (mods.get(mname) ?? null);
     const imps = al_at(minfo, 4n);
     const vis1 = mapPut(visiting, mname, true);
     return xanModCycleImps(imps, mods, vis1, visited, mname);
@@ -3131,11 +3210,11 @@ export function xanModRewriteSym(sym_2: unknown, curMod: unknown, localDefs: unk
       const nm = al_sub(s, al_wrap((sl + 1n)), al_len(s));
       const amap = al_at(impenv, 2n);
       const iset = al_at(impenv, 3n);
-      const target = (amap.has(pfx) ? amap.get(pfx) : (iset.has(pfx) ? pfx : null));
+      const target = (amap.has(pfx) ? (amap.get(pfx) ?? null) : (iset.has(pfx) ? pfx : null));
       if ((target === null)) {
         return cons(null, ("Module error: unimported qualified reference '" + s + "'"));
       } else {
-        const minfo = mods.get(target);
+        const minfo = (mods.get(target) ?? null);
         const expset = al_at(minfo, 5n);
         if (expset.has(nm)) {
           return cons(true, xanModQualSym(target, nm));
@@ -3150,7 +3229,7 @@ export function xanModRewriteSym(sym_2: unknown, curMod: unknown, localDefs: unk
     } else if ((al_at(impenv, 1n)).has(s)) {
       return cons(null, ("Module error: ambiguous unqualified import '" + s + "'"));
     } else if ((al_at(impenv, 0n)).has(s)) {
-      return cons(true, (al_at(impenv, 0n)).get(s));
+      return cons(true, ((al_at(impenv, 0n)).get(s) ?? null));
     } else {
       return cons(true, sym_2);
     }
@@ -3294,8 +3373,8 @@ export function xanModRwPat(pat: unknown, curMod: unknown, ldefs: unknown, ltyps
           ? (
             ldefs.has(s)
               ? (() => {
-                const minfo = mods.get(curMod);
-                return al_eq((al_at(minfo, 3n)).get(s), sym("nullary"));
+                const minfo = (mods.get(curMod) ?? null);
+                return al_eq(((al_at(minfo, 3n)).get(s) ?? null), sym("nullary"));
               })()
               : null
           )
@@ -3633,8 +3712,8 @@ export function xanModIsTypeHeadP(sym_2: unknown, curMod: unknown, ltyps: unknow
                                         (
                                           (al_at(impenv, 4n)).has(s)
                                             ? (() => {
-                                              const orig = (al_at(impenv, 4n)).get(s);
-                                              return (pairp(orig) && al_bool((al_at(mods.get(head(orig)), 2n)).has(tail(orig))));
+                                              const orig = ((al_at(impenv, 4n)).get(s) ?? null);
+                                              return (pairp(orig) && al_bool((al_at((mods.get(head(orig)) ?? null), 2n)).has(tail(orig))));
                                             })()
                                             : null
                                         ),
@@ -3645,8 +3724,8 @@ export function xanModIsTypeHeadP(sym_2: unknown, curMod: unknown, ltyps: unknow
                                             const nm = al_sub(s, al_wrap((sl + 1n)), al_len(s));
                                             const amap = al_at(impenv, 2n);
                                             const iset = al_at(impenv, 3n);
-                                            const tgt = (amap.has(pfx) ? amap.get(pfx) : (iset.has(pfx) ? pfx : null));
-                                            return (al_bool((!(tgt === null))) && al_bool((al_at(mods.get(tgt), 2n)).has(nm)));
+                                            const tgt = (amap.has(pfx) ? (amap.get(pfx) ?? null) : (iset.has(pfx) ? pfx : null));
+                                            return (al_bool((!(tgt === null))) && al_bool((al_at((mods.get(tgt) ?? null), 2n)).has(nm)));
                                           } else {
                                             return null;
                                           }
@@ -3971,6 +4050,8 @@ export function xanModRwTraitItems(items: unknown, curMod: unknown, ldefs: unkno
     return xanLetOk((sr(xanModRwSupers(head(tail(items)), curMod, ltyps, impenv, mods)))(), xanModRwTraitItems(tail(tail(items)), curMod, ldefs, ltyps, impenv, mods, tps, cons(sr, cons(head(items), acc))));
   } else if ((!(pairp(head(items)) && al_truthy(xanProperListP(head(items))) && symbolp(head(head(items)))))) {
     return cons(null, "Module error: malformed trait member");
+  } else if (al_truthy(xanModAssocEntryP(head(items)))) {
+    return xanLetOk((ar(xanModRwAssocDecl(head(items), curMod, ltyps, impenv, mods)))(), xanModRwTraitItems(tail(items), curMod, ldefs, ltyps, impenv, mods, tps, cons(ar, acc)));
   } else if (al_truthy(xanDefHeadP(head(head(items))))) {
     return xanLetOk((dr(xanModRwTraitDef(head(items), curMod, ldefs, ltyps, impenv, mods, tps, null)))(), xanModRwTraitItems(tail(items), curMod, ldefs, ltyps, impenv, mods, tps, cons(dr, acc)));
   } else {
@@ -3979,65 +4060,105 @@ export function xanModRwTraitItems(items: unknown, curMod: unknown, ldefs: unkno
 }
 
 /**
- * Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
- * module m becomes m's own trait with m's own method names and no two modules can collide on either.
+ * Flatten a trait's `(:type Name Bound ...)` declaration: the name becomes the module member `m__name` (the
+ * spelling every reference in the module's type scope resolves to) and each bound resolves as a trait name.
+ */
+export function xanModRwAssocDecl(e: unknown, curMod: unknown, ltyps: unknown, impenv: unknown, mods: unknown): unknown {
+  return xanLetOk((an(xanModAssocName(e, ((curMod === null) ? "<top>" : curMod))))(bs(xanModRwTraitNames(tail(tail(e)), curMod, ltyps, impenv, mods, null))), cons(true, cons(head(e), cons(((curMod === null) ? head(tail(e)) : xanModQualSym(curMod, an)), bs))));
+}
+
+/**
+ * Flatten an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports to
+ * the trait's own `m__name` member (an unresolvable name stays bare, so the trait pass refuses it) and `T` is
+ * rewritten as a type with the impl's own type parameters kept.
+ */
+export function xanModRwAssocBind(e: unknown, curMod: unknown, ltyps: unknown, impenv: unknown, mods: unknown, tps: unknown): unknown {
+  if ((!(al_truthy(xanProperListP(e)) &&
+    (xanProperListLen(e) === 3n) &&
+    symbolp(head(tail(e))) &&
+    (!(head(tail(e)) === null))))) {
+    return cons(null, "Module error: malformed associated type binding, expected (:type Name T)");
+  } else {
+    return xanLetOk((nr(xanModRewriteSym(head(tail(e)), curMod, new Map(), ltyps, impenv, mods, tps)))(tr(xanModRwType(nth(2n, e), curMod, ltyps, impenv, mods, tps))), cons(true, [head(e), nr, tr]));
+  }
+}
+
+/**
+ * Flatten a module-scoped `(trait (Name tv ...) ...)` into a qualified top-level trait, so a trait declared in
+ * module m becomes m's own trait with m's own method and associated type names and no two modules collide.
+ * A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
  */
 export function xanModRwTrait(f: unknown, curMod: unknown, ldefs: unknown, ltyps: unknown, impenv: unknown, mods: unknown): unknown {
   const hdr = (pairp(tail(f)) ? head(tail(f)) : null);
   if ((!(pairp(hdr) &&
     al_truthy(xanProperListP(hdr)) &&
-    (xanProperListLen(hdr) === 2n) &&
+    (xanProperListLen(hdr) >= 2n) &&
     symbolp(head(hdr)) &&
-    symbolp(nth(1n, hdr)) &&
     (!(head(hdr) === null)) &&
-    (!(nth(1n, hdr) === null))))) {
-    return cons(null, "Module error: malformed trait header, expected (trait (Name a) method ...)");
+    al_truthy(xanModTyvarListP(tail(hdr)))))) {
+    return cons(null, "Module error: malformed trait header, expected (trait (Name a ...) method ...)");
   } else {
     const tn = head(hdr);
-    const tv = nth(1n, hdr);
+    const tvs = tail(hdr);
     const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(al_str(tn))));
-    const tps = xanModBindSyms([tv], new Map());
-    return xanLetOk((mr(xanModRwTraitItems(tail(tail(f)), curMod, ldefs, ltyps, impenv, mods, tps, null)))(), cons(true, [cons(sym("trait"), cons([ntn, tv], mr))]));
+    const tps = xanModBindSyms(tvs, new Map());
+    return xanLetOk((mr(xanModRwTraitItems(tail(tail(f)), curMod, ldefs, ltyps, impenv, mods, tps, null)))(), cons(true, [cons(sym("trait"), cons(cons(ntn, tvs), mr))]));
   }
 }
 
 /**
  * Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
- * declaration used, so an impl's lowered method is the one its trait declares.
+ * declaration used, so an impl's lowered method is the one its trait declares; a Wave-T15 `(:type Name T)`
+ * binding resolves its name in the type scope instead.
  */
 export function xanModRwImplDefs(ds: unknown, curMod: unknown, ldefs: unknown, ltyps: unknown, impenv: unknown, mods: unknown, tps: unknown, nmfx: unknown, acc: unknown): unknown {
   if ((ds === null)) {
     return cons(true, reverse(acc));
   } else {
-    return xanLetOk((dr(xanModRwTraitDef(head(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx)))(), xanModRwImplDefs(tail(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx, cons(dr, acc)));
+    return xanLetOk((dr(
+      (
+        al_truthy(xanModAssocEntryP(head(ds)))
+          ? xanModRwAssocBind(head(ds), curMod, ltyps, impenv, mods, tps)
+          : xanModRwTraitDef(head(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx)
+      )
+    ))(), xanModRwImplDefs(tail(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx, cons(dr, acc)));
   }
 }
 
 /**
- * Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
- * `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+ * Flatten a module-scoped `(impl (Trait T ...) def ...)`, including the parameterized
+ * `(impl ((a Ord)) (Ord (list a)) def ...)` and bare `(impl (a b) (C a (list b)) ...)` shapes, into a qualified
+ * top-level impl block. The parameterized shape is told apart by the trait pass's own rule (`xan-t15-pimpl-p`),
+ * so flattening and trait lowering never disagree about a form, and an N-ary header rewrites every type.
  */
 export function xanModRwImpl(f: unknown, curMod: unknown, ldefs: unknown, ltyps: unknown, impenv: unknown, mods: unknown): unknown {
+  const parm = xanT15PimplP(f);
   const a1 = (pairp(tail(f)) ? head(tail(f)) : null);
-  const parm = (pairp(a1) ? (al_truthy(xanProperListP(a1)) ? pairp(head(a1)) : null) : null);
-  const hdr = (al_truthy(parm) ? (pairp(tail(tail(f))) ? nth(2n, f) : null) : a1);
+  const hdr = (al_truthy(parm) ? nth(2n, f) : a1);
   const consPs = (al_truthy(parm) ? a1 : null);
-  const ds = (al_truthy(parm) ? (pairp(tail(tail(f))) ? tail(tail(tail(f))) : null) : (pairp(tail(f)) ? tail(tail(f)) : null));
+  const ds = (al_truthy(parm) ? tail(tail(tail(f))) : (pairp(tail(f)) ? tail(tail(f)) : null));
   if ((!(pairp(hdr) &&
     al_truthy(xanProperListP(hdr)) &&
-    (xanProperListLen(hdr) === 2n) &&
+    (xanProperListLen(hdr) >= 2n) &&
     symbolp(head(hdr)) &&
-    (!(head(hdr) === null))))) {
-    return cons(null, "Module error: malformed impl header, expected (impl (Trait Type) def ...)");
+    (!(head(hdr) === null)) &&
+    al_truthy(xanProperListP(ds)) &&
+    ((!al_truthy(parm)) || al_truthy(xanProperListP(consPs)))))) {
+    return cons(null, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)");
   } else {
     const tps = xanModBindSyms(xanModImplTyvars(consPs, null), new Map());
     return xanLetOk((trn(xanModRewriteSym(head(hdr), curMod, new Map(), ltyps, impenv, mods, new Map())))(
       cps(xanModRwHdrParams(consPs, curMod, ltyps, impenv, mods, null)),
-      tyr(xanModRwType(nth(1n, hdr), curMod, ltyps, impenv, mods, tps)),
+      tyr(xanModRwTypeList(tail(hdr), curMod, ltyps, impenv, mods, tps, null)),
       dr(xanModRwImplDefs(ds, curMod, ldefs, ltyps, impenv, mods, tps, xanModTraitPrefix(trn, head(hdr)), null))
     ), cons(
       true,
-      [cons(sym("impl"), (al_truthy(parm) ? cons(cps, cons([trn, tyr], dr)) : cons([trn, tyr], dr)))]
+      [
+        cons(
+          sym("impl"),
+          (al_truthy(parm) ? cons(cps, cons(cons(trn, tyr), dr)) : cons(cons(trn, tyr), dr))
+        )
+      ]
     ));
   }
 }
@@ -4063,6 +4184,77 @@ function xanModQualTypeHdr(tn: unknown, tps: unknown, curMod: unknown): unknown 
   }
 }
 
+/**
+ * Qualify the constraints of a Wave-T15 `:where` tail in module scope, exactly as the compiler's module pass
+ * does: each trait name resolves through the module's own declarations and imports, and every type argument
+ * and both sides of an `(= (m/Elem c) T)` equality are rewritten as types with the header's parameters `tps` kept.
+ */
+export function xanModRwWhereCons(cs: unknown, curMod: unknown, ltyps: unknown, impenv: unknown, mods: unknown, tps: unknown, acc: unknown): unknown {
+  if ((cs === null)) {
+    return cons(true, reverse(acc));
+  } else if ((!pairp(cs))) {
+    return cons(null, "Module error: malformed :where constraint list");
+  } else {
+    const c = head(cs);
+    if ((pairp(c) && al_truthy(xanProperListP(c)) && al_eq(head(c), sym("=")))) {
+      return xanLetOk((r(xanModRwTypeList(tail(c), curMod, ltyps, impenv, mods, tps, null)))(), xanModRwWhereCons(tail(cs), curMod, ltyps, impenv, mods, tps, cons(cons(head(c), r), acc)));
+    } else if ((pairp(c) && al_truthy(xanProperListP(c)) && symbolp(head(c)) && (!(head(c) === null)))) {
+      return xanLetOk((tn(xanModRewriteSym(head(c), curMod, new Map(), ltyps, impenv, mods, new Map())))(r(xanModRwTypeList(tail(c), curMod, ltyps, impenv, mods, tps, null))), xanModRwWhereCons(tail(cs), curMod, ltyps, impenv, mods, tps, cons(cons(tn, r), acc)));
+    } else {
+      return xanModRwWhereCons(tail(cs), curMod, ltyps, impenv, mods, tps, cons(c, acc));
+    }
+  }
+}
+
+/**
+ * Flatten one def/defun/def-/defun-local form into qualified top-level form: its name, its generic header (the
+ * Wave-T9C constraint entries and a Wave-T15 `:where` tail alike), its parameters, return spec and body.
+ */
+export function xanModRwDefForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps: unknown, impenv: unknown, mods: unknown): unknown {
+  const hd = head(f);
+  const hw = (pairp(tail(f)) ? xanModParseWhereHdr(head(tail(f))) : cons(null, null));
+  const hdr = head(hw);
+  const wtail = tail(hw);
+  if (((xanProperListLen(f) < 4n) || (hdr === null) || (!(al_truthy(xanProperListP(nth(2n, f))))))) {
+    return cons(null, "Module error: malformed def/defun form");
+  } else {
+    const nm = head(hdr);
+    const rawPs = tail(hdr);
+    const nnm = ((curMod === null) ? nm : xanModQualSym(curMod, stringDowncase(al_str(nm))));
+    const ps = nth(2n, f);
+    return xanLetOk((sp(xanSplitDefParams(rawPs, ("def " + al_str(nm)))))(rps(xanModRwHdrParams(rawPs, curMod, ltyps, impenv, mods, null))), (() => {
+      const tpSet = xanModBindSyms(head(sp), new Map());
+      return xanLetOk((wr(xanModRwWhereCons(tail(wtail), curMod, ltyps, impenv, mods, tpSet, null)))(), (() => {
+        const nhdr = ((!(wtail === null)) ? cons(nnm, xanAppendFast(rps, cons(head(wtail), wr))) : ((rawPs === null) ? nnm : cons(nnm, rps)));
+        return xanLetOk((pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, new Map(), null)))(), xanModRwDefTail(f, hd, nhdr, head(pr), tail(pr), curMod, ldefs, ltyps, impenv, mods, tpSet));
+      })());
+    })());
+  }
+}
+
+/** Rewrite the `-> R [cap] contracts... body...` tail of a def being flattened and assemble the qualified form. */
+export function xanModRwDefTail(f: unknown, hd: unknown, nhdr: unknown, ps1: unknown, bnd: unknown, curMod: unknown, ldefs: unknown, ltyps: unknown, impenv: unknown, mods: unknown, tpSet: unknown): unknown {
+  const rest0 = tail(tail(tail(f)));
+  const hasRet = (pairp(rest0) ? (al_truthy(xanArrowSymP(head(rest0))) ? pairp(tail(rest0)) : null) : null);
+  return xanLetOk((rr(
+    (
+      al_truthy(hasRet)
+        ? xanModRwRetSpec(head(tail(rest0)), curMod, ldefs, ltyps, impenv, mods, tpSet, bnd)
+        : cons(true, null)
+    )
+  ))(), (() => {
+    const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
+    const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
+    const capTok = (al_truthy(hasCap) ? head(rest1) : null);
+    const rest2 = (al_truthy(hasCap) ? tail(rest1) : rest1);
+    return xanLetOk((br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tpSet, bnd, null)))(), (() => {
+      const tail1 = (al_truthy(hasCap) ? cons(capTok, br) : br);
+      const tail2 = (al_truthy(hasRet) ? cons(sym("->"), cons(rr, tail1)) : tail1);
+      return cons(true, [cons(hd, cons(nhdr, cons(ps1, tail2)))]);
+    })());
+  })());
+}
+
 /** Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form. */
 export function xanModRwForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps: unknown, impenv: unknown, mods: unknown): unknown {
   if (((!pairp(f)) || (!al_truthy(xanProperListP(f))) || (!symbolp(head(f))))) {
@@ -4076,42 +4268,7 @@ export function xanModRwForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps:
     } else if (al_eq(hd, sym("impl"))) {
       return xanModRwImpl(f, curMod, ldefs, ltyps, impenv, mods);
     } else if (al_truthy(xanDefHeadP(hd))) {
-      const hdr = (pairp(tail(f)) ? xanParseDefHeader(head(tail(f))) : null);
-      if (((xanProperListLen(f) < 4n) || (hdr === null) || (!(al_truthy(xanProperListP(nth(2n, f))))))) {
-        return cons(null, "Module error: malformed def/defun form");
-      } else {
-        const nm = head(hdr);
-        const rawPs = tail(hdr);
-        const nnm = ((curMod === null) ? nm : xanModQualSym(curMod, stringDowncase(al_str(nm))));
-        const ps = nth(2n, f);
-        return xanLetOk((sp(xanSplitDefParams(rawPs, ("def " + al_str(nm)))))(rps(xanModRwHdrParams(rawPs, curMod, ltyps, impenv, mods, null))), (() => {
-          const tpSet = xanModBindSyms(head(sp), new Map());
-          const nhdr = ((rawPs === null) ? nnm : cons(nnm, rps));
-          return xanLetOk((pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, new Map(), null)))(), (() => {
-            const ps1 = head(pr);
-            const bnd = tail(pr);
-            const rest0 = tail(tail(tail(f)));
-            const hasRet = (pairp(rest0) ? (al_truthy(xanArrowSymP(head(rest0))) ? pairp(tail(rest0)) : null) : null);
-            return xanLetOk((rr(
-              (
-                al_truthy(hasRet)
-                  ? xanModRwRetSpec(head(tail(rest0)), curMod, ldefs, ltyps, impenv, mods, tpSet, bnd)
-                  : cons(true, null)
-              )
-            ))(), (() => {
-              const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
-              const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
-              const capTok = (al_truthy(hasCap) ? head(rest1) : null);
-              const rest2 = (al_truthy(hasCap) ? tail(rest1) : rest1);
-              return xanLetOk((br(xanModRwClausesAndBody(rest2, curMod, ldefs, ltyps, impenv, mods, tpSet, bnd, null)))(), (() => {
-                const tail1 = (al_truthy(hasCap) ? cons(capTok, br) : br);
-                const tail2 = (al_truthy(hasRet) ? cons(sym("->"), cons(rr, tail1)) : tail1);
-                return cons(true, [cons(hd, cons(nhdr, cons(ps1, tail2)))]);
-              })());
-            })());
-          })());
-        })());
-      }
+      return xanModRwDefForm(f, curMod, ldefs, ltyps, impenv, mods);
     } else if (al_eq(hd, sym("type"))) {
       const hdr = ((xanProperListLen(f) === 3n) ? xanParseTypeHeader(head(tail(f))) : null);
       if ((hdr === null)) {
@@ -4210,7 +4367,10 @@ export function xanModCollectAll(forms: unknown, mods: unknown, modOrder: unknow
   }
 }
 
-/** Method names one trait declaration introduces, in declaration order. */
+/**
+ * Member names one trait declaration introduces, in declaration order: its methods and, as in the compiler's
+ * module pass, its associated types, so exporting a trait exports `m/Elem` with it.
+ */
 export function xanModTraitMethodNames(items: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return reverse(acc);
@@ -4222,7 +4382,11 @@ export function xanModTraitMethodNames(items: unknown, acc: unknown): unknown {
     return reverse(acc);
   } else {
     const it = head(items);
-    const msym = (al_truthy(xanDefHeadP(head(it))) ? (pairp(tail(it)) ? head(tail(it)) : null) : head(it));
+    const msym = (
+      (al_truthy(xanDefHeadP(head(it))) || al_truthy(xanModAssocEntryP(it)))
+        ? (pairp(tail(it)) ? head(tail(it)) : null)
+        : head(it)
+    );
     return xanModTraitMethodNames(tail(items), (symbolp(msym) ? cons(stringDowncase(al_str(msym)), acc) : acc));
   }
 }
@@ -4279,18 +4443,37 @@ export function xanModFlattenMods(morder: unknown, mods: unknown, acc: unknown):
     return cons(true, reverse(acc));
   } else {
     const mn = head(morder);
-    const minfo = mods.get(mn);
+    const minfo = (mods.get(mn) ?? null);
     return xanLetOk((ier(xanModBuildImpenv(al_at(minfo, 4n), mn, mods, new Map(), new Map(), new Map(), new Map(), new Map())))(fr(xanModRwFormList(al_at(minfo, 6n), mn, al_at(minfo, 1n), al_at(minfo, 2n), ier, mods, null))), xanModFlattenMods(tail(morder), mods, xanRevAppend(fr, acc)));
   }
 }
 
-/** Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads. */
+/** Add the associated type names a top-level trait body declares to the top-level type scope. */
+export function xanModTopAssocTyps(items: unknown, acc: unknown): unknown {
+  if ((!pairp(items))) {
+    return acc;
+  } else if ((al_truthy(xanModAssocEntryP(head(items))) &&
+    pairp(tail(head(items))) &&
+    symbolp(head(tail(head(items)))) &&
+    (!(head(tail(head(items))) === null)))) {
+    return xanModTopAssocTyps(tail(items), mapPut(acc, stringDowncase(al_str(head(tail(head(items))))), true));
+  } else {
+    return xanModTopAssocTyps(tail(items), acc);
+  }
+}
+
+/**
+ * Collect top-level struct, data, type alias and associated type names so top-level signatures recognize local
+ * type heads, and an unqualified import never captures a name the program itself declares.
+ */
 export function xanModCollectTopTyps(forms: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return acc;
   } else {
     const f = head(forms);
-    if ((pairp(f) &&
+    if ((pairp(f) && al_truthy(xanProperListP(f)) && al_eq(head(f), sym("trait")))) {
+      return xanModCollectTopTyps(tail(forms), xanModTopAssocTyps(tail(tail(f)), acc));
+    } else if ((pairp(f) &&
       al_truthy(xanProperListP(f)) &&
       pairp(tail(f)) &&
       symbolp(head(f)) &&
@@ -4321,7 +4504,7 @@ export function xanModCollectTopDefs(forms: unknown, acc: unknown): unknown {
       pairp(tail(f)) &&
       symbolp(head(f)) &&
       al_truthy(xanDefHeadP(head(f))))) {
-      const hdr = xanParseDefHeader(head(tail(f)));
+      const hdr = head(xanModParseWhereHdr(head(tail(f))));
       if ((hdr === null)) {
         return xanModCollectTopDefs(tail(forms), acc);
       } else {

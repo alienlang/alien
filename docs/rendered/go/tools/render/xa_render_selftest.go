@@ -136,7 +136,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -177,7 +201,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alInf(sign float64) float64 { var z float64; return sign / z }
@@ -346,35 +370,35 @@ func xarStMTf(b any) any {
 // Render `forms` to `lang` and return only the rendered output string.
 // local
 func xarStMR(forms any, lang any, ann any) any {
-	out, _d, _s, _i, _l := xarRenderProgram(forms, lang, ann)
+	out, _, _, _, _ := xarRenderProgram(forms, lang, ann)
 	return out
 }
 
 // Render `forms` with original `src` to `lang` and return only the rendered output string.
 // local
 func xarStMRs(src any, forms any, lang any, ann any) any {
-	out, _d, _s, _i, _l := xarRenderProgramSrc(src, forms, lang, ann)
+	out, _, _, _, _ := xarRenderProgramSrc(src, forms, lang, ann)
 	return out
 }
 
 // Render `forms` with original `src` to Go and return only the rendered output string.
 // local
 func xarStMRgo(src any, forms any, ann any) any {
-	out, _d, _s, _i, _l := xarRenderGoProgramSrc(src, forms, ann)
+	out, _, _, _, _ := xarRenderGoProgramSrc(src, forms, ann)
 	return out
 }
 
 // Render `forms` with original `src` to Compact Alien and return only the rendered output string.
 // local
 func xarStMRcmpSrc(src any, forms any, docmap any) any {
-	out, _d, _s, _i, _l := xarRenderCompactSrc(src, forms, docmap)
+	out, _, _, _, _ := xarRenderCompactSrc(src, forms, docmap)
 	return out
 }
 
 // Render `forms` from AST to Compact Alien and return only the rendered output string.
 // local
 func xarStMRcmp(forms any, pfx any, docmap any) any {
-	out, _d, _s, _i, _l := xarRenderCompact(forms, pfx, docmap)
+	out, _, _, _, _ := xarRenderCompact(forms, pfx, docmap)
 	return out
 }
 
@@ -511,7 +535,7 @@ func xarWhichPy() any {
 			xarWhichLocal("python3.11"),
 			xarWhichLocal("python3.10"),
 		}
-		_ok1, p1 := xarWhichPyLoop(locCands, p0, nil)
+		_, p1 := xarWhichPyLoop(locCands, p0, nil)
 		return p1
 	}
 }
@@ -678,32 +702,44 @@ func xarOkstr(ok any, err any) any {
 	}
 }
 
-// Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
+// Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 // !caps: (!io !fs !exec)
 func xarPreflightTd(td any) any {
-	print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---")
+	print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
 	{
 		py := xarWhich("python3")
 		nd := xarWhich("node")
+		tsc := xarWhich("tsc")
 		gf := xarWhich("gofmt")
 		el := xarWhich("erlc")
+		erl := xarWhich("erl")
 		rs := xarWhich("rustc")
 		gp := xarWhich("g++")
 		go_ := xarWhich("go")
+		sw := xarWhich("swiftc")
+		kt := xarWhich("kotlinc")
 		xarWriteToolCache(td, "go", go_)
 		xarWriteToolCache(td, "python3", py)
 		xarWriteToolCache(td, "node", nd)
+		xarWriteToolCache(td, "tsc", tsc)
 		xarWriteToolCache(td, "gofmt", gf)
 		xarWriteToolCache(td, "erlc", el)
+		xarWriteToolCache(td, "erl", erl)
 		xarWriteToolCache(td, "rustc", rs)
 		xarWriteToolCache(td, "g++", gp)
+		xarWriteToolCache(td, "swiftc", sw)
+		xarWriteToolCache(td, "kotlinc", kt)
 		print(alCat("  python3: ", func() any { if alEqual(py, "") { return "MISSING" }; return py }()))
 		print(alCat("  node: ", func() any { if alEqual(nd, "") { return "MISSING" }; return nd }()))
+		print(alCat("  tsc: ", func() any { if alEqual(tsc, "") { return "MISSING" }; return tsc }()))
 		print(alCat("  gofmt: ", func() any { if alEqual(gf, "") { return "MISSING" }; return gf }()))
 		print(alCat("  erlc: ", func() any { if alEqual(el, "") { return "MISSING" }; return el }()))
+		print(alCat("  erl: ", func() any { if alEqual(erl, "") { return "MISSING" }; return erl }()))
 		print(alCat("  rustc: ", func() any { if alEqual(rs, "") { return "MISSING" }; return rs }()))
 		print(alCat("  g++: ", func() any { if alEqual(gp, "") { return "MISSING" }; return gp }()))
 		print(alCat("  go: ", func() any { if alEqual(go_, "") { return "MISSING" }; return go_ }()))
+		print(alCat("  swiftc: ", func() any { if alEqual(sw, "") { return "MISSING" }; return sw }()))
+		print(alCat("  kotlinc: ", func() any { if alEqual(kt, "") { return "MISSING" }; return kt }()))
 	}
 	return print("--- end preflight ---")
 }
@@ -712,18 +748,26 @@ func xarPreflightTd(td any) any {
 // were found.
 // !caps: (!io !fs-ro !exec)
 func xarPreflight() any {
-	print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---")
+	print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/g++/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
 	{
 		py := xarWhich("python3")
 		nd := xarWhich("node")
+		tsc := xarWhich("tsc")
 		gf := xarWhich("gofmt")
 		el := xarWhich("erlc")
+		erl := xarWhich("erl")
 		gp := xarWhich("g++")
+		sw := xarWhich("swiftc")
+		kt := xarWhich("kotlinc")
 		print(alCat("  python3: ", func() any { if alEqual(py, "") { return "MISSING" }; return py }()))
 		print(alCat("  node: ", func() any { if alEqual(nd, "") { return "MISSING" }; return nd }()))
+		print(alCat("  tsc: ", func() any { if alEqual(tsc, "") { return "MISSING" }; return tsc }()))
 		print(alCat("  gofmt: ", func() any { if alEqual(gf, "") { return "MISSING" }; return gf }()))
 		print(alCat("  erlc: ", func() any { if alEqual(el, "") { return "MISSING" }; return el }()))
+		print(alCat("  erl: ", func() any { if alEqual(erl, "") { return "MISSING" }; return erl }()))
 		print(alCat("  g++: ", func() any { if alEqual(gp, "") { return "MISSING" }; return gp }()))
+		print(alCat("  swiftc: ", func() any { if alEqual(sw, "") { return "MISSING" }; return sw }()))
+		print(alCat("  kotlinc: ", func() any { if alEqual(kt, "") { return "MISSING" }; return kt }()))
 	}
 	return print("--- end preflight ---")
 }
@@ -982,12 +1026,12 @@ func xarStEffectsPureByDefault(td any) any {
 		forms,
 		src,
 		func() any {
-			pyOut, _d1, _s1, ef1, _l1 := xarRenderProgram(forms, "py", nil)
+			pyOut, _, _, ef1, _ := xarRenderProgram(forms, "py", nil)
 			return xarStMRender(
 				forms,
 				jsOut("js")(tsOut("ts"), rsOut("rust")),
 				func() any {
-					cmpOut, _d5, _s5, ef5, _l5 := xarRenderProgram(forms, "compact", nil)
+					cmpOut, _, _, ef5, _ := xarRenderProgram(forms, "compact", nil)
 					return xarWithPyJsCheck(
 						td,
 						"eff",
@@ -1092,8 +1136,8 @@ func xarStMiniAlien(td any) any {
 			forms,
 			readFile("bench/mini_alien.aln"),
 			func() any {
-				pyOut, df, _st, _imp, pyl := xarRenderProgram(forms, "py", nil)
-				jsOut, _df2, _st2, _imp2, jsl := xarRenderProgram(forms, "js", nil)
+				pyOut, df, _, _, pyl := xarRenderProgram(forms, "py", nil)
+				jsOut, _, _, _, jsl := xarRenderProgram(forms, "js", nil)
 				dtMs := xarFormatMs((sysTimeNs() - t0))
 				return xarWithPyJsCheck(
 					td,
@@ -3430,7 +3474,7 @@ func xarStErl(td any) any {
 		return xarStReport("erlang-renderer", nil, alTail(pres))
 	} else {
 		forms := alTail(pres)
-		out, df, st, ef, _lines := xarRenderProgramSrc(src, forms, "erl", nil)
+		out, df, st, ef, _ := xarRenderProgramSrc(src, forms, "erl", nil)
 		outAnn := xarStMRs(src, forms, "erl", true)
 		outNodoc := xarStMR(forms, "erl", nil)
 		ep := xarPathJoin(td, "alien_mod.erl")
@@ -3552,7 +3596,7 @@ func xarStCompactShadowKeptP(src string) bool {
 		return nil
 	} else {
 		forms := alTail(pres)
-		cmp, _a, _b, _c, _d := xarRenderCompact(forms, "", nil)
+		cmp, _, _, _, _ := xarRenderCompact(forms, "", nil)
 		cs := xarStMRcmpSrc(src, forms, nil)
 		return (alTruthy(xarStrContainsP(cmp, "(map-get-or m")) &&
 			alTruthy(xarStrContainsP(cs, "(map-get-or m")))
@@ -3561,8 +3605,8 @@ func xarStCompactShadowKeptP(src string) bool {
 
 // Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
 // container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
-// and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
-// !caps: (!io !fs !exec)
+// compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
+// !caps: (!io !fs !exec !try)
 func xarStContainersAndHelpers(td any) any {
 	src := alCat("(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n", "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n", "  (let* (((u (!vec i64)) v)\n", "         (a (map-get-or m \"a\" 99))\n", "         (b (get-or m \"nilk\" 99))\n", "         (c (map-get-or m \"missing\" 7))\n", "         (d (vec-get-or u -1 -1))\n", "         (e (vec-get-or u 9 -5))\n", "         (f (pvec-get-or p 0 -2))\n", "         (g (pvec-get-or p -9 -3))\n", "         (h (list-head-or xs 11))\n", "         (k (list-head-or nil 13)))\n", "    (list a b c d e f g h k)))\n", "(def parse-demo ((s str)) (try-parse-lisp s))\n", "(def run-demo ()\n", "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n")
 	pres := xarParseLisp(src)
@@ -3574,7 +3618,7 @@ func xarStContainersAndHelpers(td any) any {
 			forms,
 			py("py")(js("js"), ts("ts"), rs("rust"), goOut("go"), erlOut("erl")),
 			func() any {
-				cmp, _a7, _b7, _c7, _d7 := xarRenderCompact(forms, "", nil)
+				cmp, _, _, _, _ := xarRenderCompact(forms, "", nil)
 				return xarStMWithVal(
 					td,
 					(goFmtOk(goFmtErr, "ct_helpers.go", goOut, "go"))(erlcOk(erlcErr, "alien_mod.erl", erlOut, "erl")),
@@ -3741,11 +3785,13 @@ func xarStContainersAndHelpers(td any) any {
 								)
 							},
 						)
-						return xarStReport(
+						okOrig := xarStReport(
 							"containers-and-helpers",
 							ok,
 							func() any { if alTruthy(ok) { return "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok" }; return alCat("py=", alStr(pyOk), ":", xarTrim(alHead(alTail(pr))), " ", xarTrim(nth(2, pr)), " js=", alStr(jsOk), ":", xarTrim(alHead(alTail(jr))), " ", xarTrim(nth(2, jr)), " ts=", alStr(tsOk), " rs=", alStr(rsOk), " go=", alStr(goOk), ":", goFmtErr, " erl=", alStr(erlOk), ":", erlcErr, " cmp=", alStr(cmpOk), " sh=", alStr(shOk)) }(),
 						)
+						okT15 := xarT15TestRun(td)
+						return alAnd(okOrig, func() any { return okT15 })
 					}(),
 				)
 			}(),

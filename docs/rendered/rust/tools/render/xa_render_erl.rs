@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -898,9 +900,9 @@ pub fn xar_erl_render_type_list(tys: Val, env: Val, stbl: Val, tpset: Val, acc: 
 /// Resolve a user type reference in Erlang across module-qualified, module-local, and imported scopes,
 /// returning `(values rendered-name is-remote)`.
 pub fn xar_erl_resolve_type_atom(raw: Val, env: Val, stbl: Val) -> Val {
-    let kw = xar_erl_env_kw(env);
+    let kw = (if env.is_none() { HashMap::new() } else { xar_erl_env_kw(env) });
     let low = string_downcase(raw);
-    let cm = xar_erl_env_curmod(env);
+    let cm = (if env.is_none() { None } else { xar_erl_env_curmod(env) });
     if ((!cm.is_none()) && al_truthy(&(xar_mod_has_type_p(cm, low, stbl)))) {
         (xar_erl_flat_fn_name(raw, cm, kw, stbl), None)
     } else {
@@ -961,10 +963,15 @@ pub fn xar_erl_tvar_name(tp: Val) -> Val {
 pub fn xar_erl_render_type(ty0: Val, env: Val, stbl: Val, tpset: Val) -> Val {
     let ty = xar_canon_or_nil_ty(ty0);
     let eff_tp = xar_eff_tpset(tpset, stbl);
+    let kw = (if env.is_none() { HashMap::new() } else { xar_erl_env_kw(env) });
     if al_truthy(&(xar_t12_sym_lit_p(ty))) {
-        xar_t12_sym_union_erl(vec![xar_t12_sym_lit_name(ty)], xar_erl_env_kw(env), None)
+        xar_t12_sym_union_erl(vec![xar_t12_sym_lit_name(ty)], kw, None)
     } else if al_truthy(&(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env)))) {
         xar_erl_render_type(xar_t12_refine_base(ty), env, stbl, tpset)
+    } else if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_render_record(ty, "erl", kw, env, stbl, eff_tp)
+    } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
+        "term()"
     } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         let raw_sym = if al_truthy(&(isb)) {
@@ -1079,7 +1086,7 @@ pub fn xar_erl_render_type(ty0: Val, env: Val, stbl: Val, tpset: Val) -> Val {
         } else if (hn == "or") {
             let sn = xar_t12_sym_union_names(xar_flatten_or_args(args));
             if (!sn.is_none()) {
-                xar_t12_sym_union_erl(sn, xar_erl_env_kw(env), None)
+                xar_t12_sym_union_erl(sn, kw, None)
             } else {
                 let ts = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(args), env, stbl, eff_tp, None));
                 if ts.is_none() {
@@ -1124,7 +1131,11 @@ pub fn xar_erl_collect_funs_loop(forms: Val, curmod: Val, mod_ctx: Val, kw: Val,
                 let (traw, _ty) = xar_impl_hdr(f);
                 let tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl);
                 let tmod = xar_key_mod(tkey);
-                let (mems, fwds) = xar_impl_expansion_parts_in(f, tkey, curmod, stbl);
+                let (mems, fwds) = if al_truthy(&(xar_t15_impl_p(f, None, stbl))) {
+    xar_t15_erl_collect_impl_funs(f, tkey, curmod, kw, stbl)
+} else {
+    xar_impl_expansion_parts_in(f, tkey, curmod, stbl)
+};
                 let (f1, v1, e1) = xar_erl_collect_funs_loop(mems, curmod, mod_ctx, kw, stbl, funs, vars, None, exp_seen);
                 let exps1 = xar_rev_append(e1, exps);
                 let seen1 = xar_erl_add_seen_list(e1, exp_seen);
@@ -1142,8 +1153,10 @@ pub fn xar_erl_collect_funs_loop(forms: Val, curmod: Val, mod_ctx: Val, kw: Val,
                 let low = string_downcase(raw);
                 let is_mac = (hn == "defmacro");
                 let plist = head(tail(tail(f)));
-                let arity = xar_erl_count_params_loop(plist, is_mac, 0);
-                let fix_k = xar_fn_fixed_arity(plist, is_mac, 0);
+                let dar = (if al_truthy(&(is_mac)) { 0 } else { xar_t15_erl_where_arity(head(tail(f))) });
+                let arity = al_wrap((dar + xar_erl_count_params_loop(plist, is_mac, 0)));
+                let fix_k0 = xar_fn_fixed_arity(plist, is_mac, 0);
+                let fix_k = (if (fix_k0 >= 0) { al_wrap((dar + fix_k0)) } else { fix_k0 });
                 let ename = xar_erl_flat_fn_name(raw, curmod, kw, stbl);
                 let key = (if curmod.is_none() { low } else { concat(curmod, "/", low) });
                 let ea_key = concat(ename, "/", arity.to_string());
@@ -3061,8 +3074,8 @@ fn xar_erl_render_collection_call(hn: String, args: Val, n: i64, env: Val, stbl:
                 }
             }
         ),
-        "al_str"(1, "str"),
-        "al_int"(1, "int"),
+        "al_str"(1, "str", "number-to-string", "symbol-to-string"),
+        "al_int"(1, "int", "string-to-number"),
         ((hn == "f64") && (n == 1))(
             {
                 let a0_ast = head(args);
@@ -3162,6 +3175,8 @@ pub fn xar_erl_call_expr(expr: Val, env: Val, stbl: Val, in_seq: Val, lvl: Val) 
         hn,
         n,
         xar_erl_m_call(args, env, stbl),
+        (hn == "__xar_t15_call")(xar_t15_erl_render_call(args, env, stbl, lvl)),
+        (hn == "__xar_t15_generic")(xar_t15_erl_render_generic(args, env, stbl, lvl)),
         ((!al_truthy(&(xar_special_head_p(hn)))) && (!lhit.is_none()))(
             {
                 let (avals0, u1) = xar_erl_expr_list(args, env, stbl, None);

@@ -2,6 +2,8 @@
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -157,7 +159,7 @@ export function xaeSmvAddTps(tbl: unknown, tps: unknown): unknown {
   if ((tps === null)) {
     return tbl;
   } else {
-    return mapPut(tbl, " tp", xaeTparamSet(tps, tbl.get(" tp")));
+    return mapPut(tbl, " tp", xaeTparamSet(tps, (tbl.get(" tp") ?? null)));
   }
 }
 
@@ -254,7 +256,7 @@ export function xaeSmvIdSub(tps: unknown, acc: unknown): unknown {
 
 /** Applies the compiler's alias pass to a declared type when the program has aliases (it skips the pass otherwise). */
 export function xaeSmvExpandType(te: unknown, sub: unknown, tbl: unknown): unknown {
-  if (al_truthy(tbl.get(" al"))) {
+  if (al_truthy((tbl.get(" al") ?? null))) {
     return xaeSmvTa(te, sub, new Map(), tbl, 64n);
   } else {
     return te;
@@ -272,11 +274,11 @@ export function xaeSmvTa(te: unknown, submap: unknown, vis: unknown, tbl: unknow
     return te;
   } else if ((symbolp(te) && (!(te === null)))) {
     const low = stringDowncase(al_str(te));
-    const ent = tbl.get(("t:" + low));
+    const ent = (tbl.get(("t:" + low)) ?? null);
     if (submap.has(low)) {
-      return submap.get(low);
+      return (submap.get(low) ?? null);
     } else if ((ent === null)) {
-      if (((al_len(vis) > 0n) && al_equal(tbl.get(("n:" + low)), 0n))) {
+      if (((al_len(vis) > 0n) && al_equal((tbl.get(("n:" + low)) ?? null), 0n))) {
         return [sym("struct"), te];
       } else {
         return te;
@@ -288,7 +290,7 @@ export function xaeSmvTa(te: unknown, submap: unknown, vis: unknown, tbl: unknow
     }
   } else if ((pairp(te) && symbolp(head(te)) && (!(head(te) === null)) && al_truthy(xaeProperListP(te)))) {
     const hs = stringDowncase(al_str(head(te)));
-    const ent = tbl.get(("t:" + hs));
+    const ent = (tbl.get(("t:" + hs)) ?? null);
     if ((al_equal(hs, "struct") || al_equal(hs, "fn"))) {
       return te;
     } else if ((ent === null)) {
@@ -328,7 +330,7 @@ export function xaeSmvBindSub(tps: unknown, vals: unknown, acc: unknown): unknow
 
 /** Variant record #(type nfields) of a lowercase name, or nil. */
 export function xaeSmvVar(tbl: unknown, nm: string): unknown {
-  return tbl.get(("v:" + nm));
+  return (tbl.get(("v:" + nm)) ?? null);
 }
 
 /**
@@ -531,7 +533,7 @@ export function xaeSmvDetectPat(stk: unknown, tbl: unknown): unknown {
       if ((v === null)) {
         return xaeSmvDetectPat(tail(stk), tbl);
       } else {
-        return tbl.get(("d:" + al_at(v, 0n)));
+        return (tbl.get(("d:" + al_at(v, 0n))) ?? null);
       }
     }
   } else if (symbolp(head(stk))) {
@@ -543,7 +545,7 @@ export function xaeSmvDetectPat(stk: unknown, tbl: unknown): unknown {
       if ((v === null)) {
         return xaeSmvDetectPat(tail(stk), tbl);
       } else {
-        return tbl.get(("d:" + al_at(v, 0n)));
+        return (tbl.get(("d:" + al_at(v, 0n))) ?? null);
       }
     }
   } else {
@@ -860,10 +862,10 @@ export function xaeSmvResolve(rt: unknown, tbl: unknown, fntps: unknown): unknow
     return null;
   } else if (symbolp(rt)) {
     const s = stringDowncase(al_str(rt));
-    if (((tbl.get(" tp")).has(s) || fntps.has(s))) {
+    if (((tbl.get(" tp") ?? null).has(s) || fntps.has(s))) {
       return null;
     } else {
-      const d = tbl.get(("d:" + s));
+      const d = (tbl.get(("d:" + s)) ?? null);
       if ((d === null)) {
         return null;
       } else {
@@ -871,7 +873,7 @@ export function xaeSmvResolve(rt: unknown, tbl: unknown, fntps: unknown): unknow
       }
     }
   } else if ((pairp(rt) && symbolp(head(rt)) && (!(head(rt) === null)) && al_truthy(xaeProperListP(rt)))) {
-    const d = tbl.get(("d:" + stringDowncase(al_str(head(rt)))));
+    const d = (tbl.get(("d:" + stringDowncase(al_str(head(rt))))) ?? null);
     if ((d === null)) {
       return null;
     } else {
@@ -1123,8 +1125,8 @@ export function xaeSmvPtChk(pat: unknown, allowAdt: unknown, tbl: unknown): unkn
       } else {
         return xaeRaise("match: cons pattern expects 2 args");
       }
-    } else if ((!(tbl.get(("s:" + hn)) === null))) {
-      if ((xaeProperListLenLoop(args, 0n) === tbl.get(("s:" + hn)))) {
+    } else if ((!((tbl.get(("s:" + hn)) ?? null) === null))) {
+      if ((xaeProperListLenLoop(args, 0n) === (tbl.get(("s:" + hn)) ?? null))) {
         return xaeSmvPtChkList(args, allowAdt, tbl);
       } else {
         return xaeRaise(("match: wrong arity for struct " + hn));
@@ -1291,7 +1293,7 @@ export function xaeSmvNormAdt(scls: unknown, acc: unknown): unknown {
  */
 export function xaeSmvScrutTargs(scrut: unknown, tname: string, mtp: unknown): unknown {
   if ((symbolp(scrut) && (!(scrut === null)) && (!(mtp === null)))) {
-    const rt = mtp.get(stringDowncase(al_str(scrut)));
+    const rt = (mtp.get(stringDowncase(al_str(scrut))) ?? null);
     if ((pairp(rt) &&
       symbolp(head(rt)) &&
       (!(head(rt) === null)) &&
@@ -2077,7 +2079,7 @@ export function xaeTraitTopoVisit(nm: string, nmap: unknown, path: unknown, done
   } else if ((!nmap.has(nm))) {
     return [done, acc];
   } else {
-    const f = nmap.get(nm);
+    const f = (nmap.get(nm) ?? null);
     const [d2, a2] = xaeTraitTopoSupers(xaeTraitFormSupers(f), nmap, cons(nm, path), done, acc);
     return [mapPut(d2, nm, true), cons(f, a2)];
   }
@@ -2100,7 +2102,7 @@ export function xaeTraitTopoLoop(fs: unknown, nmap: unknown, done: unknown, acc:
   } else {
     const f = head(fs);
     const nm = xaeTraitFormName(f);
-    if ((al_equal(nm, "") || (!(al_eq(nmap.get(nm), f))))) {
+    if ((al_equal(nm, "") || (!(al_eq((nmap.get(nm) ?? null), f))))) {
       return xaeTraitTopoLoop(tail(fs), nmap, done, cons(f, acc));
     } else {
       const [d2, a2] = xaeTraitTopoVisit(nm, nmap, null, done, acc);
@@ -2360,7 +2362,7 @@ export function xaeTraitChkUnqualImports(forms: unknown, unqual: unknown): boole
       if ((hit === null)) {
         return xaeTraitChkUnqualImports(tail(forms), unqual);
       } else {
-        const qn = tail(unqual.get(head(hit)));
+        const qn = tail((unqual.get(head(hit)) ?? null));
         return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with imported " + qn + " in this unit"));
       }
     } else {
@@ -2450,27 +2452,29 @@ export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
       : expanded1
   );
   const _pv1 = (al_truthy(hasmac) ? xaePrevalidate(expanded) : true);
-  const smap1 = xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv));
+  const smap1 = xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)));
   const _smv = xaeSmvProgram(expanded, smap1);
   const _tchk = xaeValidateTopTypes(expanded, smap1);
   const _t12 = xaeT12StaticProgram(expanded, smap1);
-  const smap1d = xaeXatPrescanDefs(expanded, smap1);
+  const expandedT15 = xaeT15StaticAndRewrite(expanded, smap1);
+  const smap1d = xaeXatPrescanDefs(expandedT15, smap1);
   const g1 = xaeGenvWithStructs(genv, smap1d);
   const g2 = (
     al_eq(al_at(genv, 17n), sym("check-maps"))
       ? mapPut(g1, 17n, (
-        ((!al_truthy(hasmac)) && (!al_truthy(hasm)) && al_truthy(xaePlainMapProgramP(expanded)))
+        ((!al_truthy(hasmac)) && (!al_truthy(hasm)) && al_truthy(xaePlainMapProgramP(expandedT15)))
           ? sym("plain-maps")
           : null
       ))
       : g1
   );
-  const [v, ng] = xaeEvalFormsLoop(xaeTraitOrder(expanded), g2, null);
+  const [v, ng] = xaeEvalFormsLoop(xaeTraitOrder(expandedT15), g2, null);
   const smap2 = xaeGenvStructs(ng);
   xaeImplChkPending(reverse(al_map_get_or(smap2, sym("__xat_pending_sup"), null)), smap2);
-  if (((!(smap2.get(sym("__xat_any_gen")) === null)) ||
-    (!(smap2.get(sym("__xat_any_trait")) === null)))) {
-    xaeXatAuditProgram(expanded, smap2);
+  xaeT15ChkPending(reverse(al_map_get_or(smap2, sym("__xat_t15_pending"), null)), smap2);
+  if (((!((smap2.get(sym("__xat_any_gen")) ?? null) === null)) ||
+    (!((smap2.get(sym("__xat_any_trait")) ?? null) === null)))) {
+    xaeXatAuditProgram(expandedT15, smap2);
   } else {
     true;
   }
@@ -2495,7 +2499,7 @@ export function xaeBXaJitCall(args: unknown, genv: unknown): unknown {
   if ((!bm1.has(fnSym))) {
     return xaeRaise(("Unknown user function in xa-jit-call: " + fnName));
   } else {
-    const fn = bm1.get(fnSym);
+    const fn = (bm1.get(fnSym) ?? null);
     if ((al_eq(fn, preVal) ||
       (!al_truthy(functionp(fn))) ||
       (!(al_eq(al_at(fn(), 0n), sym("xae-clo")) || al_eq(al_at(fn(), 0n), sym("xae-raw-ctor")))))) {
@@ -2613,7 +2617,7 @@ export function xaeBForce(args: unknown, genv: unknown): unknown {
     const fc = xaeGenvFcache(genv);
     const cmap = tail(fc);
     if (((fid >= 0n) && cmap.has(fid))) {
-      return [cmap.get(fid), genv];
+      return [(cmap.get(fid) ?? null), genv];
     } else {
       const [v, ng] = xaeApplyTask(thunk, null, genv);
       const sv = xaeSingle(v);
@@ -2941,7 +2945,7 @@ export function xaeMapMergeLoop(b: ReadonlyMap<unknown, unknown>, ks: readonly u
     return acc;
   } else {
     const k = head(ks);
-    return xaeMapMergeLoop(b, tail(ks), xaeMapPutEq(acc, k, b.get(k), plain), plain);
+    return xaeMapMergeLoop(b, tail(ks), xaeMapPutEq(acc, k, (b.get(k) ?? null), plain), plain);
   }
 }
 

@@ -259,7 +259,7 @@ function xaBeA64NormQvalMapAlist(ks, m, acc) {
     return reverse(acc);
   } else {
     const k = head(ks);
-    return xaBeA64NormQvalMapAlist(tail(ks), m, cons(cons(k, m.get(k)), acc));
+    return xaBeA64NormQvalMapAlist(tail(ks), m, cons(cons(k, (m.get(k) ?? null)), acc));
   }
 }
 
@@ -321,7 +321,7 @@ function xaBeA64NormQval(x) {
 
 /** Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>". */
 function xaBeA64FnLbl(fname, fnLblMap) {
-  const h = ((fnLblMap === null) ? null : fnLblMap.get(fname));
+  const h = ((fnLblMap === null) ? null : (fnLblMap.get(fname) ?? null));
   if ((h === null)) {
     return ("xfn_" + fname);
   } else {
@@ -342,7 +342,7 @@ function xaBeA64CloLbl(fname, fnLblMap) {
       return null;
     }
   } else {
-    const h = ((fnLblMap === null) ? null : fnLblMap.get(fname));
+    const h = ((fnLblMap === null) ? null : (fnLblMap.get(fname) ?? null));
     if ((!(h === null))) {
       return nth(1n, h);
     } else {
@@ -358,7 +358,7 @@ function xaBeA64CloLbl(fname, fnLblMap) {
 
 /** Look up a compiled function's declared fixed arity in the label map, or -1. */
 function xaBeA64FnArity(fname, fnLblMap) {
-  const h = ((fnLblMap === null) ? null : fnLblMap.get(fname));
+  const h = ((fnLblMap === null) ? null : (fnLblMap.get(fname) ?? null));
   if ((h === null)) {
     return -1n;
   } else {
@@ -784,7 +784,7 @@ function xaBeA64VCopyWord(base, ebits, rd, rn, idx) {
 
 /** Look up a label's resolved virtual address in the assembler symbol table, enforcing code-label checks. */
 function xaBeA64LookupLbl(name, lbls, codeP) {
-  const info = ((lbls === null) ? null : lbls.get(name));
+  const info = ((lbls === null) ? null : (lbls.get(name) ?? null));
   if ((info === null)) {
     throw new Error(("Unknown AArch64 label: " + al_str(name)));
   } else if (pairp(info)) {
@@ -3367,7 +3367,7 @@ function xaBeA64ObjOpt(opts, key, default_) {
       return xaBeA64ObjOpt(tail(opts), key, default_);
     }
   } else {
-    const v = opts.get(key);
+    const v = (opts.get(key) ?? null);
     if ((v === null)) {
       return default_;
     } else {
@@ -3447,7 +3447,7 @@ function xaBeA64ObjCollectDefs(forms, sec, lbls, kind, seen, acc) {
       if (((!stringp(nm)) || seen.has(nm))) {
         return xaBeA64ObjCollectDefs(tail(forms), sec, lbls, kind, seen, acc);
       } else {
-        const info = lbls.get(nm);
+        const info = (lbls.get(nm) ?? null);
         const off = (pairp(info) ? head(info) : info);
         return xaBeA64ObjCollectDefs(tail(forms), sec, lbls, kind, mapPut(seen, nm, true), cons(xaObjMkSym(nm, sec, off, 0n, kind), acc));
       }
@@ -3484,7 +3484,7 @@ function xaBeA64ObjResolveGlobals(gdefs, textLbls, dataLbls, bssLbls, acc) {
     } else {
       const cname = (stringp(g) ? g : ((pairp(g) && (xaListLen(g) >= 5n)) ? xaObjSymName(g) : (pairp(g) ? head(g) : (() => { throw new Error("xa-be-a64-emit-obj-bundle: invalid global-def"); })())));
       const lname = (stringp(g) ? g : ((pairp(g) && (xaListLen(g) >= 5n)) ? (stringp(xaObjSymOff(g)) ? xaObjSymOff(g) : cname) : (pairp(g) ? tail(g) : cname)));
-      const sym_2 = (textLbls.has(lname) ? xaObjMkSym(cname, sym("text"), head(textLbls.get(lname)), 0n, sym("func")) : (dataLbls.has(lname) ? xaObjMkSym(cname, sym("data"), head(dataLbls.get(lname)), 0n, sym("obj")) : (bssLbls.has(lname) ? xaObjMkSym(cname, sym("bss"), bssLbls.get(lname), 0n, sym("obj")) : (() => { throw new Error(("xa-be-a64-emit-obj-bundle: global symbol not defined: " + al_str(lname))); })())));
+      const sym_2 = (textLbls.has(lname) ? xaObjMkSym(cname, sym("text"), head((textLbls.get(lname) ?? null)), 0n, sym("func")) : (dataLbls.has(lname) ? xaObjMkSym(cname, sym("data"), head((dataLbls.get(lname) ?? null)), 0n, sym("obj")) : (bssLbls.has(lname) ? xaObjMkSym(cname, sym("bss"), (bssLbls.get(lname) ?? null), 0n, sym("obj")) : (() => { throw new Error(("xa-be-a64-emit-obj-bundle: global symbol not defined: " + al_str(lname))); })())));
       return xaBeA64ObjResolveGlobals(tail(gdefs), textLbls, dataLbls, bssLbls, cons(sym_2, acc));
     }
   }

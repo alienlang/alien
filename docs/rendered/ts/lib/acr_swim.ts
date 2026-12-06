@@ -366,7 +366,7 @@ export namespace acr_swim {
     if ((ks === null)) {
       return acc;
     } else {
-      return collectMembersLoop(tail(ks), m, cons(m.get(head(ks)), acc));
+      return collectMembersLoop(tail(ks), m, cons((m.get(head(ks)) ?? null), acc));
     }
   }
 
@@ -376,7 +376,7 @@ export namespace acr_swim {
     if ((ks === null)) {
       return acc;
     } else {
-      const mb = m.get(head(ks));
+      const mb = (m.get(head(ks)) ?? null);
       return collectAliveIdsLoop(tail(ks), m, (al_eq(swimmemberStatus(mb), sym("alive")) ? cons(swimmemberId(mb), acc) : acc));
     }
   }
@@ -387,7 +387,7 @@ export namespace acr_swim {
     if ((ks === null)) {
       return acc;
     } else {
-      const mb = m.get(head(ks));
+      const mb = (m.get(head(ks)) ?? null);
       return buildRumorsLoop(tail(ks), m, cons(
         makeSwimrumor(
           swimmemberId(mb),
@@ -414,7 +414,7 @@ export namespace acr_swim {
       return acc;
     } else {
       const k = head(ks);
-      return encodeCrdtsLoop(tail(ks), cm, mapPut(acc, k, crdt.crdtEncode(cm.get(k))));
+      return encodeCrdtsLoop(tail(ks), cm, mapPut(acc, k, crdt.crdtEncode((cm.get(k) ?? null))));
     }
   }
 
@@ -432,11 +432,11 @@ export namespace acr_swim {
       return cm;
     } else {
       const k = head(ks);
-      const dec = crdt.crdtDecode(wire.get(k));
+      const dec = crdt.crdtDecode((wire.get(k) ?? null));
       if ((dec === null)) {
         return mergeCrdtWireLoop(tail(ks), wire, cm);
       } else {
-        const nv = (cm.has(k) ? crdt.crdtMerge(cm.get(k), dec) : dec);
+        const nv = (cm.has(k) ? crdt.crdtMerge((cm.get(k) ?? null), dec) : dec);
         return mergeCrdtWireLoop(tail(ks), wire, mapPut(cm, k, nv));
       }
     }
@@ -460,7 +460,7 @@ export namespace acr_swim {
       return acc;
     } else {
       const k = head(ks);
-      const mb = m.get(k);
+      const mb = (m.get(k) ?? null);
       const st = swimmemberStatus(mb);
       const ok = (
         (!(al_equal(k, skip1)))
@@ -534,8 +534,8 @@ export namespace acr_swim {
   function gossipToPeers(st: SwimState, rumors: readonly SwimRumor[], wire: ReadonlyMap<string, string>, fanout: bigint): bigint {
     const peers = collectPeersLoop(mapKeys(swimstateMembers(st)), swimstateMembers(st), swimstateId(st), "", null, null);
     const picked = pickKMembers(peers, fanout, swimstateRng(st), null);
-    sendToMembers(head(picked), SwimGossip(rumors, wire));
-    return tail(picked);
+    sendToMembers(picked[0], SwimGossip(rumors, wire));
+    return picked[1];
   }
 
   /** Refute a non-alive rumor about this node by bumping incarnation to rinc + 1 and gossiping ALIVE. */
@@ -594,7 +594,7 @@ export namespace acr_swim {
           return withMembers(st, mapPut(members, rid, makeSwimmember(rid, rpid, rst, rinc, since)));
         }
       } else {
-        const cur = members.get(rid);
+        const cur = (members.get(rid) ?? null);
         const curInc = swimmemberIncarnation(cur);
         const wins = (
           al_bool((rinc > curInc)) ||
@@ -628,7 +628,7 @@ export namespace acr_swim {
     if ((!members.has(targetId))) {
       return st;
     } else {
-      const cur = members.get(targetId);
+      const cur = (members.get(targetId) ?? null);
       if ((!(al_eq(swimmemberStatus(cur), sym("alive"))))) {
         return st;
       } else {
@@ -649,7 +649,7 @@ export namespace acr_swim {
       return cons(m, promoted);
     } else {
       const k = head(ks);
-      const mb = m.get(k);
+      const mb = (m.get(k) ?? null);
       if (((!(al_equal(k, myId))) &&
         al_eq(swimmemberStatus(mb), sym("suspect")) &&
         (al_wrap((now - swimmemberSinceNs(mb))) >= susTmoNs))) {
@@ -669,11 +669,11 @@ export namespace acr_swim {
     const susNs = msToNs(swimconfigSuspectTimeoutMs(swimstateCfg(st)));
     const m = swimstateMembers(st);
     const res = promoteSuspectsLoop(mapKeys(m), m, swimstateId(st), now, susNs, null);
-    const deadRs = tail(res);
+    const deadRs = res[1];
     if ((deadRs === null)) {
       return st;
     } else {
-      const st2 = withMembers(st, head(res));
+      const st2 = withMembers(st, res[0]);
       const rng2 = gossipToPeers(st2, deadRs, stateCrdtWire(st2), swimconfigGossipFanout(swimstateCfg(st2)));
       return withRng(st2, rng2);
     }
@@ -686,7 +686,7 @@ export namespace acr_swim {
       return m;
     } else {
       const k = head(ks);
-      const mb = m.get(k);
+      const mb = (m.get(k) ?? null);
       return dropExpiredDead(tail(ks), (
         ((!(al_equal(k, myId))) &&
           al_eq(swimmemberStatus(mb), sym("dead")) &&
@@ -703,7 +703,7 @@ export namespace acr_swim {
     if ((ks === null)) {
       return cons(cnt, bestId);
     } else {
-      const mb = m.get(head(ks));
+      const mb = (m.get(head(ks)) ?? null);
       if (al_eq(swimmemberStatus(mb), sym("dead"))) {
         if (((cnt === 0n) || (swimmemberSinceNs(mb) < bestNs))) {
           return oldestDeadLoop(tail(ks), m, al_wrap((cnt + 1n)), head(ks), swimmemberSinceNs(mb));
@@ -720,10 +720,10 @@ export namespace acr_swim {
   // local
   function capDead(m: ReadonlyMap<string, SwimMember>): ReadonlyMap<string, SwimMember> {
     const r = oldestDeadLoop(mapKeys(m), m, 0n, "", 0n);
-    if ((head(r) <= swimDeadCap())) {
+    if ((r[0] <= swimDeadCap())) {
       return m;
     } else {
-      return capDead(mapDel(m, tail(r)));
+      return capDead(mapDel(m, r[1]));
     }
   }
 
@@ -773,7 +773,7 @@ export namespace acr_swim {
     const cfg = swimstateCfg(st);
     const helpers = collectPeersLoop(mapKeys(swimstateMembers(st)), swimstateMembers(st), swimstateId(st), tid, true, null);
     const picked = pickKMembers(helpers, swimconfigIndirectK(cfg), swimstateRng(st), null);
-    const chosen = head(picked);
+    const chosen = picked[0];
     if (((chosen === null) || (tpid === null))) {
       return withProbe(markSuspect(st, tid, now), idleProbe());
     } else {
@@ -784,7 +784,7 @@ export namespace acr_swim {
         tid,
         tpid,
         al_wrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg))))
-      )), tail(picked));
+      )), picked[1]);
     }
   }
 
@@ -886,7 +886,7 @@ export namespace acr_swim {
         return withProbeRound(st, pr, swimstateNextSeq(st), nextP, swimstateRng(st));
       } else {
         const tid = rrPick(peers, swimstateProbeCursor(st), "", null, swimmemberId(head(peers)));
-        const tpid = swimmemberNodePid(members.get(tid));
+        const tpid = swimmemberNodePid((members.get(tid) ?? null));
         const seq = swimstateNextSeq(st);
         const rumors = stateRumors(st);
         const wire = stateCrdtWire(st);
@@ -1030,10 +1030,10 @@ export namespace acr_swim {
   /** @caps !actors */
   function onIndirectAck(st: SwimState, seq: bigint, targetId: string, targetPid: SwimPid, requester: SwimPid): SwimState {
     const r = takeRelay(swimstateRelays(st), seq, targetId, targetPid, requester, null);
-    if ((!al_truthy(head(r)))) {
+    if ((!al_truthy(r[0]))) {
       return st;
     } else {
-      const st1 = withRelays(st, tail(r));
+      const st1 = withRelays(st, r[1]);
       send(requester, SwimAck(seq, targetId, targetPid, stateRumors(st1), stateCrdtWire(st1)));
       return st1;
     }
@@ -1140,7 +1140,7 @@ export namespace acr_swim {
   export function swimStateMember(st: SwimState, id: string): SwimMember | null {
     const m = swimstateMembers(st);
     if (m.has(id)) {
-      return m.get(id);
+      return (m.get(id) ?? null);
     } else {
       return null;
     }
@@ -1274,11 +1274,11 @@ export namespace acr_swim {
         const val = __xar_m.val;
         const replyTo = __xar_m.replyTo;
         const cm = swimstateCrdts(st0);
-        if ((cm.has(key) && (!(al_truthy(crdt.crdtSameVariant(cm.get(key), val)))))) {
+        if ((cm.has(key) && (!(al_truthy(crdt.crdtSameVariant((cm.get(key) ?? null), val)))))) {
           send(replyTo, SwimRejected(swimstateMe(st0), "incompatible CRDT variant for key"));
           return swimLoop(st0);
         } else {
-          const nv = (cm.has(key) ? crdt.crdtMerge(cm.get(key), val) : val);
+          const nv = (cm.has(key) ? crdt.crdtMerge((cm.get(key) ?? null), val) : val);
           const st1 = withCrdts(st0, mapPut(cm, key, nv));
           const rng2 = gossipToPeers(st1, stateRumors(st1), stateCrdtWire(st1), swimconfigGossipFanout(swimstateCfg(st1)));
           send(replyTo, SwimOk(swimstateMe(st1)));
@@ -1289,7 +1289,7 @@ export namespace acr_swim {
         const key = __xar_m.key;
         const replyTo = __xar_m.replyTo;
         const cm = swimstateCrdts(st0);
-        const v = (cm.has(key) ? cm.get(key) : null);
+        const v = (cm.has(key) ? (cm.get(key) ?? null) : null);
         send(replyTo, SwimStateAns(swimstateMe(st0), v));
         return swimLoop(st0);
       }
@@ -1299,7 +1299,7 @@ export namespace acr_swim {
         const replyTo = __xar_m.replyTo;
         const m = swimstateMembers(st0);
         if (m.has(targetId)) {
-          const tpid = swimmemberNodePid(m.get(targetId));
+          const tpid = swimmemberNodePid((m.get(targetId) ?? null));
           const rumor = makeSwimrumor(targetId, tpid, sym("suspect"), inc);
           const st1 = applyRumor(st0, rumor, sysTimeNs());
           const allPeers = collectPeersLoop(mapKeys(swimstateMembers(st1)), swimstateMembers(st1), swimstateId(st1), "", null, null);

@@ -105,11 +105,35 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -119,7 +143,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
 func xaBeX64PeepAlGet(k any, al any) any {
@@ -3711,7 +3735,7 @@ func xaBeX64CollectBlkArities(insts any, i any, n any, fnLblMap any, m any) any 
 			if stringp(op0) {
 				return op0
 			} else if symbolp(op0) {
-				return symbolToString(op0)
+				return alStr(op0)
 			} else {
 				return alStr(op0)
 			}
@@ -3747,7 +3771,7 @@ func xaBeX64CollectFnArities(blks any, i any, n any, fnLblMap any, m any) any {
 				if stringp(top0) {
 					return top0
 				} else if symbolp(top0) {
-					return symbolToString(top0)
+					return alStr(top0)
 				} else {
 					return alStr(top0)
 				}

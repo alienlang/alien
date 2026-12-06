@@ -136,7 +136,9 @@ xa_ref_param_head_p(S) ->
         "t",
         "nil",
         "_",
-        "any"
+        "any",
+        "record",
+        "!record"
     ).
 
 %% True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
@@ -583,24 +585,27 @@ xa_ref_rewrap_opt(Base, Depth) ->
 %% Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
 %% name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
 xa_ref_type_pred_base(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
-    case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
-        true -> P = xa_ref_alias_pred(xa_ref_low(Rawt), To, Rtab),
-        case (P =:= nil orelse P =:= []) of
-            true -> nil;
-            false -> al_cons(Rawt, P)
-        end;
-        false -> Kind = xa_ref_spec_kind(Rawt, Tnames, Tpset),
-        _Chk = xa_ref_chk_spec(Kind, Rawt, Ctx),
-        case (not (Kind =:= 2)) of
-            true -> nil;
-            false ->
-                Base = al_car(Rawt),
-                Inner = xa_ref_bind_pred(xa_ref_conj_list(al_cdr(al_cdr(Rawt))), al_nth(1, Rawt), To),
-                Outer = case is_atom(Base) of
-                    true -> xa_ref_alias_pred(xa_ref_low(Base), To, Rtab);
-                    false -> nil
-                end,
-                al_cons(Base, xa_ref_conj(Outer, Inner))
+    case (not al_null(xa_rec_refine_target(Rawt, xa_sb_get_val(" ?recalias", Rtab)))) of
+        true -> xa_rec_refine_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx, xa_sb_get_val(" ?recalias", Rtab));
+        false -> case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
+            true -> P = xa_ref_alias_pred(xa_ref_low(Rawt), To, Rtab),
+            case (P =:= nil orelse P =:= []) of
+                true -> nil;
+                false -> al_cons(Rawt, P)
+            end;
+            false -> Kind = xa_ref_spec_kind(Rawt, Tnames, Tpset),
+            _Chk = xa_ref_chk_spec(Kind, Rawt, Ctx),
+            case (not (Kind =:= 2)) of
+                true -> nil;
+                false ->
+                    Base = al_car(Rawt),
+                    Inner = xa_ref_bind_pred(xa_ref_conj_list(al_cdr(al_cdr(Rawt))), al_nth(1, Rawt), To),
+                    Outer = case is_atom(Base) of
+                        true -> xa_ref_alias_pred(xa_ref_low(Base), To, Rtab);
+                        false -> nil
+                    end,
+                    al_cons(Base, xa_ref_conj(Outer, Inner))
+            end
         end
     end.
 
@@ -660,7 +665,11 @@ xa_ref_rw_binders(Ps, Rtab, Tnames, Tpset, Ctx, Acc) ->
 %% `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx) ->
     case (is_atom(Rawret) andalso (not (Rawret =:= nil orelse Rawret =:= []))) of
-        true -> P = xa_ref_alias_pred(xa_ref_low(Rawret), result, Rtab),
+        true -> P = case xa_ref_alias_pred(xa_ref_low(Rawret), result, Rtab) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                al_cdr(xa_rec_refine_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx, xa_sb_get_val(" ?recalias", Rtab)))
+        end,
         case (P =:= nil orelse P =:= []) of
             true -> Rawret;
             false -> [Rawret, P]
@@ -819,17 +828,22 @@ xa_ref_rw_data(F, Rtab, Tnames) ->
     [al_car(F) | al_cons(Hdr, xa_ref_rw_vars(al_cdr(al_cdr(F)), Rtab, Tnames, Tpset, Ctx, nil))].
 
 %% Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
-%% existing expander validates and expands; the predicate lives on in the refinement table.
+%% existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
+%% keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
 xa_ref_rw_type_form(F, Tnames) ->
     case (al_null(xa_proper_list_p(F)) orelse (not (xa_list_len(F) =:= 3))) of
         true -> F;
         false ->
             Hdr = al_nth(1, F),
             Tgt = al_nth(2, F),
-            Kind = xa_ref_spec_kind(Tgt, Tnames, xa_ref_hdr_tpset(Hdr)),
+            Tpset = xa_ref_hdr_tpset(Hdr),
+            Kind = xa_ref_spec_kind(Tgt, Tnames, Tpset),
             case (Kind =:= 2) of
                 true -> [al_car(F), Hdr, al_car(Tgt)];
-                false -> F
+                false -> case al_truthy(xa_rec_type_p(Tgt)) of
+                    true -> [al_car(F), Hdr, xa_rec_strip_ref(Tgt, Tnames, Tpset)];
+                    false -> F
+                end
             end
     end.
 
@@ -1190,7 +1204,8 @@ xa_ref_binders_refined_p(Ps) ->
             al_pairp(al_cdr(al_car(Ps))) andalso
             al_pairp(al_nth(1, al_car(Ps))) andalso
             al_truthy(xa_proper_list_p(al_nth(1, al_car(Ps)))) andalso
-            (xa_list_len(al_nth(1, al_car(Ps))) >= 3)) of
+            ((xa_list_len(al_nth(1, al_car(Ps))) >= 3) orelse
+                al_truthy(xa_rec_ref_scan_p(al_nth(1, al_car(Ps)))))) of
             true -> true;
             false -> xa_ref_binders_refined_p(al_cdr(Ps))
         end
@@ -1206,7 +1221,7 @@ xa_ref_vars_refined_p(Vs) ->
         end
     end.
 
-%% True when a definition's `->` return annotation nests an inline refinement spec.
+%% True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 xa_ref_ret_refined_p(Rest) ->
     Sig = xa_split_defun_sig(Rest),
     case al_truthy(al_nth(0, Sig)) of
@@ -1215,7 +1230,11 @@ xa_ref_ret_refined_p(Rest) ->
                 true ->
                     case al_truthy(xa_proper_list_p(al_nth(1, Sig))) of
                         true ->
-                            (xa_list_len(al_nth(1, Sig)) >= 3);
+                            case (xa_list_len(al_nth(1, Sig)) >= 3) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_rec_ref_scan_p(al_nth(1, Sig))
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -1241,7 +1260,7 @@ xa_ref_needs_top_p(Forms) ->
                         (xa_list_len(F) =:= 3) andalso
                         al_pairp(al_nth(2, F)) andalso
                         al_truthy(xa_proper_list_p(al_nth(2, F))) andalso
-                        (xa_list_len(al_nth(2, F)) >= 3)) of
+                        ((xa_list_len(al_nth(2, F)) >= 3) orelse al_truthy(xa_rec_ref_scan_p(al_nth(2, F))))) of
                         true -> true;
                         false -> case (al_truthy(xa_str_in(Hn, "struct", "defstruct")) andalso
                             al_truthy(xa_ref_binders_refined_p(al_cdr(al_cdr(F))))) of
@@ -1506,7 +1525,12 @@ xa_ref_desugar(Forms) ->
         false ->
             Tnames = xa_ref_collect_tnames(Forms, nil),
             Col = xa_ref_collect_refs(Forms, Tnames, nil, nil, nil),
-            Rtab = xa_ref_resolve_all(al_nth(2, Col), al_nth(0, Col), al_nth(1, Col), nil),
+            Rtab0 = xa_ref_resolve_all(al_nth(2, Col), al_nth(0, Col), al_nth(1, Col), nil),
+            Ratab = xa_rec_collect_aliases(Forms, nil),
+            Rtab = case (Ratab =:= nil orelse Ratab =:= []) of
+                true -> Rtab0;
+                false -> xa_avl_put(" ?recalias", Ratab, Rtab0)
+            end,
             _Self = xa_ref_chk_no_self(al_nth(2, Col), Rtab),
             Top = xa_ref_rw_top(Forms, Rtab, Tnames, nil),
             xa_ref_rw_lams(Top, Rtab, Tnames, nil)

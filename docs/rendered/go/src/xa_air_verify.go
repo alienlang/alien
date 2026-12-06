@@ -88,7 +88,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -4753,7 +4777,7 @@ func xaAirVCheckEntryNamesLoop(xs any, fnName any, fnMap any, seenAliases any, e
 	} else {
 		x := alHead(xs)
 		if (stringp(x) || symbolp(x)) {
-			anm := func() any { if stringp(x) { return x }; return symbolToString(x) }()
+			anm := func() any { if stringp(x) { return x }; return alStr(x) }()
 			e1 := func() any { if (!(alTruthy(xaSbHasP(anm, seenAliases)))) { return errs }; return xaAirVPushErr(errs, fnName, nil, nil, alCat("Duplicate entry alias ", anm)) }()
 			e2 := func() any { if (!(alTruthy(xaSbHasP(anm, fnMap)))) { return e1 }; return xaAirVPushErr(e1, fnName, nil, nil, alCat("Entry alias collides with function name ", anm)) }()
 			e3 := func() any { if (xaAirVReservedEntryLblP(anm) == nil) { return e2 }; return xaAirVPushErr(e2, fnName, nil, nil, alCat("Entry alias collides with reserved label ", anm)) }()

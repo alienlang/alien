@@ -431,7 +431,7 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                     case (not is_list(dv)) of
                         true -> xaire_trap("type", "rt_b_string_to_number expects string");
                         false ->
-                            Iv = string_to_number(dv),
+                            Iv = al_int(dv),
                             {values, true, [
                         case al_truthy(xaire_fixnum_p(Iv)) of
                             true -> Iv;
@@ -499,7 +499,7 @@ xaire_call_rt_conv(Rname, Vals, St) ->
                         end
                     ]};
                             false -> case is_list(dv) of
-                                true -> Iv = string_to_number(dv),
+                                true -> Iv = al_int(dv),
                                 {values, true, [
                         case al_truthy(xaire_fixnum_p(Iv)) of
                             true -> Iv;
@@ -1208,7 +1208,7 @@ xaire_host_load_shortcut(Op, Mty, Base, Off, Dgen) ->
                                                                                                     (Off == 5)) of
                                                                                                     true -> {values, true, case (Dv =:= true) of
     true -> "t";
-    false -> string:lowercase(symbol_to_string(Dv))
+    false -> string:lowercase(al_str(Dv))
 end};
                                                                                                     false -> case ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv) andalso (Off == 13)) of
                                                                                                         true -> {values, true, xaire_mk_i64(0)};

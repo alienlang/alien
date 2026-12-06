@@ -856,51 +856,54 @@ xal_aval_type_pred_fn(Ty, Tenv) ->
                                 end;
                                 false -> case ((S =:= "i64") orelse (S =:= "fixnum")) of
                                     true -> "aIn61";
-                                    false -> case ((S =:= "int") orelse (S =:= "integer")) of
-                                        true -> "aIsInt";
-                                        false -> case ((S =:= "num") orelse (S =:= "number")) of
-                                            true -> "aIsNum";
-                                            false -> case ((S =:= "f64") orelse (S =:= "float")) of
-                                                true -> "aIsFloat";
-                                                false -> case ((S =:= "str") orelse (S =:= "string")) of
-                                                    true -> "aIsStr";
-                                                    false -> case ((S =:= "sym") orelse (S =:= "symbol")) of
-                                                        true -> "aIsSym";
-                                                        false -> case ((S =:= "bool") orelse (S =:= "boolean") orelse (S =:= "any") orelse (S =:= "val")) of
-                                                            true -> nil;
-                                                            false -> case (S =:= "pid") of
-                                                                true -> "aIsPid";
-                                                                false -> case (S =:= "pair") of
-                                                                    true -> "aIsPair";
-                                                                    false -> case (S =:= "list") of
-                                                                        true -> "aIsList";
-                                                                        false -> case ((S =:= "vec") orelse (S =:= "vector")) of
-                                                                            true -> "aIsVec";
-                                                                            false -> case (S =:= "pvec") of
-                                                                                true -> "aIsPvec";
-                                                                                false -> case (S =:= "map") of
-                                                                                    true -> "aIsMap";
-                                                                                    false -> case (S =:= "i64-vec") of
-                                                                                        true -> "aIsI64Vec";
-                                                                                        false -> case (S =:= "f64-vec") of
-                                                                                            true -> "aIsF64Vec";
-                                                                                            false -> case (S =:= "f32-vec") of
-                                                                                                true -> "aIsF32Vec";
-                                                                                                false -> case (S =:= "i32-vec") of
-                                                                                                    true -> "aIsI32Vec";
-                                                                                                    false -> case (S =:= "u8-vec") of
-                                                                                                        true -> "aIsU8Vec";
-                                                                                                        false -> case (S =:= "strbuf") of
-                                                                                                            true -> "aIsStrbuf";
-                                                                                                            false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Ty, Smap)) of
-                                                                                                                true -> xal_struct_guard_pred(Ty, maps:get(Ty, Smap, nil));
-                                                                                                                false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Ty, Dmap)) of
-                                                                                                                    true -> Disjs_1 = xal_aval_data_tag_preds(Ty, al_at(maps:get(Ty, Dmap, nil), 1), nil),
-                                                                                                                    case (Disjs_1 =:= nil orelse Disjs_1 =:= []) of
-                                                                                                                        true -> "(fun _ => false)";
-                                                                                                                        false -> ("(fun __xal_v => " ++ xal_join(Disjs_1, " || ") ++ ")")
-                                                                                                                    end;
-                                                                                                                    false -> nil
+                                    false -> case al_truthy(xal_t15_rec_sym_ok_p(S)) of
+                                        true -> ("aIsRec_" ++ al_sub(S, 10, al_len(S)));
+                                        false -> case ((S =:= "int") orelse (S =:= "integer")) of
+                                            true -> "aIsInt";
+                                            false -> case ((S =:= "num") orelse (S =:= "number")) of
+                                                true -> "aIsNum";
+                                                false -> case ((S =:= "f64") orelse (S =:= "float")) of
+                                                    true -> "aIsFloat";
+                                                    false -> case ((S =:= "str") orelse (S =:= "string")) of
+                                                        true -> "aIsStr";
+                                                        false -> case ((S =:= "sym") orelse (S =:= "symbol")) of
+                                                            true -> "aIsSym";
+                                                            false -> case ((S =:= "bool") orelse (S =:= "boolean") orelse (S =:= "any") orelse (S =:= "val")) of
+                                                                true -> nil;
+                                                                false -> case (S =:= "pid") of
+                                                                    true -> "aIsPid";
+                                                                    false -> case (S =:= "pair") of
+                                                                        true -> "aIsPair";
+                                                                        false -> case (S =:= "list") of
+                                                                            true -> "aIsList";
+                                                                            false -> case ((S =:= "vec") orelse (S =:= "vector")) of
+                                                                                true -> "aIsVec";
+                                                                                false -> case (S =:= "pvec") of
+                                                                                    true -> "aIsPvec";
+                                                                                    false -> case (S =:= "map") of
+                                                                                        true -> "aIsMap";
+                                                                                        false -> case (S =:= "i64-vec") of
+                                                                                            true -> "aIsI64Vec";
+                                                                                            false -> case (S =:= "f64-vec") of
+                                                                                                true -> "aIsF64Vec";
+                                                                                                false -> case (S =:= "f32-vec") of
+                                                                                                    true -> "aIsF32Vec";
+                                                                                                    false -> case (S =:= "i32-vec") of
+                                                                                                        true -> "aIsI32Vec";
+                                                                                                        false -> case (S =:= "u8-vec") of
+                                                                                                            true -> "aIsU8Vec";
+                                                                                                            false -> case (S =:= "strbuf") of
+                                                                                                                true -> "aIsStrbuf";
+                                                                                                                false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Ty, Smap)) of
+                                                                                                                    true -> xal_struct_guard_pred(Ty, maps:get(Ty, Smap, nil));
+                                                                                                                    false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Ty, Dmap)) of
+                                                                                                                        true -> Disjs_1 = xal_aval_data_tag_preds(Ty, al_at(maps:get(Ty, Dmap, nil), 1), nil),
+                                                                                                                        case (Disjs_1 =:= nil orelse Disjs_1 =:= []) of
+                                                                                                                            true -> "(fun _ => false)";
+                                                                                                                            false -> ("(fun __xal_v => " ++ xal_join(Disjs_1, " || ") ++ ")")
+                                                                                                                        end;
+                                                                                                                        false -> nil
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
@@ -3940,6 +3943,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

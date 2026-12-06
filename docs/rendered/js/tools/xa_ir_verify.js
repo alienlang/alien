@@ -135,7 +135,7 @@ function xavDefaultPath(dir, name) {
 /** Populate the default sibling alien-compiler path when --compiler was not supplied. */
 /** @param {XaiCfgMap} cfg @caps !exec @returns {XaiCfgMap} */
 function xavFillDefaults(cfg) {
-  if ((cfg.get("compiler") === null)) {
+  if (((cfg.get("compiler") ?? null) === null)) {
     return mapPut(cfg, "compiler", xavDefaultPath(xavSelfDir(), "alien-compiler"));
   } else {
     return cfg;
@@ -231,13 +231,13 @@ function xavParseArgsLoop(args, cfg) {
       if ((rem === null)) {
         return cons(null, "missing value for --ct-check");
       } else {
-        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-specs", xavAppendFast(cfg.get("ct-specs"), [head(rem)])));
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-specs", xavAppendFast((cfg.get("ct-specs") ?? null), [head(rem)])));
       }
     } else if (al_equal(a, "--ct-declassify")) {
       if ((rem === null)) {
         return cons(null, "missing value for --ct-declassify");
       } else {
-        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-declass", cons(head(rem), cfg.get("ct-declass"))));
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-declass", cons(head(rem), (cfg.get("ct-declass") ?? null))));
       }
     } else if (al_equal(a, "--ct-level")) {
       if (((rem === null) ||
@@ -275,12 +275,12 @@ function xavFinish(td, t0, okP, msg) {
 /** Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2. */
 /** @param {XaiCfgMap} cfg @param {string} td @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xavRunFileMode(cfg, td, t0) {
-  const comp = cfg.get("compiler");
-  const lp = cfg.get("file");
+  const comp = (cfg.get("compiler") ?? null);
+  const lp = (cfg.get("file") ?? null);
   if ((!al_truthy(xavFileExistsP(lp)))) {
     return xavFinish(td, t0, null, ("source file not found: " + lp));
   } else {
-    const rtTbls = xavMakeRtTablesOpts(cfg.get("strict-unpriv"));
+    const rtTbls = xavMakeRtTablesOpts((cfg.get("strict-unpriv") ?? null));
     const [ok1, m1, af1, mf1, mi1] = xavVerifyLispAirRt(comp, lp, td, "file_air", null, rtTbls);
     if ((ok1 === null)) {
       return xavFinish(td, t0, null, (lp + " (AIR): " + m1));
@@ -306,27 +306,27 @@ function xavRunFileMode(cfg, td, t0) {
  */
 /** @param {XaiCfgMap} cfg @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xavRunCtMode(cfg, t0) {
-  const specs = cfg.get("ct-specs");
-  const lvl = cfg.get("ct-level");
-  const dc = cfg.get("ct-declass");
-  if ((!(cfg.get("air-file") === null))) {
-    if (al_truthy(xcbRunDump(cfg.get("air-file"), specs, "dump", lvl, dc, xavMakeRtTables()))) {
+  const specs = (cfg.get("ct-specs") ?? null);
+  const lvl = (cfg.get("ct-level") ?? null);
+  const dc = (cfg.get("ct-declass") ?? null);
+  if ((!((cfg.get("air-file") ?? null) === null))) {
+    if (al_truthy(xcbRunDump((cfg.get("air-file") ?? null), specs, "dump", lvl, dc, xavMakeRtTables()))) {
       return 0n;
     } else {
       return 1n;
     }
-  } else if ((cfg.get("file") === null)) {
+  } else if (((cfg.get("file") ?? null) === null)) {
     return xavErr("--ct-check requires --file <aln> or --air-file <dump>");
-  } else if ((!al_truthy(xavFileExistsP(cfg.get("file"))))) {
-    return xavErr(("source file not found: " + cfg.get("file")));
-  } else if ((!al_truthy(xavFileExistsP(cfg.get("compiler"))))) {
-    return xavErr(("compiler not found: " + cfg.get("compiler")));
+  } else if ((!(al_truthy(xavFileExistsP((cfg.get("file") ?? null)))))) {
+    return xavErr(("source file not found: " + (cfg.get("file") ?? null)));
+  } else if ((!(al_truthy(xavFileExistsP((cfg.get("compiler") ?? null)))))) {
+    return xavErr(("compiler not found: " + (cfg.get("compiler") ?? null)));
   } else {
     const tdRes = xavMktempDir();
     if ((head(tdRes) === null)) {
       return xavErr(tail(tdRes));
     } else {
-      const ok = xcbRunFile(cfg.get("compiler"), cfg.get("file"), tail(tdRes), specs, lvl, dc);
+      const ok = xcbRunFile((cfg.get("compiler") ?? null), (cfg.get("file") ?? null), tail(tdRes), specs, lvl, dc);
       xavRmRf(tail(tdRes));
       if (al_truthy(ok)) {
         return 0n;
@@ -346,23 +346,23 @@ function xaCliMain() {
     return xavErr(tail(pres));
   } else {
     const cfg = xavFillDefaults(tail(pres));
-    if (al_truthy(cfg.get("help"))) {
+    if (al_truthy((cfg.get("help") ?? null))) {
       return xavPrintHelp();
-    } else if ((!(cfg.get("ct-specs") === null))) {
+    } else if ((!((cfg.get("ct-specs") ?? null) === null))) {
       return xavRunCtMode(cfg, t0);
-    } else if ((!(cfg.get("air-file") === null))) {
-      const ap = cfg.get("air-file");
-      const rtTbls = xavMakeRtTablesOpts(cfg.get("strict-unpriv"));
+    } else if ((!((cfg.get("air-file") ?? null) === null))) {
+      const ap = (cfg.get("air-file") ?? null);
+      const rtTbls = xavMakeRtTablesOpts((cfg.get("strict-unpriv") ?? null));
       const [ok, msg, af, mf, mi] = xavA64VerifyAirFileRt(ap, rtTbls);
       if (al_truthy(ok)) {
         return xavFinish(null, t0, true, ("air-file=" + ap + " air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi)));
       } else {
         return xavFinish(null, t0, null, (ap + ": " + msg));
       }
-    } else if ((al_truthy(cfg.get("self-test")) ||
-      al_truthy(cfg.get("check-encoder")) ||
-      (!(cfg.get("file") === null)))) {
-      const comp = cfg.get("compiler");
+    } else if ((al_truthy((cfg.get("self-test") ?? null)) ||
+      al_truthy((cfg.get("check-encoder") ?? null)) ||
+      (!((cfg.get("file") ?? null) === null)))) {
+      const comp = (cfg.get("compiler") ?? null);
       if ((!al_truthy(xavFileExistsP(comp)))) {
         return xavErr(("compiler not found: " + comp));
       } else {
@@ -371,13 +371,13 @@ function xaCliMain() {
           return xavErr(tail(tdRes));
         } else {
           const td = tail(tdRes);
-          if (al_truthy(cfg.get("self-test"))) {
-            const [ok, msg] = xavRunSelfTest(comp, td, cfg.get("verbose"), cfg.get("jobs"));
+          if (al_truthy((cfg.get("self-test") ?? null))) {
+            const [ok, msg] = xavRunSelfTest(comp, td, (cfg.get("verbose") ?? null), (cfg.get("jobs") ?? null));
             return xavFinish(td, t0, ok, msg);
-          } else if (al_truthy(cfg.get("check-encoder"))) {
+          } else if (al_truthy((cfg.get("check-encoder") ?? null))) {
             const [ok, msg] = xavRunCheckEncoder(comp, td);
             return xavFinish(td, t0, ok, msg);
-          } else if (al_equal(cfg.get("arch"), "aarch64")) {
+          } else if (al_equal((cfg.get("arch") ?? null), "aarch64")) {
             return xavA64RunFileMode(cfg, td, t0);
           } else {
             return xavRunFileMode(cfg, td, t0);

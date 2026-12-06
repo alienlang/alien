@@ -118,12 +118,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alValues(xs ...any) []any { return xs }
 
@@ -278,7 +302,7 @@ func xatVerifyParityBin(bin any, label any, isGas any) any {
 			} else if (!(alTruthy(xatContains(err1, "GC_COLLECTIONS=")))) {
 				return alValues(nil, alCat(label, " missing GC_COLLECTIONS"))
 			} else {
-				ok2, out2, err2 := xatExecCheck(
+				ok2, out2, _ := xatExecCheck(
 	[]any{bin, "--call", "sum-to", "--args", "(1000000 0)"},
 	"",
 	alCat(label, " sum-to 1M"),
@@ -286,7 +310,7 @@ func xatVerifyParityBin(bin any, label any, isGas any) any {
 				if ((ok2 == nil) || (!(alEqual(xatTrim(out2), "500000500000")))) {
 					return alValues(nil, alCat(label, " sum-to(1M) mismatch: ", out2))
 				} else {
-					ok3, out3, err3 := xatExecCheck(
+					ok3, out3, _ := xatExecCheck(
 	[]any{bin, "--call", "even-p", "--args", "(1000000)"},
 	"",
 	alCat(label, " even-p 1M"),
@@ -294,7 +318,7 @@ func xatVerifyParityBin(bin any, label any, isGas any) any {
 					if ((ok3 == nil) || (!(alEqual(xatTrim(out3), "t")))) {
 						return alValues(nil, alCat(label, " even-p(1M) mismatch: ", out3))
 					} else {
-						ok4, out4, err4 := xatExecCheck(
+						ok4, out4, _ := xatExecCheck(
 	[]any{bin, "--call", "mut-a", "--args", "(300000 0)"},
 	"",
 	alCat(label, " mut-a 300k"),
@@ -302,7 +326,7 @@ func xatVerifyParityBin(bin any, label any, isGas any) any {
 						if ((ok4 == nil) || (!(alEqual(xatTrim(out4), "300000")))) {
 							return alValues(nil, alCat(label, " mut-a(300k) mismatch: ", out4))
 						} else {
-							ok5, out5, err5 := xatExecCheck(
+							ok5, out5, _ := xatExecCheck(
 	[]any{bin, "--call", "test-ho-tco", "--args", "(200000)"},
 	"",
 	alCat(label, " ho-tco 200k"),
@@ -796,7 +820,7 @@ func xatRunPhase4Part2(comp any, td any) any {
 		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", gcLp, gcBin, "Phase4 p3_gc"),
 		func() any {
 			return func() any {
-				ok1, out1, err1 := xatExecCheck(
+				ok1, out1, _ := xatExecCheck(
 				[]any{gcBin, "--call", "test-wb", "--gc-size", "65536", "--gc-stats"},
 				"",
 				"Phase4 test-wb",
@@ -804,7 +828,7 @@ func xatRunPhase4Part2(comp any, td any) any {
 				if ((ok1 == nil) || (!(alEqual(xatTrim(out1), "(t 1499 \"v-1499\")")))) {
 					return alCat("Phase4 test-wb failed: ", out1)
 				} else {
-					ok2, out2, err2 := xatExecCheck(
+					ok2, out2, _ := xatExecCheck(
 				[]any{gcBin, "--call", "test-large", "--gc-size", "65536"},
 				"",
 				"Phase4 test-large",
@@ -1555,11 +1579,11 @@ func xatCheckP5Calls(comp any, evalBin any, lp any, bp any, calls any) any {
 		fn := alHead(c)
 		astr := alHead(alTail(c))
 		exp := nth(2, c)
-		ok1, out1, err1 := xatExecCheck([]any{bp, "--call", fn, "--args", astr}, "", alCat("P5 AOT ", fn))
+		ok1, out1, _ := xatExecCheck([]any{bp, "--call", fn, "--args", astr}, "", alCat("P5 AOT ", fn))
 		if ((ok1 == nil) || (!(alEqual(xatTrim(out1), exp)))) {
 			return alCat("Phase5 AOT ", fn, astr, " mismatch:\n  GOT=", xatTrim(out1), "\n  EXP=", exp)
 		} else {
-			ok2, out2, err2 := xatExecCheck(
+			ok2, out2, _ := xatExecCheck(
 	[]any{bp, "--gc-size", "65536", "--call", fn, "--args", astr},
 	"",
 	alCat("P5 GC64K ", fn),
@@ -1567,7 +1591,7 @@ func xatCheckP5Calls(comp any, evalBin any, lp any, bp any, calls any) any {
 			if ((ok2 == nil) || (!(alEqual(xatTrim(out2), exp)))) {
 				return alCat("Phase5 GC64K ", fn, astr, " mismatch:\n  GOT=", xatTrim(out2), "\n  EXP=", exp)
 			} else {
-				ok3, out3, err3 := xatExecCheck(
+				ok3, out3, _ := xatExecCheck(
 	[]any{comp, "--jit-aln", lp, "--call", fn, "--args", astr},
 	"",
 	alCat("P5 JIT ", fn),
@@ -1682,7 +1706,7 @@ func xatRunPhase5Tools(comp any, td any) any {
 		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", shLp, shBp, "Phase5 --shake"),
 		func() any {
 			return func() any {
-				ok1, out1, err1 := xatExecCheck([]any{shBp, "--call", "entry", "--args", "(100)"}, "", "Phase5 shaken entry")
+				ok1, out1, _ := xatExecCheck([]any{shBp, "--call", "entry", "--args", "(100)"}, "", "Phase5 shaken entry")
 				if ((ok1 == nil) || (!(alEqual(xatTrim(out1), "5050")))) {
 					return alCat("Phase5 shaken entry mismatch: ", out1)
 				} else {
@@ -1725,7 +1749,7 @@ func xatRunPhase5Tools(comp any, td any) any {
 										jcLp,
 										alCat("(defun churn-jc (i g) (if (fx< i 3000) (churn-jc (fx+ i 1) (cons i g)) g))\n", "(defun run-jc () !jit (let ((r (xa-jit-call '((defun mk (n) (list (fx+ n 1) \"jit-evac-ok\" (vec \"vstr\" n) (map-put (make-map) 'k n)))) \"mk\" '(41))) (_c (churn-jc 0 nil))) (list (nth 0 r) (nth 1 r) (nth 2 r) (map-get (nth 3 r) 'k))))\n"),
 									)
-									ok3, out3, err3 := xatExecCheck(
+									ok3, out3, _ := xatExecCheck(
 								[]any{comp, "--gc-size", "65536", "--jit-aln", jcLp, "--call", "run-jc"},
 								"",
 								"Phase5 xa-jit-call",
@@ -1734,7 +1758,7 @@ func xatRunPhase5Tools(comp any, td any) any {
 										return alCat("Phase5 xa-jit-call evac mismatch: ", out3)
 									} else {
 										writeFile(dmLp, "(defun sq (x) (fx* x x))\n")
-										ok4, out4, err4 := xatExecCheck(
+										ok4, out4, _ := xatExecCheck(
 								[]any{comp, "--compile-daemon"},
 								alCat("file\t", dmLp, "\t", dmBp, "\nquit\n"),
 								"Phase5 --compile-daemon",
@@ -1742,7 +1766,7 @@ func xatRunPhase5Tools(comp any, td any) any {
 										if ((ok4 == nil) || (!(alTruthy(xatContains(out4, alCat("OK ", dmBp)))))) {
 											return alCat("Phase5 --compile-daemon failed: ", out4)
 										} else {
-											ok5, out5, err5 := xatExecCheck([]any{dmBp, "--call", "sq", "--args", "(11)"}, "", "Phase5 daemon binary")
+											ok5, out5, _ := xatExecCheck([]any{dmBp, "--call", "sq", "--args", "(11)"}, "", "Phase5 daemon binary")
 											if ((ok5 == nil) || (!(alEqual(xatTrim(out5), "121")))) {
 												return alCat("Phase5 daemon sq(11) mismatch: ", out5)
 											} else {
@@ -1922,11 +1946,11 @@ func xatRunPhase5ActorsTcp(comp any, evalBin any, td any) any {
 						xatCheckP5ActorCaptures(actBp),
 						func() any {
 							return func() any {
-								okR, outR, errR := xatExecCheck([]any{actBp, "--gc-size", "65536", "--call", "p5-ring"}, "", "Phase5 p5-ring")
+								okR, outR, _ := xatExecCheck([]any{actBp, "--gc-size", "65536", "--call", "p5-ring"}, "", "Phase5 p5-ring")
 								if ((okR == nil) || (!(alEqual(xatTrim(outR), "2500")))) {
 									return alCat("Phase5 p5-ring mismatch: ", outR)
 								} else {
-									okZ, outZ, errZ := xatExecCheck(
+									okZ, outZ, _ := xatExecCheck(
 								[]any{actBp, "--gc-size", "65536", "--call", "p5-zerocopy"},
 								"",
 								"Phase5 p5-zerocopy",
@@ -2737,7 +2761,7 @@ func xatSecNetMkFake(comp any, td any, name any, port any, mode any) any {
 			8192,
 		},
 	)
-	ok, out, err := xatExecCheck(
+	ok, out, _ := xatExecCheck(
 	[]any{comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", xatPathJoin(td, name)},
 	"",
 	alCat("SecNet fake peer ", name),
@@ -3132,7 +3156,7 @@ func xatVerifyEvalBin(evalBin any, td any) (any, any) {
 		xatSkip("alien-eval", "Phase 6 alien-eval --self-test", td)
 		return nil, "eval:skip"
 	} else {
-		ok, out, err := xatExecCheck([]any{evalBin, "--self-test"}, "", "Phase6 eval --self-test")
+		ok, out, _ := xatExecCheck([]any{evalBin, "--self-test"}, "", "Phase6 eval --self-test")
 		if alTruthy(ok) {
 			return nil, "eval:PASS"
 		} else {
@@ -3149,7 +3173,7 @@ func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 		xatSkip("alien-link", "Phase 6 alien-link --self-test and XAO links", td)
 		return nil, "linker:skip"
 	} else {
-		ok0, out0, err0 := xatExecCheck(
+		ok0, out0, _ := xatExecCheck(
 	[]any{linkerBin, "--self-test", "--compiler", comp},
 	"",
 	"Phase6 linker --self-test",
@@ -3171,7 +3195,7 @@ func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 			xm := xatPutFile(td, "xao.manifest", alCat(xa, "\n", xb, "\n"))
 			xc := xatPathJoin(td, "xao_cache")
 			xe := xatPathJoin(td, "xao_linked_elf")
-			ok1, out1, err1 := xatExecCheck(
+			ok1, out1, _ := xatExecCheck(
 	[]any{
 		linkerBin,
 		"--manifest",
@@ -3191,11 +3215,11 @@ func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 			if (ok1 == nil) {
 				return out1, "linker:FAIL"
 			} else {
-				okr1, outr1, errr1 := xatExecCheck([]any{xe, "--call", "fb", "--args", "(5)"}, "", "Phase6 linker run1")
+				okr1, outr1, _ := xatExecCheck([]any{xe, "--call", "fb", "--args", "(5)"}, "", "Phase6 linker run1")
 				if ((okr1 == nil) || (!(alEqual(xatTrim(outr1), "26")))) {
 					return alCat("Phase6 linker run1 expected 26 got ", outr1), "linker:FAIL"
 				} else {
-					ok2, out2, err2 := xatExecCheck(
+					ok2, out2, _ := xatExecCheck(
 	[]any{
 		linkerBin,
 		"--manifest",
@@ -3216,7 +3240,7 @@ func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 						return out2, "linker:FAIL"
 					} else {
 						writeFile(xb, "(defun-local h (x) (fx* x 3))\n(defun fb (x) (fx+ (fa x) (h x)))\n")
-						ok3, out3, err3 := xatExecCheck(
+						ok3, out3, _ := xatExecCheck(
 	[]any{
 		linkerBin,
 		"--manifest",
@@ -3236,7 +3260,7 @@ func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 						if (ok3 == nil) {
 							return out3, "linker:FAIL"
 						} else {
-							okr2, outr2, errr2 := xatExecCheck([]any{xe, "--call", "fb", "--args", "(5)"}, "", "Phase6 linker run2")
+							okr2, outr2, _ := xatExecCheck([]any{xe, "--call", "fb", "--args", "(5)"}, "", "Phase6 linker run2")
 							if ((okr2 == nil) || (!(alEqual(xatTrim(outr2), "31")))) {
 								return alCat("Phase6 linker run2 expected 31 got ", outr2), "linker:FAIL"
 							} else {
@@ -3299,7 +3323,7 @@ func xatXmLink(linker any, comp any, man any, elf any, cache any, wantUmiss any,
 // Execute a cross-module linked binary's 0-arg entry function and assert exact trimmed output.
 // !caps: !exec
 func xatXmRun(elf any, fn any, want any, label any) any {
-	ok, out, err := xatExecCheck([]any{elf, "--call", fn, "--args", "()"}, "", label)
+	ok, out, _ := xatExecCheck([]any{elf, "--call", fn, "--args", "()"}, "", label)
 	if ((ok == nil) || (!(alEqual(xatTrim(out), want)))) {
 		return alCat(label, " expected ", want, " got ", xatTrunc(out, 160))
 	} else {
@@ -3501,7 +3525,7 @@ func xatVerifyCliBin(cliBin any, comp any, td any) (any, any) {
 			"cli_demo.aln",
 			"(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n",
 		)
-		ok1, out1, err1 := xatExecCheck(
+		ok1, out1, _ := xatExecCheck(
 	[]any{cliBin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"},
 	"",
 	"Phase6 cli ELF",
@@ -3723,11 +3747,11 @@ func xatCheckP7Calls(bp any, calls any) any {
 		c := alHead(calls)
 		fn := alHead(c)
 		exp := alHead(alTail(c))
-		ok1, out1, err1 := xatExecCheck([]any{bp, "--call", fn}, "", alCat("P7 AOT ", fn))
+		ok1, out1, _ := xatExecCheck([]any{bp, "--call", fn}, "", alCat("P7 AOT ", fn))
 		if ((ok1 == nil) || (!(alEqual(xatTrim(out1), exp)))) {
 			return alCat("Phase7 AOT ", fn, " mismatch:\n  GOT=", xatTrim(out1), "\n  EXP=", exp)
 		} else {
-			ok2, out2, err2 := xatExecCheck([]any{bp, "--gc-size", "65536", "--call", fn}, "", alCat("P7 GC64K ", fn))
+			ok2, out2, _ := xatExecCheck([]any{bp, "--gc-size", "65536", "--call", fn}, "", alCat("P7 GC64K ", fn))
 			if ((ok2 == nil) || (!(alEqual(xatTrim(out2), exp)))) {
 				return alCat("Phase7 GC64K ", fn, " mismatch:\n  GOT=", xatTrim(out2), "\n  EXP=", exp)
 			} else {
@@ -3919,7 +3943,7 @@ func xatVerifyCliO2(cliBin any, comp any, lp any, bpCli any, expOut any) (any, a
 	if (alEqual(cliBin, "") || (xatStatExists(cliBin) == nil)) {
 		return nil, "cli-o2:skip"
 	} else {
-		ok1, out1, err1 := xatExecCheck(
+		ok1, out1, _ := xatExecCheck(
 	[]any{cliBin, "--native-compiler", comp, "--file", lp, "-O2", "--out-elf", bpCli},
 	"",
 	"Phase8 cli -O2 build",
@@ -3927,7 +3951,7 @@ func xatVerifyCliO2(cliBin any, comp any, lp any, bpCli any, expOut any) (any, a
 		if (ok1 == nil) {
 			return alCat("Phase8 cli -O2 build failed: ", out1), "cli-o2:FAIL"
 		} else {
-			ok2, out2, err2 := xatExecCheck([]any{bpCli, "--call", "o2-run-all"}, "", "Phase8 cli -O2 run")
+			ok2, out2, _ := xatExecCheck([]any{bpCli, "--call", "o2-run-all"}, "", "Phase8 cli -O2 run")
 			if ((ok2 == nil) || (!(alEqual(xatTrim(out2), expOut)))) {
 				return alCat("Phase8 cli -O2 parity mismatch:\n  GOT=", xatTrim(out2), "\n  EXP=", expOut), "cli-o2:FAIL"
 			} else {
@@ -3967,7 +3991,7 @@ func xatRunPhase8(cfg any, td any) any {
 								if (!(alEqual(s1, s2))) {
 									return alCat("Phase8 -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2)
 								} else {
-									ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "o2-run-all"}, "", "Phase8 -O1 GC64K")
+									ok1g, out1g, _ := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "o2-run-all"}, "", "Phase8 -O1 GC64K")
 									if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
 										return alCat("Phase8 -O1 GC64K mismatch: ", out1g)
 									} else {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 41 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 42 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -140,7 +164,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
 
 // Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
@@ -398,7 +422,7 @@ func xalStSigsModule() *string {
 	} else if (!(alHas(mimps, "base") && alHas(mimps, "helper"))) {
 		return "Self-test failed: missing module imports"
 	} else if alTruthy(func() any {
-		_ov, okOv := xalParseIntSlice("99999999999999999999", 0, 20)
+		_, okOv := xalParseIntSlice("99999999999999999999", 0, 20)
 		return okOv
 	}()) {
 		return "Self-test failed: integer overflow was not rejected"
@@ -642,7 +666,12 @@ func xalRunSelfTestSigs() *string {
 													return alOr(
 														xalStSigsUnique(),
 														func() any {
-															return alOr(xalStSigsEffects(), func() any { return xalRunSelfTestT14Tgen() })
+															return alOr(
+																xalStSigsEffects(),
+																func() any {
+																	return alOr(xalRunSelfTestT14Tgen(), func() any { return xalRunSelfTestT15() })
+																},
+															)
 														},
 													)
 												},
@@ -725,6 +754,43 @@ func xalRunSelfTestXif() any {
 	}
 }
 
+// Wave-T15 Feature B: signature stubs carrying record types must follow the record grammar (keyword keys, one type
+// or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
+// `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
+func xalRunSelfTestT15Records() any {
+	if (!(alTruthy(xalXifValidStubP(
+		"f",
+		"(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)",
+	)))) {
+		return "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub"
+	} else if (!(alTruthy(xalXifValidStubP("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)")))) {
+		return "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub"
+	} else if (!(alTruthy(xalXifValidStubP("f", "(def f ((record i64)) -> i64 nil)")) &&
+		alTruthy(xalXifValidStubP("g", "(def g (record x) -> i64 nil)")))) {
+		return "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type"
+	} else if alTruthy(xalXifValidStubP("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable"
+	} else if alTruthy(xalXifValidStubP("f", "(def f ((c (record (:k)))) -> i64 nil)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)"
+	} else if alTruthy(xalXifValidStubP("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key"
+	} else if alTruthy(xalXifValidStubP("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open"
+	} else if alTruthy(xalXifValidStubP("f", "(def f ((c (record (k i64)))) -> i64 nil)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key"
+	} else if alTruthy(xalXifValidStubP("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
+	} else if (!(alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t15\")")))) {
+		return "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
+	} else if alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t99\")")) {
+		return "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
+	} else if (!(xalXifMetaDupKey("(__xa_xif_feat \"t15\")") == nil)) {
+		return "Self-test failed: the t15 feature marker got a duplicate-detection key"
+	} else {
+		return nil
+	}
+}
+
 // Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types.
 func xalRunSelfTestT7Types() any {
 	stubOpt := "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)"
@@ -803,7 +869,7 @@ func xalRunSelfTestT7Types() any {
 				} else if ((!alTruthy(mt3)) || alEqual(kt1, kt3)) {
 					return "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change"
 				} else {
-					return xalRunSelfTestT7MultiUnitEff()
+					return alOr(xalRunSelfTestT15Records(), func() any { return xalRunSelfTestT7MultiUnitEff() })
 				}
 			}(),
 		)
@@ -1307,7 +1373,7 @@ func xalRunSelfTestT11Types() any {
 	} else if alHas(dfT11, "lt") {
 		return "Self-test failed: XSG8 sig scan exported a trait default method as a top-level definition"
 	} else {
-		k3, m3 := xalIfaceHeaderKey(srcT11, "c3")
+		_, m3 := xalIfaceHeaderKey(srcT11, "c3")
 		if alTruthy(m3) {
 			return nil
 		} else {
@@ -1890,12 +1956,12 @@ func xalRunSelfTest() any {
 				"Self-test failed: MDATA directives missing from XAO1",
 			),
 			func() any {
-				pRt, e1 := xalParseXao1(wireRt)
+				_, _ = xalParseXao1(wireRt)
 				return nil
 			}(),
 			failWhen(e1, alCat("Self-test XAO1 parse rt: ", e1)),
 			func() any {
-				pObj2, e2 := xalParseXao1(wireObj2)
+				_, _ = xalParseXao1(wireObj2)
 				return nil
 			}(),
 			failWhen(e2, alCat("Self-test XAO1 parse obj2: ", e2)),
@@ -1904,19 +1970,19 @@ func xalRunSelfTest() any {
 				"Self-test failed: runtime detection mismatch",
 			),
 			func() any {
-				qRt, e3 := xalDecodeXao2(xalEncodeXao2(pRt))
+				_, _ = xalDecodeXao2(xalEncodeXao2(pRt))
 				return nil
 			}(),
 			failWhen(e3, alCat("Self-test XAO2 rt: ", e3)),
 			func() any {
-				qObj2, e4 := xalDecodeXao2(xalEncodeXao2(pObj2))
+				_, _ = xalDecodeXao2(xalEncodeXao2(pObj2))
 				return nil
 			}(),
 			failWhen(e4, alCat("Self-test XAO2 obj2: ", e4)),
 			bindOk(td(tdErr), xalMktempDir("xa_xao_selftest")),
 			elfPath(xalPathJoin(td, "selftest_elf")),
 			func() any {
-				stats, lerr := xalLinkXaoObjects([]any{qRt, qObj2}, elfPath, 180224, 2)
+				_, _ = xalLinkXaoObjects([]any{qRt, qObj2}, elfPath, 180224, 2)
 				return nil
 			}(),
 		),
@@ -2014,10 +2080,16 @@ func xalRunSelfTestT14Tgen() *string {
 		"(__XA_TGEN_RETRY)",
 	}
 	inst := "xfn:m/sort__xat_i64"
-	o1 := xalStDupObj("o11111111_", []any{inst, "xfn:m/a"}, alPut(map[any]any{}, "m/sort__xat_i64", 1))
-	o2 := xalStDupObj("o22222222_", []any{inst, "xfn:m/b"}, alPut(map[any]any{}, "m/sort__xat_i64", 1))
+	gid := alPut(alPut(map[any]any{}, "m/sort__xat_i64", 1), "__xat_gid:m/sort__xat_i64", 77)
+	o1 := xalStDupObj("o11111111_", []any{inst, "xfn:m/a"}, gid)
+	o2 := xalStDupObj("o22222222_", []any{inst, "xfn:m/b"}, gid)
 	o3 := xalStDupObj("o33333333_", []any{inst}, map[any]any{})
 	o4 := xalStDupObj("o44444444_", []any{"xfn:m/a"}, map[any]any{})
+	o5 := xalStDupObj("o55555555_", []any{inst}, alPut(gid, "__xat_gid:m/sort__xat_i64", 78))
+	o6 := xalStDupObj("o66666666_", []any{inst}, alPut(map[any]any{}, "m/sort__xat_i64", 1))
+	clo := "xclo:m/sort__xat_str"
+	o7 := xalStDupObj("o77777777_", []any{clo}, alPut(map[any]any{}, "__xat_gid:m/sort__xat_str", 5))
+	o8 := xalStDupObj("o88888888_", []any{clo}, alPut(map[any]any{}, "__xat_gid:m/sort__xat_str", 6))
 	if (!(alTruthy(xalXifValidMetaP(recOk)) &&
 		alTruthy(xalXifValidMetaP(recCaps)) &&
 		alTruthy(xalXifValidMetaP(noneOk)) &&
@@ -2033,6 +2105,12 @@ func xalRunSelfTestT14Tgen() *string {
 		return "Self-test failed: template instances with different exports were folded"
 	} else if (!(alTruthy(xalStHasP(xalCheckDupSyms([]any{alCons(0, o1), alCons(1, o4)}), "is defined by both units")))) {
 		return "Self-test failed: an ordinary symbol defined by two units was accepted"
+	} else if (!(alTruthy(xalStHasP(xalCheckDupSyms([]any{alCons(0, o1), alCons(1, o5)}), "differs between")))) {
+		return "Self-test failed: generated instances with different body identities were folded (t15c_comdat_assoc_mismatch_rej)"
+	} else if (!(alTruthy(xalStHasP(xalCheckDupSyms([]any{alCons(0, o1), alCons(1, o6)}), "differs between")))) {
+		return "Self-test failed: a generated instance without a body identity was folded"
+	} else if (!(alTruthy(xalStHasP(xalCheckDupSyms([]any{alCons(0, o7), alCons(1, o8)}), "differs between")))) {
+		return "Self-test failed: generated closures with different body identities were folded (t15c_comdat_closure_mismatch_rej)"
 	} else if (!(alTruthy(xalComdatSymP(inst)) &&
 		alTruthy(xalComdatSymP("xclo:m/sort__xat_str")) &&
 		(!alTruthy(xalComdatSymP("xfn:m/sort"))) &&

@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -300,7 +302,7 @@ pub fn xar_letstar_emit_loop(bnds: Val, lvl: Val, env: Val, stbl: Val, lang: Val
         let (nm, env2) = xar_env_alloc_wild(sym_2, env, lang, true);
         let pad = xar_lang_indent(lang, lvl);
         let line = xar_emit_let_line(nm, rstr, ty_s, is_u, pad, lang);
-        let stbl2 = xar_stbl_let_tys(stbl, vec![b], None, lang);
+        let stbl2 = xar_t15_pjtr_let_tys(stbl, vec![b], None, env, lang);
         xar_letstar_emit_loop(tail(bnds), lvl, env2, stbl2, lang, cons(line, acc))
     }
 }
@@ -1071,7 +1073,7 @@ pub fn xar_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, la
                         ""
                     };
                     let bstr = concat(cmt, xar_emit_let_bnds(pbnds, lvl, lang, None));
-                    let stbl2 = xar_stbl_let_tys(stbl, bnds, None, lang);
+                    let stbl2 = xar_t15_pjtr_let_tys(stbl, bnds, None, env, lang);
                     xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
                 }
             } else if ((hn == "let*") && pairp(args)) {
@@ -1081,7 +1083,7 @@ pub fn xar_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, la
                     xar_render_stmts(body, mode, lvl, env, stbl, lang, acc)
                 } else {
                     let (env2, bstr) = xar_letstar_emit_loop(bnds, lvl, env, stbl, lang, None);
-                    let stbl2 = xar_stbl_let_tys(stbl, bnds, true, lang);
+                    let stbl2 = xar_t15_pjtr_let_tys(stbl, bnds, true, env, lang);
                     xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
                 }
             } else if (al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) && pairp(args) && pairp(tail(args))) {
@@ -1089,7 +1091,7 @@ pub fn xar_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, la
                 let prod = head(tail(args));
                 let body = (if tail(tail(args)).is_none() { vec![None] } else { tail(tail(args)) });
                 let (env2, bstr) = xar_emit_mvlet(vars, prod, lvl, env, stbl, lang);
-                let stbl2 = xar_stbl_mvlet_tys(stbl, vars, prod, lang);
+                let stbl2 = xar_t15_pjtr_mvlet_tys(stbl, vars, prod, lang);
                 xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
             } else if (hn == "if") {
                 let n = xar_proper_list_len(args);
@@ -1636,21 +1638,20 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
     } else {
         stbl_tp0
     };
-    let stbl_tp = if ((lang == "rust") && al_truthy(&(has_all_bounds))) {
+    let stbl_tp2 = if ((lang == "rust") && al_truthy(&(has_all_bounds))) {
         xar_stbl_with_param_tys(stbl_tp1, params)
     } else {
         stbl_tp1
     };
-    let tgen_py = xar_py_tgen(tvars, bounds, env0, stbl, kw, None);
-    let tgen_ts = xar_br_tgen(tvars, bounds, env0, stbl, kw, "ts", None);
+    let tgen_py0 = xar_py_tgen(tvars, bounds, env0, stbl, kw, None);
+    let tgen_ts0 = xar_br_tgen(tvars, bounds, env0, stbl, kw, "ts", None);
     let tgen_rs = xar_br_tgen(tvars, bounds, env0, stbl, kw, "rust", None);
-    let tgen_br = (if (lang == "rust") { tgen_rs } else { tgen_ts });
     let req_cmt = if (al_truthy(&(has_bounds)) && (lang == "py") && al_truthy(&(xar_multi_bound_p(bounds)))) {
         concat("# requires: ", xar_sanitize_comment(bnote, true), "\n")
     } else {
         ""
     };
-    let tmpl_acc = if tvars.is_none() {
+    let tmpl_acc0 = if tvars.is_none() {
         None
     } else {
         {
@@ -1662,6 +1663,19 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
             }
         }
     };
+    let (tgen_py, tgen_ts, w_ps, w_docs, rs_where, stbl_tp) = xar_t15_pjtr_defun_where(
+    head(tail(form)),
+    params,
+    env0,
+    stbl_tp2,
+    lang,
+    kw,
+    tgen_py0,
+    tgen_ts0,
+    tpset
+);
+    let tgen_br = (if (lang == "rust") { tgen_rs } else { tgen_ts });
+    let tmpl_acc = xar_append_fast(tmpl_acc0, w_docs);
     let (has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body) = xar_split_defun_parts_ev(rest, evset);
     let (ret_ty_expr, has_rpred, rpred) = if al_truthy(&(has_ret)) {
     xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
@@ -1690,7 +1704,8 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
     };
     let ens_env = xar_make_ens_env(env1, lang);
     let dec_s = xar_render_decreases_comments(decs, env1, stbl_tp, lang, None);
-    let pstr = (if (lang == "py") { xar_fmt_py_params_ex(pnames, ptypes, has_rest, None) } else { (if (lang == "ts") { xar_fmt_ts_params_ex(pnames, ptypes, has_rest, None) } else { (if (lang == "rust") { xar_fmt_rust_params_ex(pnames, ptypes, has_rest, None) } else { xar_fmt_js_params(pnames, has_rest, None) }) }) });
+    let pstr0 = (if (lang == "py") { xar_fmt_py_params_ex(pnames, ptypes, has_rest, None) } else { (if (lang == "ts") { xar_fmt_ts_params_ex(pnames, ptypes, has_rest, None) } else { (if (lang == "rust") { xar_fmt_rust_params_ex(pnames, ptypes, has_rest, None) } else { xar_fmt_js_params(pnames, has_rest, None) }) }) });
+    let pstr = xar_t15_pjtr_prepend_params(w_ps, pstr0);
     let loc_cmt = (if al_truthy(&(in_trait_impl)) { "" } else { (if al_truthy(&(is_macro)) { (if (lang == "py") { "# macro\n" } else { "// macro\n" }) } else { (if al_truthy(&(is_local)) { (if (lang == "py") { "# local\n" } else { "// local\n" }) } else { "" }) }) });
     if (lang == "py") {
         let cap_cmt = xar_render_cap_comment(cap_s, "py");
@@ -1755,7 +1770,7 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
                 concat(res_bind, xar_render_contract_asserts(ens, "ensures", ens_env, stbl_tp, "rust", None), "    result\n")
             }
         };
-        concat(loc_cmt, req_cmt, cap_cmt, uniq_cmt, pub_, "fn ", fn_name, tgen_br, "(", pstr, ") -> ", ret_ann, " {\n", dec_s, req_s, bstr, "}\n\n")
+        concat(loc_cmt, req_cmt, cap_cmt, uniq_cmt, pub_, "fn ", fn_name, tgen_br, "(", pstr, ") -> ", ret_ann, rs_where, " {\n", dec_s, req_s, bstr, "}\n\n")
     }
 }
 

@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1749,7 +1751,9 @@ pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpse
         let is_bang = xae_sym_bang_p(hd);
         let s = xae_unbang_type_str(hd);
         let n = xae_proper_list_len_loop(args, 0);
-        if (al_truthy(&(is_bang)) && (s == "vec")) {
+        if al_truthy(&(xae_t15_record_head_p(s))) {
+            true
+        } else if (al_truthy(&(is_bang)) && (s == "vec")) {
             (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
         } else if (al_truthy(&(is_bang)) && (s == "map")) {
             (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
@@ -2130,7 +2134,9 @@ pub fn xae_mod_rw_trait_msig(rest: Val, lex: Val, tpset: Val, env: Val) -> Val {
 /// module and every type and contract expression is resolved in the module's scope. A default `(def m ...)` method
 /// is qualified like an impl method, with the trait's type parameter kept unqualified.
 pub fn xae_mod_rw_trait_method(m: Val, curmod: Val, tpset: Val, env: Val, tdisp: String) -> Val {
-    if (pairp(m) && al_truthy(&(xae_impl_def_head_p(head(m))))) {
+    if al_truthy(&(xae_t15_assoc_form_p(m))) {
+        xae_t15_mod_rw_assoc_decl(m, curmod, env, tdisp)
+    } else if (pairp(m) && al_truthy(&(xae_impl_def_head_p(head(m))))) {
         xae_mod_rw_impl_method(m, curmod, xae_mod_env_with_tpset(env, tpset), tdisp)
     } else if (!(pairp(m) &&
         symbolp(head(m)) &&
@@ -2232,7 +2238,9 @@ pub fn xae_mod_tp_set(ps: Val, acc: XaeStrSet) -> XaeStrSet {
 /// Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
 /// module writing the impl, and its signature, contracts and body are resolved in that module's scope.
 pub fn xae_mod_rw_impl_method(d: Val, curmod: Val, env: Val, tdisp: String) -> Val {
-    if (!(pairp(d) &&
+    if al_truthy(&(xae_t15_assoc_form_p(d))) {
+        xae_t15_mod_rw_assoc_bind(d, env)
+    } else if (!(pairp(d) &&
         symbolp(head(d)) &&
         al_truthy(&(xae_proper_list_p(d))) &&
         al_truthy(&(xae_impl_def_head_p(head(d)))) &&
@@ -2310,27 +2318,27 @@ pub fn xae_mod_rw_impl_par_form(f: Val, env: Val) -> Val {
     let env1 = xae_mod_env_with_tpset(env, tpset);
     let ncs = xae_mod_rw_hdr_tcons(cs, env, None);
     let ntr = xae_mod_rw_sym(head(h), HashMap::new(), None, env);
-    let nty = xae_mod_rw_type(head(tail(h)), tpset, env1);
+    let ntys = xae_mod_rw_type_list(tail(h), tpset, env1, None);
     let nds = xae_mod_rw_impl_methods(tail(tail(tail(f))), curmod, env1, tdisp, None);
-    cons(head(f), cons(ncs, cons(vec![ntr, nty], nds)))
+    cons(head(f), cons(ncs, cons(cons(ntr, ntys), nds)))
 }
 
-/// Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+/// Qualifies a plain `(impl (Trait Type ...) defs ...)` (see xae-mod-rw-impl-form).
 pub fn xae_mod_rw_impl_plain_form(f: Val, env: Val) -> Val {
     let curmod = al_at(env, 0);
     let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
     if (!(al_truthy(&(xae_proper_list_p(f))) &&
         pairp(hdr) &&
-        (xae_proper_list_len_loop(hdr, 0) == 2) &&
+        (xae_proper_list_len_loop(hdr, 0) >= 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()))) {
         xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
     } else {
         let tdisp = string_downcase(head(hdr).to_string());
         let ntr = xae_mod_rw_sym(head(hdr), HashMap::new(), None, env);
-        let nty = xae_mod_rw_type(head(tail(hdr)), HashMap::new(), env);
+        let ntys = xae_mod_rw_type_list(tail(hdr), HashMap::new(), env, None);
         let nds = xae_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None);
-        cons(head(f), cons(vec![ntr, nty], nds))
+        cons(head(f), cons(cons(ntr, ntys), nds))
     }
 }
 
@@ -2372,6 +2380,10 @@ pub fn xae_mod_rw_hdr_tcons(ps: Val, env: Val, acc: Val) -> Val {
         reverse(acc)
     } else if (!pairp(ps)) {
         xae_rev_onto(acc, ps)
+    } else if (symbolp(head(ps)) &&
+        (!head(ps).is_none()) &&
+        (string_downcase(head(ps).to_string()) == ":where")) {
+        append(reverse(acc), cons(head(ps), xae_t15_mod_rw_where_list(tail(ps), env, None)))
     } else {
         xae_mod_rw_hdr_tcons(tail(ps), env, cons(xae_mod_rw_hdr_tcon(head(ps), env), acc))
     }

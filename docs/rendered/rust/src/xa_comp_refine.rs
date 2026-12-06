@@ -150,7 +150,9 @@ pub fn xa_ref_param_head_p(s: Val) -> Val {
         "t",
         "nil",
         "_",
-        "any"
+        "any",
+        "record",
+        "!record"
     )
 }
 
@@ -564,7 +566,9 @@ pub fn xa_ref_rewrap_opt(base: Val, depth: Val) -> Val {
 /// Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
 /// name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
 pub fn xa_ref_type_pred_base(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
-    if (symbolp(rawt) && (!rawt.is_none())) {
+    if (!(xa_rec_refine_target(rawt, xa_sb_get_val(" ?recalias", rtab))).is_none()) {
+        xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, xa_sb_get_val(" ?recalias", rtab))
+    } else if (symbolp(rawt) && (!rawt.is_none())) {
         let p = xa_ref_alias_pred(xa_ref_low(rawt), to, rtab);
         if p.is_none() {
             None
@@ -635,7 +639,18 @@ pub fn xa_ref_rw_binders(ps: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, 
 /// `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 pub fn xa_ref_rw_ret(rawret: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
     if (symbolp(rawret) && (!rawret.is_none())) {
-        let p = xa_ref_alias_pred(xa_ref_low(rawret), sym("result"), rtab);
+        let p = al_or(
+            xa_ref_alias_pred(xa_ref_low(rawret), sym("result"), rtab),
+            || tail(xa_rec_refine_pred(
+                rawret,
+                sym("result"),
+                rtab,
+                tnames,
+                tpset,
+                ctx,
+                xa_sb_get_val(" ?recalias", rtab)
+            ))
+        );
         if p.is_none() {
             rawret
         } else {
@@ -761,16 +776,20 @@ pub fn xa_ref_rw_data(f: Val, rtab: Val, tnames: Val) -> Val {
 }
 
 /// Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
-/// existing expander validates and expands; the predicate lives on in the refinement table.
+/// existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
+/// keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
 pub fn xa_ref_rw_type_form(f: Val, tnames: Val) -> Val {
     if (xa_proper_list_p(f).is_none() || (!(xa_list_len(f) == 3))) {
         f
     } else {
         let hdr = nth(1, f);
         let tgt = nth(2, f);
-        let kind = xa_ref_spec_kind(tgt, tnames, xa_ref_hdr_tpset(hdr));
+        let tpset = xa_ref_hdr_tpset(hdr);
+        let kind = xa_ref_spec_kind(tgt, tnames, tpset);
         if (kind == 2) {
             vec![head(f), hdr, head(tgt)]
+        } else if al_truthy(&(xa_rec_type_p(tgt))) {
+            vec![head(f), hdr, xa_rec_strip_ref(tgt, tnames, tpset)]
         } else {
             f
         }
@@ -1125,7 +1144,7 @@ pub fn xa_ref_binders_refined_p(ps: Val) -> Val {
         pairp(tail(head(ps))) &&
         pairp(nth(1, head(ps))) &&
         al_truthy(&(xa_proper_list_p(nth(1, head(ps))))) &&
-        (xa_list_len(nth(1, head(ps))) >= 3)) {
+        ((xa_list_len(nth(1, head(ps))) >= 3) || al_truthy(&(xa_rec_ref_scan_p(nth(1, head(ps))))))) {
         true
     } else {
         xa_ref_binders_refined_p(tail(ps))
@@ -1143,13 +1162,13 @@ pub fn xa_ref_vars_refined_p(vs: Val) -> Val {
     }
 }
 
-/// True when a definition's `->` return annotation nests an inline refinement spec.
+/// True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 pub fn xa_ref_ret_refined_p(rest: Val) -> Val {
     let sig = xa_split_defun_sig(rest);
     if al_truthy(&(nth(0, sig))) {
         if pairp(nth(1, sig)) {
             if al_truthy(&(xa_proper_list_p(nth(1, sig)))) {
-                (xa_list_len(nth(1, sig)) >= 3)
+                (if (xa_list_len(nth(1, sig)) >= 3) { true } else { xa_rec_ref_scan_p(nth(1, sig)) })
             } else {
                 None
             }
@@ -1177,7 +1196,7 @@ pub fn xa_ref_needs_top_p(forms: Val) -> Val {
                 (xa_list_len(f) == 3) &&
                 pairp(nth(2, f)) &&
                 al_truthy(&(xa_proper_list_p(nth(2, f)))) &&
-                (xa_list_len(nth(2, f)) >= 3)) {
+                ((xa_list_len(nth(2, f)) >= 3) || al_truthy(&(xa_rec_ref_scan_p(nth(2, f)))))) {
                 true
             } else if (al_truthy(&(xa_str_in(hn, "struct", "defstruct"))) &&
                 al_truthy(&(xa_ref_binders_refined_p(tail(tail(f)))))) {
@@ -1422,7 +1441,9 @@ pub fn xa_ref_desugar(forms: Val) -> Val {
     } else {
         let tnames = xa_ref_collect_tnames(forms, None);
         let col = xa_ref_collect_refs(forms, tnames, None, None, None);
-        let rtab = xa_ref_resolve_all(nth(2, col), nth(0, col), nth(1, col), None);
+        let rtab0 = xa_ref_resolve_all(nth(2, col), nth(0, col), nth(1, col), None);
+        let ratab = xa_rec_collect_aliases(forms, None);
+        let rtab = (if ratab.is_none() { rtab0 } else { xa_avl_put(" ?recalias", ratab, rtab0) });
         let _self = xa_ref_chk_no_self(nth(2, col), rtab);
         let top = xa_ref_rw_top(forms, rtab, tnames, None);
         xa_ref_rw_lams(top, rtab, tnames, None)

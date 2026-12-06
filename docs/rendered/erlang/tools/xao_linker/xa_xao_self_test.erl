@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 41 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 42 fns, 0 structs | 10 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2]).
+-export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2]).
 
 %% Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
 % -spec xal_emit_rip(xal_strlist(), list(xal_intstrpair()), integer(), string(), string()) -> any().
@@ -431,7 +431,11 @@ xal_run_self_test_sigs() ->
                                                             case xal_st_sigs_effects() of
                                                                 AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                 _ ->
-                                                                    xal_run_self_test_t14_tgen()
+                                                                    case xal_run_self_test_t14_tgen() of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            xal_run_self_test_t15()
+                                                                    end
                                                             end
                                                     end
                                             end
@@ -505,6 +509,52 @@ xal_run_self_test_xif() ->
         end
     end.
 
+%% Wave-T15 Feature B: signature stubs carrying record types must follow the record grammar (keyword keys, one type
+%% or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
+%% `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
+xal_run_self_test_t15_records() ->
+    case (not al_truthy(xal_xif_valid_stub_p(
+        "f",
+        "(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)"
+    ))) of
+        true -> "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub";
+        false -> case (not al_truthy(xal_xif_valid_stub_p("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)"))) of
+            true -> "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub";
+            false -> case (not (al_truthy(xal_xif_valid_stub_p("f", "(def f ((record i64)) -> i64 nil)")) andalso
+                al_truthy(xal_xif_valid_stub_p("g", "(def g (record x) -> i64 nil)")))) of
+                true -> "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type";
+                false -> case al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)")) of
+                    true -> "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable";
+                    false -> case al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (:k)))) -> i64 nil)")) of
+                        true -> "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)";
+                        false -> case al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)")) of
+                            true -> "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key";
+                            false -> case al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)")) of
+                                true -> "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open";
+                                false -> case al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (k i64)))) -> i64 nil)")) of
+                                    true -> "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key";
+                                    false -> case al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)")) of
+                                        true -> "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record";
+                                        false -> case (not al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")"))) of
+                                            true -> "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker";
+                                            false -> case al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")")) of
+                                                true -> "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker";
+                                                false -> case (not al_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")"))) of
+                                                    true -> "Self-test failed: the t15 feature marker got a duplicate-detection key";
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types.
 xal_run_self_test_t7_types() ->
     StubOpt = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)",
@@ -571,7 +621,11 @@ xal_run_self_test_t7_types() ->
                                                         true -> "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit";
                                                         false -> case ((not al_truthy(mt3)) orelse (kt1 =:= kt3)) of
                                                             true -> "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change";
-                                                            false -> xal_run_self_test_t7_multi_unit_eff()
+                                                            false -> case xal_run_self_test_t15_records() of
+                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                _ ->
+                                                                    xal_run_self_test_t7_multi_unit_eff()
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -1777,10 +1831,16 @@ xal_run_self_test_t14_tgen() ->
         "(__XA_TGEN_RETRY)"
     ],
     Inst = "xfn:m/sort__xat_i64",
-    O1 = xal_st_dup_obj("o11111111_", [Inst, "xfn:m/a"], al_put(#{}, "m/sort__xat_i64", 1)),
-    O2 = xal_st_dup_obj("o22222222_", [Inst, "xfn:m/b"], al_put(#{}, "m/sort__xat_i64", 1)),
+    Gid = al_put(al_put(#{}, "m/sort__xat_i64", 1), "__xat_gid:m/sort__xat_i64", 77),
+    O1 = xal_st_dup_obj("o11111111_", [Inst, "xfn:m/a"], Gid),
+    O2 = xal_st_dup_obj("o22222222_", [Inst, "xfn:m/b"], Gid),
     O3 = xal_st_dup_obj("o33333333_", [Inst], #{}),
     O4 = xal_st_dup_obj("o44444444_", ["xfn:m/a"], #{}),
+    O5 = xal_st_dup_obj("o55555555_", [Inst], al_put(Gid, "__xat_gid:m/sort__xat_i64", 78)),
+    O6 = xal_st_dup_obj("o66666666_", [Inst], al_put(#{}, "m/sort__xat_i64", 1)),
+    Clo = "xclo:m/sort__xat_str",
+    O7 = xal_st_dup_obj("o77777777_", [Clo], al_put(#{}, "__xat_gid:m/sort__xat_str", 5)),
+    O8 = xal_st_dup_obj("o88888888_", [Clo], al_put(#{}, "__xat_gid:m/sort__xat_str", 6)),
     case (not (al_truthy(xal_xif_valid_meta_p(RecOk)) andalso
         al_truthy(xal_xif_valid_meta_p(RecCaps)) andalso
         al_truthy(xal_xif_valid_meta_p(NoneOk)) andalso
@@ -1796,15 +1856,24 @@ xal_run_self_test_t14_tgen() ->
                         true -> "Self-test failed: template instances with different exports were folded";
                         false -> case (not al_truthy(xal_st_has_p(xal_check_dup_syms([al_cons(0, O1), al_cons(1, O4)]), "is defined by both units"))) of
                             true -> "Self-test failed: an ordinary symbol defined by two units was accepted";
-                            false -> case (not (al_truthy(xal_comdat_sym_p(Inst)) andalso
-                                al_truthy(xal_comdat_sym_p("xclo:m/sort__xat_str")) andalso
-                                (not al_truthy(xal_comdat_sym_p("xfn:m/sort"))) andalso
-                                (not al_truthy(xal_comdat_sym_p("xa_top_x__xat_i64"))))) of
-                                true -> "Self-test failed: COMDAT symbol classification";
-                                false -> case (not ((xal_stub_cap_mask(al_car(parse_lisp("(defun f (x) -> i64 (!io !fs-ro) nil)"))) =:= 3) andalso
-                                    (xal_stub_cap_mask(al_car(parse_lisp("(defun __xat_impl_a_b_c (x) -> i64 nil)"))) =:= 0))) of
-                                    true -> "Self-test failed: S-stub capability mask";
-                                    false -> nil
+                            false -> case (not al_truthy(xal_st_has_p(xal_check_dup_syms([al_cons(0, O1), al_cons(1, O5)]), "differs between"))) of
+                                true -> "Self-test failed: generated instances with different body identities were folded (t15c_comdat_assoc_mismatch_rej)";
+                                false -> case (not al_truthy(xal_st_has_p(xal_check_dup_syms([al_cons(0, O1), al_cons(1, O6)]), "differs between"))) of
+                                    true -> "Self-test failed: a generated instance without a body identity was folded";
+                                    false -> case (not al_truthy(xal_st_has_p(xal_check_dup_syms([al_cons(0, O7), al_cons(1, O8)]), "differs between"))) of
+                                        true -> "Self-test failed: generated closures with different body identities were folded (t15c_comdat_closure_mismatch_rej)";
+                                        false -> case (not (al_truthy(xal_comdat_sym_p(Inst)) andalso
+                                            al_truthy(xal_comdat_sym_p("xclo:m/sort__xat_str")) andalso
+                                            (not al_truthy(xal_comdat_sym_p("xfn:m/sort"))) andalso
+                                            (not al_truthy(xal_comdat_sym_p("xa_top_x__xat_i64"))))) of
+                                            true -> "Self-test failed: COMDAT symbol classification";
+                                            false -> case (not ((xal_stub_cap_mask(al_car(parse_lisp("(defun f (x) -> i64 (!io !fs-ro) nil)"))) =:= 3) andalso
+                                                (xal_stub_cap_mask(al_car(parse_lisp("(defun __xat_impl_a_b_c (x) -> i64 nil)"))) =:= 0))) of
+                                                true -> "Self-test failed: S-stub capability mask";
+                                                false -> nil
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end

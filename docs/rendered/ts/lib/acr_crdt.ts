@@ -429,7 +429,7 @@ export namespace acr_crdt {
   export function orsetRemove(s: ORSet, elem: string): ORSet {
     const adds = orsetAdds(s);
     if (adds.has(elem)) {
-      const edots = adds.get(elem);
+      const edots = (adds.get(elem) ?? null);
       const newTombs = unionBoolMaps(orsetTombstones(s), edots);
       return makeOrset(adds, newTombs, orsetClocks(s));
     } else {
@@ -453,7 +453,7 @@ export namespace acr_crdt {
   export function orsetContains(s: ORSet, elem: string): boolean {
     const adds = orsetAdds(s);
     if (adds.has(elem)) {
-      return anyLiveDot(mapKeys(adds.get(elem)), orsetTombstones(s));
+      return anyLiveDot(mapKeys((adds.get(elem) ?? null)), orsetTombstones(s));
     } else {
       return null;
     }
@@ -466,7 +466,7 @@ export namespace acr_crdt {
       return acc;
     } else {
       const e = head(ks);
-      const edots = adds.get(e);
+      const edots = (adds.get(e) ?? null);
       return collectLiveElems(tail(ks), adds, tombs, (al_truthy(anyLiveDot(mapKeys(edots), tombs)) ? cons(e, acc) : acc));
     }
   }
@@ -484,8 +484,8 @@ export namespace acr_crdt {
       return dst;
     } else {
       const k = head(ks);
-      const sdots = src.get(k);
-      const ndots = (dst.has(k) ? unionBoolMaps(dst.get(k), sdots) : unionBoolMaps(sdots, new Map()));
+      const sdots = (src.get(k) ?? null);
+      const ndots = (dst.has(k) ? unionBoolMaps((dst.get(k) ?? null), sdots) : unionBoolMaps(sdots, new Map()));
       return mergeAddsKeys(tail(ks), src, mapPut(dst, k, ndots));
     }
   }
@@ -991,7 +991,7 @@ export namespace acr_crdt {
       return acc;
     } else {
       const k = head(ks);
-      return encOrsetAddsLoop(tail(ks), adds, cons(encBoolMap(adds.get(k)), cons(encStr(k), acc)));
+      return encOrsetAddsLoop(tail(ks), adds, cons(encBoolMap((adds.get(k) ?? null)), cons(encStr(k), acc)));
     }
   }
 
@@ -1069,7 +1069,7 @@ export namespace acr_crdt {
     if ((ks === null)) {
       return seen;
     } else {
-      const r = checkDots(mapKeys(adds.get(head(ks))), clocks, seen);
+      const r = checkDots(mapKeys((adds.get(head(ks)) ?? null)), clocks, seen);
       if ((r === null)) {
         return null;
       } else {

@@ -76,15 +76,24 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
 func alHead(x any) any { return x.(AlPair).Head }
-func alGet(m map[any]any, k any) any { return m[k] }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // module result
 
@@ -293,7 +302,7 @@ func optionToResult[A any, Err any](o Option[A], e Err) Result[A, Err] {
 // Safe map lookup returning Some even when the stored value is nil, or None if absent;
 // uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
 func mapGetOpt[K any, V any](m map[K]V, key K) Option[V] {
-	val := alGet(m, key)
+	val := m[key]
 	if ((!(val == nil)) || alHas(m, key)) {
 		return Some[V]{Val: val}
 	} else {

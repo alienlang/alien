@@ -827,9 +827,9 @@ fn xaf_tparam_name(pn: Val) -> Val {
     }
 }
 
-/// Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
+/// Collect value type parameter names from a header list, stopping at `:where` and skipping `!`-prefixed effect variables.
 pub fn xaf_bind_tparams_map(pitems: Val, bmap: Val) -> Val {
-    if pitems.is_none() {
+    if (pitems.is_none() || (xaf_sym_low(xaf_item_node(head(pitems))) == ":where")) {
         bmap
     } else {
         let nm = xaf_tparam_name(xaf_item_node(head(pitems)));
@@ -1935,26 +1935,7 @@ fn xaf_split_trait_impl_hdr(hn: String, args: Vec<Vec<Val>>) -> Val {
             (vec![a0, head(rest), head(tail(rest))], tail(tail(rest)))
         } else if ((hn == "impl") &&
             pairp(rest) &&
-            al_truthy(&(xaf_impl_cons_shape_p(xaf_item_node(a0)))) &&
-            al_truthy(&({
-                let a1_nd = xaf_item_node(head(rest));
-                if al_eq(al_at(a1_nd, 0), sym("list")) {
-                    if pairp(al_at(a1_nd, 1)) {
-                        if pairp(tail(al_at(a1_nd, 1))) {
-                            {
-                                let h1 = xaf_sym_low(xaf_item_node(head(al_at(a1_nd, 1))));
-                                ((!h1.is_none()) && (!al_truthy(&(xaf_defun_head_p(h1)))))
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }))) {
+            al_truthy(&(xaf_t15_pimpl_hdr_p(xaf_item_node(a0), xaf_item_node(head(rest)))))) {
             (vec![a0, head(rest)], tail(rest))
         } else {
             (vec![a0], rest)
@@ -1962,8 +1943,8 @@ fn xaf_split_trait_impl_hdr(hn: String, args: Vec<Vec<Val>>) -> Val {
     }
 }
 
-/// Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
-/// defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+/// Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, an associated
+/// type `(:type Name ...)`, or the defined name of a `def`/`def-`/`defun`/`defun-local` member.
 // local
 fn xaf_trait_impl_member_name(nd: Val) -> Val {
     if (!(al_eq(al_at(nd, 0), sym("list")) && pairp(al_at(nd, 1)))) {
@@ -1973,6 +1954,8 @@ fn xaf_trait_impl_member_name(nd: Val) -> Val {
         let hn = xaf_sym_low(xaf_item_node(head(xs)));
         if hn.is_none() {
             None
+        } else if (hn == ":type") {
+            xaf_t15_assoc_member_name(nd)
         } else if al_truthy(&(xaf_defun_head_p(hn))) {
             if pairp(tail(xs)) {
                 xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
@@ -3355,6 +3338,8 @@ fn xaf_xform_type_node(nd: Val, bound: Val, flags: Val) -> Val {
                 } else {
                     (None, nd)
                 }
+            } else if al_truthy(&(xaf_t15_record_head_p(hn))) {
+                xaf_t15_xform_record_type(nd, items, bound, flags, src)
             } else if (((hn == "fn") || (hn == "function")) && pairp(tail(items))) {
                 xaf_xform_fn_type(nd, items, bound, flags)
             } else if (hn == "quote") {
@@ -3465,6 +3450,8 @@ fn xaf_type_has_wrap_p(nd: Val, tmap: Val) -> Val {
                 al_truthy(&(xaf_items_have_singleton_type_p(tail(items))))) {
                 true
             } else if al_truthy(&(xaf_is_refinement_type_p(nd, tmap))) {
+                true
+            } else if al_truthy(&(xaf_t15_record_head_p(hn))) {
                 true
             } else {
                 xaf_any_p(
@@ -4055,7 +4042,9 @@ fn xaf_xform_trait_members(items: Val, is_trait: Val, bound: Val, flags: Val, ac
         } else {
             None
         };
-        if al_truthy(&(defp)) {
+        if al_truthy(&(xaf_t15_assoc_entry_p(nd))) {
+            xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it, acc), any_chg)
+        } else if al_truthy(&(defp)) {
             let (chg, nd2) = xaf_xform_node(nd, bound, flags);
             let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
             xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
@@ -4079,7 +4068,11 @@ fn xaf_xform_trait_impl_form(nd: Val, hn: Val, items: Val, bound: Val, flags: Va
         al_eq(al_at(h0, 0), sym("list")) &&
         pairp(al_at(h0, 1)) &&
         pairp(tail(al_at(h0, 1)))) { map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(tail(al_at(h0, 1)), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new()))) } else { (if ((hn == "impl") && pairp(tail(hdr)) && al_eq(al_at(h0, 0), sym("list")) && pairp(al_at(h0, 1))) { map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_at(h0, 1), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new()))) } else { bound }) });
-    let (chg, ms) = xaf_xform_trait_members(members, (hn == "trait"), b0, flags, None, None);
+    let (chg, ms) = xaf_xform_trait_members(members, (hn == "trait"), b0, if al_truthy(&(xaf_t15_no_fold_trait_impl_p(hn, hdr, members))) {
+    xaf_t15_flags_no_fold(flags)
+} else {
+    flags
+}, None, None);
     xaf_ret_list_if(chg, cons(head(items), xaf_append(hdr, ms)), al_at(nd, 2), nd)
 }
 
@@ -4196,17 +4189,26 @@ fn xaf_xform_defun_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
         bound
     };
     let b2 = xaf_bind_param_spec(p_nd, b1);
+    let (wchg, hdr_nd2) = xaf_t15_xform_where_hdr(hdr_nd, bound);
     let (pchg, p_nd2) = xaf_xform_typed_binders_node(p_nd, b1, flags);
     let (hdr, rest1) = xaf_skip_defun_header(tail(tail(tail(items))));
     let (hchg, hdr2) = xaf_xform_ret_hdr(hdr, b1, flags);
     let (ctrs, body) = xaf_skip_defun_contracts(rest1, None);
     let (bchg, body2) = xaf_xform_items(body, b2, flags);
     xaf_ret_list_if(
-        (if al_truthy(&(pchg)) { pchg } else { (if al_truthy(&(hchg)) { hchg } else { bchg }) }),
+        if al_truthy(&(wchg)) {
+            wchg
+        } else {
+            (if al_truthy(&(pchg)) { pchg } else { (if al_truthy(&(hchg)) { hchg } else { bchg }) })
+        },
         cons(
             head(items),
             cons(
-                head(tail(items)),
+                if al_truthy(&(wchg)) {
+                    xaf_item_with_node(head(tail(items)), hdr_nd2)
+                } else {
+                    head(tail(items))
+                },
                 cons(
                     (if al_truthy(&(pchg)) { xaf_item_with_node(p_it, p_nd2) } else { p_it }),
                     xaf_append(xaf_tag_t12_ret_hdr(hdr2, b1.get("__xaf_types__")), xaf_append(ctrs, body2))

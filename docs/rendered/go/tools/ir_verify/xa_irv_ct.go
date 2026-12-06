@@ -105,12 +105,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -130,14 +154,38 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Register accessor (an absent register is fail-closed top).
 func xcbReg(st any, r int64) any {
@@ -225,7 +273,7 @@ func xcbJoinMap(a XctAmap, b XctAmap) XctAmap {
 		func(acc XctAmap, k any) XctAmap {
 			x := alGet(a, k)
 			y := alGet(b, k)
-			return alPut(acc, k, func() any { if ((x == nil) || (y == nil)) { return xctTop() }; return xctJoin(x, y) }())
+			return alNarrow[XctAmap](alPut(acc, k, func() any { if ((x == nil) || (y == nil)) { return xctTop() }; return xctJoin(x, y) }()))
 		},
 		map[any]any{},
 		ks,
@@ -1315,7 +1363,7 @@ func xcbRtCall(c XaiCfgMap, st any, name string, idx int64) any {
 	} else if (r == nil) {
 		return alValues(c2, nil)
 	} else {
-		gset, gclr, xset, xclr := xavCallClobberMasks(name, alGet(c, "rt"), map[any]any{})
+		gset, _, xset, _ := xavCallClobberMasks(name, alGet(c, "rt"), map[any]any{})
 		st2 := xcbClobber(xcbClobber(st, gset, 0, 0), xset, 16, 0)
 		return alValues(c2, xcbSetFlags(xcbSet(st2, 0, r), true, nil))
 	}
@@ -1329,11 +1377,11 @@ func xcbRebase(m XctAmap, delta int64, floor any) XctAmap {
 			v := alGet(m, k)
 			so := xctSo(v)
 			if (so == nil) {
-				return alPut(acc, k, v)
+				return alNarrow[XctAmap](alPut(acc, k, v))
 			} else if ((!(floor == nil)) && (alWrap((so + delta)) < floor)) {
-				return alPut(acc, k, xctWithRs(v, xctUnkRs(), nil))
+				return alNarrow[XctAmap](alPut(acc, k, xctWithRs(v, xctUnkRs(), nil)))
 			} else {
-				return alPut(acc, k, xctWithRs(v, xctRs(v), alWrap((so + delta))))
+				return alNarrow[XctAmap](alPut(acc, k, xctWithRs(v, xctRs(v), alWrap((so + delta)))))
 			}
 		},
 		map[any]any{},
@@ -1385,7 +1433,7 @@ func xcbAddExit(c XaiCfgMap, st any) XaiCfgMap {
 		if ((!(old == nil)) && alEqual(xcbSer(old), xcbSer(nv))) {
 			return c
 		} else {
-			return alPut(alPut(c, "exit", nv), "chg", true)
+			return alNarrow[XaiCfgMap](alPut(alPut(c, "exit", nv), "chg", true))
 		}
 	}
 }
@@ -1722,7 +1770,7 @@ func xcbPropagate(c XaiCfgMap, j int64, st any) XaiCfgMap {
 	if ((!(old == nil)) && alEqual(xcbSer(old), xcbSer(nst))) {
 		return c
 	} else {
-		return alPut(alPut(alPut(c, "states", alPut(alGet(c, "states"), j, nst)), "work", alCons(j, alGet(c, "work"))), "chg", true)
+		return alNarrow[XaiCfgMap](alPut(alPut(alPut(c, "states", alPut(alGet(c, "states"), j, nst)), "work", alCons(j, alGet(c, "work"))), "chg", true))
 	}
 }
 
@@ -1825,7 +1873,7 @@ func xcbRunFn(c XaiCfgMap, lbl string, st any) (any, any) {
 func xcbWidenMap(m XctAmap) XctAmap {
 	return xavListFold(
 		func(acc XctAmap, k any) XctAmap {
-			return alPut(acc, k, xctWiden(alGet(m, k)))
+			return alNarrow[XctAmap](alPut(acc, k, xctWiden(alGet(m, k))))
 		},
 		map[any]any{},
 		mapKeys(m),
@@ -1856,13 +1904,13 @@ func xcbRounds(c XaiCfgMap, lbl string, st any, n int64) XaiCfgMap {
 	sv := alMapGetOr(c, "sver", 0)
 	gs0 := xcbSerMap(alGet(c, "gs"))
 	c1 := alPut(alPut(alPut(alPut(alPut(alPut(c, "viol", nil), "vseen", map[any]any{}), "rdone", map[any]any{}), "mchg", nil), "inprog", map[any]any{}), "nctx", map[any]any{})
-	c2, ex := xcbCallFn(c1, lbl, st)
+	c2, _ := xcbCallFn(c1, lbl, st)
 	if ((!(alTruthy(alGet(c2, "mchg")))) &&
 		(sv == alMapGetOr(c2, "sver", 0)) &&
 		alEqual(gs0, xcbSerMap(alGet(c2, "gs")))) {
 		return c2
 	} else if (n > 40) {
-		return alPut(c2, "viol", alCons(alCat("[B] ", lbl, ": interprocedural taint rounds did not converge (fail closed)"), alGet(c2, "viol")))
+		return alNarrow[XaiCfgMap](alPut(c2, "viol", alCons(alCat("[B] ", lbl, ": interprocedural taint rounds did not converge (fail closed)"), alGet(c2, "viol"))))
 	} else {
 		return xcbRounds(c2, lbl, st, alWrap((n + 1)))
 	}
@@ -1873,7 +1921,7 @@ func xcbRounds(c XaiCfgMap, lbl string, st any, n int64) XaiCfgMap {
 func xcbEntryState(avs []any) any {
 	regs := xavListFold(
 		func(acc XctAmap, r int64) XctAmap {
-			return alPut(acc, r, xctPub())
+			return alNarrow[XctAmap](alPut(acc, r, xctPub()))
 		},
 		map[any]any{},
 		[]any{
@@ -1959,7 +2007,7 @@ func xcbIndexMir(mir []any, lnames []any, m XaiCfgMap, nm XaiCfgMap, labels []an
 // Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
 // AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars.
 func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, declass []any, rtTbls []any) any {
-	okf, fns, lnames, errf := xctIndexFuncs(
+	okf, fns, lnames, _ := xctIndexFuncs(
 	func() any { if pairp(lmod) { return alTail(lmod) }; return nil }(),
 	map[any]any{},
 	nil,
@@ -2121,7 +2169,7 @@ func xcbCheckForm(form any, spec string, tag string, level string, declass []any
 	} else if alTruthy(xcbLevelMissing(level, lmod, mir)) {
 		return alValues(nil, []any{alCat("CT-CHECK FAIL [", tag, "] ", spec, " ", xcbLevelMissing(level, lmod, mir))})
 	} else {
-		oka, msga, va, namea := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, fname, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
+		oka, msga, va, _ := func() any { if ((!(alEqual(level, "b"))) && (!(lmod == nil))) { return xctCheckAir(lmod, fname, idxs, ovr, declass) }; return alValues(true, "skipped", nil, fname) }()
 		okb, msgb, vb := func() any { if ((!(alEqual(level, "a"))) && (!(mir == nil))) { return xcbCheckMir(lmod, mir, fname, idxs, ovr, declass, rtTbls) }; return alValues(true, "skipped", nil) }()
 		ok := alAnd(oka, func() any { return okb })
 		head := alCat("CT-CHECK ", func() any { if alTruthy(ok) { return "PASS" }; return "FAIL" }(), " [", tag, "] ", spec, " levelA=", func() any {

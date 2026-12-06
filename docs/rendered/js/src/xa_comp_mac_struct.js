@@ -621,7 +621,9 @@ function xaRetOrTypeArgsLoop(stk, ctx) {
         "!f64-vec",
         "!f32-vec",
         "!i32-vec",
-        "!u8-vec"
+        "!u8-vec",
+        "record",
+        "!record"
       )))) {
       return xaRetOrTypeArgsLoop(rem, ctx);
     } else {
@@ -674,7 +676,9 @@ function xaSplitRetRefinementTp(rawret, stbl, isstypes, tpset) {
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
         al_equal(ts, "?") ||
-        al_equal(ts, "tuple"))) {
+        al_equal(ts, "tuple") ||
+        al_equal(ts, "record") ||
+        al_equal(ts, "!record"))) {
         return cons(rawret, null);
       } else {
         const td = xaLookupTdeclInfo(ts, stbl, isstypes);
@@ -1732,7 +1736,7 @@ function xaChkUserTypeName(nm, pfx) {
   if ((al_equal(al_len(nm), 0n) || al_equal(al_at(nm, 0n), 33n) || al_truthy(xaBuiltinTypeNameP(nm)))) {
     throw new Error((pfx + (": cannot redefine builtin type " + nm)));
   } else {
-    return true;
+    return xaRecChkDeclName(nm);
   }
 }
 

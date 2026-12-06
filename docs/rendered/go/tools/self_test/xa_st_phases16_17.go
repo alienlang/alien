@@ -54,12 +54,36 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alValues(xs ...any) []any { return xs }
 
 // Execute a compiled binary with `ALIEN_GC_STATS=1 ALIEN_PROFILE_JSON=1` and parse `GC_COLLECTIONS=` and `ALLOC_BYTES=`.
@@ -493,7 +517,7 @@ func xatCheckP15a(comp any, td any) (any, any) {
 		if (!(eb == nil)) {
 			return eb, 0
 		} else {
-			er, _gc, _ab, out, err := xatRunEnvStats(tBp, nil, "Phase15A telem run")
+			er, _, _, out, err := xatRunEnvStats(tBp, nil, "Phase15A telem run")
 			if (!(er == nil)) {
 				return er, 0
 			} else {
@@ -532,15 +556,15 @@ func xatCheckP15b(comp any, td any) any {
 	} else {
 		bp1 := xatPathJoin(td, "p15b_f64_sra_o1_elf")
 		bp2 := xatPathJoin(td, "p15b_f64_sra_o2_elf")
-		e1, _g1, ab1, o1, _er1 := xatRunEnvStats(bp1, []any{"--call", "p15b-f64-only"}, "Phase15B -O1 f64abi alloc")
+		e1, _, ab1, o1, _ := xatRunEnvStats(bp1, []any{"--call", "p15b-f64-only"}, "Phase15B -O1 f64abi alloc")
 		if (!(e1 == nil)) {
 			return alValues(e1, 0)
 		} else {
-			e2, _g2, ab2, o2, _er2 := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-only"}, "Phase15B -O2 f64abi alloc")
+			e2, _, ab2, o2, _ := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-only"}, "Phase15B -O2 f64abi alloc")
 			if (!(e2 == nil)) {
 				return alValues(e2, 0)
 			} else {
-				e3, _g3, abb, ob, _er3 := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-boxed"}, "Phase15B -O2 boxed f64 alloc")
+				e3, _, abb, ob, _ := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-boxed"}, "Phase15B -O2 boxed f64 alloc")
 				if (!(e3 == nil)) {
 					return alValues(e3, 0)
 				} else if (!(alEqual(xatTrim(o1), "3000") && alEqual(xatTrim(o2), "3000") && alEqual(xatTrim(ob), "3000"))) {

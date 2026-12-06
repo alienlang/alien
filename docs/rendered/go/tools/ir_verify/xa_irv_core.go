@@ -118,13 +118,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -144,10 +168,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -156,6 +182,28 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
 type XaiStrList = []string
@@ -706,9 +754,9 @@ func xavMktempDir() struct{ Head bool; Tail string } {
 	rc := nth(0, ex)
 	td := xavRstripNl(nth(1, ex))
 	if ((rc == 0) && (alLen(td) > 0) && (alAt(td, 0) == 47)) {
-		return alCons(true, td)
+		return struct{ Head bool; Tail string }{Head: true, Tail: td}
 	} else {
-		return alCons(nil, "failed to create private temporary directory")
+		return struct{ Head bool; Tail string }{Head: nil, Tail: "failed to create private temporary directory"}
 	}
 }
 
@@ -766,7 +814,7 @@ func xavMapUnionKeys[K any, V any](ks []K, src map[K]V, dst map[K]V) map[K]V {
 		return xavMapUnionKeys(
 			alTail(ks),
 			src,
-			func() any { if alHas(dst, key) { return dst }; return alPut(dst, key, alGet(src, key)) }(),
+			func() any { if alHas(dst, key) { return dst }; return alPut(dst, key, src[key]) }(),
 		)
 	}
 }
@@ -1389,7 +1437,7 @@ func xavRtVariadicNameP(lbl string) bool {
 func xavBuildSetLoop[K any](xs []K, m map[K]bool) map[K]bool {
 	return xavListFold(
 		func(acc map[K]bool, x K) map[K]bool {
-			return alPut(acc, x, true)
+			return alNarrow[map[K]bool](alPut(acc, x, true))
 		},
 		m,
 		xs,
@@ -1400,7 +1448,7 @@ func xavBuildSetLoop[K any](xs []K, m map[K]bool) map[K]bool {
 func xavBuildMaskMapLoop[K any, V any](xs []K, mask V, m map[K]V) map[K]V {
 	return xavListFold(
 		func(acc map[K]V, x K) map[K]V {
-			return alPut(acc, x, mask)
+			return alNarrow[map[K]V](alPut(acc, x, mask))
 		},
 		m,
 		xs,

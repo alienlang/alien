@@ -119,7 +119,7 @@ function xarErlRenderDefun(form, isLocal, isMacro, env0, stbl, doc, annotate) {
   const [tparamsAll, evars] = xarPartitionTparams(tparams0);
   const lenvs = xarT12LenTparams(form, tparamsAll);
   const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
-  const params = head(tail(tail(form)));
+  const params = xarAppendFast(xarT15ErlWhereParams(head(tail(form))), head(tail(tail(form))));
   const rest = tail(tail(tail(form)));
   const kw = xarErlEnvKw(env0);
   const cm = xarErlEnvCurmod(env0);
@@ -161,14 +161,14 @@ function xarErlRenderDefun(form, isLocal, isMacro, env0, stbl, doc, annotate) {
   );
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
   const benv = [new Map(), new Map(), kw, cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)];
-  const reqCmt = (
+  const reqCmt = ((
     al_truthy(xarAnyBoundsP(bounds))
       ? ("% requires: " + xarSanitizeComment(
         xarBoundsNoteIn(xarPascalTparams(tparams, kw, null), bounds, benv, stbl, kw, "py", null),
         null
       ) + "\n")
       : ""
-  );
+  ) + xarT15ErlWhereComment(head(tail(form)), env1, stblTp));
   const locCmt = (al_truthy(isMacro) ? "% @macro\n" : (al_truthy(isLocal) ? "% local\n" : ""));
   const capS = (al_truthy(hasCap) ? xarFmtCapSpec(capSpec) : ((!(evars === null)) ? stringJoin(evars, " ") : null));
   const capCmt = ((capS === null) ? "" : ("% !caps: " + xarSanitizeComment(capS, null) + "\n"));
@@ -537,7 +537,9 @@ function xarErlTvarUsedListP(tp, xs) {
 
 /** Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed. */
 function xarErlTvarUsedP(tp, ty) {
-  if (symbolp(ty)) {
+  if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15ErlRecordTvarUsedP(tp, ty);
+  } else if (symbolp(ty)) {
     const [_isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     return al_equal(nm, tp);
   } else if ((pairp(ty) && symbolp(head(ty)))) {
@@ -610,7 +612,11 @@ function xarErlTypeSafeListP(xs, env, stbl, tpset, safeSet) {
 
 /** Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases. */
 function xarErlTypeSafeP(ty, env, stbl, tpset, safeSet) {
-  if (symbolp(ty)) {
+  if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15ErlRecordSafeP(ty, env, stbl, tpset, safeSet);
+  } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
+    return true;
+  } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
     if (((!(tpset === null)) && tpset.has(nm))) {
@@ -808,7 +814,7 @@ function xarErlRenderTypeAlias(form, env, stbl, doc, annotate, posKey) {
       ? ("% " + xarT12RefineNote(targetTy) + "\n")
       : ""
   );
-  const spos = ((stbl === null) ? null : stbl.get("__erl_safe_pos"));
+  const spos = ((stbl === null) ? null : (stbl.get("__erl_safe_pos") ?? null));
   const pfx = (((!(spos === null)) && spos.has(posKey)) ? "-type " : "%% -type ");
   return (ann + doc + note + pfx + tatom + "(" + stringJoin(tvars, ", ") + ") :: " + rhs + ".\n\n");
 }
@@ -824,12 +830,12 @@ function xarErlEnvApplyImport(env, f, stbl) {
     const al1 = mapPut(xarErlEnvAliases(env), apfx, tm);
     const uq0 = xarErlEnvUnqual(env);
     const uq1 = ((al_truthy(hasOn) && al_truthy(xarProperListP(onlys))) ? xarEnvAddOnly(uq0, tm, onlys) : (al_truthy(hasAl) ? uq0 : (() => {
-      const expAll = ((stbl === null) ? null : stbl.get(("__mod_exp_all_" + tm)));
-      const exps = ((stbl === null) ? null : stbl.get(("__mod_exps_" + tm)));
+      const expAll = ((stbl === null) ? null : (stbl.get(("__mod_exp_all_" + tm)) ?? null));
+      const exps = ((stbl === null) ? null : (stbl.get(("__mod_exps_" + tm)) ?? null));
       if (((!al_truthy(expAll)) && (!(exps === null)))) {
         return xarEnvAddKeys(uq0, tm, mapKeys(exps));
       } else {
-        const defs = ((stbl === null) ? null : stbl.get(("__mod_defs_" + tm)));
+        const defs = ((stbl === null) ? null : (stbl.get(("__mod_defs_" + tm)) ?? null));
         if ((defs === null)) {
           return uq0;
         } else {
@@ -1149,20 +1155,24 @@ function xarErlTraitCallbacks(ms, env, stbl, kw, tpset, acc) {
  * since the dispatch itself is resolved before any Erlang code exists.
  */
 function xarErlRenderTrait(f, env, stbl, doc, annotate) {
-  const [traw, tyvar] = xarTraitHdr(f);
-  const kw = xarErlEnvKw(env);
-  const cm = xarErlEnvCurmod(env);
-  const tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl);
-  const tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xarKeyBase(tkey));
-  const tname = (
-    ((!(cm === null)) && (!(al_truthy(xarErlIsSingleModP(cm, stbl)))))
-      ? (xarErlModAtom(cm, kw) + "__" + tbase)
-      : tbase
-  );
-  const tpset = (al_equal(tyvar, "") ? null : xarTparamStrsToSet([tyvar], new Map()));
-  const stblTp = xarStblWithTpset(stbl, tpset);
-  const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
-  return (doc + ann + "% " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarErlTraitSupersNote(f, tname, stbl) + xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, null) + xarErlTraitDefaultsNote(f, kw, stbl) + "\n");
+  if (al_truthy(xarT15TraitP(f))) {
+    return xarT15ErlRenderTrait(f, env, stbl, doc, annotate);
+  } else {
+    const [traw, tyvar] = xarTraitHdr(f);
+    const kw = xarErlEnvKw(env);
+    const cm = xarErlEnvCurmod(env);
+    const tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl);
+    const tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xarKeyBase(tkey));
+    const tname = (
+      ((!(cm === null)) && (!(al_truthy(xarErlIsSingleModP(cm, stbl)))))
+        ? (xarErlModAtom(cm, kw) + "__" + tbase)
+        : tbase
+    );
+    const tpset = (al_equal(tyvar, "") ? null : xarTparamStrsToSet([tyvar], new Map()));
+    const stblTp = xarStblWithTpset(stbl, tpset);
+    const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
+    return (doc + ann + "% " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + xarErlTraitSupersNote(f, tname, stbl) + xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, null) + xarErlTraitDefaultsNote(f, kw, stbl) + "\n");
+  }
 }
 
 /** Comment recording a trait's supertraits: every impl of the trait also implements each of them. */
@@ -1261,7 +1271,7 @@ function xarErlImplResolveTkey(tlab, env, stbl) {
     } else {
       const cm = ((env === null) ? null : xarErlEnvCurmod(env));
       const uq = ((env === null) ? null : xarErlEnvUnqual(env));
-      const tm = ((uq === null) ? null : uq.get(tlab));
+      const tm = ((uq === null) ? null : (uq.get(tlab) ?? null));
       const ck = ((cm === null) ? null : (cm + "/" + tlab));
       const uk = ((tm === null) ? null : (tm + "/" + tlab));
       if (((!(ck === null)) && (stbl.has(("__is_struct_" + ck)) || stbl.has(("__adt_vraws_" + ck))))) {
@@ -1313,7 +1323,7 @@ function xarErlTypeGuard(ty, vn, env, stbl) {
   const elem = xarTyElemHead(ty);
   const kw = ((env === null) ? null : xarErlEnvKw(env));
   const tkey = xarErlImplResolveTkey(tlab, env, stbl);
-  const vraws = ((tkey === null) ? null : stbl.get(("__adt_vraws_" + tkey)));
+  const vraws = ((tkey === null) ? null : (stbl.get(("__adt_vraws_" + tkey)) ?? null));
   const isStruct_2 = (al_bool((!(tkey === null))) && al_bool(stbl.has(("__is_struct_" + tkey))));
   if (al_truthy(xarStrEq2(tlab, "i64", "int"))) {
     return ("is_integer(" + vn + ")");
@@ -1504,30 +1514,34 @@ function xarErlStubDefP(d, stbl) {
  * last impl, the monomorphic forwarders under the trait's declaring module.
  */
 function xarErlRenderImpl(f, env, stbl, doc, annotate) {
-  const [traw, ty] = xarImplHdr(f);
-  const cm = xarErlEnvCurmod(env);
-  const kw = xarErlEnvKw(env);
-  const tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl);
-  const tmod = xarKeyMod(tkey);
-  const tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xarKeyBase(tkey));
-  const tname = (
-    ((!(tmod === null)) && (!(al_truthy(xarErlIsSingleModP(tmod, stbl)))))
-      ? (xarErlModAtom(tmod, kw) + "__" + tbase)
-      : tbase
-  );
-  const recs = xarTraitImplRecs(tkey, stbl);
-  const impls = xarTraitImpls(tkey, stbl);
-  const isLast = xarImplIsLastRecP(f, cm, recs);
-  const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
-  const mems = xarImplRenamedMembersIn(f, tkey, cm);
-  const fwds = (al_truthy(isLast) ? xarTraitForwarderDefs(tkey, stbl) : null);
-  const fwdEnv = xarErlEnvWithMod(env, tmod, xarErlEnvAliases(env), xarErlEnvUnqual(env));
-  const disp = (
-    al_truthy(isLast)
-      ? xarErlTraitDispatchers(xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls), tkey, recs, env, stbl, null)
-      : ""
-  );
-  return (doc + ann + "% " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarErlRenderImplDefs(mems, env, stbl, annotate, null) + xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, null) + disp);
+  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+    return xarT15ErlRenderImpl(f, env, stbl, doc, annotate);
+  } else {
+    const [traw, ty] = xarImplHdr(f);
+    const cm = xarErlEnvCurmod(env);
+    const kw = xarErlEnvKw(env);
+    const tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl);
+    const tmod = xarKeyMod(tkey);
+    const tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xarKeyBase(tkey));
+    const tname = (
+      ((!(tmod === null)) && (!(al_truthy(xarErlIsSingleModP(tmod, stbl)))))
+        ? (xarErlModAtom(tmod, kw) + "__" + tbase)
+        : tbase
+    );
+    const recs = xarTraitImplRecs(tkey, stbl);
+    const impls = xarTraitImpls(tkey, stbl);
+    const isLast = xarImplIsLastRecP(f, cm, recs);
+    const ann = (al_truthy(annotate) ? xarErlAnnotateLine(f) : "");
+    const mems = xarImplRenamedMembersIn(f, tkey, cm);
+    const fwds = (al_truthy(isLast) ? xarTraitForwarderDefs(tkey, stbl) : null);
+    const fwdEnv = xarErlEnvWithMod(env, tmod, xarErlEnvAliases(env), xarErlEnvUnqual(env));
+    const disp = (
+      al_truthy(isLast)
+        ? xarErlTraitDispatchers(xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls), tkey, recs, env, stbl, null)
+        : ""
+    );
+    return (doc + ann + "% " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + xarErlRenderImplDefs(mems, env, stbl, annotate, null) + xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, null) + disp);
+  }
 }
 
 /**

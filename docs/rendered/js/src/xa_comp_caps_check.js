@@ -870,15 +870,17 @@ function xaUqRo2argP(hn) {
 }
 
 /**
- * Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
- * to their `!T` base type.
+ * Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
+ * `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
  */
 function xaUqFreshProdType(hn, argc) {
   if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
     return "strbuf";
   } else if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
     return "vec";
-  } else if ((al_truthy(xaStrIn(hn, "make-map", "map")) && al_equal(argc, 0n))) {
+  } else if ((al_equal(hn, "make-map") && al_equal(argc, 0n))) {
+    return "map";
+  } else if ((al_equal(hn, "map") && al_equal(al_mod(argc, 2n), 0n))) {
     return "map";
   } else if (((al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "i64-vec-make", "ffi-read-i64-vec"))) ||
     (al_equal(argc, 1n) && al_equal(hn, "i64-vec-from-list")))) {

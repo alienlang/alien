@@ -266,7 +266,7 @@ function xaAirOptStAllHeqTrueP(insts, i, n) {
 
 /** Self-test helper returning the target block name of a named block's `jump` terminator, or nil. */
 function xaAirOptStJumpTarget(fn, bname) {
-  const b = xaAirFnBlkidx(fn).get(bname);
+  const b = (xaAirFnBlkidx(fn).get(bname) ?? null);
   if ((b === null)) {
     return null;
   } else {
@@ -288,7 +288,7 @@ function xaAirOptStFalseEdgeBypassedP(fn, from, bypassed, target) {
     return null;
   } else {
     const idx = xaAirFnBlkidx(fn);
-    const b = idx.get(from);
+    const b = (idx.get(from) ?? null);
     return (
       (!(b === null))
         ? (
@@ -399,7 +399,13 @@ function xaAirOptStJtDom(fn, bn, on, sn, un, fuel) {
   return cons(
     (
       (!(idom === null))
-        ? xaAirOptJtDomOkP(blkidx.get(bn), blkidx.get(on), blkidx.get(sn), [blkidx.get(un)], cons(idom, pm))
+        ? xaAirOptJtDomOkP(
+          (blkidx.get(bn) ?? null),
+          (blkidx.get(on) ?? null),
+          (blkidx.get(sn) ?? null),
+          [(blkidx.get(un) ?? null)],
+          cons(idom, pm)
+        )
         : null
     ),
     fuel
@@ -629,7 +635,7 @@ function xaAirOptStRefoldRepeatP() {
         al_bool((!(head(vr) === null))) &&
         (
           al_bool((xaAirOptStCountOp(f1, "h.is") === 0n)) &&
-          al_bool((xaAirFnBlkidx(f1).get("a") === null))
+          al_bool(((xaAirFnBlkidx(f1).get("a") ?? null) === null))
         )
       )
     )
@@ -945,7 +951,7 @@ function xaAirOptStFdChainP() {
             const fd = xaAirOptLFuseDiamondsCore(xaAirFnBlocks(fn), idx, null, null);
             const p = xaAirOptPruneUnreachableCore(head(fd), idx);
             const f = xaAirOptRebuildFn(fn, nth(0n, p));
-            const j = xaAirFnBlkidx(f).get("j3");
+            const j = (xaAirFnBlkidx(f).get("j3") ?? null);
             return (
               al_truthy(tail(fd))
                 ? (
@@ -1280,7 +1286,7 @@ function xaAirOptStEdgeChecks(fnGvh, fnGvf, fnGvg, fnGvs, fnGva, fnGvi, fnJtj, f
       al_truthy(fnGvg)
         ? (
           al_bool((xaAirOptStCountOp(fnGvg, "l.ult") === 1n)) &&
-          al_bool((xaAirFnBlkidx(fnGvg).get("wrong") === null))
+          al_bool(((xaAirFnBlkidx(fnGvg).get("wrong") ?? null) === null))
         )
         : null
     ), "l-gvn-both-bounds-edges"),
@@ -1299,7 +1305,7 @@ function xaAirOptStEdgeChecks(fnGvh, fnGvf, fnGvg, fnGvs, fnGva, fnGvi, fnJtj, f
     xaAirOptStCheck((
       al_truthy(fnJtl)
         ? (
-          al_bool((xaAirFnBlkidx(fnJtl).get("j") === null)) &&
+          al_bool(((xaAirFnBlkidx(fnJtl).get("j") ?? null) === null)) &&
           al_bool((xaAirOptStCountOp(fnJtl, "l.eq") === 2n))
         )
         : null
@@ -1336,7 +1342,11 @@ function xaAirOptStCfgChecks(fnZb, fnInvp, fnMch, fnMcs, lenofLd) {
         : null
     ), "l-inv-bparam-elim"),
     xaAirOptStCheck((al_truthy(fnMch) ? al_bool((al_len(xaAirFnBlocks(fnMch)) === 1n)) : null), "l-merge-chain-1blk"),
-    xaAirOptStCheck((al_truthy(fnMcs) ? al_bool((!(xaAirFnBlkidx(fnMcs).get("cold_dst") === null))) : null), "l-merge-cold-kept"),
+    xaAirOptStCheck((
+      al_truthy(fnMcs)
+        ? al_bool((!((xaAirFnBlkidx(fnMcs).get("cold_dst") ?? null) === null)))
+        : null
+    ), "l-merge-cold-kept"),
     xaAirOptStCheck((al_truthy(lenofLd) ? xaAirOptListHasEqP(xaAirInstFacts(lenofLd), ["len-of", "x"]) : null), "l-sc-lenof-renamed"),
     xaAirOptStCheck(xaAirOptStLongChainP(), "l-sc-chain68"),
     xaAirOptStCheck(xaAirOptStW8OptP(), "w8-h-jt-pre-nan-l-fuse-dia"),
@@ -1533,12 +1543,12 @@ function xaAirOptStW8aFnFixMapP() {
   const mod = (al_truthy(xaAirErrP(p)) ? null : tail(p));
   const funcs = ((mod === null) ? null : xaAirModFuncs(mod));
   const fm = ((funcs === null) ? new Map() : xaAirOptHFnSlotFixBuild(funcs));
-  const fixBs = fm.get("mv_fix");
-  const mixBs = fm.get("mv_mix");
+  const fixBs = (fm.get("mv_fix") ?? null);
+  const mixBs = (fm.get("mv_mix") ?? null);
   const csrc = ("(air-module w8a_chain " + "(func f0 ((x i64)) -> (val val) (block e ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0b)) (block t0 () (ret (i 1) (i 2))) (block f0b () (tailcall (sym f1) x))) " + "(func f1 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f2) x))) " + "(func f2 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f3) x))) " + "(func f3 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f4) x))) " + "(func f4 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f5) x))) " + "(func f5 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f6) x))) " + "(func f6 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f7) x))) " + "(func f7 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f8) x))) " + "(func f8 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f9) x))) " + "(func f9 ((x i64)) -> (val val) (block e ((x i64)) (ret (i 1) nil))))");
   const cp = xaAirParseStr(csrc);
   const cfm = (al_truthy(xaAirErrP(cp)) ? null : xaAirOptHFnSlotFixBuild(xaAirModFuncs(tail(cp))));
-  const f0Bs = ((cfm === null) ? [true, true] : cfm.get("f0"));
+  const f0Bs = ((cfm === null) ? [true, true] : (cfm.get("f0") ?? null));
   return (
     al_bool((!(fixBs === null))) &&
     (
@@ -1992,9 +2002,9 @@ function xaAirOptStW8OptP() {
       (
         al_bool((!(fPre === null))) &&
         (
-          al_bool((xaAirFnBlkidx(fPre).get("els_1") === null)) &&
+          al_bool(((xaAirFnBlkidx(fPre).get("els_1") ?? null) === null)) &&
           (
-            al_bool((xaListLen(xaAirBlkParams(al_vec_ref(xaAirFnBlocks(fPre), xaAirFnBlkidx(fPre).get("els_5")))) === 2n)) &&
+            al_bool((xaListLen(xaAirBlkParams(al_vec_ref(xaAirFnBlocks(fPre), (xaAirFnBlkidx(fPre).get("els_5") ?? null)))) === 2n)) &&
             (
               al_bool((!(fNan === null))) &&
               (
@@ -2008,7 +2018,7 @@ function xaAirOptStW8OptP() {
                       (
                         al_bool((!(fFd === null))) &&
                         (
-                          al_bool((xaAirFnBlkidx(fFd).get("j1") === null)) &&
+                          al_bool(((xaAirFnBlkidx(fFd).get("j1") ?? null) === null)) &&
                           al_bool((xaAirOptStCountOp(fFd, "l.eq") === 1n))
                         )
                       )
@@ -2054,7 +2064,7 @@ function xaAirOptStW8FdJoinsKeptP(m, names) {
     return true;
   } else {
     const fn = xaAirOptStFindFn(m, head(names));
-    if (((fn === null) || (xaAirFnBlkidx(fn).get("j1") === null))) {
+    if (((fn === null) || ((xaAirFnBlkidx(fn).get("j1") ?? null) === null))) {
       return null;
     } else {
       return xaAirOptStW8FdJoinsKeptP(m, tail(names));
@@ -2153,7 +2163,7 @@ function xaAirOptStDanglingLenofP(facts, vt) {
     return null;
   } else if ((pairp(head(facts)) &&
     al_equal(head(head(facts)), "len-of") &&
-    (!(pairp(vt.get(nth(1n, head(facts)))))))) {
+    (!(pairp((vt.get(nth(1n, head(facts))) ?? null)))))) {
     return true;
   } else {
     return xaAirOptStDanglingLenofP(tail(facts), vt);

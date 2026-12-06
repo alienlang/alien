@@ -1130,7 +1130,7 @@ function acr_h2__drainPendingPass(ws, items, kept, progressed) {
       const off = h2pendingdataOff(item);
       const es = h2pendingdataEndStream(item);
       const rem = al_wrap((al_len(data) - off));
-      const swin = swins.get(sid);
+      const swin = (swins.get(sid) ?? null);
       const cwin = acr_h2__h2wstateConnWin(ws);
       const avail = hp.fxMin(
         hp.fxMin(cwin, swin),
@@ -1228,7 +1228,7 @@ function acr_h2__writerWindowUpdate(ws, sid, inc) {
   } else if ((!swins.has(sid))) {
     return ws;
   } else {
-    const nw = al_wrap((swins.get(sid) + inc));
+    const nw = al_wrap(((swins.get(sid) ?? null) + inc));
     if ((nw > 2147483647n)) {
       return acr_h2__writerNotify(acr_h2__writerDropStream(acr_h2__writerWrite(ws, acr_h2__acrH2FrameRstStream(sid, 3n)), sid), sid, 1n);
     } else {
@@ -1590,7 +1590,7 @@ function acr_h2__srvOnNewStream(ss, sid, pairs, es, handler) {
 // local
 /** @param {H2srvstate} ss @param {bigint} sid @param {readonly [string, string][]} pairs @param {boolean} es @param {((a0: AcrH2__H2ReqMap) => AcrH2__H2RespMap)} handler @caps (!io !actors !e) @returns {H2srvstate} */
 function acr_h2__srvOnTrailers(ss, sid, pairs, es, handler) {
-  const st = h2srvstateStreams(ss).get(sid);
+  const st = (h2srvstateStreams(ss).get(sid) ?? null);
   const ph = parseHeaderBlock(pairs, 2n);
   if (((!al_truthy(es)) || (!(al_equal(h2parsedheadersErr(ph), ""))))) {
     return srvResetStream(ss, sid, 1n);
@@ -1692,7 +1692,7 @@ function acr_h2__srvOnData(ss, frame, handler) {
     } else if ((!h2srvstateStreams(ss1).has(sid))) {
       return srvResetStream(ss1, sid, 5n);
     } else {
-      const st = h2srvstateStreams(ss1).get(sid);
+      const st = (h2srvstateStreams(ss1).get(sid) ?? null);
       const data = hp.stripDataPadding(flags, payload);
       const dlen = al_len(data);
       const nbytes = al_wrap((h2srvstreamRecvBytes(st) + dlen));
@@ -2056,7 +2056,7 @@ function acr_h2__failAllCliStreams(streams, ks, cself, res) {
     return true;
   } else {
     const sid = head(ks);
-    const st = streams.get(sid);
+    const st = (streams.get(sid) ?? null);
     send(acr_h2__h2clistreamReplyTo(st), AcrH2__H2StreamDone(cself, sid, res));
     return acr_h2__failAllCliStreams(streams, tail(ks), cself, res);
   }
@@ -2085,7 +2085,7 @@ function acr_h2__failAllPingWaiters(waiters, ks, cself) {
   if ((ks === null)) {
     return true;
   } else {
-    const w = waiters.get(head(ks));
+    const w = (waiters.get(head(ks)) ?? null);
     const rt = acr_h2__h2pingwaitReplyTo(w);
     if ((!(rt === null))) {
       send(rt, AcrH2__H2PingAns(cself, acr_h2__h2pingwaitToken(w), null));
@@ -2228,7 +2228,7 @@ function acr_h2__cliDispatch(cs) {
 // local
 /** @param {AcrH2__H2CliState} cs @param {bigint} sid @param {AcrH2__H2Result} res @caps !actors @returns {AcrH2__H2CliState} */
 function acr_h2__cliStreamDone(cs, sid, res) {
-  const st = acr_h2__h2clistateStreams(cs).get(sid);
+  const st = (acr_h2__h2clistateStreams(cs).get(sid) ?? null);
   send(acr_h2__h2clistateWriter(cs), h2wcancelstream(sid));
   send(acr_h2__h2clistreamReplyTo(st), AcrH2__H2StreamDone(self(), sid, res));
   return acr_h2__cliDispatch(acr_h2__h2clistateWithStreams(cs, mapDel(acr_h2__h2clistateStreams(cs), sid)));
@@ -2349,7 +2349,7 @@ function acr_h2__cliFinishHeaders(cs, sid, hblock, es) {
     if ((!acr_h2__h2clistateStreams(cs1).has(sid))) {
       return cs1;
     } else {
-      const st = acr_h2__h2clistateStreams(cs1).get(sid);
+      const st = (acr_h2__h2clistateStreams(cs1).get(sid) ?? null);
       if (al_truthy(acr_h2__h2clistreamHeadersDone(st))) {
         return acr_h2__cliOnTrailers(cs1, sid, st, pairs, es);
       } else {
@@ -2421,7 +2421,7 @@ function acr_h2__cliOnData(cs, frame) {
     } else if ((!acr_h2__h2clistateStreams(cs1).has(sid))) {
       return cs1;
     } else {
-      const st = acr_h2__h2clistateStreams(cs1).get(sid);
+      const st = (acr_h2__h2clistateStreams(cs1).get(sid) ?? null);
       const data = hp.stripDataPadding(flags, payload);
       const nbytes = al_wrap((acr_h2__h2clistreamRecvBytes(st) + al_len(data)));
       const es = al_bool((!((flags & 1n) === 0n)));
@@ -2525,7 +2525,7 @@ function acr_h2__failStreamsAfterGoaway(cs, ks, lastSid, res) {
   } else {
     const sid = head(ks);
     if ((sid > lastSid)) {
-      const st = acr_h2__h2clistateStreams(cs).get(sid);
+      const st = (acr_h2__h2clistateStreams(cs).get(sid) ?? null);
       send(acr_h2__h2clistateWriter(cs), h2wcancelstream(sid));
       send(acr_h2__h2clistreamReplyTo(st), AcrH2__H2StreamDone(self(), sid, res));
       return acr_h2__failStreamsAfterGoaway(acr_h2__h2clistateWithStreams(cs, mapDel(acr_h2__h2clistateStreams(cs), sid)), tail(ks), lastSid, res);
@@ -2561,7 +2561,7 @@ function acr_h2__cliOnPing(cs, flags, payload) {
   } else if ((!pings.has(payload))) {
     return cs;
   } else {
-    const w = pings.get(payload);
+    const w = (pings.get(payload) ?? null);
     const rt = acr_h2__h2pingwaitReplyTo(w);
     if ((!(rt === null))) {
       send(rt, AcrH2__H2PingAns(self(), acr_h2__h2pingwaitToken(w), payload));
@@ -2709,7 +2709,7 @@ function acr_h2__cliOldestStalePing(pings, ks, bestK, bestTok) {
     return bestK;
   } else {
     const k = head(ks);
-    const w = pings.get(k);
+    const w = (pings.get(k) ?? null);
     const tok = acr_h2__h2pingwaitToken(w);
     if (((acr_h2__h2pingwaitReplyTo(w) === null) && ((bestK === null) || (tok < bestTok)))) {
       return acr_h2__cliOldestStalePing(pings, tail(ks), k, tok);
@@ -2756,7 +2756,7 @@ function acr_h2__cliPingCancelLoop(pings, ks, tok) {
   if ((ks === null)) {
     return pings;
   } else {
-    const w = pings.get(head(ks));
+    const w = (pings.get(head(ks)) ?? null);
     if ((acr_h2__h2pingwaitToken(w) === tok)) {
       return mapPut(pings, head(ks), acr_h2__makeH2pingwait(tok, null));
     } else {

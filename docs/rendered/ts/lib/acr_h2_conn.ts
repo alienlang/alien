@@ -345,7 +345,7 @@ export namespace acr_h2_conn {
   /** Record one regular field value, newest first, so repeated fields are joined once (linear time). */
   // local
   function hdrFragAdd(frags: ReadonlyMap<string, readonly string[]>, k: string, v: string): ReadonlyMap<string, readonly string[]> {
-    return mapPut(frags, k, cons(v, (frags.has(k) ? frags.get(k) : null)));
+    return mapPut(frags, k, cons(v, (frags.has(k) ? (frags.get(k) ?? null) : null)));
   }
 
   /** Join each field's collected values once with its separator into the regular header map. */
@@ -355,7 +355,7 @@ export namespace acr_h2_conn {
       return hdrs;
     } else {
       const k = head(keys);
-      return hdrJoinFrags(frags, tail(keys), mapPut(hdrs, k, stringJoin(reverse(frags.get(k)), hdrJoinSep(k))));
+      return hdrJoinFrags(frags, tail(keys), mapPut(hdrs, k, stringJoin(reverse((frags.get(k) ?? null)), hdrJoinSep(k))));
     }
   }
 
@@ -408,8 +408,8 @@ export namespace acr_h2_conn {
     } else if ((pairs === null)) {
       return finishParsedHeaders(h2parsedheadersWithHeaders(ph, hdrJoinFrags(frags, mapKeys(frags), h2parsedheadersHeaders(ph))), mode, seen);
     } else {
-      const k = head(head(pairs));
-      const v = tail(head(pairs));
+      const k = head(pairs)[0];
+      const v = head(pairs)[1];
       const rest = tail(pairs);
       if ((!al_truthy(hdrNameOk(k)))) {
         return phFail(ph, "invalid header field name");
@@ -513,7 +513,7 @@ export namespace acr_h2_conn {
     } else {
       const k = head(keys);
       const kl = stringDowncase(k);
-      const v = m.get(k);
+      const v = (m.get(k) ?? null);
       if (((!al_truthy(hdrNameOk(kl))) ||
         (al_at(kl, 0n) === 58n) ||
         al_truthy(connSpecificHdrP(kl)) ||
@@ -547,7 +547,7 @@ export namespace acr_h2_conn {
       return swins;
     } else {
       const sid = head(ks);
-      return adjustStreamWins(mapPut(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta);
+      return adjustStreamWins(mapPut(swins, sid, al_wrap(((swins.get(sid) ?? null) + delta))), tail(ks), delta);
     }
   }
 
@@ -555,7 +555,7 @@ export namespace acr_h2_conn {
   export function streamWinsOverflowP(swins: ReadonlyMap<bigint, bigint>, ks: readonly bigint[]): boolean {
     if ((ks === null)) {
       return null;
-    } else if ((swins.get(head(ks)) > 2147483647n)) {
+    } else if (((swins.get(head(ks)) ?? null) > 2147483647n)) {
       return true;
     } else {
       return streamWinsOverflowP(swins, tail(ks));
@@ -690,7 +690,7 @@ export namespace acr_h2_conn {
     if ((!act.has(sid))) {
       return act;
     } else {
-      const nv = (act.get(sid) & al_wrap((3n - bit)));
+      const nv = ((act.get(sid) ?? null) & al_wrap((3n - bit)));
       if ((nv === 0n)) {
         return mapDel(act, sid);
       } else {
@@ -731,7 +731,7 @@ export namespace acr_h2_conn {
       return h2srvstateWithStreams(
         h2srvstateWithBuffered(
           ss,
-          fxMax(0n, al_wrap((h2srvstateBuffered(ss) - h2srvstreamRecvBytes(streams.get(sid)))))
+          fxMax(0n, al_wrap((h2srvstateBuffered(ss) - h2srvstreamRecvBytes((streams.get(sid) ?? null)))))
         ),
         mapDel(streams, sid)
       );
@@ -1058,7 +1058,7 @@ export namespace acr_h2_conn {
       return ss;
     } else {
       return h2srvstateWithWsid(
-        h2srvstateWithWorkers(ss, mapPut(h2srvstateWorkers(ss), m.get(sid), al_wrap((0n - sid)))),
+        h2srvstateWithWorkers(ss, mapPut(h2srvstateWorkers(ss), (m.get(sid) ?? null), al_wrap((0n - sid)))),
         mapDel(m, sid)
       );
     }
@@ -1116,7 +1116,7 @@ export namespace acr_h2_conn {
    */
   /** @caps !actors */
   export function srvWorkerDown(ss: H2SrvState, p: Pid<H2WorkerMsg>): H2SrvState {
-    const st = h2srvstateWorkers(ss).get(p);
+    const st = (h2srvstateWorkers(ss).get(p) ?? null);
     const ss1 = h2srvstateWithWorkers(ss, mapDel(h2srvstateWorkers(ss), p));
     if ((st === srvRetiredTag())) {
       return ss1;
@@ -1140,7 +1140,7 @@ export namespace acr_h2_conn {
   /** @caps !actors */
   export function srvWorkerIdleExit(ss: H2SrvState, w: Pid<H2WorkerMsg>): H2SrvState {
     const workers = h2srvstateWorkers(ss);
-    if ((workers.has(w) && (workers.get(w) === 0n))) {
+    if ((workers.has(w) && ((workers.get(w) ?? null) === 0n))) {
       return srvRetireWorker(h2srvstateWithIdle(ss, removePid(h2srvstateIdle(ss), w, null)), w);
     } else {
       return ss;

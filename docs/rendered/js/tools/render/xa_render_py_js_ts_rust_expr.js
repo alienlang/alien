@@ -201,14 +201,14 @@ function xarBoolHeadP(hn) {
 /** True when EXPR statically yields t/nil only (so host truthiness is faithful). */
 function xarStaticBoolP(expr, env) {
   if (al_eq(expr, true)) {
-    return al_bool((xarEnvRmap(env).get("t") === null));
+    return al_bool(((xarEnvRmap(env).get("t") ?? null) === null));
   } else if ((!pairp(expr))) {
     return null;
   } else if ((!symbolp(head(expr)))) {
     return null;
   } else {
     const hn = al_str(head(expr));
-    if ((!(xarEnvRmap(env).get(hn) === null))) {
+    if ((!((xarEnvRmap(env).get(hn) ?? null) === null))) {
       return null;
     } else if (al_truthy(xarStrEq2(hn, "and", "or"))) {
       return (al_truthy(xarProperListP(tail(expr))) ? xarAllStaticBoolP(tail(expr), env) : null);
@@ -369,7 +369,7 @@ function xarRenderRawBoolCall(hn, args, n, env, stbl, lang) {
 /** Render EXPR as a host-language boolean condition with Alien truthiness. */
 function xarRenderCond(expr, env, stbl, lang) {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
@@ -746,8 +746,9 @@ function xarRenderPrelude(body, lang) {
       : names0
   );
   const names = (al_equal(lang, "rust") ? xarDropName(names1, "sym") : names1);
+  const t15Pre = xarT15PjtrPrelude(body, lang);
   if ((names === null)) {
-    return "";
+    return t15Pre;
   } else {
     const nset = xarListToSet(names);
     const used0 = (nset.has("al_or") ? mapPut(nset, "al_truthy", true) : nset);
@@ -761,7 +762,7 @@ function xarRenderPrelude(body, lang) {
     );
     const cmt = (al_equal(lang, "py") ? "# " : "// ");
     const code = (al_equal(lang, "py") ? xarPreludePy(used) : (al_equal(lang, "js") ? xarPreludeJs(used, null) : (al_equal(lang, "ts") ? xarPreludeJs(used, true) : xarPreludeRust(used))));
-    return (cmt + "Alien semantics helpers used below\n" + code);
+    return (t15Pre + cmt + "Alien semantics helpers used below\n" + code);
   }
 }
 
@@ -1071,7 +1072,7 @@ function xarRenderCondExprLoop(clauses, env, stbl, lang) {
       const test = head(cl);
       const body = tail(cl);
       const bexpr = ((body === null) ? xarRenderExpr(test, env, stbl, lang) : ((tail(body) === null) ? xarRenderExpr(head(body), env, stbl, lang) : xarRenderPrognExpr(body, env, stbl, lang)));
-      if (((al_eq(test, true) && (xarEnvRmap(env).get("t") === null)) ||
+      if (((al_eq(test, true) && ((xarEnvRmap(env).get("t") ?? null) === null)) ||
         (pairp(test) && al_eq(head(test), sym("quote")) && al_eq(head(tail(test)), true)))) {
         return bexpr;
       } else {
@@ -1376,7 +1377,7 @@ function xarRenderLambdaExpr(params, rest, env, stbl, lang) {
     );
     const rstr = (al_truthy(hasRet) ? (": " + xarRenderTypeIn(retTyExpr, "ts", xarEnvKw(env), env2, stbl)) : "");
     const b1 = ((body === null) ? [null] : body);
-    const bstr = xarRenderStmts(b1, "ret", 1n, env2, stbl, lang, null);
+    const bstr = xarRenderStmts(b1, "ret", 1n, env2, xarT15PjtrLambdaTys(stbl, params, "ts"), lang, null);
     return ("((" + pstr + ")" + rstr + " => {\n" + bstr + "})");
   } else {
     const typed = (al_truthy(hasRet) ? hasRet : xarAnyNonnullP(ptys));
@@ -1511,7 +1512,7 @@ function xarRenderMapExpr(args, env, stbl, lang) {
     return xarLangCase(
       lang,
       xarFmtDelim("{", "}", pairs, u, null, 96n),
-      xarFmtDelim("new Map([", "])", pairs, u, null, 96n),
+      xarFmtDelim((al_equal(lang, "ts") ? "new Map<any, any>([" : "new Map(["), "])", pairs, u, null, 96n),
       xarFmtDelim("HashMap::from([", "])", pairs, u, null, 96n)
     );
   }
@@ -1761,7 +1762,7 @@ function xarThreadUsedLoop(stk, used) {
  */
 function xarThreadFresh(n, used, env) {
   const nm = ("__th_" + al_str(n));
-  if ((used.has(nm) || ((!(env === null)) && (!(xarEnvRmap(env).get(nm) === null))))) {
+  if ((used.has(nm) || ((!(env === null)) && (!((xarEnvRmap(env).get(nm) ?? null) === null))))) {
     return xarThreadFresh(al_wrap((n + 1n)), used, env);
   } else {
     return [stringToSymbol(nm), al_wrap((n + 1n)), mapPut(used, nm, true)];
@@ -1896,7 +1897,7 @@ function xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang) {
       (xarWrapRecv(v) + ".iter().sum()")
     );
   } else if ((al_truthy(xarStrEq2(hn, "map-get", "get")) && (n === 2n))) {
-    return (xarWrapRecv(xarRenderExpr(head(args), env, stbl, lang)) + ".get(" + xarRenderExpr(head(tail(args)), env, stbl, lang) + ")");
+    return xarT15PjtrRenderGet(args, env, stbl, lang);
   } else if ((al_truthy(xarStrEq2(hn, "map-get-or", "get-or")) && (n === 3n))) {
     return xarPjtrMCallList("al_map_get_or", args, env, stbl, lang);
   } else if ((al_truthy(xarStrEq2(hn, "vec-get-or", "pvec-get-or")) && (n === 3n))) {
@@ -1958,10 +1959,8 @@ function xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang) {
 // local
 /** @param {string} hn @param {bigint} n @param {string} lang @returns {string} */
 function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
-  if ((al_equal(hn, "car") && (n === 1n))) {
-    return ("head(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
-  } else if ((al_equal(hn, "cdr") && (n === 1n))) {
-    return ("tail(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
+  if ((al_truthy(xarStrEq2(hn, "car", "cdr")) && (n === 1n))) {
+    return xarT15PjtrRenderCarcdr(hn, head(args), env, stbl, lang);
   } else if ((al_equal(hn, "cadr") && (n === 1n))) {
     return ("head(tail(" + xarRenderExpr(head(args), env, stbl, lang) + "))");
   } else if ((al_equal(hn, "cddr") && (n === 1n))) {
@@ -2012,7 +2011,7 @@ function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
     const [adtKey, baseKey, vmem, tmod] = xarResolveAdtVar(hn, env, stbl);
     const kw = xarEnvKw(env);
     const vname = xarLookupPascalIn(hn, env, stbl, kw, lang);
-    const enumRaw = stbl.get(adtKey);
+    const enumRaw = (stbl.get(adtKey) ?? null);
     const enumKey = ((tmod === null) ? enumRaw : (tmod + "/" + enumRaw));
     const ctor = (
       al_equal(lang, "rust")
@@ -2022,7 +2021,7 @@ function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
     const vals = (
       al_equal(lang, "rust")
-        ? xarWrapRustBoxArgs(vals0, stbl.get(("__adt_self_" + baseKey)), null)
+        ? xarWrapRustBoxArgs(vals0, (stbl.get(("__adt_self_" + baseKey)) ?? null), null)
         : vals0
     );
     if ((al_equal(lang, "rust") && (vals === null))) {
@@ -2042,12 +2041,13 @@ function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
     const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(rawHd, env, stbl, lang)) : vals0);
     const vals = ((!(btv === null)) ? xarRustCloneBoundArgsTyped(args, vals1, stbl, null) : ((al_equal(lang, "rust") &&
       (!(stbl === null)) &&
-      stbl.has("__has_traits") &&
-      (xarEnvRmap(env).get(rawHd) === null) &&
-      al_truthy((() => {
-        const [tl, mlow] = xarMethodTraitIn(rawHd, env, stbl);
-        return ((!(tl === null)) ? xarTraitOwnsMethodP(tl, mlow, stbl) : null);
-      })())) ? xarRustCoerceTraitStrArgs(args, vals1, stbl, null) : vals1));
+      ((xarEnvRmap(env).get(rawHd) ?? null) === null) &&
+      ((stbl.has("__has_traits") &&
+          al_truthy((() => {
+            const [tl, mlow] = xarMethodTraitIn(rawHd, env, stbl);
+            return ((!(tl === null)) ? xarTraitOwnsMethodP(tl, mlow, stbl) : null);
+          })())) ||
+        al_truthy(xarT15PjtrRustWhereFnP(rawHd, env, stbl)))) ? xarRustCoerceTraitStrArgs(args, vals1, stbl, null) : vals1));
     return xarFmtDelim((fn + "("), ")", vals, xarLangUnit(lang), null, 100n);
   }
 }
@@ -2058,9 +2058,20 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
   const args = tail(expr);
   const hn = al_str(hd);
   const n = xarProperListLen(args);
-  if (((!al_truthy(xarSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
+  if (al_equal(hn, "__xar_t15_call")) {
+    return xarT15PjtrCall(args, env, stbl, lang);
+  } else if ((al_equal(lang, "rust") && al_equal(hn, "__xar_t15_clone"))) {
+    return (xarRenderExpr(head(args), env, stbl, lang) + ".clone()");
+  } else if (al_equal(hn, "__xar_t15_generic")) {
+    return xarT15PjtrGeneric(args, env, stbl, lang);
+  } else if (((!al_truthy(xarSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
-    const vals = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
+    const vals1 = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
+    const vals = (
+      (al_equal(lang, "rust") && al_truthy(xarT15PjtrRustWhereFnP(hn, env, stbl)))
+        ? xarRustCoerceTraitStrArgs(args, vals1, stbl, null)
+        : vals1
+    );
     const fn = xarEnvLookupInOpt(hn, env, stbl, lang, null);
     return (fn + "(" + stringJoin(vals, ", ") + ")");
   } else if (al_equal(hn, "quote")) {
@@ -2138,7 +2149,7 @@ function xarVarfnFixedK(hn, env, stbl) {
       const meml = stringDowncase(al_sub(hn, al_wrap((sl + 1n)), n));
       const al = ((env === null) ? null : xarEnvAliases(env));
       const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
-      const hit = stbl.get(("__varfn_" + tm + "/" + meml));
+      const hit = (stbl.get(("__varfn_" + tm + "/" + meml)) ?? null);
       if ((hit === null)) {
         return -1n;
       } else {
@@ -2147,14 +2158,14 @@ function xarVarfnFixedK(hn, env, stbl) {
     } else {
       const low = stringDowncase(hn);
       const cm = ((env === null) ? null : xarEnvCurmod(env));
-      const hitCm = ((cm === null) ? null : stbl.get(("__varfn_" + cm + "/" + low)));
+      const hitCm = ((cm === null) ? null : (stbl.get(("__varfn_" + cm + "/" + low)) ?? null));
       if ((!(hitCm === null))) {
         return hitCm;
       } else {
         const uq = ((env === null) ? null : xarEnvUnqual(env));
-        const tm = ((uq === null) ? null : uq.get(low));
-        const hitUq = ((tm === null) ? null : stbl.get(("__varfn_" + tm + "/" + low)));
-        const hit = ((hitUq === null) ? stbl.get(("__varfn_" + low)) : hitUq);
+        const tm = ((uq === null) ? null : (uq.get(low) ?? null));
+        const hitUq = ((tm === null) ? null : (stbl.get(("__varfn_" + tm + "/" + low)) ?? null));
+        const hit = ((hitUq === null) ? (stbl.get(("__varfn_" + low)) ?? null) : hitUq);
         if ((hit === null)) {
           return -1n;
         } else {
@@ -2220,7 +2231,7 @@ function xarResolveAdtVarBare(raw, env, stbl) {
     return [("__adt_" + bk), bk, raw, cm];
   } else {
     const uq = ((env === null) ? null : xarEnvUnqual(env));
-    const tm = ((uq === null) ? null : uq.get(low));
+    const tm = ((uq === null) ? null : (uq.get(low) ?? null));
     if (((!(tm === null)) && stbl.has(("__adt_" + tm + "/" + low)))) {
       const bk = (tm + "/" + low);
       return [("__adt_" + bk), bk, raw, tm];
@@ -2290,7 +2301,7 @@ function xarAdtCtorHeadP(hn, env, stbl) {
 function xarAdtZeroFieldInP(pat, env, stbl) {
   if ((symbolp(pat) && (!(stbl === null)))) {
     const [ak, bk, _m, _tm] = xarResolveAdtVar(al_str(pat), env, stbl);
-    return (al_bool((!(ak === null))) && al_bool((stbl.get(bk) === null)));
+    return (al_bool((!(ak === null))) && al_bool(((stbl.get(bk) ?? null) === null)));
   } else {
     return null;
   }
@@ -2328,7 +2339,7 @@ function xarStblResolveKey(hn, env, stbl) {
         return (cm + "/" + low);
       } else {
         const uq = ((env === null) ? null : xarEnvUnqual(env));
-        const tm = ((uq === null) ? null : uq.get(low));
+        const tm = ((uq === null) ? null : (uq.get(low) ?? null));
         if (((!(tm === null)) && stbl.has((tm + "/" + low)))) {
           return (tm + "/" + low);
         } else if (stbl.has(hn)) {
@@ -2354,7 +2365,7 @@ function xarStblGetFieldsIn(hn, env, stbl) {
   if ((k === null)) {
     return null;
   } else {
-    return stbl.get(k);
+    return (stbl.get(k) ?? null);
   }
 }
 
@@ -2364,7 +2375,7 @@ function xarStblGetFieldTysIn(hn, env, stbl) {
   if ((k === null)) {
     return null;
   } else {
-    return stbl.get(("__ftys_" + stringDowncase(k)));
+    return (stbl.get(("__ftys_" + stringDowncase(k))) ?? null);
   }
 }
 
@@ -2375,7 +2386,7 @@ function xarStblGetFieldTysIn(hn, env, stbl) {
 function xarRenderExpr(expr, env, stbl, lang) {
   if ((expr === null)) {
     return xarLitNil(lang);
-  } else if ((al_eq(expr, true) && (xarEnvRmap(env).get("t") === null))) {
+  } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return xarLitTrue(lang);
   } else if (numberp(expr)) {
     return xarRenderIntLit(expr, lang);
@@ -2384,12 +2395,13 @@ function xarRenderExpr(expr, env, stbl, lang) {
   } else if (stringp(expr)) {
     return xarEscapeStr(expr);
   } else if (symbolp(expr)) {
-    if (((xarEnvRmap(env).get(al_str(expr)) === null) && al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
+    if ((((xarEnvRmap(env).get(al_str(expr)) ?? null) === null) &&
+      al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
       const [ak, _bk, _m, tmod] = xarResolveAdtVar(al_str(expr), env, stbl);
       const kw = xarEnvKw(env);
       const vname = xarLookupPascalIn(al_str(expr), env, stbl, kw, lang);
       if (al_equal(lang, "rust")) {
-        const enumRaw = stbl.get(ak);
+        const enumRaw = (stbl.get(ak) ?? null);
         const enumKey = ((tmod === null) ? enumRaw : (tmod + "/" + enumRaw));
         return (xarLookupPascalIn(enumKey, env, stbl, kw, lang) + "::" + vname);
       } else {
@@ -2583,15 +2595,15 @@ function xarPjtrMPatStructIn(hn, fields, args, scrut, env, stbl, lang) {
     (() => {
       const [adtKey, _bk, vmem, tmod] = xarResolveAdtVar(hn, env, stbl);
       if ((!(adtKey === null))) {
-        const tlow = stbl.get(adtKey);
+        const tlow = (stbl.get(adtKey) ?? null);
         const dkey = ((tmod === null) ? tlow : (tmod + "/" + tlow));
-        const dt = stbl.get(("__adt_dtag_" + dkey));
+        const dt = (stbl.get(("__adt_dtag_" + dkey)) ?? null);
         const dtag = ((dt === null) ? "tag" : dt);
         const tagS = (
           al_equal(lang, "ts")
             ? (() => {
               const qlow = ((tmod === null) ? stringDowncase(vmem) : (tmod + "/" + stringDowncase(vmem)));
-              const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qlow)));
+              const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qlow)) ?? null));
               const base = ((hit === null) ? xarPascalLoop(vmem, 0n, al_len(vmem), true, null) : hit);
               return xarFixIdentHead(base, kw);
             })()
@@ -2605,7 +2617,7 @@ function xarPjtrMPatStructIn(hn, fields, args, scrut, env, stbl, lang) {
     (() => {
       const [adtKey, _bk, _m, tmod] = xarResolveAdtVar(hn, env, stbl);
       if ((!(adtKey === null))) {
-        const enumRaw = stbl.get(adtKey);
+        const enumRaw = (stbl.get(adtKey) ?? null);
         const enumKey = ((tmod === null) ? enumRaw : (tmod + "/" + enumRaw));
         const vname = xarLookupPascalIn(hn, env, stbl, kw, "rust");
         const ename = xarLookupPascalIn(enumKey, env, stbl, kw, "rust");
@@ -2782,7 +2794,7 @@ function xarSharedAddVars(ks, rmap, shared) {
     return shared;
   } else {
     const k = head(ks);
-    const v = rmap.get(k);
+    const v = (rmap.get(k) ?? null);
     return xarSharedAddVars(tail(ks), rmap, ((v === null) ? shared : mapPut(shared, k, v)));
   }
 }
@@ -3401,7 +3413,7 @@ function xarPyCompilePatIn(pat, env, stbl, guards, stars, gid, shared) {
     } else if (al_truthy(xarAdtZeroFieldInP(pat, env, stbl))) {
       return [(xarLookupPascalIn(nm, env, stbl, xarStblKw(stbl, "py"), "py") + "()"), guards, stars, env, gid];
     } else if (((!(shared === null)) && shared.has(nm))) {
-      return [shared.get(nm), guards, stars, env, gid];
+      return [(shared.get(nm) ?? null), guards, stars, env, gid];
     } else {
       const [vn, env2] = xarEnvAlloc(pat, env, "py", true);
       return [vn, guards, stars, env2, gid];
@@ -3923,11 +3935,11 @@ function xarRustCompilePatIn(pat, env, stbl, shared) {
       const [ak, _bk, _m, tmod] = xarResolveAdtVar(nm, env, stbl);
       const kw = xarStblKw(stbl, "rust");
       const sname = xarLookupPascalIn(nm, env, stbl, kw, "rust");
-      const enumRaw = stbl.get(ak);
+      const enumRaw = (stbl.get(ak) ?? null);
       const enumKey = ((tmod === null) ? enumRaw : (tmod + "/" + enumRaw));
       return [(xarLookupPascalIn(enumKey, env, stbl, kw, "rust") + "::" + sname), env];
     } else if (((!(shared === null)) && shared.has(nm))) {
-      return [shared.get(nm), env];
+      return [(shared.get(nm) ?? null), env];
     } else {
       const [vn, env2] = xarEnvAlloc(pat, env, "rust", true);
       return [vn, env2];
@@ -3952,7 +3964,7 @@ function xarRustCompilePatIn(pat, env, stbl, shared) {
       const ctor = (
         (!(ak === null))
           ? (() => {
-            const enumRaw = stbl.get(ak);
+            const enumRaw = (stbl.get(ak) ?? null);
             const enumKey = ((tmod === null) ? enumRaw : (tmod + "/" + enumRaw));
             return (xarLookupPascalIn(enumKey, env, stbl, kw, "rust") + "::" + sname);
           })()

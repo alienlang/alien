@@ -931,7 +931,7 @@ function xaireCallRtMap(rname, vals, st) {
                 ? xaireTrap("type", "rt_map_get_str_range expects map")
                 : xaireOkStar(
                   (rinfo(xaireCheckStrRange(nth(1n, vals), nth(2n, vals), nth(3n, vals), dgen, rname)))(),
-                  [true, [xaireMkvVal(dm.get(al_sub((nth(0n, rinfo)), nth(1n, rinfo), nth(2n, rinfo))))]]
+                  [true, [xaireMkvVal((dm.get(al_sub((nth(0n, rinfo)), nth(1n, rinfo), nth(2n, rinfo))) ?? null))]]
                 )
             )
           )
@@ -2520,7 +2520,7 @@ function xaireEvalLMemAtomic(inst, st) {
               (pairp(ivals) && ((idx < 0n) || (idx >= qw)))
                 ? xaireTrap("bounds", ("l.tc.load index out of bounds for " + sname))
                 : (() => {
-                  const rawV = tc.get((nth(0n, sinfo) + (idx * 8n)));
+                  const rawV = (tc.get((nth(0n, sinfo) + (idx * 8n))) ?? null);
                   const res = ((!(rawV === null)) ? rawV : (al_truthy(nth(1n, sinfo)) ? null : (al_equal(mty, "val") ? null : (al_equal(mty, "ptr") ? xaireMkPtr(0n) : (al_equal(mty, "f64") ? xaireMkF64(f64_2(0n)) : xaireMkI64(0n))))));
                   return xaireFinish1(st, dsts, res, facts);
                 })()

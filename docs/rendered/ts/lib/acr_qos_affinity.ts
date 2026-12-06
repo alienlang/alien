@@ -150,15 +150,15 @@ export namespace acr_qos_affinity {
   // local
   function qosCpuTokens(s: string, i: bigint, n: bigint, acc: readonly bigint[], cnt: bigint): readonly bigint[] | null {
     const a = qosCpuNum(s, i, n, 0n, null);
-    const lo = head(a);
-    const j = tail(a);
+    const lo = a[0];
+    const j = a[1];
     if ((lo < 0n)) {
       return null;
     } else {
       const rng = (al_bool((j < n)) && al_bool((al_at(s, j) === 45n)));
       const b = (al_truthy(rng) ? qosCpuNum(s, al_wrap((j + 1n)), n, 0n, null) : cons(lo, j));
-      const hi = head(b);
-      const k = tail(b);
+      const hi = b[0];
+      const k = b[1];
       const cnt1 = al_wrap((cnt + al_wrap((al_wrap((hi - lo)) + 1n))));
       if (((hi < 0n) || (lo > hi) || (cnt1 > al_wrap((qosCpuIdMax() + 1n))))) {
         return null;
@@ -217,7 +217,7 @@ export namespace acr_qos_affinity {
       return xs;
     } else {
       const p = qosSplit(xs, null, null);
-      return qosMerge(qosMsort(head(p)), qosMsort(tail(p)), null);
+      return qosMerge(qosMsort(p[0]), qosMsort(p[1]), null);
     }
   }
 
@@ -585,7 +585,7 @@ export namespace acr_qos_affinity {
     if ((saved === null)) {
       return true;
     } else {
-      qosSetThreadAffinity(head(head(saved)), tail(head(saved)));
+      qosSetThreadAffinity(head(saved)[0], head(saved)[1]);
       return qosPinRollback(tail(saved));
     }
   }

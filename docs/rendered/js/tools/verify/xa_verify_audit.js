@@ -280,9 +280,9 @@ function xanTypeMentionsFutureP(ty, smap, dmap, visited) {
     if (al_equal(stringDowncase(al_str(ty)), "future")) {
       return true;
     } else if (((!(smap === null)) && smap.has(ty) && (!visited.has(ty)))) {
-      return xanFieldsMentionFutureP(al_at(smap.get(ty), 1n), smap, dmap, mapPut(visited, ty, true));
+      return xanFieldsMentionFutureP(al_at((smap.get(ty) ?? null), 1n), smap, dmap, mapPut(visited, ty, true));
     } else if (((!(dmap === null)) && dmap.has(ty) && (!visited.has(ty)))) {
-      return xanVariantsMentionFutureP(al_at(dmap.get(ty), 1n), smap, dmap, mapPut(visited, ty, true));
+      return xanVariantsMentionFutureP(al_at((dmap.get(ty) ?? null), 1n), smap, dmap, mapPut(visited, ty, true));
     } else {
       return null;
     }
@@ -309,7 +309,7 @@ function xanTypeMentionsFutureP(ty, smap, dmap, visited) {
         xanTypeListMentionsFutureP(tail(ty), smap, dmap, visited),
         () => (
           (!visited.has(hd))
-            ? xanFieldsMentionFutureP(al_at(smap.get(hd), 1n), smap, dmap, mapPut(visited, hd, true))
+            ? xanFieldsMentionFutureP(al_at((smap.get(hd) ?? null), 1n), smap, dmap, mapPut(visited, hd, true))
             : null
         )
       );
@@ -318,7 +318,7 @@ function xanTypeMentionsFutureP(ty, smap, dmap, visited) {
         xanTypeListMentionsFutureP(tail(ty), smap, dmap, visited),
         () => (
           (!visited.has(hd))
-            ? xanVariantsMentionFutureP(al_at(dmap.get(hd), 1n), smap, dmap, mapPut(visited, hd, true))
+            ? xanVariantsMentionFutureP(al_at((dmap.get(hd) ?? null), 1n), smap, dmap, mapPut(visited, hd, true))
             : null
         )
       );
@@ -634,12 +634,12 @@ function xanTypeKindName(expr, smap, dmap) {
   if (((al_equal(s, "num") || al_equal(s, "number")) &&
     (!(smap === null)) &&
     smap.has(expr) &&
-    (xanProperListLen(al_at(smap.get(expr), 0n)) === 0n))) {
+    (xanProperListLen(al_at((smap.get(expr) ?? null), 0n)) === 0n))) {
     return cons(sym("struct"), cons(expr, null));
   } else if (((al_equal(s, "num") || al_equal(s, "number")) &&
     (!(dmap === null)) &&
     dmap.has(expr) &&
-    (xanProperListLen(al_at(dmap.get(expr), 0n)) === 0n))) {
+    (xanProperListLen(al_at((dmap.get(expr) ?? null), 0n)) === 0n))) {
     return cons(sym("data"), cons(expr, null));
   } else if ((al_equal(s, "i64") || al_equal(s, "fixnum"))) {
     return sym("int");
@@ -685,9 +685,13 @@ function xanTypeKindName(expr, smap, dmap) {
     return sym("any");
   } else if (al_equal(s, "future")) {
     return null;
-  } else if (((!(smap === null)) && smap.has(expr) && (xanProperListLen(al_at(smap.get(expr), 0n)) === 0n))) {
+  } else if (((!(smap === null)) &&
+    smap.has(expr) &&
+    (xanProperListLen(al_at((smap.get(expr) ?? null), 0n)) === 0n))) {
     return cons(sym("struct"), cons(expr, null));
-  } else if (((!(dmap === null)) && dmap.has(expr) && (xanProperListLen(al_at(dmap.get(expr), 0n)) === 0n))) {
+  } else if (((!(dmap === null)) &&
+    dmap.has(expr) &&
+    (xanProperListLen(al_at((dmap.get(expr) ?? null), 0n)) === 0n))) {
     return cons(sym("data"), cons(expr, null));
   } else {
     return null;
@@ -702,7 +706,7 @@ function xanTypeKindName(expr, smap, dmap) {
 // local
 function xanTypeKindSym(expr, smap, dmap, tpBind, intarg) {
   if (((!(tpBind === null)) && tpBind.has(expr))) {
-    const k = tpBind.get(expr);
+    const k = (tpBind.get(expr) ?? null);
     if (al_truthy(xanT12RefKP(k))) {
       if (al_truthy(intarg)) {
         return null;
@@ -753,9 +757,13 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
       }
     } else if ((al_eq(hd, sym("__xan_nom")) && (n === 1n) && symbolp(head(args)))) {
       const nm = head(args);
-      if (((!(smap === null)) && smap.has(nm) && (xanProperListLen(al_at(smap.get(nm), 0n)) === 0n))) {
+      if (((!(smap === null)) &&
+        smap.has(nm) &&
+        (xanProperListLen(al_at((smap.get(nm) ?? null), 0n)) === 0n))) {
         return cons(sym("struct"), cons(nm, null));
-      } else if (((!(dmap === null)) && dmap.has(nm) && (xanProperListLen(al_at(dmap.get(nm), 0n)) === 0n))) {
+      } else if (((!(dmap === null)) &&
+        dmap.has(nm) &&
+        (xanProperListLen(al_at((dmap.get(nm) ?? null), 0n)) === 0n))) {
         return cons(sym("data"), cons(nm, null));
       } else {
         return null;
@@ -889,13 +897,13 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
       symbolp(head(args)) &&
       (!(smap === null)) &&
       smap.has(head(args)) &&
-      (xanProperListLen(al_at(smap.get(head(args)), 0n)) === 0n))) {
+      (xanProperListLen(al_at((smap.get(head(args)) ?? null), 0n)) === 0n))) {
       return cons(sym("struct"), cons(head(args), null));
     } else if (((!(smap === null)) &&
       smap.has(hd) &&
       (n > 0n) &&
-      (n === xanProperListLen(al_at(smap.get(hd), 0n))))) {
-      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at(smap.get(hd), 0n)), smap, dmap, tpBind, null, null);
+      (n === xanProperListLen(al_at((smap.get(hd) ?? null), 0n))))) {
+      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at((smap.get(hd) ?? null), 0n)), smap, dmap, tpBind, null, null);
       if ((head(kr) === null)) {
         return null;
       } else {
@@ -904,8 +912,8 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
     } else if (((!(dmap === null)) &&
       dmap.has(hd) &&
       (n > 0n) &&
-      (n === xanProperListLen(al_at(dmap.get(hd), 0n))))) {
-      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at(dmap.get(hd), 0n)), smap, dmap, tpBind, al_bool((intarg === null)), null);
+      (n === xanProperListLen(al_at((dmap.get(hd) ?? null), 0n))))) {
+      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at((dmap.get(hd) ?? null), 0n)), smap, dmap, tpBind, al_bool((intarg === null)), null);
       if ((head(kr) === null)) {
         return null;
       } else {
@@ -936,7 +944,7 @@ function xanTypeKindArgsIn(args, flags, smap, dmap, tpBind, allowDataArg, acc) {
     }
   } else {
     const a = head(args);
-    const k = ((al_truthy(allowDataArg) && symbolp(a) && (!(tpBind === null)) && tpBind.has(a)) ? tpBind.get(a) : ((al_truthy(allowDataArg) && (!(xanT12FtyRef(a) === null))) ? (() => {
+    const k = ((al_truthy(allowDataArg) && symbolp(a) && (!(tpBind === null)) && tpBind.has(a)) ? (tpBind.get(a) ?? null) : ((al_truthy(allowDataArg) && (!(xanT12FtyRef(a) === null))) ? (() => {
       const bk = xanTypeKindIn(head(tail(a)), smap, dmap, tpBind, null);
       const ref = xanT12FtyRef(a);
       if ((bk === null)) {
@@ -976,7 +984,7 @@ function xanPackedVecKind(s) {
  */
 function xanNormFnEffTok(c, tpBind, acc) {
   if (((!(tpBind === null)) && tpBind.has(c))) {
-    const k = tpBind.get(c);
+    const k = (tpBind.get(c) ?? null);
     if ((pairp(k) && al_eq(head(k), sym("eff")))) {
       return cons(true, xanNormFnEffList(tail(k), acc));
     } else {
@@ -1629,7 +1637,7 @@ function xanNormTypeExpr(ty, tmap, amap, tpSet, visiting, normMap) {
       return cons(true, cons(ty, normMap));
     } else if (amap.has(ty)) {
       return xanLetOk(
-        (nm1(xanNormOneAlias(ty, tmap, amap, visiting, normMap)))(anorm(xanAliasNullary(ty, nm1.get(ty)))),
+        (nm1(xanNormOneAlias(ty, tmap, amap, visiting, normMap)))(anorm(xanAliasNullary(ty, (nm1.get(ty) ?? null)))),
         cons(true, cons(anorm, nm1))
       );
     } else if (((!(tmap === null)) && tmap.has(ty) && (xanTmapArity(tmap, ty) === 0n))) {
@@ -1674,7 +1682,7 @@ function xanNormTypeExpr(ty, tmap, amap, tpSet, visiting, normMap) {
       return xanLetOk(
         (nm1(xanNormOneAlias(hd, tmap, amap, visiting, normMap)))(
           ar(xanNormTypeExprList(args, tmap, amap, tpSet, visiting, nm1, null)),
-          inst(xanAliasInstantiate(hd, tail(ar).get(hd), head(ar)))
+          inst(xanAliasInstantiate(hd, (tail(ar).get(hd) ?? null), head(ar)))
         ),
         cons(true, cons(inst, tail(ar)))
       );
@@ -1696,7 +1704,7 @@ function xanNormOneAlias(an, tmap, amap, visiting, normMap) {
   } else if (normMap.has(an)) {
     return cons(true, normMap);
   } else {
-    const arec = amap.get(an);
+    const arec = (amap.get(an) ?? null);
     const tps = al_at(arec, 0n);
     const target = al_at(arec, 1n);
     const tpSet = xanModBindSyms(tps, new Map());
@@ -1723,7 +1731,7 @@ function xanCheckAliasTargets(anames, tmap, amap) {
     return cons(true, null);
   } else {
     const an = head(anames);
-    const arec = amap.get(an);
+    const arec = (amap.get(an) ?? null);
     const tps = al_at(arec, 0n);
     const target = al_at(arec, 1n);
     const tpSet = xanModBindSyms(tps, new Map());
@@ -1777,7 +1785,7 @@ function xanExpandType(ty, normAmap, tpSet) {
     if (((!(tpSet === null)) && tpSet.has(ty))) {
       return cons(true, ty);
     } else if (normAmap.has(ty)) {
-      return xanAliasNullary(ty, normAmap.get(ty));
+      return xanAliasNullary(ty, (normAmap.get(ty) ?? null));
     } else {
       return cons(true, ty);
     }
@@ -1810,7 +1818,7 @@ function xanExpandType(ty, normAmap, tpSet) {
     } else if (normAmap.has(hd)) {
       return xanLetOk(
         (expArgs(xanExpandTypeList(args, normAmap, tpSet, null)))(),
-        xanAliasInstantiate(hd, normAmap.get(hd), expArgs)
+        xanAliasInstantiate(hd, (normAmap.get(hd) ?? null), expArgs)
       );
     } else {
       return xanLetOk((expArgs(xanExpandTypeList(args, normAmap, tpSet, null)))(), cons(true, cons(hd, expArgs)));
@@ -2135,7 +2143,7 @@ function xanCheckStructCycleDfs(sn, smap, visiting, visited) {
   } else if (visited.has(sn)) {
     return cons(true, visited);
   } else {
-    const srec = smap.get(sn);
+    const srec = (smap.get(sn) ?? null);
     const tpSet = xanModBindSyms(al_at(srec, 0n), new Map());
     const refs = xanStructFieldsRefs(al_at(srec, 1n), smap, tpSet, null);
     return xanCheckStructCycleRefs(refs, smap, mapPut(visiting, sn, true), visited, sn);
@@ -2994,7 +3002,7 @@ function xanPatCollectVars(pat, vmap, smap, seen, ctx) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(true, seen);
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || (vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) || (vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return cons(true, seen);
     } else if (seen.has(pat)) {
       return cons(null, ("Match error: duplicate pattern variable '" + al_str(pat) + "' in " + ctx));
@@ -3018,7 +3026,7 @@ function xanPatCollectVars(pat, vmap, smap, seen, ctx) {
         return xanPatCollectVarsList(tail(pat), vmap, smap, seen, ctx);
       }
     } else if (vmap.has(hd)) {
-      const nf = xanProperListLen(al_at(vmap.get(hd), 2n));
+      const nf = xanProperListLen(al_at((vmap.get(hd) ?? null), 2n));
       if ((!(xanProperListLen(tail(pat)) === nf))) {
         return cons(
           null,
@@ -3028,7 +3036,7 @@ function xanPatCollectVars(pat, vmap, smap, seen, ctx) {
         return xanPatCollectVarsList(tail(pat), vmap, smap, seen, ctx);
       }
     } else if (smap.has(hd)) {
-      const nf = xanProperListLen(al_at(smap.get(hd), 1n));
+      const nf = xanProperListLen(al_at((smap.get(hd) ?? null), 1n));
       if ((!(xanProperListLen(tail(pat)) === nf))) {
         return cons(null, ("Match error: struct '" + al_str(hd) + "' expects " + al_str(nf) + " fields in " + ctx));
       } else {
@@ -3070,7 +3078,7 @@ function xanPatVarList(pat, vmap, acc) {
   if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return acc;
   } else if (symbolp(pat)) {
-    if ((al_eq(pat, sym("_")) || (vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+    if ((al_eq(pat, sym("_")) || (vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return acc;
     } else {
       return cons(pat, acc);
@@ -3135,7 +3143,7 @@ function xanPatIrrefutableP(pat, vmap) {
   if (al_eq(pat, sym("_"))) {
     return true;
   } else if (al_truthy(xanNameSymP(pat))) {
-    return al_bool((!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))));
+    return al_bool((!(vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))));
   } else {
     return null;
   }
@@ -3143,10 +3151,10 @@ function xanPatIrrefutableP(pat, vmap) {
 
 /** Return the owning ADT name if a pattern matches a declared ADT constructor, else nil. */
 function xanPatAdtType(pat, vmap) {
-  if ((symbolp(pat) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
-    return al_at(vmap.get(pat), 0n);
+  if ((symbolp(pat) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))) {
+    return al_at((vmap.get(pat) ?? null), 0n);
   } else if ((pairp(pat) && al_truthy(xanProperListP(pat)) && symbolp(head(pat)) && vmap.has(head(pat)))) {
-    return al_at(vmap.get(head(pat)), 0n);
+    return al_at((vmap.get(head(pat)) ?? null), 0n);
   } else {
     return null;
   }
@@ -3154,7 +3162,7 @@ function xanPatAdtType(pat, vmap) {
 
 /** Return the constructor name if a pattern unconditionally covers that variant (nullary or all-irrefutable subpats). */
 function xanPatTopCtorCovered(pat, vmap) {
-  if ((symbolp(pat) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
+  if ((symbolp(pat) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))) {
     return pat;
   } else if ((pairp(pat) && al_truthy(xanProperListP(pat)) && symbolp(head(pat)) && vmap.has(head(pat)))) {
     if (al_truthy(xanAllIrrefPatsP(tail(pat), vmap))) {
@@ -3355,7 +3363,7 @@ function xanPatListExhaustiveP(pats, dmap, vmap, depth) {
     if (((dname === null) || (!dmap.has(dname)))) {
       return null;
     } else {
-      return xanAllVariantsNestedCovP(al_at(dmap.get(dname), 1n), pats, dmap, vmap, depth);
+      return xanAllVariantsNestedCovP(al_at((dmap.get(dname) ?? null), 1n), pats, dmap, vmap, depth);
     }
   }
 }
@@ -3469,7 +3477,7 @@ function xanSubpatRowsExhaustiveP(rows, dmap, vmap, depth) {
     const col0 = xanMapCar(rows, null);
     const dname = xanFirstAdtInPats(col0, vmap);
     if (((!(dname === null)) && dmap.has(dname))) {
-      return xanAllVariantsRowsCovP(al_at(dmap.get(dname), 1n), rows, dmap, vmap, depth);
+      return xanAllVariantsRowsCovP(al_at((dmap.get(dname) ?? null), 1n), rows, dmap, vmap, depth);
     } else {
       return xanSubpatRowsExhaustiveP(xanFilterIrrefCol0(rows, vmap, null), dmap, vmap, al_wrap((depth + 1n)));
     }
@@ -3528,7 +3536,7 @@ function xanCheckMatchExhaustLoop(allItems, items, hasAdt, covWild, ungBt, ungBf
             ? (
               dmap.has(adtTy)
                 ? al_or(
-                  xanAllVariantsCovP(al_at(dmap.get(adtTy), 1n), ungAdts),
+                  xanAllVariantsCovP(al_at((dmap.get(adtTy) ?? null), 1n), ungAdts),
                   () => xanPatListExhaustiveP(xanUnguardedPats(allItems, null), dmap, vmap, 0n)
                 )
                 : null
@@ -3578,7 +3586,7 @@ function xanCheckMatchExhaustLoop(allItems, items, hasAdt, covWild, ungBt, ungBf
         (!(nadt === null))
           ? (
             (!al_truthy(nmixed))
-              ? (dmap.has(nadt) ? xanAllVariantsCovP(al_at(dmap.get(nadt), 1n), ungAdts) : null)
+              ? (dmap.has(nadt) ? xanAllVariantsCovP(al_at((dmap.get(nadt) ?? null), 1n), ungAdts) : null)
               : null
           )
           : null
@@ -4304,7 +4312,7 @@ function xanCgScan(stack, cg, seen, active, candidates, preorder) {
     if ((!(al_eq(fn, caar(candidates))))) {
       return xanCgScan(tail(stack), cg, seen, active, candidates, preorder);
     } else if (al_eq(fn, caar(active))) {
-      return xanCgScan(tail(stack), cg, mapPut(seen, fn, (al_truthy(member(fn, cg.get(fn))) ? sym("self") : sym("acyclic"))), tail(active), tail(candidates), preorder);
+      return xanCgScan(tail(stack), cg, mapPut(seen, fn, (al_truthy(member(fn, (cg.get(fn) ?? null))) ? sym("self") : sym("acyclic"))), tail(active), tail(candidates), preorder);
     } else {
       const closed = xanCgClose(active, fn, seen);
       return xanCgScan(tail(stack), cg, tail(closed), head(closed), tail(candidates), preorder);
@@ -4313,11 +4321,11 @@ function xanCgScan(stack, cg, seen, active, candidates, preorder) {
     const edges = head(stack);
     const fn = head(edges);
     const rest = cons(tail(edges), tail(stack));
-    const index = seen.get(fn);
+    const index = (seen.get(fn) ?? null);
     if (numberp(index)) {
       return xanCgScan(rest, cg, seen, active, xanCgTrimRoots(candidates, index), preorder);
     } else if ((index === null)) {
-      const outgoing = cg.get(fn);
+      const outgoing = (cg.get(fn) ?? null);
       if ((outgoing === null)) {
         return xanCgScan(rest, cg, seen, active, candidates, preorder);
       } else {
@@ -4353,7 +4361,7 @@ function xanCgScanTyped(defuns, cg, seen) {
     const next = (
       (al_eq(al_at(d, 4n), sym("effect")) || (al_at(d, 3n) === null) || seen.has(fn))
         ? seen
-        : xanCgScanRoot(fn, cg.get(fn), cg, seen)
+        : xanCgScanRoot(fn, (cg.get(fn) ?? null), cg, seen)
     );
     return xanCgScanTyped(tail(defuns), cg, next);
   }

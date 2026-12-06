@@ -71,7 +71,7 @@ xa_air_l_clo_call_attrs(St) ->
 
 %% Recognize a `case` catch-all clause key (`t` or `else`).
 xa_air_l_is_case_default_p(Hd) ->
-    ((Hd =:= true) orelse (is_atom(Hd) andalso (symbol_to_string(Hd) =:= "else"))).
+    ((Hd =:= true) orelse (is_atom(Hd) andalso (al_str(Hd) =:= "else"))).
 
 %% Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`).
 xa_air_l_is_cond_default_p(Tst, Env, FnSigs) ->
@@ -80,7 +80,7 @@ xa_air_l_is_cond_default_p(Tst, Env, FnSigs) ->
         _ ->
             case case is_atom(Tst) of
                 true ->
-                    case (symbol_to_string(Tst) =:= "else") of
+                    case (al_str(Tst) =:= "else") of
                         true ->
                             xa_air_l_kw_free_p("else", Env, FnSigs);
                         false -> nil
@@ -91,7 +91,7 @@ xa_air_l_is_cond_default_p(Tst, Env, FnSigs) ->
                 _ ->
                     case is_atom(Tst) of
                         true ->
-                            case (symbol_to_string(Tst) =:= "otherwise") of
+                            case (al_str(Tst) =:= "otherwise") of
                                 true ->
                                     xa_air_l_kw_free_p("otherwise", Env, FnSigs);
                                 false -> nil
@@ -203,7 +203,7 @@ xa_air_l_cond_ref_sym(Allow, E, Env) ->
         (not (E =:= nil orelse E =:= [])) andalso
         (not (E =:= true))) of
         true ->
-            Sn = symbol_to_string(E),
+            Sn = al_str(E),
             Vh = xa_sb_get_val(Sn, Env),
             case is_list(Vh) of
                 true -> Sn;
@@ -224,7 +224,7 @@ xa_air_l_known_opt_kind(E, Env, St) ->
         true -> nil;
         false ->
             Km = al_nth(2, Fb),
-            Vh = xa_sb_get_val(symbol_to_string(E), Env),
+            Vh = xa_sb_get_val(al_str(E), Env),
             Hit = case (is_list(Vh) andalso (not (Km =:= nil orelse Km =:= []))) of
                 true -> xa_sb_get_val(Vh, Km);
                 false -> nil
@@ -266,7 +266,7 @@ xa_air_l_eval_cond_at(Test, Env, TrueBlk, FalseBlk, AllowT, AllowF, Kstk, St) ->
                 St
             );
         false ->
-            Hn0 = symbol_to_string(al_car(Test)),
+            Hn0 = al_str(al_car(Test)),
             IsAlias = xa_bi_alias_p(Hn0),
             Hn = case al_truthy(IsAlias) of
                 true -> xa_bi_name(Hn0);
@@ -567,7 +567,7 @@ xa_air_l_eval_case_keys(Keys, Subj, HitBlk, NextBlk, Env, Kstk, St) ->
                         R1_1 = xa_air_l_emit1("c", "b1", "h.eq", [[var, Subj], [var, al_car(R0_1)]], al_cdr(R0_1)),
                         R1_1;
                         false -> case is_atom(K) of
-                            true -> R0_2 = xa_air_l_emit_sym(symbol_to_string(K), St),
+                            true -> R0_2 = xa_air_l_emit_sym(al_str(K), St),
                             R1_2 = xa_air_l_emit1("c", "b1", "h.eq", [[var, Subj], [var, al_car(R0_2)]], al_cdr(R0_2)),
                             R1_2;
                             false -> R0_3 = xa_air_l_quote_eval(K, St),
@@ -1585,14 +1585,17 @@ xa_air_l_retguard_fact(Rg0) ->
                 true -> ["kind", "vec"];
                 false -> case (al_car(Rg0) =:= tvec) of
                     true -> ["kind", al_nth(1, Rg0)];
-                    false -> case (al_car(Rg0) =:= 'raw-f64-struct') of
-                        true -> ["kind", "raw-f64-struct"];
-                        false -> case (al_car(Rg0) =:= 'raw-i64-struct') of
-                            true -> ["kind", "raw-i64-struct"];
-                            false -> case (al_truthy(xa_air_l_gk_symlit_p(Rg0)) orelse
-                                (al_truthy(xa_air_l_gk_or_p(Rg0)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(Rg0))))) of
-                                true -> ["kind", "symbol"];
-                                false -> nil
+                    false -> case al_truthy(xa_air_l_gk_rec_p(Rg0)) of
+                        true -> ["kind", "map"];
+                        false -> case (al_car(Rg0) =:= 'raw-f64-struct') of
+                            true -> ["kind", "raw-f64-struct"];
+                            false -> case (al_car(Rg0) =:= 'raw-i64-struct') of
+                                true -> ["kind", "raw-i64-struct"];
+                                false -> case (al_truthy(xa_air_l_gk_symlit_p(Rg0)) orelse
+                                    (al_truthy(xa_air_l_gk_or_p(Rg0)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(Rg0))))) of
+                                    true -> ["kind", "symbol"];
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -1831,7 +1834,7 @@ xa_air_l_direct_callee_sym_p(S, Env, FnSigs) ->
     case ((not is_atom(S)) orelse (S =:= true)) of
         true -> nil;
         false ->
-            Raw = symbol_to_string(S),
+            Raw = al_str(S),
             IsAlias = xa_bi_alias_p(Raw),
             Nm = case al_truthy(IsAlias) of
                 true -> xa_bi_name(Raw);
@@ -1881,18 +1884,18 @@ xa_air_l_direct_callee_p(S, Env, FnSigs) ->
 xa_air_l_arity_err(Name, Lo, Hi, Argc) ->
     xa_air_err(
         ("Arity mismatch: " ++ (Name ++ (" expects " ++ (case (Lo =:= Hi) of
-            true -> (number_to_string(Lo) ++ case (Lo =:= 1) of
+            true -> (al_str(Lo) ++ case (Lo =:= 1) of
             true -> " argument";
             false -> " arguments"
         end);
             false -> case (Hi < 0) of
-                true -> ("at least " ++ (number_to_string(Lo) ++ case (Lo =:= 1) of
+                true -> ("at least " ++ (al_str(Lo) ++ case (Lo =:= 1) of
             true -> " argument";
             false -> " arguments"
         end));
-                false -> (number_to_string(Lo) ++ (" to " ++ (number_to_string(Hi) ++ " arguments")))
+                false -> (al_str(Lo) ++ (" to " ++ (al_str(Hi) ++ " arguments")))
             end
-        end ++ (", got " ++ number_to_string(Argc))))))
+        end ++ (", got " ++ al_str(Argc))))))
     ).
 
 %% Validate arity and select the AIR-H lowering plan (tag + metadata) for a builtin or runtime primitive call.
@@ -2113,7 +2116,7 @@ xa_air_l_eval_thread_step(Step, LastV, Env, InTail, WantMv, Kstk, St) ->
                 St
             );
         false ->
-            FnName = symbol_to_string(Hd),
+            FnName = al_str(Hd),
             Pr = xa_air_l_plan_call_opts(
                 FnName,
                 Argc,
@@ -2211,7 +2214,7 @@ xa_air_l_scan_setq_loop(Stk, Acc) ->
                         true -> xa_air_l_scan_setq_loop(Rem, Acc);
                         false -> case (Hn =:= '__xa_setq') of
                             true -> Nm = case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
-                                true -> symbol_to_string(al_car(Args));
+                                true -> al_str(al_car(Args));
                                 false -> nil
                             end,
                             Nacc = case (Nm =:= nil orelse Nm =:= []) of
@@ -2318,13 +2321,13 @@ xa_air_l_collect_mkeys_loop(Stk, Env, Seen, AccRev) ->
                 true -> xa_air_l_collect_mkeys_loop(Rem, Env, Seen, AccRev);
                 false -> case (not is_atom(al_car(E))) of
                     true -> xa_air_l_collect_mkeys_loop(xa_air_l_push_bound_all(E, Bnd, Rem), Env, Seen, AccRev);
-                    false -> Hn = symbol_to_string(al_car(E)),
+                    false -> Hn = al_str(al_car(E)),
                     Args = al_cdr(E),
                     case ((Hn =:= "quote") orelse (Hn =:= "lambda") orelse (Hn =:= "__xa_vec_lit")) of
                         true -> xa_air_l_collect_mkeys_loop(Rem, Env, Seen, AccRev);
                         false -> case (Hn =:= "__xa_setq") of
                             true -> Nm = case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
-                                true -> symbol_to_string(al_car(Args));
+                                true -> al_str(al_car(Args));
                                 false -> nil
                             end,
                             Vh = case ((not (Nm =:= nil orelse Nm =:= [])) andalso al_null(xa_sb_has_p(Nm, Bnd))) of
@@ -2449,7 +2452,7 @@ xa_air_l_free_vars_loop(Stk, Env, St, Seen, AccRev) ->
             E = al_nth(0, It),
             Bnd = al_nth(1, It),
             case is_atom(E) of
-                true -> Nm = symbol_to_string(E),
+                true -> Nm = al_str(E),
                 case ((not al_truthy(xa_bi_alias_p(Nm))) andalso
                     al_null(xa_sb_has_p(Nm, Bnd)) andalso
                     al_null(xa_sb_has_p(Nm, Seen))) of
@@ -2467,7 +2470,7 @@ xa_air_l_free_vars_loop(Stk, Env, St, Seen, AccRev) ->
                     true -> xa_air_l_free_vars_loop(Rem, Env, St, Seen, AccRev);
                     false -> case (not is_atom(al_car(E))) of
                         true -> xa_air_l_free_vars_loop(xa_air_l_push_bound_all(E, Bnd, Rem), Env, St, Seen, AccRev);
-                        false -> Hn = symbol_to_string(al_car(E)),
+                        false -> Hn = al_str(al_car(E)),
                         Args = al_cdr(E),
                         case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                             true -> xa_air_l_free_vars_loop(Rem, Env, St, Seen, AccRev);
@@ -2611,7 +2614,7 @@ xa_air_l_emit_lam_caps_loop(Caps, SelfClo, Idx, Env, St) ->
 
 %% Mint a unique lifted lambda function name `__air_lam_<root>_<id>` avoiding collisions with existing signatures.
 xa_air_l_fresh_lam_name(RootFn, LamId, FnSigs) ->
-    Cand = xa_cat4("__air_lam_", RootFn, "_", number_to_string(LamId)),
+    Cand = xa_cat4("__air_lam_", RootFn, "_", al_str(LamId)),
     case al_null(xa_sb_has_p(Cand, FnSigs)) of
         true -> al_cons(Cand, al_wrap((LamId + 1)));
         false -> xa_air_l_fresh_lam_name(RootFn, al_wrap((LamId + 1)), FnSigs)
@@ -3000,7 +3003,7 @@ xa_air_l_known_raw_struct_nf(Sub, E, Env, St) ->
         true -> nil;
         false ->
             Km = al_nth(2, Fb),
-            Vh = xa_sb_get_val(symbol_to_string(E), Env),
+            Vh = xa_sb_get_val(al_str(E), Env),
             Hit = case (is_list(Vh) andalso (not (Km =:= nil orelse Km =:= []))) of
                 true -> xa_sb_get_val(Vh, Km);
                 false -> nil
@@ -3568,7 +3571,7 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                             true
                         )
                 end;
-                false -> case ((K =:= true) orelse (is_atom(K) andalso (string:lowercase(symbol_to_string(K)) =:= "t"))) of
+                false -> case ((K =:= true) orelse (is_atom(K) andalso (string:lowercase(al_str(K)) =:= "t"))) of
                     true -> case (not (TArm =:= nil orelse TArm =:= [])) of
                         true -> xa_air_l_case_scan_keys(Rem, ArmIdx, Pst, KeptP);
                         false ->
@@ -3580,7 +3583,7 @@ xa_air_l_case_scan_keys(Keys, ArmIdx, Pst, KeptP) ->
                             )
                     end;
                     false -> case is_atom(K) of
-                        true -> Orig = symbol_to_string(K),
+                        true -> Orig = al_str(K),
                         Low = string:lowercase(Orig),
                         case al_truthy(xa_sb_has_p(Low, SeenSym)) of
                             true -> xa_air_l_case_scan_keys(Rem, ArmIdx, Pst, KeptP);
@@ -4526,6 +4529,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

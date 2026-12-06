@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -70,7 +72,7 @@ fn xar_sw_emit_let_line(nm: String, rstr: String, ty_s: Val, is_mut: bool, is_u:
 // local
 fn xar_sw_let_prep_loop(bnds: Val, body: Val, outer_env: Val, env: Val, stbl: Val, acc: Val) -> Val {
     if bnds.is_none() {
-        (reverse(acc), env)
+        (reverse(acc), env, stbl)
     } else {
         let b = head(bnds);
         let lhs = (if pairp(b) { head(b) } else { b });
@@ -85,7 +87,8 @@ fn xar_sw_let_prep_loop(bnds: Val, body: Val, outer_env: Val, env: Val, stbl: Va
         };
         let is_mut = xar_sk_sym_mut_p(sym_2, body, "__sw_muts", stbl);
         let is_u = (if al_truthy(&(has_ty)) { xar_ty_is_unique_p(ty) } else { None });
-        xar_sw_let_prep_loop(tail(bnds), body, outer_env, env2, stbl, cons(vec![nm, rstr, ty_s, is_mut, is_u], acc))
+        let stbl2 = xar_t15_sk_bind_var_ty(stbl, sym_2, has_ty, ty, rhs);
+        xar_sw_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons(vec![nm, rstr, ty_s, is_mut, is_u], acc))
     }
 }
 
@@ -105,7 +108,7 @@ fn xar_sw_emit_let_bnds(pbnds: Val, lvl: i64, acc: Val) -> String {
 // local
 fn xar_sw_letstar_emit_loop(bnds: Val, body: Val, lvl: i64, env: Val, stbl: Val, acc: Val) -> Val {
     if bnds.is_none() {
-        (env, bytes_concat(reverse(acc)))
+        (env, stbl, bytes_concat(reverse(acc)))
     } else {
         let b = head(bnds);
         let lhs = (if pairp(b) { head(b) } else { b });
@@ -115,9 +118,10 @@ fn xar_sw_letstar_emit_loop(bnds: Val, body: Val, lvl: i64, env: Val, stbl: Val,
         let ty_s = (if al_truthy(&(has_ty)) { xar_sw_render_type(ty, xar_env_kw(env), env, stbl) } else { None });
         let is_mut = xar_sk_sym_mut_p(sym_2, cons(tail(bnds), body), "__sw_muts", stbl);
         let is_u = (if al_truthy(&(has_ty)) { xar_ty_is_unique_p(ty) } else { None });
+        let stbl2 = xar_t15_sk_bind_var_ty(stbl, sym_2, has_ty, ty, rhs);
         let (nm, env2) = xar_sw_env_alloc_wild(sym_2, env);
         let line = xar_sw_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_sw_indent(lvl));
-        xar_sw_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl, cons(line, acc))
+        xar_sw_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
     }
 }
 
@@ -1120,10 +1124,10 @@ fn xar_sw_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
                 if (!al_truthy(&(xar_proper_list_p(bnds)))) {
                     xar_sw_render_stmts(body, mode, lvl, env, stbl, acc)
                 } else {
-                    let (pbnds, env2) = xar_sw_let_prep_loop(bnds, body, env, env, stbl, None);
+                    let (pbnds, env2, stbl2) = xar_sw_let_prep_loop(bnds, body, env, env, stbl, None);
                     let cmt = (if (hn == "par-let") { concat(xar_sw_indent(lvl), "// par-let\n") } else { "" });
                     let bstr = concat(cmt, xar_sw_emit_let_bnds(pbnds, lvl, None));
-                    xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
+                    xar_sw_render_stmts(body, mode, lvl, env2, stbl2, cons(bstr, acc))
                 }
             }
         } else if (hn == "let*") {
@@ -1135,8 +1139,8 @@ fn xar_sw_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
                 if (!al_truthy(&(xar_proper_list_p(bnds)))) {
                     xar_sw_render_stmts(body, mode, lvl, env, stbl, acc)
                 } else {
-                    let (env2, bstr) = xar_sw_letstar_emit_loop(bnds, body, lvl, env, stbl, None);
-                    xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
+                    let (env2, stbl2, bstr) = xar_sw_letstar_emit_loop(bnds, body, lvl, env, stbl, None);
+                    xar_sw_render_stmts(body, mode, lvl, env2, stbl2, cons(bstr, acc))
                 }
             }
         } else if al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) {
@@ -1357,23 +1361,25 @@ fn xar_sw_render_defun_env(form: Val, kind_tag: String, lvl: i64, in_mod: bool, 
     let fn_name = xar_sw_sanitize_ident(fn_raw, kw);
     let mod_ctx = xar_env_to_mod_ctx(env0);
     let (tvars, tpset0) = xar_disambig_tparams(tparams, kw, true);
-    let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
-    let tdecl = (if tvars.is_none() { "" } else { concat("<", string_join(tvars, ", "), ">") });
+    let tpset_own = xar_t12_tpset_with_lens(tpset0, lenvs);
+    let tpset = xar_t15_sk_merge_tpset((if stbl.is_none() { None } else { stbl.get("__cur_tpset") }), tpset_own);
     let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
     let stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset);
     let vis = (if ((kind_tag == "local") && al_truthy(&(in_mod))) { "private static " } else { (if (kind_tag == "local") { "private " } else { (if al_truthy(&(in_mod)) { "static " } else { "" }) }) });
     if (!(params.is_none() || pairp(params) || symbolp(params))) {
         concat(pad, vis, "let ", fn_name, " = ", xar_sw_render_expr(params, env0, stbl), "\n\n")
     } else {
+        let (tvars_all, wparams, wstr, stbl_w) = xar_t15_sw_prep_where(xar_t15_where(head(tail(form))), tvars, params, tpset, env0, stbl_tp);
         let (has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body) = xar_split_defun_parts_ev(rest, evset);
         let (ret_ty_expr, has_rpred, rpred) = if al_truthy(&(has_ret)) {
-    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+    xar_split_ret_refinement_tp(raw_ret, stbl_w, tpset, mod_ctx)
 } else {
     (None, None, None)
 };
-        let (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1) = xar_sw_bind_params(params, (kind_tag == "macro"), env0, stbl_tp);
-        let stbl_m = map_put(map_put(stbl_tp, "__sw_lbools", HashMap::new()), "__sw_muts", xar_sk_collect_muts(body, HashMap::new()));
-        let stbl_fn = xar_sw_record_bool_params(pnames, ptypes, stbl_m);
+        let (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1) = xar_sw_bind_params(params, (kind_tag == "macro"), env0, stbl_w);
+        let tdecl = (if tvars_all.is_none() { "" } else { concat("<", string_join(tvars_all, ", "), ">") });
+        let stbl_m = map_put(map_put(stbl_w, "__sw_lbools", HashMap::new()), "__sw_muts", xar_sk_collect_muts(body, HashMap::new()));
+        let stbl_fn = xar_stbl_with_param_tys(xar_sw_record_bool_params(pnames, ptypes, stbl_m), params);
         let reqs = xar_append_fast(param_reqs, reqs0);
         let ens = (if al_truthy(&(has_rpred)) { cons(rpred, ens0) } else { ens0 });
         let ret_ann = if al_truthy(&(has_ret)) {
@@ -1399,8 +1405,9 @@ fn xar_sw_render_defun_env(form: Val, kind_tag: String, lvl: i64, in_mod: bool, 
         } else {
             concat(pad, "// !unique: ", xar_sanitize_comment(string_join(u_all, ", "), None), "\n")
         };
+        let pstr = xar_t15_sk_join_params(wparams, xar_sw_fmt_fn_params(pnames, ptypes, has_rest, None));
         let blvl = al_wrap((lvl + 1));
-        concat(m_cmt, c_cmt, u_cmt, pad, vis, "func ", fn_name, tdecl, "(", xar_sw_fmt_fn_params(pnames, ptypes, has_rest, None), ") -> ", ret_ann, " {\n", xar_sw_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None), xar_sw_render_preconds(reqs, "requires", blvl, env1, stbl_fn, None), xar_sw_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn), pad, "}\n\n")
+        concat(m_cmt, c_cmt, u_cmt, pad, vis, "func ", fn_name, tdecl, "(", pstr, ") -> ", ret_ann, wstr, " {\n", xar_sw_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None), xar_sw_render_preconds(reqs, "requires", blvl, env1, stbl_fn, None), xar_sw_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn), pad, "}\n\n")
     }
 }
 
@@ -1547,26 +1554,34 @@ fn xar_sw_trait_methods(ms: Val, lvl: i64, env: Val, stbl: Val, kw: Val, tpset: 
     }
 }
 
-/// Render a `(trait ...)` declaration as a Swift `protocol`.
+/// Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 // local
 fn xar_sw_render_trait_env(f: Val, lvl: i64, env: Val, stbl: Val) -> String {
-    let (traw, tyvar) = xar_trait_hdr(f);
-    let kw = xar_env_kw(env);
-    let pad = xar_sw_indent(lvl);
-    let tname = xar_sw_lookup_pascal(traw, env, stbl, kw);
-    let tpset = (if (tyvar == "") { None } else { map_put(HashMap::new(), tyvar, "Self") });
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
-    concat(pad, "protocol ", tname, " {\n", xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None), pad, "}\n\n")
+    if al_truthy(&(xar_t15_trait_p(f))) {
+        xar_t15_sw_render_trait(f, lvl, env, stbl)
+    } else {
+        let (traw, tyvar) = xar_trait_hdr(f);
+        let kw = xar_env_kw(env);
+        let pad = xar_sw_indent(lvl);
+        let tname = xar_sw_lookup_pascal(traw, env, stbl, kw);
+        let tpset = (if (tyvar == "") { None } else { map_put(HashMap::new(), tyvar, "Self") });
+        let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+        concat(pad, "protocol ", tname, " {\n", xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None), pad, "}\n\n")
+    }
 }
 
-/// Render an `(impl ...)` block in Swift as a commented group of functions implementing the trait.
+/// Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 // local
 fn xar_sw_render_impl_env(f: Val, lvl: i64, in_mod: bool, env: Val, stbl: Val) -> String {
-    let (traw, ty) = xar_impl_hdr(f);
-    let pad = xar_sw_indent(lvl);
-    let hdr = concat(pad, "// impl (", xar_sanitize_comment(concat(traw, " ", xar_ty_expr_label(ty)), None), ")\n");
-    let ds = xar_impl_members(f);
-    concat(hdr, xar_sw_render_impl_bodies(ds, lvl, in_mod, env, stbl, None))
+    if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
+        xar_t15_sw_render_impl(f, lvl, env, stbl)
+    } else {
+        let (traw, ty) = xar_impl_hdr(f);
+        let pad = xar_sw_indent(lvl);
+        let hdr = concat(pad, "// impl (", xar_sanitize_comment(concat(traw, " ", xar_ty_expr_label(ty)), None), ")\n");
+        let ds = xar_impl_members(f);
+        concat(hdr, xar_sw_render_impl_bodies(ds, lvl, in_mod, env, stbl, None))
+    }
 }
 
 /// Render each method of an `(impl ...)` block as a Swift function.
@@ -1823,7 +1838,8 @@ fn xar_sw_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val) -> Val {
                     concat(mod_pfx, "/", string_downcase(fraw))
                 };
                 let s1 = (if al_truthy(&(is_b)) { xar_sw_put_in(stbl, "__sw_bfns", fkey, true) } else { stbl });
-                xar_sw_prescan_extras(rem, mod_pfx, kw, s1)
+                let s2 = (if al_truthy(&(has_ret)) { map_put(s1, concat("__t15_ret_", fkey), raw_ret) } else { s1 });
+                xar_sw_prescan_extras(rem, mod_pfx, kw, s2)
             } else if (al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) &&
                 (flen >= 2) &&
                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {

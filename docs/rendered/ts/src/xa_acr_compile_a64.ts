@@ -1557,12 +1557,12 @@ export function xaAcrCompileA64ObjCli(): unknown {
   const av = xaObjCliAfterDd(sysArgv());
   const defaults = mapPut(mapPut(new Map(), "target", "aarch64-apple-darwin"), "lib-prefix", "");
   const opts = xaObjCliParse(av, defaults);
-  const tgt = opts.get("target");
-  const outObj = opts.get("out-obj");
-  const filePath = opts.get("file");
-  const libP = al_bool((!(opts.get("lib") === null)));
-  const libPfx = opts.get("lib-prefix");
-  const o2 = al_bool((!(opts.get("o2") === null)));
+  const tgt = (opts.get("target") ?? null);
+  const outObj = (opts.get("out-obj") ?? null);
+  const filePath = (opts.get("file") ?? null);
+  const libP = al_bool((!((opts.get("lib") ?? null) === null)));
+  const libPfx = (opts.get("lib-prefix") ?? null);
+  const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
   const _chk1 = (
     (stringp(outObj) && (al_len(outObj) > 0n))
       ? true
@@ -1576,7 +1576,7 @@ export function xaAcrCompileA64ObjCli(): unknown {
   const _chk3 = xaAcrA64CheckObjTarget(tgt);
   const forms = xaObjReadFormsLoop([filePath], null);
   const __th_1 = _chk3;
-  const __th_2 = xaObjMainNurseryBytesTd(opts.get("gc-size"), __th_1);
+  const __th_2 = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), __th_1);
   const __th_3 = xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, __th_2);
   return xaAcrObjWriteOutputs(opts, outObj, __th_3);
 }

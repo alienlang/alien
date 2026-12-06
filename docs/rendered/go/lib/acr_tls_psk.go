@@ -202,7 +202,7 @@ func tlsPskDeriveHsSecrets(psk string, shared string, chShHash string, keyLen in
 	hs := hkdfExtractImpl(derived, shared)
 	cHs := hkdfExpandLabelImpl(hs, "c hs traffic", chShHash, 32)
 	sHs := hkdfExpandLabelImpl(hs, "s hs traffic", chShHash, 32)
-	return map[any]any{
+	return map[AlSym]string{
 		alSym("hs-secret"): hs,
 		alSym("c-hs"): cHs,
 		alSym("s-hs"): sHs,

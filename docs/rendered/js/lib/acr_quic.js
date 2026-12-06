@@ -1569,7 +1569,7 @@ function acr_quic__liveFrames(c, fs, acc) {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuic__FStream")) {
       const sid = __xar_m.sid;
       if ((acr_quic__qconnStreams(c).has(sid) &&
-        al_truthy(qstreamTxReset(acr_quic__qconnStreams(c).get(sid))))) {
+        al_truthy(qstreamTxReset((acr_quic__qconnStreams(c).get(sid) ?? null))))) {
         return acr_quic__liveFrames(c, tail(fs), acc);
       } else {
         return acr_quic__liveFrames(c, tail(fs), cons(f, acc));
@@ -1793,7 +1793,7 @@ function acr_quic__enqueueAll(c, ks) {
     return c;
   } else {
     return acr_quic__enqueueAll((
-      al_truthy(streamSendable(acr_quic__qconnStreams(c).get(head(ks))))
+      al_truthy(streamSendable((acr_quic__qconnStreams(c).get(head(ks)) ?? null)))
         ? acr_quic__enqueueSend(c, head(ks))
         : c
     ), tail(ks));
@@ -1836,7 +1836,7 @@ function acr_quic__maybeGc(c, sid) {
   if ((!acr_quic__qconnStreams(c).has(sid))) {
     return c;
   } else {
-    const st = acr_quic__qconnStreams(c).get(sid);
+    const st = (acr_quic__qconnStreams(c).get(sid) ?? null);
     const local = acr_quic__localSid(c, sid);
     const uni = uniSid(sid);
     const rxDone = al_or(
@@ -1887,7 +1887,7 @@ function acr_quic__creditStreams(c, uni) {
 // local
 /** @param {AcrQuic__QConn} c @param {bigint} sid @param {bigint} off @param {string} d @param {boolean} fin @returns {AcrQuic__QConn} */
 function acr_quic__streamRx(c, sid, off, d, fin) {
-  const r = streamRxStep(acr_quic__qconnStreams(c).get(sid), acr_quic__qconnFlow(c), off, d, fin);
+  const r = streamRxStep((acr_quic__qconnStreams(c).get(sid) ?? null), acr_quic__qconnFlow(c), off, d, fin);
   if ((streamrxresErr(r) >= 0n)) {
     return acr_quic__fail(c, streamrxresErr(r), streamrxresMsg(r));
   } else {
@@ -1949,7 +1949,7 @@ function acr_quic__onReset(c, sid, code, final) {
   if ((al_truthy(acr_quic__connDone(c1)) || (!acr_quic__qconnStreams(c1).has(sid)))) {
     return c1;
   } else {
-    const r = streamResetStep(acr_quic__qconnStreams(c1).get(sid), acr_quic__qconnFlow(c1), code, final);
+    const r = streamResetStep((acr_quic__qconnStreams(c1).get(sid) ?? null), acr_quic__qconnFlow(c1), code, final);
     if ((streamresetresErr(r) >= 0n)) {
       return acr_quic__fail(c1, streamresetresErr(r), streamresetresMsg(r));
     } else if ((streamresetresCredit(r) < 0n)) {
@@ -1969,7 +1969,7 @@ function acr_quic__resetLocal(c, sid, code) {
   if ((!acr_quic__qconnStreams(c).has(sid))) {
     return c;
   } else {
-    const st = acr_quic__qconnStreams(c).get(sid);
+    const st = (acr_quic__qconnStreams(c).get(sid) ?? null);
     if ((al_truthy(qstreamTxReset(st)) ||
       (al_truthy(uniSid(sid)) && (!(al_truthy(acr_quic__localSid(c, sid))))))) {
       return c;
@@ -1986,7 +1986,7 @@ function acr_quic__onMaxStreamData(c, sid, n) {
   if ((!acr_quic__qconnStreams(c).has(sid))) {
     return c;
   } else {
-    const st = acr_quic__qconnStreams(c).get(sid);
+    const st = (acr_quic__qconnStreams(c).get(sid) ?? null);
     if ((n <= qstreamTxMax(st))) {
       return c;
     } else {
@@ -2767,7 +2767,7 @@ function acr_quic__fillStreams(c, room, acc, tries) {
     if ((!acr_quic__qconnStreams(c).has(sid))) {
       return acr_quic__fillStreams(acr_quic__qconnWithSendq(c, rest), room, acc, tries);
     } else {
-      const st = acr_quic__qconnStreams(c).get(sid);
+      const st = (acr_quic__qconnStreams(c).get(sid) ?? null);
       const fl = acr_quic__qconnFlow(c);
       const buf = qstreamTxBuf(st);
       const blen = al_len(buf);
@@ -3108,7 +3108,7 @@ function acr_quic__readReady(c, sid) {
   if ((!acr_quic__qconnStreams(c).has(sid))) {
     return acr_quic__makeRdres(c, 2n, "", null);
   } else {
-    const st = acr_quic__qconnStreams(c).get(sid);
+    const st = (acr_quic__qconnStreams(c).get(sid) ?? null);
     const fin = (al_bool((qstreamRxFin(st) >= 0n)) && al_bool((qstreamRxOff(st) === qstreamRxFin(st))));
     if ((qstreamRxReset(st) >= 0n)) {
       return acr_quic__makeRdres(c, 2n, "", null);
@@ -3285,7 +3285,7 @@ function acr_quic__apiSend(c, sid, data, fin) {
   if (((!acr_quic__qconnStreams(c).has(sid)) || (!(acr_quic__qconnState(c) === 1n)))) {
     return cons(c, null);
   } else {
-    const st = acr_quic__qconnStreams(c).get(sid);
+    const st = (acr_quic__qconnStreams(c).get(sid) ?? null);
     if ((al_truthy(qstreamTxFin(st)) ||
       al_truthy(qstreamTxReset(st)) ||
       (al_truthy(uniSid(sid)) && (!(al_truthy(acr_quic__localSid(c, sid))))))) {
@@ -3856,7 +3856,7 @@ function acr_quic__epRoute(ep, d, ip, port) {
   const dcid = dgramDcid(d);
   const conns = acr_quic__qepConns(ep);
   if (conns.has(dcid)) {
-    send(conns.get(dcid), AcrQuic__QDgram(d, ip, port));
+    send((conns.get(dcid) ?? null), AcrQuic__QDgram(d, ip, port));
     return ep;
   } else if (((!(acr_quic__qepStopping(ep) === null)) ||
     (al_len(d) < 1200n) ||

@@ -72,7 +72,7 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
   } else if (symbolp(ty)) {
     const b1 = al_wrap((budget - 1n));
     if (((!(subst === null)) && subst.has(ty))) {
-      const val = subst.get(ty);
+      const val = (subst.get(ty) ?? null);
       const b2 = xalTaChargeSize([val], b1);
       if ((b2 < 0n)) {
         return cons(null, "Type error: type alias expansion limit exceeded");
@@ -80,7 +80,7 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
         return cons(true, cons(val, b2));
       }
     } else if (((!(amap === null)) && amap.has(ty))) {
-      const arec = amap.get(ty);
+      const arec = (amap.get(ty) ?? null);
       const atps = al_at(arec, 1n);
       const atarget = al_at(arec, 2n);
       if ((!(atps === null))) {
@@ -207,7 +207,7 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
     } else if (((!(subst === null)) && subst.has(hd))) {
       return cons(null, ("Type error: type parameter " + al_str(hd) + " cannot take type arguments"));
     } else if (((!(amap === null)) && amap.has(hd))) {
-      const arec = amap.get(hd);
+      const arec = (amap.get(hd) ?? null);
       const atps = al_at(arec, 1n);
       const atarget = al_at(arec, 2n);
       const expected = xalProperListLen(atps);
@@ -241,7 +241,7 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
         );
       }
     } else {
-      const ent = ((tmap === null) ? null : tmap.get(hd));
+      const ent = ((tmap === null) ? null : (tmap.get(hd) ?? null));
       if ((pairp(ent) && (n === xalProperListLen(ent)))) {
         return xalLetOk(
           (eargs(xalTaExpandAppArgsBudget(args, ent, taenv, subst, active, depth, b1, null)))(),
@@ -593,7 +593,7 @@ function xalTaValidateAll(aorder, amap, baseTmap, allTmap) {
     return cons(true, null);
   } else {
     const aname = head(aorder);
-    const arec = amap.get(aname);
+    const arec = (amap.get(aname) ?? null);
     const allPs = al_at(arec, 1n);
     const atarget = al_at(arec, 2n);
     const vtps = al_at(arec, 3n);
@@ -1183,7 +1183,7 @@ function xalBuildNoselfCgLoop(defuns, cg, acc) {
     return acc;
   } else {
     const nm = al_at(head(defuns), 0n);
-    const callees = xalRemoveSym(nm, cg.get(nm), null);
+    const callees = xalRemoveSym(nm, (cg.get(nm) ?? null), null);
     return xalBuildNoselfCgLoop(tail(defuns), cg, mapPut(acc, nm, callees));
   }
 }
@@ -1227,7 +1227,7 @@ function xalSccScan(stack, cg, seen, active, candidates, preorder, cyclic) {
     if ((!(al_eq(item, caar(candidates))))) {
       return xalSccScan(rest, cg, seen, active, candidates, preorder, cyclic);
     } else if (al_eq(item, caar(active))) {
-      return xalSccScan(rest, cg, mapPut(seen, item, sym("done")), tail(active), tail(candidates), preorder, (al_truthy(member(item, cg.get(item))) ? mapPut(cyclic, item, sym("self")) : cyclic));
+      return xalSccScan(rest, cg, mapPut(seen, item, sym("done")), tail(active), tail(candidates), preorder, (al_truthy(member(item, (cg.get(item) ?? null))) ? mapPut(cyclic, item, sym("self")) : cyclic));
     } else {
       const closed = xalSccClose(active, item, seen, cyclic);
       return xalSccScan(rest, cg, al_at(closed, 1n), al_at(closed, 0n), tail(candidates), preorder, al_at(closed, 2n));
@@ -1235,11 +1235,11 @@ function xalSccScan(stack, cg, seen, active, candidates, preorder, cyclic) {
   } else {
     const fn = head(item);
     const pending = ((tail(item) === null) ? rest : cons(tail(item), rest));
-    const index = seen.get(fn);
+    const index = (seen.get(fn) ?? null);
     if (numberp(index)) {
       return xalSccScan(pending, cg, seen, active, xalSccTrim(candidates, index), preorder, cyclic);
     } else if ((index === null)) {
-      const outgoing = cg.get(fn);
+      const outgoing = (cg.get(fn) ?? null);
       if ((outgoing === null)) {
         return xalSccScan(pending, cg, seen, active, candidates, preorder, cyclic);
       } else {
@@ -1267,7 +1267,7 @@ function xalFindCyclesLoop(defuns, cg, seen, cyclic) {
     return cyclic;
   } else {
     const fn = al_at(head(defuns), 0n);
-    const outgoing = cg.get(fn);
+    const outgoing = (cg.get(fn) ?? null);
     if (((!seen.has(fn)) && al_truthy(xalSccNonterminalEdgeP(outgoing, cg)))) {
       const entry = cons(fn, 1n);
       const scan = xalSccScan([outgoing, fn], cg, mapPut(seen, fn, 1n), [entry], [entry], 2n, cyclic);
@@ -1291,7 +1291,7 @@ function xalAddCaller(deps, caller, rev) {
     return rev;
   } else {
     const callee = head(deps);
-    const callers = rev.get(callee);
+    const callers = (rev.get(callee) ?? null);
     return xalAddCaller(tail(deps), caller, mapPut(rev, callee, cons(caller, callers)));
   }
 }
@@ -1304,7 +1304,7 @@ function xalReverseCallgraph(fns, cg, rev) {
     return rev;
   } else {
     const caller = head(fns);
-    return xalReverseCallgraph(tail(fns), cg, xalAddCaller(cg.get(caller), caller, rev));
+    return xalReverseCallgraph(tail(fns), cg, xalAddCaller((cg.get(caller) ?? null), caller, rev));
   }
 }
 
@@ -1315,7 +1315,7 @@ function xalFuelSeed(roots, edges, work) {
   if ((roots === null)) {
     return work;
   } else {
-    return xalFuelSeed(tail(roots), edges, xalRevAppend(edges.get(head(roots)), work));
+    return xalFuelSeed(tail(roots), edges, xalRevAppend((edges.get(head(roots)) ?? null), work));
   }
 }
 
@@ -1331,7 +1331,7 @@ function xalFuelReach(work, edges, domain, marked) {
     if ((marked.has(name) || ((!(domain === null)) && (!domain.has(name))))) {
       return xalFuelReach(rest, edges, domain, marked);
     } else {
-      return xalFuelReach(xalRevAppend(edges.get(name), rest), edges, domain, mapPut(marked, name, true));
+      return xalFuelReach(xalRevAppend((edges.get(name) ?? null), rest), edges, domain, mapPut(marked, name, true));
     }
   }
 }
@@ -1381,7 +1381,7 @@ function xalTopoPick(rem, allowed, emitted, cg, skipped) {
   } else {
     const d = head(rem);
     const nm = al_at(d, 0n);
-    if (al_truthy(xalDepsReadyP(cg.get(nm), allowed, emitted))) {
+    if (al_truthy(xalDepsReadyP((cg.get(nm) ?? null), allowed, emitted))) {
       return cons(d, xalAppendFast(reverse(skipped), tail(rem)));
     } else {
       return xalTopoPick(tail(rem), allowed, emitted, cg, cons(d, skipped));
@@ -1396,7 +1396,7 @@ function xalTopoSortLoop(rem, allowed, emitted, cg, acc) {
   } else {
     const d0 = head(rem);
     const nm0 = al_at(d0, 0n);
-    if (al_truthy(xalDepsReadyP(cg.get(nm0), allowed, emitted))) {
+    if (al_truthy(xalDepsReadyP((cg.get(nm0) ?? null), allowed, emitted))) {
       return xalTopoSortLoop(tail(rem), allowed, mapPut(emitted, nm0, true), cg, cons(d0, acc));
     } else {
       const pick = xalTopoPick(tail(rem), allowed, emitted, cg, [d0]);
@@ -1438,7 +1438,7 @@ function xalCheckDupVariantsInVs(tname, vs, seen) {
     if (seen.has(vn)) {
       return cons(
         null,
-        ("duplicate data variant '" + al_str(vn) + "' in data " + al_str(tname) + " (already declared in " + al_str(seen.get(vn)) + ")")
+        ("duplicate data variant '" + al_str(vn) + "' in data " + al_str(tname) + " (already declared in " + al_str((seen.get(vn) ?? null)) + ")")
       );
     } else {
       return xalCheckDupVariantsInVs(tname, tail(vs), mapPut(seen, vn, tname));
@@ -1545,7 +1545,7 @@ function xalTdeclTopoPick(rem, allowed, emitted, depmap, skipped) {
   } else {
     const td = head(rem);
     const tn = xalTdeclName(td);
-    if (al_truthy(xalDepsReadyP(depmap.get(tn), allowed, emitted))) {
+    if (al_truthy(xalDepsReadyP((depmap.get(tn) ?? null), allowed, emitted))) {
       return cons(td, xalAppendFast(reverse(skipped), tail(rem)));
     } else {
       return xalTdeclTopoPick(tail(rem), allowed, emitted, depmap, cons(td, skipped));
@@ -2769,7 +2769,12 @@ function xalEmitPreludeMaps() {
       "@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal\n",
       "  | [] => d\n",
       "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest\n",
+      "-- Wave-T15: call-by-value `map-get-or` evaluates all three arguments, so an error in any of them propagates\n",
+      "-- even when the key is present (a trapping default is never discarded).\n",
       "@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal\n",
+      "  | AVal.err e, _, _ => AVal.err e\n",
+      "  | _, AVal.err e, _ => AVal.err e\n",
+      "  | _, _, AVal.err e => AVal.err e\n",
       "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-get-or-data-tag\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n",
       "  | _, _, _ => AVal.err \"map-get-or\"\n",
       "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n",
@@ -2788,6 +2793,13 @@ function xalEmitPreludeMaps() {
       "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled \"map-del-data-tag\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n",
       "  | _, _ => AVal.map []\n",
       "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n",
+      "-- Wave-T15 record predicates: boolean presence, no duplicate keys, and the entry count as a Nat.\n",
+      "@[simp] def aMapHasB : AVal -> AVal -> Bool | AVal.map kvs, k => aMapHasList k kvs | _, _ => false\n",
+      "@[simp] def aMapNoDupList : List (AVal × AVal) -> Bool\n",
+      "  | [] => true\n",
+      "  | (k, _) :: rest => !(aMapHasList k rest) && aMapNoDupList rest\n",
+      "@[simp] def aMapNoDup : AVal -> Bool | AVal.map kvs => aMapNoDupList kvs | _ => false\n",
+      "@[simp] def aMapLenN : AVal -> Nat | AVal.map kvs => kvs.length | _ => 0\n",
       "-- Distinct key classes share no matching stored key.\n",
       "def aKeysDisjoint (k1 k2 : AVal) : Prop :=\n",
       "  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false\n",
@@ -3545,7 +3557,7 @@ function xalEmitPreludeExports() {
       "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ",
       "aPairp aNumP aIsFix61 aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
       "aMapP aKeyEq aMapEmpty aMapAnyDataTagCmp aMapAnyDataTagCmp_sym aMapAnyDataTagCmp_str aMapAnyDataTagCmp_nil aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
-      "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
+      "aMapHas aMapDel aMapLen aMapHasB aMapNoDupList aMapNoDup aMapLenN aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
       "aVecSet aVecLen aIn61 aIn64 aIsInt aIsNum aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
       "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ",
       "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits ",

@@ -74,7 +74,7 @@ xa_be_a64_op_str(Op) ->
     case is_list(Op) of
         true -> Op;
         false -> case is_atom(Op) of
-            true -> symbol_to_string(Op);
+            true -> al_str(Op);
             false -> al_str(Op)
         end
     end.

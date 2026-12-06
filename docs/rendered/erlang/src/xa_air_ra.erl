@@ -1433,7 +1433,7 @@ xa_air_ra_norm_rep(Ty) ->
             end
         end;
         false -> case is_atom(Ty) of
-            true -> xa_air_ra_norm_rep(string:lowercase(symbol_to_string(Ty)));
+            true -> xa_air_ra_norm_rep(string:lowercase(al_str(Ty)));
             false -> case ((is_list(Ty) andalso Ty =/= []) andalso ((al_car(Ty) =:= vec) orelse (al_car(Ty) =:= v))) of
                 true -> "simd";
                 false -> "val"

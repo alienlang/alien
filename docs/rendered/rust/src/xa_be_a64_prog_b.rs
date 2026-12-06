@@ -1051,6 +1051,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
         if al_truthy(&(xa_air_err_p(sr))) {
             panic!("{}", tail(sr));
         } else {
+            let fn_lbl_mapp = xa_air_add_scan_def_lbls(sr, fn_lbl_map0);
             let fn_sigs = nth(0, tail(sr));
             let d_sp = xa_air_split_top_defs(nth(1, tail(sr)), top_fn, None, None);
             let defs = head(d_sp);
@@ -1065,7 +1066,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
             );
             let cmodw = xa_be_a64_cmod_chunk_init(cmodp, 0);
             let id0 = xa_cmod_xcmid(cmodp);
-            let sv_m = xa_be_a64_compute_ast_sv_lbls(defs, fn_sigs, fn_lbl_map0);
+            let sv_m = xa_be_a64_compute_ast_sv_lbls(defs, fn_sigs, fn_lbl_mapp);
             let tasks = xa_be_a64_split_fused_chunks_loop(
                 defs,
                 0,
@@ -1075,7 +1076,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
                 id0,
                 cmodw,
                 fn_sigs,
-                fn_lbl_map0,
+                fn_lbl_mapp,
                 top_fn,
                 prof,
                 sv_m,
@@ -1093,7 +1094,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
                         top_defs,
                         cmodw,
                         fn_sigs,
-                        fn_lbl_map0,
+                        fn_lbl_mapp,
                         top_fn,
                         prof,
                         sv_m
@@ -1131,7 +1132,7 @@ pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
             let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
             let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
             let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0);
-            xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0)
+            xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_mapp)
         }
     } else {
         let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);

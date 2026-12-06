@@ -156,7 +156,11 @@ def xa_gtyp_eff_claim_pol_p(stk, subst, n):
 # cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
 def xa_gtyp_eff_cast_bad_p(t2, subst):
     return (
-        (xa_gtyp_claim_bot_p([t2], subst) if (not al_equal(t2, "__err__")) else None)
+        (
+            al_or(xa_gtyp_claim_bot_p([t2], subst), lambda: xa_gtrec_cast_bad_p(t2, subst))
+            if (not al_equal(t2, "__err__"))
+            else None
+        )
         if (not (t2 is None))
         else None
     )
@@ -531,6 +535,8 @@ def xa_gtyp_tvar_walk(stk, tps, tbl, vmap, n):
                 return xa_gtyp_tvar_walk(xa_gtyp_tvar_push_map(args, pol, rem), tps, tbl, vmap, (n + 1))
             elif al_truthy(xa_str_in(hs, "vec", "list", "pvec", "?", "or", "values")):
                 return xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(args, pol, rem), tps, tbl, vmap, (n + 1))
+            elif al_truthy(xa_str_in(hs, "record", "!record")):
+                return xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(xa_rec_raw_field_types(x), (pol if al_equal(hs, "record") else sym("inv")), rem), tps, tbl, vmap, (n + 1))
             elif al_equal(hs, "struct"):
                 return xa_gtyp_tvar_walk(rem, tps, tbl, vmap, (n + 1))
             else:
@@ -1380,6 +1386,8 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             return cons(None, subst)
         elif ((t2 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(t1, subst))):
             return cons(None, subst)
+        elif ((t1 is None) and al_truthy(xa_gtrec_top_rec_p(t2, subst))):
+            return cons(None, subst)
         elif ((t1 is None) and pairp(t2) and (not al_equal(head(t2), "eff"))):
             return xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(tail(pr), subst), n)
         elif (al_equal(t2, "__err__") and pairp(t1) and al_equal(head(t1), "uv")):
@@ -1425,6 +1433,8 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
                 return cons(None, subst)
         elif ((pairp(t1) and al_equal(head(t1), "values")) or (pairp(t2) and al_equal(head(t2), "values"))):
             return cons(None, subst)
+        elif (al_truthy(xa_gtrec_term_p(t1)) or al_truthy(xa_gtrec_term_p(t2))):
+            return xa_gtrec_unify(t1, t2, rem, subst, n)
         elif (stringp(t1) and stringp(t2)):
             return xa_gtyp_unify_strs(t1, t2, rem, subst, n)
         elif (pairp(t1) and al_equal(head(t1), "h") and pairp(t2) and al_equal(head(t2), "h")):
@@ -1495,7 +1505,11 @@ def xa_gtyp_unify_uv_t2(t1, t2, rem, subst, n):
     elif al_truthy(xa_gtyp_occurs_p(nth(1, t2), [t1], subst)):
         return cons(None, subst)
     else:
-        return xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_sym_widen_elem(xa_gtyp_strip_vec_tp(t1)), subst), n)
+        return xa_gtyp_unify_loop_n(rem, xa_avl_put(
+            xa_gtyp_uv_key(nth(1, t2)),
+            xa_gtrec_bind_widen(xa_sym_widen_elem(xa_gtyp_strip_vec_tp(t1)), subst),
+            subst
+        ), n)
 
 # `unify-loop-n` `nil`-left arm: `nil` accepts `nil`/`bool`/`list`/`(? T)`/`list`-head generic/`(u ...)` union/`(or ...)` carrying nil; fails otherwise.
 # local
@@ -2127,6 +2141,12 @@ def xa_gtyp_inv_eq_loop(stk, subst):
                 return xa_gtyp_inv_eq_loop(rem, subst)
             else:
                 return None
+        elif (al_truthy(xa_gtrec_term_p(a)) and al_truthy(xa_gtrec_term_p(b))):
+            r = xa_gtrec_inv_eq_push(a, b, subst, rem)
+            if al_eq(r, sym("fail")):
+                return None
+            else:
+                return xa_gtyp_inv_eq_loop(r, subst)
         elif (al_equal(head(a), head(b)) is None):
             return None
         elif al_truthy(xa_gtyp_or_p(a)):
@@ -2371,7 +2391,9 @@ def xa_gtyp_join_ev_args(name, xs, ys, idx, subst, acc):
 # Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 # `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 def xa_gtyp_inv_mode(name):
-    if al_equal(name, "pid"):
+    if al_truthy(xa_gtrec_name_p(name)):
+        return sym("cov")
+    elif al_equal(name, "pid"):
         return sym("strict")
     elif (al_equal(name, "list") or al_equal(name, "vec") or al_equal(name, "pvec")):
         return sym("cov")
@@ -2382,7 +2404,9 @@ def xa_gtyp_inv_mode(name):
 # `'cov`, every other builtin `'inv` (read like `'strict` by `xa-gtyp-claim-any-args-bad-p`), a user generic its
 # `" ?tvar"` variance.
 def xa_gtyp_inv_mode_at(name, mode, idx, subst):
-    if al_equal(name, "pid"):
+    if al_truthy(xa_gtrec_name_p(name)):
+        return sym("cov")
+    elif al_equal(name, "pid"):
         return sym("strict")
     elif al_truthy(xa_str_in(name, "list", "vec", "pvec")):
         return sym("cov")
@@ -2544,6 +2568,8 @@ def xa_gtyp_unify_one(t1, t2, dyn):
     if ((t1 is None) and al_truthy(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn))))):
         return cons(None, dyn)
     elif (t1 is None):
+        return cons(True, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn)), tail(dyn)))
+    elif al_truthy(xa_gtrec_map_boundary_p(t1, t2, head(dyn))):
         return cons(True, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn)), tail(dyn)))
     elif ((t2 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(t1, head(dyn)))):
         return cons(None, dyn)

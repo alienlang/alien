@@ -641,7 +641,7 @@ function xalT12AtomicBaseP(b, tmap) {
                                                             ? true
                                                             : (
                                                               (!al_truthy(xalKnownTypeSymP(b)))
-                                                                ? ((!(tmap === null)) ? (tmap.has(b) ? xalTmapEntryIsZeroP(tmap.get(b)) : null) : null)
+                                                                ? ((!(tmap === null)) ? (tmap.has(b) ? xalTmapEntryIsZeroP((tmap.get(b) ?? null)) : null) : null)
                                                                 : null
                                                             )
                                                         )
@@ -1090,7 +1090,7 @@ function xalT12VlenSlotOkP(n, tmap) {
       ? true
       : (
         al_truthy(xalT12LenSymP(n))
-          ? ((!(tmap === null)) ? (tmap.has(n) ? xalTmapEntryIsZeroP(tmap.get(n)) : null) : null)
+          ? ((!(tmap === null)) ? (tmap.has(n) ? xalTmapEntryIsZeroP((tmap.get(n) ?? null)) : null) : null)
           : null
       )
   );
@@ -1216,7 +1216,7 @@ function xalT12VtNarrowSymEq(a, b, truth, vt) {
   if (((v === null) || (nm === null) || (!vt.has(v)))) {
     return vt;
   } else {
-    const k = vt.get(v);
+    const k = (vt.get(v) ?? null);
     if (al_truthy(xalT12SymsetKindP(k))) {
       const ms = xalT12SymsetMembers(k);
       if (al_truthy(truth)) {
@@ -1371,7 +1371,7 @@ function xalT14Subpat(p, fk, vt, tenv) {
 /** @param {string} p @param {unknown} tenv @returns {boolean} */
 function xalT14NullaryCtorP(p, tenv) {
   const vmap = xalTenvVmap(tenv);
-  const v = ((vmap === null) ? null : vmap.get(p));
+  const v = ((vmap === null) ? null : (vmap.get(p) ?? null));
   return (al_bool((!(v === null))) && al_bool((al_at(v, 2n) === null)));
 }
 
@@ -1394,7 +1394,7 @@ function xalT14DataNames(forms, acc) {
 /** Only a resolved application of a declared ADT may turn a union type argument into stored evidence. */
 /** @param {string} head_2 @param {readonly unknown[]} args @param {unknown} amap @returns {readonly unknown[]} */
 function xalT14StoreAdtArgs(head_2, args, amap) {
-  const names = ((amap === null) ? null : amap.get(0n));
+  const names = ((amap === null) ? null : (amap.get(0n) ?? null));
   if (((!(names === null)) && names.has(head_2))) {
     return xalListMap(
       ((ty) => {
@@ -1434,8 +1434,8 @@ function xalT14TypeProofP(work, seen, tenv) {
     } else if (((!symbolp(name)) || (name === null) || al_eq(name, true) || seen.has(name))) {
       return xalT14TypeProofP(xalRevAppend(args, rem), seen, tenv);
     } else {
-      const s = xalTenvSmap(tenv).get(name);
-      const d = xalTenvDmap(tenv).get(name);
+      const s = (xalTenvSmap(tenv).get(name) ?? null);
+      const d = (xalTenvDmap(tenv).get(name) ?? null);
       const fs = ((!(d === null)) ? xalT14FieldTypes(al_at(d, 1n), rem) : ((!(s === null)) ? xalRevAppend(al_at(s, 2n), rem) : rem));
       const visited = (((!(d === null)) || (!(s === null))) ? mapPut(seen, name, true) : seen);
       return xalT14TypeProofP(xalRevAppend(args, fs), visited, tenv);
@@ -1463,7 +1463,7 @@ function xalT14CtorLoop(ks, m, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const e = m.get(head(ks));
+    const e = (m.get(head(ks)) ?? null);
     const hit = ((!vecp(e)) ? null : (((al_len(e) >= 4n) && symbolp(al_at(e, 0n)) && (!(al_at(e, 0n) === null))) ? (al_eq(al_at(e, 0n), sym("make")) ? xalT14FtypesProofP(al_at(e, 3n)) : (al_eq(al_at(e, 0n), sym("set")) ? xalT14FtypesProofP(al_at(e, 3n)) : (al_eq(al_at(e, 0n), sym("get")) ? null : xalT14FtypesProofP(al_at(e, 3n))))) : null));
     return xalT14CtorLoop(tail(ks), m, (al_truthy(hit) ? mapPut(acc, head(ks), true) : acc));
   }
@@ -1514,7 +1514,7 @@ function xalT14EntryTypes(ks, m, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const e = m.get(head(ks));
+    const e = (m.get(head(ks)) ?? null);
     return xalT14EntryTypes(tail(ks), m, ((vecp(e) && (al_len(e) >= 4n)) ? cons(al_at(e, 3n), acc) : acc));
   }
 }
@@ -1531,7 +1531,7 @@ function xalT14ProofGenericAdts(stk, tenv, acc) {
       return xalT14ProofGenericAdts(tail(stk), tenv, acc);
     } else if ((symbolp(head(ty)) &&
       (!(head(ty) === null)) &&
-      (!(xalTenvDmap(tenv).get(head(ty)) === null)) &&
+      (!((xalTenvDmap(tenv).get(head(ty)) ?? null) === null)) &&
       al_truthy(xalProperListP(ty)) &&
       al_truthy(xalHasSymLoop([tail(ty)], sym("__xat_match_field"))))) {
       return xalT14ProofGenericAdts(xalRevAppend(ty, tail(stk)), tenv, mapPut(acc, head(ty), true));
@@ -1548,7 +1548,7 @@ function xalT14GenericCtors(ks, vmap, gen, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const e = vmap.get(head(ks));
+    const e = (vmap.get(head(ks)) ?? null);
     return xalT14GenericCtors(tail(ks), vmap, gen, ((vecp(e) && gen.has(al_at(e, 0n))) ? mapPut(acc, head(ks), true) : acc));
   }
 }

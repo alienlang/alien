@@ -428,7 +428,7 @@ function acr_otp__dsupPidsOf(ks, ch, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    return acr_otp__dsupPidsOf(tail(ks), ch, cons(ch.get(head(ks)), acc));
+    return acr_otp__dsupPidsOf(tail(ks), ch, cons((ch.get(head(ks)) ?? null), acc));
   }
 }
 
@@ -449,7 +449,7 @@ function acr_otp__dsupChildrenList(ks, ch, acc) {
     return reverse(acc);
   } else {
     const k = head(ks);
-    return acr_otp__dsupChildrenList(tail(ks), ch, cons(cons(k, ch.get(k)), acc));
+    return acr_otp__dsupChildrenList(tail(ks), ch, cons(cons(k, (ch.get(k) ?? null)), acc));
   }
 }
 
@@ -459,7 +459,7 @@ function acr_otp__dsupChildrenList(ks, ch, acc) {
 function acr_otp__dsupFindIdByPid(ks, ch, deadPid) {
   if ((ks === null)) {
     return null;
-  } else if (al_equal(ch.get(head(ks)), deadPid)) {
+  } else if (al_equal((ch.get(head(ks)) ?? null), deadPid)) {
     return head(ks);
   } else {
     return acr_otp__dsupFindIdByPid(tail(ks), ch, deadPid);
@@ -521,7 +521,7 @@ function acr_otp__dsupLoop(body, st) {
       send(from, AcrOtp__DynSupTermed(ref, null));
       return acr_otp__dsupLoop(body, st);
     } else {
-      const cpid = children.get(cid);
+      const cpid = (children.get(cid) ?? null);
       const dead = acr_otp__dsupKillAll(mapPut(new Map(), cid, cpid), 5000n);
       send(from, AcrOtp__DynSupTermed(ref, dead));
       return acr_otp__dsupLoop(body, acr_otp__dsupWith(st, mapDel(children, cid), (al_truthy(dead) ? zombies : mapPut(zombies, cid, cpid))));
@@ -923,7 +923,7 @@ function acr_otp__tpFailBusy(ks, busy) {
   if ((ks === null)) {
     return true;
   } else {
-    const inf = busy.get(head(ks));
+    const inf = (busy.get(head(ks)) ?? null);
     send(acr_otp__tpinflightCaller(inf), AcrOtp__TpError(acr_otp__tpinflightRef(inf)));
     return acr_otp__tpFailBusy(tail(ks), busy);
   }
@@ -961,8 +961,8 @@ function acr_otp__tpPoolLoop(poolSelf, workerFn, st) {
     const result = __xar_msg.val;
     const workerPid = __xar_msg.worker;
     if ((busy.has(workerPid) &&
-      (acr_otp__tpinflightRef(busy.get(workerPid)) === ref) &&
-      al_equal(acr_otp__tpinflightCaller(busy.get(workerPid)), caller))) {
+      (acr_otp__tpinflightRef((busy.get(workerPid) ?? null)) === ref) &&
+      al_equal(acr_otp__tpinflightCaller((busy.get(workerPid) ?? null)), caller))) {
       send(caller, AcrOtp__TpResult(ref, result));
       return acr_otp__tpPoolLoop(poolSelf, workerFn, acr_otp__tpAssign(acr_otp__updTpstate(st, _busy(mapDel(busy, workerPid))), workerPid));
     } else {
@@ -975,7 +975,7 @@ function acr_otp__tpPoolLoop(poolSelf, workerFn, st) {
       const busy1 = (
         busy.has(deadW)
           ? (() => {
-            const inf = busy.get(deadW);
+            const inf = (busy.get(deadW) ?? null);
             send(acr_otp__tpinflightCaller(inf), AcrOtp__TpError(acr_otp__tpinflightRef(inf)));
             return mapDel(busy, deadW);
           })()
@@ -1097,7 +1097,7 @@ function acr_otp__psEvictFromAll(topics, ks, dead) {
     return topics;
   } else {
     const k = head(ks);
-    const subs = topics.get(k);
+    const subs = (topics.get(k) ?? null);
     const subs1 = (subs.has(dead) ? mapDel(subs, dead) : subs);
     const topics1 = ((al_len(subs1) === 0n) ? mapDel(topics, k) : mapPut(topics, k, subs1));
     return acr_otp__psEvictFromAll(topics1, tail(ks), dead);
@@ -1110,7 +1110,7 @@ function acr_otp__psEvictFromAll(topics, ks, dead) {
 function acr_otp__psSubscribedP(topics, ks, who) {
   if ((ks === null)) {
     return null;
-  } else if (topics.get(head(ks)).has(who)) {
+  } else if ((topics.get(head(ks)) ?? null).has(who)) {
     return true;
   } else {
     return acr_otp__psSubscribedP(topics, tail(ks), who);
@@ -1154,9 +1154,9 @@ function acr_otp__psFanout(ks, topic, payload) {
 /** @template Q @param {ReadonlyMap<string, ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, boolean>>} topics @param {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} monitored @param {Pid<AcrOtp__PubSubSubMsg<Q>>} who @caps !actors @returns {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} */
 function acr_otp__psPrune(topics, monitored, who) {
   if ((monitored.has(who) &&
-    (monitored.get(who) > 0n) &&
+    ((monitored.get(who) ?? null) > 0n) &&
     (!(al_truthy(acr_otp__psSubscribedP(topics, mapKeys(topics), who)))))) {
-    acr_otp__otpDemonitor(monitored.get(who));
+    acr_otp__otpDemonitor((monitored.get(who) ?? null));
     return mapDel(monitored, who);
   } else {
     return monitored;
@@ -1220,7 +1220,7 @@ function acr_otp__psLoop(topics, monitored) {
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrOtp__PsSubscribe")) {
     const topic = __xar_msg.topic;
     const subscriber = __xar_msg.sub;
-    const subs = (topics.has(topic) ? topics.get(topic) : new Map());
+    const subs = (topics.has(topic) ? (topics.get(topic) ?? null) : new Map());
     const subs1 = mapPut(subs, subscriber, true);
     const topics1 = mapPut(topics, topic, subs1);
     const monitored1 = (
@@ -1237,7 +1237,7 @@ function acr_otp__psLoop(topics, monitored) {
     const topic = __xar_msg.topic;
     const subscriber = __xar_msg.sub;
     if (topics.has(topic)) {
-      const subs = topics.get(topic);
+      const subs = (topics.get(topic) ?? null);
       const subs1 = (subs.has(subscriber) ? mapDel(subs, subscriber) : subs);
       const topics1 = ((al_len(subs1) === 0n) ? mapDel(topics, topic) : mapPut(topics, topic, subs1));
       return acr_otp__psLoop(topics1, acr_otp__psPrune(topics1, monitored, subscriber));
@@ -1249,7 +1249,7 @@ function acr_otp__psLoop(topics, monitored) {
     const topic = __xar_msg.topic;
     const payload = __xar_msg.payload;
     if (topics.has(topic)) {
-      const subs = topics.get(topic);
+      const subs = (topics.get(topic) ?? null);
       acr_otp__psFanout(mapKeys(subs), topic, payload);
       return acr_otp__psLoop(topics, monitored);
     } else {
@@ -1267,7 +1267,9 @@ function acr_otp__psLoop(topics, monitored) {
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym(":down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
     const mr = head(tail(__xar_msg));
     const deadPid = head(tail(tail(__xar_msg)));
-    if ((al_truthy(pidp(deadPid)) && monitored.has(deadPid) && al_equal(monitored.get(deadPid), mr))) {
+    if ((al_truthy(pidp(deadPid)) &&
+      monitored.has(deadPid) &&
+      al_equal((monitored.get(deadPid) ?? null), mr))) {
       return acr_otp__psLoop(acr_otp__psEvictFromAll(topics, mapKeys(topics), deadPid), mapDel(monitored, deadPid));
     } else {
       return acr_otp__psLoop(topics, monitored);

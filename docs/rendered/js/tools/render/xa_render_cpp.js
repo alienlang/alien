@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -277,7 +277,7 @@ function xarCppRenderDocblockFor(f, docmap, docPfx, idx) {
   if (((docmap === null) || (al_len(docPfx) === 0n) || (!al_truthy(xarDocblockFormP(f))))) {
     return "";
   } else {
-    const lines = docmap.get((docPfx + al_str(idx)));
+    const lines = (docmap.get((docPfx + al_str(idx))) ?? null);
     if ((lines === null)) {
       return "";
     } else {
@@ -707,8 +707,8 @@ function xarCppSanitizeIdentBase(raw, kw) {
 function xarCppDeclPascal(raw, curmod, stbl, kw) {
   const low = stringDowncase(raw);
   const qkey = ((curmod === null) ? low : (curmod + "/" + low));
-  const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qkey)));
-  const hit2 = (((hit === null) && (!(stbl === null))) ? stbl.get(("__pascal_" + low)) : hit);
+  const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qkey)) ?? null));
+  const hit2 = (((hit === null) && (!(stbl === null))) ? (stbl.get(("__pascal_" + low)) ?? null) : hit);
   const base = (stringp(hit2) ? hit2 : xarPascalLoop(raw, 0n, al_len(raw), true, null));
   return xarCppFixHead(base, kw);
 }
@@ -791,13 +791,13 @@ function xarCppFnNameFor(raw, _curmod, kw) {
 
 /** Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`. */
 function xarCppLookupPascal(raw, env, stbl, kw) {
-  const cm = xarEnvCurmod(env);
+  const cm = ((env === null) ? null : xarEnvCurmod(env));
   const [tmod, mem] = xarResolveModSym(raw, true, env, stbl);
   if ((!(tmod === null))) {
     const qlow = (tmod + "/" + stringDowncase(mem));
-    const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qlow)));
+    const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qlow)) ?? null));
     const mbase = xarCppFixHead(((hit === null) ? xarPascalLoop(mem, 0n, al_len(mem), true, null) : hit), kw);
-    if (((!(cm === null)) && al_equal(cm, tmod))) {
+    if ((al_equal(cm, tmod) && (!(al_truthy((stbl.get("__cpp_erasure") ?? null)))))) {
       return mbase;
     } else {
       return (xarCppFmtModPath(tmod, kw) + "::" + mbase);
@@ -819,12 +819,12 @@ function xarCppLookupPascal(raw, env, stbl, kw) {
       const pfx = al_sub(raw, 0n, sl);
       const mem_2 = al_sub(raw, al_wrap((sl + 1n)), n);
       const low = stringDowncase(raw);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + low)));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + low)) ?? null));
       const mbase = ((hit === null) ? xarPascalLoop(mem_2, 0n, al_len(mem_2), true, null) : hit);
       return (xarCppFmtModPath(pfx, kw) + "::" + xarCppFixHead(mbase, kw));
     } else {
       const low = stringDowncase(raw);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + low)));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + low)) ?? null));
       const base = ((hit === null) ? xarPascalLoop(raw, 0n, al_len(raw), true, null) : hit);
       return xarCppFixHead(base, kw);
     }
@@ -833,7 +833,7 @@ function xarCppLookupPascal(raw, env, stbl, kw) {
 
 /** Resolve a symbol reference in C++20 by checking local bindings, inline namespaces (`mod::fn`), and injective mangling. */
 function xarCppEnvLookup(raw, env, stbl) {
-  const hit = xarEnvRmap(env).get(raw);
+  const hit = (xarEnvRmap(env).get(raw) ?? null);
   if (al_truthy(hit)) {
     return hit;
   } else {
@@ -957,8 +957,8 @@ function xarCppDisambigTparams(tps, kw, env, stbl, extraNames) {
     return [null, null];
   } else {
     const cm = ((env === null) ? null : xarEnvCurmod(env));
-    const topTs = ((stbl === null) ? null : stbl.get("__cpp_decl_types_top"));
-    const modTs = (((stbl === null) || (cm === null)) ? null : stbl.get(("__cpp_decl_types_" + cm)));
+    const topTs = ((stbl === null) ? null : (stbl.get("__cpp_decl_types_top") ?? null));
+    const modTs = (((stbl === null) || (cm === null)) ? null : (stbl.get(("__cpp_decl_types_" + cm)) ?? null));
     const t0 = ((topTs === null) ? new Map() : topTs);
     const t1 = ((modTs === null) ? t0 : xarMergeMap(t0, modTs));
     const t2 = xarCppAddStrSet(["AlVal", "AlSym", "AlPid", "AlPair", "AlMap", "AlBox", "Std"], t1);
@@ -967,11 +967,82 @@ function xarCppDisambigTparams(tps, kw, env, stbl, extraNames) {
   }
 }
 
+/** Resolve explicitly qualified projection owners through module import aliases. */
+// local
+function xarCppProjectionOwner(ty, env, stbl) {
+  if ((al_truthy(stbl) && pairp(ty) && symbolp(head(ty)))) {
+    const raw = stringDowncase(al_str(head(ty)));
+    const home = xarKeyMod(raw);
+    if (al_truthy(home)) {
+      const aliases = (al_truthy(env) ? xarEnvAliases(env) : null);
+      return (stbl.get(("__t15_assoc_" + (al_truthy(aliases) ? al_map_get_or(aliases, home, home) : home) + "/" + xarKeyBase(raw))) ?? null);
+    } else {
+      return xarT15ProjectionTrait(ty, stbl);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Spell a projection as a member of its owning trait specialization. */
+// local
+/** @returns {string} */
+function xarCppRenderProjection(ty, owner, kw, env, stbl, tpset) {
+  const tname = xarCppTraitNameIn(al_str(owner), env, stbl, kw);
+  const aname = xarCppPascalIdent(xarKeyBase(al_str(head(ty))), kw);
+  const targs = xarStripBlkCmtsList(xarCppRenderTypeList(tail(ty), kw, env, stbl, tpset, null), null);
+  return ("typename " + tname + "<" + stringJoin(targs, ", ") + ">::" + aname);
+}
+
+/** Compare specialization arguments after resolving source aliases in the impl's scope. */
+/** @param {string} owner @returns {string} */
+function xarCppErasedT15ImplKey(rec, owner, st) {
+  const f = xarImplRecForm(rec);
+  const kw = xarCppKwMap();
+  const env = xarImplRecEnv(rec, [new Map(), new Map(), kw]);
+  const inner = mapPut(mapPut(mapPut(st, "scope", al_or(xarImplRecMod(rec), () => "")), "imports", xarEnvToModCtx(env)), "match-impl", true);
+  const stbl = mapPut(mapPut((st.get("renderer-stbl") ?? null), "__cpp_erasure", true), "__t11_int_name", "int64_t");
+  const vars = xarT15BindingSet(xarImplCons(f));
+  const types = xarMapList(
+    xarT15ImplTypes(f),
+    ((ty) => {
+      return xarT15ResolveType(ty, inner, 0n);
+    })
+  );
+  return (owner + "/" + stringJoin(xarStripBlkCmtsList(xarCppRenderTypeList(types, kw, env, stbl, vars, null), null), ","));
+}
+
+/** Compare unjoined constructor names to distinguish a label clash from shared generic heads. */
+// local
+function xarCppT15LabelHeads(types) {
+  return xarMapList(
+    types,
+    ((ty) => {
+      return stringDowncase(al_str((pairp(ty) ? head(ty) : ty)));
+    })
+  );
+}
+
+/** Reject different impl labels that collapse to the same shared witness name. */
+/** @param {string} owner */
+function xarCppCheckT15Labels(f, owner, st, seen) {
+  const types = xarT15ImplTypes(f);
+  const key = ("witness/" + owner + "/" + xarT15WitnessRaw(owner, types));
+  const old = (seen.get(key) ?? null);
+  if ((al_truthy(old) &&
+    (!(al_equal(xarCppT15LabelHeads(types), xarCppT15LabelHeads(xarT15ImplTypes(old))))))) {
+    return xarT15ErasureError(f, old, owner, st);
+  } else {
+    return mapPut(seen, key, f);
+  }
+}
+
 /** Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, `AlBox`, etc.). */
 function xarCppRenderTypeTp(ty0, kw, env, stbl, tpset) {
   const ty = xarCanonOrNilTy(ty0);
+  const owner = xarCppProjectionOwner(ty, env, stbl);
   const effTp = xarEffTpset(tpset, stbl);
-  const boxSet = ((stbl === null) ? null : stbl.get("__cpp_box_types"));
+  const boxSet = ((stbl === null) ? null : (stbl.get("__cpp_box_types") ?? null));
   if (al_truthy(xarT12SymLitP(ty))) {
     return xarT12SymUnionAlsym([xarT12SymLitName(ty)]);
   } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
@@ -980,11 +1051,15 @@ function xarCppRenderTypeTp(ty0, kw, env, stbl, tpset) {
       xarT12RefineNote(ty),
       "cpp"
     );
+  } else if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15RenderRecord(ty, "cpp", kw, env, stbl, effTp);
+  } else if (al_truthy(owner)) {
+    return xarCppRenderProjection(ty, owner, kw, env, stbl, effTp);
   } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
     if (((!(effTp === null)) && effTp.has(nm))) {
-      const hit = effTp.get(nm);
+      const hit = (effTp.get(nm) ?? null);
       if (stringp(hit)) {
         return hit;
       } else {
@@ -1553,35 +1628,39 @@ function xarCppImplProtos(ds, env, stbl, acc) {
  * plain overloads, so the concept states exactly the call expressions a conforming type must support.
  */
 function xarCppRenderTraitEnv(f, env, stbl) {
-  const [traw, tyvar] = xarTraitHdr(f);
-  const kw = xarEnvKw(env);
-  const cm = xarEnvCurmod(env);
-  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
-  const cname = xarCppTraitNameIn(traw, env, stbl, kw);
-  const tvlow = (al_equal(tyvar, "") ? "a" : tyvar);
-  const tv = xarPascalIdent(tvlow, kw);
-  const tpset = mapPut(new Map(), tvlow, tv);
-  const stblTp = xarStblWithTpset(stbl, tpset);
-  const ms = xarTraitMethods(f);
-  const protos = xarCppTraitImplProtos(xarTraitImplRecs(tkey, stbl), tkey, cm, env, stbl, null);
-  const ps = xarCppConceptParams(ms, env, stblTp, kw, tpset, new Map(), null);
-  const reqs = xarCppConceptReqs(ms, tkey, env, stblTp, kw, tpset, null);
-  const sups = xarMapList(
-    xarTraitSuperRaws(f),
-    ((r) => {
-      return (xarCppTraitNameIn(r, env, stbl, kw) + "<" + tv + ">");
-    })
-  );
-  const supPfx = ((sups === null) ? "" : (stringJoin(sups, " && ") + ((al_len(reqs) === 0n) ? "" : " && ")));
-  return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + (
-    (sups === null)
-      ? ""
-      : ("// Supertraits: every " + cname + " type also satisfies " + stringJoin(sups, ", ") + ".\n")
-  ) + "template <typename " + tv + ">\n" + (((al_len(reqs) === 0n) && (sups === null)) ? ("concept " + cname + " = true;\n\n") : ((al_len(reqs) === 0n) ? ("concept " + cname + " = " + supPfx + ";\n\n") : ("concept " + cname + " = " + supPfx + "requires" + ((al_len(ps) === 0n) ? "" : ("(" + ps + ")")) + " {\n" + reqs + "};\n\n"))) + (
-    (xarTraitDefaults(f) === null)
-      ? ""
-      : ("// Default methods " + stringJoin(xarTraitDefaultLows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")
-  ));
+  if (al_truthy(xarT15TraitP(f))) {
+    return xarT15CppRenderTrait(f, env, stbl);
+  } else {
+    const [traw, tyvar] = xarTraitHdr(f);
+    const kw = xarEnvKw(env);
+    const cm = xarEnvCurmod(env);
+    const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+    const cname = xarCppTraitNameIn(traw, env, stbl, kw);
+    const tvlow = (al_equal(tyvar, "") ? "a" : tyvar);
+    const tv = xarPascalIdent(tvlow, kw);
+    const tpset = mapPut(new Map(), tvlow, tv);
+    const stblTp = xarStblWithTpset(stbl, tpset);
+    const ms = xarTraitMethods(f);
+    const protos = xarCppTraitImplProtos(xarTraitImplRecs(tkey, stbl), tkey, cm, env, stbl, null);
+    const ps = xarCppConceptParams(ms, env, stblTp, kw, tpset, new Map(), null);
+    const reqs = xarCppConceptReqs(ms, tkey, env, stblTp, kw, tpset, null);
+    const sups = xarMapList(
+      xarTraitSuperRaws(f),
+      ((r) => {
+        return (xarCppTraitNameIn(r, env, stbl, kw) + "<" + tv + ">");
+      })
+    );
+    const supPfx = ((sups === null) ? "" : (stringJoin(sups, " && ") + ((al_len(reqs) === 0n) ? "" : " && ")));
+    return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + (
+      (sups === null)
+        ? ""
+        : ("// Supertraits: every " + cname + " type also satisfies " + stringJoin(sups, ", ") + ".\n")
+    ) + "template <typename " + tv + ">\n" + (((al_len(reqs) === 0n) && (sups === null)) ? ("concept " + cname + " = true;\n\n") : ((al_len(reqs) === 0n) ? ("concept " + cname + " = " + supPfx + ";\n\n") : ("concept " + cname + " = " + supPfx + "requires" + ((al_len(ps) === 0n) ? "" : ("(" + ps + ")")) + " {\n" + reqs + "};\n\n"))) + (
+      (xarTraitDefaults(f) === null)
+        ? ""
+        : ("// Default methods " + stringJoin(xarTraitDefaultLows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")
+    ));
+  }
 }
 
 /** Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note. */
@@ -1617,28 +1696,32 @@ function xarCppConsNote(cs, stbl, kw) {
  * top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
  */
 function xarCppRenderImplEnv(f, env, stbl) {
-  const [traw, ty] = xarImplHdr(f);
-  const kw = xarEnvKw(env);
-  const cm = xarEnvCurmod(env);
-  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
-  const tmod = xarKeyMod(tkey);
-  const cname = xarCppTraitNameIn(traw, env, stbl, kw);
-  const wraps = (
-    (xarTraitFormOf(tkey, stbl) === null)
-      ? xarCppImplBoolWraps(f, xarImplMembers(f), tkey, env, stbl, null)
-      : ""
-  );
-  const defs = xarCppRenderImplDefs(xarCppImplMembersNamed(f, tkey, env, stbl), env, stbl, null);
-  const body = ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + (
-    al_truthy(xarImplParamP(f))
-      ? ("// requires: " + xarCppSanitizeComment(xarCppConsNote(xarImplCons(f), stbl, kw), null) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
-      : ""
-  ) + defs + wraps);
-  if (((cm === null) && (!(tmod === null)))) {
-    const ns = xarCppFmtModPath(tmod, kw);
-    return ("namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n");
+  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+    return xarT15CppRenderImpl(f, env, stbl);
   } else {
-    return body;
+    const [traw, ty] = xarImplHdr(f);
+    const kw = xarEnvKw(env);
+    const cm = xarEnvCurmod(env);
+    const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+    const tmod = xarKeyMod(tkey);
+    const cname = xarCppTraitNameIn(traw, env, stbl, kw);
+    const wraps = (
+      (xarTraitFormOf(tkey, stbl) === null)
+        ? xarCppImplBoolWraps(f, xarImplMembers(f), tkey, env, stbl, null)
+        : ""
+    );
+    const defs = xarCppRenderImplDefs(xarCppImplMembersNamed(f, tkey, env, stbl), env, stbl, null);
+    const body = ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + (
+      al_truthy(xarImplParamP(f))
+        ? ("// requires: " + xarCppSanitizeComment(xarCppConsNote(xarImplCons(f), stbl, kw), null) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
+        : ""
+    ) + defs + wraps);
+    if (((cm === null) && (!(tmod === null)))) {
+      const ns = xarCppFmtModPath(tmod, kw);
+      return ("namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n");
+    } else {
+      return body;
+    }
   }
 }
 
@@ -1797,8 +1880,8 @@ function xarCppResolveAliasLoop(ty, cm, aliases, depth) {
   if (((!stringp(ty)) || (aliases === null) || (depth <= 0n))) {
     return ty;
   } else {
-    const q = ((cm === null) ? null : aliases.get((cm + "::" + ty)));
-    const hit = (stringp(q) ? q : aliases.get(ty));
+    const q = ((cm === null) ? null : (aliases.get((cm + "::" + ty)) ?? null));
+    const hit = (stringp(q) ? q : (aliases.get(ty) ?? null));
     if ((stringp(hit) && (!(al_equal(hit, ty))))) {
       return xarCppResolveAliasLoop(hit, cm, aliases, al_wrap((depth - 1n)));
     } else {
@@ -1812,7 +1895,7 @@ function xarCppResolveAlias(ty, env, stbl) {
   if (((!stringp(ty)) || (stbl === null))) {
     return ty;
   } else {
-    const aliases = stbl.get("__cpp_aliases");
+    const aliases = (stbl.get("__cpp_aliases") ?? null);
     const cm = ((env === null) ? null : xarEnvCurmod(env));
     if ((aliases === null)) {
       return ty;
@@ -1893,7 +1976,7 @@ function xarCppTupleElemTys(tyRes) {
 
 /** Return true when `stbl` indicates we are currently emitting inside a function or lambda body (so local captures are legal). */
 function xarCppInFnP(stbl) {
-  return (al_bool((!(stbl === null))) && al_bool((!(stbl.get("__cpp_in_fn") === null))));
+  return (al_bool((!(stbl === null))) && al_bool((!((stbl.get("__cpp_in_fn") ?? null) === null))));
 }
 
 /** Return `"[&]"` inside a function/lambda body and `"[]"` at namespace scope (C++20 forbids capture-defaults on non-local lambdas). */
@@ -1991,7 +2074,7 @@ function xarCppStaticBoolP(expr, env, stbl) {
     return null;
   } else {
     const hn = al_str(head(expr));
-    const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+    const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
     if (((!al_truthy(local)) &&
       (al_equal(hn, "string-eq-at") ||
         al_equal(hn, "mapp") ||
@@ -2004,8 +2087,8 @@ function xarCppStaticBoolP(expr, env, stbl) {
         al_equal(hn, "f64!=") ||
         al_equal(hn, "/=")))) {
       return true;
-    } else if (((!(stbl === null)) && (!(stbl.get("__cpp_fn_bool") === null)))) {
-      const bfns = stbl.get("__cpp_fn_bool");
+    } else if (((!(stbl === null)) && (!((stbl.get("__cpp_fn_bool") ?? null) === null)))) {
+      const bfns = (stbl.get("__cpp_fn_bool") ?? null);
       const cm = xarEnvCurmod(env);
       const low = stringDowncase(hn);
       return ((al_bool((!(cm === null))) && al_bool(bfns.has((cm + "/" + low)))) || al_bool(bfns.has(low)));
@@ -2056,12 +2139,12 @@ function xarCppExprIsListP(expr, env, stbl) {
     return null;
   } else if (symbolp(expr)) {
     const nm = xarCppEnvLookup(al_str(expr), env, stbl);
-    return al_bool((!(stbl.get(("__cpp_is_list_" + nm)) === null)));
+    return al_bool((!((stbl.get(("__cpp_is_list_" + nm)) ?? null) === null)));
   } else if ((pairp(expr) && symbolp(head(expr)))) {
     const hn = al_str(head(expr));
     const args = tail(expr);
     const n = xarProperListLen(args);
-    const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+    const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
     if (((!al_truthy(local)) && al_equal(hn, "list"))) {
       return true;
     } else if (((!al_truthy(local)) && (al_equal(hn, "map-keys") || al_equal(hn, "map-vals")) && (n === 1n))) {
@@ -2086,7 +2169,7 @@ function xarCppExprIsListP(expr, env, stbl) {
         () => ((th === null) ? xarCppExprIsListP(el, env, stbl) : null)
       );
     } else {
-      const lfns = stbl.get("__cpp_fn_list");
+      const lfns = (stbl.get("__cpp_fn_list") ?? null);
       if ((lfns === null)) {
         return null;
       } else {
@@ -2103,7 +2186,7 @@ function xarCppExprIsListP(expr, env, stbl) {
 /** Render an expression in C++20 boolean context using native `!`/`&&`/`||` and `al_truthy(...)` when non-boolean. */
 function xarCppRenderCond(expr, env, stbl) {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if ((expr === null)) {
@@ -2126,7 +2209,9 @@ function xarCppRenderCond(expr, env, stbl) {
   } else {
     const s = xarCppRenderExpr(expr, env, stbl);
     if ((al_truthy(xarCppStaticBoolP(expr, env, stbl)) ||
-      (symbolp(expr) && (!(stbl === null)) && al_equal(stbl.get(("__cpp_ltype_" + s)), "bool")))) {
+      (symbolp(expr) &&
+        (!(stbl === null)) &&
+        al_equal((stbl.get(("__cpp_ltype_" + s)) ?? null), "bool")))) {
       return s;
     } else if (al_truthy(xarCppExprIsListP(expr, env, stbl))) {
       return ("(!al_list_empty(" + s + "))");
@@ -2426,7 +2511,7 @@ function xarCppRenderAdtFields(ctorHn, isUnary, args, ftys, tmap, env, stbl, acc
     const a = head(args);
     const ft = (pairp(ftys) ? head(ftys) : null);
     const remFt = (pairp(ftys) ? tail(ftys) : null);
-    const expF = ((ft === null) ? null : ((symbolp(ft) && (!(tmap === null)) && tmap.has(stringDowncase(al_str(ft)))) ? tmap.get(stringDowncase(al_str(ft))) : ((!(tmap === null)) ? xarCppRenderTypeTp(ft, xarEnvKw(env), env, stbl, tmap) : xarCppRenderType(ft, xarEnvKw(env), env, stbl))));
+    const expF = ((ft === null) ? null : ((symbolp(ft) && (!(tmap === null)) && tmap.has(stringDowncase(al_str(ft)))) ? (tmap.get(stringDowncase(al_str(ft))) ?? null) : ((!(tmap === null)) ? xarCppRenderTypeTp(ft, xarEnvKw(env), env, stbl, tmap) : xarCppRenderType(ft, xarEnvKw(env), env, stbl))));
     const s0 = (
       (stringp(expF) && (al_len(expF) > 0n))
         ? xarCppRenderTypedExpr(a, expF, env, stbl)
@@ -2453,14 +2538,14 @@ function xarCppRenderAdtLitTy(hn, args, env, stbl, expTy) {
   const [ak, _bk, _m, _tm] = xarResolveAdtVar(hn, env, stbl);
   const kw = xarEnvKw(env);
   const vname0 = xarCppAdtVname(hn, env, stbl, kw);
-  const adtTname = (((!(ak === null)) && (!(stbl === null))) ? stbl.get(("__cpp_vgeneric_" + ak)) : null);
-  const tarity = (((!(ak === null)) && (!(stbl === null))) ? stbl.get(("__cpp_vtarity_" + ak)) : null);
+  const adtTname = (((!(ak === null)) && (!(stbl === null))) ? (stbl.get(("__cpp_vgeneric_" + ak)) ?? null) : null);
+  const tarity = (((!(ak === null)) && (!(stbl === null))) ? (stbl.get(("__cpp_vtarity_" + ak)) ?? null) : null);
   const targs0 = (
     (!(adtTname === null))
       ? xarCppExtractTargsAny(expTy, adtTname)
       : xarCppExtractTargsAny(expTy, vname0)
   );
-  const vinfo = (((!(ak === null)) && (!(stbl === null))) ? stbl.get(("__cpp_vinfo_" + ak)) : null);
+  const vinfo = (((!(ak === null)) && (!(stbl === null))) ? (stbl.get(("__cpp_vinfo_" + ak)) ?? null) : null);
   const tmap = (
     ((!(vinfo === null)) && (al_len(targs0) > 0n))
       ? xarCppZipTmap(head(vinfo), xarCppSplitTargs(targs0), new Map())
@@ -2491,7 +2576,7 @@ function xarCppEnvForCalleeMod(env, calleeMod, stbl) {
   if (((calleeMod === null) || (stbl === null) || al_equal(calleeMod, xarEnvCurmod(env)))) {
     return env;
   } else {
-    const mdefs = stbl.get(("__mod_defs_" + calleeMod));
+    const mdefs = (stbl.get(("__mod_defs_" + calleeMod)) ?? null);
     if ((mdefs === null)) {
       return env;
     } else {
@@ -2549,6 +2634,7 @@ function xarCppRenderCallArgs(xs, ptys, calleeTpset, env, tyEnv, stbl, acc) {
         )
         : null
     );
+    const strToTparam = (stringp(a) ? ((!(et0 === null)) ? xarCppTyMentionsTpsetP(et0, calleeTpset) : null) : null);
     const et = (
       ((!(et0 === null)) &&
         (!al_truthy(etIsTup)) &&
@@ -2557,7 +2643,7 @@ function xarCppRenderCallArgs(xs, ptys, calleeTpset, env, tyEnv, stbl, acc) {
         : et0
     );
     const etStr = ((et === null) ? null : xarCppRenderType(et, xarEnvKw(env), tyEnv, stbl));
-    const s = (stringp(nilGeneric) ? nilGeneric : ((stringp(etStr) && (al_len(etStr) > 0n)) ? xarCppRenderTypedExpr(a, etStr, env, stbl) : xarCppRenderExpr(a, env, stbl)));
+    const s = (stringp(nilGeneric) ? nilGeneric : (al_truthy(strToTparam) ? ("std::string(" + xarCppEscapeStr(a) + ")") : ((stringp(etStr) && (al_len(etStr) > 0n)) ? xarCppRenderTypedExpr(a, etStr, env, stbl) : xarCppRenderExpr(a, env, stbl))));
     return xarCppRenderCallArgs(tail(xs), remPt, calleeTpset, env, tyEnv, stbl, cons(s, acc));
   } else {
     return reverse(cons(xarCppRenderExpr(xs, env, stbl), acc));
@@ -2570,16 +2656,16 @@ function xarCppExprIsBoxedP(arg, env, stbl) {
     return null;
   } else if (symbolp(arg)) {
     const s = xarCppEnvLookup(al_str(arg), env, stbl);
-    const lt = stbl.get(("__cpp_ltype_" + s));
+    const lt = (stbl.get(("__cpp_ltype_" + s)) ?? null);
     return (
       stringp(lt)
         ? al_or(stringEqAt(lt, 0n, "AlBox<"), () => stringEqAt(lt, 0n, "std::shared_ptr<"))
         : null
     );
   } else if ((pairp(arg) && symbolp(head(arg)) && (xarProperListLen(tail(arg)) === 1n))) {
-    const bx = stbl.get("__cpp_acc_boxed");
+    const bx = (stbl.get("__cpp_acc_boxed") ?? null);
     const hn = al_str(head(arg));
-    if (((bx === null) || (!(xarEnvRmap(env).get(hn) === null)))) {
+    if (((bx === null) || (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
       return null;
     } else {
       const [tmod, mem] = xarResolveModSym(hn, null, env, stbl);
@@ -2605,10 +2691,10 @@ function xarCppExprIsBoxedP(arg, env, stbl) {
 
 /** Try to resolve a 1-arg `(struct-field x)` call into idiomatic C++20 member access `x.field` (or `x->field` for `AlBox<T>`). */
 function xarCppTryStructAcc(hn, arg, env, stbl) {
-  if (((stbl === null) || (!(xarEnvRmap(env).get(hn) === null)))) {
+  if (((stbl === null) || (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return null;
   } else {
-    const accs = stbl.get("__cpp_accs");
+    const accs = (stbl.get("__cpp_accs") ?? null);
     if ((accs === null)) {
       return null;
     } else {
@@ -2626,7 +2712,7 @@ function xarCppTryStructAcc(hn, arg, env, stbl) {
             }
           })()
       );
-      const fld = accs.get(low);
+      const fld = (accs.get(low) ?? null);
       if (stringp(fld)) {
         const op = (al_truthy(xarCppExprIsBoxedP(arg, env, stbl)) ? "->" : ".");
         return (xarCppWrapRecv(xarCppRenderExpr(arg, env, stbl)) + op + fld);
@@ -2639,10 +2725,10 @@ function xarCppTryStructAcc(hn, arg, env, stbl) {
 
 /** Try to resolve a 1-arg `(struct-p x)` or `(variant-p x)` predicate call into `al_is<Type>(x)` with proper namespace qualification. */
 function xarCppTryTypePred(hn, arg, env, stbl) {
-  if (((stbl === null) || (!(xarEnvRmap(env).get(hn) === null)))) {
+  if (((stbl === null) || (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return null;
   } else {
-    const preds = stbl.get("__cpp_preds");
+    const preds = (stbl.get("__cpp_preds") ?? null);
     if ((preds === null)) {
       return null;
     } else {
@@ -2660,7 +2746,7 @@ function xarCppTryTypePred(hn, arg, env, stbl) {
             }
           })()
       );
-      const entry = preds.get(low);
+      const entry = (preds.get(low) ?? null);
       if (pairp(entry)) {
         const pm = head(entry);
         const pshort = tail(entry);
@@ -2752,7 +2838,7 @@ function xarCppRenderLambdaExpr(params, rest, env, stbl) {
 );
   const kw = xarEnvKw(env);
   const b1 = ((body === null) ? [null] : body);
-  const muts0 = ((stbl === null) ? null : stbl.get("__cpp_muts"));
+  const muts0 = ((stbl === null) ? null : (stbl.get("__cpp_muts") ?? null));
   const lamMuts = ((muts0 === null) ? xarCppCollectMuts(b1, new Map()) : muts0);
   const pmSet = ((params === null) ? null : xarCppParamRawSet(params, null, new Map()));
   const needRef = (
@@ -2793,7 +2879,7 @@ function xarCppStaticIntExprP(e, env) {
   } else if ((pairp(e) && symbolp(head(e)))) {
     const hn = al_str(head(e));
     return (
-      al_bool((xarEnvRmap(env).get(hn) === null)) &&
+      al_bool(((xarEnvRmap(env).get(hn) ?? null) === null)) &&
       (
         al_equal(hn, "len") ||
         (
@@ -2839,7 +2925,7 @@ function xarCppStaticTy(e, env, stbl) {
   } else if ((pairp(e) && al_eq(head(e), sym("quote")) && symbolp(head(tail(e))))) {
     return "AlSym";
   } else if ((symbolp(e) && (!(e === null)) && (!(al_eq(e, true))) && (!(stbl === null)))) {
-    const lt = xarCppResolveAlias(stbl.get(("__cpp_ltype_" + xarCppEnvLookup(al_str(e), env, stbl))), env, stbl);
+    const lt = xarCppResolveAlias((stbl.get(("__cpp_ltype_" + xarCppEnvLookup(al_str(e), env, stbl))) ?? null), env, stbl);
     if ((stringp(lt) &&
       (!(al_equal(lt, "AlVal"))) &&
       (!(al_equal(lt, "auto"))) &&
@@ -2964,9 +3050,36 @@ function xarCppRenderTypedExpr(expr, rty, env, stbl) {
   } else if ((stringp(rtyRes) &&
     (al_len(rtyRes) > 0n) &&
     symbolp(expr) &&
-    (xarEnvRmap(env).get(al_str(expr)) === null) &&
+    ((xarEnvRmap(env).get(al_str(expr)) ?? null) === null) &&
     al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
     return xarCppRenderAdtLitTy(al_str(expr), null, env, stbl, rtyRes);
+  } else if ((stringp(rtyRes) &&
+    (al_len(rtyRes) > 0n) &&
+    pairp(expr) &&
+    symbolp(head(expr)) &&
+    (!(xarT15CppGenericTargs(al_str(head(expr)), rtyRes, env, stbl) === null)))) {
+    const hn = al_str(head(expr));
+    const targs = xarT15CppGenericTargs(hn, rtyRes, env, stbl);
+    const fn = xarCppEnvLookup(hn, env, stbl);
+    const vals = xarCppRenderExprList(tail(expr), env, stbl, null);
+    return xarFmtDelim((fn + targs + "("), ")", vals, "  ", null, 88n);
+  } else if ((stringp(rtyRes) &&
+    (al_len(rtyRes) > 0n) &&
+    pairp(expr) &&
+    symbolp(head(expr)) &&
+    al_truthy((() => {
+      const hn = al_str(head(expr));
+      const rc = xarStripBlkCmts(rtyRes);
+      return (
+        al_truthy(al_or(xarStrEq2(hn, "get", "map-get"), () => xarStrEq2(hn, "get-or", "map-get-or")))
+          ? (
+            al_bool((!(al_equal(rc, "AlVal")))) &&
+            (al_bool((!(al_equal(rc, "auto")))) && al_bool((!(al_equal(rc, "void")))))
+          )
+          : null
+      );
+    })()))) {
+    return ("al_narrow<" + xarStripBlkCmts(rtyRes) + ">(" + xarCppRenderExpr(expr, env, stbl) + ")");
   } else if ((symbolp(expr) && stringp(rtyRes) && (al_len(rtyRes) > 0n) && (!(stbl === null)))) {
     const v = xarCppRenderExpr(expr, env, stbl);
     const lt0 = xarCppBindingTy(v, stbl);
@@ -3010,7 +3123,7 @@ function xarCppRenderTypedExpr(expr, rty, env, stbl) {
 
 /** Render a C++20 expression in tail return position, propagating the enclosing function's concrete return type. */
 function xarCppRenderRetExpr(expr, env, stbl) {
-  const rty = ((stbl === null) ? null : stbl.get("__cpp_cur_ret_ty"));
+  const rty = ((stbl === null) ? null : (stbl.get("__cpp_cur_ret_ty") ?? null));
   const s = xarCppRenderTypedExpr(expr, rty, env, stbl);
   if (al_truthy(xarCppRetNeedsNarrowP(expr, rty, s, env, stbl))) {
     return ("al_narrow<" + rty + ">(" + s + ")");
@@ -3027,11 +3140,11 @@ function xarCppBindingTy(nm, stbl) {
   if (((stbl === null) || (!stringp(nm)))) {
     return null;
   } else {
-    const lt = stbl.get(("__cpp_ltype_" + nm));
+    const lt = (stbl.get(("__cpp_ltype_" + nm)) ?? null);
     if (stringp(lt)) {
       return lt;
     } else {
-      return stbl.get(("__cpp_vty_" + nm));
+      return (stbl.get(("__cpp_vty_" + nm)) ?? null);
     }
   }
 }
@@ -3046,7 +3159,7 @@ function xarCppDynAliasP(lt, stbl) {
       ? (
         (!(stbl === null))
           ? (() => {
-            const tgt = stbl.get(("__type_target_" + stringDowncase(lt)));
+            const tgt = (stbl.get(("__type_target_" + stringDowncase(lt))) ?? null);
             return (
               (!(tgt === null))
                 ? (() => {
@@ -3162,7 +3275,7 @@ function xarCppPackArgs(vals, k) {
  */
 function xarCppRenderUserCall(hn, args, env, stbl) {
   const fn = xarCppEnvLookup(hn, env, stbl);
-  const ptmap = ((stbl === null) ? null : stbl.get("__cpp_fn_ptys"));
+  const ptmap = ((stbl === null) ? null : (stbl.get("__cpp_fn_ptys") ?? null));
   const entry = (
     (ptmap === null)
       ? null
@@ -3174,23 +3287,23 @@ function xarCppRenderUserCall(hn, args, env, stbl) {
             return (al_bool((uq === null)) || al_bool((!uq.has(stringDowncase(hn)))));
           })()))) {
           const low = stringDowncase(hn);
-          const h1 = ((cm === null) ? null : ptmap.get((cm + "/" + low)));
+          const h1 = ((cm === null) ? null : (ptmap.get((cm + "/" + low)) ?? null));
           if ((!(h1 === null))) {
             return h1;
           } else {
-            return ptmap.get(low);
+            return (ptmap.get(low) ?? null);
           }
         } else {
           const [tmod, mem] = xarResolveModSym(hn, null, env, stbl);
           if ((!(tmod === null))) {
-            return ptmap.get((tmod + "/" + stringDowncase(mem)));
+            return (ptmap.get((tmod + "/" + stringDowncase(mem))) ?? null);
           } else {
             const low = stringDowncase(hn);
-            const h1 = ((cm === null) ? null : ptmap.get((cm + "/" + low)));
+            const h1 = ((cm === null) ? null : (ptmap.get((cm + "/" + low)) ?? null));
             if ((!(h1 === null))) {
               return h1;
             } else {
-              return ptmap.get(low);
+              return (ptmap.get(low) ?? null);
             }
           }
         }
@@ -3447,7 +3560,7 @@ function xarCppRenderCompoundCall(expr, hn, args, n, env, stbl) {
       (
         (symbolp(head(args)) &&
           al_equal(al_str(head(args)), "vec") &&
-          (xarEnvRmap(env).get("vec") === null))
+          ((xarEnvRmap(env).get("vec") ?? null) === null))
           ? ("al_vec_from_list(" + xarCppRenderExpr(head(tail(args)), env, stbl) + ")")
           : ("al_apply(" + xarCppRenderExpr(head(args), env, stbl) + ", " + xarCppRenderExpr(head(tail(args)), env, stbl) + ")")
       )
@@ -3555,9 +3668,10 @@ function xarCppRenderBuiltinExpr(expr, env, stbl) {
     hn,
     n,
     xarCppMCall(args, env, stbl),
+    (al_equal(hn, "__xar_t15_call"))(xarT15CppRenderCall(args, env, stbl)),
     (
       al_bool((!al_truthy(xarCppSpecialHeadP(hn)))) &&
-      al_bool((!(xarEnvRmap(env).get(hn) === null)))
+      al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
     )(xarCppRenderUserCall(hn, args, env, stbl)),
     (al_equal(hn, "quote"))((pairp(args) ? xarCppRenderQuote(head(args)) : "nullptr")),
     (al_equal(hn, "quasiquote"))((pairp(args) ? ("al_quasiquote(" + xarCppRenderQq(head(args), env, stbl, 1n) + ")") : "nullptr")),
@@ -3615,7 +3729,7 @@ function xarCppRenderBuiltinExpr(expr, env, stbl) {
 function xarCppRenderExpr(expr, env, stbl) {
   if ((expr === null)) {
     return "nullptr";
-  } else if ((al_eq(expr, true) && (xarEnvRmap(env).get("t") === null))) {
+  } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";
   } else if (numberp(expr)) {
     return xarCppIntLit(expr);
@@ -3625,9 +3739,10 @@ function xarCppRenderExpr(expr, env, stbl) {
     return xarCppEscapeStr(expr);
   } else if (symbolp(expr)) {
     const raw = al_str(expr);
-    if ((al_truthy(xarCppKeywordSymP(raw)) && (xarEnvRmap(env).get(raw) === null))) {
+    if ((al_truthy(xarCppKeywordSymP(raw)) && ((xarEnvRmap(env).get(raw) ?? null) === null))) {
       return ("al_sym(" + xarCppEscapeStr(raw) + ")");
-    } else if (((xarEnvRmap(env).get(raw) === null) && al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
+    } else if ((((xarEnvRmap(env).get(raw) ?? null) === null) &&
+      al_truthy(xarAdtZeroFieldInP(expr, env, stbl)))) {
       return xarCppRenderAdtLit(raw, null, env, stbl);
     } else {
       return xarCppEnvLookup(raw, env, stbl);

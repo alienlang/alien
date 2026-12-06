@@ -67,7 +67,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // local
 function xaBeA64PeepLinRef(linTbl, bid) {
   if (mapp(linTbl)) {
-    const v = linTbl.get(bid);
+    const v = (linTbl.get(bid) ?? null);
     if ((v === null)) {
       return 0n;
     } else {
@@ -92,13 +92,13 @@ function xaBeA64PeepBlkLiveOut(succLbls, exitLive, ftP, nextBid, lblM, linM, tra
     return m0;
   } else {
     const l = head(succLbls);
-    const tbid = lblM.get(l);
+    const tbid = (lblM.get(l) ?? null);
     if ((!(tbid === null))) {
       return (m0 | xaBeA64PeepLinRef(linM, tbid));
     } else if (al_truthy(xaBeA64PeepNoreturnTrapP(l))) {
       return (m0 | trapLive);
     } else if (((!(callUseM === null)) && callUseM.has(l))) {
-      return (m0 | (536346624n | callUseM.get(l)));
+      return (m0 | (536346624n | (callUseM.get(l) ?? null)));
     } else {
       return 536870911n;
     }
@@ -116,7 +116,7 @@ function xaBeA64PeepLiveSweep(revBlks, lblM, linM, trapLive, callUseM, changed) 
     const bd = nth(3n, blk);
     const lout = xaBeA64PeepBlkLiveOut(nth(4n, blk), nth(5n, blk), nth(6n, blk), al_wrap((bid + 1n)), lblM, linM, trapLive, callUseM);
     const nlin = ((lout & (536870911n ^ bd)) | bu);
-    const old = linM.get(bid);
+    const old = (linM.get(bid) ?? null);
     if (((!(old === null)) && (old === nlin))) {
       return xaBeA64PeepLiveSweep(tail(revBlks), lblM, linM, trapLive, callUseM, changed);
     } else {
@@ -148,9 +148,9 @@ function xaBeA64PeepLivePrep(revBlks, lblM, trapLive, callUseM, acc) {
     const exitLive = nth(5n, blk);
     const ftBid = (al_truthy(nth(6n, blk)) ? al_wrap((bid + 1n)) : -1n);
     const sl = ((succLbls === null) ? null : head(succLbls));
-    const tbid0 = ((sl === null) ? null : lblM.get(sl));
+    const tbid0 = ((sl === null) ? null : (lblM.get(sl) ?? null));
     const tgtBid = ((tbid0 === null) ? -1n : tbid0);
-    const constOut = (((sl === null) || (!(tbid0 === null))) ? exitLive : (al_truthy(xaBeA64PeepNoreturnTrapP(sl)) ? (exitLive | trapLive) : (((!(callUseM === null)) && callUseM.has(sl)) ? (exitLive | (536346624n | callUseM.get(sl))) : 536870911n)));
+    const constOut = (((sl === null) || (!(tbid0 === null))) ? exitLive : (al_truthy(xaBeA64PeepNoreturnTrapP(sl)) ? (exitLive | trapLive) : (((!(callUseM === null)) && callUseM.has(sl)) ? (exitLive | (536346624n | (callUseM.get(sl) ?? null))) : 536870911n)));
     return xaBeA64PeepLivePrep(tail(revBlks), lblM, trapLive, callUseM, cons([bid, bu, nkill, ftBid, tgtBid, constOut], acc));
   }
 }
@@ -169,7 +169,7 @@ function xaBeA64PeepLiveSweepFast(lsums, linM, changed) {
     const m1 = (
       (fb >= 0n)
         ? (() => {
-          const v = linM.get(fb);
+          const v = (linM.get(fb) ?? null);
           if ((v === null)) {
             return m0;
           } else {
@@ -181,7 +181,7 @@ function xaBeA64PeepLiveSweepFast(lsums, linM, changed) {
     const lout = (
       (tb >= 0n)
         ? (() => {
-          const v = linM.get(tb);
+          const v = (linM.get(tb) ?? null);
           if ((v === null)) {
             return m1;
           } else {
@@ -191,7 +191,7 @@ function xaBeA64PeepLiveSweepFast(lsums, linM, changed) {
         : m1
     );
     const nlin = ((lout & nth(2n, s)) | nth(1n, s));
-    const old = linM.get(bid);
+    const old = (linM.get(bid) ?? null);
     if (((!(old === null)) && (old === nlin))) {
       return xaBeA64PeepLiveSweepFast(tail(lsums), linM, changed);
     } else {
@@ -1966,7 +1966,7 @@ function xaBeA64PeepSinkBadLbls(ks, lblM, seen, bad) {
     return bad;
   } else {
     const l = head(ks);
-    const b = lblM.get(l);
+    const b = (lblM.get(l) ?? null);
     const bad1 = ((seen.has(b) || (!al_truthy(xaBeA64PeepLocalLblP(l)))) ? mapPut(bad, b, true) : bad);
     return xaBeA64PeepSinkBadLbls(tail(ks), lblM, mapPut(seen, b, true), bad1);
   }
@@ -1988,7 +1988,7 @@ function xaBeA64PeepSinkScan(revBlks, refCnt, fallM, hasBr) {
       pairp(succs)
         ? (() => {
           const l = head(succs);
-          const c = refCnt.get(l);
+          const c = (refCnt.get(l) ?? null);
           return mapPut(refCnt, l, ((c === null) ? 1n : al_wrap((c + 1n))));
         })()
         : refCnt
@@ -2057,7 +2057,11 @@ function xaBeA64PeepSinkCollect(revBlks, maxBid, lblM, linM, refCnt, fallM, blUs
         ? head(succs)
         : null
     );
-    const tbid = ((al_truthy(xaBeA64PeepLocalLblP(tgt)) && al_equal(refCnt.get(tgt), 1n)) ? lblM.get(tgt) : null);
+    const tbid = (
+      (al_truthy(xaBeA64PeepLocalLblP(tgt)) && al_equal((refCnt.get(tgt) ?? null), 1n))
+        ? (lblM.get(tgt) ?? null)
+        : null
+    );
     if (((!(tbid === null)) &&
       (!(tbid === bid)) &&
       (!fallM.has(tbid)) &&
@@ -2089,7 +2093,7 @@ function xaBeA64PeepSinkApply(revBlks, spliceM, acc) {
     const blk = head(revBlks);
     const bid = nth(0n, blk);
     if (spliceM.has(bid)) {
-      const nrins = xaBeA64PeepSpliceFwd(reverse(nth(1n, blk)), spliceM.get(bid), null);
+      const nrins = xaBeA64PeepSpliceFwd(reverse(nth(1n, blk)), (spliceM.get(bid) ?? null), null);
       const nblk = [bid, nrins, nth(2n, blk), nth(3n, blk), nth(4n, blk), nth(5n, blk), nth(6n, blk)];
       return xaBeA64PeepSinkApply(tail(revBlks), spliceM, cons(nblk, acc));
     } else {
@@ -2436,18 +2440,18 @@ function xaBeA64MvBuildPreds(blks, lblM, badM, predsM, badBids) {
       al_truthy(ftP)
         ? (() => {
           const nb = al_wrap((bid + 1n));
-          return mapPut(predsM, nb, cons(bid, predsM.get(nb)));
+          return mapPut(predsM, nb, cons(bid, (predsM.get(nb) ?? null)));
         })()
         : predsM
     );
     const pm2 = (
       pairp(succs)
         ? (() => {
-          const tbid = lblM.get(head(succs));
+          const tbid = (lblM.get(head(succs)) ?? null);
           if ((tbid === null)) {
             return pm1;
           } else {
-            return mapPut(pm1, tbid, cons(bid, pm1.get(tbid)));
+            return mapPut(pm1, tbid, cons(bid, (pm1.get(tbid) ?? null)));
           }
         })()
         : pm1
@@ -2472,7 +2476,7 @@ function xaBeA64MvFwdSum(blks, svM, acc) {
 function xaBeA64MvAllPredsTP(ps, outM) {
   if ((ps === null)) {
     return true;
-  } else if ((!al_truthy(outM.get(head(ps))))) {
+  } else if ((!(al_truthy((outM.get(head(ps)) ?? null))))) {
     return null;
   } else {
     return xaBeA64MvAllPredsTP(tail(ps), outM);
@@ -2486,7 +2490,7 @@ function xaBeA64MvFwdInit(sums, predsM, badBids, inM, outM) {
   } else {
     const s = head(sums);
     const bid = nth(0n, s);
-    const vIn = (al_bool((!badBids.has(bid))) && pairp(predsM.get(bid)));
+    const vIn = (al_bool((!badBids.has(bid))) && pairp((predsM.get(bid) ?? null)));
     const vOut = (al_truthy(vIn) ? nth(2n, s) : nth(1n, s));
     return xaBeA64MvFwdInit(tail(sums), predsM, badBids, mapPut(inM, bid, vIn), mapPut(outM, bid, vOut));
   }
@@ -2499,14 +2503,14 @@ function xaBeA64MvFwdSweep(sums, predsM, badBids, inM, outM, chg) {
   } else {
     const s = head(sums);
     const bid = nth(0n, s);
-    const oldIn = inM.get(bid);
+    const oldIn = (inM.get(bid) ?? null);
     const newIn = (
       (!badBids.has(bid))
-        ? (pairp(predsM.get(bid)) ? xaBeA64MvAllPredsTP(predsM.get(bid), outM) : null)
+        ? (pairp((predsM.get(bid) ?? null)) ? xaBeA64MvAllPredsTP((predsM.get(bid) ?? null), outM) : null)
         : null
     );
     const newOut = (al_truthy(newIn) ? nth(2n, s) : nth(1n, s));
-    const oldOut = outM.get(bid);
+    const oldOut = (outM.get(bid) ?? null);
     if ((al_eq(oldIn, newIn) && al_eq(oldOut, newOut))) {
       return xaBeA64MvFwdSweep(tail(sums), predsM, badBids, inM, outM, chg);
     } else {
@@ -2536,7 +2540,7 @@ function xaBeA64MvFwdRewrite(blks, inM, svM, acc) {
   } else {
     const blk = head(blks);
     const bid = nth(0n, blk);
-    const res = xaBeA64MvFwdBlk(nth(1n, blk), al_bool((!(inM.get(bid) === null))), svM, true, null);
+    const res = xaBeA64MvFwdBlk(nth(1n, blk), al_bool((!((inM.get(bid) ?? null) === null))), svM, true, null);
     const nblk = [bid, tail(res), nth(2n, blk), nth(3n, blk), nth(4n, blk)];
     return xaBeA64MvFwdRewrite(tail(blks), inM, svM, cons(nblk, acc));
   }
@@ -2583,7 +2587,7 @@ function xaBeA64MvBwdBlk(revInsns, live, svM, rewriteP, out) {
 // local
 function xaBeA64MvLinP(linTbl, bid) {
   if (mapp(linTbl)) {
-    return al_bool((!(linTbl.get(bid) === null)));
+    return al_bool((!((linTbl.get(bid) ?? null) === null)));
   } else {
     return (
       al_bool((bid >= 0n)) &&
@@ -2605,7 +2609,7 @@ function xaBeA64MvBwdLout(blk, lblM, linM) {
     if ((succs === null)) {
       return ftLive;
     } else {
-      const tbid = lblM.get(head(succs));
+      const tbid = (lblM.get(head(succs)) ?? null);
       if ((!(tbid === null))) {
         return (al_truthy(ftLive) ? ftLive : xaBeA64MvLinP(linM, tbid));
       } else if (al_truthy(xaBeA64PeepNoreturnTrapP(head(succs)))) {
@@ -2626,7 +2630,7 @@ function xaBeA64MvBwdSweep(revBlks, lblM, linM, svM, chg) {
     const bid = nth(0n, blk);
     const lout = xaBeA64MvBwdLout(blk, lblM, linM);
     const nlin = head(xaBeA64MvBwdBlk(reverse(nth(1n, blk)), lout, svM, null, null));
-    const old = al_bool((!(linM.get(bid) === null)));
+    const old = al_bool((!((linM.get(bid) ?? null) === null)));
     if (al_eq(old, nlin)) {
       return xaBeA64MvBwdSweep(tail(revBlks), lblM, linM, svM, chg);
     } else {
@@ -2853,18 +2857,18 @@ function xaBeA64MvFwdPrep(revBlks, lblM, badM, svM, predsM, badBids, clrM, sums)
       al_truthy(ftP)
         ? (() => {
           const nb = al_wrap((bid + 1n));
-          return mapPut(predsM, nb, cons(bid, predsM.get(nb)));
+          return mapPut(predsM, nb, cons(bid, (predsM.get(nb) ?? null)));
         })()
         : predsM
     );
     const pm2 = (
       pairp(succs)
         ? (() => {
-          const tbid = lblM.get(head(succs));
+          const tbid = (lblM.get(head(succs)) ?? null);
           if ((tbid === null)) {
             return pm1;
           } else {
-            return mapPut(pm1, tbid, cons(bid, pm1.get(tbid)));
+            return mapPut(pm1, tbid, cons(bid, (pm1.get(tbid) ?? null)));
           }
         })()
         : pm1
@@ -2884,7 +2888,7 @@ function xaBeA64MvFwdRewriteRev(revBlks, inM, clrM, svM, acc) {
     if ((!clrM.has(bid))) {
       return xaBeA64MvFwdRewriteRev(tail(revBlks), inM, clrM, svM, cons(blk, acc));
     } else {
-      const nrins = xaBeA64MvFwdBlkRev(reverse(nth(1n, blk)), al_bool((!(inM.get(bid) === null))), svM, null);
+      const nrins = xaBeA64MvFwdBlkRev(reverse(nth(1n, blk)), al_bool((!((inM.get(bid) ?? null) === null))), svM, null);
       const nblk = [bid, nrins, nth(2n, blk), nth(3n, blk), nth(4n, blk)];
       return xaBeA64MvFwdRewriteRev(tail(revBlks), inM, clrM, svM, cons(nblk, acc));
     }
@@ -2936,7 +2940,7 @@ function xaBeA64MvBwdPrep(revBlks, lblM, svM, acc) {
     const tk = nth(4n, blk);
     const ftBid = ((al_eq(tk, sym("normal")) && al_truthy(nth(3n, blk))) ? al_wrap((bid + 1n)) : -1n);
     const succs = nth(2n, blk);
-    const tbid0 = ((al_eq(tk, sym("normal")) && pairp(succs)) ? lblM.get(head(succs)) : null);
+    const tbid0 = ((al_eq(tk, sym("normal")) && pairp(succs)) ? (lblM.get(head(succs)) ?? null) : null);
     const tgtBid = ((tbid0 === null) ? -1n : tbid0);
     const constLout = (al_eq(tk, sym("brk")) ? null : ((al_eq(tk, sym("ret")) || al_eq(tk, sym("ext-jmp")) || al_eq(tk, sym("br"))) ? true : ((pairp(succs) && (tbid0 === null) && (!al_truthy(xaBeA64PeepNoreturnTrapP(head(succs))))) ? true : null)));
     return xaBeA64MvBwdPrep(tail(revBlks), lblM, svM, cons([bid, eff, ftBid, tgtBid, constLout], acc));
@@ -2956,11 +2960,11 @@ function xaBeA64MvBwdSweepSum(bsums, linM, chg) {
       const fb = nth(2n, bs);
       const tb = nth(3n, bs);
       return (
-        (al_bool((fb >= 0n)) && al_bool((!(linM.get(fb) === null)))) ||
-        (al_bool((tb >= 0n)) && al_bool((!(linM.get(tb) === null))))
+        (al_bool((fb >= 0n)) && al_bool((!((linM.get(fb) ?? null) === null)))) ||
+        (al_bool((tb >= 0n)) && al_bool((!((linM.get(tb) ?? null) === null))))
       );
     })())));
-    const old = al_bool((!(linM.get(bid) === null)));
+    const old = al_bool((!((linM.get(bid) ?? null) === null)));
     if (al_eq(old, nlin)) {
       return xaBeA64MvBwdSweepSum(tail(bsums), linM, chg);
     } else {
@@ -3240,7 +3244,7 @@ function xaBeA64PeepReachBits(wl, blkV, nb, lblM, bits, nseen) {
       const blk = al_vec_ref(blkV, bid);
       const succs = nth(2n, blk);
       const w1 = (al_truthy(nth(3n, blk)) ? cons(al_wrap((bid + 1n)), rem) : rem);
-      const tbid = ((succs === null) ? null : lblM.get(head(succs)));
+      const tbid = ((succs === null) ? null : (lblM.get(head(succs)) ?? null));
       const w2 = ((tbid === null) ? w1 : cons(tbid, w1));
       return xaBeA64PeepReachBits(w2, blkV, nb, lblM, i64VecSet(bits, word, (al_vec_ref(bits, word) | mask)), al_wrap((nseen + 1n)));
     }

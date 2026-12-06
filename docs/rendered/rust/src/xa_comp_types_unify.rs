@@ -148,7 +148,11 @@ pub fn xa_gtyp_eff_claim_pol_p(stk: Val, subst: Val, n: Val) -> Val {
 /// cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
 pub fn xa_gtyp_eff_cast_bad_p(t2: Val, subst: Val) -> Val {
     if (!t2.is_none()) {
-        (if (!(t2 == "__err__")) { xa_gtyp_claim_bot_p(vec![t2], subst) } else { None })
+        if (!(t2 == "__err__")) {
+            al_or(xa_gtyp_claim_bot_p(vec![t2], subst), || xa_gtrec_cast_bad_p(t2, subst))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -580,6 +584,8 @@ pub fn xa_gtyp_tvar_walk(stk: Val, tps: Val, tbl: Val, vmap: Val, n: Val) -> Val
                 xa_gtyp_tvar_walk(xa_gtyp_tvar_push_map(args, pol, rem), tps, tbl, vmap, (n + 1))
             } else if al_truthy(&(xa_str_in(hs, "vec", "list", "pvec", "?", "or", "values"))) {
                 xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(args, pol, rem), tps, tbl, vmap, (n + 1))
+            } else if al_truthy(&(xa_str_in(hs, "record", "!record"))) {
+                xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(xa_rec_raw_field_types(x), (if (hs == "record") { pol } else { sym("inv") }), rem), tps, tbl, vmap, (n + 1))
             } else if (hs == "struct") {
                 xa_gtyp_tvar_walk(rem, tps, tbl, vmap, (n + 1))
             } else {
@@ -1559,6 +1565,8 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             cons(None, subst)
         } else if (t2.is_none() && al_truthy(&(xa_gtyp_eff_claim_neg_p(t1, subst)))) {
             cons(None, subst)
+        } else if (t1.is_none() && al_truthy(&(xa_gtrec_top_rec_p(t2, subst)))) {
+            cons(None, subst)
         } else if (t1.is_none() && pairp(t2) && (!(head(t2) == "eff"))) {
             xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(tail(pr), subst), n)
         } else if ((t2 == "__err__") && pairp(t1) && (head(t1) == "uv")) {
@@ -1608,6 +1616,8 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             }
         } else if ((pairp(t1) && (head(t1) == "values")) || (pairp(t2) && (head(t2) == "values"))) {
             cons(None, subst)
+        } else if (al_truthy(&(xa_gtrec_term_p(t1))) || al_truthy(&(xa_gtrec_term_p(t2)))) {
+            xa_gtrec_unify(t1, t2, rem, subst, n)
         } else if (stringp(t1) && stringp(t2)) {
             xa_gtyp_unify_strs(t1, t2, rem, subst, n)
         } else if (pairp(t1) && (head(t1) == "h") && pairp(t2) && (head(t2) == "h")) {
@@ -1689,7 +1699,11 @@ fn xa_gtyp_unify_uv_t2(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     } else if al_truthy(&(xa_gtyp_occurs_p(nth(1, t2), vec![t1], subst))) {
         cons(None, subst)
     } else {
-        xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_sym_widen_elem(xa_gtyp_strip_vec_tp(t1)), subst), n)
+        xa_gtyp_unify_loop_n(rem, xa_avl_put(
+            xa_gtyp_uv_key(nth(1, t2)),
+            xa_gtrec_bind_widen(xa_sym_widen_elem(xa_gtyp_strip_vec_tp(t1)), subst),
+            subst
+        ), n)
     }
 }
 
@@ -2406,6 +2420,13 @@ pub fn xa_gtyp_inv_eq_loop(stk: Val, subst: Val) -> Val {
             } else {
                 None
             }
+        } else if (al_truthy(&(xa_gtrec_term_p(a))) && al_truthy(&(xa_gtrec_term_p(b)))) {
+            let r = xa_gtrec_inv_eq_push(a, b, subst, rem);
+            if al_eq(r, sym("fail")) {
+                None
+            } else {
+                xa_gtyp_inv_eq_loop(r, subst)
+            }
         } else if (head(a) == head(b)).is_none() {
             None
         } else if al_truthy(&(xa_gtyp_or_p(a))) {
@@ -2700,7 +2721,9 @@ pub fn xa_gtyp_join_ev_args(name: Val, xs: Val, ys: Val, idx: Val, subst: Val, a
 /// Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 /// `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 pub fn xa_gtyp_inv_mode(name: Val) -> Val {
-    if (name == "pid") {
+    if al_truthy(&(xa_gtrec_name_p(name))) {
+        sym("cov")
+    } else if (name == "pid") {
         sym("strict")
     } else if ((name == "list") || (name == "vec") || (name == "pvec")) {
         sym("cov")
@@ -2713,7 +2736,9 @@ pub fn xa_gtyp_inv_mode(name: Val) -> Val {
 /// `'cov`, every other builtin `'inv` (read like `'strict` by `xa-gtyp-claim-any-args-bad-p`), a user generic its
 /// `" ?tvar"` variance.
 pub fn xa_gtyp_inv_mode_at(name: Val, mode: Val, idx: Val, subst: Val) -> Val {
-    if (name == "pid") {
+    if al_truthy(&(xa_gtrec_name_p(name))) {
+        sym("cov")
+    } else if (name == "pid") {
         sym("strict")
     } else if al_truthy(&(xa_str_in(name, "list", "vec", "pvec"))) {
         sym("cov")
@@ -2899,6 +2924,8 @@ pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
         al_truthy(&(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn_)))))) {
         cons(None, dyn_)
     } else if t1.is_none() {
+        cons(true, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn_)), tail(dyn_)))
+    } else if al_truthy(&(xa_gtrec_map_boundary_p(t1, t2, head(dyn_)))) {
         cons(true, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn_)), tail(dyn_)))
     } else if (t2.is_none() && al_truthy(&(xa_gtyp_eff_claim_neg_p(t1, head(dyn_))))) {
         cons(None, dyn_)

@@ -547,7 +547,7 @@ export function xaObjX64CollectExts(insts: unknown, defM: unknown, seen: unknown
     const ins = head(insts);
     const op = (pairp(ins) ? head(ins) : -1n);
     const lbl = (((op === 7n) || (op === 9n)) ? nth(1n, ins) : (((op === 15n) || (op === 16n)) ? nth(2n, ins) : ((op === 17n) ? nth(1n, ins) : null)));
-    if ((stringp(lbl) && (defM.get(lbl) === null) && (seen.get(lbl) === null))) {
+    if ((stringp(lbl) && ((defM.get(lbl) ?? null) === null) && ((seen.get(lbl) ?? null) === null))) {
       return xaObjX64CollectExts(tail(insts), defM, mapPut(seen, lbl, true), cons(lbl, acc));
     } else {
       return xaObjX64CollectExts(tail(insts), defM, seen, acc);
@@ -1436,29 +1436,29 @@ export function xaCompileAirObjCli(): unknown {
   const av = xaObjCliAfterDd(sysArgv());
   const defaults = mapPut(mapPut(mapPut(mapPut(new Map(), "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
   const opts = xaObjCliParse(av, defaults);
-  const outObj = opts.get("out-obj");
+  const outObj = (opts.get("out-obj") ?? null);
   const _ochk = (
     (stringp(outObj) && (al_len(outObj) > 0n))
       ? true
       : (() => { throw new Error("xa-compile-air-obj-cli: missing --out-obj <path.o>"); })()
   );
-  const man = opts.get("manifest");
-  const fpath = opts.get("file");
+  const man = (opts.get("manifest") ?? null);
+  const fpath = (opts.get("file") ?? null);
   const paths = ((stringp(man) && (al_len(man) > 0n)) ? xaObjSplitLinesLoop(readFile(man), 0n, al_len(readFile(man)), "", null) : ((stringp(fpath) && (al_len(fpath) > 0n)) ? [fpath] : (() => { throw new Error("xa-compile-air-obj-cli: missing --file or --aln-manifest"); })()));
-  const td = xaTgtLookup(opts.get("target"));
-  const libP = al_bool((!(opts.get("lib") === null)));
-  const libPfx = opts.get("lib-prefix");
-  const hdr = opts.get("emit-header");
-  const modmap = opts.get("emit-modulemap");
-  const minos = opts.get("minos");
-  const sdk = opts.get("sdk-version");
-  const caps = opts.get("caps");
-  const shk = al_bool((!(opts.get("shake") === null)));
-  const o2 = al_bool((!(opts.get("o2") === null)));
-  const contracts = al_bool((!(opts.get("contracts") === null)));
-  const tcMode = opts.get("tc");
-  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), td);
-  xaCompileAirObjOptsStash(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!(opts.get("eval-host") === null))));
+  const td = xaTgtLookup((opts.get("target") ?? null));
+  const libP = al_bool((!((opts.get("lib") ?? null) === null)));
+  const libPfx = (opts.get("lib-prefix") ?? null);
+  const hdr = (opts.get("emit-header") ?? null);
+  const modmap = (opts.get("emit-modulemap") ?? null);
+  const minos = (opts.get("minos") ?? null);
+  const sdk = (opts.get("sdk-version") ?? null);
+  const caps = (opts.get("caps") ?? null);
+  const shk = al_bool((!((opts.get("shake") ?? null) === null)));
+  const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
+  const contracts = al_bool((!((opts.get("contracts") ?? null) === null)));
+  const tcMode = (opts.get("tc") ?? null);
+  const nurseryBytes = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), td);
+  xaCompileAirObjOptsStash(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!((opts.get("eval-host") ?? null) === null))));
   return xaDwarfObjCliPost(opts, outObj);
 }
 

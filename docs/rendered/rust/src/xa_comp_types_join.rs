@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -66,6 +68,9 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
         } else {
             xa_gtyp_join_cont(None, kstk, dyn_, n1, strict_p)
         }
+    } else if (al_truthy(&(xa_gtrec_term_p(d1))) || al_truthy(&(xa_gtrec_term_p(d2)))) {
+        let jr = xa_gtrec_join(d1, d2, dyn_, strict_p);
+        xa_gtyp_join_cont(head(jr), kstk, tail(jr), n1, strict_p)
     } else if (pairp(d1) && (head(d1) == "eff") && pairp(d2) && (head(d2) == "eff")) {
         if (xa_gtyp_fmt_eff(d1) == xa_gtyp_fmt_eff(d2)) {
             xa_gtyp_join_cont(d1, kstk, dyn_, n1, strict_p)
@@ -880,6 +885,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
                     ((inner == "pvec") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pvec")))) ||
                 ((bn == "mapp") &&
                     ((inner == "map") ||
+                        al_truthy(&(xa_gtrec_term_p(inner))) ||
                         (pairp(inner) && ((head(inner) == "g") || (head(inner) == "m")) && (nth(1, inner) == "map")))) ||
                 ((bn == "pairp") &&
                     ((inner == "pair") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pair")))) ||
@@ -1004,6 +1010,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
         }
     } else if (bn == "mapp") {
         if ((inner == "map") ||
+            al_truthy(&(xa_gtrec_term_p(inner))) ||
             (pairp(inner) && ((head(inner) == "g") || (head(inner) == "m")) && (nth(1, inner) == "map"))) {
             cons(true, inner)
         } else {
@@ -1385,6 +1392,17 @@ pub fn xa_gtyp_narrow_env_loop(stk: Val, env: Val, state: Val, dyn_: Val) -> Val
                             }
                         }
                     }
+                } else if (al_truthy(&(truth)) &&
+                    al_truthy(&(xa_str_in(bn, "has", "map-has"))) &&
+                    al_truthy(&(xa_gtyp_unshadowed_bi_p(rhn, env, state))) &&
+                    pairp(args) &&
+                    pairp(tail(args)) &&
+                    tail(tail(args)).is_none() &&
+                    symbolp(head(args)) &&
+                    (!head(args).is_none()) &&
+                    al_truthy(&(xa_rec_kw_lit_p(nth(1, args)))) &&
+                    (xa_sb_has_p(head(args).to_string(), mset)).is_none()) {
+                    xa_gtyp_narrow_env_loop(rem, xa_gtrec_narrow_has_env(head(args).to_string(), (nth(1, nth(1, args))).to_string(), env, dyn_), state, dyn_)
                 } else if (al_truthy(&(xa_str_in(bn, "eq", "equal"))) &&
                     al_truthy(&(xa_gtyp_unshadowed_bi_p(rhn, env, state))) &&
                     pairp(args) &&
@@ -1575,6 +1593,7 @@ pub fn xa_gtyp_chk_arg_pairs_raise(hn: Val, args: Val, exps: Val, state: Val, dy
                     (!(al_truthy(&(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(da), xa_gtyp_fn_eff(dk))))))) {
                     panic!("{}", concat("Capability error in ", concat(state[0], concat(": function effect ", concat(xa_gtyp_fmt_eff(xa_gtyp_fn_eff(da)), concat(" exceeds expected ", xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dk))))))));
                 } else {
+                    let _w = xa_gtrec_raise_why(state, ta, tk, head(dyn_));
                     panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to ", concat(hn, concat(" expected ", concat(xa_gtyp_fmt_eval(tk, head(dyn_), None), concat(", got ", concat(xa_gtyp_fmt_eval(ta, head(dyn_), None), xa_vecn_arg_len_note(da, dk, head(dyn_)))))))))));
                 }
             }

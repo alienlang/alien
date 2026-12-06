@@ -102,12 +102,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -117,7 +141,34 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // Byte-wise `<` on two strings, used to canonicalize symbol-union member lists so
 // two spellings of one closed union produce the identical internal kind.
@@ -177,7 +228,7 @@ func xalT12SortedDup(xs []string) *string {
 	} else if (alTail(xs) == nil) {
 		return nil
 	} else if alEqual(alHead(xs), alHead(alTail(xs))) {
-		return alHead(xs)
+		return alSliceHeadOpt(xs)
 	} else {
 		return xalT12SortedDup(alTail(xs))
 	}
@@ -1050,7 +1101,7 @@ func xalT12VtNarrowSymEq(a any, b any, truth bool, vt map[any]any) map[any]any {
 			ms := xalT12SymsetMembers(k)
 			if alTruthy(truth) {
 				if alTruthy(xalT12MemberP(nm, ms)) {
-					return alPut(vt, v, []any{alSym("symset"), nm})
+					return alNarrow[map[any]any](alPut(vt, v, []any{alSym("symset"), nm}))
 				} else {
 					return vt
 				}
@@ -1059,11 +1110,11 @@ func xalT12VtNarrowSymEq(a any, b any, truth bool, vt map[any]any) map[any]any {
 				if (rest == nil) {
 					return vt
 				} else {
-					return alPut(vt, v, alCons(alSym("symset"), rest))
+					return alNarrow[map[any]any](alPut(vt, v, alCons(alSym("symset"), rest)))
 				}
 			}
 		} else if (alTruthy(truth) && alEq(k, alSym("sym"))) {
-			return alPut(vt, v, []any{alSym("symset"), nm})
+			return alNarrow[map[any]any](alPut(vt, v, []any{alSym("symset"), nm}))
 		} else {
 			return vt
 		}
@@ -1178,15 +1229,15 @@ func xalT14Subpat(p any, fk any, vt any, tenv any) struct{ Head bool; Tail any }
 	if (!alTruthy(xalT14RefKindP(fk))) {
 		return xalTypedMatchPat(p, xalUtdKind(fk), vt, tenv, nil, nil)
 	} else if alEq(p, alSym("_")) {
-		return alCons(true, []any{"_", vt})
+		return struct{ Head bool; Tail any }{Head: true, Tail: []any{"_", vt}}
 	} else if (symbolp(p) &&
 		(!(p == nil)) &&
 		(!(alEq(p, true))) &&
 		(!(alTruthy(xalT14NullaryCtorP(p, tenv))))) {
 		pstr := xalLeanVar(p)
-		return alCons(true, []any{alCat("⟨", pstr, ", _h_t14", pstr, "⟩"), xalVtPutVar(vt, p, xalT14ValueKind(fk))})
+		return struct{ Head bool; Tail any }{Head: true, Tail: []any{alCat("⟨", pstr, ", _h_t14", pstr, "⟩"), xalVtPutVar(vt, p, xalT14ValueKind(fk))}}
 	} else {
-		return alCons(nil, nil)
+		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 	}
 }
 
@@ -1521,13 +1572,13 @@ func xalT14CheckUnextracted(parsed []any, topOther []any, defuns []any, tenv any
 	fns := xalCollectReqNames(defuns, tenv, xalT14ProofFnNames(defuns, tenv, map[any]any{}))
 	names := xalT14WithWrites(xalT14UnionNames(ctors, fns), ctors)
 	if (alLen(names) == 0) {
-		return alCons(true, nil)
+		return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 	} else {
 		hit := xalT14FindMention(xalT14Unextracted(parsed, topOther, nil), names)
 		if (hit == nil) {
-			return alCons(true, nil)
+			return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 		} else {
-			return alCons(nil, alCat("Lean verify error: a top-level expression or effectful function uses '", alStr(hit), "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition", " the Lean model assumes; move the code into a typed pure function so it is proved"))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("Lean verify error: a top-level expression or effectful function uses '", alStr(hit), "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition", " the Lean model assumes; move the code into a typed pure function so it is proved")}
 		}
 	}
 }
@@ -1538,7 +1589,7 @@ func xalT14WithWrites(names map[any]bool, ctors map[any]bool) map[any]bool {
 	if (alLen(ctors) == 0) {
 		return names
 	} else {
-		return alPut(alPut(names, alSym("vec-set"), true), alSym("put"), true)
+		return alNarrow[map[any]bool](alPut(alPut(names, alSym("vec-set"), true), alSym("put"), true))
 	}
 }
 
@@ -1562,12 +1613,12 @@ func xalT14CheckUntypedCtors(defuns []any, tsigs any, tenv any) struct{ Head boo
 // local
 func xalT14CheckTypedProofSigs(defuns []any, tsigs any, tenv any) struct{ Head bool; Tail any } {
 	if (defuns == nil) {
-		return alCons(true, nil)
+		return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 	} else if (alHas(tsigs, alAt(alHead(defuns), 0)) ||
 		(!(alTruthy(xalT14TypeProofP([]any{alAt(alHead(defuns), 4)}, map[any]any{}, tenv))))) {
 		return xalT14CheckTypedProofSigs(alTail(defuns), tsigs, tenv)
 	} else {
-		return alCons(nil, alCat("Lean verify error: function '", alStr(alAt(alHead(defuns), 0)), "' returns a type carrying a refined", " ADT payload but no typed Lean model could be extracted for its body; it fails closed", " instead of building that payload unchecked"))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("Lean verify error: function '", alStr(alAt(alHead(defuns), 0)), "' returns a type carrying a refined", " ADT payload but no typed Lean model could be extracted for its body; it fails closed", " instead of building that payload unchecked")}
 	}
 }
 
@@ -1575,7 +1626,7 @@ func xalT14CheckTypedProofSigs(defuns []any, tsigs any, tenv any) struct{ Head b
 // local
 func xalT14UntypedCtorLoop(defuns []any, tsigs any, names map[any]bool) struct{ Head bool; Tail any } {
 	if (defuns == nil) {
-		return alCons(true, nil)
+		return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 	} else if alHas(tsigs, alAt(alHead(defuns), 0)) {
 		return xalT14UntypedCtorLoop(alTail(defuns), tsigs, names)
 	} else {
@@ -1583,7 +1634,7 @@ func xalT14UntypedCtorLoop(defuns []any, tsigs any, names map[any]bool) struct{ 
 		if (hit == nil) {
 			return xalT14UntypedCtorLoop(alTail(defuns), tsigs, names)
 		} else {
-			return alCons(nil, alCat("Lean verify error: untyped function '", alStr(alAt(alHead(defuns), 0)), "' uses '", alStr(hit), "', which builds or rewrites a value whose fields carry a refinement the Lean model", " assumes; add type annotations so its constructor arguments are proved"))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("Lean verify error: untyped function '", alStr(alAt(alHead(defuns), 0)), "' uses '", alStr(hit), "', which builds or rewrites a value whose fields carry a refinement the Lean model", " assumes; add type annotations so its constructor arguments are proved")}
 		}
 	}
 }

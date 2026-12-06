@@ -1795,6 +1795,7 @@ xaf_is_builtin_type_name_p(S) ->
         (S =:= "vector") orelse
         (S =:= "pvec") orelse
         (S =:= "map") orelse
+        (S =:= "record") orelse
         (S =:= "pid") orelse
         (S =:= "pair") orelse
         (S =:= "list") orelse
@@ -1897,6 +1898,8 @@ xaf_is_type_ctor_head_p(S) ->
         (S =:= "vector") orelse
         (S =:= "pvec") orelse
         (S =:= "map") orelse
+        (S =:= "record") orelse
+        (S =:= "!record") orelse
         (S =:= "pair") orelse
         (S =:= "tuple") orelse
         (S =:= "future") orelse

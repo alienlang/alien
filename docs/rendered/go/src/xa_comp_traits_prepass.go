@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -128,9 +152,11 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -167,6 +193,8 @@ func xaRawTypeHasParamLoop(stk any) any {
 				alEqual(hs, "tuple") ||
 				alEqual(hs, "pid") ||
 				alEqual(hs, "or") ||
+				alEqual(hs, "record") ||
+				alEqual(hs, "!record") ||
 				alTruthy(xaVecnPackedHeadP(hs)) ||
 				alEqual(hs, "future")) {
 				return true
@@ -350,6 +378,8 @@ func xaScanPreHasTypedP(stk any) any {
 				hn := xaBiName(alStr(hd))
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaScanPreHasTypedP(rem)
+				} else if alTruthy(xaRecKwPutP(hn, args)) {
+					return true
 				} else if (alEqual(hn, "lambda") && pairp(args)) {
 					lh := xaParseLambdaHdr(args)
 					if (alTruthy(xaPureTypedBinderP(nth(0, lh))) || alTruthy(nth(2, lh))) {
@@ -405,6 +435,8 @@ func xaScanPreHoLoop(stk any, best any) any {
 				hn := xaBiName(alStr(hd))
 				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 					return xaScanPreHoLoop(rem, best)
+				} else if alTruthy(xaRecKwPutP(hn, args)) {
+					return 3
 				} else if alEqual(hn, "xa-try") {
 					if alTruthy(xaScanPreHasTypedP(args)) {
 						return 3

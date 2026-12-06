@@ -107,12 +107,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -132,14 +156,38 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Return true when `x` is a fixnum integer (not a float or BigInt).
 // local
@@ -1505,7 +1553,7 @@ func xavA64CheckStore(ins []any, st []any, strictP bool, fnName string, idx int6
 				if ((base == 29) && (!(alTruthy(alAt(st, 1))))) {
 					return alCat(fnName, "@", alStr(idx), ": store through x29 in unframed function")
 				} else {
-					okb, boff := xavA64StkBaseOff(base, st)
+					_, boff := xavA64StkBaseOff(base, st)
 					elo := alWrap((boff + lo))
 					ehi := alWrap((boff + hi))
 					lim := func() any { if alTruthy(alAt(st, 1)) { return alAt(st, 3) }; return 0 }()
@@ -1850,9 +1898,9 @@ func xavA64StepConsts(ins []any, consts XaiIntIntMap, wmask int64) XaiIntIntMap 
 		imm := nth(2, ins)
 		hw := nth(3, ins)
 		if (hw <= 2) {
-			return alPut(consts, rd, alWrap(alShl(imm, alWrap((hw * 16)))))
+			return alNarrow[XaiIntIntMap](alPut(consts, rd, alWrap(alShl(imm, alWrap((hw * 16))))))
 		} else {
-			return alDel(consts, rd)
+			return alNarrow[XaiIntIntMap](alDel(consts, rd))
 		}
 	} else if (alEq(op, alSym("movk")) &&
 		(nth(1, ins) < 31) &&
@@ -1863,12 +1911,12 @@ func xavA64StepConsts(ins []any, consts XaiIntIntMap, wmask int64) XaiIntIntMap 
 		sh := alWrap((nth(3, ins) * 16))
 		old := alGet(consts, rd)
 		cleared := (old & (alWrap(alShl(65535, sh)) ^ 281474976710655))
-		return alPut(consts, rd, (cleared | alWrap(alShl(imm, sh))))
+		return alNarrow[XaiIntIntMap](alPut(consts, rd, (cleared | alWrap(alShl(imm, sh)))))
 	} else if (alEq(op, alSym("mov-rr")) &&
 		(nth(1, ins) < 31) &&
 		(nth(2, ins) < 31) &&
 		alHas(consts, nth(2, ins))) {
-		return alPut(consts, nth(1, ins), alGet(consts, nth(2, ins)))
+		return alNarrow[XaiIntIntMap](alPut(consts, nth(1, ins), alGet(consts, nth(2, ins))))
 	} else {
 		return xavA64DelMaskLoop(consts, wmask, 0)
 	}
@@ -2168,7 +2216,7 @@ func xavA64StepHpPre(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, wmask i
 		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) && (nth(2, ins) == 27)) {
 			d := func() any { if alEq(op, alSym("add-i12")) { return alWrap((nth(3, ins) * 4096)) }; return nth(3, ins) }()
 			if (d > 0) {
-				return alPut(hp0, rd, d)
+				return alNarrow[XaiIntIntMap](alPut(hp0, rd, d))
 			} else {
 				return hp0
 			}
@@ -2176,16 +2224,16 @@ func xavA64StepHpPre(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, wmask i
 			b := alGet(hpPre, nth(2, ins))
 			d := func() any { if alEq(op, alSym("add-i12")) { return alWrap((nth(3, ins) * 4096)) }; return nth(3, ins) }()
 			if ((b > 0) && (d > 0)) {
-				return alPut(hp0, rd, alWrap((b + d)))
+				return alNarrow[XaiIntIntMap](alPut(hp0, rd, alWrap((b + d))))
 			} else {
-				return alPut(hp0, rd, -1)
+				return alNarrow[XaiIntIntMap](alPut(hp0, rd, -1))
 			}
 		} else if ((alEq(op, alSym("add-r")) || alEq(op, alSym("add-ext"))) && (nth(2, ins) == 27)) {
 			rm := nth(3, ins)
 			if (alHas(consts, rm) && (alGet(consts, rm) > 0)) {
-				return alPut(hp0, rd, alGet(consts, rm))
+				return alNarrow[XaiIntIntMap](alPut(hp0, rd, alGet(consts, rm)))
 			} else {
-				return alPut(hp0, rd, -1)
+				return alNarrow[XaiIntIntMap](alPut(hp0, rd, -1))
 			}
 		} else {
 			return hp0
@@ -2448,14 +2496,14 @@ func xavA64StClone(st []any) []any {
 func xavA64StWithUbnd(st []any, r int64, u int64) []any {
 	nu, nm := xavA64UbndTighten(alAt(st, 6), alAt(st, 7), r, u)
 	nv := xavA64StClone(st)
-	return alPut(alPut(nv, 6, nu), 7, nm)
+	return alNarrow[[]any](alPut(alPut(nv, 6, nu), 7, nm))
 }
 
 // Set bit `bit` on slot `slot` of an AArch64 abstract state (for `hp-cand`, `clo-m`, `flags` edge refinements).
 // local
 func xavA64StSetBit(st []any, slot int64, bit int64) []any {
 	nv := xavA64StClone(st)
-	return alPut(nv, slot, (alAt(st, slot) | bit))
+	return alNarrow[[]any](alPut(nv, slot, (alAt(st, slot) | bit)))
 }
 
 // Promote `r` to verified catch-record `crec-m` (clearing `unk-m` and `ccand-m` bits) on a proven `< x28+63392` edge.
@@ -2464,7 +2512,7 @@ func xavA64StPromoteCrec(st []any, r int64) []any {
 	b := xavBit(r)
 	clr := (b ^ 2147483647)
 	nv := xavA64StClone(st)
-	return alPut(alPut(alPut(nv, 16, (alAt(st, 16) & clr)), 18, (alAt(st, 18) & clr)), 19, (alAt(st, 19) | b))
+	return alNarrow[[]any](alPut(alPut(alPut(nv, 16, (alAt(st, 16) & clr)), 18, (alAt(st, 18) & clr)), 19, (alAt(st, 19) | b)))
 }
 
 // Record a proven nursery limit check (`r <= x26`): set `hp-cand` bit and lift `hp-rem` if `hp-pre[r] > 0`.
@@ -2473,7 +2521,7 @@ func xavA64StProveHp(st []any, r int64) []any {
 	nv := xavA64StSetBit(st, 9, xavBit(r))
 	d := alMapGetOr(alAt(st, 8), r, 0)
 	if (d > alAt(st, 10)) {
-		return alPut(nv, 10, d)
+		return alNarrow[[]any](alPut(nv, 10, d))
 	} else {
 		return nv
 	}
@@ -2763,7 +2811,7 @@ func xavA64PushEdges(edges []any, inMap map[int64][]any, wl []any, fnName string
 		if (!(alHas(inMap, dst))) {
 			return xavA64PushEdges(alTail(edges), alPut(inMap, dst, nst), alCons(dst, wl), fnName)
 		} else {
-			old := alGet(inMap, dst)
+			old := inMap[dst]
 			okm, mst, em := xavA64StMerge(old, nst, fnName, dst)
 			if (!alTruthy(okm)) {
 				return nil, inMap, nil, em
@@ -2789,7 +2837,7 @@ func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b X
 		rng := alAt(bmap, b)
 		s := alHead(rng)
 		e := alTail(rng)
-		st0 := alGet(inMap, b)
+		st0 := inMap[b]
 		isCatchTail := xavA64MatchCatchUnwindP(imap, s, e)
 		lastOp := alHead(alAt(imap, alWrap((e - 1))))
 		bodyEnd := func() any {

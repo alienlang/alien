@@ -13,7 +13,7 @@ xaire_match_sw_key_p(V, Kdesc) ->
             true -> ((not (V =:= nil orelse V =:= [])) andalso
                 (not (V =:= true)) andalso
                 is_atom(V) andalso
-                (symbol_to_string(V) =:= al_nth(1, Kdesc)));
+                (al_str(V) =:= al_nth(1, Kdesc)));
             false -> case (Ktag =:= 'k-str') of
                 true -> (is_list(V) andalso (V =:= al_nth(1, Kdesc)));
                 false -> case (Ktag =:= 'k-nil') of
@@ -117,7 +117,7 @@ xaire_term_retguard(Attrs) ->
             case is_list(V) of
                 true -> V;
                 false -> case is_atom(V) of
-                    true -> symbol_to_string(V);
+                    true -> al_str(V);
                     false -> nil
                 end
             end;
@@ -2857,7 +2857,7 @@ xaire_exec_l_conv(Inst, St) ->
                                         false -> case is_number(Dv_1) of
                                             true -> ((xaire_str_hash56(("B:" ++ al_str(Dv_1))) * 8) + 6);
                                             false -> case is_atom(Dv_1) of
-                                                true -> ((xaire_str_hash56(("S:" ++ symbol_to_string(Dv_1))) * 8) + 3);
+                                                true -> ((xaire_str_hash56(("S:" ++ al_str(Dv_1))) * 8) + 3);
                                                 false -> case is_list(Dv_1) of
                                                     true -> ((xaire_str_hash56(("T:" ++ Dv_1)) * 8) + 2);
                                                     false -> case al_truthy(xaire_tag_head_p(Dv_1, 'xaire-clo')) of

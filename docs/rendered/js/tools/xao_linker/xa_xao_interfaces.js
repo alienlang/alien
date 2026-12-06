@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 224 fns, 0 structs | 47 effectful]
+// [Alien pure view (js) | 233 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -217,7 +217,7 @@ function xalCollectOrderedFstats(hmap, i, n, acc) {
   if ((i >= n)) {
     return reverse(acc);
   } else {
-    return xalCollectOrderedFstats(hmap, al_wrap((i + 1n)), n, cons(hmap.get(i), acc));
+    return xalCollectOrderedFstats(hmap, al_wrap((i + 1n)), n, cons((hmap.get(i) ?? null), acc));
   }
 }
 
@@ -311,7 +311,7 @@ function xalReadMatchingSourceNotry(path, expected) {
 /** Verify a job's source file has not changed (or reuse pre-verified src-map entry) and run the signature scanner. */
 /** @caps (!fs-ro !try) */
 function xalScanMatchingSourceWith(job, srcMap) {
-  const cached = (al_truthy(srcMap) ? srcMap.get(al_at(job, 0n)) : null);
+  const cached = (al_truthy(srcMap) ? (srcMap.get(al_at(job, 0n)) ?? null) : null);
   const source = (al_truthy(cached) ? cached : xalReadMatchingSource(al_at(job, 1n), al_at(job, 4n)));
   if ((source === null)) {
     return null;
@@ -1082,7 +1082,7 @@ function xalLoadXao2SeqMap(key, paths, verifiedRaws, rawsMap, acc) {
     return [reverse(acc), null];
   } else {
     const p = head(paths);
-    const raw = (al_truthy(verifiedRaws) ? head(verifiedRaws) : (al_truthy(rawsMap) ? rawsMap.get(p) : null));
+    const raw = (al_truthy(verifiedRaws) ? head(verifiedRaws) : (al_truthy(rawsMap) ? (rawsMap.get(p) ?? null) : null));
     const [obj, err] = (al_truthy(raw) ? xalDecodeXao2Safe(raw) : xalLoadXao2File(key, p));
     if (al_truthy(err)) {
       return [null, err];
@@ -1377,7 +1377,7 @@ function xalPrepSources(origPaths, fstats, sigCache, hashesRev, sizesRev, hitsMa
     const mt = al_at(fs, 3n);
     const h16 = al_at(fs, 4n);
     const sigH16 = xalSigEntryHash(h16);
-    const ent = sigCache.get(origP);
+    const ent = (sigCache.get(origP) ?? null);
     if ((al_truthy(ent) &&
       al_equal(al_at(ent, 0n), sz) &&
       al_equal(al_at(ent, 1n), mt) &&
@@ -1403,8 +1403,8 @@ function xalMergeSummaries(paths, idx, hitMap, missMap, sigCache, sumsRev, hasSt
     return [reverse(sumsRev), sigCache, hasStd];
   } else {
     const p = head(paths);
-    const h = hitMap.get(idx);
-    const sum_2 = (al_truthy(h) ? h : missMap.get(idx));
+    const h = (hitMap.get(idx) ?? null);
+    const sum_2 = (al_truthy(h) ? h : (missMap.get(idx) ?? null));
     const ncache = (al_truthy(h) ? sigCache : mapPut(sigCache, p, sum_2));
     const nhstd = (al_truthy(hasStd) ? hasStd : al_at(sum_2, 3n));
     return xalMergeSummaries(tail(paths), al_wrap((idx + 1n)), hitMap, missMap, ncache, cons(sum_2, sumsRev), nhstd);
@@ -1425,7 +1425,7 @@ function xalFirstMissingScan(jobs, scans) {
     return null;
   } else {
     const job = head(jobs);
-    if (al_truthy(scans.get(al_at(job, 0n)))) {
+    if (al_truthy((scans.get(al_at(job, 0n)) ?? null))) {
       return xalFirstMissingScan(tail(jobs), scans);
     } else {
       return al_vec_get_or(job, 5n, al_at(job, 1n));
@@ -1530,7 +1530,7 @@ function xalCollectExternsBin(cbin, pos, n, gmap, umap, cmap, acc) {
     return acc;
   } else {
     const [sym_2, npos] = xalReadStrAt(cbin, pos);
-    const v = gmap.get(sym_2);
+    const v = (gmap.get(sym_2) ?? null);
     if (al_truthy(v)) {
       return xalCollectExternsBin(cbin, npos, n, gmap, umap, cmap, cons(cons(sym_2, xalExtSigVal(sym_2, v, umap, cmap)), acc));
     } else {
@@ -1598,7 +1598,7 @@ function xalCollectExternsMap(cbin, pos, n, gmap, umap, cmap, acc) {
     return acc;
   } else {
     const [sym_2, npos] = xalReadStrAt(cbin, pos);
-    const v = gmap.get(sym_2);
+    const v = (gmap.get(sym_2) ?? null);
     if (al_truthy(v)) {
       return xalCollectExternsMap(cbin, npos, n, gmap, umap, cmap, mapPut(acc, sym_2, xalExtSigVal(sym_2, v, umap, cmap)));
     } else {
@@ -1642,7 +1642,7 @@ function xalMapToAlist(keys, mp, acc) {
     return acc;
   } else {
     const key = head(keys);
-    return xalMapToAlist(tail(keys), mp, cons(cons(key, mp.get(key)), acc));
+    return xalMapToAlist(tail(keys), mp, cons(cons(key, (mp.get(key) ?? null)), acc));
   }
 }
 
@@ -2152,6 +2152,8 @@ function xalXifValidMetaP(m) {
                                   )
                                   : null
                               );
+                            } else if (al_equal(h, "__xa_xif_feat")) {
+                              return (al_equal(m, "(__xa_xif_feat \"t15\")") && al_bool((xalListLen(f) === 2n)));
                             } else if (al_equal(h, "__xa_mod_meta")) {
                               return (
                                 (xalListLen(f) === 6n)
@@ -2174,6 +2176,8 @@ function xalXifValidMetaP(m) {
                                   )
                                   : null
                               );
+                            } else if (al_truthy(xalT15MemberP(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"]))) {
+                              return xalXifValidMeta2P(h, m, f);
                             } else {
                               return null;
                             }
@@ -2290,21 +2294,25 @@ function xalXifValidStubArP(name, ar, stub) {
                                           ? (
                                             al_truthy(xalXifProperListP(nth(2n, f)))
                                               ? (
-                                                ((ar < 0n) || (xalXifParamCount(nth(2n, f), 0n) === ar))
-                                                  ? (() => {
-                                                    const hdr = nth(1n, f);
-                                                    if ((symbolp(hdr) && (!(hdr === null)))) {
-                                                      return al_equal(stringDowncase(al_str(hdr)), stringDowncase(name));
-                                                    } else if ((pairp(hdr) &&
-                                                      symbolp(head(hdr)) &&
-                                                      (!(head(hdr) === null)) &&
-                                                      pairp(tail(hdr)) &&
-                                                      al_truthy(xalXifHdrTparamListP(tail(hdr))))) {
-                                                      return al_equal(stringDowncase(al_str(head(hdr))), stringDowncase(name));
-                                                    } else {
-                                                      return null;
-                                                    }
-                                                  })()
+                                                al_truthy(xalXifRecordsOkP(xalXifStubParamTypes(nth(2n, f), [tail(tail(tail(f)))]), 0n))
+                                                  ? (
+                                                    ((ar < 0n) || (xalXifParamCount(nth(2n, f), 0n) === ar))
+                                                      ? (() => {
+                                                        const hdr = nth(1n, f);
+                                                        if ((symbolp(hdr) && (!(hdr === null)))) {
+                                                          return al_equal(stringDowncase(al_str(hdr)), stringDowncase(name));
+                                                        } else if ((pairp(hdr) &&
+                                                          symbolp(head(hdr)) &&
+                                                          (!(head(hdr) === null)) &&
+                                                          pairp(tail(hdr)) &&
+                                                          al_truthy(xalXifHdrTparamListP(tail(hdr))))) {
+                                                          return al_equal(stringDowncase(al_str(head(hdr))), stringDowncase(name));
+                                                        } else {
+                                                          return null;
+                                                        }
+                                                      })()
+                                                      : null
+                                                  )
                                                   : null
                                               )
                                               : null
@@ -2328,6 +2336,167 @@ function xalXifValidStubArP(name, ar, stub) {
         )
         : null
     );
+  }
+}
+
+/**
+ * Wave-T15: every `(record ...)` / `(!record ...)` form inside a stub's parameter list and return spec must follow
+ * the record grammar (keyword keys, `(:k T)` or `(:k :opt T)`, no duplicate key, `&open [r]` last), so a hand-edited
+ * `(record (:k))` is rejected rather than accepted as a well-formed list. Explicit stack; bounded node count.
+ */
+/** @param {bigint} n @returns {boolean} */
+function xalXifRecordsOkP(stk, n) {
+  if ((stk === null)) {
+    return true;
+  } else if ((n > 100000n)) {
+    return null;
+  } else if ((!pairp(head(stk)))) {
+    return xalXifRecordsOkP(tail(stk), al_wrap((n + 1n)));
+  } else if (al_truthy(xalXifRecHeadP(head(head(stk))))) {
+    return (
+      al_truthy(xalXifRecItemsOkP(tail(head(stk)), null))
+        ? xalXifRecordsOkP(xalXifRecPushTypes(tail(head(stk)), tail(stk)), al_wrap((n + 1n)))
+        : null
+    );
+  } else {
+    return xalXifRecordsOkP(xalXifPushElems(head(stk), tail(stk)), al_wrap((n + 1n)));
+  }
+}
+
+/** Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`. */
+function xalXifPushElems(xs, rem) {
+  if ((xs === null)) {
+    return rem;
+  } else if ((!pairp(xs))) {
+    return cons(xs, rem);
+  } else {
+    return xalXifPushElems(tail(xs), cons(head(xs), rem));
+  }
+}
+
+/**
+ * Type positions of a stub: each typed parameter's annotation (never a binder name, so a parameter called `record`
+ * is not read as a type), pushed in front of `acc` (the return spec and capability tail).
+ */
+function xalXifStubParamTypes(ps, acc) {
+  if ((!pairp(ps))) {
+    return acc;
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))))) {
+    return xalXifStubParamTypes(tail(ps), cons(tail(head(ps)), acc));
+  } else {
+    return xalXifStubParamTypes(tail(ps), acc);
+  }
+}
+
+/** True for the `record` / `!record` type heads. */
+/** @returns {boolean} */
+function xalXifRecHeadP(h) {
+  return (
+    symbolp(h) &&
+    (
+      al_bool((!(h === null))) &&
+      (
+        al_equal(stringDowncase(al_str(h)), "record") ||
+        al_equal(stringDowncase(al_str(h)), "!record")
+      )
+    )
+  );
+}
+
+/** True for a keyword record key symbol (`:k`, at least one byte after the colon). */
+/** @returns {boolean} */
+function xalXifRecKwP(k) {
+  return (
+    symbolp(k) &&
+    (
+      al_bool((!(k === null))) &&
+      (al_bool((al_len(al_str(k)) >= 2n)) && al_bool((al_at(al_str(k), 0n) === 58n)))
+    )
+  );
+}
+
+/** True when string `s` is in list `xs`. */
+/** @param {string} s @returns {boolean} */
+function xalXifRecSeenP(s, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(head(xs), s)) {
+    return true;
+  } else {
+    return xalXifRecSeenP(s, tail(xs));
+  }
+}
+
+/** Validates the items of one record form: fields, then an optional `&open [row]` tail, with no duplicate key. */
+/** @returns {boolean} */
+function xalXifRecItemsOkP(items, seen) {
+  if ((items === null)) {
+    return true;
+  } else if ((!pairp(items))) {
+    return null;
+  } else if ((symbolp(head(items)) &&
+    (!(head(items) === null)) &&
+    al_equal(stringDowncase(al_str(head(items))), "&open"))) {
+    return (
+      al_bool((tail(items) === null)) ||
+      (
+        pairp(tail(items)) &&
+        (
+          al_bool((tail(tail(items)) === null)) &&
+          (
+            symbolp(head(tail(items))) &&
+            (
+              al_bool((!(head(tail(items)) === null))) &&
+              (
+                al_bool((!(al_eq(head(tail(items)), true)))) &&
+                (
+                  al_bool((!(al_at(al_str(head(tail(items))), 0n) === 33n))) &&
+                  al_bool((!al_truthy(xalXifRecKwP(head(tail(items))))))
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  } else {
+    const it = head(items);
+    return (
+      pairp(it)
+        ? (
+          al_truthy(xalXifProperListP(it))
+            ? (
+              al_truthy(xalXifRecKwP(head(it)))
+                ? (
+                  ((xalListLen(it) === 2n) ||
+                    ((xalListLen(it) === 3n) &&
+                      symbolp(nth(1n, it)) &&
+                      (!(nth(1n, it) === null)) &&
+                      al_equal(stringDowncase(al_str(nth(1n, it))), ":opt")))
+                    ? (
+                      (!(al_truthy(xalXifRecSeenP(al_str(head(it)), seen))))
+                        ? xalXifRecItemsOkP(tail(items), cons(al_str(head(it)), seen))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Pushes the field types of a (validated) record form's items onto the walk stack, so nested records are checked. */
+function xalXifRecPushTypes(items, rem) {
+  if ((!pairp(items))) {
+    return rem;
+  } else if ((pairp(head(items)) && pairp(tail(head(items))))) {
+    return xalXifRecPushTypes(tail(items), cons((pairp(tail(tail(head(items)))) ? nth(2n, head(items)) : nth(1n, head(items))), rem));
+  } else {
+    return xalXifRecPushTypes(tail(items), rem);
   }
 }
 
@@ -2934,7 +3103,7 @@ function xalXifCollectLoopWith(origPaths, paths, hashes, sizes, idx, compKey, ca
   } else {
     const p = head(paths);
     const h16 = head(hashes);
-    const cachedSrc = (al_truthy(srcMap) ? srcMap.get(idx) : null);
+    const cachedSrc = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
     const src = (al_truthy(cachedSrc) ? cachedSrc : xalReadMatchingSource(p, h16));
     const [xifKey, mayIf] = xalIfaceHeaderKey(src, h16);
     if (((!(src === null)) && (!al_truthy(mayIf)))) {
@@ -3236,7 +3405,7 @@ function xalDbasePinsLoop(i, n, imap, taken, pins) {
   if ((i >= n)) {
     return pins;
   } else {
-    const rec = imap.get(i);
+    const rec = (imap.get(i) ?? null);
     const r = xalDbaseUnit(((rec === null) ? null : al_at(rec, 1n)), taken, null, null);
     return xalDbasePinsLoop(al_wrap((i + 1n)), n, imap, al_at(r, 0n), (al_truthy(al_at(r, 2n)) ? mapPut(pins, i, stringJoin(reverse(al_at(r, 1n)), " ")) : pins));
   }
@@ -3291,7 +3460,7 @@ function xalXifRefinePlan(idx, mode, pins, imap, ictx, sums, origPaths, paths, h
   if ((paths === null)) {
     return [reverse(jobs), reverse(plan), prevItems];
   } else {
-    const rec = imap.get(idx);
+    const rec = (imap.get(idx) ?? null);
     const sum_2 = head(sums);
     const pin = al_map_get_or(pins, idx, "");
     const hasIface = (
@@ -3329,7 +3498,7 @@ function xalXifRefinePlan(idx, mode, pins, imap, ictx, sums, origPaths, paths, h
     } else {
       const p = head(paths);
       const h16 = head(hashes);
-      const cachedSrc = (al_truthy(srcMap) ? srcMap.get(idx) : null);
+      const cachedSrc = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
       const src = (al_truthy(cachedSrc) ? cachedSrc : xalReadMatchingSource(p, h16));
       const nprev = (al_eq(mode, sym("pin")) ? prevItems : mapPut(prevItems, idx, items));
       const [hkey, _may] = xalIfaceHeaderKey(src, h16);
@@ -3390,7 +3559,7 @@ function xalXifRefineLoad(plan, imap, secret, changed) {
       if (al_truthy(perr)) {
         return [null, (perr + ": refined interface"), null];
       } else {
-        const old = imap.get(idx);
+        const old = (imap.get(idx) ?? null);
         return xalXifRefineLoad(tail(plan), mapPut(imap, idx, rec), secret, (al_truthy(changed) ? changed : al_bool((!(al_equal(old, rec))))));
       }
     }
@@ -3498,7 +3667,17 @@ function xalXifMetaName(m) {
  */
 /** @param {string} m */
 function xalXifMetaDupKey(m) {
-  if (al_truthy(stringEqAt(m, 0n, "(__xa_impl_meta"))) {
+  if (al_truthy(xalT15MemberP(xalT15MetaHead(m), ["__xa_impl_meta2", "__xa_xif_feat"]))) {
+    return null;
+  } else {
+    return xalXifMetaDupKey1(m);
+  }
+}
+
+/** Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass). */
+/** @param {string} m */
+function xalXifMetaDupKey1(m) {
+  if (al_equal(xalT15MetaHead(m), "__xa_impl_meta")) {
     const r = tryParseLisp(m);
     if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
       return null;
@@ -3557,7 +3736,7 @@ function xalXifDupMetas(ms, idx, paths, seen) {
       return xalXifDupMetas(tail(ms), idx, paths, seen);
     } else {
       const key = (head(kn) + ":" + tail(kn));
-      const prev = seen.get(key);
+      const prev = (seen.get(key) ?? null);
       if (((!(prev === null)) && (!(prev === idx)))) {
         return cons(
           (xalXifDupKindMsg(head(kn)) + tail(kn) + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)),
@@ -3577,17 +3756,14 @@ function xalXifTraitMethodsOf(ms, acc) {
     return acc;
   } else {
     const m = head(ms);
-    const r = (al_truthy(stringEqAt(m, 0n, "(__xa_trait_meta")) ? tryParseLisp(m) : null);
+    const h = xalT15MetaHead(m);
+    const r = (al_truthy(xalT15MemberP(h, ["__xa_trait_meta", "__xa_trait_meta2"])) ? tryParseLisp(m) : null);
     const f = (
       ((!(r === null)) && al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))
         ? head(al_at(r, 1n))
         : null
     );
-    return xalXifTraitMethodsOf(tail(ms), (
-      (pairp(f) && (xalListLen(f) === 5n) && stringp(nth(1n, f)))
-        ? xalXifTraitMethNames(nth(4n, f), nth(1n, f), acc)
-        : acc
-    ));
+    return xalXifTraitMethodsOf(tail(ms), (al_equal(h, "__xa_trait_meta2") ? xalT15Trait2Members(f, acc) : ((pairp(f) && (xalListLen(f) === 5n) && stringp(nth(1n, f))) ? xalXifTraitMethNames(nth(4n, f), nth(1n, f), acc) : acc)));
   }
 }
 
@@ -3647,7 +3823,7 @@ function xalXifOwnerMap(i, n, imap, sums, owners) {
   if ((i >= n)) {
     return owners;
   } else {
-    const o1 = xalXifAddOwners(xalXifSigNames(al_at(imap.get(i), 2n), null), i, owners);
+    const o1 = xalXifAddOwners(xalXifSigNames(al_at((imap.get(i) ?? null), 2n), null), i, owners);
     const tbin = (pairp(sums) ? al_at(head(sums), 4n) : "");
     const o2 = (
       (al_len(tbin) === 0n)
@@ -3725,7 +3901,7 @@ function xalXifTraitCollideLoop(i, n, imap, owners, mowners, iowners, sowners, p
   if ((i >= n)) {
     return null;
   } else {
-    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null), i, owners, mowners, iowners, sowners, paths);
+    const e = xalXifTraitCollideUnit(xalXifTraitMethodsOf(al_at((imap.get(i) ?? null), 1n), null), i, owners, mowners, iowners, sowners, paths);
     if (al_truthy(e)) {
       return e;
     } else {
@@ -3739,7 +3915,7 @@ function xalXifTraitCollideLoop(i, n, imap, owners, mowners, iowners, sowners, p
 function xalXifAnyTraitP(i, n, imap) {
   if ((i >= n)) {
     return null;
-  } else if ((!(xalXifTraitMethodsOf(al_at(imap.get(i), 1n), null) === null))) {
+  } else if ((!(xalXifTraitMethodsOf(al_at((imap.get(i) ?? null), 1n), null) === null))) {
     return true;
   } else {
     return xalXifAnyTraitP(al_wrap((i + 1n)), n, imap);
@@ -3919,7 +4095,7 @@ function xalImapModExports(i, n, imap, acc) {
   if ((i >= n)) {
     return acc;
   } else {
-    return xalImapModExports(al_wrap((i + 1n)), n, imap, xalXifModExpsOf(al_at(imap.get(i), 1n), acc));
+    return xalImapModExports(al_wrap((i + 1n)), n, imap, xalXifModExpsOf(al_at((imap.get(i) ?? null), 1n), acc));
   }
 }
 
@@ -4055,9 +4231,9 @@ function xalImportedDescs(names, tname, acc) {
 /** @param {bigint} i @param {bigint} n @param {XalIdxvecmap} imap @param {XalStrlist} paths @param {XalIntmap} seen */
 function xalXifDupCheck(i, n, imap, paths, seen) {
   if ((i >= n)) {
-    return null;
+    return xalT15OverlapCheck(0n, n, imap, paths, null);
   } else {
-    const r = xalXifDupMetas(al_at(imap.get(i), 1n), i, paths, seen);
+    const r = xalXifDupMetas(al_at((imap.get(i) ?? null), 1n), i, paths, seen);
     if (al_truthy(head(r))) {
       return head(r);
     } else {
@@ -4100,7 +4276,7 @@ function xalXifIndexLoop(i, n, imap, tmap, smap, msmap) {
   if ((i >= n)) {
     return [tmap, smap, msmap];
   } else {
-    const rec = imap.get(i);
+    const rec = (imap.get(i) ?? null);
     const tm2 = xalXifIndexTrigs(al_at(rec, 0n), i, tmap);
     const sm = xalXifIndexSigs(al_at(rec, 2n), i, smap, msmap);
     return xalXifIndexLoop(al_wrap((i + 1n)), n, imap, tm2, al_at(sm, 0n), al_at(sm, 1n));
@@ -4147,7 +4323,7 @@ function xalXifSeedGmap(names, smap, gmap) {
     return gmap;
   } else {
     const nm = head(names);
-    return xalXifSeedGmap(tail(names), smap, (gmap.has(nm) ? gmap : mapPut(gmap, nm, al_at(smap.get(nm), 1n))));
+    return xalXifSeedGmap(tail(names), smap, (gmap.has(nm) ? gmap : mapPut(gmap, nm, al_at((smap.get(nm) ?? null), 1n))));
   }
 }
 
@@ -4174,7 +4350,7 @@ function xalXifAddIdxs(idxs, self, mods) {
 /** Record a referenced sibling XIF1 signature name when owned by a different unit. */
 /** @param {string} nm @param {bigint} self @param {XalVecmap} smap @param {XalStrset} sigs @returns {XalStrset} */
 function xalXifAddSig(nm, self, smap, sigs) {
-  const rec = smap.get(nm);
+  const rec = (smap.get(nm) ?? null);
   if ((al_truthy(rec) && (!(al_at(rec, 0n) === self)))) {
     return mapPut(sigs, nm, true);
   } else {
@@ -4242,7 +4418,7 @@ function xalXifMetaItems(idxs, imap, acc) {
   if ((idxs === null)) {
     return acc;
   } else {
-    return xalXifMetaItems(tail(idxs), imap, xalXifMetaItemsOne(al_at(imap.get(head(idxs)), 1n), acc));
+    return xalXifMetaItems(tail(idxs), imap, xalXifMetaItemsOne(al_at((imap.get(head(idxs)) ?? null), 1n), acc));
   }
 }
 
@@ -4268,7 +4444,7 @@ function xalXifSigItems(names, smap, acc) {
   if ((names === null)) {
     return acc;
   } else {
-    const r = smap.get(head(names));
+    const r = (smap.get(head(names)) ?? null);
     return xalXifSigItems(tail(names), smap, cons(
       bytesConcat(["(xif-sig ", formatSexp(head(names)), " ", al_str(al_at(r, 1n)), " ", al_at(r, 2n), ")\n"]),
       acc
@@ -4367,9 +4543,9 @@ function xalXifMetaTrigSyms(txt) {
 /** @param {XalStrlist} snames @param {XalVecmap} smap @param {XalIntlist} idxs @param {XalIdxvecmap} imap @param {XalStrlist} acc @returns {XalStrlist} */
 function xalXifClosureSeed(snames, smap, idxs, imap, acc) {
   if ((!(snames === null))) {
-    return xalXifClosureSeed(tail(snames), smap, idxs, imap, cons(al_at(smap.get(head(snames)), 2n), acc));
+    return xalXifClosureSeed(tail(snames), smap, idxs, imap, cons(al_at((smap.get(head(snames)) ?? null), 2n), acc));
   } else if ((!(idxs === null))) {
-    return xalXifClosureSeed(null, smap, tail(idxs), imap, append(al_at(imap.get(head(idxs)), 1n), acc));
+    return xalXifClosureSeed(null, smap, tail(idxs), imap, append(al_at((imap.get(head(idxs)) ?? null), 1n), acc));
   } else {
     return acc;
   }
@@ -4383,7 +4559,7 @@ function xalXifClosureIdxs(idxs, self, imap, mods, texts) {
   } else if (((head(idxs) === self) || mods.has(head(idxs)))) {
     return xalXifClosureIdxs(tail(idxs), self, imap, mods, texts);
   } else {
-    return xalXifClosureIdxs(tail(idxs), self, imap, mapPut(mods, head(idxs), true), append(al_at(imap.get(head(idxs)), 1n), texts));
+    return xalXifClosureIdxs(tail(idxs), self, imap, mapPut(mods, head(idxs), true), append(al_at((imap.get(head(idxs)) ?? null), 1n), texts));
   }
 }
 
@@ -4439,7 +4615,7 @@ function xalXifModsMetas(idxs, imap, acc) {
   if ((idxs === null)) {
     return acc;
   } else {
-    return xalXifModsMetas(tail(idxs), imap, append(al_at(imap.get(head(idxs)), 1n), acc));
+    return xalXifModsMetas(tail(idxs), imap, append(al_at((imap.get(head(idxs)) ?? null), 1n), acc));
   }
 }
 

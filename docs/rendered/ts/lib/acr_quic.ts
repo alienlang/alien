@@ -839,8 +839,8 @@ export namespace acr_quic {
   // local
   function newConn(client: boolean, fd: bigint, ip: string, port: bigint, dcid: string, scid: string, odcid: string, cfg: QuicConfig, seed: string, now: bigint, endpoint: Pid<QMsg> | null, cipherPref: bigint, noMig: boolean, rd: Pid<QMsg> | null): QConn {
     const secs = quicInitialSecrets(odcid);
-    const ck = quicDeriveAes128Keys(head(secs));
-    const sk = quicDeriveAes128Keys(tail(secs));
+    const ck = quicDeriveAes128Keys(secs[0]);
+    const sk = quicDeriveAes128Keys(secs[1]);
     const priv = seedBytes(seed, "x25519");
     const ms = quicconfigMaxStreams(cfg);
     const flow = makeQflow(
@@ -1268,7 +1268,7 @@ export namespace acr_quic {
       return c;
     } else {
       const e = head(xs);
-      return queueNewCids(queueFrame(c, 2n, FNewConnId(head(e), 0n, head(tail(e)), tail(tail(e)))), tail(xs));
+      return queueNewCids(queueFrame(c, 2n, FNewConnId(e[0], 0n, e[1][0], e[1][1])), tail(xs));
     }
   }
 
@@ -1392,7 +1392,7 @@ export namespace acr_quic {
       const __xar_m = f;
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FStream")) {
         const sid = __xar_m.sid;
-        if ((qconnStreams(c).has(sid) && al_truthy(qstreamTxReset(qconnStreams(c).get(sid))))) {
+        if ((qconnStreams(c).has(sid) && al_truthy(qstreamTxReset((qconnStreams(c).get(sid) ?? null))))) {
           return liveFrames(c, tail(fs), acc);
         } else {
           return liveFrames(c, tail(fs), cons(f, acc));
@@ -1487,7 +1487,7 @@ export namespace acr_quic {
   // local
   function onAckNe(c: QConn, i: bigint, rs: readonly [bigint, bigint][], now: bigint): QConn {
     const sp = cspace(c, i);
-    const largest = head(head(rs));
+    const largest = head(rs)[0];
     if ((largest >= qspaceNextPn(sp))) {
       return fail(c, 10n, "ACK of unsent packet");
     } else {
@@ -1585,7 +1585,11 @@ export namespace acr_quic {
     if ((ks === null)) {
       return c;
     } else {
-      return enqueueAll((al_truthy(streamSendable(qconnStreams(c).get(head(ks)))) ? enqueueSend(c, head(ks)) : c), tail(ks));
+      return enqueueAll((
+        al_truthy(streamSendable((qconnStreams(c).get(head(ks)) ?? null)))
+          ? enqueueSend(c, head(ks))
+          : c
+      ), tail(ks));
     }
   }
 
@@ -1616,7 +1620,7 @@ export namespace acr_quic {
     if ((!qconnStreams(c).has(sid))) {
       return c;
     } else {
-      const st = qconnStreams(c).get(sid);
+      const st = (qconnStreams(c).get(sid) ?? null);
       const local = localSid(c, sid);
       const uni = uniSid(sid);
       const rxDone = al_or(
@@ -1661,7 +1665,7 @@ export namespace acr_quic {
   /** Accept STREAM data for an existing stream with flow control and final size checks. */
   // local
   function streamRx(c: QConn, sid: bigint, off: bigint, d: string, fin: boolean): QConn {
-    const r = streamRxStep(qconnStreams(c).get(sid), qconnFlow(c), off, d, fin);
+    const r = streamRxStep((qconnStreams(c).get(sid) ?? null), qconnFlow(c), off, d, fin);
     if ((streamrxresErr(r) >= 0n)) {
       return fail(c, streamrxresErr(r), streamrxresMsg(r));
     } else {
@@ -1720,7 +1724,7 @@ export namespace acr_quic {
     if ((al_truthy(connDone(c1)) || (!qconnStreams(c1).has(sid)))) {
       return c1;
     } else {
-      const r = streamResetStep(qconnStreams(c1).get(sid), qconnFlow(c1), code, final);
+      const r = streamResetStep((qconnStreams(c1).get(sid) ?? null), qconnFlow(c1), code, final);
       if ((streamresetresErr(r) >= 0n)) {
         return fail(c1, streamresetresErr(r), streamresetresMsg(r));
       } else if ((streamresetresCredit(r) < 0n)) {
@@ -1739,7 +1743,7 @@ export namespace acr_quic {
     if ((!qconnStreams(c).has(sid))) {
       return c;
     } else {
-      const st = qconnStreams(c).get(sid);
+      const st = (qconnStreams(c).get(sid) ?? null);
       if ((al_truthy(qstreamTxReset(st)) || (al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid))))))) {
         return c;
       } else {
@@ -1754,7 +1758,7 @@ export namespace acr_quic {
     if ((!qconnStreams(c).has(sid))) {
       return c;
     } else {
-      const st = qconnStreams(c).get(sid);
+      const st = (qconnStreams(c).get(sid) ?? null);
       if ((n <= qstreamTxMax(st))) {
         return c;
       } else {
@@ -2048,7 +2052,7 @@ export namespace acr_quic {
       const win = quicPnWindowAdd(qspaceRxRanges(sp), qspaceRxFloor(sp), pn);
       const sp2 = qspaceWithAckPending(
         qspaceWithLargestRx(
-          qspaceWithRxFloor(qspaceWithRxRanges(sp, head(win)), tail(win)),
+          qspaceWithRxFloor(qspaceWithRxRanges(sp, win[0]), win[1]),
           imax(pn, qspaceLargestRx(sp))
         ),
         al_or(qspaceAckPending(sp), () => framesEliciting(fs))
@@ -2263,7 +2267,7 @@ export namespace acr_quic {
       return c;
     } else {
       const it = head(ds);
-      return onDgrams(onDgram(c, head(it), head(tail(it)), head(tail(tail(it))), now), tail(ds), now);
+      return onDgrams(onDgram(c, it[0], it[1][0], head(it[1][1]), now), tail(ds), now);
     }
   }
 
@@ -2408,7 +2412,7 @@ export namespace acr_quic {
       return c;
     } else {
       const x = head(ds);
-      return debugMigLoop(onDgram(c, head(x), head(tail(x)), tail(tail(x)), now), tail(ds), al_wrap((now + 1000n)));
+      return debugMigLoop(onDgram(c, x[0], x[1][0], x[1][1], now), tail(ds), al_wrap((now + 1000n)));
     }
   }
 
@@ -2473,7 +2477,7 @@ export namespace acr_quic {
       if ((!qconnStreams(c).has(sid))) {
         return fillStreams(qconnWithSendq(c, rest), room, acc, tries);
       } else {
-        const st = qconnStreams(c).get(sid);
+        const st = (qconnStreams(c).get(sid) ?? null);
         const fl = qconnFlow(c);
         const buf = qstreamTxBuf(st);
         const blen = al_len(buf);
@@ -2521,13 +2525,13 @@ export namespace acr_quic {
       return cons(cset(c, i, sp1), ack);
     } else {
       const tp = takePending(qspacePending(sp1), room, null);
-      const taken = head(tp);
+      const taken = tp[0];
       const used = al_len(quicEncodeFrames(taken));
-      const c0 = cset(c, i, qspaceWithPending(sp1, tail(tp)));
+      const c0 = cset(c, i, qspaceWithPending(sp1, tp[1]));
       const c1 = qconnWithPathResps(c0, imax(0n, al_wrap((qconnPathResps(c0) - countPathResps(taken, 0n)))));
       if (((i === 2n) && (qconnState(c) === 1n))) {
         const fr = fillStreams(c1, al_wrap((room - used)), null, 0n);
-        return cons(head(fr), append(ack, reverse(taken), reverse(tail(fr))));
+        return cons(fr[0], append(ack, reverse(taken), reverse(fr[1])));
       } else {
         return cons(c1, append(ack, reverse(taken)));
       }
@@ -2628,13 +2632,13 @@ export namespace acr_quic {
       return c;
     } else {
       const r = nextPacket(c, i);
-      const fs = tail(r);
+      const fs = r[1];
       if ((fs === null)) {
-        txBatch(head(r), acc);
-        return head(r);
+        txBatch(r[0], acc);
+        return r[0];
       } else {
-        const bp = buildPacket(head(r), i, fs, now);
-        return flushBatch(head(bp), i, now, al_wrap((n + 1n)), lim, ((al_len(tail(bp)) > 0n) ? cons(tail(bp), acc) : acc));
+        const bp = buildPacket(r[0], i, fs, now);
+        return flushBatch(bp[0], i, now, al_wrap((n + 1n)), lim, ((al_len(bp[1]) > 0n) ? cons(bp[1], acc) : acc));
       }
     }
   }
@@ -2768,7 +2772,7 @@ export namespace acr_quic {
     if ((!qconnStreams(c).has(sid))) {
       return makeRdres(c, 2n, "", null);
     } else {
-      const st = qconnStreams(c).get(sid);
+      const st = (qconnStreams(c).get(sid) ?? null);
       const fin = (al_bool((qstreamRxFin(st) >= 0n)) && al_bool((qstreamRxOff(st) === qstreamRxFin(st))));
       if ((qstreamRxReset(st) >= 0n)) {
         return makeRdres(c, 2n, "", null);
@@ -2927,7 +2931,7 @@ export namespace acr_quic {
     if (((!qconnStreams(c).has(sid)) || (!(qconnState(c) === 1n)))) {
       return cons(c, null);
     } else {
-      const st = qconnStreams(c).get(sid);
+      const st = (qconnStreams(c).get(sid) ?? null);
       if ((al_truthy(qstreamTxFin(st)) ||
         al_truthy(qstreamTxReset(st)) ||
         (al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid))))))) {
@@ -3217,8 +3221,8 @@ export namespace acr_quic {
         const tag = __xar_m.tag;
         const bidi = __xar_m.bidi;
         const r = apiOpen(c, bidi);
-        send(reply, QRInt(tag, tail(r)));
-        return connStep(head(r));
+        send(reply, QRInt(tag, r[1]));
+        return connStep(r[0]);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSend")) {
         const reply = __xar_m.reply;
@@ -3227,8 +3231,8 @@ export namespace acr_quic {
         const data = __xar_m.data;
         const fin = __xar_m.fin;
         const r = apiSend(c, sid, data, fin);
-        send(reply, QRBool(tag, tail(r)));
-        return connStep(head(r));
+        send(reply, QRBool(tag, r[1]));
+        return connStep(r[0]);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRecv")) {
         const reply = __xar_m.reply;
@@ -3295,8 +3299,8 @@ export namespace acr_quic {
         const reply = __xar_m.reply;
         const tag = __xar_m.tag;
         const r = apiMigrate(c);
-        send(reply, QRBool(tag, tail(r)));
-        return connStep(head(r));
+        send(reply, QRBool(tag, r[1]));
+        return connStep(r[0]);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QInfo")) {
         const reply = __xar_m.reply;
@@ -3462,7 +3466,7 @@ export namespace acr_quic {
     const dcid = dgramDcid(d);
     const conns = qepConns(ep);
     if (conns.has(dcid)) {
-      send(conns.get(dcid), QDgram(d, ip, port));
+      send((conns.get(dcid) ?? null), QDgram(d, ip, port));
       return ep;
     } else if (((!(qepStopping(ep) === null)) ||
       (al_len(d) < 1200n) ||
@@ -3509,7 +3513,7 @@ export namespace acr_quic {
       return ep;
     } else {
       const it = head(ds);
-      return epRouteBatch(epRoute(ep, head(it), head(tail(it)), head(tail(tail(it)))), tail(ds));
+      return epRouteBatch(epRoute(ep, it[0], it[1][0], head(it[1][1])), tail(ds));
     }
   }
 

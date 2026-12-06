@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -130,7 +154,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Declare foundational C++20 value types selected by the dependency set.
 // local
@@ -193,6 +217,7 @@ func xarCppPreludeDynamicValue(used map[any]any) string {
 			"  int64_t iv = 0;\n",
 			"  double fv = 0.0;\n",
 			"  std::string sv{};\n",
+			"  std::any ov{};\n",
 			"  AlVal() = default;\n",
 			"  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n",
 			"  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n",
@@ -221,7 +246,8 @@ func xarCppPreludeDynamicValue(used map[any]any) string {
 			"    } else if constexpr (requires { x.has_value(); *x; }) {\n",
 			"      if (x.has_value()) *this = AlVal(*x);\n",
 			"      else kind = Kind::Nil;\n",
-			"    } else { (void)x; }\n",
+			"    } else if constexpr (std::is_copy_constructible_v<std::decay_t<T>>) { ov = std::forward<T>(x); }\n",
+			"    else { (void)x; }\n",
 			"  }\n",
 			"  bool is_null() const { return kind == Kind::Nil; }\n",
 			"  bool is_int() const { return kind == Kind::Int; }\n",
@@ -233,11 +259,11 @@ func xarCppPreludeDynamicValue(used map[any]any) string {
 			"  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n",
 			"  operator std::string() const { return sv; }\n",
 			func() any { if (alHas(used, "AlSym") || alHas(used, "al_sym")) { return "  operator AlSym() const { return AlSym{sv}; }\n" }; return "" }(),
-			"  template <typename T> operator std::vector<T>() const { return {}; }\n",
-			"  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n",
-			"  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n",
-			"  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n",
-			"  template <typename T> const T* try_as() const { return nullptr; }\n",
+			"  template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }\n",
+			"  template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }\n",
+			"  template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }\n",
+			"  template <typename... Ts> operator std::tuple<Ts...>() const { if (const auto* p = std::any_cast<std::tuple<Ts...>>(&ov)) return *p; return {}; }\n",
+			"  template <typename T> const T* try_as() const { return std::any_cast<T>(&ov); }\n",
 			"  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n",
 			"  AlVal operator-() const {\n",
 			"    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n",
@@ -340,12 +366,13 @@ func xarCppPreludeValueHelpers(used map[any]any) string {
 		"al_sym"("inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n"),
 		"sexp"("template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n"),
 		"al_list"(
+			"template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;\n",
 			"template <typename... Args> struct al_list_elem { using type = void; };\n",
-			"template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<std::decay_t<T>, std::decay_t<Rest>> && ...), std::decay_t<T>, void>; };\n",
+			"template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };\n",
 			"template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector\n",
 			"  using E = typename al_list_elem<Args...>::type;\n",
 			"  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }\n",
-			"  else return std::vector<E>{std::forward<Args>(xs)...};\n",
+			"  else return std::vector<E>{E(std::forward<Args>(xs))...};\n",
 			"}\n",
 		),
 		"al_is_null"(
@@ -379,6 +406,10 @@ func xarCppPreludeValueHelpers(used map[any]any) string {
 			"    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n",
 			"    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};\n",
 			"    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n",
+			"  } else if constexpr (requires { x.template try_as<R>(); }) {\n",
+			"    if (const auto* p = x.template try_as<R>()) return *p;\n",
+			"    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n",
+			"    else return R{};\n",
 			"  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n",
 			"  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};\n",
 			"  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};\n",
@@ -695,7 +726,8 @@ func xarCppPreludeListAndScalar(used map[any]any) string {
 			"  using D = std::decay_t<T>;\n",
 			"  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n",
 			"  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n",
-			"  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n",
+			"  else if constexpr (std::is_same_v<D, std::string>) return x.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x));\n",
+			"  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);\n",
 			"  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;\n",
 			"  else { (void)x; return 0; }\n",
 			"}\n",
@@ -720,7 +752,7 @@ func xarCppPreludeListAndScalar(used map[any]any) string {
 			"  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n",
 			"  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n",
 			"  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n",
-			"  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n",
+			"  else if constexpr (std::is_same_v<D, AlVal>) return x.is_int() ? std::to_string(x.iv) : (x.is_f64() ? std::to_string(x.fv) : (x.kind == AlVal::Kind::Bool ? std::string(\"t\") : (x.is_null() ? std::string(\"nil\") : x.sv)));\n",
 			"  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n",
 			"  else { (void)x; return {}; }\n",
 			"}\n",
@@ -902,6 +934,9 @@ func xarCppPreludeMaps(used map[any]any) string {
 			"  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n",
 			"    auto it = m.find(static_cast<typename DM::key_type>(k));\n",
 			"    return it != m.end() ? it->second : typename DM::mapped_type{};\n",
+			"  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+			"    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);\n",
+			"    return AlVal{};\n",
 			"  } else { (void)m; (void)k; return AlVal{}; }\n",
 			"}\n",
 		),
@@ -911,6 +946,9 @@ func xarCppPreludeMaps(used map[any]any) string {
 			"  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n",
 			"    auto it = m.find(static_cast<typename DM::key_type>(k));\n",
 			"    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);\n",
+			"  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+			"    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);\n",
+			"    return AlVal(d);\n",
 			"  } else { (void)m; (void)k; return AlVal(d); }\n",
 			"}\n",
 		),
@@ -919,6 +957,9 @@ func xarCppPreludeMaps(used map[any]any) string {
 			"  using DM = std::decay_t<M>;\n",
 			"  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n",
 			"    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;\n",
+			"  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+			"    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_put(*mp, k, v);\n",
+			"    return AlMap{{AlVal(k), AlVal(v)}};\n",
 			"  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {\n",
 			"    DM r = m; const int64_t idx = al_int(k);\n",
 			"    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);\n",
@@ -931,6 +972,9 @@ func xarCppPreludeMaps(used map[any]any) string {
 			"  using DM = std::decay_t<M>;\n",
 			"  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {\n",
 			"    return m.find(static_cast<typename DM::key_type>(k)) != m.end();\n",
+			"  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+			"    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);\n",
+			"    return false;\n",
 			"  } else { (void)m; (void)k; return false; }\n",
 			"}\n",
 		),
@@ -939,6 +983,9 @@ func xarCppPreludeMaps(used map[any]any) string {
 			"  using DM = std::decay_t<M>;\n",
 			"  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n",
 			"    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;\n",
+			"  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+			"    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);\n",
+			"    return AlMap{};\n",
 			"  } else { (void)m; (void)k; return AlMap{}; }\n",
 			"}\n",
 		),
@@ -1393,6 +1440,7 @@ func xarCppHasInEither(prelude any, body any, needle any) any {
 
 // Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`.
 func xarCppRenderIncludes(prelude any, body any) any {
+	needAny := xarStrContainsP(prelude, "std::any")
 	needCmath := alOr(
 		xarStrContainsP(prelude, "std::isnan"),
 		func() any {
@@ -1481,7 +1529,7 @@ func xarCppRenderIncludes(prelude any, body any) any {
 			return xarCppHasInEither(prelude, body, "std::same_as")
 		},
 	)
-	return alCat(func() any { if alTruthy(needCmath) { return "#include <cmath>\n" }; return "" }(), func() any { if alTruthy(needConcepts) { return "#include <concepts>\n" }; return "" }(), func() any { if alTruthy(needCstddef) { return "#include <cstddef>\n" }; return "" }(), "#include <cstdint>\n", "#include <functional>\n", func() any { if alTruthy(needLimits) { return "#include <limits>\n" }; return "" }(), "#include <memory>\n", "#include <optional>\n", func() any { if alTruthy(needStdexcept) { return "#include <stdexcept>\n" }; return "" }(), "#include <string>\n", func() any { if alTruthy(needSv) { return "#include <string_view>\n" }; return "" }(), func() any { if alTruthy(needTuple) { return "#include <tuple>\n" }; return "" }(), func() any { if alTruthy(needTt) { return "#include <type_traits>\n" }; return "" }(), "#include <unordered_map>\n", "#include <utility>\n", "#include <variant>\n", "#include <vector>\n\n")
+	return alCat(func() any { if alTruthy(needAny) { return "#include <any>\n" }; return "" }(), func() any { if alTruthy(needCmath) { return "#include <cmath>\n" }; return "" }(), func() any { if alTruthy(needConcepts) { return "#include <concepts>\n" }; return "" }(), func() any { if alTruthy(needCstddef) { return "#include <cstddef>\n" }; return "" }(), "#include <cstdint>\n", "#include <functional>\n", func() any { if alTruthy(needLimits) { return "#include <limits>\n" }; return "" }(), "#include <memory>\n", "#include <optional>\n", func() any { if alTruthy(needStdexcept) { return "#include <stdexcept>\n" }; return "" }(), "#include <string>\n", func() any { if alTruthy(needSv) { return "#include <string_view>\n" }; return "" }(), func() any { if alTruthy(needTuple) { return "#include <tuple>\n" }; return "" }(), func() any { if alTruthy(needTt) { return "#include <type_traits>\n" }; return "" }(), "#include <unordered_map>\n", "#include <utility>\n", "#include <variant>\n", "#include <vector>\n\n")
 }
 
 // Emit the C++20 view summary header comment and optional file-level effect summary.
@@ -1508,7 +1556,7 @@ func xarCppExtractFieldTys(fields any, acc any) any {
 	if (!pairp(fields)) {
 		return reverse(acc)
 	} else {
-		_fs, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		return xarCppExtractFieldTys(
 			alTail(fields),
 			alCons(func() any { if alTruthy(hasTy) { return ty }; return nil }(), acc),
@@ -1538,7 +1586,7 @@ func xarCppPrescanStructAccs(modPfx any, slow any, fields any, boxSet any, kw an
 								symbolp(ty),
 								func() any {
 									return func() any {
-										_b, nm := xarStripBang(stringDowncase(alStr(ty)))
+										_, nm := xarStripBang(stringDowncase(alStr(ty)))
 										return alHas(boxSet, nm)
 									}()
 								},
@@ -1551,7 +1599,7 @@ func xarCppPrescanStructAccs(modPfx any, slow any, fields any, boxSet any, kw an
 											symbolp(alHead(ty)),
 											func() any {
 												return func() any {
-													_b, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+													_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 													return alHas(boxSet, hn)
 												}()
 											},
@@ -1593,7 +1641,7 @@ func xarCppPrescanScopeTypes(forms any, acc any) any {
 				alTruthy(xarStrEq2(alStr(alHead(f)), "data", "deftype"))) &&
 			(xarProperListLen(f) >= 2) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-			_ts, traw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+			_, traw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 			return xarCppPrescanScopeTypes(alTail(forms), alPut(acc, stringDowncase(traw), true))
 		} else {
 			return xarCppPrescanScopeTypes(alTail(forms), acc)
@@ -1658,7 +1706,7 @@ func xarCppPrescanExtrasLoop(forms any, modPfx any, kw any, stbl any, cases any,
 			} else if (alTruthy(xarStrEq2(hn, "struct", "defstruct")) &&
 				(flen >= 2) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_ssym, sraw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, sraw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				slow := stringDowncase(sraw)
 				menv := xarEnvWithMod(xarCppEnvEmpty(stbl), modPfx, map[any]any{}, map[any]any{})
 				sshort := xarCppDeclPascal(sraw, modPfx, stbl, kw)
@@ -1672,8 +1720,8 @@ func xarCppPrescanExtrasLoop(forms any, modPfx any, kw any, stbl any, cases any,
 			} else if (alTruthy(xarStrEq2(hn, "data", "deftype")) &&
 				(flen >= 2) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_tsym, traw, tps0 := xarSplitTypeHdr(alHead(alTail(f)))
-				vtps, _evs := xarPartitionTparams(tps0)
+				_, traw, tps0 := xarSplitTypeHdr(alHead(alTail(f)))
+				vtps, _ := xarPartitionTparams(tps0)
 				vs := alTail(alTail(f))
 				tlow := stringDowncase(traw)
 				stbl0 := func() any { if alEqual(hn, "deftype") { return xarPrescanDataVariants(tlow, vs, stbl, cases, modPfx) }; return stbl }()
@@ -1700,7 +1748,7 @@ func xarCppPrescanExtrasLoop(forms any, modPfx any, kw any, stbl any, cases any,
 			} else if (alEqual(hn, "type") &&
 				(flen >= 3) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_tsym, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				cname := xarCppDeclPascal(traw, modPfx, stbl, kw)
 				s0 := xarCppRecordDeclType(modPfx, cname, stbl)
 				s1 := func() any {
@@ -1722,7 +1770,7 @@ func xarCppPrescanExtrasLoop(forms any, modPfx any, kw any, stbl any, cases any,
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
 				alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-				_fsym, fraw, tps0 := xarSplitFnHdr(alHead(alTail(f)))
+				_, fraw, tps0 := xarSplitFnHdr(alHead(alTail(f)))
 				vtps, evs := xarPartitionTparams(tps0)
 				params := alHead(alTail(alTail(f)))
 				rest := alTail(alTail(alTail(f)))
@@ -1732,7 +1780,7 @@ func xarCppPrescanExtrasLoop(forms any, modPfx any, kw any, stbl any, cases any,
 				flow := stringDowncase(fraw)
 				fkey := func() any { if (modPfx == nil) { return flow }; return alCat(modPfx, "/", flow) }()
 				s1 := func() any { if (ptys == nil) { return stbl }; return xarCppPutIn(stbl, "__cpp_fn_ptys", fkey, []any{modPfx, vtpset, ptys}) }()
-				hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _body := xarSplitDefunPartsEv(rest, evset)
+				hasRet, rawRet, _, _, _, _, _, _ := xarSplitDefunPartsEv(rest, evset)
 				isBool := alAnd(
 					hasRet,
 					func() any {
@@ -1757,7 +1805,8 @@ func xarCppPrescanExtrasLoop(forms any, modPfx any, kw any, stbl any, cases any,
 				s2 := func() any { if alTruthy(isBool) { return xarCppPutIn(s1, "__cpp_fn_bool", fkey, true) }; return s1 }()
 				s3 := func() any { if alTruthy(isOpt) { return xarCppPutIn(s2, "__cpp_fn_opt", fkey, true) }; return s2 }()
 				s4 := func() any { if alTruthy(isLst) { return xarCppPutIn(s3, "__cpp_fn_list", fkey, true) }; return s3 }()
-				return xarCppPrescanExtrasLoop(rem, modPfx, kw, s4, cases, scopeTys, definedTys)
+				s5 := func() any { if (alTruthy(hasRet) && (!(vtps == nil)) && (!(xarT15Where(alHead(alTail(f))) == nil))) { return xarCppPutIn(s4, "__cpp_fn_t15_ret", fkey, []any{vtps, rawRet}) }; return s4 }()
+				return xarCppPrescanExtrasLoop(rem, modPfx, kw, s5, cases, scopeTys, definedTys)
 			} else {
 				return xarCppPrescanExtrasLoop(rem, modPfx, kw, stbl, cases, scopeTys, definedTys)
 			}

@@ -156,18 +156,52 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -187,7 +221,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
@@ -2741,19 +2775,21 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	_mscw := func() any { if (alLen(scope) > 0) { return xaeModChkScopeBinds(expanded1, scope) }; return true }()
 	expanded := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, true, authcounts2, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
-	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
+	smap1 := xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)))
 	_smv := xaeSmvProgram(expanded, smap1)
 	_tchk := xaeValidateTopTypes(expanded, smap1)
 	_t12 := xaeT12StaticProgram(expanded, smap1)
-	smap1d := xaeXatPrescanDefs(expanded, smap1)
+	expandedT15 := xaeT15StaticAndRewrite(expanded, smap1)
+	smap1d := xaeXatPrescanDefs(expandedT15, smap1)
 	g1 := xaeGenvWithStructs(genv, smap1d)
-	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expanded))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
-	v, ng := xaeEvalFormsLoop(xaeTraitOrder(expanded), g2, nil)
+	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expandedT15))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
+	v, ng := xaeEvalFormsLoop(xaeTraitOrder(expandedT15), g2, nil)
 	smap2 := xaeGenvStructs(ng)
 	xaeImplChkPending(reverse(alMapGetOr(smap2, alSym("__xat_pending_sup"), nil)), smap2)
+	xaeT15ChkPending(reverse(alMapGetOr(smap2, alSym("__xat_t15_pending"), nil)), smap2)
 	if ((!(alGet(smap2, alSym("__xat_any_gen")) == nil)) ||
 		(!(alGet(smap2, alSym("__xat_any_trait")) == nil))) {
-		xaeXatAuditProgram(expanded, smap2)
+		xaeXatAuditProgram(expandedT15, smap2)
 	} else {
 		_ = true
 	}
@@ -2776,7 +2812,7 @@ func xaeBXaJitCall(args any, genv any) any {
 	fnSym := alSym(fnName)
 	bm0 := xaeGenvBindings(jitEnv0)
 	preVal := alMapGetOr(bm0, fnSym, xaeOkSentinel)
-	_res, jitEnv1 := xaeEvalProgram(forms, jitEnv0)
+	_, jitEnv1 := xaeEvalProgram(forms, jitEnv0)
 	bm1 := xaeGenvBindings(jitEnv1)
 	if (!(alHas(bm1, fnSym))) {
 		return xaeRaise(alCat("Unknown user function in xa-jit-call: ", fnName))
@@ -2787,7 +2823,7 @@ func xaeBXaJitCall(args any, genv any) any {
 			(!(alEq(alAt(fn(), 0), alSym("xae-clo")) || alEq(alAt(fn(), 0), alSym("xae-raw-ctor"))))) {
 			return xaeRaise(alCat("Unknown user function in xa-jit-call: ", fnName))
 		} else {
-			cres, _jitEnv2 := xaeApplyTail(fn, callArgs, jitEnv1)
+			cres, _ := xaeApplyTail(fn, callArgs, jitEnv1)
 			return xaeSingle(cres)
 		}
 	}

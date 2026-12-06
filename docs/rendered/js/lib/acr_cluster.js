@@ -153,7 +153,7 @@ function acr_cluster__namesToAlistLoop(ks, names, acc) {
   } else {
     const k = head(ks);
     if (names.has(k)) {
-      return acr_cluster__namesToAlistLoop(tail(ks), names, cons(cons(k, cons(names.get(k), null)), acc));
+      return acr_cluster__namesToAlistLoop(tail(ks), names, cons(cons(k, cons((names.get(k) ?? null), null)), acc));
     } else {
       return acr_cluster__namesToAlistLoop(tail(ks), names, acc);
     }
@@ -197,7 +197,7 @@ function acr_cluster__broadcastPeersLoop(ks, peers, msg) {
   } else {
     const nid = head(ks);
     if (peers.has(nid)) {
-      acr_cluster__regSend(peers.get(nid), msg);
+      acr_cluster__regSend((peers.get(nid) ?? null), msg);
     }
     return acr_cluster__broadcastPeersLoop(tail(ks), peers, msg);
   }
@@ -219,7 +219,7 @@ function acr_cluster__demonitorMapRefs(keys, refs) {
   } else {
     const key = head(keys);
     if (refs.has(key)) {
-      acr_cluster__demonitor(refs.get(key));
+      acr_cluster__demonitor((refs.get(key) ?? null));
     }
     return acr_cluster__demonitorMapRefs(tail(keys), refs);
   }
@@ -245,7 +245,7 @@ function acr_cluster__findNamesForPid(ks, names, nid, targetKey, acc) {
     return acc;
   } else {
     const k = head(ks);
-    if (al_equal(acr_cluster__localWatchKey(names.get(k), nid), targetKey)) {
+    if (al_equal(acr_cluster__localWatchKey((names.get(k) ?? null), nid), targetKey)) {
       return acr_cluster__findNamesForPid(tail(ks), names, nid, targetKey, cons(k, acc));
     } else {
       return acr_cluster__findNamesForPid(tail(ks), names, nid, targetKey, acc);
@@ -277,7 +277,7 @@ function acr_cluster__evictNamesLoop(ks, state, peers) {
     return state;
   } else {
     const k = head(ks);
-    acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), k, (al_at(state, 0n)).get(k)]);
+    acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), k, ((al_at(state, 0n)).get(k) ?? null)]);
     return acr_cluster__evictNamesLoop(tail(ks), acr_cluster__regUnbindName(k, state), peers);
   }
 }
@@ -336,7 +336,7 @@ function acr_cluster__regMergeAlist(entries, nid, state) {
 /** @param {bigint} peerNid @param {AcrCluster__RegistryPid} peerReg @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps !actors @returns {[ReadonlyMap<bigint, AcrCluster__RegistryPid>, ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>]} */
 function acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons) {
   const hadOld = al_bool(nodeRmons.has(peerNid));
-  const oldRef = (al_truthy(hadOld) ? nodeRmons.get(peerNid) : 0n);
+  const oldRef = (al_truthy(hadOld) ? (nodeRmons.get(peerNid) ?? null) : 0n);
   const _dm = (al_truthy(hadOld) ? acr_cluster__demonitor(oldRef) : null);
   const peerRmons1 = (al_truthy(hadOld) ? mapDel(peerRmons, oldRef) : peerRmons);
   const nodeRmons1 = (al_truthy(hadOld) ? mapDel(nodeRmons, peerNid) : nodeRmons);
@@ -987,7 +987,7 @@ function acr_cluster__tlsAccRemove(st, fd) {
     acr_cluster__tlsaccstateStop(st),
     mapDel(acr_cluster__tlsaccstateHs(st), fd),
     mapDel(conns, fd),
-    mapDel(acr_cluster__tlsaccstateFds(st), conns.get(fd)),
+    mapDel(acr_cluster__tlsaccstateFds(st), (conns.get(fd) ?? null)),
     acr_cluster__tlsaccstateNextSweep(st)
   );
 }
@@ -1004,7 +1004,7 @@ function acr_cluster__tlsAccApply(st, msg) {
     const p = head(tail(__xar_m));
     const fds = acr_cluster__tlsaccstateFds(st);
     if ((al_truthy(pidp(p)) && fds.has(p))) {
-      const fd = fds.get(p);
+      const fd = (fds.get(p) ?? null);
       net.acrTcpClose(fd);
       return acr_cluster__tlsAccRemove(st, fd);
     } else {
@@ -1051,8 +1051,8 @@ function acr_cluster__tlsReapConns(st, ks, cutoffNs) {
   } else {
     const fd = head(ks);
     const hs = acr_cluster__tlsaccstateHs(st);
-    const st1 = ((net.acrTcpReadOpt(fd, 0n, 0n) === null) ? acr_cluster__tlsAccRemove(st, fd) : ((hs.has(fd) && (hs.get(fd) <= cutoffNs)) ? (() => {
-      acr_cluster__tlsCloseWorker(acr_cluster__tlsaccstateConns(st).get(fd), fd);
+    const st1 = ((net.acrTcpReadOpt(fd, 0n, 0n) === null) ? acr_cluster__tlsAccRemove(st, fd) : ((hs.has(fd) && ((hs.get(fd) ?? null) <= cutoffNs)) ? (() => {
+      acr_cluster__tlsCloseWorker((acr_cluster__tlsaccstateConns(st).get(fd) ?? null), fd);
       return acr_cluster__tlsAccRemove(st, fd);
     })() : st));
     return acr_cluster__tlsReapConns(st1, tail(ks), cutoffNs);
@@ -1082,7 +1082,7 @@ function acr_cluster__tlsAccShutdown(conns, ks) {
     return true;
   } else {
     const fd = head(ks);
-    acr_cluster__tlsCloseWorker(conns.get(fd), fd);
+    acr_cluster__tlsCloseWorker((conns.get(fd) ?? null), fd);
     return acr_cluster__tlsAccShutdown(conns, tail(ks));
   }
 }

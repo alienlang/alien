@@ -600,7 +600,7 @@ xaire_to_hex(U) ->
 % -spec xaire_ident_str(any()) -> string() | nil.
 xaire_ident_str(X) ->
     case is_atom(X) of
-        true -> S = symbol_to_string(X),
+        true -> S = al_str(X),
         case (al_len(S) > 0) of
             true -> S;
             false -> nil

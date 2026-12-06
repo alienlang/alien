@@ -121,14 +121,38 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -138,10 +162,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
@@ -802,7 +828,7 @@ func quicDeriveKeysFor(cipher int64, secret string) QKeys {
 // RFC 9001 Section 5.2 Initial secrets (client . server) for the client's original DCID.
 func quicInitialSecrets(odcid string) struct{ Head string; Tail string } {
 	init := tls.hkdfExtract(hexc("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"), odcid)
-	return alCons(tls.hkdfExpandLabel(init, "client in", "", 32), tls.hkdfExpandLabel(init, "server in", "", 32))
+	return struct{ Head string; Tail string }{Head: tls.hkdfExpandLabel(init, "client in", "", 32), Tail: tls.hkdfExpandLabel(init, "server in", "", 32)}
 }
 
 // Build a protected 1-RTT short header packet (spin and key phase bits zero).
@@ -3046,11 +3072,11 @@ func makeAck(sp QSpace) QFrame {
 // local
 func takePending(fs []QFrame, room int64, acc []QFrame) struct{ Head []QFrame; Tail []QFrame } {
 	if (fs == nil) {
-		return alCons(acc, nil)
+		return struct{ Head []QFrame; Tail []QFrame }{Head: acc, Tail: nil}
 	} else {
 		n := alLen(quicEncodeFrame(alHead(fs)))
 		if (n > room) {
-			return alCons(acc, fs)
+			return struct{ Head []QFrame; Tail []QFrame }{Head: acc, Tail: fs}
 		} else {
 			return takePending(alTail(fs), alWrap((room - n)), alCons(alHead(fs), acc))
 		}
@@ -3063,7 +3089,7 @@ func takePending(fs []QFrame, room int64, acc []QFrame) struct{ Head []QFrame; T
 func fillStreams(c QConn, room int64, acc []QFrame, tries int64) struct{ Head QConn; Tail []QFrame } {
 	q := qconnSendq(c)
 	if ((q == nil) || (room < 48) || (tries > 64)) {
-		return alCons(c, acc)
+		return struct{ Head QConn; Tail []QFrame }{Head: c, Tail: acc}
 	} else {
 		sid := alHead(q)
 		rest := alTail(q)
@@ -3122,7 +3148,7 @@ func nextPacket(c QConn, i int64) struct{ Head QConn; Tail []QFrame } {
 	can := ((qcongProbes(cc) > 0) || (alWrap((qcongBif(cc) + 1200)) <= qcongCwnd(cc)))
 	sp1 := qspaceWithAckPending(sp, nil)
 	if (!alTruthy(can)) {
-		return alCons(cset(c, i, sp1), ack)
+		return struct{ Head QConn; Tail []QFrame }{Head: cset(c, i, sp1), Tail: ack}
 	} else {
 		tp := takePending(qspacePending(sp1), room, nil)
 		taken := alHead(tp)
@@ -3131,9 +3157,9 @@ func nextPacket(c QConn, i int64) struct{ Head QConn; Tail []QFrame } {
 		c1 := qconnWithPathResps(c0, imax(0, alWrap((qconnPathResps(c0) - countPathResps(taken, 0)))))
 		if ((i == 2) && (qconnState(c) == 1)) {
 			fr := fillStreams(c1, alWrap((room - used)), nil, 0)
-			return alCons(alHead(fr), append(ack, reverse(taken), reverse(alTail(fr))))
+			return struct{ Head QConn; Tail []QFrame }{Head: alHead(fr), Tail: append(ack, reverse(taken), reverse(alTail(fr)))}
 		} else {
-			return alCons(c1, append(ack, reverse(taken)))
+			return struct{ Head QConn; Tail []QFrame }{Head: c1, Tail: append(ack, reverse(taken))}
 		}
 	}
 }
@@ -3219,7 +3245,7 @@ func buildPacket(c QConn, i int64, fs []QFrame, now int64) struct{ Head QConn; T
 		),
 		alWrap((qcntDropped(cnt) + func() any { if alTruthy(drop) { return 1 }; return 0 }())),
 	)
-	return alCons(addTx(qconnWithCnt(qconnWithCc(cset(c, i, sp2), cc2), cnt2), alLen(pkt)), func() any { if alTruthy(drop) { return "" }; return pkt }())
+	return struct{ Head QConn; Tail string }{Head: addTx(qconnWithCnt(qconnWithCc(cset(c, i, sp2), cc2), cnt2), alLen(pkt)), Tail: func() any { if alTruthy(drop) { return "" }; return pkt }()}
 }
 
 // Transmit a reversed packet list: direct sendto for 1 packet, sendmmsg(2) batch for 2+.
@@ -3557,13 +3583,13 @@ func statsOf(c QConn) QuicStats {
 // local
 func apiOpen(c QConn, bidi bool) struct{ Head QConn; Tail int64 } {
 	if (!(qconnState(c) == 1)) {
-		return alCons(c, -1)
+		return struct{ Head QConn; Tail int64 }{Head: c, Tail: -1}
 	} else {
 		r := flowOpenStream(qconnFlow(c), qconnClient(c), bidi, quicconfigMaxStreamData(qconnCfg(c)))
 		if (r == nil) {
-			return alCons(c, -1)
+			return struct{ Head QConn; Tail int64 }{Head: c, Tail: -1}
 		} else {
-			return alCons(qconnWithFlow(putStream(c, alTail(r)), alHead(r)), qstreamId(alTail(r)))
+			return struct{ Head QConn; Tail int64 }{Head: qconnWithFlow(putStream(c, alTail(r)), alHead(r)), Tail: qstreamId(alTail(r))}
 		}
 	}
 }
@@ -3572,18 +3598,18 @@ func apiOpen(c QConn, bidi bool) struct{ Head QConn; Tail int64 } {
 // local
 func apiSend(c QConn, sid int64, data string, fin bool) struct{ Head QConn; Tail bool } {
 	if ((!(alHas(qconnStreams(c), sid))) || (!(qconnState(c) == 1))) {
-		return alCons(c, nil)
+		return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 	} else {
 		st := alGet(qconnStreams(c), sid)
 		if (alTruthy(qstreamTxFin(st)) ||
 			alTruthy(qstreamTxReset(st)) ||
 			(alTruthy(uniSid(sid)) && (!(alTruthy(localSid(c, sid)))))) {
-			return alCons(c, nil)
+			return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 		} else {
-			return alCons(enqueueSend(
+			return struct{ Head QConn; Tail bool }{Head: enqueueSend(
 				putStream(c, qstreamWithTxFin(qstreamWithTxBuf(st, alCat(qstreamTxBuf(st), data)), fin)),
 				sid,
-			), true)
+			), Tail: true}
 		}
 	}
 }
@@ -3744,16 +3770,16 @@ func apiMigrate(c QConn) struct{ Head QConn; Tail bool } {
 	if ((!alTruthy(qconnClient(c))) ||
 		(!(qconnState(c) == 1)) ||
 		alTruthy(qflowPeerNoMig(qconnFlow(c)))) {
-		return alCons(c, nil)
+		return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 	} else {
 		popped := qcc.cidsPopPeer(qconnCids(c))
 		if (popped == nil) {
-			return alCons(c, nil)
+			return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 		} else {
 			v6 := (bytesFindByte(qconnIp(c), 0, 58) >= 0)
 			b := acr_net.acrUdpBindOpt(func() any { if alTruthy(v6) { return "::" }; return "0.0.0.0" }(), 0)
 			if (b == nil) {
-				return alCons(c, nil)
+				return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
 			} else {
 				nfd := alHead(b)
 				me := self()
@@ -3777,7 +3803,7 @@ func apiMigrate(c QConn) struct{ Head QConn; Tail bool } {
 					2,
 					FRetireConnId{Seq: alHead(alTail(popped))},
 				)
-				return alCons(c2, true)
+				return struct{ Head QConn; Tail bool }{Head: c2, Tail: true}
 			}
 		}
 	}

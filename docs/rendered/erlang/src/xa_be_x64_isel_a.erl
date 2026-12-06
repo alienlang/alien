@@ -107,7 +107,7 @@ xa_be_x64_collect_entry_names(Xs, Acc) ->
             case is_list(X) of
                 true -> xa_be_x64_collect_entry_names(al_cdr(Xs), al_cons(X, Acc));
                 false -> case is_atom(X) of
-                    true -> xa_be_x64_collect_entry_names(al_cdr(Xs), al_cons(symbol_to_string(X), Acc));
+                    true -> xa_be_x64_collect_entry_names(al_cdr(Xs), al_cons(al_str(X), Acc));
                     false -> case (is_list(X) andalso X =/= []) of
                         true -> case al_truthy(xa_air_proper_list_p(X)) of
                             true -> xa_be_x64_collect_entry_names(xa_append_fast(X, al_cdr(Xs)), Acc);

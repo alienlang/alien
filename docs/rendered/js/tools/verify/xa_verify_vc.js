@@ -106,7 +106,7 @@ function xanStAllocFresh(st, desc) {
 function xanStAllocCached(st, key, desc) {
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
-    return cons(tc.get(key), st);
+    return cons((tc.get(key) ?? null), st);
   } else {
     const id = al_at(st, 0n);
     return cons(
@@ -227,7 +227,7 @@ function xanStIntConst(st, n) {
   const key = ("int:" + al_str(n));
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
-    return cons(tc.get(key), st);
+    return cons((tc.get(key) ?? null), st);
   } else {
     const ar = xanStAllocCached(st, key, [sym("var"), ("__c_" + al_str(n)), sym("int")]);
     const id = head(ar);
@@ -255,7 +255,7 @@ function xanStVlen(st, vid) {
   const key = ("vlen:" + al_str(vid));
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
-    return cons(tc.get(key), st);
+    return cons((tc.get(key) ?? null), st);
   } else {
     const ar = xanStAllocCached(st, key, [sym("app"), sym("vlen"), [vid], sym("int")]);
     const lid = head(ar);
@@ -269,7 +269,7 @@ function xanStSizeof(st, tid) {
   const key = ("sizeof:" + al_str(tid));
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
-    return cons(tc.get(key), st);
+    return cons((tc.get(key) ?? null), st);
   } else {
     const ar = xanStAllocCached(st, key, [sym("app"), sym("sizeof"), [tid], sym("int")]);
     const sid = head(ar);
@@ -518,7 +518,7 @@ function xanEvIntOkRbP(st, tid, oks) {
   return al_or(
     xanEvIdInP(tid, oks),
     () => (() => {
-      const d = (al_at(st, 1n)).get(tid);
+      const d = ((al_at(st, 1n)).get(tid) ?? null);
       return (
         (!(d === null))
           ? (
@@ -530,7 +530,7 @@ function xanEvIntOkRbP(st, tid, oks) {
                       ? (
                         pairp(al_at(d, 2n))
                           ? (() => {
-                            const sd = (al_at(st, 1n)).get(head(al_at(d, 2n)));
+                            const sd = ((al_at(st, 1n)).get(head(al_at(d, 2n))) ?? null);
                             return (
                               (!(sd === null))
                                 ? (
@@ -1000,7 +1000,7 @@ function xanUnifyOne(fty0, ak0, tpSet, bind) {
   const fty = xanT12FtyBase(fty0);
   if ((symbolp(fty) && tpSet.has(fty))) {
     if (bind.has(fty)) {
-      const prev = bind.get(fty);
+      const prev = (bind.get(fty) ?? null);
       if (al_truthy(xanKindCompatP(ak, prev))) {
         return cons(true, bind);
       } else if ((al_truthy(xanT12RefKP(prev)) && al_truthy(xanKindCompatP(ak, xanT12RefKBase(prev))))) {
@@ -1119,7 +1119,7 @@ function xanResolveTpArgs(tps, bind, acc) {
   if ((tps === null)) {
     return cons(true, reverse(acc));
   } else if (bind.has(head(tps))) {
-    return xanResolveTpArgs(tail(tps), bind, cons(bind.get(head(tps)), acc));
+    return xanResolveTpArgs(tail(tps), bind, cons((bind.get(head(tps)) ?? null), acc));
   } else {
     return cons(null, null);
   }
@@ -1132,7 +1132,7 @@ function xanLookupStructOp(sym_2, smap, snames) {
   } else {
     const sn = head(snames);
     const sstr = stringDowncase(al_str(sn));
-    const srec = smap.get(sn);
+    const srec = (smap.get(sn) ?? null);
     const fields = al_at(srec, 1n);
     if (al_eq(sym_2, sym_2(("make-" + sstr)))) {
       return [sym("make"), sn, srec];
@@ -1207,11 +1207,11 @@ function xanVcEvalArgsStepK(arg, ek, env, brs, genv, acc) {
 
 /** Derive bidirectional expected field kinds for an ADT constructor call from an outer expected data kind. */
 function xanVcExpectedAdtArgKs(cname, genv, expK) {
-  const vrec = xanGeVmap(genv).get(cname);
+  const vrec = (xanGeVmap(genv).get(cname) ?? null);
   const dname = al_at(vrec, 0n);
   const fspecs = al_at(vrec, 2n);
   if ((pairp(expK) && al_eq(head(expK), sym("data")) && al_eq(head(tail(expK)), dname))) {
-    const drec = xanGeDmap(genv).get(dname);
+    const drec = (xanGeDmap(genv).get(dname) ?? null);
     const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(expK)), new Map());
     const fkr = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
     if (al_truthy(head(fkr))) {
@@ -1364,7 +1364,7 @@ function xanVcEvalCond(expr, env, st, genv) {
     if ((!env.has(expr))) {
       return xanErrCat("Unbound variable in condition: ", al_str(expr));
     } else {
-      const bk = env.get(expr);
+      const bk = (env.get(expr) ?? null);
       const vid = head(bk);
       const k = tail(bk);
       if (al_eq(k, sym("null"))) {
@@ -1742,7 +1742,7 @@ function xanKindDecidableEqP(k, smap, dmap, seen) {
     } else if ((!smap.has(head(tail(k))))) {
       return null;
     } else {
-      const srec = smap.get(head(tail(k)));
+      const srec = (smap.get(head(tail(k))) ?? null);
       const tpBind = xanBindTparams(al_at(srec, 0n), tail(tail(k)), new Map());
       const fkr = xanVcFieldKinds(al_at(srec, 1n), smap, dmap, tpBind, null);
       return (
@@ -1758,7 +1758,7 @@ function xanKindDecidableEqP(k, smap, dmap, seen) {
     } else if ((!dmap.has(head(tail(k))))) {
       return null;
     } else {
-      const drec = dmap.get(head(tail(k)));
+      const drec = (dmap.get(head(tail(k))) ?? null);
       const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(k)), new Map());
       return xanDataVariantsDecidableEqP(al_at(drec, 1n), tpBind, smap, dmap, mapPut(seen, key, true));
     }
@@ -3080,7 +3080,7 @@ function xanVcVecOpRefBr(op, ids, ks, st, nargs) {
               (r2(xanVcProveIndex(s1b, iId, lid, "vec-ref tuple")))(),
               (() => {
                 const ek = nth(c, elemKs);
-                const vd = (al_at(r2, 1n)).get(vId);
+                const vd = ((al_at(r2, 1n)).get(vId) ?? null);
                 if ((al_eq(al_at(vd, 0n), sym("app")) &&
                   al_eq(al_at(vd, 1n), sym("tuple")) &&
                   (c < xanProperListLen(al_at(vd, 2n))))) {
@@ -3544,7 +3544,7 @@ function xanVcCtorInfoOf(tid, terms) {
   if ((!terms.has(tid))) {
     return null;
   } else {
-    const d = terms.get(tid);
+    const d = (terms.get(tid) ?? null);
     if ((al_eq(al_at(d, 0n), sym("app")) &&
       pairp(al_at(d, 1n)) &&
       al_eq(head(al_at(d, 1n)), sym("ctor")))) {
@@ -3590,7 +3590,7 @@ function xanPatWildLikeP(pat, vmap) {
   if ((al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || al_eq(pat, true))) {
     return true;
   } else if ((symbolp(pat) && (!(pat === null)))) {
-    return al_bool((!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))));
+    return al_bool((!(vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))));
   } else if ((pairp(pat) && al_eq(head(pat), sym("or")))) {
     return xanPatsAnyWildLikeP(tail(pat), vmap);
   } else {
@@ -3637,8 +3637,10 @@ function xanVcMatchPat(pat, sv, sk0, env, st, genv, fromOr, isTop, trustInv) {
     return cons(true, [[cons(env, st)], null]);
   } else if (al_truthy(xanNameSymP(pat))) {
     const vmap = xanGeVmap(genv);
-    if ((vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
-      if ((!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), al_at(vmap.get(pat), 0n))))) {
+    if ((vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))) {
+      if ((!(pairp(sk) &&
+        al_eq(head(sk), sym("data")) &&
+        al_eq(head(tail(sk)), al_at((vmap.get(pat) ?? null), 0n))))) {
         return cons(null, ("ADT pattern '" + al_str(pat) + "' does not match scrutinee type " + al_str(sk)));
       } else {
         const bc = xanVcFindBoundCtor(sv, st);
@@ -3734,13 +3736,13 @@ function xanVcMatchPat(pat, sv, sk0, env, st, genv, fromOr, isTop, trustInv) {
  * field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
  */
 function xanVcMatchAdtCtor(hd, pats, sv, sk, env, st, genv, trustInv) {
-  const vrec = xanGeVmap(genv).get(hd);
+  const vrec = (xanGeVmap(genv).get(hd) ?? null);
   const dname = al_at(vrec, 0n);
   const fspecs = al_at(vrec, 2n);
   if ((!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), dname)))) {
     return cons(null, ("ADT pattern '" + al_str(hd) + "' does not match scrutinee type " + al_str(sk)));
   } else {
-    const drec = xanGeDmap(genv).get(dname);
+    const drec = (xanGeDmap(genv).get(dname) ?? null);
     const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(sk)), new Map());
     const fksR = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
     if ((head(fksR) === null)) {
@@ -3951,7 +3953,7 @@ function xanVcExpandAdtSts(sv, sk, sts, genv, acc) {
       al_eq(head(sk), sym("data")) &&
       xanGeDmap(genv).has(head(tail(sk))) &&
       (xanVcFindBoundCtor(sv, st) === null))) {
-      const drec = xanGeDmap(genv).get(head(tail(sk)));
+      const drec = (xanGeDmap(genv).get(head(tail(sk))) ?? null);
       const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(sk)), new Map());
       return xanLetOk(
         (er(xanVcExpandAdtVariants(al_at(drec, 1n), sv, sk, tpBind, st, genv, null)))(),
@@ -3965,7 +3967,7 @@ function xanVcExpandAdtSts(sv, sk, sts, genv, acc) {
 
 /** Check if pattern `p` is a refutable ADT/struct constructor pattern (directly or inside `(or ...)`). */
 function xanPatIsCtorRefutP(p, vmap, smap) {
-  if ((symbolp(p) && (!(p === null)) && vmap.has(p) && (al_at(vmap.get(p), 2n) === null))) {
+  if ((symbolp(p) && (!(p === null)) && vmap.has(p) && (al_at((vmap.get(p) ?? null), 2n) === null))) {
     return true;
   } else if ((pairp(p) && al_eq(head(p), sym("or")))) {
     return xanPatsAnyCtorRefutP(tail(p), vmap, smap);
@@ -4135,7 +4137,7 @@ function xanStEventList(sts, kind, tids, acc) {
  */
 function xanEvPatShape(pat, vmap) {
   if (al_truthy(xanNameSymP(pat))) {
-    if ((vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
+    if ((vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))) {
       return pat;
     } else {
       return sym("_");
@@ -4157,7 +4159,7 @@ function xanEvPatShape(pat, vmap) {
 
 /** Is term sv an ADT constructor application built on this path (a freshly constructed, well-formed value)? */
 function xanEvCtorTermP(sv, st) {
-  const d = (al_at(st, 1n)).get(sv);
+  const d = ((al_at(st, 1n)).get(sv) ?? null);
   return (
     al_bool((!(d === null))) &&
     (
@@ -4261,7 +4263,7 @@ function xanVcRetypeCtorBrs(brs, expK, genv, acc) {
             return b;
           } else {
             const vn = head(ci);
-            const drec = xanGeDmap(genv).get(head(tail(bk)));
+            const drec = (xanGeDmap(genv).get(head(tail(bk))) ?? null);
             const vrec = ((drec === null) ? null : assoc(vn, al_at(drec, 1n)));
             if ((vrec === null)) {
               return b;

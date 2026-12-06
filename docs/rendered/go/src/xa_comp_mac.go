@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -2149,7 +2173,9 @@ func xaTypeUniqueBase(typ any) any {
 			s := alStr(alHead(typ))
 			base := func() any { if (alLen(s) > 1) { return stringDowncase(alSub(s, 1, alLen(s))) }; return "" }()
 			argc := xaListLen(alTail(typ))
-			if alEqual(base, "vec") {
+			if alEqual(base, "record") {
+				return "map"
+			} else if alEqual(base, "vec") {
 				if alEqual(argc, 1) {
 					return "vec"
 				} else if (alEqual(argc, 2) && (!(xaVecnParse(typ) == nil))) {
@@ -2243,6 +2269,7 @@ func xaBuiltinTypeNameP(s any) any {
 		"tuple",
 		"future",
 		"or",
+		"record",
 	)
 }
 
@@ -2370,8 +2397,10 @@ func xaParseTparamsOrdLoop(ps any, nstr any, seen_tp any, seen_eff any, acc any)
 		} else {
 			raw := alStr(p)
 			low := stringDowncase(raw)
-			if (alEqual(alLen(raw), 0) || (stringFind(raw, "/", 0) >= 0)) {
+			if (alEqual(alLen(raw), 0) || (stringFind(raw, "/", 0) >= 0) || alEqual(alAt(raw, 0), 32)) {
 				panic(alCat("Type error: invalid type parameter ", alCat(raw, alCat(" in ", nstr))))
+			} else if alEqual(alAt(raw, 0), 58) {
+				panic(alCat("Type error: keyword ", alCat(raw, " is not a type parameter")))
 			} else if alEqual(alAt(raw, 0), 33) {
 				ename := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
 				if (alEqual(alLen(ename), 0) ||
@@ -2430,11 +2459,25 @@ func xaHdrEffparamsOnly(ps any, acc any) any {
 	}
 }
 
-// Parses a plain or generic `(Name T1 ... !e ...)` type header into
+// Wave-T15 hardening of a declared type, trait or associated type name: a keyword (`:foo`) or a name starting
+// with a space (spellable only as `| x|`) is rejected, so no declaration can collide with a keyword marker or with
+// the reserved space-led encodings of the checker.
+func xaDeclNameBadP(x any) any {
+	return (symbolp(x) &&
+		(!(x == nil)) &&
+		(alLen(alStr(x)) > 0) &&
+		(alEqual(alAt(alStr(x), 0), 58) || alEqual(alAt(alStr(x), 0), 32)))
+}
+
+// Parses a plain or generic `(Name T1 ... !e ...)` type header (a space-led name fails with the reserved-name
+// diagnostic of `xa-rec-chk-decl-name`, a keyword name as an invalid type name) into
 // `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
 // marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 func xaParseTypeHdr(hdr any, errpfx any) any {
-	if symbolp(hdr) {
+	if alTruthy(xaDeclNameBadP(func() any { if pairp(hdr) { return alHead(hdr) }; return hdr }())) {
+		_sp := xaRecChkDeclName(alStr(func() any { if pairp(hdr) { return alHead(hdr) }; return hdr }()))
+		panic(alCat("Type error: invalid type name ", alStr(func() any { if pairp(hdr) { return alHead(hdr) }; return hdr }())))
+	} else if symbolp(hdr) {
 		return []any{stringDowncase(alStr(hdr)), 0, nil, nil}
 	} else if (pairp(hdr) && alTruthy(xaProperListP(hdr)) && symbolp(alHead(hdr))) {
 		nstr := stringDowncase(alStr(alHead(hdr)))
@@ -2479,9 +2522,26 @@ func xaTrHdrParamSym(p any, nstr any) any {
 	}
 }
 
+// Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
+// that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
+// type parameter (zero uses in the repository).
+func xaHdrKwClass(ps any) any {
+	p := alHead(ps)
+	if ((symbolp(p) && (!(p == nil)) && (alLen(alStr(p)) > 0) && alEqual(alAt(alStr(p), 0), 58)) == nil) {
+		return nil
+	} else if (alEqual(stringDowncase(alStr(p)), ":where") == nil) {
+		panic(alCat("Type error: keyword ", alCat(alStr(p), " is not a type parameter")))
+	} else if (pairp(alTail(ps)) == nil) {
+		panic("Type error: :where needs at least one constraint")
+	} else {
+		return alSym("where")
+	}
+}
+
 // Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
+// A Wave-T15 `:where` tail ends the parameter list; its constraints are read by the trait passes.
 func xaParseFnTparamsLoop(ps any, nstr any, seen_tp any, seen_eff any, tp_acc any, eff_acc any) any {
-	if (ps == nil) {
+	if ((ps == nil) || (pairp(ps) && alTruthy(xaHdrKwClass(ps)))) {
 		return []any{reverse(tp_acc), reverse(eff_acc)}
 	} else {
 		p := xaTrHdrParamSym(alHead(ps), nstr)
@@ -2490,7 +2550,7 @@ func xaParseFnTparamsLoop(ps any, nstr any, seen_tp any, seen_eff any, tp_acc an
 		} else {
 			raw := alStr(p)
 			low := stringDowncase(raw)
-			if (alEqual(alLen(raw), 0) || (stringFind(raw, "/", 0) >= 0)) {
+			if (alEqual(alLen(raw), 0) || (stringFind(raw, "/", 0) >= 0) || alEqual(alAt(raw, 0), 32)) {
 				panic(alCat("Type error: invalid type parameter ", alCat(raw, alCat(" in ", nstr))))
 			} else if alEqual(alAt(raw, 0), 33) {
 				ename := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
@@ -2700,6 +2760,26 @@ func xaParseFnTypeEff(eff any, effset any, checkScope any) any {
 	}
 }
 
+// Trait arity of an associated type name `hs` in macro-expansion `stbl` (before Pass B), or nil.
+// Always nil when `isstypes` is true so post-Pass-B typechecking never defers unnormalized projections.
+func xaMacAssocArity(hs any, stbl any, isstypes any) any {
+	if (alTruthy(isstypes) || (stbl == nil)) {
+		return nil
+	} else {
+		at := xaAvlGet("__assoc_types", stbl)
+		if (at == nil) {
+			return nil
+		} else {
+			h := xaAvlGet(hs, alTail(at))
+			if (h == nil) {
+				return nil
+			} else {
+				return alTail(h)
+			}
+		}
+	}
+}
+
 // Queries declared type existence and generic arity from either the typechecker's `stypes` or macro AVL table.
 func xaLookupTdeclInfo(nm any, stbl any, isstypes any) any {
 	if (stbl == nil) {
@@ -2886,7 +2966,20 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 			args := alTail(expr)
 			argc := xaListLen(args)
 			td := xaLookupTdeclInfo(s, stbl, isstypes)
-			if alTruthy(xaSymTypeQuoteP(expr)) {
+			if alTruthy(xaRecTypeP(expr)) {
+				if ((!(intarg == nil)) && alTruthy(xaRecUniqueP(expr))) {
+					return nil
+				} else {
+					return xaIsTypeExprLoop(
+						xaPushTargsTag(reverse(xaRecRawFieldTypes(expr)), true, rem),
+						stbl,
+						isstypes,
+						tpset,
+						allow_alltp,
+						strict,
+					)
+				}
+			} else if alTruthy(xaSymTypeQuoteP(expr)) {
 				if (xaSymQuoteExprName(expr) == nil) {
 					return nil
 				} else {
@@ -3029,6 +3122,18 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 				} else {
 					return nil
 				}
+			} else if alTruthy(func() any {
+				aar := xaMacAssocArity(s, stbl, isstypes)
+				return alAnd(aar, func() any { return alEqual(aar, argc) })
+			}()) {
+				return xaIsTypeExprLoop(
+					xaPushTargsTag(reverse(args), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					strict,
+				)
 			} else {
 				return nil
 			}
@@ -3125,203 +3230,253 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 				}
 			}
 		} else if (pairp(expr) && alTruthy(xaProperListP(expr)) && symbolp(alHead(expr))) {
-			hs := stringDowncase(alStr(alHead(expr)))
-			args := alTail(expr)
-			td := xaLookupTdeclInfo(hs, stbl, isstypes)
-			got := xaListLen(args)
-			if alTruthy(xaSymTypeQuoteP(expr)) {
-				_qn := xaSymTypeQuoteName(expr)
-				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-			} else if (!(xaVecnParse(expr) == nil)) {
-				pr := xaVecnParse(expr)
-				_n := xaVecnNormLen(pr, expr, stbl, isstypes, tpset, allow_alltp)
-				if (alEqual(alAt(hs, 0), 33) && (!(intarg == nil))) {
-					panic("Type error: uniqueness annotation ! is only allowed at top level")
-				} else if alEqual(nth(0, pr), "vec") {
-					return xaNormTypeValidateCore(
-						alCons(alCons(nth(1, pr), true), rem),
-						stbl,
-						isstypes,
-						tpset,
-						allow_alltp,
-						partial,
-						pending,
-					)
-				} else {
-					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-				}
-			} else if ((alLen(hs) > 0) && alEqual(alAt(hs, 0), 33)) {
-				if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
-					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-				} else if alTruthy(intarg) {
-					panic("Type error: uniqueness annotation ! is only allowed at top level")
-				} else {
-					_ub := xaTypeUniqueBase(expr)
-					return xaNormTypeValidateCore(
-						xaPushTargsTag(reverse(args), true, rem),
-						stbl,
-						isstypes,
-						tpset,
-						allow_alltp,
-						partial,
-						pending,
-					)
-				}
-			} else if ((!(td == nil)) && (nth(1, td) > 0)) {
-				want := nth(1, td)
-				if (!(alEqual(want, got))) {
-					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
-				} else {
-					return xaNormTypeValidateCore(
-						xaPushTargsTag(reverse(args), true, rem),
-						stbl,
-						isstypes,
-						tpset,
-						allow_alltp,
-						partial,
-						pending,
-					)
-				}
-			} else if alTruthy(xaBuiltinTypeCtorP(hs)) {
-				if alEqual(hs, "struct") {
-					if ((!(alEqual(got, 1))) || (symbolp(alHead(args)) == nil)) {
-						panic("Type error: invalid struct type specifier")
-					} else {
-						return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
-					}
-				} else if (alEqual(hs, "vec") ||
-					alEqual(hs, "list") ||
-					alEqual(hs, "pvec") ||
-					alEqual(hs, "?") ||
-					alEqual(hs, "future") ||
-					alEqual(hs, "pid")) {
-					if (!(alEqual(got, 1))) {
-						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 1 type argument, got ", alStr(got)))))
-					} else {
-						return xaNormTypeValidateCore(
-							xaPushTargsTag(reverse(args), true, rem),
-							stbl,
-							isstypes,
-							tpset,
-							allow_alltp,
-							partial,
-							pending,
-						)
-					}
-				} else if alEqual(hs, "or") {
-					nn := xaOrNonnilArgs(args, nil)
-					if (got < 2) {
-						panic(alCat("Type error: Type or expects at least 2 type arguments, got ", alStr(got)))
-					} else if (nn == nil) {
-						panic("Type error: union type or cannot contain only nil")
-					} else {
-						return xaNormTypeValidateCore(
-							xaPushTargsTag(reverse(nn), true, rem),
-							stbl,
-							isstypes,
-							tpset,
-							allow_alltp,
-							partial,
-							pending,
-						)
-					}
-				} else if (alEqual(hs, "map") || alEqual(hs, "pair")) {
-					if (!(alEqual(got, 2))) {
-						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 2 type arguments, got ", alStr(got)))))
-					} else {
-						return xaNormTypeValidateCore(
-							xaPushTargsTag(reverse(args), true, rem),
-							stbl,
-							isstypes,
-							tpset,
-							allow_alltp,
-							partial,
-							pending,
-						)
-					}
-				} else if alEqual(hs, "values") {
-					if (got < 1) {
-						panic("Type error: Type values expects at least 1 type argument, got 0")
-					} else if (alTruthy(intarg) && (!(alEq(intarg, alSym("fnret"))))) {
-						panic(alCat("Type error: (values ...) is only allowed as a return type, got ", formatSexp(expr)))
-					} else {
-						return xaNormTypeValidateCore(
-							xaPushTargsTag(reverse(args), true, rem),
-							stbl,
-							isstypes,
-							tpset,
-							allow_alltp,
-							partial,
-							pending,
-						)
-					}
-				} else if alEqual(hs, "tuple") {
-					if (got < 1) {
-						panic("Type error: tuple expects at least 1 type argument")
-					} else {
-						return xaNormTypeValidateCore(
-							xaPushTargsTag(reverse(args), true, rem),
-							stbl,
-							isstypes,
-							tpset,
-							allow_alltp,
-							partial,
-							pending,
-						)
-					}
-				} else if alEqual(hs, "fn") {
-					if (((!(alEqual(got, 2))) && (!(alEqual(got, 3)))) || (xaProperListP(alHead(args)) == nil)) {
-						panic("Type error: invalid fn type specifier")
-					} else {
-						_eff := func() any { if alEqual(got, 3) { return xaParseFnTypeEff(nth(2, args), nil, nil) }; return nil }()
-						return xaNormTypeValidateCore(
-							xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), alSym("fnret")), rem)),
-							stbl,
-							isstypes,
-							tpset,
-							allow_alltp,
-							partial,
-							pending,
-						)
-					}
-				} else {
-					panic(alCat("Type error: invalid type expression ", alStr(expr)))
-				}
-			} else if (td == nil) {
-				if alTruthy(xaPrimTypeNameP(hs)) {
-					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 0 type arguments, got ", alStr(got)))))
-				} else if alTruthy(partial) {
-					return xaNormTypeValidateCore(
-						xaPushTargsTag(reverse(args), true, rem),
-						stbl,
-						isstypes,
-						tpset,
-						allow_alltp,
-						partial,
-						true,
-					)
-				} else {
-					panic(alCat("Type error: unknown parameterized type ", hs))
-				}
+			return xaNormTypeValidateApp(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+		} else {
+			panic(alCat("Type error: invalid type expression ", alStr(expr)))
+		}
+	}
+}
+
+// Pair arm of `xa-norm-type-validate-core`: validates one parameterized application `(head args ...)` (records,
+// singleton quotes, length-indexed vectors, unique containers, declared generics and builtin constructors) and
+// continues the worklist. Split out so the core walker stays under the function size cap.
+func xaNormTypeValidateApp(expr any, intarg any, rem any, stbl any, isstypes any, tpset any, allow_alltp any, partial any, pending any) any {
+	hs := stringDowncase(alStr(alHead(expr)))
+	args := alTail(expr)
+	td := xaLookupTdeclInfo(hs, stbl, isstypes)
+	got := xaListLen(args)
+	if alTruthy(xaRecTypeP(expr)) {
+		return xaNormTypeValidateRec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+	} else if alTruthy(xaSymTypeQuoteP(expr)) {
+		_qn := xaSymTypeQuoteName(expr)
+		return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+	} else if (!(xaVecnParse(expr) == nil)) {
+		pr := xaVecnParse(expr)
+		_n := xaVecnNormLen(pr, expr, stbl, isstypes, tpset, allow_alltp)
+		if (alEqual(alAt(hs, 0), 33) && (!(intarg == nil))) {
+			panic("Type error: uniqueness annotation ! is only allowed at top level")
+		} else if alEqual(nth(0, pr), "vec") {
+			return xaNormTypeValidateCore(
+				alCons(alCons(nth(1, pr), true), rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				partial,
+				pending,
+			)
+		} else {
+			return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+		}
+	} else if ((alLen(hs) > 0) && alEqual(alAt(hs, 0), 33)) {
+		if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
+			return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+		} else if alTruthy(intarg) {
+			panic("Type error: uniqueness annotation ! is only allowed at top level")
+		} else {
+			_ub := xaTypeUniqueBase(expr)
+			return xaNormTypeValidateCore(
+				xaPushTargsTag(reverse(args), true, rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				partial,
+				pending,
+			)
+		}
+	} else if ((!(td == nil)) && (nth(1, td) > 0)) {
+		want := nth(1, td)
+		if (!(alEqual(want, got))) {
+			panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
+		} else {
+			return xaNormTypeValidateCore(
+				xaPushTargsTag(reverse(args), true, rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				partial,
+				pending,
+			)
+		}
+	} else if alTruthy(xaBuiltinTypeCtorP(hs)) {
+		if alEqual(hs, "struct") {
+			if ((!(alEqual(got, 1))) || (symbolp(alHead(args)) == nil)) {
+				panic("Type error: invalid struct type specifier")
 			} else {
-				want := nth(1, td)
-				if (!(alEqual(want, got))) {
-					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
-				} else {
-					return xaNormTypeValidateCore(
-						xaPushTargsTag(reverse(args), true, rem),
-						stbl,
-						isstypes,
-						tpset,
-						allow_alltp,
-						partial,
-						pending,
-					)
-				}
+				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+			}
+		} else if (alEqual(hs, "vec") ||
+			alEqual(hs, "list") ||
+			alEqual(hs, "pvec") ||
+			alEqual(hs, "?") ||
+			alEqual(hs, "future") ||
+			alEqual(hs, "pid")) {
+			if (!(alEqual(got, 1))) {
+				panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 1 type argument, got ", alStr(got)))))
+			} else {
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(args), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
+			}
+		} else if alEqual(hs, "or") {
+			nn := xaOrNonnilArgs(args, nil)
+			if (got < 2) {
+				panic(alCat("Type error: Type or expects at least 2 type arguments, got ", alStr(got)))
+			} else if (nn == nil) {
+				panic("Type error: union type or cannot contain only nil")
+			} else {
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(nn), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
+			}
+		} else if (alEqual(hs, "map") || alEqual(hs, "pair")) {
+			if (!(alEqual(got, 2))) {
+				panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 2 type arguments, got ", alStr(got)))))
+			} else {
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(args), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
+			}
+		} else if alEqual(hs, "values") {
+			if (got < 1) {
+				panic("Type error: Type values expects at least 1 type argument, got 0")
+			} else if (alTruthy(intarg) && (!(alEq(intarg, alSym("fnret"))))) {
+				panic(alCat("Type error: (values ...) is only allowed as a return type, got ", formatSexp(expr)))
+			} else {
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(args), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
+			}
+		} else if alEqual(hs, "tuple") {
+			if (got < 1) {
+				panic("Type error: tuple expects at least 1 type argument")
+			} else {
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(args), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
+			}
+		} else if alEqual(hs, "fn") {
+			if (((!(alEqual(got, 2))) && (!(alEqual(got, 3)))) || (xaProperListP(alHead(args)) == nil)) {
+				panic("Type error: invalid fn type specifier")
+			} else {
+				_eff := func() any { if alEqual(got, 3) { return xaParseFnTypeEff(nth(2, args), nil, nil) }; return nil }()
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(alHead(args)), true, alCons(alCons(nth(1, args), alSym("fnret")), rem)),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
 			}
 		} else {
 			panic(alCat("Type error: invalid type expression ", alStr(expr)))
 		}
+	} else if (td == nil) {
+		aar := xaMacAssocArity(hs, stbl, isstypes)
+		if (!(aar == nil)) {
+			if (!(alEqual(aar, got))) {
+				panic(alCat("Type error: associated type ", alCat(hs, alCat(" expects ", alCat(alStr(aar), alCat(func() any { if alEqual(aar, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
+			} else {
+				return xaNormTypeValidateCore(
+					xaPushTargsTag(reverse(args), true, rem),
+					stbl,
+					isstypes,
+					tpset,
+					allow_alltp,
+					partial,
+					pending,
+				)
+			}
+		} else if alTruthy(xaPrimTypeNameP(hs)) {
+			panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 0 type arguments, got ", alStr(got)))))
+		} else if alTruthy(partial) {
+			return xaNormTypeValidateCore(
+				xaPushTargsTag(reverse(args), true, rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				partial,
+				true,
+			)
+		} else {
+			panic(alCat("Type error: unknown parameterized type ", hs))
+		}
+	} else {
+		want := nth(1, td)
+		if (!(alEqual(want, got))) {
+			panic(alCat("Type error: Type ", alCat(hs, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " type argument, got " }; return " type arguments, got " }(), alStr(got)))))))
+		} else {
+			return xaNormTypeValidateCore(
+				xaPushTargsTag(reverse(args), true, rem),
+				stbl,
+				isstypes,
+				tpset,
+				allow_alltp,
+				partial,
+				pending,
+			)
+		}
+	}
+}
+
+// Record arm of `xa-norm-type-validate-app`: parses the field grammar (keys, duplicates, `&open` placement),
+// rejects `!record` below the top level and an undeclared row variable, and queues every field type as a type
+// argument.
+func xaNormTypeValidateRec(expr any, intarg any, rem any, stbl any, isstypes any, tpset any, allow_alltp any, partial any, pending any) any {
+	pr := xaRecParse(expr)
+	rv := xaRecPRow(pr)
+	if ((!(intarg == nil)) && alTruthy(xaRecUniqueP(expr))) {
+		panic("Type error: uniqueness annotation ! is only allowed at top level")
+	} else if ((!(rv == nil)) &&
+		(!(stbl == nil)) &&
+		(alAnd((!(tpset == nil)), func() any { return xaSbHasP(rv, tpset) }) == nil) &&
+		(alAnd(allow_alltp, func() any { return xaAllTparamsHasP(rv, stbl, isstypes) }) == nil)) {
+		panic(alCat("Type error: row variable ", alCat(rv, " is not declared in the header")))
+	} else {
+		return xaNormTypeValidateCore(
+			xaPushTargsTag(reverse(xaRecRawFieldTypes(expr)), true, rem),
+			stbl,
+			isstypes,
+			tpset,
+			allow_alltp,
+			partial,
+			pending,
+		)
 	}
 }
 
@@ -3469,6 +3624,8 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 	} else if (!(xaVecnParse(typ) == nil)) {
 		pr := xaVecnParse(typ)
 		return xaVecnDesc(nth(0, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp))
+	} else if alTruthy(xaRecTypeP(typ)) {
+		return xaRecCode(typ, []any{stbl, isstypes, tpset, allow_alltp})
 	} else if alTruthy(xaTypeIsUniqueP(typ)) {
 		return xaTypeUniqueBase(typ)
 	} else if stringp(typ) {
@@ -3671,6 +3828,8 @@ func xaTypCompatCoreP(t1 any, t2 any) any {
 		return true
 	} else if alTruthy(xaSymWidenOkP(t1, t2)) {
 		return true
+	} else if (alTruthy(xaTypRecCodeP(t1)) || alTruthy(xaTypRecCodeP(t2))) {
+		return alAnd(xaTypMapLikeP(t1), func() any { return xaTypMapLikeP(t2) })
 	} else if (alTruthy(xaTypIsVecnP(t1)) || alTruthy(xaTypIsVecnP(t2))) {
 		return xaTypVecnCompatP(t1, t2)
 	} else if (alTruthy(xaTypIsStructP(t1)) && alEqual(t2, "vec")) {

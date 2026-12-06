@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 9 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 10 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -25,11 +25,18 @@ def xao_guard_keep_all(forms: list[Any]):
     n = xao_prog_ast_size(forms)
     return (forms, [xao_count_defuns(forms, 0), 0, 0, n, n, 0], None)
 
-# Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
-# top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
-# otherwise defs that call known macros are kept verbatim and restored by position.
+# Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes.
 def xao_optimize_program_guarded_res(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, res: list[Any]):
-    if (al_truthy(al_at(res, 1)) or al_truthy(al_at(res, 4))):
+    return xao_optimize_program_guarded_res_lg(forms, laws, max_iters, node_cap, require_lean_cert, res, al_bool((not al_truthy(require_lean_cert))))
+
+# Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+# trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+# macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+# known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+def xao_optimize_program_guarded_res_lg(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, res: list[Any], litget: bool):
+    if (al_truthy(al_at(res, 1)) or
+        al_truthy(al_at(res, 4)) or
+        al_truthy(xao_t15_unsafe_forms_p(forms))):
         return xao_guard_keep_all(forms)
     else:
         sc = xao_mg_scan_toplevel(forms, None, al_at(res, 0))
@@ -41,7 +48,7 @@ def xao_optimize_program_guarded_res(forms: list[Any], laws, max_iters: int, nod
             mod_tdecls = (al_at(res, 5) if (al_len(res) > 5) else {})
             shadow = xao_shadow_merge(al_at(res, 3), xao_collect_top_shadow(forms, {}))
             if al_num_eq(al_len(macros), 0):
-                return xao_optimize_program_cert_with_shadow_ex_t(
+                return xao_optimize_program_cert_with_shadow_ex_tl(
                     forms,
                     laws,
                     max_iters,
@@ -49,12 +56,13 @@ def xao_optimize_program_guarded_res(forms: list[Any], laws, max_iters: int, nod
                     require_lean_cert,
                     shadow,
                     mod_exps1,
-                    mod_tdecls
+                    mod_tdecls,
+                    litget
                 )
             else:
                 pforms, n = xao_mg_protect_loop(forms, macros, None, 0)
                 if al_num_eq(n, 0):
-                    return xao_optimize_program_cert_with_shadow_ex_t(
+                    return xao_optimize_program_cert_with_shadow_ex_tl(
                         forms,
                         laws,
                         max_iters,
@@ -62,10 +70,11 @@ def xao_optimize_program_guarded_res(forms: list[Any], laws, max_iters: int, nod
                         require_lean_cert,
                         shadow,
                         mod_exps1,
-                        mod_tdecls
+                        mod_tdecls,
+                        litget
                     )
                 else:
-                    oforms, sv, crecs = xao_optimize_program_cert_with_shadow_ex_t(
+                    oforms, sv, crecs = xao_optimize_program_cert_with_shadow_ex_tl(
     pforms,
     laws,
     max_iters,
@@ -73,7 +82,8 @@ def xao_optimize_program_guarded_res(forms: list[Any], laws, max_iters: int, nod
     require_lean_cert,
     shadow,
     mod_exps1,
-    mod_tdecls
+    mod_tdecls,
+    litget
 )
                     rr = xao_mg_restore_loop(forms, oforms, macros, None)
                     if (head(rr) is None):
@@ -200,7 +210,7 @@ def xao_run_optimize_file(opts: XaoOptsMap) -> int:
                                             )(al_at(sv, 2))
                                     )(al_at(sv, 1))
                             )(al_at(sv, 0))
-                    )(*(xao_optimize_program_guarded_res(al_at(pf, 0), laws, iters, ncap, al_bool((not (lean_proof_path is None))), al_at(pf, 1))))
+                    )(*(xao_optimize_program_guarded_res_lg(al_at(pf, 0), laws, iters, ncap, al_bool((not (lean_proof_path is None))), al_at(pf, 1), (al_bool((lean_proof_path is None)) and al_bool((not al_truthy(opts.get("equiv-orig"))))))))
             )(opts.get("iters"), opts.get("node-cap"), opts.get("out"), opts.get("stats"))
         )
 

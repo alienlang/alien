@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -516,6 +516,19 @@ def xa_mac_top_count_new(acc, prev, cnt, lim):
     else:
         return xa_mac_top_count_new(tail(acc), prev, xa_mac_count_nodes_spine(head(acc), None, (cnt + 1), lim), lim)
 
+# Scopes `stbl` with `__fn_tparams` when a `__xa_mod_top` form wraps a generic `def`/`defun`, so `let` binder
+# validation inside module-scoped generics sees the function's type parameters.
+def xa_mac_mod_top_stbl(inner, stbl):
+    if (pairp(inner) and
+        symbolp(head(inner)) and
+        pairp(tail(inner)) and
+        pairp(nth(1, inner)) and
+        al_truthy(xa_str_in(string_downcase(str(head(inner))), "def", "def-", "defun", "defun-local"))):
+        hi = xa_parse_fn_hdr(nth(1, inner), "Function error")
+        return xa_avl_put("__fn_tparams", xa_str_list_to_avl(nth(2, hi), None), stbl)
+    else:
+        return stbl
+
 # Check the size of newly emitted forms before expanding the next top-level form.
 def xa_mac_top_next(forms, stbl, gid, acc, prev, lim, cnt):
     n = (cnt if (lim is None) else xa_mac_top_count_new(acc, prev, cnt, lim))
@@ -547,7 +560,7 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
                 if (xa_mac_has_match_loop([inner]) is None):
                     return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
                 else:
-                    rw = xa_mac_rw_eval(inner, None, stbl, gid)
+                    rw = xa_mac_rw_eval(inner, None, xa_mac_mod_top_stbl(inner, stbl), gid)
                     return xa_mac_top_next(rem, stbl, tail(rw), cons([sym("__xa_mod_top"), nth(1, f), head(rw)], acc), acc, lim, cnt)
             elif (al_equal(hn, "defun") or
                 al_equal(hn, "defun-local") or

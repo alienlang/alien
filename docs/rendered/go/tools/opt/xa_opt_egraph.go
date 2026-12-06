@@ -108,7 +108,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -128,11 +128,33 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Construct an empty 8-slot HAMT-backed e-graph state vector.
 func xaoEgEmpty() any {
@@ -365,13 +387,13 @@ func xaoEnodeToNdata(enode any, rawtbl XaoRawTable, impureFns any, shadow XaoSha
 // Register a newly interned operator application node ID in the op-indexed HAMT.
 func xaoAddOpnid(op AlSym, nid int64, opNids XaoOpnidsMap) XaoOpnidsMap {
 	old := alMapGetOr(opNids, op, nil)
-	return alPut(opNids, op, alCons(nid, old))
+	return alNarrow[XaoOpnidsMap](alPut(opNids, op, alCons(nid, old)))
 }
 
 // Linear-map variant registering an operator node ID during congruence-closure rebuild.
 func xaoAddOpnidLin(op AlSym, nid int64, opNids XaoUniqOpnidsMap) XaoUniqOpnidsMap {
 	old := alMapGetOr(opNids, op, nil)
-	return alPut(opNids, op, alCons(nid, old))
+	return alNarrow[XaoUniqOpnidsMap](alPut(opNids, op, alCons(nid, old)))
 }
 
 // Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
@@ -771,11 +793,11 @@ func xaoEmatchPat(pat any, cid int64, env XaoSymIntMap, eg []any) []XaoSymIntMap
 // Look up existing canonical e-class IDs for every argument of a candidate RHS pattern.
 func xaoRhsResolveArgs(pats []any, env XaoSymIntMap, eg []any, acc XaoIntList) struct{ Head bool; Tail XaoIntList } {
 	if (pats == nil) {
-		return alCons(true, reverse(acc))
+		return struct{ Head bool; Tail XaoIntList }{Head: true, Tail: reverse(acc)}
 	} else {
 		rc := xaoRhsResolve(alHead(pats), env, eg)
 		if (rc == nil) {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail XaoIntList }{Head: nil, Tail: nil}
 		} else {
 			return xaoRhsResolveArgs(alTail(pats), env, eg, alCons(rc, acc))
 		}
@@ -1080,7 +1102,7 @@ func xaoReverseMapLists[K any, V any](ks []K, src map[K][]V, dst map[K][]V) map[
 // Seed the relevant-operator map with the constant-foldable fixnum ops (`fx+`, `fx-`, `fx*`) so pure fixnum
 // arithmetic always enters the e-graph.
 func xaoAddCfOps(m XaoSymSet) XaoSymSet {
-	return alPut(alPut(alPut(m, alSym("fx+"), true), alSym("fx-"), true), alSym("fx*"), true)
+	return alNarrow[XaoSymSet](alPut(alPut(alPut(m, alSym("fx+"), true), alSym("fx-"), true), alSym("fx*"), true))
 }
 
 // Compile parsed laws into forward and (for non-swap bidirectional laws) backward directed rules indexed by head operator and law name.
@@ -1970,13 +1992,13 @@ func xaoFlipDir(dir AlSym) AlSym {
 // Add a directed edge entry to the proof-graph adjacency map.
 func xaoAddAdj(u int64, v int64, fwdP bool, edge []any, adj XaoAdjMap) XaoAdjMap {
 	old := alMapGetOr(adj, u, nil)
-	return alPut(adj, u, alCons([]any{v, fwdP, edge}, old))
+	return alNarrow[XaoAdjMap](alPut(adj, u, alCons([]any{v, fwdP, edge}, old)))
 }
 
 // Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
 func xaoAddAdjLin(u int64, v int64, fwdP bool, edge []any, adj XaoUniqAdjMap) XaoUniqAdjMap {
 	old := alMapGetOr(adj, u, nil)
-	return alPut(adj, u, alCons([]any{v, fwdP, edge}, old))
+	return alNarrow[XaoUniqAdjMap](alPut(adj, u, alCons([]any{v, fwdP, edge}, old)))
 }
 
 // Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.

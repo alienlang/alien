@@ -1062,8 +1062,8 @@ pub mod acr_redis {
     // local
     // !caps: !io
     fn read_one_resp(fd: i64, cur: (String, i64), deadline: i64) -> Result<(RespVal, (String, i64)), String> {
-        let buf = head(cur);
-        let pos = tail(cur);
+        let buf = cur.0;
+        let pos = cur.1;
         let __xar_m = resp_decode_at(buf, pos);
         if false {
             ok(cons(head(p), cons(buf, tail(p))))
@@ -1131,8 +1131,8 @@ pub mod acr_redis {
     /// Compact a cursor to its unread tail, copying at most once per request.
     // local
     fn cur_rest(cur: (String, i64)) -> String {
-        let buf = head(cur);
-        let pos = tail(cur);
+        let buf = cur.0;
+        let pos = cur.1;
         if (pos == 0) {
             buf
         } else if (pos >= buf.len()) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -113,12 +113,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -347,8 +371,46 @@ func xaModRwHdrTcons(ps any, env any, acc any) any {
 		return reverse(acc)
 	} else if (!pairp(ps)) {
 		return xaRevPrepend(acc, ps)
+	} else if alTruthy(xaTrmpKwP(alHead(ps))) {
+		return xaRevPrepend(
+			acc,
+			alCons(alHead(ps), xaModRwWhereCons(alTail(ps), xaModPimplTpSet(reverse(acc), xaNthSafe(11, env)), env, nil)),
+		)
 	} else {
 		return xaModRwHdrTcons(alTail(ps), env, alCons(xaModRwHdrTcon(alHead(ps), env), acc))
+	}
+}
+
+// Resolves the Wave-T15 `:where` constraints of a generic header in the module's scope: each trait name, and
+// the associated type names and types of their arguments, with the header's own type parameters `tpset` kept.
+func xaModRwWhereCons(cs any, tpset any, env any, acc any) any {
+	if (pairp(cs) == nil) {
+		return reverse(acc)
+	} else {
+		c := alHead(cs)
+		return xaModRwWhereCons(
+			alTail(cs),
+			tpset,
+			env,
+			alCons(func() any {
+				if alTruthy(xaTrmpEqConP(c)) {
+					return alCons(alHead(c), xaModRwTypeAll(alTail(c), tpset, env, nil))
+				} else if (pairp(c) && alTruthy(xaProperListP(c)) && symbolp(alHead(c)) && (!(alHead(c) == nil))) {
+					return alCons(xaModRwSym(alHead(c), nil, nil, env), xaModRwTypeAll(alTail(c), tpset, env, nil))
+				} else {
+					return c
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Qualifies every type of a list in the module's scope.
+func xaModRwTypeAll(ts any, tpset any, env any, acc any) any {
+	if (pairp(ts) == nil) {
+		return reverse(acc)
+	} else {
+		return xaModRwTypeAll(alTail(ts), tpset, env, alCons(xaModRwType(alHead(ts), tpset, env), acc))
 	}
 }
 
@@ -647,6 +709,15 @@ func xaModRwTraitMethods(ms any, curmod any, tpset any, env any, tdisp any, acc 
 			tdisp,
 			alCons(xaModRwSuperSpec(nth(1, ms), env), alCons(alHead(ms), acc)),
 		)
+	} else if alTruthy(xaTrmpAssocEntryP(alHead(ms))) {
+		return xaModRwTraitMethods(
+			alTail(ms),
+			curmod,
+			tpset,
+			env,
+			tdisp,
+			alCons(xaModRwAssocDecl(alHead(ms), curmod, env, tdisp), acc),
+		)
 	} else {
 		return xaModRwTraitMethods(
 			alTail(ms),
@@ -730,7 +801,7 @@ func xaModRwImplMethod(d any, curmod any, env any, tdisp any) any {
 						xaProperListP(d),
 						func() any {
 							return alAnd(
-								xaStrIn(stringDowncase(alStr(alHead(d))), "def", "defun"),
+								xaStrIn(stringDowncase(alStr(alHead(d))), "def", "defun", "def-", "defun-local"),
 								func() any {
 									return (pairp(alTail(d)) && symbolp(nth(1, d)) && (!(nth(1, d) == nil)) && pairp(alTail(alTail(d))))
 								},
@@ -767,8 +838,35 @@ func xaModRwImplMethods(ds any, curmod any, env any, tdisp any, acc any) any {
 			curmod,
 			env,
 			tdisp,
-			alCons(xaModRwImplMethod(alHead(ds), curmod, env, tdisp), acc),
+			alCons(func() any { if alTruthy(xaTrmpAssocEntryP(alHead(ds))) { return xaModRwAssocBind(alHead(ds), env) }; return xaModRwImplMethod(alHead(ds), curmod, env, tdisp) }(), acc),
 		)
+	}
+}
+
+// Qualifies a trait's `(:type Name Bound ...)` entry inside a module: the name becomes the member `m/Name` (the
+// spelling the module's type scope resolves `Name` to) and each bound resolves as a trait.
+func xaModRwAssocDecl(e any, curmod any, env any, tdisp any) any {
+	if (alTruthy(xaProperListP(e)) && pairp(alTail(e)) && symbolp(nth(1, e)) && (!(nth(1, e) == nil))) {
+		return alCons(alHead(e), alCons(xaModRwMethodName(nth(1, e), curmod, tdisp), xaModRwHdrTnames(alTail(alTail(e)), env, nil)))
+	} else {
+		return e
+	}
+}
+
+// Qualifies an impl's `(:type Name T)` binding: the name resolves as a type-scope member, `T` as a type (the
+// impl's own type parameters are already in the environment's type-parameter scope).
+func xaModRwAssocBind(e any, env any) any {
+	if (alTruthy(xaProperListP(e)) &&
+		alEqual(xaListLen(e), 3) &&
+		symbolp(nth(1, e)) &&
+		(!(nth(1, e) == nil))) {
+		return []any{
+			alHead(e),
+			xaModRwSym(nth(1, e), xaNthSafe(11, env), true, env),
+			xaModRwType(nth(2, e), xaNthSafe(11, env), env),
+		}
+	} else {
+		return e
 	}
 }
 
@@ -795,8 +893,7 @@ func xaModRwCimplForm(f any, env any) any {
 			pairp(hdr) &&
 			alTruthy(xaProperListP(hdr)) &&
 			symbolp(alHead(hdr)) &&
-			pairp(alTail(hdr)) &&
-			(alTail(alTail(hdr)) == nil)) {
+			pairp(alTail(hdr))) {
 			return true
 		} else {
 			panic("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
@@ -804,9 +901,9 @@ func xaModRwCimplForm(f any, env any) any {
 	}()
 	tdisp := stringDowncase(alStr(alHead(hdr)))
 	ntr := xaModRwSym(alHead(hdr), nil, nil, env)
-	nty := xaModRwType(nth(1, hdr), nil, env)
+	ntys := xaModRwTypeAll(alTail(hdr), nil, env, nil)
 	nds := xaModRwImplMethods(alTail(alTail(f)), curmod, env, tdisp, nil)
-	return alCons(alHead(f), alCons([]any{ntr, nty}, nds))
+	return alCons(alHead(f), alCons(alCons(ntr, ntys), nds))
 }
 
 // Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
@@ -823,8 +920,7 @@ func xaModRwPimplForm(f any, env any) any {
 			alTruthy(xaProperListP(tpsraw)) &&
 			alTruthy(xaProperListP(hdr)) &&
 			symbolp(alHead(hdr)) &&
-			pairp(alTail(hdr)) &&
-			(alTail(alTail(hdr)) == nil)) {
+			pairp(alTail(hdr))) {
 			return true
 		} else {
 			panic("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
@@ -835,9 +931,9 @@ func xaModRwPimplForm(f any, env any) any {
 	tdisp := stringDowncase(alStr(alHead(hdr)))
 	ntps := xaModRwPimplTps(tpsraw, env, nil)
 	ntr := xaModRwSym(alHead(hdr), nil, nil, env)
-	nty := xaModRwType(nth(1, hdr), tpset, env1)
+	ntys := xaModRwTypeAll(alTail(hdr), tpset, env1, nil)
 	nds := xaModRwImplMethods(alTail(alTail(alTail(f))), curmod, env1, tdisp, nil)
-	return alCons(alHead(f), alCons(ntps, alCons([]any{ntr, nty}, nds)))
+	return alCons(alHead(f), alCons(ntps, alCons(alCons(ntr, ntys), nds)))
 }
 
 // Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
@@ -2788,6 +2884,8 @@ func xaTaCollectAliases(forms any, sdmap any, tamap any, order any) any {
 				_effok := xaValidateTdeclEffs([]any{tgt}, xaHdrEffparamsOnly(tps, nil))
 				if (alEqual(alLen(tname), 0) || alEqual(alAt(tname, 0), 33)) {
 					panic(alCat("Type error: invalid type alias name ", tname))
+				} else if alEqual(alAt(tname, 0), 32) {
+					return xaRecChkDeclName(tname)
 				} else if alTruthy(xaBuiltinTypeNameP(tname)) {
 					panic(alCat("Type error: cannot redefine builtin type ", tname))
 				} else if (!(xaSbHasP(tname, tamap) == nil)) {
@@ -3899,13 +3997,13 @@ func xaExpandMacrosPreB(forms00 any, nodelim any) any {
 	forms0 := xaRefDesugar(forms00)
 	_pre := xaModChkPrivsPre(forms0)
 	need := xaTrNeedsP(forms0)
-	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, nil) }; return nil }()
+	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTratRefinedSeed(forms00)) }; return nil }()
 	forms := xaExpandTypeAliasesLim(
 		func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
 		nil,
 		nodelim,
 	)
-	stbl0 := xaMacCollectStructs(forms, nil)
+	stbl0 := xaTratMacAssocMap(pa, xaMacCollectStructs(forms, nil))
 	stbl := func() any { if (nodelim > 0) { return xaAvlPut("__sbx_nodelim", nodelim, stbl0) }; return stbl0 }()
 	res0 := xaMacExpandTopLoop(forms, stbl, alCons(1, alCons(alSym("lazy"), forms)), nil)
 	return []any{res0, pa, stbl}

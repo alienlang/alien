@@ -134,13 +134,47 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -360,7 +394,7 @@ func tls13DeriveHsSecrets(sharedSecret string, helloHash string, keyLen int64) m
 	cIv := hkdfExpandLabelImpl(cHs, "iv", "", 12)
 	sKey := hkdfExpandLabelImpl(sHs, "key", "", keyLen)
 	sIv := hkdfExpandLabelImpl(sHs, "iv", "", 12)
-	return map[any]any{
+	return map[AlSym]string{
 		alSym("hs-secret"): hsSecret,
 		alSym("c-hs"): cHs,
 		alSym("s-hs"): sHs,
@@ -381,7 +415,7 @@ func tls13DeriveAppSecrets(hsSecret string, fullHash string, keyLen int64) map[A
 	cIv := hkdfExpandLabelImpl(cAp, "iv", "", 12)
 	sKey := hkdfExpandLabelImpl(sAp, "key", "", keyLen)
 	sIv := hkdfExpandLabelImpl(sAp, "iv", "", 12)
-	return map[any]any{
+	return map[AlSym]string{
 		alSym("c-key"): cKey,
 		alSym("c-iv"): cIv,
 		alSym("s-key"): sKey,
@@ -861,7 +895,7 @@ func edExpandSecret(seed string) struct{ Head string; Tail string } {
 	b0 := (alAt(aBytes, 0) & 248)
 	b31 := ((alAt(aBytes, 31) & 63) | 64)
 	a := alCat(bytesByte(b0), alSub(aBytes, 1, 31), bytesByte(b31))
-	return alCons(a, alSub(h, 32, 64))
+	return struct{ Head string; Tail string }{Head: a, Tail: alSub(h, 32, 64)}
 }
 
 // Reduce the 64-byte little-endian hash modulo the group order with the constant-time fixed-limb

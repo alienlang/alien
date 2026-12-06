@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 9 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 10 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -72,13 +72,37 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
 func xaoGuardKeepAll(forms []any) (any, any, any) {
@@ -86,11 +110,25 @@ func xaoGuardKeepAll(forms []any) (any, any, any) {
 	return forms, []any{xaoCountDefuns(forms, 0), 0, 0, n, n, 0}, nil
 }
 
-// Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
-// top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
-// otherwise defs that call known macros are kept verbatim and restored by position.
-func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, res []any) (any, any, any) {
-	if (alTruthy(alAt(res, 1)) || alTruthy(alAt(res, 4))) {
+// Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes.
+func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, res []any) any {
+	return xaoOptimizeProgramGuardedResLg(
+		forms,
+		laws,
+		maxIters,
+		nodeCap,
+		requireLeanCert,
+		res,
+		(!alTruthy(requireLeanCert)),
+	)
+}
+
+// Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+// trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+// macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+// known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+func xaoOptimizeProgramGuardedResLg(forms []any, laws any, maxIters int64, nodeCap int64, requireLeanCert bool, res []any, litget bool) (any, any, any) {
+	if (alTruthy(alAt(res, 1)) || alTruthy(alAt(res, 4)) || alTruthy(xaoT15UnsafeFormsP(forms))) {
 		return xaoGuardKeepAll(forms)
 	} else {
 		sc := xaoMgScanToplevel(forms, nil, alAt(res, 0))
@@ -102,7 +140,7 @@ func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap
 			modTdecls := func() any { if (alLen(res) > 5) { return alAt(res, 5) }; return map[any]any{} }()
 			shadow := xaoShadowMerge(alAt(res, 3), xaoCollectTopShadow(forms, map[any]any{}))
 			if (alLen(macros) == 0) {
-				return xaoOptimizeProgramCertWithShadowExT(
+				return xaoOptimizeProgramCertWithShadowExTl(
 					forms,
 					laws,
 					maxIters,
@@ -111,11 +149,12 @@ func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap
 					shadow,
 					modExps1,
 					modTdecls,
+					litget,
 				)
 			} else {
 				pforms, n := xaoMgProtectLoop(forms, macros, nil, 0)
 				if (n == 0) {
-					return xaoOptimizeProgramCertWithShadowExT(
+					return xaoOptimizeProgramCertWithShadowExTl(
 						forms,
 						laws,
 						maxIters,
@@ -124,9 +163,10 @@ func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap
 						shadow,
 						modExps1,
 						modTdecls,
+						litget,
 					)
 				} else {
-					oforms, sv, crecs := xaoOptimizeProgramCertWithShadowExT(
+					oforms, sv, crecs := xaoOptimizeProgramCertWithShadowExTl(
 	pforms,
 	laws,
 	maxIters,
@@ -135,6 +175,7 @@ func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap
 	shadow,
 	modExps1,
 	modTdecls,
+	litget,
 )
 					rr := xaoMgRestoreLoop(forms, oforms, macros, nil)
 					if (alHead(rr) == nil) {
@@ -200,20 +241,20 @@ func xaoParseProgramFile(inPath string, libDirs XaoStrList) struct{ Head bool; T
 		},
 	)
 	if (!(alEq(alAt(rd, 0), alSym("ok")))) {
-		return alCons(nil, alCat("cannot read file: ", inPath))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("cannot read file: ", inPath)}
 	} else {
 		src := alAt(rd, 1)
 		r := xaoParseProgramRaw(src)
 		if (alHead(r) == nil) {
-			return alCons(nil, alCat("parse error in ", inPath, ": ", alTail(r)))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("parse error in ", inPath, ": ", alTail(r))}
 		} else {
 			forms := alTail(r)
 			res := xaoMgResolve(forms, xaoDirname(inPath), libDirs)
 			err := xaoCheckRes(forms, src, res)
 			if (err == nil) {
-				return alCons(true, []any{forms, res})
+				return struct{ Head bool; Tail any }{Head: true, Tail: []any{forms, res}}
 			} else {
-				return alCons(nil, alCat("parse error in ", inPath, ": ", err))
+				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("parse error in ", inPath, ": ", err)}
 			}
 		}
 	}
@@ -246,13 +287,14 @@ func xaoRunOptimizeFile(opts XaoOptsMap) int64 {
 				ncap := alGet(opts, "node-cap")
 				outPath := alGet(opts, "out")
 				wantStats := alGet(opts, "stats")
-				oforms, sv, crecs := xaoOptimizeProgramGuardedRes(
+				oforms, sv, crecs := xaoOptimizeProgramGuardedResLg(
 				alAt(pf, 0),
 				laws,
 				iters,
 				ncap,
 				(!(leanProofPath == nil)),
 				alAt(pf, 1),
+				((leanProofPath == nil) && (!(alTruthy(alGet(opts, "equiv-orig"))))),
 			)
 				dcnt := alAt(sv, 0)
 				rcnt := alAt(sv, 1)

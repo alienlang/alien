@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 72 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 73 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -76,7 +76,7 @@ def xar_go_emit_let_line(nm, rstr, ty_s, is_u, pad):
 # Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Go names for the LHS bindings.
 def xar_go_let_prep_loop(bnds, outer_env, env, stbl, acc):
     if (bnds is None):
-        return (reverse(acc), env)
+        return (reverse(acc), env, stbl)
     else:
         b = head(bnds)
         lhs = (head(b) if pairp(b) else b)
@@ -85,8 +85,17 @@ def xar_go_let_prep_loop(bnds, outer_env, env, stbl, acc):
         sym_2, has_ty, ty = xar_split_let_lhs(lhs)
         nm, env2 = xar_go_env_alloc_wild(sym_2, env)
         ty_s = (xar_go_render_type(ty, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
+        ity = (xar_t15_go_let_inferred_ty(rhs, outer_env, stbl) if (ty_s is None) else ty_s)
+        stbl2 = (
+            map_put(stbl, ("__go_ltype_" + nm), ity)
+            if ((not (stbl is None)) and
+                stringp(ity) and
+                (not al_equal(nm, "_")) and
+                (not al_equal(ity, "any")))
+            else stbl
+        )
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
-        return xar_go_let_prep_loop(tail(bnds), outer_env, env2, stbl, cons([nm, rstr, ty_s, is_u], acc))
+        return xar_go_let_prep_loop(tail(bnds), outer_env, env2, stbl2, cons([nm, rstr, ty_s, is_u], acc))
 
 # Emit prepared `let`/`par-let` variable declarations at the requested Go indentation level.
 def xar_go_emit_let_bnds(pbnds, lvl, acc):
@@ -100,7 +109,7 @@ def xar_go_emit_let_bnds(pbnds, lvl, acc):
 # Emit sequential `let*` bindings in Go, extending the lexical scope after each binding so later RHS forms see earlier names.
 def xar_go_letstar_emit_loop(bnds, lvl, env, stbl, acc):
     if (bnds is None):
-        return (env, bytes_concat(reverse(acc)))
+        return (env, stbl, bytes_concat(reverse(acc)))
     else:
         b = head(bnds)
         lhs = (head(b) if pairp(b) else b)
@@ -110,25 +119,51 @@ def xar_go_letstar_emit_loop(bnds, lvl, env, stbl, acc):
         ty_s = (xar_go_render_type(ty, xar_env_kw(env), env, stbl) if al_truthy(has_ty) else None)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
         nm, env2 = xar_go_env_alloc_wild(sym_2, env)
+        ity = (xar_t15_go_let_inferred_ty(rhs, env, stbl) if (ty_s is None) else ty_s)
+        stbl2 = (
+            map_put(stbl, ("__go_ltype_" + nm), ity)
+            if ((not (stbl is None)) and
+                stringp(ity) and
+                (not al_equal(nm, "_")) and
+                (not al_equal(ity, "any")))
+            else stbl
+        )
         line = xar_go_emit_let_line(nm, rstr, ty_s, is_u, xar_go_indent(lvl))
-        return xar_go_letstar_emit_loop(tail(bnds), lvl, env2, stbl, cons(line, acc))
+        return xar_go_letstar_emit_loop(tail(bnds), lvl, env2, stbl2, cons(line, acc))
+
+# Check whether raw symbol `sym` appears anywhere inside AST `x` so unused Go `bind` variables can emit `_`.
+# local
+def xar_go_sym_in_body_p(sym_2, x) -> bool:
+    if symbolp(x):
+        return al_eq(x, sym_2)
+    elif pairp(x):
+        return al_or(xar_go_sym_in_body_p(sym_2, head(x)), lambda: xar_go_sym_in_body_p(sym_2, tail(x)))
+    else:
+        return None
 
 # Allocate Go target variable names for `mv-let`/`bind` and track whether at least one non-blank variable requires `:=`.
-def xar_go_mvlet_bind_loop(vars, env, acc, has_nonwild):
+def xar_go_mvlet_bind_loop(vars, body, env, acc, has_nonwild):
     if (vars is None):
         return (reverse(acc), env, has_nonwild)
     else:
         sym_2, _ht, _ty = xar_split_let_lhs(head(vars))
-        nm, env2 = xar_go_env_alloc_wild(sym_2, env)
-        return xar_go_mvlet_bind_loop(tail(vars), env2, cons(nm, acc), (has_nonwild if al_truthy(has_nonwild) else al_bool((not al_equal(nm, "_")))))
+        use_sym = (
+            sym("_")
+            if (symbolp(sym_2) and
+                (not al_equal(str(sym_2), "_")) and
+                (not al_truthy(xar_go_sym_in_body_p(sym_2, body))))
+            else sym_2
+        )
+        nm, env2 = xar_go_env_alloc_wild(use_sym, env)
+        return xar_go_mvlet_bind_loop(tail(vars), body, env2, cons(nm, acc), (has_nonwild if al_truthy(has_nonwild) else al_bool((not al_equal(nm, "_")))))
 
 # Emit a Go multi-value destructuring assignment for `mv-let`/`bind`, unpacking direct `(values ...)` producers cleanly.
-def xar_go_emit_mvlet(vars, prod, lvl, env, stbl):
+def xar_go_emit_mvlet(vars, prod, body, lvl, env, stbl):
     pad = xar_go_indent(lvl)
     if ((vars is None) or (not al_truthy(xar_proper_list_p(vars)))):
         return (env, xar_go_emit_ret_str(xar_go_render_expr(prod, env, stbl), "void", lvl, None))
     else:
-        nms, env2, has_nw = xar_go_mvlet_bind_loop(vars, env, None, None)
+        nms, env2, has_nw = xar_go_mvlet_bind_loop(vars, body, env, None, None)
         op = (" := " if al_truthy(has_nw) else " = ")
         rhs = (
             string_join(xar_go_render_expr_list(tail(prod), env, stbl, None), ", ")
@@ -382,23 +417,23 @@ def xar_go_render_stmts(stmts, mode, lvl, env, stbl, multi_ret, acc):
                 if (not al_truthy(xar_proper_list_p(bnds))):
                     return xar_go_render_stmts(body, mode, lvl, env, stbl, multi_ret, acc)
                 else:
-                    pbnds, env2 = xar_go_let_prep_loop(bnds, env, env, stbl, None)
+                    pbnds, env2, stbl2 = xar_go_let_prep_loop(bnds, env, env, stbl, None)
                     cmt = ((pad + "// par-let\n") if al_truthy(is_par) else "")
                     bstr = (cmt + xar_go_emit_let_bnds(pbnds, lvl, None))
-                    return xar_go_render_stmts(body, mode, lvl, env2, stbl, multi_ret, cons(bstr, acc))
+                    return xar_go_render_stmts(body, mode, lvl, env2, stbl2, multi_ret, cons(bstr, acc))
             elif (al_equal(hn, "let*") and pairp(args)):
                 bnds = head(args)
                 body = ([None] if (tail(args) is None) else tail(args))
                 if (not al_truthy(xar_proper_list_p(bnds))):
                     return xar_go_render_stmts(body, mode, lvl, env, stbl, multi_ret, acc)
                 else:
-                    env2, bstr = xar_go_letstar_emit_loop(bnds, lvl, env, stbl, None)
-                    return xar_go_render_stmts(body, mode, lvl, env2, stbl, multi_ret, cons(bstr, acc))
+                    env2, stbl2, bstr = xar_go_letstar_emit_loop(bnds, lvl, env, stbl, None)
+                    return xar_go_render_stmts(body, mode, lvl, env2, stbl2, multi_ret, cons(bstr, acc))
             elif (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) and pairp(args) and pairp(tail(args))):
                 vars = head(args)
                 prod = head(tail(args))
                 body = ([None] if (tail(tail(args)) is None) else tail(tail(args)))
-                env2, bstr = xar_go_emit_mvlet(vars, prod, lvl, env, stbl)
+                env2, bstr = xar_go_emit_mvlet(vars, prod, body, lvl, env, stbl)
                 return xar_go_render_stmts(body, mode, lvl, env2, stbl, multi_ret, cons(bstr, acc))
             elif al_equal(hn, "if"):
                 n = xar_proper_list_len(args)
@@ -640,17 +675,18 @@ def xar_go_render_defun_env(form, kind_tag, env0, stbl):
         else base_fn
     )
     mod_ctx = xar_env_to_mod_ctx(env0)
-    tvars, tpset0 = xar_disambig_tparams(tparams, kw, True)
+    tvars0, tpset0 = xar_disambig_tparams(tparams, kw, True)
     tpset = xar_t12_tpset_with_lens(tpset0, lenvs)
     bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None)
+    evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
+    stbl_tp0 = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
+    tvars, dnames, dtypes, stbl_tp = xar_t15_go_defun_where(head(tail(form)), tvars0, tpset, env0, stbl_tp0)
     tdecl = xar_go_fmt_tparams_decl(tvars, None)
     req_note = (
-        ("// requires: " + xar_sanitize_comment(xar_bounds_note(tvars, bounds, stbl, kw, None), None) + " (checked by Alien; Go reaches impls through the trait forwarders)\n")
+        ("// requires: " + xar_sanitize_comment(xar_bounds_note(tvars0, bounds, stbl, kw, None), None) + " (checked by Alien; Go reaches impls through the trait forwarders)\n")
         if al_truthy(xar_any_bounds_p(bounds))
         else ""
     )
-    evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
-    stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     if (not ((params is None) or pairp(params) or symbolp(params))):
         return ("var " + fn_name + " = " + xar_go_render_expr(params, env0, stbl) + "\n\n")
     else:
@@ -660,8 +696,12 @@ def xar_go_render_defun_env(form, kind_tag, env0, stbl):
     if al_truthy(has_ret)
     else (None, None, None)
 )
-        pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_go_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
-        stbl_fn = xar_go_record_param_types(pnames, ptypes, stbl_tp)
+        pnames0, ptypes0, has_rest, param_reqs, uniq_ps, env1_raw = xar_go_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
+        pnames = xar_append_fast(dnames, pnames0)
+        ptypes = xar_append_fast(dtypes, ptypes0)
+        env1 = xar_t15_go_bind_dicts_env(dnames, env1_raw)
+        stbl_fn0 = xar_go_record_param_types(pnames, ptypes, stbl_tp)
+        stbl_fn = xar_t15_go_record_param_atys(pnames0, params, stbl_fn0)
         reqs = xar_append_fast(param_reqs, reqs0)
         ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
         inferred_mv = (0 if al_truthy(has_ret) else xar_go_body_values_arity(body))
@@ -772,18 +812,21 @@ def xar_go_trait_methods(ms, env, stbl, kw, tpset, acc: XarStrlist) -> str:
 # Render a Wave-T9C trait as a Go constraint interface embedding its supertraits, plus the defaults
 # struct its impls embed.
 def xar_go_render_trait_env(f, env, stbl):
-    traw, tyvar = xar_trait_hdr(f)
-    kw = xar_env_kw(env)
-    tname = xar_go_trait_name_in(traw, env, stbl, kw)
-    tv = ("" if al_equal(tyvar, "") else xar_go_pascal_ident(tyvar, kw))
-    tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, tv))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-    body = xar_go_trait_methods(xar_trait_methods(f), env, stbl_tp, kw, tpset, None)
-    sups = xar_map_list(
-        xar_trait_super_raws(f),
-        (lambda r: ("\t" + xar_go_trait_name_in(r, env, stbl, kw) + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "\n"))
-    )
-    return ("// " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + "type " + tname + ("" if al_equal(tv, "") else ("[" + tv + " any]")) + " interface {\n" + bytes_concat(sups) + body + "}\n\n" + xar_go_trait_defaults(f, tname, tv, env, stbl_tp, kw, tpset))
+    if al_truthy(xar_t15_trait_p(f)):
+        return xar_t15_go_render_trait(f, env, stbl)
+    else:
+        traw, tyvar = xar_trait_hdr(f)
+        kw = xar_env_kw(env)
+        tname = xar_go_trait_name_in(traw, env, stbl, kw)
+        tv = ("" if al_equal(tyvar, "") else xar_go_pascal_ident(tyvar, kw))
+        tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, tv))
+        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        body = xar_go_trait_methods(xar_trait_methods(f), env, stbl_tp, kw, tpset, None)
+        sups = xar_map_list(
+            xar_trait_super_raws(f),
+            (lambda r: ("\t" + xar_go_trait_name_in(r, env, stbl, kw) + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "\n"))
+        )
+        return ("// " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + "type " + tname + ("" if al_equal(tv, "") else ("[" + tv + " any]")) + " interface {\n" + bytes_concat(sups) + body + "}\n\n" + xar_go_trait_defaults(f, tname, tv, env, stbl_tp, kw, tpset))
 
 # Go spelling of the reference a trait's defaults struct makes to one default's shared function,
 # resolved through the scope like any call so a module-homed function gets its flattened name.
@@ -1015,55 +1058,58 @@ def xar_go_impl_ty_label(ty, env, stbl) -> str:
 # the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
 # impls of declared traits), and the monomorphic forwarders.
 def xar_go_render_impl_env(f, env, stbl):
-    traw, ty = xar_impl_hdr(f)
-    kw = xar_env_kw(env)
-    cm = xar_env_curmod(env)
-    tkey = xar_resolve_trait_key_env(traw, env, stbl)
-    tname = xar_go_trait_name_in(traw, env, stbl, kw)
-    base = xar_impl_base_raw_in(tkey, cm, ty)
-    cs = xar_impl_cons(f)
-    tvars = xar_map_list(cs, (lambda c: xar_go_pascal_ident(string_downcase(str(head(c))), kw)))
-    tpset = xar_go_impl_tpset(cs, tvars, {})
-    stbl_ip = (stbl if (cs is None) else xar_stbl_with_tpset(stbl, tpset))
-    recv0 = xar_go_impl_recv_in(f, env, stbl, kw)
-    recv = (recv0 if (tvars is None) else (recv0 + "[" + string_join(tvars, ", ") + "]"))
-    ds = xar_filter(
-        xar_impl_members(f),
-        (lambda d: (
-            True
-            if (not al_truthy(xar_impl_member_stub_p(f, d)))
-            else xar_str_in_list_p(string_downcase(xar_impl_member_name(d)), xar_impl_mono_stub_lows(f))
-        ))
-    )
-    bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(f, tkey, cm), env, stbl, None)
-    tf = xar_trait_form_of(tkey, stbl)
-    recs = xar_trait_impl_recs(tkey, stbl)
-    gen = (
-        None
-        if (tf is None)
-        else (lambda _tr, tyv: al_bool((not al_equal(tyv, ""))))(*(xar_trait_hdr(tf)))
-    )
-    tystr = xar_go_render_type(ty, kw, env, stbl_ip)
-    embeds = (None if (tf is None) else xar_go_impl_embeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw))
-    conf = (
-        ""
-        if ((tf is None) or (not (cs is None)))
-        else ("var _ " + tname + (("[" + tystr + "]") if al_truthy(gen) else "") + " = " + recv0 + "{}\n\n")
-    )
-    fwd = (
-        xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, None)
-        if al_truthy(xar_impl_is_last_rec_p(f, cm, recs))
-        else ""
-    )
-    return (bodies + "// " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + "type " + recv0 + (
-        ""
-        if (tvars is None)
-        else ("[" + string_join(xar_map_list(tvars, (lambda v: (v + " any"))), ", ") + "]")
-    ) + (
-        " struct{}\n\n"
-        if (embeds is None)
-        else (" struct {\n" + bytes_concat(xar_map_list(embeds, (lambda e: ("\t" + e + "\n")))) + "}\n\n")
-    ) + xar_go_impl_methods(ds, recv, base, env, stbl_ip, kw, None) + conf + fwd)
+    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+        return xar_t15_go_render_impl(f, env, stbl)
+    else:
+        traw, ty = xar_impl_hdr(f)
+        kw = xar_env_kw(env)
+        cm = xar_env_curmod(env)
+        tkey = xar_resolve_trait_key_env(traw, env, stbl)
+        tname = xar_go_trait_name_in(traw, env, stbl, kw)
+        base = xar_impl_base_raw_in(tkey, cm, ty)
+        cs = xar_impl_cons(f)
+        tvars = xar_map_list(cs, (lambda c: xar_go_pascal_ident(string_downcase(str(head(c))), kw)))
+        tpset = xar_go_impl_tpset(cs, tvars, {})
+        stbl_ip = (stbl if (cs is None) else xar_stbl_with_tpset(stbl, tpset))
+        recv0 = xar_go_impl_recv_in(f, env, stbl, kw)
+        recv = (recv0 if (tvars is None) else (recv0 + "[" + string_join(tvars, ", ") + "]"))
+        ds = xar_filter(
+            xar_impl_members(f),
+            (lambda d: (
+                True
+                if (not al_truthy(xar_impl_member_stub_p(f, d)))
+                else xar_str_in_list_p(string_downcase(xar_impl_member_name(d)), xar_impl_mono_stub_lows(f))
+            ))
+        )
+        bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(f, tkey, cm), env, stbl, None)
+        tf = xar_trait_form_of(tkey, stbl)
+        recs = xar_trait_impl_recs(tkey, stbl)
+        gen = (
+            None
+            if (tf is None)
+            else (lambda _tr, tyv: al_bool((not al_equal(tyv, ""))))(*(xar_trait_hdr(tf)))
+        )
+        tystr = xar_go_render_type(ty, kw, env, stbl_ip)
+        embeds = (None if (tf is None) else xar_go_impl_embeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw))
+        conf = (
+            ""
+            if ((tf is None) or (not (cs is None)))
+            else ("var _ " + tname + (("[" + tystr + "]") if al_truthy(gen) else "") + " = " + recv0 + "{}\n\n")
+        )
+        fwd = (
+            xar_go_trait_forwarders(xar_trait_method_lows(tf, xar_trait_impls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, None)
+            if al_truthy(xar_impl_is_last_rec_p(f, cm, recs))
+            else ""
+        )
+        return (bodies + "// " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + "type " + recv0 + (
+            ""
+            if (tvars is None)
+            else ("[" + string_join(xar_map_list(tvars, (lambda v: (v + " any"))), ", ") + "]")
+        ) + (
+            " struct{}\n\n"
+            if (embeds is None)
+            else (" struct {\n" + bytes_concat(xar_map_list(embeds, (lambda e: ("\t" + e + "\n")))) + "}\n\n")
+        ) + xar_go_impl_methods(ds, recv, base, env, stbl_ip, kw, None) + conf + fwd)
 
 # Map each lowercased parameterized-impl type parameter to its Go name.
 # local
@@ -1665,14 +1711,50 @@ def xar_go_prelude_runtime(used: dict[Any, Any]) -> str:
             "\tswitch v := x.(type) {\n",
             "\tcase int64:\n",
             "\t\treturn v\n",
+            "\tcase int:\n",
+            "\t\treturn int64(v)\n",
             "\tcase float64:\n",
             "\t\treturn int64(v)\n",
+            "\tcase string:\n",
+            "\t\tvar n int64\n",
+            "\t\tneg := false\n",
+            "\t\ti := 0\n",
+            "\t\tif i < len(v) && v[i] == '-' { neg = true; i++ }\n",
+            "\t\tfor ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }\n",
+            "\t\tif neg { return -n }\n",
+            "\t\treturn n\n",
             "\tdefault:\n",
             "\t\treturn 0\n",
             "\t}\n",
             "}\n"
         ),
-        "alStr"("func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n"),
+        "alStr"(
+            "func alStr(x any) string {\n",
+            "\tswitch v := x.(type) {\n",
+            "\tcase string:\n",
+            "\t\treturn v\n",
+            "\tcase int64:\n",
+            "\t\tif v == 0 { return \"0\" }\n",
+            "\t\tneg := v < 0\n",
+            "\t\tvar u uint64\n",
+            "\t\tif neg { u = uint64(-v) } else { u = uint64(v) }\n",
+            "\t\tvar buf [20]byte\n",
+            "\t\ti := len(buf)\n",
+            "\t\tfor u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }\n",
+            "\t\tif neg { i--; buf[i] = '-' }\n",
+            "\t\treturn string(buf[i:])\n",
+            "\tcase int:\n",
+            "\t\treturn alStr(int64(v))\n",
+            "\tcase bool:\n",
+            "\t\tif v { return \"t\" }\n",
+            "\t\treturn \"nil\"\n",
+            "\tcase nil:\n",
+            "\t\treturn \"nil\"\n",
+            "\tdefault:\n",
+            "\t\treturn \"\"\n",
+            "\t}\n",
+            "}\n"
+        ),
         "alCat"("func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n"),
         "alCons"("func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n"),
         "alHead"("func alHead(x any) any { return x.(AlPair).Head }\n"),
@@ -1698,7 +1780,7 @@ def xar_go_prelude_runtime(used: dict[Any, Any]) -> str:
         "alIsPair"("func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n"),
         "alIsVec"("func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n"),
         "alList"("func alList(xs ...any) []any { return xs }\n"),
-        "alGet"("func alGet(m map[any]any, k any) any { return m[k] }\n"),
+        "alGet"("func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic(\"get: expected map[any]any\") }\n"),
         "alMapGetOr"(
             "func alMapGetOr(m any, k any, d any) any {\n",
             "\tmp, ok := m.(map[any]any)\n",
@@ -1722,11 +1804,13 @@ def xar_go_prelude_runtime(used: dict[Any, Any]) -> str:
             "\treturn m\n",
             "}\n"
         ),
-        "alHas"("func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n"),
+        "alHas"("func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic(\"map-has: expected map\") }\n"),
         "alDel"(
-            "func alDel(m map[any]any, k any) map[any]any {\n",
-            "\tout := make(map[any]any, len(m))\n",
-            "\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n",
+            "func alDel(m any, k any) map[any]any {\n",
+            "\tmp, ok := m.(map[any]any)\n",
+            "\tif !ok { panic(\"map-del: expected map\") }\n",
+            "\tout := make(map[any]any, len(mp))\n",
+            "\tfor mk, mv := range mp { if mk != k { out[mk] = mv } }\n",
             "\treturn out\n",
             "}\n"
         ),
@@ -1758,13 +1842,14 @@ def xar_go_prelude_runtime(used: dict[Any, Any]) -> str:
 
 # Emit selected Go helpers in declaration dependency order.
 def xar_go_prelude_code(used):
-    return (xar_go_prelude_values(used) + xar_go_prelude_vector_access(used) + xar_go_prelude_vector_ops(used) + xar_go_prelude_runtime(used))
+    return (xar_go_prelude_values(used) + xar_go_prelude_vector_access(used) + xar_go_prelude_vector_ops(used) + xar_go_prelude_runtime(used) + xar_t15_go_prelude_narrow(used))
 
 # Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
 def xar_go_render_prelude(body):
     names = xar_helpers_used_loop(xar_go_helper_names(), body, None)
     u0 = xar_list_to_set(names)
-    u1 = (map_put(u0, "alTruthy", True) if (("alAnd" in u0) or ("alOr" in u0)) else u0)
+    u0b = (map_put(u0, "alNarrow", True) if al_truthy(xar_str_contains_p(body, "alNarrow[")) else u0)
+    u1 = (map_put(u0b, "alTruthy", True) if (("alAnd" in u0b) or ("alOr" in u0b)) else u0b)
     u2 = (map_put(u1, "alAt", True) if ("alVecRef" in u1) else u1)
     u2b = (map_put(u2, "alEq", True) if ("alEqual" in u2) else u2)
     u3 = (map_put(u2b, "AlSym", True) if al_truthy(xar_str_contains_p(body, "AlSym")) else u2b)
@@ -1861,7 +1946,9 @@ def xar_go_prescan_extras(forms, mod_pfx, kw, stbl):
                 ptys = (xar_go_extract_param_tys(params, stbl, None) if pairp(params) else None)
                 flow = string_downcase(fraw)
                 fkey = (flow if (mod_pfx is None) else (mod_pfx + "/" + flow))
-                s1 = (stbl if (ptys is None) else map_put(stbl, ("__go_fn_ptys_" + fkey), ptys))
+                wcs = xar_t15_where(head(tail(f)))
+                s0 = (stbl if (ptys is None) else map_put(stbl, ("__go_fn_ptys_" + fkey), ptys))
+                s1 = (s0 if (wcs is None) else map_put(s0, ("__go_fn_where_" + fkey), wcs))
                 return xar_go_prescan_extras(rem, mod_pfx, kw, s1)
             else:
                 return xar_go_prescan_extras(rem, mod_pfx, kw, stbl)

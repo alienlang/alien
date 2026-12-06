@@ -243,7 +243,7 @@ function xaAirOptLoopEdgeArgs(blk, name) {
  */
 function xaAirOptLoopRtRef(r, bmap, extName, extra) {
   const args = (al_equal(nth(1n, r), extName) ? append(nth(2n, r), extra) : nth(2n, r));
-  return [sym("blk-ref"), (bmap.has(nth(1n, r)) ? bmap.get(nth(1n, r)) : nth(1n, r)), args];
+  return [sym("blk-ref"), (bmap.has(nth(1n, r)) ? (bmap.get(nth(1n, r)) ?? null) : nth(1n, r)), args];
 }
 
 /** Rewrites the block references of a terminator operand list (see xa-air-opt-loop-rt-ref). */
@@ -303,7 +303,7 @@ function xaAirOptLoopClosedP(bids, h, body, blocks, blkidx) {
 function xaAirOptLoopRefsInP(refs, body, blkidx) {
   if ((refs === null)) {
     return true;
-  } else if (body.has(blkidx.get(nth(1n, head(refs))))) {
+  } else if (body.has((blkidx.get(nth(1n, head(refs))) ?? null))) {
     return xaAirOptLoopRefsInP(tail(refs), body, blkidx);
   } else {
     return null;
@@ -352,10 +352,10 @@ function xaAirOptLoopNestedP(bids, h, hm) {
 function xaAirOptLoopRec(h, fx) {
   const blocks = al_vec_ref(fx, 0n);
   const predsM = al_vec_ref(fx, 3n);
-  const latches = (al_vec_ref(fx, 6n)).get(h);
+  const latches = ((al_vec_ref(fx, 6n)).get(h) ?? null);
   const body = xaAirOptLicmBodyWl(latches, mapPut(new Map(), h, true), predsM, al_vec_ref(fx, 7n));
   const bids = xaAirOptLicmBodyOrder(al_vec_ref(fx, 4n), body, null);
-  const outs = xaAirOptLicmOutsidePreds(predsM.get(h), body, null);
+  const outs = xaAirOptLicmOutsidePreds((predsM.get(h) ?? null), body, null);
   const hname = xaAirBlkName(al_vec_ref(blocks, h));
   const pre = ((h === 0n) ? ((outs === null) ? sym("entry") : null) : ((pairp(outs) && (tail(outs) === null)) ? head(outs) : null));
   const la = (
@@ -446,7 +446,7 @@ function xaAirOptLoopMat(a, lp, fx, am, ms, d) {
   } else if ((d > 6n)) {
     return null;
   } else if ((al_vec_ref(ms, 2n)).has(nth(1n, a))) {
-    return cons((al_vec_ref(ms, 2n)).get(nth(1n, a)), ms);
+    return cons(((al_vec_ref(ms, 2n)).get(nth(1n, a)) ?? null), ms);
   } else {
     return xaAirOptLoopMatVar(nth(1n, a), lp, fx, am, ms, d);
   }
@@ -467,7 +467,7 @@ function xaAirOptLoopMatVar(vn, lp, fx, am, ms, d) {
   } else if (((nth(0n, site) === al_vec_ref(lp, 0n)) &&
     am.has(vn) &&
     al_truthy(xaAirOptLoopInvParamP(vn, lp, fx)))) {
-    return cons(am.get(vn), ms);
+    return cons((am.get(vn) ?? null), ms);
   } else {
     return null;
   }
@@ -590,12 +590,12 @@ function xaAirOptLoopGuard(lp, fx) {
     return null;
   } else {
     const blkidx = al_vec_ref(fx, 1n);
-    const ti = blkidx.get(nth(1n, nth(1n, args)));
-    const ei = blkidx.get(nth(1n, nth(2n, args)));
+    const ti = (blkidx.get(nth(1n, nth(1n, args))) ?? null);
+    const ei = (blkidx.get(nth(1n, nth(2n, args))) ?? null);
     const cn = nth(1n, nth(0n, args));
     const cop = (al_equal(xaAirOptLoopDblk(cn, fx), h) ? xaAirOptLoopDefOp(nth(0n, args), fx) : null);
     const ca = xaAirOptLoopDefArgs(nth(0n, args), fx);
-    const tps = (numberp(ti) ? (al_vec_ref(fx, 3n)).get(ti) : null);
+    const tps = (numberp(ti) ? ((al_vec_ref(fx, 3n)).get(ti) ?? null) : null);
     const xl = (al_equal(cop, "l.lt") ? [nth(0n, ca), nth(1n, ca)] : (al_equal(cop, "l.gt") ? [nth(1n, ca), nth(0n, ca)] : null));
     if (((!(xl === null)) &&
       numberp(ti) &&
@@ -677,7 +677,7 @@ function xaAirOptLoopOvfEdge(q, mname, j, lp, p, fx) {
   const w = (al_equal(xaAirOptLoopDefOp(a, fx), "l.fix.word") ? head(xaAirOptLoopDefArgs(a, fx)) : null);
   const wi = (al_truthy(xaAirOptLicmVarP(w)) ? xaAirOptLoopDef(nth(1n, w), fx) : null);
   const wds = ((wi === null) ? null : xaAirInstDsts(wi));
-  const qps = (al_vec_ref(fx, 3n)).get(q);
+  const qps = ((al_vec_ref(fx, 3n)).get(q) ?? null);
   if (((!(wi === null)) &&
     (xaListLen(wds) === 2n) &&
     al_equal(nth(0n, head(wds)), nth(1n, w)) &&
@@ -756,7 +756,7 @@ function xaAirOptLoopOvfStep(u, lp, p, fx) {
   } else {
     const mblk = al_vec_ref(al_vec_ref(fx, 0n), m);
     const j = xaAirOptLoopParamIdx(xaAirBlkParams(mblk), nth(1n, u), 0n);
-    const r = xaAirOptLoopOvfFold((al_vec_ref(fx, 3n)).get(m), xaAirBlkName(mblk), j, lp, p, fx, null, null, null);
+    const r = xaAirOptLoopOvfFold(((al_vec_ref(fx, 3n)).get(m) ?? null), xaAirBlkName(mblk), j, lp, p, fx, null, null, null);
     if ((r === null)) {
       return null;
     } else {
@@ -852,7 +852,7 @@ function xaAirOptLoopRenDs(ds, vmap, acc) {
     return reverse(acc);
   } else {
     const d = head(ds);
-    return xaAirOptLoopRenDs(tail(ds), vmap, cons((vmap.has(nth(0n, d)) ? cons(nth(1n, vmap.get(nth(0n, d))), tail(d)) : d), acc));
+    return xaAirOptLoopRenDs(tail(ds), vmap, cons((vmap.has(nth(0n, d)) ? cons(nth(1n, (vmap.get(nth(0n, d)) ?? null)), tail(d)) : d), acc));
   }
 }
 
@@ -862,7 +862,7 @@ function xaAirOptLoopRenParams(ps, vmap, acc) {
     return reverse(acc);
   } else {
     const p = head(ps);
-    const nn = (vmap.has(nth(0n, p)) ? nth(1n, vmap.get(nth(0n, p))) : nth(0n, p));
+    const nn = (vmap.has(nth(0n, p)) ? nth(1n, (vmap.get(nth(0n, p)) ?? null)) : nth(0n, p));
     return xaAirOptLoopRenParams(tail(ps), vmap, cons(
       (
         pairp(tail(tail(p)))
@@ -900,7 +900,7 @@ function xaAirOptLoopCloneBlk(blk, bmap, vmap) {
   const insts = xaAirBlkInsts(blk);
   return xaAirMkBlk(
     -1n,
-    bmap.get(xaAirBlkName(blk)),
+    (bmap.get(xaAirBlkName(blk)) ?? null),
     xaAirOptLoopRenParams(xaAirBlkParams(blk), vmap, null),
     xaAirOptLoopRenInsts(insts, 0n, al_len(insts), vmap, null),
     xaAirOptLoopRtTerm(xaAirOptSubstTerm(xaAirBlkTerm(blk), vmap), bmap, null, null),
@@ -933,7 +933,7 @@ function xaAirOptLoopCurBlks(bids, rm, blocks, acc) {
   if ((bids === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptLoopCurBlks(tail(bids), rm, blocks, cons((rm.has(head(bids)) ? rm.get(head(bids)) : al_vec_ref(blocks, head(bids))), acc));
+    return xaAirOptLoopCurBlks(tail(bids), rm, blocks, cons((rm.has(head(bids)) ? (rm.get(head(bids)) ?? null) : al_vec_ref(blocks, head(bids))), acc));
   }
 }
 
@@ -977,7 +977,7 @@ function xaAirOptLoopDisp(lp, fx, taken) {
  */
 function xaAirOptLoopAssemble(fn, fx, lp, rm, extra, dname) {
   const pre = al_vec_ref(lp, 4n);
-  const pblk = (rm.has(pre) ? rm.get(pre) : al_vec_ref(al_vec_ref(fx, 0n), pre));
+  const pblk = (rm.has(pre) ? (rm.get(pre) ?? null) : al_vec_ref(al_vec_ref(fx, 0n), pre));
   const rm2 = mapPut(rm, pre, xaAirOptLoopRetarget(pblk, mapPut(new Map(), al_vec_ref(lp, 5n), dname), null, null));
   return xaAirOptRebuildFn(
     fn,
@@ -991,7 +991,7 @@ function xaAirOptLoopBlkList(blocks, i, n, rm, extra, acc) {
   if ((i >= n)) {
     return xaRevPrepend(acc, extra);
   } else {
-    return xaAirOptLoopBlkList(blocks, al_wrap((i + 1n)), n, rm, extra, cons((rm.has(i) ? rm.get(i) : al_vec_ref(blocks, i)), acc));
+    return xaAirOptLoopBlkList(blocks, al_wrap((i + 1n)), n, rm, extra, cons((rm.has(i) ? (rm.get(i) ?? null) : al_vec_ref(blocks, i)), acc));
   }
 }
 
@@ -1009,7 +1009,7 @@ function xaAirOptLoopDispBlk(dk, ms, term) {
 
 /** Entry IV value B0 at the dispatch block: the raw bits of the entry operand of a tagged IV, the operand otherwise. */
 function xaAirOptLoopB0(iv, dk, ms, fx) {
-  const a0 = (al_vec_ref(dk, 2n)).get(al_vec_ref(iv, 1n));
+  const a0 = ((al_vec_ref(dk, 2n)).get(al_vec_ref(iv, 1n)) ?? null);
   if (al_truthy(al_vec_ref(iv, 2n))) {
     return xaAirOptLoopEmit(ms, "lv_b0", "i64", "l.val.bits", [a0], fx);
   } else {
@@ -1266,7 +1266,7 @@ function xaAirOptLoopSubstOut(blocks, b, nb, body, subst, rm) {
   if ((b >= nb)) {
     return rm;
   } else {
-    const blk = (rm.has(b) ? rm.get(b) : al_vec_ref(blocks, b));
+    const blk = (rm.has(b) ? (rm.get(b) ?? null) : al_vec_ref(blocks, b));
     const one = xaAirOptApplySubstBlks([blk], 0n, 1n, subst, null);
     return xaAirOptLoopSubstOut(blocks, al_wrap((b + 1n)), nb, body, subst, (body.has(b) ? rm : mapPut(rm, b, al_vec_ref(one, 0n))));
   }
@@ -1282,8 +1282,8 @@ function xaAirOptLoopLcssa(lp, iv, fx, rg, taken) {
   const defs = xaAirOptLoopDefs(tail(rg), blocks, new Map());
   const us = mapKeys(xaAirOptLoopOutUses(blocks, 0n, al_len(blocks), head(rg), defs, new Map()));
   const en = nth(1n, al_vec_ref(iv, 7n));
-  const ei = (al_vec_ref(fx, 1n)).get(en);
-  const eps = (al_vec_ref(fx, 3n)).get(ei);
+  const ei = ((al_vec_ref(fx, 1n)).get(en) ?? null);
+  const eps = ((al_vec_ref(fx, 3n)).get(ei) ?? null);
   if ((us === null)) {
     return cons(new Map(), taken);
   } else if ((!(pairp(eps) &&
@@ -1296,7 +1296,7 @@ function xaAirOptLoopLcssa(lp, iv, fx, rg, taken) {
     const ep = xaAirOptLoopExitParams(us, fx, taken, null, new Map());
     const eblk = al_vec_ref(blocks, ei);
     const rm0 = xaAirOptLoopSubstOut(blocks, 0n, al_len(blocks), head(rg), nth(1n, ep), new Map());
-    const e2 = rm0.get(ei);
+    const e2 = (rm0.get(ei) ?? null);
     const hblk = al_vec_ref(blocks, h);
     return cons(
       mapPut(mapPut(rm0, ei, xaAirMkBlk(
@@ -1340,7 +1340,7 @@ function xaAirOptLoopForce(cblks, bids, blocks, bmap, arm) {
   if ((bids === null)) {
     return cblks;
   } else {
-    const cn = bmap.get(xaAirBlkName(al_vec_ref(blocks, head(bids))));
+    const cn = (bmap.get(xaAirBlkName(al_vec_ref(blocks, head(bids)))) ?? null);
     const cb = xaAirOptLoopFindNamed(cblks, cn);
     const term = xaAirBlkTerm(cb);
     const brP = (al_bool((!(term === null))) && al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "br"));
@@ -1428,12 +1428,12 @@ function xaAirOptLoopSinksRefs(refs, lp, fx, set_2, rev) {
   if ((refs === null)) {
     return cons(set_2, rev);
   } else {
-    const s = (al_vec_ref(fx, 1n)).get(nth(1n, head(refs)));
+    const s = ((al_vec_ref(fx, 1n)).get(nth(1n, head(refs))) ?? null);
     if ((numberp(s) &&
       (!set_2.has(s)) &&
       (xaListLen(rev) < 32n) &&
       (xaAirOptLoopBlkRefs(al_vec_ref(al_vec_ref(fx, 0n), s)) === null) &&
-      al_truthy(xaAirOptLoopAllInSetP((al_vec_ref(fx, 3n)).get(s), al_vec_ref(lp, 1n))))) {
+      al_truthy(xaAirOptLoopAllInSetP(((al_vec_ref(fx, 3n)).get(s) ?? null), al_vec_ref(lp, 1n))))) {
       return xaAirOptLoopSinksRefs(tail(refs), lp, fx, mapPut(set_2, s, true), cons(s, rev));
     } else {
       return xaAirOptLoopSinksRefs(tail(refs), lp, fx, set_2, rev);
@@ -1463,7 +1463,7 @@ function xaAirOptLoopBceApply(fn, fx, lp, iv, cks, rm, dk, cr, rids) {
   const cb1 = xaAirOptLoopForce(al_vec_ref(cl, 0n), xaAirOptLoopCkBids(cks, null), blocks, bmap, 1n);
   const cb2 = xaAirOptLoopForce(cb1, al_vec_ref(iv, 9n), blocks, bmap, 2n);
   const hn = al_vec_ref(lp, 5n);
-  const fh = bmap.get(hn);
+  const fh = (bmap.get(hn) ?? null);
   const dps = xaAirOptLoopParamVars(al_vec_ref(dk, 1n), null);
   const dterm = xaAirMkTerm("br", [head(cr), [sym("blk-ref"), fh, dps], [sym("blk-ref"), hn, dps]], null, null);
   const dblk = xaAirOptLoopDispBlk(dk, tail(cr), dterm);
@@ -1709,7 +1709,7 @@ function xaAirOptLoopDropBlks(bids, blocks, dead, rm) {
   if ((bids === null)) {
     return rm;
   } else {
-    const blk = (rm.has(head(bids)) ? rm.get(head(bids)) : al_vec_ref(blocks, head(bids)));
+    const blk = (rm.has(head(bids)) ? (rm.get(head(bids)) ?? null) : al_vec_ref(blocks, head(bids)));
     const insts = xaAirBlkInsts(blk);
     return xaAirOptLoopDropBlks(tail(bids), blocks, dead, mapPut(rm, head(bids), xaAirOptLoopWith(blk, xaAirListToVec(xaAirOptLoopDrop(insts, 0n, al_len(insts), dead, null)), xaAirBlkTerm(blk))));
   }
@@ -1772,8 +1772,8 @@ function xaAirOptLoopCopies(blks, fx, f, taken, acc) {
 function xaAirOptLoopUnrollCopy(cl, nextHn, lp, iv, fx, lm, cu) {
   const bmap = al_vec_ref(cl, 1n);
   const vmap = al_vec_ref(cl, 2n);
-  const hn = bmap.get(al_vec_ref(lp, 5n));
-  const ln = bmap.get(xaAirBlkName(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 3n))));
+  const hn = (bmap.get(al_vec_ref(lp, 5n)) ?? null);
+  const ln = (bmap.get(xaAirBlkName(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 3n)))) ?? null);
   const hb = xaAirOptLoopFindNamed(al_vec_ref(cl, 0n), hn);
   const tref = nth(1n, xaAirTermArgs(xaAirBlkTerm(hb)));
   const hb2 = (
@@ -1832,7 +1832,7 @@ function xaAirOptLoopMoveTick(blks, hn, tn) {
 /** Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header. */
 function xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu) {
   const x = al_vec_ref(iv, 3n);
-  const x0 = (vmap.has(nth(1n, x)) ? vmap.get(nth(1n, x)) : x);
+  const x0 = (vmap.has(nth(1n, x)) ? (vmap.get(nth(1n, x)) ?? null) : x);
   const ci = xaAirMkInst([[cu, "b1"]], "l.lt", [x0, lm], null, null, null);
   const insts = xaAirBlkInsts(hb);
   return xaAirOptLoopWith(hb, xaAirOptLicmVecAppend(insts, 0n, al_len(insts), [ci], null), xaAirMkTerm(
@@ -1866,7 +1866,7 @@ function xaAirOptLoopCopyHns(cls, hn, acc) {
   if ((cls === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptLoopCopyHns(tail(cls), hn, cons((al_vec_ref(head(cls), 1n)).get(hn), acc));
+    return xaAirOptLoopCopyHns(tail(cls), hn, cons(((al_vec_ref(head(cls), 1n)).get(hn) ?? null), acc));
   }
 }
 
@@ -1931,7 +1931,7 @@ function xaAirOptLoopDomOpsP(ops, b, i, fx) {
       return xaAirOptLoopDomOpsP(cons(nth(2n, a), tail(ops)), b, i, fx);
     } else if ((!al_truthy(xaAirOptLicmVarP(a)))) {
       return xaAirOptLoopDomOpsP(tail(ops), b, i, fx);
-    } else if (al_truthy(xaAirOptLoopDomUseP((al_vec_ref(fx, 2n)).get(nth(1n, a)), b, i, fx))) {
+    } else if (al_truthy(xaAirOptLoopDomUseP(((al_vec_ref(fx, 2n)).get(nth(1n, a)) ?? null), b, i, fx))) {
       return xaAirOptLoopDomOpsP(tail(ops), b, i, fx);
     } else {
       return null;
@@ -1941,7 +1941,7 @@ function xaAirOptLoopDomOpsP(ops, b, i, fx) {
 
 /** True when block reference `r` names an existing block and passes one argument of the right type per parameter. */
 function xaAirOptLoopArityP(r, fx) {
-  const t0 = (al_vec_ref(fx, 1n)).get(nth(1n, r));
+  const t0 = ((al_vec_ref(fx, 1n)).get(nth(1n, r)) ?? null);
   return (
     numberp(t0)
       ? (

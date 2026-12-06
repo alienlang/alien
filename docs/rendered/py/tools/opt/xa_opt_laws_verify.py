@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 188 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -497,7 +497,8 @@ def xao_law_unchecked_note(law):
     else:
         return xao_write_stderr(("custom law " + str(xao_law_name(law)) + ": not checked (uses unsupported operator " + u + "); trusted\n"))
 
-# Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
+# Parse custom law forms, rejecting built-in name collisions, reserved space-led names (the Wave-T15 literal-get
+# sentinel) and laws failing the differential sanity check.
 def xao_parse_law_forms_loop(forms: list[Any], bmap: XaoSymSet, acc: list[list[Any]]) -> tuple[bool, Any]:
     if (forms is None):
         return cons(True, reverse(acc))
@@ -508,7 +509,9 @@ def xao_parse_law_forms_loop(forms: list[Any], bmap: XaoSymSet, acc: list[list[A
                 lambda lname:
                     (
                         cons(None, ("custom law name collides with built-in law: " + str(lname)))
-                        if (al_eq(lname, sym("const-fold")) or (lname in bmap))
+                        if (al_eq(lname, sym("const-fold")) or
+                            (lname in bmap) or
+                            al_truthy(xao_t15_space_name_p(str(lname))))
                         else (
                             lambda bad:
                                 (
@@ -3310,4 +3313,49 @@ def xao_verify_rewrite_with(orig_expr, opt_expr, proof_steps, laws, impure_fns):
 # Independently verify an equational proof certificate under default empty environments.
 def xao_verify_rewrite(orig_expr, opt_expr, proof_steps, laws):
     return xao_verify_rewrite_ctx(orig_expr, opt_expr, proof_steps, laws, None, {}, {})
+
+# Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
+# subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be
+# untouched, and every other node must keep its head and arity with each subform re-checked under the binders it
+# sees. Any mismatch rejects the whole rewrite of the def.
+def xao_litget_verify(o, n, shadow, int_vars, impure_fns) -> bool:
+    if al_equal(o, n):
+        return True
+    elif (not (pairp(o) and al_truthy(xao_proper_list_p(o)))):
+        return None
+    elif al_truthy(xao_t15_lg_opaque_head_p(head(o))):
+        return None
+    else:
+        v = (xao_t15_litget_step(o, shadow, int_vars, impure_fns) if symbolp(head(o)) else sym("none"))
+        if (not al_eq(v, sym("none"))):
+            return xao_litget_verify(v, n, shadow, int_vars, impure_fns)
+        else:
+            return (
+                (
+                    (
+                        (
+                            xao_litget_verify_list(tail(o), tail(n), xao_t15_form_shadow(o, shadow), xao_t15_form_iv(o, int_vars), impure_fns)
+                            if al_num_eq(xao_proper_list_len(o), xao_proper_list_len(n))
+                            else None
+                        )
+                        if al_equal(head(o), head(n))
+                        else None
+                    )
+                    if al_truthy(xao_proper_list_p(n))
+                    else None
+                )
+                if pairp(n)
+                else None
+            )
+
+# Pairwise xao-litget-verify over two equal-length lists of forms.
+def xao_litget_verify_list(os, ns, shadow, int_vars, impure_fns) -> bool:
+    if ((os is None) and (ns is None)):
+        return True
+    elif (not (pairp(os) and pairp(ns))):
+        return None
+    elif al_truthy(xao_litget_verify(head(os), head(ns), shadow, int_vars, impure_fns)):
+        return xao_litget_verify_list(tail(os), tail(ns), shadow, int_vars, impure_fns)
+    else:
+        return None
 

@@ -117,13 +117,57 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
+	default:
+		return 0
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -133,7 +177,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -578,7 +622,7 @@ func xaireCallRtNumStr(rname string, vals XaaeAnyList, st XaaeState) any {
 							if (!stringp(dv)) {
 								return xaireTrap("type", "rt_b_string_to_number expects string")
 							} else {
-								iv := stringToNumber(dv)
+								iv := alInt(dv)
 								return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(iv)) { return iv }; return xaireWrapArena(iv, astk) }()})
 							}
 						}(),
@@ -643,7 +687,7 @@ func xaireCallRtConv(rname string, vals XaaeAnyList, st XaaeState) any {
 							} else if (numberp(dv) && (!f64p(dv))) {
 								return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(dv)) { return dv }; return xaireWrapArena(dv, astk) }()})
 							} else if stringp(dv) {
-								iv := stringToNumber(dv)
+								iv := alInt(dv)
 								return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(iv)) { return iv }; return xaireWrapArena(iv, astk) }()})
 							} else if f64p(dv) {
 								return xaireRtF64ToInt(dv, astk)
@@ -690,7 +734,7 @@ func xaireCallRtConv(rname string, vals XaaeAnyList, st XaaeState) any {
 						func() any {
 							okf, fv := xaireRtUnboxF64(dv, dgen, mem)
 							if alTruthy(okf) {
-								return alValues(true, []any{xaireWrapArena(f64ToStr(fv), astk)})
+								return alValues(true, []any{xaireWrapArena(alStr(fv), astk)})
 							} else if (alTruthy(xaireTagHeadP(fv, alSym("trap"))) && alEqual(nth(1, fv), "type")) {
 								return xaireTrap("type", "Expected integer")
 							} else {
@@ -707,7 +751,7 @@ func xaireCallRtConv(rname string, vals XaaeAnyList, st XaaeState) any {
 					func() any {
 						fv := xaireUnwrapF64(nth(0, vals))
 						if f64p(fv) {
-							return alValues(true, []any{xaireWrapArena(f64ToStr(fv), astk)})
+							return alValues(true, []any{xaireWrapArena(alStr(fv), astk)})
 						} else {
 							return xaireTrap("type", "rt_f64_to_str_raw expects f64")
 						}
@@ -1340,7 +1384,7 @@ func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSe
 		} else if (alTruthy(xaireTagHeadP(dv, alSym("xaire-hamt-fallback"))) && (off == 3)) {
 			return true, xaireMkI64(4294967296)
 		} else if ((alEq(dv, true) || ((!(dv == nil)) && symbolp(dv))) && alEqual(mty, "val") && (off == 5)) {
-			return true, func() any { if alEq(dv, true) { return "t" }; return stringDowncase(symbolToString(dv)) }()
+			return true, func() any { if alEq(dv, true) { return "t" }; return stringDowncase(alStr(dv)) }()
 		} else if ((!(dv == nil)) && symbolp(dv) && (off == 13)) {
 			return true, xaireMkI64(0)
 		} else if (off == -5) {
@@ -2014,9 +2058,9 @@ func xaireCpuHasP(feat string) bool {
 // Separates an optional leading `imm-type` operand from the remaining instruction operands.
 func xaireExtractMtyAndRest(args XaaeAnyList, defaultTy any) struct{ Head any; Tail XaaeAnyList } {
 	if (pairp(args) && alEq(alHead(alHead(args)), alSym("imm-type"))) {
-		return alCons(nth(1, alHead(args)), alTail(args))
+		return struct{ Head any; Tail XaaeAnyList }{Head: nth(1, alHead(args)), Tail: alTail(args)}
 	} else {
-		return alCons(defaultTy, args)
+		return struct{ Head any; Tail XaaeAnyList }{Head: defaultTy, Tail: args}
 	}
 }
 

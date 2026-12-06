@@ -106,12 +106,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -121,7 +145,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // True when the function carries the `loop-opt` attribute that enables this pass.
 func xaAirOptLoopEnabledP(fn any) any {
@@ -213,7 +237,7 @@ func xaAirOptLoopParamIdx(params any, vn any, k int64) any {
 
 // Fresh block name `base` + `sfx` + n not present in the block index or the `taken` map.
 func xaAirOptLoopFreshBlk(base any, sfx any, n int64, blkidx any, taken any) any {
-	cand := alCat(base, alCat(sfx, numberToString(n)))
+	cand := alCat(base, alCat(sfx, alStr(n)))
 	if (alHas(blkidx, cand) || alHas(taken, cand)) {
 		return xaAirOptLoopFreshBlk(base, sfx, alWrap((n + 1)), blkidx, taken)
 	} else {
@@ -2518,11 +2542,11 @@ func xaAirOptLoopStChain(k int64, n int64, acc any) any {
 	if (k >= n) {
 		return acc
 	} else {
-		nxt := func() any { if (alWrap((k + 1)) == n) { return "fin" }; return alCat("lc", numberToString(alWrap((k + 1)))) }()
+		nxt := func() any { if (alWrap((k + 1)) == n) { return "fin" }; return alCat("lc", alStr(alWrap((k + 1)))) }()
 		return xaAirOptLoopStChain(
 			alWrap((k + 1)),
 			n,
-			alCat(acc, alCat("    (block lc", alCat(numberToString(k), alCat(" ((x", alCat(numberToString(k), alCat(" i64))\n      (jump (", alCat(nxt, alCat(" x", alCat(numberToString(k), ")))\n"))))))))),
+			alCat(acc, alCat("    (block lc", alCat(alStr(k), alCat(" ((x", alCat(alStr(k), alCat(" i64))\n      (jump (", alCat(nxt, alCat(" x", alCat(alStr(k), ")))\n"))))))))),
 		)
 	}
 }

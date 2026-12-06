@@ -543,7 +543,11 @@ export function xaModTraitForms(forms: unknown, acc: unknown): unknown {
     return reverse(acc);
   } else {
     const hn = xaMpmHead(head(forms));
-    return xaModTraitForms(tail(forms), ((al_equal(hn, "trait") || al_equal(hn, "__xa_trait_meta")) ? cons(head(forms), acc) : acc));
+    return xaModTraitForms(tail(forms), (
+      al_truthy(xaStrIn(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2"))
+        ? cons(head(forms), acc)
+        : acc
+    ));
   }
 }
 
@@ -1199,7 +1203,7 @@ export function xaXmeAliasScan(stk: unknown, seen: unknown, i: unknown, aliases:
     const rest = tail(stk);
     if (al_truthy(xaXmeVecP(x))) {
       const key = xaEsqKey(x);
-      const ents = seen.get(key);
+      const ents = (seen.get(key) ?? null);
       const hit = xaXmeAliasFind(ents, x, 256n);
       const kids = xaAppendFast(xaXmeVecElems(x), rest);
       if ((hit === null)) {
@@ -1280,9 +1284,9 @@ export function xaXmeRestoreLoop(stk: unknown, vals: unknown, i: unknown, pendin
       const kids = nth(2n, x);
       const p = xaNvlPopN(xaListLen(kids), vals, null);
       const elems = head(p);
-      const prior = pending.get(ord);
+      const prior = (pending.get(ord) ?? null);
       if (((!(prior === null)) && (!(al_eq(ord, prior))))) {
-        const v = saved.get(prior);
+        const v = (saved.get(prior) ?? null);
         if ((v === null)) {
           throw new Error("Missing XME vector identity target");
         } else {
@@ -1364,7 +1368,7 @@ export function xaEsqVecP(d: unknown): unknown {
 /** Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket. */
 export function xaEsqNote(d: unknown, seen: unknown): unknown {
   const k = xaEsqKey(d);
-  const ents = seen.get(k);
+  const ents = (seen.get(k) ?? null);
   if (al_eq(xaEsqFind(ents, d, 256n), sym("miss"))) {
     return mapPut(seen, k, cons(d, ents));
   } else {

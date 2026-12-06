@@ -586,11 +586,15 @@ def xar_kt_render_compound_type(ty, kw, env, stbl, tpset, eff_tp) -> str:
         else:
             return (cname + "<" + string_join(ts, ", ") + ">")
 
-# Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12 refinements and singletons.
+# Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 def xar_kt_render_type_tp(ty0, kw, env, stbl, tpset) -> str:
     ty = xar_canon_or_nil_ty(ty0)
     eff_tp = xar_eff_tpset(tpset, stbl)
-    if al_truthy(xar_t12_sym_lit_p(ty)):
+    if al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_render_record(ty, "kotlin", kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t15_projection_trait(ty, stbl)):
+        return xar_t15_kt_render_projection(ty, kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t12_sym_lit_p(ty)):
         return ("String" + xar_sk_sym_cmt([xar_t12_sym_lit_name(ty)]))
     elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
         return (xar_kt_render_type_tp(xar_t12_refine_base(ty), kw, env, stbl, tpset) + " /* " + xar_sk_sanitize_blk_cmt(xar_t12_refine_note(ty)) + " */")
@@ -716,7 +720,12 @@ def xar_kt_bool_expr_p(expr, env, stbl) -> bool:
     elif (pairp(expr) and symbolp(head(expr))):
         hn = str(head(expr))
         args = tail(expr)
-        if (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
+        if (al_equal(hn, "__xar_t15_call") and pairp(args)):
+            rt = nth(5, head(args))
+            return (xar_str_eq2(string_downcase(str(rt)), "bool", "boolean") if symbolp(rt) else None)
+        elif (al_truthy(xar_str_eq2(hn, "has", "map-has")) and al_num_eq(xar_proper_list_len(args), 2)):
+            return True
+        elif (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
             return (xar_kt_bool_expr_p(xar_list_last(args), env, stbl) if pairp(args) else None)
         elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
             pairp(args) and
@@ -783,16 +792,19 @@ def xar_kt_str_builtin_p(hn: str) -> bool:
                                                 (
                                                     al_equal(hn, "sym->str") or
                                                     (
-                                                        al_equal(hn, "string-join") or
+                                                        al_equal(hn, "number-to-string") or
                                                         (
-                                                            al_equal(hn, "bytes-concat") or
+                                                            al_equal(hn, "string-join") or
                                                             (
-                                                                al_equal(hn, "string-trim") or
+                                                                al_equal(hn, "bytes-concat") or
                                                                 (
-                                                                    al_equal(hn, "string-replace") or
+                                                                    al_equal(hn, "string-trim") or
                                                                     (
-                                                                        al_equal(hn, "format-sexp") or
-                                                                        (al_equal(hn, "char->str") or (al_equal(hn, "read-file") or al_equal(hn, "read-line")))
+                                                                        al_equal(hn, "string-replace") or
+                                                                        (
+                                                                            al_equal(hn, "format-sexp") or
+                                                                            (al_equal(hn, "char->str") or (al_equal(hn, "read-file") or al_equal(hn, "read-line")))
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -827,7 +839,17 @@ def xar_kt_str_expr_p(expr, env, stbl) -> bool:
     elif (pairp(expr) and symbolp(head(expr))):
         hn = str(head(expr))
         args = tail(expr)
-        if ((xar_env_rmap(env).get(hn) is None) and al_truthy(xar_kt_str_builtin_p(hn))):
+        if (al_equal(hn, "__xar_t15_call") and pairp(args)):
+            return xar_kt_alien_str_ty_p(nth(5, head(args)))
+        elif ((al_equal(hn, "get") or
+                al_equal(hn, "map-get") or
+                al_equal(hn, "get-or") or
+                al_equal(hn, "map-get-or")) and
+            pairp(args) and
+            pairp(tail(args))):
+            fld = xar_t15_sk_record_field_for(head(args), head(tail(args)), env, stbl)
+            return (xar_kt_alien_str_ty_p(xar_t15_record_field_type(fld)) if (not (fld is None)) else None)
+        elif ((xar_env_rmap(env).get(hn) is None) and al_truthy(xar_kt_str_builtin_p(hn))):
             return True
         elif (al_equal(hn, "quote") and pairp(args)):
             return (stringp(head(args)) or symbolp(head(args)))
@@ -1242,8 +1264,11 @@ def xar_kt_render_std_builtin(hn: str, args, n: int, env, stbl):
             return xar_kt_render_expr(head(args), env, stbl)
         else:
             return string_join(xar_kt_render_infix_args(args, env, stbl, None), " + ")
-    elif (al_truthy(xar_str_eq2(hn, "str", "int->str")) and al_num_eq(n, 1)):
+    elif ((al_equal(hn, "str") or al_equal(hn, "int->str") or al_equal(hn, "number-to-string")) and
+        al_num_eq(n, 1)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".toString()")
+    elif (al_equal(hn, "string-to-number") and al_num_eq(n, 1)):
+        return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".toLong()")
     elif (al_equal(hn, "int") and al_num_eq(n, 1)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".toLong()")
     elif (al_equal(hn, "f64") and al_num_eq(n, 1)):
@@ -1273,9 +1298,21 @@ def xar_kt_render_std_builtin(hn: str, args, n: int, env, stbl):
         al_num_eq(n, 2)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + "[" + xar_kt_render_idx_expr(head(tail(args)), env, stbl) + "]")
     elif ((al_equal(hn, "map-get") or al_equal(hn, "get")) and al_num_eq(n, 2)):
-        return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + "[" + xar_kt_render_expr(head(tail(args)), env, stbl) + "]")
+        return al_or(
+            xar_t15_kt_record_get(head(args), head(tail(args)), env, stbl),
+            lambda: (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + "[" + xar_kt_render_expr(head(tail(args)), env, stbl) + "]")
+        )
     elif ((al_equal(hn, "map-get-or") or al_equal(hn, "get-or")) and al_num_eq(n, 3)):
-        return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".getOrDefault(" + xar_kt_render_expr(head(tail(args)), env, stbl) + ", " + xar_kt_render_expr(head(tail(tail(args))), env, stbl) + ")")
+        return al_or(
+            xar_t15_kt_record_get_or(head(args), head(tail(args)), head(tail(tail(args))), env, stbl),
+            lambda: (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".getOrDefault(" + xar_kt_render_expr(head(tail(args)), env, stbl) + ", " + xar_kt_render_expr(head(tail(tail(args))), env, stbl) + ")")
+        )
+    elif (al_truthy(xar_str_eq2(hn, "has", "map-has")) and al_num_eq(n, 2)):
+        return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".containsKey(" + xar_kt_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_truthy(xar_str_eq2(hn, "put", "map-put")) and al_num_eq(n, 3)):
+        return ("(" + xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + " + (" + xar_kt_render_expr(head(tail(args)), env, stbl) + " to " + xar_kt_render_expr(head(tail(tail(args))), env, stbl) + "))")
+    elif (al_truthy(xar_str_eq2(hn, "del", "map-del")) and al_num_eq(n, 2)):
+        return ("(" + xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + " - " + xar_kt_render_expr(head(tail(args)), env, stbl) + ")")
     elif (al_equal(hn, "string-length") and al_num_eq(n, 1)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".length")
     elif (al_equal(hn, "len") and al_num_eq(n, 1)):
@@ -1305,7 +1342,11 @@ def xar_kt_render_builtin_expr(expr, env, stbl) -> str:
     args = tail(expr)
     hn = str(hd)
     n = xar_proper_list_len(args)
-    if ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
+    if al_equal(hn, "__xar_t15_call"):
+        return xar_t15_kt_render_call(args, env, stbl)
+    elif al_equal(hn, "__xar_t15_generic"):
+        return xar_t15_kt_render_generic_call(args, env, stbl)
+    elif ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         return xar_fmt_delim(
             (xar_kt_env_lookup(hn, env, stbl) + "("),
             ")",

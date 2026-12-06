@@ -860,6 +860,10 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
             return xa_typ_eval(head(args), env, cons([6, nth(1, args)], kstk), state)
         elif (al_equal(hn, "put") and al_equal(argc, 3)):
             return xa_typ_eval(head(args), env, cons([7, args, env], kstk), state)
+        elif (al_truthy(xa_str_in(hn, "get", "map-get")) and
+            al_equal(argc, 2) and
+            al_truthy(xa_rec_kw_lit_p(nth(1, args)))):
+            return xa_typ_eval(head(args), env, cons([15, str(nth(1, nth(1, args)))], kstk), state)
         elif (al_equal(hn, "int") and al_equal(argc, 1)):
             return xa_typ_eval(head(args), env, cons([8], kstk), state)
         elif (al_equal(argc, 2) and
@@ -1185,6 +1189,8 @@ def xa_typ_cont(val, kstk, state):
                 return xa_typ_cont((nth(1, fr) if al_equal(val, nth(2, fr)) else "vec"), rem, state)
         elif al_equal(kind, 14):
             return xa_typ_cont(xa_typ_ann_widen(nth(1, fr), val), rem, state)
+        elif al_equal(kind, 15):
+            return xa_typ_cont(xa_rec_mono_get(val, nth(1, fr)), rem, state)
         else:
             return xa_typ_cont(0, rem, state)
 
@@ -2102,9 +2108,11 @@ def xa_gtyp_norm_base(t0):
                 return vk
         elif al_truthy(xa_typ_is_tup_p(t0)):
             return "vec"
+        elif al_truthy(xa_typ_rec_code_p(t0)):
+            return xa_gtrec_from_code(t0)
         elif al_truthy(xa_typ_is_opt_p(t0)):
             in_ = xa_typ_opt_inner(t0)
-            return xa_gtyp_mk_opt(("i64" if al_equal(in_, 1) else in_))
+            return xa_gtyp_mk_opt(("i64" if al_equal(in_, 1) else (xa_gtrec_from_code(in_) if al_truthy(xa_typ_rec_code_p(in_)) else in_)))
         else:
             return t0
     elif al_truthy(xa_norm_or_desc_p(t0)):
@@ -2538,6 +2546,8 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
             return xa_gtyp_raw_eval(nth(1, pr), tmap, st0, cons([10, vk, vn], kstk))
         else:
             return xa_gtyp_raw_cont(xa_gtyp_mk_vn(vk, xa_vecn_packed_elem(vk), vn), tmap, st0, kstk)
+    elif al_truthy(xa_rec_type_p(rawt)):
+        return xa_gtrec_raw_start(rawt, tmap, st0, kstk)
     elif al_truthy(xa_type_is_unique_p(rawt)):
         ubase = xa_type_unique_base(rawt)
         if (pairp(rawt) and pairp(tail(rawt))):
@@ -2673,6 +2683,8 @@ def xa_gtyp_raw_cont(val, tmap, st0, kstk):
                 return xa_gtyp_raw_eval(head(todo), tmap, st0, cons([5, ndone, tail(todo)], rem))
         elif al_equal(kind, 10):
             return xa_gtyp_raw_cont(xa_gtyp_mk_vn(nth(1, fr), val, nth(2, fr)), tmap, st0, rem)
+        elif al_equal(kind, 11):
+            return xa_gtrec_raw_cont(val, tmap, st0, fr, rem)
         else:
             return xa_gtyp_raw_cont(xa_gtyp_mk_opt(val), tmap, st0, rem)
 
@@ -2918,7 +2930,7 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
                 elif (not (lits is None)):
                     return xa_gtyp_resolve_cont([nth(1, fr), nth(2, fr), rargs, lits], subst, rem, n)
                 else:
-                    return xa_gtyp_resolve_cont([nth(1, fr), nth(2, fr), rargs], subst, rem, n)
+                    return xa_gtyp_resolve_cont(xa_gtrec_resolved_fix([nth(1, fr), nth(2, fr), rargs]), subst, rem, n)
             else:
                 return xa_gtyp_resolve_ev(head(todo), subst, cons([0, nth(1, fr), nth(2, fr), ndone, tail(todo), lits], rem), n)
         elif al_equal(kind, 1):
@@ -3012,6 +3024,8 @@ def xa_gtyp_fmt_eval_n(tp, subst, kstk, n):
             return xa_gtyp_fmt_eval_n(head(ms), subst, cons([0, "or", "", tail(ms)], kstk), n1)
         elif (pairp(d) and al_equal(head(d), "?")):
             return xa_gtyp_fmt_eval_n(nth(1, d), subst, cons([5], kstk), n1)
+        elif al_truthy(xa_gtrec_term_p(d)):
+            return xa_gtyp_fmt_cont_n(xa_gtrec_fmt(d, subst), subst, kstk, n1)
         elif (pairp(d) and
             al_equal(head(d), "g") and
             al_equal(nth(1, d), "vec") and

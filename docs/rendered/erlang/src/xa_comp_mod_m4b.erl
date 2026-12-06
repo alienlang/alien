@@ -3530,8 +3530,8 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
         (NF0 >= 64)),
     case al_truthy(ParFusedP) of
         true ->
-            FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
             Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
+            FnLblMap0 = xa_air_add_scan_def_lbls(Sr, xa_air_build_fn_lbl_map(Cmod0, TopFn)),
             case al_truthy(xa_air_err_p(Sr)) of
                 true -> error(al_cdr(Sr));
                 false ->

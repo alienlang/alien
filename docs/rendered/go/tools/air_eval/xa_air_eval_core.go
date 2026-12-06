@@ -111,19 +111,53 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -143,12 +177,34 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Homogeneous list of strings (formatted tokens, function order, CLI args).
 type XaaeStrList = []string
@@ -774,7 +830,7 @@ func xaireToHex(u any) string {
 // Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
 func xaireIdentStr(x any) *string {
 	if symbolp(x) {
-		s := symbolToString(x)
+		s := alStr(x)
 		if (alLen(s) > 0) {
 			return s
 		} else {
@@ -1525,7 +1581,7 @@ func xairePushMapWl[Kt any, Vt any](ks []Kt, m map[Kt]Vt, wl XaaeAnyList) XaaeAn
 		return wl
 	} else {
 		k := alHead(ks)
-		return xairePushMapWl(alTail(ks), m, alCons(k, alCons(alGet(m, k), wl)))
+		return xairePushMapWl(alTail(ks), m, alCons(k, alCons(m[k], wl)))
 	}
 }
 
@@ -1586,7 +1642,7 @@ func xairePushMapCmpWl[Kt any, Vt any](ks []Kt, m1 map[Kt]Vt, m2 map[Kt]Vt, wl X
 		if (!(alHas(m2, k))) {
 			return nil, nil
 		} else {
-			return xairePushMapCmpWl(alTail(ks), m1, m2, alCons(alCons(alGet(m1, k), alGet(m2, k)), wl))
+			return xairePushMapCmpWl(alTail(ks), m1, m2, alCons(alCons(m1[k], m2[k]), wl))
 		}
 	}
 }
@@ -1960,7 +2016,7 @@ func xaireNanregKeyP(k any) bool {
 
 // The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
 func xaireMapNanreg(m XaaeEnvMap) XaaeAnyList {
-	return alMapGetOr(m, xaireNanregKey(), nil)
+	return alNarrow[XaaeAnyList](alMapGetOr(m, xaireNanregKey(), nil))
 }
 
 // Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
@@ -1970,11 +2026,11 @@ func xaireMapNanreg(m XaaeEnvMap) XaaeAnyList {
 func xaireMapPutKey(m XaaeEnvMap, k any, v any, mem XaaeMemMap) XaaeEnvMap {
 	ck := xaireMapKey(k, mem)
 	if (!(alEqual(ck, ck))) {
-		return alPut(alPut(m, ck, xaireMkvTag), xaireNanregKey(), alCons([]any{xaireMkvTag, k, v, ck}, xaireMapNanreg(m)))
+		return alNarrow[XaaeEnvMap](alPut(alPut(m, ck, xaireMkvTag), xaireNanregKey(), alCons([]any{xaireMkvTag, k, v, ck}, xaireMapNanreg(m))))
 	} else if alEq(ck, k) {
-		return alPut(m, k, v)
+		return alNarrow[XaaeEnvMap](alPut(m, k, v))
 	} else {
-		return alPut(m, ck, []any{xaireMkvTag, k, v})
+		return alNarrow[XaaeEnvMap](alPut(m, ck, []any{xaireMkvTag, k, v}))
 	}
 }
 
@@ -2000,7 +2056,7 @@ func xaireMapMerge(a XaaeEnvMap, b XaaeEnvMap) XaaeEnvMap {
 	if ((ra == nil) || (rb == nil)) {
 		return m
 	} else {
-		return alPut(m, xaireNanregKey(), append(rb, ra))
+		return alNarrow[XaaeEnvMap](alPut(m, xaireNanregKey(), append(rb, ra)))
 	}
 }
 
@@ -2580,7 +2636,7 @@ func xaireEvacMapPairs[Kt any, Vt any](ks []Kt, m map[Kt]Vt, acc XaaePairList[Kt
 		return reverse(acc)
 	} else {
 		k := alHead(ks)
-		return xaireEvacMapPairs(alTail(ks), m, alCons(alCons(k, alGet(m, k)), acc))
+		return xaireEvacMapPairs(alTail(ks), m, alCons(alCons(k, m[k]), acc))
 	}
 }
 
@@ -2718,7 +2774,7 @@ func xaireFmtF64(x float64) string {
 	} else if (x == xaireF64Ninf()) {
 		return "-inf"
 	} else {
-		return f64ToStr(x)
+		return alStr(x)
 	}
 }
 
@@ -2865,7 +2921,7 @@ func xaireCollectPair(p any, acc XaaeAnyList) struct{ Head XaaeAnyList; Tail any
 	} else if (pairp(p) && (!alTruthy(xaireRawP(p))) && (!alTruthy(xaireSpecialValP(p)))) {
 		return xaireCollectPair(alTail(p), alCons(alHead(p), acc))
 	} else {
-		return alCons(acc, p)
+		return struct{ Head XaaeAnyList; Tail any }{Head: acc, Tail: p}
 	}
 }
 

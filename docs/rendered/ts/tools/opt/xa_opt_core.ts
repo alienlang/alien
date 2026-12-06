@@ -1,6 +1,8 @@
 // [Alien pure view (ts) | 113 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -476,6 +478,8 @@ export function xaoFnHdrParamsValidLoop(xs: unknown, seen: unknown): boolean {
       const low = stringDowncase(al_str(p));
       if ((al_len(low) === 0n)) {
         return null;
+      } else if ((al_at(low, 0n) === 58n)) {
+        return null;
       } else if (al_truthy(xaoStrHasSlash(low))) {
         return null;
       } else if (seen.has(low)) {
@@ -511,7 +515,7 @@ export function xaoFnHdrFilterParamsLoop(xs: unknown, wantEff: boolean, acc: unk
 
 /**
  * Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
- * `(tyvar TraitName)`, and effect params.
+ * `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
  */
 export function xaoFnHdrValidP(hdr: unknown): unknown {
   if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(al_str(hdr)) > 0n))) {
@@ -521,7 +525,9 @@ export function xaoFnHdrValidP(hdr: unknown): unknown {
     al_truthy(xaoNonNilSymP(head(hdr))) &&
     (al_len(al_str(head(hdr))) > 0n) &&
     pairp(tail(hdr)) &&
-    al_truthy(xaoFnHdrParamsValidLoop(tail(hdr), new Map())))) {
+    pairp(xaoT15HdrPre(tail(hdr))) &&
+    al_truthy(xaoFnHdrParamsValidLoop(xaoT15HdrPre(tail(hdr)), new Map())) &&
+    al_truthy(xaoT15HdrWhereOkP(tail(hdr))))) {
     return true;
   } else {
     return null;
@@ -547,7 +553,7 @@ export function xaoFnHdrName(hdr: unknown): unknown {
  */
 export function xaoFnHdrTparams(hdr: unknown): unknown {
   if ((pairp(hdr) && al_truthy(xaoFnHdrValidP(hdr)))) {
-    return xaoFnHdrFilterParamsLoop(tail(hdr), null, null);
+    return xaoFnHdrFilterParamsLoop(xaoT15HdrPre(tail(hdr)), null, null);
   } else {
     return null;
   }
@@ -556,7 +562,7 @@ export function xaoFnHdrTparams(hdr: unknown): unknown {
 /** Extract !e effect parameters from a parameterized function header, or nil. */
 export function xaoFnHdrEparams(hdr: unknown): unknown {
   if ((pairp(hdr) && al_truthy(xaoFnHdrValidP(hdr)))) {
-    return xaoFnHdrFilterParamsLoop(tail(hdr), true, null);
+    return xaoFnHdrFilterParamsLoop(xaoT15HdrPre(tail(hdr)), true, null);
   } else {
     return null;
   }
@@ -2041,10 +2047,10 @@ export function xaoReaderMacroP(hd: unknown, macros: unknown): boolean {
  */
 export function xaoParseProgramRaw(src: string): [boolean, unknown] {
   const r = xaoParseLisp(src);
-  if ((head(r) === null)) {
+  if ((r[0] === null)) {
     return r;
   } else {
-    const bad = xaoImproperCodeM(tail(r), null);
+    const bad = xaoImproperCodeM(r[1], null);
     if ((bad === null)) {
       return r;
     } else {
@@ -2232,10 +2238,10 @@ export function xaoCheckRes(forms: readonly unknown[], src: string, res: readonl
  */
 export function xaoParseProgram(src: string): [boolean, unknown] {
   const r = xaoParseProgramRaw(src);
-  if ((head(r) === null)) {
+  if ((r[0] === null)) {
     return r;
   } else {
-    const forms = tail(r);
+    const forms = r[1];
     const res = [
       xaoMgCollect(forms, null, null, new Map()),
       al_bool((!(xaoMgImports(forms, null) === null))),

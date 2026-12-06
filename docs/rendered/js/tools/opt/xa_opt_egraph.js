@@ -127,7 +127,7 @@ function xaoNdPure(nd) {
 /** Follow union-find parent links in the HAMT to find an e-class's canonical root ID. */
 /** @param {bigint} cid @param {XaoIntMap} uf @returns {bigint} */
 function xaoFind(cid, uf) {
-  const par = uf.get(cid);
+  const par = (uf.get(cid) ?? null);
   if ((par === null)) {
     return cid;
   } else {
@@ -217,7 +217,7 @@ function xaoBuildExprArgs(cids, rawtbl, accExprs, accSz, allPure) {
   if ((cids === null)) {
     return [reverse(accExprs), accSz, allPure];
   } else {
-    const nd = rawtbl.get(head(cids));
+    const nd = (rawtbl.get(head(cids)) ?? null);
     const nsz = xaoNdSize(nd);
     const np = xaoNdPure(nd);
     const nextSz = (((accSz < 0n) || (nsz < 0n)) ? -1n : al_wrap((accSz + nsz)));
@@ -304,7 +304,7 @@ function xaoInternExisting(enode, oldnid, eg, impureFns, shadow) {
     return [oldnid, eg];
   } else {
     const rawtbl = xaoEgRaw(eg);
-    const oldnd = rawtbl.get(oldnid);
+    const oldnd = (rawtbl.get(oldnid) ?? null);
     if (al_equal(xaoNdEnode(oldnd), enode)) {
       return [oldnid, eg];
     } else {
@@ -555,9 +555,9 @@ function xaoRebuildScanLoop(keys, oldhc, uf, newhc, merges, red) {
     return [newhc, merges, red];
   } else {
     const k = head(keys);
-    const nid = oldhc.get(k);
+    const nid = (oldhc.get(k) ?? null);
     const cn = xaoCanonEnode(k, uf);
-    const hit = newhc.get(cn);
+    const hit = (newhc.get(cn) ?? null);
     if ((hit === null)) {
       return xaoRebuildScanLoop(tail(keys), oldhc, uf, mapPut(newhc, cn, nid), merges, red);
     } else if ((nid < hit)) {
@@ -595,9 +595,9 @@ function xaoBuildClassesLoop(keys, hc, uf, cls, opnids) {
     return [cls, opnids];
   } else {
     const k = head(keys);
-    const nid = hc.get(k);
+    const nid = (hc.get(k) ?? null);
     const cid = xaoFind(nid, uf);
-    const oldC = cls.get(cid);
+    const oldC = (cls.get(cid) ?? null);
     const ncls = mapPut(cls, cid, cons(nid, oldC));
     const nop = (al_eq(head(k), sym("app")) ? xaoAddOpnidLin(head(tail(k)), nid, opnids) : opnids);
     return xaoBuildClassesLoop(tail(keys), hc, uf, ncls, nop);
@@ -627,7 +627,7 @@ function xaoRebuild(eg) {
  */
 /** @param {string} v @param {bigint} cid @param {XaoSymIntMap} env @returns {readonly XaoSymIntMap[]} */
 function xaoEmatchPvar(v, cid, env) {
-  const hit = env.get(v);
+  const hit = (env.get(v) ?? null);
   if ((hit === null)) {
     return [mapPut(env, v, cid)];
   } else if ((hit === cid)) {
@@ -676,7 +676,7 @@ function xaoEmatchArgs(pats, cids, envs, eg) {
     const rc = xaoFind(head(cids), uf);
     if (al_eq(tag, sym("pvar"))) {
       const v = tail(pat);
-      const hit = env.get(v);
+      const hit = (env.get(v) ?? null);
       if ((hit === null)) {
         return xaoEmatchArgs(tail(pats), tail(cids), [mapPut(env, v, rc)], eg);
       } else if ((hit === rc)) {
@@ -709,7 +709,7 @@ function xaoEmatchAppNids(op, pargs, parglen, nids, env, eg, acc) {
     return acc;
   } else {
     const nid = head(nids);
-    const enode = xaoNdEnode(xaoEgRaw(eg).get(nid));
+    const enode = xaoNdEnode((xaoEgRaw(eg).get(nid) ?? null));
     if ((al_eq(head(enode), sym("app")) &&
       al_eq(nth(1n, enode), op) &&
       al_truthy(xaoListLenEqFast(nth(2n, enode), parglen)))) {
@@ -815,7 +815,7 @@ function xaoEmatchRootNids(nids, pargs, parglen, pat, repl, rname, dir, isBidi, 
     return acc;
   } else {
     const nid = head(nids);
-    const enode = xaoNdEnode(xaoEgRaw(eg).get(nid));
+    const enode = xaoNdEnode((xaoEgRaw(eg).get(nid) ?? null));
     const args = head(tail(tail(enode)));
     if (al_truthy(xaoListLenEqFast(args, parglen))) {
       const cid = xaoFind(nid, xaoEgUf(eg));
@@ -836,7 +836,7 @@ function xaoEmatchRuleDir(dr, emptyEnv, eg, shadow) {
   const hc = xaoEgHcons(eg);
   const repl = al_at(dr, 3n);
   if (al_eq(tag, sym("papp"))) {
-    const nids = xaoEgOpnids(eg).get(head(tail(pat)));
+    const nids = (xaoEgOpnids(eg).get(head(tail(pat))) ?? null);
     if (((nids === null) ||
       (!(al_truthy(xaoAllMatchLiteralsP(al_at(dr, 10n), hc)))) ||
       (!(al_truthy(xaoMatchHeadsPresentP(al_at(dr, 11n), xaoEgOpnids(eg))))) ||
@@ -847,7 +847,7 @@ function xaoEmatchRuleDir(dr, emptyEnv, eg, shadow) {
       return xaoEmatchRootNids(nids, head(tail(tail(pat))), al_at(dr, 9n), pat, repl, al_at(dr, 4n), al_at(dr, 5n), al_at(dr, 6n), al_at(dr, 7n), al_at(dr, 8n), emptyEnv, eg, null);
     }
   } else if (al_eq(tag, sym("plit"))) {
-    const hit = hc.get(cons(sym("leaf"), tail(pat)));
+    const hit = (hc.get(cons(sym("leaf"), tail(pat))) ?? null);
     if (((hit === null) ||
       al_truthy(xaoPatUsesShadowP(pat, shadow)) ||
       al_truthy(xaoPatUsesShadowP(repl, shadow)))) {
@@ -1170,7 +1170,7 @@ function xaoScanMinNid(nids, bnid, bsz, rawtbl) {
     return bnid;
   } else {
     const n = head(nids);
-    const sz = xaoNdSizeEval(rawtbl.get(n));
+    const sz = xaoNdSizeEval((rawtbl.get(n) ?? null));
     if (((sz < bsz) || ((sz === bsz) && (n < bnid)))) {
       return xaoScanMinNid(tail(nids), n, sz, rawtbl);
     } else {
@@ -1191,7 +1191,7 @@ function xaoPickMinNid(cid, eg) {
   } else {
     const rawtbl = xaoEgRaw(eg);
     const n0 = head(nids);
-    return xaoScanMinNid(tail(nids), n0, xaoNdSizeEval(rawtbl.get(n0)), rawtbl);
+    return xaoScanMinNid(tail(nids), n0, xaoNdSizeEval((rawtbl.get(n0) ?? null)), rawtbl);
   }
 }
 
@@ -1202,7 +1202,7 @@ function xaoConcretizeEnvLoop(keys, env, eg, acc) {
     return acc;
   } else {
     const v = head(keys);
-    const cid = env.get(v);
+    const cid = (env.get(v) ?? null);
     const nid = xaoPickMinNid(cid, eg);
     return xaoConcretizeEnvLoop(tail(keys), env, eg, mapPut(acc, v, nid));
   }
@@ -1219,7 +1219,7 @@ function xaoCheckCenvPureCtx(pvars, cenv, rawtbl, shadow, impureFns, tctx) {
     if ((nid < 0n)) {
       return null;
     } else {
-      const nd = rawtbl.get(nid);
+      const nd = (rawtbl.get(nid) ?? null);
       const p = xaoNdPure(nd);
       if (al_eq(p, true)) {
         return xaoCheckCenvPureCtx(tail(pvars), cenv, rawtbl, shadow, impureFns, tctx);
@@ -1253,7 +1253,7 @@ function xaoCheckCenvReqsCtx(reqs, cenv, rawtbl, shadow, intVars, tctx) {
     if ((nid < 0n)) {
       return null;
     } else {
-      const nd = rawtbl.get(nid);
+      const nd = (rawtbl.get(nid) ?? null);
       if ((nd === null)) {
         return null;
       } else if (al_truthy(xaoExprSatisfiesReqCtxP(xaoNdExpr(nd), kind, shadow, intVars, tctx))) {
@@ -1277,7 +1277,7 @@ function xaoCenvExprs(ks, cenv, rawtbl, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const nd = rawtbl.get(cenv.get(head(ks)));
+    const nd = (rawtbl.get((cenv.get(head(ks)) ?? null)) ?? null);
     return xaoCenvExprs(tail(ks), cenv, rawtbl, ((nd === null) ? acc : mapPut(acc, head(ks), xaoNdExpr(nd))));
   }
 }
@@ -1288,7 +1288,7 @@ function xaoCenvHasNonIntCtxP(ks, cenv, rawtbl, shadow, intVars, tctx) {
   if ((ks === null)) {
     return null;
   } else {
-    const nd = rawtbl.get(cenv.get(head(ks)));
+    const nd = (rawtbl.get((cenv.get(head(ks)) ?? null)) ?? null);
     if (((!(nd === null)) && al_truthy(xaoExprMayBeNonIntCtxP(xaoNdExpr(nd), shadow, intVars, tctx)))) {
       return true;
     } else {
@@ -1309,7 +1309,7 @@ function xaoCenvHasNonfixTypedCtxP(ks, cenv, rawtbl, shadow, intVars, tctx) {
   if ((ks === null)) {
     return null;
   } else {
-    const nd = rawtbl.get(cenv.get(head(ks)));
+    const nd = (rawtbl.get((cenv.get(head(ks)) ?? null)) ?? null);
     if (((!(nd === null)) && al_truthy(xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx)))) {
       return true;
     } else {
@@ -1375,7 +1375,7 @@ function xaoInternSubstList(pats, cenv, eg, impureFns, shadow, acc) {
 function xaoInternSubst(pat, cenv, eg, impureFns, shadow) {
   const tag = head(pat);
   if (al_eq(tag, sym("pvar"))) {
-    return [cenv.get(tail(pat)), eg];
+    return [(cenv.get(tail(pat)) ?? null), eg];
   } else if (al_eq(tag, sym("plit"))) {
     return xaoInternRaw(cons(sym("leaf"), tail(pat)), eg, impureFns, shadow);
   } else if (al_eq(tag, sym("papp"))) {
@@ -1389,7 +1389,7 @@ function xaoInternSubst(pat, cenv, eg, impureFns, shadow) {
 /** Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties. */
 /** @param {bigint} nid @param {readonly unknown[]} eg @returns {readonly unknown[]} */
 function xaoMarkReduced(nid, eg) {
-  const nd = xaoEgRaw(eg).get(nid);
+  const nd = (xaoEgRaw(eg).get(nid) ?? null);
   const cn = xaoCanonEnode(xaoNdEnode(nd), xaoEgUf(eg));
   const target = al_map_get_or(xaoEgHcons(eg), cn, nid);
   return [
@@ -1477,7 +1477,7 @@ function xaoFindNumNid(nids, rawtbl) {
     return null;
   } else {
     const nid = head(nids);
-    const enode = xaoNdEnode(rawtbl.get(nid));
+    const enode = xaoNdEnode((rawtbl.get(nid) ?? null));
     if ((al_eq(head(enode), sym("leaf")) && al_truthy(xaoIntLitP(tail(enode))))) {
       return nid;
     } else {
@@ -1498,7 +1498,7 @@ function xaoTryFoldNidG(op, nid, nodeCap, eg, impureFns, shadow, gen) {
   if (((nodeCap <= 0n) || shadow.has(op) || (xaoEgNext(eg) >= al_wrap((nodeCap * 4n))))) {
     return [null, eg];
   } else {
-    const enode = xaoNdEnode(xaoEgRaw(eg).get(nid));
+    const enode = xaoNdEnode((xaoEgRaw(eg).get(nid) ?? null));
     const args = nth(2n, enode);
     if ((!(al_truthy(xaoListLenEq(args, 2n))))) {
       return [null, eg];
@@ -1513,8 +1513,8 @@ function xaoTryFoldNidG(op, nid, nodeCap, eg, impureFns, shadow, gen) {
       if (((n1 === null) || (n2 === null))) {
         return [null, eg];
       } else {
-        const v1 = xaoNdExpr(rawtbl.get(n1));
-        const v2 = xaoNdExpr(rawtbl.get(n2));
+        const v1 = xaoNdExpr((rawtbl.get(n1) ?? null));
+        const v2 = xaoNdExpr((rawtbl.get(n2) ?? null));
         const ev = (al_truthy(gen) ? xaoEvalGenericFold(op, v1, v2) : xaoEvalConstFold(op, v1, v2));
         if ((head(ev) === null)) {
           return [null, eg];
@@ -1621,7 +1621,7 @@ function xaoRootConstOptLoop(nids, rawtbl, red) {
     return null;
   } else {
     const nid = head(nids);
-    const enode = xaoNdEnode(rawtbl.get(nid));
+    const enode = xaoNdEnode((rawtbl.get(nid) ?? null));
     if ((al_eq(head(enode), sym("leaf")) && (!red.has(nid)))) {
       return true;
     } else {
@@ -1810,7 +1810,7 @@ function xaoCostBestNid(costs, cid) {
       return -1n;
     }
   } else {
-    const entry = costs.get(cid);
+    const entry = (costs.get(cid) ?? null);
     if ((entry === null)) {
       return -1n;
     } else {
@@ -1841,7 +1841,7 @@ function xaoExtractBest(cid, costs, eg, vis, impureFns, shadow) {
   if (((bnid < 0n) || vis.has(rcid))) {
     return [xaoPickMinNid(rcid, eg), eg];
   } else {
-    const nd = xaoEgRaw(eg).get(bnid);
+    const nd = (xaoEgRaw(eg).get(bnid) ?? null);
     if ((nd === null)) {
       return [xaoPickMinNid(rcid, eg), eg];
     } else {
@@ -1902,7 +1902,7 @@ function xaoBuildAdjLoop(pf, adj) {
 /** Reconstruct the shortest proof-edge path from BFS parent pointers. */
 /** @param {bigint} node @param {XaoBfsParMap} par @param {readonly [boolean, readonly unknown[]][]} acc @returns {readonly [boolean, readonly unknown[]][]} */
 function xaoTraceBfs(node, par, acc) {
-  const hit = par.get(node);
+  const hit = (par.get(node) ?? null);
   if ((hit === null)) {
     return acc;
   } else {
@@ -1955,7 +1955,7 @@ function xaoExprsOfNids(nids, rawtbl, acc) {
   if ((nids === null)) {
     return reverse(acc);
   } else {
-    return xaoExprsOfNids(tail(nids), rawtbl, cons(xaoNdExpr(rawtbl.get(head(nids))), acc));
+    return xaoExprsOfNids(tail(nids), rawtbl, cons(xaoNdExpr((rawtbl.get(head(nids)) ?? null)), acc));
   }
 }
 
@@ -1993,7 +1993,7 @@ function xaoExpandCongArgs(op, aRem, bRem, revPrefix, adj, rawtbl, depth, revSte
           revSteps
         )
     );
-    const bexpr = xaoNdExpr(rawtbl.get(bi));
+    const bexpr = xaoNdExpr((rawtbl.get(bi) ?? null));
     return xaoExpandCongArgs(op, tailA, tailB, cons(bexpr, revPrefix), adj, rawtbl, depth, next);
   }
 }
@@ -2008,8 +2008,8 @@ function xaoExpandOneEdge(fwdP, edge, adj, rawtbl, depth) {
     const dst = (al_truthy(fwdP) ? v : u);
     const rname = al_at(edge, 3n);
     const dir = (al_truthy(fwdP) ? al_at(edge, 4n) : xaoFlipDir(al_at(edge, 4n)));
-    const tu = xaoNdExpr(rawtbl.get(src));
-    const tv = xaoNdExpr(rawtbl.get(dst));
+    const tu = xaoNdExpr((rawtbl.get(src) ?? null));
+    const tv = xaoNdExpr((rawtbl.get(dst) ?? null));
     if (al_equal(tu, tv)) {
       return null;
     } else {
@@ -2018,8 +2018,8 @@ function xaoExpandOneEdge(fwdP, edge, adj, rawtbl, depth) {
   } else {
     const n1 = (al_truthy(fwdP) ? u : v);
     const n2 = (al_truthy(fwdP) ? v : u);
-    const e1 = xaoNdEnode(rawtbl.get(n1));
-    const e2 = xaoNdEnode(rawtbl.get(n2));
+    const e1 = xaoNdEnode((rawtbl.get(n1) ?? null));
+    const e2 = xaoNdEnode((rawtbl.get(n2) ?? null));
     if ((al_eq(head(e1), sym("app")) && al_eq(head(e2), sym("app")))) {
       return xaoExpandCongArgs(nth(1n, e1), nth(2n, e1), nth(2n, e2), null, adj, rawtbl, depth, null);
     } else {
@@ -2044,8 +2044,8 @@ function xaoExplainNodes(u, v, adj, rawtbl, depth) {
   if (((u === v) || (depth <= 0n))) {
     return null;
   } else {
-    const tu = xaoNdExpr(rawtbl.get(u));
-    const tv = xaoNdExpr(rawtbl.get(v));
+    const tu = xaoNdExpr((rawtbl.get(u) ?? null));
+    const tv = xaoNdExpr((rawtbl.get(v) ?? null));
     if (al_equal(tu, tv)) {
       return null;
     } else {

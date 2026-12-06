@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 103 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 108 fns, 0 structs | 11 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_modlist_sync/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0]).
@@ -577,28 +577,94 @@ xat_sl_def_name(S, I, N) ->
     ),
     Nm.
 
-%% Parse an `impl` header `(Trait Type)` at i into `(values trait type end)` (trait nil when malformed); a compound
-%% type keeps its raw source text so distinct instantiations never share a scope.
+%% Parse an `impl` header at i into `(values trait types end)` (trait nil when malformed): the concrete
+%% `(Trait T1 ... Tn)` or, for a parameterized `(impl (vars ...) (Trait P1 ... Pn) ...)`, the trait application after
+%% the variable list (the shared Wave-T15 rule: the second element is a list headed by a symbol that is no
+%% definition keyword and no keyword). Each target keeps its raw source text, the tuple space-joined, so distinct
+%% instantiations never share a scope and a single-target key reads exactly as before.
 % local
 xat_sl_impl_hdr(S, I, N) ->
     J = xat_sl_ws(S, I, N),
     case ((J >= N) orelse (not (al_at(S, J) =:= 40))) of
         true -> {values, nil, nil, J};
         false ->
-            {values, Tr, Te} = xat_sl_token(S, al_wrap((J + 1)), N),
-            K = xat_sl_ws(S, Te, N),
-            Ke = case (Tr =:= nil orelse Tr =:= []) of
-                true -> -1;
-                false -> xat_sl_skip_datum(S, K, N)
-            end,
-            Cl = case (Ke < 0) of
+            Xe = xat_sl_skip_datum(S, J, N),
+            K = case (Xe < 0) of
                 true -> N;
-                false -> xat_sl_ws(S, Ke, N)
+                false -> xat_sl_ws(S, Xe, N)
             end,
-            case ((Cl >= N) orelse (not (al_at(S, Cl) =:= 41))) of
-                true -> {values, nil, nil, J};
-                false -> {values, Tr, al_sub(S, K, Ke), al_wrap((Cl + 1))}
+            case al_truthy(xat_sl_pimpl_y_p(S, K, N)) of
+                true -> xat_sl_hdr_list(S, K, N);
+                false -> xat_sl_hdr_list(S, J, N)
             end
+    end.
+
+%% Report whether the datum at k is a list headed by a symbol that is no definition keyword (by base name) and no
+%% keyword: the trait application of a parameterized impl.
+% local
+xat_sl_pimpl_y_p(S, K, N) ->
+    case (K < N) of
+        true ->
+            case (al_at(S, K) =:= 40) of
+                true ->
+                    begin
+                        {values, H, _He} = xat_sl_token(S, al_wrap((K + 1)), N),
+                        ((not (H =:= nil orelse H =:= [])) andalso
+                            (al_len(H) > 0) andalso
+                            (not (al_at(H, 0) =:= 58)) andalso
+                            (not al_truthy(xat_sl_def_head_p(string:lowercase(xat_sl_base_name(H))))))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Base name of a possibly module-qualified symbol text: everything after its last `/`.
+% local
+xat_sl_base_name(H) ->
+    Sl = xat_sl_last_slash(H, 0, -1),
+    case (Sl < 0) of
+        true -> H;
+        false -> al_sub(H, al_wrap((Sl + 1)), al_len(H))
+    end.
+
+%% Index of the last `/` of a string, or -1.
+% local
+xat_sl_last_slash(H, I, Best) ->
+    case (I >= al_len(H)) of
+        true -> Best;
+        false -> case (al_at(H, I) =:= 47) of
+            true -> xat_sl_last_slash(H, al_wrap((I + 1)), I);
+            false -> xat_sl_last_slash(H, al_wrap((I + 1)), Best)
+        end
+    end.
+
+%% Read the trait application list at j as `(values trait "T1 ... Tn" end)`, trait nil when malformed or empty.
+% local
+xat_sl_hdr_list(S, J, N) ->
+    {values, Tr, Te} = xat_sl_token(S, al_wrap((J + 1)), N),
+    case (Tr =:= nil orelse Tr =:= []) of
+        true -> {values, nil, nil, J};
+        false -> xat_sl_hdr_tys(S, Te, N, Tr, nil, J)
+    end.
+
+%% Collect the raw target texts of a trait application up to its `)`.
+% local
+xat_sl_hdr_tys(S, I, N, Tr, Acc, J0) ->
+    K = xat_sl_ws(S, I, N),
+    case (K >= N) of
+        true -> {values, nil, nil, J0};
+        false -> case (al_at(S, K) =:= 41) of
+            true -> case (Acc =:= nil orelse Acc =:= []) of
+                true -> {values, nil, nil, J0};
+                false -> {values, Tr, string_join(lists:reverse(Acc), " "), al_wrap((K + 1))}
+            end;
+            false -> Ke = xat_sl_skip_datum(S, K, N),
+            case (Ke < 0) of
+                true -> {values, nil, nil, J0};
+                false -> xat_sl_hdr_tys(S, Ke, N, Tr, al_cons(al_sub(S, K, Ke), Acc), J0)
+            end
+        end
     end.
 
 %% Classify the list at j by its head: a definition is recorded as `(vec scope name start end)` and skipped whole (so
@@ -1992,6 +2058,30 @@ xat_sl_selfcheck_scan() ->
                 Rt0,
                 [al_cons("src/a.aln", ("(impl (Show i64)\n" ++ Big ++ ")\n"))],
                 "(impl \"Show\" \"i64\") \"xa-big\": 155 LOC"
+            ),
+            xat_sl_expect(
+                "impl-nary-long",
+                Rt0,
+                [al_cons("src/a.aln", ("(impl (Convert i64 str)\n" ++ Big ++ ")\n"))],
+                "(impl \"Convert\" \"i64 str\") \"xa-big\": 155 LOC"
+            ),
+            xat_sl_expect(
+                "impl-param-151",
+                Rt0,
+                [al_cons("src/a.aln", ("(impl ((a Show) b) (Convert (pair a b) str)\n" ++ xat_sl_fake_fn("def", "xa-p", 151) ++ ")\n"))],
+                "(impl \"Convert\" \"(pair a b) str\") \"xa-p\": 151 LOC"
+            ),
+            xat_sl_expect(
+                "impl-param-150-ok",
+                Rt0,
+                [al_cons("src/a.aln", ("(impl (a) (Seq (list a))\n  (:type Elem a)\n" ++ xat_sl_fake_fn("def", "xa-p", 150) ++ ")\n"))],
+                nil
+            ),
+            xat_sl_expect(
+                "impl-defminus-151",
+                Rt0,
+                [al_cons("src/a.aln", ("(impl (T i64)\n" ++ xat_sl_fake_fn("def-", "xa-q", 151) ++ ")\n"))],
+                "(impl \"T\" \"i64\") \"xa-q\": 151 LOC"
             ),
             xat_sl_expect(
                 "mod-impl-long",

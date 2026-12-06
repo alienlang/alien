@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -135,7 +159,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -155,10 +179,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -1683,8 +1709,8 @@ func xalModAddExportsLoop(syms any, mname any, exps any) any {
 	}
 }
 
-// Registers every trait method name of a module-scoped trait (bodyless specs and default `def` methods) in
-// the module defmap, so calls to them qualify to `m/cmp` and `(export cmp)` can name them.
+// Registers every member name of a module-scoped trait (bodyless specs, default `def` methods and Wave-T15
+// `(:type Elem)` associated types) in the module defmap, so they qualify to `m/cmp` / `m/elem` and can be exported.
 func xalModScanTraitMethods(xs any, mname any, defmap any) any {
 	if (xs == nil) {
 		return alCons(true, defmap)
@@ -1702,7 +1728,7 @@ func xalModScanTraitMethods(xs any, mname any, defmap any) any {
 		m := alHead(xs)
 		h := func() any { if symbolp(alHead(m)) { return stringDowncase(alStr(alHead(m))) }; return "" }()
 		isDef := (alEqual(h, "def") || alEqual(h, "defun"))
-		nm := func() any { if alTruthy(isDef) { return alHead(alTail(m)) }; return alHead(m) }()
+		nm := func() any { if (alTruthy(isDef) || alEqual(h, ":type")) { return alHead(alTail(m)) }; return alHead(m) }()
 		return xalLetOk(
 			(hr(func() any { if alTruthy(isDef) { return xalParseDefunHeaderChecked(nm) }; return alCons(true, []any{nm, nil}) }()))(
 				nr(
@@ -1755,7 +1781,7 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 				alEqual(hn, "defun-local")) {
 				if (!(alTruthy(xalProperListP(f)) && (xalProperListLen(f) >= 2))) {
 					return alCons(nil, alCat("Module error: malformed ", hn, " in module ", mname))
-				} else if alTruthy(xalModConstrainedDefP(f)) {
+				} else if (alTruthy(xalModWhereDefP(f)) || alTruthy(xalModConstrainedDefP(f))) {
 					return xalLetOk(
 						(nr(xalModCheckNoSlashSym(alHead(alHead(alTail(f))), alCat(hn, " in module ", mname))))(),
 						xalModScanBody(
@@ -1838,7 +1864,16 @@ func xalModScanBody(body any, mname any, bodyTmap any, exps any, defmap any, typ
 				} else {
 					return xalLetOk(
 						(tn(xalModCheckNoSlashSym(alHead(alHead(alTail(f))), alCat("trait in module ", mname))))(dr(xalModScanTraitMethods(alTail(alTail(f)), mname, alPut(defmap, tn, true)))),
-						xalModScanBody(alTail(body), mname, bodyTmap, exps, dr, typmap, adtset, imps),
+						xalModScanBody(
+							alTail(body),
+							mname,
+							bodyTmap,
+							exps,
+							dr,
+							xalModAssocTypmap(alTail(alTail(f)), xalProperListLen(alTail(alHead(alTail(f)))), typmap),
+							adtset,
+							imps,
+						),
 					)
 				}
 			} else if alEqual(hn, "impl") {
@@ -1942,7 +1977,8 @@ func xalModTraitMethodsMap(body any, acc any) any {
 	}
 }
 
-// Method names declared by one trait body, bodyless specs and default `def` methods alike.
+// Member names declared by one trait body: bodyless specs, default `def` methods and, as in the compiler's
+// module pass, associated types, so exporting a trait exports its `m/Elem` with it.
 func xalModTraitMethodNames(xs any, acc any) any {
 	if (!pairp(xs)) {
 		return reverse(acc)
@@ -1959,7 +1995,19 @@ func xalModTraitMethodNames(xs any, acc any) any {
 		(!(alHead(alHead(xs)) == nil))) {
 		m := alHead(xs)
 		h := stringDowncase(alStr(alHead(m)))
-		nm := func() any { if (alEqual(h, "def") || alEqual(h, "defun")) { return func() any { if pairp(alHead(alTail(m))) { return alHead(alHead(alTail(m))) }; return alHead(alTail(m)) }() }; return alHead(m) }()
+		nm := func() any {
+			if (alEqual(h, "def") || alEqual(h, "defun")) {
+				if pairp(alHead(alTail(m))) {
+					return alHead(alHead(alTail(m)))
+				} else {
+					return alHead(alTail(m))
+				}
+			} else if alEqual(h, ":type") {
+				return alHead(alTail(m))
+			} else {
+				return alHead(m)
+			}
+		}()
 		return xalModTraitMethodNames(
 			alTail(xs),
 			func() any { if (symbolp(nm) && (!(nm == nil))) { return alCons(stringDowncase(alStr(nm)), acc) }; return acc }(),
@@ -2055,7 +2103,7 @@ func xalModCollectLoop(forms any, topSymTmap any, modmap any, modOrder any, topd
 				alEqual(hn, "defun-local")) {
 				if (!(alTruthy(xalProperListP(f)) && (xalProperListLen(f) >= 2))) {
 					return xalModCollectLoop(alTail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt)
-				} else if alTruthy(xalModConstrainedDefP(f)) {
+				} else if (alTruthy(xalModWhereDefP(f)) || alTruthy(xalModConstrainedDefP(f))) {
 					return xalLetOk(
 						(nr(xalModCheckNoSlashSym(alHead(alHead(alTail(f))), hn)))(),
 						xalModCollectLoop(
@@ -3730,7 +3778,7 @@ func xalModRwTraitSpec(m any, curmod any, env2 any) any {
 	}
 }
 
-// Rewrites a trait body: `:super` options, bodyless method specs and full default-method `def` forms.
+// Rewrites a trait body: `:super` options, associated types, bodyless method specs and default-method `def` forms.
 func xalModRwTraitBody(xs any, curmod any, env2 any, acc any) any {
 	if (xs == nil) {
 		return alCons(true, reverse(acc))
@@ -3745,6 +3793,11 @@ func xalModRwTraitBody(xs any, curmod any, env2 any, acc any) any {
 				xalModRwTraitBody(alTail(alTail(xs)), curmod, env2, alCons(sr, alCons(alHead(xs), acc))),
 			)
 		}
+	} else if alTruthy(xalModAssocEntryP(alHead(xs))) {
+		return xalLetOk(
+			(ar(xalModRwAssocDecl(alHead(xs), curmod, env2)))(),
+			xalModRwTraitBody(alTail(xs), curmod, env2, alCons(ar, acc)),
+		)
 	} else if (pairp(alHead(xs)) &&
 		alTruthy(xalProperListP(alHead(xs))) &&
 		symbolp(alHead(alHead(xs))) &&
@@ -3768,25 +3821,95 @@ func xalModRwTraitBody(xs any, curmod any, env2 any, acc any) any {
 	}
 }
 
-// Flattens one `(trait (Ord a) ...)` declaration, qualifying the trait and all of its method names.
+// True when every entry of a trait header's parameter list is a non-nil symbol; distinctness, keywords and
+// reserved spellings are still checked by the trait passes after flattening, as for a top-level trait.
+func xalModTyvarListP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (!(pairp(xs) && symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && (!(alEq(alHead(xs), true))))) {
+		return nil
+	} else {
+		return xalModTyvarListP(alTail(xs))
+	}
+}
+
+// A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+func xalModAssocEntryP(e any) any {
+	return (pairp(e) &&
+		symbolp(alHead(e)) &&
+		(!(alHead(e) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(e))), ":type"))
+}
+
+// Records every associated type a module trait declares in the module typmap with the trait's arity, as the
+// compiler's module scan does, so `Elem` and `(Elem c)` resolve to `m/elem` in the module's type scope.
+func xalModAssocTypmap(xs any, n any, typmap any) any {
+	if (!pairp(xs)) {
+		return typmap
+	} else if (alTruthy(xalModAssocEntryP(alHead(xs))) &&
+		pairp(alTail(alHead(xs))) &&
+		symbolp(alHead(alTail(alHead(xs)))) &&
+		(!(alHead(alTail(alHead(xs))) == nil))) {
+		return xalModAssocTypmap(
+			alTail(xs),
+			n,
+			alPut(typmap, stringDowncase(alStr(alHead(alTail(alHead(xs))))), n),
+		)
+	} else {
+		return xalModAssocTypmap(alTail(xs), n, typmap)
+	}
+}
+
+// Rewrites a trait's `(:type Name Bound ...)` declaration: the name becomes the member `m/name` (the spelling
+// the module's type scope resolves it to) and each bound resolves as a trait name.
+func xalModRwAssocDecl(e any, curmod any, env any) any {
+	if (!(alTruthy(xalProperListP(e)) && pairp(alTail(e)))) {
+		return alCons(nil, "Trait error: malformed associated type declaration, expected (:type Name Bound ...)")
+	} else {
+		return xalLetOk(
+			(_n(xalModCheckNoSlashSym(alHead(alTail(e)), "associated type")))(bs(xalModRwSuperMany(alTail(alTail(e)), env, nil))),
+			alCons(true, alCons(alHead(e), alCons(xalModQualName(alHead(alTail(e)), curmod), bs))),
+		)
+	}
+}
+
+// Rewrites an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports
+// to the trait's `m/name` member (an unresolvable one stays bare and the trait pass refuses it), `T` as a type.
+func xalModRwAssocBind(e any, env any, tpset any) any {
+	if (!(alTruthy(xalProperListP(e)) &&
+		(xalProperListLen(e) == 3) &&
+		symbolp(alHead(alTail(e))) &&
+		(!(alHead(alTail(e)) == nil)))) {
+		return alCons(nil, "Trait error: malformed associated type binding, expected (:type Name T)")
+	} else {
+		return xalLetOk(
+			(nr(xalModRwSym(alHead(alTail(e)), nil, true, env)))(tr(xalModRwType(nth(2, e), tpset, env))),
+			alCons(true, []any{alHead(e), nr, tr}),
+		)
+	}
+}
+
+// Flattens one `(trait (Ord a ...) ...)` declaration, qualifying the trait and all of its method and associated
+// type names. A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 func xalModRwTraitForm(f any, env any) any {
 	curmod := alAt(env, 0)
 	hdr := func() any { if (alTruthy(xalProperListP(f)) && pairp(alTail(f))) { return alHead(alTail(f)) }; return nil }()
 	if (!(pairp(hdr) &&
 		alTruthy(xalProperListP(hdr)) &&
-		(xalProperListLen(hdr) == 2) &&
+		(xalProperListLen(hdr) >= 2) &&
 		symbolp(alHead(hdr)) &&
 		(!(alHead(hdr) == nil)) &&
-		(!(alEq(alHead(hdr), true))))) {
-		return alCons(nil, "Trait error: malformed trait header, expected (TraitName tyvar)")
+		(!(alEq(alHead(hdr), true))) &&
+		alTruthy(xalModTyvarListP(alTail(hdr))))) {
+		return alCons(nil, "Trait error: malformed trait header, expected (TraitName tyvar ...)")
 	} else {
 		return xalLetOk(
 			(_n(xalModCheckNoSlashSym(alHead(hdr), "trait name")))(ntn(xalModCheckTraitName(alHead(hdr), curmod, env, "trait"))),
 			func() any {
-				tv := alHead(alTail(hdr))
-				tpset := xalModStrListToMap([]any{tv}, map[any]any{})
+				tvs := alTail(hdr)
+				tpset := xalModStrListToMap(tvs, map[any]any{})
 				env2 := xalModEnvWithTpset(env, tpset)
-				nhdr := []any{ntn, tv}
+				nhdr := alCons(ntn, tvs)
 				return xalLetOk(
 					(mr(xalModRwTraitBody(alTail(alTail(f)), curmod, env2, nil)))(),
 					alCons(true, alCons(alHead(f), alCons(nhdr, mr))),
@@ -3820,13 +3943,14 @@ func xalModRwImplMember(f any, env any, tpfx any) any {
 	}
 }
 
-// Rewrites every member of an impl block in source order under the trait's own module prefix.
+// Rewrites every member of an impl block in source order under the trait's own module prefix; an associated
+// type binding resolves its name in the type scope instead.
 func xalModRwImplMembers(ms any, env any, tpfx any, acc any) any {
 	if (ms == nil) {
 		return alCons(true, reverse(acc))
 	} else {
 		return xalLetOk(
-			(mr(xalModRwImplMember(alHead(ms), env, tpfx)))(),
+			(mr(func() any { if alTruthy(xalModAssocEntryP(alHead(ms))) { return xalModRwAssocBind(alHead(ms), env, alAt(env, 7)) }; return xalModRwImplMember(alHead(ms), env, tpfx) }()))(),
 			xalModRwImplMembers(alTail(ms), env, tpfx, alCons(mr, acc)),
 		)
 	}
@@ -3837,39 +3961,64 @@ func xalModTraitPrefix(tr any) any {
 	return alHead(xalModSplitPrefix(tr))
 }
 
-// Rewrites an `(Ord T)` impl head: the trait name through import visibility, the type as a type expression.
+// Rewrites an `(Ord T ...)` impl head: the trait name through import visibility, every type (one per
+// Wave-T15 trait parameter) as a type expression.
 func xalModRwImplHead(hdr any, env any, tpset any) any {
 	if (!(pairp(hdr) &&
 		alTruthy(xalProperListP(hdr)) &&
-		(xalProperListLen(hdr) == 2) &&
+		(xalProperListLen(hdr) >= 2) &&
 		symbolp(alHead(hdr)) &&
 		(!(alHead(hdr) == nil)) &&
 		(!(alEq(alHead(hdr), true))))) {
-		return alCons(nil, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
+		return alCons(nil, "Trait error: malformed impl header, expected (TraitName ConcreteType ...)")
 	} else {
 		return xalLetOk(
-			(tr(xalModRwSym(alHead(hdr), nil, nil, env)))(ty(xalModRwType(alHead(alTail(hdr)), tpset, env))),
-			alCons(true, []any{tr, ty}),
+			(tr(xalModRwSym(alHead(hdr), nil, nil, env)))(tys(xalModRwTypeAll(alTail(hdr), tpset, env, nil))),
+			alCons(true, alCons(tr, tys)),
 		)
 	}
 }
 
-// Collects the type variables of a parameterized impl's `((a Ord) (b Ord))` constraint list.
+// Rewrites every type of a list as a type expression.
+func xalModRwTypeAll(ts any, tpset any, env any, acc any) any {
+	if (ts == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xalLetOk(
+			(r(xalModRwType(alHead(ts), tpset, env)))(),
+			xalModRwTypeAll(alTail(ts), tpset, env, alCons(r, acc)),
+		)
+	}
+}
+
+// Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
 func xalModImplCstrTvs(cs any, acc any) any {
 	if (!pairp(cs)) {
 		return acc
 	} else {
 		return xalModImplCstrTvs(
 			alTail(cs),
-			func() any { if (pairp(alHead(cs)) && symbolp(alHead(alHead(cs)))) { return alPut(acc, stringDowncase(alStr(alHead(alHead(cs)))), true) }; return acc }(),
+			func() any {
+				if (pairp(alHead(cs)) && symbolp(alHead(alHead(cs)))) {
+					return alPut(acc, stringDowncase(alStr(alHead(alHead(cs)))), true)
+				} else if (symbolp(alHead(cs)) && (!(alHead(cs) == nil))) {
+					return alPut(acc, stringDowncase(alStr(alHead(cs))), true)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
 
-// Resolves the trait names inside a parameterized impl's constraint list `((a Ord) (b Ord))`.
+// Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
 func xalModRwImplCstrs(cs any, env any, acc any) any {
 	if (cs == nil) {
 		return alCons(true, reverse(acc))
+	} else if (!pairp(cs)) {
+		return alCons(nil, "Trait error: malformed impl constraint list")
+	} else if (symbolp(alHead(cs)) && (!(alHead(cs) == nil)) && (!(alEq(alHead(cs), true)))) {
+		return xalModRwImplCstrs(alTail(cs), env, alCons(alHead(cs), acc))
 	} else if (!(pairp(alHead(cs)) &&
 		alTruthy(xalProperListP(alHead(cs))) &&
 		(xalProperListLen(alHead(cs)) >= 2))) {
@@ -3882,13 +4031,13 @@ func xalModRwImplCstrs(cs any, env any, acc any) any {
 	}
 }
 
-// Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, type and member names.
+// Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, types and member names.
 func xalModRwImplForm(f any, env any) any {
 	if (!(alTruthy(xalProperListP(f)) && (xalProperListLen(f) >= 2))) {
 		return alCons(nil, "Trait error: malformed impl block")
 	} else {
 		a1 := alHead(alTail(f))
-		if (pairp(a1) && pairp(alHead(a1))) {
+		if alTruthy(xalT15PimplP(f)) {
 			if (!(alTruthy(xalProperListP(f)) && (xalProperListLen(f) >= 3))) {
 				return alCons(nil, "Trait error: a parameterized impl needs a trait head after its constraints")
 			} else {
@@ -3914,15 +4063,23 @@ func xalModRwImplForm(f any, env any) any {
 	}
 }
 
-// Rewrites one `(tyvar Trait ...)` constraint of a module-scoped constrained generic, resolving every trait
-// name through import visibility; `!e` effect binders are carried through unchanged.
-func xalModRwGenHdr(xs any, env any, acc any) any {
+// Rewrites the type-parameter list of a module-scoped constrained generic, resolving every trait name through
+// import visibility; `!e` effect binders are carried through unchanged. In a Wave-T15 `:where` header (`wm`) a
+// bare type variable is allowed before `:where` and the constraint tail is rewritten by `xal-mod-rw-where-cons`.
+func xalModRwGenHdr(xs any, env any, wm any, acc any) any {
 	if (xs == nil) {
 		return alCons(true, reverse(acc))
 	} else if (!pairp(xs)) {
 		return alCons(nil, "Trait error: malformed constrained generic header")
+	} else if (alTruthy(wm) && alEq(alHead(xs), alSym(":where"))) {
+		return xalLetOk(
+			(wr(xalModRwWhereCons(alTail(xs), env, nil)))(),
+			alCons(true, xalModRevOnto(acc, alCons(alHead(xs), wr))),
+		)
 	} else if alTruthy(xalSymBangP(alHead(xs))) {
-		return xalModRwGenHdr(alTail(xs), env, alCons(alHead(xs), acc))
+		return xalModRwGenHdr(alTail(xs), env, wm, alCons(alHead(xs), acc))
+	} else if (alTruthy(wm) && symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
+		return xalModRwGenHdr(alTail(xs), env, wm, alCons(alHead(xs), acc))
 	} else if (!(pairp(alHead(xs)) &&
 		alTruthy(xalProperListP(alHead(xs))) &&
 		(xalProperListLen(alHead(xs)) >= 2) &&
@@ -3931,53 +4088,123 @@ func xalModRwGenHdr(xs any, env any, acc any) any {
 	} else {
 		return xalLetOk(
 			(br(xalModRwSuperMany(alTail(alHead(xs)), env, nil)))(),
-			xalModRwGenHdr(alTail(xs), env, alCons(alCons(alHead(alHead(xs)), br), acc)),
+			xalModRwGenHdr(alTail(xs), env, wm, alCons(alCons(alHead(alHead(xs)), br), acc)),
 		)
 	}
 }
 
-// Collects the type variables bound by a constrained generic header so its parameter types resolve locally.
+// Prepends the reverse of `acc` onto `tail`.
+func xalModRevOnto(acc any, tail any) any {
+	if (acc == nil) {
+		return tail
+	} else {
+		return xalModRevOnto(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// Rewrites the constraints of a Wave-T15 `:where` tail exactly as the compiler's module pass does: each trait
+// name resolves through import visibility, and every type argument and both sides of an `(= (m/Elem c) T)`
+// equality are rewritten as types with the header's type variables (in `env`'s type-parameter set) kept.
+func xalModRwWhereCons(cs any, env any, acc any) any {
+	if (cs == nil) {
+		return alCons(true, reverse(acc))
+	} else if (!pairp(cs)) {
+		return alCons(nil, "Trait error: malformed :where constraint list")
+	} else {
+		c := alHead(cs)
+		if (pairp(c) && alTruthy(xalProperListP(c)) && alEq(alHead(c), alSym("="))) {
+			return xalLetOk(
+				(r(xalModRwTypeAll(alTail(c), alAt(env, 7), env, nil)))(),
+				xalModRwWhereCons(alTail(cs), env, alCons(alCons(alHead(c), r), acc)),
+			)
+		} else if (pairp(c) &&
+			alTruthy(xalProperListP(c)) &&
+			symbolp(alHead(c)) &&
+			(!(alHead(c) == nil)) &&
+			(!(alEq(alHead(c), true)))) {
+			return xalLetOk(
+				(tn(xalModRwSym(alHead(c), nil, nil, env)))(r(xalModRwTypeAll(alTail(c), alAt(env, 7), env, nil))),
+				xalModRwWhereCons(alTail(cs), env, alCons(alCons(tn, r), acc)),
+			)
+		} else {
+			return xalModRwWhereCons(alTail(cs), env, alCons(c, acc))
+		}
+	}
+}
+
+// Collects the type variables bound by a constrained generic header (bare or `(tyvar Trait ...)`, up to a
+// `:where` tail) so its parameter types and constraints resolve locally.
 func xalModGenTvs(xs any, acc any) any {
 	if (!pairp(xs)) {
 		return acc
+	} else if alEq(alHead(xs), alSym(":where")) {
+		return acc
+	} else if (pairp(alHead(xs)) && symbolp(alHead(alHead(xs)))) {
+		return xalModGenTvs(alTail(xs), alPut(acc, stringDowncase(alStr(alHead(alHead(xs)))), true))
+	} else if (symbolp(alHead(xs)) && (!(alHead(xs) == nil)) && (!alTruthy(xalSymBangP(alHead(xs))))) {
+		return xalModGenTvs(alTail(xs), alPut(acc, stringDowncase(alStr(alHead(xs))), true))
 	} else {
-		return xalModGenTvs(
-			alTail(xs),
-			func() any { if (pairp(alHead(xs)) && symbolp(alHead(alHead(xs)))) { return alPut(acc, stringDowncase(alStr(alHead(alHead(xs)))), true) }; return acc }(),
-		)
+		return xalModGenTvs(alTail(xs), acc)
 	}
 }
 
-// Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)`: the function name is qualified and
-// every trait bound is resolved, so the trait pass sees an ordinary top-level generic over `m/ord`.
+// Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)` or Wave-T15 `(def (f a b :where ...) ...)`:
+// the function name is qualified and every trait bound and constraint is resolved, so the trait passes see an
+// ordinary top-level generic over `m/ord`.
 func xalModRwGenericDef(f any, env any) any {
 	curmod := alAt(env, 0)
 	hdr := alHead(alTail(f))
 	fnm := alHead(hdr)
+	wm := xalModWhereDefP(f)
+	env2 := xalModEnvWithTpset(env, xalModGenTvs(alTail(hdr), map[any]any{}))
 	return xalLetOk(
 		(_n(xalModCheckNoSlashSym(fnm, "constrained generic")))(
 			nf(xalModCheckTraitName(fnm, curmod, env, "constrained generic")),
-			cr(xalModRwGenHdr(alTail(hdr), env, nil)),
+			cr(xalModRwGenHdr(alTail(hdr), env2, wm, nil)),
 		),
+		xalLetOk(
+			(pr(xalModRwParams(nth(2, f), nil, env2)))(),
+			func() any {
+				lex0 := alTail(pr)
+				sig := xalModSplitDefunSig(alTail(alTail(alTail(f))))
+				hasret := alAt(sig, 0)
+				return xalLetOk(
+					(rr(func() any { if alTruthy(hasret) { return xalModRwRetSig(alAt(sig, 1), lex0, env2) }; return alCons(true, nil) }()))(br(xalModRwContractsBody(alAt(sig, 4), lex0, env2, nil))),
+					func() any {
+						withcap := func() any { if alTruthy(alAt(sig, 2)) { return alCons(alAt(sig, 3), br) }; return br }()
+						nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(rr, withcap)) }; return withcap }()
+						return alCons(true, alCons(alHead(f), alCons(alCons(nf, cr), alCons(alHead(pr), nrest))))
+					}(),
+				)
+			}(),
+		),
+	)
+}
+
+// True for a `def` whose generic header carries a Wave-T15 `:where` constraint tail.
+func xalModWhereDefP(f any) any {
+	return alAnd(
+		xalProperListP(f),
 		func() any {
-			env2 := xalModEnvWithTpset(env, xalModGenTvs(alTail(hdr), map[any]any{}))
-			return xalLetOk(
-				(pr(xalModRwParams(nth(2, f), nil, env2)))(),
+			return alAnd(
+				pairp(alTail(f)),
 				func() any {
-					lex0 := alTail(pr)
-					sig := xalModSplitDefunSig(alTail(alTail(alTail(f))))
-					hasret := alAt(sig, 0)
-					return xalLetOk(
-						(rr(func() any { if alTruthy(hasret) { return xalModRwRetSig(alAt(sig, 1), lex0, env2) }; return alCons(true, nil) }()))(br(xalModRwContractsBody(alAt(sig, 4), lex0, env2, nil))),
+					return alAnd(
+						pairp(alHead(alTail(f))),
 						func() any {
-							withcap := func() any { if alTruthy(alAt(sig, 2)) { return alCons(alAt(sig, 3), br) }; return br }()
-							nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(rr, withcap)) }; return withcap }()
-							return alCons(true, alCons(alHead(f), alCons(alCons(nf, cr), alCons(alHead(pr), nrest))))
-						}(),
+							return alAnd(
+								xalProperListP(alHead(alTail(f))),
+								func() any {
+									return (symbolp(alHead(alHead(alTail(f)))) &&
+										(!(alHead(alHead(alTail(f))) == nil)) &&
+										(!(member(alSym(":where"), alTail(alHead(alTail(f)))) == nil)))
+								},
+							)
+						},
 					)
-				}(),
+				},
 			)
-		}(),
+		},
 	)
 }
 
@@ -4089,7 +4316,7 @@ func xalModRwTopList(forms any, env any, stk any, acc any) any {
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
 				alEqual(hn, "defun-local")) {
-				if alTruthy(xalModConstrainedDefP(f)) {
+				if (alTruthy(xalModWhereDefP(f)) || alTruthy(xalModConstrainedDefP(f))) {
 					return xalLetOk(
 						(gr(xalModRwGenericDef(f, env)))(),
 						xalModRwTopList(alTail(forms), env, stk, alCons(gr, acc)),

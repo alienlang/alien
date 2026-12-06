@@ -34,6 +34,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -694,6 +697,8 @@ def xal_aval_type_pred_fn(ty, tenv):
                     return ("(fun __xal_v => " + xal_join(disjs, " || ") + ")")
             elif (al_equal(s, "i64") or al_equal(s, "fixnum")):
                 return "aIn61"
+            elif al_truthy(xal_t15_rec_sym_ok_p(s)):
+                return ("aIsRec_" + al_sub(s, 10, al_len(s)))
             elif (al_equal(s, "int") or al_equal(s, "integer")):
                 return "aIsInt"
             elif (al_equal(s, "num") or al_equal(s, "number")):

@@ -1,5 +1,7 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 52 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7, spawn=2
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2441,6 +2443,8 @@ pub fn xal_tgen_tp_p(x: Val) -> bool {
 pub fn xal_tgen_tps_p(xs: Val, seen: bool) -> bool {
     if xs.is_none() {
         seen
+    } else if (pairp(xs) && symbolp(head(xs)) && (string_downcase(head(xs).to_string()) == ":where")) {
+        xal_t15_where_p(tail(xs))
     } else if (pairp(xs) && al_truthy(&(xal_tgen_tp_p(head(xs))))) {
         xal_tgen_tps_p(tail(xs), (if al_truthy(&(seen)) { seen } else { pairp(head(xs)) }))
     } else {
@@ -2928,6 +2932,17 @@ pub fn xal_comdat_agree_p(sym_2: String, a: Vec<Val>, b: Vec<Val>) -> bool {
     )
 }
 
+/// Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+/// for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+/// records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+/// a name no function can take, so every object format and cache path carries it unchanged.
+pub fn xal_comdat_ident_p(sym_2: String, a: Vec<Val>, b: Vec<Val>) -> bool {
+    let k = concat("__xat_gid:", xal_dup_sym_fn(sym_2));
+    let ia = (xal_unpack_u64_map(al_at(a, 18))).get(k);
+    let ib = (xal_unpack_u64_map(al_at(b, 18))).get(k);
+    ((!ia.is_none()) && ((!ib.is_none()) && (ia == ib)))
+}
+
 /// Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
 pub fn xal_dup_syms_bin(bin: String, pos: i64, n: i64, idx: i64, obj: Vec<Val>, owners: XalIntmap, objs: XalIdxvecmap) -> Vec<Val> {
     if (pos >= n) {
@@ -2956,6 +2971,11 @@ pub fn xal_dup_syms_bin(bin: String, pos: i64, n: i64, idx: i64, obj: Vec<Val>, 
             vec![
                 owners,
                 concat("Link error: template instance ", sym_2, " has different capability or uniqueness exports in units ", al_at(objs.get(prev), 0), " and ", al_at(obj, 0))
+            ]
+        } else if (!(al_truthy(&(xal_comdat_ident_p(sym_2, objs.get(prev), obj))))) {
+            vec![
+                owners,
+                concat("Link error: generated symbol ", sym_2, " differs between ", al_at(objs.get(prev), 0), " and ", al_at(obj, 0))
             ]
         } else {
             xal_dup_syms_bin(bin, al_wrap((s0 + slen)), n, idx, obj, owners, objs)

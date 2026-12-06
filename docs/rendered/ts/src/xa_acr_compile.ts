@@ -2289,7 +2289,7 @@ export function xaAcrLibUserRefs(libP: unknown, refs: unknown): unknown {
  * stock rt_lib_init_rollback reaches it (an added key, so no stock routine is renamed).
  */
 export function xaAcrLibRtLbls(libP: unknown, lbls: unknown, rtLbls: unknown): unknown {
-  const h = (al_truthy(libP) ? lbls.get("rt_acr_lib_init_rollback") : null);
+  const h = (al_truthy(libP) ? (lbls.get("rt_acr_lib_init_rollback") ?? null) : null);
   if ((h === null)) {
     return rtLbls;
   } else {
@@ -2559,12 +2559,12 @@ export function xaAcrCompileX64ObjCli(): unknown {
   const av = xaObjCliAfterDd(sysArgv());
   const defaults = mapPut(mapPut(new Map(), "target", "x86-64-linux-android"), "lib-prefix", "");
   const opts = xaObjCliParse(av, defaults);
-  const tgt = opts.get("target");
-  const outObj = opts.get("out-obj");
-  const filePath = opts.get("file");
-  const libP = al_bool((!(opts.get("lib") === null)));
-  const libPfx = opts.get("lib-prefix");
-  const o2 = al_bool((!(opts.get("o2") === null)));
+  const tgt = (opts.get("target") ?? null);
+  const outObj = (opts.get("out-obj") ?? null);
+  const filePath = (opts.get("file") ?? null);
+  const libP = al_bool((!((opts.get("lib") ?? null) === null)));
+  const libPfx = (opts.get("lib-prefix") ?? null);
+  const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
   const _chk1 = (
     (stringp(outObj) && (al_len(outObj) > 0n))
       ? true
@@ -2576,7 +2576,7 @@ export function xaAcrCompileX64ObjCli(): unknown {
       : (() => { throw new Error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>"); })()
   );
   const forms = xaObjReadFormsLoop([filePath], null);
-  const __th_1 = xaObjMainNurseryBytesTd(opts.get("gc-size"), xaTgtLookup(tgt));
+  const __th_1 = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt));
   const __th_2 = xaAcrCompileX64ObjTd(forms, tgt, o2, true, libP, libPfx, __th_1);
   return xaAcrObjWriteOutputs(opts, outObj, __th_2);
 }
@@ -2584,12 +2584,12 @@ export function xaAcrCompileX64ObjCli(): unknown {
 /** Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj. */
 /** @caps (!io !fs !try) */
 export function xaAcrObjWriteOutputs(opts: unknown, outObj: unknown, res: unknown): unknown {
-  const hdr = opts.get("emit-header");
-  const mm = opts.get("emit-modulemap");
+  const hdr = (opts.get("emit-header") ?? null);
+  const mm = (opts.get("emit-modulemap") ?? null);
   const hasHdr = (stringp(hdr) && al_bool((al_len(hdr) > 0n)));
   const hasMm = (stringp(mm) && al_bool((al_len(mm) > 0n)));
   const ffi = tail(res);
-  const pfx = (stringp(opts.get("lib-prefix")) ? opts.get("lib-prefix") : "");
+  const pfx = (stringp((opts.get("lib-prefix") ?? null)) ? (opts.get("lib-prefix") ?? null) : "");
   const _mchk = (
     (al_truthy(hasMm) && (!al_truthy(hasHdr)))
       ? (() => { throw new Error("acr-compile-obj: --emit-modulemap requires --emit-header <path>"); })()

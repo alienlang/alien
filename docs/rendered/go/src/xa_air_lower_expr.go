@@ -117,12 +117,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -132,9 +156,11 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -163,7 +189,7 @@ func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any)
 				return xaAirLEvalArgs(alCons(hd, args), env, alSym("call-clo"), []any{inTail, wantMv}, kstk, st)
 			}
 		} else {
-			hn := symbolToString(hd)
+			hn := alStr(hd)
 			argc := xaListLen(args)
 			fnSigs := xaAirLStFnsigs(st)
 			c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
@@ -238,7 +264,7 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 		if (!((argc == 2) && symbolp(alHead(args)))) {
 			return xaAirLCont([]any{alSym("err"), "air-lower: __xa_setq requires var and expr"}, kstk, st)
 		} else {
-			nm := symbolToString(alHead(args))
+			nm := alStr(alHead(args))
 			vh := xaSbGetVal(nm, env)
 			if (!(pairp(vh) && alEq(alHead(vh), alSym("mut")))) {
 				return xaAirLCont(
@@ -675,11 +701,11 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 				(!(alHead(args) == nil)) &&
 				(!(alEq(alHead(args), true))) &&
 				alTruthy(func() any {
-					fnm := symbolToString(alHead(args))
+					fnm := alStr(alHead(args))
 					sig := func() any { if (alTruthy(xaBiAliasP(fnm)) || alTruthy(xaSbHasP(fnm, env))) { return nil }; return xaSbGetVal(fnm, fnSigs) }()
 					return ((!(sig == nil)) && (xaListLen(alTail(args)) == nth(0, sig)))
 				}())) {
-				fnm := symbolToString(alHead(args))
+				fnm := alStr(alHead(args))
 				sig := xaSbGetVal(fnm, fnSigs)
 				return xaAirLEvalArgs(
 					alTail(args),
@@ -794,7 +820,7 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 				kn := xaAirLKnownRawStructNf(104, alHead(args), env, st)
 				idx := nth(1, args)
 				slot := func() any { if (idx < 0) { return alWrap((kn + idx)) }; return idx }()
-				vn := xaSbGetVal(symbolToString(alHead(args)), env)
+				vn := xaSbGetVal(alStr(alHead(args)), env)
 				r := xaAirLEmit1(
 					"tv",
 					"val",
@@ -872,7 +898,7 @@ func xaAirLFbipVarP(kindIdx any, argExpr any, env any, st any) any {
 		if (fm == nil) {
 			return nil
 		} else {
-			vh := xaSbGetVal(symbolToString(argExpr), env)
+			vh := xaSbGetVal(alStr(argExpr), env)
 			return alAnd(stringp(vh), func() any { return xaSbHasP(vh, fm) })
 		}
 	}
@@ -958,7 +984,7 @@ func xaAirLUniqSymBase(e any, env any, st any) any {
 	if ((um == nil) || (!symbolp(e)) || (e == nil) || alEq(e, true)) {
 		return nil
 	} else {
-		nm := symbolToString(e)
+		nm := alStr(e)
 		vh := xaSbGetVal(nm, env)
 		ent := func() any { if stringp(vh) { return xaSbGetVal(xaAirLUniqKey(nm, vh), um) }; return nil }()
 		if (pairp(ent) && alEqual(alTail(ent), xaAirLStAdepth(st))) {
@@ -1062,7 +1088,7 @@ func xaAirLUniqExprBase(e any, env any, st any) any {
 	} else if (!(pairp(e) && symbolp(alHead(e)) && alTruthy(xaAirProperListP(e)))) {
 		return nil
 	} else {
-		hn := symbolToString(alHead(e))
+		hn := alStr(alHead(e))
 		args := alTail(e)
 		argc := xaListLen(args)
 		if alEqual(hn, "__xa_uniq") {
@@ -1111,7 +1137,7 @@ func xaAirLApplyVecP(bn any, args any, env any, st any) any {
 										(!(alHead(args) == nil)),
 										func() any {
 											return func() any {
-												fnm := symbolToString(alHead(args))
+												fnm := alStr(alHead(args))
 												return (alEqual(fnm, "__xa_b_vec") ||
 													(alEqual(fnm, "vec") &&
 														(!(alTruthy(xaSbHasP(fnm, env)))) &&
@@ -1267,7 +1293,7 @@ func xaAirLCmodFbipPnamesLoop(fname any, pnames any, cmod any, rAcc any, mAcc an
 // Desugar of a tail (apply f p1..pk L) with runtime list L. f/p/L are evaluated once, in order.
 // Synthesize a numbered temporary symbol (`pfx + i`) used in tail `apply` desugaring.
 func xaAirLApSym(pfx any, i any) any {
-	return alSym(alCat(pfx, numberToString(i)))
+	return alSym(alCat(pfx, alStr(i)))
 }
 
 // Generate a list of `n` numbered temporary parameter symbols for tail `apply` prefix arguments.
@@ -1394,7 +1420,7 @@ func xaAirLApplySpreadP(args any, env any, fnSigs any) any {
 											xaAirProperListP(l),
 											func() any {
 												return (symbolp(alHead(l)) &&
-													alEqual(symbolToString(alHead(l)), "list") &&
+													alEqual(alStr(alHead(l)), "list") &&
 													(xaSbHasP("list", env) == nil) &&
 													(xaSbHasP("list", fnSigs) == nil) &&
 													(alWrap((xaListLen(args) + xaListLen(alTail(l)))) <= 1031))
@@ -1484,7 +1510,7 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 		r := xaAirLEmitVecData(expr, st)
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 	} else if symbolp(expr) {
-		nm := symbolToString(expr)
+		nm := alStr(expr)
 		isAlias := xaBiAliasP(nm)
 		bnm := func() any { if alTruthy(isAlias) { return xaBiName(nm) }; return nm }()
 		vh := func() any { if alTruthy(isAlias) { return nil }; return xaSbGetVal(nm, env) }()

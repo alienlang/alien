@@ -561,7 +561,7 @@ export namespace acr_ws_wire {
       } else {
         const k = asciiLower(al_sub(raw, pos, colon));
         const v = trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
-        const v1 = (acc.has(k) ? (acc.get(k) + ", " + v) : v);
+        const v1 = (acc.has(k) ? ((acc.get(k) ?? null) + ", " + v) : v);
         return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v1));
       }
     }

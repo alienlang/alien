@@ -116,7 +116,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -510,7 +534,7 @@ func xalStNameEscape() any {
 				if (alTruthy(e2) || (!(alEqual(alAt(o2, 7), defs)))) {
 					return "name-escape: serialize/parse round trip differs"
 				} else {
-					_o3, e3 := xalParseXao1("XAO1 o_bad_\nTEXT_DEF xfn:a\\q 0\nEND\n")
+					_, e3 := xalParseXao1("XAO1 o_bad_\nTEXT_DEF xfn:a\\q 0\nEND\n")
 					if (e3 == nil) {
 						return "name-escape: malformed escape accepted"
 					} else {
@@ -847,11 +871,11 @@ func xalStRefusedDirCheck(td string) any {
 		"",
 	)
 	pfSym := func() any {
-		st, _d, _k, _s, _si := xalPreflightBuild(xalPathJoin(symc, "existing_sub"), outEx)
+		st, _, _, _, _ := xalPreflightBuild(xalPathJoin(symc, "existing_sub"), outEx)
 		return st
 	}()
 	pfDot := func() any {
-		st, _d, _k, _s, _si := xalPreflightBuild(xalPathJoin(td, "refused_real_dir/../refused_sym_cache/existing_sub"), outEx)
+		st, _, _, _, _ := xalPreflightBuild(xalPathJoin(td, "refused_real_dir/../refused_sym_cache/existing_sub"), outEx)
 		return st
 	}()
 	if (!(alEq(alAt(w1, 0), alSym("ok")) &&
@@ -1726,7 +1750,7 @@ func xalStA64LinkAndRelocs() any {
 				return tdErr
 			} else {
 				elfPath := xalPathJoin(td, "a64_test.elf")
-				_stats, lerr := xalLinkXaoObjects([]any{q1, q2}, elfPath, 65536, 2)
+				_, lerr := xalLinkXaoObjects([]any{q1, q2}, elfPath, 65536, 2)
 				if alTruthy(lerr) {
 					xalRmTempDir(td)
 					return alCat("a64 link failed: ", lerr)
@@ -1851,7 +1875,7 @@ func xalStA64VeneerAndGuards() any {
 		nil,
 		nil,
 	)
-	_ms, merr := xalLinkXaoObjects([]any{qX64, qO2}, "/dev/null", 0, 1)
+	_, merr := xalLinkXaoObjects([]any{qX64, qO2}, "/dev/null", 0, 1)
 	if (!(alEqual(merr, "Cannot link mixed x86-64 and aarch64 objects"))) {
 		return alCat("a64 mixed-arch guard mismatch: ", alOr(merr, func() any { return "nil" }))
 	} else {
@@ -1860,7 +1884,7 @@ func xalStA64VeneerAndGuards() any {
 			return tdErr
 		} else {
 			elfPath := xalPathJoin(td, "a64_ven.elf")
-			_st, verr := xalLinkXaoObjectsWithThresh([]any{qRt, qO2}, elfPath, 65536, 1, 64)
+			_, verr := xalLinkXaoObjectsWithThresh([]any{qRt, qO2}, elfPath, 65536, 1, 64)
 			if alTruthy(verr) {
 				xalRmTempDir(td)
 				return alCat("a64 veneer link failed: ", verr)
@@ -1964,7 +1988,7 @@ func xalStA64FwdVeneerAndGuards() any {
 		return tdErr
 	} else {
 		elfPath := xalPathJoin(td, "a64_fwd.elf")
-		_st, ferr := xalLinkXaoObjectsWithThresh([]any{qF0, qF1, qF2}, elfPath, 65536, 1, thresh)
+		_, ferr := xalLinkXaoObjectsWithThresh([]any{qF0, qF1, qF2}, elfPath, 65536, 1, thresh)
 		if alTruthy(ferr) {
 			xalRmTempDir(td)
 			return alCat("a64 forward veneer link failed: ", ferr)
@@ -2008,8 +2032,8 @@ func xalStA64FwdVeneerAndGuards() any {
 					return xalA64RelTag(4)
 				},
 			)
-			onop, _e1 := xalParseXao1(badNopTxt)
-			oxzr, _e2 := xalParseXao1(badXzrTxt)
+			onop, _ := xalParseXao1(badNopTxt)
+			oxzr, _ := xalParseXao1(badXzrTxt)
 			if ((alWrap((tva - pc)) < thresh) || (alWrap((initEndVa - pc)) <= thresh)) {
 				return "a64 forward veneer test geometry invalid"
 			} else if ((veneerVa >= obj1Va) || (alWrap((veneerVa - pc)) >= thresh)) {
@@ -2257,9 +2281,9 @@ func xalStCheckBtblElf(elf string, expOff int64, cva int64, rtVa int64, objBarVa
 // Verify M1/M2 short-closure (< 16B) guards across XAO1 parse, lazy xclo:* link, binary XAO7 EXPORT, and valid slow BTBL.
 // !caps: (!fs !exec !actors !try)
 func xalStBtblShortCloGuards(rx1 []any) any {
-	_s1, es1 := xalParseXao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nEXPORT f xclo:f o_l_xen_1 0\nEND\n")
-	_s2, es2 := xalParseXao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nBTBL xclo:f o_l_xen_1\nEND\n")
-	_s3, es3 := xalParseXao1("XAO1 o_g_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:g 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6700000000000000\nCDATA_DEF glob_clo 0\nCDATA_DEF glob_str 0\nBTBL glob_clo glob_str\nEND\n")
+	_, es1 := xalParseXao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nEXPORT f xclo:f o_l_xen_1 0\nEND\n")
+	_, es2 := xalParseXao1("XAO1 o_l_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:f 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF xclo:f 0\nCDATA_DEF o_l_xen_1 0\nBTBL xclo:f o_l_xen_1\nEND\n")
+	_, es3 := xalParseXao1("XAO1 o_g_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nTEXT_DEF xfn:g 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6700000000000000\nCDATA_DEF glob_clo 0\nCDATA_DEF glob_str 0\nBTBL glob_clo glob_str\nEND\n")
 	oaShort, eoaS := xalParseXao1("XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_DEF xclo:short_f 0\nEND\n")
 	obShort, eobS := xalParseXao1("XAO1 o_b_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 8\nCDATA_HEX 6600000000000000\nCDATA_DEF o_b_xen_1 0\nBTBL xclo:short_f o_b_xen_1\nEND\n")
 	oaOk, eoaOk := xalParseXao1("XAO1 o_a_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3c3c3c3\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 24\nCDATA_HEX 000000000000000000000000000000000000000000000000\nCDATA_DEF xclo:ext_f 0\nEND\n")
@@ -2319,7 +2343,7 @@ func xalStBtblShortCloGuards(rx1 []any) any {
 				return tdErr
 			} else {
 				elfP := xalPathJoin(td, "slow_bt.elf")
-				_st, slErr := xalLinkXaoObjects([]any{rx1, oaOk, obOk}, elfP, 65536, 1)
+				_, slErr := xalLinkXaoObjects([]any{rx1, oaOk, obOk}, elfP, 65536, 1)
 				xalRmTempDir(td)
 				if alTruthy(slErr) {
 					return alCat("valid cross-object lazy xclo:* BTBL slow link failed: ", slErr)
@@ -2451,8 +2475,8 @@ func xalStBtblAndXao7() any {
 											} else {
 												elfX64 := xalPathJoin(td, "bt_x64.elf")
 												elfA64 := xalPathJoin(td, "bt_a64.elf")
-												_s1, l1 := xalLinkXaoObjects([]any{rx2, ox2}, elfX64, 65536, 1)
-												_s2, l2 := xalLinkXaoObjects([]any{ra2, oa2}, elfA64, 65536, 1)
+												_, l1 := xalLinkXaoObjects([]any{rx2, ox2}, elfX64, 65536, 1)
+												_, l2 := xalLinkXaoObjects([]any{ra2, oa2}, elfA64, 65536, 1)
 												if (alTruthy(l1) || alTruthy(l2)) {
 													xalRmTempDir(td)
 													return alCat("btbl link failed: ", alOr(l1, func() any { return l2 }))
@@ -2593,7 +2617,7 @@ func xalStXifBackends(td string, comp string, man string, targets XalStrlist, wa
 		a64 := alEqual(target, "aarch64-linux")
 		out := xalPathJoin(td, alCat(target, ".elf"))
 		cache := xalPathJoin(td, alCat("cache-", target))
-		_stats, err := xalBuildManifestTarget(man, out, comp, cache, alCons(0, 180224), target)
+		_, err := xalBuildManifestTarget(man, out, comp, cache, alCons(0, 180224), target)
 		problem := func() any {
 			if alTruthy(bad) {
 				if (alTruthy(err) && (stringFind(err, want, 0) >= 0)) {

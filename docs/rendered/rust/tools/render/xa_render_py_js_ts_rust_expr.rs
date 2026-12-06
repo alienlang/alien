@@ -651,8 +651,9 @@ pub fn xar_render_prelude(body: Val, lang: Val) -> Val {
         names0
     };
     let names = (if (lang == "rust") { xar_drop_name(names1, "sym") } else { names1 });
+    let t15_pre = xar_t15_pjtr_prelude(body, lang);
     if names.is_none() {
-        ""
+        t15_pre
     } else {
         let nset = xar_list_to_set(names);
         let used0 = (if nset.contains_key("al_or") { map_put(nset, "al_truthy", true) } else { nset });
@@ -666,7 +667,7 @@ pub fn xar_render_prelude(body: Val, lang: Val) -> Val {
         };
         let cmt = (if (lang == "py") { "# " } else { "// " });
         let code = (if (lang == "py") { xar_prelude_py(used) } else { (if (lang == "js") { xar_prelude_js(used, None) } else { (if (lang == "ts") { xar_prelude_js(used, true) } else { xar_prelude_rust(used) }) }) });
-        concat(cmt, "Alien semantics helpers used below\n", code)
+        concat(t15_pre, cmt, "Alien semantics helpers used below\n", code)
     }
 }
 
@@ -1251,7 +1252,7 @@ pub fn xar_render_lambda_expr(params: Val, rest: Val, env: Val, stbl: Val, lang:
             ""
         };
         let b1 = (if body.is_none() { vec![None] } else { body });
-        let bstr = xar_render_stmts(b1, "ret", 1, env2, stbl, lang, None);
+        let bstr = xar_render_stmts(b1, "ret", 1, env2, xar_t15_pjtr_lambda_tys(stbl, params, "ts"), lang, None);
         concat("((", pstr, ")", rstr, " => {\n", bstr, "})")
     } else {
         let typed = (if al_truthy(&(has_ret)) { has_ret } else { xar_any_nonnull_p(ptys) });
@@ -1379,7 +1380,14 @@ pub fn xar_render_map_expr(args: Val, env: Val, stbl: Val, lang: Val) -> Val {
         xar_lang_case(
             lang,
             xar_fmt_delim("{", "}", pairs, u, None, 96),
-            xar_fmt_delim("new Map([", "])", pairs, u, None, 96),
+            xar_fmt_delim(
+                (if (lang == "ts") { "new Map<any, any>([" } else { "new Map([" }),
+                "])",
+                pairs,
+                u,
+                None,
+                96
+            ),
             xar_fmt_delim("HashMap::from([", "])", pairs, u, None, 96)
         )
     }
@@ -1738,7 +1746,7 @@ fn xar_render_primitive_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, 
             concat(xar_wrap_recv(v), ".iter().sum()")
         )
     } else if (al_truthy(&(xar_str_eq2(hn, "map-get", "get"))) && (n == 2)) {
-        concat(xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang)), ".get(", xar_render_expr(head(tail(args)), env, stbl, lang), ")")
+        xar_t15_pjtr_render_get(args, env, stbl, lang)
     } else if (al_truthy(&(xar_str_eq2(hn, "map-get-or", "get-or"))) && (n == 3)) {
         xar_pjtr_m_call_list("al_map_get_or", args, env, stbl, lang)
     } else if (al_truthy(&(xar_str_eq2(hn, "vec-get-or", "pvec-get-or"))) && (n == 3)) {
@@ -1804,10 +1812,8 @@ fn xar_render_primitive_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, 
 /// Render compound and constructor calls before falling back to the scoped function.
 // local
 fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, env: Val, stbl: Val, lang: String) -> String {
-    if ((hn == "car") && (n == 1)) {
-        concat("head(", xar_render_expr(head(args), env, stbl, lang), ")")
-    } else if ((hn == "cdr") && (n == 1)) {
-        concat("tail(", xar_render_expr(head(args), env, stbl, lang), ")")
+    if (al_truthy(&(xar_str_eq2(hn, "car", "cdr"))) && (n == 1)) {
+        xar_t15_pjtr_render_carcdr(hn, head(args), env, stbl, lang)
     } else if ((hn == "cadr") && (n == 1)) {
         concat("head(tail(", xar_render_expr(head(args), env, stbl, lang), "))")
     } else if ((hn == "cddr") && (n == 1)) {
@@ -1896,12 +1902,13 @@ fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, e
         };
         let vals = (if (!btv.is_none()) { xar_rust_clone_bound_args_typed(args, vals1, stbl, None) } else { (if ((lang == "rust") &&
             (!stbl.is_none()) &&
-            stbl.contains_key("__has_traits") &&
             xar_env_rmap(env).get(raw_hd).is_none() &&
-            al_truthy(&({
-                let (tl, mlow) = xar_method_trait_in(raw_hd, env, stbl);
-                (if (!tl.is_none()) { xar_trait_owns_method_p(tl, mlow, stbl) } else { None })
-            }))) { xar_rust_coerce_trait_str_args(args, vals1, stbl, None) } else { vals1 }) });
+            ((stbl.contains_key("__has_traits") &&
+                    al_truthy(&({
+                        let (tl, mlow) = xar_method_trait_in(raw_hd, env, stbl);
+                        (if (!tl.is_none()) { xar_trait_owns_method_p(tl, mlow, stbl) } else { None })
+                    }))) ||
+                al_truthy(&(xar_t15_pjtr_rust_where_fn_p(raw_hd, env, stbl))))) { xar_rust_coerce_trait_str_args(args, vals1, stbl, None) } else { vals1 }) });
         xar_fmt_delim(concat(fn_, "("), ")", vals, xar_lang_unit(lang), None, 100)
     }
 }
@@ -1912,12 +1919,23 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     let args = tail(expr);
     let hn = hd.to_string();
     let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
+    if (hn == "__xar_t15_call") {
+        xar_t15_pjtr_call(args, env, stbl, lang)
+    } else if ((lang == "rust") && (hn == "__xar_t15_clone")) {
+        concat(xar_render_expr(head(args), env, stbl, lang), ".clone()")
+    } else if (hn == "__xar_t15_generic") {
+        xar_t15_pjtr_generic(args, env, stbl, lang)
+    } else if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
-        let vals = if (lang == "rust") {
+        let vals1 = if (lang == "rust") {
             xar_rust_pack_args(vals0, xar_varfn_call_k(hn, env, stbl, lang))
         } else {
             vals0
+        };
+        let vals = if ((lang == "rust") && al_truthy(&(xar_t15_pjtr_rust_where_fn_p(hn, env, stbl)))) {
+            xar_rust_coerce_trait_str_args(args, vals1, stbl, None)
+        } else {
+            vals1
         };
         let fn_ = xar_env_lookup_in_opt(hn, env, stbl, lang, None);
         concat(fn_, "(", string_join(vals, ", "), ")")

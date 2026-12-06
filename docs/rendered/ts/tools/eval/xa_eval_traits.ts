@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 228 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -90,12 +90,12 @@ export function xaeImplKey(tr: string, ty: string): string {
 
 /** Reads a registered trait record #(name tparam methods), or nil when no trait owns the name. */
 export function xaeLookupTrait(nm: string, smap: unknown): unknown {
-  return smap.get(xaeTraitKey(nm));
+  return (smap.get(xaeTraitKey(nm)) ?? null);
 }
 
 /** Reads the trait that declares a method name, or nil when the symbol is not a trait method. */
 export function xaeTraitOfMethod(nm: string, smap: unknown): unknown {
-  return smap.get(xaeTraitMKey(nm));
+  return (smap.get(xaeTraitMKey(nm)) ?? null);
 }
 
 /**
@@ -109,7 +109,7 @@ export function xaeImplFnSym(tr: string, ty: string, m: string): string {
 
 /** Reads the method-name set of one impl, or nil when the type does not implement the trait. */
 export function xaeLookupImpl(tr: string, ty: string, smap: unknown): unknown {
-  return smap.get(xaeImplKey(tr, ty));
+  return (smap.get(xaeImplKey(tr, ty)) ?? null);
 }
 
 /** Finds one method record #(name params ret eff self-idx arity) of a trait by lowercase method name. */
@@ -145,8 +145,8 @@ export function xaeImplTargetOkP(ty: string, smap: unknown): boolean {
               (
                 al_equal(ty, "num") ||
                 (
-                  al_bool((!(smap.get(stringToSymbol(("__stype:" + ty))) === null))) ||
-                  al_bool((!(smap.get(stringToSymbol(("__dtype:" + ty))) === null)))
+                  al_bool((!((smap.get(stringToSymbol(("__stype:" + ty))) ?? null) === null))) ||
+                  al_bool((!((smap.get(stringToSymbol(("__dtype:" + ty))) ?? null) === null)))
                 )
               )
             )
@@ -168,7 +168,7 @@ export function xaeTraitTagTyname(tg: unknown, smap: unknown): string {
     }
   } else if ((numberp(tg) && (!f64p(tg)) && al_truthy(xaeFix61p(tg)) && (tg >= 1000n))) {
     const base = (tg - al_mod((tg - 1000n), 64n));
-    const nm = smap.get(stringToSymbol(("__data_base:" + al_str(base))));
+    const nm = (smap.get(stringToSymbol(("__data_base:" + al_str(base)))) ?? null);
     if (stringp(nm)) {
       return nm;
     } else {
@@ -418,7 +418,7 @@ export function xaeTraitSatChk(v: unknown, tpn: string, traits: unknown, tr: str
 export function xaeMapFirstVal(m: unknown): unknown {
   const ks = mapKeys((al_truthy(xaeNanMapP(m)) ? xaeNanMapBase(m) : m));
   if (pairp(ks)) {
-    return (al_truthy(xaeNanMapP(m)) ? xaeNanMapBase(m) : m).get(head(ks));
+    return ((al_truthy(xaeNanMapP(m)) ? xaeNanMapBase(m) : m).get(head(ks)) ?? null);
   } else if ((al_truthy(xaeNanMapP(m)) && pairp(xaeNanMapEntries(m)))) {
     return tail(head(xaeNanMapEntries(m)));
   } else {
@@ -522,14 +522,14 @@ export function xaeTraitSlotsChk(v: unknown, descs: unknown, i: bigint, names: u
 
 /** Element-constraint check of a generic struct or ADT value through its `__gslots:` descriptors. */
 export function xaeTraitUserParChk(v: unknown, key: string, names: unknown, trss: unknown, tr: string, smap: unknown): boolean {
-  const gs = smap.get(stringToSymbol(("__gslots:" + key)));
+  const gs = (smap.get(stringToSymbol(("__gslots:" + key))) ?? null);
   if (((gs === null) || (!al_truthy(xaePlainVecP(v))) || (al_len(v) < 1n))) {
     return true;
   } else if (al_eq(al_at(gs, 0n), sym("struct"))) {
     return xaeTraitSlotsChk(v, al_at(gs, 1n), 1n, names, trss, tr, key, smap);
   } else {
     const tg = al_at(v, 0n);
-    const dt = smap.get(stringToSymbol(("__dtype:" + key)));
+    const dt = (smap.get(stringToSymbol(("__dtype:" + key))) ?? null);
     if ((numberp(tg) && (!f64p(tg)) && pairp(dt) && (tg >= head(dt)) && (tg < (head(dt) + tail(dt))))) {
       return xaeTraitSlotsChk(v, nth((tg - head(dt)), al_at(gs, 1n)), 1n, names, trss, tr, key, smap);
     } else {
@@ -547,7 +547,7 @@ export function xaeTraitUserParChk(v: unknown, key: string, names: unknown, trss
  * element of the wrong type is rejected when a trait method is dispatched on it. An empty container is vacuously valid.
  */
 export function xaeTraitParChk(tr: string, key: string, v: unknown, smap: unknown): boolean {
-  const par = smap.get(xaeImplParKey(tr, key));
+  const par = (smap.get(xaeImplParKey(tr, key)) ?? null);
   if ((par === null)) {
     true;
   } else {
@@ -683,6 +683,7 @@ export function xaeParseTraitHdr(hdr: unknown, smap: unknown): unknown {
     return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
   } else {
     const raw = al_str(head(hdr));
+    const _sp = xaeT15ChkNoLeadSpace(raw);
     const low = stringDowncase(raw);
     const one = (
       al_bool((xaeProperListLenLoop(hdr, 0n) === 2n)) &&
@@ -701,8 +702,8 @@ export function xaeParseTraitHdr(hdr: unknown, smap: unknown): unknown {
       return xaeRaise(("Trait error: invalid trait name " + low));
     } else if ((!(xaeLookupTrait(low, smap) === null))) {
       return xaeRaise(("Trait error: duplicate trait " + low));
-    } else if (((!(smap.get(stringToSymbol(("__stype:" + low))) === null)) ||
-      (!(smap.get(stringToSymbol(("__dtype:" + low))) === null)) ||
+    } else if (((!((smap.get(stringToSymbol(("__stype:" + low))) ?? null) === null)) ||
+      (!((smap.get(stringToSymbol(("__dtype:" + low))) ?? null) === null)) ||
       (!(xaeLookupAlias(low, smap) === null)))) {
       return xaeRaise(("Trait error: trait " + low + " conflicts with an existing type"));
     } else {
@@ -982,10 +983,20 @@ export function xaeTraitBodyItems(xs: unknown): unknown {
   }
 }
 
-/** Name symbol one trait body item declares: a signature's head or a default `(def m ...)`'s method name, or nil. */
+/**
+ * Name symbol one trait body item declares: a signature's head, an associated type `(:type Name ...)`,
+ * or a default `(def m ...)`'s method name, or nil.
+ */
 export function xaeTraitItemHead(m: unknown): unknown {
   if ((!pairp(m))) {
     return null;
+  } else if ((symbolp(head(m)) &&
+    (!(head(m) === null)) &&
+    al_equal(stringDowncase(al_str(head(m))), ":type") &&
+    pairp(tail(m)) &&
+    symbolp(head(tail(m))) &&
+    (!(head(tail(m)) === null)))) {
+    return head(tail(m));
   } else if ((al_truthy(xaeImplDefHeadP(head(m))) &&
     pairp(tail(m)) &&
     symbolp(head(tail(m))) &&
@@ -1096,6 +1107,8 @@ export function xaeTraitChkDefaults(ms: unknown, tname: string, tp: string, sups
 export function xaeEvalTrait(args: unknown, genv: unknown): unknown {
   if (((!pairp(args)) || (!al_truthy(xaeProperListP(args))))) {
     return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
+  } else if (al_truthy(xaeT15TraitNeedsMpP(args))) {
+    return xaeT15EvalTrait(args, genv);
   } else {
     const smap = xaeGenvStructs(genv);
     const [tname, tp] = xaeParseTraitHdr(head(args), smap);
@@ -1321,7 +1334,7 @@ export function xaeTyFlowsP(src: unknown, dst: unknown, smap: unknown): boolean 
     if ((al_equal(h, "fn") || al_equal(h, "function"))) {
       return xaeFnTyFlowsP(tail(src), tail(dst), smap);
     } else {
-      return xaeTyArgsFlowsP(tail(src), tail(dst), smap.get(xaeEvarKey(h)));
+      return xaeTyArgsFlowsP(tail(src), tail(dst), (smap.get(xaeEvarKey(h)) ?? null));
     }
   } else {
     return xaeTySameP(src, dst);
@@ -1397,7 +1410,7 @@ export function xaeTyJoin(a: unknown, b: unknown, smap: unknown): unknown {
       const h = stringDowncase(al_str(head(a)));
       return (al_equal(h, "fn") || al_equal(h, "function"));
     })()))))) {
-    const js = xaeTyListJoin(tail(a), tail(b), smap.get(xaeEvarKey(stringDowncase(al_str(head(a))))), null);
+    const js = xaeTyListJoin(tail(a), tail(b), (smap.get(xaeEvarKey(stringDowncase(al_str(head(a))))) ?? null), null);
     if (al_eq(js, sym("xae-no-join"))) {
       return js;
     } else {
@@ -1498,7 +1511,7 @@ export function xaeEvarWalk(ty: unknown, pol: bigint, effps: unknown, self: stri
     } else if (al_truthy(xaeBuiltinTypeCtorP(h))) {
       return xaeEvarWalkL(as, pol, effps, self, smap, acc);
     } else {
-      return xaeEvarWalkArgs(as, smap.get(xaeEvarKey(h)), pol, effps, self, al_equal(h, self), smap, acc);
+      return xaeEvarWalkArgs(as, (smap.get(xaeEvarKey(h)) ?? null), pol, effps, self, al_equal(h, self), smap, acc);
     }
   }
 }
@@ -2109,6 +2122,288 @@ export function xaeImplChkPending(ps: unknown, smap: unknown): boolean {
   }
 }
 
+/** Picks elements from `xs` at 0-based indices `idxs` in order for index-mapped supertrait obligations. */
+// local
+function xaeT15PickIdxs(xs: unknown, idxs: unknown, acc: unknown): unknown {
+  if ((!pairp(idxs))) {
+    return reverse(acc);
+  } else {
+    return xaeT15PickIdxs(xs, tail(idxs), cons(xaeListNth(xs, head(idxs)), acc));
+  }
+}
+
+/** True when `want` is in `trs` or in the transitive supertraits of any trait in `trs`. */
+// local
+function xaeT15TraitsCoverP(trs: unknown, want: string, smap: unknown, depth: bigint): boolean {
+  if (((!pairp(trs)) || (depth > 16n))) {
+    return null;
+  } else if (al_equal(head(trs), want)) {
+    return true;
+  } else {
+    const trec = xaeLookupTrait(head(trs), smap);
+    const sups = (((!(trec === null)) && (al_len(trec) >= 4n)) ? al_at(trec, 3n) : null);
+    if (al_truthy(xaeT15TraitsCoverP(sups, want, smap, al_wrap((depth + 1n))))) {
+      return true;
+    } else {
+      return xaeT15TraitsCoverP(tail(trs), want, smap, depth);
+    }
+  }
+}
+
+/** Expands non-variable type aliases on a single target expression while leaving impl variables intact. */
+// local
+function xaeT15ExpandReqTy(ty: unknown, tpset: unknown, smap: unknown): unknown {
+  if ((symbolp(ty) && (!(ty === null)) && tpset.has(stringDowncase(al_str(ty))))) {
+    return ty;
+  } else {
+    return xaeExpandType(ty, smap, tpset, new Map(), new Map());
+  }
+}
+
+/** Expands non-variable elements across a target tuple. */
+// local
+function xaeT15ExpandReqTuple(xs: unknown, tpset: unknown, smap: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    return xaeT15ExpandReqTuple(tail(xs), tpset, smap, cons(xaeT15ExpandReqTy(head(xs), tpset, smap), acc));
+  }
+}
+
+/** True when every element of `xs` is a concrete symbol not in `tpset`. */
+// local
+function xaeT15AllConcSymsP(xs: unknown, tpset: unknown): boolean {
+  if ((!pairp(xs))) {
+    return true;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)) && (!tpset.has(stringDowncase(al_str(head(xs))))))) {
+    return xaeT15AllConcSymsP(tail(xs), tpset);
+  } else {
+    return null;
+  }
+}
+
+/** Binds constructor pattern variables `vars` to argument types `args` in `sub`. */
+// local
+function xaeT15BindPatVars(vars: unknown, args: unknown, sub: unknown): unknown {
+  if (((!pairp(vars)) || (!pairp(args)))) {
+    return sub;
+  } else {
+    return xaeT15BindPatVars(tail(vars), tail(args), mapPut(sub, head(vars), head(args)));
+  }
+}
+
+/** Matches a registered impl pattern tuple `epats` against `req`, returning `(values ok sub)`. */
+// local
+function xaeT15MatchEpats(epats: unknown, req: unknown, tpset: unknown, smap: unknown, sub: unknown): unknown {
+  if (((epats === null) && (req === null))) {
+    return [true, sub];
+  } else if (((epats === null) || (req === null))) {
+    return [null, sub];
+  } else {
+    const pat = head(epats);
+    const k = al_at(pat, 0n);
+    const a = xaeT15ExpandReqTy(head(req), tpset, smap);
+    if (al_eq(k, sym("var"))) {
+      return xaeT15MatchEpats(tail(epats), tail(req), tpset, smap, mapPut(sub, al_at(pat, 1n), a));
+    } else if (al_eq(k, sym("conc"))) {
+      if ((symbolp(a) &&
+        (!(a === null)) &&
+        (!tpset.has(stringDowncase(al_str(a)))) &&
+        al_equal(stringDowncase(al_str(a)), al_at(pat, 1n)))) {
+        return xaeT15MatchEpats(tail(epats), tail(req), tpset, smap, sub);
+      } else {
+        return [null, sub];
+      }
+    } else if (al_eq(k, sym("ctor"))) {
+      if ((pairp(a) &&
+        al_truthy(xaeProperListP(a)) &&
+        symbolp(head(a)) &&
+        (!(head(a) === null)) &&
+        al_equal(stringDowncase(al_str(head(a))), al_at(pat, 1n)) &&
+        (xaeProperListLenLoop(tail(a), 0n) === xaeProperListLenLoop(al_at(pat, 2n), 0n)))) {
+        return xaeT15MatchEpats(tail(epats), tail(req), tpset, smap, xaeT15BindPatVars(al_at(pat, 2n), tail(a), sub));
+      } else {
+        return [null, sub];
+      }
+    } else {
+      return [null, sub];
+    }
+  }
+}
+
+/** Checks every trait in `trs` is entailed for single type `ty` under `tpset`/`cns`. */
+// local
+function xaeT15EntailTyTraitsP(trs: unknown, ty: unknown, tpset: unknown, cns: unknown, smap: unknown, depth: bigint): boolean {
+  if ((!pairp(trs))) {
+    return true;
+  } else if (al_truthy(xaeT15EntailTupleP(head(trs), [ty], tpset, cns, smap, depth))) {
+    return xaeT15EntailTyTraitsP(tail(trs), ty, tpset, cns, smap, depth);
+  } else {
+    return null;
+  }
+}
+
+/** Checks every element constraint `(var tr ...)` of a matched parameterized impl against `sub`. */
+// local
+function xaeT15EntailCnsP(ecns: unknown, sub: unknown, tpset: unknown, cns: unknown, smap: unknown, depth: bigint): boolean {
+  if ((!pairp(ecns))) {
+    return true;
+  } else if (al_truthy(xaeT15EntailTyTraitsP(tail(head(ecns)), (sub.get(head(head(ecns))) ?? null), tpset, cns, smap, depth))) {
+    return xaeT15EntailCnsP(tail(ecns), sub, tpset, cns, smap, depth);
+  } else {
+    return null;
+  }
+}
+
+/** Checks Wave-T11 parameterized impl element trait lists against constructor argument types. */
+// local
+function xaeT15EntailParArgsP(args: unknown, traitsList: unknown, tpset: unknown, cns: unknown, smap: unknown, depth: bigint): boolean {
+  if (((!pairp(args)) || (!pairp(traitsList)))) {
+    return true;
+  } else if (al_truthy(xaeT15EntailTyTraitsP(head(traitsList), head(args), tpset, cns, smap, depth))) {
+    return xaeT15EntailParArgsP(tail(args), tail(traitsList), tpset, cns, smap, depth);
+  } else {
+    return null;
+  }
+}
+
+/** Searches T15 `__impl_pats` entries for a matching impl whose own element constraints hold under `tpset`/`cns`. */
+// local
+function xaeT15EntailPatsLoop(entries: unknown, req: unknown, tpset: unknown, cns: unknown, smap: unknown, depth: bigint): boolean {
+  if ((!pairp(entries))) {
+    return null;
+  } else {
+    const e = head(entries);
+    const [ok, sub] = xaeT15MatchEpats(al_at(e, 1n), req, tpset, smap, new Map());
+    if ((al_truthy(ok) &&
+      al_truthy(xaeT15EntailCnsP(al_at(e, 2n), sub, tpset, cns, smap, al_wrap((depth + 1n)))))) {
+      return true;
+    } else {
+      return xaeT15EntailPatsLoop(tail(entries), req, tpset, cns, smap, depth);
+    }
+  }
+}
+
+/** Lowercases concrete symbol elements into a list of strings for tuple-key lookup. */
+// local
+function xaeT15ReqSymStrs(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    return xaeT15ReqSymStrs(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
+  }
+}
+
+/** True when target tuple `req` implements trait `tr` under impl variables `tpset` and bounds `cns`. */
+// local
+function xaeT15EntailTupleP(tr: string, req: unknown, tpset: unknown, cns: unknown, smap: unknown, depth: bigint): boolean {
+  if (((depth > 16n) || (!pairp(req)))) {
+    return null;
+  } else if ((tail(req) === null)) {
+    const ty = xaeT15ExpandReqTy(head(req), tpset, smap);
+    if ((symbolp(ty) && (!(ty === null)) && tpset.has(stringDowncase(al_str(ty))))) {
+      return xaeT15TraitsCoverP(xaeTconTraitsOf(cns, stringDowncase(al_str(ty))), tr, smap, 0n);
+    } else if ((symbolp(ty) && (!(ty === null)))) {
+      return (
+        (!(xaeTraitResolveName(tr, stringDowncase(al_str(ty)), smap) === null))
+          ? true
+          : xaeT15EntailPatsLoop(al_map_get_or(smap, stringToSymbol(("__impl_pats:" + tr)), null), [ty], tpset, cns, smap, depth)
+      );
+    } else if ((pairp(ty) && al_truthy(xaeProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+      const ctor = stringDowncase(al_str(head(ty)));
+      const par = (smap.get(xaeImplParKey(tr, ctor)) ?? null);
+      if (((!(par === null)) &&
+        (xaeProperListLenLoop(al_at(par, 1n), 0n) === xaeProperListLenLoop(tail(ty), 0n)) &&
+        al_truthy(xaeT15EntailParArgsP(tail(ty), al_at(par, 2n), tpset, cns, smap, al_wrap((depth + 1n)))))) {
+        return true;
+      } else {
+        return xaeT15EntailPatsLoop(al_map_get_or(smap, stringToSymbol(("__impl_pats:" + tr)), null), [ty], tpset, cns, smap, depth);
+      }
+    } else {
+      return null;
+    }
+  } else {
+    const ereq = xaeT15ExpandReqTuple(req, tpset, smap, null);
+    return al_or(
+      (
+        al_truthy(xaeT15AllConcSymsP(ereq, tpset))
+          ? al_bool((!(xaeLookupImpl(tr, xaeT15TupleKey(xaeT15ReqSymStrs(ereq, null)), smap) === null)))
+          : null
+      ),
+      () => xaeT15EntailPatsLoop(al_map_get_or(smap, stringToSymbol(("__impl_pats:" + tr)), null), ereq, tpset, cns, smap, depth)
+    );
+  }
+}
+
+/** Checks all index-mapped supertrait obligations of one Wave-T15 impl. */
+// local
+function xaeT15ChkPendingSupers(smaps: unknown, tname: string, targets: unknown, tpset: unknown, cns: unknown, smap: unknown): boolean {
+  if ((!pairp(smaps))) {
+    return true;
+  } else {
+    const sm = head(smaps);
+    const slow = head(sm);
+    const req = xaeT15PickIdxs(targets, tail(sm), null);
+    if (al_truthy(xaeT15EntailTupleP(slow, req, tpset, cns, smap, 0n))) {
+      return xaeT15ChkPendingSupers(tail(smaps), tname, targets, tpset, cns, smap);
+    } else {
+      return xaeRaise(("Impl error: " + ((tail(req) === null) ? ("type " + xaeFormatSexp(head(req))) : ("types " + xaeFormatSexp(req))) + " must implement supertrait " + slow + " required by " + tname));
+    }
+  }
+}
+
+/** Checks one associated type's declared trait bounds against the type an impl bound it to. */
+// local
+function xaeT15ChkOneAbound(bnds: unknown, anm: string, tname: string, key: string, bty: unknown, tpset: unknown, cns: unknown, smap: unknown): boolean {
+  if ((!pairp(bnds))) {
+    return true;
+  } else if (al_truthy(xaeT15EntailTupleP(head(bnds), [bty], tpset, cns, smap, 0n))) {
+    return xaeT15ChkOneAbound(tail(bnds), anm, tname, key, bty, tpset, cns, smap);
+  } else {
+    return xaeRaise(("Impl error: associated type " + anm + " of impl of trait " + tname + " for " + key + " is bound to " + xaeFormatSexp(bty) + ", which does not implement its bound " + head(bnds)));
+  }
+}
+
+/** Checks all declared associated-type bounds for one Wave-T15 impl. */
+// local
+function xaeT15ChkPendingAbounds(assocs: unknown, tname: string, key: string, abinds: unknown, tpset: unknown, cns: unknown, smap: unknown): boolean {
+  if ((!pairp(assocs))) {
+    return true;
+  } else {
+    const a = head(assocs);
+    const anm = al_at(a, 0n);
+    const bnds = al_at(a, 1n);
+    const bty = (abinds.has(anm) ? (abinds.get(anm) ?? null) : (abinds.get(xaeBaseName(anm)) ?? null));
+    if ((pairp(bnds) && (!(bty === null)))) {
+      xaeT15ChkOneAbound(bnds, anm, tname, key, bty, tpset, cns, smap);
+    } else {
+      true;
+    }
+    return xaeT15ChkPendingAbounds(tail(assocs), tname, key, abinds, tpset, cns, smap);
+  }
+}
+
+/** End-of-load audit verifying index-mapped supertraits and associated-type bounds for every Wave-T15 impl. */
+export function xaeT15ChkPending(ps: unknown, smap: unknown): boolean {
+  if ((!pairp(ps))) {
+    return true;
+  } else {
+    const p = head(ps);
+    const tname = al_at(p, 0n);
+    const key = al_at(p, 1n);
+    const targets = al_at(p, 2n);
+    const tpset = al_at(p, 3n);
+    const cns = al_at(p, 4n);
+    const abinds = al_at(p, 5n);
+    const trec = al_at(p, 6n);
+    const smaps = ((al_len(trec) >= 7n) ? al_at(trec, 6n) : null);
+    const assocs = xaeT15TrecAssocs(trec);
+    xaeT15ChkPendingSupers(smaps, tname, targets, tpset, cns, smap);
+    xaeT15ChkPendingAbounds(assocs, tname, key, abinds, tpset, cns, smap);
+    return xaeT15ChkPending(tail(ps), smap);
+  }
+}
+
 /**
  * Shared tail of plain and parameterized impls: method clauses, inherited defaults, completeness, then registration
  * of the method table (and of a parameterized impl's element constraints `par`) plus the deferred supertrait audit.
@@ -2144,7 +2439,9 @@ export function xaeImplChkComplete(ms: unknown, tbl: unknown, tname: string, ty:
  * parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
  */
 export function xaeEvalImpl(args: unknown, genv: unknown): unknown {
-  if ((al_truthy(xaeImplParFormP(args)) &&
+  if (al_truthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv)))) {
+    return xaeT15EvalImpl(args, genv);
+  } else if ((al_truthy(xaeImplParFormP(args)) &&
     (!(al_truthy(xaeImplPlainHdrP(head(args), xaeGenvStructs(genv))))))) {
     return xaeEvalImplPar(args, genv);
   } else if (((!pairp(args)) ||
@@ -2176,36 +2473,11 @@ export function xaeEvalImpl(args: unknown, genv: unknown): unknown {
 }
 
 /**
- * Recognizes the Wave-T11 parameterized impl shape `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: a type
- * parameter list followed by a `(Trait <type application>)` header (a plain impl's second item is a def clause).
+ * Recognizes a parameterized impl using the shared Section 2.2 rule: the second element is a proper list
+ * whose head is a symbol whose base name is none of def/defun/def-/defun-local and is not a keyword.
  */
 export function xaeImplParFormP(args: unknown): boolean {
-  return (
-    pairp(args)
-      ? (
-        pairp(tail(args))
-          ? (
-            al_truthy(xaeProperListP(args))
-              ? (
-                al_truthy(xaeProperListP(head(args)))
-                  ? (() => {
-                    const h = head(tail(args));
-                    return (
-                      pairp(h) &&
-                      (
-                        al_bool((xaeProperListLenLoop(h, 0n) === 2n)) &&
-                        (symbolp(head(h)) && (al_bool((!(head(h) === null))) && pairp(head(tail(h)))))
-                      )
-                    );
-                  })()
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
+  return xaeT15ImplParFormP(args);
 }
 
 /**
@@ -2243,8 +2515,8 @@ export function xaeImplParCtor(ctor: string, smap: unknown): unknown {
     return [ctor, 1n];
   } else if (al_equal(ctor, "pair")) {
     return [ctor, 2n];
-  } else if ((((!(smap.get(stringToSymbol(("__stype:" + ctor))) === null)) ||
-      (!(smap.get(stringToSymbol(("__dtype:" + ctor))) === null))) &&
+  } else if ((((!((smap.get(stringToSymbol(("__stype:" + ctor))) ?? null) === null)) ||
+      (!((smap.get(stringToSymbol(("__dtype:" + ctor))) ?? null) === null))) &&
     numberp(xaeLookupTdeclArity(ctor, smap)) &&
     (xaeLookupTdeclArity(ctor, smap) > 0n))) {
     return ["user", xaeLookupTdeclArity(ctor, smap)];
@@ -2340,7 +2612,7 @@ export function xaeEvalImplPar(args: unknown, genv: unknown): unknown {
   } else {
     const key = stringDowncase(al_str(head(tysym)));
     const [kind, arity] = xaeImplParCtor(key, smap);
-    const [tps, eps, cns] = xaeParseFnTparamsLoop(head(args), ("impl " + tname), new Map(), null, null, null);
+    const [tps, eps, cns, _wc] = xaeParseFnTparamsLoop(head(args), ("impl " + tname), new Map(), null, null, null);
     if (al_equal(kind, "")) {
       return xaeRaise(("Impl error: invalid target type " + xaeFormatSexp(tysym) + " for trait " + tname));
     } else if (pairp(eps)) {
@@ -2607,7 +2879,7 @@ export function xaeTcallChkArgs(args: unknown, hn: string, tr: string, pmap: unk
     return true;
   } else {
     const a = head(args);
-    const ent = ((symbolp(a) && (!(a === null))) ? pmap.get(stringDowncase(al_str(a))) : null);
+    const ent = ((symbolp(a) && (!(a === null))) ? (pmap.get(stringDowncase(al_str(a))) ?? null) : null);
     if (((!(ent === null)) && (xaeTconHasTraitP(tr, tail(ent)) === null))) {
       return xaeRaise(("Type error: type parameter " + head(ent) + " lacks required trait constraint " + tr));
     } else {
@@ -3077,7 +3349,7 @@ export function xaeXatSpecLookup(s: string, genv: readonly unknown[]): unknown {
     const fnm = al_sub(nm, 0n, i);
     const sfx = al_sub(nm, al_wrap((i + 6n)), al_len(nm));
     const smap = xaeGenvStructs(genv);
-    const cns = smap.get(stringToSymbol(("__xat_gcons:" + fnm)));
+    const cns = (smap.get(stringToSymbol(("__xat_gcons:" + fnm))) ?? null);
     const clo = al_map_get_or(xaeGenvBindings(genv), stringToSymbol(fnm), xaeUnboundSentinel);
     const tys = ((cns === null) ? null : xaeXatCompTypes(xaeXatSplitUs(sfx, 0n, 0n, null), smap, null));
     if (((cns === null) ||
@@ -3137,7 +3409,7 @@ export function xaeXatTyKnownP(e: unknown, smap: unknown): boolean {
   } else if ((!(symbolp(head(e)) && (!(head(e) === null))))) {
     return true;
   } else {
-    return al_bool((smap.get(stringToSymbol(("__xat_noret:" + stringDowncase(al_str(head(e)))))) === null));
+    return al_bool(((smap.get(stringToSymbol(("__xat_noret:" + stringDowncase(al_str(head(e)))))) ?? null) === null));
   }
 }
 
@@ -3204,7 +3476,7 @@ export function xaeXatDeclTyname(texpr: unknown, tpset: unknown, smap: unknown):
       } else if (al_truthy(xaeImplTargetOkP(nm, smap))) {
         return nm;
       } else if (((xaeLookupAlias(nm, smap) === null) &&
-        al_equal(smap.get(stringToSymbol(("__typ_decl:" + nm))), 0n))) {
+        al_equal((smap.get(stringToSymbol(("__typ_decl:" + nm))) ?? null), 0n))) {
         return nm;
       } else {
         return "";
@@ -3227,7 +3499,7 @@ export function xaeXatDvarOwner(s: string, smap: unknown): string {
         ? (tg - al_mod((tg - 1000n), 64n))
         : -1n
     );
-    const nm = ((base >= 0n) ? smap.get(stringToSymbol(("__data_base:" + al_str(base)))) : null);
+    const nm = ((base >= 0n) ? (smap.get(stringToSymbol(("__data_base:" + al_str(base)))) ?? null) : null);
     if (stringp(nm)) {
       return nm;
     } else {
@@ -3280,7 +3552,7 @@ export function xaeXatAllTyP(tys: unknown, want: string): boolean {
 export function xaeXatCallRetTy(hn: string, atys: unknown, smap: unknown): string {
   const fk = stringToSymbol(("__xat_fn:" + hn));
   if (smap.has(fk)) {
-    const ret = smap.get(fk);
+    const ret = (smap.get(fk) ?? null);
     if (stringp(ret)) {
       return ret;
     } else {
@@ -3288,7 +3560,7 @@ export function xaeXatCallRetTy(hn: string, atys: unknown, smap: unknown): strin
     }
   } else if (((al_len(hn) > 5n) &&
     al_equal(al_sub(hn, 0n, 5n), "make-") &&
-    (!(smap.get(stringToSymbol(("__stype:" + al_sub(hn, 5n, al_len(hn))))) === null)))) {
+    (!((smap.get(stringToSymbol(("__stype:" + al_sub(hn, 5n, al_len(hn))))) ?? null) === null)))) {
     return al_sub(hn, 5n, al_len(hn));
   } else {
     const own = xaeXatDvarOwner(stringToSymbol(hn), smap);
@@ -3584,6 +3856,8 @@ export function xaeXatAuditCall(hn: string, args: unknown, atys: unknown, sh: un
         const got = xaeProperListLenLoop(args, 0n);
         if ((!(got === ar))) {
           return xaeRaise(("Type error: trait method " + hn + " expects " + al_str(ar) + " arguments"));
+        } else if (al_truthy(xaeT15MpTraitP(trec))) {
+          return "";
         } else {
           const dty = xaeXatDispTy(ps, atys, tp, tr, self, got, smap);
           if ((al_truthy(chkImpls) && (!(al_equal(dty, ""))) && (xaeTraitResolveName(tr, dty, smap) === null))) {
@@ -3596,11 +3870,11 @@ export function xaeXatAuditCall(hn: string, args: unknown, atys: unknown, sh: un
         }
       }
     } else {
-      const cns = smap.get(stringToSymbol(("__xat_gcons:" + hn)));
+      const cns = (smap.get(stringToSymbol(("__xat_gcons:" + hn))) ?? null);
       if ((cns === null)) {
         return xaeXatCallRetTy(hn, atys, smap);
       } else {
-        const ps = smap.get(stringToSymbol(("__xat_gparams:" + hn)));
+        const ps = (smap.get(stringToSymbol(("__xat_gparams:" + hn))) ?? null);
         const declared = xaeProperListLenLoop(ps, 0n);
         const got = xaeProperListLenLoop(args, 0n);
         if ((!(declared === got))) {
@@ -3608,7 +3882,7 @@ export function xaeXatAuditCall(hn: string, args: unknown, atys: unknown, sh: un
         } else {
           xaeXatChkCons(cns, ps, args, hn, smap);
           xaeXatChkGenImpls(cns, ps, atys, smap, chkImpls);
-          const ret = smap.get(stringToSymbol(("__xat_fn:" + hn)));
+          const ret = (smap.get(stringToSymbol(("__xat_fn:" + hn))) ?? null);
           if (stringp(ret)) {
             return ret;
           } else {
@@ -3803,7 +4077,7 @@ export function xaeXatAuditForm(f: unknown, sh: unknown, smap: unknown, chkImpls
       return al_map_get_or(sh, s, "");
     } else if ((!(xaeTraitOfMethod(s, smap) === null))) {
       return xaeRaise(("Unbound variable: " + al_str(f)));
-    } else if ((!(smap.get(stringToSymbol(("__xat_gcons:" + s))) === null))) {
+    } else if ((!((smap.get(stringToSymbol(("__xat_gcons:" + s))) ?? null) === null))) {
       return xaeRaise(("Unbound variable: " + al_str(f)));
     } else {
       return "";

@@ -634,10 +634,12 @@ def xar_cpp_emit_let_line(nm, rstr, ty_s, is_mut, is_u, is_unused, pad):
     else:
         return (pad + mu_pfx + c_pfx + "auto " + nm + " = " + r2 + ";" + ucmt + "\n")
 
-# Check whether an expression is a call to a prescanned `-> (? T)` function so unannotated `let` bindings track `std::optional<>` for narrowing.
+# Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing.
 def xar_cpp_expr_is_opt_call_p(e, env, stbl):
     if ((stbl is None) or (not (pairp(e) and symbolp(head(e))))):
         return None
+    elif (al_equal(str(head(e)), "__xar_t15_call") and pairp(tail(e)) and pairp(head(tail(e)))):
+        return xar_ty_opt_p(nth(5, head(tail(e))))
     else:
         ofns = stbl.get("__cpp_fn_opt")
         if (ofns is None):
@@ -1600,13 +1602,9 @@ def xar_cpp_render_defun_proto(form, kind_tag, env0, stbl):
         tvars, tpset0 = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None)
         tpset = xar_t12_tpset_with_lens(tpset0, lenvs)
         bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None)
-        tdecl = (
-            xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
-            if al_truthy(xar_any_bounds_p(bounds))
-            else xar_cpp_fmt_tparams_decl_opts(tvars, True, None)
-        )
         evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
         stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
+        tdecl = (xar_t15_cpp_tparams_decl(head(tail(form)), tvars, bounds, env0, stbl_tp, kw, tpset) if (not (xar_t15_where(head(tail(form))) is None)) else (xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None) if al_truthy(xar_any_bounds_p(bounds)) else xar_cpp_fmt_tparams_decl_opts(tvars, True, None)))
         has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body = xar_split_defun_parts_ev(rest, evset)
         ret_ty_expr, _hrp, _rpred = (
     xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
@@ -1831,13 +1829,9 @@ def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
     tvars, tpset0 = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None)
     tpset = xar_t12_tpset_with_lens(tpset0, lenvs)
     bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None)
-    tdecl = (
-        xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
-        if al_truthy(xar_any_bounds_p(bounds))
-        else xar_cpp_fmt_tparams_decl_opts(tvars, al_bool((not al_truthy(was_fwd))), None)
-    )
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
     stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
+    tdecl = (xar_t15_cpp_tparams_decl(head(tail(form)), tvars, bounds, env0, stbl_tp, kw, tpset) if (not (xar_t15_where(head(tail(form))) is None)) else (xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None) if al_truthy(xar_any_bounds_p(bounds)) else xar_cpp_fmt_tparams_decl_opts(tvars, al_bool((not al_truthy(was_fwd))), None)))
     if (not ((params is None) or pairp(params) or symbolp(params))):
         return ("inline const auto " + fn_name + " = " + xar_cpp_render_expr(params, env0, stbl) + ";\n\n")
     else:
@@ -2716,6 +2710,7 @@ def xar_cpp_render_scope(forms, env, stbl, annotate, docmap, doc_pfx):
     need_fwd = xar_cpp_find_fwd_types(forms, 0, last_ty, all_tys, {}, env, stbl, {})
     type_fwds = xar_cpp_emit_fwd_types_loop(forms, 0, last_ty, need_fwd, env, stbl, None)
     env1, p1_str, split_states = xar_cpp_render_pass1(p1, last_ty, all_tys, need_fwd, {}, split_mods, {}, stbl, annotate, env, docmap, doc_pfx, None)
+    t15_specs = xar_t15_cpp_collect_impl_decls(forms, env1, stbl, None)
     fn_fwds0, fwd_set = xar_cpp_collect_fwd_decls_loop(forms, 0, last_val, raw_vals, {}, env1, stbl, None, {})
     fn_fwds = (
         ""
@@ -2728,7 +2723,7 @@ def xar_cpp_render_scope(forms, env, stbl, annotate, docmap, doc_pfx):
         else xar_cpp_emit_split_mod_fwds(forms, 0, split_mods, split_states, {}, stbl, None)
     )
     p2_str = xar_cpp_render_pass2(p2, last_val, split_states, map_put(stbl, "__cpp_fwd_fns", fwd_set), annotate, env1, docmap, doc_pfx, None)
-    return (type_fwds + p1_str + fn_fwds + split_fwds + p2_str)
+    return (type_fwds + p1_str + t15_specs + fn_fwds + split_fwds + p2_str)
 
 # Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
 def xar_cpp_render_module_env(form, env, stbl, annotate, docmap, doc_pfx):

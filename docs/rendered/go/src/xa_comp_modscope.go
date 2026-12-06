@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -130,9 +154,11 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -723,7 +749,7 @@ func xaModTraitForms(forms any, acc any) any {
 		hn := xaMpmHead(alHead(forms))
 		return xaModTraitForms(
 			alTail(forms),
-			func() any { if (alEqual(hn, "trait") || alEqual(hn, "__xa_trait_meta")) { return alCons(alHead(forms), acc) }; return acc }(),
+			func() any { if alTruthy(xaStrIn(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2")) { return alCons(alHead(forms), acc) }; return acc }(),
 		)
 	}
 }
@@ -1530,16 +1556,15 @@ func xaEsqKey(d any) any {
 	if alTruthy(xaAirLSmallSexpP(d, nil, 128)) {
 		return alCat("C:", xaStdFormatSexp(d))
 	} else if vecp(d) {
-		return alCat("V:", numberToString(alLen(d)))
+		return alCat("V:", alStr(alLen(d)))
 	} else {
-		return alCat("L:", numberToString(xaEsqPlen(d, 0)))
+		return alCat("L:", alStr(xaEsqPlen(d, 0)))
 	}
 }
 
 // Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
 func xaEsqVecP(d any) any {
-	return (vecp(d) ||
-		(pairp(d) && symbolp(alHead(d)) && alEqual(symbolToString(alHead(d)), "__xa_vec_lit")))
+	return (vecp(d) || (pairp(d) && symbolp(alHead(d)) && alEqual(alStr(alHead(d)), "__xa_vec_lit")))
 }
 
 // Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
@@ -1569,7 +1594,7 @@ func xaEsqLoop(stk any, seen any) any {
 			}
 		} else if (!pairp(x)) {
 			return xaEsqLoop(rest, seen)
-		} else if (symbolp(alHead(x)) && alEqual(symbolToString(alHead(x)), "quote") && pairp(alTail(x))) {
+		} else if (symbolp(alHead(x)) && alEqual(alStr(alHead(x)), "quote") && pairp(alTail(x))) {
 			d := alHead(alTail(x))
 			if alTruthy(xaEsqVecP(d)) {
 				s1 := xaEsqNote(d, seen)

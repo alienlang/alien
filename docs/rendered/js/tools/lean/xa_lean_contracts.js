@@ -78,11 +78,11 @@ function xalTypeAvalfreePWith(ty, tpset, smap, dmap, depth) {
         return true;
       } else if (((!(smap === null)) &&
         smap.has(ty) &&
-        al_truthy(al_at(smap.get(ty), 3n)) &&
-        (al_at(smap.get(ty), 4n) === null))) {
-        return xalAllAvalfreePWith(al_at(smap.get(ty), 2n), null, smap, dmap, al_wrap((depth - 1n)));
-      } else if (((!(dmap === null)) && dmap.has(ty) && (al_at(dmap.get(ty), 2n) === null))) {
-        return xalDataAvalfreePWith(al_at(dmap.get(ty), 1n), null, smap, dmap, al_wrap((depth - 1n)));
+        al_truthy(al_at((smap.get(ty) ?? null), 3n)) &&
+        (al_at((smap.get(ty) ?? null), 4n) === null))) {
+        return xalAllAvalfreePWith(al_at((smap.get(ty) ?? null), 2n), null, smap, dmap, al_wrap((depth - 1n)));
+      } else if (((!(dmap === null)) && dmap.has(ty) && (al_at((dmap.get(ty) ?? null), 2n) === null))) {
+        return xalDataAvalfreePWith(al_at((dmap.get(ty) ?? null), 1n), null, smap, dmap, al_wrap((depth - 1n)));
       } else {
         return null;
       }
@@ -102,16 +102,18 @@ function xalTypeAvalfreePWith(ty, tpset, smap, dmap, depth) {
       return null;
     } else if (((!(smap === null)) &&
       smap.has(hd) &&
-      al_truthy(al_at(smap.get(hd), 3n)) &&
-      (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
+      al_truthy(al_at((smap.get(hd) ?? null), 3n)) &&
+      (tlen === xalProperListLen(al_at((smap.get(hd) ?? null), 4n))))) {
       return (
-        al_truthy(xalAllAvalfreePWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n))))
+        al_truthy(xalAllAvalfreePWith(al_at((smap.get(hd) ?? null), 2n), al_at((smap.get(hd) ?? null), 4n), smap, dmap, al_wrap((depth - 1n))))
           ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n)))
           : null
       );
-    } else if (((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n))))) {
+    } else if (((!(dmap === null)) &&
+      dmap.has(hd) &&
+      (tlen === xalProperListLen(al_at((dmap.get(hd) ?? null), 2n))))) {
       return (
-        al_truthy(xalDataAvalfreePWith(al_at(dmap.get(hd), 1n), al_at(dmap.get(hd), 2n), smap, dmap, al_wrap((depth - 1n))))
+        al_truthy(xalDataAvalfreePWith(al_at((dmap.get(hd) ?? null), 1n), al_at((dmap.get(hd) ?? null), 2n), smap, dmap, al_wrap((depth - 1n))))
           ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n)))
           : null
       );
@@ -172,7 +174,7 @@ function xalKindAvalfreeP(k, smap, dmap) {
     const targs = xalKindTargs(k);
     if (((!(smap === null)) && smap.has(sn))) {
       return (
-        al_truthy(xalAllAvalfreePWith(al_at(smap.get(sn), 2n), al_at(smap.get(sn), 4n), smap, dmap, 16n))
+        al_truthy(xalAllAvalfreePWith(al_at((smap.get(sn) ?? null), 2n), al_at((smap.get(sn) ?? null), 4n), smap, dmap, 16n))
           ? xalKindListAvalfreeP(targs, smap, dmap)
           : null
       );
@@ -184,7 +186,7 @@ function xalKindAvalfreeP(k, smap, dmap) {
     const targs = xalKindTargs(k);
     if (((!(dmap === null)) && dmap.has(tn))) {
       return (
-        al_truthy(xalDataAvalfreePWith(al_at(dmap.get(tn), 1n), al_at(dmap.get(tn), 2n), smap, dmap, 16n))
+        al_truthy(xalDataAvalfreePWith(al_at((dmap.get(tn) ?? null), 1n), al_at((dmap.get(tn) ?? null), 2n), smap, dmap, 16n))
           ? xalKindListAvalfreeP(targs, smap, dmap)
           : null
       );
@@ -421,7 +423,7 @@ function xalContractLetBinds(binds, vt, tsigs, tenv, seqP, pnames, vstrs, vtCur)
 
 /** Resolves a variable name in contract context, mapping `result` to the theorem's `_xa_result` binding unless shadowed. */
 function xalContractVar(sym_2, vt) {
-  const resultName = vt.get(8n);
+  const resultName = (vt.get(8n) ?? null);
   if ((al_eq(sym_2, sym("result")) && (!(resultName === null)))) {
     return resultName;
   } else {
@@ -480,7 +482,7 @@ function xalContractTerm(expr, vt, tsigs, tenv, expectedK) {
 /** Verify argument kinds and emit the selected ADT constructor. */
 // local
 function xalContractTermAdt(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, smap, dmap) {
-  const vi = vmap.get(hd);
+  const vi = (vmap.get(hd) ?? null);
   const tname = al_at(vi, 0n);
   const vname = al_at(vi, 1n);
   const ftypes = al_at(vi, 3n);
@@ -550,7 +552,7 @@ function xalContractTermAdt(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, s
 /** Check and emit structure construction, field reads, and functional updates. */
 // local
 function xalContractTermStruct(hd, args, len_2, vt, tsigs, tenv, expectedK, sop, smap, dmap) {
-  const opinfo = sop.get(hd);
+  const opinfo = (sop.get(hd) ?? null);
   const okind = al_at(opinfo, 0n);
   const sn = al_at(opinfo, 1n);
   const tps = al_at(opinfo, 4n);
@@ -1154,7 +1156,7 @@ function xalContractTermCall(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, 
   } else if (((!(sop === null)) && sop.has(hd))) {
     return xalContractTermStruct(hd, args, len_2, vt, tsigs, tenv, expectedK, sop, smap, dmap);
   } else if (tsigs.has(hd)) {
-    const sig = tsigs.get(hd);
+    const sig = (tsigs.get(hd) ?? null);
     const rk = al_at(sig, 0n);
     const pks = al_at(sig, 1n);
     const pvlens = al_at(sig, 2n);
@@ -1192,13 +1194,13 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
   } else if ((!(xalT12SymlitName(expr) === null))) {
     return cons(xalT12SymsetKind(expr), ("(AVal.sym " + xalLeanStr(xalT12SymlitName(expr)) + ")"));
   } else if (symbolp(expr)) {
-    const k = vt.get(expr);
+    const k = (vt.get(expr) ?? null);
     if ((!(k === null))) {
       return cons(k, xalContractVar(expr, vt));
     } else {
       const vmap = xalTenvVmap(tenv);
-      if (((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))) {
-        const vi = vmap.get(expr);
+      if (((!(vmap === null)) && vmap.has(expr) && (al_at((vmap.get(expr) ?? null), 2n) === null))) {
+        const vi = (vmap.get(expr) ?? null);
         const tname = al_at(vi, 0n);
         const vname = al_at(vi, 1n);
         const tps = al_at(vi, 4n);
@@ -1404,7 +1406,7 @@ function xalContractProp(expr, vt, tsigs, tenv) {
   } else if ((expr === null)) {
     return "False";
   } else if (symbolp(expr)) {
-    const k = vt.get(expr);
+    const k = (vt.get(expr) ?? null);
     if ((al_eq(k, sym("bool")) || al_eq(k, sym("tbool")))) {
       return (xalContractVar(expr, vt) + " = true");
     } else {
@@ -1633,7 +1635,7 @@ function xalCollectTypedCalleesLoop(work, cg, nf, tsigs, visited, acc) {
       return xalCollectTypedCalleesLoop(rem, cg, nf, tsigs, visited, acc);
     } else {
       const visited1 = mapPut(visited, cur, true);
-      const callees = cg.get(cur);
+      const callees = (cg.get(cur) ?? null);
       const work1 = xalAppendFast(callees, rem);
       const acc1 = ((tsigs.has(cur) && (!nf.has(cur))) ? cons((xalLeanIdent(cur) + "_typed"), acc) : acc);
       return xalCollectTypedCalleesLoop(work1, cg, nf, tsigs, visited1, acc1);
@@ -1754,7 +1756,7 @@ function xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts,
             ? [(lname + "_typed")]
             : (() => {
               const cExtra = xalCollectCallsLoop(xalAppendFast(reqs, ens), tsigs, null);
-              return xalCollectTypedCalleesLoop(xalAppendFast(cg.get(nm), cExtra), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")]);
+              return xalCollectTypedCalleesLoop(xalAppendFast((cg.get(nm) ?? null), cExtra), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")]);
             })()
         );
         const proofTac = (
@@ -1789,7 +1791,7 @@ function xalTryEmitVlenTheorem(lname, nm, params, pkinds, vfacts, reqs, retVlen,
     const unfoldCallees = (
       (cg === null)
         ? [(lname + "_typed")]
-        : xalCollectTypedCalleesLoop(cg.get(nm), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")])
+        : xalCollectTypedCalleesLoop((cg.get(nm) ?? null), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")])
     );
     return ("set_option linter.unusedSimpArgs false in\n" + "@[simp] private theorem __xal_vlen_" + lname + sigBinders + " :\n" + "    (" + callRhs + ").length = " + al_str(retVlen) + " := by\n" + "  dsimp only [" + xalJoin(unfoldCallees, ", ") + "]; repeat (first | rfl | (split <;> try dsimp only) | omega | simp_all)\n\n");
   }
@@ -1893,7 +1895,7 @@ function xalTsigsRetVlensLoop(ks, tsigs, acc) {
     return acc;
   } else {
     const k = head(ks);
-    const sig = tsigs.get(k);
+    const sig = (tsigs.get(k) ?? null);
     const vl = al_at(sig, 3n);
     return xalTsigsRetVlensLoop(tail(ks), tsigs, ((vl === null) ? acc : mapPut(acc, k, cons(vl, al_at(sig, 2n)))));
   }
@@ -1911,7 +1913,7 @@ function xalTsigsFix61FnsLoop(ks, tsigs, acc) {
     return acc;
   } else {
     const k = head(ks);
-    const sig = tsigs.get(k);
+    const sig = (tsigs.get(k) ?? null);
     return xalTsigsFix61FnsLoop(tail(ks), tsigs, (
       (al_eq(al_at(sig, 0n), sym("int")) && (!al_truthy(xalTsigRetExactP(sig))))
         ? mapPut(acc, k, true)
@@ -2139,7 +2141,7 @@ function xalEmitNonfuelDefunArena(d, nf, tsigs, tenv, cg) {
     } else {
       const nm = al_at(d, 0n);
       const ts2 = al_at(res, 2n);
-      const sig = (((!(al_eq(ts2, tsigs))) && ts2.has(nm)) ? cons(nm, ts2.get(nm)) : null);
+      const sig = (((!(al_eq(ts2, tsigs))) && ts2.has(nm)) ? cons(nm, (ts2.get(nm) ?? null)) : null);
       return [true, al_at(res, 1n), sig];
     }
   }
@@ -2188,13 +2190,13 @@ function xalEmitRecTypedArena(d, cyc, cg, nf, tsigs, tenv) {
     // with-arena
     const nm = al_at(d, 0n);
     const isRec = al_bool(cyc.has(nm));
-    const inMut = al_eq(cyc.get(nm), sym("mutual"));
+    const inMut = al_eq((cyc.get(nm) ?? null), sym("mutual"));
     const res = xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMut);
     if ((al_at(res, 0n) === null)) {
       return [null, al_at(res, 1n), null];
     } else {
       const ts2 = al_at(res, 2n);
-      const sig = (((!(al_eq(ts2, tsigs))) && ts2.has(nm)) ? cons(nm, ts2.get(nm)) : null);
+      const sig = (((!(al_eq(ts2, tsigs))) && ts2.has(nm)) ? cons(nm, (ts2.get(nm) ?? null)) : null);
       return [true, al_at(res, 1n), sig];
     }
   }
@@ -2234,7 +2236,7 @@ function xalLawCalleesBfs(work, cg, nf, seen, acc) {
     if ((seen.has(fn) || nf.has(fn))) {
       return xalLawCalleesBfs(rem, cg, nf, seen, acc);
     } else {
-      const next = cg.get(fn);
+      const next = (cg.get(fn) ?? null);
       return xalLawCalleesBfs(xalRevAppend(next, rem), cg, nf, mapPut(seen, fn, true), cons(xalLeanIdent(fn), acc));
     }
   }
@@ -2320,7 +2322,7 @@ function xalOrAltVars(pat, vmap, acc) {
     return acc;
   } else if (symbolp(pat)) {
     if ((al_eq(pat, sym("_")) ||
-      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+      ((!(vmap === null)) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return acc;
     } else {
       return mapPut(acc, pat, true);
@@ -2407,7 +2409,7 @@ function xalCheckDupPvarsPat(pat, seen, vmap, smap) {
     return cons(true, seen);
   } else if (symbolp(pat)) {
     if ((al_eq(pat, sym("_")) ||
-      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+      ((!(vmap === null)) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return cons(true, seen);
     } else {
       const lid = xalLeanIdent(pat);
@@ -2528,13 +2530,13 @@ function xalCheckOneAdtPat(pat, hasAdt, vmap, smap) {
     (!(al_eq(pat, sym("_")))) &&
     (!(al_eq(pat, sym("else")))) &&
     vmap.has(pat) &&
-    (!(al_at(vmap.get(pat), 2n) === null)))) {
+    (!(al_at((vmap.get(pat) ?? null), 2n) === null)))) {
     return cons(
       null,
-      ("Lean verify error: match variant " + al_str(pat) + " expects " + al_str(xalProperListLen(al_at(vmap.get(pat), 2n))) + " fields, got 0")
+      ("Lean verify error: match variant " + al_str(pat) + " expects " + al_str(xalProperListLen(al_at((vmap.get(pat) ?? null), 2n))) + " fields, got 0")
     );
   } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && symbolp(head(pat)) && vmap.has(head(pat)))) {
-    const k = xalProperListLen(al_at(vmap.get(head(pat)), 2n));
+    const k = xalProperListLen(al_at((vmap.get(head(pat)) ?? null), 2n));
     const got = xalProperListLen(tail(pat));
     if ((got === k)) {
       return cons(true, null);
@@ -2575,14 +2577,17 @@ function xalCheckAdtPatWf(items, hasAdt, vmap, smap) {
 
 /** Identifies the parent `data` type name if a pattern matches a declared ADT constructor. */
 function xalPatAdtType(pat, vmap) {
-  if ((symbolp(pat) && (!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
-    return al_at(vmap.get(pat), 0n);
+  if ((symbolp(pat) &&
+    (!(vmap === null)) &&
+    vmap.has(pat) &&
+    (al_at((vmap.get(pat) ?? null), 2n) === null))) {
+    return al_at((vmap.get(pat) ?? null), 0n);
   } else if ((pairp(pat) &&
     al_truthy(xalProperListP(pat)) &&
     symbolp(head(pat)) &&
     (!(vmap === null)) &&
     vmap.has(head(pat)))) {
-    return al_at(vmap.get(head(pat)), 0n);
+    return al_at((vmap.get(head(pat)) ?? null), 0n);
   } else {
     return null;
   }
@@ -2602,7 +2607,7 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
                 ? (
                   dmap.has(adtType)
                     ? al_or(
-                      xalAllVariantsCoveredP(al_at(dmap.get(adtType), 1n), ungAdts),
+                      xalAllVariantsCoveredP(al_at((dmap.get(adtType) ?? null), 1n), ungAdts),
                       () => xalAdtPatsExhaustiveP(adtType, reverse(ungPats), tenv)
                     )
                     : null
@@ -2662,7 +2667,7 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
                   ? (
                     dmap.has(nadt)
                       ? al_or(
-                        xalAllVariantsCoveredP(al_at(dmap.get(nadt), 1n), ungAdts),
+                        xalAllVariantsCoveredP(al_at((dmap.get(nadt) ?? null), 1n), ungAdts),
                         () => xalAdtPatsExhaustiveP(nadt, reverse(ungPats), tenv)
                       )
                       : null
@@ -2799,7 +2804,10 @@ function xalPatsDisjointListP(ps1, ps2, vmap) {
 function xalPatCtorName(pat, vmap) {
   if ((vmap === null)) {
     return null;
-  } else if ((symbolp(pat) && (!(pat === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
+  } else if ((symbolp(pat) &&
+    (!(pat === null)) &&
+    vmap.has(pat) &&
+    (al_at((vmap.get(pat) ?? null), 2n) === null))) {
     return pat;
   } else if ((pairp(pat) && symbolp(head(pat)) && vmap.has(head(pat)))) {
     return head(pat);
@@ -2997,7 +3005,7 @@ function xalCheckUniqueSanitizedSyms(syms, seen, ctx) {
     if (seen.has(lid)) {
       return cons(
         null,
-        ("Lean identifier collision in " + ctx + ": '" + al_str(s) + "' -> '" + lid + "' (conflicts with '" + al_str(seen.get(lid)) + "')")
+        ("Lean identifier collision in " + ctx + ": '" + al_str(s) + "' -> '" + lid + "' (conflicts with '" + al_str((seen.get(lid) ?? null)) + "')")
       );
     } else {
       return xalCheckUniqueSanitizedSyms(tail(syms), mapPut(seen, lid, s), ctx);
@@ -3010,12 +3018,12 @@ function xalRegTopName(lid, desc, seenTop, seenSibs) {
   if (seenTop.has(lid)) {
     return cons(
       null,
-      ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with " + seenTop.get(lid) + ")")
+      ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with " + (seenTop.get(lid) ?? null) + ")")
     );
   } else if (((!(seenSibs === null)) && seenSibs.has(lid))) {
     return cons(
       null,
-      ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with generated " + seenSibs.get(lid) + ")")
+      ("Lean identifier collision: '" + lid + "' (" + desc + " conflicts with generated " + (seenSibs.get(lid) ?? null) + ")")
     );
   } else {
     return cons(true, mapPut(seenTop, lid, desc));
@@ -3051,7 +3059,7 @@ function xalCheckVariantsSanitized(tname, vs, seenVars, seenTop) {
     const vn = al_at(v, 0n);
     const lv = xalLeanVariantIdent(vn);
     if (seenVars.has(lv)) {
-      const prev = seenVars.get(lv);
+      const prev = (seenVars.get(lv) ?? null);
       return [
         null,
         ("Lean identifier collision for data variant '" + al_str(vn) + "' -> '" + lv + "' (conflicts with '" + al_str(tail(prev)) + "' in " + al_str(head(prev)) + ")"),
@@ -3117,12 +3125,12 @@ function xalRegSiblingName(sib, desc, seenTop, seenSibs) {
   if (seenTop.has(sib)) {
     return cons(
       null,
-      ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + seenTop.get(sib))
+      ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + (seenTop.get(sib) ?? null))
     );
   } else if (seenSibs.has(sib)) {
     return cons(
       null,
-      ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + seenSibs.get(sib))
+      ("Lean identifier collision: generated " + desc + " '" + sib + "' conflicts with " + (seenSibs.get(sib) ?? null))
     );
   } else {
     return cons(true, mapPut(seenSibs, sib, desc));
@@ -3247,7 +3255,7 @@ function xalScopePatternVars(pat, vars, vmap) {
     (!(pat === null)) &&
     (!(al_eq(pat, true))) &&
     (!(al_eq(pat, sym("_")))) &&
-    (!(vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))))) {
+    (!(vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))))) {
     return cons(pat, vars);
   } else if ((pairp(pat) && (!(al_truthy(xalnTagP(pat, sym("quote"))))) && al_truthy(xalProperListP(pat)))) {
     return xalScopePatternList(tail(pat), vars, vmap);
@@ -3570,7 +3578,7 @@ function xalCollectPatVars(pat, vmap, acc) {
     return acc;
   } else if (symbolp(pat)) {
     if ((al_eq(pat, sym("_")) ||
-      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+      ((!(vmap === null)) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return acc;
     } else {
       return cons(pat, acc);
@@ -3617,7 +3625,7 @@ function xalCheckI64vecList(exprs, vt, fnName, vmap) {
 /** Infers lightweight `'int`/`'float` result kinds for untyped `let` bindings during the typed-vector safety audit. */
 function xalAuditInferValKind(rhs, vt) {
   if (symbolp(rhs)) {
-    return vt.get(rhs);
+    return (vt.get(rhs) ?? null);
   } else if ((pairp(rhs) && al_truthy(xalProperListP(rhs)) && symbolp(head(rhs)))) {
     const hd = head(rhs);
     if ((al_eq(hd, sym("f32-vec-ref")) ||

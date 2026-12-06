@@ -3624,7 +3624,7 @@ def xao_st_test_t9c(laws, tmp_dir):
             [
                 sym("impl"),
                 [sym("ord"), sym("i64"), sym("extra")],
-                [sym("def"), sym("c3"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("x"), 0]]
+                [sym("def"), sym("c3"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")]
             ],
             [
                 sym("impl"),
@@ -5679,6 +5679,7 @@ def xao_run_self_test_in(tmp_dir):
                 map_put({}, sym("x"), True)
             )),
         xao_st_test_t12(laws, tmp_dir),
+        xao_st_test_t15(laws),
         xao_st_finish_lean_chain(chain, certs)
     )
     ms = xao_format_ms((sys_time_ns() - t0))

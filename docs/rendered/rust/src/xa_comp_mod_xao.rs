@@ -361,7 +361,7 @@ pub fn xa_xao_fmt_uniq_exports(names: Val, utbl: Val, acc: Val) -> Val {
 
 /// Insertion-sort helper placing a `(key . val)` pair in lexicographical key order.
 pub fn xa_xao_ins_pair_loop<V>(p: (String, V), xs: XaCompStrAlist<V>, revpfx: XaCompStrAlist<V>) -> XaCompStrAlist<V> {
-    if (xs.is_none() || (xa_str_cmp(head(p), head(head(xs))) <= 0)) {
+    if (xs.is_none() || (xa_str_cmp(p.0, head(head(xs))) <= 0)) {
         xa_rev_prepend(revpfx, cons(p, xs))
     } else {
         xa_xao_ins_pair_loop(p, tail(xs), cons(head(xs), revpfx))
@@ -564,7 +564,7 @@ pub fn xa_xao_format(objid: Val, initsym: Val, tres: Val, gres: Val, mres: Val, 
     let __th_1 = a13d;
     let __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod_), __th_1);
     let __th_3 = xa_xao_fmt_uniq_checked(mod_, __th_2);
-    let __th_4 = xa_xao_fmt_cap_exports(pubs, mod_, __th_3);
+    let __th_4 = xa_trmp_fmt_cap_gid(pubs, mod_, objid, __th_3);
     let __th_5 = xa_xao_fmt_cap_checked(mod_, __th_4);
     let __th_6 = xa_xao_fmt_glob_flag(mod_, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
     let __th_7 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_6);
@@ -1265,7 +1265,7 @@ pub fn xa_xao7_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
     let pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None);
     let ue_bin = xa_xao6_pack_u64_map(xa_xao6_collect_uexp(pubs, xa_cmod_utbl(mod_), HashMap::new()));
     let uc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_uchk(mod_));
-    let ce_bin = xa_xao6_pack_u64_map(xa_xao6_collect_cexp(pubs, mod_, HashMap::new()));
+    let ce_bin = xa_xao6_pack_u64_map(xa_trmp_cexp_gid(pubs, mod_, objid));
     let cc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_cchk(mod_));
     let eff_esc = xa_xao6_glob_flag_p(mod_, " ?xe ");
     let pure_ind = xa_xao6_glob_flag_p(mod_, " ?xi ");
@@ -1913,14 +1913,13 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                                 || al_or(
                                                     (if (mh == "__xa_mod_meta") { xa_mod_valid_meta_p(m) } else { None }),
                                                     || al_or(
-                                                        if al_truthy(&(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta"))) {
-                                                            xa_tr_valid_meta_p(m)
-                                                        } else {
-                                                            None
-                                                        },
+                                                        (if al_truthy(&(xa_trmp_trait_meta_head_p(mh))) { xa_tr_valid_meta_p(m) } else { None }),
                                                         || al_or(
                                                             (if (mh == "__xa_tgen_meta") { xa_tgx_valid_meta_p(m) } else { None }),
-                                                            || (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None })
+                                                            || al_or(
+                                                                (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None }),
+                                                                || ((mh == "__xa_xif_feat") && (tail(m) == vec!["t15"]))
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -2049,7 +2048,7 @@ pub fn xa_xao_format_a64(objid: Val, initsym: Val, tres: Val, gres: Val, mres: V
     let __th_1 = a13d;
     let __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod_), __th_1);
     let __th_3 = xa_xao_fmt_uniq_checked(mod_, __th_2);
-    let __th_4 = xa_xao_fmt_cap_exports(pubs, mod_, __th_3);
+    let __th_4 = xa_trmp_fmt_cap_gid(pubs, mod_, objid, __th_3);
     let __th_5 = xa_xao_fmt_cap_checked(mod_, __th_4);
     let __th_6 = xa_xao_fmt_glob_flag(mod_, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
     let __th_7 = xa_xao_fmt_glob_flag(mod_, " ?xi ", "PURE_IND_CALL 1\n", __th_6);

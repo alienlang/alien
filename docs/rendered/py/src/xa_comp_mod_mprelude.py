@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1570,6 +1570,25 @@ def xa_air_build_fn_lbl_map(cmod, top_fn):
         return m0
     else:
         return xa_sb_put(top_fn, [("xfn_" + top_fn), ("xclo_" + top_fn), 0, None], m0)
+
+# Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
+# `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+# mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
+def xa_air_add_scan_def_lbls(sr, lbl_map):
+    if al_truthy(xa_air_err_p(sr)):
+        return lbl_map
+    else:
+        return xa_air_add_def_lbls_loop(nth(1, tail(sr)), lbl_map)
+
+# Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
+def xa_air_add_def_lbls_loop(defs, m):
+    if (defs is None):
+        return m
+    elif al_truthy(xa_sb_has_p(nth(0, head(defs)), m)):
+        return xa_air_add_def_lbls_loop(tail(defs), m)
+    else:
+        n = nth(0, head(defs))
+        return xa_air_add_def_lbls_loop(tail(defs), xa_sb_put(n, [("xfn_" + n), ("xclo_" + n), xa_list_len(nth(1, head(defs))), None], m))
 
 # Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 def xa_air_build_data_map_loop(items, acc):

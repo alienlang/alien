@@ -2530,6 +2530,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k28 = xal_st_native_prim_reject();
         let k29 = xal_st_finish_bytes(lean_bin, tmp_dir, xal_st_prep_bytes(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k30 = xal_st_finish_t14(lean_bin, tmp_dir, xal_st_prep_t14(lean_bin, tmp_dir, use_pre), None, use_pre);
+        let k31 = xal_st_finish_t15(lean_bin, tmp_dir, xal_st_prep_t15(lean_bin, tmp_dir, use_pre), None, use_pre);
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2558,7 +2559,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                                                                             if al_truthy(&(k25)) {
                                                                                                                 if al_truthy(&(k26)) {
                                                                                                                     if al_truthy(&(k27)) {
-                                                                                                                        (if al_truthy(&(k28)) { (if al_truthy(&(k29)) { k30 } else { None }) } else { None })
+                                                                                                                        if al_truthy(&(k28)) {
+                                                                                                                            (if al_truthy(&(k29)) { (if al_truthy(&(k30)) { k31 } else { None }) } else { None })
+                                                                                                                        } else {
+                                                                                                                            None
+                                                                                                                        }
                                                                                                                     } else {
                                                                                                                         None
                                                                                                                     }
@@ -2694,6 +2699,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let p27 = xal_st_prep_t12(lean_bin, tmp_dir, true);
         let p29 = xal_st_prep_bytes(lean_bin, tmp_dir, true);
         let p30 = xal_st_prep_t14(lean_bin, tmp_dir, true);
+        let p31 = xal_st_prep_t15(lean_bin, tmp_dir, true);
         let jobs = xal_st_collect_jobs(
             vec![
                 p9,
@@ -2708,6 +2714,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                 p26,
                 p27,
                 p30,
+                p31,
                 p15,
                 p4,
                 p7,
@@ -2754,6 +2761,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k28 = xal_st_native_prim_reject();
         let k29 = xal_st_finish_bytes(lean_bin, tmp_dir, p29, res_map, true);
         let k30 = xal_st_finish_t14(lean_bin, tmp_dir, p30, res_map, true);
+        let k31 = xal_st_finish_t15(lean_bin, tmp_dir, p31, res_map, true);
         if al_truthy(&(xal_st_callgraph_cycles())) {
             if al_truthy(&(k1)) {
                 if al_truthy(&(k2)) {
@@ -2782,7 +2790,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                                                                                                             if al_truthy(&(k25)) {
                                                                                                                 if al_truthy(&(k26)) {
                                                                                                                     if al_truthy(&(k27)) {
-                                                                                                                        (if al_truthy(&(k28)) { (if al_truthy(&(k29)) { k30 } else { None }) } else { None })
+                                                                                                                        if al_truthy(&(k28)) {
+                                                                                                                            (if al_truthy(&(k29)) { (if al_truthy(&(k30)) { k31 } else { None }) } else { None })
+                                                                                                                        } else {
+                                                                                                                            None
+                                                                                                                        }
                                                                                                                     } else {
                                                                                                                         None
                                                                                                                     }

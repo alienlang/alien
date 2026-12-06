@@ -370,6 +370,7 @@ def xa_gtyp_cont_at(val, env, kstk, state, dyn):
             vnm = fr[1]
             vexp = fr[2]
             oenv = fr[3]
+            _bc = (True if al_equal(val, "__err__") else xa_gtrec_chk_binder_cast(val, vexp, head(dyn), "setq"))
             if (al_equal(val, "__err__") or
                 ((val is None) and (xa_gtyp_eff_cast_bad_p(vexp, head(dyn)) is None))):
                 return xa_gtyp_cont(val, oenv, rem, state, dyn)
@@ -536,6 +537,7 @@ def xa_gtyp_cont_at_11(val, fr, rem, state, dyn):
     elif al_equal(cval, "__err__"):
         return xa_gtyp_cont(declt, oenv, rem, state, dyn)
     else:
+        _bc = xa_gtrec_chk_binder_cast(cval, declt, head(dyn), "let binder")
         ur0 = xa_gtyp_compat_one(cval, declt, dyn)
         ur = (ur0 if al_truthy(head(ur0)) else xa_gtyp_lit_fit(fr[3], cval, declt, oenv, state, dyn))
         if al_truthy(head(ur)):
@@ -556,6 +558,7 @@ def xa_gtyp_cont_at_11(val, fr, rem, state, dyn):
                 (not al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(da), xa_gtyp_fn_eff(dk))))):
                 raise RuntimeError(("Capability error in " + (state[0] + (": function effect " + (xa_gtyp_fmt_eff(xa_gtyp_fn_eff(da)) + (" exceeds expected " + xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dk))))))))
             else:
+                _w = xa_gtrec_raise_why(state, cval, declt, head(dyn))
                 raise RuntimeError(("Type error in " + (state[0] + (": let binding expected " + (xa_gtyp_fmt_eval(declt, head(dyn), None) + (", got " + xa_gtyp_fmt_eval(cval, head(dyn), None)))))))
 
 # Evaluates a tail expression in the generic typechecker and checks its result against the declared return type `exp`,
@@ -591,6 +594,7 @@ def xa_gtyp_chk_ret(expr, env, exp, state, dyn):
             (not al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(dtr), xa_gtyp_fn_eff(dexp))))):
             raise RuntimeError(("Capability error in " + (state[0] + (": function effect " + (xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dtr)) + (" exceeds expected " + xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dexp))))))))
         else:
+            _w = xa_gtrec_raise_why(state, tr, exp, head(dyn1))
             raise RuntimeError(("Type error in " + (state[0] + (": return expected " + (xa_gtyp_fmt_eval(exp, head(dyn1), None) + (", got " + xa_gtyp_fmt_eval(tr, head(dyn1), None)))))))
 
 # Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
@@ -1634,6 +1638,8 @@ def xa_inline_type_guard_base(vsym, pt, st0):
         return [sym("__xa_b_vecp"), vsym]
     elif al_equal(pt, "map"):
         return [sym("__xa_b_mapp"), vsym]
+    elif al_truthy(xa_typ_rec_code_p(pt)):
+        return xa_rec_guard_ast(vsym, pt, sym("inline"), st0)
     elif al_equal(pt, "slice"):
         return [sym("__xa_b_slicep"), vsym]
     elif al_equal(pt, "strbuf"):

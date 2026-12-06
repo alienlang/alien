@@ -87,6 +87,9 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
             return xa_gtyp_join_cont(xa_gtyp_resolve_eval(d1, head(tail(ur)), None), kstk, tail(ur), n1, strict_p)
         else:
             return xa_gtyp_join_cont(None, kstk, dyn, n1, strict_p)
+    elif (al_truthy(xa_gtrec_term_p(d1)) or al_truthy(xa_gtrec_term_p(d2))):
+        jr = xa_gtrec_join(d1, d2, dyn, strict_p)
+        return xa_gtyp_join_cont(head(jr), kstk, tail(jr), n1, strict_p)
     elif (pairp(d1) and al_equal(head(d1), "eff") and pairp(d2) and al_equal(head(d2), "eff")):
         if al_equal(xa_gtyp_fmt_eff(d1), xa_gtyp_fmt_eff(d2)):
             return xa_gtyp_join_cont(d1, kstk, dyn, n1, strict_p)
@@ -824,6 +827,7 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
                         (pairp(inner) and al_equal(head(inner), "g") and al_equal(nth(1, inner), "pvec")))) or
                 (al_equal(bn, "mapp") and
                     (al_equal(inner, "map") or
+                        al_truthy(xa_gtrec_term_p(inner)) or
                         (pairp(inner) and
                             (al_equal(head(inner), "g") or al_equal(head(inner), "m")) and
                             al_equal(nth(1, inner), "map")))) or
@@ -937,6 +941,7 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
             return cons(True, "pvec")
     elif al_equal(bn, "mapp"):
         if (al_equal(inner, "map") or
+            al_truthy(xa_gtrec_term_p(inner)) or
             (pairp(inner) and
                 (al_equal(head(inner), "g") or al_equal(head(inner), "m")) and
                 al_equal(nth(1, inner), "map"))):
@@ -1295,6 +1300,17 @@ def xa_gtyp_narrow_env_loop(stk, env, state, dyn):
                                     return xa_gtyp_narrow_env_loop(rem, env, state, dyn)
                             else:
                                 return xa_gtyp_narrow_env_loop(rem, env, state, dyn)
+                elif (al_truthy(truth) and
+                    al_truthy(xa_str_in(bn, "has", "map-has")) and
+                    al_truthy(xa_gtyp_unshadowed_bi_p(rhn, env, state)) and
+                    pairp(args) and
+                    pairp(tail(args)) and
+                    (tail(tail(args)) is None) and
+                    symbolp(head(args)) and
+                    (not (head(args) is None)) and
+                    al_truthy(xa_rec_kw_lit_p(nth(1, args))) and
+                    (xa_sb_has_p(str(head(args)), mset) is None)):
+                    return xa_gtyp_narrow_env_loop(rem, xa_gtrec_narrow_has_env(str(head(args)), str(nth(1, nth(1, args))), env, dyn), state, dyn)
                 elif (al_truthy(xa_str_in(bn, "eq", "equal")) and
                     al_truthy(xa_gtyp_unshadowed_bi_p(rhn, env, state)) and
                     pairp(args) and
@@ -1460,6 +1476,7 @@ def xa_gtyp_chk_arg_pairs_raise(hn, args, exps, state, dyn):
                     (not al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(da), xa_gtyp_fn_eff(dk))))):
                     raise RuntimeError(("Capability error in " + (state[0] + (": function effect " + (xa_gtyp_fmt_eff(xa_gtyp_fn_eff(da)) + (" exceeds expected " + xa_gtyp_fmt_eff(xa_gtyp_fn_eff(dk))))))))
                 else:
+                    _w = xa_gtrec_raise_why(state, ta, tk, head(dyn))
                     raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected " + (xa_gtyp_fmt_eval(tk, head(dyn), None) + (", got " + (xa_gtyp_fmt_eval(ta, head(dyn), None) + xa_vecn_arg_len_note(da, dk, head(dyn)))))))))))
 
 # Recognizes an unshadowed list/vector literal constructor (`(list ...)`, `(vec ...)`, a quoted proper list or

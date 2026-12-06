@@ -913,7 +913,7 @@ export function xaAirRaTgtIdxList(regs: unknown, idxM: unknown, acc: unknown): u
   if ((regs === null)) {
     return reverse(acc);
   } else {
-    const i = idxM.get(head(regs));
+    const i = (idxM.get(head(regs)) ?? null);
     return xaAirRaTgtIdxList(tail(regs), idxM, ((i === null) ? acc : cons(i, acc)));
   }
 }
@@ -923,7 +923,7 @@ export function xaAirRaTgtIdxMask(regs: unknown, idxM: unknown, acc: unknown): u
   if ((regs === null)) {
     return acc;
   } else {
-    const i = idxM.get(head(regs));
+    const i = (idxM.get(head(regs)) ?? null);
     return xaAirRaTgtIdxMask(tail(regs), idxM, ((i === null) ? acc : (acc | al_wrap((1n << (i & 63n))))));
   }
 }
@@ -1524,7 +1524,7 @@ export function xaAirRaRepKind(rep: unknown): unknown {
  * carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
  */
 export function xaAirRaVmapGet(vmap: unknown, nm: unknown): unknown {
-  const v = vmap.get(nm);
+  const v = (vmap.get(nm) ?? null);
   if (pairp(v)) {
     return head(v);
   } else {
@@ -1541,7 +1541,7 @@ export function xaAirRaVrepGet(vrep: unknown, vid: unknown): unknown {
       return null;
     }
   } else {
-    return vrep.get(vid);
+    return (vrep.get(vid) ?? null);
   }
 }
 
@@ -1573,7 +1573,7 @@ export function xaAirRaBridgeVregsScan(vars: unknown, valtbl: unknown, vid: unkn
     return [ok, vid, reps, acc];
   } else {
     const nm = head(vars);
-    const ent = ((valtbl === null) ? null : valtbl.get(nm));
+    const ent = ((valtbl === null) ? null : (valtbl.get(nm) ?? null));
     const ty = nth(1n, ent);
     const rep = xaAirRaNormRep(((ty === null) ? "val" : ty));
     return xaAirRaBridgeVregsScan(tail(vars), valtbl, al_wrap((vid + 1n)), (al_truthy(ok) ? (pairp(ent) && al_eq(head(ent), vid)) : null), cons(rep, reps), cons([vid, nm, rep], acc));
@@ -1598,7 +1598,7 @@ export function xaAirRaBridgeVregsLoop(vars: unknown, valtbl: unknown, vid: unkn
     return [vmap, vrepM, xaAirListToVec(reverse(acc))];
   } else {
     const nm = head(vars);
-    const ty = nth(1n, ((valtbl === null) ? null : valtbl.get(nm)));
+    const ty = nth(1n, ((valtbl === null) ? null : (valtbl.get(nm) ?? null)));
     const rep = xaAirRaNormRep(((ty === null) ? "val" : ty));
     return xaAirRaBridgeVregsLoop(tail(vars), valtbl, al_wrap((vid + 1n)), mapPut(vmap, nm, vid), mapPut(vrepM, vid, rep), cons([vid, nm, rep], acc));
   }
@@ -2053,7 +2053,7 @@ export function xaAirRaBridgeBlkRefsLoop(xs: unknown, bmap: unknown, bpvids: unk
     if (al_eq(xaAirVOpTag(bref), sym("blk-ref"))) {
       const bname = xaAirVOpArg1(bref);
       const bargs = xaAirVOpArg2(bref);
-      const sbid = bmap.get(bname);
+      const sbid = (bmap.get(bname) ?? null);
       if ((sbid === null)) {
         return xaAirRaBridgeBlkRefsLoop(tail(xs), bmap, bpvids, vmap, succsAcc, ecAcc);
       } else {
@@ -2162,13 +2162,13 @@ export function xaAirRaBridgeCatchWl(q: unknown, vis: unknown, blocks: unknown, 
     return abnEdgesM;
   } else {
     const pop = xaAirRaQPop(q);
-    const bid = head(pop);
-    const q1 = tail(pop);
+    const bid = pop[0];
+    const q1 = pop[1];
     const blk = xaAirVBlkAt(blocks, bid);
     const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
     const tmOp = ((term === null) ? "" : al_str(xaAirTermOp(term)));
-    const stk0 = cstkIn.get(bid);
+    const stk0 = (cstkIn.get(bid) ?? null);
     const sr = xaAirRaBridgeCatchStepInsts(insts, 0n, xaAirVNinsts(insts), bmap, stk0, null, null, null);
     const stk1 = nth(0n, sr);
     const abn0 = nth(1n, sr);
@@ -2239,7 +2239,7 @@ export function xaAirRaBridgeBlocksLoop(blocks: unknown, i: unknown, n: unknown,
     const minsts = xaAppendFast(minstsBody, [tmMinst]);
     const hcaseRefs = xaAirRaBridgeHcaseRefsInsts(insts, 0n, xaAirVNinsts(insts), bmap, bpvids, vmap, null, null);
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
-    const abnSuccs = abnEdgesM.get(i);
+    const abnSuccs = (abnEdgesM.get(i) ?? null);
     const normSuccs = xaAirRaIsetFromList(xaAppendFast(head(hcaseRefs), head(trefs)));
     const succs = ((abnSuccs === null) ? normSuccs : xaAirRaIsetUnion(abnSuccs, normSuccs));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
@@ -2484,7 +2484,7 @@ export function xaAirRaRpoHeadsLoop(stk: unknown, blks: unknown, nblks: unknown,
         return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads);
       } else if (al_truthy(xaAirRaBsetHas(onstk, s))) {
         const child = xaAirRaRpoPathChild(nstk, s);
-        const cur = heads.get(s);
+        const cur = (heads.get(s) ?? null);
         return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, mapPut(heads, s, ((child === null) ? cur : cons(child, cur))));
       } else if (al_truthy(xaAirRaBsetHas(vis, s))) {
         return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads);
@@ -2528,7 +2528,7 @@ export function xaAirRaRpoLoopSplit(succs: unknown, inl: unknown, outAcc: unknow
 export function xaAirRaRpoOrderSuccs(bid: unknown, blks: unknown, coldV: unknown, heads: unknown, nblks: unknown): unknown {
   const ss = xaAirRaRpoSplitSuccs(al_vec_ref(al_vec_ref(blks, bid), 5n), coldV, null, null);
   if ((pairp(ss) && pairp(tail(ss)) && heads.has(bid))) {
-    return xaAirRaRpoLoopSplit(ss, heads.get(bid), null, null);
+    return xaAirRaRpoLoopSplit(ss, (heads.get(bid) ?? null), null, null);
   } else {
     return ss;
   }
@@ -2608,7 +2608,7 @@ function xaAirRaRpoHeadsLoopU(stk: unknown, blks: unknown, nblks: unknown, vis: 
         return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads);
       } else if ((!((al_vec_ref(onstk, (s >> 5n)) & al_wrap((1n << ((s & 31n) & 63n)))) === 0n))) {
         const child = xaAirRaRpoPathChild(nstk, s);
-        const cur = heads.get(s);
+        const cur = (heads.get(s) ?? null);
         return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, mapPut(heads, s, ((child === null) ? cur : cons(child, cur))));
       } else if ((!((al_vec_ref(vis, (s >> 5n)) & al_wrap((1n << ((s & 31n) & 63n)))) === 0n))) {
         return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads);

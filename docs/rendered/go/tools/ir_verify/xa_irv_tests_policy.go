@@ -103,7 +103,31 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -978,7 +1002,7 @@ func xavRunRslotsUbndUnitTests(rtA []any) any {
 		1,
 		0,
 	)
-	okc, stPost, _errc := xavAmirStepInst(
+	okc, stPost, _ := xavAmirStepInst(
 	[]any{9, "rt_b_car"},
 	nil,
 	1515543125,
@@ -1025,11 +1049,11 @@ func xavRunPolPosLoop(cases []any, rtA []any, rtB []any, cnt int64) (any, any, a
 		nm := nth(0, c)
 		alsoB := nth(1, c)
 		dump := nth(2, c)
-		ok1, m1, _a1, _f1, _i1 := xavVerifyAirFormRt(dump, rtA)
+		ok1, m1, _, _, _ := xavVerifyAirFormRt(dump, rtA)
 		if (ok1 == nil) {
 			return nil, cnt, alCat("V1 policy positive failed (Tier A): ", nm, " -> ", m1)
 		} else if alTruthy(alsoB) {
-			ok2, m2, _a2, _f2, _i2 := xavVerifyAirFormRt(dump, rtB)
+			ok2, m2, _, _, _ := xavVerifyAirFormRt(dump, rtB)
 			if (ok2 == nil) {
 				return nil, cnt, alCat("V1 policy positive failed (Tier B): ", nm, " -> ", m2)
 			} else {
@@ -1053,7 +1077,7 @@ func xavRunPolNegLoop(cases []any, rtA []any, rtB []any, cnt int64) (any, any, a
 		dump := nth(2, c)
 		want := nth(3, c)
 		tbls := func() any { if alTruthy(strictOnly) { return rtB }; return rtA }()
-		ok, msg, _a, _f, _i := xavVerifyAirFormRt(dump, tbls)
+		ok, msg, _, _, _ := xavVerifyAirFormRt(dump, tbls)
 		if alTruthy(ok) {
 			return nil, cnt, alCat("V1 policy negative unexpectedly passed: ", nm)
 		} else if (!(alTruthy(xavStrContainsP(msg, want)))) {
@@ -2789,7 +2813,7 @@ func xavFuzzGenSymNeg(i int64, s int64) struct{ Head bool; Tail []any } {
 	}
 	opMode := alMod(s1, 4)
 	if alTruthy(strictOnly) {
-		return alCons(true, xavPolDump(
+		return struct{ Head bool; Tail []any }{Head: true, Tail: xavPolDump(
 			fname,
 			0,
 			func() any {
@@ -2846,9 +2870,9 @@ func xavFuzzGenSymNeg(i int64, s int64) struct{ Head bool; Tail []any } {
 					}
 				}
 			}(),
-		))
+		)}
 	} else {
-		return alCons(nil, xavPolDump(
+		return struct{ Head bool; Tail []any }{Head: nil, Tail: xavPolDump(
 			fname,
 			0,
 			[]any{
@@ -2862,7 +2886,7 @@ func xavFuzzGenSymNeg(i int64, s int64) struct{ Head bool; Tail []any } {
 				[]any{19, 5},
 				[]any{21},
 			},
-		))
+		)}
 	}
 }
 
@@ -3194,7 +3218,7 @@ func xavPolFuzzLoop(i int64, s int64, rtA []any, rtB []any) (bool, int64, *strin
 	} else {
 		s1 := xavFuzzNext(s)
 		if (i < 40) {
-			ok, _m, _a, _f, _i := xavVerifyAirFormRt(xavFuzzGenJtblNeg(i, s), rtA)
+			ok, _, _, _, _ := xavVerifyAirFormRt(xavFuzzGenJtblNeg(i, s), rtA)
 			if alTruthy(ok) {
 				return nil, i, alCat("V2 fuzz Family A unexpectedly passed seed=", alStr(i))
 			} else {
@@ -3202,7 +3226,7 @@ func xavPolFuzzLoop(i int64, s int64, rtA []any, rtB []any) (bool, int64, *strin
 			}
 		} else if (i < 80) {
 			c := xavFuzzGenSymNeg(i, s)
-			ok, _m, _a, _f, _i := xavVerifyAirFormRt(
+			ok, _, _, _, _ := xavVerifyAirFormRt(
 	alTail(c),
 	func() any { if alTruthy(alHead(c)) { return rtB }; return rtA }(),
 )
@@ -3212,14 +3236,14 @@ func xavPolFuzzLoop(i int64, s int64, rtA []any, rtB []any) (bool, int64, *strin
 				return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
 			}
 		} else if (i < 110) {
-			ok, _m, _a, _f, _i := xavVerifyAirFormRt(xavFuzzGenStagedNeg(i, s), rtA)
+			ok, _, _, _, _ := xavVerifyAirFormRt(xavFuzzGenStagedNeg(i, s), rtA)
 			if alTruthy(ok) {
 				return nil, i, alCat("V2 fuzz Family C unexpectedly passed seed=", alStr(i))
 			} else {
 				return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
 			}
 		} else if (i < 140) {
-			ok, _m, _a, _f, _i := xavVerifyAirFormRt(xavFuzzGenProvNeg(i, s), rtA)
+			ok, _, _, _, _ := xavVerifyAirFormRt(xavFuzzGenProvNeg(i, s), rtA)
 			if alTruthy(ok) {
 				return nil, i, alCat("V2 fuzz Family D unexpectedly passed seed=", alStr(i))
 			} else {
@@ -3227,11 +3251,11 @@ func xavPolFuzzLoop(i int64, s int64, rtA []any, rtB []any) (bool, int64, *strin
 			}
 		} else {
 			d := xavFuzzGenValidPos(i, s)
-			ok1, m1, _a1, _f1, _i1 := xavVerifyAirFormRt(d, rtA)
+			ok1, m1, _, _, _ := xavVerifyAirFormRt(d, rtA)
 			if (ok1 == nil) {
 				return nil, i, alCat("V2 fuzz Family E failed Tier A seed=", alStr(i), " -> ", m1)
 			} else {
-				ok2, m2, _a2, _f2, _i2 := xavVerifyAirFormRt(d, rtB)
+				ok2, m2, _, _, _ := xavVerifyAirFormRt(d, rtB)
 				if (ok2 == nil) {
 					return nil, i, alCat("V2 fuzz Family E failed Tier B seed=", alStr(i), " -> ", m2)
 				} else {

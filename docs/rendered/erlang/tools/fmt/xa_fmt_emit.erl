@@ -615,7 +615,13 @@ xaf_emit_list_node(Src, Nd, Col) ->
                                                                         al_wrap((Col + 2))
                                                                     )
                                                             end;
-                                                            false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                            false -> case (al_vec_get_or(Nd, 6, nil) =:= 'type-rec') of
+                                                                true -> xaf_t15_emit_record(Src, Nd, HdS, Args, Trail, Col);
+                                                                false -> case (al_vec_get_or(Nd, 6, nil) =:= 't15-where-hdr') of
+                                                                    true -> xaf_t15_emit_where_hdr(Src, Nd, Col);
+                                                                    false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end

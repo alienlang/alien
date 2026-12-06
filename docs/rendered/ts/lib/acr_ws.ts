@@ -959,7 +959,7 @@ export namespace acr_ws {
       const block = __xar_m.block;
       const rest = __xar_m.rest;
       return wsWithReqHead(block, path, hdrs, wsUpgradeDispatch(path, hdrs, sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo), sendUpgradeReject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wrTmo), sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wrTmo), (() => {
-        const accept = acrWsAcceptKey(hdrs.get("sec-websocket-key"));
+        const accept = acrWsAcceptKey((hdrs.get("sec-websocket-key") ?? null));
         const resp = ws101Wire(accept);
         if ((!(al_truthy(tcpWriteAll(fd, resp, wrTmo))))) {
           return null;
@@ -1397,7 +1397,7 @@ export namespace acr_ws {
       return pending;
     } else {
       const cpid = head(pids);
-      const tr = active.get(cpid);
+      const tr = (active.get(cpid) ?? null);
       const w = wsconntrackWriter(tr);
       const r = wsconntrackReader(tr);
       const p1 = makeWspendingdowns(
@@ -1514,7 +1514,7 @@ export namespace acr_ws {
       const reason = head(tail(tail(__xar_msg)));
       if ((al_truthy(pidp(cpid)) && active.has(cpid))) {
         if ((!(al_eq(reason, sym("normal"))))) {
-          wsReaperCleanup(active.get(cpid));
+          wsReaperCleanup((active.get(cpid) ?? null));
         }
         return wsReaperLoop(handler, opts, reaperSelf, mapDel(active, cpid));
       } else {
@@ -1537,7 +1537,7 @@ export namespace acr_ws {
       const writer = __xar_msg.writer;
       const reader = __xar_msg.reader;
       if (active.has(cpid)) {
-        const tr = active.get(cpid);
+        const tr = (active.get(cpid) ?? null);
         return wsReaperLoop(handler, opts, reaperSelf, mapPut(active, cpid, makeWsconntrack(wsconntrackCfd(tr), writer, reader)));
       } else {
         return wsReaperLoop(handler, opts, reaperSelf, active);
@@ -2580,7 +2580,7 @@ export namespace acr_ws {
       const block = __xar_m.block;
       const rest = __xar_m.rest;
       return wsWithReqHead(block, path, hdrs, wsUpgradeDispatch(path, hdrs, wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), wssReject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n")), wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), (() => {
-        const accept = acrWsAcceptKey(hdrs.get("sec-websocket-key"));
+        const accept = acrWsAcceptKey((hdrs.get("sec-websocket-key") ?? null));
         const resp = ws101Wire(accept);
         const c2 = wssTlsWriteAll(c1, resp);
         if ((c2 === null)) {
@@ -2705,7 +2705,7 @@ export namespace acr_ws {
       const reason = head(tail(tail(__xar_msg)));
       if ((al_truthy(pidp(cpid)) && active.has(cpid))) {
         if ((!(al_eq(reason, sym("normal"))))) {
-          wsReaperCleanup(active.get(cpid));
+          wsReaperCleanup((active.get(cpid) ?? null));
         }
         return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapDel(active, cpid));
       } else {
@@ -2728,7 +2728,7 @@ export namespace acr_ws {
       const writer = __xar_msg.writer;
       const reader = __xar_msg.reader;
       if (active.has(cpid)) {
-        const tr = active.get(cpid);
+        const tr = (active.get(cpid) ?? null);
         return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapPut(active, cpid, makeWsconntrack(wsconntrackCfd(tr), writer, reader)));
       } else {
         return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active);

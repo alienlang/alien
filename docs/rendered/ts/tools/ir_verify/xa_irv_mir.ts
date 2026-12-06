@@ -1945,8 +1945,8 @@ export function xavAmirTaintStoreRange(lo: bigint, hi: bigint, rslots: XaiRslots
 export function xavAmirRslotsHasGcLoop(ks: XaiIntList, ov: XaiRslotsOv, framed: boolean, hasPushi: boolean, nslots: bigint): boolean {
   if ((ks === null)) {
     return null;
-  } else if (((!(al_eq(ov.get(head(ks)), sym("nfx")))) &&
-    (!(al_eq(ov.get(head(ks)), sym("fx")))) &&
+  } else if (((!(al_eq((ov.get(head(ks)) ?? null), sym("nfx")))) &&
+    (!(al_eq((ov.get(head(ks)) ?? null), sym("fx")))) &&
     al_truthy(xavAmirIsGcSlotP(framed, hasPushi, nslots, head(ks))))) {
     return true;
   } else {
@@ -2301,7 +2301,7 @@ export function xavAmirRslotsBadLoop(ks: unknown, ov: XaiRslotsOv, framed: unkno
   if ((ks === null)) {
     return null;
   } else if (al_truthy((() => {
-    const v = ov.get(head(ks));
+    const v = (ov.get(head(ks)) ?? null);
     if ((al_eq(v, sym("nfx")) || al_eq(v, sym("fx")))) {
       return null;
     } else if (al_eq(v, sym("uninit"))) {
@@ -3305,7 +3305,7 @@ export function xavAmirHlblP(ins: readonly unknown[], prevIns: unknown, l2b: Xai
                     (stringp(nth(2n, prevIns)) || numberp(nth(2n, prevIns)))
                       ? (() => {
                         const k = xavLblKey(nth(2n, prevIns));
-                        return (al_bool(l2b.has(k)) && al_bool((l2b.get(k) > 0n)));
+                        return (al_bool(l2b.has(k)) && al_bool(((l2b.get(k) ?? null) > 0n)));
                       })()
                       : null
                   )
@@ -3447,7 +3447,7 @@ function xavAmirUncountedGcAddrOff(ins: readonly unknown[], rsp: bigint, framed:
       {
         const d = nth(1n, ins);
         if (((!(d === 4n)) && (!(d === 5n)) && fpm.has(d))) {
-          const be = fpm.get(d);
+          const be = (fpm.get(d) ?? null);
           if (numberp(be)) {
             return xavFpmAddOff(be, nth(2n, ins));
           } else {
@@ -3467,7 +3467,7 @@ function xavAmirUncountedGcAddrOff(ins: readonly unknown[], rsp: bigint, framed:
           numberp(imm) &&
           (imm >= -1000000000n) &&
           (imm <= 1000000000n))) {
-          const be = fpm.get(d);
+          const be = (fpm.get(d) ?? null);
           if (numberp(be)) {
             return xavFpmAddOff(be, al_wrap((0n - imm)));
           } else {
@@ -3524,7 +3524,7 @@ function xavAmirFpmUncountedGcErr(fpm: XaiFpMap, r: bigint, nslots: bigint, meta
   if (((r >= 16n) || (al_len(fpm) === 0n))) {
     return "";
   } else if (fpm.has(r)) {
-    const v = fpm.get(r);
+    const v = (fpm.get(r) ?? null);
     if (numberp(v)) {
       const loff = al_wrap((v + 8n));
       if (((loff >= al_wrap((-8n * al_wrap((metaNgc + 1n))))) && (loff < gcLo))) {
@@ -3776,7 +3776,7 @@ function xavAmirCodeRefP(lbl: unknown, l2b: XaiStrIntMap): boolean {
     return true;
   } else {
     const k = xavLblKey(lbl);
-    return (al_bool(l2b.has(k)) && al_bool((l2b.get(k) > 0n)));
+    return (al_bool(l2b.has(k)) && al_bool(((l2b.get(k) ?? null) > 0n)));
   }
 }
 
@@ -4237,7 +4237,7 @@ export function xavAmirThrowEdge(ins: readonly unknown[], st: XaiAmirSt, nst: Xa
         (tail(top) > al_wrap((-8n * al_wrap((sNhi + 2n))))))) {
         return [null, edges, (fnName + "@" + al_str(idx) + ": unwind to saved rsp=" + al_str(tail(top)) + " above active GC root slots (nhi=" + al_str(sNhi) + ")")];
       } else {
-        return [true, cons(cons(l2b.get(xavLblKey(head(top))), xavAmirHandlerSt(s, tail(top), tail(cs))), edges), ""];
+        return [true, cons(cons((l2b.get(xavLblKey(head(top))) ?? null), xavAmirHandlerSt(s, tail(top), tail(cs))), edges), ""];
       }
     }
   }

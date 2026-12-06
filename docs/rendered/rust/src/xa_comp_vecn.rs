@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -268,6 +268,8 @@ pub fn xa_vecn_roles_push(typ: Val, rem: Val) -> Val {
         }
     } else if (if pairp(typ) { xa_proper_list_p(typ) } else { None }).is_none() {
         rem
+    } else if al_truthy(&(xa_rec_type_p(typ))) {
+        xa_rec_roles_push(tail(typ), rem)
     } else if (symbolp(head(typ)) && (string_downcase(head(typ).to_string()) == "fn") && pairp(tail(typ))) {
         xa_vecn_roles_push_args(xa_nth_safe(1, typ), xa_vecn_roles_push_args(tail(tail(typ)), rem))
     } else if symbolp(head(typ)) {
@@ -296,7 +298,14 @@ pub fn xa_vecn_roles_loop(stk: Val, tpset: Val, lens: Val, vals: Val) -> Val {
         let typ = head(it);
         let islen = tail(it);
         let rem = tail(stk);
-        if (al_truthy(&(islen)) && symbolp(typ)) {
+        if (al_eq(islen, sym("row")) && symbolp(typ)) {
+            let s = string_downcase(typ.to_string());
+            xa_vecn_roles_loop(rem, tpset, if al_truthy(&(xa_sb_has_p(s, tpset))) {
+                xa_avl_put(concat(" row:", s), true, lens)
+            } else {
+                lens
+            }, vals)
+        } else if (al_truthy(&(islen)) && symbolp(typ)) {
             let nm = xa_vecn_len_sym_name(typ);
             if ((!nm.is_none()) && (!(xa_sb_has_p(nm, tpset)).is_none())) {
                 xa_vecn_roles_loop(rem, tpset, xa_avl_put(nm, true, lens), vals)
@@ -363,6 +372,7 @@ pub fn xa_vecn_chk_sig_roles(hi: Val, args: Val) -> Val {
         let stk = xa_vecn_sig_ret_types(tail(tail(args)), xa_vecn_sig_param_types(nth(1, args), None));
         let rr = xa_vecn_roles_loop(stk, tpset, None, None);
         let bad = xa_vecn_roles_clash(xa_avl_keys_stk(vec![head(rr)], None), tail(rr));
+        let _rw = xa_rec_chk_row_roles(xa_avl_keys_stk(vec![head(rr)], None), head(rr), tail(rr), nth(0, hi));
         if bad.is_none() {
             true
         } else {
@@ -911,7 +921,12 @@ pub fn xa_vecn_len_conj(psym: Val, popt: Val, peers: Val, acc: Val) -> Val {
 /// the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
 /// emitted), and the nil-tolerant pairwise conjunction otherwise.
 pub fn xa_vecn_len_guard_of(psym: Val, pt: Val, peers: Val) -> Val {
-    let popt = xa_vecn_ptype_opt_p(pt);
+    xa_vecn_len_guard_opt(psym, xa_vecn_ptype_opt_p(pt), peers)
+}
+
+/// `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
+/// the caller already knows.
+pub fn xa_vecn_len_guard_opt(psym: Val, popt: Val, peers: Val) -> Val {
     if peers.is_none() {
         None
     } else if al_truthy(&(xa_vecn_peers_any_opt_p(popt, peers))) {
@@ -921,14 +936,59 @@ pub fn xa_vecn_len_guard_of(psym: Val, pt: Val, peers: Val) -> Val {
     }
 }
 
-/// Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
-/// walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
-pub fn xa_vecn_param_len_guard(psym: Val, pt: Val, rparams: Val, rptypes: Val) -> Val {
+/// Symbolic-length occurrences `(expr name nullable)` of one parameter or result: the value itself when its type
+/// has a symbolic length, then every record field (Wave-T15) with one, read through `__xa_b_map-get`.
+pub fn xa_vecn_occs_of(psym: Val, pt: Val) -> Val {
     let nm = xa_vecn_ptype_sym(pt);
+    let rs = xa_rec_len_occs(psym, pt);
     if nm.is_none() {
+        rs
+    } else {
+        cons(vec![psym, nm, xa_vecn_ptype_opt_p(pt)], rs)
+    }
+}
+
+/// Every occurrence of the parameters of a reversed prefix, in source order.
+pub fn xa_vecn_prefix_occs(rparams: Val, rptypes: Val, acc: Val) -> Val {
+    if (rparams.is_none() || rptypes.is_none()) {
+        acc
+    } else {
+        xa_vecn_prefix_occs(tail(rparams), tail(rptypes), xa_append_fast(xa_vecn_occs_of(head(rparams), head(rptypes)), acc))
+    }
+}
+
+/// Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`.
+pub fn xa_vecn_occ_peers(occs: Val, nm: Val, self_: Val, acc: Val) -> Val {
+    if occs.is_none() {
+        reverse(acc)
+    } else if ((nth(1, head(occs)) == nm) && (!(nth(0, head(occs)) == self_))) {
+        xa_vecn_occ_peers(tail(occs), nm, self_, cons(cons(nth(0, head(occs)), nth(2, head(occs))), acc))
+    } else {
+        xa_vecn_occ_peers(tail(occs), nm, self_, acc)
+    }
+}
+
+/// Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
+/// ones of `own` itself).
+pub fn xa_vecn_occs_guards(own: Val, prior: Val, acc: Val) -> Val {
+    if own.is_none() {
+        xa_vecn_conj_list(reverse(acc))
+    } else {
+        let o = head(own);
+        let g = xa_vecn_len_guard_opt(nth(0, o), nth(2, o), xa_vecn_occ_peers(prior, nth(1, o), nth(0, o), None));
+        xa_vecn_occs_guards(tail(own), xa_append_fast(prior, vec![o]), (if g.is_none() { acc } else { cons(g, acc) }))
+    }
+}
+
+/// Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
+/// walked before it, or `nil` when no length of it is symbolic and shared. Record parameters contribute their
+/// fields' lengths (Wave-T15), nil-tolerant below an optional key.
+pub fn xa_vecn_param_len_guard(psym: Val, pt: Val, rparams: Val, rptypes: Val) -> Val {
+    let own = xa_vecn_occs_of(psym, pt);
+    if own.is_none() {
         None
     } else {
-        xa_vecn_len_guard_of(psym, pt, xa_vecn_drop_self(xa_vecn_len_peers(rparams, rptypes, nm, None), psym, None))
+        xa_vecn_occs_guards(own, xa_vecn_prefix_occs(rparams, rptypes, None), None)
     }
 }
 
@@ -966,7 +1026,7 @@ pub fn xa_vecn_cw_drop_types(pts: Val, drops: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         xa_vecn_cw_drop_types(tail(pts), (if pairp(drops) { tail(drops) } else { None }), cons(
-            if (pairp(drops) && al_truthy(&(head(drops))) && xa_vecn_ptype_sym(head(pts)).is_none()) {
+            if (pairp(drops) && al_truthy(&(head(drops))) && (xa_vecn_occs_of(sym("x"), head(pts))).is_none()) {
                 0
             } else {
                 head(pts)
@@ -981,12 +1041,12 @@ pub fn xa_vecn_cw_drop_types(pts: Val, drops: Val, acc: Val) -> Val {
 /// reads as `n`, and without this check a body may return a vector of any length, which later indexes and
 /// `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
 pub fn xa_vecn_ret_len_guard(rsym: Val, rtype: Val, params: Val, ptypes: Val) -> Val {
-    let nm = xa_vecn_ptype_sym(rtype);
-    if nm.is_none() {
+    let own = xa_vecn_occs_of(rsym, rtype);
+    if own.is_none() {
         None
     } else {
         let rp = xa_air_l_cmod_rev_param_types(params, ptypes, None, None);
-        xa_vecn_len_guard_of(rsym, rtype, xa_vecn_len_peers(head(rp), tail(rp), nm, None))
+        xa_vecn_occs_guards(own, xa_vecn_prefix_occs(head(rp), tail(rp), None), None)
     }
 }
 

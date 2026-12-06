@@ -691,10 +691,12 @@ pub fn xar_cpp_emit_let_line(nm: Val, rstr: Val, ty_s: Val, is_mut: Val, is_u: V
     }
 }
 
-/// Check whether an expression is a call to a prescanned `-> (? T)` function so unannotated `let` bindings track `std::optional<>` for narrowing.
+/// Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing.
 pub fn xar_cpp_expr_is_opt_call_p(e: Val, env: Val, stbl: Val) -> Val {
     if (stbl.is_none() || (!(pairp(e) && symbolp(head(e))))) {
         None
+    } else if ((head(e).to_string() == "__xar_t15_call") && pairp(tail(e)) && pairp(head(tail(e)))) {
+        xar_ty_opt_p(nth(5, head(tail(e))))
     } else {
         let ofns = stbl.get("__cpp_fn_opt");
         if ofns.is_none() {
@@ -1768,13 +1770,9 @@ pub fn xar_cpp_render_defun_proto(form: Val, kind_tag: Val, env0: Val, stbl: Val
         let (tvars, tpset0) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
         let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
         let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
-        let tdecl = if al_truthy(&(xar_any_bounds_p(bounds))) {
-            xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
-        } else {
-            xar_cpp_fmt_tparams_decl_opts(tvars, true, None)
-        };
         let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
         let stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset);
+        let tdecl = (if (!xar_t15_where(head(tail(form))).is_none()) { xar_t15_cpp_tparams_decl(head(tail(form)), tvars, bounds, env0, stbl_tp, kw, tpset) } else { (if al_truthy(&(xar_any_bounds_p(bounds))) { xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None) } else { xar_cpp_fmt_tparams_decl_opts(tvars, true, None) }) });
         let (has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body) = xar_split_defun_parts_ev(rest, evset);
         let (ret_ty_expr, _hrp, _rpred) = if al_truthy(&(has_ret)) {
     xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
@@ -2039,13 +2037,9 @@ pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) 
     let (tvars, tpset0) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
     let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
-    let tdecl = if al_truthy(&(xar_any_bounds_p(bounds))) {
-        xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
-    } else {
-        xar_cpp_fmt_tparams_decl_opts(tvars, (!al_truthy(&(was_fwd))), None)
-    };
     let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
     let stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset);
+    let tdecl = (if (!xar_t15_where(head(tail(form))).is_none()) { xar_t15_cpp_tparams_decl(head(tail(form)), tvars, bounds, env0, stbl_tp, kw, tpset) } else { (if al_truthy(&(xar_any_bounds_p(bounds))) { xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None) } else { xar_cpp_fmt_tparams_decl_opts(tvars, (!al_truthy(&(was_fwd))), None) }) });
     if (!(params.is_none() || pairp(params) || symbolp(params))) {
         concat("inline const auto ", fn_name, " = ", xar_cpp_render_expr(params, env0, stbl), ";\n\n")
     } else {
@@ -3049,6 +3043,7 @@ pub fn xar_cpp_render_scope(forms: Val, env: Val, stbl: Val, annotate: Val, docm
     let need_fwd = xar_cpp_find_fwd_types(forms, 0, last_ty, all_tys, HashMap::new(), env, stbl, HashMap::new());
     let type_fwds = xar_cpp_emit_fwd_types_loop(forms, 0, last_ty, need_fwd, env, stbl, None);
     let (env1, p1_str, split_states) = xar_cpp_render_pass1(p1, last_ty, all_tys, need_fwd, HashMap::new(), split_mods, HashMap::new(), stbl, annotate, env, docmap, doc_pfx, None);
+    let t15_specs = xar_t15_cpp_collect_impl_decls(forms, env1, stbl, None);
     let (fn_fwds0, fwd_set) = xar_cpp_collect_fwd_decls_loop(forms, 0, last_val, raw_vals, HashMap::new(), env1, stbl, None, HashMap::new());
     let fn_fwds = if (fn_fwds0.len() == 0) {
         ""
@@ -3061,7 +3056,7 @@ pub fn xar_cpp_render_scope(forms: Val, env: Val, stbl: Val, annotate: Val, docm
         xar_cpp_emit_split_mod_fwds(forms, 0, split_mods, split_states, HashMap::new(), stbl, None)
     };
     let p2_str = xar_cpp_render_pass2(p2, last_val, split_states, map_put(stbl, "__cpp_fwd_fns", fwd_set), annotate, env1, docmap, doc_pfx, None);
-    concat(type_fwds, p1_str, fn_fwds, split_fwds, p2_str)
+    concat(type_fwds, p1_str, t15_specs, fn_fwds, split_fwds, p2_str)
 }
 
 /// Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.

@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3929,7 +3931,8 @@ pub fn xan_prepare_forms(raw_forms0: Val) -> Val {
         ))(
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
-            forms(xan_t9c_desugar(threaded)),
+            t15f(xan_t15_desugar(threaded)),
+            forms(xan_t9c_desugar(t15f)),
             tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())),
             rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), HashMap::new())),
             rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), tail(rr), head(rr))),

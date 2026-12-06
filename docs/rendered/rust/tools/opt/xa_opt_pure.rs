@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -277,7 +279,7 @@ pub fn xao_declared_type_kind(ty: Val) -> Val {
     } else if al_truthy(&(xao_num_type_p(base))) {
         sym("num")
     } else {
-        None
+        xao_t15_decl_kind(base, None, None)
     }
 }
 
@@ -291,6 +293,8 @@ fn xao_decl_kind_resolve(ty: Val, subst: Val, aliases: Val, visiting: Val, depth
     if al_truthy(&(xao_exact_int_type_p(base))) {
         sym("exact-int")
     } else if al_truthy(&(xao_num_type_p(base))) {
+        sym("num")
+    } else if (!(xao_t15_decl_kind(base, subst, aliases)).is_none()) {
         sym("num")
     } else if (depth >= 24) {
         None
@@ -1768,7 +1772,27 @@ pub fn xao_reserved_type_alias_name_p(s: String) -> bool {
         xao_builtin_type_name_p(s),
         || al_or(
             xao_builtin_type_ctor_p(s),
-            || ((s == "_") || ((s == "data") || ((s == "module") || ((s == "import") || (s == "type")))))
+            || if (s == "_") {
+                true
+            } else {
+                if (s == "data") {
+                    true
+                } else {
+                    if (s == "module") {
+                        true
+                    } else {
+                        if (s == "import") {
+                            true
+                        } else {
+                            if (s == "type") {
+                                true
+                            } else {
+                                (if (s == "record") { true } else { xao_t15_space_name_p(s) })
+                            }
+                        }
+                    }
+                }
+            }
         )
     )
 }
@@ -1876,6 +1900,8 @@ pub fn xao_type_expr_sym_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         (s.len() > 0) &&
         (!al_truthy(&(xao_str_has_slash(s)))) &&
         (!(s == "_")) &&
+        (!(s == "record")) &&
+        (!al_truthy(&(xao_t15_space_name_p(s)))) &&
         (!(s == "data")) &&
         (!(s == "module")) &&
         (!(s == "import")) &&
@@ -1908,6 +1934,13 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
             xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         } else {
             None
+        }
+    } else if al_truthy(&(xao_t15_rec_head_p(hd))) {
+        let fts = xao_t15_rec_app_fields(expr, intarg, tpset);
+        if al_eq(fts, sym("bad")) {
+            None
+        } else {
+            xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(fts), sym("field"), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         }
     } else if (al_truthy(&(xao_refine_type_pos_p(intarg))) &&
         al_truthy(&(xao_builtin_type_ctor_p(s))) &&
@@ -2050,6 +2083,7 @@ pub fn xao_type_expr_app_step(expr: Val, intarg: Val, subst: Val, visiting: Val,
         (s.len() > 0) &&
         (!al_truthy(&(xao_str_has_slash(s)))) &&
         (!(al_at(s, 0) == 33)) &&
+        (!al_truthy(&(xao_t15_space_name_p(s)))) &&
         (!al_truthy(&(xao_builtin_type_name_p(s)))) &&
         (!(s == "_")) &&
         (!(s == "data")) &&
@@ -2468,10 +2502,11 @@ fn xao_collect_in_file_mod_tdecls_loop(forms: Val, base_aliases: Val, mod_tdecls
     }
 }
 
-/// Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`.
+/// Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`,
+/// with every Wave-T15 associated type name registered first so projections taint.
 // local
 fn xao_collect_and_validate_aliases_with(forms: Val, base_aliases: Val, mod_tdecls: Val) -> Val {
-    let base_al = (if base_aliases.is_none() { HashMap::new() } else { base_aliases });
+    let base_al = xao_t15_reg_assoc(forms, "", (if base_aliases.is_none() { HashMap::new() } else { base_aliases }));
     let mt0 = (if mod_tdecls.is_none() { HashMap::new() } else { mod_tdecls });
     let mr = xao_collect_in_file_mod_tdecls_loop(forms, base_al, mt0);
     if head(mr).is_none() {
@@ -2843,7 +2878,8 @@ pub fn xao_split_ret_refinement_with_ctx(rawret: Val, tpset: Val, epset: Val, va
                 (ts == "struct") ||
                 (ts == "?") ||
                 (ts == "tuple") ||
-                (ts == "or")) {
+                (ts == "or") ||
+                al_truthy(&(xao_t15_rec_head_p(t0)))) {
                 cons(rawret, None)
             } else if ((ts == "list") ||
                 (ts == "vec") ||

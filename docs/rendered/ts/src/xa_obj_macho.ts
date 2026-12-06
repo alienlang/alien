@@ -804,7 +804,7 @@ export function xaMachoStreamB26Back(s: unknown, pos: unknown, end: unknown, rem
           if (((dstRoot < 0n) || (srcRoot === dstRoot))) {
             return xaMachoStreamB26Back(s, al_wrap((pos - 4n)), end, remTr1, rootsVec, ridx1, candsVec, offSym, nextEnd, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1);
           } else {
-            const sidx = offSym.get(tgt);
+            const sidx = (offSym.get(tgt) ?? null);
             const w0 = ((op6 === 2483027968n) ? 2483027968n : 335544320n);
             const w1 = xaMachoRelocWord1(sidx, 1n, 2n, 1n, 2n);
             const tdone1 = ((tnblk >= 1024n) ? xaMachoCloseTblk(tblk, tdone) : tdone);
@@ -1030,14 +1030,14 @@ export function xaMachoChkAddend24(addend: unknown, symName: unknown): unknown {
 /** Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing. */
 export function xaMachoResolveTarget(skind: unknown, sname: unknown, locMap: unknown, extMap: unknown): unknown {
   if (al_eq(skind, sym("ext"))) {
-    const eidx = extMap.get(sname);
+    const eidx = (extMap.get(sname) ?? null);
     if ((eidx === null)) {
       throw new Error(("xa-obj-macho-emit: missing external symbol in ext-syms: " + al_str(sname)));
     } else {
       return cons(eidx, 0n);
     }
   } else if ((al_eq(skind, sym("text")) || al_eq(skind, sym("data")) || al_eq(skind, sym("bss")))) {
-    const linfo = locMap.get(sname);
+    const linfo = (locMap.get(sname) ?? null);
     if ((linfo === null)) {
       throw new Error(("xa-obj-macho-emit: internal reloc target missing from local-defs: " + al_str(sname)));
     } else {

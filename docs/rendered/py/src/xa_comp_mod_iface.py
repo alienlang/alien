@@ -464,7 +464,7 @@ def xa_trm_hdr_tp(p):
 
 # Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
 def xa_trm_hdr_bare_tail(ps, acc):
-    if (pairp(ps) is None):
+    if ((pairp(ps) is None) or al_truthy(xa_trmp_kw_p(head(ps)))):
         return reverse(acc)
     else:
         return xa_trm_hdr_bare_tail(tail(ps), cons(xa_trm_hdr_tp(head(ps)), acc))
@@ -496,7 +496,7 @@ def xa_trm_impl_form_p(f):
 # whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
 # itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
 def xa_trm_impl_constrained_p(f):
-    return (pairp(f) and (pairp(tail(f)) and (pairp(nth(1, f)) and pairp(head(nth(1, f))))))
+    return (xa_trmp_pimpl_form_p(f) if pairp(f) else None)
 
 # The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
 # when the block carries none.
@@ -545,8 +545,7 @@ def xa_trm_trait_super_names(ms, acc):
         return acc
     elif al_truthy(xa_trm_super_kw_p(head(ms))):
         sp = (nth(1, ms) if pairp(tail(ms)) else None)
-        sn = (sp if (symbolp(sp) and (not (sp is None))) else (head(sp) if (pairp(sp) and symbolp(head(sp)) and (not (head(sp) is None))) else None))
-        return xa_trm_trait_super_names((tail(tail(ms)) if pairp(tail(ms)) else None), (acc if (sn is None) else cons(string_downcase(str(sn)), acc)))
+        return xa_trm_trait_super_names((tail(tail(ms)) if pairp(tail(ms)) else None), xa_trmp_super_spec_names(sp, acc))
     else:
         return xa_trm_trait_super_names(tail(ms), acc)
 
@@ -565,6 +564,11 @@ def xa_trm_trait_member_name(m):
             return None
     elif (head(m) is None):
         return None
+    elif al_truthy(xa_trmp_assoc_entry_p(m)):
+        if (pairp(tail(m)) and symbolp(nth(1, m))):
+            return nth(1, m)
+        else:
+            return None
     elif (al_truthy(xa_tr_trait_def_head_p(string_downcase(str(head(m))))) and pairp(tail(m))):
         h = nth(1, m)
         if (symbolp(h) and (not (h is None))):
@@ -638,21 +642,17 @@ def xa_trm_lower_impls(forms, acc):
         return reverse(acc)
     else:
         f = head(forms)
-        return xa_trm_lower_impls(tail(forms), (
-            (
-                lambda hd:
-                    (
+        return xa_trm_lower_impls(tail(forms), (acc if (xa_trm_impl_form_p(f) is None) else (xa_rev_prepend(xa_trmp_iface_lower_impl(f), acc) if al_truthy(xa_trmp_iface_mp_impl_p(f)) else (
+            lambda hd:
+                (
+                    acc
+                    if (hd is None)
+                    else xa_rev_prepend(
+                        xa_trm_lower_impl_methods(xa_trm_impl_method_forms(f), head(hd), tail(hd), None),
                         acc
-                        if (hd is None)
-                        else xa_rev_prepend(
-                            xa_trm_lower_impl_methods(xa_trm_impl_method_forms(f), head(hd), tail(hd), None),
-                            acc
-                        )
                     )
-            )(xa_trm_impl_head(f))
-            if al_truthy(xa_trm_impl_form_p(f))
-            else acc
-        ))
+                )
+        )(xa_trm_impl_head(f)))))
 
 # Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 # `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
@@ -685,7 +685,7 @@ def xa_trm_form_triggers(forms, acc):
             return xa_trm_form_triggers(tail(forms), xa_trm_trait_method_names(tail(tail(f)), acc2))
         elif al_truthy(xa_trm_impl_form_p(f)):
             hd = xa_trm_impl_head(f)
-            return xa_trm_form_triggers(tail(forms), (acc if (hd is None) else cons(head(hd), cons(tail(hd), acc))))
+            return xa_trm_form_triggers(tail(forms), xa_trmp_iface_impl_trigs(f, (acc if (hd is None) else cons(head(hd), cons(tail(hd), acc)))))
         else:
             return xa_trm_form_triggers(tail(forms), acc)
 
@@ -832,7 +832,9 @@ def xa_xif_strip_ret_ref(rawret, fntpset):
                 al_equal(string_downcase(str(t0)), "?") or
                 al_equal(string_downcase(str(t0)), "or") or
                 al_equal(string_downcase(str(t0)), "tuple") or
-                al_equal(string_downcase(str(t0)), "future"))):
+                al_equal(string_downcase(str(t0)), "future") or
+                al_equal(string_downcase(str(t0)), "record") or
+                al_equal(string_downcase(str(t0)), "!record"))):
             return rawret
         elif al_truthy(xa_xif_union_type_arg_p(p0, ment_res)):
             return rawret
@@ -854,7 +856,7 @@ def xa_xif_union_type_arg_p(p0, ment_res):
 # Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 # vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 def xa_xif_hdr_tpset(ps, acc):
-    if (pairp(ps) is None):
+    if ((pairp(ps) is None) or al_truthy(xa_trmp_kw_p(head(ps)))):
         return acc
     else:
         p = xa_trm_hdr_tp(head(ps))
@@ -1001,7 +1003,7 @@ def xa_xif_sig_line(f, stypes, isgen):
     params = nth(2, f)
     sig = xa_split_defun_sig(tail(tail(tail(f))))
     hasret = head(sig)
-    rawret = (xa_xif_strip_ret_ref(nth(1, sig), fntpset) if al_truthy(hasret) else None)
+    rawret = (xa_rec_sort_raw(xa_xif_strip_ret_ref(nth(1, sig), fntpset)) if al_truthy(hasret) else None)
     hascap = nth(2, sig)
     rawcap = nth(3, sig)
     mv_cnt = (1 if al_truthy(hasret) else xa_xif_body_mv_count(nth(4, sig)))
@@ -1010,7 +1012,7 @@ def xa_xif_sig_line(f, stypes, isgen):
         al_truthy(hasret) or
         al_truthy(xa_xif_params_typed_p(params)) or
         (xa_rest_marker_idx(params, 0) >= 0)):
-        sp = xa_xif_strip_params(params, None)
+        sp = xa_rec_sort_raw_params(xa_xif_strip_params(params, None), None)
         pts = xa_xif_param_raw_types(sp, None)
         rawtypes = (cons(rawret, pts) if al_truthy(hasret) else pts)
         keep_cap = (
@@ -1275,7 +1277,7 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     gpub_set = tail(gpub)
     gpub_keys = (None if (privmap is None) else xa_avl_keys_stk([gpub_set], None))
     udefs0 = xa_xif_pick(mforms, ["def", "defun"], None)
-    impl_defs0 = xa_xif_pick(xa_trm_lower_impls(mforms, None), ["def", "defun"], None)
+    impl_defs0 = xa_xif_pick(xa_trmp_iface_add_inherited(mforms, xa_trm_lower_impls(mforms, None)), ["def", "defun"], None)
     impl_defs = (
         impl_defs0
         if (privmap is None)
@@ -1296,15 +1298,21 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         sig_types,
         None
     )
+    trmetas = xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None)
+    metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)))
+    feat = (
+        [[sym("__xa_xif_feat"), "t15"]]
+        if (al_truthy(xa_trmp_has_meta2_p(trmetas)) or
+            al_truthy(xa_rec_forms_use_p([udefs, gdefs, metas0])))
+        else None
+    )
     metas = xa_append_fast(
         mod_metas,
-        xa_append_fast(
-            pub_metas,
-            xa_append_fast(xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None), tgen)
-        )
+        xa_append_fast(pub_metas, xa_append_fast(xa_append_fast(feat, trmetas), tgen))
     )
-    r1 = xa_xif_sig_lines(reverse(udefs), stypes, None, None, None)
-    r2 = xa_xif_sig_lines(reverse(gdefs), stypes, True, tail(r1), head(r1))
+    atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None)
+    r1 = xa_xif_sig_lines(reverse(xa_trat_iface_strip(udefs, atset, None)), stypes, None, None, None)
+    r2 = xa_xif_sig_lines(reverse(xa_trat_iface_strip(gdefs, atset, None)), stypes, True, tail(r1), head(r1))
     trigs0 = xa_tgx_trigger_names(
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))

@@ -1661,7 +1661,7 @@ http_reason(Code) ->
 % local
 % -spec http_resp_wire(integer(), string(), string()) -> string().
 http_resp_wire(Code, Ct, Body) ->
-    ("HTTP/1.1 " ++ number_to_string(Code) ++ " " ++ http_reason(Code) ++ "\r\n" ++ "Content-Type: " ++ Ct ++ "\r\n" ++ "Content-Length: " ++ number_to_string(al_len(Body)) ++ "\r\n" ++ "Connection: close\r\n\r\n" ++ Body).
+    ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ http_reason(Code) ++ "\r\n" ++ "Content-Type: " ++ Ct ++ "\r\n" ++ "Content-Length: " ++ al_str(al_len(Body)) ++ "\r\n" ++ "Connection: close\r\n\r\n" ++ Body).
 
 %% Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
 %% that is not one header field value, or a non-string body becomes a 500, so handler output that echoes

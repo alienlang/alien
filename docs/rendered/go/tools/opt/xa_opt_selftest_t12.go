@@ -55,7 +55,31 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -80,7 +104,7 @@ func xaoStT12Roundtrip(name string, src string, expectedText string, rc int64, l
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		oforms, _dc, rcnt, vcnt, _on, _nn := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
+		oforms, _, rcnt, vcnt, _, _ := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
 		out := xaoFormatOut(oforms)
 		pass := (alEqual(out, expectedText) && (rcnt == rc) && (vcnt == rc))
 		return xaoStReport(
@@ -126,7 +150,7 @@ func xaoStT12TextCheck(name string, src string, present []string, absent []strin
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		oforms, _dc, rcnt, vcnt, _on, _nn := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
+		oforms, _, rcnt, vcnt, _, _ := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
 		out := xaoFormatOut(oforms)
 		pass := alAnd(
 			xaoStT12AllInP(out, present),
@@ -1217,7 +1241,7 @@ func xaoStT12ProgLaws(name string, src string, expected string, laws any) bool {
 	if (alHead(pres) == nil) {
 		return xaoStReport(name, nil, alTail(pres))
 	} else {
-		oforms, _d, _r, _v, _on, _nn := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
+		oforms, _, _, _, _, _ := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
 		out := xaoFormatOut(oforms)
 		return xaoStReport(name, alEqual(out, expected), alCat(out, " (expected ", expected, ")"))
 	}
@@ -1262,7 +1286,7 @@ func xaoStT12LiveParity(name string, src string, laws any, tmpDir any) bool {
 		if (alHead(pres) == nil) {
 			return xaoStReport(name, nil, alTail(pres))
 		} else {
-			oforms, _d, _r, _v, _on, _nn := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
+			oforms, _, _, _, _, _ := xaoOptimizeProgram(alTail(pres), laws, 4, 250)
 			writeFile(op, src)
 			writeFile(np, xaoFormatOut(oforms))
 			c1 := sysExec(

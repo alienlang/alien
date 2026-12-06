@@ -784,7 +784,7 @@ export function xaMacAvlValsCollect(ks: unknown, tr: unknown, acc: unknown): unk
   if ((ks === null)) {
     return acc;
   } else {
-    return xaMacAvlValsCollect(tail(ks), tr, cons(tr.get(head(ks)), acc));
+    return xaMacAvlValsCollect(tail(ks), tr, cons((tr.get(head(ks)) ?? null), acc));
   }
 }
 

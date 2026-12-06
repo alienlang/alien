@@ -488,6 +488,8 @@ function xaoFnHdrParamsValidLoop(xs, seen) {
       const low = stringDowncase(al_str(p));
       if ((al_len(low) === 0n)) {
         return null;
+      } else if ((al_at(low, 0n) === 58n)) {
+        return null;
       } else if (al_truthy(xaoStrHasSlash(low))) {
         return null;
       } else if (seen.has(low)) {
@@ -524,7 +526,7 @@ function xaoFnHdrFilterParamsLoop(xs, wantEff, acc) {
 
 /**
  * Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
- * `(tyvar TraitName)`, and effect params.
+ * `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
  */
 function xaoFnHdrValidP(hdr) {
   if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(al_str(hdr)) > 0n))) {
@@ -534,7 +536,9 @@ function xaoFnHdrValidP(hdr) {
     al_truthy(xaoNonNilSymP(head(hdr))) &&
     (al_len(al_str(head(hdr))) > 0n) &&
     pairp(tail(hdr)) &&
-    al_truthy(xaoFnHdrParamsValidLoop(tail(hdr), new Map())))) {
+    pairp(xaoT15HdrPre(tail(hdr))) &&
+    al_truthy(xaoFnHdrParamsValidLoop(xaoT15HdrPre(tail(hdr)), new Map())) &&
+    al_truthy(xaoT15HdrWhereOkP(tail(hdr))))) {
     return true;
   } else {
     return null;
@@ -560,7 +564,7 @@ function xaoFnHdrName(hdr) {
  */
 function xaoFnHdrTparams(hdr) {
   if ((pairp(hdr) && al_truthy(xaoFnHdrValidP(hdr)))) {
-    return xaoFnHdrFilterParamsLoop(tail(hdr), null, null);
+    return xaoFnHdrFilterParamsLoop(xaoT15HdrPre(tail(hdr)), null, null);
   } else {
     return null;
   }
@@ -569,7 +573,7 @@ function xaoFnHdrTparams(hdr) {
 /** Extract !e effect parameters from a parameterized function header, or nil. */
 function xaoFnHdrEparams(hdr) {
   if ((pairp(hdr) && al_truthy(xaoFnHdrValidP(hdr)))) {
-    return xaoFnHdrFilterParamsLoop(tail(hdr), true, null);
+    return xaoFnHdrFilterParamsLoop(xaoT15HdrPre(tail(hdr)), true, null);
   } else {
     return null;
   }

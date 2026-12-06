@@ -146,7 +146,13 @@ function xarKtLetPrepLoop(bnds: unknown, body: unknown, outerEnv: unknown, env: 
         ? (stringp(tyS) ? xarKtIsStringTyP(tyS) : xarKtStrExprP(rhs, outerEnv, stbl))
         : null
     );
-    const stbl2 = (al_truthy(isStr) ? xarKtPutIn(stbl, "__kt_lstrs", nm, true) : stbl);
+    const stbl2 = xarT15SkBindVarTy(
+      (al_truthy(isStr) ? xarKtPutIn(stbl, "__kt_lstrs", nm, true) : stbl),
+      sym_2,
+      hasTy,
+      ty,
+      rhs
+    );
     return xarKtLetPrepLoop(tail(bnds), body, outerEnv, env2, stbl2, cons([nm, rstr, tyS, isMut, isU], acc));
   }
 }
@@ -183,7 +189,13 @@ function xarKtLetstarEmitLoop(bnds: unknown, body: unknown, lvl: bigint, env: un
         ? (stringp(tyS) ? xarKtIsStringTyP(tyS) : xarKtStrExprP(rhs, env, stbl))
         : null
     );
-    const stbl2 = (al_truthy(isStr) ? xarKtPutIn(stbl, "__kt_lstrs", nm, true) : stbl);
+    const stbl2 = xarT15SkBindVarTy(
+      (al_truthy(isStr) ? xarKtPutIn(stbl, "__kt_lstrs", nm, true) : stbl),
+      sym_2,
+      hasTy,
+      ty,
+      rhs
+    );
     const line = xarKtEmitLetLine(nm, rstr, tyS, isMut, isU, xarKtIndent(lvl));
     return xarKtLetstarEmitLoop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc));
   }
@@ -276,7 +288,7 @@ function xarKtRenderCondBranches(clauses: unknown, mode: string, lvl: bigint, en
       const tst = head(cl);
       const body = ((tail(cl) === null) ? [tst] : tail(cl));
       const isElse = (
-        (al_eq(tst, true) && al_bool((xarEnvRmap(env).get("t") === null))) ||
+        (al_eq(tst, true) && al_bool(((xarEnvRmap(env).get("t") ?? null) === null))) ||
         (pairp(tst) && (al_eq(head(tst), sym("quote")) && al_eq(head(tail(tst)), true)))
       );
       const pad = xarKtIndent(lvl);
@@ -459,7 +471,7 @@ function xarKtAdtExhaustiveP(clauses: unknown, env: unknown, stbl: unknown): boo
   if (((okey === null) || (stbl === null))) {
     return null;
   } else {
-    const vraws = stbl.get(("__adt_vraws_" + okey));
+    const vraws = (stbl.get(("__adt_vraws_" + okey)) ?? null);
     return (
       pairp(vraws)
         ? xarAllP(
@@ -1113,7 +1125,16 @@ function xarKtRenderOneStmt(cur: unknown, mode: string, lvl: bigint, env: unknow
         return bytesConcat(reverse(cons((pad + "while (" + cstr + ") {\n" + bstr + pad + "}\n" + tail_2), acc)));
       }
     } else {
-      return bytesConcat(reverse(cons(xarKtEmitRetStr(xarKtRenderExpr(cur, env, stbl), mode, lvl), acc)));
+      const es0 = xarKtRenderExpr(cur, env, stbl);
+      const es = (
+        ((al_equal(mode, "ret-typed") || al_equal(mode, "expr-typed")) &&
+          (!(stbl === null)) &&
+          al_truthy((stbl.get("__kt_ret_long") ?? null)) &&
+          al_truthy(xarT15KtLenCallP(cur)))
+          ? (es0 + ".toLong()")
+          : es0
+      );
+      return bytesConcat(reverse(cons(xarKtEmitRetStr(es, mode, lvl), acc)));
     }
   }
 }
@@ -1270,26 +1291,25 @@ function xarKtRenderDefunEnv(form: unknown, kindTag: string, lvl: bigint, env0: 
   const fnName = xarKtSanitizeIdent(fnRaw, kw);
   const modCtx = xarEnvToModCtx(env0);
   const [tvars, tpset0] = xarDisambigTparams(tparams, kw, true);
-  const tpset = xarT12TpsetWithLens(tpset0, lenvs);
-  const tdecl = ((tvars === null) ? "" : ("<" + stringJoin(tvars, ", ") + "> "));
+  const tpsetOwn = xarT12TpsetWithLens(tpset0, lenvs);
+  const tpset = xarT15SkMergeTpset(((stbl === null) ? null : (stbl.get("__cur_tpset") ?? null)), tpsetOwn);
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
-  const vis = (al_equal(kindTag, "local") ? "private " : "");
+  const vis = (al_equal(kindTag, "local") ? "private " : (al_equal(kindTag, "override") ? "override " : ""));
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return (pad + vis + "val " + fnName + " = " + xarKtRenderExpr(params, env0, stbl) + "\n\n");
   } else {
+    const [tvarsAll, wparams, stblW] = xarT15KtPrepWhere(xarT15Where(head(tail(form))), tvars, params, tpset, env0, stblTp);
     const [hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body] = xarSplitDefunPartsEv(rest, evset);
-    const [retTyExpr, hasRpred, rpred] = (
-  al_truthy(hasRet)
-    ? xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx)
-    : [null, null, null]
-);
-    const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1] = xarKtBindParams(params, al_equal(kindTag, "macro"), env0, stblTp);
-    const stblM = mapPut(mapPut(mapPut(stblTp, "__kt_lbools", new Map()), "__kt_lstrs", new Map()), "__kt_muts", xarSkCollectMuts(body, new Map()));
-    const stblFn = xarKtRecordParamTypes(pnames, ptypes, stblM);
+    const [retTyExpr, hasRpred, rpred] = (al_truthy(hasRet) ? xarSplitRetRefinementTp(rawRet, stblW, tpset, modCtx) : [null, null, null]);
+    const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1] = xarKtBindParams(params, al_equal(kindTag, "macro"), env0, stblW);
+    const tdecl = ((tvarsAll === null) ? "" : ("<" + stringJoin(tvarsAll, ", ") + "> "));
+    const stblM = mapPut(mapPut(mapPut(stblW, "__kt_lbools", new Map()), "__kt_lstrs", new Map()), "__kt_muts", xarSkCollectMuts(body, new Map()));
+    const stblFn0 = xarStblWithParamTys(xarKtRecordParamTypes(pnames, ptypes, stblM), params);
     const reqs = xarAppendFast(paramReqs, reqs0);
     const ens = (al_truthy(hasRpred) ? cons(rpred, ens0) : ens0);
-    const retAnn = (al_truthy(hasRet) ? xarKtRenderTypeTp(retTyExpr, kw, env1, stblFn, tpset) : "Any?");
+    const retAnn = (al_truthy(hasRet) ? xarKtRenderTypeTp(retTyExpr, kw, env1, stblFn0, tpset) : "Any?");
+    const stblFn = (al_equal(retAnn, "Long") ? mapPut(stblFn0, "__kt_ret_long", true) : stblFn0);
     const retMode = (al_equal(retAnn, "Any?") ? "ret" : "ret-typed");
     const capS = (al_truthy(hasCap) ? xarFmtCapSpec(capSpec) : ((!(evars === null)) ? stringJoin(evars, " ") : null));
     const mCmt = (al_equal(kindTag, "macro") ? (pad + "// macro\n") : "");
@@ -1304,8 +1324,9 @@ function xarKtRenderDefunEnv(form: unknown, kindTag: string, lvl: bigint, env0: 
         ? ""
         : (pad + "// !unique: " + xarSanitizeComment(stringJoin(uAll, ", "), null) + "\n")
     );
+    const pstr = xarT15SkJoinParams(wparams, xarKtFmtFnParams(pnames, ptypes, hasRest, null));
     const blvl = al_wrap((lvl + 1n));
-    return (mCmt + cCmt + uCmt + pad + vis + "fun " + tdecl + fnName + "(" + xarKtFmtFnParams(pnames, ptypes, hasRest, null) + "): " + retAnn + " {\n" + xarKtRenderContractCmts(decs, "decreases", blvl, env1, stblFn, null) + xarKtRenderContracts(reqs, "require", "requires", blvl, env1, stblFn, null) + xarKtRenderFnBody(body, retMode, retAnn, blvl, ens, env1, stblFn) + pad + "}\n\n");
+    return (mCmt + cCmt + uCmt + pad + vis + "fun " + tdecl + fnName + "(" + pstr + "): " + retAnn + " {\n" + xarKtRenderContractCmts(decs, "decreases", blvl, env1, stblFn, null) + xarKtRenderContracts(reqs, "require", "requires", blvl, env1, stblFn, null) + xarKtRenderFnBody(body, retMode, retAnn, blvl, ens, env1, stblFn) + pad + "}\n\n");
   }
 }
 
@@ -1489,26 +1510,34 @@ function xarKtTraitMethods(ms: unknown, lvl: bigint, env: unknown, stbl: unknown
   }
 }
 
-/** Render a `(trait ...)` declaration as a Kotlin `interface`. */
+/** Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces). */
 // local
 function xarKtRenderTraitEnv(f: unknown, lvl: bigint, env: unknown, stbl: unknown): string {
-  const [traw, tyvar] = xarTraitHdr(f);
-  const kw = xarEnvKw(env);
-  const pad = xarKtIndent(lvl);
-  const tname = xarKtLookupPascal(traw, env, stbl, kw);
-  const tv = (al_equal(tyvar, "") ? "" : xarKtPascalIdent(tyvar, kw));
-  const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, tv));
-  const stblTp = xarStblWithTpset(stbl, tpset);
-  return (pad + "interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + ">")) + " {\n" + xarKtTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+  if (al_truthy(xarT15TraitP(f))) {
+    return xarT15KtRenderTrait(f, lvl, env, stbl);
+  } else {
+    const [traw, tyvar] = xarTraitHdr(f);
+    const kw = xarEnvKw(env);
+    const pad = xarKtIndent(lvl);
+    const tname = xarKtLookupPascal(traw, env, stbl, kw);
+    const tv = (al_equal(tyvar, "") ? "" : xarKtPascalIdent(tyvar, kw));
+    const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, tv));
+    const stblTp = xarStblWithTpset(stbl, tpset);
+    return (pad + "interface " + tname + (al_equal(tv, "") ? "" : ("<" + tv + ">")) + " {\n" + xarKtTraitMethods(xarTraitMethods(f), al_wrap((lvl + 1n)), env, stblTp, kw, tpset, null) + pad + "}\n\n");
+  }
 }
 
-/** Render an `(impl ...)` block in Kotlin as a commented group of functions implementing the trait. */
+/** Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations). */
 // local
 function xarKtRenderImplEnv(f: unknown, lvl: bigint, env: unknown, stbl: unknown): string {
-  const [traw, ty] = xarImplHdr(f);
-  const pad = xarKtIndent(lvl);
-  const hdr = (pad + "// impl (" + xarSanitizeComment((traw + " " + xarTyExprLabel(ty)), null) + ")\n");
-  return (hdr + xarKtRenderImplBodies(xarImplMembers(f), lvl, env, stbl, null));
+  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+    return xarT15KtRenderImpl(f, lvl, env, stbl);
+  } else {
+    const [traw, ty] = xarImplHdr(f);
+    const pad = xarKtIndent(lvl);
+    const hdr = (pad + "// impl (" + xarSanitizeComment((traw + " " + xarTyExprLabel(ty)), null) + ")\n");
+    return (hdr + xarKtRenderImplBodies(xarImplMembers(f), lvl, env, stbl, null));
+  }
 }
 
 /** Render each method of an `(impl ...)` block as a Kotlin `fun`. */
@@ -1659,7 +1688,7 @@ function xarKtRenderTopLoop(forms: unknown, stbl: unknown, annotate: unknown, en
 /** Insert `key -> val` into nested prescan table `stbl[tbl]`. */
 // local
 function xarKtPutIn(stbl: unknown, tbl: string, key: string, val: unknown): unknown {
-  const m0 = stbl.get(tbl);
+  const m0 = (stbl.get(tbl) ?? null);
   return mapPut(stbl, tbl, mapPut(((m0 === null) ? new Map() : m0), key, val));
 }
 
@@ -1808,7 +1837,8 @@ function xarKtPrescanExtras(forms: unknown, modPfx: unknown, kw: unknown, stbl: 
         const fkey = ((modPfx === null) ? stringDowncase(fraw) : (modPfx + "/" + stringDowncase(fraw)));
         const s1 = (al_truthy(isB) ? xarKtPutIn(stbl, "__kt_bfns", fkey, true) : stbl);
         const s2 = (al_truthy(isS) ? xarKtPutIn(s1, "__kt_sfns", fkey, true) : s1);
-        return xarKtPrescanExtras(rem, modPfx, kw, s2);
+        const s3 = (al_truthy(hasRet) ? mapPut(s2, ("__t15_ret_" + fkey), rawRet) : s2);
+        return xarKtPrescanExtras(rem, modPfx, kw, s3);
       } else if ((al_truthy(xarStrEq2(hn, "struct", "defstruct")) &&
         (flen >= 2n) &&
         (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {

@@ -118,14 +118,38 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -145,10 +169,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
@@ -245,7 +271,7 @@ func namesToAlistLoop(ks []string, names map[string]ServicePid, acc NameSnapshot
 	} else {
 		k := alHead(ks)
 		if alHas(names, k) {
-			return namesToAlistLoop(alTail(ks), names, alCons(alCons(k, alCons(alGet(names, k), nil)), acc))
+			return namesToAlistLoop(alTail(ks), names, alCons(alCons(k, alCons(names[k], nil)), acc))
 		} else {
 			return namesToAlistLoop(alTail(ks), names, acc)
 		}
@@ -288,7 +314,7 @@ func broadcastPeersLoop[M any](ks []int64, peers map[int64]RegistryPid, msg M) b
 	} else {
 		nid := alHead(ks)
 		if alHas(peers, nid) {
-			regSend(alGet(peers, nid), msg)
+			regSend(peers[nid], msg)
 		}
 		return broadcastPeersLoop(alTail(ks), peers, msg)
 	}
@@ -310,7 +336,7 @@ func demonitorMapRefs[K any](keys []K, refs map[K]int64) bool {
 	} else {
 		key := alHead(keys)
 		if alHas(refs, key) {
-			demonitor(alGet(refs, key))
+			demonitor(refs[key])
 		}
 		return demonitorMapRefs(alTail(keys), refs)
 	}
@@ -334,7 +360,7 @@ func findNamesForPid(ks []string, names map[string]ServicePid, nid int64, target
 		return acc
 	} else {
 		k := alHead(ks)
-		if alEqual(localWatchKey(alGet(names, k), nid), targetKey) {
+		if alEqual(localWatchKey(names[k], nid), targetKey) {
 			return findNamesForPid(alTail(ks), names, nid, targetKey, alCons(k, acc))
 		} else {
 			return findNamesForPid(alTail(ks), names, nid, targetKey, acc)
@@ -423,7 +449,7 @@ func regMergeAlist(entries NameSnapshot, nid int64, state RegistryNames) Registr
 // !caps: !actors
 func regTrackPeer(peerNid int64, peerReg RegistryPid, peers map[int64]RegistryPid, peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
 	hadOld := alHas(nodeRmons, peerNid)
-	oldRef := func() any { if alTruthy(hadOld) { return alGet(nodeRmons, peerNid) }; return 0 }()
+	oldRef := func() any { if alTruthy(hadOld) { return nodeRmons[peerNid] }; return 0 }()
 	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
 	peerRmons1 := func() any { if alTruthy(hadOld) { return alDel(peerRmons, oldRef) }; return peerRmons }()
 	nodeRmons1 := func() any { if alTruthy(hadOld) { return alDel(nodeRmons, peerNid) }; return nodeRmons }()
@@ -1341,7 +1367,7 @@ func tlsAccShutdown(conns map[int64]AlPid[AlSym], ks []int64) bool {
 		return true
 	} else {
 		fd := alHead(ks)
-		tlsCloseWorker(alGet(conns, fd), fd)
+		tlsCloseWorker(conns[fd], fd)
 		return tlsAccShutdown(conns, alTail(ks))
 	}
 }

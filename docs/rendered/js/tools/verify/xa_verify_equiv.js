@@ -97,7 +97,7 @@ function xanVcBindAlphaParams(pnames1, pnames2, env1, env2) {
   if (((pnames1 === null) || (pnames2 === null))) {
     return env2;
   } else {
-    return xanVcBindAlphaParams(tail(pnames1), tail(pnames2), env1, mapPut(env2, head(pnames2), env1.get(head(pnames1))));
+    return xanVcBindAlphaParams(tail(pnames1), tail(pnames2), env1, mapPut(env2, head(pnames2), (env1.get(head(pnames1)) ?? null)));
   }
 }
 
@@ -149,8 +149,8 @@ function xanVcProveValEq(st, id1, k1, id2, k2, gEq, smap, dmap, nm, polyOk, lamD
   } else if (((al_truthy(xanValuesKindP(sk1)) && al_truthy(xanValuesKindP(sk2))) ||
     (al_truthy(xanTupleKindP(sk1)) && al_truthy(xanTupleKindP(sk2))))) {
     const tag = (al_truthy(xanValuesKindP(sk1)) ? sym("values") : sym("tuple"));
-    const d1 = (al_at(st, 1n)).get(id1);
-    const d2 = (al_at(st, 1n)).get(id2);
+    const d1 = ((al_at(st, 1n)).get(id1) ?? null);
+    const d2 = ((al_at(st, 1n)).get(id2) ?? null);
     if ((al_eq(al_at(d1, 0n), sym("app")) &&
       al_eq(al_at(d1, 1n), tag) &&
       al_eq(al_at(d2, 0n), sym("app")) &&
@@ -167,8 +167,8 @@ function xanVcProveValEq(st, id1, k1, id2, k2, gEq, smap, dmap, nm, polyOk, lamD
     pairp(sk2) &&
     al_eq(head(sk2), sym("fn")) &&
     (lamDepth < 4n))) {
-    const d1 = (al_at(st, 1n)).get(id1);
-    const d2 = (al_at(st, 1n)).get(id2);
+    const d1 = ((al_at(st, 1n)).get(id1) ?? null);
+    const d2 = ((al_at(st, 1n)).get(id2) ?? null);
     if ((!(al_eq(al_at(d1, 0n), sym("var")) &&
       (al_len(d1) >= 4n) &&
       al_eq(al_at(d2, 0n), sym("var")) &&
@@ -599,7 +599,7 @@ function xanVerifyOptEquivDefuns(ds1, ds2, p1, p2, rwCnt, vcAcc, certAcc) {
         );
       } else {
         return xanLetOk(
-          (eqr(xanVcProveDefunEquiv(d1, d2, tsigs1.get(nm), al_at(p1, 0n), al_at(p1, 1n), al_at(p1, 2n), al_at(p1, 4n), tsigs1, al_at(p1, 7n), al_at(p1, 8n), al_at(p1, 10n), al_at(p1, 11n))))(),
+          (eqr(xanVcProveDefunEquiv(d1, d2, (tsigs1.get(nm) ?? null), al_at(p1, 0n), al_at(p1, 1n), al_at(p1, 2n), al_at(p1, 4n), tsigs1, al_at(p1, 7n), al_at(p1, 8n), al_at(p1, 10n), al_at(p1, 11n))))(),
           xanVerifyOptEquivDefuns(tail(ds1), tail(ds2), p1, p2, al_wrap((rwCnt + 1n)), al_wrap((vcAcc + head(eqr))), al_wrap((certAcc + tail(eqr))))
         );
       }
@@ -786,7 +786,7 @@ function xanStRefDedup(act, best, keyOrder) {
       null,
       xanListMap(
         ((k) => {
-          return best.get(k);
+          return (best.get(k) ?? null);
         }),
         reverse(keyOrder)
       )
@@ -795,11 +795,11 @@ function xanStRefDedup(act, best, keyOrder) {
     const item = head(act);
     const lin = tail(item);
     const key = tail(lin);
-    const opp = best.get(xanLinNegCoeffs(key, null));
+    const opp = (best.get(xanLinNegCoeffs(key, null)) ?? null);
     if (((!(opp === null)) && ((head(lin) + head(tail(opp))) > 0n))) {
       return cons(cons(item, opp), null);
     } else {
-      const prev = best.get(key);
+      const prev = (best.get(key) ?? null);
       if ((prev === null)) {
         return xanStRefDedup(tail(act), mapPut(best, key, item), cons(key, keyOrder));
       } else if ((head(lin) > head(tail(prev)))) {
@@ -820,7 +820,7 @@ function xanStRefEqPairs(act, tbl, eqs) {
   } else {
     const it = head(act);
     const lin = tail(it);
-    const hit = tbl.get(xanLinNegCoeffs(tail(lin), null));
+    const hit = (tbl.get(xanLinNegCoeffs(tail(lin), null)) ?? null);
     if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
       return xanStRefEqPairs(tail(act), tbl, cons(cons(it, hit), eqs));
     } else {

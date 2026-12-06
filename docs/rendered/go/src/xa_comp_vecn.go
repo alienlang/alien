@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -367,6 +391,8 @@ func xaVecnRolesPush(typ any, rem any) any {
 		}
 	} else if (alAnd(pairp(typ), func() any { return xaProperListP(typ) }) == nil) {
 		return rem
+	} else if alTruthy(xaRecTypeP(typ)) {
+		return xaRecRolesPush(alTail(typ), rem)
 	} else if (symbolp(alHead(typ)) &&
 		alEqual(stringDowncase(alStr(alHead(typ))), "fn") &&
 		pairp(alTail(typ))) {
@@ -397,7 +423,15 @@ func xaVecnRolesLoop(stk any, tpset any, lens any, vals any) any {
 		typ := alHead(it)
 		islen := alTail(it)
 		rem := alTail(stk)
-		if (alTruthy(islen) && symbolp(typ)) {
+		if (alEq(islen, alSym("row")) && symbolp(typ)) {
+			s := stringDowncase(alStr(typ))
+			return xaVecnRolesLoop(
+				rem,
+				tpset,
+				func() any { if alTruthy(xaSbHasP(s, tpset)) { return xaAvlPut(alCat(" row:", s), true, lens) }; return lens }(),
+				vals,
+			)
+		} else if (alTruthy(islen) && symbolp(typ)) {
 			nm := xaVecnLenSymName(typ)
 			if ((!(nm == nil)) && (!(xaSbHasP(nm, tpset) == nil))) {
 				return xaVecnRolesLoop(rem, tpset, xaAvlPut(nm, true, lens), vals)
@@ -464,6 +498,7 @@ func xaVecnChkSigRoles(hi any, args any) any {
 		stk := xaVecnSigRetTypes(alTail(alTail(args)), xaVecnSigParamTypes(nth(1, args), nil))
 		rr := xaVecnRolesLoop(stk, tpset, nil, nil)
 		bad := xaVecnRolesClash(xaAvlKeysStk([]any{alHead(rr)}, nil), alTail(rr))
+		_rw := xaRecChkRowRoles(xaAvlKeysStk([]any{alHead(rr)}, nil), alHead(rr), alTail(rr), nth(0, hi))
 		if (bad == nil) {
 			return true
 		} else {
@@ -1003,7 +1038,12 @@ func xaVecnLenConj(psym any, popt any, peers any, acc any) any {
 // the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
 // emitted), and the nil-tolerant pairwise conjunction otherwise.
 func xaVecnLenGuardOf(psym any, pt any, peers any) any {
-	popt := xaVecnPtypeOptP(pt)
+	return xaVecnLenGuardOpt(psym, xaVecnPtypeOptP(pt), peers)
+}
+
+// `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
+// the caller already knows.
+func xaVecnLenGuardOpt(psym any, popt any, peers any) any {
 	if (peers == nil) {
 		return nil
 	} else if alTruthy(xaVecnPeersAnyOptP(popt, peers)) {
@@ -1013,14 +1053,72 @@ func xaVecnLenGuardOf(psym any, pt any, peers any) any {
 	}
 }
 
-// Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
-// walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
-func xaVecnParamLenGuard(psym any, pt any, rparams any, rptypes any) any {
+// Symbolic-length occurrences `(expr name nullable)` of one parameter or result: the value itself when its type
+// has a symbolic length, then every record field (Wave-T15) with one, read through `__xa_b_map-get`.
+func xaVecnOccsOf(psym any, pt any) any {
 	nm := xaVecnPtypeSym(pt)
+	rs := xaRecLenOccs(psym, pt)
 	if (nm == nil) {
+		return rs
+	} else {
+		return alCons([]any{psym, nm, xaVecnPtypeOptP(pt)}, rs)
+	}
+}
+
+// Every occurrence of the parameters of a reversed prefix, in source order.
+func xaVecnPrefixOccs(rparams any, rptypes any, acc any) any {
+	if ((rparams == nil) || (rptypes == nil)) {
+		return acc
+	} else {
+		return xaVecnPrefixOccs(
+			alTail(rparams),
+			alTail(rptypes),
+			xaAppendFast(xaVecnOccsOf(alHead(rparams), alHead(rptypes)), acc),
+		)
+	}
+}
+
+// Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`.
+func xaVecnOccPeers(occs any, nm any, self any, acc any) any {
+	if (occs == nil) {
+		return reverse(acc)
+	} else if (alEqual(nth(1, alHead(occs)), nm) && (!(alEqual(nth(0, alHead(occs)), self)))) {
+		return xaVecnOccPeers(
+			alTail(occs),
+			nm,
+			self,
+			alCons(alCons(nth(0, alHead(occs)), nth(2, alHead(occs))), acc),
+		)
+	} else {
+		return xaVecnOccPeers(alTail(occs), nm, self, acc)
+	}
+}
+
+// Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
+// ones of `own` itself).
+func xaVecnOccsGuards(own any, prior any, acc any) any {
+	if (own == nil) {
+		return xaVecnConjList(reverse(acc))
+	} else {
+		o := alHead(own)
+		g := xaVecnLenGuardOpt(nth(0, o), nth(2, o), xaVecnOccPeers(prior, nth(1, o), nth(0, o), nil))
+		return xaVecnOccsGuards(
+			alTail(own),
+			xaAppendFast(prior, []any{o}),
+			func() any { if (g == nil) { return acc }; return alCons(g, acc) }(),
+		)
+	}
+}
+
+// Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
+// walked before it, or `nil` when no length of it is symbolic and shared. Record parameters contribute their
+// fields' lengths (Wave-T15), nil-tolerant below an optional key.
+func xaVecnParamLenGuard(psym any, pt any, rparams any, rptypes any) any {
+	own := xaVecnOccsOf(psym, pt)
+	if (own == nil) {
 		return nil
 	} else {
-		return xaVecnLenGuardOf(psym, pt, xaVecnDropSelf(xaVecnLenPeers(rparams, rptypes, nm, nil), psym, nil))
+		return xaVecnOccsGuards(own, xaVecnPrefixOccs(rparams, rptypes, nil), nil)
 	}
 }
 
@@ -1060,7 +1158,7 @@ func xaVecnCwDropTypes(pts any, drops any, acc any) any {
 		return xaVecnCwDropTypes(
 			alTail(pts),
 			func() any { if pairp(drops) { return alTail(drops) }; return nil }(),
-			alCons(func() any { if (pairp(drops) && alTruthy(alHead(drops)) && (xaVecnPtypeSym(alHead(pts)) == nil)) { return 0 }; return alHead(pts) }(), acc),
+			alCons(func() any { if (pairp(drops) && alTruthy(alHead(drops)) && (xaVecnOccsOf(alSym("x"), alHead(pts)) == nil)) { return 0 }; return alHead(pts) }(), acc),
 		)
 	}
 }
@@ -1070,12 +1168,12 @@ func xaVecnCwDropTypes(pts any, drops any, acc any) any {
 // reads as `n`, and without this check a body may return a vector of any length, which later indexes and
 // `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
 func xaVecnRetLenGuard(rsym any, rtype any, params any, ptypes any) any {
-	nm := xaVecnPtypeSym(rtype)
-	if (nm == nil) {
+	own := xaVecnOccsOf(rsym, rtype)
+	if (own == nil) {
 		return nil
 	} else {
 		rp := xaAirLCmodRevParamTypes(params, ptypes, nil, nil)
-		return xaVecnLenGuardOf(rsym, rtype, xaVecnLenPeers(alHead(rp), alTail(rp), nm, nil))
+		return xaVecnOccsGuards(own, xaVecnPrefixOccs(alHead(rp), alTail(rp), nil), nil)
 	}
 }
 

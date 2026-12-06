@@ -107,13 +107,37 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -133,15 +157,39 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 // `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
@@ -1427,7 +1475,7 @@ func xavAmirNhrScanInsts(insts []any, l2b XaiStrSet, strictNoalloc XaiStrSet, ha
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
-		rmask, wmask, _xrm, _xwm := xavAmirRwMasks(ins)
+		rmask, wmask, _, _ := xavAmirRwMasks(ins)
 		d1 := func() any {
 			if ((op == 53) || (op == 59)) {
 				return nil
@@ -1557,12 +1605,12 @@ func xavAmirNhrTeardownFpm(fpm XaiFpMap) XaiFpMap {
 	cs := (alMapGetOr(f1, 39, 0) & 12)
 	if (cs == 0) {
 		if alHas(f1, 39) {
-			return alDel(f1, 39)
+			return alNarrow[XaiFpMap](alDel(f1, 39))
 		} else {
 			return f1
 		}
 	} else {
-		return alPut(f1, 39, cs)
+		return alNarrow[XaiFpMap](alPut(f1, 39, cs))
 	}
 }
 
@@ -2694,18 +2742,18 @@ func xavAmirCslotFillStep(ins []any, prevIns any, rsp int64, fpm XaiFpMap, fpm1 
 		fs := func() any { if pairp(old) { return old }; return []any{0, nil, nil, nil} }()
 		mask := nth(0, fs)
 		if (e == 0) {
-			return alPut(fpm1, 33, []any{(mask | 1), nth(1, fs), nth(2, fs), nth(3, fs)})
+			return alNarrow[XaiFpMap](alPut(fpm1, 33, []any{(mask | 1), nth(1, fs), nth(2, fs), nth(3, fs)}))
 		} else if (e == 8) {
-			return alPut(fpm1, 33, []any{(mask | 2), nth(1, fs), nth(2, fs), nth(3, fs)})
+			return alNarrow[XaiFpMap](alPut(fpm1, 33, []any{(mask | 2), nth(1, fs), nth(2, fs), nth(3, fs)}))
 		} else if (e == 16) {
-			return alPut(fpm1, 33, []any{(mask | 4), rsp, nth(2, fs), nth(3, fs)})
+			return alNarrow[XaiFpMap](alPut(fpm1, 33, []any{(mask | 4), rsp, nth(2, fs), nth(3, fs)}))
 		} else if (e == 24) {
-			return alPut(fpm1, 33, []any{
+			return alNarrow[XaiFpMap](alPut(fpm1, 33, []any{
 				(mask | 8),
 				nth(1, fs),
 				func() any { if (pairp(prevIns) && (xavListLen(prevIns) >= 4)) { return nth(3, prevIns) }; return rsp }(),
 				func() any { if pairp(prevIns) { return nth(2, prevIns) }; return nil }(),
-			})
+			}))
 		} else {
 			return fpm1
 		}
@@ -2726,12 +2774,12 @@ func xavAmirCstackStep(ins []any, fpm XaiFpMap, fpm1 XaiFpMap) XaiFpMap {
 		cs := alMapGetOr(fpm, 35, nil)
 		if alEq(kind, alSym("cslot")) {
 			fs := alMapGetOr(fpm, 33, nil)
-			return alPut(fpm1, 35, alCons(alCons(nth(3, fs), nth(1, fs)), cs))
+			return alNarrow[XaiFpMap](alPut(fpm1, 35, alCons(alCons(nth(3, fs), nth(1, fs)), cs)))
 		} else if (alEq(kind, alSym("cprev")) && pairp(cs)) {
 			if pairp(alTail(cs)) {
-				return alPut(fpm1, 35, alTail(cs))
+				return alNarrow[XaiFpMap](alPut(fpm1, 35, alTail(cs)))
 			} else if alHas(fpm1, 35) {
-				return alDel(fpm1, 35)
+				return alNarrow[XaiFpMap](alDel(fpm1, 35))
 			} else {
 				return fpm1
 			}
@@ -2990,7 +3038,7 @@ func xavAmirPairFpm(ins []any, prevIns any, fpm XaiFpMap) XaiFpMap {
 		f0 := xavFpmDelMask(fpm, xavBit(d))
 		f1 := func() any { if ((xavFpMask(fpm) & xavBit(s)) == 0) { return f0 }; return alPut(f0, d, alSym("raw")) }()
 		if alHas(fpm, alWrap((s + 16))) {
-			return alPut(f1, alWrap((d + 16)), alSym("raw"))
+			return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), alSym("raw")))
 		} else {
 			return f1
 		}
@@ -3083,9 +3131,9 @@ func xavAmirLlblClr(fpm XaiFpMap, mask int64) XaiFpMap {
 		if (e0 == e1) {
 			return f1
 		} else if (e1 == 0) {
-			return alDel(f1, 37)
+			return alNarrow[XaiFpMap](alDel(f1, 37))
 		} else {
-			return alPut(f1, 37, e1)
+			return alNarrow[XaiFpMap](alPut(f1, 37, e1))
 		}
 	}
 }
@@ -3345,12 +3393,12 @@ func xavAmirLlblStep(ins []any, prevIns any, fpm XaiFpMap, fpm1 XaiFpMap, l2b Xa
 	f1 := func() any { if (m2 == 0) { return func() any { if alHas(fpm1, 36) { return alDel(fpm1, 36) }; return fpm1 }() }; return alPut(fpm1, 36, m2) }()
 	if (e2 == 0) {
 		if alHas(f1, 37) {
-			return alDel(f1, 37)
+			return alNarrow[XaiFpMap](alDel(f1, 37))
 		} else {
 			return f1
 		}
 	} else {
-		return alPut(f1, 37, e2)
+		return alNarrow[XaiFpMap](alPut(f1, 37, e2))
 	}
 }
 

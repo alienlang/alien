@@ -462,7 +462,7 @@ export namespace acr_grpc_codec {
     } else {
       const k0 = head(keys);
       const k = stringDowncase(k0);
-      const v0 = md.get(k0);
+      const v0 = (md.get(k0) ?? null);
       const start = mdLeft(v0, 0n, al_len(v0));
       const v = (al_truthy(endsWith(k, "-bin")) ? v0 : al_sub(v0, start, mdRight(v0, start, al_len(v0))));
       if (((!al_truthy(mdNameOk(k))) || al_truthy(mdReserved(k)))) {
@@ -527,9 +527,9 @@ export namespace acr_grpc_codec {
   export function grpcBinaryMetadataValues(md: ReadonlyMap<string, string>, k: string): readonly string[] {
     const multi = mdBinKey(k);
     if (md.has(multi)) {
-      return mdBinDecode(md.get(multi), 0n, null);
+      return mdBinDecode((md.get(multi) ?? null), 0n, null);
     } else if ((al_truthy(endsWith(k, "-bin")) && md.has(k))) {
-      return [md.get(k)];
+      return [(md.get(k) ?? null)];
     } else {
       return null;
     }
@@ -542,7 +542,7 @@ export namespace acr_grpc_codec {
       return acc;
     } else {
       const k = head(keys);
-      const v = hdrs.get(k);
+      const v = (hdrs.get(k) ?? null);
       if (al_truthy(endsWith(k, "-bin"))) {
         const ds = mdBinDecode(v, 0n, null);
         return mdFromWire(hdrs, tail(keys), ((ds === null) ? acc : ((tail(ds) === null) ? mapPut(acc, k, head(ds)) : mapPut(mapPut(acc, k, head(ds)), mdBinKey(k), v))));
@@ -562,7 +562,7 @@ export namespace acr_grpc_codec {
     if ((ps === null)) {
       return acc;
     } else {
-      return pairsToMap(tail(ps), mapPut(acc, head(head(ps)), tail(head(ps))));
+      return pairsToMap(tail(ps), mapPut(acc, head(ps)[0], head(ps)[1]));
     }
   }
 
@@ -666,7 +666,7 @@ export namespace acr_grpc_codec {
       return out;
     } else {
       const k = head(ks);
-      const parts = frags.get(k);
+      const parts = (frags.get(k) ?? null);
       return gsJoinHdrs(frags, tail(ks), mapPut(out, k, bytesConcat(reverse(parts))));
     }
   }
@@ -679,8 +679,8 @@ export namespace acr_grpc_codec {
         (al_truthy(trailersP) ? new Map() : gsJoinHdrs(frags, mapKeys(frags), new Map()))
       );
     } else {
-      const k = head(head(pairs));
-      const v = tail(head(pairs));
+      const k = head(pairs)[0];
+      const v = head(pairs)[1];
       const ps = gsreqhdrsPseudo(r);
       const hs = gsreqhdrsHeaders(r);
       if ((al_len(k) === 0n)) {
@@ -724,9 +724,9 @@ export namespace acr_grpc_codec {
       return r;
     } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
       return gsreqhdrsWithErr(r, "missing required pseudo-header");
-    } else if (((al_len(ps.get(":method")) === 0n) ||
-      (al_len(ps.get(":scheme")) === 0n) ||
-      (al_len(ps.get(":path")) === 0n))) {
+    } else if (((al_len((ps.get(":method") ?? null)) === 0n) ||
+      (al_len((ps.get(":scheme") ?? null)) === 0n) ||
+      (al_len((ps.get(":path") ?? null)) === 0n))) {
       return gsreqhdrsWithErr(r, "empty required pseudo-header");
     } else {
       return r;
@@ -888,7 +888,7 @@ export namespace acr_grpc_codec {
    * and validated custom metadata.
    */
   export function callHeaders(md: ReadonlyMap<string, string>, timeoutMs: bigint): ReadonlyMap<string, string> {
-    const base = new Map([
+    const base = new Map<any, any>([
       ["content-type", "application/grpc"],
       ["te", "trailers"],
       ["user-agent", "alien-grpc/1.0"]

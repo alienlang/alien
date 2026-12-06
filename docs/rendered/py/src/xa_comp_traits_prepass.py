@@ -70,6 +70,8 @@ def xa_raw_type_has_param_loop(stk):
                 al_equal(hs, "tuple") or
                 al_equal(hs, "pid") or
                 al_equal(hs, "or") or
+                al_equal(hs, "record") or
+                al_equal(hs, "!record") or
                 al_truthy(xa_vecn_packed_head_p(hs)) or
                 al_equal(hs, "future")):
                 return True
@@ -216,6 +218,8 @@ def xa_scan_pre_has_typed_p(stk):
                 hn = xa_bi_name(str(hd))
                 if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                     return xa_scan_pre_has_typed_p(rem)
+                elif al_truthy(xa_rec_kw_put_p(hn, args)):
+                    return True
                 elif (al_equal(hn, "lambda") and pairp(args)):
                     lh = xa_parse_lambda_hdr(args)
                     if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) or al_truthy(nth(2, lh))):
@@ -252,6 +256,8 @@ def xa_scan_pre_ho_loop(stk, best):
                 hn = xa_bi_name(str(hd))
                 if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                     return xa_scan_pre_ho_loop(rem, best)
+                elif al_truthy(xa_rec_kw_put_p(hn, args)):
+                    return 3
                 elif al_equal(hn, "xa-try"):
                     if al_truthy(xa_scan_pre_has_typed_p(args)):
                         return 3

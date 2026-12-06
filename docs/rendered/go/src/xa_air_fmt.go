@@ -105,6 +105,31 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -113,7 +138,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 // Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation.
 func xaAirParseType(form any) any {
 	if symbolp(form) {
-		s := symbolToString(form)
+		s := alStr(form)
 		if alTruthy(xaAirTypeValidP(s)) {
 			return xaAirOk(s)
 		} else {
@@ -147,7 +172,7 @@ func xaAirParseType(form any) any {
 // Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 func xaAirParseFact(form any) any {
 	if symbolp(form) {
-		s := symbolToString(form)
+		s := alStr(form)
 		if alTruthy(xaAirFactValidP(s)) {
 			return xaAirOk(s)
 		} else {
@@ -393,11 +418,11 @@ func xaAirSpecialFloatStr(s any) any {
 // Parses an (f ...) float immediate payload, accepting numbers, hex bit patterns, and special floats.
 func xaAirParseOperandF(v any) any {
 	if f64p(v) {
-		return xaAirOk([]any{alSym("imm-f"), f64ToStr(v)})
+		return xaAirOk([]any{alSym("imm-f"), alStr(v)})
 	} else if numberp(v) {
-		return xaAirOk([]any{alSym("imm-f"), f64ToStr(f64(v))})
+		return xaAirOk([]any{alSym("imm-f"), alStr(f64(v))})
 	} else if symbolp(v) {
-		s := symbolToString(v)
+		s := alStr(v)
 		if alTruthy(xaAirHexImmP(s)) {
 			return xaAirOk([]any{alSym("imm-f"), s})
 		} else {
@@ -412,7 +437,7 @@ func xaAirParseOperandF(v any) any {
 		if alTruthy(xaAirHexImmP(v)) {
 			return xaAirOk([]any{alSym("imm-f"), v})
 		} else if alTruthy(xaStdFlLitP(v)) {
-			return xaAirOk([]any{alSym("imm-f"), f64ToStr(f64(v))})
+			return xaAirOk([]any{alSym("imm-f"), alStr(f64(v))})
 		} else {
 			sp := xaAirSpecialFloatStr(v)
 			if stringp(sp) {
@@ -433,7 +458,7 @@ func xaAirParseSimpleOperand(form any) any {
 	} else if alEqual(form, true) {
 		return xaAirOk([]any{alSym("imm-t")})
 	} else if symbolp(form) {
-		s := symbolToString(form)
+		s := alStr(form)
 		if (alLen(s) > 0) {
 			return xaAirOk([]any{alSym("var"), s})
 		} else {
@@ -442,7 +467,7 @@ func xaAirParseSimpleOperand(form any) any {
 	} else if numberp(form) {
 		return xaAirOk([]any{alSym("imm-i"), form})
 	} else if f64p(form) {
-		return xaAirOk([]any{alSym("imm-f"), f64ToStr(form)})
+		return xaAirOk([]any{alSym("imm-f"), alStr(form)})
 	} else if stringp(form) {
 		return xaAirOk([]any{alSym("imm-str"), form})
 	} else if (pairp(form) && alTruthy(xaAirProperListP(form))) {
@@ -455,7 +480,7 @@ func xaAirParseSimpleOperand(form any) any {
 		} else if (alEqual(hd, "sym") && alEqual(n, 2)) {
 			v := nth(1, form)
 			if symbolp(v) {
-				return xaAirOk([]any{alSym("imm-sym"), symbolToString(v)})
+				return xaAirOk([]any{alSym("imm-sym"), alStr(v)})
 			} else if stringp(v) {
 				return xaAirOk([]any{alSym("imm-sym"), stringDowncase(v)})
 			} else {
@@ -778,7 +803,7 @@ func xaAirParseTypeArg0(a0 any) any {
 // Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
 func xaAirParseSymArg0(a0 any) any {
 	if (symbolp(a0) && (!(alEqual(a0, true)))) {
-		s := symbolToString(a0)
+		s := alStr(a0)
 		if (alLen(s) > 0) {
 			return xaAirOk([]any{alSym("imm-sym"), s})
 		} else {
@@ -839,7 +864,7 @@ func xaAirParseSwKey(k any) any {
 	if numberp(k) {
 		return xaAirOk(k)
 	} else if symbolp(k) {
-		s := symbolToString(k)
+		s := alStr(k)
 		if (alLen(s) > 0) {
 			return xaAirOk(s)
 		} else {
@@ -1766,7 +1791,7 @@ func xaAirEntryAliasesOkP(xs any) any {
 	} else {
 		a := alHead(xs)
 		if ((stringp(a) && (alLen(a) > 0)) ||
-			(symbolp(a) && (!(alEqual(a, true))) && (alLen(symbolToString(a)) > 0))) {
+			(symbolp(a) && (!(alEqual(a, true))) && (alLen(alStr(a)) > 0))) {
 			return xaAirEntryAliasesOkP(alTail(xs))
 		} else {
 			return nil
@@ -2068,7 +2093,7 @@ func xaAirFmtType(ty any) string {
 	if stringp(ty) {
 		return xaAirSymRepr(ty)
 	} else if (pairp(ty) && alEqual(alHead(ty), alSym("vec"))) {
-		return xaCat5("(v ", xaAirSymRepr(nth(1, ty)), " ", numberToString(nth(2, ty)), ")")
+		return xaCat5("(v ", xaAirSymRepr(nth(1, ty)), " ", alStr(nth(2, ty)), ")")
 	} else {
 		return "val"
 	}
@@ -2083,13 +2108,13 @@ func xaAirFmtFact(f any) string {
 		if alEqual(hd, "kind") {
 			return alCat("(kind ", alCat(xaAirSymRepr(nth(1, f)), ")"))
 		} else if alEqual(hd, "tag") {
-			return alCat("(tag ", alCat(numberToString(nth(1, f)), ")"))
+			return alCat("(tag ", alCat(alStr(nth(1, f)), ")"))
 		} else if alEqual(hd, "range") {
-			return xaCat5("(range ", numberToString(nth(1, f)), " ", numberToString(nth(2, f)), ")")
+			return xaCat5("(range ", alStr(nth(1, f)), " ", alStr(nth(2, f)), ")")
 		} else if alEqual(hd, "len-of") {
 			return alCat("(len-of ", alCat(xaAirSymRepr(nth(1, f)), ")"))
 		} else if alEqual(hd, "len-is") {
-			return alCat("(len-is ", alCat(numberToString(nth(1, f)), ")"))
+			return alCat("(len-is ", alCat(alStr(nth(1, f)), ")"))
 		} else if alEqual(hd, "len-class") {
 			return alCat("(len-class ", alCat(xaAirSymRepr(nth(1, f)), ")"))
 		} else {
@@ -2153,7 +2178,7 @@ func xaAirFmtSimpleOperand(opnd any) string {
 		if alEqual(tag, alSym("var")) {
 			return xaAirSymRepr(nth(1, opnd))
 		} else if alEqual(tag, alSym("imm-i")) {
-			return xaCat3("(i ", numberToString(nth(1, opnd)), ")")
+			return xaCat3("(i ", alStr(nth(1, opnd)), ")")
 		} else if alEqual(tag, alSym("imm-f")) {
 			return xaAirFmtImmF(nth(1, opnd))
 		} else if alEqual(tag, alSym("imm-nil")) {
@@ -2210,7 +2235,7 @@ func xaAirFmtBlkRefBr(br1 []any) string {
 // Renders a switch arm key as a decimal integer or canonical AIR symbol.
 func xaAirFmtSwKey(k any) string {
 	if numberp(k) {
-		return numberToString(k)
+		return alStr(k)
 	} else {
 		return xaAirSymRepr(k)
 	}
@@ -2314,7 +2339,7 @@ func xaAirFmtAttrsClauses(attrs any, acc any) any {
 // Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
 func xaAirFmtTailClauses(facts any, src any, attrs any) any {
 	c1 := func() any { if (facts == nil) { return nil }; return []any{xaCat3("(facts ", xaAirJoinSp(xaAirFmtFactsLoop(facts, nil)), ")")} }()
-	c2 := func() any { if (src == nil) { return c1 }; return xaAppendFast(c1, []any{xaCat3("(src ", numberToString(src), ")")}) }()
+	c2 := func() any { if (src == nil) { return c1 }; return xaAppendFast(c1, []any{xaCat3("(src ", alStr(src), ")")}) }()
 	c3 := func() any { if (attrs == nil) { return c2 }; return xaAppendFast(c2, xaAirFmtAttrsClauses(attrs, nil)) }()
 	return c3
 }

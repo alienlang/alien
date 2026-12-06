@@ -50,6 +50,8 @@ def xa_gtyp_eff_claim_neg_p(t0, subst):
 def xa_gtyp_any_claim_push(a, b, rem):
     if ((pairp(a) is None) or (pairp(b) is None)):
         return rem
+    elif (al_truthy(xa_gtrec_term_p(a)) and al_truthy(xa_gtrec_term_p(b))):
+        return xa_gtrec_claim_pairs(a, b, rem)
     elif (al_equal(head(a), "fn") and
         al_equal(head(b), "fn") and
         al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b)))):

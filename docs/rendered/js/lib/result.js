@@ -214,7 +214,7 @@ function result__optionToResult(o, e) {
  */
 /** @template K, V @param {ReadonlyMap<K, V>} m @param {K} key @returns {Result__Option<V>} */
 function result__mapGetOpt(m, key) {
-  const val = m.get(key);
+  const val = (m.get(key) ?? null);
   if (((!(val === null)) || m.has(key))) {
     return Result__Some(val);
   } else {

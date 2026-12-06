@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -136,7 +160,7 @@ func alListHeadOr(xs any, d any) any {
 }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -156,7 +180,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
@@ -663,7 +687,7 @@ func xarRenderAndor(hn any, args any, env any, stbl any, lang any) any {
 	} else if (n == 1) {
 		return xarRenderExpr(alHead(args), env, stbl, lang)
 	} else {
-		s, _b := xarRenderAndorTail(hn, args, env, stbl, lang)
+		s, _ := xarRenderAndorTail(hn, args, env, stbl, lang)
 		return s
 	}
 }
@@ -802,8 +826,9 @@ func xarRenderPrelude(body any, lang any) any {
 	names0 := xarHelpersUsedLoop(xarHelperNames(), body, nil)
 	names1 := func() any { if (alEqual(lang, "py") && alTruthy(xarStrContainsP(body, "_AlSym"))) { return alCons("sym", names0) }; return names0 }()
 	names := func() any { if alEqual(lang, "rust") { return xarDropName(names1, "sym") }; return names1 }()
+	t15Pre := xarT15PjtrPrelude(body, lang)
 	if (names == nil) {
-		return ""
+		return t15Pre
 	} else {
 		nset := xarListToSet(names)
 		used0 := func() any { if alHas(nset, "al_or") { return alPut(nset, "al_truthy", true) }; return nset }()
@@ -829,7 +854,7 @@ func xarRenderPrelude(body any, lang any) any {
 				return xarPreludeRust(used)
 			}
 		}()
-		return alCat(cmt, "Alien semantics helpers used below\n", code)
+		return alCat(t15Pre, cmt, "Alien semantics helpers used below\n", code)
 	}
 }
 
@@ -1213,7 +1238,7 @@ func xarPyBindUnique(syms any, env any, lang any, acc any) (any, any) {
 	if (syms == nil) {
 		return reverse(acc), env
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(syms))
+		sym, _, _ := xarSplitLetLhs(alHead(syms))
 		nm, env2 := xarEnvAllocWild(sym, env, lang, true)
 		return xarPyBindUnique(alTail(syms), env2, lang, alCons(nm, acc))
 	}
@@ -1229,7 +1254,7 @@ func xarPyLetExprPrep(bnds any, outerEnv any, env any, stbl any, accPs any, accA
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
 		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
 		rstr := xarRenderExpr(rhs, outerEnv, stbl, "py")
-		sym, _ht, _ty := xarSplitLetLhs(lhs)
+		sym, _, _ := xarSplitLetLhs(lhs)
 		nm, env2 := xarEnvAllocWild(sym, env, "py", true)
 		return xarPyLetExprPrep(alTail(bnds), outerEnv, env2, stbl, alCons(nm, accPs), alCons(rstr, accAs))
 	}
@@ -1269,7 +1294,7 @@ func xarPyLetstarExpr(bnds any, body any, env any, stbl any) any {
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
 		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
 		rstr := xarRenderExpr(rhs, env, stbl, "py")
-		sym, _ht, _ty := xarSplitLetLhs(lhs)
+		sym, _, _ := xarSplitLetLhs(lhs)
 		nm, env2 := xarEnvAllocWild(sym, env, "py", true)
 		inner := xarPyLetstarExpr(alTail(bnds), body, env2, stbl)
 		return xarPyFmtIifeLambda(nm, inner, rstr)
@@ -1451,7 +1476,7 @@ func xarRenderLambdaExpr(params any, rest any, env any, stbl any, lang any) any 
 	hasRet, rawRet, body := xarSplitDefunBody(rest)
 	stblP := xarStblRustDyn(stbl, lang)
 	ps, ptys, hasRest, env2 := xarBindTypedParamsLoop(params, env, stblP, lang, nil, nil)
-	retTyExpr, _hrp, _rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblP, xarEffTpset(nil, stblP), xarEnvToModCtx(env)) }; return alValues(nil, nil, nil) }()
+	retTyExpr, _, _ := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblP, xarEffTpset(nil, stblP), xarEnvToModCtx(env)) }; return alValues(nil, nil, nil) }()
 	if alEqual(lang, "py") {
 		pstr := xarFmtUntypedParams(ps, hasRest, lang, nil)
 		bstr := xarRenderPrognExpr(body, env2, stbl, lang)
@@ -1466,7 +1491,7 @@ func xarRenderLambdaExpr(params any, rest any, env any, stbl any, lang any) any 
 		pstr := func() any { if alTruthy(typed) { return xarFmtTsLambdaParams(ps, ptys, hasRest, nil) }; return xarFmtUntypedParams(ps, hasRest, lang, nil) }()
 		rstr := func() any { if alTruthy(hasRet) { return alCat(": ", xarRenderTypeIn(retTyExpr, "ts", xarEnvKw(env), env2, stbl)) }; return "" }()
 		b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
-		bstr := xarRenderStmts(b1, "ret", 1, env2, stbl, lang, nil)
+		bstr := xarRenderStmts(b1, "ret", 1, env2, xarT15PjtrLambdaTys(stbl, params, "ts"), lang, nil)
 		return alCat("((", pstr, ")", rstr, " => {\n", bstr, "})")
 	} else {
 		typed := alOr(hasRet, func() any { return xarAnyNonnullP(ptys) })
@@ -1586,7 +1611,14 @@ func xarRenderMapExpr(args any, env any, stbl any, lang any) any {
 		return xarLangCase(
 			lang,
 			xarFmtDelim("{", "}", pairs, u, nil, 96),
-			xarFmtDelim("new Map([", "])", pairs, u, nil, 96),
+			xarFmtDelim(
+				func() any { if alEqual(lang, "ts") { return "new Map<any, any>([" }; return "new Map([" }(),
+				"])",
+				pairs,
+				u,
+				nil,
+				96,
+			),
 			xarFmtDelim("HashMap::from([", "])", pairs, u, nil, 96),
 		)
 	}
@@ -1886,7 +1918,7 @@ func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env 
 			alCat(xarWrapRecv(v), ".iter().sum()"),
 		)
 	} else if (alTruthy(xarStrEq2(hn, "map-get", "get")) && (n == 2)) {
-		return alCat(xarWrapRecv(xarRenderExpr(alHead(args), env, stbl, lang)), ".get(", xarRenderExpr(alHead(alTail(args)), env, stbl, lang), ")")
+		return xarT15PjtrRenderGet(args, env, stbl, lang)
 	} else if (alTruthy(xarStrEq2(hn, "map-get-or", "get-or")) && (n == 3)) {
 		return xarPjtrMCallList("al_map_get_or", args, env, stbl, lang)
 	} else if (alTruthy(xarStrEq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
@@ -1965,10 +1997,8 @@ func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env 
 // Render compound and constructor calls before falling back to the scoped function.
 // local
 func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env any, stbl any, lang string) string {
-	if (alEqual(hn, "car") && (n == 1)) {
-		return alCat("head(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
-	} else if (alEqual(hn, "cdr") && (n == 1)) {
-		return alCat("tail(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
+	if (alTruthy(xarStrEq2(hn, "car", "cdr")) && (n == 1)) {
+		return xarT15PjtrRenderCarcdr(hn, alHead(args), env, stbl, lang)
 	} else if (alEqual(hn, "cadr") && (n == 1)) {
 		return alCat("head(tail(", xarRenderExpr(alHead(args), env, stbl, lang), "))")
 	} else if (alEqual(hn, "cddr") && (n == 1)) {
@@ -2055,7 +2085,7 @@ func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env a
 	)) {
 		return xarPjtrMCallList(xarEnvLookupStr(hn, env, lang), args, env, stbl, lang)
 	} else if alTruthy(xarAdtCtorHeadP(hn, env, stbl)) {
-		adtKey, baseKey, vmem, tmod := xarResolveAdtVar(hn, env, stbl)
+		adtKey, baseKey, _, tmod := xarResolveAdtVar(hn, env, stbl)
 		kw := xarEnvKw(env)
 		vname := xarLookupPascalIn(hn, env, stbl, kw, lang)
 		enumRaw := alGet(stbl, adtKey)
@@ -2079,12 +2109,13 @@ func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env a
 				return xarRustCloneBoundArgsTyped(args, vals1, stbl, nil)
 			} else if (alEqual(lang, "rust") &&
 				(!(stbl == nil)) &&
-				alHas(stbl, "__has_traits") &&
 				(alGet(xarEnvRmap(env), rawHd) == nil) &&
-				alTruthy(func() any {
-					tl, mlow := xarMethodTraitIn(rawHd, env, stbl)
-					return alAnd((!(tl == nil)), func() any { return xarTraitOwnsMethodP(tl, mlow, stbl) })
-				}())) {
+				((alHas(stbl, "__has_traits") &&
+						alTruthy(func() any {
+							tl, mlow := xarMethodTraitIn(rawHd, env, stbl)
+							return alAnd((!(tl == nil)), func() any { return xarTraitOwnsMethodP(tl, mlow, stbl) })
+						}())) ||
+					alTruthy(xarT15PjtrRustWhereFnP(rawHd, env, stbl)))) {
 				return xarRustCoerceTraitStrArgs(args, vals1, stbl, nil)
 			} else {
 				return vals1
@@ -2100,9 +2131,16 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 	args := alTail(expr)
 	hn := alStr(hd)
 	n := xarProperListLen(args)
-	if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
+	if alEqual(hn, "__xar_t15_call") {
+		return xarT15PjtrCall(args, env, stbl, lang)
+	} else if (alEqual(lang, "rust") && alEqual(hn, "__xar_t15_clone")) {
+		return alCat(xarRenderExpr(alHead(args), env, stbl, lang), ".clone()")
+	} else if alEqual(hn, "__xar_t15_generic") {
+		return xarT15PjtrGeneric(args, env, stbl, lang)
+	} else if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
 		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
-		vals := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
+		vals1 := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
+		vals := func() any { if (alEqual(lang, "rust") && alTruthy(xarT15PjtrRustWhereFnP(hn, env, stbl))) { return xarRustCoerceTraitStrArgs(args, vals1, stbl, nil) }; return vals1 }()
 		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
 		return alCat(fn, "(", stringJoin(vals, ", "), ")")
 	} else if alEqual(hn, "quote") {
@@ -2307,14 +2345,14 @@ func xarResolveAdtVar(raw any, env any, stbl any) (any, any, any, any) {
 
 // Test whether a call head resolves to a declared ADT variant constructor.
 func xarAdtCtorHeadP(hn any, env any, stbl any) any {
-	ak, _bk, _m, _tm := xarResolveAdtVar(hn, env, stbl)
+	ak, _, _, _ := xarResolveAdtVar(hn, env, stbl)
 	return (!(ak == nil))
 }
 
 // Test whether a bare symbol resolves to a 0-field (unit) ADT variant in the active module scope.
 func xarAdtZeroFieldInP(pat any, env any, stbl any) any {
 	if (symbolp(pat) && (!(stbl == nil))) {
-		ak, bk, _m, _tm := xarResolveAdtVar(alStr(pat), env, stbl)
+		ak, bk, _, _ := xarResolveAdtVar(alStr(pat), env, stbl)
 		return ((!(ak == nil)) && (alGet(stbl, bk) == nil))
 	} else {
 		return nil
@@ -2402,7 +2440,7 @@ func xarRenderExpr(expr any, env any, stbl any, lang any) any {
 		return xarEscapeStr(expr)
 	} else if symbolp(expr) {
 		if ((alGet(xarEnvRmap(env), alStr(expr)) == nil) && alTruthy(xarAdtZeroFieldInP(expr, env, stbl))) {
-			ak, _bk, _m, tmod := xarResolveAdtVar(alStr(expr), env, stbl)
+			ak, _, _, tmod := xarResolveAdtVar(alStr(expr), env, stbl)
 			kw := xarEnvKw(env)
 			vname := xarLookupPascalIn(alStr(expr), env, stbl, kw, lang)
 			if alEqual(lang, "rust") {
@@ -2656,7 +2694,7 @@ func xarPjtrMPatStructIn(hn any, fields any, args any, scrut any, env any, stbl 
 		lang,
 		alCat("isinstance(", scrut, ", ", xarLookupPascalIn(hn, env, stbl, kw, "py"), ")"),
 		func() any {
-			adtKey, _bk, vmem, tmod := xarResolveAdtVar(hn, env, stbl)
+			adtKey, _, vmem, tmod := xarResolveAdtVar(hn, env, stbl)
 			if (!(adtKey == nil)) {
 				tlow := alGet(stbl, adtKey)
 				dkey := func() any { if (tmod == nil) { return tlow }; return alCat(tmod, "/", tlow) }()
@@ -2678,7 +2716,7 @@ func xarPjtrMPatStructIn(hn any, fields any, args any, scrut any, env any, stbl 
 			}
 		}(),
 		func() any {
-			adtKey, _bk, _m, tmod := xarResolveAdtVar(hn, env, stbl)
+			adtKey, _, _, tmod := xarResolveAdtVar(hn, env, stbl)
 			if (!(adtKey == nil)) {
 				enumRaw := alGet(stbl, adtKey)
 				enumKey := func() any { if (tmod == nil) { return enumRaw }; return alCat(tmod, "/", enumRaw) }()
@@ -3366,7 +3404,7 @@ func xarPyPatCanMatchInP(pat any, env any, stbl any, isLast any) any {
 			)
 		} else if alEqual(hn, "cons") {
 			if (xarProperListLen(args) == 2) {
-				heads, _tail, okF := xarPyConsFlatten(pat, env, stbl, nil)
+				heads, _, okF := xarPyConsFlatten(pat, env, stbl, nil)
 				return alAnd(okF, func() any { return xarPyPatsCanMatchInP(heads, env, stbl, true) })
 			} else {
 				return nil
@@ -3444,7 +3482,7 @@ func xarPyMatchAllOkLoop(clauses any, env any, stbl any, isAdt any) any {
 		if (!pairp(cl)) {
 			return nil
 		} else {
-			pat, hasG, _g, _b := xarSplitMatchClause(cl)
+			pat, hasG, _, _ := xarSplitMatchClause(cl)
 			allowWild := alOr((rem == nil), func() any { return hasG })
 			if (alTruthy(isAdt) && alEq(pat, true) && (!alTruthy(allowWild))) {
 				return nil
@@ -3575,7 +3613,7 @@ func xarPyCompilePatIn(pat any, env any, stbl any, guards any, stars any, gid an
 				return alValues(stringJoin(ps, " | "), g2, s2, env2, gid2)
 			}
 		} else if alEqual(hn, "cons") {
-			heads, tailPat, _ok := xarPyConsFlatten(pat, env, stbl, nil)
+			heads, tailPat, _ := xarPyConsFlatten(pat, env, stbl, nil)
 			ps, g1, s1, env1, gid1 := xarPyCompilePatListIn(heads, env, stbl, guards, stars, gid, shared, nil)
 			if (tailPat == nil) {
 				return alValues(alCat("[", stringJoin(ps, ", "), "]"), g1, s1, env1, gid1)
@@ -3639,7 +3677,7 @@ func xarRenderPyMatchClauses(clauses any, mode any, lvl any, env any, stbl any, 
 					return alAnd(isAdt, func() any { return alEq(pat, true) })
 				},
 			)
-			pstr, guards0, stars0, env2, _gid := func() any { if alTruthy(isWild) { return alValues("_", nil, nil, env, 0) }; return xarPyCompilePat(pat, env, stbl, nil, 0) }()
+			pstr, guards0, stars0, env2, _ := func() any { if alTruthy(isWild) { return alValues("_", nil, nil, env, 0) }; return xarPyCompilePat(pat, env, stbl, nil, 0) }()
 			svs := reverse(stars0)
 			g0 := func() any { if alTruthy(hasG) { return xarRenderCond(guard, env2, stbl, "py") }; return nil }()
 			g1 := func() any { if (alTruthy(hasG) && (!(svs == nil))) { return alCat("(lambda ", stringJoin(svs, ", "), ": ", g0, ")(", stringJoin(xarPyStarGuardArgs(svs, nil), ", "), ")") }; return g0 }()
@@ -4048,7 +4086,7 @@ func xarRenderIfMatchClauses(scrut any, clauses any, mode any, lvl any, env any,
 					}()
 					if (hdr == nil) {
 						b0 := xarRenderStmts(body, mode, lvl, env2, stbl2, lang, nil)
-						_e, bs0 := xarEmitPatBinds(bnds, lvl, env, lang, nil)
+						_, bs0 := xarEmitPatBinds(bnds, lvl, env, lang, nil)
 						return bytesConcat(reverse(alCons(b0, alCons(bs0, acc))))
 					} else if alTruthy(isElse) {
 						return bytesConcat(reverse(alCons(bstr, alCons(bndS, alCons(hdr, acc)))))
@@ -4067,7 +4105,7 @@ func xarRenderIfMatchClauses(scrut any, clauses any, mode any, lvl any, env any,
 						)
 					}
 				} else if (alTruthy(first) && alTruthy(isElse)) {
-					_e, bs0 := xarEmitPatBinds(bnds, lvl, env, lang, nil)
+					_, bs0 := xarEmitPatBinds(bnds, lvl, env, lang, nil)
 					b0 := xarRenderStmts(body, mode, lvl, env2, stbl2, lang, nil)
 					return bytesConcat(reverse(alCons(b0, alCons(bs0, acc))))
 				} else {
@@ -4183,7 +4221,7 @@ func xarRustMatchAllOkInP(clauses any, env any, stbl any) any {
 		if (!pairp(cl)) {
 			return nil
 		} else {
-			pat, hasG, _g, _b := xarSplitMatchClause(cl)
+			pat, hasG, _, _ := xarSplitMatchClause(cl)
 			if alTruthy(xarRustPatOkInP(pat, env, stbl, alOr((rem == nil), func() any { return hasG }))) {
 				return xarRustMatchAllOkInP(rem, env, stbl)
 			} else {
@@ -4213,7 +4251,7 @@ func xarRustCompilePatIn(pat any, env any, stbl any, shared any) any {
 		} else if alEqual(nm, "t") {
 			return alValues("true", env)
 		} else if alTruthy(xarAdtZeroFieldInP(pat, env, stbl)) {
-			ak, _bk, _m, tmod := xarResolveAdtVar(nm, env, stbl)
+			ak, _, _, tmod := xarResolveAdtVar(nm, env, stbl)
 			kw := xarStblKw(stbl, "rust")
 			sname := xarLookupPascalIn(nm, env, stbl, kw, "rust")
 			enumRaw := alGet(stbl, ak)
@@ -4243,7 +4281,7 @@ func xarRustCompilePatIn(pat any, env any, stbl any, shared any) any {
 				return alValues(stringJoin(ps, " | "), env2)
 			}
 		} else {
-			ak, _bk, _m, tmod := xarResolveAdtVar(hn, env, stbl)
+			ak, _, _, tmod := xarResolveAdtVar(hn, env, stbl)
 			kw := xarStblKw(stbl, "rust")
 			sname := xarLookupPascalIn(hn, env, stbl, kw, "rust")
 			ctor := func() any {

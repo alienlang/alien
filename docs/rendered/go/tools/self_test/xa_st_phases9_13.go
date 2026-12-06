@@ -114,12 +114,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Return 4 negative type-checker cases (arg mismatch, struct mismatch, bad return type, bad builtin arg).
 func xatP9ErrCases() any {
@@ -208,7 +232,7 @@ func xatRunPhase9(cfg any, td any) any {
 								} else if (!(alEqual(s1, s2))) {
 									return alCat("Phase9 -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2)
 								} else {
-									ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p9-run-all"}, "", "Phase9 -O1 GC64K")
+									ok1g, out1g, _ := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p9-run-all"}, "", "Phase9 -O1 GC64K")
 									if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
 										return alCat("Phase9 -O1 GC64K mismatch: ", out1g)
 									} else {
@@ -2842,7 +2866,7 @@ func xatRunP10b(cliBin any, comp any, td any) any {
 	)
 	return xatChecks(
 		func() any {
-			ok1, out1, err1 := xatExecCheck(
+			ok1, out1, _ := xatExecCheck(
 			[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--bin", bO2},
 			"",
 			"Phase10B build -O2",
@@ -2856,7 +2880,7 @@ func xatRunP10b(cliBin any, comp any, td any) any {
 		_exact(bO2("--call", "clamp", "--args", "(5 1 10)"), "5", "Phase10B -O2 valid clamp"),
 		_exact(bO2("--call", "clamp", "--args", "(5 10 1)"), "10", "Phase10B -O2 stripped requires"),
 		func() any {
-			ok2, out2, err2 := xatExecCheck(
+			ok2, out2, _ := xatExecCheck(
 			[]any{cliBin, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bChk},
 			"",
 			"Phase10B build --check-contracts",

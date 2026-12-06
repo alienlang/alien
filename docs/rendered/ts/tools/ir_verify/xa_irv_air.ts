@@ -550,7 +550,7 @@ export function xavAirCollectTgtsVars(tgts: readonly [string, readonly unknown[]
   if ((tgts === null)) {
     return acc;
   } else {
-    return xavAirCollectTgtsVars(tail(tgts), xavAirOpndsVarsLoop(tail(head(tgts)), acc));
+    return xavAirCollectTgtsVars(tail(tgts), xavAirOpndsVarsLoop(head(tgts)[1], acc));
   }
 }
 
@@ -676,8 +676,8 @@ export function xavAirCheckTgtList(tgts: readonly [string, readonly unknown[]][]
     return [true, reverse(succsAcc), null];
   } else {
     const t1 = head(tgts);
-    const tn = head(t1);
-    const targs = tail(t1);
+    const tn = t1[0];
+    const targs = t1[1];
     if ((!b2i.has(tn))) {
       return [null, null, (fnName + "/" + bname + ": branch/jump to non-existent block '" + tn + "'")];
     } else {
@@ -685,10 +685,10 @@ export function xavAirCheckTgtList(tgts: readonly [string, readonly unknown[]][]
       if ((al_truthy(allowOmitP) && (!al_truthy(head(hm))))) {
         return [null, null, (fnName + "/" + bname + ": h.catch.enter target '" + tn + "' must carry (attrs handler)")];
       } else if (((!(al_truthy(allowOmitP) && (targs === null) && al_truthy(tail(hm)))) &&
-        (!(xavListLen(targs) === b2a.get(tn))))) {
-        return [null, null, (fnName + "/" + bname + ": block arg arity mismatch to '" + tn + "' (got " + al_str(xavListLen(targs)) + ", want " + al_str(b2a.get(tn)) + ")")];
+        (!(xavListLen(targs) === (b2a.get(tn) ?? null))))) {
+        return [null, null, (fnName + "/" + bname + ": block arg arity mismatch to '" + tn + "' (got " + al_str(xavListLen(targs)) + ", want " + al_str((b2a.get(tn) ?? null)) + ")")];
       } else {
-        return xavAirCheckTgtList(tail(tgts), b2i, b2a, b2h, fnName, bname, allowOmitP, cons(b2i.get(tn), succsAcc));
+        return xavAirCheckTgtList(tail(tgts), b2i, b2a, b2h, fnName, bname, allowOmitP, cons((b2i.get(tn) ?? null), succsAcc));
       }
     }
   }
@@ -734,8 +734,8 @@ export function xavAirBuildCfgLoop(blks: readonly unknown[], b2i: XaiStrIntMap, 
       return [null, succsM, predsM, (fnName + "/" + bname + ": " + errT)];
     } else {
       const irefs = xavAirPartitionInstBlkRefs(insts, null, null);
-      const htgts = head(irefs);
-      const otgts = tail(irefs);
+      const htgts = irefs[0];
+      const otgts = irefs[1];
       const [okS, sids1, errS] = xavAirCheckTgtList(xavAppendFast(ttgts, otgts), b2i, b2a, b2h, fnName, bname, null, null);
       if ((okS === null)) {
         return [null, succsM, predsM, errS];
@@ -804,7 +804,7 @@ export function xavAirInterPreds(preds: XaiIntList, reach: XaiIntSet, domM: XaiD
     if ((!reach.has(p))) {
       return xavAirInterPreds(tail(preds), reach, domM, acc);
     } else {
-      const dp = domM.get(p);
+      const dp = (domM.get(p) ?? null);
       return xavAirInterPreds(tail(preds), reach, domM, ((acc === null) ? dp : xavAirMapInter(acc, dp)));
     }
   }
@@ -821,7 +821,7 @@ export function xavAirDomPass(rblks: XaiIntList, reach: XaiIntSet, predsM: XaiIn
     } else {
       const inter = xavAirInterPreds(al_map_get_or(predsM, b, null), reach, domM, null);
       const nd = mapPut(((inter === null) ? new Map() : inter), b, true);
-      const od = domM.get(b);
+      const od = (domM.get(b) ?? null);
       if (al_truthy(xavSetEqP(od, nd))) {
         return xavAirDomPass(tail(rblks), reach, predsM, domM, changed);
       } else {
@@ -938,8 +938,8 @@ export function xavAirCheckUsesList(vars: XaiStrList, bid: bigint, pos: bigint, 
     if ((!defBlk.has(v))) {
       return (fnName + "/" + bname + ": use of undefined SSA value '" + v + "'");
     } else {
-      const db = defBlk.get(v);
-      const dp = defPos.get(v);
+      const db = (defBlk.get(v) ?? null);
+      const dp = (defPos.get(v) ?? null);
       if (((db === bid) && (dp < pos))) {
         return xavAirCheckUsesList(tail(vars), bid, pos, domB, defBlk, defPos, fnName, bname);
       } else if (((!(db === bid)) && domB.has(db))) {
@@ -980,7 +980,7 @@ export function xavAirCheckAllDom(blks: readonly unknown[], reach: XaiIntSet, do
     if ((!reach.has(bid))) {
       return xavAirCheckAllDom(tail(blks), reach, domM, defBlk, defPos, fnName);
     } else {
-      const domB = domM.get(bid);
+      const domB = (domM.get(bid) ?? null);
       const e1 = xavAirCheckBlkDomInsts(insts, bid, 0n, domB, defBlk, defPos, fnName, bname);
       if ((!(e1 === null))) {
         return e1;
@@ -1082,7 +1082,7 @@ export function xavAirInstIsSafepointP(ins: readonly unknown[], fnEffMap: XaiStr
     if ((pairp(c0) && al_equal(xavAirId(head(c0)), "sym") && pairp(tail(c0)))) {
       const cn = xavAirId(nth(1n, c0));
       if (((!(cn === null)) && fnEffMap.has(cn))) {
-        return al_or(fnEffMap.get(cn), () => xavAirClausesHasAttrP(cls, "safepoint"));
+        return al_or((fnEffMap.get(cn) ?? null), () => xavAirClausesHasAttrP(cls, "safepoint"));
       } else {
         return true;
       }
@@ -1199,7 +1199,7 @@ export function xavAirP1StepInsts(insts: readonly unknown[], defd: XaiStrSet, po
         const pois2 = xavAirP1DelDsts(dsts, pois1);
         const defd1 = (al_truthy(spP) ? new Map() : defd);
         const du2 = xavAirP1AddDsts(dsts, op, defd1, untag1);
-        return xavAirP1StepInsts(tail(insts), head(du2), pois2, tail(du2), fnEffMap, fnName, bname);
+        return xavAirP1StepInsts(tail(insts), du2[0], pois2, du2[1], fnEffMap, fnName, bname);
       }
     }
   }
@@ -1257,7 +1257,7 @@ export function xavAirP1PropSuccs(sids: XaiIntList, outSt: XaiP1State, isHandler
     if ((!inM.has(sb))) {
       return xavAirP1PropSuccs(tail(sids), outSt, isHandlerP, mapPut(inM, sb, est), cons(sb, wl));
     } else {
-      const old = inM.get(sb);
+      const old = (inM.get(sb) ?? null);
       const mrg = xavAirP1StMerge(old, est);
       if (al_truthy(xavAirP1StEqP(old, mrg))) {
         return xavAirP1PropSuccs(tail(sids), outSt, isHandlerP, inM, wl);
@@ -1281,7 +1281,7 @@ export function xavAirTermIsSafepointP(term: readonly unknown[], fnEffMap: XaiSt
     if ((pairp(c0) && al_equal(xavAirId(head(c0)), "sym") && pairp(tail(c0)))) {
       const cn = xavAirId(nth(1n, c0));
       if (((!(cn === null)) && fnEffMap.has(cn))) {
-        return al_or(fnEffMap.get(cn), () => xavAirClausesHasAttrP(cls, "safepoint"));
+        return al_or((fnEffMap.get(cn) ?? null), () => xavAirClausesHasAttrP(cls, "safepoint"));
       } else {
         return true;
       }
@@ -1315,12 +1315,12 @@ export function xavAirP1WlLoop(wl: XaiIntList, blkM: XaiInstMap, b2i: XaiStrIntM
   } else {
     const bid = head(wl);
     const rem = tail(wl);
-    const blk = blkM.get(bid);
+    const blk = (blkM.get(bid) ?? null);
     const bname = nth(1n, blk);
     const bparams = nth(2n, blk);
     const insts = nth(3n, blk);
     const term = nth(4n, blk);
-    const ist = inM.get(bid);
+    const ist = (inM.get(bid) ?? null);
     const defd0 = xavAirP1AddParamPtrs(bparams, nth(0n, ist));
     const pois0 = xavAirP1DelDsts(bparams, nth(1n, ist));
     const [okS, outSt, errS] = xavAirP1StepInsts(insts, defd0, pois0, nth(2n, ist), fnEffMap, fnName, bname);
@@ -1349,7 +1349,7 @@ export function xavAirTgtsToIds(tgts: readonly [string, readonly unknown[]][], b
   if ((tgts === null)) {
     return reverse(acc);
   } else {
-    return xavAirTgtsToIds(tail(tgts), b2i, cons(b2i.get(head(head(tgts))), acc));
+    return xavAirTgtsToIds(tail(tgts), b2i, cons((b2i.get(head(tgts)[0]) ?? null), acc));
   }
 }
 
@@ -3555,13 +3555,13 @@ export function xavAirEdgesTypesErr(tgts: readonly [string, readonly unknown[]][
     return null;
   } else {
     const tg = head(tgts);
-    const ptys = al_map_get_or(b2p, head(tg), null);
+    const ptys = al_map_get_or(b2p, tg[0], null);
     return al_or(
-      ((al_truthy(allowOmit) && al_truthy(xavAirHasTyP(ptys, "ptr"))) ? (pfx + "handler block '" + head(tg) + "' cannot take a raw ptr parameter (it is entered after a safepoint)") : ((al_truthy(allowOmit) && (tail(tg) === null)) ? (
+      ((al_truthy(allowOmit) && al_truthy(xavAirHasTyP(ptys, "ptr"))) ? (pfx + "handler block '" + tg[0] + "' cannot take a raw ptr parameter (it is entered after a safepoint)") : ((al_truthy(allowOmit) && (tg[1] === null)) ? (
         al_truthy(xavAirAllValTysP(ptys))
           ? null
-          : (pfx + "handler edge to '" + head(tg) + "' omits its arguments but the target has non-val parameters")
-      ) : xavAirOpndsMatchErr(tail(tg), ptys, valTy, (pfx + "edge to '" + head(tg) + "'"), 0n, null))),
+          : (pfx + "handler edge to '" + tg[0] + "' omits its arguments but the target has non-val parameters")
+      ) : xavAirOpndsMatchErr(tg[1], ptys, valTy, (pfx + "edge to '" + tg[0] + "'"), 0n, null))),
       () => xavAirEdgesTypesErr(tail(tgts), b2p, allowOmit, valTy, pfx)
     );
   }
@@ -3725,7 +3725,7 @@ export function xavAirRtReturnsValP(cn: string | null, sigm: ReadonlyMap<string,
   if ((cn === null)) {
     return null;
   } else if (sigm.has(cn)) {
-    return xavAirAllValTysP(tail(sigm.get(cn)));
+    return xavAirAllValTysP(tail((sigm.get(cn) ?? null)));
   } else if ((al_equal(cn, "rt_call_clo") || al_equal(cn, "rt_call_clo_vec"))) {
     return true;
   } else {
@@ -3746,9 +3746,9 @@ export function xavAirTailcallTypesErr(op: string, args: unknown, cls: unknown, 
   const directP = (al_equal(op, "tailcall") || al_equal(op, "tailcall.u"));
   const sig = xavAirDirectSig(op, args, al_at(env, 1n));
   const cn = xavAirCalleeName(args);
-  if ((al_truthy(head(rg)) && (!al_truthy(xavAirRetGuardKindP(tail(rg)))))) {
+  if ((al_truthy(rg[0]) && (!al_truthy(xavAirRetGuardKindP(rg[1]))))) {
     return ("Invalid ret-guard kind on " + op);
-  } else if ((al_truthy(head(rg)) &&
+  } else if ((al_truthy(rg[0]) &&
     (al_truthy(al_at(env, 5n)) ||
       (!(pairp(frets) && (tail(frets) === null) && al_equal(head(frets), "val")))))) {
     return (op + " ret-guard requires single val return signature");
@@ -3757,7 +3757,7 @@ export function xavAirTailcallTypesErr(op: string, args: unknown, cls: unknown, 
   } else if (al_truthy(directP)) {
     return al_or(
       xavAirOpndsMatchErr(tail(args), head(sig), valTy, (op + " argument"), 0n, null),
-      () => (al_truthy(head(rg)) ? (
+      () => (al_truthy(rg[0]) ? (
         al_truthy(xavAirAllValTysP(tail(sig)))
           ? null
           : (op + " to " + xavAirTyName(cn) + " ret-guard callee must return val results")
@@ -3774,7 +3774,7 @@ export function xavAirTailcallTypesErr(op: string, args: unknown, cls: unknown, 
           : "tailcall.clo requires an all-val caller return signature"
       )
     );
-  } else if ((al_truthy(head(rg)) &&
+  } else if ((al_truthy(rg[0]) &&
     al_equal(op, "tailcall.rt") &&
     (!(al_truthy(xavAirRtReturnsValP(cn, al_at(env, 1n))))))) {
     return ("tailcall.rt ret-guard target must return tagged val: " + xavAirTyName(cn));
@@ -3828,9 +3828,9 @@ export function xavAirCheckBlksTypes(blks: readonly unknown[], env: readonly unk
       al_truthy(e1)
         ? e1
         : al_or(
-          xavAirEdgesTypesErr(tail(irefs), al_at(env, 3n), null, al_at(env, 2n), pfx),
+          xavAirEdgesTypesErr(irefs[1], al_at(env, 3n), null, al_at(env, 2n), pfx),
           () => al_or(
-            xavAirEdgesTypesErr(head(irefs), al_at(env, 3n), true, al_at(env, 2n), pfx),
+            xavAirEdgesTypesErr(irefs[0], al_at(env, 3n), true, al_at(env, 2n), pfx),
             () => al_or(
               xavAirCheckTermTypes(nth(4n, blk), env, pfx),
               () => xavAirCheckBlksTypes(tail(blks), env, fnName)
@@ -4090,7 +4090,7 @@ export function xavAirP1AddParamPtrsAll(ps: XaiStrPairList, m: XaiStrSet): XaiSt
 export function xavAirInitFpMap<K, A, V>(ps: readonly [K, A][], val: V, m: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
   return xavListFold(
     ((acc: ReadonlyMap<K, V>, p: [K, A]): ReadonlyMap<K, V> => {
-      return mapPut(acc, head(p), val);
+      return mapPut(acc, p[0], val);
     }),
     m,
     ps

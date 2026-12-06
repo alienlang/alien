@@ -810,7 +810,7 @@ xa_air_rt_scan_list_bclos(Xs, Stk, Tbl, Seen, Acc) ->
                         true -> case al_truthy(xa_air_rt_air_tag_sym_p(Hd)) of
                             true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc);
                             false ->
-                                S = symbol_to_string(Hd),
+                                S = al_str(Hd),
                                 case al_truthy(xa_air_rt_new_bclo_p(S, Tbl, Seen)) of
                                     true -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, xa_sb_put(S, true, Seen), al_cons(S, Acc));
                                     false -> xa_air_rt_scan_list_bclos(Tl, Stk, Tbl, Seen, Acc)

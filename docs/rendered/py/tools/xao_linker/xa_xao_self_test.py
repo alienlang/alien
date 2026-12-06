@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 41 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 42 fns, 0 structs | 10 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -441,7 +441,10 @@ def xal_run_self_test_sigs() -> str | None:
                             xal_st_sigs_cache(),
                             lambda: al_or(
                                 xal_st_sigs_unique(),
-                                lambda: al_or(xal_st_sigs_effects(), lambda: xal_run_self_test_t14_tgen())
+                                lambda: al_or(
+                                    xal_st_sigs_effects(),
+                                    lambda: al_or(xal_run_self_test_t14_tgen(), lambda: xal_run_self_test_t15())
+                                )
                             )
                         )
                     )
@@ -503,6 +506,41 @@ def xal_run_self_test_xif():
             ),
             ("Self-test failed: xal-iface-header-key changed on body-only edit" if (not (al_truthy(m1) and al_truthy(m2) and al_equal(k1, k2) and (not al_equal(k1, "fh1")))) else ("Self-test failed: xal-iface-header-key missed return-type change" if ((not al_truthy(m3)) or al_equal(k1, k3)) else ("Self-test failed: xal-iface-header-key false positive on untyped file" if al_truthy(m4) else ("Self-test failed: xal-iface-header-key did not fail closed on defmacro" if (not (al_truthy(m5) and al_equal(k5, "fh5"))) else ("Self-test failed: xal-iface-header-key did not fail closed on |...|" if (not (al_truthy(m6) and al_equal(k6, "fh6"))) else xal_run_self_test_t7_types())))))
         )
+
+# Wave-T15 Feature B: signature stubs carrying record types must follow the record grammar (keyword keys, one type
+# or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
+# `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
+def xal_run_self_test_t15_records():
+    if (not al_truthy(xal_xif_valid_stub_p(
+        "f",
+        "(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)"
+    ))):
+        return "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub"
+    elif (not al_truthy(xal_xif_valid_stub_p("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)"))):
+        return "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub"
+    elif (not (al_truthy(xal_xif_valid_stub_p("f", "(def f ((record i64)) -> i64 nil)")) and
+        al_truthy(xal_xif_valid_stub_p("g", "(def g (record x) -> i64 nil)")))):
+        return "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type"
+    elif al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable"
+    elif al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (:k)))) -> i64 nil)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)"
+    elif al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key"
+    elif al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open"
+    elif al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (record (k i64)))) -> i64 nil)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key"
+    elif al_truthy(xal_xif_valid_stub_p("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
+    elif (not al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")"))):
+        return "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
+    elif al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")")):
+        return "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
+    elif (not (xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")") is None)):
+        return "Self-test failed: the t15 feature marker got a duplicate-detection key"
+    else:
+        return None
 
 # Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types.
 def xal_run_self_test_t7_types():
@@ -568,7 +606,7 @@ def xal_run_self_test_t7_types():
                 kt2(mt2)(xal_iface_header_key(src_t7b, "t2")),
                 kt3(mt3)(xal_iface_header_key(src_t7c, "t3"))
             ),
-            ("Self-test failed: xal-iface-header-key failed on effect-poly body-only edit" if (not (al_truthy(me1) and al_truthy(me2) and al_equal(ke1, ke2) and (not al_equal(ke1, "e1")))) else ("Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change" if ((not al_truthy(me3)) or al_equal(ke1, ke3)) else ("Self-test failed: xal-iface-header-key missed fn effect param change" if ((not al_truthy(me4)) or al_equal(ke1, ke4)) else ("Self-test failed: xal-iface-header-key missed !io -> !net cap change" if ((not al_truthy(mc1)) or (not al_truthy(mc2)) or al_equal(kc1, kc2)) else ("Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit" if (not (al_truthy(mt1) and al_truthy(mt2) and al_equal(kt1, kt2) and (not al_equal(kt1, "t1")))) else ("Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change" if ((not al_truthy(mt3)) or al_equal(kt1, kt3)) else xal_run_self_test_t7_multi_unit_eff()))))))
+            ("Self-test failed: xal-iface-header-key failed on effect-poly body-only edit" if (not (al_truthy(me1) and al_truthy(me2) and al_equal(ke1, ke2) and (not al_equal(ke1, "e1")))) else ("Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change" if ((not al_truthy(me3)) or al_equal(ke1, ke3)) else ("Self-test failed: xal-iface-header-key missed fn effect param change" if ((not al_truthy(me4)) or al_equal(ke1, ke4)) else ("Self-test failed: xal-iface-header-key missed !io -> !net cap change" if ((not al_truthy(mc1)) or (not al_truthy(mc2)) or al_equal(kc1, kc2)) else ("Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit" if (not (al_truthy(mt1) and al_truthy(mt2) and al_equal(kt1, kt2) and (not al_equal(kt1, "t1")))) else ("Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change" if ((not al_truthy(mt3)) or al_equal(kt1, kt3)) else al_or(xal_run_self_test_t15_records(), lambda: xal_run_self_test_t7_multi_unit_eff())))))))
         )
 
 # Verify multi-unit XIF1/XSG8 propagation and !e -> (!io !e) header-key invalidation for effect-polymorphic apply-e.
@@ -1530,10 +1568,16 @@ def xal_run_self_test_t14_tgen() -> str | None:
         "(__XA_TGEN_RETRY)"
     ]
     inst = "xfn:m/sort__xat_i64"
-    o1 = xal_st_dup_obj("o11111111_", [inst, "xfn:m/a"], map_put({}, "m/sort__xat_i64", 1))
-    o2 = xal_st_dup_obj("o22222222_", [inst, "xfn:m/b"], map_put({}, "m/sort__xat_i64", 1))
+    gid = map_put(map_put({}, "m/sort__xat_i64", 1), "__xat_gid:m/sort__xat_i64", 77)
+    o1 = xal_st_dup_obj("o11111111_", [inst, "xfn:m/a"], gid)
+    o2 = xal_st_dup_obj("o22222222_", [inst, "xfn:m/b"], gid)
     o3 = xal_st_dup_obj("o33333333_", [inst], {})
     o4 = xal_st_dup_obj("o44444444_", ["xfn:m/a"], {})
+    o5 = xal_st_dup_obj("o55555555_", [inst], map_put(gid, "__xat_gid:m/sort__xat_i64", 78))
+    o6 = xal_st_dup_obj("o66666666_", [inst], map_put({}, "m/sort__xat_i64", 1))
+    clo = "xclo:m/sort__xat_str"
+    o7 = xal_st_dup_obj("o77777777_", [clo], map_put({}, "__xat_gid:m/sort__xat_str", 5))
+    o8 = xal_st_dup_obj("o88888888_", [clo], map_put({}, "__xat_gid:m/sort__xat_str", 6))
     if (not (al_truthy(xal_xif_valid_meta_p(rec_ok)) and
         al_truthy(xal_xif_valid_meta_p(rec_caps)) and
         al_truthy(xal_xif_valid_meta_p(none_ok)) and
@@ -1549,6 +1593,12 @@ def xal_run_self_test_t14_tgen() -> str | None:
         return "Self-test failed: template instances with different exports were folded"
     elif (not al_truthy(xal_st_has_p(xal_check_dup_syms([cons(0, o1), cons(1, o4)]), "is defined by both units"))):
         return "Self-test failed: an ordinary symbol defined by two units was accepted"
+    elif (not al_truthy(xal_st_has_p(xal_check_dup_syms([cons(0, o1), cons(1, o5)]), "differs between"))):
+        return "Self-test failed: generated instances with different body identities were folded (t15c_comdat_assoc_mismatch_rej)"
+    elif (not al_truthy(xal_st_has_p(xal_check_dup_syms([cons(0, o1), cons(1, o6)]), "differs between"))):
+        return "Self-test failed: a generated instance without a body identity was folded"
+    elif (not al_truthy(xal_st_has_p(xal_check_dup_syms([cons(0, o7), cons(1, o8)]), "differs between"))):
+        return "Self-test failed: generated closures with different body identities were folded (t15c_comdat_closure_mismatch_rej)"
     elif (not (al_truthy(xal_comdat_sym_p(inst)) and
         al_truthy(xal_comdat_sym_p("xclo:m/sort__xat_str")) and
         (not al_truthy(xal_comdat_sym_p("xfn:m/sort"))) and

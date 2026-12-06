@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -559,6 +559,7 @@ def xae_parse_trait_hdr(hdr, smap):
         return xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
     else:
         raw = str(head(hdr))
+        _sp = xae_t15_chk_no_lead_space(raw)
         low = string_downcase(raw)
         one = (
             al_bool(al_num_eq(xae_proper_list_len_loop(hdr, 0), 2)) and
@@ -813,10 +814,18 @@ def xae_trait_body_items(xs):
     else:
         return xs
 
-# Name symbol one trait body item declares: a signature's head or a default `(def m ...)`'s method name, or nil.
+# Name symbol one trait body item declares: a signature's head, an associated type `(:type Name ...)`,
+# or a default `(def m ...)`'s method name, or nil.
 def xae_trait_item_head(m):
     if (not pairp(m)):
         return None
+    elif (symbolp(head(m)) and
+        (not (head(m) is None)) and
+        al_equal(string_downcase(str(head(m))), ":type") and
+        pairp(tail(m)) and
+        symbolp(head(tail(m))) and
+        (not (head(tail(m)) is None))):
+        return head(tail(m))
     elif (al_truthy(xae_impl_def_head_p(head(m))) and
         pairp(tail(m)) and
         symbolp(head(tail(m))) and
@@ -903,6 +912,8 @@ def xae_trait_chk_defaults(ms, tname: str, tp: str, sups, smap) -> bool:
 def xae_eval_trait(args, genv):
     if ((not pairp(args)) or (not al_truthy(xae_proper_list_p(args)))):
         return xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+    elif al_truthy(xae_t15_trait_needs_mp_p(args)):
+        return xae_t15_eval_trait(args, genv)
     else:
         smap = xae_genv_structs(genv)
         tname, tp = xae_parse_trait_hdr(head(args), smap)
@@ -1747,6 +1758,256 @@ def xae_impl_chk_pending(ps, smap) -> bool:
         xae_impl_chk_supers(al_at(head(ps), 2), al_at(head(ps), 0), al_at(head(ps), 1), smap)
         return xae_impl_chk_pending(tail(ps), smap)
 
+# Picks elements from `xs` at 0-based indices `idxs` in order for index-mapped supertrait obligations.
+# local
+def xae_t15_pick_idxs(xs, idxs, acc):
+    if (not pairp(idxs)):
+        return reverse(acc)
+    else:
+        return xae_t15_pick_idxs(xs, tail(idxs), cons(xae_list_nth(xs, head(idxs)), acc))
+
+# True when `want` is in `trs` or in the transitive supertraits of any trait in `trs`.
+# local
+def xae_t15_traits_cover_p(trs, want: str, smap, depth: int) -> bool:
+    if ((not pairp(trs)) or (depth > 16)):
+        return None
+    elif al_equal(head(trs), want):
+        return True
+    else:
+        trec = xae_lookup_trait(head(trs), smap)
+        sups = (al_at(trec, 3) if ((not (trec is None)) and (al_len(trec) >= 4)) else None)
+        if al_truthy(xae_t15_traits_cover_p(sups, want, smap, al_wrap((depth + 1)))):
+            return True
+        else:
+            return xae_t15_traits_cover_p(tail(trs), want, smap, depth)
+
+# Expands non-variable type aliases on a single target expression while leaving impl variables intact.
+# local
+def xae_t15_expand_req_ty(ty, tpset, smap):
+    if (symbolp(ty) and (not (ty is None)) and (string_downcase(str(ty)) in tpset)):
+        return ty
+    else:
+        return xae_expand_type(ty, smap, tpset, {}, {})
+
+# Expands non-variable elements across a target tuple.
+# local
+def xae_t15_expand_req_tuple(xs, tpset, smap, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    else:
+        return xae_t15_expand_req_tuple(tail(xs), tpset, smap, cons(xae_t15_expand_req_ty(head(xs), tpset, smap), acc))
+
+# True when every element of `xs` is a concrete symbol not in `tpset`.
+# local
+def xae_t15_all_conc_syms_p(xs, tpset) -> bool:
+    if (not pairp(xs)):
+        return True
+    elif (symbolp(head(xs)) and
+        (not (head(xs) is None)) and
+        (not (string_downcase(str(head(xs))) in tpset))):
+        return xae_t15_all_conc_syms_p(tail(xs), tpset)
+    else:
+        return None
+
+# Binds constructor pattern variables `vars` to argument types `args` in `sub`.
+# local
+def xae_t15_bind_pat_vars(vars, args, sub):
+    if ((not pairp(vars)) or (not pairp(args))):
+        return sub
+    else:
+        return xae_t15_bind_pat_vars(tail(vars), tail(args), map_put(sub, head(vars), head(args)))
+
+# Matches a registered impl pattern tuple `epats` against `req`, returning `(values ok sub)`.
+# local
+def xae_t15_match_epats(epats, req, tpset, smap, sub):
+    if ((epats is None) and (req is None)):
+        return (True, sub)
+    elif ((epats is None) or (req is None)):
+        return (None, sub)
+    else:
+        pat = head(epats)
+        k = al_at(pat, 0)
+        a = xae_t15_expand_req_ty(head(req), tpset, smap)
+        if al_eq(k, sym("var")):
+            return xae_t15_match_epats(tail(epats), tail(req), tpset, smap, map_put(sub, al_at(pat, 1), a))
+        elif al_eq(k, sym("conc")):
+            if (symbolp(a) and
+                (not (a is None)) and
+                (not (string_downcase(str(a)) in tpset)) and
+                al_equal(string_downcase(str(a)), al_at(pat, 1))):
+                return xae_t15_match_epats(tail(epats), tail(req), tpset, smap, sub)
+            else:
+                return (None, sub)
+        elif al_eq(k, sym("ctor")):
+            if (pairp(a) and
+                al_truthy(xae_proper_list_p(a)) and
+                symbolp(head(a)) and
+                (not (head(a) is None)) and
+                al_equal(string_downcase(str(head(a))), al_at(pat, 1)) and
+                al_num_eq(xae_proper_list_len_loop(tail(a), 0), xae_proper_list_len_loop(al_at(pat, 2), 0))):
+                return xae_t15_match_epats(tail(epats), tail(req), tpset, smap, xae_t15_bind_pat_vars(al_at(pat, 2), tail(a), sub))
+            else:
+                return (None, sub)
+        else:
+            return (None, sub)
+
+# Checks every trait in `trs` is entailed for single type `ty` under `tpset`/`cns`.
+# local
+def xae_t15_entail_ty_traits_p(trs, ty, tpset, cns, smap, depth: int) -> bool:
+    if (not pairp(trs)):
+        return True
+    elif al_truthy(xae_t15_entail_tuple_p(head(trs), [ty], tpset, cns, smap, depth)):
+        return xae_t15_entail_ty_traits_p(tail(trs), ty, tpset, cns, smap, depth)
+    else:
+        return None
+
+# Checks every element constraint `(var tr ...)` of a matched parameterized impl against `sub`.
+# local
+def xae_t15_entail_cns_p(ecns, sub, tpset, cns, smap, depth: int) -> bool:
+    if (not pairp(ecns)):
+        return True
+    elif al_truthy(xae_t15_entail_ty_traits_p(tail(head(ecns)), sub.get(head(head(ecns))), tpset, cns, smap, depth)):
+        return xae_t15_entail_cns_p(tail(ecns), sub, tpset, cns, smap, depth)
+    else:
+        return None
+
+# Checks Wave-T11 parameterized impl element trait lists against constructor argument types.
+# local
+def xae_t15_entail_par_args_p(args, traits_list, tpset, cns, smap, depth: int) -> bool:
+    if ((not pairp(args)) or (not pairp(traits_list))):
+        return True
+    elif al_truthy(xae_t15_entail_ty_traits_p(head(traits_list), head(args), tpset, cns, smap, depth)):
+        return xae_t15_entail_par_args_p(tail(args), tail(traits_list), tpset, cns, smap, depth)
+    else:
+        return None
+
+# Searches T15 `__impl_pats` entries for a matching impl whose own element constraints hold under `tpset`/`cns`.
+# local
+def xae_t15_entail_pats_loop(entries, req, tpset, cns, smap, depth: int) -> bool:
+    if (not pairp(entries)):
+        return None
+    else:
+        e = head(entries)
+        ok, sub = xae_t15_match_epats(al_at(e, 1), req, tpset, smap, {})
+        if (al_truthy(ok) and
+            al_truthy(xae_t15_entail_cns_p(al_at(e, 2), sub, tpset, cns, smap, al_wrap((depth + 1))))):
+            return True
+        else:
+            return xae_t15_entail_pats_loop(tail(entries), req, tpset, cns, smap, depth)
+
+# Lowercases concrete symbol elements into a list of strings for tuple-key lookup.
+# local
+def xae_t15_req_sym_strs(xs, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    else:
+        return xae_t15_req_sym_strs(tail(xs), cons(string_downcase(str(head(xs))), acc))
+
+# True when target tuple `req` implements trait `tr` under impl variables `tpset` and bounds `cns`.
+# local
+def xae_t15_entail_tuple_p(tr: str, req, tpset, cns, smap, depth: int) -> bool:
+    if ((depth > 16) or (not pairp(req))):
+        return None
+    elif (tail(req) is None):
+        ty = xae_t15_expand_req_ty(head(req), tpset, smap)
+        if (symbolp(ty) and (not (ty is None)) and (string_downcase(str(ty)) in tpset)):
+            return xae_t15_traits_cover_p(xae_tcon_traits_of(cns, string_downcase(str(ty))), tr, smap, 0)
+        elif (symbolp(ty) and (not (ty is None))):
+            return (
+                True
+                if (not (xae_trait_resolve_name(tr, string_downcase(str(ty)), smap) is None))
+                else xae_t15_entail_pats_loop(al_map_get_or(smap, string_to_symbol(("__impl_pats:" + tr)), None), [ty], tpset, cns, smap, depth)
+            )
+        elif (pairp(ty) and
+            al_truthy(xae_proper_list_p(ty)) and
+            symbolp(head(ty)) and
+            (not (head(ty) is None))):
+            ctor = string_downcase(str(head(ty)))
+            par = smap.get(xae_impl_par_key(tr, ctor))
+            if ((not (par is None)) and
+                al_num_eq(xae_proper_list_len_loop(al_at(par, 1), 0), xae_proper_list_len_loop(tail(ty), 0)) and
+                al_truthy(xae_t15_entail_par_args_p(tail(ty), al_at(par, 2), tpset, cns, smap, al_wrap((depth + 1))))):
+                return True
+            else:
+                return xae_t15_entail_pats_loop(al_map_get_or(smap, string_to_symbol(("__impl_pats:" + tr)), None), [ty], tpset, cns, smap, depth)
+        else:
+            return None
+    else:
+        ereq = xae_t15_expand_req_tuple(req, tpset, smap, None)
+        return al_or(
+            (
+                al_bool((not (xae_lookup_impl(tr, xae_t15_tuple_key(xae_t15_req_sym_strs(ereq, None)), smap) is None)))
+                if al_truthy(xae_t15_all_conc_syms_p(ereq, tpset))
+                else None
+            ),
+            lambda: xae_t15_entail_pats_loop(al_map_get_or(smap, string_to_symbol(("__impl_pats:" + tr)), None), ereq, tpset, cns, smap, depth)
+        )
+
+# Checks all index-mapped supertrait obligations of one Wave-T15 impl.
+# local
+def xae_t15_chk_pending_supers(smaps, tname: str, targets, tpset, cns, smap) -> bool:
+    if (not pairp(smaps)):
+        return True
+    else:
+        sm = head(smaps)
+        slow = head(sm)
+        req = xae_t15_pick_idxs(targets, tail(sm), None)
+        if al_truthy(xae_t15_entail_tuple_p(slow, req, tpset, cns, smap, 0)):
+            return xae_t15_chk_pending_supers(tail(smaps), tname, targets, tpset, cns, smap)
+        else:
+            return xae_raise(
+                ("Impl error: " + (
+                    ("type " + xae_format_sexp(head(req)))
+                    if (tail(req) is None)
+                    else ("types " + xae_format_sexp(req))
+                ) + " must implement supertrait " + slow + " required by " + tname)
+            )
+
+# Checks one associated type's declared trait bounds against the type an impl bound it to.
+# local
+def xae_t15_chk_one_abound(bnds, anm: str, tname: str, key: str, bty, tpset, cns, smap) -> bool:
+    if (not pairp(bnds)):
+        return True
+    elif al_truthy(xae_t15_entail_tuple_p(head(bnds), [bty], tpset, cns, smap, 0)):
+        return xae_t15_chk_one_abound(tail(bnds), anm, tname, key, bty, tpset, cns, smap)
+    else:
+        return xae_raise(("Impl error: associated type " + anm + " of impl of trait " + tname + " for " + key + " is bound to " + xae_format_sexp(bty) + ", which does not implement its bound " + head(bnds)))
+
+# Checks all declared associated-type bounds for one Wave-T15 impl.
+# local
+def xae_t15_chk_pending_abounds(assocs, tname: str, key: str, abinds, tpset, cns, smap) -> bool:
+    if (not pairp(assocs)):
+        return True
+    else:
+        a = head(assocs)
+        anm = al_at(a, 0)
+        bnds = al_at(a, 1)
+        bty = (abinds.get(anm) if (anm in abinds) else abinds.get(xae_base_name(anm)))
+        if (pairp(bnds) and (not (bty is None))):
+            xae_t15_chk_one_abound(bnds, anm, tname, key, bty, tpset, cns, smap)
+        else:
+            True
+        return xae_t15_chk_pending_abounds(tail(assocs), tname, key, abinds, tpset, cns, smap)
+
+# End-of-load audit verifying index-mapped supertraits and associated-type bounds for every Wave-T15 impl.
+def xae_t15_chk_pending(ps, smap) -> bool:
+    if (not pairp(ps)):
+        return True
+    else:
+        p = head(ps)
+        tname = al_at(p, 0)
+        key = al_at(p, 1)
+        targets = al_at(p, 2)
+        tpset = al_at(p, 3)
+        cns = al_at(p, 4)
+        abinds = al_at(p, 5)
+        trec = al_at(p, 6)
+        smaps = (al_at(trec, 6) if (al_len(trec) >= 7) else None)
+        assocs = xae_t15_trec_assocs(trec)
+        xae_t15_chk_pending_supers(smaps, tname, targets, tpset, cns, smap)
+        xae_t15_chk_pending_abounds(assocs, tname, key, abinds, tpset, cns, smap)
+        return xae_t15_chk_pending(tail(ps), smap)
+
 # Shared tail of plain and parameterized impls: method clauses, inherited defaults, completeness, then registration
 # of the method table (and of a parameterized impl's element constraints `par`) plus the deferred supertrait audit.
 def xae_impl_finish(dfs, trec, tname: str, ty: str, tysym, btp, par, genv):
@@ -1775,7 +2036,9 @@ def xae_impl_chk_complete(ms, tbl, tname: str, ty: str):
 # unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
 # parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
 def xae_eval_impl(args, genv):
-    if (al_truthy(xae_impl_par_form_p(args)) and
+    if al_truthy(xae_t15_impl_needs_mp_p(args, xae_genv_structs(genv))):
+        return xae_t15_eval_impl(args, genv)
+    elif (al_truthy(xae_impl_par_form_p(args)) and
         (not al_truthy(xae_impl_plain_hdr_p(head(args), xae_genv_structs(genv))))):
         return xae_eval_impl_par(args, genv)
     elif ((not pairp(args)) or
@@ -1803,35 +2066,10 @@ def xae_eval_impl(args, genv):
         else:
             return xae_impl_finish(tail(args), trec, tname, ty, tysym, {}, None, genv)
 
-# Recognizes the Wave-T11 parameterized impl shape `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: a type
-# parameter list followed by a `(Trait <type application>)` header (a plain impl's second item is a def clause).
+# Recognizes a parameterized impl using the shared Section 2.2 rule: the second element is a proper list
+# whose head is a symbol whose base name is none of def/defun/def-/defun-local and is not a keyword.
 def xae_impl_par_form_p(args) -> bool:
-    return (
-        (
-            (
-                (
-                    (
-                        lambda h:
-                            (
-                                pairp(h) and
-                                (
-                                    al_bool(al_num_eq(xae_proper_list_len_loop(h, 0), 2)) and
-                                    (symbolp(head(h)) and (al_bool((not (head(h) is None))) and pairp(head(tail(h)))))
-                                )
-                            )
-                    )(head(tail(args)))
-                    if al_truthy(xae_proper_list_p(head(args)))
-                    else None
-                )
-                if al_truthy(xae_proper_list_p(args))
-                else None
-            )
-            if pairp(tail(args))
-            else None
-        )
-        if pairp(args)
-        else None
-    )
+    return xae_t15_impl_par_form_p(args)
 
 # Recognizes a plain `(KnownTrait Type)` impl header, so a malformed plain impl whose first method clause happens to
 # look like a `(Trait (Ctor a))` header still reports the plain impl's own diagnostic.
@@ -1944,7 +2182,7 @@ def xae_eval_impl_par(args, genv):
     else:
         key = string_downcase(str(head(tysym)))
         kind, arity = xae_impl_par_ctor(key, smap)
-        tps, eps, cns = xae_parse_fn_tparams_loop(head(args), ("impl " + tname), {}, None, None, None)
+        tps, eps, cns, _wc = xae_parse_fn_tparams_loop(head(args), ("impl " + tname), {}, None, None, None)
         if al_equal(kind, ""):
             return xae_raise(("Impl error: invalid target type " + xae_format_sexp(tysym) + " for trait " + tname))
         elif pairp(eps):
@@ -2967,6 +3205,8 @@ def xae_xat_audit_call(hn: str, args, atys, sh, smap, chk_impls: bool) -> str:
                 got = xae_proper_list_len_loop(args, 0)
                 if (not al_num_eq(got, ar)):
                     return xae_raise(("Type error: trait method " + hn + " expects " + str(ar) + " arguments"))
+                elif al_truthy(xae_t15_mp_trait_p(trec)):
+                    return ""
                 else:
                     dty = xae_xat_disp_ty(ps, atys, tp, tr, self, got, smap)
                     if (al_truthy(chk_impls) and

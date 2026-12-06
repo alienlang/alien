@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 180 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -302,7 +304,7 @@ pub fn xac_sym_names_loop(xs: Vec<Val>, acc: XacStrlist) -> XacStrlist {
 
 /// Apply an (import ...) form's exported type declarations into the current scope's type map.
 pub fn xac_apply_imp_types(f: (Val, Val), cur_mod: Val, tmap: XacStrintmap, mexps: XacOpts, mtyps: XacModtypemap) -> XacStrintmap {
-    if (!(pairp(tail(f)) && symbolp(head(tail(f))))) {
+    if (!(pairp(f.1) && symbolp(head(tail(f))))) {
         tmap
     } else {
         let tm = string_downcase(head(tail(f)).to_string());
@@ -851,10 +853,50 @@ pub fn xac_is_impl_form_p(f: Val) -> bool {
     )
 }
 
-/// Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
-/// whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+/// Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
+/// parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
+/// `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
+/// `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
 pub fn xac_impl_constrained_p(f: Val) -> bool {
-    (if al_truthy(&(xac_is_impl_form_p(f))) { pairp(head(head(tail(f)))) } else { None })
+    if al_truthy(&(xac_is_impl_form_p(f))) {
+        if pairp(tail(f)) {
+            if pairp(tail(tail(f))) {
+                {
+                    let y = head(tail(tail(f)));
+                    if pairp(y) {
+                        if symbolp(head(y)) {
+                            if (!head(y).is_none()) {
+                                if (xac_proper_list_len_loop(y, 0) >= 1) {
+                                    {
+                                        let h = string_downcase(head(y).to_string());
+                                        (!((h == "def") ||
+                                            (h == "defun") ||
+                                            (h == "def-") ||
+                                            (h == "defun-local") ||
+                                            ((h.len() > 0) && (al_at(h, 0) == 58))))
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
@@ -1387,7 +1429,7 @@ pub fn xac_prune_tdecls(forms: Val, acc: (HashMap<String, Val>, XacStrset)) -> (
         if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f))) {
             xac_prune_tdecls(rem, xac_prune_tdecls(tail(tail(f)), acc))
         } else if al_truthy(&(xac_prune_tdecl_p(f))) {
-            xac_prune_tdecls(rem, xac_prune_tdecl_add(f, head(acc), tail(acc)))
+            xac_prune_tdecls(rem, xac_prune_tdecl_add(f, acc.0, acc.1))
         } else {
             xac_prune_tdecls(rem, acc)
         }
@@ -3203,7 +3245,7 @@ pub fn xac_run_opt_for_verify_native(opts: XacOpts, self_dir: String, verify_bin
                 let tmp_opt = xac_path_join(tmp_dir, "opt.aln");
                 let snap_opt = xac_path_join(tmp_dir, "opt_snap.aln");
                 let want_stats = opts.get("opt-stats");
-                let cmd = vec![opt_bin, "--file", src_path, "--out", tmp_opt, "--stats"];
+                let cmd = vec![opt_bin, "--file", src_path, "--out", tmp_opt, "--stats", "--equiv-orig"];
                 let ex = sys_exec(cmd, "");
                 let rc = nth(0, ex);
                 let out = nth(1, ex);

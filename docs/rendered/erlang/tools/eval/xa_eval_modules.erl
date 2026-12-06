@@ -1819,75 +1819,78 @@ xae_mod_type_expr_p(Expr, Typs, Aliases, Modmap, Tpset) ->
                     IsBang = xae_sym_bang_p(Hd),
                     S = xae_unbang_type_str(Hd),
                     N = xae_proper_list_len_loop(Args, 0),
-                    case (al_truthy(IsBang) andalso (S =:= "vec")) of
-                        true -> case (N =:= 1) of
-                            true ->
-                                xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
-                            false -> nil
-                        end;
-                        false -> case (al_truthy(IsBang) andalso (S =:= "map")) of
-                            true -> case (N =:= 2) of
+                    case al_truthy(xae_t15_record_head_p(S)) of
+                        true -> true;
+                        false -> case (al_truthy(IsBang) andalso (S =:= "vec")) of
+                            true -> case (N =:= 1) of
                                 true ->
-                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                    xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                 false -> nil
                             end;
-                            false -> case al_truthy(IsBang) of
-                                true -> nil;
-                                false -> case ((S =:= "list") orelse
-                                    (S =:= "vec") orelse
-                                    (S =:= "pvec") orelse
-                                    (S =:= "?") orelse
-                                    (S =:= "future")) of
-                                    true -> case (N =:= 1) of
-                                        true ->
-                                            xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
-                                        false -> nil
-                                    end;
-                                    false -> case ((S =:= "map") orelse (S =:= "pair")) of
-                                        true -> case (N =:= 2) of
+                            false -> case (al_truthy(IsBang) andalso (S =:= "map")) of
+                                true -> case (N =:= 2) of
+                                    true ->
+                                        xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                    false -> nil
+                                end;
+                                false -> case al_truthy(IsBang) of
+                                    true -> nil;
+                                    false -> case ((S =:= "list") orelse
+                                        (S =:= "vec") orelse
+                                        (S =:= "pvec") orelse
+                                        (S =:= "?") orelse
+                                        (S =:= "future")) of
+                                        true -> case (N =:= 1) of
                                             true ->
-                                                xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                             false -> nil
                                         end;
-                                        false -> case ((S =:= "values") orelse (S =:= "tuple")) of
-                                            true -> case (N >= 1) of
+                                        false -> case ((S =:= "map") orelse (S =:= "pair")) of
+                                            true -> case (N =:= 2) of
                                                 true ->
                                                     xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
                                                 false -> nil
                                             end;
-                                            false -> case (S =:= "struct") of
-                                                true -> case (N =:= 1) of
+                                            false -> case ((S =:= "values") orelse (S =:= "tuple")) of
+                                                true -> case (N >= 1) of
                                                     true ->
-                                                        xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
+                                                        xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
                                                     false -> nil
                                                 end;
-                                                false -> case ((S =:= "fn") orelse (S =:= "function")) of
-                                                    true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                false -> case (S =:= "struct") of
+                                                    true -> case (N =:= 1) of
                                                         true ->
-                                                            case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
-                                                                true ->
-                                                                    case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
-                                                                        true ->
-                                                                            xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
+                                                            xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
                                                         false -> nil
                                                     end;
-                                                    false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
-                                                    case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
-                                                        true ->
-                                                            case (Ar_1 > 0) of
-                                                                true ->
-                                                                    case (N =:= Ar_1) of
-                                                                        true ->
-                                                                            xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
+                                                    false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                        true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                            true ->
+                                                                case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
+                                                                    true ->
+                                                                        case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
+                                                                            true ->
+                                                                                xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                        false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
+                                                        case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
+                                                            true ->
+                                                                case (Ar_1 > 0) of
+                                                                    true ->
+                                                                        case (N =:= Ar_1) of
+                                                                            true ->
+                                                                                xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end
                                                     end
                                                 end
                                             end
@@ -2305,19 +2308,22 @@ xae_mod_rw_trait_msig(Rest, Lex, Tpset, Env) ->
 %% is qualified like an impl method, with the trait's type parameter kept unqualified.
 % -spec xae_mod_rw_trait_method(any(), any(), any(), any(), string()) -> any().
 xae_mod_rw_trait_method(M, Curmod, Tpset, Env, Tdisp) ->
-    case ((is_list(M) andalso M =/= []) andalso al_truthy(xae_impl_def_head_p(al_car(M)))) of
-        true -> xae_mod_rw_impl_method(M, Curmod, xae_mod_env_with_tpset(Env, Tpset), Tdisp);
-        false -> case (not ((is_list(M) andalso M =/= []) andalso
-            is_atom(al_car(M)) andalso
-            (not al_null(al_car(M))) andalso
-            al_truthy(xae_proper_list_p(M)) andalso
-            al_pairp(al_cdr(M)))) of
-            true -> M;
-            false -> Nm = xae_mod_qualify_trait_binder(al_car(M), Curmod, Tdisp),
-            Env1 = xae_mod_env_with_tpset(Env, Tpset),
-            Pr = xae_mod_rw_params(al_car(al_cdr(M)), #{}, Env1),
-            Nsig = xae_mod_rw_trait_msig(al_cdr(al_cdr(M)), al_cdr(Pr), Tpset, Env1),
-            [Nm | al_cons(al_car(Pr), Nsig)]
+    case al_truthy(xae_t15_assoc_form_p(M)) of
+        true -> xae_t15_mod_rw_assoc_decl(M, Curmod, Env, Tdisp);
+        false -> case ((is_list(M) andalso M =/= []) andalso al_truthy(xae_impl_def_head_p(al_car(M)))) of
+            true -> xae_mod_rw_impl_method(M, Curmod, xae_mod_env_with_tpset(Env, Tpset), Tdisp);
+            false -> case (not ((is_list(M) andalso M =/= []) andalso
+                is_atom(al_car(M)) andalso
+                (not al_null(al_car(M))) andalso
+                al_truthy(xae_proper_list_p(M)) andalso
+                al_pairp(al_cdr(M)))) of
+                true -> M;
+                false -> Nm = xae_mod_qualify_trait_binder(al_car(M), Curmod, Tdisp),
+                Env1 = xae_mod_env_with_tpset(Env, Tpset),
+                Pr = xae_mod_rw_params(al_car(al_cdr(M)), #{}, Env1),
+                Nsig = xae_mod_rw_trait_msig(al_cdr(al_cdr(M)), al_cdr(Pr), Tpset, Env1),
+                [Nm | al_cons(al_car(Pr), Nsig)]
+            end
         end
     end.
 
@@ -2429,17 +2435,18 @@ xae_mod_tp_set(Ps, Acc) ->
 %% module writing the impl, and its signature, contracts and body are resolved in that module's scope.
 % -spec xae_mod_rw_impl_method(any(), any(), any(), string()) -> any().
 xae_mod_rw_impl_method(D, Curmod, Env, Tdisp) ->
-    case (not ((is_list(D) andalso D =/= []) andalso
-        is_atom(al_car(D)) andalso
-        al_truthy(xae_proper_list_p(D)) andalso
-        al_truthy(xae_impl_def_head_p(al_car(D))) andalso
-        al_pairp(al_cdr(D)) andalso
-        is_atom(al_car(al_cdr(D))) andalso
-        (not al_null(al_car(al_cdr(D)))) andalso
-        al_pairp(al_cdr(al_cdr(D))))) of
-        true -> D;
-        false ->
-            Nm = xae_mod_qualify_trait_binder(al_car(al_cdr(D)), Curmod, Tdisp),
+    case al_truthy(xae_t15_assoc_form_p(D)) of
+        true -> xae_t15_mod_rw_assoc_bind(D, Env);
+        false -> case (not ((is_list(D) andalso D =/= []) andalso
+            is_atom(al_car(D)) andalso
+            al_truthy(xae_proper_list_p(D)) andalso
+            al_truthy(xae_impl_def_head_p(al_car(D))) andalso
+            al_pairp(al_cdr(D)) andalso
+            is_atom(al_car(al_cdr(D))) andalso
+            (not al_null(al_car(al_cdr(D)))) andalso
+            al_pairp(al_cdr(al_cdr(D))))) of
+            true -> D;
+            false -> Nm = xae_mod_qualify_trait_binder(al_car(al_cdr(D)), Curmod, Tdisp),
             Pr = xae_mod_rw_params(al_nth(2, D), #{}, Env),
             Lex = al_cdr(Pr),
             After = al_cdr(al_cdr(al_cdr(D))),
@@ -2478,6 +2485,7 @@ xae_mod_rw_impl_method(D, Curmod, Env, Tdisp) ->
                 false -> Withcap
             end,
             [al_car(D) | [Nm | al_cons(al_car(Pr), Nrest)]]
+        end
     end.
 
 %% Qualifies every method of one impl block.
@@ -2536,11 +2544,11 @@ xae_mod_rw_impl_par_form(F, Env) ->
     Env1 = xae_mod_env_with_tpset(Env, Tpset),
     Ncs = xae_mod_rw_hdr_tcons(Cs, Env, nil),
     Ntr = xae_mod_rw_sym(al_car(H), #{}, nil, Env),
-    Nty = xae_mod_rw_type(al_car(al_cdr(H)), Tpset, Env1),
+    Ntys = xae_mod_rw_type_list(al_cdr(H), Tpset, Env1, nil),
     Nds = xae_mod_rw_impl_methods(al_cdr(al_cdr(al_cdr(F))), Curmod, Env1, Tdisp, nil),
-    [al_car(F) | [Ncs | al_cons([Ntr, Nty], Nds)]].
+    [al_car(F) | [Ncs | al_cons(al_cons(Ntr, Ntys), Nds)]].
 
-%% Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+%% Qualifies a plain `(impl (Trait Type ...) defs ...)` (see xae-mod-rw-impl-form).
 xae_mod_rw_impl_plain_form(F, Env) ->
     Curmod = al_at(Env, 0),
     Hdr = case al_pairp(al_cdr(F)) of
@@ -2549,16 +2557,16 @@ xae_mod_rw_impl_plain_form(F, Env) ->
     end,
     case (not (al_truthy(xae_proper_list_p(F)) andalso
         (is_list(Hdr) andalso Hdr =/= []) andalso
-        (xae_proper_list_len_loop(Hdr, 0) =:= 2) andalso
+        (xae_proper_list_len_loop(Hdr, 0) >= 2) andalso
         is_atom(al_car(Hdr)) andalso
         (not al_null(al_car(Hdr))))) of
         true -> xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
         false ->
             Tdisp = string:lowercase(al_str(al_car(Hdr))),
             Ntr = xae_mod_rw_sym(al_car(Hdr), #{}, nil, Env),
-            Nty = xae_mod_rw_type(al_car(al_cdr(Hdr)), #{}, Env),
+            Ntys = xae_mod_rw_type_list(al_cdr(Hdr), #{}, Env, nil),
             Nds = xae_mod_rw_impl_methods(al_cdr(al_cdr(F)), Curmod, Env, Tdisp, nil),
-            [al_car(F) | al_cons([Ntr, Nty], Nds)]
+            [al_car(F) | al_cons(al_cons(Ntr, Ntys), Nds)]
     end.
 
 %% Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
@@ -2596,7 +2604,12 @@ xae_mod_rw_hdr_tcons(Ps, Env, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (not (is_list(Ps) andalso Ps =/= [])) of
             true -> xae_rev_onto(Acc, Ps);
-            false -> xae_mod_rw_hdr_tcons(al_cdr(Ps), Env, al_cons(xae_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+            false -> case (is_atom(al_car(Ps)) andalso
+                (not al_null(al_car(Ps))) andalso
+                (string:lowercase(al_str(al_car(Ps))) =:= ":where")) of
+                true -> (lists:reverse(Acc) ++ al_cons(al_car(Ps), xae_t15_mod_rw_where_list(al_cdr(Ps), Env, nil)));
+                false -> xae_mod_rw_hdr_tcons(al_cdr(Ps), Env, al_cons(xae_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+            end
         end
     end.
 

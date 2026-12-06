@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -302,6 +304,8 @@ pub fn xar_go_helper_names() -> XarStrlist {
         "alPut",
         "alHas",
         "alDel",
+        "alNarrow",
+        "alSliceHeadOpt",
         "alApply",
         "alAssert",
         "alBigInt",
@@ -825,6 +829,10 @@ pub fn xar_go_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val)
             xar_t12_refine_note(ty),
             "go"
         )
+    } else if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_render_record(ty, "go", kw, env, stbl, eff_tp)
+    } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
+        xar_t15_go_proj_type(ty, kw, env, stbl, eff_tp)
     } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         let raw_sym = if al_truthy(&(isb)) {
@@ -1420,6 +1428,13 @@ pub fn xar_go_render_ret_expr(expr: Val, env: Val, stbl: Val) -> Val {
         (xar_proper_list_len(tail(expr)) >= 2) &&
         (!(al_truthy(&(xar_all_static_bool_p(tail(expr), env)))))) {
         xar_go_render_cond(expr, env, stbl)
+    } else if (stringp(rty) && (rty.len() > 0)) {
+        let t15_hit = xar_t15_go_render_ret_hook(expr, rty, env, stbl);
+        if (!t15_hit.is_none()) {
+            t15_hit
+        } else {
+            xar_go_render_expr(expr, env, stbl)
+        }
     } else {
         xar_go_render_expr(expr, env, stbl)
     }
@@ -1457,7 +1472,7 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
     let args = tail(expr);
     let hn = hd.to_string();
     let n = xar_proper_list_len(args);
-    xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_go_render_user_call(hn, args, env, stbl)), (hn == "quote")((if pairp(args) { xar_go_render_quote(head(args)) } else { "nil" })), (hn == "quasiquote")(
+    xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (hn == "__xar_t15_call")(xar_t15_go_render_call(args, env, stbl)), (hn == "__xar_t15_generic")(xar_t15_go_render_generic(args, env, stbl)), ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_go_render_user_call(hn, args, env, stbl)), (hn == "quote")((if pairp(args) { xar_go_render_quote(head(args)) } else { "nil" })), (hn == "quasiquote")(
         if pairp(args) {
             concat("alQuasiquote(", xar_go_render_qq(head(args), env, stbl, 1), ")")
         } else {
@@ -1498,7 +1513,7 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         "f32-vec-from-list",
         "i32-vec-from-list",
         "u8-vec-from-list"
-    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), "alGet"(2, "map-get", "get"), "alMapGetOr"(3, "map-get-or", "get-or"), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
+    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (if al_truthy(&(xar_str_eq2(hn, "map-get", "get"))) { (n == 2) } else { None })(xar_t15_go_render_map_read(hn, args, env, stbl)), (if al_truthy(&(xar_str_eq2(hn, "map-get-or", "get-or"))) { (n == 3) } else { None })(xar_t15_go_render_map_read(hn, args, env, stbl)), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
         1,
         "string-length",
         "vec-len",
@@ -1522,7 +1537,25 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
                 concat("alCat(", string_join(vals, ", "), ")")
             }
         }
-    ), "alStr"(1, "str"), "alSym"(1, "string-to-symbol", "sym"), "alInt"(1, "int"), "alCons"(2, "cons"), "alHead"(1, "car"), "alTail"(1, "cdr"), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), ((hn == "list") && (n == 0))("nil"), (xar_str_eq2(hn, "list", "vec"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", true, 96)), ((hn == "make-map") && (n == 0))("map[any]any{}"), (hn == "map")(xar_go_render_map_expr(args, env, stbl)), ((hn == "funcall") && (n >= 1))(
+    ), "alStr"(1, "str", "number-to-string", "symbol-to-string", "f64->str"), "alSym"(1, "string-to-symbol", "sym"), "alInt"(1, "int", "string-to-number", "f64->int"), "alCons"(2, "cons"), ((hn == "car") && (n == 1))(
+        {
+            let pacc = xar_t15_go_pair_field_access(hn, head(args), env, stbl);
+            if (!pacc.is_none()) {
+                pacc
+            } else {
+                concat("alHead(", xar_go_render_expr(head(args), env, stbl), ")")
+            }
+        }
+    ), ((hn == "cdr") && (n == 1))(
+        {
+            let pacc = xar_t15_go_pair_field_access(hn, head(args), env, stbl);
+            if (!pacc.is_none()) {
+                pacc
+            } else {
+                concat("alTail(", xar_go_render_expr(head(args), env, stbl), ")")
+            }
+        }
+    ), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), ((hn == "list") && (n == 0))("nil"), (xar_str_eq2(hn, "list", "vec"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", true, 96)), ((hn == "make-map") && (n == 0))("map[any]any{}"), (hn == "map")(xar_go_render_map_expr(args, env, stbl)), ((hn == "funcall") && (n >= 1))(
         {
             let f = xar_go_wrap_recv(xar_go_render_expr(head(args), env, stbl));
             let rest_vals = xar_go_render_expr_list(tail(args), env, stbl, None);

@@ -297,7 +297,7 @@ def xac_sym_names_loop(xs: list[Any], acc: XacStrlist) -> XacStrlist:
 
 # Apply an (import ...) form's exported type declarations into the current scope's type map.
 def xac_apply_imp_types(f: tuple[Any, Any], cur_mod: Any, tmap: XacStrintmap, mexps: XacOpts, mtyps: XacModtypemap) -> XacStrintmap:
-    if (not (pairp(tail(f)) and symbolp(head(tail(f))))):
+    if (not (pairp(f[1]) and symbolp(head(tail(f))))):
         return tmap
     else:
         tm = string_downcase(str(head(tail(f))))
@@ -784,10 +784,50 @@ def xac_is_impl_form_p(f: Any) -> bool:
         )
     )
 
-# Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
-# whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+# Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
+# parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
+# `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
+# `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
 def xac_impl_constrained_p(f: Any) -> bool:
-    return (pairp(head(head(tail(f)))) if al_truthy(xac_is_impl_form_p(f)) else None)
+    return (
+        (
+            (
+                (
+                    lambda y:
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            lambda h:
+                                                al_bool((not (al_equal(h, "def") or
+                                                    al_equal(h, "defun") or
+                                                    al_equal(h, "def-") or
+                                                    al_equal(h, "defun-local") or
+                                                    ((al_len(h) > 0) and al_num_eq(al_at(h, 0), 58)))))
+                                        )(string_downcase(str(head(y))))
+                                        if (xac_proper_list_len_loop(y, 0) >= 1)
+                                        else None
+                                    )
+                                    if (not (head(y) is None))
+                                    else None
+                                )
+                                if symbolp(head(y))
+                                else None
+                            )
+                            if pairp(y)
+                            else None
+                        )
+                )(head(tail(tail(f))))
+                if pairp(tail(tail(f)))
+                else None
+            )
+            if pairp(tail(f))
+            else None
+        )
+        if al_truthy(xac_is_impl_form_p(f))
+        else None
+    )
 
 # Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
 # for any other form.
@@ -1254,7 +1294,7 @@ def xac_prune_tdecls(forms: Any, acc: tuple[dict[str, Any], XacStrset]) -> tuple
         if (pairp(f) and al_eq(head(f), sym("module")) and pairp(tail(f))):
             return xac_prune_tdecls(rem, xac_prune_tdecls(tail(tail(f)), acc))
         elif al_truthy(xac_prune_tdecl_p(f)):
-            return xac_prune_tdecls(rem, xac_prune_tdecl_add(f, head(acc), tail(acc)))
+            return xac_prune_tdecls(rem, xac_prune_tdecl_add(f, acc[0], acc[1]))
         else:
             return xac_prune_tdecls(rem, acc)
 
@@ -2978,7 +3018,7 @@ def xac_run_opt_for_verify_native(opts: XacOpts, self_dir: str, verify_bin: str,
                                                             )(nth(1, ex))
                                                     )(nth(0, ex))
                                             )(sys_exec(cmd, ""))
-                                    )([opt_bin, "--file", src_path, "--out", tmp_opt, "--stats"])
+                                    )([opt_bin, "--file", src_path, "--out", tmp_opt, "--stats", "--equiv-orig"])
                             )(opts.get("opt-stats"))
                     )(xac_path_join(tmp_dir, "opt_snap.aln"))
             )(xac_path_join(tmp_dir, "opt.aln"))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 103 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 108 fns, 0 structs | 11 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -577,8 +577,11 @@ function xatSlDefName(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /**
- * Parse an `impl` header `(Trait Type)` at i into `(values trait type end)` (trait nil when malformed); a compound
- * type keeps its raw source text so distinct instantiations never share a scope.
+ * Parse an `impl` header at i into `(values trait types end)` (trait nil when malformed): the concrete
+ * `(Trait T1 ... Tn)` or, for a parameterized `(impl (vars ...) (Trait P1 ... Pn) ...)`, the trait application after
+ * the variable list (the shared Wave-T15 rule: the second element is a list headed by a symbol that is no
+ * definition keyword and no keyword). Each target keeps its raw source text, the tuple space-joined, so distinct
+ * instantiations never share a scope and a single-target key reads exactly as before.
  */
 // local
 function xatSlImplHdr(s: unknown, i: unknown, n: unknown): unknown {
@@ -586,14 +589,97 @@ function xatSlImplHdr(s: unknown, i: unknown, n: unknown): unknown {
   if (((j >= n) || (!(al_at(s, j) === 40n)))) {
     return [null, null, j];
   } else {
-    const [tr, te] = xatSlToken(s, al_wrap((j + 1n)), n);
-    const k = xatSlWs(s, te, n);
-    const ke = ((tr === null) ? -1n : xatSlSkipDatum(s, k, n));
-    const cl = ((ke < 0n) ? n : xatSlWs(s, ke, n));
-    if (((cl >= n) || (!(al_at(s, cl) === 41n)))) {
-      return [null, null, j];
+    const xe = xatSlSkipDatum(s, j, n);
+    const k = ((xe < 0n) ? n : xatSlWs(s, xe, n));
+    if (al_truthy(xatSlPimplYP(s, k, n))) {
+      return xatSlHdrList(s, k, n);
     } else {
-      return [tr, al_sub(s, k, ke), al_wrap((cl + 1n))];
+      return xatSlHdrList(s, j, n);
+    }
+  }
+}
+
+/**
+ * Report whether the datum at k is a list headed by a symbol that is no definition keyword (by base name) and no
+ * keyword: the trait application of a parameterized impl.
+ */
+// local
+function xatSlPimplYP(s: unknown, k: unknown, n: unknown): unknown {
+  return (
+    (k < n)
+      ? (
+        (al_at(s, k) === 40n)
+          ? (() => {
+            const [h, _he] = xatSlToken(s, al_wrap((k + 1n)), n);
+            return (
+              al_bool((!(h === null))) &&
+              (
+                al_bool((al_len(h) > 0n)) &&
+                (
+                  al_bool((!(al_at(h, 0n) === 58n))) &&
+                  al_bool((!al_truthy(xatSlDefHeadP(stringDowncase(xatSlBaseName(h))))))
+                )
+              )
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Base name of a possibly module-qualified symbol text: everything after its last `/`. */
+// local
+function xatSlBaseName(h: unknown): unknown {
+  const sl = xatSlLastSlash(h, 0n, -1n);
+  if ((sl < 0n)) {
+    return h;
+  } else {
+    return al_sub(h, al_wrap((sl + 1n)), al_len(h));
+  }
+}
+
+/** Index of the last `/` of a string, or -1. */
+// local
+function xatSlLastSlash(h: unknown, i: unknown, best: unknown): unknown {
+  if ((i >= al_len(h))) {
+    return best;
+  } else if ((al_at(h, i) === 47n)) {
+    return xatSlLastSlash(h, al_wrap((i + 1n)), i);
+  } else {
+    return xatSlLastSlash(h, al_wrap((i + 1n)), best);
+  }
+}
+
+/** Read the trait application list at j as `(values trait "T1 ... Tn" end)`, trait nil when malformed or empty. */
+// local
+function xatSlHdrList(s: unknown, j: unknown, n: unknown): unknown {
+  const [tr, te] = xatSlToken(s, al_wrap((j + 1n)), n);
+  if ((tr === null)) {
+    return [null, null, j];
+  } else {
+    return xatSlHdrTys(s, te, n, tr, null, j);
+  }
+}
+
+/** Collect the raw target texts of a trait application up to its `)`. */
+// local
+function xatSlHdrTys(s: unknown, i: unknown, n: unknown, tr: unknown, acc: unknown, j0: unknown): unknown {
+  const k = xatSlWs(s, i, n);
+  if ((k >= n)) {
+    return [null, null, j0];
+  } else if ((al_at(s, k) === 41n)) {
+    if ((acc === null)) {
+      return [null, null, j0];
+    } else {
+      return [tr, stringJoin(reverse(acc), " "), al_wrap((k + 1n))];
+    }
+  } else {
+    const ke = xatSlSkipDatum(s, k, n);
+    if ((ke < 0n)) {
+      return [null, null, j0];
+    } else {
+      return xatSlHdrTys(s, ke, n, tr, cons(al_sub(s, k, ke), acc), j0);
     }
   }
 }
@@ -1055,7 +1141,7 @@ export function xatSlParseRatchet(txt: unknown): unknown {
 /** Push one violation onto the lint state's error list. */
 // local
 function xatSlErr(st: unknown, msg: unknown): unknown {
-  return mapPut(st, "errs", cons(msg, st.get("errs")));
+  return mapPut(st, "errs", cons(msg, (st.get("errs") ?? null)));
 }
 
 /**
@@ -1070,12 +1156,12 @@ function xatSlCheckDef(st: unknown, path: unknown, d: unknown, rat: unknown): un
   const wr = al_vec_ref(d, 4n);
   const w = (stringp(wr) ? 0n : wr);
   const key = (al_truthy(rat) ? xatSlKey(path, scope, nm) : "");
-  const st_2 = ((w === 1n) ? mapPut(st, "waivers", al_wrap((st.get("waivers") + 1n))) : st);
+  const st_2 = ((w === 1n) ? mapPut(st, "waivers", al_wrap(((st.get("waivers") ?? null) + 1n))) : st);
   if (stringp(wr)) {
     return xatSlErr(st_2, (path + ":" + al_str(al_vec_ref(d, 2n)) + " " + scope + " \"" + nm + "\": " + wr));
-  } else if ((al_truthy(rat) && st_2.get("fnmap").has(key))) {
-    const fs = st_2.get("fspan");
-    return mapPut(st_2, "fspan", mapPut(fs, key, ((w === 1n) ? -1n : (fs.has(key) ? xatSlMaxSpan(fs.get(key), span) : span))));
+  } else if ((al_truthy(rat) && (st_2.get("fnmap") ?? null).has(key))) {
+    const fs = (st_2.get("fspan") ?? null);
+    return mapPut(st_2, "fspan", mapPut(fs, key, ((w === 1n) ? -1n : (fs.has(key) ? xatSlMaxSpan((fs.get(key) ?? null), span) : span))));
   } else if (((span > 150n) && (w === 0n))) {
     return xatSlErr(st_2, (path + ":" + al_str(al_vec_ref(d, 2n)) + " " + scope + " \"" + nm + "\": " + al_str(span) + " LOC exceeds the 150-LOC fn cap (decompose it into named helpers;" + " tools/size_ratchet.sexp admits no new exemptions)"));
   } else {
@@ -1111,12 +1197,12 @@ function xatSlCheckFile(st: unknown, f: unknown): unknown {
   const path = al_vec_ref(f, 0n);
   const loc = al_vec_ref(f, 1n);
   const cap = xatSlFileCap(path);
-  const st_2 = mapPut(st, "nfiles", al_wrap((st.get("nfiles") + 1n)));
-  const st_3 = (st_2.get("fmap").has(path) ? mapPut(st_2, "floc", mapPut(st_2.get("floc"), path, loc)) : ((loc > cap) ? xatSlErr(st_2, (path + ": " + al_str(loc) + " LOC exceeds the " + al_str(cap) + "-LOC file cap (split it; tools/size_ratchet.sexp admits no new exemptions)")) : st_2));
+  const st_2 = mapPut(st, "nfiles", al_wrap(((st.get("nfiles") ?? null) + 1n)));
+  const st_3 = ((st_2.get("fmap") ?? null).has(path) ? mapPut(st_2, "floc", mapPut((st_2.get("floc") ?? null), path, loc)) : ((loc > cap) ? xatSlErr(st_2, (path + ": " + al_str(loc) + " LOC exceeds the " + al_str(cap) + "-LOC file cap (split it; tools/size_ratchet.sexp admits no new exemptions)")) : st_2));
   if ((!(al_vec_ref(f, 2n) === null))) {
     return xatSlErr(st_3, (path + ": size-lint scanner: " + al_vec_ref(f, 2n)));
   } else {
-    return xatSlCheckDefs(mapPut(st_3, "ndefs", al_wrap((st_3.get("ndefs") + xatListLen(al_vec_ref(f, 3n))))), path, al_vec_ref(f, 3n), al_bool(st_3.get("fnpaths").has(path)));
+    return xatSlCheckDefs(mapPut(st_3, "ndefs", al_wrap(((st_3.get("ndefs") ?? null) + xatListLen(al_vec_ref(f, 3n))))), path, al_vec_ref(f, 3n), al_bool((st_3.get("fnpaths") ?? null).has(path)));
   }
 }
 
@@ -1127,10 +1213,10 @@ function xatSlFinalFiles(st: unknown, ps: unknown): unknown {
     return st;
   } else {
     const p = head(ps);
-    const c = st.get("fmap").get(p);
+    const c = ((st.get("fmap") ?? null).get(p) ?? null);
     const cap = xatSlFileCap(p);
-    const fl = st.get("floc");
-    const st_2 = ((!fl.has(p)) ? xatSlErr(st, ("stale tools/size_ratchet.sexp (files ...) entry " + p + ": file not found; remove it")) : ((fl.get(p) <= cap) ? xatSlErr(st, (p + ": " + al_str(fl.get(p)) + " LOC is now within the " + al_str(cap) + "-LOC cap; remove its (files ...) entry from tools/size_ratchet.sexp")) : ((fl.get(p) > c) ? xatSlErr(st, (p + ": " + al_str(fl.get(p)) + " LOC exceeds its tools/size_ratchet.sexp ceiling " + al_str(c) + " (ceilings only ratchet down)")) : st)));
+    const fl = (st.get("floc") ?? null);
+    const st_2 = ((!fl.has(p)) ? xatSlErr(st, ("stale tools/size_ratchet.sexp (files ...) entry " + p + ": file not found; remove it")) : (((fl.get(p) ?? null) <= cap) ? xatSlErr(st, (p + ": " + al_str((fl.get(p) ?? null)) + " LOC is now within the " + al_str(cap) + "-LOC cap; remove its (files ...) entry from tools/size_ratchet.sexp")) : (((fl.get(p) ?? null) > c) ? xatSlErr(st, (p + ": " + al_str((fl.get(p) ?? null)) + " LOC exceeds its tools/size_ratchet.sexp ceiling " + al_str(c) + " (ceilings only ratchet down)")) : st)));
     return xatSlFinalFiles(st_2, tail(ps));
   }
 }
@@ -1145,8 +1231,8 @@ function xatSlFinalFuncs(st: unknown, es: unknown): unknown {
     const key = al_vec_ref(e, 0n);
     const txt = al_vec_ref(e, 1n);
     const c = al_vec_ref(e, 2n);
-    const fs = st.get("fspan");
-    const sp = (fs.has(key) ? fs.get(key) : 0n);
+    const fs = (st.get("fspan") ?? null);
+    const sp = (fs.has(key) ? (fs.get(key) ?? null) : 0n);
     const st_2 = ((!fs.has(key)) ? xatSlErr(st, ("stale tools/size_ratchet.sexp (funcs ...) entry " + txt + ": definition not found; remove it")) : ((sp < 0n) ? xatSlErr(st, (txt + ": waived definition must not also have a (funcs ...) entry")) : ((sp <= 150n) ? xatSlErr(st, (txt + ": " + al_str(sp) + " LOC is now within the 150-LOC fn cap;" + " remove its (funcs ...) entry from tools/size_ratchet.sexp")) : ((sp > c) ? xatSlErr(st, (txt + ": " + al_str(sp) + " LOC exceeds its tools/size_ratchet.sexp ceiling " + al_str(c) + " (ceilings only ratchet down)")) : st))));
     return xatSlFinalFuncs(st_2, tail(es));
   }
@@ -1263,7 +1349,7 @@ function xatSlFactsInOrder(m: unknown, i: unknown, acc: unknown): unknown {
   if ((i < 0n)) {
     return acc;
   } else {
-    return xatSlFactsInOrder(m, al_wrap((i - 1n)), cons(m.get(i), acc));
+    return xatSlFactsInOrder(m, al_wrap((i - 1n)), cons((m.get(i) ?? null), acc));
   }
 }
 
@@ -1310,16 +1396,16 @@ export function xatSlCheck(rtxt: unknown, srcs: unknown): unknown {
   } else {
     const st = mapPut(mapPut(mapPut(st0, "errs", null), "floc", new Map()), "fspan", new Map());
     const st_2 = mapPut(mapPut(mapPut(st, "waivers", 0n), "nfiles", 0n), "ndefs", 0n);
-    const st_3 = mapPut(st_2, "fnpaths", xatSlFnPaths(st_2.get("fnorder"), new Map()));
+    const st_3 = mapPut(st_2, "fnpaths", xatSlFnPaths((st_2.get("fnorder") ?? null), new Map()));
     const st_4 = xatSlCheckFiles(st_3, xatSlFactsPar(srcs));
-    const st_5 = xatSlFinalFiles(st_4, st_4.get("forder"));
-    const st_6 = xatSlFinalFuncs(st_5, st_5.get("fnorder"));
+    const st_5 = xatSlFinalFiles(st_4, (st_4.get("forder") ?? null));
+    const st_6 = xatSlFinalFuncs(st_5, (st_5.get("fnorder") ?? null));
     const st_7 = (
-      (st_6.get("waivers") > st_6.get("max-waivers"))
-        ? xatSlErr(st_6, (al_str(st_6.get("waivers")) + " `;; lint:allow-long-fn` waivers exceed (max-waivers " + al_str(st_6.get("max-waivers")) + ") in tools/size_ratchet.sexp"))
+      ((st_6.get("waivers") ?? null) > (st_6.get("max-waivers") ?? null))
+        ? xatSlErr(st_6, (al_str((st_6.get("waivers") ?? null)) + " `;; lint:allow-long-fn` waivers exceed (max-waivers " + al_str((st_6.get("max-waivers") ?? null)) + ") in tools/size_ratchet.sexp"))
         : st_6
     );
-    return mapPut(st_7, "errs", reverse(st_7.get("errs")));
+    return mapPut(st_7, "errs", reverse((st_7.get("errs") ?? null)));
   }
 }
 
@@ -1328,7 +1414,7 @@ export function xatSlErrs(res: unknown): unknown {
   if (stringp(res)) {
     return [res];
   } else {
-    return res.get("errs");
+    return (res.get("errs") ?? null);
   }
 }
 
@@ -1775,6 +1861,20 @@ function xatSlSelfcheckScan(): unknown {
       xatSlExpect("module-long", rt0, [cons("src/a.aln", ("(module m\n" + big + ")\n"))], "(mod \"m\") \"xa-big\": 155 LOC"),
       xatSlExpect("module-ratcheted", xatSlRt(0n, "", " (\"src/a.aln\" (mod \"m\") \"xa-big\" 170)"), [cons("src/a.aln", ("(module m\n" + big + ")\n"))], null),
       xatSlExpect("impl-long", rt0, [cons("src/a.aln", ("(impl (Show i64)\n" + big + ")\n"))], "(impl \"Show\" \"i64\") \"xa-big\": 155 LOC"),
+      xatSlExpect("impl-nary-long", rt0, [cons("src/a.aln", ("(impl (Convert i64 str)\n" + big + ")\n"))], "(impl \"Convert\" \"i64 str\") \"xa-big\": 155 LOC"),
+      xatSlExpect("impl-param-151", rt0, [
+        cons(
+          "src/a.aln",
+          ("(impl ((a Show) b) (Convert (pair a b) str)\n" + xatSlFakeFn("def", "xa-p", 151n) + ")\n")
+        )
+      ], "(impl \"Convert\" \"(pair a b) str\") \"xa-p\": 151 LOC"),
+      xatSlExpect("impl-param-150-ok", rt0, [
+        cons(
+          "src/a.aln",
+          ("(impl (a) (Seq (list a))\n  (:type Elem a)\n" + xatSlFakeFn("def", "xa-p", 150n) + ")\n")
+        )
+      ], null),
+      xatSlExpect("impl-defminus-151", rt0, [cons("src/a.aln", ("(impl (T i64)\n" + xatSlFakeFn("def-", "xa-q", 151n) + ")\n"))], "(impl \"T\" \"i64\") \"xa-q\": 151 LOC"),
       xatSlExpect("mod-impl-long", rt0, [cons("lib/a.aln", ("(module m\n  (impl (Ord str)\n" + big + "))\n"))], "(mod-impl \"m\" \"Ord\" \"str\") \"xa-big\": 155 LOC"),
       xatSlExpect("generic-long", rt0, [cons("tools/t.aln", xatSlFakeFn("def", "(xa-gen a !e)", 155n))], "top \"xa-gen\": 155 LOC"),
       xatSlExpect("defmacro-long", rt0, [cons("tools/t.aln", xatSlFakeFn("defmacro", "xa-mac", 151n))], "top \"xa-mac\": 151 LOC")
@@ -1864,8 +1964,8 @@ export function xatPhase0InitPrefix(comp: unknown): unknown {
 /** @caps (!io !fs-ro !exec) */
 export function xatRunPhase0(cfg: unknown): unknown {
   const t0 = sysTimeNs();
-  const dir = cfg.get("dir");
-  const comp = cfg.get("compiler");
+  const dir = (cfg.get("dir") ?? null);
+  const comp = (cfg.get("compiler") ?? null);
   const parentDir = xatDirname(dir);
   const allPath = xatPathJoin(dir, "xa_compiler_all.aln");
   const assembled = xatReadModsLoop(dir, xatCompilerModules(), null);
@@ -1969,7 +2069,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
               al_truthy(objErr) ||
               al_truthy(embedErr))
               ? null
-              : xatPhase0RegressLint(cfg.get("regress-dir"))
+              : xatPhase0RegressLint((cfg.get("regress-dir") ?? null))
           );
           const root = xatSlRoot(dir);
           const tSl = sysTimeNs();

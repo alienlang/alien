@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 // effects: pmap=2
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -787,14 +789,16 @@ pub fn xa_uq_ro_2arg_p(hn: Val) -> Val {
     )
 }
 
-/// Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
-/// to their `!T` base type.
+/// Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
+/// `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
 pub fn xa_uq_fresh_prod_type(hn: Val, argc: Val) -> Val {
     if ((argc == 1) && (hn == "strbuf-new")) {
         "strbuf"
     } else if al_truthy(&(xa_str_in(hn, "vec", "__xa_par_vec"))) {
         "vec"
-    } else if (al_truthy(&(xa_str_in(hn, "make-map", "map"))) && (argc == 0)) {
+    } else if ((hn == "make-map") && (argc == 0)) {
+        "map"
+    } else if ((hn == "map") && (al_mod(argc, 2) == 0)) {
         "map"
     } else if (((argc == 2) && al_truthy(&(xa_str_in(hn, "i64-vec-make", "ffi-read-i64-vec")))) ||
         ((argc == 1) && (hn == "i64-vec-from-list"))) {

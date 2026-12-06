@@ -1016,7 +1016,7 @@ export function xaGtypBindValType(vn: unknown, val: unknown, bgid: unknown, mset
   } else {
     const rval = xaGtypResolveEval(val, subst, null);
     if ((pairp(rval) && al_equal(head(rval), "fn") && al_truthy(xaGtypHasUvGeP([rval], bgid, subst)))) {
-      const refs = ((subst === null) ? null : subst.get(" ?efftp-refs"));
+      const refs = ((subst === null) ? null : (subst.get(" ?efftp-refs") ?? null));
       const prefs = ((refs === null) ? null : xaGtypEffRefsGe(refs, bgid, subst, null));
       if ((prefs === null)) {
         return ["poly", bgid, rval];
@@ -1042,7 +1042,12 @@ export function xaGtypEnvLookupInst(tp: unknown, dyn: unknown): unknown {
         ? s0
         : xaAvlPut(
           " ?efftp-refs",
-          xaGtypEffRemapRefs(prefs, nth(1n, ir), s0, ((s0 === null) ? null : s0.get(" ?efftp-refs"))),
+          xaGtypEffRemapRefs(
+            prefs,
+            nth(1n, ir),
+            s0,
+            ((s0 === null) ? null : (s0.get(" ?efftp-refs") ?? null))
+          ),
           s0
         )
     );
@@ -2717,6 +2722,7 @@ export function xaGtypBindMvletSlots(vars: unknown, ts: unknown, env: unknown, s
       if (((declt === null) || al_equal(st, "__err__"))) {
         return xaGtypBindMvletSlots(tail(vars), rts, xaGtypEnvPut(nm, declt, env), state, dyn);
       } else {
+        const _bc = xaGtrecChkBinderCast(st, declt, head(dyn), "bind binder");
         const ur = xaGtypUnifyOne(st, declt, dyn);
         if (al_truthy(head(ur))) {
           const dyn1 = tail(ur);
@@ -2747,6 +2753,7 @@ export function xaGtypBindMvletAny(vars: unknown, prod: unknown, env: unknown, s
       const rawt = nth(1n, v);
       const _v = xaGtypValidateBinderType(rawt, state);
       const declt = xaGtypRawEval(rawt, al_vec_ref(state, 7n), st0, null);
+      const _rc = (al_equal(prod, "__err__") ? true : xaGtrecChkBinderCast(null, declt, head(dyn), "bind binder"));
       const _c = (
         ((!(al_equal(prod, "__err__"))) && al_truthy(xaGtypEffCastBadP(declt, head(dyn))))
           ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let binder " + (nm + (" expected " + (xaGtypFmtEval(declt, head(dyn), null) + ", got any"))))))); })()

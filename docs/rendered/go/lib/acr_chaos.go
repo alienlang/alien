@@ -111,13 +111,37 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -137,13 +161,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Deterministic concurrency simulation and schedule reduction, with an opt-in live ACR proxy.
 // Pure simulation has no host dependencies. Live routing requires --acr and !actors/!io.
@@ -225,14 +273,14 @@ func chaosRngSplitmix(seed int64) ChaosRng {
 // Return the exact unsigned 64-bit output limbs plus next state, without losing low output bits.
 func chaosRngNext64(rng ChaosRng) struct{ Head ChaosRng; Tail ChaosRng } {
 	s := advance64(rng)
-	return alCons(mix64(s), s)
+	return struct{ Head ChaosRng; Tail ChaosRng }{Head: mix64(s), Tail: s}
 }
 
 // Advance the full 64-bit stream; return its top 60 bits as a guarded fixnum sample plus next state.
 func chaosRngNext(rng ChaosRng) struct{ Head int64; Tail ChaosRng } {
 	p := chaosRngNext64(rng)
 	out := alHead(p)
-	return alCons((alWrap(alShl(chaosrngHi(out), 28)) | alShr(chaosrngLo(out), 4)), alTail(p))
+	return struct{ Head int64; Tail ChaosRng }{Head: (alWrap(alShl(chaosrngHi(out), 28)) | alShr(chaosrngLo(out), 4)), Tail: alTail(p)}
 }
 
 // Reject the short modulo tail so bounded fixnum samples are unbiased.
@@ -240,7 +288,7 @@ func chaosRngNext(rng ChaosRng) struct{ Head int64; Tail ChaosRng } {
 func rangeLoop(rng ChaosRng, lo int64, span int64, limit int64) struct{ Head int64; Tail ChaosRng } {
 	p := chaosRngNext(rng)
 	if (alHead(p) <= limit) {
-		return alCons((lo + alMod(alHead(p), span)), alTail(p))
+		return struct{ Head int64; Tail ChaosRng }{Head: (lo + alMod(alHead(p), span)), Tail: alTail(p)}
 	} else {
 		return rangeLoop(alTail(p), lo, span, limit)
 	}
@@ -249,7 +297,7 @@ func rangeLoop(rng ChaosRng, lo int64, span int64, limit int64) struct{ Head int
 // Sample inclusive fixnum bounds; spans exceeding the guarded fixnum maximum fail explicitly.
 func chaosRngRange(rng ChaosRng, lo int64, hi int64) struct{ Head int64; Tail ChaosRng } {
 	if (hi <= lo) {
-		return alCons(lo, rng)
+		return struct{ Head int64; Tail ChaosRng }{Head: lo, Tail: rng}
 	} else {
 		span := ((hi - lo) + 1)
 		if (span > 1152921504606846975) {
@@ -263,24 +311,24 @@ func chaosRngRange(rng ChaosRng, lo int64, hi int64) struct{ Head int64; Tail Ch
 // Sample a clamped percent probability; endpoints consume no randomness.
 func chaosRngProb(rng ChaosRng, pct int64) struct{ Head bool; Tail ChaosRng } {
 	if (pct <= 0) {
-		return alCons(nil, rng)
+		return struct{ Head bool; Tail ChaosRng }{Head: nil, Tail: rng}
 	} else if (pct >= 100) {
-		return alCons(true, rng)
+		return struct{ Head bool; Tail ChaosRng }{Head: true, Tail: rng}
 	} else {
 		p := chaosRngRange(rng, 0, 99)
-		return alCons((alHead(p) < pct), alTail(p))
+		return struct{ Head bool; Tail ChaosRng }{Head: (alHead(p) < pct), Tail: alTail(p)}
 	}
 }
 
 // Sample a clamped per-thousand probability; endpoints consume no randomness.
 func chaosRngChance(rng ChaosRng, permille int64) struct{ Head bool; Tail ChaosRng } {
 	if (permille <= 0) {
-		return alCons(nil, rng)
+		return struct{ Head bool; Tail ChaosRng }{Head: nil, Tail: rng}
 	} else if (permille >= 1000) {
-		return alCons(true, rng)
+		return struct{ Head bool; Tail ChaosRng }{Head: true, Tail: rng}
 	} else {
 		p := chaosRngRange(rng, 0, 999)
-		return alCons((alHead(p) < permille), alTail(p))
+		return struct{ Head bool; Tail ChaosRng }{Head: (alHead(p) < permille), Tail: alTail(p)}
 	}
 }
 
@@ -392,15 +440,15 @@ func simClockSchedule(clk SimClock, delay int64, node string, tag AlSym, payload
 func simClockPop(clk SimClock) struct{ Head *SimTimer; Tail SimClock } {
 	q := simclockQueue(clk)
 	if (q == nil) {
-		return alCons(nil, clk)
+		return struct{ Head *SimTimer; Tail SimClock }{Head: nil, Tail: clk}
 	} else {
 		fire := simtimerFireMs(alHead(q))
 		now := simClockNow(clk)
-		return alCons(alHead(q), makeSimclock(
+		return struct{ Head *SimTimer; Tail SimClock }{Head: alHead(q), Tail: makeSimclock(
 			func() any { if (fire > now) { return fire }; return now }(),
 			simclockNextSeq(clk),
 			alTail(q),
-		))
+		)}
 	}
 }
 
@@ -682,7 +730,7 @@ func chaosHealAll(w SimWorld) SimWorld {
 
 // Query a directed partition using a collision-free key.
 func chaosIsPartitioned(w SimWorld, a string, b string) bool {
-	return alMapGetOr(simworldPartitions(w), linkKey(a, b), nil)
+	return alNarrow[bool](alMapGetOr(simworldPartitions(w), linkKey(a, b), nil))
 }
 
 // Tail-recursively purge all pending timers destined for a crashed node.
@@ -729,7 +777,7 @@ func chaosRestart(w SimWorld, node string) SimWorld {
 
 // Query virtual liveness.
 func chaosIsCrashed(w SimWorld, node string) bool {
-	return alMapGetOr(simworldCrashed(w), node, nil)
+	return alNarrow[bool](alMapGetOr(simworldCrashed(w), node, nil))
 }
 
 // Compare priority by deadline and immutable event sequence.
@@ -770,9 +818,9 @@ func sampleDelay(rng ChaosRng, cfg FaultConfig) struct{ Head int64; Tail ChaosRn
 		span := alWrap((alWrap((hi - lo)) + 1))
 		extraHi := func() any { if (span > 288230376151711743) { return 1152921504606846975 }; return alWrap((span * 4)) }()
 		extra := chaosRngRange(alTail(r), span, extraHi)
-		return alCons(satAddNonneg(alHead(p), alHead(extra)), alTail(extra))
+		return struct{ Head int64; Tail ChaosRng }{Head: satAddNonneg(alHead(p), alHead(extra)), Tail: alTail(extra)}
 	} else {
-		return alCons(alHead(p), alTail(r))
+		return struct{ Head int64; Tail ChaosRng }{Head: alHead(p), Tail: alTail(r)}
 	}
 }
 
@@ -835,7 +883,7 @@ func simWorldScheduleTimer(w SimWorld, delay int64, node string, payload string)
 func simWorldStep(w SimWorld) struct{ Head *SimEvent; Tail SimWorld } {
 	q := simworldQueue(w)
 	if (q == nil) {
-		return alCons(nil, w)
+		return struct{ Head *SimEvent; Tail SimWorld }{Head: nil, Tail: w}
 	} else {
 		ev := alHead(q)
 		atMs := simeventDeliverMs(ev)
@@ -862,13 +910,13 @@ func simWorldStep(w SimWorld) struct{ Head *SimEvent; Tail SimWorld } {
 				)
 			},
 		)
-		return alCons(func() any { if alTruthy(blocked) { return nil }; return ev }(), record(
+		return struct{ Head *SimEvent; Tail SimWorld }{Head: func() any { if alTruthy(blocked) { return nil }; return ev }(), Tail: record(
 			w1,
 			func() any { if alTruthy(blocked) { return alSym("drop") }; return simeventKind(ev) }(),
 			simeventSrc(ev),
 			simeventDst(ev),
 			simeventPayload(ev),
-		))
+		)}
 	}
 }
 
@@ -1046,7 +1094,7 @@ func validateSchedule(sched FaultSchedule, previous int64) bool {
 // local
 func applyDue(w SimWorld, sched FaultSchedule) struct{ Head FaultSchedule; Tail SimWorld } {
 	if ((sched == nil) || (faultopAtStep(alHead(sched)) > simworldStep(w))) {
-		return alCons(sched, w)
+		return struct{ Head FaultSchedule; Tail SimWorld }{Head: sched, Tail: w}
 	} else {
 		return applyDue(chaosApplyFault(w, alHead(sched)), alTail(sched))
 	}
@@ -1094,14 +1142,14 @@ func takeRange(xs FaultSchedule, lo int64, hi int64, idx int64, acc FaultSchedul
 // local
 func tryChunks(xs FaultSchedule, n int64, idx int64, subset bool, evals int64, pred func(FaultSchedule) bool) struct{ Head *FaultSchedule; Tail int64 } {
 	if (idx >= n) {
-		return alCons(nil, evals)
+		return struct{ Head *FaultSchedule; Tail int64 }{Head: nil, Tail: evals}
 	} else {
 		total := alLen(xs)
 		lo := alDiv((total * idx), n)
 		hi := alDiv((total * (idx + 1)), n)
 		cand := func() any { if alTruthy(subset) { return takeRange(xs, lo, hi, 0, nil) }; return removeRange(xs, lo, hi, 0, nil) }()
 		if alTruthy(pred(cand)) {
-			return alCons(cand, (evals + 1))
+			return struct{ Head *FaultSchedule; Tail int64 }{Head: cand, Tail: (evals + 1)}
 		} else {
 			return tryChunks(xs, n, (idx + 1), subset, (evals + 1), pred)
 		}
@@ -1326,10 +1374,10 @@ func pendingInsert(ev ProxyPending, q []ProxyPending, acc []ProxyPending) []Prox
 // local
 func evictDeadKeys[M any](ks []string, deadPid AlPid[M], nodes map[string]ChaosNodePid, dead map[string]bool) struct{ Head map[string]ChaosNodePid; Tail map[string]bool } {
 	if (ks == nil) {
-		return alCons(nodes, dead)
+		return struct{ Head map[string]ChaosNodePid; Tail map[string]bool }{Head: nodes, Tail: dead}
 	} else {
 		k := alHead(ks)
-		if alEqual(alGet(nodes, k), deadPid) {
+		if alEqual(nodes[k], deadPid) {
 			return evictDeadKeys(alTail(ks), deadPid, alDel(nodes, k), alPut(dead, k, true))
 		} else {
 			return evictDeadKeys(alTail(ks), deadPid, nodes, dead)
@@ -1343,7 +1391,7 @@ func evictDeadKeys[M any](ks []string, deadPid AlPid[M], nodes map[string]ChaosN
 func drainDowns(nodes map[string]ChaosNodePid, dead map[string]bool) struct{ Head map[string]ChaosNodePid; Tail map[string]bool } {
 	__xar_msg := alRecvTimeout(0) // recv-match
 	if __xar_msg == nil {
-		return alCons(nodes, dead)
+		return struct{ Head map[string]ChaosNodePid; Tail map[string]bool }{Head: nodes, Tail: dead}
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if (alIsPair(__xar_m) &&
@@ -1399,7 +1447,7 @@ func deliver(nodes map[string]ChaosNodePid, dead map[string]bool, parts map[stri
 	} else {
 		res := xaTry(
 			func() any {
-				return send(alGet(nodes, b), makeChaosenvelope(a, b, payload))
+				return send(nodes[b], makeChaosenvelope(a, b, payload))
 			},
 		)
 		if alEq(alAt(res, 0), alSym("ok")) {
@@ -1415,7 +1463,7 @@ func deliver(nodes map[string]ChaosNodePid, dead map[string]bool, parts map[stri
 // !caps: (!actors !try)
 func flush(now int64, q []ProxyPending, nodes map[string]ChaosNodePid, dead map[string]bool, parts map[string]bool, st ChaosProxyStats) struct{ Head []ProxyPending; Tail ChaosProxyStats } {
 	if ((q == nil) || (proxypendingDueMs(alHead(q)) > now)) {
-		return alCons(q, st)
+		return struct{ Head []ProxyPending; Tail ChaosProxyStats }{Head: q, Tail: st}
 	} else {
 		ev := alHead(q)
 		return flush(

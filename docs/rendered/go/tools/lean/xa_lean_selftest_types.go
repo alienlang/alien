@@ -103,7 +103,31 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -184,7 +208,7 @@ func xalStPrepTypesAudit(leanBin any, tmpDir any, usePre any) any {
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
 		} else {
-			ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "TypesAuditTest", usePre)
+			ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "TypesAuditTest", usePre)
 			if (ok == nil) {
 				return []any{alSym("done"), nil, alCat("positive suite failed to extract: ", leanCode)}
 			} else {
@@ -550,7 +574,7 @@ func xalStPrepT7Types(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "T7ParityTest", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "T7ParityTest", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, alCat("T7 positive suite failed to extract: ", leanCode)}
 		} else {
@@ -654,7 +678,7 @@ func xalStPrepR6(leanBin any, tmpDir any, usePre any) any {
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
 		} else {
-			ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "R6AuditTest", usePre)
+			ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "R6AuditTest", usePre)
 			if (ok == nil) {
 				return []any{alSym("done"), nil, alCat("R6 positive suite failed to extract: ", leanCode)}
 			} else {
@@ -818,7 +842,7 @@ func xalStPrepW8(leanBin any, tmpDir any, usePre any) any {
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
 		} else {
-			ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "W8AuditTest", usePre)
+			ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "W8AuditTest", usePre)
 			if (ok == nil) {
 				return []any{alSym("done"), nil, alCat("W8 positive suite failed to extract: ", leanCode)}
 			} else {
@@ -1116,7 +1140,7 @@ func xalStPrepT9aTypes(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "T9AParityTest", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "T9AParityTest", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, alCat("T9A positive suite failed to extract: ", leanCode)}
 		} else {
@@ -1418,7 +1442,7 @@ func xalStPrepT9bTypes(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "T9BParityTest", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "T9BParityTest", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, alCat("T9B positive suite failed to extract: ", leanCode)}
 		} else {
@@ -1797,7 +1821,7 @@ func xalStAllExtractedP(srcs []string) bool {
 		return xalLetOkNil(
 			p(xalParseLisp(alHead(srcs)))(),
 			func() any {
-				ok, _msg, _dc, _lc := xalTranslateProgram(p, "ExtractTest")
+				ok, _, _, _ := xalTranslateProgram(p, "ExtractTest")
 				if alTruthy(ok) {
 					return xalStAllExtractedP(alTail(srcs))
 				} else {
@@ -1865,7 +1889,7 @@ func xalStPrepT9cTraits(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "T9CParityTest", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "T9CParityTest", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, alCat("T9C positive suite failed to extract: ", leanCode)}
 		} else {
@@ -2385,7 +2409,7 @@ func xalStPrepT11Intnum(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "T11ParityTest", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "T11ParityTest", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, alCat("T11 positive suite failed to extract: ", leanCode)}
 		} else {
@@ -2641,6 +2665,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k28 := xalStNativePrimReject()
 		k29 := xalStFinishBytes(leanBin, tmpDir, xalStPrepBytes(leanBin, tmpDir, usePre), nil, usePre)
 		k30 := xalStFinishT14(leanBin, tmpDir, xalStPrepT14(leanBin, tmpDir, usePre), nil, usePre)
+		k31 := xalStFinishT15(leanBin, tmpDir, xalStPrepT15(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2725,7 +2750,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																																								return alAnd(
 																																																									k27,
 																																																									func() any {
-																																																										return alAnd(k28, func() any { return alAnd(k29, func() any { return k30 }) })
+																																																										return alAnd(
+																																																											k28,
+																																																											func() any {
+																																																												return alAnd(k29, func() any { return alAnd(k30, func() any { return k31 }) })
+																																																											},
+																																																										)
 																																																									},
 																																																								)
 																																																							},
@@ -2836,6 +2866,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p27 := xalStPrepT12(leanBin, tmpDir, true)
 		p29 := xalStPrepBytes(leanBin, tmpDir, true)
 		p30 := xalStPrepT14(leanBin, tmpDir, true)
+		p31 := xalStPrepT15(leanBin, tmpDir, true)
 		jobs := xalStCollectJobs(
 			[]any{
 				p9,
@@ -2850,6 +2881,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 				p26,
 				p27,
 				p30,
+				p31,
 				p15,
 				p4,
 				p7,
@@ -2896,6 +2928,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k28 := xalStNativePrimReject()
 		k29 := xalStFinishBytes(leanBin, tmpDir, p29, resMap, true)
 		k30 := xalStFinishT14(leanBin, tmpDir, p30, resMap, true)
+		k31 := xalStFinishT15(leanBin, tmpDir, p31, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2980,7 +3013,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																																								return alAnd(
 																																																									k27,
 																																																									func() any {
-																																																										return alAnd(k28, func() any { return alAnd(k29, func() any { return k30 }) })
+																																																										return alAnd(
+																																																											k28,
+																																																											func() any {
+																																																												return alAnd(k29, func() any { return alAnd(k30, func() any { return k31 }) })
+																																																											},
+																																																										)
 																																																									},
 																																																								)
 																																																							},

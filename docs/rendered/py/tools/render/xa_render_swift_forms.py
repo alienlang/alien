@@ -90,7 +90,7 @@ def xar_sw_emit_let_line(nm: str, rstr: str, ty_s, is_mut: bool, is_u: bool, pad
 # local
 def xar_sw_let_prep_loop(bnds, body, outer_env, env, stbl, acc):
     if (bnds is None):
-        return (reverse(acc), env)
+        return (reverse(acc), env, stbl)
     else:
         b = head(bnds)
         lhs = (head(b) if pairp(b) else b)
@@ -101,7 +101,8 @@ def xar_sw_let_prep_loop(bnds, body, outer_env, env, stbl, acc):
         ty_s = (xar_sw_render_type(ty, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
         is_mut = xar_sk_sym_mut_p(sym_2, body, "__sw_muts", stbl)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
-        return xar_sw_let_prep_loop(tail(bnds), body, outer_env, env2, stbl, cons([nm, rstr, ty_s, is_mut, is_u], acc))
+        stbl2 = xar_t15_sk_bind_var_ty(stbl, sym_2, has_ty, ty, rhs)
+        return xar_sw_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons([nm, rstr, ty_s, is_mut, is_u], acc))
 
 # Emit prepared Swift `let`/`var` declarations at the requested indentation level.
 # local
@@ -117,7 +118,7 @@ def xar_sw_emit_let_bnds(pbnds, lvl: int, acc) -> str:
 # local
 def xar_sw_letstar_emit_loop(bnds, body, lvl: int, env, stbl, acc):
     if (bnds is None):
-        return (env, bytes_concat(reverse(acc)))
+        return (env, stbl, bytes_concat(reverse(acc)))
     else:
         b = head(bnds)
         lhs = (head(b) if pairp(b) else b)
@@ -127,9 +128,10 @@ def xar_sw_letstar_emit_loop(bnds, body, lvl: int, env, stbl, acc):
         ty_s = (xar_sw_render_type(ty, xar_env_kw(env), env, stbl) if al_truthy(has_ty) else None)
         is_mut = xar_sk_sym_mut_p(sym_2, cons(tail(bnds), body), "__sw_muts", stbl)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
+        stbl2 = xar_t15_sk_bind_var_ty(stbl, sym_2, has_ty, ty, rhs)
         nm, env2 = xar_sw_env_alloc_wild(sym_2, env)
         line = xar_sw_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_sw_indent(lvl))
-        return xar_sw_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl, cons(line, acc))
+        return xar_sw_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
 
 # Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
 # local
@@ -965,10 +967,10 @@ def xar_sw_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
                 if (not al_truthy(xar_proper_list_p(bnds))):
                     return xar_sw_render_stmts(body, mode, lvl, env, stbl, acc)
                 else:
-                    pbnds, env2 = xar_sw_let_prep_loop(bnds, body, env, env, stbl, None)
+                    pbnds, env2, stbl2 = xar_sw_let_prep_loop(bnds, body, env, env, stbl, None)
                     cmt = ((xar_sw_indent(lvl) + "// par-let\n") if al_equal(hn, "par-let") else "")
                     bstr = (cmt + xar_sw_emit_let_bnds(pbnds, lvl, None))
-                    return xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
+                    return xar_sw_render_stmts(body, mode, lvl, env2, stbl2, cons(bstr, acc))
         elif al_equal(hn, "let*"):
             if (not pairp(args)):
                 return bytes_concat(reverse(cons(xar_sw_emit_pass(mode, lvl), acc)))
@@ -978,8 +980,8 @@ def xar_sw_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
                 if (not al_truthy(xar_proper_list_p(bnds))):
                     return xar_sw_render_stmts(body, mode, lvl, env, stbl, acc)
                 else:
-                    env2, bstr = xar_sw_letstar_emit_loop(bnds, body, lvl, env, stbl, None)
-                    return xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
+                    env2, stbl2, bstr = xar_sw_letstar_emit_loop(bnds, body, lvl, env, stbl, None)
+                    return xar_sw_render_stmts(body, mode, lvl, env2, stbl2, cons(bstr, acc))
         elif al_truthy(xar_str_eq2(hn, "mv-let", "bind")):
             if (not (pairp(args) and pairp(tail(args)))):
                 return bytes_concat(reverse(cons(xar_sw_emit_pass(mode, lvl), acc)))
@@ -1173,23 +1175,25 @@ def xar_sw_render_defun_env(form, kind_tag: str, lvl: int, in_mod: bool, env0, s
     fn_name = xar_sw_sanitize_ident(fn_raw, kw)
     mod_ctx = xar_env_to_mod_ctx(env0)
     tvars, tpset0 = xar_disambig_tparams(tparams, kw, True)
-    tpset = xar_t12_tpset_with_lens(tpset0, lenvs)
-    tdecl = ("" if (tvars is None) else ("<" + string_join(tvars, ", ") + ">"))
+    tpset_own = xar_t12_tpset_with_lens(tpset0, lenvs)
+    tpset = xar_t15_sk_merge_tpset((None if (stbl is None) else stbl.get("__cur_tpset")), tpset_own)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
     stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     vis = ("private static " if (al_equal(kind_tag, "local") and al_truthy(in_mod)) else ("private " if al_equal(kind_tag, "local") else ("static " if al_truthy(in_mod) else "")))
     if (not ((params is None) or pairp(params) or symbolp(params))):
         return (pad + vis + "let " + fn_name + " = " + xar_sw_render_expr(params, env0, stbl) + "\n\n")
     else:
+        tvars_all, wparams, wstr, stbl_w = xar_t15_sw_prep_where(xar_t15_where(head(tail(form))), tvars, params, tpset, env0, stbl_tp)
         has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body = xar_split_defun_parts_ev(rest, evset)
         ret_ty_expr, has_rpred, rpred = (
-    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+    xar_split_ret_refinement_tp(raw_ret, stbl_w, tpset, mod_ctx)
     if al_truthy(has_ret)
     else (None, None, None)
 )
-        pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_sw_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
-        stbl_m = map_put(map_put(stbl_tp, "__sw_lbools", {}), "__sw_muts", xar_sk_collect_muts(body, {}))
-        stbl_fn = xar_sw_record_bool_params(pnames, ptypes, stbl_m)
+        pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_sw_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_w)
+        tdecl = ("" if (tvars_all is None) else ("<" + string_join(tvars_all, ", ") + ">"))
+        stbl_m = map_put(map_put(stbl_w, "__sw_lbools", {}), "__sw_muts", xar_sk_collect_muts(body, {}))
+        stbl_fn = xar_stbl_with_param_tys(xar_sw_record_bool_params(pnames, ptypes, stbl_m), params)
         reqs = xar_append_fast(param_reqs, reqs0)
         ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
         ret_ann = (xar_sw_render_type_tp(ret_ty_expr, kw, env1, stbl_fn, tpset) if al_truthy(has_ret) else "Any?")
@@ -1207,8 +1211,9 @@ def xar_sw_render_defun_env(form, kind_tag: str, lvl: int, in_mod: bool, env0, s
             if (u_all is None)
             else (pad + "// !unique: " + xar_sanitize_comment(string_join(u_all, ", "), None) + "\n")
         )
+        pstr = xar_t15_sk_join_params(wparams, xar_sw_fmt_fn_params(pnames, ptypes, has_rest, None))
         blvl = al_wrap((lvl + 1))
-        return (m_cmt + c_cmt + u_cmt + pad + vis + "func " + fn_name + tdecl + "(" + xar_sw_fmt_fn_params(pnames, ptypes, has_rest, None) + ") -> " + ret_ann + " {\n" + xar_sw_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None) + xar_sw_render_preconds(reqs, "requires", blvl, env1, stbl_fn, None) + xar_sw_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn) + pad + "}\n\n")
+        return (m_cmt + c_cmt + u_cmt + pad + vis + "func " + fn_name + tdecl + "(" + pstr + ") -> " + ret_ann + wstr + " {\n" + xar_sw_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None) + xar_sw_render_preconds(reqs, "requires", blvl, env1, stbl_fn, None) + xar_sw_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn) + pad + "}\n\n")
 
 # Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 # local
@@ -1328,25 +1333,31 @@ def xar_sw_trait_methods(ms, lvl: int, env, stbl, kw, tpset, acc) -> str:
             acc
         ))
 
-# Render a `(trait ...)` declaration as a Swift `protocol`.
+# Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 # local
 def xar_sw_render_trait_env(f, lvl: int, env, stbl) -> str:
-    traw, tyvar = xar_trait_hdr(f)
-    kw = xar_env_kw(env)
-    pad = xar_sw_indent(lvl)
-    tname = xar_sw_lookup_pascal(traw, env, stbl, kw)
-    tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, "Self"))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-    return (pad + "protocol " + tname + " {\n" + xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
+    if al_truthy(xar_t15_trait_p(f)):
+        return xar_t15_sw_render_trait(f, lvl, env, stbl)
+    else:
+        traw, tyvar = xar_trait_hdr(f)
+        kw = xar_env_kw(env)
+        pad = xar_sw_indent(lvl)
+        tname = xar_sw_lookup_pascal(traw, env, stbl, kw)
+        tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, "Self"))
+        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        return (pad + "protocol " + tname + " {\n" + xar_sw_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
 
-# Render an `(impl ...)` block in Swift as a commented group of functions implementing the trait.
+# Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 # local
 def xar_sw_render_impl_env(f, lvl: int, in_mod: bool, env, stbl) -> str:
-    traw, ty = xar_impl_hdr(f)
-    pad = xar_sw_indent(lvl)
-    hdr = (pad + "// impl (" + xar_sanitize_comment((traw + " " + xar_ty_expr_label(ty)), None) + ")\n")
-    ds = xar_impl_members(f)
-    return (hdr + xar_sw_render_impl_bodies(ds, lvl, in_mod, env, stbl, None))
+    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+        return xar_t15_sw_render_impl(f, lvl, env, stbl)
+    else:
+        traw, ty = xar_impl_hdr(f)
+        pad = xar_sw_indent(lvl)
+        hdr = (pad + "// impl (" + xar_sanitize_comment((traw + " " + xar_ty_expr_label(ty)), None) + ")\n")
+        ds = xar_impl_members(f)
+        return (hdr + xar_sw_render_impl_bodies(ds, lvl, in_mod, env, stbl, None))
 
 # Render each method of an `(impl ...)` block as a Swift function.
 # local
@@ -1560,7 +1571,8 @@ def xar_sw_prescan_extras(forms, mod_pfx, kw, stbl):
                 )
                 fkey = (string_downcase(fraw) if (mod_pfx is None) else (mod_pfx + "/" + string_downcase(fraw)))
                 s1 = (xar_sw_put_in(stbl, "__sw_bfns", fkey, True) if al_truthy(is_b) else stbl)
-                return xar_sw_prescan_extras(rem, mod_pfx, kw, s1)
+                s2 = (map_put(s1, ("__t15_ret_" + fkey), raw_ret) if al_truthy(has_ret) else s1)
+                return xar_sw_prescan_extras(rem, mod_pfx, kw, s2)
             elif (al_truthy(xar_str_eq2(hn, "struct", "defstruct")) and
                 (flen >= 2) and
                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):

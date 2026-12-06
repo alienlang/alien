@@ -1063,7 +1063,7 @@ function acr_ws__wsUpgradeImpl(fd, opts, owner) {
     const block = __xar_m.block;
     const rest = __xar_m.rest;
     return acr_ws__wsWithReqHead(block, path, hdrs, acr_ws__wsUpgradeDispatch(path, hdrs, acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Bad WebSocket Upgrade Request", wrTmo), acr_ws__sendUpgradeReject(fd, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Unsupported WebSocket Version", wrTmo), acr_ws__sendUpgradeReject(fd, "HTTP/1.1 400 Bad Request\r\n", "Missing or Invalid WebSocket Headers", wrTmo), (() => {
-      const accept = acr_ws__acrWsAcceptKey(hdrs.get("sec-websocket-key"));
+      const accept = acr_ws__acrWsAcceptKey((hdrs.get("sec-websocket-key") ?? null));
       const resp = acr_ws__ws101Wire(accept);
       if ((!(al_truthy(acr_ws__tcpWriteAll(fd, resp, wrTmo))))) {
         return null;
@@ -1502,7 +1502,7 @@ function acr_ws__wsReaperKillAll(active, pids, pending) {
     return pending;
   } else {
     const cpid = head(pids);
-    const tr = active.get(cpid);
+    const tr = (active.get(cpid) ?? null);
     const w = acr_ws__wsconntrackWriter(tr);
     const r = acr_ws__wsconntrackReader(tr);
     const p1 = acr_ws__makeWspendingdowns(
@@ -1620,7 +1620,7 @@ function acr_ws__wsReaperLoop(handler, opts, reaperSelf, active) {
     const reason = head(tail(tail(__xar_msg)));
     if ((al_truthy(pidp(cpid)) && active.has(cpid))) {
       if ((!(al_eq(reason, sym("normal"))))) {
-        acr_ws__wsReaperCleanup(active.get(cpid));
+        acr_ws__wsReaperCleanup((active.get(cpid) ?? null));
       }
       return acr_ws__wsReaperLoop(handler, opts, reaperSelf, mapDel(active, cpid));
     } else {
@@ -1643,7 +1643,7 @@ function acr_ws__wsReaperLoop(handler, opts, reaperSelf, active) {
     const writer = __xar_msg.writer;
     const reader = __xar_msg.reader;
     if (active.has(cpid)) {
-      const tr = active.get(cpid);
+      const tr = (active.get(cpid) ?? null);
       return acr_ws__wsReaperLoop(handler, opts, reaperSelf, mapPut(active, cpid, acr_ws__makeWsconntrack(acr_ws__wsconntrackCfd(tr), writer, reader)));
     } else {
       return acr_ws__wsReaperLoop(handler, opts, reaperSelf, active);
@@ -2715,7 +2715,7 @@ function acr_ws__wssUpgradeImpl(tlsConn, opts, owner) {
     const block = __xar_m.block;
     const rest = __xar_m.rest;
     return acr_ws__wsWithReqHead(block, path, hdrs, acr_ws__wsUpgradeDispatch(path, hdrs, acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), acr_ws__wssReject(c1, ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" + "Content-Length: 0\r\nConnection: close\r\n\r\n")), acr_ws__wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), (() => {
-      const accept = acr_ws__acrWsAcceptKey(hdrs.get("sec-websocket-key"));
+      const accept = acr_ws__acrWsAcceptKey((hdrs.get("sec-websocket-key") ?? null));
       const resp = acr_ws__ws101Wire(accept);
       const c2 = acr_ws__wssTlsWriteAll(c1, resp);
       if ((c2 === null)) {
@@ -2843,7 +2843,7 @@ function acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, act
     const reason = head(tail(tail(__xar_msg)));
     if ((al_truthy(pidp(cpid)) && active.has(cpid))) {
       if ((!(al_eq(reason, sym("normal"))))) {
-        acr_ws__wsReaperCleanup(active.get(cpid));
+        acr_ws__wsReaperCleanup((active.get(cpid) ?? null));
       }
       return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapDel(active, cpid));
     } else {
@@ -2866,7 +2866,7 @@ function acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, act
     const writer = __xar_msg.writer;
     const reader = __xar_msg.reader;
     if (active.has(cpid)) {
-      const tr = active.get(cpid);
+      const tr = (active.get(cpid) ?? null);
       return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, mapPut(active, cpid, acr_ws__makeWsconntrack(acr_ws__wsconntrackCfd(tr), writer, reader)));
     } else {
       return acr_ws__wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active);

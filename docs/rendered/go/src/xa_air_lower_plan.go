@@ -108,6 +108,31 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -183,7 +208,7 @@ func xaAirLCloCallAttrs(st any) any {
 
 // Recognize a `case` catch-all clause key (`t` or `else`).
 func xaAirLIsCaseDefaultP(hd any) any {
-	return (alEq(hd, true) || (symbolp(hd) && alEqual(symbolToString(hd), "else")))
+	return (alEq(hd, true) || (symbolp(hd) && alEqual(alStr(hd), "else")))
 }
 
 // Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`).
@@ -195,12 +220,7 @@ func xaAirLIsCondDefaultP(tst any, env any, fnSigs any) any {
 				alAnd(
 					symbolp(tst),
 					func() any {
-						return alAnd(
-							alEqual(symbolToString(tst), "else"),
-							func() any {
-								return xaAirLKwFreeP("else", env, fnSigs)
-							},
-						)
+						return alAnd(alEqual(alStr(tst), "else"), func() any { return xaAirLKwFreeP("else", env, fnSigs) })
 					},
 				),
 				func() any {
@@ -208,7 +228,7 @@ func xaAirLIsCondDefaultP(tst any, env any, fnSigs any) any {
 						symbolp(tst),
 						func() any {
 							return alAnd(
-								alEqual(symbolToString(tst), "otherwise"),
+								alEqual(alStr(tst), "otherwise"),
 								func() any {
 									return xaAirLKwFreeP("otherwise", env, fnSigs)
 								},
@@ -322,7 +342,7 @@ func xaAirLCondFixnumAndSym(args any) any {
 // Return the immutable lexical variable name of symbol expression `e` when `allow` is true, else nil.
 func xaAirLCondRefSym(allow any, e any, env any) any {
 	if (alTruthy(allow) && symbolp(e) && (!(e == nil)) && (!(alEq(e, true)))) {
-		sn := symbolToString(e)
+		sn := alStr(e)
 		vh := xaSbGetVal(sn, env)
 		if stringp(vh) {
 			return sn
@@ -346,7 +366,7 @@ func xaAirLKnownOptKind(e any, env any, st any) any {
 		return nil
 	} else {
 		km := nth(2, fb)
-		vh := xaSbGetVal(symbolToString(e), env)
+		vh := xaSbGetVal(alStr(e), env)
 		hit := func() any { if (stringp(vh) && (!(km == nil))) { return xaSbGetVal(vh, km) }; return nil }()
 		if (pairp(hit) && alEq(alHead(hit), alSym("opt"))) {
 			return alTail(hit)
@@ -380,7 +400,7 @@ func xaAirLEvalCondAt(test any, env any, trueBlk any, falseBlk any, allowT any, 
 			st,
 		)
 	} else {
-		hn0 := symbolToString(alHead(test))
+		hn0 := alStr(alHead(test))
 		isAlias := xaBiAliasP(hn0)
 		hn := func() any { if alTruthy(isAlias) { return xaBiName(hn0) }; return hn0 }()
 		args := alTail(test)
@@ -715,7 +735,7 @@ func xaAirLEvalCaseKeys(keys any, subj any, hitBlk any, nextBlk any, env any, ks
 				)
 				return r1
 			} else if symbolp(k) {
-				r0 := xaAirLEmitSym(symbolToString(k), st)
+				r0 := xaAirLEmitSym(alStr(k), st)
 				r1 := xaAirLEmit1(
 					"c",
 					"b1",
@@ -2049,6 +2069,8 @@ func xaAirLRetguardFact(rg0 any) any {
 			return []any{"kind", "vec"}
 		} else if alEq(alHead(rg0), alSym("tvec")) {
 			return []any{"kind", nth(1, rg0)}
+		} else if alTruthy(xaAirLGkRecP(rg0)) {
+			return []any{"kind", "map"}
 		} else if alEq(alHead(rg0), alSym("raw-f64-struct")) {
 			return []any{"kind", "raw-f64-struct"}
 		} else if alEq(alHead(rg0), alSym("raw-i64-struct")) {
@@ -2329,7 +2351,7 @@ func xaAirLDirectCalleeSymP(s any, env any, fnSigs any) any {
 	if ((!symbolp(s)) || alEq(s, true)) {
 		return nil
 	} else {
-		raw := symbolToString(s)
+		raw := alStr(s)
 		isAlias := xaBiAliasP(raw)
 		nm := func() any { if alTruthy(isAlias) { return xaBiName(raw) }; return raw }()
 		if alTruthy(isAlias) {
@@ -2377,13 +2399,13 @@ func xaAirLArityErr(name any, lo any, hi any, argc any) any {
 	return xaAirErr(
 		alCat("Arity mismatch: ", alCat(name, alCat(" expects ", alCat(func() any {
 			if (lo == hi) {
-				return alCat(numberToString(lo), func() any { if (lo == 1) { return " argument" }; return " arguments" }())
+				return alCat(alStr(lo), func() any { if (lo == 1) { return " argument" }; return " arguments" }())
 			} else if (hi < 0) {
-				return alCat("at least ", alCat(numberToString(lo), func() any { if (lo == 1) { return " argument" }; return " arguments" }()))
+				return alCat("at least ", alCat(alStr(lo), func() any { if (lo == 1) { return " argument" }; return " arguments" }()))
 			} else {
-				return alCat(numberToString(lo), alCat(" to ", alCat(numberToString(hi), " arguments")))
+				return alCat(alStr(lo), alCat(" to ", alCat(alStr(hi), " arguments")))
 			}
-		}(), alCat(", got ", numberToString(argc)))))),
+		}(), alCat(", got ", alStr(argc)))))),
 	)
 }
 
@@ -2589,7 +2611,7 @@ func xaAirLEvalThreadStep(step any, lastV any, env any, inTail any, wantMv any, 
 			st,
 		)
 	} else {
-		fnName := symbolToString(hd)
+		fnName := alStr(hd)
 		pr := xaAirLPlanCallOpts(
 			fnName,
 			argc,
@@ -2697,7 +2719,7 @@ func xaAirLScanSetqLoop(stk any, acc any) any {
 			if (alEq(hn, alSym("quote")) || alEq(hn, alSym("lambda")) || alEq(hn, alSym("__xa_vec_lit"))) {
 				return xaAirLScanSetqLoop(rem, acc)
 			} else if alEq(hn, alSym("__xa_setq")) {
-				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
+				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return nil }()
 				nacc := func() any { if (nm == nil) { return acc }; return xaSbPut(nm, true, acc) }()
 				rhs := nth(1, args)
 				return xaAirLScanSetqLoop(func() any { if pairp(rhs) { return alCons(rhs, rem) }; return rem }(), nacc)
@@ -2793,12 +2815,12 @@ func xaAirLCollectMkeysLoop(stk any, env any, seen any, accRev any) any {
 		} else if (!symbolp(alHead(e))) {
 			return xaAirLCollectMkeysLoop(xaAirLPushBoundAll(e, bnd, rem), env, seen, accRev)
 		} else {
-			hn := symbolToString(alHead(e))
+			hn := alStr(alHead(e))
 			args := alTail(e)
 			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLCollectMkeysLoop(rem, env, seen, accRev)
 			} else if alEqual(hn, "__xa_setq") {
-				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return symbolToString(alHead(args)) }; return nil }()
+				nm := func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return nil }()
 				vh := func() any { if ((!(nm == nil)) && (xaSbHasP(nm, bnd) == nil)) { return xaSbGetVal(nm, env) }; return nil }()
 				mkey := func() any { if (pairp(vh) && alEq(alHead(vh), alSym("mut"))) { return nth(1, vh) }; return nil }()
 				addP := ((!(mkey == nil)) && (xaSbHasP(mkey, seen) == nil))
@@ -2890,7 +2912,7 @@ func xaAirLFreeVarsLoop(stk any, env any, st any, seen any, accRev any) any {
 		e := nth(0, it)
 		bnd := nth(1, it)
 		if symbolp(e) {
-			nm := symbolToString(e)
+			nm := alStr(e)
 			if ((!alTruthy(xaBiAliasP(nm))) && (xaSbHasP(nm, bnd) == nil) && (xaSbHasP(nm, seen) == nil)) {
 				ev := xaSbGetVal(nm, env)
 				if (!(ev == nil)) {
@@ -2907,7 +2929,7 @@ func xaAirLFreeVarsLoop(stk any, env any, st any, seen any, accRev any) any {
 		} else if (!symbolp(alHead(e))) {
 			return xaAirLFreeVarsLoop(xaAirLPushBoundAll(e, bnd, rem), env, st, seen, accRev)
 		} else {
-			hn := symbolToString(alHead(e))
+			hn := alStr(alHead(e))
 			args := alTail(e)
 			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLFreeVarsLoop(rem, env, st, seen, accRev)
@@ -3027,7 +3049,7 @@ func xaAirLEmitLamCapsLoop(caps any, selfClo any, idx any, env any, st any) any 
 
 // Mint a unique lifted lambda function name `__air_lam_<root>_<id>` avoiding collisions with existing signatures.
 func xaAirLFreshLamName(rootFn any, lamId any, fnSigs any) any {
-	cand := xaCat4("__air_lam_", rootFn, "_", numberToString(lamId))
+	cand := xaCat4("__air_lam_", rootFn, "_", alStr(lamId))
 	if (xaSbHasP(cand, fnSigs) == nil) {
 		return alCons(cand, alWrap((lamId + 1)))
 	} else {
@@ -3554,7 +3576,7 @@ func xaAirLKnownRawStructNf(sub any, e any, env any, st any) any {
 		return nil
 	} else {
 		km := nth(2, fb)
-		vh := xaSbGetVal(symbolToString(e), env)
+		vh := xaSbGetVal(alStr(e), env)
 		hit := func() any { if (stringp(vh) && (!(km == nil))) { return xaSbGetVal(vh, km) }; return nil }()
 		if (pairp(hit) && alEqual(alHead(hit), sub)) {
 			return alTail(hit)
@@ -4213,7 +4235,7 @@ func xaAirLCaseScanKeys(keys any, armIdx any, pst any, keptP any) any {
 					true,
 				)
 			}
-		} else if (alEq(k, true) || (symbolp(k) && alEqual(stringDowncase(symbolToString(k)), "t"))) {
+		} else if (alEq(k, true) || (symbolp(k) && alEqual(stringDowncase(alStr(k)), "t"))) {
 			if (!(tArm == nil)) {
 				return xaAirLCaseScanKeys(rem, armIdx, pst, keptP)
 			} else {
@@ -4234,7 +4256,7 @@ func xaAirLCaseScanKeys(keys any, armIdx any, pst any, keptP any) any {
 				)
 			}
 		} else if symbolp(k) {
-			orig := symbolToString(k)
+			orig := alStr(k)
 			low := stringDowncase(orig)
 			if alTruthy(xaSbHasP(low, seenSym)) {
 				return xaAirLCaseScanKeys(rem, armIdx, pst, keptP)

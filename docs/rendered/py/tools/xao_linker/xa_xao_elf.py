@@ -824,7 +824,7 @@ def xal_pack_imports_loop(keys: XalStrlist, self_mods: XalStrset, acc: XalStrlis
 # 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 # Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 def xal_sig_scanner_ver() -> str:
-    return "xsg8-scan-v5"
+    return "xsg8-scan-v7"
 
 # Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 def xal_sig_entry_hash(src_hash16: str) -> str:

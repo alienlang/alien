@@ -1160,7 +1160,7 @@ function acr_quic_wire__tpGet(m, id, dflt) {
   if ((!m.has(id))) {
     return dflt;
   } else {
-    const raw = m.get(id);
+    const raw = (m.get(id) ?? null);
     const r = acr_quic_wire__vlqDecode(raw, 0n);
     if (((!(r === null)) && (tail(r) === al_len(raw)))) {
       return head(r);
@@ -1180,7 +1180,7 @@ function acr_quic_wire__tpStreamCount(m, id, dflt) {
   if ((!m.has(id))) {
     return dflt;
   } else {
-    const raw = m.get(id);
+    const raw = (m.get(id) ?? null);
     const r = acr_quic_wire__streamCountAt(raw, 0n, al_len(raw));
     if (((!(r === null)) && (tail(r) === al_len(raw)))) {
       return acr_quic_wire__imin(head(r), acr_quic_wire__maxStreamCount());
@@ -1208,9 +1208,9 @@ function acr_quic_wire__peerTpFlow(m, fl, client, dcid, odcid) {
   const ade = acr_quic_wire__tpGet(m, 10n, 3n);
   const mad = acr_quic_wire__tpGet(m, 11n, 25n);
   const acl = acr_quic_wire__tpGet(m, 14n, 2n);
-  const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len(m.get(12n)) === 0n))));
-  const cidOk = (al_bool(m.has(15n)) && al_equal(m.get(15n), dcid));
-  const odcidOk = (al_bool((!al_truthy(client))) || (al_bool(m.has(0n)) && al_equal(m.get(0n), odcid)));
+  const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len((m.get(12n) ?? null)) === 0n))));
+  const cidOk = (al_bool(m.has(15n)) && al_equal((m.get(15n) ?? null), dcid));
+  const odcidOk = (al_bool((!al_truthy(client))) || (al_bool(m.has(0n)) && al_equal((m.get(0n) ?? null), odcid)));
   const roleOk = (
     al_truthy(client)
       ? al_bool((!m.has(16n)))
@@ -1643,11 +1643,11 @@ function acr_quic_wire__rangesDescending(rs) {
 // local
 /** @param {readonly [bigint, bigint][]} rs @param {[bigint, bigint]} prev @returns {boolean} */
 function acr_quic_wire__rangesDescLoop(rs, prev) {
-  if ((tail(prev) > head(prev))) {
+  if ((prev[1] > prev[0])) {
     return null;
   } else if ((rs === null)) {
     return true;
-  } else if ((head(head(rs)) >= tail(prev))) {
+  } else if ((head(rs)[0] >= prev[1])) {
     return null;
   } else {
     return acr_quic_wire__rangesDescLoop(tail(rs), head(rs));
@@ -1987,7 +1987,7 @@ function acr_quic_wire__parseHdrRaw(s, shortDcidLen) {
 function acr_quic_wire__mapKeysFor(m, ks, target, acc) {
   if ((ks === null)) {
     return acc;
-  } else if (al_equal(m.get(head(ks)), target)) {
+  } else if (al_equal((m.get(head(ks)) ?? null), target)) {
     return acr_quic_wire__mapKeysFor(m, tail(ks), target, cons(head(ks), acc));
   } else {
     return acr_quic_wire__mapKeysFor(m, tail(ks), target, acc);
@@ -2136,7 +2136,7 @@ function acr_quic_wire__streamTotalsMap(m, ks, b, n, off) {
   if ((ks === null)) {
     return [b, n, off];
   } else {
-    const st = m.get(head(ks));
+    const st = (m.get(head(ks)) ?? null);
     const ch = acr_quic_wire__qstreamRxChunks(st);
     return acr_quic_wire__streamTotalsMap(m, tail(ks), al_wrap((b + acr_quic_wire__ckBytes(ch))), al_wrap((n + acr_quic_wire__ckCount(ch))), al_wrap((off + acr_quic_wire__qstreamRxOff(st))));
   }

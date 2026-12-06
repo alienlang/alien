@@ -287,7 +287,7 @@ def xar_letstar_emit_loop(bnds, lvl, env, stbl, lang, acc):
         nm, env2 = xar_env_alloc_wild(sym_2, env, lang, True)
         pad = xar_lang_indent(lang, lvl)
         line = xar_emit_let_line(nm, rstr, ty_s, is_u, pad, lang)
-        stbl2 = xar_stbl_let_tys(stbl, [b], None, lang)
+        stbl2 = xar_t15_pjtr_let_tys(stbl, [b], None, env, lang)
         return xar_letstar_emit_loop(tail(bnds), lvl, env2, stbl2, lang, cons(line, acc))
 
 # Replace nil entries in a list of optional type strings with a target fallback (e.g. `unknown` in TS, `_` in Rust).
@@ -952,7 +952,7 @@ def xar_render_stmts(stmts, mode, lvl, env, stbl, lang, acc):
                         else ""
                     )
                     bstr = (cmt + xar_emit_let_bnds(pbnds, lvl, lang, None))
-                    stbl2 = xar_stbl_let_tys(stbl, bnds, None, lang)
+                    stbl2 = xar_t15_pjtr_let_tys(stbl, bnds, None, env, lang)
                     return xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
             elif (al_equal(hn, "let*") and pairp(args)):
                 bnds = head(args)
@@ -961,14 +961,14 @@ def xar_render_stmts(stmts, mode, lvl, env, stbl, lang, acc):
                     return xar_render_stmts(body, mode, lvl, env, stbl, lang, acc)
                 else:
                     env2, bstr = xar_letstar_emit_loop(bnds, lvl, env, stbl, lang, None)
-                    stbl2 = xar_stbl_let_tys(stbl, bnds, True, lang)
+                    stbl2 = xar_t15_pjtr_let_tys(stbl, bnds, True, env, lang)
                     return xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
             elif (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) and pairp(args) and pairp(tail(args))):
                 vars = head(args)
                 prod = head(tail(args))
                 body = ([None] if (tail(tail(args)) is None) else tail(tail(args)))
                 env2, bstr = xar_emit_mvlet(vars, prod, lvl, env, stbl, lang)
-                stbl2 = xar_stbl_mvlet_tys(stbl, vars, prod, lang)
+                stbl2 = xar_t15_pjtr_mvlet_tys(stbl, vars, prod, lang)
                 return xar_render_stmts(body, mode, lvl, env2, stbl2, lang, cons(bstr, acc))
             elif al_equal(hn, "if"):
                 n = xar_proper_list_len(args)
@@ -1445,21 +1445,20 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
         if al_truthy(has_all_bounds)
         else stbl_tp0
     )
-    stbl_tp = (
+    stbl_tp2 = (
         xar_stbl_with_param_tys(stbl_tp1, params)
         if (al_equal(lang, "rust") and al_truthy(has_all_bounds))
         else stbl_tp1
     )
-    tgen_py = xar_py_tgen(tvars, bounds, env0, stbl, kw, None)
-    tgen_ts = xar_br_tgen(tvars, bounds, env0, stbl, kw, "ts", None)
+    tgen_py0 = xar_py_tgen(tvars, bounds, env0, stbl, kw, None)
+    tgen_ts0 = xar_br_tgen(tvars, bounds, env0, stbl, kw, "ts", None)
     tgen_rs = xar_br_tgen(tvars, bounds, env0, stbl, kw, "rust", None)
-    tgen_br = (tgen_rs if al_equal(lang, "rust") else tgen_ts)
     req_cmt = (
         ("# requires: " + xar_sanitize_comment(bnote, True) + "\n")
         if (al_truthy(has_bounds) and al_equal(lang, "py") and al_truthy(xar_multi_bound_p(bounds)))
         else ""
     )
-    tmpl_acc = (
+    tmpl_acc0 = (
         None
         if (tvars is None)
         else (
@@ -1471,6 +1470,19 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
                 )
         )([("@template " + string_join(tvars, ", "))])
     )
+    tgen_py, tgen_ts, w_ps, w_docs, rs_where, stbl_tp = xar_t15_pjtr_defun_where(
+    head(tail(form)),
+    params,
+    env0,
+    stbl_tp2,
+    lang,
+    kw,
+    tgen_py0,
+    tgen_ts0,
+    tpset
+)
+    tgen_br = (tgen_rs if al_equal(lang, "rust") else tgen_ts)
+    tmpl_acc = xar_append_fast(tmpl_acc0, w_docs)
     has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body = xar_split_defun_parts_ev(rest, evset)
     ret_ty_expr, has_rpred, rpred = (
     xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
@@ -1495,7 +1507,8 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
     )
     ens_env = xar_make_ens_env(env1, lang)
     dec_s = xar_render_decreases_comments(decs, env1, stbl_tp, lang, None)
-    pstr = (xar_fmt_py_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "py") else (xar_fmt_ts_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "ts") else (xar_fmt_rust_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "rust") else xar_fmt_js_params(pnames, has_rest, None))))
+    pstr0 = (xar_fmt_py_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "py") else (xar_fmt_ts_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "ts") else (xar_fmt_rust_params_ex(pnames, ptypes, has_rest, None) if al_equal(lang, "rust") else xar_fmt_js_params(pnames, has_rest, None))))
+    pstr = xar_t15_pjtr_prepend_params(w_ps, pstr0)
     loc_cmt = ("" if al_truthy(in_trait_impl) else (("# macro\n" if al_equal(lang, "py") else "// macro\n") if al_truthy(is_macro) else (("# local\n" if al_equal(lang, "py") else "// local\n") if al_truthy(is_local) else "")))
     if al_equal(lang, "py"):
         cap_cmt = xar_render_cap_comment(cap_s, "py")
@@ -1560,7 +1573,7 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
                     else ("    let result = {\n" + xar_render_stmts(body, "ret", 2, env1, stbl_tp, "rust", None) + "    };\n")
                 ))
         )
-        return (loc_cmt + req_cmt + cap_cmt + uniq_cmt + pub + "fn " + fn_name + tgen_br + "(" + pstr + ") -> " + ret_ann + " {\n" + dec_s + req_s + bstr + "}\n\n")
+        return (loc_cmt + req_cmt + cap_cmt + uniq_cmt + pub + "fn " + fn_name + tgen_br + "(" + pstr + ") -> " + ret_ann + rs_where + " {\n" + dec_s + req_s + bstr + "}\n\n")
 
 # Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
 # types, capabilities, `!unique` notes, contracts, and inline-module prefixing.

@@ -89,7 +89,7 @@ export function xaObjCoffPushListPatched(xs: unknown, i: unknown, patchM: unknow
   if ((xs === null)) {
     return acc;
   } else {
-    const b = (patchM.has(i) ? patchM.get(i) : (head(xs) & 255n));
+    const b = (patchM.has(i) ? (patchM.get(i) ?? null) : (head(xs) & 255n));
     return xaObjCoffPushListPatched(tail(xs), al_wrap((i + 1n)), patchM, cons(b, acc));
   }
 }
@@ -99,7 +99,7 @@ export function xaObjCoffPushStrPatched(s: unknown, i: unknown, n: unknown, patc
   if ((i >= n)) {
     return acc;
   } else {
-    const b = (patchM.has(i) ? patchM.get(i) : al_at(s, i));
+    const b = (patchM.has(i) ? (patchM.get(i) ?? null) : al_at(s, i));
     return xaObjCoffPushStrPatched(s, al_wrap((i + 1n)), n, patchM, cons(b, acc));
   }
 }
@@ -459,7 +459,7 @@ export function xaObjCoffProcTrelocs(trelocs: unknown, textSz: unknown, localM: 
     } else {
       const rtype = al_wrap((4n + trailing));
       if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
-        const sidx = extM.get(sname);
+        const sidx = (extM.get(sname) ?? null);
         if ((sidx === null)) {
           throw new Error(("xa-obj-coff-emit: undefined external symbol: " + sname));
         } else {
@@ -467,7 +467,7 @@ export function xaObjCoffProcTrelocs(trelocs: unknown, textSz: unknown, localM: 
           return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
         }
       } else {
-        const hit = localM.get(sname);
+        const hit = (localM.get(sname) ?? null);
         if ((hit === null)) {
           throw new Error(("xa-obj-coff-emit: undefined local symbol: " + sname));
         } else {
@@ -494,7 +494,7 @@ export function xaObjCoffProcDrelocs(drelocs: unknown, dataSz: unknown, localM: 
     if (((off < 0n) || ((off + 8n) > dataSz))) {
       throw new Error(("xa-obj-coff-emit: .data reloc offset out of bounds: " + al_str(off)));
     } else if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
-      const sidx = extM.get(sname);
+      const sidx = (extM.get(sname) ?? null);
       if ((sidx === null)) {
         throw new Error(("xa-obj-coff-emit: undefined external .data symbol: " + sname));
       } else {
@@ -502,7 +502,7 @@ export function xaObjCoffProcDrelocs(drelocs: unknown, dataSz: unknown, localM: 
         return xaObjCoffProcDrelocs(tail(drelocs), dataSz, localM, extM, pm1, cons([off, sidx, 1n], acc));
       }
     } else {
-      const hit = localM.get(sname);
+      const hit = (localM.get(sname) ?? null);
       if ((hit === null)) {
         throw new Error(("xa-obj-coff-emit: undefined local .data symbol: " + sname));
       } else {

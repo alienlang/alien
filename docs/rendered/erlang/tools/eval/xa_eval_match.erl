@@ -2701,28 +2701,30 @@ xae_eval_program(Forms0, Genv) ->
         true -> xae_prevalidate(Expanded);
         false -> true
     end,
-    Smap1 = xae_prescan_type_decls_loop(Expanded, xae_genv_structs(Genv)),
+    Smap1 = xae_t15_prescan_assocs(Expanded, xae_prescan_type_decls_loop(Expanded, xae_genv_structs(Genv))),
     _Smv = xae_smv_program(Expanded, Smap1),
     _Tchk = xae_validate_top_types(Expanded, Smap1),
     _T12 = xae_t12_static_program(Expanded, Smap1),
-    Smap1d = xae_xat_prescan_defs(Expanded, Smap1),
+    ExpandedT15 = xae_t15_static_and_rewrite(Expanded, Smap1),
+    Smap1d = xae_xat_prescan_defs(ExpandedT15, Smap1),
     G1 = xae_genv_with_structs(Genv, Smap1d),
     G2 = case (al_at(Genv, 17) =:= 'check-maps') of
         true ->
             al_put(G1, 17, case ((not al_truthy(Hasmac)) andalso
     (not al_truthy(Hasm)) andalso
-    al_truthy(xae_plain_map_program_p(Expanded))) of
+    al_truthy(xae_plain_map_program_p(ExpandedT15))) of
     true -> 'plain-maps';
     false -> nil
 end);
         false -> G1
     end,
-    {values, V, Ng} = xae_eval_forms_loop(xae_trait_order(Expanded), G2, nil),
+    {values, V, Ng} = xae_eval_forms_loop(xae_trait_order(ExpandedT15), G2, nil),
     Smap2 = xae_genv_structs(Ng),
     xae_impl_chk_pending(lists:reverse(al_map_get_or(Smap2, '__xat_pending_sup', nil)), Smap2),
+    xae_t15_chk_pending(lists:reverse(al_map_get_or(Smap2, '__xat_t15_pending', nil)), Smap2),
     case ((not al_null(maps:get('__xat_any_gen', Smap2, nil))) orelse
         (not al_null(maps:get('__xat_any_trait', Smap2, nil)))) of
-        true -> xae_xat_audit_program(Expanded, Smap2);
+        true -> xae_xat_audit_program(ExpandedT15, Smap2);
         false -> true
     end,
     {values, V, Ng}.

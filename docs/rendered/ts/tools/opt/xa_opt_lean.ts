@@ -1185,7 +1185,7 @@ export function xaoEmitCertExpr(expr: unknown, vmap: XaoSymStrMap, ctr: bigint):
       return [("(.ok (ofInt " + xaoLeanInt(expr) + "))"), ctr];
     }
   } else if (symbolp(expr)) {
-    return [vmap.get(expr), ctr];
+    return [(vmap.get(expr) ?? null), ctr];
   } else if (pairp(expr)) {
     const hd = head(expr);
     const args = tail(expr);
@@ -1210,7 +1210,7 @@ export function xaoEmitCertRootStep(srule: string, sdir: string, lawMap: XaoLawM
   if (al_eq(srule, sym("const-fold"))) {
     return "decide";
   } else {
-    const law = lawMap.get(srule);
+    const law = (lawMap.get(srule) ?? null);
     const thm = ("law_" + xaoLeanLawIdent(srule) + "_sound");
     const reqs = (al_eq(sdir, sym("bwd")) ? xaoLawBwdReqs(law) : xaoLawFwdReqs(law));
     const pfx = (al_eq(sdir, sym("bwd")) ? "symm; apply " : "apply ");

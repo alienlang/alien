@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 9 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 10 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,11 +19,19 @@ pub fn xao_guard_keep_all(forms: Vec<Val>) -> Val {
     (forms, vec![xao_count_defuns(forms, 0), 0, 0, n, n, 0], None)
 }
 
-/// Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
-/// top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
-/// otherwise defs that call known macros are kept verbatim and restored by position.
+/// Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes.
 pub fn xao_optimize_program_guarded_res(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, res: Vec<Val>) -> Val {
-    if (al_truthy(&(al_at(res, 1))) || al_truthy(&(al_at(res, 4)))) {
+    xao_optimize_program_guarded_res_lg(forms, laws, max_iters, node_cap, require_lean_cert, res, (!al_truthy(&(require_lean_cert))))
+}
+
+/// Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+/// trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+/// macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+/// known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+pub fn xao_optimize_program_guarded_res_lg(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap: i64, require_lean_cert: bool, res: Vec<Val>, litget: bool) -> Val {
+    if (al_truthy(&(al_at(res, 1))) ||
+        al_truthy(&(al_at(res, 4))) ||
+        al_truthy(&(xao_t15_unsafe_forms_p(forms)))) {
         xao_guard_keep_all(forms)
     } else {
         let sc = xao_mg_scan_toplevel(forms, None, al_at(res, 0));
@@ -35,7 +43,7 @@ pub fn xao_optimize_program_guarded_res(forms: Vec<Val>, laws: Val, max_iters: i
             let mod_tdecls = (if (res.len() > 5) { al_at(res, 5) } else { HashMap::new() });
             let shadow = xao_shadow_merge(al_at(res, 3), xao_collect_top_shadow(forms, HashMap::new()));
             if (macros.len() == 0) {
-                xao_optimize_program_cert_with_shadow_ex_t(
+                xao_optimize_program_cert_with_shadow_ex_tl(
                     forms,
                     laws,
                     max_iters,
@@ -43,12 +51,13 @@ pub fn xao_optimize_program_guarded_res(forms: Vec<Val>, laws: Val, max_iters: i
                     require_lean_cert,
                     shadow,
                     mod_exps1,
-                    mod_tdecls
+                    mod_tdecls,
+                    litget
                 )
             } else {
                 let (pforms, n) = xao_mg_protect_loop(forms, macros, None, 0);
                 if (n == 0) {
-                    xao_optimize_program_cert_with_shadow_ex_t(
+                    xao_optimize_program_cert_with_shadow_ex_tl(
                         forms,
                         laws,
                         max_iters,
@@ -56,10 +65,11 @@ pub fn xao_optimize_program_guarded_res(forms: Vec<Val>, laws: Val, max_iters: i
                         require_lean_cert,
                         shadow,
                         mod_exps1,
-                        mod_tdecls
+                        mod_tdecls,
+                        litget
                     )
                 } else {
-                    let (oforms, sv, crecs) = xao_optimize_program_cert_with_shadow_ex_t(
+                    let (oforms, sv, crecs) = xao_optimize_program_cert_with_shadow_ex_tl(
     pforms,
     laws,
     max_iters,
@@ -67,7 +77,8 @@ pub fn xao_optimize_program_guarded_res(forms: Vec<Val>, laws: Val, max_iters: i
     require_lean_cert,
     shadow,
     mod_exps1,
-    mod_tdecls
+    mod_tdecls,
+    litget
 );
                     let rr = xao_mg_restore_loop(forms, oforms, macros, None);
                     if head(rr).is_none() {
@@ -178,7 +189,7 @@ pub fn xao_run_optimize_file(opts: XaoOptsMap) -> i64 {
                 let ncap = opts.get("node-cap");
                 let out_path = opts.get("out");
                 let want_stats = opts.get("stats");
-                let (oforms, sv, crecs) = xao_optimize_program_guarded_res(al_at(pf, 0), laws, iters, ncap, (!lean_proof_path.is_none()), al_at(pf, 1));
+                let (oforms, sv, crecs) = xao_optimize_program_guarded_res_lg(al_at(pf, 0), laws, iters, ncap, (!lean_proof_path.is_none()), al_at(pf, 1), (lean_proof_path.is_none() && (!al_truthy(&(opts.get("equiv-orig"))))));
                 let dcnt = al_at(sv, 0);
                 let rcnt = al_at(sv, 1);
                 let vcnt = al_at(sv, 2);

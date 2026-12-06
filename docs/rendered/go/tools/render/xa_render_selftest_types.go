@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -130,10 +154,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
@@ -1668,7 +1694,7 @@ func xarStRunTs(td any, label any, ts any, tail any, want any) any {
 func xarStRunCppOne(td any, stem any, cpp any, tail any, want any) any {
 	cp := xarPathJoin(td, alCat(stem, ".cpp"))
 	writeFile(cp, alCat(cpp, "\n", tail, "\n"))
-	ok, _err := xarCompileRunCpp("g++", cp, td, alCat(want, "\n"))
+	ok, _ := xarCompileRunCpp("g++", cp, td, alCat(want, "\n"))
 	xarSafeUnlink(cp)
 	return ok
 }
@@ -1929,10 +1955,10 @@ func xarStT9cSameStruct(td any) any {
 			alTail(pSt),
 			py("py")(js("js"), ts("ts"), erl("erl")),
 			func() any {
-				goSrc, _a, _b, _c, _d := xarRenderGoProgramSrc(sGoSt, alTail(pGo), nil)
+				goSrc, _, _, _, _ := xarRenderGoProgramSrc(sGoSt, alTail(pGo), nil)
 				fg := xarPathJoin(td, "t9c_same_struct.go")
 				writeFile(fg, goSrc)
-				okGf, _eGf := xarValidateGo(fg)
+				okGf, _ := xarValidateGo(fg)
 				xarSafeUnlink(fg)
 				okPyTxt := xarHasAll(py, "class A__Show_m_pt:", "class A__Show_n_pt:")
 				okPyRun := xarStRunPy(
@@ -2076,9 +2102,9 @@ func xarStT9cModTraits(td any) any {
 	if ((alHead(pSame) == nil) || (alHead(pCross) == nil) || (alHead(pGo) == nil)) {
 		return xarStReport("t9c-mod-traits", nil, "parse error in t9c-mod-traits fixtures")
 	} else {
-		rsSame, _a1, _b1, _c1, _d1 := xarRenderProgramSrc(sSame, alTail(pSame), "rust", nil)
-		rsCross, _a2, _b2, _c2, _d2 := xarRenderProgramSrc(sCross, alTail(pCross), "rust", nil)
-		goSrc, _a3, _b3, _c3, _d3 := xarRenderGoProgramSrc(sGo, alTail(pGo), nil)
+		rsSame, _, _, _, _ := xarRenderProgramSrc(sSame, alTail(pSame), "rust", nil)
+		rsCross, _, _, _, _ := xarRenderProgramSrc(sCross, alTail(pCross), "rust", nil)
+		goSrc, _, _, _, _ := xarRenderGoProgramSrc(sGo, alTail(pGo), nil)
 		fr := xarPathJoin(td, "t9c_mod_same.rs")
 		fg := xarPathJoin(td, "t9c_mod_traits.go")
 		writeFile(fr, rsSame)
@@ -2639,7 +2665,7 @@ func xarStT11ColCheck(td any) any {
 	)
 	okGo := xarStGoBuild(td, "t11v2col", go_)
 	okRs := func() any {
-		ok, _e := xarStMVal(td, "t11v2_col.rs", rs, "rust")
+		ok, _ := xarStMVal(td, "t11v2_col.rs", rs, "rust")
 		return ok
 	}()
 	txt := alAnd(
@@ -2930,7 +2956,7 @@ func xarStT11FixModTraitScope(td any) any {
 	)
 	okGo := xarStGoBuild(td, "t11fixscope", go_)
 	okRs := func() any {
-		ok, _e := xarStMVal(td, "t11fix_scope.rs", rs, "rust")
+		ok, _ := xarStMVal(td, "t11fix_scope.rs", rs, "rust")
 		return ok
 	}()
 	txt := xarStT11FixScopeText(py, js, ts, go_, rs, erl, cpp)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -130,7 +154,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // List of SSA variable names, diagnostic messages, or reserved identifier strings.
 type XaAirLStrList = []string
@@ -157,13 +181,13 @@ func xaAirLFixnumFits(n any) bool {
 
 // Test whether a value is a symbol whose print name equals the target string.
 func xaAirLSymEq(s any, target string) bool {
-	return (symbolp(s) && alEqual(symbolToString(s), target))
+	return (symbolp(s) && alEqual(alStr(s), target))
 }
 
 // Extract the leading symbol name of a list form as a string, or nil for non-symbol heads.
 func xaAirLHeadName(expr any) any {
 	if (pairp(expr) && symbolp(alHead(expr))) {
-		return symbolToString(alHead(expr))
+		return alStr(alHead(expr))
 	} else {
 		return nil
 	}
@@ -221,7 +245,7 @@ func xaAirLMapVars(vnames XaAirLStrList, acc []any) []any {
 func xaAirLBangSymP(x any) bool {
 	return (symbolp(x) &&
 		alTruthy(func() any {
-			s := symbolToString(x)
+			s := alStr(x)
 			return ((alLen(s) > 1) && (alAt(s, 0) == 33))
 		}()))
 }
@@ -875,7 +899,7 @@ func xaAirLStRestoreLam(st any, stEnd any, fnSigs1 any, nlifted any) any {
 
 // Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 func xaAirLFreshValLoop(pfx any, vid any, used any) any {
-	cand := alCat(pfx, numberToString(vid))
+	cand := alCat(pfx, alStr(vid))
 	if (alHas(used, cand) == nil) {
 		return alCons(cand, alWrap((vid + 1)))
 	} else {
@@ -902,7 +926,7 @@ func xaAirLFreshValsLoop(pfx any, n any, st any, acc any) any {
 // Allocate a fresh basic-block label and advance the lowering state's block counter.
 func xaAirLFreshBlk(pfx any, st any) any {
 	bid := xaAirLStBid(st)
-	nm := alCat(pfx, numberToString(bid))
+	nm := alCat(pfx, alStr(bid))
 	st1 := xaAirLStSetBid(st, alWrap((bid + 1)))
 	return alCons(nm, st1)
 }
@@ -915,7 +939,7 @@ func xaAirLInternData(pfx any, kind any, key any, payload any, st any) any {
 		return alCons(lbl0, st)
 	} else {
 		did := xaAirLStDataid(st)
-		lbl := alCat(pfx, numberToString(did))
+		lbl := alCat(pfx, alStr(did))
 		ntbl := alPut(tbl, key, lbl)
 		ndata := alCons([]any{lbl, kind, payload}, xaAirLStDatarev(st))
 		st1 := xaAirLStSetData(st, ntbl, ndata, alWrap((did + 1)))
@@ -1076,7 +1100,7 @@ func xaAirLEmitInt(n any, st any) any {
 	if alTruthy(xaAirLFixnumFits(n)) {
 		return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-i"), n}}, st)
 	} else {
-		dr := xaAirLInternData("bi_", "bigint", alCat("B:", numberToString(n)), n, st)
+		dr := xaAirLInternData("bi_", "bigint", alCat("B:", alStr(n)), n, st)
 		return xaAirLEmit1Facts(
 			"v",
 			"val",
@@ -1092,7 +1116,7 @@ func xaAirLEmitInt(n any, st any) any {
 // attached: a speculative fixed-offset load inside a branch the optimizer has not yet proven dead would then be
 // bounds-checked against the `f64` header window and rejected by `xa-air-verify-mod`.
 func xaAirLEmitF64(f any, st any) any {
-	dr := xaAirLInternData("f64_", "f64", alCat("F:", f64ToStr(f)), f, st)
+	dr := xaAirLInternData("f64_", "f64", alCat("F:", alStr(f)), f, st)
 	return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-data"), alHead(dr)}}, alTail(dr))
 }
 
@@ -1369,7 +1393,7 @@ func xaAirLGuardKindSym(s any) any {
 // handling compound heads).
 func xaAirLGuardKind(typ any) any {
 	if symbolp(typ) {
-		s := symbolToString(typ)
+		s := alStr(typ)
 		if ((alLen(s) > 1) && (alAt(s, 0) == 33)) {
 			return xaAirLGuardKindSym(alSub(s, 1, alLen(s)))
 		} else {
@@ -1378,7 +1402,7 @@ func xaAirLGuardKind(typ any) any {
 	} else if stringp(typ) {
 		return xaAirLGuardKindSym(typ)
 	} else if (pairp(typ) && alTruthy(xaAirProperListP(typ)) && symbolp(alHead(typ))) {
-		hs := stringDowncase(symbolToString(alHead(typ)))
+		hs := stringDowncase(alStr(alHead(typ)))
 		if alEqual(hs, "pair") {
 			return "pair"
 		} else if alEqual(hs, "list") {
@@ -1409,7 +1433,7 @@ func xaAirLValidSsaNmP(nm any) any {
 // Synthesize a collision-free `p_<raw>_<idx>` SSA identifier for a parameter whose source name is not
 // valid in AIR.
 func xaAirLFreshParamName(rawNm any, idx any, seen any) any {
-	cand := xaCat4("p_", rawNm, "_", numberToString(idx))
+	cand := xaCat4("p_", rawNm, "_", alStr(idx))
 	if (alTruthy(xaAirLValidSsaNmP(cand)) && (xaSbHasP(cand, seen) == nil)) {
 		return alCons(cand, alWrap((idx + 1)))
 	} else {
@@ -1420,7 +1444,7 @@ func xaAirLFreshParamName(rawNm any, idx any, seen any) any {
 // Extract an Alien source variable name from a symbol (allowing the empty symbol `||`).
 func xaAirLVarSymStr(x any) any {
 	if symbolp(x) {
-		return symbolToString(x)
+		return alStr(x)
 	} else {
 		return nil
 	}
@@ -1526,7 +1550,7 @@ func xaAirLParseOneCap(sym any) any {
 	if (!alTruthy(xaAirLBangSymP(sym))) {
 		return xaAirErr(alCat("air-lower: invalid capability annotation ", alStr(sym)))
 	} else {
-		raw := symbolToString(sym)
+		raw := alStr(sym)
 		low := stringDowncase(alSub(raw, 1, alLen(raw)))
 		bit := xaAirCapBit(low)
 		if alEqual(low, "pure") {
@@ -1632,14 +1656,14 @@ func xaAirLLetBindName(b any) any {
 	if (!(pairp(b) && alTruthy(xaAirProperListP(b)))) {
 		return nil
 	} else if ((xaListLen(b) == 2) && symbolp(alHead(b))) {
-		return []any{symbolToString(alHead(b)), nth(1, b)}
+		return []any{alStr(alHead(b)), nth(1, b)}
 	} else if ((xaListLen(b) == 2) &&
 		pairp(alHead(b)) &&
 		alTruthy(xaAirProperListP(alHead(b))) &&
 		symbolp(alHead(alHead(b)))) {
-		return []any{symbolToString(alHead(alHead(b))), nth(1, b)}
+		return []any{alStr(alHead(alHead(b))), nth(1, b)}
 	} else if ((xaListLen(b) == 3) && symbolp(alHead(b)) && alTruthy(xaAirLBangSymP(nth(1, b)))) {
-		return []any{symbolToString(alHead(b)), nth(2, b)}
+		return []any{alStr(alHead(b)), nth(2, b)}
 	} else {
 		return nil
 	}
@@ -1893,7 +1917,7 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 			symbolp(alHead(args)) &&
 			(!(alHead(args) == nil)) &&
 			(!(alEq(alHead(args), true)))) {
-			tnm := symbolToString(alHead(args))
+			tnm := alStr(alHead(args))
 			tAlias := xaBiAliasP(tnm)
 			tBase := func() any { if alTruthy(tAlias) { return xaBiName(tnm) }; return tnm }()
 			if (alEqual(tBase, "funcall") || alEqual(tBase, "apply")) {
@@ -1936,9 +1960,9 @@ func xaAirLInferRetcntThread(mode any, args any, env any, inCatch any, rem any, 
 			s3 := func() any { if (alTruthy(inCatch) && pairp(ls) && alTruthy(xaAirProperListP(ls))) { return xaAirLPushAllMode(alTail(ls), alSym("scan-ret"), env, true, s2) }; return s2 }()
 			lhn := func() any {
 				if symbolp(ls) {
-					return symbolToString(ls)
+					return alStr(ls)
 				} else if (pairp(ls) && alTruthy(xaAirProperListP(ls)) && symbolp(alHead(ls))) {
-					return symbolToString(alHead(ls))
+					return alStr(alHead(ls))
 				} else {
 					return nil
 				}
@@ -2030,7 +2054,7 @@ func xaAirLInferRetcntLoop(stk any, fnRetMap any, hasMv any, maxCnt any) any {
 				return xaAirLInferRetcntLoop(rem, fnRetMap, hasMv, maxCnt)
 			}
 		} else {
-			hn := symbolToString(alHead(e))
+			hn := alStr(alHead(e))
 			args := alTail(e)
 			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				nc := func() any { if (alEq(mode, alSym("tail")) && (maxCnt < 1)) { return 1 }; return maxCnt }()
@@ -2277,7 +2301,7 @@ func xaAirLCallCanMvPArgs(hn any, args any, env any, mvSet any, fnRetMap any) an
 											symbolp(alHead(args)),
 											func() any {
 												return func() any {
-													tnm := symbolToString(alHead(args))
+													tnm := alStr(alHead(args))
 													return alAnd((!alTruthy(xaBiAliasP(tnm))), func() any { return xaSbHasP(tnm, mvSet) })
 												}()
 											},
@@ -2315,7 +2339,7 @@ func xaAirLExprCanMvLoop(stk any, mvSet any, fnRetMap any) any {
 				},
 			)
 		} else {
-			hn := symbolToString(alHead(e))
+			hn := alStr(alHead(e))
 			args := alTail(e)
 			if (alEqual(hn, "quote") || alEqual(hn, "lambda") || alEqual(hn, "__xa_vec_lit")) {
 				return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap)
@@ -2434,7 +2458,7 @@ func xaAirLExprCanMvLoop(stk any, mvSet any, fnRetMap any) any {
 				} else if alEq(mode, alSym("tail")) {
 					step := alHead(reverse(alTail(args)))
 					head := func() any { if pairp(step) { return alHead(step) }; return step }()
-					lhn := func() any { if symbolp(head) { return symbolToString(head) }; return nil }()
+					lhn := func() any { if symbolp(head) { return alStr(head) }; return nil }()
 					return alOr(
 						xaAirLCallCanMvP(lhn, env, mvSet, fnRetMap),
 						func() any {
@@ -2698,7 +2722,7 @@ func xaAirLExactMvLoop(stk any, n any, fnRetMap any, sigs any, exactM any) any {
 		} else if ((!alTruthy(xaAirProperListP(e))) || (!symbolp(alHead(e)))) {
 			return nil
 		} else {
-			hn := symbolToString(alHead(e))
+			hn := alStr(alHead(e))
 			args := alTail(e)
 			if (alEqual(hn, "quote") ||
 				alEqual(hn, "lambda") ||
@@ -2946,14 +2970,14 @@ func xaAirLValidateThreadSteps(steps any) any {
 	} else {
 		s := alHead(steps)
 		if (symbolp(s) && (!(s == nil)) && (!(alEq(s, true)))) {
-			if alTruthy(xaAirLSpecialFormP(symbolToString(s))) {
-				return xaAirErr(alCat("air-lower: special form not allowed as ->> step: ", symbolToString(s)))
+			if alTruthy(xaAirLSpecialFormP(alStr(s))) {
+				return xaAirErr(alCat("air-lower: special form not allowed as ->> step: ", alStr(s)))
 			} else {
 				return xaAirLValidateThreadSteps(alTail(steps))
 			}
 		} else if (pairp(s) && alTruthy(xaAirProperListP(s))) {
-			if (symbolp(alHead(s)) && alTruthy(xaAirLSpecialFormP(symbolToString(alHead(s))))) {
-				return xaAirErr(alCat("air-lower: special form not allowed as ->> step: ", symbolToString(alHead(s))))
+			if (symbolp(alHead(s)) && alTruthy(xaAirLSpecialFormP(alStr(alHead(s))))) {
+				return xaAirErr(alCat("air-lower: special form not allowed as ->> step: ", alStr(alHead(s))))
 			} else {
 				return xaAirLValidateThreadSteps(alTail(steps))
 			}
@@ -2976,7 +3000,7 @@ func xaAirLQuoteEval(qval any, st any) any {
 	} else if stringp(qval) {
 		return xaAirLEmitStrConst(qval, st)
 	} else if symbolp(qval) {
-		return xaAirLEmitSym(symbolToString(qval), st)
+		return xaAirLEmitSym(alStr(qval), st)
 	} else if vecp(qval) {
 		return xaAirLEmitVecDataSrc(qval, qval, st)
 	} else if pairp(qval) {
@@ -3690,7 +3714,7 @@ func xaAirLBindLex(nm any, ssaVar any, env any, st0 any) any {
 		return alCons(xaSbPut(nm, ssaVar, env), st)
 	} else {
 		mid := xaAirLStMutid(st)
-		mkey := alCat(nm, alCat("@", numberToString(mid)))
+		mkey := alCat(nm, alCat("@", alStr(mid)))
 		nenv := xaSbPut(nm, []any{alSym("mut"), mkey}, env)
 		st1 := xaAirLStSetMut(
 			st,
@@ -4327,6 +4351,8 @@ func xaAirLEmitOneRetguardNonopt(v any, gk0 any, st any) any {
 		return xaAirLEmitTvecRetguard(v, nth(1, gk), nth(2, gk), nil, nil, st)
 	} else if alTruthy(xaAirLGkSymlitP(gk)) {
 		return xaAirLEmitSymlitRetguard(v, nth(1, gk), nil, nil, st)
+	} else if alTruthy(xaAirLGkRecP(gk)) {
+		return xaAirLEmitRecRetguard(v, nth(2, gk), nil, nil, st)
 	} else {
 		return alCons(v, st)
 	}
@@ -4355,6 +4381,38 @@ func xaAirLEmitSymlitRetguard(v any, nm any, bok0 any, bfail any, st any) any {
 		alTail(sr),
 	)
 	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(ck), bok, btr), alTail(ck))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(v, __th_2)
+}
+
+// True for a Wave-T15 record guard descriptor `(rec "<canon>" "<predicate>")`. Equality of two descriptors compares
+// the full canonical shape, so a self or same-record tail call stays a direct tail call.
+func xaAirLGkRecP(gk any) any {
+	return (pairp(gk) &&
+		alEq(alHead(gk), alSym("rec")) &&
+		pairp(alTail(gk)) &&
+		stringp(nth(1, gk)) &&
+		pairp(alTail(alTail(gk))) &&
+		stringp(nth(2, gk)))
+}
+
+// Emit a record guard: one call to the unit's pure predicate `pname`, which tests `mapp`, the declared keys and
+// field values and closed-record exactness; a nil answer fails. `bok0`/`bfail` are nil for a standalone trapping
+// guard and name the chain's blocks inside a `(or ...)` / `(opt ...)` guard.
+func xaAirLEmitRecRetguard(v any, pname any, bok0 any, bfail any, st any) any {
+	okr := xaAirLGuardOkBlk("rcok_", bok0, st)
+	trr := xaAirLGuardFailBlk("rctr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	cr := xaAirLEmit1(
+		"rcc",
+		"val",
+		"call",
+		[]any{[]any{alSym("imm-sym"), pname}, []any{alSym("var"), v}},
+		alTail(trr),
+	)
+	nr := xaAirLEmit1("rcn", "b1", "h.null?", []any{[]any{alSym("var"), alHead(cr)}}, alTail(cr))
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(nr), btr, bok), alTail(nr))
 	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
 	return alCons(v, __th_2)
 }
@@ -4401,6 +4459,7 @@ func xaAirLGkHeadP(h any) any {
 		alEq(h, alSym("adt")) ||
 		alEq(h, alSym("tvec")) ||
 		alEq(h, alSym("symlit")) ||
+		alEq(h, alSym("rec")) ||
 		alEq(h, alSym("struct")) ||
 		alEq(h, alSym("raw-f64-struct")) ||
 		alEq(h, alSym("raw-i64-struct")))
@@ -4478,6 +4537,8 @@ func xaAirLEmitGuardTestBr(v any, gk0 any, bok any, bfail any, st any) any {
 		return xaAirLEmitTvecRetguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
 	} else if alTruthy(xaAirLGkSymlitP(gk)) {
 		return xaAirLEmitSymlitRetguard(v, nth(1, gk), bok, bfail, st)
+	} else if alTruthy(xaAirLGkRecP(gk)) {
+		return xaAirLEmitRecRetguard(v, nth(2, gk), bok, bfail, st)
 	} else {
 		return xaAirLEmitGuardJump(v, bok, st)
 	}

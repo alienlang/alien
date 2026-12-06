@@ -1082,8 +1082,11 @@ function xalPreludeAxiomAudits(sPre, body, usePre) {
   }
 }
 
-/** Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import. */
-function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, usePre) {
+/**
+ * Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import;
+ * `rec-preds` is the Lean text of the Wave-T15 record shape predicates, emitted after the type declarations.
+ */
+function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, usePre, recPreds) {
   const cg = xalBuildCallgraphLoop(defuns, defMap, new Map());
   const cyc = xalFindCycles(defuns, cg);
   const [nf, mut] = xalFuelClosures(cg, cyc);
@@ -1127,7 +1130,7 @@ function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, us
         } else {
           const sRecT = (al_at(mutTRes, 1n) + al_at(wrapTRes, 1n));
           const sLaws = xalEmitLawsLoop(laws, nf, defMap, cg, tenv, null);
-          const body = bytesConcat([sTypes, sNonf, sMut, sWrap, sRecT, sLaws]);
+          const body = bytesConcat([sTypes, recPreds, sNonf, sMut, sWrap, sRecT, sLaws]);
           const out = bytesConcat([sPre, body, xalPreludeAxiomAudits(sPre, body, usePre), "end ", modName, "\n"]);
           const dcnt = xalProperListLen(defuns);
           const lcnt = xalCountLines(out);
@@ -1140,7 +1143,7 @@ function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, us
 
 /** Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude. */
 function xalTranslateEmit(modName, defuns, tdeclsOrd, laws, defMap, tenv) {
-  return xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, null);
+  return xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, null, "");
 }
 
 /**
@@ -1252,7 +1255,7 @@ function xalRootsClose(stk, defs, keep) {
     } else if (vecp(x)) {
       return xalRootsClose(xalRevAppend(reverse(xalVecToList(x)), rest), defs, keep);
     } else if ((symbolp(x) && (!(x === null)) && defs.has(x) && (!keep.has(x)))) {
-      return xalRootsClose(cons(defs.get(x), rest), defs, mapPut(keep, x, true));
+      return xalRootsClose(cons((defs.get(x) ?? null), rest), defs, mapPut(keep, x, true));
     } else {
       return xalRootsClose(rest, defs, keep);
     }
@@ -1281,7 +1284,7 @@ function xalRootsPrune(forms, roots) {
     (() => {
       const keep = xalRootsClose(xalListMap(
         ((k) => {
-          return defs.get(k);
+          return (defs.get(k) ?? null);
         }),
         resolved
       ), defs, xalRootsMark(resolved, new Map()));
@@ -1327,7 +1330,8 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
       nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))),
       _pc(xalT9cPrecheckRaw(nforms)),
       mforms(xalExpandModules(nforms)),
-      tforms(xalT9cDesugar(mforms)),
+      t15(xalT15Desugar(mforms)),
+      tforms(xalT9cDesugar(head(t15))),
       forms1(xalExpandThreadForms(tforms)),
       forms(((roots === null) ? cons(true, forms1) : xalRootsPrune(forms1, roots))),
       pinfo(xalVerifyPurityAndParse(forms))
@@ -1354,7 +1358,7 @@ function xalTranslateProgramRoots(forms0, modName, usePre, roots) {
         if ((head(t14) === null)) {
           return [null, tail(t14), 0n, 0n];
         } else {
-          const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre);
+          const r = xalTranslateEmitOpts(modName, defuns, tail(vres), laws, defMap, tenv, usePre, tail(t15));
           return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
         }
       }
@@ -1576,7 +1580,7 @@ function xalT9cSubst(e, sub) {
   if ((symbolp(e) && (!(e === null)))) {
     const low = stringDowncase(al_str(e));
     if (sub.has(low)) {
-      return sub.get(low);
+      return (sub.get(low) ?? null);
     } else {
       return e;
     }
@@ -2078,11 +2082,7 @@ function xalT9cPrecheckTraitBody(xs) {
     (!(head(head(xs)) === null)))) {
     const m = head(xs);
     const h = stringDowncase(al_str(head(m)));
-    const nm = (
-      (al_equal(h, "def") || al_equal(h, "defun"))
-        ? (pairp(head(tail(m))) ? head(head(tail(m))) : head(tail(m)))
-        : head(m)
-    );
+    const nm = ((al_equal(h, "def") || al_equal(h, "defun")) ? (pairp(head(tail(m))) ? head(head(tail(m))) : head(tail(m))) : (al_equal(h, ":type") ? head(tail(m)) : head(m)));
     if (al_truthy(xalT9cSlashSymP(nm))) {
       return cons(null, ("Trait error: invalid trait method name " + al_str(nm)));
     } else {
@@ -2716,7 +2716,7 @@ function xalT9cScCondCls(cls, psub, tsub, targets, seq, acc) {
 function xalT9cSubstContract(e, psub, tsub, targets, seq) {
   if ((symbolp(e) && (!(e === null)))) {
     const low = stringDowncase(al_str(e));
-    return cons((psub.has(low) ? psub.get(low) : e), seq);
+    return cons((psub.has(low) ? (psub.get(low) ?? null) : e), seq);
   } else if ((!pairp(e))) {
     return cons(e, seq);
   } else if ((!al_truthy(xalProperListP(e)))) {
@@ -2921,7 +2921,7 @@ function xalT9cClosureLoop(work, traits, fuel, seen, acc) {
   } else if (seen.has(head(work))) {
     return xalT9cClosureLoop(tail(work), traits, al_wrap((fuel - 1n)), seen, acc);
   } else {
-    return xalT9cClosureLoop(xalAppendFast(xalT9cTraitSupers(traits.get(head(work))), tail(work)), traits, al_wrap((fuel - 1n)), mapPut(seen, head(work), true), cons(head(work), acc));
+    return xalT9cClosureLoop(xalAppendFast(xalT9cTraitSupers((traits.get(head(work)) ?? null)), tail(work)), traits, al_wrap((fuel - 1n)), mapPut(seen, head(work), true), cons(head(work), acc));
   }
 }
 
@@ -2929,7 +2929,7 @@ function xalT9cClosureLoop(work, traits, fuel, seen, acc) {
 // local
 /** @param {string} tlow @param {ReadonlyMap<string, unknown>} traits @returns {XalRespair} */
 function xalT9cSupersOf(tlow, traits) {
-  return xalT9cClosureLoop(xalT9cTraitSupers(traits.get(tlow)), traits, 512n, new Map(), null);
+  return xalT9cClosureLoop(xalT9cTraitSupers((traits.get(tlow) ?? null)), traits, 512n, new Map(), null);
 }
 
 /** Rejects an undeclared supertrait and any supertrait cycle (a trait that is its own supertrait). */
@@ -3098,7 +3098,7 @@ function xalT9cLowerImpl(f, traits, impls, mts, gen) {
     } else if (impls.has(key)) {
       return cons(null, ("Trait error: duplicate impl of trait " + tlow + " for " + ctys));
     } else {
-      const trec = traits.get(tlow);
+      const trec = (traits.get(tlow) ?? null);
       return xalLetOk(
         (lr(xalT9cLowerMembers(tail(tail(f)), trec, tlow, ctys, hty, what, new Map(), null)))(),
         xalLetOk(
@@ -4190,7 +4190,7 @@ function xalT9cDefretSops(keys, sops, acc) {
   } else {
     return xalT9cDefretSops(tail(keys), sops, (
       (al_map_get_or(acc, head(keys), null) === null)
-        ? mapPut(acc, head(keys), sops.get(head(keys)))
+        ? mapPut(acc, head(keys), (sops.get(head(keys)) ?? null))
         : acc
     ));
   }

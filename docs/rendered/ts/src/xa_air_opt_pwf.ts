@@ -351,7 +351,7 @@ export function xaAirPwfSafeInstP(ins: unknown): unknown {
 
 /** Increment the use count of SSA name `n` in map `m`. */
 export function xaAirPwfBump(m: unknown, n: unknown): unknown {
-  const c = m.get(n);
+  const c = (m.get(n) ?? null);
   return mapPut(m, n, ((c === null) ? 1n : al_wrap((c + 1n))));
 }
 
@@ -412,7 +412,7 @@ export function xaAirPwfDefs(blocks: unknown, b: unknown, nb: unknown, insts: un
 /** Defining instruction of the SSA name in operand `op` when its opcode is `want`, else nil. */
 export function xaAirPwfDefOf(op: unknown, want: unknown, defs: unknown): unknown {
   const n = xaAirPwfVar(op);
-  const d = ((n === null) ? null : defs.get(n));
+  const d = ((n === null) ? null : (defs.get(n) ?? null));
   if ((pairp(d) && al_equal(xaAirPwfOp(tail(d)), want))) {
     return tail(d);
   } else {
@@ -432,7 +432,7 @@ export function xaAirPwfIrrStk(stk: unknown, blkidx: unknown, m: unknown): unkno
     if ((!pairp(o))) {
       return xaAirPwfIrrStk(tail(stk), blkidx, m);
     } else if (al_eq(head(o), sym("blk-ref"))) {
-      const t0 = blkidx.get(xaAirVOpArg1(o));
+      const t0 = (blkidx.get(xaAirVOpArg1(o)) ?? null);
       return xaAirPwfIrrStk(cons(nth(2n, o), tail(stk)), blkidx, ((t0 === null) ? m : mapPut(m, t0, true)));
     } else {
       return xaAirPwfIrrStk(xaAppendFast(o, tail(stk)), blkidx, m);
@@ -448,14 +448,14 @@ export function xaAirPwfEdges(term: unknown, b: unknown, blkidx: unknown): unkno
     pairp(targs) &&
     (tail(targs) === null) &&
     al_eq(xaAirVOpTag(head(targs)), sym("blk-ref")))) {
-    return [[blkidx.get(xaAirVOpArg1(head(targs))), 0n, xaAirVOpArg2(head(targs))]];
+    return [[(blkidx.get(xaAirVOpArg1(head(targs))) ?? null), 0n, xaAirVOpArg2(head(targs))]];
   } else if ((al_equal(top, "br") &&
     (xaListLen(targs) === 3n) &&
     al_eq(xaAirVOpTag(nth(1n, targs)), sym("blk-ref")) &&
     al_eq(xaAirVOpTag(nth(2n, targs)), sym("blk-ref")))) {
     return [
-      [blkidx.get(xaAirVOpArg1(nth(1n, targs))), 1n, xaAirVOpArg2(nth(1n, targs))],
-      [blkidx.get(xaAirVOpArg1(nth(2n, targs))), 2n, xaAirVOpArg2(nth(2n, targs))]
+      [(blkidx.get(xaAirVOpArg1(nth(1n, targs))) ?? null), 1n, xaAirVOpArg2(nth(1n, targs))],
+      [(blkidx.get(xaAirVOpArg1(nth(2n, targs))) ?? null), 2n, xaAirVOpArg2(nth(2n, targs))]
     ];
   } else {
     return null;
@@ -469,7 +469,7 @@ export function xaAirPwfAddPreds(edges: unknown, b: unknown, pm: unknown): unkno
   } else {
     const e = head(edges);
     const tg = nth(0n, e);
-    const old = pm.get(tg);
+    const old = (pm.get(tg) ?? null);
     return xaAirPwfAddPreds(tail(edges), b, (
       (tg === null)
         ? pm
@@ -507,7 +507,7 @@ export function xaAirPwfIrrInsts(insts: unknown, i: unknown, n: unknown, blkidx:
 
 /** The only `(pred arm args)` in-edge of block `b`, else nil. */
 export function xaAirPwfSolePred(preds: unknown, b: unknown): unknown {
-  const ps = preds.get(b);
+  const ps = (preds.get(b) ?? null);
   if ((pairp(ps) && (tail(ps) === null))) {
     return head(ps);
   } else {
@@ -657,7 +657,7 @@ export function xaAirPwfSkipInstsOkP(insts: unknown, i: unknown, n: unknown, use
         ? (
           (!(d === null))
             ? (
-              al_equal(uses.get(d), lu.get(d))
+              al_equal((uses.get(d) ?? null), (lu.get(d) ?? null))
                 ? xaAirPwfSkipInstsOkP(insts, al_wrap((i + 1n)), n, uses, lu)
                 : null
             )
@@ -801,8 +801,8 @@ export function xaAirPwfSite(blocks: unknown, w: unknown, preds: unknown, defs: 
       : null
   );
   const v = ((vbIns === null) ? null : xaAirPwfVar(head(xaAirInstArgs(vbIns))));
-  const p = ((v === null) ? null : blkidx.get(xaAirVOpArg1(nth(1n, targs))));
-  const f = ((v === null) ? null : blkidx.get(xaAirVOpArg1(nth(2n, targs))));
+  const p = ((v === null) ? null : (blkidx.get(xaAirVOpArg1(nth(1n, targs))) ?? null));
+  const f = ((v === null) ? null : (blkidx.get(xaAirVOpArg1(nth(2n, targs))) ?? null));
   const fins = ((f === null) ? null : xaAirBlkInsts(al_vec_ref(blocks, f)));
   const kind = ((f === null) ? null : xaAirPwfFailKind(fins, 0n, xaAirVNinsts(fins), v));
   const pe = ((kind === null) ? null : xaAirPwfSolePred(preds, p));
@@ -866,8 +866,8 @@ export function xaAirPwfXfer(insts: unknown, i: unknown, n: unknown, st: unknown
  */
 export function xaAirPwfEdgeSt(e: unknown, exits: unknown, wsite: unknown): unknown {
   const p = nth(0n, e);
-  const st = exits.get(p);
-  const site = wsite.get(p);
+  const st = (exits.get(p) ?? null);
+  const site = (wsite.get(p) ?? null);
   if ((st === null)) {
     return new Map();
   } else if ((pairp(site) && (nth(1n, e) === 1n))) {
@@ -890,7 +890,7 @@ export function xaAirPwfEdgeSts(es: unknown, exits: unknown, wsite: unknown, acc
 export function xaAirPwfAllSameP(sts: unknown, k: unknown, pv: unknown): unknown {
   if ((sts === null)) {
     return true;
-  } else if (al_equal(head(sts).get(k), pv)) {
+  } else if (al_equal((head(sts).get(k) ?? null), pv)) {
     return xaAirPwfAllSameP(tail(sts), k, pv);
   } else {
     return null;
@@ -903,7 +903,11 @@ export function xaAirPwfMeetKeys(ks: unknown, st0: unknown, sts: unknown, acc: u
     return acc;
   } else {
     const k = head(ks);
-    return xaAirPwfMeetKeys(tail(ks), st0, sts, (al_truthy(xaAirPwfAllSameP(sts, k, st0.get(k))) ? mapPut(acc, k, st0.get(k)) : acc));
+    return xaAirPwfMeetKeys(tail(ks), st0, sts, (
+      al_truthy(xaAirPwfAllSameP(sts, k, (st0.get(k) ?? null)))
+        ? mapPut(acc, k, (st0.get(k) ?? null))
+        : acc
+    ));
   }
 }
 
@@ -913,11 +917,11 @@ export function xaAirPwfMeetKeys(ks: unknown, st0: unknown, sts: unknown, acc: u
  */
 export function xaAirPwfArgProof(e: unknown, j: unknown, st: unknown): unknown {
   if (stringp(j)) {
-    return st.get(j);
+    return (st.get(j) ?? null);
   } else {
     const a = nth(j, nth(2n, e));
     if (al_eq(xaAirVOpTag(a), sym("var"))) {
-      return st.get(xaAirVOpArg1(a));
+      return (st.get(xaAirVOpArg1(a)) ?? null);
     } else {
       return null;
     }
@@ -976,7 +980,7 @@ export function xaAirPwfEkey(p: unknown, arm: unknown): unknown {
 export function xaAirPwfFresh(pfx: unknown, fl: unknown): unknown {
   const nm = (pfx + al_str(nth(0n, fl)));
   const fl1 = [al_wrap((nth(0n, fl) + 1n)), nth(1n, fl), nth(2n, fl), nth(3n, fl)];
-  if (((!((nth(2n, fl)).get(nm) === null)) || (!((nth(3n, fl)).get(nm) === null)))) {
+  if (((!(((nth(2n, fl)).get(nm) ?? null) === null)) || (!(((nth(3n, fl)).get(nm) ?? null) === null)))) {
     return xaAirPwfFresh(pfx, fl1);
   } else {
     return cons(nm, fl1);
@@ -1114,7 +1118,7 @@ export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr:
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
-    const es = preds.get(b);
+    const es = (preds.get(b) ?? null);
     const jr = (
       al_truthy(xaAirPwfBarrierP(b, blk, es, irr, rn))
         ? cons(new Map(), fl)
@@ -1135,8 +1139,8 @@ export function xaAirPwfDecide(sites: unknown, exits: unknown, acc: unknown): un
     return acc;
   } else {
     const s = head(sites);
-    const st = exits.get(nth(0n, s));
-    const pf = ((st === null) ? null : st.get(nth(4n, s)));
+    const st = (exits.get(nth(0n, s)) ?? null);
+    const pf = ((st === null) ? null : (st.get(nth(4n, s)) ?? null));
     return xaAirPwfDecide(tail(sites), exits, ((pairp(pf) && al_eq(head(pf), nth(5n, s))) ? cons(cons(s, tail(pf)), acc) : acc));
   }
 }
@@ -1187,7 +1191,7 @@ export function xaAirPwfNeed(work: unknown, fm: unknown, need: unknown): unknown
   } else if (need.has(head(work))) {
     return xaAirPwfNeed(tail(work), fm, need);
   } else {
-    return xaAirPwfNeed(xaAirPwfArgFlags(nth(3n, fm.get(head(work))), tail(work)), fm, mapPut(need, head(work), true));
+    return xaAirPwfNeed(xaAirPwfArgFlags(nth(3n, (fm.get(head(work)) ?? null)), tail(work)), fm, mapPut(need, head(work), true));
   }
 }
 
@@ -1197,7 +1201,7 @@ export function xaAirPwfBflags(recs: unknown, need: unknown, m: unknown): unknow
     return m;
   } else if (need.has(nth(0n, head(recs)))) {
     const r = head(recs);
-    const old = m.get(nth(1n, r));
+    const old = (m.get(nth(1n, r)) ?? null);
     return xaAirPwfBflags(tail(recs), need, mapPut(m, nth(1n, r), cons(r, ((old === null) ? null : old))));
   } else {
     return xaAirPwfBflags(tail(recs), need, m);
@@ -1227,8 +1231,8 @@ export function xaAirPwfRecArgs(recs: unknown, key: unknown, acc: unknown): unkn
 
 /** Block reference `ref` (arm `arm` of block `p`) with the flag arguments of its target appended. */
 export function xaAirPwfRefArgs(ref: unknown, p: unknown, arm: unknown, blkidx: unknown, bflags: unknown): unknown {
-  const tg = blkidx.get(xaAirVOpArg1(ref));
-  const recs = ((tg === null) ? null : bflags.get(tg));
+  const tg = (blkidx.get(xaAirVOpArg1(ref)) ?? null);
+  const recs = ((tg === null) ? null : (bflags.get(tg) ?? null));
   if ((recs === null)) {
     return ref;
   } else {
@@ -1251,7 +1255,7 @@ export function xaAirPwfRwBlock(blk: unknown, p: unknown, blkidx: unknown, bflag
     xaAirPwfRefArgs(nth(1n, targs), p, 1n, blkidx, bflags),
     xaAirPwfRefArgs(nth(2n, targs), p, 2n, blkidx, bflags)
   ]));
-  const recs = bflags.get(p);
+  const recs = (bflags.get(p) ?? null);
   const params = (
     (recs === null)
       ? xaAirBlkParams(blk)
@@ -1309,14 +1313,17 @@ export function xaAirPwfTake(insts: unknown, i: unknown, n: unknown, tail_2: unk
 export function xaAirPwfSbTail(insts: unknown, c: unknown, uses: unknown): unknown {
   const n = xaAirVNinsts(insts);
   const last = ((n > 0n) ? xaAirVInstAt(insts, al_wrap((n - 1n))) : null);
-  const cP = (al_bool((!(last === null))) && (al_equal(xaAirPwfDst(last), c) && al_equal(uses.get(c), 1n)));
+  const cP = (
+    al_bool((!(last === null))) &&
+    (al_equal(xaAirPwfDst(last), c) && al_equal((uses.get(c) ?? null), 1n))
+  );
   const prev = ((al_truthy(cP) && (n > 1n)) ? xaAirVInstAt(insts, al_wrap((n - 2n))) : null);
   const s = ((prev === null) ? null : xaAirPwfDst(prev));
   if ((!al_truthy(cP))) {
     return 0n;
   } else if (((!(s === null)) &&
     al_equal(xaAirPwfOp(prev), "l.tc.load") &&
-    al_equal(uses.get(s), 1n) &&
+    al_equal((uses.get(s) ?? null), 1n) &&
     al_equal(xaAirPwfVar(head(xaAirInstArgs(last))), s))) {
     return 2n;
   } else {
@@ -1401,7 +1408,7 @@ export function xaAirPwfAssemble(bv: unknown, i: unknown, nb: unknown, hmap: unk
   if ((i >= nb)) {
     return xaAirListToVec(xaRevPrepend(acc, reverse(extra)));
   } else {
-    const nbk = hmap.get(i);
+    const nbk = (hmap.get(i) ?? null);
     return xaAirPwfAssemble(bv, al_wrap((i + 1n)), nb, hmap, extra, cons(((nbk === null) ? al_vec_ref(bv, i) : nbk), acc));
   }
 }

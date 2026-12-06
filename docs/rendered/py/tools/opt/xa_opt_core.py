@@ -415,6 +415,8 @@ def xao_fn_hdr_params_valid_loop(xs, seen) -> bool:
             low = string_downcase(str(p))
             if al_num_eq(al_len(low), 0):
                 return None
+            elif al_num_eq(al_at(low, 0), 58):
+                return None
             elif al_truthy(xao_str_has_slash(low)):
                 return None
             elif (low in seen):
@@ -440,7 +442,7 @@ def xao_fn_hdr_filter_params_loop(xs, want_eff: bool, acc):
         return xao_fn_hdr_filter_params_loop(tail(xs), want_eff, (cons(xao_fn_hdr_param_binder(p0), acc) if al_eq(is_eff, want_eff) else acc))
 
 # Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
-# `(tyvar TraitName)`, and effect params.
+# `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
 def xao_fn_hdr_valid_p(hdr):
     if (al_truthy(xao_non_nil_sym_p(hdr)) and (al_len(str(hdr)) > 0)):
         return True
@@ -449,7 +451,9 @@ def xao_fn_hdr_valid_p(hdr):
         al_truthy(xao_non_nil_sym_p(head(hdr))) and
         (al_len(str(head(hdr))) > 0) and
         pairp(tail(hdr)) and
-        al_truthy(xao_fn_hdr_params_valid_loop(tail(hdr), {}))):
+        pairp(xao_t15_hdr_pre(tail(hdr))) and
+        al_truthy(xao_fn_hdr_params_valid_loop(xao_t15_hdr_pre(tail(hdr)), {})) and
+        al_truthy(xao_t15_hdr_where_ok_p(tail(hdr)))):
         return True
     else:
         return None
@@ -468,14 +472,14 @@ def xao_fn_hdr_name(hdr):
 # parameterized function header, or nil.
 def xao_fn_hdr_tparams(hdr):
     if (pairp(hdr) and al_truthy(xao_fn_hdr_valid_p(hdr))):
-        return xao_fn_hdr_filter_params_loop(tail(hdr), None, None)
+        return xao_fn_hdr_filter_params_loop(xao_t15_hdr_pre(tail(hdr)), None, None)
     else:
         return None
 
 # Extract !e effect parameters from a parameterized function header, or nil.
 def xao_fn_hdr_eparams(hdr):
     if (pairp(hdr) and al_truthy(xao_fn_hdr_valid_p(hdr))):
-        return xao_fn_hdr_filter_params_loop(tail(hdr), True, None)
+        return xao_fn_hdr_filter_params_loop(xao_t15_hdr_pre(tail(hdr)), True, None)
     else:
         return None
 

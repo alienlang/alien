@@ -116,12 +116,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -141,10 +165,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -764,17 +790,17 @@ func xalT9cMatchPat(pat any, cty any, tvs map[string]any, sol map[string]any) st
 	if (symbolp(pat) && (!(pat == nil)) && alHas(tvs, stringDowncase(alStr(pat)))) {
 		k := stringDowncase(alStr(pat))
 		if (!(alHas(sol, k))) {
-			return alCons(true, alPut(sol, k, cty))
-		} else if alEqual(xalT9cTyKey(alGet(sol, k)), xalT9cTyKey(cty)) {
-			return alCons(true, sol)
+			return struct{ Head bool; Tail any }{Head: true, Tail: alPut(sol, k, cty)}
+		} else if alEqual(xalT9cTyKey(sol[k]), xalT9cTyKey(cty)) {
+			return struct{ Head bool; Tail any }{Head: true, Tail: sol}
 		} else {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 		}
 	} else if (symbolp(pat) && (!(pat == nil))) {
 		if (stringp(cty) && alEqual(stringDowncase(alStr(pat)), cty)) {
-			return alCons(true, sol)
+			return struct{ Head bool; Tail any }{Head: true, Tail: sol}
 		} else {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 		}
 	} else if (pairp(pat) &&
 		alTruthy(xalProperListP(pat)) &&
@@ -786,7 +812,7 @@ func xalT9cMatchPat(pat any, cty any, tvs map[string]any, sol map[string]any) st
 		(xalProperListLen(alTail(pat)) == xalProperListLen(alTail(cty)))) {
 		return xalT9cMatchPatList(alTail(pat), alTail(cty), tvs, sol)
 	} else {
-		return alCons(nil, nil)
+		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 	}
 }
 
@@ -794,13 +820,13 @@ func xalT9cMatchPat(pat any, cty any, tvs map[string]any, sol map[string]any) st
 // local
 func xalT9cMatchPatList(ps any, cs any, tvs map[string]any, sol map[string]any) struct{ Head bool; Tail any } {
 	if ((!pairp(ps)) && (!pairp(cs))) {
-		return alCons(true, sol)
+		return struct{ Head bool; Tail any }{Head: true, Tail: sol}
 	} else if ((!pairp(ps)) || (!pairp(cs))) {
-		return alCons(nil, nil)
+		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 	} else {
 		r := xalT9cMatchPat(alHead(ps), alHead(cs), tvs, sol)
 		if (alHead(r) == nil) {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 		} else {
 			return xalT9cMatchPatList(alTail(ps), alTail(cs), tvs, alTail(r))
 		}
@@ -923,11 +949,7 @@ func xalT9cPimplSub(keys []string, sol map[string]any, acc map[string]any) map[s
 	if (keys == nil) {
 		return acc
 	} else {
-		return xalT9cPimplSub(
-			alTail(keys),
-			sol,
-			alPut(acc, alHead(keys), xalT9cTyExpr(alGet(sol, alHead(keys)))),
-		)
+		return xalT9cPimplSub(alTail(keys), sol, alPut(acc, alHead(keys), xalT9cTyExpr(sol[alHead(keys)])))
 	}
 }
 
@@ -948,12 +970,12 @@ func xalT9cCheckElemBounds(trList []string, ty string, impls map[string]bool, wh
 // local
 func xalT9cElemImplsOkP(bs []any, sol map[string]any, impls map[string]bool) struct{ Head bool; Tail any } {
 	if (bs == nil) {
-		return alCons(true, nil)
+		return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 	} else {
 		tv := alHead(alHead(bs))
-		ty := xalT9cTyKey(alGet(sol, tv))
+		ty := xalT9cTyKey(sol[tv])
 		if (alHead(xalT9cCheckElemBounds(alTail(alHead(bs)), ty, impls, "")) == nil) {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 		} else {
 			return xalT9cElemImplsOkP(alTail(bs), sol, impls)
 		}
@@ -1119,7 +1141,7 @@ func xalT9cCheckPimplConcrete(cs []any, p []any, tvs map[string]any) XalRespair 
 func xalT9cValidatePimpl(p []any, rest []any, all []any, cs []any, traits map[string]any) XalRespair {
 	tlow := alAt(p, 0)
 	tvs := xalT9cPimplTvs(alAt(p, 1), map[any]any{})
-	trec := alGet(traits, tlow)
+	trec := traits[tlow]
 	pkey := xalT9cTyKeyPat(alAt(p, 2))
 	return xalLetOk(
 		(_o(xalT9cCheckPimplOverlap(rest, p, tvs)))(
@@ -1358,7 +1380,7 @@ func xalT9cSolve(ps any, tys []any, tvset map[string]any, callerTvs map[string]a
 			aty := alHead(tys)
 			if (!(stringp(aty) && (alTruthy(xalT9cConcreteTyP(aty, mts)) || alHas(callerTvs, aty)))) {
 				return alCons(nil, alCat("Trait error: cannot infer a concrete type for type variable ", low, " at a constrained generic call"))
-			} else if (alHas(sol, low) && (!(alEqual(alGet(sol, low), aty)))) {
+			} else if (alHas(sol, low) && (!(alEqual(sol[low], aty)))) {
 				return alCons(nil, alCat("Trait error: inconsistent bindings for type variable ", low, " at a constrained generic call"))
 			} else {
 				return xalT9cSolve(alTail(ps), alTail(tys), tvset, callerTvs, mts, alPut(sol, low, aty))
@@ -1405,7 +1427,7 @@ func xalT9cUnifyTy(pty any, aty any, tvset map[string]any, sol map[string]string
 		low := stringDowncase(alStr(pty))
 		if (!stringp(aty)) {
 			return alCons(nil, alCat("Trait error: type variable ", low, " is bound to a compound type at a constrained generic call"))
-		} else if (alHas(sol, low) && (!(alEqual(alGet(sol, low), aty)))) {
+		} else if (alHas(sol, low) && (!(alEqual(sol[low], aty)))) {
 			return alCons(nil, alCat("Trait error: inconsistent bindings for type variable ", low, " at a constrained generic call"))
 		} else if alHas(sol, low) {
 			return alCons(true, sol)
@@ -1488,7 +1510,7 @@ func xalT9cCheckSol(cs []any, sol map[string]string, callerTvs map[string]any, i
 		if (ty == nil) {
 			return alCons(nil, alCat("Trait error: unsolved type variable ", tv, " calling ", hn))
 		} else if alHas(callerTvs, ty) {
-			if (!(alTruthy(xalT9cBoundsSubsetP(trList, alGet(callerTvs, ty))))) {
+			if (!(alTruthy(xalT9cBoundsSubsetP(trList, callerTvs[ty])))) {
 				return alCons(nil, alCat("Trait error: unconstrained call to generic ", hn, ": type variable ", ty, " does not satisfy all required trait bounds"))
 			} else {
 				return xalT9cCheckSol(alTail(cs), sol, callerTvs, impls, hn)
@@ -1559,7 +1581,7 @@ func xalT9cSolSub(cs []any, sol map[string]string, acc map[string]any) map[strin
 		return xalT9cSolSub(
 			alTail(cs),
 			sol,
-			func() any { if alHas(sol, tv) { return alPut(acc, tv, alSym(alGet(sol, tv))) }; return acc }(),
+			func() any { if alHas(sol, tv) { return alPut(acc, tv, alSym(sol[tv])) }; return acc }(),
 		)
 	}
 }
@@ -2271,9 +2293,9 @@ func xalStLeanScalar(src string, i int64, n int64) struct{ Head int64; Tail int6
 	}()
 	end := alWrap((i + width))
 	if (end > n) {
-		return alCons(b, alWrap((i + 1)))
+		return struct{ Head int64; Tail int64 }{Head: b, Tail: alWrap((i + 1))}
 	} else if (width == 1) {
-		return alCons(b, end)
+		return struct{ Head int64; Tail int64 }{Head: b, Tail: end}
 	} else {
 		return xalStLeanScalarRest(
 			src,
@@ -2288,7 +2310,7 @@ func xalStLeanScalar(src string, i int64, n int64) struct{ Head int64; Tail int6
 // local
 func xalStLeanScalarRest(src string, i int64, end int64, cp int64) struct{ Head int64; Tail int64 } {
 	if (i >= end) {
-		return alCons(cp, end)
+		return struct{ Head int64; Tail int64 }{Head: cp, Tail: end}
 	} else {
 		return xalStLeanScalarRest(
 			src,
@@ -3723,7 +3745,7 @@ func xalStAllRejectedP(srcs any) any {
 		return xalLetOkNil(
 			p(xalParseLisp(alHead(srcs)))(),
 			func() any {
-				ok, _msg, _dc, _lc := xalTranslateProgram(p, "RejectTest")
+				ok, _, _, _ := xalTranslateProgram(p, "RejectTest")
 				if (ok == nil) {
 					return xalStAllRejectedP(alTail(srcs))
 				} else {
@@ -3832,7 +3854,7 @@ func xalStPurityReject() any {
 	r3 := func() any { if alTruthy(alHead(p3)) { return xalVerifyPurityLoop(alTail(p3)) }; return alCons(nil, "parse") }()
 	t3 := func() any {
 		if (alTruthy(alHead(p3)) && alTruthy(alHead(r3))) {
-			ok, lc, _dc, _lc := xalTranslateProgram(alTail(p3), "ContainerParity")
+			ok, lc, _, _ := xalTranslateProgram(alTail(p3), "ContainerParity")
 			return alAnd(
 				ok,
 				func() any {

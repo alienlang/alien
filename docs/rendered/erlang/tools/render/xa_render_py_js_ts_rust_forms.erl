@@ -348,7 +348,7 @@ xar_letstar_emit_loop(Bnds, Lvl, Env, Stbl, Lang, Acc) ->
             {values, Nm, Env2} = xar_env_alloc_wild(Sym, Env, Lang, true),
             Pad = xar_lang_indent(Lang, Lvl),
             Line = xar_emit_let_line(Nm, Rstr, TyS, IsU, Pad, Lang),
-            Stbl2 = xar_stbl_let_tys(Stbl, [B], nil, Lang),
+            Stbl2 = xar_t15_pjtr_let_tys(Stbl, [B], nil, Env, Lang),
             xar_letstar_emit_loop(al_cdr(Bnds), Lvl, Env2, Stbl2, Lang, al_cons(Line, Acc))
     end.
 
@@ -1253,7 +1253,7 @@ end);
                                             false -> ""
                                         end,
                                         Bstr = (Cmt ++ xar_emit_let_bnds(Pbnds, Lvl, Lang, nil)),
-                                        Stbl2 = xar_stbl_let_tys(Stbl, Bnds, nil, Lang),
+                                        Stbl2 = xar_t15_pjtr_let_tys(Stbl, Bnds, nil, Env, Lang),
                                         xar_render_stmts(Body, Mode, Lvl, Env2, Stbl2, Lang, al_cons(Bstr, Acc))
                                 end;
                                 false -> case ((Hn =:= "let*") andalso (is_list(Args) andalso Args =/= [])) of
@@ -1266,7 +1266,7 @@ end);
                                         true -> xar_render_stmts(Body_1, Mode, Lvl, Env, Stbl, Lang, Acc);
                                         false ->
                                             {values, Env2_1, Bstr_1} = xar_letstar_emit_loop(Bnds_1, Lvl, Env, Stbl, Lang, nil),
-                                            Stbl2_1 = xar_stbl_let_tys(Stbl, Bnds_1, true, Lang),
+                                            Stbl2_1 = xar_t15_pjtr_let_tys(Stbl, Bnds_1, true, Env, Lang),
                                             xar_render_stmts(Body_1, Mode, Lvl, Env2_1, Stbl2_1, Lang, al_cons(Bstr_1, Acc))
                                     end;
                                     false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
@@ -1279,7 +1279,7 @@ end);
                                             false -> al_cdr(al_cdr(Args))
                                         end,
                                         {values, Env2_2, Bstr_2} = xar_emit_mvlet(Vars, Prod, Lvl, Env, Stbl, Lang),
-                                        Stbl2_2 = xar_stbl_mvlet_tys(Stbl, Vars, Prod, Lang),
+                                        Stbl2_2 = xar_t15_pjtr_mvlet_tys(Stbl, Vars, Prod, Lang),
                                         xar_render_stmts(Body_2, Mode, Lvl, Env2_2, Stbl2_2, Lang, al_cons(Bstr_2, Acc));
                                         false -> case (Hn =:= "if") of
                                             true -> N = xar_proper_list_len(Args),
@@ -1966,22 +1966,18 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
         true -> xar_stbl_with_bounds_in(StblTp0, Env0, AllTps, AllBounds, Tpset);
         false -> StblTp0
     end,
-    StblTp = case ((Lang =:= "rust") andalso al_truthy(HasAllBounds)) of
+    StblTp2 = case ((Lang =:= "rust") andalso al_truthy(HasAllBounds)) of
         true -> xar_stbl_with_param_tys(StblTp1, Params);
         false -> StblTp1
     end,
-    TgenPy = xar_py_tgen(Tvars, Bounds, Env0, Stbl, Kw, nil),
-    TgenTs = xar_br_tgen(Tvars, Bounds, Env0, Stbl, Kw, "ts", nil),
+    TgenPy0 = xar_py_tgen(Tvars, Bounds, Env0, Stbl, Kw, nil),
+    TgenTs0 = xar_br_tgen(Tvars, Bounds, Env0, Stbl, Kw, "ts", nil),
     TgenRs = xar_br_tgen(Tvars, Bounds, Env0, Stbl, Kw, "rust", nil),
-    TgenBr = case (Lang =:= "rust") of
-        true -> TgenRs;
-        false -> TgenTs
-    end,
     ReqCmt = case (al_truthy(HasBounds) andalso (Lang =:= "py") andalso al_truthy(xar_multi_bound_p(Bounds))) of
         true -> ("# requires: " ++ xar_sanitize_comment(Bnote, true) ++ "\n");
         false -> ""
     end,
-    TmplAcc = case (Tvars =:= nil orelse Tvars =:= []) of
+    TmplAcc0 = case (Tvars =:= nil orelse Tvars =:= []) of
         true -> nil;
         false ->
             Base = [("@template " ++ string_join(Tvars, ", "))],
@@ -1990,6 +1986,22 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
                 false -> Base
             end
     end,
+    {values, TgenPy, TgenTs, WPs, WDocs, RsWhere, StblTp} = xar_t15_pjtr_defun_where(
+        al_car(al_cdr(Form)),
+        Params,
+        Env0,
+        StblTp2,
+        Lang,
+        Kw,
+        TgenPy0,
+        TgenTs0,
+        Tpset
+    ),
+    TgenBr = case (Lang =:= "rust") of
+        true -> TgenRs;
+        false -> TgenTs
+    end,
+    TmplAcc = xar_append_fast(TmplAcc0, WDocs),
     {values, HasRet, RawRet, HasCap, CapSpec, Reqs0, Ens0, Decs, Body} = xar_split_defun_parts_ev(Rest, Evset),
     {values, RetTyExpr, HasRpred, Rpred} = case al_truthy(HasRet) of
         true -> xar_split_ret_refinement_tp(RawRet, StblTp, Tpset, ModCtx);
@@ -2026,7 +2038,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
     end,
     EnsEnv = xar_make_ens_env(Env1, Lang),
     DecS = xar_render_decreases_comments(Decs, Env1, StblTp, Lang, nil),
-    Pstr = case (Lang =:= "py") of
+    Pstr0 = case (Lang =:= "py") of
         true -> xar_fmt_py_params_ex(Pnames, Ptypes, HasRest, nil);
         false -> case (Lang =:= "ts") of
             true -> xar_fmt_ts_params_ex(Pnames, Ptypes, HasRest, nil);
@@ -2036,6 +2048,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
             end
         end
     end,
+    Pstr = xar_t15_pjtr_prepend_params(WPs, Pstr0),
     LocCmt = case al_truthy(InTraitImpl) of
         true -> "";
         false -> case al_truthy(IsMacro) of
@@ -2124,7 +2137,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
                         end,
                         (ResBind ++ xar_render_contract_asserts(Ens, "ensures", EnsEnv, StblTp, "rust", nil) ++ "    result\n")
                 end,
-                (LocCmt ++ ReqCmt ++ CapCmt_1 ++ UniqCmt_1 ++ Pub ++ "fn " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ ") -> " ++ RetAnn_2 ++ " {\n" ++ DecS ++ ReqS_1 ++ Bstr_3 ++ "}\n\n")
+                (LocCmt ++ ReqCmt ++ CapCmt_1 ++ UniqCmt_1 ++ Pub ++ "fn " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ ") -> " ++ RetAnn_2 ++ RsWhere ++ " {\n" ++ DecS ++ ReqS_1 ++ Bstr_3 ++ "}\n\n")
             end
         end
     end.

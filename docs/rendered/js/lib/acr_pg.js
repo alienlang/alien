@@ -1415,8 +1415,8 @@ function acr_pg__pgFill(fd, chunks, total, need, deadline) {
 // local
 /** @param {bigint} fd @param {[string, bigint]} cur @param {bigint} deadline @caps !io @returns {Result<[AcrPg__PgMsg, [string, bigint]], string>} */
 function acr_pg__readOnePgMsg(fd, cur, deadline) {
-  const buf = head(cur);
-  const pos = tail(cur);
+  const buf = cur[0];
+  const pos = cur[1];
   const __xar_m = acr_pg__pgDecodeMsgAt(buf, pos);
   if (false) {
     return ok(cons(head(p), cons(buf, tail(p))));
@@ -1436,8 +1436,8 @@ function acr_pg__readOnePgMsg(fd, cur, deadline) {
 // local
 /** @param {[string, bigint]} cur @returns {string} */
 function acr_pg__curRest(cur) {
-  const buf = head(cur);
-  const pos = tail(cur);
+  const buf = cur[0];
+  const pos = cur[1];
   if ((pos === 0n)) {
     return buf;
   } else if ((pos >= al_len(buf))) {

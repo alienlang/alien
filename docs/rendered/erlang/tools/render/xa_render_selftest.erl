@@ -485,25 +485,33 @@ xar_okstr(Ok, Err) ->
         end
     end.
 
-%% Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
+%% Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 % !caps: (!io !fs !exec)
 xar_preflight_td(Td) ->
-    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---"),
+    print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---"),
     begin
         Py = xar_which("python3"),
         Nd = xar_which("node"),
+        Tsc = xar_which("tsc"),
         Gf = xar_which("gofmt"),
         El = xar_which("erlc"),
+        Erl = xar_which("erl"),
         Rs = xar_which("rustc"),
         Gp = xar_which("g++"),
         Go = xar_which("go"),
+        Sw = xar_which("swiftc"),
+        Kt = xar_which("kotlinc"),
         xar_write_tool_cache(Td, "go", Go),
         xar_write_tool_cache(Td, "python3", Py),
         xar_write_tool_cache(Td, "node", Nd),
+        xar_write_tool_cache(Td, "tsc", Tsc),
         xar_write_tool_cache(Td, "gofmt", Gf),
         xar_write_tool_cache(Td, "erlc", El),
+        xar_write_tool_cache(Td, "erl", Erl),
         xar_write_tool_cache(Td, "rustc", Rs),
         xar_write_tool_cache(Td, "g++", Gp),
+        xar_write_tool_cache(Td, "swiftc", Sw),
+        xar_write_tool_cache(Td, "kotlinc", Kt),
         print(
             ("  python3: " ++ case (Py =:= "") of
                 true -> "MISSING";
@@ -517,6 +525,12 @@ xar_preflight_td(Td) ->
             end)
         ),
         print(
+            ("  tsc: " ++ case (Tsc =:= "") of
+                true -> "MISSING";
+                false -> Tsc
+            end)
+        ),
+        print(
             ("  gofmt: " ++ case (Gf =:= "") of
                 true -> "MISSING";
                 false -> Gf
@@ -526,6 +540,12 @@ xar_preflight_td(Td) ->
             ("  erlc: " ++ case (El =:= "") of
                 true -> "MISSING";
                 false -> El
+            end)
+        ),
+        print(
+            ("  erl: " ++ case (Erl =:= "") of
+                true -> "MISSING";
+                false -> Erl
             end)
         ),
         print(
@@ -545,6 +565,18 @@ xar_preflight_td(Td) ->
                 true -> "MISSING";
                 false -> Go
             end)
+        ),
+        print(
+            ("  swiftc: " ++ case (Sw =:= "") of
+                true -> "MISSING";
+                false -> Sw
+            end)
+        ),
+        print(
+            ("  kotlinc: " ++ case (Kt =:= "") of
+                true -> "MISSING";
+                false -> Kt
+            end)
         )
     end,
     print("--- end preflight ---").
@@ -553,13 +585,17 @@ xar_preflight_td(Td) ->
 %% were found.
 % !caps: (!io !fs-ro !exec)
 xar_preflight() ->
-    print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---"),
+    print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/g++/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---"),
     begin
         Py = xar_which("python3"),
         Nd = xar_which("node"),
+        Tsc = xar_which("tsc"),
         Gf = xar_which("gofmt"),
         El = xar_which("erlc"),
+        Erl = xar_which("erl"),
         Gp = xar_which("g++"),
+        Sw = xar_which("swiftc"),
+        Kt = xar_which("kotlinc"),
         print(
             ("  python3: " ++ case (Py =:= "") of
                 true -> "MISSING";
@@ -570,6 +606,12 @@ xar_preflight() ->
             ("  node: " ++ case (Nd =:= "") of
                 true -> "MISSING";
                 false -> Nd
+            end)
+        ),
+        print(
+            ("  tsc: " ++ case (Tsc =:= "") of
+                true -> "MISSING";
+                false -> Tsc
             end)
         ),
         print(
@@ -585,9 +627,27 @@ xar_preflight() ->
             end)
         ),
         print(
+            ("  erl: " ++ case (Erl =:= "") of
+                true -> "MISSING";
+                false -> Erl
+            end)
+        ),
+        print(
             ("  g++: " ++ case (Gp =:= "") of
                 true -> "MISSING";
                 false -> Gp
+            end)
+        ),
+        print(
+            ("  swiftc: " ++ case (Sw =:= "") of
+                true -> "MISSING";
+                false -> Sw
+            end)
+        ),
+        print(
+            ("  kotlinc: " ++ case (Kt =:= "") of
+                true -> "MISSING";
+                false -> Kt
             end)
         )
     end,
@@ -3257,8 +3317,8 @@ xar_st_compact_shadow_kept_p(Src) ->
 
 %% Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
 %% container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
-%% and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
-% !caps: (!io !fs !exec)
+%% compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
+% !caps: (!io !fs !exec !try)
 xar_st_containers_and_helpers(Td) ->
     Src = ("(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n" ++ "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n" ++ "  (let* (((u (!vec i64)) v)\n" ++ "         (a (map-get-or m \"a\" 99))\n" ++ "         (b (get-or m \"nilk\" 99))\n" ++ "         (c (map-get-or m \"missing\" 7))\n" ++ "         (d (vec-get-or u -1 -1))\n" ++ "         (e (vec-get-or u 9 -5))\n" ++ "         (f (pvec-get-or p 0 -2))\n" ++ "         (g (pvec-get-or p -9 -3))\n" ++ "         (h (list-head-or xs 11))\n" ++ "         (k (list-head-or nil 13)))\n" ++ "    (list a b c d e f g h k)))\n" ++ "(def parse-demo ((s str)) (try-parse-lisp s))\n" ++ "(def run-demo ()\n" ++ "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n"),
     Pres = xar_parse_lisp(Src),
@@ -3422,14 +3482,16 @@ xar_st_containers_and_helpers(Td) ->
                                     end;
                                 false -> nil
                             end,
-                            xar_st_report(
+                            OkOrig = xar_st_report(
                                 "containers-and-helpers",
                                 Ok,
                                 case al_truthy(Ok) of
                                     true -> "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok";
                                     false -> ("py=" ++ al_str(PyOk) ++ ":" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js=" ++ al_str(JsOk) ++ ":" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)) ++ " ts=" ++ al_str(TsOk) ++ " rs=" ++ al_str(RsOk) ++ " go=" ++ al_str(GoOk) ++ ":" ++ 'go-fmt-err' ++ " erl=" ++ al_str(ErlOk) ++ ":" ++ 'erlc-err' ++ " cmp=" ++ al_str(CmpOk) ++ " sh=" ++ al_str(ShOk))
                                 end
-                            )
+                            ),
+                            OkT15 = xar_t15_test_run(Td),
+                            case al_truthy(OkOrig) of true -> OkT15; false -> nil end
                         end]
                     )
                 end]

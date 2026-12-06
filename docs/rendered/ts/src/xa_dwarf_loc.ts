@@ -462,9 +462,9 @@ export function xaDwlClose(ps: unknown, e: unknown, acc: unknown): unknown {
  * that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
  */
 export function xaDwlCallStubP(s: unknown, off: unknown, fnlen: unknown, nxt: unknown, pk: unknown, tcnt: unknown): unknown {
-  if (((xaDwcPkKind(pk) === 10n) && al_equal(tcnt.get(nxt), 1n))) {
+  if (((xaDwcPkKind(pk) === 10n) && al_equal((tcnt.get(nxt) ?? null), 1n))) {
     const ctgt = al_wrap((nxt + xaDwcPkArg(pk)));
-    if (((ctgt >= 0n) && (ctgt < fnlen) && al_equal(tcnt.get(ctgt), 1n))) {
+    if (((ctgt >= 0n) && (ctgt < fnlen) && al_equal((tcnt.get(ctgt) ?? null), 1n))) {
       const pk1 = xaDwcDecode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)));
       if (((!(pk1 === 0n)) && (xaDwcPkKind(pk1) === 18n))) {
         const c2 = al_wrap((ctgt + xaDwcPkLen(pk1)));
@@ -518,7 +518,7 @@ export function xaDwlTargetCounts(xs: unknown, m: unknown): unknown {
     return m;
   } else {
     const k = head(xs);
-    const c = m.get(k);
+    const c = (m.get(k) ?? null);
     return xaDwlTargetCounts(tail(xs), mapPut(m, k, ((c === null) ? 1n : al_wrap((c + 1n)))));
   }
 }

@@ -673,7 +673,7 @@ xa_dw_lam_owners(Lbls, M) ->
 
 %% Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
 xa_dw_lam_key(Pfx, Idx) ->
-    (Pfx ++ number_to_string(Idx)).
+    (Pfx ++ al_str(Idx)).
 
 %% Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 %% for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
@@ -700,7 +700,7 @@ xa_dw_user_name(Lbl, Fidn, Lamo) ->
                     (case (Owner =:= nil orelse Owner =:= []) of
     true -> "lambda";
     false -> Owner
-end ++ (".lambda" ++ number_to_string(Idx)))
+end ++ (".lambda" ++ al_str(Idx)))
             end;
             false -> case al_truthy(xa_dw_prefix_p(Lbl, "xfn_")) of
                 true -> Fid = xa_dw_digits(Lbl, 4),
@@ -2337,6 +2337,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

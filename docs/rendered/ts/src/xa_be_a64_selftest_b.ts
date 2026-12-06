@@ -157,7 +157,7 @@ export function xaBeA64R11NilBump(m: unknown, off: unknown, k: unknown): unknown
   if ((k <= 0n)) {
     return m;
   } else {
-    const c = m.get(off);
+    const c = (m.get(off) ?? null);
     return xaBeA64R11NilBump(mapPut(m, off, ((c === null) ? 1n : al_wrap((c + 1n)))), al_wrap((off + 8n)), al_wrap((k - 1n)));
   }
 }
@@ -240,7 +240,7 @@ export function xaBeA64R11NilWalk(xs: unknown, m: unknown, x17: unknown, dup: un
 export function xaBeA64R11NilOnceP(m: unknown, idx: unknown, lim: unknown): unknown {
   if ((idx >= lim)) {
     return true;
-  } else if (al_equal(m.get(xaBeA64GcSlotOff(idx)), 1n)) {
+  } else if (al_equal((m.get(xaBeA64GcSlotOff(idx)) ?? null), 1n)) {
     return xaBeA64R11NilOnceP(m, al_wrap((idx + 1n)), lim);
   } else {
     return null;
@@ -2909,9 +2909,9 @@ function xaBeA64SelftestR4PerfCodegenChecks(lmod: unknown, cmod0: unknown, fmap:
       ? (
         numberp(head(lblNewR))
           ? (
-            numberp(head(blkLblR).get(0n))
+            numberp((head(blkLblR).get(0n) ?? null))
               ? (
-                numberp(head(blkLblR).get(1n))
+                numberp((head(blkLblR).get(1n) ?? null))
                   ? (
                     al_equal(nth(2n, xaoTbzLoc), [cons("fn_t", 0n)])
                       ? (

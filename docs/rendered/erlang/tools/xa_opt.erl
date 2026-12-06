@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 9 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 10 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xao_guard_keep_all/1, xao_optimize_program_guarded_res/6, xao_optimize_program_guarded_ex/7, xao_optimize_program_guarded/6, xao_law_notes_loop/2, xao_format_stats/8, xao_parse_program_file/2, xao_run_optimize_file/1, xa_cli_main/0]).
+-export([xao_guard_keep_all/1, xao_optimize_program_guarded_res/6, xao_optimize_program_guarded_res_lg/7, xao_optimize_program_guarded_ex/7, xao_optimize_program_guarded/6, xao_law_notes_loop/2, xao_format_stats/8, xao_parse_program_file/2, xao_run_optimize_file/1, xa_cli_main/0]).
 
 %% Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
 % -spec xao_guard_keep_all(list(any())) -> any().
@@ -8,12 +8,28 @@ xao_guard_keep_all(Forms) ->
     N = xao_prog_ast_size(Forms),
     {values, Forms, al_vec([xao_count_defuns(Forms, 0), 0, 0, N, N, 0]), nil}.
 
-%% Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
-%% top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
-%% otherwise defs that call known macros are kept verbatim and restored by position.
+%% Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes.
 % -spec xao_optimize_program_guarded_res(list(any()), any(), integer(), integer(), boolean(), list()) -> any().
 xao_optimize_program_guarded_res(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Res) ->
-    case (al_truthy(al_at(Res, 1)) orelse al_truthy(al_at(Res, 4))) of
+    xao_optimize_program_guarded_res_lg(
+        Forms,
+        Laws,
+        MaxIters,
+        NodeCap,
+        RequireLeanCert,
+        Res,
+        (not al_truthy(RequireLeanCert))
+    ).
+
+%% Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+%% trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+%% macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+%% known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+% -spec xao_optimize_program_guarded_res_lg(list(any()), any(), integer(), integer(), boolean(), list(), boolean()) -> any().
+xao_optimize_program_guarded_res_lg(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Res, Litget) ->
+    case (al_truthy(al_at(Res, 1)) orelse
+        al_truthy(al_at(Res, 4)) orelse
+        al_truthy(xao_t15_unsafe_forms_p(Forms))) of
         true -> xao_guard_keep_all(Forms);
         false ->
             Sc = xao_mg_scan_toplevel(Forms, nil, al_at(Res, 0)),
@@ -29,7 +45,7 @@ xao_optimize_program_guarded_res(Forms, Laws, MaxIters, NodeCap, RequireLeanCert
                     Shadow = xao_shadow_merge(al_at(Res, 3), xao_collect_top_shadow(Forms, #{})),
                     case (al_len(Macros) =:= 0) of
                         true ->
-                            xao_optimize_program_cert_with_shadow_ex_t(
+                            xao_optimize_program_cert_with_shadow_ex_tl(
                                 Forms,
                                 Laws,
                                 MaxIters,
@@ -37,13 +53,14 @@ xao_optimize_program_guarded_res(Forms, Laws, MaxIters, NodeCap, RequireLeanCert
                                 RequireLeanCert,
                                 Shadow,
                                 ModExps1,
-                                ModTdecls
+                                ModTdecls,
+                                Litget
                             );
                         false ->
                             {values, Pforms, N} = xao_mg_protect_loop(Forms, Macros, nil, 0),
                             case (N =:= 0) of
                                 true ->
-                                    xao_optimize_program_cert_with_shadow_ex_t(
+                                    xao_optimize_program_cert_with_shadow_ex_tl(
                                         Forms,
                                         Laws,
                                         MaxIters,
@@ -51,10 +68,11 @@ xao_optimize_program_guarded_res(Forms, Laws, MaxIters, NodeCap, RequireLeanCert
                                         RequireLeanCert,
                                         Shadow,
                                         ModExps1,
-                                        ModTdecls
+                                        ModTdecls,
+                                        Litget
                                     );
                                 false ->
-                                    {values, Oforms, Sv, Crecs} = xao_optimize_program_cert_with_shadow_ex_t(
+                                    {values, Oforms, Sv, Crecs} = xao_optimize_program_cert_with_shadow_ex_tl(
                                         Pforms,
                                         Laws,
                                         MaxIters,
@@ -62,7 +80,8 @@ xao_optimize_program_guarded_res(Forms, Laws, MaxIters, NodeCap, RequireLeanCert
                                         RequireLeanCert,
                                         Shadow,
                                         ModExps1,
-                                        ModTdecls
+                                        ModTdecls,
+                                        Litget
                                     ),
                                     Rr = xao_mg_restore_loop(Forms, Oforms, Macros, nil),
                                     case al_null(al_car(Rr)) of
@@ -179,13 +198,15 @@ xao_run_optimize_file(Opts) ->
                             Ncap = maps:get("node-cap", Opts, nil),
                             OutPath = maps:get("out", Opts, nil),
                             WantStats = maps:get("stats", Opts, nil),
-                            {values, Oforms, Sv, Crecs} = xao_optimize_program_guarded_res(
+                            {values, Oforms, Sv, Crecs} = xao_optimize_program_guarded_res_lg(
                                 al_at(pf, 0),
                                 laws,
                                 Iters,
                                 Ncap,
                                 (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])),
-                                al_at(pf, 1)
+                                al_at(pf, 1),
+                                ((LeanProofPath =:= nil orelse LeanProofPath =:= []) andalso
+                                    (not al_truthy(maps:get("equiv-orig", Opts, nil))))
                             ),
                             Dcnt = al_at(Sv, 0),
                             Rcnt = al_at(Sv, 1),

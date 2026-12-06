@@ -88,7 +88,31 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -132,6 +156,8 @@ func xaeRunSuiteByName(nm any) any {
 		return xaeTestT11()
 	} else if alEqual(nm, "t12") {
 		return xaeTestT12()
+	} else if alEqual(nm, "t15") {
+		return xaeTestT15()
 	} else if alEqual(nm, "parity") {
 		return xaeTestParity()
 	} else {
@@ -143,7 +169,7 @@ func xaeRunSuiteByName(nm any) any {
 // pending-return-check state behind in a reused environment.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeParityStateReuse() any {
-	ok, _v, env := xaeTryRunEx(
+	ok, _, env := xaeTryRunEx(
 	"(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (def tt ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (tt (- n 1)))))",
 	xaeMakeEnv(),
 )
@@ -1299,7 +1325,7 @@ func xaeParityWave2TypingTypeAliases() any {
 			return alAnd(
 				xaeCheckEval(
 					"w2-type-aliases-core",
-					"(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))",
+					"(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct RecordT (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-recordt 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (recordt-hi r)\n                 (escore-s en)\n                 (+ u v))))",
 					[]any{7, 10, alCons(8, 8), 1, 99, 7, 10},
 				),
 				func() any {
@@ -3470,7 +3496,7 @@ func xaeRunAllSuites(suites XaeStrList, passed XaeStrList, failed XaeStrList) in
 	}
 }
 
-// Runs all 18 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+// Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeRunSelfTest() int64 {
 	return xaeRunAllSuites(
@@ -3492,6 +3518,7 @@ func xaeRunSelfTest() int64 {
 			"t9c",
 			"t11",
 			"t12",
+			"t15",
 			"parity",
 		},
 		nil,

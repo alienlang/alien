@@ -290,6 +290,8 @@ def xar_go_helper_names() -> XarStrlist:
         "alPut",
         "alHas",
         "alDel",
+        "alNarrow",
+        "alSliceHeadOpt",
         "alApply",
         "alAssert",
         "alBigInt",
@@ -985,6 +987,10 @@ def xar_go_render_type_tp(ty0, kw, env, stbl, tpset):
             xar_t12_refine_note(ty),
             "go"
         )
+    elif al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_render_record(ty, "go", kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t15_projection_trait(ty, stbl)):
+        return xar_t15_go_proj_type(ty, kw, env, stbl, eff_tp)
     elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
@@ -1714,6 +1720,12 @@ def xar_go_render_ret_expr(expr, env, stbl):
         (xar_proper_list_len(tail(expr)) >= 2) and
         (not al_truthy(xar_all_static_bool_p(tail(expr), env)))):
         return xar_go_render_cond(expr, env, stbl)
+    elif (stringp(rty) and (al_len(rty) > 0)):
+        t15_hit = xar_t15_go_render_ret_hook(expr, rty, env, stbl)
+        if (not (t15_hit is None)):
+            return t15_hit
+        else:
+            return xar_go_render_expr(expr, env, stbl)
     else:
         return xar_go_render_expr(expr, env, stbl)
 
@@ -1750,7 +1762,7 @@ def xar_go_render_builtin_expr(expr, env, stbl):
     args = tail(expr)
     hn = str(hd)
     n = xar_proper_list_len(args)
-    return xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (
+    return xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xar_t15_go_render_call(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xar_t15_go_render_generic(args, env, stbl)), (
         al_bool((not al_truthy(xar_go_special_head_p(hn)))) and
         al_bool((not (xar_env_rmap(env).get(hn) is None)))
     )(xar_go_render_user_call(hn, args, env, stbl)), (al_equal(hn, "quote"))((xar_go_render_quote(head(args)) if pairp(args) else "nil")), (al_equal(hn, "quasiquote"))((("alQuasiquote(" + xar_go_render_qq(head(args), env, stbl, 1) + ")") if pairp(args) else "nil")), "alUnquote"(1, "unquote"), "alUnquoteSplice"(1, "unquote-splicing"), (al_equal(hn, "->>"))(xar_go_render_expr(xar_desugar_thread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", True, 96)), (xar_str_eq2(hn, "and", "or"))(xar_go_render_andor(hn, args, env, stbl)), "alEq"(2, "eq"), "alEqual"(2, "equal"), (al_bool((n >= 2)) if al_truthy(xar_str_eq2(hn, "/", "fx/")) else None)(
@@ -1784,7 +1796,7 @@ def xar_go_render_builtin_expr(expr, env, stbl):
         "f32-vec-from-list",
         "i32-vec-from-list",
         "u8-vec-from-list"
-    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), "alGet"(2, "map-get", "get"), "alMapGetOr"(3, "map-get-or", "get-or"), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
+    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (al_bool(al_num_eq(n, 2)) if al_truthy(xar_str_eq2(hn, "map-get", "get")) else None)(xar_t15_go_render_map_read(hn, args, env, stbl)), (al_bool(al_num_eq(n, 3)) if al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) else None)(xar_t15_go_render_map_read(hn, args, env, stbl)), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
         1,
         "string-length",
         "vec-len",
@@ -1802,7 +1814,25 @@ def xar_go_render_builtin_expr(expr, env, stbl):
             lambda vals:
                 ("\"\"" if (vals is None) else (head(vals) if (tail(vals) is None) else ("alCat(" + string_join(vals, ", ") + ")")))
         )(xar_go_render_expr_list(args, env, stbl, None))
-    ), "alStr"(1, "str"), "alSym"(1, "string-to-symbol", "sym"), "alInt"(1, "int"), "alCons"(2, "cons"), "alHead"(1, "car"), "alTail"(1, "cdr"), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), (al_equal(hn, "list") and al_bool(al_num_eq(n, 0)))("nil"), (xar_str_eq2(hn, "list", "vec"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", True, 96)), (al_equal(hn, "make-map") and al_bool(al_num_eq(n, 0)))("map[any]any{}"), (al_equal(hn, "map"))(xar_go_render_map_expr(args, env, stbl)), (al_equal(hn, "funcall") and al_bool((n >= 1)))(
+    ), "alStr"(1, "str", "number-to-string", "symbol-to-string", "f64->str"), "alSym"(1, "string-to-symbol", "sym"), "alInt"(1, "int", "string-to-number", "f64->int"), "alCons"(2, "cons"), (al_equal(hn, "car") and al_bool(al_num_eq(n, 1)))(
+        (
+            lambda pacc:
+                (
+                    pacc
+                    if (not (pacc is None))
+                    else ("alHead(" + xar_go_render_expr(head(args), env, stbl) + ")")
+                )
+        )(xar_t15_go_pair_field_access(hn, head(args), env, stbl))
+    ), (al_equal(hn, "cdr") and al_bool(al_num_eq(n, 1)))(
+        (
+            lambda pacc:
+                (
+                    pacc
+                    if (not (pacc is None))
+                    else ("alTail(" + xar_go_render_expr(head(args), env, stbl) + ")")
+                )
+        )(xar_t15_go_pair_field_access(hn, head(args), env, stbl))
+    ), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), (al_equal(hn, "list") and al_bool(al_num_eq(n, 0)))("nil"), (xar_str_eq2(hn, "list", "vec"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", True, 96)), (al_equal(hn, "make-map") and al_bool(al_num_eq(n, 0)))("map[any]any{}"), (al_equal(hn, "map"))(xar_go_render_map_expr(args, env, stbl)), (al_equal(hn, "funcall") and al_bool((n >= 1)))(
         (
             lambda f, rest_vals:
                 (f + "(" + string_join(rest_vals, ", ") + ")")

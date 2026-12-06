@@ -1,6 +1,9 @@
 // [Alien pure view (ts) | 90 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
@@ -521,7 +524,7 @@ export function xavStepFpmCore(ins: readonly unknown[], rsp: bigint, framed: boo
       } else {
         const tp = xavTcCanonFpm(fpm, xavTcProvAdd(xavFpmTcProv(fpm, d), delta));
         const f0 = xavFpmDelReg(fpm, d);
-        const f1 = (fpm.has(d) ? mapPut(f0, d, xavFpmAddOff(fpm.get(d), delta)) : f0);
+        const f1 = (fpm.has(d) ? mapPut(f0, d, xavFpmAddOff((fpm.get(d) ?? null), delta)) : f0);
         if ((tp === null)) {
           return f1;
         } else {
@@ -536,7 +539,7 @@ export function xavStepFpmCore(ins: readonly unknown[], rsp: bigint, framed: boo
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
       } else {
-        const da = (fpm.has(d) ? fpm.get(d) : null);
+        const da = (fpm.has(d) ? (fpm.get(d) ?? null) : null);
         const sa = xavFpBaseEa(s, rsp, framed, fpm);
         const tp = xavTcJoin(xavFpmTcProv(fpm, d), xavFpmTcProv(fpm, s));
         const f0 = xavFpmDelReg(fpm, d);
@@ -750,7 +753,7 @@ function xavFpmMergeLeft(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap): XaiFpMap {
     return a;
   } else {
     const k = head(ks);
-    const va = a.get(k);
+    const va = (a.get(k) ?? null);
     const a1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
       const m = (va | al_map_get_or(b, k, 0n));
       if ((m === va)) {
@@ -760,7 +763,7 @@ function xavFpmMergeLeft(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap): XaiFpMap {
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((b.has(k) && al_equal(va, b.get(k))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))));
+    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw"))))));
     return xavFpmMergeLeft(tail(ks), a1, b);
   }
 }
@@ -776,7 +779,7 @@ function xavFpmMergeRight(ks: XaiIntList, origA: XaiFpMap, b: XaiFpMap, acc: Xai
       return xavFpmMergeRight(tail(ks), origA, b, acc);
     } else {
       const acc1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
-        const vb = b.get(k);
+        const vb = (b.get(k) ?? null);
         if ((vb === 0n)) {
           return acc;
         } else {
@@ -813,8 +816,8 @@ function xavFpmEqLoop(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap): boolean {
     return (
       b.has(k)
         ? (() => {
-          const va = a.get(k);
-          const vb = b.get(k);
+          const va = (a.get(k) ?? null);
+          const vb = (b.get(k) ?? null);
           return (al_eq(va, vb) || al_equal(va, vb));
         })()
         : null
@@ -2415,7 +2418,7 @@ export function xavEqCanon(vids: XaiIntIntMap, r: bigint, first: XaiIntIntMap, a
     return reverse(acc);
   } else {
     const id = al_map_get_or(vids, r, r);
-    const f = first.get(id);
+    const f = (first.get(id) ?? null);
     if ((f === null)) {
       return xavEqCanon(vids, al_wrap((r + 1n)), mapPut(first, id, r), cons(r, acc));
     } else {
@@ -2433,7 +2436,7 @@ export function xavEqMeetLoop(a: readonly unknown[], b: readonly unknown[], r: b
     return reverse(acc);
   } else {
     const k = al_wrap((al_wrap((head(a) * 16n)) + head(b)));
-    const f = first.get(k);
+    const f = (first.get(k) ?? null);
     if ((f === null)) {
       return xavEqMeetLoop(tail(a), tail(b), al_wrap((r + 1n)), mapPut(first, k, r), cons(r, acc));
     } else {
@@ -2604,10 +2607,10 @@ export function xavImplGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: Xa
       const tgt = nth(2n, ins0);
       const tk = xavLblKey(tgt);
       const blk = (al_equal(cc, "e") ? (
-        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!(l2b.get(tk) === fallBlk))))
+        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))))
           ? fallBlk
           : -1n
-      ) : (al_equal(cc, "ne") ? ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk))) ? l2b.get(tk) : -1n) : -1n));
+      ) : (al_equal(cc, "ne") ? ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))) ? (l2b.get(tk) ?? null) : -1n) : -1n));
       if ((blk < 0n)) {
         return [-1n, 0n];
       } else {
@@ -2634,7 +2637,7 @@ export function xavEqAddrBlks(imap: XaiInstVec, i: bigint, n: bigint, l2b: XaiSt
     const ins = al_at(imap, i);
     return xavEqAddrBlks(imap, al_wrap((i + 1n)), n, l2b, (
       ((head(ins) === 15n) && l2b.has(xavLblKey(nth(2n, ins))))
-        ? mapPut(acc, l2b.get(xavLblKey(nth(2n, ins))), true)
+        ? mapPut(acc, (l2b.get(xavLblKey(nth(2n, ins))) ?? null), true)
         : acc
     ));
   }
@@ -2663,7 +2666,7 @@ export function xavEqProp(succs: XaiIntList, out: readonly unknown[], addr: XaiI
     return [inM, wl];
   } else {
     const sb = head(succs);
-    const old = inM.get(sb);
+    const old = (inM.get(sb) ?? null);
     const new_ = (addr.has(sb) ? xavEqiIdentity() : ((old === null) ? out : xavEqiMeet(old, out)));
     if (al_equal(new_, old)) {
       return xavEqProp(tail(succs), out, addr, inM, wl);
@@ -2682,7 +2685,7 @@ export function xavEqWl(wl: XaiIntList, nb: bigint, bmap: XaiBlkVec, imap: XaiIn
   } else {
     const b = head(wl);
     const br = al_at(bmap, b);
-    const out = xavEqiTransfer(imap, head(br), tail(br), inM.get(b));
+    const out = xavEqiTransfer(imap, head(br), tail(br), (inM.get(b) ?? null));
     const [succs, _isJtbl, err, _disp] = xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap);
     if ((!(err === null))) {
       return xavEqWl(tail(wl), nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap, addr, inM, al_wrap((steps - 1n)));
@@ -2769,7 +2772,7 @@ export function xavFxGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiS
             if ((al_truthy(xavTrapLabelP(tgt)) ||
               al_truthy((() => {
                 const tk = xavLblKey(tgt);
-                return (al_bool(l2b.has(tk)) && al_bool((!(l2b.get(tk) === fallBlk))));
+                return (al_bool(l2b.has(tk)) && al_bool((!((l2b.get(tk) ?? null) === fallBlk))));
               })()))) {
               return fallBlk;
             } else {
@@ -2777,8 +2780,8 @@ export function xavFxGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiS
             }
           } else if (al_equal(cc, "e")) {
             const tk = xavLblKey(tgt);
-            if ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk)))) {
-              return l2b.get(tk);
+            if ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk)))) {
+              return (l2b.get(tk) ?? null);
             } else {
               return -1n;
             }
@@ -2871,10 +2874,10 @@ export function xavZeroGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: Xa
       const tgt = nth(2n, ins0);
       const tk = xavLblKey(tgt);
       const zBlk = (al_equal(cc, "ne") ? (
-        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!(l2b.get(tk) === fallBlk))))
+        (al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))))
           ? fallBlk
           : -1n
-      ) : (al_equal(cc, "e") ? ((l2b.has(tk) && (!(l2b.get(tk) === fallBlk))) ? l2b.get(tk) : -1n) : -1n));
+      ) : (al_equal(cc, "e") ? ((l2b.has(tk) && (!((l2b.get(tk) ?? null) === fallBlk))) ? (l2b.get(tk) ?? null) : -1n) : -1n));
       if ((zBlk < 0n)) {
         return [-1n, 0n];
       } else {

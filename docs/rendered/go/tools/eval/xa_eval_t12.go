@@ -114,12 +114,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -129,7 +153,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Recognizes the reader's spelling of a singleton symbol literal type: `'ok` arrives as `(quote ok)`.
 func xaeT12QuoteTypeP(texpr any) bool {
@@ -315,7 +339,11 @@ func xaeT12RtLenvar(rt any, pts any, vals any) any {
 
 // Heads that already spell a parameterized constructor or a quoted singleton, so they never base a refinement.
 func xaeT12RefineBadHeadP(s string) bool {
-	return (alTruthy(xaeBuiltinTypeCtorP(s)) || alTruthy(xaeTypedVecHeadP(s)) || alEqual(s, "quote"))
+	return (alTruthy(xaeBuiltinTypeCtorP(s)) ||
+		alTruthy(xaeTypedVecHeadP(s)) ||
+		alEqual(s, "quote") ||
+		alEqual(s, "record") ||
+		alEqual(s, "!record"))
 }
 
 // True when every element of a proper list is a pair, the shape each refinement predicate must have.
@@ -484,7 +512,7 @@ func xaeT12PredsFor(texpr any, smap any, tpset any, to_2 any) any {
 	} else {
 		r := xaeT12RefineOf(texpr, smap, tpset)
 		if (r == nil) {
-			return nil
+			return xaeT15RecRefinePreds(texpr, smap, tpset, to_2)
 		} else {
 			return xaeT12SubstPreds(alTail(r), alHead(r), to_2, nil)
 		}
@@ -566,7 +594,7 @@ func xaeT12CheckBindList(rawVars any, lenv XaeLenv, genv any, who string) (any, 
 	if ((!alTruthy(xaeGenvCtr(genv))) || (!pairp(rawVars))) {
 		return true, genv
 	} else {
-		_ok, ng := xaeT12CheckTypedBinder(alHead(rawVars), lenv, genv, who)
+		_, ng := xaeT12CheckTypedBinder(alHead(rawVars), lenv, genv, who)
 		return xaeT12CheckBindList(alTail(rawVars), lenv, ng, who)
 	}
 }

@@ -116,12 +116,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -141,10 +165,34 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // Read all compiler module files in order, inserting newline separators and verifying each exists.
@@ -1142,9 +1190,9 @@ func xacHostDarwinOpts(opts XacOpts) XacOpts {
 		if alTruthy(alGet(o1, "lib")) {
 			return o1
 		} else if ((!(alGet(o1, "bin") == nil)) && (xacOutputModeCount(o1) == 1)) {
-			return alPut(alDel(o1, "bin"), "link-exe", alGet(o1, "bin"))
+			return alNarrow[XacOpts](alPut(alDel(o1, "bin"), "link-exe", alGet(o1, "bin")))
 		} else if (xacOutputModeCount(o1) == 0) {
-			return alPut(o1, "darwin-tmp-link", true)
+			return alNarrow[XacOpts](alPut(o1, "darwin-tmp-link", true))
 		} else {
 			return o1
 		}
@@ -1354,7 +1402,7 @@ func xacJitScanNotePhdrs(raw any, flen int64, phoff int64, i int64, phnum int64,
 // !caps: (!fs-ro !try)
 func xacJitInspectBin(path string) struct{ Head int64; Tail any } {
 	if ((!alTruthy(xacRegularFileP(path))) || (xacFileSize(path) > 268435456)) {
-		return alCons(0, nil)
+		return struct{ Head int64; Tail any }{Head: 0, Tail: nil}
 	} else {
 		tr := xaTry(
 			func() any {
@@ -1388,18 +1436,18 @@ func xacJitInspectBin(path string) struct{ Head int64; Tail any } {
 					(alWrap((phnum * 56)) <= alWrap((flen - phoff)))) {
 					loads := xacJitCollectLoads(raw, flen, phoff, 0, phnum, nil)
 					if (alEq(loads, alSym("invalid")) || (loads == nil)) {
-						return alCons(0, nil)
+						return struct{ Head int64; Tail any }{Head: 0, Tail: nil}
 					} else {
-						return alCons(emach, xacJitScanNotePhdrs(raw, flen, phoff, 0, phnum, loads, emach))
+						return struct{ Head int64; Tail any }{Head: emach, Tail: xacJitScanNotePhdrs(raw, flen, phoff, 0, phnum, loads, emach)}
 					}
 				} else {
-					return alCons(0, nil)
+					return struct{ Head int64; Tail any }{Head: 0, Tail: nil}
 				}
 			} else {
-				return alCons(0, nil)
+				return struct{ Head int64; Tail any }{Head: 0, Tail: nil}
 			}
 		} else {
-			return alCons(0, nil)
+			return struct{ Head int64; Tail any }{Head: 0, Tail: nil}
 		}
 	}
 }

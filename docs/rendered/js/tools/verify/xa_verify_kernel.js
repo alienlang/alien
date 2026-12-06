@@ -258,7 +258,7 @@ function xanTermKind(v, terms) {
   if (((!numberp(v)) || (!terms.has(v)))) {
     return null;
   } else {
-    const d = terms.get(v);
+    const d = (terms.get(v) ?? null);
     const tag = al_at(d, 0n);
     if ((al_eq(tag, sym("mul")) ||
       al_eq(tag, sym("fdiv-c")) ||
@@ -460,7 +460,7 @@ function xanKPolyOfAst(expr, env) {
     return cons(true, xanPolyConst(expr));
   } else if (symbolp(expr)) {
     if (((!(expr === null)) && (!(al_eq(expr, true))) && env.has(expr))) {
-      return cons(true, env.get(expr));
+      return cons(true, (env.get(expr) ?? null));
     } else {
       return cons(null, "unbound variable in polynomial law");
     }
@@ -674,8 +674,8 @@ function xanKPolyReplayDefs(steps, bank, bankN, terms, pmap) {
         (i2 >= bankN))) {
         return cons(null, null);
       } else {
-        const l1 = bank.get(i1);
-        const l2 = bank.get(i2);
+        const l1 = (bank.get(i1) ?? null);
+        const l2 = (bank.get(i2) ?? null);
         const s = xanLinAdd(l1, l2);
         if (((head(s) === 0n) && (tail(s) === null) && (xanLinCoeff(tail(l1), v) === 1n))) {
           const pv = xanKPolyOfLinRhs(v, head(l1), tail(l1), pmap);
@@ -689,7 +689,7 @@ function xanKPolyReplayDefs(steps, bank, bankN, terms, pmap) {
       if (((!numberp(v)) || pmap.has(v) || (!terms.has(v)))) {
         return cons(null, null);
       } else {
-        const td = terms.get(v);
+        const td = (terms.get(v) ?? null);
         if ((!(al_eq(al_at(td, 0n), sym("mul"))))) {
           return cons(null, null);
         } else {
@@ -757,8 +757,8 @@ function xanTermsDisjointP(t1, t2, terms) {
   if (((!numberp(t1)) || (!numberp(t2)) || (!terms.has(t1)) || (!terms.has(t2)))) {
     return null;
   } else {
-    const d1 = terms.get(t1);
-    const d2 = terms.get(t2);
+    const d1 = (terms.get(t1) ?? null);
+    const d2 = (terms.get(t2) ?? null);
     if ((al_eq(al_at(d1, 0n), sym("app")) && al_eq(al_at(d2, 0n), sym("app")))) {
       const op1 = al_at(d1, 1n);
       const op2 = al_at(d2, 1n);
@@ -838,8 +838,8 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
           : null
       );
     } else if ((al_eq(tag, sym("congr")) && (xanProperListLen(pf) === 2n))) {
-      const d1 = terms.get(t1);
-      const d2 = terms.get(t2);
+      const d1 = (terms.get(t1) ?? null);
+      const d2 = (terms.get(t2) ?? null);
       return (
         al_eq(al_at(d1, 0n), sym("app"))
           ? (
@@ -871,7 +871,7 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
       }
     } else if ((al_eq(tag, sym("struct-proj")) && (xanProperListLen(pf) === 2n))) {
       const idx = head(tail(pf));
-      const d1 = terms.get(t1);
+      const d1 = (terms.get(t1) ?? null);
       if ((!(numberp(idx) &&
         (idx >= 0n) &&
         al_eq(al_at(d1, 0n), sym("app")) &&
@@ -887,7 +887,7 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
         if ((!((fi1 === idx) && terms.has(arg)))) {
           return null;
         } else {
-          const da = terms.get(arg);
+          const da = (terms.get(arg) ?? null);
           return (
             al_eq(al_at(da, 0n), sym("app")) &&
             (
@@ -908,7 +908,7 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
       const vlenId = nth(2n, pf);
       const certGe0 = nth(3n, pf);
       const certLt = nth(4n, pf);
-      const d1 = terms.get(t1);
+      const d1 = (terms.get(t1) ?? null);
       if ((!(al_eq(al_at(d1, 0n), sym("app")) &&
         pairp(al_at(d1, 1n)) &&
         al_eq(head(al_at(d1, 1n)), sym("vref")) &&
@@ -925,8 +925,8 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
           al_truthy(xanTermIsIntP(vlenId, terms))))) {
           return null;
         } else {
-          const ds = terms.get(vs);
-          const dl = terms.get(vlenId);
+          const ds = (terms.get(vs) ?? null);
+          const dl = (terms.get(vlenId) ?? null);
           if ((!(al_eq(al_at(ds, 0n), sym("app")) &&
             pairp(al_at(ds, 1n)) &&
             al_eq(head(al_at(ds, 1n)), sym("vset")) &&
@@ -967,7 +967,7 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
     } else if ((al_eq(tag, sym("vec-ref-make")) && (xanProperListLen(pf) === 3n))) {
       const certGe0 = nth(1n, pf);
       const certLt = nth(2n, pf);
-      const d1 = terms.get(t1);
+      const d1 = (terms.get(t1) ?? null);
       if ((!(al_eq(al_at(d1, 0n), sym("app")) &&
         pairp(al_at(d1, 1n)) &&
         al_eq(head(al_at(d1, 1n)), sym("vref")) &&
@@ -981,7 +981,7 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
         if ((!(terms.has(vm) && al_truthy(xanTermIsIntP(j, terms))))) {
           return null;
         } else {
-          const dm = terms.get(vm);
+          const dm = (terms.get(vm) ?? null);
           if ((!(al_eq(al_at(dm, 0n), sym("app")) &&
             pairp(al_at(dm, 1n)) &&
             al_eq(head(al_at(dm, 1n)), sym("vmake")) &&
@@ -1019,8 +1019,8 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
       if ((!(numberp(c1) && numberp(c2) && terms.has(c1) && terms.has(c2) && numberp(idx) && (idx >= 0n)))) {
         return null;
       } else {
-        const d1 = terms.get(c1);
-        const d2 = terms.get(c2);
+        const d1 = (terms.get(c1) ?? null);
+        const d2 = (terms.get(c2) ?? null);
         return (
           al_eq(al_at(d1, 0n), sym("app"))
             ? (
@@ -1093,7 +1093,7 @@ function xanKEvalComb(wlist, bank, bankN, acc) {
       (tail(p) > 0n)))) {
       return cons(null, null);
     } else {
-      const scaled = xanLinScale(bank.get(head(p)), tail(p));
+      const scaled = xanLinScale((bank.get(head(p)) ?? null), tail(p));
       return xanKEvalComb(tail(wlist), bank, bankN, xanLinAdd(acc, scaled));
     }
   }
@@ -1129,7 +1129,7 @@ function xanKCgMccormick(st, bank, bankN, terms) {
     (i2 < bankN)))) {
     return null;
   } else {
-    const td = terms.get(mv);
+    const td = (terms.get(mv) ?? null);
     if ((!(al_eq(al_at(td, 0n), sym("mul"))))) {
       return null;
     } else {
@@ -1138,8 +1138,8 @@ function xanKCgMccormick(st, bank, bankN, terms) {
       if ((!(al_truthy(xanTermIsIntP(va, terms)) && al_truthy(xanTermIsIntP(vb, terms))))) {
         return null;
       } else {
-        const b1 = xanKExtractUnitBound(bank.get(i1), va);
-        const b2 = xanKExtractUnitBound(bank.get(i2), vb);
+        const b1 = xanKExtractUnitBound((bank.get(i1) ?? null), va);
+        const b2 = xanKExtractUnitBound((bank.get(i2) ?? null), vb);
         if (((b1 === null) || (b2 === null))) {
           return null;
         } else {
@@ -1178,7 +1178,7 @@ function xanKCgMulConst(st, bank, bankN, terms) {
     (i2 < bankN)))) {
     return null;
   } else {
-    const td = terms.get(mv);
+    const td = (terms.get(mv) ?? null);
     if ((!(al_eq(al_at(td, 0n), sym("mul"))))) {
       return null;
     } else {
@@ -1189,8 +1189,8 @@ function xanKCgMulConst(st, bank, bankN, terms) {
       } else {
         const vc = ((wa === 0n) ? va : vb);
         const vo = ((wa === 0n) ? vb : va);
-        const b1 = xanKExtractUnitBound(bank.get(i1), vc);
-        const b2 = xanKExtractUnitBound(bank.get(i2), vc);
+        const b1 = xanKExtractUnitBound((bank.get(i1) ?? null), vc);
+        const b2 = xanKExtractUnitBound((bank.get(i2) ?? null), vc);
         if (((!(b1 === null)) &&
           (!(b2 === null)) &&
           (head(b1) === 1n) &&
@@ -1217,7 +1217,7 @@ function xanKCgMulSq(st, terms) {
   if ((!(numberp(mv) && terms.has(mv)))) {
     return null;
   } else {
-    const td = terms.get(mv);
+    const td = (terms.get(mv) ?? null);
     if ((al_eq(al_at(td, 0n), sym("mul")) &&
       (al_at(td, 1n) === al_at(td, 2n)) &&
       al_truthy(xanTermIsIntP(al_at(td, 1n), terms)))) {
@@ -1235,7 +1235,7 @@ function xanKCgFdivC(st, terms) {
   if ((!(numberp(qv) && terms.has(qv) && numberp(w) && ((w === 1n) || (w === 2n))))) {
     return null;
   } else {
-    const td = terms.get(qv);
+    const td = (terms.get(qv) ?? null);
     if ((!(al_eq(al_at(td, 0n), sym("fdiv-c"))))) {
       return null;
     } else {
@@ -1272,8 +1272,8 @@ function xanKCgFmodC(st, terms) {
     (w <= 4n)))) {
     return null;
   } else {
-    const tr = terms.get(rv);
-    const tq = terms.get(qv);
+    const tr = (terms.get(rv) ?? null);
+    const tq = (terms.get(qv) ?? null);
     if ((!(al_eq(al_at(tr, 0n), sym("fmod-c")) &&
       al_eq(al_at(tq, 0n), sym("fdiv-c")) &&
       (al_at(tr, 1n) === al_at(tq, 1n)) &&
@@ -1328,9 +1328,9 @@ function xanKCgFdivVar(st, bank, bankN, terms) {
     (w <= 4n)))) {
     return null;
   } else {
-    const tq = terms.get(qv);
-    const tr = terms.get(rv);
-    const tp = terms.get(pv);
+    const tq = (terms.get(qv) ?? null);
+    const tr = (terms.get(rv) ?? null);
+    const tp = (terms.get(pv) ?? null);
     if ((!(al_eq(al_at(tq, 0n), sym("fdiv")) &&
       al_eq(al_at(tr, 0n), sym("fmod")) &&
       al_eq(al_at(tp, 0n), sym("mul")) &&
@@ -1344,7 +1344,7 @@ function xanKCgFdivVar(st, bank, bankN, terms) {
     } else {
       const va = al_at(tq, 1n);
       const vd = al_at(tq, 2n);
-      const sb = xanKExtractUnitBound(bank.get(isign), vd);
+      const sb = xanKExtractUnitBound((bank.get(isign) ?? null), vd);
       const isPos = (al_bool((!(sb === null))) && (al_bool((head(sb) === -1n)) && al_bool((tail(sb) >= 1n))));
       const isNeg = (al_bool((!(sb === null))) && (al_bool((head(sb) === 1n)) && al_bool((tail(sb) >= 1n))));
       if ((!(al_truthy(isPos) || al_truthy(isNeg)))) {
@@ -1421,7 +1421,7 @@ function xanKCgStep(st, bank, bankN, hypsLe, hypsTeq, terms, depth) {
     if ((!(numberp(idx) && numberp(d) && (idx >= 0n) && (idx < bankN) && (d > 0n)))) {
       return null;
     } else {
-      return xanLinCgDiv(bank.get(idx), d);
+      return xanLinCgDiv((bank.get(idx) ?? null), d);
     }
   } else if ((al_eq(tag, sym("mccormick")) && (n === 4n))) {
     return xanKCgMccormick(st, bank, bankN, terms);
@@ -1529,7 +1529,7 @@ function xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, depth) {
         const rr = xanKReplayCg(steps, tail(loaded), head(loaded), hypsLe, hypsTeq, terms, depth);
         return (
           al_truthy(head(rr))
-            ? ((cidx < head(tail(rr))) ? xanLinIsContraP(tail(tail(rr)).get(cidx)) : null)
+            ? ((cidx < head(tail(rr))) ? xanLinIsContraP((tail(tail(rr)).get(cidx) ?? null)) : null)
             : null
         );
       }
@@ -1591,7 +1591,7 @@ function xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, depth) {
 
 /** Append a directed equality-proof edge to one node's adjacency list in the CC proof graph. */
 function xanSAdjAddOne(adj, a, b, pf) {
-  return mapPut(adj, a, cons(cons(b, pf), adj.get(a)));
+  return mapPut(adj, a, cons(cons(b, pf), (adj.get(a) ?? null)));
 }
 
 /** Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph. */
@@ -1637,7 +1637,7 @@ function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
     if ((ncur === dst)) {
       return npf;
     } else {
-      return xanSCcBfsStep(adj.get(ncur), ncur, npf, tail(qfront), qback, dst, adj, visited);
+      return xanSCcBfsStep((adj.get(ncur) ?? null), ncur, npf, tail(qfront), qback, dst, adj, visited);
     }
   } else if ((!(qback === null))) {
     const nf = reverse(qback);
@@ -1647,7 +1647,7 @@ function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
     if ((ncur === dst)) {
       return npf;
     } else {
-      return xanSCcBfsStep(adj.get(ncur), ncur, npf, tail(nf), null, dst, adj, visited);
+      return xanSCcBfsStep((adj.get(ncur) ?? null), ncur, npf, tail(nf), null, dst, adj, visited);
     }
   } else {
     return null;
@@ -1658,11 +1658,11 @@ function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
 function xanSCcFindProof(adj, src, dst) {
   if ((src === dst)) {
     return [sym("refl"), src];
-  } else if (((al_len(adj) === 0n) || (adj.get(src) === null) || (adj.get(dst) === null))) {
+  } else if (((al_len(adj) === 0n) || ((adj.get(src) ?? null) === null) || ((adj.get(dst) ?? null) === null))) {
     return null;
   } else {
     const v0 = mapPut(new Map(), src, true);
-    return xanSCcBfsStep(adj.get(src), src, [sym("refl"), src], null, null, dst, adj, v0);
+    return xanSCcBfsStep((adj.get(src) ?? null), src, [sym("refl"), src], null, null, dst, adj, v0);
   }
 }
 
@@ -1672,7 +1672,7 @@ function xanSCcAddStructProjs(tids, terms, adj) {
     return adj;
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     if ((al_eq(al_at(td, 0n), sym("app")) &&
       pairp(al_at(td, 1n)) &&
       al_eq(head(al_at(td, 1n)), sym("sget")) &&
@@ -1682,7 +1682,7 @@ function xanSCcAddStructProjs(tids, terms, adj) {
       const fi = tail(op);
       const arg = head(al_at(td, 2n));
       if (terms.has(arg)) {
-        const da = terms.get(arg);
+        const da = (terms.get(arg) ?? null);
         if ((al_eq(al_at(da, 0n), sym("app")) &&
           pairp(al_at(da, 1n)) &&
           al_eq(head(al_at(da, 1n)), sym("smake")) &&
@@ -1707,10 +1707,10 @@ function xanSCcGroupAppsLoop(tids, terms, acc, opOrder) {
     return cons(acc, opOrder);
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     if (al_eq(al_at(td, 0n), sym("app"))) {
       const key = cons(al_at(td, 1n), al_at(td, 3n));
-      const old = acc.get(key);
+      const old = (acc.get(key) ?? null);
       const ord1 = ((old === null) ? cons(key, opOrder) : opOrder);
       return xanSCcGroupAppsLoop(tail(tids), terms, mapPut(acc, key, cons(tid, old)), ord1);
     } else {
@@ -1724,7 +1724,7 @@ function xanSCcMultiBuckets(ks, opmap, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const b = opmap.get(head(ks));
+    const b = (opmap.get(head(ks)) ?? null);
     if ((pairp(b) && pairp(tail(b)))) {
       return xanSCcMultiBuckets(tail(ks), opmap, cons(reverse(b), acc));
     } else {
@@ -1779,7 +1779,7 @@ function xanSCcPairStep(id1, d1, rest, terms, adj, changed) {
     return cons(adj, changed);
   } else {
     const id2 = head(rest);
-    const d2 = terms.get(id2);
+    const d2 = (terms.get(id2) ?? null);
     const existing = xanSCcFindProof(adj, id1, id2);
     if ((!(existing === null))) {
       if ((pairp(al_at(d1, 1n)) && al_eq(head(al_at(d1, 1n)), sym("ctor")))) {
@@ -1805,7 +1805,7 @@ function xanSCcRoundBucket(tids, terms, adj, changed) {
     return cons(adj, changed);
   } else {
     const id1 = head(tids);
-    const d1 = terms.get(id1);
+    const d1 = (terms.get(id1) ?? null);
     const pr = xanSCcPairStep(id1, d1, tail(tids), terms, adj, changed);
     return xanSCcRoundBucket(tail(tids), terms, head(pr), tail(pr));
   }
@@ -1990,7 +1990,7 @@ function xanSFindFdivCPair(tids, terms, va, d) {
     return null;
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     if ((al_eq(al_at(td, 0n), sym("fdiv-c")) && (al_at(td, 1n) === va) && (al_at(td, 2n) === d))) {
       return tid;
     } else {
@@ -2005,7 +2005,7 @@ function xanSInjectStaticNl(tids, allTids, terms, st) {
     return st;
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     const tag = al_at(td, 0n);
     if ((al_eq(tag, sym("mul")) && (al_at(td, 1n) === al_at(td, 2n)))) {
       return xanSInjectStaticNl(tail(tids), allTids, terms, xanSEmitStep(st, [sym("mul-sq"), tid], xanLinVarC(tid, -1n)));
@@ -2258,11 +2258,11 @@ function xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, mode, 
     const cs = tail(lin);
     const hh = xanSCsHash(cs, mixes, 0n);
     if ((hh === null)) {
-      const opp = slow.get(xanLinNegCoeffs(cs, null));
+      const opp = (slow.get(xanLinNegCoeffs(cs, null)) ?? null);
       if (((!(opp === null)) && ((head(lin) + head(tail(opp))) > 0n))) {
         return cons(cons(item, opp), null);
       } else {
-        const prev = slow.get(cs);
+        const prev = (slow.get(cs) ?? null);
         if ((prev === null)) {
           return xanSDedupTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, mapPut(slow, cs, item), cons(cs, keyOrder), 0n, 0n, 0n);
         } else if ((head(lin) > head(tail(prev)))) {
@@ -2315,7 +2315,7 @@ function xanSDedupCollect(keys, tbl, rows, slow, acc) {
     return acc;
   } else {
     const k = head(keys);
-    const row = (numberp(k) ? al_at(rows, al_wrap((al_at(tbl, k) - 1n))) : slow.get(k));
+    const row = (numberp(k) ? al_at(rows, al_wrap((al_at(tbl, k) - 1n))) : (slow.get(k) ?? null));
     return xanSDedupCollect(tail(keys), tbl, rows, slow, cons(row, acc));
   }
 }
@@ -2376,14 +2376,14 @@ function xanSCollectBounds(act, lom, him) {
       const s = tail(head(cs));
       const k = head(lin);
       if ((s === -1n)) {
-        const old = lom.get(v);
+        const old = (lom.get(v) ?? null);
         if (((old === null) || (k > head(old)))) {
           return xanSCollectBounds(tail(act), mapPut(lom, v, cons(k, idx)), him);
         } else {
           return xanSCollectBounds(tail(act), lom, him);
         }
       } else if ((s === 1n)) {
-        const old = him.get(v);
+        const old = (him.get(v) ?? null);
         if (((old === null) || (k > head(old)))) {
           return xanSCollectBounds(tail(act), lom, mapPut(him, v, cons(k, idx)));
         } else {
@@ -2435,7 +2435,7 @@ function xanSFindFmodAndMulLoop(tids, terms, va, vd, qv, rv, pv) {
     return cons(rv, pv);
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     const tag = al_at(td, 0n);
     const nrv = (
       ((rv === null) && al_eq(tag, sym("fmod")) && (al_at(td, 1n) === va) && (al_at(td, 2n) === vd))
@@ -2457,15 +2457,15 @@ function xanSEnrichNl(tids, allTids, terms, lom, him, st, done) {
     return cons(st, done);
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     const tag = al_at(td, 0n);
     if (al_eq(tag, sym("mul"))) {
       const va = al_at(td, 1n);
       const vb = al_at(td, 2n);
-      const loa = lom.get(va);
-      const hia = him.get(va);
-      const lob = lom.get(vb);
-      const hib = him.get(vb);
+      const loa = (lom.get(va) ?? null);
+      const hia = (him.get(va) ?? null);
+      const lob = (lom.get(vb) ?? null);
+      const hib = (him.get(vb) ?? null);
       const r0 = (
         ((!(loa === null)) &&
           (!(hia === null)) &&
@@ -2502,8 +2502,8 @@ function xanSEnrichNl(tids, allTids, terms, lom, him, st, done) {
     } else if (al_eq(tag, sym("fdiv"))) {
       const va = al_at(td, 1n);
       const vd = al_at(td, 2n);
-      const lod = lom.get(vd);
-      const hid = him.get(vd);
+      const lod = (lom.get(vd) ?? null);
+      const hid = (him.get(vd) ?? null);
       const isPos = (al_bool((!(lod === null))) && al_bool((head(lod) >= 1n)));
       const isNeg = (al_bool((!(hid === null))) && al_bool((head(hid) >= 1n)));
       const dk = ("fdv:" + al_str(tid));
@@ -2550,7 +2550,7 @@ function xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, mode, s, s2) {
     const cs = tail(lin);
     const hh = xanSCsHash(cs, mixes, 0n);
     if ((hh === null)) {
-      const hit = slow.get(xanLinNegCoeffs(cs, null));
+      const hit = (slow.get(xanLinNegCoeffs(cs, null)) ?? null);
       if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
         return xanSEqTblLoop(tail(act), mixes, al_wrap((p + 1n)), tbl, rows, mask, slow, cons(cons(it, hit), eqs), 0n, 0n, 0n);
       } else {
@@ -2671,7 +2671,7 @@ function xanSPolyDefPassMuls(tids, terms, pmap, dstepsRev, changed) {
     return [pmap, dstepsRev, changed];
   } else {
     const v = head(tids);
-    const td = terms.get(v);
+    const td = (terms.get(v) ?? null);
     if ((al_eq(al_at(td, 0n), sym("mul")) && (!pmap.has(v)))) {
       const va = al_at(td, 1n);
       const vb = al_at(td, 2n);
@@ -2740,7 +2740,7 @@ function xanSCollectNlVars(tids, terms, m) {
     return m;
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     const tag = al_at(td, 0n);
     if ((al_eq(tag, sym("mul")) || al_eq(tag, sym("fdiv")) || al_eq(tag, sym("fmod")))) {
       return xanSCollectNlVars(tail(tids), terms, mapPut(mapPut(mapPut(m, tid, true), al_at(td, 1n), true), al_at(td, 2n), true));
@@ -3213,7 +3213,7 @@ function xanSClassifyNlLoop(tids, terms, snl, dnl, hasMul, nlv) {
     return [reverse(snl), reverse(dnl), hasMul, nlv];
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     const tag = al_at(td, 0n);
     if (al_eq(tag, sym("mul"))) {
       const a = al_at(td, 1n);
@@ -3264,7 +3264,7 @@ function xanSTryBoundComb(cs, targetV, lom, him, accW, c0, tp) {
     if ((u === targetV)) {
       return xanSTryBoundComb(tail(cs), targetV, lom, him, accW, c0, p);
     } else {
-      const b = ((cu > 0n) ? lom.get(u) : him.get(u));
+      const b = ((cu > 0n) ? (lom.get(u) ?? null) : (him.get(u) ?? null));
       if ((b === null)) {
         return null;
       } else {
@@ -3292,7 +3292,7 @@ function xanSPropOneIneqVars(csRem, idx, lin, lom, him, st, chg) {
       const absCv = xanAbs(cv);
       const kFinal = ((absCv > 1n) ? xanCeilDiv(head(rawLin), absCv) : head(rawLin));
       const isLo = al_bool((cv < 0n));
-      const oldB = (al_truthy(isLo) ? lom.get(v) : him.get(v));
+      const oldB = (al_truthy(isLo) ? (lom.get(v) ?? null) : (him.get(v) ?? null));
       if (((!(oldB === null)) && (kFinal <= head(oldB)))) {
         return xanSPropOneIneqVars(tail(csRem), idx, lin, lom, him, st, chg);
       } else {
@@ -3520,7 +3520,7 @@ function xanSFindVlenId(tids, terms, v) {
     return null;
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     if ((al_eq(al_at(td, 0n), sym("app")) &&
       al_eq(al_at(td, 1n), sym("vlen")) &&
       (xanProperListLen(al_at(td, 2n)) === 1n) &&
@@ -3538,7 +3538,7 @@ function xanSCcAddVecAxioms(tids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj) 
     return adj;
   } else {
     const tid = head(tids);
-    const td = terms.get(tid);
+    const td = (terms.get(tid) ?? null);
     if ((al_eq(al_at(td, 0n), sym("app")) &&
       pairp(al_at(td, 1n)) &&
       al_eq(head(al_at(td, 1n)), sym("vref")) &&
@@ -3547,7 +3547,7 @@ function xanSCcAddVecAxioms(tids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj) 
       const vt = tail(al_at(td, 1n));
       const vs = nth(0n, al_at(td, 2n));
       const j = nth(1n, al_at(td, 2n));
-      const ds = terms.get(vs);
+      const ds = (terms.get(vs) ?? null);
       if ((al_eq(al_at(ds, 0n), sym("app")) &&
         pairp(al_at(ds, 1n)) &&
         al_eq(head(al_at(ds, 1n)), sym("vset")) &&
@@ -3629,7 +3629,7 @@ function xanSAddBucketIntArgs(tids, terms, m) {
   if ((tids === null)) {
     return m;
   } else {
-    const td = terms.get(head(tids));
+    const td = (terms.get(head(tids)) ?? null);
     return xanSAddBucketIntArgs(tail(tids), terms, xanSAddIntArgs(al_at(td, 2n), terms, m));
   }
 }

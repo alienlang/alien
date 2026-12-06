@@ -102,7 +102,7 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
     tparams_all, evars = xar_partition_tparams(tparams0)
     lenvs = xar_t12_len_tparams(form, tparams_all)
     tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None)
-    params = head(tail(tail(form)))
+    params = xar_append_fast(xar_t15_erl_where_params(head(tail(form))), head(tail(tail(form))))
     rest = tail(tail(tail(form)))
     kw = xar_erl_env_kw(env0)
     cm = xar_erl_env_curmod(env0)
@@ -144,14 +144,14 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
     )
     bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None)
     benv = [{}, {}, kw, cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)]
-    req_cmt = (
+    req_cmt = ((
         ("% requires: " + xar_sanitize_comment(
             xar_bounds_note_in(xar_pascal_tparams(tparams, kw, None), bounds, benv, stbl, kw, "py", None),
             None
         ) + "\n")
         if al_truthy(xar_any_bounds_p(bounds))
         else ""
-    )
+    ) + xar_t15_erl_where_comment(head(tail(form)), env1, stbl_tp))
     loc_cmt = ("% @macro\n" if al_truthy(is_macro) else ("% local\n" if al_truthy(is_local) else ""))
     cap_s = (xar_fmt_cap_spec(cap_spec) if al_truthy(has_cap) else (string_join(evars, " ") if (not (evars is None)) else None))
     cap_cmt = ("" if (cap_s is None) else ("% !caps: " + xar_sanitize_comment(cap_s, None) + "\n"))
@@ -483,7 +483,9 @@ def xar_erl_tvar_used_list_p(tp, xs):
 
 # Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
 def xar_erl_tvar_used_p(tp, ty):
-    if symbolp(ty):
+    if al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_erl_record_tvar_used_p(tp, ty)
+    elif symbolp(ty):
         _isb, nm = xar_strip_bang(string_downcase(str(ty)))
         return al_equal(nm, tp)
     elif (pairp(ty) and symbolp(head(ty))):
@@ -560,7 +562,11 @@ def xar_erl_type_safe_list_p(xs, env, stbl, tpset, safe_set):
 
 # Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
 def xar_erl_type_safe_p(ty, env, stbl, tpset, safe_set):
-    if symbolp(ty):
+    if al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_erl_record_safe_p(ty, env, stbl, tpset, safe_set)
+    elif al_truthy(xar_t15_projection_trait(ty, stbl)):
+        return True
+    elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
         if ((not (tpset is None)) and (nm in tpset)):
@@ -1069,20 +1075,23 @@ def xar_erl_trait_callbacks(ms, env, stbl, kw, tpset, acc: XarStrlist) -> str:
 # Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
 # since the dispatch itself is resolved before any Erlang code exists.
 def xar_erl_render_trait(f, env, stbl, doc, annotate):
-    traw, tyvar = xar_trait_hdr(f)
-    kw = xar_erl_env_kw(env)
-    cm = xar_erl_env_curmod(env)
-    tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl)
-    tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xar_key_base(tkey))
-    tname = (
-        (xar_erl_mod_atom(cm, kw) + "__" + tbase)
-        if ((not (cm is None)) and (not al_truthy(xar_erl_is_single_mod_p(cm, stbl))))
-        else tbase
-    )
-    tpset = (None if al_equal(tyvar, "") else xar_tparam_strs_to_set([tyvar], {}))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-    ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
-    return (doc + ann + "% " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_erl_trait_supers_note(f, tname, stbl) + xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None) + xar_erl_trait_defaults_note(f, kw, stbl) + "\n")
+    if al_truthy(xar_t15_trait_p(f)):
+        return xar_t15_erl_render_trait(f, env, stbl, doc, annotate)
+    else:
+        traw, tyvar = xar_trait_hdr(f)
+        kw = xar_erl_env_kw(env)
+        cm = xar_erl_env_curmod(env)
+        tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl)
+        tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xar_key_base(tkey))
+        tname = (
+            (xar_erl_mod_atom(cm, kw) + "__" + tbase)
+            if ((not (cm is None)) and (not al_truthy(xar_erl_is_single_mod_p(cm, stbl))))
+            else tbase
+        )
+        tpset = (None if al_equal(tyvar, "") else xar_tparam_strs_to_set([tyvar], {}))
+        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
+        return (doc + ann + "% " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_erl_trait_supers_note(f, tname, stbl) + xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None) + xar_erl_trait_defaults_note(f, kw, stbl) + "\n")
 
 # Comment recording a trait's supertraits: every impl of the trait also implements each of them.
 def xar_erl_trait_supers_note(f, tname: str, stbl) -> str:
@@ -1351,30 +1360,33 @@ def xar_erl_stub_def_p(d, stbl) -> bool:
 # Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 # last impl, the monomorphic forwarders under the trait's declaring module.
 def xar_erl_render_impl(f, env, stbl, doc, annotate):
-    traw, ty = xar_impl_hdr(f)
-    cm = xar_erl_env_curmod(env)
-    kw = xar_erl_env_kw(env)
-    tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl)
-    tmod = xar_key_mod(tkey)
-    tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xar_key_base(tkey))
-    tname = (
-        (xar_erl_mod_atom(tmod, kw) + "__" + tbase)
-        if ((not (tmod is None)) and (not al_truthy(xar_erl_is_single_mod_p(tmod, stbl))))
-        else tbase
-    )
-    recs = xar_trait_impl_recs(tkey, stbl)
-    impls = xar_trait_impls(tkey, stbl)
-    is_last = xar_impl_is_last_rec_p(f, cm, recs)
-    ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
-    mems = xar_impl_renamed_members_in(f, tkey, cm)
-    fwds = (xar_trait_forwarder_defs(tkey, stbl) if al_truthy(is_last) else None)
-    fwd_env = xar_erl_env_with_mod(env, tmod, xar_erl_env_aliases(env), xar_erl_env_unqual(env))
-    disp = (
-        xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tkey, stbl), impls), tkey, recs, env, stbl, None)
-        if al_truthy(is_last)
-        else ""
-    )
-    return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(mems, env, stbl, annotate, None) + xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None) + disp)
+    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+        return xar_t15_erl_render_impl(f, env, stbl, doc, annotate)
+    else:
+        traw, ty = xar_impl_hdr(f)
+        cm = xar_erl_env_curmod(env)
+        kw = xar_erl_env_kw(env)
+        tkey = xar_resolve_trait_key_raw(traw, cm, xar_erl_env_aliases(env), xar_erl_env_unqual(env), stbl)
+        tmod = xar_key_mod(tkey)
+        tbase = al_map_get_or(stbl, ("__trait_pascal_" + tkey), xar_key_base(tkey))
+        tname = (
+            (xar_erl_mod_atom(tmod, kw) + "__" + tbase)
+            if ((not (tmod is None)) and (not al_truthy(xar_erl_is_single_mod_p(tmod, stbl))))
+            else tbase
+        )
+        recs = xar_trait_impl_recs(tkey, stbl)
+        impls = xar_trait_impls(tkey, stbl)
+        is_last = xar_impl_is_last_rec_p(f, cm, recs)
+        ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
+        mems = xar_impl_renamed_members_in(f, tkey, cm)
+        fwds = (xar_trait_forwarder_defs(tkey, stbl) if al_truthy(is_last) else None)
+        fwd_env = xar_erl_env_with_mod(env, tmod, xar_erl_env_aliases(env), xar_erl_env_unqual(env))
+        disp = (
+            xar_erl_trait_dispatchers(xar_trait_method_lows(xar_trait_form_of(tkey, stbl), impls), tkey, recs, env, stbl, None)
+            if al_truthy(is_last)
+            else ""
+        )
+        return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(mems, env, stbl, annotate, None) + xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None) + disp)
 
 # Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
 # single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.

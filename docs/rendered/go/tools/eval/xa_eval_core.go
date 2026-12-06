@@ -144,13 +144,47 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -171,7 +205,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -202,6 +236,28 @@ func alCatchReturn(fn func() any) (res any) {
 }
 func alReturnVal(v any) any { panic(v) }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
 type XaeStrList = []string
@@ -454,7 +510,7 @@ func xaeLenvHasHotBiP(nlenv any, stop any) bool {
 // local
 func xaeGenvMarkHotIf(sym AlSym, genv []any) []any {
 	if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeHotBiP(sym))) {
-		return alPut(genv, 16, 1)
+		return alNarrow[[]any](alPut(genv, 16, 1))
 	} else {
 		return genv
 	}
@@ -673,72 +729,72 @@ func xaeGenvPlainMapsP(genv []any) bool {
 
 // Returns updated evaluator state with a replaced global binding map.
 func xaeGenvWithBindings(genv []any, nb XaeSymMap) []any {
-	return alPut(genv, 0, nb)
+	return alNarrow[[]any](alPut(genv, 0, nb))
 }
 
 // Returns updated evaluator state with a replaced local distributed node descriptor.
 func xaeGenvWithNode(genv []any, nn any) []any {
-	return alPut(genv, 1, nn)
+	return alNarrow[[]any](alPut(genv, 1, nn))
 }
 
 // Returns updated evaluator state with a replaced remote actor peer table.
 func xaeGenvWithPeers(genv []any, np map[any]any) []any {
-	return alPut(genv, 2, np)
+	return alNarrow[[]any](alPut(genv, 2, np))
 }
 
 // Returns updated evaluator state with a replaced crashed-child pid set.
 func xaeGenvWithCrashed(genv []any, nc map[any]any) []any {
-	return alPut(genv, 3, nc)
+	return alNarrow[[]any](alPut(genv, 3, nc))
 }
 
 // Returns updated evaluator state with a replaced struct/ADT metadata registry.
 func xaeGenvWithStructs(genv []any, ns XaeSymMap) []any {
-	return alPut(genv, 5, ns)
+	return alNarrow[[]any](alPut(genv, 5, ns))
 }
 
 // Returns updated evaluator state with a replaced selective-receive message stash.
 func xaeGenvWithStash(genv []any, nst []any) []any {
-	return alPut(genv, 6, nst)
+	return alNarrow[[]any](alPut(genv, 6, nst))
 }
 
 // Returns updated evaluator state with a replaced non-tail recursion depth counter.
 func xaeGenvWithDepth(genv []any, nd int64) []any {
-	return alPut(genv, 8, nd)
+	return alNarrow[[]any](alPut(genv, 8, nd))
 }
 
 // Returns updated evaluator state with contract-checking mode toggled.
 func xaeGenvWithCtr(genv []any, nc bool) []any {
-	return alPut(genv, 9, nc)
+	return alNarrow[[]any](alPut(genv, 9, nc))
 }
 
 // Returns updated evaluator state with a replaced pending typed-return check frame.
 func xaeGenvWithChk(genv []any, nck any) []any {
-	return alPut(genv, 10, nck)
+	return alNarrow[[]any](alPut(genv, 10, nck))
 }
 
 // Returns updated evaluator state with a replaced future memoization cache.
 func xaeGenvWithFcache(genv []any, nfc any) []any {
-	return alPut(genv, 11, nfc)
+	return alNarrow[[]any](alPut(genv, 11, nfc))
 }
 
 // Returns updated evaluator state with the parallel-task catch-return barrier flag updated.
 func xaeGenvWithBarrier(genv []any, nb bool) []any {
-	return alPut(genv, 12, nb)
+	return alNarrow[[]any](alPut(genv, 12, nb))
 }
 
 // Returns updated evaluator state with a replaced xa-try nesting depth.
 func xaeGenvWithTryDepth(genv []any, td int64) []any {
-	return alPut(genv, 13, td)
+	return alNarrow[[]any](alPut(genv, 13, td))
 }
 
 // Returns updated evaluator state with a replaced native xa-try nestability cache flag.
 func xaeGenvWithNestTry(genv []any, nt int64) []any {
-	return alPut(genv, 14, nt)
+	return alNarrow[[]any](alPut(genv, 14, nt))
 }
 
 // Returns updated evaluator state with the active with-arena nesting depth updated.
 func xaeGenvWithArenaDepth(genv []any, nad int64) []any {
-	return alPut(genv, 15, nad)
+	return alNarrow[[]any](alPut(genv, 15, nad))
 }
 
 // Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
@@ -821,7 +877,7 @@ func xaeHotBiP(sym AlSym) bool {
 func xaeEnvDefineGlobal(sym AlSym, val any, genv []any) []any {
 	g1 := xaeGenvWithBindings(genv, alPut(xaeGenvBindings(genv), sym, val))
 	if ((xaeGenvHotRedef(g1) == 0) && alTruthy(xaeHotBiP(sym))) {
-		return alPut(g1, 16, 1)
+		return alNarrow[[]any](alPut(g1, 16, 1))
 	} else {
 		return g1
 	}
@@ -1198,7 +1254,7 @@ func xaeCollectList(cur any, acc []any) struct{ Head []any; Tail any } {
 	if pairp(cur) {
 		return xaeCollectList(alTail(cur), alCons(alHead(cur), acc))
 	} else {
-		return alCons(acc, cur)
+		return struct{ Head []any; Tail any }{Head: acc, Tail: cur}
 	}
 }
 
@@ -1472,7 +1528,7 @@ func xaeScanStr(s string, idx int64, n int64, segStart int64, acc XaeStrList, te
 		cc := alAt(s, idx)
 		if (cc == term) {
 			acc2 := func() any { if (idx > segStart) { return alCons(alSub(s, segStart, idx), acc) }; return acc }()
-			return alCons(alWrap((idx + 1)), bytesConcat(reverse(acc2)))
+			return struct{ Head int64; Tail string }{Head: alWrap((idx + 1)), Tail: bytesConcat(reverse(acc2))}
 		} else if ((cc == 92) && (alWrap((idx + 1)) < n)) {
 			acc2 := func() any { if (idx > segStart) { return alCons(alSub(s, segStart, idx), acc) }; return acc }()
 			ncc := alAt(s, alWrap((idx + 1)))
@@ -1946,7 +2002,7 @@ func xaeParseLisp(src string) []any {
 		if ((alLen(src) < 19) && (bytesFindByte(src, 0, 34) < 0)) {
 			return forms
 		} else {
-			res, _m := xaeInternAst(forms, map[any]any{})
+			res, _ := xaeInternAst(forms, map[any]any{})
 			return res
 		}
 	}
@@ -2046,11 +2102,11 @@ func xaeEqtAdd(tab map[any]any, x any) map[any]any {
 	h := xaeNodeHash(x)
 	b := alMapGetOr(tab, h, nil)
 	if (b == nil) {
-		return alPut(tab, h, alCons(1, []any{x}))
+		return alNarrow[map[any]any](alPut(tab, h, alCons(1, []any{x})))
 	} else if (alHead(b) >= 64) {
 		return tab
 	} else {
-		return alPut(tab, h, alCons(alWrap((alHead(b) + 1)), alCons(x, alTail(b))))
+		return alNarrow[map[any]any](alPut(tab, h, alCons(alWrap((alHead(b) + 1)), alCons(x, alTail(b)))))
 	}
 }
 
@@ -2069,11 +2125,11 @@ func xaeEqtPut(tab map[any]any, x any, v any) map[any]any {
 	h := xaeNodeHash(x)
 	b := alMapGetOr(tab, h, nil)
 	if (b == nil) {
-		return alPut(tab, h, alCons(1, []any{alCons(x, v)}))
+		return alNarrow[map[any]any](alPut(tab, h, alCons(1, []any{alCons(x, v)})))
 	} else if (alHead(b) >= 64) {
 		return tab
 	} else {
-		return alPut(tab, h, alCons(alWrap((alHead(b) + 1)), alCons(alCons(x, v), alTail(b))))
+		return alNarrow[map[any]any](alPut(tab, h, alCons(alWrap((alHead(b) + 1)), alCons(alCons(x, v), alTail(b)))))
 	}
 }
 
@@ -2092,7 +2148,7 @@ func xaePushMapWork[K any, V any](m map[K]V, ks []K, stk []any) []any {
 		return stk
 	} else {
 		k0 := alHead(ks)
-		return xaePushMapWork(m, alTail(ks), alCons(k0, alCons(alGet(m, k0), stk)))
+		return xaePushMapWork(m, alTail(ks), alCons(k0, alCons(m[k0], stk)))
 	}
 }
 
@@ -2362,7 +2418,7 @@ func xaeWirePackGo(val any, memo map[any]any, nodes []any, nid int64) any {
 // Encodes raw-struct and nan-map payloads as a shared DAG table for actor transport with a zero-alloc fast path when absent.
 func xaeWirePack(val any) any {
 	if alTruthy(xaeWireNeedsPackP(val)) {
-		rootSl, _m, nodes, _nid := xaeWirePackGo(val, xaeEqtNew(), nil, 0)
+		rootSl, _, nodes, _ := xaeWirePackGo(val, xaeEqtNew(), nil, 0)
 		return []any{alSym("__xae_wire_dag"), rootSl, alApply(vec, reverse(nodes))}
 	} else {
 		return val
@@ -2719,7 +2775,7 @@ func xaeActorEntry(fnSnap any, args any, genvSnap any, spawnerPid any) any {
 	fn := xaeRestoreVal(fnSnap, cgenv)
 	uargs := xaeWireUnpack(args)
 	res := alCatchReturn(func() any {
-		v, _ng := xaeApplyTail(fn, uargs, cgenv)
+		v, _ := xaeApplyTail(fn, uargs, cgenv)
 		return alCons(xaeOkSentinel, v)
 	})
 	if (pairp(res) && alEq(alHead(res), xaeOkSentinel)) {

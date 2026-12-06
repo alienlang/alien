@@ -28,7 +28,7 @@ xa_dws_plen(Xs, N) ->
 xa_dws_key(Form) ->
     [
         case is_atom(al_car(Form)) of
-            true -> symbol_to_string(al_car(Form));
+            true -> al_str(al_car(Form));
             false -> ""
         end,
         xa_dws_plen(Form, 0),
@@ -45,7 +45,7 @@ xa_dws_sig(Xs, K, Acc) ->
                 al_cdr(Xs),
                 al_wrap((K - 1)),
                 al_cons(case is_atom(X) of
-                    true -> (symbol_to_string(X) ++ " ");
+                    true -> (al_str(X) ++ " ");
                     false -> case is_number(X) of
                         true -> (al_str(X) ++ " ");
                         false -> case (is_list(X) andalso X =/= []) of
@@ -144,7 +144,7 @@ xa_dws_line_at(S, From, To, Line) ->
 %% Lowercased name of a symbol, or nil.
 xa_dws_sym_name(X) ->
     case is_atom(X) of
-        true -> string:lowercase(symbol_to_string(X));
+        true -> string:lowercase(al_str(X));
         false -> nil
     end.
 
@@ -739,7 +739,7 @@ xa_dws_x64_label_loop(Xs, Dm, Fl, Cur, K, Acc) ->
                                 Fl,
                                 Src,
                                 al_wrap((K + 1)),
-                                [Ins | al_cons([0, xa_dw_join(["xdbg_", Fl, "_", number_to_string(K), "_", number_to_string(Src)])], Acc)]
+                                [Ins | al_cons([0, xa_dw_join(["xdbg_", Fl, "_", al_str(K), "_", al_str(Src)])], Acc)]
                             )
                     end
             end

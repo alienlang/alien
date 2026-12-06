@@ -107,12 +107,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -132,14 +156,43 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // module acr_raft
 
@@ -694,7 +747,7 @@ func logRange(m map[int64]RaftLogEntry, from int64, to int64, acc []RaftLogEntry
 			m,
 			from,
 			alWrap((to - 1)),
-			func() any { if alHas(m, to) { return alCons(alGet(m, to), acc) }; return acc }(),
+			func() any { if alHas(m, to) { return alCons(m[to], acc) }; return acc }(),
 		)
 	}
 }
@@ -719,7 +772,7 @@ func logCopyRange(src map[int64]RaftLogEntry, from int64, to int64, acc map[int6
 			src,
 			alWrap((from + 1)),
 			to,
-			func() any { if alHas(src, from) { return alPut(acc, from, alGet(src, from)) }; return acc }(),
+			func() any { if alHas(src, from) { return alPut(acc, from, src[from]) }; return acc }(),
 		)
 	}
 }
@@ -777,7 +830,7 @@ func listLastEntry(entries []RaftLogEntry) *RaftLogEntry {
 	if (entries == nil) {
 		return nil
 	} else if (alTail(entries) == nil) {
-		return alHead(entries)
+		return alSliceHeadOpt(entries)
 	} else {
 		return listLastEntry(alTail(entries))
 	}
@@ -857,17 +910,17 @@ func applyCommandRes(kv map[string]string, cmd RaftCommand) struct{ Head map[str
 	tag := alAt(cmd, 0)
 	key := alAt(cmd, 1)
 	if alEq(tag, alSym("put")) {
-		return alCons(alPut(kv, key, alAt(cmd, 2)), true)
+		return struct{ Head map[string]string; Tail bool }{Head: alPut(kv, key, alAt(cmd, 2)), Tail: true}
 	} else if alEq(tag, alSym("del")) {
-		return alCons(func() any { if alHas(kv, key) { return alDel(kv, key) }; return kv }(), true)
+		return struct{ Head map[string]string; Tail bool }{Head: func() any { if alHas(kv, key) { return alDel(kv, key) }; return kv }(), Tail: true}
 	} else if alEq(tag, alSym("cas")) {
-		if (alHas(kv, key) && alEqual(alGet(kv, key), alAt(cmd, 2))) {
-			return alCons(alPut(kv, key, alAt(cmd, 3)), true)
+		if (alHas(kv, key) && alEqual(kv[key], alAt(cmd, 2))) {
+			return struct{ Head map[string]string; Tail bool }{Head: alPut(kv, key, alAt(cmd, 3)), Tail: true}
 		} else {
-			return alCons(kv, nil)
+			return struct{ Head map[string]string; Tail bool }{Head: kv, Tail: nil}
 		}
 	} else {
-		return alCons(kv, true)
+		return struct{ Head map[string]string; Tail bool }{Head: kv, Tail: true}
 	}
 }
 
@@ -877,7 +930,7 @@ func applyCollect(st RaftNodeState, results []struct{ Head int64; Tail bool }) s
 	idx := alWrap((raftnodestateLastApplied(st) + 1))
 	m := raftnodestateLog(st)
 	if ((idx > raftnodestateCommitIndex(st)) || (!(alHas(m, idx)))) {
-		return alCons(st, results)
+		return struct{ Head RaftNodeState; Tail []struct{ Head int64; Tail bool } }{Head: st, Tail: results}
 	} else {
 		res := applyCommandRes(raftnodestateKv(st), raftlogentryCmd(alGet(m, idx)))
 		return applyCollect(
@@ -895,7 +948,7 @@ func raftApplyCommitted(st RaftNodeState) RaftNodeState {
 // Evaluate RequestVote without effects, enforcing term, single-vote, and log freshness rules.
 func raftRequestVote(st RaftNodeState, candidate int64, term int64, lastTerm int64, lastIndex int64) struct{ Head RaftNodeState; Tail bool } {
 	if (term < raftnodestateTerm(st)) {
-		return alCons(st, nil)
+		return struct{ Head RaftNodeState; Tail bool }{Head: st, Tail: nil}
 	} else {
 		st1 := stepDownIfHigher(st, term)
 		vf := raftnodestateVotedFor(st1)
@@ -904,9 +957,9 @@ func raftRequestVote(st RaftNodeState, candidate int64, term int64, lastTerm int
 		grant := alAnd(voteOk, func() any { return logOk })
 		if alTruthy(grant) {
 			voted := raftnodestateWithVotedFor(st1, candidate)
-			return alCons(func() any { if (candidate == raftnodestateId(st1)) { return voted }; return becomeFollower(voted) }(), true)
+			return struct{ Head RaftNodeState; Tail bool }{Head: func() any { if (candidate == raftnodestateId(st1)) { return voted }; return becomeFollower(voted) }(), Tail: true}
 		} else {
-			return alCons(st1, nil)
+			return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 		}
 	}
 }
@@ -914,14 +967,14 @@ func raftRequestVote(st RaftNodeState, candidate int64, term int64, lastTerm int
 // Process RequestVoteReply: step down on higher term, else report whether the vote counts now.
 func raftHandleVoteReply(st RaftNodeState, replyTerm int64, granted bool) struct{ Head RaftNodeState; Tail bool } {
 	if (replyTerm > raftnodestateTerm(st)) {
-		return alCons(stepDownIfHigher(st, replyTerm), nil)
+		return struct{ Head RaftNodeState; Tail bool }{Head: stepDownIfHigher(st, replyTerm), Tail: nil}
 	} else {
-		return alCons(st, alAnd(
+		return struct{ Head RaftNodeState; Tail bool }{Head: st, Tail: alAnd(
 			granted,
 			func() any {
 				return (alEq(raftnodestateRole(st), alSym("candidate")) && (replyTerm == raftnodestateTerm(st)))
 			},
-		))
+		)}
 	}
 }
 
@@ -929,7 +982,7 @@ func raftHandleVoteReply(st RaftNodeState, replyTerm int64, granted bool) struct
 // local
 func initLeaderMaps(id int64, n int64, nextVal int64, ni map[int64]int64, mi map[int64]int64) struct{ Head map[int64]int64; Tail map[int64]int64 } {
 	if (id >= n) {
-		return alCons(ni, mi)
+		return struct{ Head map[int64]int64; Tail map[int64]int64 }{Head: ni, Tail: mi}
 	} else {
 		return initLeaderMaps(alWrap((id + 1)), n, nextVal, alPut(ni, id, nextVal), alPut(mi, id, 0))
 	}
@@ -999,26 +1052,26 @@ func mergeContiguous(st RaftNodeState, entries []RaftLogEntry, expectedIndex int
 // truncation, and a monotonic commit-index bounded by the last new entry, then apply.
 func raftAppendEntries(st RaftNodeState, term int64, prevIndex int64, prevTerm int64, entries []RaftLogEntry, leaderCommit int64) struct{ Head RaftNodeState; Tail bool } {
 	if (term < raftnodestateTerm(st)) {
-		return alCons(st, nil)
+		return struct{ Head RaftNodeState; Tail bool }{Head: st, Tail: nil}
 	} else {
 		st1 := becomeFollower(stepDownIfHigher(st, term))
 		if (prevIndex < 0) {
-			return alCons(st1, nil)
+			return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 		} else if ((prevIndex >= raftnodestateSnapshotIndex(st1)) && (!(raftTermAt(st1, prevIndex) == prevTerm))) {
-			return alCons(st1, nil)
+			return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 		} else if (entries == nil) {
 			oldCommit := raftnodestateCommitIndex(st1)
 			cand := func() any { if (leaderCommit < prevIndex) { return leaderCommit }; return prevIndex }()
 			newCommit := func() any { if (cand > oldCommit) { return cand }; return oldCommit }()
 			if (newCommit > oldCommit) {
-				return alCons(raftApplyCommitted(raftnodestateWithCommitIndex(st1, newCommit)), true)
+				return struct{ Head RaftNodeState; Tail bool }{Head: raftApplyCommitted(raftnodestateWithCommitIndex(st1, newCommit)), Tail: true}
 			} else {
-				return alCons(func() any { if (oldCommit > raftnodestateLastApplied(st1)) { return raftApplyCommitted(st1) }; return st1 }(), true)
+				return struct{ Head RaftNodeState; Tail bool }{Head: func() any { if (oldCommit > raftnodestateLastApplied(st1)) { return raftApplyCommitted(st1) }; return st1 }(), Tail: true}
 			}
 		} else {
 			res := mergeContiguous(st1, entries, alWrap((prevIndex + 1)))
 			if (res == nil) {
-				return alCons(st1, nil)
+				return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 			} else {
 				merged := alHead(res)
 				lastNew := alTail(res)
@@ -1026,7 +1079,7 @@ func raftAppendEntries(st RaftNodeState, term int64, prevIndex int64, prevTerm i
 				cand := func() any { if (leaderCommit < lastNew) { return leaderCommit }; return lastNew }()
 				newCommit := func() any { if (cand > oldCommit) { return cand }; return oldCommit }()
 				st2 := func() any { if (newCommit > oldCommit) { return raftnodestateWithCommitIndex(merged, newCommit) }; return merged }()
-				return alCons(func() any { if (newCommit > raftnodestateLastApplied(st2)) { return raftApplyCommitted(st2) }; return st2 }(), true)
+				return struct{ Head RaftNodeState; Tail bool }{Head: func() any { if (newCommit > raftnodestateLastApplied(st2)) { return raftApplyCommitted(st2) }; return st2 }(), Tail: true}
 			}
 		}
 	}
@@ -1147,12 +1200,12 @@ func raftHandleAppendReply(st RaftNodeState, peer int64, replyTerm int64, succes
 // retain the log suffix only when the snapshot's last entry matches the local log.
 func raftInstallSnapshot(st RaftNodeState, term int64, lastIncludedIndex int64, lastIncludedTerm int64, snapKv map[string]string) struct{ Head RaftNodeState; Tail bool } {
 	if ((term < raftnodestateTerm(st)) || (lastIncludedIndex <= 0) || (lastIncludedTerm < 0)) {
-		return alCons(st, nil)
+		return struct{ Head RaftNodeState; Tail bool }{Head: st, Tail: nil}
 	} else {
 		st1 := becomeFollower(stepDownIfHigher(st, term))
 		if ((lastIncludedIndex <= raftnodestateCommitIndex(st1)) ||
 			(lastIncludedIndex <= raftnodestateSnapshotIndex(st1))) {
-			return alCons(st1, true)
+			return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: true}
 		} else {
 			sameEntry := (raftTermAt(st1, lastIncludedIndex) == lastIncludedTerm)
 			newLog := func() any {
@@ -1172,7 +1225,7 @@ func raftInstallSnapshot(st RaftNodeState, term int64, lastIncludedIndex int64, 
 			}()
 			lastIndex := func() any { if alTruthy(sameEntry) { return raftnodestateLastIndex(st1) }; return lastIncludedIndex }()
 			lastTerm := func() any { if alTruthy(sameEntry) { return raftnodestateLastTerm(st1) }; return lastIncludedTerm }()
-			return alCons(makeRaftnodestate(
+			return struct{ Head RaftNodeState; Tail bool }{Head: makeRaftnodestate(
 				raftnodestateId(st1),
 				raftnodestateTerm(st1),
 				alSym("follower"),
@@ -1189,7 +1242,7 @@ func raftInstallSnapshot(st RaftNodeState, term int64, lastIncludedIndex int64, 
 				raftnodestateNextIndex(st1),
 				raftnodestateMatchIndex(st1),
 				raftnodestateAlive(st1),
-			), true)
+			), Tail: true}
 		}
 	}
 }
@@ -1641,7 +1694,7 @@ func failWrites(keys []int64, pend map[int64]RaftPendWrite) bool {
 	if (keys == nil) {
 		return true
 	} else {
-		pw := alGet(pend, alHead(keys))
+		pw := pend[alHead(keys)]
 		send(raftpendwriteReplyTo(pw), RaftReply{Ref: raftpendwriteRef(pw), Res: ResBool{Ok: nil}})
 		return failWrites(alTail(keys), pend)
 	}
@@ -2011,7 +2064,7 @@ func spawnNodes(id int64, n int64, router AlPid[RaftRouterMsg], nodes map[int64]
 // Return the partition label of one node id (default 0).
 // local
 func nodeGroup(groups map[int64]int64, id int64) int64 {
-	return alMapGetOr(groups, id, 0)
+	return alNarrow[int64](alMapGetOr(groups, id, 0))
 }
 
 // Return true when a node id is in range and currently alive.
@@ -2176,7 +2229,7 @@ func stopNodes(ids []int64, nodes map[int64]AlPid[RaftNodeMsg]) bool {
 	if (ids == nil) {
 		return true
 	} else {
-		send(alGet(nodes, alHead(ids)), NodeStop{})
+		send(nodes[alHead(ids)], NodeStop{})
 		return stopNodes(alTail(ids), nodes)
 	}
 }

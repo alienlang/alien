@@ -564,6 +564,10 @@ def xaf_emit_list_node(src, nd, col):
                 return xaf_emit_close(("(" + hd_s + " " + a0_s + "\n" + rest_s), trail, al_wrap((col + 2)))
             else:
                 return xaf_emit_close(("(" + hd_s + "\n" + xaf_emit_lines_loop(src, args, al_wrap((col + 2)), None)), trail, al_wrap((col + 2)))
+        elif al_eq(al_vec_get_or(nd, 6, None), sym("type-rec")):
+            return xaf_t15_emit_record(src, nd, hd_s, args, trail, col)
+        elif al_eq(al_vec_get_or(nd, 6, None), sym("t15-where-hdr")):
+            return xaf_t15_emit_where_hdr(src, nd, col)
         else:
             return xaf_emit_list_default(src, nd, hd_s, args, trail, col)
 

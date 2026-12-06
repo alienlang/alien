@@ -1496,7 +1496,7 @@ function xairePushMapWl(ks, m, wl) {
     return wl;
   } else {
     const k = head(ks);
-    return xairePushMapWl(tail(ks), m, cons(k, cons(m.get(k), wl)));
+    return xairePushMapWl(tail(ks), m, cons(k, cons((m.get(k) ?? null), wl)));
   }
 }
 
@@ -1513,7 +1513,7 @@ function xaireCheckNoDeadWl(wl, deadGens, agen) {
       return [null, dv];
     } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-href")))) {
       const addr = nth(1n, dv);
-      const g = agen.get(addr);
+      const g = (agen.get(addr) ?? null);
       if ((numberp(g) && deadGens.has(g))) {
         return [null, [sym("trap"), "arena-use-after-free", ("dead arena href 0x" + xaireToHex(addr))]];
       } else {
@@ -1562,7 +1562,7 @@ function xairePushMapCmpWl(ks, m1, m2, wl) {
     if ((!m2.has(k))) {
       return [null, null];
     } else {
-      return xairePushMapCmpWl(tail(ks), m1, m2, cons(cons(m1.get(k), m2.get(k)), wl));
+      return xairePushMapCmpWl(tail(ks), m1, m2, cons(cons((m1.get(k) ?? null), (m2.get(k) ?? null)), wl));
     }
   }
 }
@@ -1930,7 +1930,7 @@ function xaireMapPutKey(m, k, v, mem) {
 /** Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent). */
 /** @param {XaaeEnvMap} m @param {XaaeMemMap} mem */
 function xaireMapGetKey(m, k, mem) {
-  return xaireMkvVal(m.get(xaireMapKey(k, mem)));
+  return xaireMkvVal((m.get(xaireMapKey(k, mem)) ?? null));
 }
 
 /** Number of program entries of a host map (the NaN-key registry is not one). */
@@ -2044,7 +2044,7 @@ function xaireMapEntriesLoop(ks, m, reg, acc) {
   } else if (al_truthy(xaireNanregKeyP(head(ks)))) {
     return xaireMapEntriesLoop(tail(ks), m, reg, acc);
   } else if (al_equal(head(ks), head(ks))) {
-    return xaireMapEntriesLoop(tail(ks), m, reg, cons(cons(head(ks), m.get(head(ks))), acc));
+    return xaireMapEntriesLoop(tail(ks), m, reg, cons(cons(head(ks), (m.get(head(ks)) ?? null)), acc));
   } else {
     const [box, reg1] = xaireNanregTake(reg, head(ks), null);
     return xaireMapEntriesLoop(tail(ks), m, reg1, cons(cons(head(ks), box), acc));
@@ -2078,7 +2078,7 @@ function xaireEntriesOrigKeys(es, acc) {
 function xaireMapHasMkvP(ks, m) {
   if ((ks === null)) {
     return null;
-  } else if (al_truthy(xaireMkvP(m.get(head(ks))))) {
+  } else if (al_truthy(xaireMkvP((m.get(head(ks)) ?? null)))) {
     return true;
   } else {
     return xaireMapHasMkvP(tail(ks), m);
@@ -2408,7 +2408,7 @@ function xaireEvacHrefStep(srcAddr, dstBase, off, limit, tag, stk, deadGens, out
     return xaireEvacFinish(xaireMkHref(dstBase, tag), stk, deadGens, outerGen, evst);
   } else {
     const mem = nth(0n, evst);
-    const sw = mem.get((srcAddr + off));
+    const sw = (mem.get((srcAddr + off)) ?? null);
     if (al_truthy(xaireTagHeadP(sw, sym("wval")))) {
       return xaireEvacPush(nth(1n, sw), cons([sym("ev-href-slot"), srcAddr, dstBase, off, limit, tag], stk), deadGens, outerGen, evst);
     } else if ((sw === null)) {
@@ -2496,7 +2496,7 @@ function xaireEvacMapPairs(ks, m, acc) {
     return reverse(acc);
   } else {
     const k = head(ks);
-    return xaireEvacMapPairs(tail(ks), m, cons(cons(k, m.get(k)), acc));
+    return xaireEvacMapPairs(tail(ks), m, cons(cons(k, (m.get(k) ?? null)), acc));
   }
 }
 
@@ -2519,7 +2519,7 @@ function xaireEvacPush(v, stk, deadGens, outerGen, evst) {
     const addr = nth(1n, v);
     const htag = nth(2n, v);
     const agen = nth(2n, evst);
-    const g = agen.get(addr);
+    const g = (agen.get(addr) ?? null);
     if ((numberp(g) && deadGens.has(g))) {
       return [null, [sym("trap"), "arena-use-after-free", ("evacuate dead arena href 0x" + xaireToHex(addr))]];
     } else if ((numberp(g) && (g > outerGen))) {
@@ -2981,7 +2981,7 @@ function xaireValTag(v, deadGens, mem) {
 /** Reads the masked object-kind subtag (bits 3..7) from an AIR-L heap object's header word at its base address. */
 /** @param {unknown} addr @param {XaaeMemMap} mem */
 function xaireHrefHdrKind(addr, mem) {
-  const w = mem.get(addr);
+  const w = (mem.get(addr) ?? null);
   if ((w === null)) {
     return null;
   } else if (al_truthy(xaireTagHeadP(w, sym("wraw")))) {
@@ -3209,7 +3209,7 @@ function xaireCheckFact(v, fact, env, deadGens, mem, ctx) {
       if ((!al_truthy(th))) {
         return [null, [sym("fact-fail"), (ctx + ": len-of target not in scope: " + tname)]];
       } else {
-        const [ok, tlen] = xaireValLen(env.get(tname), deadGens, mem);
+        const [ok, tlen] = xaireValLen((env.get(tname) ?? null), deadGens, mem);
         if ((ok === null)) {
           return [null, tlen];
         } else if ((numberp(nv) && numberp(tlen) && (nv === tlen))) {

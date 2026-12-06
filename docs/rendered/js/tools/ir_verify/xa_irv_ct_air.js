@@ -561,19 +561,19 @@ function xctB1Decide(c) {
 /** Record a violation when the context is in its checking pass (deduplicated, insertion ordered). */
 /** @param {XaiCfgMap} c @param {string} msg @returns {XaiCfgMap} */
 function xctViol(c, msg) {
-  if ((!al_truthy(c.get("check")))) {
+  if ((!(al_truthy((c.get("check") ?? null))))) {
     return c;
-  } else if (c.get("vseen").has(msg)) {
+  } else if ((c.get("vseen") ?? null).has(msg)) {
     return c;
   } else {
-    return mapPut(mapPut(c, "vseen", mapPut(c.get("vseen"), msg, true)), "viol", cons(msg, c.get("viol")));
+    return mapPut(mapPut(c, "vseen", mapPut((c.get("vseen") ?? null), msg, true)), "viol", cons(msg, (c.get("viol") ?? null)));
   }
 }
 
 /** Region record for id: unattributed and unknown regions are fully secret; data/global regions default public. */
 /** @param {XaiCfgMap} c @param {string} id */
 function xctRgGet(c, id) {
-  const r = c.get("store").get(id);
+  const r = ((c.get("store") ?? null).get(id) ?? null);
   if ((!(r === null))) {
     return r;
   } else if ((al_equal(id, "const") || al_truthy(xavStrStartsWithP(id, "g:")))) {
@@ -589,7 +589,7 @@ function xctRgPut(c, id, ms, cs, cfx, kind) {
   if (al_equal(id, "unk")) {
     return c;
   } else {
-    const old = c.get("store").get(id);
+    const old = ((c.get("store") ?? null).get(id) ?? null);
     const nr = (
       (old === null)
         ? [ms, cs, cfx, kind]
@@ -603,7 +603,7 @@ function xctRgPut(c, id, ms, cs, cfx, kind) {
     if (((!(old === null)) && al_equal(old, nr))) {
       return c;
     } else {
-      return mapPut(mapPut(c, "store", mapPut(c.get("store"), id, nr)), "sver", al_wrap((al_map_get_or(c, "sver", 0n) + 1n)));
+      return mapPut(mapPut(c, "store", mapPut((c.get("store") ?? null), id, nr)), "sver", al_wrap((al_map_get_or(c, "sver", 0n) + 1n)));
     }
   }
 }
@@ -738,7 +738,7 @@ function xctRgWriteLoop(c, ids, objrel, s, fx) {
     const id = head(ids);
     const r = xctRgGet(c, id);
     const k = xctCls(al_at(r, 3n), objrel);
-    const c2 = (al_equal(id, "unk") ? xctRgWriteAll(c, mapKeys(c.get("store")), s, fx) : ((k === 0n) ? xctRgPut(c, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c, id, s, s, fx, al_at(r, 3n)))));
+    const c2 = (al_equal(id, "unk") ? xctRgWriteAll(c, mapKeys((c.get("store") ?? null)), s, fx) : ((k === 0n) ? xctRgPut(c, id, s, null, true, al_at(r, 3n)) : ((k === 1n) ? xctRgPut(c, id, null, s, fx, al_at(r, 3n)) : xctRgPut(c, id, s, s, fx, al_at(r, 3n)))));
     return xctRgWriteLoop(c2, tail(ids), objrel, s, fx);
   }
 }
@@ -1150,7 +1150,7 @@ function xctDeclassP(c, fname) {
     ((d) => {
       return xctNameMatchP(fname, d);
     }),
-    mapKeys(c.get("declass"))
+    mapKeys((c.get("declass") ?? null))
   );
 }
 
@@ -1287,7 +1287,7 @@ function xctOpnd(c, x) {
     if (((x === null) || al_eq(x, true))) {
       return xctPtrAv("const", "obj");
     } else {
-      return c.get("vals").get(al_str(x));
+      return ((c.get("vals") ?? null).get(al_str(x)) ?? null);
     }
   } else if ((pairp(x) && al_equal(xavAirId(head(x)), "i") && pairp(tail(x)))) {
     return xctConst(nth(1n, x));
@@ -1304,7 +1304,7 @@ function xctOpnd(c, x) {
 /** @param {XaiCfgMap} c */
 function xctVn(c, x) {
   if ((symbolp(x) && (!(x === null)) && (!(al_eq(x, true))))) {
-    return al_map_get_or(c.get("loc"), al_str(x), al_str(x));
+    return al_map_get_or((c.get("loc") ?? null), al_str(x), al_str(x));
   } else {
     return null;
   }
@@ -1313,12 +1313,12 @@ function xctVn(c, x) {
 /** Join av into SSA value name, flagging a change. */
 /** @param {XaiCfgMap} c @param {string} name @returns {XaiCfgMap} */
 function xctDef(c, name, av) {
-  const old = c.get("vals").get(name);
+  const old = ((c.get("vals") ?? null).get(name) ?? null);
   const nv = xctJoin(old, av);
   if (((!(old === null)) && al_truthy(xctSameP(old, nv)))) {
     return c;
   } else {
-    return mapPut(mapPut(c, "vals", mapPut(c.get("vals"), name, nv)), "chg", true);
+    return mapPut(mapPut(c, "vals", mapPut((c.get("vals") ?? null), name, nv)), "chg", true);
   }
 }
 
@@ -1338,14 +1338,14 @@ function xctLocAlias(c, name, vn) {
   if ((vn === null)) {
     return c;
   } else {
-    return mapPut(c, "loc", mapPut(c.get("loc"), name, vn));
+    return mapPut(c, "loc", mapPut((c.get("loc") ?? null), name, vn));
   }
 }
 
 /** Location string for violation messages. */
 /** @param {XaiCfgMap} c @returns {string} */
 function xctWhere(c) {
-  return ("[A] " + c.get("fn") + ": block " + c.get("blk"));
+  return ("[A] " + (c.get("fn") ?? null) + ": block " + (c.get("blk") ?? null));
 }
 
 /** True when all operand values are computed. */
@@ -1516,7 +1516,7 @@ function xctEvalLoad(c, op, dsts, args) {
 function xctIdxNnP(c, x, idx) {
   return al_or(
     xctNn(idx),
-    () => (symbolp(x) && (al_bool((!(x === null))) && al_bool(c.get("facts").has(al_str(x)))))
+    () => (symbolp(x) && (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(al_str(x)))))
   );
 }
 
@@ -1567,7 +1567,7 @@ function xctEvalShift(c, op, dst, args) {
   } else if (al_equal(op, "l.shl")) {
     const c1 = (
       al_truthy(xctFx(a))
-        ? mapPut(c, "loc", mapPut(c.get("loc"), ("sh3:" + dst), xctVn(c, nth(0n, args))))
+        ? mapPut(c, "loc", mapPut((c.get("loc") ?? null), ("sh3:" + dst), xctVn(c, nth(0n, args))))
         : c
     );
     return xctDef(((k === 3n) ? c1 : c), dst, xctShlK(a, k));
@@ -1575,7 +1575,7 @@ function xctEvalShift(c, op, dst, args) {
     const src = xctVn(c, nth(0n, args));
     const orig = (
       (al_equal(op, "l.sar") && (k === 3n) && (!(src === null)))
-        ? c.get("loc").get(("sh3:" + src))
+        ? ((c.get("loc") ?? null).get(("sh3:" + src)) ?? null)
         : null
     );
     const c1 = ((orig === null) ? c : xctLocAlias(c, dst, orig));
@@ -1631,7 +1631,7 @@ function xctEvalCmp(c, op, dst, args) {
     const same = (al_bool((!(va === null))) && al_equal(va, vb));
     const c1 = (
       (symbolp(nth(0n, args)) && (!(nth(0n, args) === null)))
-        ? mapPut(c, "cdefs", mapPut(c.get("cdefs"), dst, [al_sub(op, 2n, al_len(op)), al_str(nth(0n, args)), b]))
+        ? mapPut(c, "cdefs", mapPut((c.get("cdefs") ?? null), dst, [al_sub(op, 2n, al_len(op)), al_str(nth(0n, args)), b]))
         : c
     );
     return xctDef(c1, dst, xctBoolAv(xctCmpDecide(al_sub(op, 2n, al_len(op)), a, b, same), a, b));
@@ -1658,7 +1658,7 @@ function xctEvalUnop(c, op, dst, args) {
     const tg = (((xctImm(nth(1n, args)) === null) ? 0n : xctImm(nth(1n, args))) & 7n);
     return xctDef(c, dst, xctWithPo(xctMk(xctS(a), ((xctKz(a) & 65528n) | (tg ^ 7n)), ((xctKo(a) & 65528n) | tg), xctHz(a), null, xctRs(a), null), xctPoAdd(xctPo(a), tg)));
   } else if (al_equal(op, "l.zext")) {
-    return xctDef(c, dst, xctZext(a, xctTyWidth(al_map_get_or(c.get("tys"), al_str(xctLast(args)), "i64"))));
+    return xctDef(c, dst, xctZext(a, xctTyWidth(al_map_get_or((c.get("tys") ?? null), al_str(xctLast(args)), "i64"))));
   } else if (al_equal(op, "l.trunc")) {
     return xctDef(c, dst, xctZext(a, xctTyWidth(xctTypeOf(head(args)))));
   } else if (al_equal(op, "l.not")) {
@@ -1690,7 +1690,7 @@ function xctEvalSelect(c, dst, args) {
 /** @param {XaiCfgMap} c @param {string} op @param {string} dst @param {readonly unknown[]} args */
 function xctEvalAlloc(c, op, dst, args) {
   const sz = xctOpnd(c, nth(0n, args));
-  const site = (c.get("fn") + "@" + dst);
+  const site = ((c.get("fn") ?? null) + "@" + dst);
   if ((sz === null)) {
     return c;
   } else {
@@ -1941,7 +1941,7 @@ function xctEvalInst(c, ins) {
   const op = nth(1n, ins);
   const args = nth(2n, ins);
   const dst = ((dsts === null) ? "" : head(head(dsts)));
-  const c_2 = ((dsts === null) ? c : mapPut(c, "tys", mapPut(c.get("tys"), dst, tail(head(dsts)))));
+  const c_2 = ((dsts === null) ? c : mapPut(c, "tys", mapPut((c.get("tys") ?? null), dst, tail(head(dsts)))));
   if (al_equal(op, "h.const")) {
     return xctEvalHconst(c_2, dst, args);
   } else if (al_truthy(xctLoadOpP(op))) {
@@ -2057,10 +2057,10 @@ function xctDoCall(c, op, args, dst) {
     return [c, null];
   } else if ((name === null)) {
     return [xctViol(c, (where + ": indirect call (unaudited control transfer)")), xctTop()];
-  } else if (((al_equal(op, "call") || al_equal(op, "tailcall")) && c.get("fns").has(name))) {
+  } else if (((al_equal(op, "call") || al_equal(op, "tailcall")) && (c.get("fns") ?? null).has(name))) {
     return xctCallFn(c, name, avs);
   } else {
-    const [c2, r, handled] = xctRtApply(c, name, avs, (c.get("fn") + "@" + dst), where);
+    const [c2, r, handled] = xctRtApply(c, name, avs, ((c.get("fn") ?? null) + "@" + dst), where);
     if (((!al_truthy(handled)) &&
       al_truthy(xavListAnyP(
         ((v) => {
@@ -2081,7 +2081,7 @@ function xctDoCall(c, op, args, dst) {
  */
 /** @param {XaiCfgMap} c @param {string} bname @param {readonly unknown[]} argforms @param {readonly unknown[]} extra @returns {XaiCfgMap} */
 function xctEdge(c, bname, argforms, extra) {
-  const b = (al_at(c.get("pf"), 3n)).get(bname);
+  const b = ((al_at((c.get("pf") ?? null), 3n)).get(bname) ?? null);
   const avs = xctOpnds(c, argforms);
   if ((b === null)) {
     return xctViol(c, (xctWhere(c) + ": edge to unknown block " + bname));
@@ -2091,7 +2091,7 @@ function xctEdge(c, bname, argforms, extra) {
     return xctViol(c, (xctWhere(c) + ": block argument count mismatch for " + bname));
   } else {
     const c1 = xctBindParams(xctEdgeFacts(c, bname, extra), al_at(b, 1n), avs);
-    const reach = c1.get("reach");
+    const reach = (c1.get("reach") ?? null);
     if (reach.has(bname)) {
       return c1;
     } else {
@@ -2110,10 +2110,10 @@ function xctEdgeFacts(c, bname, extra) {
     ((acc, n) => {
       return mapPut(acc, n, true);
     }),
-    c.get("facts"),
+    (c.get("facts") ?? null),
     extra
   );
-  const old = c.get("bfacts").get(bname);
+  const old = ((c.get("bfacts") ?? null).get(bname) ?? null);
   const nf = (
     (old === null)
       ? out
@@ -2132,7 +2132,7 @@ function xctEdgeFacts(c, bname, extra) {
   if (((!(old === null)) && (xavListLen(mapKeys(old)) === xavListLen(mapKeys(nf))))) {
     return c;
   } else {
-    return mapPut(mapPut(c, "bfacts", mapPut(c.get("bfacts"), bname, nf)), "chg", true);
+    return mapPut(mapPut(c, "bfacts", mapPut((c.get("bfacts") ?? null), bname, nf)), "chg", true);
   }
 }
 
@@ -2152,7 +2152,7 @@ function xctBindParams(c, ps, avs) {
  */
 /** @param {XaiCfgMap} c @param {string} bname @param {bigint} depth @returns {boolean} */
 function xctResultTailP(c, bname, depth) {
-  const b = (al_at(c.get("pf"), 3n)).get(bname);
+  const b = ((al_at((c.get("pf") ?? null), 3n)).get(bname) ?? null);
   return (
     (!(b === null))
       ? (
@@ -2198,7 +2198,7 @@ function xctEvalBr(c, args) {
   } else {
     const d = xctB1Decide(cv);
     const sel = (
-      al_truthy(xctDeclassP(c, c.get("fn")))
+      al_truthy(xctDeclassP(c, (c.get("fn") ?? null)))
         ? (al_truthy(xctResultTailP(c, head(r1), 0n)) ? xctResultTailP(c, head(r2), 0n) : null)
         : null
     );
@@ -2224,8 +2224,8 @@ function xctEvalBr(c, args) {
 /** @param {XaiCfgMap} c @returns {[readonly unknown[], readonly unknown[]]} */
 function xctBrFacts(c, condX) {
   const d = (
-    (symbolp(condX) && (!(condX === null)) && c.get("bdefs").has(al_str(condX)))
-      ? c.get("cdefs").get(al_str(condX))
+    (symbolp(condX) && (!(condX === null)) && (c.get("bdefs") ?? null).has(al_str(condX)))
+      ? ((c.get("cdefs") ?? null).get(al_str(condX)) ?? null)
       : null
   );
   if ((d === null)) {
@@ -2271,7 +2271,7 @@ function xctAddRet(c, r) {
   if ((r === null)) {
     return c;
   } else {
-    const old = c.get("ret");
+    const old = (c.get("ret") ?? null);
     const nv = xctJoin(old, r);
     if (((!(old === null)) && al_truthy(xctSameP(old, nv)))) {
       return c;
@@ -2349,7 +2349,7 @@ function xctRunBlock(c, b) {
     new Map(),
     al_at(b, 2n)
   );
-  const inf = al_map_get_or(c.get("bfacts"), al_at(b, 0n), new Map());
+  const inf = al_map_get_or((c.get("bfacts") ?? null), al_at(b, 0n), new Map());
   const facts = xavListFold(
     ((acc, k) => {
       if (defs.has(k)) {
@@ -2377,14 +2377,14 @@ function xctPass(c) {
   const sv = al_map_get_or(c, "sver", 0n);
   const c1 = xavListFold(
     ((acc, b) => {
-      if (acc.get("reach").has(al_at(b, 0n))) {
+      if ((acc.get("reach") ?? null).has(al_at(b, 0n))) {
         return xctRunBlock(acc, b);
       } else {
         return acc;
       }
     }),
     mapPut(c, "chg", null),
-    al_at(c.get("pf"), 2n)
+    al_at((c.get("pf") ?? null), 2n)
   );
   if ((sv === al_map_get_or(c1, "sver", 0n))) {
     return c1;
@@ -2397,10 +2397,10 @@ function xctPass(c) {
 /** @param {XaiCfgMap} c @param {bigint} n @returns {XaiCfgMap} */
 function xctFixLoop(c, n) {
   const c1 = xctPass(c);
-  if ((!al_truthy(c1.get("chg")))) {
+  if ((!(al_truthy((c1.get("chg") ?? null))))) {
     return c1;
   } else if ((n > 400n)) {
-    return xctViol(mapPut(c1, "check", true), ("[A] " + c.get("fn") + ": taint fixpoint did not converge (fail closed)"));
+    return xctViol(mapPut(c1, "check", true), ("[A] " + (c.get("fn") ?? null) + ": taint fixpoint did not converge (fail closed)"));
   } else {
     return xctFixLoop(c1, al_wrap((n + 1n)));
   }
@@ -2433,7 +2433,7 @@ function xctCopyKeys(dst, src, ks) {
   if ((ks === null)) {
     return dst;
   } else {
-    return xctCopyKeys(mapPut(dst, head(ks), src.get(head(ks))), src, tail(ks));
+    return xctCopyKeys(mapPut(dst, head(ks), (src.get(head(ks)) ?? null)), src, tail(ks));
   }
 }
 
@@ -2449,7 +2449,7 @@ function xctRunFn(c, pf, avs) {
   } else {
     const c3 = xctFixLoop(xctBindParams(c2, al_at(entry, 1n), avs), 0n);
     const c4 = xctPass(mapPut(c3, "check", true));
-    const r = c4.get("ret");
+    const r = (c4.get("ret") ?? null);
     return [xctCopyKeys(c4, c0, xctFrameKeys()), r];
   }
 }
@@ -2457,12 +2457,12 @@ function xctRunFn(c, pf, avs) {
 /** Parsed record of module function name (cached); an unparsable body yields its error string. */
 /** @param {XaiCfgMap} c @param {string} name */
 function xctGetParsed(c, name) {
-  const hit = c.get("pfs").get(name);
+  const hit = ((c.get("pfs") ?? null).get(name) ?? null);
   if ((!(hit === null))) {
     return [c, hit];
   } else {
-    const pf = xctParseFunc(c.get("fns").get(name));
-    return [mapPut(c, "pfs", mapPut(c.get("pfs"), name, pf)), pf];
+    const pf = xctParseFunc(((c.get("fns") ?? null).get(name) ?? null));
+    return [mapPut(c, "pfs", mapPut((c.get("pfs") ?? null), name, pf)), pf];
   }
 }
 
@@ -2489,7 +2489,7 @@ function xctSerList(avs) {
  */
 /** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} avs0 */
 function xctCallFn(c, name, avs0) {
-  const n = al_map_get_or(c.get("nctx"), name, 0n);
+  const n = al_map_get_or((c.get("nctx") ?? null), name, 0n);
   const avs = (
     (n >= 16n)
       ? reverse(
@@ -2504,17 +2504,21 @@ function xctCallFn(c, name, avs0) {
       : avs0
   );
   const key = (name + "|" + xctSerList(avs));
-  if ((c.get("rdone").has(key) || c.get("inprog").has(key))) {
-    return [c, c.get("memo").get(key)];
+  if (((c.get("rdone") ?? null).has(key) || (c.get("inprog") ?? null).has(key))) {
+    return [c, ((c.get("memo") ?? null).get(key) ?? null)];
   } else {
-    const [c1, pf] = xctGetParsed(mapPut(mapPut(c, "nctx", mapPut(c.get("nctx"), name, al_wrap((n + 1n)))), "inprog", mapPut(c.get("inprog"), key, true)), name);
+    const [c1, pf] = xctGetParsed(mapPut(mapPut(c, "nctx", mapPut((c.get("nctx") ?? null), name, al_wrap((n + 1n)))), "inprog", mapPut((c.get("inprog") ?? null), key, true)), name);
     if (stringp(pf)) {
-      return [mapPut(xctViol(mapPut(c1, "check", true), ("[A] unparsable AIR-L function " + pf)), "check", c1.get("check")), xctTop()];
+      return [mapPut(xctViol(mapPut(c1, "check", true), ("[A] unparsable AIR-L function " + pf)), "check", (c1.get("check") ?? null)), xctTop()];
     } else {
       const [c2, r] = xctRunFn(c1, pf, avs);
-      const old = c2.get("memo").get(key);
-      const c3 = ((c2.get("memo").has(key) && al_equal(xctSer(old), xctSer(r))) ? c2 : mapPut(c2, "mchg", true));
-      return [mapPut(mapPut(mapPut(c3, "memo", mapPut(c3.get("memo"), key, r)), "rdone", mapPut(c3.get("rdone"), key, true)), "inprog", mapDel(c3.get("inprog"), key)), r];
+      const old = ((c2.get("memo") ?? null).get(key) ?? null);
+      const c3 = (
+        ((c2.get("memo") ?? null).has(key) && al_equal(xctSer(old), xctSer(r)))
+          ? c2
+          : mapPut(c2, "mchg", true)
+      );
+      return [mapPut(mapPut(mapPut(c3, "memo", mapPut((c3.get("memo") ?? null), key, r)), "rdone", mapPut((c3.get("rdone") ?? null), key, true)), "inprog", mapDel((c3.get("inprog") ?? null), key)), r];
     }
   }
 }
@@ -2525,12 +2529,12 @@ function xctRounds(c, name, avs, n) {
   const sv = al_map_get_or(c, "sver", 0n);
   const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c, "viol", null), "vseen", new Map()), "rdone", new Map()), "mchg", null), "inprog", new Map()), "nctx", new Map());
   const [c2, r] = xctCallFn(c1, name, avs);
-  if (((!al_truthy(c2.get("mchg"))) && (sv === al_map_get_or(c2, "sver", 0n)))) {
+  if (((!(al_truthy((c2.get("mchg") ?? null)))) && (sv === al_map_get_or(c2, "sver", 0n)))) {
     return c2;
   } else if ((n > 40n)) {
     return mapPut(c2, "viol", cons(
       ("[A] " + name + ": interprocedural taint rounds did not converge (fail closed)"),
-      c2.get("viol")
+      (c2.get("viol") ?? null)
     ));
   } else {
     return xctRounds(c2, name, avs, al_wrap((n + 1n)));
@@ -2551,7 +2555,7 @@ function xctCheckAir(lmod, want, idxs, ovr, declass) {
     if ((name === null)) {
       return [null, rerr, null, null];
     } else {
-      const f = fns.get(name);
+      const f = (fns.get(name) ?? null);
       const kinds = reverse(
         xavListFold(
           ((acc, p) => {
@@ -2571,7 +2575,7 @@ function xctCheckAir(lmod, want, idxs, ovr, declass) {
         return [null, (name + ": secret parameter index out of range (arity " + al_str(xavListLen(kinds)) + ")"), null, name];
       } else {
         const [c0, avs] = xctEntryArgsLoop(mapPut(mapPut(xctNewCtx(declass), "fns", fns), "pfs", new Map()), kinds, 0n, idxs, ovr, null);
-        const viols = reverse((xctRounds(c0, name, avs, 0n)).get("viol"));
+        const viols = reverse(((xctRounds(c0, name, avs, 0n)).get("viol") ?? null));
         return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols, name];
       }
     }

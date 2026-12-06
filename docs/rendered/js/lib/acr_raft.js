@@ -380,7 +380,7 @@ function acr_raft__raftTermAt(st, index) {
   } else {
     const m = acr_raft__raftnodestateLog(st);
     if (m.has(index)) {
-      return acr_raft__raftlogentryTerm(m.get(index));
+      return acr_raft__raftlogentryTerm((m.get(index) ?? null));
     } else {
       return -1n;
     }
@@ -400,7 +400,7 @@ function acr_raft__logRange(m, from, to, acc) {
   if ((to < from)) {
     return acc;
   } else {
-    return acr_raft__logRange(m, from, al_wrap((to - 1n)), (m.has(to) ? cons(m.get(to), acc) : acc));
+    return acr_raft__logRange(m, from, al_wrap((to - 1n)), (m.has(to) ? cons((m.get(to) ?? null), acc) : acc));
   }
 }
 
@@ -417,7 +417,7 @@ function acr_raft__logCopyRange(src, from, to, acc) {
   if ((from > to)) {
     return acc;
   } else {
-    return acr_raft__logCopyRange(src, al_wrap((from + 1n)), to, (src.has(from) ? mapPut(acc, from, src.get(from)) : acc));
+    return acr_raft__logCopyRange(src, al_wrap((from + 1n)), to, (src.has(from) ? mapPut(acc, from, (src.get(from) ?? null)) : acc));
   }
 }
 
@@ -560,7 +560,7 @@ function acr_raft__applyCommandRes(kv, cmd) {
   } else if (al_eq(tag, sym("del"))) {
     return cons((kv.has(key) ? mapDel(kv, key) : kv), true);
   } else if (al_eq(tag, sym("cas"))) {
-    if ((kv.has(key) && al_equal(kv.get(key), al_at(cmd, 2n)))) {
+    if ((kv.has(key) && al_equal((kv.get(key) ?? null), al_at(cmd, 2n)))) {
       return cons(mapPut(kv, key, al_at(cmd, 3n)), true);
     } else {
       return cons(kv, null);
@@ -579,7 +579,7 @@ function acr_raft__applyCollect(st, results) {
   if (((idx > acr_raft__raftnodestateCommitIndex(st)) || (!m.has(idx)))) {
     return cons(st, results);
   } else {
-    const res = acr_raft__applyCommandRes(acr_raft__raftnodestateKv(st), acr_raft__raftlogentryCmd(m.get(idx)));
+    const res = acr_raft__applyCommandRes(acr_raft__raftnodestateKv(st), acr_raft__raftlogentryCmd((m.get(idx) ?? null)));
     return acr_raft__applyCollect(acr_raft__raftnodestateWithLastApplied(acr_raft__raftnodestateWithKv(st, head(res)), idx), cons(cons(idx, tail(res)), results));
   }
 }
@@ -1125,7 +1125,7 @@ function acr_raft__broadcastAppend(rt, peer) {
           (() => {
             const m = acr_raft__raftnodestateLog(st);
             if (m.has(last)) {
-              return [m.get(last)];
+              return [(m.get(last) ?? null)];
             } else {
               return null;
             }
@@ -1387,7 +1387,7 @@ function acr_raft__answerWrites(rt, results) {
     if ((!pend.has(idx))) {
       return acr_raft__answerWrites(rt, tail(results));
     } else {
-      const pw = pend.get(idx);
+      const pw = (pend.get(idx) ?? null);
       send(
         acr_raft__raftpendwriteReplyTo(pw),
         AcrRaft__RaftReply(
@@ -1413,7 +1413,7 @@ function acr_raft__failWrites(keys, pend) {
   if ((keys === null)) {
     return true;
   } else {
-    const pw = pend.get(head(keys));
+    const pw = (pend.get(head(keys)) ?? null);
     send(
       acr_raft__raftpendwriteReplyTo(pw),
       AcrRaft__RaftReply(acr_raft__raftpendwriteRef(pw), AcrRaft__ResBool(null))
@@ -1470,7 +1470,7 @@ function acr_raft__answerReads(rt, reads, keep) {
         acr_raft__raftpendreadReplyTo(pr),
         AcrRaft__RaftReply(
           acr_raft__raftpendreadRef(pr),
-          AcrRaft__ResVal((kv.has(key) ? kv.get(key) : null))
+          AcrRaft__ResVal((kv.has(key) ? (kv.get(key) ?? null) : null))
         )
       );
       return acr_raft__answerReads(rt, tail(reads), keep);
@@ -1854,7 +1854,7 @@ function acr_raft__routerRefreshLeader(rs) {
 /** @param {AcrRaft__RaftRouterSt} rs @param {bigint} from @param {bigint} to @param {AcrRaft__RaftRpc} rpc @caps !actors @returns {boolean} */
 function acr_raft__routerDeliver(rs, from, to, rpc) {
   if (al_truthy(acr_raft__routerLinkP(rs, from, to))) {
-    send(acr_raft__raftrouterstNodes(rs).get(to), AcrRaft__NodeRpc(from, rpc));
+    send((acr_raft__raftrouterstNodes(rs).get(to) ?? null), AcrRaft__NodeRpc(from, rpc));
     return true;
   } else {
     return null;
@@ -1894,7 +1894,7 @@ function acr_raft__routerForward(rs, from, to, rpc) {
     (acr_raft__raftrouterstDupEvery(rs) === 0n) &&
     (acr_raft__raftrouterstReorderEvery(rs) === 0n) &&
     (acr_raft__raftrouterstHeld(rs) === null))) {
-    send(acr_raft__raftrouterstNodes(rs).get(to), AcrRaft__NodeRpc(from, rpc));
+    send((acr_raft__raftrouterstNodes(rs).get(to) ?? null), AcrRaft__NodeRpc(from, rpc));
     return acr_raft__raftrouterstWithStatFwd(
       acr_raft__raftrouterstWithCounter(rs, al_wrap((acr_raft__raftrouterstCounter(rs) + 1n))),
       al_wrap((acr_raft__raftrouterstStatFwd(rs) + 1n))
@@ -1951,7 +1951,7 @@ function acr_raft__stopNodes(ids, nodes) {
   if ((ids === null)) {
     return true;
   } else {
-    send(nodes.get(head(ids)), AcrRaft__NodeStop());
+    send((nodes.get(head(ids)) ?? null), AcrRaft__NodeStop());
     return acr_raft__stopNodes(tail(ids), nodes);
   }
 }
@@ -1961,7 +1961,7 @@ function acr_raft__stopNodes(ids, nodes) {
 /** @param {AcrRaft__RaftRouterSt} rs @param {bigint} id @param {AcrRaft__RaftNodeMsg} msg @param {Pid<AcrRaft__RaftReplyMsg>} replyTo @param {bigint} ref @param {AcrRaft__RaftResult} fallback @caps !actors @returns {boolean} */
 function acr_raft__routerToNode(rs, id, msg, replyTo, ref, fallback) {
   if (((id >= 0n) && (id < acr_raft__raftrouterstN(rs)) && acr_raft__raftrouterstNodes(rs).has(id))) {
-    send(acr_raft__raftrouterstNodes(rs).get(id), msg);
+    send((acr_raft__raftrouterstNodes(rs).get(id) ?? null), msg);
   } else {
     send(replyTo, AcrRaft__RaftReply(ref, fallback));
   }
@@ -2050,7 +2050,7 @@ function acr_raft__routerLoop(rs) {
     const alive = __xar_msg.alive;
     if (((id >= 0n) && (id < acr_raft__raftrouterstN(rs)) && acr_raft__raftrouterstNodes(rs).has(id))) {
       send(
-        acr_raft__raftrouterstNodes(rs).get(id),
+        (acr_raft__raftrouterstNodes(rs).get(id) ?? null),
         (al_truthy(alive) ? AcrRaft__NodeRestart() : AcrRaft__NodeCrash())
       );
       send(replyTo, AcrRaft__RaftReply(ref, AcrRaft__ResBool(true)));

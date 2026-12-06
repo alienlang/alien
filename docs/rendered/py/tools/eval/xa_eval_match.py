@@ -2009,29 +2009,31 @@ def xae_eval_program(forms0, genv):
         else expanded1
     )
     _pv1 = (xae_prevalidate(expanded) if al_truthy(hasmac) else True)
-    smap1 = xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv))
+    smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)))
     _smv = xae_smv_program(expanded, smap1)
     _tchk = xae_validate_top_types(expanded, smap1)
     _t12 = xae_t12_static_program(expanded, smap1)
-    smap1d = xae_xat_prescan_defs(expanded, smap1)
+    expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1)
+    smap1d = xae_xat_prescan_defs(expanded_t15, smap1)
     g1 = xae_genv_with_structs(genv, smap1d)
     g2 = (
         map_put(g1, 17, (
             sym("plain-maps")
             if ((not al_truthy(hasmac)) and
                 (not al_truthy(hasm)) and
-                al_truthy(xae_plain_map_program_p(expanded)))
+                al_truthy(xae_plain_map_program_p(expanded_t15)))
             else None
         ))
         if al_eq(al_at(genv, 17), sym("check-maps"))
         else g1
     )
-    v, ng = xae_eval_forms_loop(xae_trait_order(expanded), g2, None)
+    v, ng = xae_eval_forms_loop(xae_trait_order(expanded_t15), g2, None)
     smap2 = xae_genv_structs(ng)
     xae_impl_chk_pending(reverse(al_map_get_or(smap2, sym("__xat_pending_sup"), None)), smap2)
+    xae_t15_chk_pending(reverse(al_map_get_or(smap2, sym("__xat_t15_pending"), None)), smap2)
     if ((not (smap2.get(sym("__xat_any_gen")) is None)) or
         (not (smap2.get(sym("__xat_any_trait")) is None))):
-        xae_xat_audit_program(expanded, smap2)
+        xae_xat_audit_program(expanded_t15, smap2)
     else:
         True
     return (v, ng)

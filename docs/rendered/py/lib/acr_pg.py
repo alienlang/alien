@@ -1172,8 +1172,8 @@ def acr_pg__pg_fill(fd: int, chunks: list[str], total: int, need: int, deadline:
 # local
 # !caps: !io
 def acr_pg__read_one_pg_msg(fd: int, cur: tuple[str, int], deadline: int) -> Result[tuple[AcrPg__PgMsg, tuple[str, int]], str]:
-    buf = head(cur)
-    pos = tail(cur)
+    buf = cur[0]
+    pos = cur[1]
     __xar_m = acr_pg__pg_decode_msg_at(buf, pos)
     if False:
         return ok(cons(head(p), cons(buf, tail(p))))
@@ -1189,8 +1189,8 @@ def acr_pg__read_one_pg_msg(fd: int, cur: tuple[str, int], deadline: int) -> Res
 # Compact a cursor to its unread tail, copying at most once per request.
 # local
 def acr_pg__cur_rest(cur: tuple[str, int]) -> str:
-    buf = head(cur)
-    pos = tail(cur)
+    buf = cur[0]
+    pos = cur[1]
     if al_num_eq(pos, 0):
         return buf
     elif (pos >= al_len(buf)):

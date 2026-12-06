@@ -488,7 +488,7 @@ export function xalRunsStrCar<V>(xs: readonly [string, V][], curRev: readonly [s
     return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
   } else {
     const x = head(xs);
-    if (((curRev === null) || (!(al_truthy(xalStrLt(head(x), caar(curRev))))))) {
+    if (((curRev === null) || (!(al_truthy(xalStrLt(x[0], caar(curRev))))))) {
       return xalRunsStrCar(tail(xs), cons(x, curRev), runs);
     } else {
       return xalRunsStrCar(tail(xs), [x], cons(reverse(curRev), runs));
@@ -604,7 +604,7 @@ export function xalRunsFxCar<V>(xs: readonly [bigint, V][], curRev: readonly [bi
     return reverse(((curRev === null) ? runs : cons(reverse(curRev), runs)));
   } else {
     const x = head(xs);
-    if (((curRev === null) || (head(x) >= caar(curRev)))) {
+    if (((curRev === null) || (x[0] >= caar(curRev)))) {
       return xalRunsFxCar(tail(xs), cons(x, curRev), runs);
     } else {
       return xalRunsFxCar(tail(xs), [x], cons(reverse(curRev), runs));
@@ -1055,7 +1055,7 @@ export function xalCollectPlanRaws(resMap: unknown, i: unknown, n: unknown, acc:
   if ((i >= n)) {
     return [reverse(acc), true];
   } else {
-    const raw = resMap.get(i);
+    const raw = (resMap.get(i) ?? null);
     if ((raw === null)) {
       return [null, null];
     } else {
@@ -1678,11 +1678,11 @@ export function xalInternRelsLoop(rels: readonly XalIntStrPair[], locMap: XalInt
     const r = head(rels);
     const off = head(r);
     const sym_2 = tail(r);
-    const lv = locMap.get(sym_2);
+    const lv = (locMap.get(sym_2) ?? null);
     if (al_truthy(lv)) {
       return xalInternRelsLoop(tail(rels), locMap, smap, srev, cnt, cons(cons(off, lv), out));
     } else {
-      const sv = smap.get(sym_2);
+      const sv = (smap.get(sym_2) ?? null);
       if (al_truthy(sv)) {
         return xalInternRelsLoop(tail(rels), locMap, smap, srev, cnt, cons(cons(off, sv), out));
       } else {
@@ -1723,7 +1723,7 @@ export function xalTagOff29<V>(rps: readonly [bigint, V][], acc: readonly [bigin
     return reverse(acc);
   } else {
     const p = head(rps);
-    return xalTagOff29(tail(rps), cons(cons((head(p) & 536870911n), p), acc));
+    return xalTagOff29(tail(rps), cons(cons((p[0] & 536870911n), p), acc));
   }
 }
 
@@ -1732,7 +1732,7 @@ export function xalUntagRelPairs<V>(tagged: readonly [bigint, V][], acc: readonl
   if ((tagged === null)) {
     return reverse(acc);
   } else {
-    return xalUntagRelPairs(tail(tagged), cons(tail(head(tagged)), acc));
+    return xalUntagRelPairs(tail(tagged), cons(head(tagged)[1], acc));
   }
 }
 
@@ -1781,10 +1781,10 @@ export function xalPackExportsLoop(exps: XalVecList, locMap: XalIntMap, xcloMap:
     const ar = al_at(e, 3n);
     const a0 = cons(fn, cons(bytesU32(al_len(fn)), acc));
     const xoff0 = xalParseCdataRef(clo, clen, 16n);
-    const xoff = ((xoff0 === null) ? xcloMap.get(clo) : xoff0);
+    const xoff = ((xoff0 === null) ? (xcloMap.get(clo) ?? null) : xoff0);
     const a1 = ((xoff === null) ? cons(clo, cons(bytesU32(al_len(clo)), cons(bytesU32(4294967295n), a0))) : (((xoff >= 0n) && (al_wrap((xoff + 16n)) <= clen)) ? cons(bytesU32(xoff), a0) : (() => { throw new Error(("Malformed EXPORT local closure offset: " + clo)); })()));
     const coff0 = xalParseCdataRef(cstr, clen, 8n);
-    const lv = ((coff0 === null) ? locMap.get(cstr) : null);
+    const lv = ((coff0 === null) ? (locMap.get(cstr) ?? null) : null);
     if ((!(coff0 === null))) {
       return xalPackExportsLoop(tail(exps), locMap, xcloMap, clen, cons(bytesU32(ar), cons(bytesU32(coff0), a1)));
     } else if ((al_truthy(lv) && (((lv >> 29n) & 3n) === 3n))) {
@@ -1875,7 +1875,7 @@ export function xalPackBtblField(sym_2: string, cmap: XalIntMap, clen: bigint, n
       throw new Error(("Malformed BTBL @cdata offset: " + sym_2));
     }
   } else {
-    const off = cmap.get(sym_2);
+    const off = (cmap.get(sym_2) ?? null);
     if ((!(off === null))) {
       if (((off >= 0n) && (al_wrap((off + need)) <= clen))) {
         return cons(bytesU32(off), acc);
@@ -2626,7 +2626,7 @@ export function xalCheckBtblFieldBounds(sym_2: string, cmap: XalIntMap, clen: bi
       return ("Object " + objId + ": " + tag + " @cdata offset out of range: " + sym_2);
     }
   } else {
-    const off = cmap.get(sym_2);
+    const off = (cmap.get(sym_2) ?? null);
     if (((!(off === null)) && ((off < 0n) || (al_wrap((off + need)) > clen)))) {
       return ("Object " + objId + ": " + tag + " local symbol offset out of range: " + sym_2);
     } else {

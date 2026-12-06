@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 43 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -31,6 +31,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
     return True if a == b else None
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 
 # Recognize a singleton symbol literal in type position (the reader delivers `'ok` as `(quote ok)`),
 # the type whose only inhabitant is that symbol; `'nil` and `'t` stay literals, never types.
@@ -595,4 +598,50 @@ def xar_t12_prescan_flags(forms, stbl):
         return map_put(s1, "__has_refine", True)
     else:
         return s1
+
+# True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`.
+def xar_t15_kstem_coll_p(fields, klow: str, kstem: str, kw) -> bool:
+    if (not pairp(fields)):
+        return None
+    elif al_truthy((
+        lambda k2:
+            (
+                al_bool((not al_equal(string_downcase(k2), klow))) and
+                al_equal(xar_pascal_ident(al_sub(k2, 1, al_len(k2)), kw), kstem)
+            )
+    )(str(head(head(fields))))):
+        return True
+    else:
+        return xar_t15_kstem_coll_p(tail(fields), klow, kstem, kw)
+
+# Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings.
+def xar_t15_match_pat_st(pat, st):
+    if (symbolp(pat) and (not (pat is None)) and (not al_eq(pat, True))):
+        low = string_downcase(str(pat))
+        if (al_equal(low, "_") or al_equal(low, "else")):
+            return st
+        else:
+            return xar_t15_var(st, pat, None)
+    elif (pairp(pat) and symbolp(head(pat)) and (not (head(pat) is None))):
+        sig = xar_t15_find(st.get("registry"), "sig/", head(pat), st.get("scope"), st.get("imports"))
+        return xar_t15_match_pat_fields(tail(pat), (head(tail(sig)) if al_truthy(sig) else None), st)
+    else:
+        return st
+
+# Bind constructor pattern field variables to their variant field types (or nil when untyped/nested).
+# local
+def xar_t15_match_pat_fields(ps, ftys, st):
+    if (not pairp(ps)):
+        return st
+    else:
+        p = head(ps)
+        ft = (head(ftys) if pairp(ftys) else None)
+        return xar_t15_match_pat_fields(tail(ps), (tail(ftys) if pairp(ftys) else None), (
+            xar_t15_var(st, p, ft)
+            if (symbolp(p) and
+                (not (p is None)) and
+                (not al_eq(p, True)) and
+                (not al_equal(string_downcase(str(p)), "_")))
+            else xar_t15_match_pat_st(p, st)
+        ))
 
