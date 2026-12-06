@@ -66,18 +66,18 @@
            (fx>= (t25/rangeagg-segments-pruned small) 4) (= (t25/rangeagg-sum small) (oracle 0 11 17 0))
            (= (t25/rangeagg-sum both) (oracle 0 47 53 0)) (fx= (t25/rangeagg-count cnt) 7)))))
 
-;; Exercise actual SQL pushdown, including negative bounds, empty SUM and a refused fallback.
-(def- sql-check ((d t25/Tier25Db)) -> bool (!io !fs-ro !try)
-  (let* ((sum (db-ok (t25/tier25-db-sql-range d "SELECT SUM(\"V\") FROM \"Events\" WHERE \"V\" BETWEEN -3 AND +2")))
-         (both (db-ok (t25/tier25-db-sql-range d "SELECT SUM(v) FROM events WHERE v BETWEEN 47 AND 53")))
-         (cnt (db-ok (t25/tier25-db-sql-range d "SELECT COUNT(*) FROM events WHERE v BETWEEN 47 AND 53;")))
-         (empty (db-ok (t25/tier25-db-sql-range d "SELECT SUM(v) FROM events WHERE v BETWEEN 60 AND 70")))
-         (unsupported (t25/tier25-db-sql-range d "SELECT SUM(v) FROM events WHERE v BETWEEN 0 AND 10 LIMIT 0"))
-         (alias (t25/tier25-db-sql-range d "SELECT SUM(v) AS total FROM events WHERE v BETWEEN 0 AND 10")))
-    (check "SQL BETWEEN pushdown uses both tiers and preserves empty SUM semantics"
-      (and (equal (t25/tier25sqlagg-value sum) -3) (fx= (t25/tier25sqlagg-segments-pruned sum) 4)
-           (equal (t25/tier25sqlagg-value both) 350) (equal (t25/tier25sqlagg-value cnt) 7)
-           (null (t25/tier25sqlagg-value empty)) (res/err-p unsupported) (res/err-p alias)))))
+;; Exercise typed AQL range pushdown, including negative bounds, case-insensitive names, empty SUM and refusals.
+(def- aql-check ((d t25/Tier25Db)) -> bool (!io !fs-ro !try)
+  (let* ((sum (db-ok (t25/tier25-db-aql-range d "Events" "V" 'sum -3 2)))
+         (both (db-ok (t25/tier25-db-aql-range d "events" "v" 'sum 47 53)))
+         (cnt (db-ok (t25/tier25-db-aql-range d "events" "v" 'count 47 53)))
+         (empty (db-ok (t25/tier25-db-aql-range d "events" "v" 'sum 60 70)))
+         (bad-kind (t25/tier25-db-aql-range d "events" "v" 'avg 0 10))
+         (bad-col (t25/tier25-db-aql-range d "events" "missing" 'sum 0 10)))
+    (check "AQL range pushdown uses both tiers and preserves empty SUM semantics"
+      (and (equal (t25/tier25aqlagg-value sum) -3) (fx= (t25/tier25aqlagg-segments-pruned sum) 4)
+           (equal (t25/tier25aqlagg-value both) 350) (equal (t25/tier25aqlagg-value cnt) 7)
+           (null (t25/tier25aqlagg-value empty)) (res/err-p bad-kind) (res/err-p bad-col)))))
 
 ;; Advance to a fresh base without changing logical rows.
 (def- compact ((d t25/Tier25Db)) -> t25/Tier25Db (!fs !fs-ro !try)
@@ -128,7 +128,7 @@
 (def- tier-tests ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((d (db-ok (t25/tier25-db-create dir "fullstack-db0001" 9 4)))
          (loaded (write-segments (wrote (t25/tier25-db-create-table d (schema))) 0))
-         (t1 (and (spill-check loaded) (sql-check loaded)))
+         (t1 (and (spill-check loaded) (aql-check loaded)))
          (conflict (match (t25/tier25-db-put loaded 1 (row 0)) ((t25/Tier25Err _ _) t) (_ nil)))
          (rest (recovery-check dir (delta-chain (compact loaded) 64))))
     (and t1 (check "cold PK overwrite rejected" conflict) rest)))

@@ -48,20 +48,20 @@
    12. Online Shard-Split Dual-Write Linearizability (`acr_elastic.aln`): disjoint total
        keyspace partitioning, dual-write catchup mirror preservation across arbitrary write
        sequences, cutover read equivalence, stale-epoch fencing, and strict epoch monotonicity.
-   13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln` / PG wire):
+   13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln`):
        silent rollback, FIFO delivery of committed notifications on subscribed channels,
        `UNLISTEN` delivery stop, channel isolation, and zero premature visibility before commit.
-   16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_w9.aln`): merged per-shard
+   16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_aql.aln`): merged per-shard
        top-k equals the global top-k of the union, deterministic (score, pk) tie-break and
        re-sharding invariance, empty-shard identity, exact `min k N` cardinality.
    17. Multi-Shard Co-Located & Broadcast Join Equivalence: lossless shard partitioning,
        co-located per-shard joins equal the global INNER join, broadcast INNER and LEFT joins
        equal the global joins, and exact LEFT JOIN NULL padding.
-   18. Distributed Cross-Shard SSI Safety (`DistSsiCoord`): local rw-edges lift to the global
+   18. Distributed Cross-Shard SSI Safety (`SsiSt` certifier): local rw-edges lift to the global
        graph, cross-shard dangerous structures abort the pivot, cross-shard write skew is
        impossible, disjoint footprints give zero false aborts, and a witness that per-shard
        checks alone miss a cross-shard dangerous structure.
-   19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-sql-merge-at`): merge conserves
+   19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-aql-merge`): merge conserves
        every key across dual-write drain, cutover read equivalence, epoch strict monotonicity
        with stale-epoch rejection, split-then-merge round trip, and auto-rebalance bounds/cooldown.
 
@@ -2267,7 +2267,7 @@ theorem split_stale_epoch_rejected (r : ElasticRouter)
   rw [split_run_rounds_epoch]
   simp [Nat.not_le_of_gt hstale]
 
-/-! ## 13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln` / PG wire) -/
+/-! ## 13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln`) -/
 
 structure NotifyMsg where
   channel : Nat
@@ -2449,7 +2449,7 @@ theorem notify_channel_isolation (l : NotifyListener) (ch1 ch2 : Nat) (steps : L
     exact hne.symm
   rw [list_filter_all_false _ _ hnone, List.append_nil]
 
-/-! ## 16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_w9.aln`) -/
+/-! ## 16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_aql.aln`) -/
 
 /-- A ranked candidate `(score, pk)`: lower score ranks first (L2/cosine distance, or a negated
     BM25/RRF/inner-product score), ties broken deterministically by ascending primary key. -/
@@ -2593,7 +2593,7 @@ theorem dist_topk_length_and_sound (k : Nat) (shards : List (List TopkItem)) :
   have hm : x ∈ shards.flatten := List.mem_mergeSort.mp (List.mem_of_mem_take hx)
   exact List.mem_flatten.mp hm
 
-/-! ## 17. Multi-Shard Co-Located & Broadcast Join Equivalence (`acr_dist_w9.aln`) -/
+/-! ## 17. Multi-Shard Co-Located & Broadcast Join Equivalence (`acr_dist_aql.aln`) -/
 
 /-- A join-side row `(joinKey, payload)`. -/
 abbrev JoinRow := Nat × Nat
@@ -2795,7 +2795,7 @@ theorem left_join_null_padding_exact (L R : List JoinRow) (l r : JoinRow) :
       · simp only [List.mem_map, Prod.mk.injEq, Option.some.injEq] at hm ⊢
         exact hm
 
-/-! ## 18. Distributed Cross-Shard SSI Safety (`DistSsiCoord`, `acr_dist_w9.aln`) -/
+/-! ## 18. Distributed Cross-Shard SSI Safety (`SsiSt` certifier, `acr_dist_aql.aln`) -/
 
 /-- A distributed SERIALIZABLE transaction: global versions plus a per-shard footprint of SIREAD
     predicate locks and written `(tableId, pk)` keys reported to the coordinator. -/
@@ -2943,7 +2943,7 @@ theorem dist_ssi_local_check_insufficient :
       by simp [distSsiWitness], rfl, rfl, rfl, ⟨?_, 0, 1, ?_, ?_⟩, ⟨?_, 0, 2, ?_, ?_⟩⟩ <;>
       simp [distSsiWitness, distGlobalRec, ssiConcurrent, predsMatchKey, predMatches]
 
-/-! ## 19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-sql-merge-at`, `acr_dist_w9.aln`) -/
+/-! ## 19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-aql-merge`, `acr_dist_aql.aln`) -/
 
 /-- Online merge of two adjacent shards `[lo, mid)` and `[mid, hi)` into one destination shard. -/
 structure MergeRouter where
