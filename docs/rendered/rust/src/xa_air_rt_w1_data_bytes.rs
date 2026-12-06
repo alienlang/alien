@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 15 fns, 0 structs | 0 effectful]
 
 /// Part 1 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
 /// `rt_w1d_bytes_byte_slow` .. `rt_b_bytes_u32_at` (9 routines), verbatim in template order.
@@ -5896,6 +5896,235 @@ fn xa_air_rt_w1d_bytes_part_13() -> Val {
     ]
 }
 
+/// Checked overlapping byte-buffer append. Geometric copies always use disjoint initialized ranges.
+// local
+fn xa_air_rt_w1d_bytes_backref() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_w1d_strbuf_backref_commit",
+            vec![
+                vec![sym("out"), sym("val")],
+                vec![sym("dist"), sym("i64")],
+                vec![sym("count"), sym("i64")],
+                vec![sym("n"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("val->i64"), sym("out")]]],
+                    vec![sym("dst"), sym("ptr"), vec![sym("ptr+"), sym("p"), vec![sym("+"), sym("n"), 19]]],
+                    vec![sym("src"), sym("ptr"), vec![sym("ptr+"), sym("dst"), vec![sym("-"), 0, sym("dist")]]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("dist"), 1],
+                    vec![sym("memset"), sym("dst"), vec![sym("load"), sym("i8"), sym("src"), 0], sym("count")],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("made"),
+                                sym("i64"),
+                                vec![sym("if"), vec![sym("<"), sym("count"), sym("dist")], sym("count"), sym("dist")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">="), sym("made"), 16],
+                            vec![sym("memcpy"), sym("dst"), sym("src"), sym("made")],
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), sym("made"), 8],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("store"), sym("i64"), sym("dst"), 0, vec![sym("load"), sym("i64"), sym("src"), 0]],
+                                    vec![
+                                        sym("store"),
+                                        sym("i64"),
+                                        sym("dst"),
+                                        vec![sym("-"), sym("made"), 8],
+                                        vec![sym("load"), sym("i64"), sym("src"), vec![sym("-"), sym("made"), 8]]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">="), sym("made"), 4],
+                                    vec![
+                                        sym("progn"),
+                                        vec![sym("store"), sym("i32"), sym("dst"), 0, vec![sym("load"), sym("i32"), sym("src"), 0]],
+                                        vec![
+                                            sym("store"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            vec![sym("-"), sym("made"), 4],
+                                            vec![sym("load"), sym("i32"), sym("src"), vec![sym("-"), sym("made"), 4]]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym(">="), sym("made"), 2],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("store"), sym("i16"), sym("dst"), 0, vec![sym("load"), sym("i16"), sym("src"), 0]],
+                                            vec![
+                                                sym("store"),
+                                                sym("i8"),
+                                                sym("dst"),
+                                                vec![sym("-"), sym("made"), 1],
+                                                vec![sym("load"), sym("i8"), sym("src"), vec![sym("-"), sym("made"), 1]]
+                                            ]
+                                        ],
+                                        vec![sym("store"), sym("i8"), sym("dst"), 0, vec![sym("load"), sym("i8"), sym("src"), 0]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("made"), sym("count")],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![sym("left"), sym("i64"), vec![sym("-"), sym("count"), sym("made")]],
+                                    vec![
+                                        sym("take"),
+                                        sym("i64"),
+                                        vec![sym("if"), vec![sym("<"), sym("left"), sym("made")], sym("left"), sym("made")]
+                                    ]
+                                ],
+                                vec![sym("memcpy"), vec![sym("ptr+"), sym("dst"), sym("made")], sym("dst"), sym("take")],
+                                vec![sym("set!"), sym("made"), vec![sym("+"), sym("made"), sym("take")]]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("store"), sym("i64"), sym("p"), 3, vec![sym("+"), sym("n"), sym("count")]],
+                vec![sym("ret"), sym("out")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1d_strbuf_push_backref",
+            vec![
+                vec![sym("sb"), sym("val")],
+                vec![sym("distance"), sym("val")],
+                vec![sym("length"), sym("val")],
+                vec![sym("unique"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("sb")]],
+                    vec![sym("d"), sym("i64"), vec![sym("val->i64"), sym("distance")]],
+                    vec![sym("k"), sym("i64"), vec![sym("val->i64"), sym("length")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("w"), 7], 5],
+                    vec![sym("tailcall"), "rt_w1d_strbuf_err", sym("sb")]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), sym("w")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), vec![sym("load"), sym("i64"), sym("p"), -5], 248], 208],
+                        vec![sym("tailcall"), "rt_w1d_strbuf_err", sym("sb")]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("dist"), sym("i64"), vec![sym("sar"), sym("d"), 3]],
+                            vec![sym("count"), sym("i64"), vec![sym("sar"), sym("k"), 3]],
+                            vec![sym("n"), sym("i64"), vec![sym("load"), sym("i64"), sym("p"), 3]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![sym("!="), vec![sym("and"), vec![sym("or"), sym("d"), sym("k")], 7], 0],
+                                vec![sym("<="), sym("dist"), 0],
+                                vec![sym("u>"), sym("dist"), sym("n")],
+                                vec![sym("<"), sym("count"), 0]
+                            ],
+                            vec![sym("tailcall"), "rt_prim_oob_val"]
+                        ],
+                        vec![sym("if"), vec![sym("=="), sym("count"), 0], vec![sym("ret"), sym("sb")]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("unique"), 0],
+                                vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
+                                vec![
+                                    sym("u<="),
+                                    vec![sym("+"), sym("n"), sym("count")],
+                                    vec![sym("load"), sym("i64"), sym("p"), 11]
+                                ],
+                                vec![sym("!="), vec![sym("call"), "rt_w1d_strbuf_writable", sym("sb")], 0]
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_w1d_strbuf_backref_commit",
+                                sym("sb"),
+                                sym("dist"),
+                                sym("count"),
+                                sym("n")
+                            ]
+                        ],
+                        vec![
+                            sym("let-mv"),
+                            vec![vec![sym("out"), sym("val")], vec![sym("used"), sym("i64")]],
+                            vec![sym("call"), "rt_w1d_strbuf_reserve", sym("sb"), sym("count"), sym("unique")],
+                            vec![
+                                sym("tailcall"),
+                                "rt_w1d_strbuf_backref_commit",
+                                sym("out"),
+                                sym("dist"),
+                                sym("count"),
+                                sym("used")
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_strbuf_push_backref",
+            vec![
+                vec![sym("sb"), sym("val")],
+                vec![sym("distance"), sym("val")],
+                vec![sym("length"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_w1d_strbuf_push_backref", sym("sb"), sym("distance"), sym("length"), 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fbip_strbuf_push_backref",
+            vec![
+                vec![sym("sb"), sym("val")],
+                vec![sym("distance"), sym("val")],
+                vec![sym("length"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_w1d_strbuf_push_backref", sym("sb"), sym("distance"), sym("length"), 1]
+        ]
+    ]
+}
+
 /// Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,
 /// word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 pub fn xa_air_rt_w1d_bytes_routines() -> Val {
@@ -5913,7 +6142,8 @@ pub fn xa_air_rt_w1d_bytes_routines() -> Val {
             xa_air_rt_w1d_bytes_part_10(),
             xa_air_rt_w1d_bytes_part_11(),
             xa_air_rt_w1d_bytes_part_12(),
-            xa_air_rt_w1d_bytes_part_13()
+            xa_air_rt_w1d_bytes_part_13(),
+            xa_air_rt_w1d_bytes_backref()
         ]
     )
 }

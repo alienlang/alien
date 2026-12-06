@@ -197,6 +197,7 @@
     ("equal" "rt_b_equal") ("cons" "rt_b_cons") ("numberp" "rt_b_numberp") ("strbufp" "rt_b_strbufp")
     ("strbuf-push-byte!" "rt_b_strbuf_push_byte") ("strbuf-push-str!" "rt_b_strbuf_push_str")
     ("strbuf-push-slice!" "rt_b_strbuf_push_slice") ("strbuf-push-i64!" "rt_b_strbuf_push_i64")
+    ("strbuf-push-backref!" "rt_b_strbuf_push_backref")
     ("strbuf-clear!" "rt_b_strbuf_clear") ("vec-len" "rt_b_vec_len") ("length" "rt_b_length")
     ("vec-ref" "rt_b_vec_ref") ("vec-set" "rt_b_vec_set")
     (("string-eq-at" "bytes-span-eq") "rt_b_string_eq_at") ("string-join" "rt_b_string_join")

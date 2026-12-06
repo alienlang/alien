@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 14 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 15 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -5128,6 +5128,215 @@ def xa_air_rt_w1d_bytes_part_13():
         ]
     ]
 
+# Checked overlapping byte-buffer append. Geometric copies always use disjoint initialized ranges.
+# local
+def xa_air_rt_w1d_bytes_backref():
+    return [
+        [
+            sym("routine"),
+            "rt_w1d_strbuf_backref_commit",
+            [
+                [sym("out"), sym("val")],
+                [sym("dist"), sym("i64")],
+                [sym("count"), sym("i64")],
+                [sym("n"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), sym("out")]]],
+                    [sym("dst"), sym("ptr"), [sym("ptr+"), sym("p"), [sym("+"), sym("n"), 19]]],
+                    [sym("src"), sym("ptr"), [sym("ptr+"), sym("dst"), [sym("-"), 0, sym("dist")]]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("dist"), 1],
+                    [sym("memset"), sym("dst"), [sym("load"), sym("i8"), sym("src"), 0], sym("count")],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("made"),
+                                sym("i64"),
+                                [sym("if"), [sym("<"), sym("count"), sym("dist")], sym("count"), sym("dist")]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">="), sym("made"), 16],
+                            [sym("memcpy"), sym("dst"), sym("src"), sym("made")],
+                            [
+                                sym("if"),
+                                [sym(">="), sym("made"), 8],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), sym("dst"), 0, [sym("load"), sym("i64"), sym("src"), 0]],
+                                    [
+                                        sym("store"),
+                                        sym("i64"),
+                                        sym("dst"),
+                                        [sym("-"), sym("made"), 8],
+                                        [sym("load"), sym("i64"), sym("src"), [sym("-"), sym("made"), 8]]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("made"), 4],
+                                    [
+                                        sym("progn"),
+                                        [sym("store"), sym("i32"), sym("dst"), 0, [sym("load"), sym("i32"), sym("src"), 0]],
+                                        [
+                                            sym("store"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            [sym("-"), sym("made"), 4],
+                                            [sym("load"), sym("i32"), sym("src"), [sym("-"), sym("made"), 4]]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym(">="), sym("made"), 2],
+                                        [
+                                            sym("progn"),
+                                            [sym("store"), sym("i16"), sym("dst"), 0, [sym("load"), sym("i16"), sym("src"), 0]],
+                                            [
+                                                sym("store"),
+                                                sym("i8"),
+                                                sym("dst"),
+                                                [sym("-"), sym("made"), 1],
+                                                [sym("load"), sym("i8"), sym("src"), [sym("-"), sym("made"), 1]]
+                                            ]
+                                        ],
+                                        [sym("store"), sym("i8"), sym("dst"), 0, [sym("load"), sym("i8"), sym("src"), 0]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("made"), sym("count")],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("left"), sym("i64"), [sym("-"), sym("count"), sym("made")]],
+                                    [
+                                        sym("take"),
+                                        sym("i64"),
+                                        [sym("if"), [sym("<"), sym("left"), sym("made")], sym("left"), sym("made")]
+                                    ]
+                                ],
+                                [sym("memcpy"), [sym("ptr+"), sym("dst"), sym("made")], sym("dst"), sym("take")],
+                                [sym("set!"), sym("made"), [sym("+"), sym("made"), sym("take")]]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("store"), sym("i64"), sym("p"), 3, [sym("+"), sym("n"), sym("count")]],
+                [sym("ret"), sym("out")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_strbuf_push_backref",
+            [
+                [sym("sb"), sym("val")],
+                [sym("distance"), sym("val")],
+                [sym("length"), sym("val")],
+                [sym("unique"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("w"), sym("i64"), [sym("val->i64"), sym("sb")]],
+                    [sym("d"), sym("i64"), [sym("val->i64"), sym("distance")]],
+                    [sym("k"), sym("i64"), [sym("val->i64"), sym("length")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("w"), 7], 5],
+                    [sym("tailcall"), "rt_w1d_strbuf_err", sym("sb")]
+                ],
+                [
+                    sym("let"),
+                    [[sym("p"), sym("ptr"), [sym("i64->ptr"), sym("w")]]],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), [sym("load"), sym("i64"), sym("p"), -5], 248], 208],
+                        [sym("tailcall"), "rt_w1d_strbuf_err", sym("sb")]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [sym("dist"), sym("i64"), [sym("sar"), sym("d"), 3]],
+                            [sym("count"), sym("i64"), [sym("sar"), sym("k"), 3]],
+                            [sym("n"), sym("i64"), [sym("load"), sym("i64"), sym("p"), 3]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("!="), [sym("and"), [sym("or"), sym("d"), sym("k")], 7], 0],
+                                [sym("<="), sym("dist"), 0],
+                                [sym("u>"), sym("dist"), sym("n")],
+                                [sym("<"), sym("count"), 0]
+                            ],
+                            [sym("tailcall"), "rt_prim_oob_val"]
+                        ],
+                        [sym("if"), [sym("=="), sym("count"), 0], [sym("ret"), sym("sb")]],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("!="), sym("unique"), 0],
+                                [sym("!="), [sym("tc-load"), sym("sandbox")], 2],
+                                [sym("u<="), [sym("+"), sym("n"), sym("count")], [sym("load"), sym("i64"), sym("p"), 11]],
+                                [sym("!="), [sym("call"), "rt_w1d_strbuf_writable", sym("sb")], 0]
+                            ],
+                            [sym("tailcall"), "rt_w1d_strbuf_backref_commit", sym("sb"), sym("dist"), sym("count"), sym("n")]
+                        ],
+                        [
+                            sym("let-mv"),
+                            [[sym("out"), sym("val")], [sym("used"), sym("i64")]],
+                            [sym("call"), "rt_w1d_strbuf_reserve", sym("sb"), sym("count"), sym("unique")],
+                            [
+                                sym("tailcall"),
+                                "rt_w1d_strbuf_backref_commit",
+                                sym("out"),
+                                sym("dist"),
+                                sym("count"),
+                                sym("used")
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_strbuf_push_backref",
+            [[sym("sb"), sym("val")], [sym("distance"), sym("val")], [sym("length"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("tailcall"), "rt_w1d_strbuf_push_backref", sym("sb"), sym("distance"), sym("length"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_fbip_strbuf_push_backref",
+            [[sym("sb"), sym("val")], [sym("distance"), sym("val")], [sym("length"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("tailcall"), "rt_w1d_strbuf_push_backref", sym("sb"), sym("distance"), sym("length"), 1]
+        ]
+    ]
+
 # Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,
 # word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 def xa_air_rt_w1d_bytes_routines():
@@ -5145,7 +5354,8 @@ def xa_air_rt_w1d_bytes_routines():
             xa_air_rt_w1d_bytes_part_10(),
             xa_air_rt_w1d_bytes_part_11(),
             xa_air_rt_w1d_bytes_part_12(),
-            xa_air_rt_w1d_bytes_part_13()
+            xa_air_rt_w1d_bytes_part_13(),
+            xa_air_rt_w1d_bytes_backref()
         ]
     )
 

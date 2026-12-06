@@ -3132,6 +3132,8 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(2, strbufPushStrBang)
 	case "rt_b_strbuf_push_slice", "rt_fbip_strbuf_push_slice":
 		return alCons(4, strbufPushSliceBang)
+	case "rt_b_strbuf_push_backref", "rt_fbip_strbuf_push_backref":
+		return alCons(3, strbufPushBackrefBang)
 	case "rt_b_strbuf_push_i64", "rt_fbip_strbuf_push_i64":
 		return alCons(2, strbufPushI64Bang)
 	case "rt_b_strbuf_clear", "rt_fbip_strbuf_clear":
