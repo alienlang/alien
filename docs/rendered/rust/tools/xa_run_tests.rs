@@ -1623,6 +1623,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
         "src/xa_comp_mod.aln",
+        "src/xa_comp_modscope.aln",
         "src/xa_acr_driver.aln",
         "src/xa_acr_x64_switch.aln",
         "src/xa_acr_a64_switch.aln",

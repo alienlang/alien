@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Opus 5ecd84c6 MEDIUM): an `:only` import of a module's exported macro named like a top-level trait method
+;; captures the method's calls in the importing module just like a function import does.
+(trait (Foo a) (bar ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
+(module mb (export bar) (defmacro bar (x) (list '+ x 1000)))
+(module mc (export f) (import mb :only (bar)) (def f () -> i64 (bar 5)))
+(import mc)
+(def main () -> (list i64) (list (f) (bar 5)))

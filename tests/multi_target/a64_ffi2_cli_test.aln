@@ -802,20 +802,37 @@
          (st5 (chk st4 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
                              (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
                    "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview"))
+         (plan (slurp (pj out "xcframework-plan.json")))
+         (st6 (chk st5 (and (all-subs plan (list "\"output\":\"../swift_exact/ExactMarkdown.xcframework\""
+                                                "\"-output\",\"../swift_exact/ExactMarkdown.xcframework\""))
+                             (not (s/contains plan pkg)))
+                   "SwiftPM plan names a package outside --out by a portable relative path"))
+         (same-out (pj tdir "xcf_same"))
+         (r-same (run (append argv (list "--name" "ExactMarkdown" "--out" same-out "--emit-swift-package" same-out
+                                         "--minos-macos" "15.1" "--minos-ios" "18.2"))))
+         (plan-same (slurp (pj same-out "xcframework-plan.json")))
+         (st7 (chk st6 (and (ok-p r-same) (all-subs plan-same (list "\"output\":\"ExactMarkdown.xcframework\"")))
+                   (cat "SwiftPM plan names a package equal to --out without a path prefix"
+                        (if (ok-p r-same) "" (cat ": " (s/trim (combined-out r-same)))))))
          (bad-out (pj tdir "xcf_invalid"))
          (bad-pkg (pj tdir "swift_invalid"))
          (bad-argv (append argv (list "--out" bad-out "--emit-swift-package" bad-pkg))))
-    (check-swift-package-rejections st5 bad-argv bad-out bad-pkg
+    (check-swift-package-rejections st7 bad-argv bad-out bad-pkg
       (list (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "")
             (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15..1")
             (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15.1\"\n")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15")
             (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" ".18")
             (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.")
             (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.2.0.1")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.256")
             (list "--name Swift collides" "--name" "Swift")
             (list "--name XCTest collides" "--name" "XCTest")
             (list "--name _ collides" "--name" "_")
+            (list "--name Foundation collides" "--name" "Foundation")
+            (list "--name uikit collides" "--name" "uikit")
             (list "--name ExactMarkdownKitSwift collides" "--name" "ExactMarkdownKitSwift")
+            (list "--name exactmarkdownkitswift collides" "--name" "exactmarkdownkitswift")
             (list "--name ExactMarkdownKitSwiftTests collides" "--name" "ExactMarkdownKitSwiftTests")))))
 
 ;; ------------------------------------------------------------------------------------------------

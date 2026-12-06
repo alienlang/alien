@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 665 fns, 0 structs | 246 effectful]
+// [Alien pure view (js) | 666 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2946,6 +2946,7 @@ function xacCompilerModules() {
     "xa_comp_o2_noalloc.aln",
     "xa_comp_caps.aln",
     "xa_comp_mod.aln",
+    "xa_comp_modscope.aln",
     "xa_acr_driver.aln",
     "xa_acr_x64_switch.aln",
     "xa_acr_a64_switch.aln",
@@ -7896,7 +7897,11 @@ function xacMacroRunSnapshot(runner, entry, src) {
   }
 }
 
-/** Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. */
+/**
+ * Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
+ * compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
+ * so a later build compiles the original source instead of reusing privacy-losing text.
+ */
 // local
 /** @param {unknown} runner @param {unknown} ctx @param {string} path @param {string} src @caps (!fs !exec !try) @returns {unknown} */
 function xacMacroProgram(runner, ctx, path, src) {
@@ -7909,12 +7914,19 @@ function xacMacroProgram(runner, ctx, path, src) {
       return [0n, hit, ""];
     } else {
       const r = xacMacroRunSnapshot(runner, "xa-expand-program-source", src);
-      if ((nth(0n, r) === 0n)) {
+      if (((nth(0n, r) === 0n) && (!(al_truthy(xacMacroNocacheP(nth(1n, r))))))) {
         xacMacroPublish(ctx, entry, nth(1n, r));
       }
       return r;
     }
   }
+}
+
+/** Whether an expansion carries the compiler's non-cacheable marker line. */
+// local
+/** @param {string} txt @returns {boolean} */
+function xacMacroNocacheP(txt) {
+  return stringEqAt(txt, 0n, ";; xa-mod-flat:");
 }
 
 /** Release the staging snapshot of an expansion. It never points at a cache entry. */
@@ -7965,7 +7977,8 @@ function xacExpandMacroInput(opts, runner, srcPath, src, bundle, required) {
   if ((al_truthy(ctx) || al_truthy(required))) {
     const r = xacMacroProgram(runner, ctx, srcPath, src);
     if ((nth(0n, r) === 0n)) {
-      if (((!al_truthy(required)) && al_truthy(xacExpandedHasDefmacroP(nth(1n, r))))) {
+      if (((!al_truthy(required)) &&
+        (al_truthy(xacExpandedHasDefmacroP(nth(1n, r))) || al_truthy(xacMacroNocacheP(nth(1n, r)))))) {
         return cons(sym("direct"), srcPath);
       } else {
         return xacLetOkWith(e((al_truthy(required) ? cons(sym("err"), e) : cons(sym("direct"), srcPath))), (stage(xacStageSource(nth(1n, r))))(), cons(sym("expanded"), stage));

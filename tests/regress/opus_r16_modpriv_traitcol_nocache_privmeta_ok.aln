@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Neon 3e4e1e6c MEDIUM-1): a module whose private macros force whole-program expansion keeps the privacy of
+;; the helpers struct/data/trait expansion generates later (accessors, updaters, variant accessors, impl helpers and
+;; specializations of a private generic), and every one of them still serves the module's exported API.
+(module m
+  (export Pt pt-x total rank-sum mid)
+  (defmacro twice (e) (list '+ e e))
+  (struct Pt (x i64) (y i64))
+  (data Sz (Small (n i64)) (Big (n i64)))
+  (trait (Rank a) (rank ((v a)) -> i64))
+  (impl (Rank i64) (def rank ((v i64)) -> i64 (twice v)))
+  (impl (Rank Sz) (def rank ((v Sz)) -> i64 (match v ((Small n) n) ((Big n) (* 100 n)))))
+  (def- (sum-ranks (a Rank)) ((xs (list a))) -> i64 (if (null xs) 0 (+ (rank (car xs)) (sum-ranks (cdr xs)))))
+  (def- ints () -> (list i64) (list 1 2 3))
+  (def- sizes () -> (list Sz) (list (Small 4) (Big 5)))
+  (def total ((p Pt)) -> i64 (twice (+ (pt-x p) (pt-y (pt-with-y p 7)))))
+  (def rank-sum () -> i64 (+ (sum-ranks (ints)) (sum-ranks (sizes))))
+  (def mid ((a i64) (b i64)) -> Pt (make-pt a b)))
+(import m :as m)
+(def main () -> (list i64) (list (m/total (m/mid 2 9)) (m/rank-sum) (m/pt-x (m/mid 5 6))))
