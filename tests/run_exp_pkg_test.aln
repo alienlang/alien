@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -218,6 +218,11 @@
 ;;;         hostile suite (tests/exp_rope_crdt_hostile_test.aln: crafted attacks + 64,000 mutated
 ;;;         wire-frame decodes, 0 raises, < 2 s per input, peak RSS < 1 GiB) at -O2 and -O2 GC64K, and the live
 ;;;         git merge-file differential (tests/exp_rope_crdt_oracle_test.aln, [SKIP] without git).
+;;;   http2    exp.hpack, exp.http2 and exp.websocket: zero-caps strict compiles of the six modules, the RFC 7541/9113/6455
+;;;         vector suite with its digest pinned across modes and the review-regression suite
+;;;         (tests/exp_h2_ws_regress_test.aln) (-O1/-O2/GC64K, AArch64 under qemu), the Huffman limit allocation bound
+;;;         (ALLOC_BYTES <= 32 MiB), and the hostile + 100,000-mutant fuzz suite with live Go x/net/http2/hpack and Node
+;;;         oracles (-O1/-O2/GC64K; 5,000 mutants on AArch64 under qemu).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2868,6 +2873,44 @@
       "tests/exp_rope_crdt_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (list 'o2 'o2gc))
     (run-ropecrdt-oracle repo-dir alien)))
 
+;; The pinned digest line of tests/exp_h2_ws_test.aln (identical in every mode and on AArch64).
+(def- h2ws-digest-marker () -> str
+  "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
+
+;; Builds the HTTP/2 and WebSocket hostile suite for aarch64-linux -O2 and runs its crafted attacks, oracles and 5,000
+;; mutants under qemu-aarch64 ([SKIP] without it).
+(def- run-h2ws-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_h2_ws_hostile aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_h2_ws_hostile_a64"))
+             (t1 (run-marker-check repo-dir "exp_h2_ws_hostile build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro,fs,exec" "--lib-dir" "lib"
+                         "--file" "tests/exp_h2_ws_hostile_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_h2_ws_hostile 5,000 mutants aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "main" "--" "5000") nil "H2WS_HOSTILE_OK ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section http2: zero-caps strict compiles of the HPACK, HTTP/2 and WebSocket modules, the RFC vector suite (digest
+;; pinned across modes) and the review regressions in every mode and on AArch64, the Huffman limit allocation bound,
+;; and the hostile + mutation-fuzz suite with live Go/Node oracles in every mode and on AArch64.
+(def run-http2 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir (list "hpack_huff" "hpack" "http2_frame" "http2_fields" "http2" "websocket"))
+    (run-modes repo-dir alien "exp_h2_ws RFC 7541/9113/6455 vectors (pinned digest)" "tests/exp_h2_ws_test.aln"
+      (list "--strict-types" "--caps" "none") (h2ws-digest-marker) (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_h2_ws" "tests/exp_h2_ws_test.aln" (h2ws-digest-marker))
+    (run-modes repo-dir alien "exp_h2_ws_regress review-finding reproducers" "tests/exp_h2_ws_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_h2_ws_regress" "tests/exp_h2_ws_regress_test.aln")
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_h2_ws_regress Huffman limit allocation" "tests/exp_h2_ws_regress_test.aln"
+      (list "--strict-types" "--caps" "none") (list "huff-alloc") "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0) (all-modes))
+    (run-modes repo-dir alien "exp_h2_ws_hostile crafted attacks + 100,000 mutants + Go/Node oracles" "tests/exp_h2_ws_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,try,fs-ro,fs,exec") "H2WS_HOSTILE_OK ALL_TESTS_PASSED" (all-modes))
+    (run-h2ws-hostile-a64 repo-dir alien tmp-dir)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -2944,8 +2987,9 @@
          (t69 (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68))
          (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69) t69))
          (t71 (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70))
-         (t72 (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71)))
-    (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72)))
+         (t72 (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71))
+         (t73 (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72)))
+    (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3216,7 +3260,7 @@
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt"))
+        "ropecrdt" "http2"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3288,7 +3332,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
