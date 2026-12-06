@@ -124,9 +124,13 @@
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
 ;;;   dw       AlienDW M1a+M1b suite (tests/dw/run_dw_tests.aln), the round-54 SQL frontend, mixed numeric comparison,
-;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln) and the round-56 zone-map
+;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln), the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
-;;;            both --strict-types --caps none, every mode plus AArch64 -O2 under qemu-aarch64.
+;;;            the Wave 5B HLL, CBO and string-dictionary regressions (tests/dw/dw_w5b_r62_regress_test.aln)
+;;;            and the round-68 Wave 6A SQL engine regressions (tests/dw/dw_r68_regress_test.aln: window frame peers,
+;;;            set-op numeric promotion and CTE materialization, integer division, non-finite literals, LAG/LEAD
+;;;            defaults, flat set-op chains, stable ORDER BY), all --strict-types --caps none, every mode plus AArch64
+;;;            -O2 under qemu-aarch64.
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
@@ -233,8 +237,9 @@
 ;;;         wire-frame decodes, 0 raises, < 2 s per input, peak RSS < 1 GiB) at -O2 and -O2 GC64K, and the live
 ;;;         git merge-file differential (tests/exp_rope_crdt_oracle_test.aln, [SKIP] without git).
 ;;;   http2    exp.hpack, exp.http2 and exp.websocket: zero-caps strict compiles of the six modules, the RFC 7541/9113/6455
-;;;         vector suite with its digest pinned across modes and the review-regression suite
-;;;         (tests/exp_h2_ws_regress_test.aln) (-O1/-O2/GC64K, AArch64 under qemu), the Huffman limit allocation bound
+;;;         vector suite with its digest pinned across modes and the review-regression suites
+;;;         (tests/exp_h2_ws_regress_test.aln, and tests/exp_h2_ws_r68_regress_test.aln for GOAWAY races, pushes on reset
+;;;         streams, pruned tombstones and reserved-stream WINDOW_UPDATE) (-O1/-O2/GC64K, AArch64 under qemu), the Huffman limit allocation bound
 ;;;         (ALLOC_BYTES <= 32 MiB), and the hostile + 100,000-mutant fuzz suite with live Go x/net/http2/hpack and Node
 ;;;         oracles (-O1/-O2/GC64K; 5,000 mutants on AArch64 under qemu).
 ;;;   peg      exp.peg, exp.peg_syntax and exp.peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
@@ -2200,9 +2205,9 @@
     (append (cons alien (mode-flags mode)) (list "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file" "tests/exp_pdf_hostile_test.aln" "--run" "fuzz"))
     nil "PDF_FUZZ_ALL_OK" tally))
 
-;; Section dw: the AlienDW M1a-W5C suite (its file and lock tests need the default capabilities) and the round-54,
-;; round-56, Wave-5B R62 and round-87 strict pure regressions in every mode, plus the regressions on AArch64 -O2
-;; under qemu-aarch64.
+;; Section dw: the AlienDW M1a-W6D suite (its file and lock tests need the default capabilities) and the round-54,
+;; round-56, Wave-5B R62, round-68 and round-87 strict pure regressions in every mode, plus the regressions on AArch64
+;; -O2 under qemu-aarch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W6D suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6D TEST SUITE: 21 / 21 PASS"
@@ -2216,6 +2221,9 @@
     (run-modes repo-dir alien "dw_w5b_r62 regressions --strict-types --caps none" "tests/dw/dw_w5b_r62_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_W5B_R62_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_w5b_r62" "tests/dw/dw_w5b_r62_regress_test.aln")
+    (run-modes repo-dir alien "dw_r68 Wave 6A SQL engine regressions --strict-types --caps none" "tests/dw/dw_r68_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "DW_R68_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_r68" "tests/dw/dw_r68_regress_test.aln")
     (run-modes repo-dir alien "dw_r87 multimodal regressions --strict-types --caps none"
       "tests/dw/dw_r87_multimodal_regress_test.aln" (list "--strict-types" "--caps" "none") "DW_R87_OK ALL_TESTS_PASSED"
       (all-modes))
@@ -3132,6 +3140,9 @@
     (run-modes repo-dir alien "exp_h2_ws_regress review-finding reproducers" "tests/exp_h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_h2_ws_regress" "tests/exp_h2_ws_regress_test.aln")
+    (run-modes repo-dir alien "exp_h2_ws_r68 GOAWAY race, reset-stream push, pruned tombstone and reserved-stream reproducers"
+      "tests/exp_h2_ws_r68_regress_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_h2_ws_r68" "tests/exp_h2_ws_r68_regress_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_h2_ws_regress Huffman limit allocation" "tests/exp_h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") (list "huff-alloc") "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0) (all-modes))
     (run-modes repo-dir alien "exp_h2_ws_hostile crafted attacks + 100,000 mutants + Go/Node oracles" "tests/exp_h2_ws_hostile_test.aln"
