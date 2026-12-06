@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 9 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 10 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -37,13 +37,19 @@ export function xaoGuardKeepAll(forms: readonly unknown[]): unknown {
   return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n, n, n, 0n], null];
 }
 
-/**
- * Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
- * top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
- * otherwise defs that call known macros are kept verbatim and restored by position.
- */
+/** Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes. */
 export function xaoOptimizeProgramGuardedRes(forms: readonly unknown[], laws: unknown, maxIters: bigint, nodeCap: bigint, requireLeanCert: boolean, res: readonly unknown[]): unknown {
-  if ((al_truthy(al_at(res, 1n)) || al_truthy(al_at(res, 4n)))) {
+  return xaoOptimizeProgramGuardedResLg(forms, laws, maxIters, nodeCap, requireLeanCert, res, al_bool((!al_truthy(requireLeanCert))));
+}
+
+/**
+ * Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+ * trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+ * macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+ * known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+ */
+export function xaoOptimizeProgramGuardedResLg(forms: readonly unknown[], laws: unknown, maxIters: bigint, nodeCap: bigint, requireLeanCert: boolean, res: readonly unknown[], litget: boolean): unknown {
+  if ((al_truthy(al_at(res, 1n)) || al_truthy(al_at(res, 4n)) || al_truthy(xaoT15UnsafeFormsP(forms)))) {
     return xaoGuardKeepAll(forms);
   } else {
     const sc = xaoMgScanToplevel(forms, null, al_at(res, 0n));
@@ -55,7 +61,7 @@ export function xaoOptimizeProgramGuardedRes(forms: readonly unknown[], laws: un
       const modTdecls = ((al_len(res) > 5n) ? al_at(res, 5n) : new Map());
       const shadow = xaoShadowMerge(al_at(res, 3n), xaoCollectTopShadow(forms, new Map()));
       if ((al_len(macros) === 0n)) {
-        return xaoOptimizeProgramCertWithShadowExT(
+        return xaoOptimizeProgramCertWithShadowExTl(
           forms,
           laws,
           maxIters,
@@ -63,12 +69,13 @@ export function xaoOptimizeProgramGuardedRes(forms: readonly unknown[], laws: un
           requireLeanCert,
           shadow,
           modExps1,
-          modTdecls
+          modTdecls,
+          litget
         );
       } else {
         const [pforms, n] = xaoMgProtectLoop(forms, macros, null, 0n);
         if ((n === 0n)) {
-          return xaoOptimizeProgramCertWithShadowExT(
+          return xaoOptimizeProgramCertWithShadowExTl(
             forms,
             laws,
             maxIters,
@@ -76,10 +83,11 @@ export function xaoOptimizeProgramGuardedRes(forms: readonly unknown[], laws: un
             requireLeanCert,
             shadow,
             modExps1,
-            modTdecls
+            modTdecls,
+            litget
           );
         } else {
-          const [oforms, sv, crecs] = xaoOptimizeProgramCertWithShadowExT(
+          const [oforms, sv, crecs] = xaoOptimizeProgramCertWithShadowExTl(
   pforms,
   laws,
   maxIters,
@@ -87,7 +95,8 @@ export function xaoOptimizeProgramGuardedRes(forms: readonly unknown[], laws: un
   requireLeanCert,
   shadow,
   modExps1,
-  modTdecls
+  modTdecls,
+  litget
 );
           const rr = xaoMgRestoreLoop(forms, oforms, macros, null);
           if ((head(rr) === null)) {
@@ -170,10 +179,10 @@ export function xaoParseProgramFile(inPath: string, libDirs: XaoStrList): [boole
 /** Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats. */
 /** @caps (!io !fs !try) */
 export function xaoRunOptimizeFile(opts: XaoOptsMap): bigint {
-  const inPath = opts.get("file");
-  const lawsPath = opts.get("laws");
-  const leanProofPath = opts.get("emit-lean-proof");
-  const libDirs = reverse(opts.get("lib-dirs"));
+  const inPath = (opts.get("file") ?? null);
+  const lawsPath = (opts.get("laws") ?? null);
+  const leanProofPath = (opts.get("emit-lean-proof") ?? null);
+  const libDirs = reverse((opts.get("lib-dirs") ?? null));
   const libErr = xaoValidateLibDirs(libDirs);
   if ((inPath === null)) {
     return xaoErr("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)");
@@ -196,11 +205,11 @@ export function xaoRunOptimizeFile(opts: XaoOptsMap): bigint {
         )
       ))(pf(xaoParseProgramFile(inPath, libDirs))),
       (() => {
-        const iters = opts.get("iters");
-        const ncap = opts.get("node-cap");
-        const outPath = opts.get("out");
-        const wantStats = opts.get("stats");
-        const [oforms, sv, crecs] = xaoOptimizeProgramGuardedRes(al_at(pf, 0n), laws, iters, ncap, al_bool((!(leanProofPath === null))), al_at(pf, 1n));
+        const iters = (opts.get("iters") ?? null);
+        const ncap = (opts.get("node-cap") ?? null);
+        const outPath = (opts.get("out") ?? null);
+        const wantStats = (opts.get("stats") ?? null);
+        const [oforms, sv, crecs] = xaoOptimizeProgramGuardedResLg(al_at(pf, 0n), laws, iters, ncap, al_bool((!(leanProofPath === null))), al_at(pf, 1n), (al_bool((leanProofPath === null)) && al_bool((!(al_truthy((opts.get("equiv-orig") ?? null)))))));
         const dcnt = al_at(sv, 0n);
         const rcnt = al_at(sv, 1n);
         const vcnt = al_at(sv, 2n);
@@ -246,7 +255,7 @@ export function xaCliMain(): unknown {
     return xaoLetOkOr(
       xaoErr,
       (opts(xaoParseArgsLoop(args, xaoDefaultOpts())))(),
-      (al_truthy(opts.get("help")) ? xaoPrintHelp() : (al_truthy(opts.get("list-builtin-law-definitions")) ? xaoListBuiltinLaws(true) : (al_truthy(opts.get("list-builtin-laws")) ? xaoListBuiltinLaws(null) : (al_truthy(opts.get("self-test-in")) ? xaoRunSelfTestInGuarded(opts.get("self-test-in")) : (al_truthy(opts.get("self-test")) ? xaoRunSelfTest() : xaoRunOptimizeFile(opts))))))
+      (al_truthy((opts.get("help") ?? null)) ? xaoPrintHelp() : (al_truthy((opts.get("list-builtin-law-definitions") ?? null)) ? xaoListBuiltinLaws(true) : (al_truthy((opts.get("list-builtin-laws") ?? null)) ? xaoListBuiltinLaws(null) : (al_truthy((opts.get("self-test-in") ?? null)) ? xaoRunSelfTestInGuarded((opts.get("self-test-in") ?? null)) : (al_truthy((opts.get("self-test") ?? null)) ? xaoRunSelfTest() : xaoRunOptimizeFile(opts))))))
     );
   }
 }

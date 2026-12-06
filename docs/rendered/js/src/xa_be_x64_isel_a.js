@@ -450,7 +450,7 @@ function xaBeX64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, t
     const vid0 = xaAirRaVmapGet(vmap, pname);
     const vid = ((vid0 === null) ? -1n : vid0);
     const liveP = ((vid >= 0n) ? xaBeX64LiveVidP(liveM, vid) : null);
-    const locRaw = ((!al_truthy(liveP)) ? null : locMap.get(vid));
+    const locRaw = ((!al_truthy(liveP)) ? null : (locMap.get(vid) ?? null));
     const loc = (
       ((!(locRaw === null)) && al_truthy(simdP) && al_truthy(xaAirRaRawSlotP(locRaw)))
         ? [sym("simd-slot"), nth(1n, locRaw)]
@@ -555,7 +555,7 @@ function xaBeX64CloSelfPairs(vids, locMap, liveM, acc) {
   } else {
     const vid = head(vids);
     const liveP = xaBeX64LiveVidP(liveM, vid);
-    const loc = (al_truthy(liveP) ? locMap.get(vid) : null);
+    const loc = (al_truthy(liveP) ? (locMap.get(vid) ?? null) : null);
     return xaBeX64CloSelfPairs(tail(vids), locMap, liveM, ((loc === null) ? acc : cons(cons(loc, "r10"), acc)));
   }
 }
@@ -2059,7 +2059,7 @@ function xaBeX64SavePlanMap(plan, m) {
 /** Save pairs `((reg save-loc rk) ...)` the RA planned for the cold safepoint at linear position `ipos`, or nil. */
 function xaBeX64CspSaves(ctx, ipos) {
   if ((al_len(ctx) > 11n)) {
-    return (al_at(ctx, 11n)).get(ipos);
+    return ((al_at(ctx, 11n)).get(ipos) ?? null);
   } else {
     return null;
   }
@@ -2554,7 +2554,7 @@ function xaBeX64EmitCloNew(dstXloc, args, fnLblMap, locMap, vmap, fr, dataMap, s
     }
   } else {
     const flbl = xaBeX64FnLbl(fname, fnLblMap);
-    const fh = ((fnLblMap === null) ? null : fnLblMap.get(fname));
+    const fh = ((fnLblMap === null) ? null : (fnLblMap.get(fname) ?? null));
     const arity = ((fh === null) ? 0n : nth(2n, fh));
     const cloOff = xaBeX64StageSlotOff(fr, 0n);
     const st1 = xaBeX64StageArgsLoop(envs, 1n, xaBeX64FrStageStart(fr), locMap, vmap, fr, dataMap, st);
@@ -2595,7 +2595,7 @@ function xaBeX64SplitCallArgs(args, gidx, fidx, eidx, vmap, valtbl, locMap, regP
       if ((fidx < 8n)) {
         const dstReg = nth(fidx, tfp);
         if (al_eq(tag, sym("var"))) {
-          const loc0 = locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op)));
+          const loc0 = (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op))) ?? null);
           const loc = (
             (al_truthy(simdP) && al_truthy(xaAirRaRawSlotP(loc0)))
               ? [sym("simd-slot"), nth(1n, loc0)]
@@ -2613,7 +2613,7 @@ function xaBeX64SplitCallArgs(args, gidx, fidx, eidx, vmap, valtbl, locMap, regP
     } else if ((gidx < 6n)) {
       const dstReg = nth(gidx, targs);
       if (al_eq(tag, sym("var"))) {
-        const loc = locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op)));
+        const loc = (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op))) ?? null);
         return xaBeX64SplitCallArgs(tail(args), al_wrap((gidx + 1n)), fidx, eidx, vmap, valtbl, locMap, cons(cons(dstReg, loc), regPairs), immRegs, extras);
       } else {
         return xaBeX64SplitCallArgs(tail(args), al_wrap((gidx + 1n)), fidx, eidx, vmap, valtbl, locMap, regPairs, cons(cons(dstReg, op), immRegs), extras);
@@ -2951,7 +2951,7 @@ function xaBeX64SplitRecvDsts(dsts, locMap, vmap, fr, fidx, gprRa, gprXl, gprLiv
     const fpOrSimd = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
     const vid = xaAirRaVmapGet(vmap, dname);
     const liveP = xaBeX64LiveVidP(xaBeX64FrLiveM(fr), vid);
-    const loc0 = locMap.get(vid);
+    const loc0 = (locMap.get(vid) ?? null);
     const loc = (
       (al_eq(rk, sym("simd")) && al_truthy(xaAirRaRawSlotP(loc0)))
         ? [sym("simd-slot"), nth(1n, loc0)]
@@ -3130,7 +3130,7 @@ function xaBeX64EmitCallClo(dsts, args, locMap, vmap, fr, valtbl, dataMap, st) {
     })();
     const cloPair = (
       al_eq(xaAirVOpTag(opClo), sym("var"))
-        ? [cons("r10", locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))]
+        ? [cons("r10", (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))) ?? null))]
         : null
     );
     const st2 = xaBeX64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
@@ -3567,7 +3567,7 @@ function xaBeX64SplitCRegArgs(items, win64P, vmap, locMap, regPairs, immRegs) {
     } else {
       const dname = (al_equal(cls, "fpr") ? xaBeX64CFprName(slot) : xaBeX64CGprName(slot, win64P));
       if (al_eq(xaAirVOpTag(op), sym("var"))) {
-        const srcLoc = locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op)));
+        const srcLoc = (locMap.get(xaAirRaVmapGet(vmap, xaAirVOpArg1(op))) ?? null);
         return xaBeX64SplitCRegArgs(tail(items), win64P, vmap, locMap, cons(cons(dname, srcLoc), regPairs), immRegs);
       } else {
         return xaBeX64SplitCRegArgs(tail(items), win64P, vmap, locMap, regPairs, cons(cons(dname, op), immRegs));

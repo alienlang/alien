@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 89 fns, 0 structs | 67 effectful]
 // effects: sys-exec=36
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -478,32 +480,44 @@ pub fn xar_okstr(ok: Val, err: Val) -> Val {
     }
 }
 
-/// Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
+/// Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 // !caps: (!io !fs !exec)
 pub fn xar_preflight_td(td: Val) -> Val {
-    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---");
+    print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---");
     {
         let py = xar_which("python3");
         let nd = xar_which("node");
+        let tsc = xar_which("tsc");
         let gf = xar_which("gofmt");
         let el = xar_which("erlc");
+        let erl = xar_which("erl");
         let rs = xar_which("rustc");
         let gp = xar_which("g++");
         let go = xar_which("go");
+        let sw = xar_which("swiftc");
+        let kt = xar_which("kotlinc");
         xar_write_tool_cache(td, "go", go);
         xar_write_tool_cache(td, "python3", py);
         xar_write_tool_cache(td, "node", nd);
+        xar_write_tool_cache(td, "tsc", tsc);
         xar_write_tool_cache(td, "gofmt", gf);
         xar_write_tool_cache(td, "erlc", el);
+        xar_write_tool_cache(td, "erl", erl);
         xar_write_tool_cache(td, "rustc", rs);
         xar_write_tool_cache(td, "g++", gp);
+        xar_write_tool_cache(td, "swiftc", sw);
+        xar_write_tool_cache(td, "kotlinc", kt);
         print(concat("  python3: ", (if (py == "") { "MISSING" } else { py })));
         print(concat("  node: ", (if (nd == "") { "MISSING" } else { nd })));
+        print(concat("  tsc: ", (if (tsc == "") { "MISSING" } else { tsc })));
         print(concat("  gofmt: ", (if (gf == "") { "MISSING" } else { gf })));
         print(concat("  erlc: ", (if (el == "") { "MISSING" } else { el })));
+        print(concat("  erl: ", (if (erl == "") { "MISSING" } else { erl })));
         print(concat("  rustc: ", (if (rs == "") { "MISSING" } else { rs })));
         print(concat("  g++: ", (if (gp == "") { "MISSING" } else { gp })));
         print(concat("  go: ", (if (go == "") { "MISSING" } else { go })));
+        print(concat("  swiftc: ", (if (sw == "") { "MISSING" } else { sw })));
+        print(concat("  kotlinc: ", (if (kt == "") { "MISSING" } else { kt })));
     }
     print("--- end preflight ---")
 }
@@ -512,18 +526,26 @@ pub fn xar_preflight_td(td: Val) -> Val {
 /// were found.
 // !caps: (!io !fs-ro !exec)
 pub fn xar_preflight() -> Val {
-    print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---");
+    print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/g++/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---");
     {
         let py = xar_which("python3");
         let nd = xar_which("node");
+        let tsc = xar_which("tsc");
         let gf = xar_which("gofmt");
         let el = xar_which("erlc");
+        let erl = xar_which("erl");
         let gp = xar_which("g++");
+        let sw = xar_which("swiftc");
+        let kt = xar_which("kotlinc");
         print(concat("  python3: ", (if (py == "") { "MISSING" } else { py })));
         print(concat("  node: ", (if (nd == "") { "MISSING" } else { nd })));
+        print(concat("  tsc: ", (if (tsc == "") { "MISSING" } else { tsc })));
         print(concat("  gofmt: ", (if (gf == "") { "MISSING" } else { gf })));
         print(concat("  erlc: ", (if (el == "") { "MISSING" } else { el })));
+        print(concat("  erl: ", (if (erl == "") { "MISSING" } else { erl })));
         print(concat("  g++: ", (if (gp == "") { "MISSING" } else { gp })));
+        print(concat("  swiftc: ", (if (sw == "") { "MISSING" } else { sw })));
+        print(concat("  kotlinc: ", (if (kt == "") { "MISSING" } else { kt })));
     }
     print("--- end preflight ---")
 }
@@ -2973,8 +2995,8 @@ pub fn xar_st_compact_shadow_kept_p(src: String) -> bool {
 
 /// Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
 /// container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
-/// and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
-// !caps: (!io !fs !exec)
+/// compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
+// !caps: (!io !fs !exec !try)
 pub fn xar_st_containers_and_helpers(td: Val) -> Val {
     let src = concat("(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n", "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n", "  (let* (((u (!vec i64)) v)\n", "         (a (map-get-or m \"a\" 99))\n", "         (b (get-or m \"nilk\" 99))\n", "         (c (map-get-or m \"missing\" 7))\n", "         (d (vec-get-or u -1 -1))\n", "         (e (vec-get-or u 9 -5))\n", "         (f (pvec-get-or p 0 -2))\n", "         (g (pvec-get-or p -9 -3))\n", "         (h (list-head-or xs 11))\n", "         (k (list-head-or nil 13)))\n", "    (list a b c d e f g h k)))\n", "(def parse-demo ((s str)) (try-parse-lisp s))\n", "(def run-demo ()\n", "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n");
     let pres = xar_parse_lisp(src);
@@ -3132,11 +3154,13 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("containers-and-helpers", ok, if al_truthy(&(ok)) {
+                let ok_orig = xar_st_report("containers-and-helpers", ok, if al_truthy(&(ok)) {
                     "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
                 } else {
                     concat("py=", py_ok.to_string(), ":", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", js_ok.to_string(), ":", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " ts=", ts_ok.to_string(), " rs=", rs_ok.to_string(), " go=", go_ok.to_string(), ":", go_fmt_err, " erl=", erl_ok.to_string(), ":", erlc_err, " cmp=", cmp_ok.to_string(), " sh=", sh_ok.to_string())
-                })
+                });
+                let ok_t15 = xar_t15_test_run(td);
+                (if al_truthy(&(ok_orig)) { ok_t15 } else { None })
             })
         })
     }

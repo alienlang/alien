@@ -252,7 +252,7 @@ export function runClient(srvPort: Port, cliPort: Port): readonly unknown[] {
       ]
     ]
   ];
-  const m: PayloadMap = new Map([
+  const m: PayloadMap = new Map<any, any>([
     [sym("kind"), sym("shipped-ast")],
     [sym("n"), 1000000000000000000000000000000n],
     [sym("v"), [10n, 20n, 30n, 40n]]

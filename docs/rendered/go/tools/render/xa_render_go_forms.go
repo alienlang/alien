@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -226,13 +226,47 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -256,7 +290,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -276,10 +310,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -304,6 +340,28 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Emit a rendered Go expression as a `return` statement in return mode or a bare call / `_ =` statement in void mode.
 func xarGoEmitRetStr(s any, mode any, lvl any, _multiRet any) any {
@@ -339,9 +397,9 @@ func xarGoEmitLetLine(nm any, rstr any, tyS any, isU any, pad any) any {
 }
 
 // Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Go names for the LHS bindings.
-func xarGoLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, any) {
+func xarGoLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, any, any) {
 	if (bnds == nil) {
-		return reverse(acc), env
+		return reverse(acc), env, stbl
 	} else {
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
@@ -350,8 +408,10 @@ func xarGoLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, 
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
 		nm, env2 := xarGoEnvAllocWild(sym, env)
 		tyS := func() any { if alTruthy(hasTy) { return xarGoRenderType(ty, xarEnvKw(env), outerEnv, stbl) }; return nil }()
+		ity := func() any { if (tyS == nil) { return xarT15GoLetInferredTy(rhs, outerEnv, stbl) }; return tyS }()
+		stbl2 := func() any { if ((!(stbl == nil)) && stringp(ity) && (!(alEqual(nm, "_"))) && (!(alEqual(ity, "any")))) { return alPut(stbl, alCat("__go_ltype_", nm), ity) }; return stbl }()
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
-		return xarGoLetPrepLoop(alTail(bnds), outerEnv, env2, stbl, alCons([]any{nm, rstr, tyS, isU}, acc))
+		return xarGoLetPrepLoop(alTail(bnds), outerEnv, env2, stbl2, alCons([]any{nm, rstr, tyS, isU}, acc))
 	}
 }
 
@@ -367,9 +427,9 @@ func xarGoEmitLetBnds(pbnds any, lvl any, acc any) any {
 }
 
 // Emit sequential `let*` bindings in Go, extending the lexical scope after each binding so later RHS forms see earlier names.
-func xarGoLetstarEmitLoop(bnds any, lvl any, env any, stbl any, acc any) (any, any) {
+func xarGoLetstarEmitLoop(bnds any, lvl any, env any, stbl any, acc any) (any, any, any) {
 	if (bnds == nil) {
-		return env, bytesConcat(reverse(acc))
+		return env, stbl, bytesConcat(reverse(acc))
 	} else {
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
@@ -379,20 +439,36 @@ func xarGoLetstarEmitLoop(bnds any, lvl any, env any, stbl any, acc any) (any, a
 		tyS := func() any { if alTruthy(hasTy) { return xarGoRenderType(ty, xarEnvKw(env), env, stbl) }; return nil }()
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
 		nm, env2 := xarGoEnvAllocWild(sym, env)
+		ity := func() any { if (tyS == nil) { return xarT15GoLetInferredTy(rhs, env, stbl) }; return tyS }()
+		stbl2 := func() any { if ((!(stbl == nil)) && stringp(ity) && (!(alEqual(nm, "_"))) && (!(alEqual(ity, "any")))) { return alPut(stbl, alCat("__go_ltype_", nm), ity) }; return stbl }()
 		line := xarGoEmitLetLine(nm, rstr, tyS, isU, xarGoIndent(lvl))
-		return xarGoLetstarEmitLoop(alTail(bnds), lvl, env2, stbl, alCons(line, acc))
+		return xarGoLetstarEmitLoop(alTail(bnds), lvl, env2, stbl2, alCons(line, acc))
+	}
+}
+
+// Check whether raw symbol `sym` appears anywhere inside AST `x` so unused Go `bind` variables can emit `_`.
+// local
+func xarGoSymInBodyP(sym any, x any) bool {
+	if symbolp(x) {
+		return alEq(x, sym)
+	} else if pairp(x) {
+		return (alTruthy(xarGoSymInBodyP(sym, alHead(x))) || alTruthy(xarGoSymInBodyP(sym, alTail(x))))
+	} else {
+		return nil
 	}
 }
 
 // Allocate Go target variable names for `mv-let`/`bind` and track whether at least one non-blank variable requires `:=`.
-func xarGoMvletBindLoop(vars any, env any, acc any, hasNonwild any) (any, any, any) {
+func xarGoMvletBindLoop(vars any, body any, env any, acc any, hasNonwild any) (any, any, any) {
 	if (vars == nil) {
 		return reverse(acc), env, hasNonwild
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
-		nm, env2 := xarGoEnvAllocWild(sym, env)
+		sym, _, _ := xarSplitLetLhs(alHead(vars))
+		useSym := func() any { if (symbolp(sym) && (!(alEqual(alStr(sym), "_"))) && (!(alTruthy(xarGoSymInBodyP(sym, body))))) { return alSym("_") }; return sym }()
+		nm, env2 := xarGoEnvAllocWild(useSym, env)
 		return xarGoMvletBindLoop(
 			alTail(vars),
+			body,
 			env2,
 			alCons(nm, acc),
 			alOr(hasNonwild, func() any { return (!(alEqual(nm, "_"))) }),
@@ -401,12 +477,12 @@ func xarGoMvletBindLoop(vars any, env any, acc any, hasNonwild any) (any, any, a
 }
 
 // Emit a Go multi-value destructuring assignment for `mv-let`/`bind`, unpacking direct `(values ...)` producers cleanly.
-func xarGoEmitMvlet(vars any, prod any, lvl any, env any, stbl any) (any, any) {
+func xarGoEmitMvlet(vars any, prod any, body any, lvl any, env any, stbl any) (any, any) {
 	pad := xarGoIndent(lvl)
 	if ((vars == nil) || (!alTruthy(xarProperListP(vars)))) {
 		return env, xarGoEmitRetStr(xarGoRenderExpr(prod, env, stbl), "void", lvl, nil)
 	} else {
-		nms, env2, hasNw := xarGoMvletBindLoop(vars, env, nil, nil)
+		nms, env2, hasNw := xarGoMvletBindLoop(vars, body, env, nil, nil)
 		op := func() any { if alTruthy(hasNw) { return " := " }; return " = " }()
 		rhs := func() any {
 			if (pairp(prod) &&
@@ -677,10 +753,10 @@ func xarGoRenderStmts(stmts any, mode any, lvl any, env any, stbl any, multiRet 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarGoRenderStmts(body, mode, lvl, env, stbl, multiRet, acc)
 				} else {
-					pbnds, env2 := xarGoLetPrepLoop(bnds, env, env, stbl, nil)
+					pbnds, env2, stbl2 := xarGoLetPrepLoop(bnds, env, env, stbl, nil)
 					cmt := func() any { if alTruthy(isPar) { return alCat(pad, "// par-let\n") }; return "" }()
 					bstr := alCat(cmt, xarGoEmitLetBnds(pbnds, lvl, nil))
-					return xarGoRenderStmts(body, mode, lvl, env2, stbl, multiRet, alCons(bstr, acc))
+					return xarGoRenderStmts(body, mode, lvl, env2, stbl2, multiRet, alCons(bstr, acc))
 				}
 			} else if (alEqual(hn, "let*") && pairp(args)) {
 				bnds := alHead(args)
@@ -688,14 +764,14 @@ func xarGoRenderStmts(stmts any, mode any, lvl any, env any, stbl any, multiRet 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarGoRenderStmts(body, mode, lvl, env, stbl, multiRet, acc)
 				} else {
-					env2, bstr := xarGoLetstarEmitLoop(bnds, lvl, env, stbl, nil)
-					return xarGoRenderStmts(body, mode, lvl, env2, stbl, multiRet, alCons(bstr, acc))
+					env2, stbl2, bstr := xarGoLetstarEmitLoop(bnds, lvl, env, stbl, nil)
+					return xarGoRenderStmts(body, mode, lvl, env2, stbl2, multiRet, alCons(bstr, acc))
 				}
 			} else if (alTruthy(xarStrEq2(hn, "mv-let", "bind")) && pairp(args) && pairp(alTail(args))) {
 				vars := alHead(args)
 				prod := alHead(alTail(args))
 				body := func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }()
-				env2, bstr := xarGoEmitMvlet(vars, prod, lvl, env, stbl)
+				env2, bstr := xarGoEmitMvlet(vars, prod, body, lvl, env, stbl)
 				return xarGoRenderStmts(body, mode, lvl, env2, stbl, multiRet, alCons(bstr, acc))
 			} else if alEqual(hn, "if") {
 				n := xarProperListLen(args)
@@ -901,7 +977,7 @@ func init() {
 
 // Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
-	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
+	_, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
@@ -912,20 +988,25 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	baseFn := xarGoSanitizeIdent(fnRaw, kw)
 	fnName := func() any { if ((!(cm == nil)) && (!(alTruthy(xarGoSoleModP(cm, stbl))))) { return xarGoFixHead(alCat(xarGoModFlatPfx(cm, kw), "__", baseFn), kw) }; return baseFn }()
 	modCtx := xarEnvToModCtx(env0)
-	tvars, tpset0 := xarDisambigTparams(tparams, kw, true)
+	tvars0, tpset0 := xarDisambigTparams(tparams, kw, true)
 	tpset := xarT12TpsetWithLens(tpset0, lenvs)
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
-	tdecl := xarGoFmtTparamsDecl(tvars, nil)
-	reqNote := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return alCat("// requires: ", xarSanitizeComment(xarBoundsNote(tvars, bounds, stbl, kw, nil), nil), " (checked by Alien; Go reaches impls through the trait forwarders)\n") }; return "" }()
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
-	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
+	stblTp0 := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
+	tvars, dnames, dtypes, stblTp := xarT15GoDefunWhere(alHead(alTail(form)), tvars0, tpset, env0, stblTp0)
+	tdecl := xarGoFmtTparamsDecl(tvars, nil)
+	reqNote := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return alCat("// requires: ", xarSanitizeComment(xarBoundsNote(tvars0, bounds, stbl, kw, nil), nil), " (checked by Alien; Go reaches impls through the trait forwarders)\n") }; return "" }()
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return alCat("var ", fnName, " = ", xarGoRenderExpr(params, env0, stbl), "\n\n")
 	} else {
 		hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEv(rest, evset)
 		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
-		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarGoBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
-		stblFn := xarGoRecordParamTypes(pnames, ptypes, stblTp)
+		pnames0, ptypes0, hasRest, paramReqs, uniqPs, env1Raw := xarGoBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
+		pnames := xarAppendFast(dnames, pnames0)
+		ptypes := xarAppendFast(dtypes, ptypes0)
+		env1 := xarT15GoBindDictsEnv(dnames, env1Raw)
+		stblFn0 := xarGoRecordParamTypes(pnames, ptypes, stblTp)
+		stblFn := xarT15GoRecordParamAtys(pnames0, params, stblFn0)
 		reqs := xarAppendFast(paramReqs, reqs0)
 		ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
 		inferredMv := func() any { if alTruthy(hasRet) { return 0 }; return xarGoBodyValuesArity(body) }()
@@ -1049,7 +1130,7 @@ func xarGoSigArgs(params any, kw any, acc XarStrlist) string {
 	if (!pairp(params)) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
-		psym, _ht, _ty := xarSplitTypedItem(alHead(params))
+		psym, _, _ := xarSplitTypedItem(alHead(params))
 		return xarGoSigArgs(alTail(params), kw, alCons(xarGoSanitizeIdent(alStr(psym), kw), acc))
 	}
 }
@@ -1074,20 +1155,24 @@ func xarGoTraitMethods(ms any, env any, stbl any, kw any, tpset any, acc XarStrl
 // Render a Wave-T9C trait as a Go constraint interface embedding its supertraits, plus the defaults
 // struct its impls embed.
 func xarGoRenderTraitEnv(f any, env any, stbl any) any {
-	traw, tyvar := xarTraitHdr(f)
-	kw := xarEnvKw(env)
-	tname := xarGoTraitNameIn(traw, env, stbl, kw)
-	tv := func() any { if alEqual(tyvar, "") { return "" }; return xarGoPascalIdent(tyvar, kw) }()
-	tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, tv) }()
-	stblTp := xarStblWithTpset(stbl, tpset)
-	body := xarGoTraitMethods(xarTraitMethods(f), env, stblTp, kw, tpset, nil)
-	sups := xarMapList(
-		xarTraitSuperRaws(f),
-		func(r any) any {
-			return alCat("\t", xarGoTraitNameIn(r, env, stbl, kw), func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "\n")
-		},
-	)
-	return alCat("// ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", "type ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " interface {\n", bytesConcat(sups), body, "}\n\n", xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset))
+	if alTruthy(xarT15TraitP(f)) {
+		return xarT15GoRenderTrait(f, env, stbl)
+	} else {
+		traw, tyvar := xarTraitHdr(f)
+		kw := xarEnvKw(env)
+		tname := xarGoTraitNameIn(traw, env, stbl, kw)
+		tv := func() any { if alEqual(tyvar, "") { return "" }; return xarGoPascalIdent(tyvar, kw) }()
+		tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, tv) }()
+		stblTp := xarStblWithTpset(stbl, tpset)
+		body := xarGoTraitMethods(xarTraitMethods(f), env, stblTp, kw, tpset, nil)
+		sups := xarMapList(
+			xarTraitSuperRaws(f),
+			func(r any) any {
+				return alCat("\t", xarGoTraitNameIn(r, env, stbl, kw), func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "\n")
+			},
+		)
+		return alCat("// ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", "type ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " interface {\n", bytesConcat(sups), body, "}\n\n", xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset))
+	}
 }
 
 // Go spelling of the reference a trait's defaults struct makes to one default's shared function,
@@ -1113,7 +1198,7 @@ func xarGoTraitDefaults(f any, tname string, tv string, env any, stbl any, kw an
 	if (ds == nil) {
 		return ""
 	} else {
-		traw, _tyv := xarTraitHdr(f)
+		traw, _ := xarTraitHdr(f)
 		dn := xarGoDefaultsName(tname, stbl)
 		recv := func() any { if alEqual(tv, "") { return dn }; return alCat(dn, "[", tv, "]") }()
 		tlow := stringDowncase(traw)
@@ -1121,7 +1206,7 @@ func xarGoTraitDefaults(f any, tname string, tv string, env any, stbl any, kw an
 			xarMapList(
 				ds,
 				func(d any) any {
-					params, hasRet, ret, _body := xarDefaultParts(d)
+					params, hasRet, ret, _ := xarDefaultParts(d)
 					return alCat("func (", recv, ") ", xarGoSanitizeIdent(alStr(alHead(alTail(d))), kw), "(", xarGoSigParams(params, env, stbl, kw, tpset, nil), ") ", func() any { if alTruthy(hasRet) { return xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) }; return "any" }(), " {\n", "\treturn ", xarGoDefaultRef(f, stringDowncase(alStr(alHead(alTail(d)))), env, stbl, kw), "(", xarGoSigArgs(params, kw, nil), ")\n}\n\n")
 				},
 			),
@@ -1174,7 +1259,7 @@ func xarGoAnyParams(params any, kw any, acc XarStrlist) string {
 	if (!pairp(params)) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
-		psym, _ht, _ty := xarSplitTypedItem(alHead(params))
+		psym, _, _ := xarSplitTypedItem(alHead(params))
 		return xarGoAnyParams(
 			alTail(params),
 			kw,
@@ -1189,7 +1274,7 @@ func xarGoAssertArgs(fnames XarStrlist, params any, env any, stbl any, kw any, a
 	if ((fnames == nil) || (!pairp(params))) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
-		_psym, hasTy, ty := xarSplitTypedItem(alHead(params))
+		_, hasTy, ty := xarSplitTypedItem(alHead(params))
 		nm := alHead(fnames)
 		return xarGoAssertArgs(
 			alTail(fnames),
@@ -1214,7 +1299,7 @@ func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist
 		f := xarImplRecForm(rec)
 		imod := xarImplRecMod(rec)
 		ienv := xarImplRecEnv(rec, env)
-		_traw, ty := xarImplHdr(f)
+		_, ty := xarImplHdr(f)
 		last := (alTail(recs) == nil)
 		d := alHead(xarFilter(
 			xarImplMembers(f),
@@ -1242,7 +1327,7 @@ func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist
 		gty := xarGoRenderType(ty, kw, ienv, stblA)
 		vlen := xarTySizedLen(ty)
 		lchk := func() any { if (vlen >= 0) { return alCat(" && len(", vn, ".(", gty, ")) == ", alStr(vlen)) }; return "" }()
-		params, _hr, _rt := xarDefSigParts(d)
+		params, _, _ := xarDefSigParts(d)
 		call := alCat(fn, "(", xarGoAssertArgs(fnames, params, ienv, stblA, kw, nil), ")")
 		return xarGoForwarderClauses(
 			alTail(recs),
@@ -1296,7 +1381,7 @@ func xarGoCommonRetType(recs any, mlow string, cur string, env any, stbl any, kw
 				return alEqual(stringDowncase(xarImplMemberName(m)), mlow)
 			},
 		))
-		_p, hasRet, ret := xarDefSigParts(d)
+		_, hasRet, ret := xarDefSigParts(d)
 		rty := func() any { if alTruthy(hasRet) { return xarGoRenderRetType(ret, kw, ienv, xarGoAnyTparamsStbl(f, stbl)) }; return "any" }()
 		if alEqual(cur, "") {
 			return xarGoCommonRetType(alTail(recs), mlow, rty, env, stbl, kw)
@@ -1343,7 +1428,7 @@ func xarGoTraitForwarders(mlows any, tkey string, tf any, recs any, env any, stb
 							return alEqual(stringDowncase(xarImplMemberName(m)), mlow)
 						},
 					))
-					params, _hasRet, _ret := xarDefSigParts(d)
+					params, _, _ := xarDefSigParts(d)
 					didx := xarTraitDispatchIdx(mlow, tf)
 					names := xarMapList(
 						xarParamSyms(params, nil),
@@ -1412,92 +1497,96 @@ func xarGoImplTyLabel(ty any, env any, stbl any) string {
 // the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
 // impls of declared traits), and the monomorphic forwarders.
 func xarGoRenderImplEnv(f any, env any, stbl any) any {
-	traw, ty := xarImplHdr(f)
-	kw := xarEnvKw(env)
-	cm := xarEnvCurmod(env)
-	tkey := xarResolveTraitKeyEnv(traw, env, stbl)
-	tname := xarGoTraitNameIn(traw, env, stbl, kw)
-	base := xarImplBaseRawIn(tkey, cm, ty)
-	cs := xarImplCons(f)
-	tvars := xarMapList(
-		cs,
-		func(c any) any {
-			return xarGoPascalIdent(stringDowncase(alStr(alHead(c))), kw)
-		},
-	)
-	tpset := xarGoImplTpset(cs, tvars, map[any]any{})
-	stblIp := func() any { if (cs == nil) { return stbl }; return xarStblWithTpset(stbl, tpset) }()
-	recv0 := xarGoImplRecvIn(f, env, stbl, kw)
-	recv := func() any { if (tvars == nil) { return recv0 }; return alCat(recv0, "[", stringJoin(tvars, ", "), "]") }()
-	ds := xarFilter(
-		xarImplMembers(f),
-		func(d any) any {
-			return alOr(
-				(!(alTruthy(xarImplMemberStubP(f, d)))),
-				func() any {
-					return xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))
-				},
-			)
-		},
-	)
-	bodies := xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, nil)
-	tf := xarTraitFormOf(tkey, stbl)
-	recs := xarTraitImplRecs(tkey, stbl)
-	gen := func() any {
-		if (tf == nil) {
-			return nil
-		} else {
-			_tr, tyv := xarTraitHdr(tf)
-			return (!(alEqual(tyv, "")))
-		}
-	}()
-	tystr := xarGoRenderType(ty, kw, env, stblIp)
-	embeds := func() any { if (tf == nil) { return nil }; return xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw) }()
-	conf := func() any { if ((tf == nil) || (!(cs == nil))) { return "" }; return alCat("var _ ", tname, func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }(), " = ", recv0, "{}\n\n") }()
-	fwd := func() any {
-		if alTruthy(xarImplIsLastRecP(f, cm, recs)) {
-			return xarGoTraitForwarders(
-				xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)),
-				tkey,
-				tf,
-				recs,
-				env,
-				stbl,
-				kw,
-				nil,
-			)
-		} else {
-			return ""
-		}
-	}()
-	return alCat(bodies, "// ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", "type ", recv0, func() any {
-		if (tvars == nil) {
-			return ""
-		} else {
-			return alCat("[", stringJoin(
-				xarMapList(
-					tvars,
-					func(v any) any {
-						return alCat(v, " any")
+	if alTruthy(xarT15ImplP(f, env, stbl)) {
+		return xarT15GoRenderImpl(f, env, stbl)
+	} else {
+		traw, ty := xarImplHdr(f)
+		kw := xarEnvKw(env)
+		cm := xarEnvCurmod(env)
+		tkey := xarResolveTraitKeyEnv(traw, env, stbl)
+		tname := xarGoTraitNameIn(traw, env, stbl, kw)
+		base := xarImplBaseRawIn(tkey, cm, ty)
+		cs := xarImplCons(f)
+		tvars := xarMapList(
+			cs,
+			func(c any) any {
+				return xarGoPascalIdent(stringDowncase(alStr(alHead(c))), kw)
+			},
+		)
+		tpset := xarGoImplTpset(cs, tvars, map[any]any{})
+		stblIp := func() any { if (cs == nil) { return stbl }; return xarStblWithTpset(stbl, tpset) }()
+		recv0 := xarGoImplRecvIn(f, env, stbl, kw)
+		recv := func() any { if (tvars == nil) { return recv0 }; return alCat(recv0, "[", stringJoin(tvars, ", "), "]") }()
+		ds := xarFilter(
+			xarImplMembers(f),
+			func(d any) any {
+				return alOr(
+					(!(alTruthy(xarImplMemberStubP(f, d)))),
+					func() any {
+						return xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))
 					},
-				),
-				", ",
-			), "]")
-		}
-	}(), func() any {
-		if (embeds == nil) {
-			return " struct{}\n\n"
-		} else {
-			return alCat(" struct {\n", bytesConcat(
-				xarMapList(
-					embeds,
-					func(e any) any {
-						return alCat("\t", e, "\n")
-					},
-				),
-			), "}\n\n")
-		}
-	}(), xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil), conf, fwd)
+				)
+			},
+		)
+		bodies := xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, nil)
+		tf := xarTraitFormOf(tkey, stbl)
+		recs := xarTraitImplRecs(tkey, stbl)
+		gen := func() any {
+			if (tf == nil) {
+				return nil
+			} else {
+				_, tyv := xarTraitHdr(tf)
+				return (!(alEqual(tyv, "")))
+			}
+		}()
+		tystr := xarGoRenderType(ty, kw, env, stblIp)
+		embeds := func() any { if (tf == nil) { return nil }; return xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw) }()
+		conf := func() any { if ((tf == nil) || (!(cs == nil))) { return "" }; return alCat("var _ ", tname, func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }(), " = ", recv0, "{}\n\n") }()
+		fwd := func() any {
+			if alTruthy(xarImplIsLastRecP(f, cm, recs)) {
+				return xarGoTraitForwarders(
+					xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)),
+					tkey,
+					tf,
+					recs,
+					env,
+					stbl,
+					kw,
+					nil,
+				)
+			} else {
+				return ""
+			}
+		}()
+		return alCat(bodies, "// ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", "type ", recv0, func() any {
+			if (tvars == nil) {
+				return ""
+			} else {
+				return alCat("[", stringJoin(
+					xarMapList(
+						tvars,
+						func(v any) any {
+							return alCat(v, " any")
+						},
+					),
+					", ",
+				), "]")
+			}
+		}(), func() any {
+			if (embeds == nil) {
+				return " struct{}\n\n"
+			} else {
+				return alCat(" struct {\n", bytesConcat(
+					xarMapList(
+						embeds,
+						func(e any) any {
+							return alCat("\t", e, "\n")
+						},
+					),
+				), "}\n\n")
+			}
+		}(), xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil), conf, fwd)
+	}
 }
 
 // Map each lowercased parameterized-impl type parameter to its Go name.
@@ -1547,7 +1636,7 @@ func xarGoImplEmbeds(f any, tf any, ty any, tystr string, gen any, tpset any, en
 		if (xarProperListLen(xarImplDefaultStubLows(f)) == xarProperListLen(xarImplMonoStubLows(f))) {
 			return nil
 		} else {
-			traw, _tv := xarTraitHdr(tf)
+			traw, _ := xarTraitHdr(tf)
 			return []any{alCat(xarGoDefaultsName(xarGoTraitNameIn(traw, env, stbl, kw), stbl), func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }())}
 		}
 	}()
@@ -1564,7 +1653,7 @@ func xarGoSuperImplRecs(raws any, lab string, env any, stbl any, acc any) any {
 		hit := alHead(xarFilter(
 			xarTraitImplRecs(xarResolveTraitKeyEnv(alHead(raws), env, stbl), stbl),
 			func(r any) any {
-				_t, ity := xarImplHdr(xarImplRecForm(r))
+				_, ity := xarImplHdr(xarImplRecForm(r))
 				return alEqual(xarTyExprLabel(ity), lab)
 			},
 		))
@@ -1701,7 +1790,7 @@ func xarGoCtorInits(fnames any, pnames any, acc any) any {
 
 // Render `(struct ...)` / `(defstruct ...)` as a Go `type ... struct` declaration plus a `make*` constructor unless user-defined.
 func xarGoRenderDefstructEnv(form any, env any, stbl any) any {
-	_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cm := xarEnvCurmod(env)
 	slow := stringDowncase(snameRaw)
@@ -1740,7 +1829,7 @@ func xarGoRenderDataVariants(variants any, env any, tname any, tvars any, tpset 
 		tdecl := xarGoFmtTparamsDecl(tvars, nil)
 		tuse := xarGoFmtTparamsUse(tvars)
 		marker := alCat("is", tname, "()")
-		fnames, _pnames, ftypes := xarGoPrepStructFields(fields, env, stbl, kw, nil, tpset, nil, nil, nil, map[any]any{})
+		fnames, _, ftypes := xarGoPrepStructFields(fields, env, stbl, kw, nil, tpset, nil, nil, nil, map[any]any{})
 		mdef := func() any { if alTruthy(omitIface) { return "" }; return alCat("func (", vname, tuse, ") ", marker, " {}\n\n") }()
 		vdef := func() any { if (fnames == nil) { return alCat("type ", vname, tdecl, " struct{}\n\n", mdef) }; return alCat("type ", vname, tdecl, " struct {\n", xarGoStructFieldLines(fnames, ftypes, nil), "}\n\n", mdef) }()
 		return xarGoRenderDataVariants(
@@ -1760,7 +1849,7 @@ func xarGoRenderDataVariants(variants any, env any, tname any, tvars any, tpset 
 // Render an algebraic `(data ...)` type as a Go sealed marker interface followed by concrete variant
 // struct types, or directly as a concrete struct when a single variant shares the ADT's exact name.
 func xarGoRenderDataEnv(form any, env any, stbl any) any {
-	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	tname := xarGoLookupPascal(tnameRaw, env, stbl, kw)
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
@@ -1789,7 +1878,7 @@ func xarGoRenderDataEnv(form any, env any, stbl any) any {
 
 // Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a Go type alias.
 func xarGoRenderTypeAliasEnv(form any, env any, stbl any) any {
-	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cname := xarGoLookupPascal(tnameRaw, env, stbl, kw)
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
@@ -2187,14 +2276,50 @@ func xarGoPreludeRuntime(used map[any]any) string {
 			"\tswitch v := x.(type) {\n",
 			"\tcase int64:\n",
 			"\t\treturn v\n",
+			"\tcase int:\n",
+			"\t\treturn int64(v)\n",
 			"\tcase float64:\n",
 			"\t\treturn int64(v)\n",
+			"\tcase string:\n",
+			"\t\tvar n int64\n",
+			"\t\tneg := false\n",
+			"\t\ti := 0\n",
+			"\t\tif i < len(v) && v[i] == '-' { neg = true; i++ }\n",
+			"\t\tfor ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }\n",
+			"\t\tif neg { return -n }\n",
+			"\t\treturn n\n",
 			"\tdefault:\n",
 			"\t\treturn 0\n",
 			"\t}\n",
 			"}\n",
 		),
-		"alStr"("func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n"),
+		"alStr"(
+			"func alStr(x any) string {\n",
+			"\tswitch v := x.(type) {\n",
+			"\tcase string:\n",
+			"\t\treturn v\n",
+			"\tcase int64:\n",
+			"\t\tif v == 0 { return \"0\" }\n",
+			"\t\tneg := v < 0\n",
+			"\t\tvar u uint64\n",
+			"\t\tif neg { u = uint64(-v) } else { u = uint64(v) }\n",
+			"\t\tvar buf [20]byte\n",
+			"\t\ti := len(buf)\n",
+			"\t\tfor u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }\n",
+			"\t\tif neg { i--; buf[i] = '-' }\n",
+			"\t\treturn string(buf[i:])\n",
+			"\tcase int:\n",
+			"\t\treturn alStr(int64(v))\n",
+			"\tcase bool:\n",
+			"\t\tif v { return \"t\" }\n",
+			"\t\treturn \"nil\"\n",
+			"\tcase nil:\n",
+			"\t\treturn \"nil\"\n",
+			"\tdefault:\n",
+			"\t\treturn \"\"\n",
+			"\t}\n",
+			"}\n",
+		),
 		"alCat"("func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n"),
 		"alCons"("func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n"),
 		"alHead"("func alHead(x any) any { return x.(AlPair).Head }\n"),
@@ -2220,7 +2345,7 @@ func xarGoPreludeRuntime(used map[any]any) string {
 		"alIsPair"("func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n"),
 		"alIsVec"("func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n"),
 		"alList"("func alList(xs ...any) []any { return xs }\n"),
-		"alGet"("func alGet(m map[any]any, k any) any { return m[k] }\n"),
+		"alGet"("func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic(\"get: expected map[any]any\") }\n"),
 		"alMapGetOr"(
 			"func alMapGetOr(m any, k any, d any) any {\n",
 			"\tmp, ok := m.(map[any]any)\n",
@@ -2244,11 +2369,13 @@ func xarGoPreludeRuntime(used map[any]any) string {
 			"\treturn m\n",
 			"}\n",
 		),
-		"alHas"("func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n"),
+		"alHas"("func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic(\"map-has: expected map\") }\n"),
 		"alDel"(
-			"func alDel(m map[any]any, k any) map[any]any {\n",
-			"\tout := make(map[any]any, len(m))\n",
-			"\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n",
+			"func alDel(m any, k any) map[any]any {\n",
+			"\tmp, ok := m.(map[any]any)\n",
+			"\tif !ok { panic(\"map-del: expected map\") }\n",
+			"\tout := make(map[any]any, len(mp))\n",
+			"\tfor mk, mv := range mp { if mk != k { out[mk] = mv } }\n",
 			"\treturn out\n",
 			"}\n",
 		),
@@ -2281,14 +2408,15 @@ func xarGoPreludeRuntime(used map[any]any) string {
 
 // Emit selected Go helpers in declaration dependency order.
 func xarGoPreludeCode(used any) any {
-	return alCat(xarGoPreludeValues(used), xarGoPreludeVectorAccess(used), xarGoPreludeVectorOps(used), xarGoPreludeRuntime(used))
+	return alCat(xarGoPreludeValues(used), xarGoPreludeVectorAccess(used), xarGoPreludeVectorOps(used), xarGoPreludeRuntime(used), xarT15GoPreludeNarrow(used))
 }
 
 // Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
 func xarGoRenderPrelude(body any) any {
 	names := xarHelpersUsedLoop(xarGoHelperNames(), body, nil)
 	u0 := xarListToSet(names)
-	u1 := func() any { if (alHas(u0, "alAnd") || alHas(u0, "alOr")) { return alPut(u0, "alTruthy", true) }; return u0 }()
+	u0b := func() any { if alTruthy(xarStrContainsP(body, "alNarrow[")) { return alPut(u0, "alNarrow", true) }; return u0 }()
+	u1 := func() any { if (alHas(u0b, "alAnd") || alHas(u0b, "alOr")) { return alPut(u0b, "alTruthy", true) }; return u0b }()
 	u2 := func() any { if alHas(u1, "alVecRef") { return alPut(u1, "alAt", true) }; return u1 }()
 	u2b := func() any { if alHas(u2, "alEqual") { return alPut(u2, "alEq", true) }; return u2 }()
 	u3 := func() any { if alTruthy(xarStrContainsP(body, "AlSym")) { return alPut(u2b, "AlSym", true) }; return u2b }()
@@ -2326,13 +2454,13 @@ func xarGoExtractParamTys(ps any, stbl any, acc any) any {
 		return reverse(acc)
 	} else if (symbolp(alHead(ps)) && alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
 		if pairp(alTail(ps)) {
-			_sym, hasTy, ty, _hp, _pred := xarSplitTypedParam(alHead(alTail(ps)))
+			_, hasTy, ty, _, _ := xarSplitTypedParam(alHead(alTail(ps)))
 			return reverse(alCons(func() any { if alTruthy(hasTy) { return xarRestElemTy(ty, nil, stbl) }; return nil }(), acc))
 		} else {
 			return reverse(acc)
 		}
 	} else {
-		_sym, hasTy, ty, _hp, _pred := xarSplitTypedParam(alHead(ps))
+		_, hasTy, ty, _, _ := xarSplitTypedParam(alHead(ps))
 		return xarGoExtractParamTys(
 			alTail(ps),
 			stbl,
@@ -2387,7 +2515,7 @@ func xarGoPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 			} else if (alEqual(hn, "data") &&
 				(flen >= 3) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_tsym, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				vs := alTail(alTail(f))
 				tlow := stringDowncase(traw)
 				menv := xarEnvWithMod(xarGoEnvEmpty(stbl), modPfx, map[any]any{}, map[any]any{})
@@ -2402,12 +2530,14 @@ func xarGoPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
 				alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
 				params := alHead(alTail(alTail(f)))
 				ptys := func() any { if pairp(params) { return xarGoExtractParamTys(params, stbl, nil) }; return nil }()
 				flow := stringDowncase(fraw)
 				fkey := func() any { if (modPfx == nil) { return flow }; return alCat(modPfx, "/", flow) }()
-				s1 := func() any { if (ptys == nil) { return stbl }; return alPut(stbl, alCat("__go_fn_ptys_", fkey), ptys) }()
+				wcs := xarT15Where(alHead(alTail(f)))
+				s0 := func() any { if (ptys == nil) { return stbl }; return alPut(stbl, alCat("__go_fn_ptys_", fkey), ptys) }()
+				s1 := func() any { if (wcs == nil) { return s0 }; return alPut(s0, alCat("__go_fn_where_", fkey), wcs) }()
 				return xarGoPrescanExtras(rem, modPfx, kw, s1)
 			} else {
 				return xarGoPrescanExtras(rem, modPfx, kw, stbl)

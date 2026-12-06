@@ -1252,8 +1252,8 @@ export function xatCheckUniqueContractTypesLoop(cli: unknown, comp: unknown, td:
 /** Verifies `--check-contracts` preserves parameterized `(!vec T)`/`(!map K V)` and gradual `!T` static types. */
 /** @caps (!io !fs !exec) */
 export function xatCheckUniqueContractTypes(cfg: unknown, td: unknown): unknown {
-  const cli = cfg.get("cli");
-  const comp = cfg.get("compiler");
+  const cli = (cfg.get("cli") ?? null);
+  const comp = (cfg.get("compiler") ?? null);
   const cases = [
     [
       "bad_map",
@@ -1297,9 +1297,9 @@ export function xatCheckUniqueContractOrder(cfg: unknown, td: unknown, modes: un
   } else {
     const mode = head(modes);
     const flags = tail(mode);
-    const cli = cfg.get("cli");
-    const comp = cfg.get("compiler");
-    const srcDir = cfg.get("dir");
+    const cli = (cfg.get("cli") ?? null);
+    const comp = (cfg.get("compiler") ?? null);
+    const srcDir = (cfg.get("dir") ?? null);
     const lp = xatPathJoin(
       (al_equal(srcDir, "src") ? "." : xatDirname(srcDir)),
       "tests/n4_unique_contract_order.aln"
@@ -1329,9 +1329,9 @@ export function xatCheckUniqueContractOrder(cfg: unknown, td: unknown, modes: un
 /** @caps (!io !fs !exec) */
 export function xatRunPhase18(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
-  const linkerBin = cfg.get("linker");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
+  const linkerBin = (cfg.get("linker") ?? null);
   return al_or(
     xatCheckP17a(cliBin, comp, td),
     () => al_or(
@@ -1684,7 +1684,7 @@ export function xatP19DropFfi(names: unknown, acc: unknown): unknown {
 /** Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox. */
 /** @caps (!fs !exec) */
 export function xatP19BuiltinParity(cfg: unknown, cliBin: unknown, comp: unknown, td: unknown): unknown {
-  const dir = cfg.get("dir");
+  const dir = (cfg.get("dir") ?? null);
   const anal = readFile(xatPathJoin(dir, "xa_comp_mac.aln"));
   const emb = readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"));
   const a = stringFind(anal, "(def xa-builtin-info-a", 0n);
@@ -1951,8 +1951,8 @@ export function xatP19Evalfast(cliBin: unknown, comp: unknown, td: unknown): unk
 /** @caps (!io !fs !exec) */
 export function xatRunPhase19(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   const lp = xatPutFile(td, "p19_a.aln", xatP19Src());
   const sbp = xatPutFile(td, "p19_b.aln", xatP19SbSrc());
   const bp1 = xatPathJoin(td, "p19_a_o1");
@@ -2101,7 +2101,7 @@ export function xatP20FifoSrc(path: unknown): unknown {
 /** @caps (!io !fs !exec) */
 export function xatRunPhase20(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const lp = xatPutFile(td, "p20_a.aln", xatP20Src());
   const bp1 = xatPathJoin(td, "p20_a_o1");
   const bp2 = xatPathJoin(td, "p20_a_o2");
@@ -2726,9 +2726,9 @@ export function xatP21DefmacroCalls(): unknown {
 /** Verify `defmacro` across AOT/JIT/evaluator/CLI (`--expand-macros`, `--opt`, `--render`, `--verify-native`), 12 security/error rejects, XAO macros, and audits. */
 /** @caps (!io !fs !net !exec) */
 export function xatP21DefmacroRun(dm: unknown, cfg: unknown, td: unknown): unknown {
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
-  const cli = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
+  const cli = (cfg.get("cli") ?? null);
   const lp = xatPutFile(td, "p21_dm.aln", xatP21DefmacroSrc());
   const bp1 = xatPathJoin(td, "p21_dm_o1");
   const bp2 = xatPathJoin(td, "p21_dm_o2");
@@ -2984,7 +2984,7 @@ export function xatP21DefmacroRun(dm: unknown, cfg: unknown, td: unknown): unkno
 /** Verify XAO linking does not collide tail-loop `_body` labels when a user also defines `read_body` (cold and warm cache builds). */
 /** @caps (!fs-rw !exec) */
 export function xatP21XaoBodyLabels(cfg: unknown, td: unknown): unknown {
-  const linker = cfg.get("linker");
+  const linker = (cfg.get("linker") ?? null);
   if (al_equal(linker, "")) {
     return null;
   } else {
@@ -3007,7 +3007,7 @@ export function xatP21XaoBodyLabels(cfg: unknown, td: unknown): unknown {
       "--manifest",
       manifest,
       "--compiler",
-      cfg.get("compiler"),
+      (cfg.get("compiler") ?? null),
       "--cache-dir",
       cache,
       "--workers",
@@ -3300,10 +3300,10 @@ function xatP21XaoLinkerChecks(linker: unknown, comp: unknown, xm: unknown, xelf
 /** Verify standard `lib/macros.aln` (16 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery. */
 /** @caps (!io !fs-rw !exec) */
 export function xatP21XaoAndLibMacrosRun(cfg: unknown, td: unknown): unknown {
-  const comp = cfg.get("compiler");
-  const cli = cfg.get("cli");
-  const linker = cfg.get("linker");
-  const dir = cfg.get("dir");
+  const comp = (cfg.get("compiler") ?? null);
+  const cli = (cfg.get("cli") ?? null);
+  const linker = (cfg.get("linker") ?? null);
+  const dir = (cfg.get("dir") ?? null);
   const libd = (al_equal(dir, "src") ? "lib" : xatPathJoin(dir, "../lib"));
   const xdir = xatPathJoin(td, "p21_xao_mac");
   const xcache = xatPathJoin(td, "p21_xao_cache");
@@ -3384,8 +3384,8 @@ export function xatP21XaoAndLibMacrosRun(cfg: unknown, td: unknown): unknown {
 /** Verify Phase 21 round-1 adversarial macro/XAO regressions (10^15 gensym hygiene, vec internal-sym ban, private helper/module macro isolation, type-ns). */
 /** @caps (!fs !net !exec) */
 export function xatP21AuditRegressionsRun(dm: unknown, cfg: unknown, td: unknown): unknown {
-  const comp = cfg.get("compiler");
-  const linker = cfg.get("linker");
+  const comp = (cfg.get("compiler") ?? null);
+  const linker = (cfg.get("linker") ?? null);
   const lc1Bin = xatPathJoin(td, "p21_lc1_bin");
   const lc3Out = xatPathJoin(td, "p21_lc3_out");
   const adir = xatPathJoin(td, "p21_xao_audit");
@@ -3612,9 +3612,9 @@ export function xatP21AuditRegressionsRun(dm: unknown, cfg: unknown, td: unknown
 /** Verify Phase 21 round-2 adversarial macro/XAO regressions (contracted helper retention, nested generic return, `$t:` collision, `__xam_` ban, colon injection). */
 /** @caps (!fs !net !exec) */
 export function xatP21Audit2RegressionsRun(dm: unknown, cfg: unknown, td: unknown): unknown {
-  const comp = cfg.get("compiler");
-  const cli = cfg.get("cli");
-  const linker = cfg.get("linker");
+  const comp = (cfg.get("compiler") ?? null);
+  const cli = (cfg.get("cli") ?? null);
+  const linker = (cfg.get("linker") ?? null);
   const d2 = xatPathJoin(td, "p21_a2");
   const c2 = xatPathJoin(td, "p21_a2_cache");
   const bNgen = xatPathJoin(d2, "nested_gen_bin");
@@ -3829,8 +3829,8 @@ export function xatP21Audit2RegressionsRun(dm: unknown, cfg: unknown, td: unknow
 /** Execute Phase 21 checks covering deterministic `map-keys`, sandbox fuel/memory metering, 100k-key scaling, shadowing, `->>`, formatter CLI, `defmacro`, and hash seeding. */
 /** @caps (!io !fs !net !exec) */
 export function xatRunPhase21Body(dm: unknown, cfg: unknown, td: unknown): unknown {
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
   const lp = xatPutFile(td, "p21_a.aln", xatP21Src());
   const bp1 = xatPathJoin(td, "p21_a_o1");
   const bp2 = xatPathJoin(td, "p21_a_o2");
@@ -3908,7 +3908,7 @@ export function xatRunPhase21Body(dm: unknown, cfg: unknown, td: unknown): unkno
         ),
         xatP21ShadowRun(dm, comp, td),
         xatP21ThreadRun(dm, comp, evalBin, td),
-        xatP21FmtCliRun(cfg.get("cli"), td),
+        xatP21FmtCliRun((cfg.get("cli") ?? null), td),
         xatP21DefmacroRun(dm, cfg, td),
         xatP21SeedCheck(bp1)
       ]
@@ -3920,7 +3920,7 @@ export function xatRunPhase21Body(dm: unknown, cfg: unknown, td: unknown): unkno
 /** @caps (!io !fs !net !exec !try) */
 export function xatRunPhase21(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const dm = xatDmStart(cfg.get("compiler"), td, "p21");
+  const dm = xatDmStart((cfg.get("compiler") ?? null), td, "p21");
   const tr = xaTry(
     (() => {
       return xatRunPhase21Body(dm, cfg, td);
@@ -4330,7 +4330,7 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, qemu: unknown, sp
 /** Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu). */
 /** @caps (!fs !exec) */
 export function xatRgPrepare(cfg: unknown, td: unknown): unknown {
-  const dir = cfg.get("regress-dir");
+  const dir = (cfg.get("regress-dir") ?? null);
   const st = sysStat(dir);
   if ((st === null)) {
     return [sym("err"), ("Regress: corpus directory '" + dir + "' missing (required in-repo test input)")];
@@ -4665,7 +4665,7 @@ export function xatRgPoolLoop(remJobs: unknown, pending: unknown, alive: unknown
     if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
       const wpid = nth(1n, msg);
       const reason = nth(2n, msg);
-      const cur = active.get(wpid);
+      const cur = (active.get(wpid) ?? null);
       const nalive = al_wrap((alive - 1n));
       if ((cur === null)) {
         return xatRgPoolLoop(remJobs, pending, nalive, resMap, active);
@@ -4721,7 +4721,7 @@ export function xatRgCollectCaseModes(name: unknown, dmodes: unknown, resMap: un
     return cons(xatFirstErr(reverse(errs)), reverse(logs));
   } else {
     const m = head(dmodes);
-    const r = resMap.get((name + ":" + m));
+    const r = (resMap.get((name + ":" + m)) ?? null);
     if ((r === null)) {
       const me = ("regress " + name + " [" + m + "]: missing worker result");
       return xatRgCollectCaseModes(name, tail(dmodes), resMap, cons(me, errs), logs);
@@ -4799,9 +4799,9 @@ export function xatRgAggregate(prep: unknown, resMap: unknown, td: unknown, t0: 
 /** @caps (!io !fs !net !exec !actors !try) */
 export function xatRunRegress(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const evalBin = cfg.get("eval");
-  const jobs = cfg.get("jobs");
+  const comp = (cfg.get("compiler") ?? null);
+  const evalBin = (cfg.get("eval") ?? null);
+  const jobs = (cfg.get("jobs") ?? null);
   const prep = xatRgPrepare(cfg, td);
   if (al_eq(al_at(prep, 0n), sym("err"))) {
     return al_at(prep, 1n);

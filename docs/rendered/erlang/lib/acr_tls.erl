@@ -3798,7 +3798,7 @@ acr_https_request_connection(Conn, Host, Method, Path, Body, Deadline) ->
                     nil
             end;
         false ->
-            Req = (Method ++ " " ++ ReqPath ++ " HTTP/1.1\r\n" ++ "Host: " ++ Host ++ "\r\n" ++ "Content-Length: " ++ number_to_string(al_len(Body)) ++ "\r\n" ++ "Connection: close\r\n\r\n" ++ Body),
+            Req = (Method ++ " " ++ ReqPath ++ " HTTP/1.1\r\n" ++ "Host: " ++ Host ++ "\r\n" ++ "Content-Length: " ++ al_str(al_len(Body)) ++ "\r\n" ++ "Connection: close\r\n\r\n" ++ Body),
             Conn2 = acr_tls_write(Conn, Req),
             case (Conn2 =:= nil orelse Conn2 =:= []) of
                 true -> nil;

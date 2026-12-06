@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7, spawn=2
 package alien
 
@@ -141,13 +141,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -157,7 +181,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alRecv() any { return nil }
 func alValues(xs ...any) []any { return xs }
 
@@ -265,14 +289,14 @@ func xalMacDefmacroByte(pos int64) int64 {
 // Scan a '|...|' escaped symbol token to test whether its unescaped spelling is 'defmacro'.
 func xalMacScanBar(s string, idx int64, n int64, pos int64, ok bool) struct{ Head bool; Tail int64 } {
 	if (idx >= n) {
-		return alCons(nil, n)
+		return struct{ Head bool; Tail int64 }{Head: nil, Tail: n}
 	} else {
 		c := alAt(s, idx)
 		if (c == 124) {
-			return alCons(alAnd(ok, func() any { return (pos == 8) }), alWrap((idx + 1)))
+			return struct{ Head bool; Tail int64 }{Head: alAnd(ok, func() any { return (pos == 8) }), Tail: alWrap((idx + 1))}
 		} else if (c == 92) {
 			if (alWrap((idx + 1)) >= n) {
-				return alCons(nil, n)
+				return struct{ Head bool; Tail int64 }{Head: nil, Tail: n}
 			} else {
 				uc := xalMacBarUnesc(alAt(s, alWrap((idx + 1))))
 				nok := alAnd(ok, func() any { return ((pos < 8) && (xalMacTolower(uc) == xalMacDefmacroByte(pos))) })
@@ -1846,7 +1870,7 @@ func xalOutputCacheAlias(output any, cacheDir any, keyPath any, planPath any, st
 			} else if (envBuf == nil) {
 				return nil
 			} else {
-				dkf, _exp := xalDefaultKeyFromEnv(envBuf)
+				dkf, _ := xalDefaultKeyFromEnv(envBuf)
 				return alOr(dkf, func() any { return "" })
 			}
 		}()
@@ -1931,7 +1955,7 @@ func xalOutputInputAliasNativeLoop(inputs any, outR any, outD any, outSt any, ne
 // Verify --out-elf does not alias the compiler binary, manifest, or any manifest source file (zero forks unless hardlink stat match or symlink loop).
 // !caps: (!fs-ro !exec !try)
 func xalOutputInputAlias(output any, inputs any) any {
-	outR, _outP, outD := xalResolveOutNative(output)
+	outR, _, outD := xalResolveOutNative(output)
 	if (outR == nil) {
 		return xalOutputInputAliasLoop(output, inputs, 16)
 	} else {
@@ -1977,7 +2001,7 @@ func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
 		} else if (alEq(cdirLst, alSym("err")) || (alTruthy(cdirLst) && ((nth(2, cdirLst) & 61440) == 40960))) {
 			return alSym("bad-cache"), nil, nil, nil, nil
 		} else {
-			rawKf, _expKf := xalDefaultKeyFromEnv(envBuf)
+			rawKf, _ := xalDefaultKeyFromEnv(envBuf)
 			rawKd := func() any { if (alTruthy(rawKf) && (alLen(rawKf) > 1) && (alAt(rawKf, 0) == 47)) { return xalStripTrailSlashes(xalPathDirname(rawKf)) }; return nil }()
 			rawOd := xalPathDirname(outElf)
 			cdirR := func() any { if (alTruthy(cdirLst) && alTruthy(nth(3, cdirLst))) { return xalRealpathMissing(cdirClean) }; return nil }()
@@ -2212,14 +2236,14 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 			sigCachePath(xalPathJoin(cacheDir, xalSigFileNameFor(target))),
 			sigCache0(xalLoadSigCache(secret, sigCachePath)),
 			func() any {
-				hashes, sizes, hitMap, misses := xalPrepAllSources(userPaths, effFstats, sigCache0)
+				_, _, _, _ = xalPrepAllSources(userPaths, effFstats, sigCache0)
 				return nil
 			}(),
 			missMap(xalRunScanMissesWith(misses, nw, effSrcMap)),
 			changed(xalFirstMissingScan(misses, missMap)),
 			failWhen(changed, alCat("Source changed during XAO build: ", changed)),
 			func() any {
-				sums, sigCache1, hasStdParse := xalMergeAllSummaries(userPaths, hitMap, missMap, sigCache0)
+				_, _, _ = xalMergeAllSummaries(userPaths, hitMap, missMap, sigCache0)
 				return nil
 			}(),
 			_sv(func() any { if (!(misses == nil)) { return xalSaveSigCache(secret, sigCachePath, sigCache1) }; return nil }()),
@@ -2241,7 +2265,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 			bj0(func() any { if (alTruthy(includeStdlib) && (!alTruthy(stdHit))) { return []any{[]any{alSym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000, secret}} }; return nil }()),
 			baseJobs(func() any { if alTruthy(rtSeqJob) { return alCons(rtSeqJob, bj0) }; return bj0 }()),
 			func() any {
-				xifJobs, xifXps := xalXifCollectLoopWith(
+				_, _ = xalXifCollectLoopWith(
 				userPaths,
 				effPaths,
 				hashes,
@@ -2276,7 +2300,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 			umap0(func() any { if alTruthy(includeStdlib) { return xalUnpackU64Map(alAt(stdObj, 16)) }; return map[any]any{} }()),
 			cmap0(func() any { if alTruthy(includeStdlib) { return xalUnpackU64Map(alAt(stdObj, 18)) }; return map[any]any{} }()),
 			func() any {
-				gmap1, umap, cmap := xalMergeAllSigs(sums, gmap0, umap0, cmap0)
+				_, _, _ = xalMergeAllSigs(sums, gmap0, umap0, cmap0)
 				return nil
 			}(),
 			bindOk(imap0(lerr), xalXifLoadAll(xifXps, secret, 0, map[any]any{})),
@@ -2339,7 +2363,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 				}(),
 			),
 			func() any {
-				userX2s, compJobs, uhits, umisses, rawsMap := xalPlanAllObjs(
+				_, _, _, _, _ = xalPlanAllObjs(
 				userPaths,
 				effPaths,
 				hashes,
@@ -2605,11 +2629,11 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 				bindOk(calias(cerr), xalOutputCacheAlias(outElf, cacheDir, keyPath, planPath, stagingDir)),
 				failIf(calias),
 				func() any {
-					userPaths, merr := func() any { if alTruthy(preUpaths) { return alValues(preUpaths, nil) }; return xalReadManifest(manifestPath) }()
+					_, _ = func() any { if alTruthy(preUpaths) { return alValues(preUpaths, nil) }; return xalReadManifest(manifestPath) }()
 					return nil
 				}(),
 				func() any {
-					alias, aliasErr := func() any { if ((!alTruthy(merr)) && (preUpaths == nil)) { return xalOutputInputAlias(outElf, alCons(compilerLabel, alCons(manifestPath, userPaths))) }; return alValues(nil, nil) }()
+					_, _ = func() any { if ((!alTruthy(merr)) && (preUpaths == nil)) { return xalOutputInputAlias(outElf, alCons(compilerLabel, alCons(manifestPath, userPaths))) }; return alValues(nil, nil) }()
 					return nil
 				}(),
 				failIf(merr),
@@ -2619,7 +2643,7 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 				nUser(xalListLen(userPaths)),
 				mkey(xalManifestKey(compKey, fstats)),
 				func() any {
-					planOk, pIncStd, pX2s, pRaws := xalTryLoadPlanPar(secret, planPath, mkey, cacheDir, nw)
+					_, _, _, _ = xalTryLoadPlanPar(secret, planPath, mkey, cacheDir, nw)
 					return nil
 				}(),
 			),
@@ -2713,6 +2737,8 @@ func xalTgenTpP(x any) bool {
 func xalTgenTpsP(xs any, seen bool) bool {
 	if (xs == nil) {
 		return seen
+	} else if (pairp(xs) && symbolp(alHead(xs)) && alEqual(stringDowncase(alStr(alHead(xs))), ":where")) {
+		return xalT15WhereP(alTail(xs))
 	} else if (pairp(xs) && alTruthy(xalTgenTpP(alHead(xs)))) {
 		return xalTgenTpsP(alTail(xs), alOr(seen, func() any { return pairp(alHead(xs)) }))
 	} else {
@@ -3060,7 +3086,7 @@ func xalTgenAddExternsLoop(ks XalStrlist, lm map[string]any, have XalStrset, acc
 			alTail(ks),
 			lm,
 			have,
-			func() any { if alHas(have, alHead(ks)) { return acc }; return alCons(alCons(alHead(ks), alGet(lm, alHead(ks))), acc) }(),
+			func() any { if alHas(have, alHead(ks)) { return acc }; return alCons(alCons(alHead(ks), lm[alHead(ks)]), acc) }(),
 		)
 	}
 }
@@ -3083,6 +3109,17 @@ func xalComdatAgreeP(sym string, a []any, b []any) bool {
 	fn := xalDupSymFn(sym)
 	return (alEqual(alGet(xalUnpackU64Map(alAt(a, 18)), fn), alGet(xalUnpackU64Map(alAt(b, 18)), fn)) &&
 		alEqual(alGet(xalUnpackU64Map(alAt(a, 16)), fn), alGet(xalUnpackU64Map(alAt(b, 16)), fn)))
+}
+
+// Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+// for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+// records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+// a name no function can take, so every object format and cache path carries it unchanged.
+func xalComdatIdentP(sym string, a []any, b []any) bool {
+	k := alCat("__xat_gid:", xalDupSymFn(sym))
+	ia := alGet(xalUnpackU64Map(alAt(a, 18)), k)
+	ib := alGet(xalUnpackU64Map(alAt(b, 18)), k)
+	return ((!(ia == nil)) && (!(ib == nil)) && alEqual(ia, ib))
 }
 
 // Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
@@ -3113,6 +3150,11 @@ func xalDupSymsBin(bin string, pos int64, n int64, idx int64, obj []any, owners 
 			return []any{
 				owners,
 				alCat("Link error: template instance ", sym, " has different capability or uniqueness exports in units ", alAt(alGet(objs, prev), 0), " and ", alAt(obj, 0)),
+			}
+		} else if (!(alTruthy(xalComdatIdentP(sym, alGet(objs, prev), obj)))) {
+			return []any{
+				owners,
+				alCat("Link error: generated symbol ", sym, " differs between ", alAt(alGet(objs, prev), 0), " and ", alAt(obj, 0)),
 			}
 		} else {
 			return xalDupSymsBin(bin, alWrap((s0 + slen)), n, idx, obj, owners, objs)

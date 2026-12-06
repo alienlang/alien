@@ -1154,8 +1154,8 @@ export namespace acr_session {
       return true;
     } else {
       const edge = head(todo);
-      const i = head(edge);
-      const j = tail(edge);
+      const i = edge[0];
+      const j = edge[1];
       const row: ReadonlyMap<bigint, boolean> = al_map_get_or(seen, i, new Map());
       if (row.has(j)) {
         return dualWork(a, b, tail(todo), seen);

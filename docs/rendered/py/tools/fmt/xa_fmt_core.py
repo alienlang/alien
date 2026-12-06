@@ -1734,30 +1734,33 @@ def xaf_is_builtin_type_name_p(s):
                                                                                                                     (
                                                                                                                         al_equal(s, "map") or
                                                                                                                         (
-                                                                                                                            al_equal(s, "pid") or
+                                                                                                                            al_equal(s, "record") or
                                                                                                                             (
-                                                                                                                                al_equal(s, "pair") or
+                                                                                                                                al_equal(s, "pid") or
                                                                                                                                 (
-                                                                                                                                    al_equal(s, "list") or
+                                                                                                                                    al_equal(s, "pair") or
                                                                                                                                     (
-                                                                                                                                        al_equal(s, "?") or
+                                                                                                                                        al_equal(s, "list") or
                                                                                                                                         (
-                                                                                                                                            al_equal(s, "or") or
+                                                                                                                                            al_equal(s, "?") or
                                                                                                                                             (
-                                                                                                                                                al_equal(s, "tuple") or
+                                                                                                                                                al_equal(s, "or") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(s, "future") or
+                                                                                                                                                    al_equal(s, "tuple") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(s, "fn") or
+                                                                                                                                                        al_equal(s, "future") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(s, "function") or
+                                                                                                                                                            al_equal(s, "fn") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(s, "values") or
+                                                                                                                                                                al_equal(s, "function") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(s, "struct") or
+                                                                                                                                                                    al_equal(s, "values") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(s, "data") or
-                                                                                                                                                                        (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                                        al_equal(s, "struct") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(s, "data") or
+                                                                                                                                                                            (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                                        )
                                                                                                                                                                     )
                                                                                                                                                                 )
                                                                                                                                                             )
@@ -1907,26 +1910,32 @@ def xaf_is_type_ctor_head_p(s):
                         (
                             al_equal(s, "map") or
                             (
-                                al_equal(s, "pair") or
+                                al_equal(s, "record") or
                                 (
-                                    al_equal(s, "tuple") or
+                                    al_equal(s, "!record") or
                                     (
-                                        al_equal(s, "future") or
+                                        al_equal(s, "pair") or
                                         (
-                                            al_equal(s, "fn") or
+                                            al_equal(s, "tuple") or
                                             (
-                                                al_equal(s, "function") or
+                                                al_equal(s, "future") or
                                                 (
-                                                    al_equal(s, "values") or
+                                                    al_equal(s, "fn") or
                                                     (
-                                                        al_equal(s, "pid") or
+                                                        al_equal(s, "function") or
                                                         (
-                                                            al_equal(s, "chan") or
+                                                            al_equal(s, "values") or
                                                             (
-                                                                al_equal(s, "f64-vec") or
+                                                                al_equal(s, "pid") or
                                                                 (
-                                                                    al_equal(s, "i64-vec") or
-                                                                    (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                                                                    al_equal(s, "chan") or
+                                                                    (
+                                                                        al_equal(s, "f64-vec") or
+                                                                        (
+                                                                            al_equal(s, "i64-vec") or
+                                                                            (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )

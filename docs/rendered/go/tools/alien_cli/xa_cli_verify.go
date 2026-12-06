@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -140,11 +164,35 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // Return the length of a proper list, or -1 if the list is dotted/improper.
@@ -364,7 +412,7 @@ func xacSymNamesLoop(xs []any, acc XacStrlist) XacStrlist {
 
 // Apply an (import ...) form's exported type declarations into the current scope's type map.
 func xacApplyImpTypes(f struct{ Head any; Tail any }, curMod any, tmap XacStrintmap, mexps XacOpts, mtyps XacModtypemap) XacStrintmap {
-	if (!(pairp(alTail(f)) && symbolp(alHead(alTail(f))))) {
+	if (!(pairp(f.Tail) && symbolp(alHead(alTail(f))))) {
 		return tmap
 	} else {
 		tm := stringDowncase(alStr(alHead(alTail(f))))
@@ -826,10 +874,45 @@ func xacIsImplFormP(f any) bool {
 		pairp(alHead(alTail(f))))
 }
 
-// Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
-// whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+// Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
+// parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
+// `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
+// `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
 func xacImplConstrainedP(f any) bool {
-	return (alTruthy(xacIsImplFormP(f)) && pairp(alHead(alHead(alTail(f)))))
+	return (alTruthy(xacIsImplFormP(f)) &&
+		pairp(alTail(f)) &&
+		pairp(alTail(alTail(f))) &&
+		alTruthy(func() any {
+			y := alHead(alTail(alTail(f)))
+			return alAnd(
+				pairp(y),
+				func() any {
+					return alAnd(
+						symbolp(alHead(y)),
+						func() any {
+							return alAnd(
+								(!(alHead(y) == nil)),
+								func() any {
+									return alAnd(
+										(xacProperListLenLoop(y, 0) >= 1),
+										func() any {
+											return func() any {
+												h := stringDowncase(alStr(alHead(y)))
+												return (!(alEqual(h, "def") ||
+													alEqual(h, "defun") ||
+													alEqual(h, "def-") ||
+													alEqual(h, "defun-local") ||
+													((alLen(h) > 0) && (alAt(h, 0) == 58))))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
 }
 
 // Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
@@ -945,7 +1028,7 @@ func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrin
 // Collect all declared struct/data/type-alias arities and per-module type sets across a parsed program.
 func xacCollectModTdeclsState(forms []any, curMod any, tmap XacStrintmap, mtyps XacModtypemap) struct{ Head XacStrintmap; Tail XacModtypemap } {
 	if (forms == nil) {
-		return alCons(tmap, mtyps)
+		return struct{ Head XacStrintmap; Tail XacModtypemap }{Head: tmap, Tail: mtyps}
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
@@ -1275,7 +1358,7 @@ func xacPruneTdeclP(f any) bool {
 // Add a declared name to `acc` both as written and with trailing '?'/'!' stripped, the two spellings
 // xac-prune-any-tname-p compares mentioned symbols against.
 func xacPrunePutName(acc XacStrset, nm string) XacStrset {
-	return alPut(alPut(acc, nm, true), xacPruneStripSuffix(nm, alLen(nm)), true)
+	return alNarrow[XacStrset](alPut(alPut(acc, nm, true), xacPruneStripSuffix(nm, alLen(nm)), true))
 }
 
 // Add the variant names of an ADT or enum body (bare symbols and clause heads) to `acc`.
@@ -1300,14 +1383,14 @@ func xacPruneTdeclAdd(f any, al map[string]any, others XacStrset) struct{ Head m
 	nm := func() any { if (raw == nil) { return nil }; return xacSymBaseName(raw) }()
 	o1 := func() any { if (alEqual(h, "data") || alEqual(h, "enum")) { return xacPruneVariantNames(alTail(alTail(f)), others) }; return others }()
 	if (nm == nil) {
-		return alCons(al, o1)
+		return struct{ Head map[string]any; Tail XacStrset }{Head: al, Tail: o1}
 	} else if (alEqual(h, "type") &&
 		symbolp(alHead(alTail(f))) &&
 		(xacProperListLenLoop(f, 0) == 3) &&
 		(!(alHas(al, nm)))) {
-		return alCons(alPut(al, nm, nth(2, f)), o1)
+		return struct{ Head map[string]any; Tail XacStrset }{Head: alPut(al, nm, nth(2, f)), Tail: o1}
 	} else {
-		return alCons(al, xacPrunePutName(o1, nm))
+		return struct{ Head map[string]any; Tail XacStrset }{Head: al, Tail: xacPrunePutName(o1, nm)}
 	}
 }
 
@@ -1321,7 +1404,7 @@ func xacPruneTdecls(forms any, acc struct{ Head map[string]any; Tail XacStrset }
 		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
 			return xacPruneTdecls(rem, xacPruneTdecls(alTail(alTail(f)), acc))
 		} else if alTruthy(xacPruneTdeclP(f)) {
-			return xacPruneTdecls(rem, xacPruneTdeclAdd(f, alHead(acc), alTail(acc)))
+			return xacPruneTdecls(rem, xacPruneTdeclAdd(f, acc.Head, acc.Tail))
 		} else {
 			return xacPruneTdecls(rem, acc)
 		}
@@ -1387,10 +1470,10 @@ func xacPrunePlainTypesP(ts any, pa XacStrset) bool {
 // Returns (changed . pa).
 func xacPrunePaPass(names []string, al map[string]any, others XacStrset, pa XacStrset, changed bool) struct{ Head bool; Tail XacStrset } {
 	if (names == nil) {
-		return alCons(changed, pa)
+		return struct{ Head bool; Tail XacStrset }{Head: changed, Tail: pa}
 	} else if ((!(alHas(pa, alHead(names)))) &&
 		(!(alHas(others, alHead(names)))) &&
-		alTruthy(xacPrunePlainTypeP(alGet(al, alHead(names)), pa))) {
+		alTruthy(xacPrunePlainTypeP(al[alHead(names)], pa))) {
 		return xacPrunePaPass(alTail(names), al, others, alPut(pa, alHead(names), true), true)
 	} else {
 		return xacPrunePaPass(alTail(names), al, others, pa, changed)
@@ -1621,7 +1704,7 @@ func xacPruneDefInfos(defs []any, pa XacStrset, tn XacStrset, acc []any) []any {
 // One propagation pass: add each def that is self-obligated or mentions an obligated name. Returns (changed . set).
 func xacPruneOblPass(infos []any, obl XacStrset, changed bool) struct{ Head bool; Tail XacStrset } {
 	if (infos == nil) {
-		return alCons(changed, obl)
+		return struct{ Head bool; Tail XacStrset }{Head: changed, Tail: obl}
 	} else {
 		inf := alHead(infos)
 		nm := alAt(inf, 0)
@@ -1679,10 +1762,10 @@ func xacRefinedAliasBodyP(b any, ra XacStrset) bool {
 // One pass of the refined-alias fixpoint over the unique aliases outside `others`. Returns (changed . ra).
 func xacRaPass(names []string, al map[string]any, others XacStrset, ra XacStrset, changed bool) struct{ Head bool; Tail XacStrset } {
 	if (names == nil) {
-		return alCons(changed, ra)
+		return struct{ Head bool; Tail XacStrset }{Head: changed, Tail: ra}
 	} else if ((!(alHas(ra, alHead(names)))) &&
 		(!(alHas(others, alHead(names)))) &&
-		alTruthy(xacRefinedAliasBodyP(alGet(al, alHead(names)), ra))) {
+		alTruthy(xacRefinedAliasBodyP(al[alHead(names)], ra))) {
 		return xacRaPass(alTail(names), al, others, alPut(ra, alHead(names), true), true)
 	} else {
 		return xacRaPass(alTail(names), al, others, ra, changed)
@@ -1770,7 +1853,7 @@ func xacPruneCandInP(f any, lib bool, obl XacStrset, ra XacStrset) bool {
 // (module ...) forms (xac-prune-cand-in-p); roots are every other form (module export lists excluded).
 func xacPruneSplitLoop(forms []any, libs XacStrset, obl XacStrset, ra XacStrset, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (forms == nil) {
-		return alCons(cands, roots)
+		return struct{ Head []any; Tail []any }{Head: cands, Tail: roots}
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
@@ -1785,7 +1868,7 @@ func xacPruneSplitLoop(forms []any, libs XacStrset, obl XacStrset, ra XacStrset,
 // Classify the forms of one module body for xac-prune-split-loop.
 func xacPruneSplitBody(body any, lib bool, obl XacStrset, ra XacStrset, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (!pairp(body)) {
-		return alCons(cands, roots)
+		return struct{ Head []any; Tail []any }{Head: cands, Tail: roots}
 	} else if alTruthy(xacPruneCandInP(alHead(body), lib, obl, ra)) {
 		return xacPruneSplitBody(alTail(body), lib, obl, ra, alCons(alHead(body), cands), roots)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
@@ -1909,9 +1992,9 @@ func xacPruneVerifyForms(forms []any, libs XacStrset) struct{ Head []any; Tail i
 	kept := xacPruneFix(cands, map[any]any{}, names0)
 	dropped := xacPruneDropped(mapKeys(xacPruneCandNames(cands, map[any]any{})), kept, map[any]any{})
 	if (mapKeys(dropped) == nil) {
-		return alCons(forms, 0)
+		return struct{ Head []any; Tail int64 }{Head: forms, Tail: 0}
 	} else {
-		return alCons(xacPruneFormsLoop(forms, libs, obl, ra, kept, dropped, nil), alLen(mapKeys(dropped)))
+		return struct{ Head []any; Tail int64 }{Head: xacPruneFormsLoop(forms, libs, obl, ra, kept, dropped, nil), Tail: alLen(mapKeys(dropped))}
 	}
 }
 
@@ -2073,7 +2156,7 @@ func xacVerifyRuntimeSource(source string, dir string) XacResult[any] {
 // Count functions with any contract/refinement and top-level law declarations across a parsed program.
 func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTmap XacStrintmap, tmap XacStrintmap, mexps XacOpts, mtyps XacModtypemap, ra XacStrset) struct{ Head int64; Tail int64 } {
 	if (forms == nil) {
-		return alCons(sAcc, lAcc)
+		return struct{ Head int64; Tail int64 }{Head: sAcc, Tail: lAcc}
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
@@ -3205,7 +3288,7 @@ func xacRunOptForVerifyNative(opts XacOpts, selfDir string, verifyBin string, sr
 				tmpOpt := xacPathJoin(tmpDir, "opt.aln")
 				snapOpt := xacPathJoin(tmpDir, "opt_snap.aln")
 				wantStats := alGet(opts, "opt-stats")
-				cmd := []any{optBin, "--file", srcPath, "--out", tmpOpt, "--stats"}
+				cmd := []any{optBin, "--file", srcPath, "--out", tmpOpt, "--stats", "--equiv-orig"}
 				ex := sysExec(cmd, "")
 				rc := nth(0, ex)
 				out := nth(1, ex)
@@ -3721,12 +3804,12 @@ func xacHasPrefixP(s string, pfx string) bool {
 // !caps: (!fs-ro !try)
 func xacStreamFdWithStat(p string) struct{ Head any; Tail any } {
 	if alEqual(p, "/dev/stdin") {
-		return alCons("0", nil)
+		return struct{ Head any; Tail any }{Head: "0", Tail: nil}
 	} else if (alTruthy(xacHasPrefixP(p, "/dev/fd/")) && alTruthy(xacAllDigitsP(alSub(p, 8, alLen(p))))) {
-		return alCons(alSub(p, 8, alLen(p)), nil)
+		return struct{ Head any; Tail any }{Head: alSub(p, 8, alLen(p)), Tail: nil}
 	} else if (alTruthy(xacHasPrefixP(p, "/proc/self/fd/")) &&
 		alTruthy(xacAllDigitsP(alSub(p, 14, alLen(p))))) {
-		return alCons(alSub(p, 14, alLen(p)), nil)
+		return struct{ Head any; Tail any }{Head: alSub(p, 14, alLen(p)), Tail: nil}
 	} else {
 		st := xacTryStat(p)
 		if ((!(st == nil)) &&
@@ -3735,9 +3818,9 @@ func xacStreamFdWithStat(p string) struct{ Head any; Tail any } {
 				ty := (nth(2, st) & 61440)
 				return ((ty == 4096) || (ty == 8192) || (ty == 49152))
 			}())) {
-			return alCons("", st)
+			return struct{ Head any; Tail any }{Head: "", Tail: st}
 		} else {
-			return alCons(nil, st)
+			return struct{ Head any; Tail any }{Head: nil, Tail: st}
 		}
 	}
 }
@@ -3847,7 +3930,7 @@ func xacSeenKey(p string, fdn string) string {
 
 // Record the original user-supplied path under 'orig-<key>' before replacing it with a temp snapshot path.
 func xacMatNote(k string, p string, opts XacOpts) XacOpts {
-	return alPut(opts, alCat("orig-", k), p)
+	return alNarrow[XacOpts](alPut(opts, alCat("orig-", k), p))
 }
 
 // Return the user's original path label for an option key, falling back to its current value.

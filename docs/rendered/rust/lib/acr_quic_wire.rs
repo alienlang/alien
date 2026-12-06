@@ -93,6 +93,8 @@ impl std::ops::Mul for AlienNum {
     }
 }
 
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1571,11 +1573,11 @@ pub mod acr_quic_wire {
     /// ranges-descending step: prev is the range before rs.
     // local
     fn ranges_desc_loop(rs: Vec<(i64, i64)>, prev: (i64, i64)) -> bool {
-        if (tail(prev) > head(prev)) {
+        if (prev.1 > prev.0) {
             None
         } else if rs.is_none() {
             true
-        } else if (head(head(rs)) >= tail(prev)) {
+        } else if (head(rs).0 >= prev.1) {
             None
         } else {
             ranges_desc_loop(tail(rs), head(rs))

@@ -201,7 +201,9 @@ export function xaRefParamHeadP(s: unknown): unknown {
     "t",
     "nil",
     "_",
-    "any"
+    "any",
+    "record",
+    "!record"
   );
 }
 
@@ -639,7 +641,9 @@ export function xaRefRewrapOpt(base: unknown, depth: unknown): unknown {
  * name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
  */
 export function xaRefTypePredBase(rawt: unknown, to: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
-  if ((symbolp(rawt) && (!(rawt === null)))) {
+  if ((!(xaRecRefineTarget(rawt, xaSbGetVal(" ?recalias", rtab)) === null))) {
+    return xaRecRefinePred(rawt, to, rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab));
+  } else if ((symbolp(rawt) && (!(rawt === null)))) {
     const p = xaRefAliasPred(xaRefLow(rawt), to, rtab);
     if ((p === null)) {
       return null;
@@ -716,7 +720,10 @@ export function xaRefRwBinders(ps: unknown, rtab: unknown, tnames: unknown, tpse
  */
 export function xaRefRwRet(rawret: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((symbolp(rawret) && (!(rawret === null)))) {
-    const p = xaRefAliasPred(xaRefLow(rawret), sym("result"), rtab);
+    const p = al_or(
+      xaRefAliasPred(xaRefLow(rawret), sym("result"), rtab),
+      () => tail(xaRecRefinePred(rawret, sym("result"), rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab)))
+    );
     if ((p === null)) {
       return rawret;
     } else {
@@ -849,7 +856,8 @@ export function xaRefRwData(f: unknown, rtab: unknown, tnames: unknown): unknown
 
 /**
  * Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
- * existing expander validates and expands; the predicate lives on in the refinement table.
+ * existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
+ * keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
  */
 export function xaRefRwTypeForm(f: unknown, tnames: unknown): unknown {
   if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
@@ -857,9 +865,12 @@ export function xaRefRwTypeForm(f: unknown, tnames: unknown): unknown {
   } else {
     const hdr = nth(1n, f);
     const tgt = nth(2n, f);
-    const kind = xaRefSpecKind(tgt, tnames, xaRefHdrTpset(hdr));
+    const tpset = xaRefHdrTpset(hdr);
+    const kind = xaRefSpecKind(tgt, tnames, tpset);
     if (al_equal(kind, 2n)) {
       return [head(f), hdr, head(tgt)];
+    } else if (al_truthy(xaRecTypeP(tgt))) {
+      return [head(f), hdr, xaRecStripRef(tgt, tnames, tpset)];
     } else {
       return f;
     }
@@ -1236,7 +1247,7 @@ export function xaRefBindersRefinedP(ps: unknown): unknown {
     pairp(tail(head(ps))) &&
     pairp(nth(1n, head(ps))) &&
     al_truthy(xaProperListP(nth(1n, head(ps)))) &&
-    (xaListLen(nth(1n, head(ps))) >= 3n))) {
+    ((xaListLen(nth(1n, head(ps))) >= 3n) || al_truthy(xaRecRefScanP(nth(1n, head(ps))))))) {
     return true;
   } else {
     return xaRefBindersRefinedP(tail(ps));
@@ -1254,14 +1265,18 @@ export function xaRefVarsRefinedP(vs: unknown): unknown {
   }
 }
 
-/** True when a definition's `->` return annotation nests an inline refinement spec. */
+/** True when a definition's `->` return annotation nests an inline refinement spec (also on a record field). */
 export function xaRefRetRefinedP(rest: unknown): unknown {
   const sig = xaSplitDefunSig(rest);
   return (
     al_truthy(nth(0n, sig))
       ? (
         pairp(nth(1n, sig))
-          ? (al_truthy(xaProperListP(nth(1n, sig))) ? al_bool((xaListLen(nth(1n, sig)) >= 3n)) : null)
+          ? (
+            al_truthy(xaProperListP(nth(1n, sig)))
+              ? ((xaListLen(nth(1n, sig)) >= 3n) ? true : xaRecRefScanP(nth(1n, sig)))
+              : null
+          )
           : null
       )
       : null
@@ -1286,7 +1301,7 @@ export function xaRefNeedsTopP(forms: unknown): unknown {
         al_equal(xaListLen(f), 3n) &&
         pairp(nth(2n, f)) &&
         al_truthy(xaProperListP(nth(2n, f))) &&
-        (xaListLen(nth(2n, f)) >= 3n))) {
+        ((xaListLen(nth(2n, f)) >= 3n) || al_truthy(xaRecRefScanP(nth(2n, f)))))) {
         return true;
       } else if ((al_truthy(xaStrIn(hn, "struct", "defstruct")) &&
         al_truthy(xaRefBindersRefinedP(tail(tail(f)))))) {
@@ -1541,7 +1556,9 @@ export function xaRefDesugar(forms: unknown): unknown {
   } else {
     const tnames = xaRefCollectTnames(forms, null);
     const col = xaRefCollectRefs(forms, tnames, null, null, null);
-    const rtab = xaRefResolveAll(nth(2n, col), nth(0n, col), nth(1n, col), null);
+    const rtab0 = xaRefResolveAll(nth(2n, col), nth(0n, col), nth(1n, col), null);
+    const ratab = xaRecCollectAliases(forms, null);
+    const rtab = ((ratab === null) ? rtab0 : xaAvlPut(" ?recalias", ratab, rtab0));
     const _self = xaRefChkNoSelf(nth(2n, col), rtab);
     const top = xaRefRwTop(forms, rtab, tnames, null);
     return xaRefRwLams(top, rtab, tnames, null);

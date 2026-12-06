@@ -14,7 +14,7 @@ xa_air_rt_s_form_p(X, N) ->
 xa_air_rt_s_name(X) ->
     case (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (not (X =:= true))) of
         true ->
-            S = symbol_to_string(X),
+            S = al_str(X),
             case (al_len(S) =:= 0) of
                 true -> error("Alien-S: empty identifier");
                 false -> case ((al_len(S) >= 5) andalso (al_sub(S, 0, 5) =:= "xa-s-")) of
@@ -429,7 +429,7 @@ xa_air_rt_s_assigned(Stk, Acc) ->
             false -> case ((al_car(al_car(Stk)) =:= 'set!') andalso
                 al_pairp(al_cdr(al_car(Stk))) andalso
                 is_atom(al_nth(1, al_car(Stk)))) of
-                true -> Nm = symbol_to_string(al_nth(1, al_car(Stk))),
+                true -> Nm = al_str(al_nth(1, al_car(Stk))),
                 xa_air_rt_s_assigned(
                     al_cdr(Stk),
                     case al_truthy(xa_air_rt_in_list_p(Nm, Acc)) of
@@ -689,7 +689,7 @@ xa_air_rt_s_slice_syms(Ps, Acc) ->
 xa_air_rt_s_rel_map(Syms, M) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> M;
-        false -> xa_air_rt_s_rel_map(al_cdr(Syms), xa_sb_put(symbol_to_string(al_car(Syms)), true, M))
+        false -> xa_air_rt_s_rel_map(al_cdr(Syms), xa_sb_put(al_str(al_car(Syms)), true, M))
     end.
 
 %% Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known).
@@ -724,7 +724,7 @@ xa_air_rt_s_const_form(X, Env) ->
         false -> case (al_truthy(xa_air_rt_s_form_p(X, 2)) andalso
             (al_car(X) =:= sizeof) andalso
             is_atom(al_nth(1, X))) of
-            true -> Se = xa_sb_get(symbol_to_string(al_nth(1, X)), Stbl),
+            true -> Se = xa_sb_get(al_str(al_nth(1, X)), Stbl),
             case (Se =:= nil orelse Se =:= []) of
                 true -> nil;
                 false -> al_nth(0, al_cdr(Se))
@@ -733,11 +733,11 @@ xa_air_rt_s_const_form(X, Env) ->
                 (al_car(X) =:= offsetof) andalso
                 is_atom(al_nth(1, X)) andalso
                 is_atom(al_nth(2, X))) of
-                true -> Se_1 = xa_sb_get(symbol_to_string(al_nth(1, X)), Stbl),
+                true -> Se_1 = xa_sb_get(al_str(al_nth(1, X)), Stbl),
                 case (Se_1 =:= nil orelse Se_1 =:= []) of
                     true -> nil;
                     false ->
-                        Fe = xa_sb_get(symbol_to_string(al_nth(2, X)), al_nth(2, al_cdr(Se_1))),
+                        Fe = xa_sb_get(al_str(al_nth(2, X)), al_nth(2, al_cdr(Se_1))),
                         case (Fe =:= nil orelse Fe =:= []) of
                             true -> nil;
                             false -> al_nth(0, al_cdr(Fe))
@@ -769,19 +769,19 @@ xa_air_rt_s_lin_atom(X, Env) ->
         false -> case is_atom(X) of
             true -> E = case (X =:= nil orelse X =:= []) of
                 true -> nil;
-                false -> xa_sb_get(symbol_to_string(X), Env)
+                false -> xa_sb_get(al_str(X), Env)
             end,
             case ((not (E =:= nil orelse E =:= [])) andalso (al_cdr(E) =:= i64)) of
-                true -> al_cons(symbol_to_string(X), 0);
+                true -> al_cons(al_str(X), 0);
                 false -> nil
             end;
             false -> case (al_truthy(xa_air_rt_s_form_p(X, 2)) andalso (al_car(X) =:= len) andalso is_atom(al_nth(1, X))) of
                 true -> E_1 = case al_null(al_nth(1, X)) of
                     true -> nil;
-                    false -> xa_sb_get(symbol_to_string(al_nth(1, X)), Env)
+                    false -> xa_sb_get(al_str(al_nth(1, X)), Env)
                 end,
                 case ((not (E_1 =:= nil orelse E_1 =:= [])) andalso al_pairp(al_cdr(E_1))) of
-                    true -> al_cons(symbol_to_string(al_nth(1, al_cdr(E_1))), 0);
+                    true -> al_cons(al_str(al_nth(1, al_cdr(E_1))), 0);
                     false -> nil
                 end;
                 false -> nil
@@ -1119,7 +1119,7 @@ xa_air_rt_s_assign_lin(Fs, X, L) ->
 %% Selects residual guards. A proven minimum length permits one unsigned index comparison for wide accesses.
 xa_air_rt_s_check_mode(Idx, Sl, W, Env, Fs) ->
     L = xa_air_rt_s_lin(Idx, Env, Fs),
-    N = symbol_to_string(al_nth(1, Sl)),
+    N = al_str(al_nth(1, Sl)),
     Lo = xa_air_rt_s_nonneg_p(Fs, L),
     Hi = case (not (L =:= nil orelse L =:= [])) of
         true ->
@@ -1236,7 +1236,7 @@ xa_air_rt_s_expr(X, Want, Env, Fs) ->
     Actual = al_car(Typed),
     case (Actual =:= Want) of
         true -> al_cdr(Typed);
-        false -> error(("Alien-S: expected " ++ symbol_to_string(Want) ++ ", got " ++ symbol_to_string(Actual)))
+        false -> error(("Alien-S: expected " ++ al_str(Want) ++ ", got " ++ al_str(Actual)))
     end.
 
 %% Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
@@ -1500,7 +1500,7 @@ xa_air_rt_s_read_span(E, Env) ->
 %% Learns the minimum length and index bounds on the continuation of a checked access.
 %% Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
 xa_air_rt_s_after_access(Sl, Index, Span, Env, Entry, Fs) ->
-    N = symbol_to_string(al_nth(1, Sl)),
+    N = al_str(al_nth(1, Sl)),
     Z = xa_air_rt_s_zero(),
     Idx = xa_air_rt_s_rel_lin(Index, Env, Entry),
     Next = xa_air_rt_s_fact_add(Fs, Z, N, (0 - Span)),
@@ -1592,7 +1592,7 @@ xa_air_rt_s_let_bindings(Bs, OuterEnv, BodyEnv, Fs0, Fs, Seen, Acc, Syms) ->
 xa_air_rt_s_sym_names(Syms, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
-        false -> xa_air_rt_s_sym_names(al_cdr(Syms), al_cons(symbol_to_string(al_car(Syms)), Acc))
+        false -> xa_air_rt_s_sym_names(al_cdr(Syms), al_cons(al_str(al_car(Syms)), Acc))
     end.
 
 %% Expands statements in order, threading facts; returns (stmts facts exits brk).
@@ -1692,7 +1692,7 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                         true ->
                             [
                                 ['set!', V, xa_air_rt_s_expr(al_nth(2, X), i64, Env, Fs)],
-                                xa_air_rt_s_assign(Fs, symbol_to_string(V), al_nth(2, X), Env),
+                                xa_air_rt_s_assign(Fs, al_str(V), al_nth(2, X), Env),
                                 nil,
                                 Brk
                             ];
@@ -1922,7 +1922,7 @@ xa_air_rt_s_parse_struct(Form, Stbl) ->
     Rest = al_cdr(Form),
     PackedP = ((is_list(Rest) andalso Rest =/= []) andalso
         is_atom(al_car(Rest)) andalso
-        (symbol_to_string(al_car(Rest)) =:= ":packed")),
+        (al_str(al_car(Rest)) =:= ":packed")),
     After = case al_truthy(PackedP) of
         true -> al_cdr(Rest);
         false -> Rest
@@ -2104,7 +2104,7 @@ xa_air_rt_s_collect_deps(Stk, Callees, Sync) ->
                             Sync
                         );
                         false -> case ((Op =:= 'call-leaf') andalso (is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
-                            true -> Nm = symbol_to_string(al_car(Args)),
+                            true -> Nm = al_str(al_car(Args)),
                             Cs = case al_truthy(xa_air_rt_in_list_p(Nm, Callees)) of
                                 true -> Callees;
                                 false -> al_cons(Nm, Callees)
@@ -2363,6 +2363,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.

@@ -165,7 +165,9 @@ def xa_ref_param_head_p(s):
         "t",
         "nil",
         "_",
-        "any"
+        "any",
+        "record",
+        "!record"
     )
 
 # True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
@@ -524,7 +526,9 @@ def xa_ref_rewrap_opt(base, depth):
 # Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
 # name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
 def xa_ref_type_pred_base(rawt, to, rtab, tnames, tpset, ctx):
-    if (symbolp(rawt) and (not (rawt is None))):
+    if (not (xa_rec_refine_target(rawt, xa_sb_get_val(" ?recalias", rtab)) is None)):
+        return xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, xa_sb_get_val(" ?recalias", rtab))
+    elif (symbolp(rawt) and (not (rawt is None))):
         p = xa_ref_alias_pred(xa_ref_low(rawt), to, rtab)
         if (p is None):
             return None
@@ -584,7 +588,18 @@ def xa_ref_rw_binders(ps, rtab, tnames, tpset, ctx, acc):
 # `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 def xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx):
     if (symbolp(rawret) and (not (rawret is None))):
-        p = xa_ref_alias_pred(xa_ref_low(rawret), sym("result"), rtab)
+        p = al_or(
+            xa_ref_alias_pred(xa_ref_low(rawret), sym("result"), rtab),
+            lambda: tail(xa_rec_refine_pred(
+                rawret,
+                sym("result"),
+                rtab,
+                tnames,
+                tpset,
+                ctx,
+                xa_sb_get_val(" ?recalias", rtab)
+            ))
+        )
         if (p is None):
             return rawret
         else:
@@ -693,16 +708,20 @@ def xa_ref_rw_data(f, rtab, tnames):
     return cons(head(f), cons(hdr, xa_ref_rw_vars(tail(tail(f)), rtab, tnames, tpset, ctx, None)))
 
 # Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
-# existing expander validates and expands; the predicate lives on in the refinement table.
+# existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
+# keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
 def xa_ref_rw_type_form(f, tnames):
     if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
         return f
     else:
         hdr = nth(1, f)
         tgt = nth(2, f)
-        kind = xa_ref_spec_kind(tgt, tnames, xa_ref_hdr_tpset(hdr))
+        tpset = xa_ref_hdr_tpset(hdr)
+        kind = xa_ref_spec_kind(tgt, tnames, tpset)
         if al_equal(kind, 2):
             return [head(f), hdr, head(tgt)]
+        elif al_truthy(xa_rec_type_p(tgt)):
+            return [head(f), hdr, xa_rec_strip_ref(tgt, tnames, tpset)]
         else:
             return f
 
@@ -1011,7 +1030,7 @@ def xa_ref_binders_refined_p(ps):
         pairp(tail(head(ps))) and
         pairp(nth(1, head(ps))) and
         al_truthy(xa_proper_list_p(nth(1, head(ps)))) and
-        (xa_list_len(nth(1, head(ps))) >= 3)):
+        ((xa_list_len(nth(1, head(ps))) >= 3) or al_truthy(xa_rec_ref_scan_p(nth(1, head(ps)))))):
         return True
     else:
         return xa_ref_binders_refined_p(tail(ps))
@@ -1025,12 +1044,16 @@ def xa_ref_vars_refined_p(vs):
     else:
         return xa_ref_vars_refined_p(tail(vs))
 
-# True when a definition's `->` return annotation nests an inline refinement spec.
+# True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 def xa_ref_ret_refined_p(rest):
     sig = xa_split_defun_sig(rest)
     return (
         (
-            (al_bool((xa_list_len(nth(1, sig)) >= 3)) if al_truthy(xa_proper_list_p(nth(1, sig))) else None)
+            (
+                (True if (xa_list_len(nth(1, sig)) >= 3) else xa_rec_ref_scan_p(nth(1, sig)))
+                if al_truthy(xa_proper_list_p(nth(1, sig)))
+                else None
+            )
             if pairp(nth(1, sig))
             else None
         )
@@ -1054,7 +1077,7 @@ def xa_ref_needs_top_p(forms):
                 al_equal(xa_list_len(f), 3) and
                 pairp(nth(2, f)) and
                 al_truthy(xa_proper_list_p(nth(2, f))) and
-                (xa_list_len(nth(2, f)) >= 3)):
+                ((xa_list_len(nth(2, f)) >= 3) or al_truthy(xa_rec_ref_scan_p(nth(2, f))))):
                 return True
             elif (al_truthy(xa_str_in(hn, "struct", "defstruct")) and
                 al_truthy(xa_ref_binders_refined_p(tail(tail(f))))):
@@ -1270,7 +1293,9 @@ def xa_ref_desugar(forms):
     else:
         tnames = xa_ref_collect_tnames(forms, None)
         col = xa_ref_collect_refs(forms, tnames, None, None, None)
-        rtab = xa_ref_resolve_all(nth(2, col), nth(0, col), nth(1, col), None)
+        rtab0 = xa_ref_resolve_all(nth(2, col), nth(0, col), nth(1, col), None)
+        ratab = xa_rec_collect_aliases(forms, None)
+        rtab = (rtab0 if (ratab is None) else xa_avl_put(" ?recalias", ratab, rtab0))
         _self = xa_ref_chk_no_self(nth(2, col), rtab)
         top = xa_ref_rw_top(forms, rtab, tnames, None)
         return xa_ref_rw_lams(top, rtab, tnames, None)

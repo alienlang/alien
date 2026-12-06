@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3351,6 +3351,8 @@ def xa_air_l_emit_one_retguard_nonopt(v, gk0, st):
         return xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), None, None, st)
     elif al_truthy(xa_air_l_gk_symlit_p(gk)):
         return xa_air_l_emit_symlit_retguard(v, nth(1, gk), None, None, st)
+    elif al_truthy(xa_air_l_gk_rec_p(gk)):
+        return xa_air_l_emit_rec_retguard(v, nth(2, gk), None, None, st)
     else:
         return cons(v, st)
 
@@ -3370,6 +3372,31 @@ def xa_air_l_emit_symlit_retguard(v, nm, bok0, bfail, st):
     sr = xa_air_l_emit_sym(nm, tail(trr))
     ck = xa_air_l_emit1("ylk", "b1", "h.eq", [[sym("var"), v], [sym("var"), head(sr)]], tail(sr))
     __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(ck), bok, btr), tail(ck))
+    __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
+    return cons(v, __th_2)
+
+# True for a Wave-T15 record guard descriptor `(rec "<canon>" "<predicate>")`. Equality of two descriptors compares
+# the full canonical shape, so a self or same-record tail call stays a direct tail call.
+def xa_air_l_gk_rec_p(gk):
+    return (
+        pairp(gk) and
+        (
+            al_eq(head(gk), sym("rec")) and
+            (pairp(tail(gk)) and (stringp(nth(1, gk)) and (pairp(tail(tail(gk))) and stringp(nth(2, gk)))))
+        )
+    )
+
+# Emit a record guard: one call to the unit's pure predicate `pname`, which tests `mapp`, the declared keys and
+# field values and closed-record exactness; a nil answer fails. `bok0`/`bfail` are nil for a standalone trapping
+# guard and name the chain's blocks inside a `(or ...)` / `(opt ...)` guard.
+def xa_air_l_emit_rec_retguard(v, pname, bok0, bfail, st):
+    okr = xa_air_l_guard_ok_blk("rcok_", bok0, st)
+    trr = xa_air_l_guard_fail_blk("rctr_", bfail, tail(okr))
+    bok = head(okr)
+    btr = head(trr)
+    cr = xa_air_l_emit1("rcc", "val", "call", [[sym("imm-sym"), pname], [sym("var"), v]], tail(trr))
+    nr = xa_air_l_emit1("rcn", "b1", "h.null?", [[sym("var"), head(cr)]], tail(cr))
+    __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(nr), btr, bok), tail(nr))
     __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
     return cons(v, __th_2)
 
@@ -3418,8 +3445,11 @@ def xa_air_l_gk_head_p(h):
                             (
                                 al_eq(h, sym("symlit")) or
                                 (
-                                    al_eq(h, sym("struct")) or
-                                    (al_eq(h, sym("raw-f64-struct")) or al_eq(h, sym("raw-i64-struct")))
+                                    al_eq(h, sym("rec")) or
+                                    (
+                                        al_eq(h, sym("struct")) or
+                                        (al_eq(h, sym("raw-f64-struct")) or al_eq(h, sym("raw-i64-struct")))
+                                    )
                                 )
                             )
                         )
@@ -3494,6 +3524,8 @@ def xa_air_l_emit_guard_test_br(v, gk0, bok, bfail, st):
         return xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
     elif al_truthy(xa_air_l_gk_symlit_p(gk)):
         return xa_air_l_emit_symlit_retguard(v, nth(1, gk), bok, bfail, st)
+    elif al_truthy(xa_air_l_gk_rec_p(gk)):
+        return xa_air_l_emit_rec_retguard(v, nth(2, gk), bok, bfail, st)
     else:
         return xa_air_l_emit_guard_jump(v, bok, st)
 

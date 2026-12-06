@@ -535,9 +535,9 @@ function xarErlMangleAssign2(names, kw, bases, bmap, taken, ov, scache, udefs) {
     return [taken, ov, scache];
   } else {
     const raw = head(names);
-    const b = bmap.get(raw);
-    const hit = taken.get(b);
-    const bifOk = (al_equal(hit, sym("bif")) && al_bool((udefs.get(raw) === null)));
+    const b = (bmap.get(raw) ?? null);
+    const hit = (taken.get(b) ?? null);
+    const bifOk = (al_equal(hit, sym("bif")) && al_bool(((udefs.get(raw) ?? null) === null)));
     if ((al_equal(raw, "_") || (hit === null) || al_truthy(bifOk))) {
       return xarErlMangleAssign2(tail(names), kw, bases, bmap, mapPut(taken, b, raw), ov, mapPut(scache, raw, b), udefs);
     } else {
@@ -600,12 +600,12 @@ function xarErlBuildMangle(forms, stbl) {
 
 /** Look up the injective mangled Erlang atom via `scache` fast path, `mg:` override, or base atom sanitization. */
 function xarErlAtomIdent(raw, kw) {
-  const sc = kw.get(sym("scache"));
-  const shit = ((sc === null) ? null : sc.get(raw));
+  const sc = (kw.get(sym("scache")) ?? null);
+  const shit = ((sc === null) ? null : (sc.get(raw) ?? null));
   if ((!(shit === null))) {
     return shit;
   } else {
-    const hit = kw.get(("mg: " + raw));
+    const hit = (kw.get(("mg: " + raw)) ?? null);
     if ((!(hit === null))) {
       return hit;
     } else {
@@ -853,7 +853,7 @@ function xarErlSingleMod(forms) {
 function xarErlIsSingleModP(mlow, stbl) {
   return (
     al_bool((!(mlow === null))) &&
-    (al_bool((!(stbl === null))) && al_equal(stbl.get("__erl_single_mod"), mlow))
+    (al_bool((!(stbl === null))) && al_equal((stbl.get("__erl_single_mod") ?? null), mlow))
   );
 }
 
@@ -960,9 +960,9 @@ function xarErlRenderTypeList(tys, env, stbl, tpset, acc) {
  * returning `(values rendered-name is-remote)`.
  */
 function xarErlResolveTypeAtom(raw, env, stbl) {
-  const kw = xarErlEnvKw(env);
+  const kw = ((env === null) ? new Map() : xarErlEnvKw(env));
   const low = stringDowncase(raw);
-  const cm = xarErlEnvCurmod(env);
+  const cm = ((env === null) ? null : xarErlEnvCurmod(env));
   if (((!(cm === null)) && al_truthy(xarModHasTypeP(cm, low, stbl)))) {
     return [xarErlFlatFnName(raw, cm, kw, stbl), null];
   } else {
@@ -987,14 +987,14 @@ function xarErlResolveTypeAtom(raw, env, stbl) {
       }
     } else if (al_truthy((() => {
       const uq = xarErlEnvUnqual(env);
-      const tm = ((uq === null) ? null : uq.get(low));
+      const tm = ((uq === null) ? null : (uq.get(low) ?? null));
       return (
         (!(tm === null))
           ? (al_truthy(xarInlineModP(tm, stbl)) ? xarModHasTypeP(tm, low, stbl) : null)
           : null
       );
     })())) {
-      return [xarErlFlatFnName(raw, xarErlEnvUnqual(env).get(low), kw, stbl), null];
+      return [xarErlFlatFnName(raw, (xarErlEnvUnqual(env).get(low) ?? null), kw, stbl), null];
     } else {
       return [xarErlAtomIdent(low, kw), null];
     }
@@ -1015,10 +1015,15 @@ function xarErlTvarName(tp) {
 function xarErlRenderType(ty0, env, stbl, tpset) {
   const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
+  const kw = ((env === null) ? new Map() : xarErlEnvKw(env));
   if (al_truthy(xarT12SymLitP(ty))) {
-    return xarT12SymUnionErl([xarT12SymLitName(ty)], xarErlEnvKw(env), null);
+    return xarT12SymUnionErl([xarT12SymLitName(ty)], kw, null);
   } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
     return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset);
+  } else if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15RenderRecord(ty, "erl", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
+    return "term()";
   } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
@@ -1125,7 +1130,7 @@ function xarErlRenderType(ty0, env, stbl, tpset) {
     } else if (al_equal(hn, "or")) {
       const sn = xarT12SymUnionNames(xarFlattenOrArgs(args));
       if ((!(sn === null))) {
-        return xarT12SymUnionErl(sn, xarErlEnvKw(env), null);
+        return xarT12SymUnionErl(sn, kw, null);
       } else {
         const ts = xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, null));
         if ((ts === null)) {
@@ -1170,7 +1175,11 @@ function xarErlCollectFunsLoop(forms, curmod, modCtx, kw, stbl, funs, vars, exps
         const [traw, _ty] = xarImplHdr(f);
         const tkey = xarResolveTraitKeyCtx(traw, modCtx, stbl);
         const tmod = xarKeyMod(tkey);
-        const [mems, fwds] = xarImplExpansionPartsIn(f, tkey, curmod, stbl);
+        const [mems, fwds] = (
+  al_truthy(xarT15ImplP(f, null, stbl))
+    ? xarT15ErlCollectImplFuns(f, tkey, curmod, kw, stbl)
+    : xarImplExpansionPartsIn(f, tkey, curmod, stbl)
+);
         const [f1, v1, e1] = xarErlCollectFunsLoop(mems, curmod, modCtx, kw, stbl, funs, vars, null, expSeen);
         const exps1 = xarRevAppend(e1, exps);
         const seen1 = xarErlAddSeenList(e1, expSeen);
@@ -1191,8 +1200,10 @@ function xarErlCollectFunsLoop(forms, curmod, modCtx, kw, stbl, funs, vars, exps
         const low = stringDowncase(raw);
         const isMac = al_equal(hn, "defmacro");
         const plist = head(tail(tail(f)));
-        const arity = xarErlCountParamsLoop(plist, isMac, 0n);
-        const fixK = xarFnFixedArity(plist, isMac, 0n);
+        const dar = (al_truthy(isMac) ? 0n : xarT15ErlWhereArity(head(tail(f))));
+        const arity = al_wrap((dar + xarErlCountParamsLoop(plist, isMac, 0n)));
+        const fixK0 = xarFnFixedArity(plist, isMac, 0n);
+        const fixK = ((fixK0 >= 0n) ? al_wrap((dar + fixK0)) : fixK0);
         const ename = xarErlFlatFnName(raw, curmod, kw, stbl);
         const key = ((curmod === null) ? low : (curmod + "/" + low));
         const eaKey = (ename + "/" + al_str(arity));
@@ -1257,11 +1268,11 @@ function xarErlResolveCallTarget(raw, env, stbl) {
       const uq = xarErlEnvUnqual(env);
       return (
         (!(uq === null))
-          ? ((!(uq.get(low) === null)) ? xarInlineModP(uq.get(low), stbl) : null)
+          ? ((!((uq.get(low) ?? null) === null)) ? xarInlineModP((uq.get(low) ?? null), stbl) : null)
           : null
       );
     })())) {
-      return xarErlFlatFnName(raw, xarErlEnvUnqual(env).get(low), kw, stbl);
+      return xarErlFlatFnName(raw, (xarErlEnvUnqual(env).get(low) ?? null), kw, stbl);
     } else {
       return xarErlAtomIdent(raw, kw);
     }
@@ -1285,21 +1296,21 @@ function xarErlLookupFunEntry(raw, env, stbl) {
     const meml = stringDowncase(al_sub(raw, al_wrap((sl + 1n)), n));
     const al = xarErlEnvAliases(env);
     const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
-    return funs.get((tm + "/" + meml));
+    return (funs.get((tm + "/" + meml)) ?? null);
   } else {
     const low = stringDowncase(raw);
     const cm = xarErlEnvCurmod(env);
-    const hitCm = ((cm === null) ? null : funs.get((cm + "/" + low)));
+    const hitCm = ((cm === null) ? null : (funs.get((cm + "/" + low)) ?? null));
     if ((!(hitCm === null))) {
       return hitCm;
     } else {
       const uq = xarErlEnvUnqual(env);
-      const tm = ((uq === null) ? null : uq.get(low));
-      const hitUq = ((tm === null) ? null : funs.get((tm + "/" + low)));
+      const tm = ((uq === null) ? null : (uq.get(low) ?? null));
+      const hitUq = ((tm === null) ? null : (funs.get((tm + "/" + low)) ?? null));
       if ((!(hitUq === null))) {
         return hitUq;
       } else {
-        return funs.get(low);
+        return (funs.get(low) ?? null);
       }
     }
   }
@@ -1325,21 +1336,21 @@ function xarErlLookupVarMacro(raw, env, stbl) {
     const meml = stringDowncase(al_sub(raw, al_wrap((sl + 1n)), n));
     const al = xarErlEnvAliases(env);
     const tm = ((al === null) ? pfx : al_map_get_or(al, pfx, pfx));
-    return funs.get(("__var_macro_" + tm + "/" + meml));
+    return (funs.get(("__var_macro_" + tm + "/" + meml)) ?? null);
   } else {
     const low = stringDowncase(raw);
     const cm = xarErlEnvCurmod(env);
-    const hitCm = ((cm === null) ? null : funs.get(("__var_macro_" + cm + "/" + low)));
+    const hitCm = ((cm === null) ? null : (funs.get(("__var_macro_" + cm + "/" + low)) ?? null));
     if ((!(hitCm === null))) {
       return hitCm;
     } else {
       const uq = xarErlEnvUnqual(env);
-      const tm = ((uq === null) ? null : uq.get(low));
-      const hitUq = ((tm === null) ? null : funs.get(("__var_macro_" + tm + "/" + low)));
+      const tm = ((uq === null) ? null : (uq.get(low) ?? null));
+      const hitUq = ((tm === null) ? null : (funs.get(("__var_macro_" + tm + "/" + low)) ?? null));
       if ((!(hitUq === null))) {
         return hitUq;
       } else {
-        return funs.get(("__var_macro_" + low));
+        return (funs.get(("__var_macro_" + low)) ?? null);
       }
     }
   }
@@ -1376,11 +1387,11 @@ function xarErlLookupVarDef(raw, env) {
   const vars = xarErlEnvVars(env);
   const low = stringDowncase(raw);
   const cm = xarErlEnvCurmod(env);
-  const hitCm = ((cm === null) ? null : vars.get((cm + "/" + low)));
+  const hitCm = ((cm === null) ? null : (vars.get((cm + "/" + low)) ?? null));
   if ((!(hitCm === null))) {
     return hitCm;
   } else {
-    return vars.get(low);
+    return (vars.get(low) ?? null);
   }
 }
 
@@ -1666,14 +1677,14 @@ function xarErlBoolHeadP(hn) {
 /** Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted. */
 function xarErlStaticBoolP(expr, env) {
   if (al_eq(expr, true)) {
-    return al_bool((xarErlEnvRmap(env).get("t") === null));
+    return al_bool(((xarErlEnvRmap(env).get("t") ?? null) === null));
   } else if ((!pairp(expr))) {
     return null;
   } else if ((!symbolp(head(expr)))) {
     return null;
   } else {
     const hn = al_str(head(expr));
-    if ((!(xarErlEnvRmap(env).get(hn) === null))) {
+    if ((!((xarErlEnvRmap(env).get(hn) ?? null) === null))) {
       return null;
     } else if (al_truthy(xarStrEq2(hn, "and", "or"))) {
       return (al_truthy(xarProperListP(tail(expr))) ? xarErlAllStaticBoolP(tail(expr), env) : null);
@@ -1814,13 +1825,13 @@ function xarErlGuardSafeInP(expr, env, boolCtx) {
   if (((expr === null) || al_eq(expr, true) || numberp(expr) || f64p(expr) || stringp(expr))) {
     return true;
   } else if (symbolp(expr)) {
-    return al_bool((!(xarErlEnvRmap(env).get(al_str(expr)) === null)));
+    return al_bool((!((xarErlEnvRmap(env).get(al_str(expr)) ?? null) === null)));
   } else if ((pairp(expr) && symbolp(head(expr)))) {
     const hn = al_str(head(expr));
     const args = tail(expr);
     if (al_equal(hn, "quote")) {
       return true;
-    } else if ((!(xarErlEnvRmap(env).get(hn) === null))) {
+    } else if ((!((xarErlEnvRmap(env).get(hn) ?? null) === null))) {
       return null;
     } else if (al_equal(hn, "not")) {
       return (
@@ -1873,7 +1884,7 @@ function xarErlCondList(xs, env, stbl, acc) {
 /** Render an expression in Erlang boolean context using `not`/`andalso`/`orelse` and wrapping non-booleans in `al_truthy(...)`. */
 function xarErlCond(expr, env, stbl) {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarErlEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarErlEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
@@ -1909,7 +1920,7 @@ function xarErlGuardExprList(xs, env, stbl, acc) {
  */
 function xarErlGuardExpr(expr, env, stbl) {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarErlEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarErlEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
@@ -2044,8 +2055,8 @@ function xarErlRenderPat(pat, env, stbl, isAdt, pvars) {
     } else if (al_truthy(xarAdtZeroFieldInP(pat, env, stbl))) {
       const [_ak, _bk, vmem, _tm] = xarResolveAdtVar(nm, env, stbl);
       return [("{" + xarErlAdtTag(vmem, kw) + "}"), env, pvars];
-    } else if ((!(pvars.get(nm) === null))) {
-      return [pvars.get(nm), env, pvars];
+    } else if ((!((pvars.get(nm) ?? null) === null))) {
+      return [(pvars.get(nm) ?? null), env, pvars];
     } else {
       const [vnm, env1] = xarErlAllocVar(pat, env);
       return [vnm, env1, mapPut(pvars, nm, vnm)];
@@ -2346,8 +2357,8 @@ function xarErlRenderCondLoop(clauses, env, stbl, lvl) {
     } else {
       const test = head(cl);
       const body = tail(cl);
-      if (((al_eq(test, true) && (xarErlEnvRmap(env).get("t") === null)) ||
-        (al_eq(test, sym("else")) && (xarErlEnvRmap(env).get("else") === null)) ||
+      if (((al_eq(test, true) && ((xarErlEnvRmap(env).get("t") ?? null) === null)) ||
+        (al_eq(test, sym("else")) && ((xarErlEnvRmap(env).get("else") ?? null) === null)) ||
         (pairp(test) && al_eq(head(test), sym("quote")) && al_eq(head(tail(test)), true)))) {
         if ((body === null)) {
           return ["true", xarErlEnvUsed(env)];
@@ -2688,7 +2699,7 @@ function xarErlRenderSpawn(args, env, stbl) {
     return ["spawn(fun() -> nil end)", xarErlEnvUsed(env)];
   } else if ((n === 1n)) {
     const fnE = head(args);
-    if ((symbolp(fnE) && (xarErlEnvRmap(env).get(al_str(fnE)) === null))) {
+    if ((symbolp(fnE) && ((xarErlEnvRmap(env).get(al_str(fnE)) ?? null) === null))) {
       return [("spawn(fun() -> " + xarErlResolveCallTarget(al_str(fnE), env, stbl) + "() end)"), xarErlEnvUsed(env)];
     } else {
       const [fs, u1] = xarErlExpr(fnE, env, stbl, null, 0n);
@@ -2702,7 +2713,7 @@ function xarErlRenderSpawn(args, env, stbl) {
       al_eq(head(alst), sym("list")) &&
       al_truthy(xarProperListP(tail(alst))))) {
       const [avals, u1] = xarErlExprList(tail(alst), env, stbl, null);
-      if ((symbolp(fnE) && (xarErlEnvRmap(env).get(al_str(fnE)) === null))) {
+      if ((symbolp(fnE) && ((xarErlEnvRmap(env).get(al_str(fnE)) ?? null) === null))) {
         return [("spawn(fun() -> " + xarErlResolveCallTarget(al_str(fnE), env, stbl) + "(" + stringJoin(avals, ", ") + ") end)"), u1];
       } else {
         const [fs, u2] = xarErlExpr(fnE, xarErlEnvWithUsed(env, u1), stbl, null, 0n);
@@ -2722,7 +2733,7 @@ function xarErlExpr(expr, env, stbl, inSeq, lvl) {
   const u = xarErlEnvUsed(env);
   if ((expr === null)) {
     return ["nil", u];
-  } else if ((al_eq(expr, true) && (xarErlEnvRmap(env).get("t") === null))) {
+  } else if ((al_eq(expr, true) && ((xarErlEnvRmap(env).get("t") ?? null) === null))) {
     return ["true", u];
   } else if (numberp(expr)) {
     return [al_str(expr), u];
@@ -2732,7 +2743,7 @@ function xarErlExpr(expr, env, stbl, inSeq, lvl) {
     return [xarErlEscapeStr(expr), u];
   } else if (symbolp(expr)) {
     const raw = al_str(expr);
-    const lhit = xarErlEnvRmap(env).get(raw);
+    const lhit = (xarErlEnvRmap(env).get(raw) ?? null);
     if ((!(lhit === null))) {
       return [lhit, u];
     } else if (al_equal(raw, "nil")) {
@@ -2816,7 +2827,7 @@ function xarErlRenderControlCall(hn, args, n, env, stbl, lvl, kw, u) {
         const [fs, u1] = xarErlExpr(head(args), env, stbl, null, 0n);
         const [avals0, u2] = xarErlExprList(tail(args), xarErlEnvWithUsed(env, u1), stbl, null);
         const fcall = (
-          (symbolp(head(args)) && (!(xarErlEnvRmap(env).get(al_str(head(args))) === null)))
+          (symbolp(head(args)) && (!((xarErlEnvRmap(env).get(al_str(head(args))) ?? null) === null)))
             ? fs
             : ("(" + fs + ")")
         );
@@ -3131,8 +3142,8 @@ function xarErlRenderCollectionCall(hn, args, n, env, stbl, lvl, kw, u) {
         }
       })()
     ),
-    "al_str"(1n, "str"),
-    "al_int"(1n, "int"),
+    "al_str"(1n, "str", "number-to-string", "symbol-to-string"),
+    "al_int"(1n, "int", "string-to-number"),
     (al_equal(hn, "f64") && al_bool((n === 1n)))(
       (() => {
         const a0Ast = head(args);
@@ -3227,11 +3238,13 @@ function xarErlCallExpr(expr, env, stbl, inSeq, lvl) {
   const n = xarProperListLen(args);
   const kw = xarErlEnvKw(env);
   const u = xarErlEnvUsed(env);
-  const lhit = xarErlEnvRmap(env).get(hn);
+  const lhit = (xarErlEnvRmap(env).get(hn) ?? null);
   return xarCgeMCond(
     hn,
     n,
     xarErlMCall(args, env, stbl),
+    (al_equal(hn, "__xar_t15_call"))(xarT15ErlRenderCall(args, env, stbl, lvl)),
+    (al_equal(hn, "__xar_t15_generic"))(xarT15ErlRenderGeneric(args, env, stbl, lvl)),
     (al_bool((!al_truthy(xarSpecialHeadP(hn)))) && al_bool((!(lhit === null))))(
       (() => {
         const [avals0, u1] = xarErlExprList(args, env, stbl, null);

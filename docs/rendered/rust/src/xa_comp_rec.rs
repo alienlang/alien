@@ -1,0 +1,1371 @@
+// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+
+/// Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+/// annotation without parsing it.
+pub fn xa_rec_head_name(typ: Val) -> Val {
+    if (pairp(typ) && symbolp(head(typ)) && (!head(typ).is_none())) {
+        let s = string_downcase(head(typ).to_string());
+        if ((s == "record") || (s == "!record")) {
+            s
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when a raw type annotation is a `(record ...)` or `(!record ...)` form.
+pub fn xa_rec_type_p(typ: Val) -> Val {
+    (!xa_rec_head_name(typ).is_none())
+}
+
+/// True when a raw type annotation is the unique (FBIP) record form `(!record ...)`.
+pub fn xa_rec_unique_p(typ: Val) -> Val {
+    (xa_rec_head_name(typ) == "!record")
+}
+
+/// True for every byte a record key may carry: printable, and none of the reader's delimiters, so a key always
+/// survives the canonical `format-sexp` round trip unchanged.
+pub fn xa_rec_key_byte_ok_p(c: Val) -> Val {
+    (
+        (c > 32) &&
+        (
+            (c < 127) &&
+            (
+                (!(c == 40)) &&
+                (
+                    (!(c == 41)) &&
+                    (
+                        (!(c == 124)) &&
+                        ((!(c == 34)) && ((!(c == 39)) && ((!(c == 59)) && ((!(c == 96)) && (!(c == 92))))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Scans the bytes of a key name from index `i`, failing on the first byte `xa-rec-key-byte-ok-p` rejects.
+pub fn xa_rec_key_chars_ok_p(s: Val, i: Val) -> Val {
+    if (i >= s.len()) {
+        true
+    } else if al_truthy(&(xa_rec_key_byte_ok_p(al_at(s, i)))) {
+        xa_rec_key_chars_ok_p(s, (i + 1))
+    } else {
+        None
+    }
+}
+
+/// Print name of a keyword symbol usable as a record key (`:host`), else nil. The reader already folded the
+/// case, so the name is the exact runtime key.
+pub fn xa_rec_kw_name(x: Val) -> Val {
+    if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
+        let s = x.to_string();
+        if ((s.len() >= 2) && (al_at(s, 0) == 58) && al_truthy(&(xa_rec_key_chars_ok_p(s, 1)))) {
+            s
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when symbol `x` is spelled `nm` (case-insensitively), used for the `&open` and `:opt` markers.
+pub fn xa_rec_sym_is_p(x: Val, nm: Val) -> Val {
+    (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == nm)))
+}
+
+/// Byte-wise lexicographic `<` on strings, the canonical field order (no string comparison builtin exists in
+/// Stage-0).
+pub fn xa_rec_str_lt(a: Val, b: Val) -> Val {
+    xa_rec_str_lt_at(a, b, 0)
+}
+
+/// Worker of `xa-rec-str-lt` comparing from byte `i`.
+pub fn xa_rec_str_lt_at(a: Val, b: Val, i: Val) -> Val {
+    if (i >= b.len()) {
+        None
+    } else if (i >= a.len()) {
+        true
+    } else if (al_at(a, i) < al_at(b, i)) {
+        true
+    } else if (al_at(a, i) > al_at(b, i)) {
+        None
+    } else {
+        xa_rec_str_lt_at(a, b, (i + 1))
+    }
+}
+
+/// Inserts field `f` (`(key req rawT)`) into the key-sorted field list `xs`, rebuilding the prefix in `pre`.
+pub fn xa_rec_insert_field(f: Val, xs: Val, pre: Val) -> Val {
+    if xs.is_none() {
+        xa_rev_prepend(pre, vec![f])
+    } else if al_truthy(&(xa_rec_str_lt(head(f), head(head(xs))))) {
+        xa_rev_prepend(pre, cons(f, xs))
+    } else {
+        xa_rec_insert_field(f, tail(xs), cons(head(xs), pre))
+    }
+}
+
+/// Raises the malformed-field diagnostic of Section 4.8 for record field item `it`.
+pub fn xa_rec_malformed(it: Val) -> Val {
+    panic!("{}", concat("Type error: malformed record field ", concat(format_sexp(it), ", expected (:key T) or (:key :opt T)")));
+}
+
+/// Parses one field item into `(key req rawT)`, rejecting malformed shapes and non-keyword keys.
+pub fn xa_rec_parse_field(it: Val) -> Val {
+    if (pairp(it).is_none() || xa_proper_list_p(it).is_none()) {
+        xa_rec_malformed(it)
+    } else {
+        let n = xa_list_len(it);
+        let k = head(it);
+        if ((!(n == 2)) && (!((n == 3) && al_truthy(&(xa_rec_sym_is_p(nth(1, it), ":opt")))))) {
+            xa_rec_malformed(it)
+        } else if xa_rec_kw_name(k).is_none() {
+            panic!("{}", concat("Type error: record key must be a keyword symbol, got ", format_sexp(k)));
+        } else if (n == 2) {
+            vec![xa_rec_kw_name(k), true, nth(1, it)]
+        } else {
+            vec![xa_rec_kw_name(k), None, nth(2, it)]
+        }
+    }
+}
+
+/// Validates the tail after `&open`: nothing, or one plain row-variable symbol, and nothing after it.
+pub fn xa_rec_parse_open_tail(rest: Val) -> Val {
+    if rest.is_none() {
+        None
+    } else if (tail(rest).is_none() &&
+        symbolp(head(rest)) &&
+        (!head(rest).is_none()) &&
+        (!(al_eq(head(rest), true))) &&
+        xa_rec_kw_name(head(rest)).is_none() &&
+        (head(rest).to_string().len() > 0) &&
+        (!(al_at(head(rest).to_string(), 0) == 38)) &&
+        (!(al_at(head(rest).to_string(), 0) == 33))) {
+        string_downcase(head(rest).to_string())
+    } else {
+        panic!("{}", "Type error: &open must end a record type");
+    }
+}
+
+/// Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
+/// returns `(fields open-p rowvar)`.
+pub fn xa_rec_parse_items(items: Val, fields: Val, seen: Val) -> Val {
+    if items.is_none() {
+        vec![fields, None, None]
+    } else if pairp(items).is_none() {
+        panic!("{}", "Type error: malformed record type");
+    } else if al_truthy(&(xa_rec_sym_is_p(head(items), "&open"))) {
+        vec![fields, true, xa_rec_parse_open_tail(tail(items))]
+    } else {
+        let f = xa_rec_parse_field(head(items));
+        let k = head(f);
+        if (!(xa_sb_has_p(k, seen)).is_none()) {
+            panic!("{}", concat("Type error: duplicate record key ", k));
+        } else {
+            xa_rec_parse_items(tail(items), xa_rec_insert_field(f, fields, None), xa_avl_put(k, true, seen))
+        }
+    }
+}
+
+/// Parses a record type form into `(fields open-p rowvar unique-p)`; `fields` is sorted by key and each field is
+/// `(key required-p raw-type)`.
+pub fn xa_rec_parse(typ: Val) -> Val {
+    let r = xa_rec_parse_items(tail(typ), None, None);
+    vec![nth(0, r), nth(1, r), nth(2, r), xa_rec_unique_p(typ)]
+}
+
+/// Field list of a parsed record.
+pub fn xa_rec_p_fields(pr: Val) -> Val {
+    nth(0, pr)
+}
+
+/// Open flag of a parsed record.
+pub fn xa_rec_p_open(pr: Val) -> Val {
+    nth(1, pr)
+}
+
+/// Row variable name (lowercase) of a parsed record, or nil.
+pub fn xa_rec_p_row(pr: Val) -> Val {
+    nth(2, pr)
+}
+
+/// Maximum record nesting depth (Section 4.1).
+pub fn xa_rec_depth_lim() -> Val {
+    16
+}
+
+/// Raises the nesting-depth diagnostic once `depth` exceeds the limit.
+pub fn xa_rec_chk_depth(depth: Val) -> Val {
+    if (depth > xa_rec_depth_lim()) {
+        panic!("{}", "Type error: record type nests deeper than 16 levels");
+    } else {
+        true
+    }
+}
+
+/// Key names of a field list, in order.
+pub fn xa_rec_field_keys(fields: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else {
+        xa_rec_field_keys(tail(fields), cons(head(head(fields)), acc))
+    }
+}
+
+/// Joins key names with `", "` for diagnostics (`:host, :port`).
+pub fn xa_rec_join_keys(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else if (acc == "") {
+        xa_rec_join_keys(tail(ks), head(ks))
+    } else {
+        xa_rec_join_keys(tail(ks), concat(acc, concat(", ", head(ks))))
+    }
+}
+
+/// Lowercased symbol of `x` (nil and `t` kept), the spelling every declaration table is keyed by.
+pub fn xa_rec_low_sym(x: Val) -> Val {
+    if x.is_none() {
+        None
+    } else if al_eq(x, true) {
+        true
+    } else {
+        string_to_symbol(string_downcase(x.to_string()))
+    }
+}
+
+/// True when a lowercase type name is a type parameter in the normalization context `tpctx`
+/// (`(stbl isstypes tpset allow_alltp)`), so the canonical form erases it to `any`.
+pub fn xa_rec_tparam_p(low: Val, tpctx: Val) -> Val {
+    if (!tpctx.is_none()) {
+        if ((!(nth(2, tpctx)).is_none()) && (!(xa_sb_has_p(low, nth(2, tpctx))).is_none())) {
+            true
+        } else {
+            if al_truthy(&(nth(3, tpctx))) {
+                xa_all_tparams_has_p(low, nth(0, tpctx), nth(1, tpctx))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
+pub fn xa_rec_canon_sym(x: Val, tpctx: Val) -> Val {
+    if (x.is_none() || al_eq(x, true)) {
+        x
+    } else {
+        let low = string_downcase(x.to_string());
+        if al_truthy(&(xa_rec_tparam_p(low, tpctx))) {
+            sym("any")
+        } else {
+            string_to_symbol(low)
+        }
+    }
+}
+
+/// Canonical form of any type expression: records canonicalized (sorted fields, row erased to `&open`),
+/// symbols lowercased, `(struct X)` unwrapped, quoted singletons kept, other applications mapped.
+pub fn xa_rec_canon(typ: Val, tpctx: Val, depth: Val) -> Val {
+    if al_truthy(&(xa_rec_type_p(typ))) {
+        xa_rec_canon_rec(typ, tpctx, (depth + 1))
+    } else if symbolp(typ) {
+        xa_rec_canon_sym(typ, tpctx)
+    } else if (pairp(typ) &&
+        symbolp(head(typ)) &&
+        al_truthy(&(xa_rec_sym_is_p(head(typ), "quote"))) &&
+        pairp(tail(typ))) {
+        vec![sym("quote"), xa_rec_low_sym(nth(1, typ))]
+    } else if (pairp(typ) &&
+        al_truthy(&(xa_rec_sym_is_p(head(typ), "struct"))) &&
+        pairp(tail(typ)) &&
+        symbolp(nth(1, typ))) {
+        xa_rec_canon_sym(nth(1, typ), tpctx)
+    } else if (!xa_vecn_parse(typ).is_none()) {
+        let pr = xa_vecn_parse(typ);
+        if (nth(0, pr) == "vec") {
+            vec![
+                xa_rec_low_sym(head(typ)),
+                head(xa_rec_canon_list(vec![nth(1, pr)], tpctx, depth, None)),
+                xa_rec_low_sym_or(nth(2, pr))
+            ]
+        } else {
+            vec![xa_rec_low_sym(head(typ)), xa_rec_low_sym_or(nth(2, pr))]
+        }
+    } else if (pairp(typ) && al_truthy(&(xa_proper_list_p(typ)))) {
+        xa_rec_canon_list(typ, tpctx, depth, None)
+    } else {
+        typ
+    }
+}
+
+/// A length argument kept verbatim (lowercased when it is a symbolic length parameter, never erased: the shared
+/// length guard needs its name).
+pub fn xa_rec_low_sym_or(x: Val) -> Val {
+    if symbolp(x) {
+        xa_rec_low_sym(x)
+    } else {
+        x
+    }
+}
+
+/// Maps `xa-rec-canon` over the elements of a type application.
+pub fn xa_rec_canon_list(xs: Val, tpctx: Val, depth: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_rec_canon_list(tail(xs), tpctx, depth, cons(xa_rec_canon(head(xs), tpctx, depth), acc))
+    }
+}
+
+/// Canonical field entries `(:k T)` / `(:k :opt T)` of a sorted field list.
+pub fn xa_rec_canon_fields(fields: Val, tpctx: Val, depth: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fields);
+        let k = string_to_symbol(head(f));
+        let ct = xa_rec_canon(nth(2, f), tpctx, depth);
+        xa_rec_canon_fields(tail(fields), tpctx, depth, cons((if al_truthy(&(nth(1, f))) { vec![k, ct] } else { vec![k, sym(":opt"), ct] }), acc))
+    }
+}
+
+/// Canonical form of one record type at nesting `depth`: `(record <sorted fields> [&open])`, uniqueness dropped
+/// (ownership is tracked separately) and the row variable erased.
+pub fn xa_rec_canon_rec(typ: Val, tpctx: Val, depth: Val) -> Val {
+    let _d = xa_rec_chk_depth(depth);
+    let pr = xa_rec_parse(typ);
+    let fs = xa_rec_canon_fields(xa_rec_p_fields(pr), tpctx, depth, None);
+    cons(
+        sym("record"),
+        (if al_truthy(&(xa_rec_p_open(pr))) { xa_append_fast(fs, vec![sym("&open")]) } else { fs })
+    )
+}
+
+/// Mono code `"rec:<canon>"` of a record type under normalization context `tpctx`.
+pub fn xa_rec_code(typ: Val, tpctx: Val) -> Val {
+    concat("rec:", format_sexp(xa_rec_canon_rec(typ, tpctx, 1)))
+}
+
+/// True for a mono code naming a record (`"rec:<canon>"`).
+pub fn xa_typ_rec_code_p(c: Val) -> Val {
+    if stringp(c) {
+        (if (c.len() >= 4) { string_eq_at(c, 0, "rec:") } else { None })
+    } else {
+        None
+    }
+}
+
+/// True for mono codes every map operation accepts: plain `"map"` and any record code (records are maps).
+pub fn xa_typ_map_like_p(c: Val) -> Val {
+    (if (c == "map") { true } else { xa_typ_rec_code_p(c) })
+}
+
+/// Canonical text of a record code (the part after `"rec:"`).
+pub fn xa_rec_code_canon(c: Val) -> Val {
+    (&c[4..c.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+}
+
+/// True for a byte that ends a canonical token.
+pub fn xa_rec_rd_delim_p(c: Val) -> Val {
+    ((c == 32) || ((c == 40) || ((c == 41) || ((c == 10) || (c == 9)))))
+}
+
+/// Index just past the token starting at `i` (a `|...|` token runs to its closing bar).
+pub fn xa_rec_rd_tok_end(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else if al_truthy(&(xa_rec_rd_delim_p(al_at(s, i)))) {
+        i
+    } else {
+        xa_rec_rd_tok_end(s, (i + 1), n)
+    }
+}
+
+/// Index just past the closing `|` of a barred symbol whose opening bar is at `i - 1`.
+pub fn xa_rec_rd_bar_end(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else if (al_at(s, i) == 124) {
+        (i + 1)
+    } else {
+        xa_rec_rd_bar_end(s, (i + 1), n)
+    }
+}
+
+/// True when token text is an optionally signed decimal integer.
+pub fn xa_rec_rd_int_p(tk: Val, i: Val) -> Val {
+    if (i >= tk.len()) {
+        (i > (if (al_at(tk, 0) == 45) { 1 } else { 0 }))
+    } else if ((i == 0) && (al_at(tk, 0) == 45)) {
+        xa_rec_rd_int_p(tk, 1)
+    } else if ((al_at(tk, i) >= 48) && (al_at(tk, i) <= 57)) {
+        xa_rec_rd_int_p(tk, (i + 1))
+    } else {
+        None
+    }
+}
+
+/// Datum of one canonical token: an integer, `nil`, `t`, or a symbol.
+pub fn xa_rec_rd_atom(tk: Val) -> Val {
+    if (tk == "nil") {
+        None
+    } else if (tk == "t") {
+        true
+    } else if al_truthy(&(xa_rec_rd_int_p(tk, 0))) {
+        if (al_at(tk, 0) == 45) {
+            (0 - xa_parse_uint_str(
+                (&tk[1..tk.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                0,
+                0
+            ))
+        } else {
+            xa_parse_uint_str(tk, 0, 0)
+        }
+    } else {
+        string_to_symbol(tk)
+    }
+}
+
+/// Reads the token at `i` into `(datum . next-index)`, handling `|...|` symbols.
+pub fn xa_rec_rd_token(s: Val, i: Val, n: Val) -> Val {
+    if (al_at(s, i) == 124) {
+        let e = xa_rec_rd_bar_end(s, (i + 1), n);
+        cons(
+            string_to_symbol((&s[(i + 1)..(e - 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            e
+        )
+    } else {
+        let e = xa_rec_rd_tok_end(s, i, n);
+        cons(xa_rec_rd_atom((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), e)
+    }
+}
+
+/// Explicit-stack reader of a canonical type string printed by `format-sexp` (lists, symbols, integers and
+/// `'sym` singletons): `cur` is the reversed current list and `stk` the enclosing ones.
+pub fn xa_rec_rd_loop(s: Val, i: Val, n: Val, cur: Val, stk: Val) -> Val {
+    if (i >= n) {
+        head(cur)
+    } else if al_truthy(&(xa_rec_rd_delim_p(al_at(s, i)))) {
+        if (al_at(s, i) == 40) {
+            xa_rec_rd_loop(s, (i + 1), n, None, cons(cur, stk))
+        } else if (al_at(s, i) == 41) {
+            xa_rec_rd_loop(s, (i + 1), n, cons(reverse(cur), head(stk)), tail(stk))
+        } else {
+            xa_rec_rd_loop(s, (i + 1), n, cur, stk)
+        }
+    } else if (al_at(s, i) == 39) {
+        let tr = xa_rec_rd_token(s, (i + 1), n);
+        xa_rec_rd_loop(s, tail(tr), n, cons(vec![sym("quote"), head(tr)], cur), stk)
+    } else {
+        let tr = xa_rec_rd_token(s, i, n);
+        xa_rec_rd_loop(s, tail(tr), n, cons(head(tr), cur), stk)
+    }
+}
+
+/// Canonical record tree `(record ...)` of a record mono code.
+pub fn xa_rec_code_tree(c: Val) -> Val {
+    let s = xa_rec_code_canon(c);
+    xa_rec_rd_loop(s, 0, s.len(), None, None)
+}
+
+/// Mono code of a canonical field type: records become their own `"rec:"` code, everything else normalizes
+/// through `xa-norm-type-in` without a declaration table (canonical types carry no aliases or parameters).
+pub fn xa_rec_field_code(ct: Val) -> Val {
+    xa_norm_type_in(ct, None, None, xa_rec_len_names(vec![ct], None), None)
+}
+
+/// Set of the symbolic length names a canonical type mentions (every length slot of a length-indexed vector),
+/// declared for `xa-norm-type-in` so a field's `(f64-vec n)` keeps its shared-length descriptor.
+pub fn xa_rec_len_names(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if pairp(head(stk)).is_none() {
+        xa_rec_len_names(tail(stk), acc)
+    } else {
+        let x = head(stk);
+        let pr = xa_vecn_parse(x);
+        let nm = (if pr.is_none() { None } else { xa_vecn_len_sym_name(nth(2, pr)) });
+        xa_rec_len_names(xa_rev_prepend_safe(x, tail(stk)), (if nm.is_none() { acc } else { xa_avl_put(nm, true, acc) }))
+    }
+}
+
+/// FNV-1a 32-bit hash of string `s` from byte `i`, in pure fixnum arithmetic (no runtime hash builtin is
+/// involved, so cold bootstrap is unaffected).
+pub fn xa_rec_fnv32_loop(s: Val, i: Val, h: Val) -> Val {
+    if (i >= s.len()) {
+        h
+    } else {
+        xa_rec_fnv32_loop(s, (i + 1), (((h ^ al_at(s, i)) * 16777619) & 4294967295))
+    }
+}
+
+/// FNV-1a 32 of `s`.
+pub fn xa_rec_fnv32(s: Val) -> Val {
+    xa_rec_fnv32_loop(s, 0, 2166136261)
+}
+
+/// Lowercase hex digit of nibble `d`.
+pub fn xa_rec_hex_digit(d: Val) -> Val {
+    if (d < 10) {
+        d.to_string()
+    } else {
+        (&"abcdef"[(d - 10)..(d - 9)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Eight lowercase hex digits of a 32-bit value.
+pub fn xa_rec_hex8(h: Val, i: Val, acc: Val) -> Val {
+    if (i >= 8) {
+        acc
+    } else {
+        xa_rec_hex8((h >> 4), (i + 1), concat(xa_rec_hex_digit((h & 15)), acc))
+    }
+}
+
+/// Default unit-local predicate name `__xa_recg_<8 hex FNV-1a of canon>` of a record code.
+pub fn xa_rec_default_pred_name(c: Val) -> Val {
+    concat("__xa_recg_", xa_rec_hex8(xa_rec_fnv32(xa_rec_code_canon(c)), 0, ""))
+}
+
+/// Predicate name of record code `c` in this unit: the collision-resolved name `xa-rec-cmod-add-preds` recorded in
+/// the struct-type table, else the default name.
+pub fn xa_rec_pred_name(c: Val, cmod: Val) -> Val {
+    let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    let hit = (if st.is_none() { None } else { xa_sb_get_val(concat(" ?recg:", c), st) });
+    if stringp(hit) {
+        hit
+    } else {
+        xa_rec_default_pred_name(c)
+    }
+}
+
+/// Guard of one field value bound to `__air_rv`, or nil when the field type carries no runtime check. Mode
+/// `'inline` (lambda guards, built before module lowering) expands nested records inline; mode `'cmod` calls the
+/// unit's predicates for nested records.
+pub fn xa_rec_field_guard(fc: Val, mode: Val, ctx: Val) -> Val {
+    if ((fc == 0) || fc.is_none() || (fc == "bool")) {
+        None
+    } else if al_eq(mode, sym("inline")) {
+        xa_inline_type_guard_core(sym("__air_rv"), fc, ctx)
+    } else {
+        al_or(
+            xa_air_l_cmod_struct_guard_expr(sym("__air_rv"), fc, ctx),
+            || xa_air_l_cmod_member_guard_expr(sym("__air_rv"), fc, ctx)
+        )
+    }
+}
+
+/// `(let ((__air_rv (__xa_b_map-get v 'k))) g)`: reads field `k` once for its value guard.
+pub fn xa_rec_field_read(v: Val, qk: Val, g: Val) -> Val {
+    vec![sym("let"), vec![vec![sym("__air_rv"), vec![sym("__xa_b_map-get"), v, qk]]], g]
+}
+
+/// Builds the conjuncts of a record guard over `v` for the sorted canonical fields, then the closed-record
+/// exactness test; `nreq` counts required keys and `opts` collects optional quoted keys.
+pub fn xa_rec_guard_fields(fields: Val, v: Val, mode: Val, ctx: Val, acc: Val, nreq: Val, opts: Val, open_p: Val) -> Val {
+    if fields.is_none() {
+        reverse((if al_truthy(&(open_p)) { acc } else { cons(xa_rec_exact_guard(v, nreq, opts), acc) }))
+    } else {
+        let f = head(fields);
+        let qk = vec![sym("quote"), string_to_symbol(head(f))];
+        let req = nth(1, f);
+        let g = xa_rec_field_guard(xa_rec_field_code(nth(2, f)), mode, ctx);
+        if al_truthy(&(req)) {
+            xa_rec_guard_fields(tail(fields), v, mode, ctx, if g.is_none() {
+                cons(vec![sym("__xa_b_map-has"), v, qk], acc)
+            } else {
+                cons(xa_rec_field_read(v, qk, g), cons(vec![sym("__xa_b_map-has"), v, qk], acc))
+            }, (nreq + 1), opts, open_p)
+        } else {
+            xa_rec_guard_fields(tail(fields), v, mode, ctx, if g.is_none() {
+                acc
+            } else {
+                cons(vec![sym("if"), vec![sym("__xa_b_map-has"), v, qk], xa_rec_field_read(v, qk, g), true], acc)
+            }, nreq, cons(qk, opts), open_p)
+        }
+    }
+}
+
+/// Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
+pub fn xa_rec_exact_guard(v: Val, nreq: Val, opts: Val) -> Val {
+    vec![sym("__xa_b_fx="), vec![sym("__xa_b_map-len"), v], xa_rec_exact_count(v, nreq, opts)]
+}
+
+/// Expected `map-len` expression: `nreq` plus one for every present optional key.
+pub fn xa_rec_exact_count(v: Val, acc: Val, opts: Val) -> Val {
+    if opts.is_none() {
+        acc
+    } else {
+        xa_rec_exact_count(v, vec![sym("__xa_b_fx+"), acc, vec![sym("if"), vec![sym("__xa_b_map-has"), v, head(opts)], 1, 0]], tail(opts))
+    }
+}
+
+/// Mono-pass type of `(get r ':k)` on a record-coded `r`: the field's code when it is a required singleton symbol
+/// or closed symbol union (what Wave-T12 exhaustive `case` reads), else `0`. Other field codes are not trusted
+/// here, since `-O2` reads mono types and an unguarded binder could hold an unvalidated map under
+/// `--no-typecheck`; symbol types enable no unchecked operation.
+pub fn xa_rec_mono_get(c: Val, k: Val) -> Val {
+    if xa_typ_rec_code_p(c).is_none() {
+        0
+    } else {
+        let f = xa_rec_field_of(xa_rec_code_fields(c), k);
+        if (f.is_none() || (nth(1, f)).is_none()) {
+            0
+        } else {
+            let fc = xa_rec_field_code(nth(2, f));
+            if xa_sym_members_mono(fc).is_none() {
+                0
+            } else {
+                fc
+            }
+        }
+    }
+}
+
+/// Field of key `k` in a parsed field list, or nil.
+pub fn xa_rec_field_of(fields: Val, k: Val) -> Val {
+    if fields.is_none() {
+        None
+    } else if (head(head(fields)) == k) {
+        head(fields)
+    } else {
+        xa_rec_field_of(tail(fields), k)
+    }
+}
+
+/// Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
+pub fn xa_rec_code_fields(c: Val) -> Val {
+    xa_rec_p_fields(xa_rec_parse(xa_rec_code_tree(c)))
+}
+
+/// Open flag of a record code.
+pub fn xa_rec_code_open_p(c: Val) -> Val {
+    xa_rec_p_open(xa_rec_parse(xa_rec_code_tree(c)))
+}
+
+/// Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
+/// a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
+/// `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
+pub fn xa_rec_guard_ast(v: Val, c: Val, mode: Val, ctx: Val) -> Val {
+    let pr = xa_rec_parse(xa_rec_code_tree(c));
+    cons(
+        sym("and"),
+        cons(
+            vec![sym("__xa_b_mapp"), v],
+            xa_rec_guard_fields(xa_rec_p_fields(pr), v, mode, ctx, None, 0, None, xa_rec_p_open(pr))
+        )
+    )
+}
+
+/// Parameter or field guard of record code `c` in a lowered unit: one call to the unit's predicate.
+pub fn xa_rec_pred_call(v: Val, c: Val, cmod: Val) -> Val {
+    vec![string_to_symbol(xa_rec_pred_name(c, cmod)), v]
+}
+
+/// Pushes every record code reachable inside a mono code (`"rec:"`, `"opt:rec:"`, unions, nullable descriptors)
+/// onto worklist `stk`.
+pub fn xa_rec_codes_push(c: Val, stk: Val) -> Val {
+    if al_truthy(&(xa_typ_rec_code_p(c))) {
+        cons(c, stk)
+    } else if (stringp(c) && (c.len() >= 8) && al_truthy(&(string_eq_at(c, 0, "opt:rec:")))) {
+        cons((&c[4..c.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), stk)
+    } else if (pairp(c) && (al_eq(head(c), sym("or")) || al_eq(head(c), sym("or-inf")))) {
+        if al_truthy(&(xa_proper_list_p(tail(c)))) {
+            xa_rec_codes_push_list(tail(c), stk)
+        } else {
+            stk
+        }
+    } else if (pairp(c) && al_eq(head(c), sym("opt"))) {
+        let d = tail(c);
+        if (pairp(d) && tail(d).is_none() && (!symbolp(head(d)))) {
+            xa_rec_codes_push(head(d), stk)
+        } else {
+            xa_rec_codes_push(d, stk)
+        }
+    } else {
+        stk
+    }
+}
+
+/// `xa-rec-codes-push` over a list of mono codes.
+pub fn xa_rec_codes_push_list(cs: Val, stk: Val) -> Val {
+    if cs.is_none() {
+        stk
+    } else {
+        xa_rec_codes_push_list(tail(cs), xa_rec_codes_push(head(cs), stk))
+    }
+}
+
+/// Pushes the record codes of every field type of record code `c`.
+pub fn xa_rec_codes_push_fields(fields: Val, stk: Val) -> Val {
+    if fields.is_none() {
+        stk
+    } else {
+        xa_rec_codes_push_fields(tail(fields), xa_rec_codes_push(xa_rec_field_code(nth(2, head(fields))), stk))
+    }
+}
+
+/// Closes a worklist of record codes under nested field records, returning the distinct codes in a set.
+pub fn xa_rec_codes_close(stk: Val, seen: Val) -> Val {
+    if stk.is_none() {
+        seen
+    } else if (!(xa_sb_has_p(head(stk), seen)).is_none()) {
+        xa_rec_codes_close(tail(stk), seen)
+    } else {
+        xa_rec_codes_close(xa_rec_codes_push_fields(xa_rec_code_fields(head(stk)), tail(stk)), xa_avl_put(head(stk), true, seen))
+    }
+}
+
+/// Pushes the record codes of every signature `(ptypes . rtype)` of the named functions.
+pub fn xa_rec_sig_codes(names: Val, ft: Val, stk: Val) -> Val {
+    if names.is_none() {
+        stk
+    } else {
+        let hit = xa_sb_get_val(head(names), ft);
+        xa_rec_sig_codes(tail(names), ft, if pairp(hit) {
+            xa_rec_codes_push(tail(hit), if al_truthy(&(xa_proper_list_p(head(hit)))) {
+                xa_rec_codes_push_list(head(hit), stk)
+            } else {
+                stk
+            })
+        } else {
+            stk
+        })
+    }
+}
+
+/// Inserts string `s` into sorted list `xs`.
+pub fn xa_rec_insert_str(s: Val, xs: Val, pre: Val) -> Val {
+    if xs.is_none() {
+        xa_rev_prepend(pre, vec![s])
+    } else if al_truthy(&(xa_rec_str_lt(s, head(xs)))) {
+        xa_rev_prepend(pre, cons(s, xs))
+    } else {
+        xa_rec_insert_str(s, tail(xs), cons(head(xs), pre))
+    }
+}
+
+/// Sorts a list of strings.
+pub fn xa_rec_sort_strs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_rec_sort_strs(tail(xs), xa_rec_insert_str(head(xs), acc, None))
+    }
+}
+
+/// Assigns unit-local predicate names to sorted codes: the default FNV name, with a `_2`, `_3` ... suffix when an
+/// earlier code (in sorted order) already took it. Returns `(name-table . names-in-order)`.
+pub fn xa_rec_assign_names(codes: Val, used: Val, st: Val, acc: Val) -> Val {
+    if codes.is_none() {
+        cons(st, reverse(acc))
+    } else {
+        let base = xa_rec_default_pred_name(head(codes));
+        let nm = xa_rec_unique_name(base, used, 2);
+        xa_rec_assign_names(tail(codes), xa_avl_put(nm, true, used), xa_sb_put(concat(" ?recg:", head(codes)), nm, st), cons(nm, acc))
+    }
+}
+
+/// First of `base`, `base_2`, `base_3` ... not yet in `used`.
+pub fn xa_rec_unique_name(base: Val, used: Val, i: Val) -> Val {
+    let nm = (if (i == 2) { base } else { concat(base, concat("_", (i - 1).to_string())) });
+    if (xa_sb_has_p(nm, used)).is_none() {
+        nm
+    } else {
+        xa_rec_unique_name(base, used, (i + 1))
+    }
+}
+
+/// Builds the predicate function records `(id arity (v) (guard))` of the codes, keyed by name into `funs`.
+pub fn xa_rec_pred_frecs(codes: Val, names: Val, cmod: Val, funs: Val, locs: Val) -> Val {
+    if codes.is_none() {
+        cons(funs, locs)
+    } else {
+        let frec = vec![0, 1, vec![sym("v")], vec![xa_rec_guard_ast(sym("v"), head(codes), sym("cmod"), cmod)]];
+        xa_rec_pred_frecs(tail(codes), tail(names), cmod, xa_sb_put(head(names), frec, funs), xa_sb_put(head(names), true, locs))
+    }
+}
+
+/// Adds one pure, unit-local predicate definition `__xa_recg_<h>` per distinct record code reachable from the
+/// unit's function signatures (struct constructors included), so record parameter, return and nested field
+/// guards are single calls. Predicates take one untyped parameter, carry no capability and are never exported.
+pub fn xa_rec_cmod_add_preds(cmod: Val) -> Val {
+    let tt = xa_cmod_typtbl(cmod);
+    let ft = (if tt.is_none() { None } else { head(tt) });
+    let names = xa_cmod_xcmfunord(cmod);
+    let stk = (if ft.is_none() { None } else { xa_rec_sig_codes(names, ft, None) });
+    if stk.is_none() {
+        cmod
+    } else {
+        let set_2 = xa_rec_codes_close(stk, None);
+        let codes = xa_rec_sort_strs(map_keys(set_2), None);
+        let st0 = (if tt.is_none() { HashMap::new() } else { head(tail(tt)) });
+        let an = xa_rec_assign_names(codes, None, (if st0.is_none() { HashMap::new() } else { st0 }), None);
+        let cmod1 = xa_cmod_set_typtbl(cmod, vec![ft, head(an)]);
+        let fr = xa_rec_pred_frecs(codes, tail(an), cmod1, xa_cmod_xcmfuns(cmod1), xa_cmod_xcmlocals(cmod1));
+        let v = tail(tail(tail(cmod1)));
+        xa_cmod_with_v(
+            cmod1,
+            map_put(map_put(map_put(v, 0, head(fr)), 1, xa_append_fast(names, tail(an))), 15, tail(fr))
+        )
+    }
+}
+
+/// Symbolic-length occurrences `(expr name nullable)` of the fields of record code `pt` read from `base` (Wave-T12
+/// shared lengths across parameters and record fields). Nested records are walked with an explicit worklist; a
+/// field below an optional key or a nullable record is read nil-tolerantly and is itself nullable.
+pub fn xa_rec_len_occs(base: Val, pt: Val) -> Val {
+    if al_truthy(&(xa_typ_rec_code_p(pt))) {
+        xa_rec_len_occs_loop(vec![vec![xa_rec_code_fields(pt), base, None]], None)
+    } else if (stringp(pt) && (pt.len() >= 8) && al_truthy(&(string_eq_at(pt, 0, "opt:rec:")))) {
+        xa_rec_len_occs_loop(vec![
+            vec![
+                xa_rec_code_fields((&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                base,
+                true
+            ]
+        ], None)
+    } else {
+        None
+    }
+}
+
+/// Worker of `xa-rec-len-occs` over `(fields base ancestor-optional)` items.
+pub fn xa_rec_len_occs_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        reverse(acc)
+    } else if (nth(0, head(stk))).is_none() {
+        xa_rec_len_occs_loop(tail(stk), acc)
+    } else {
+        let it = head(stk);
+        let f = head(nth(0, it));
+        let base = nth(1, it);
+        let anc = nth(2, it);
+        let qk = vec![sym("quote"), string_to_symbol(head(f))];
+        let rd = if al_truthy(&(anc)) {
+            vec![sym("if"), vec![sym("__xa_b_null"), base], None, vec![sym("__xa_b_map-get"), base, qk]]
+        } else {
+            vec![sym("__xa_b_map-get"), base, qk]
+        };
+        let fc = xa_rec_field_code(nth(2, f));
+        let opt = if al_truthy(&(anc)) {
+            anc
+        } else {
+            if (nth(1, f)).is_none() {
+                true
+            } else {
+                if stringp(fc) {
+                    (if (fc.len() >= 4) { string_eq_at(fc, 0, "opt:") } else { None })
+                } else {
+                    None
+                }
+            }
+        };
+        let rest = cons(vec![tail(nth(0, it)), base, anc], tail(stk));
+        let nm = xa_vecn_ptype_sym(fc);
+        if (!nm.is_none()) {
+            xa_rec_len_occs_loop(rest, cons(vec![rd, nm, opt], acc))
+        } else if al_truthy(&(xa_typ_rec_code_p(fc))) {
+            xa_rec_len_occs_loop(cons(vec![xa_rec_code_fields(fc), rd, opt], rest), acc)
+        } else if (stringp(fc) && (fc.len() >= 8) && al_truthy(&(string_eq_at(fc, 0, "opt:rec:")))) {
+            xa_rec_len_occs_loop(cons(
+                vec![
+                    xa_rec_code_fields((&fc[4..fc.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    rd,
+                    true
+                ],
+                rest
+            ), acc)
+        } else {
+            xa_rec_len_occs_loop(rest, acc)
+        }
+    }
+}
+
+/// Pushes a record form's items onto the vecn role-scan worklist: field types as value types, the row variable after
+/// `&open` tagged `'row`, so one signature cannot use a header name both as a row variable and as a type.
+pub fn xa_rec_roles_push(items: Val, rem: Val) -> Val {
+    if pairp(items).is_none() {
+        rem
+    } else if (symbolp(head(items)) &&
+        (!head(items).is_none()) &&
+        (string_downcase(head(items).to_string()) == "&open")) {
+        if (pairp(tail(items)) && symbolp(head(tail(items)))) {
+            cons(cons(head(tail(items)), sym("row")), rem)
+        } else {
+            rem
+        }
+    } else if (pairp(head(items)) && al_truthy(&(xa_proper_list_p(head(items)))) && pairp(tail(head(items)))) {
+        xa_rec_roles_push(tail(items), cons(cons(xa_rec_list_last(head(items)), None), rem))
+    } else {
+        xa_rec_roles_push(tail(items), rem)
+    }
+}
+
+/// Last element of a non-empty proper list.
+pub fn xa_rec_list_last(xs: Val) -> Val {
+    if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xa_rec_list_last(tail(xs))
+    }
+}
+
+/// Raises when a header name is used both as a row variable (`" row:<n>"` entries of the role scan) and as a value
+/// type or a vector length in one signature.
+pub fn xa_rec_chk_row_roles(keys: Val, lens: Val, vals: Val, fname: Val) -> Val {
+    if keys.is_none() {
+        true
+    } else if ((head(keys).len() >= 5) && al_truthy(&(string_eq_at(head(keys), 0, " row:")))) {
+        let nm = (&head(keys)[5..head(keys).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if (al_truthy(&(xa_sb_has_p(nm, vals))) || al_truthy(&(xa_sb_has_p(nm, lens)))) {
+            panic!("{}", concat("Type error in ", concat(fname.to_string(), concat(": ", concat(nm, " cannot be both a row variable and a type")))));
+        } else {
+            xa_rec_chk_row_roles(tail(keys), lens, vals, fname)
+        }
+    } else {
+        xa_rec_chk_row_roles(tail(keys), lens, vals, fname)
+    }
+}
+
+/// Bounded scan for a `record` / `!record` head anywhere in the forms, the fast-path gate of the record hooks
+/// (like `xa-ta-has-alias-p` for aliases); past the node budget it answers t, which only costs speed.
+pub fn xa_rec_forms_use_p(forms: Val) -> Val {
+    xa_rec_forms_use_loop(vec![forms], 0)
+}
+
+/// Worker of `xa-rec-forms-use-p`.
+pub fn xa_rec_forms_use_loop(stk: Val, n: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if (n > 2000000) {
+        true
+    } else {
+        let x = head(stk);
+        if (symbolp(x) && (!x.is_none())) {
+            if al_truthy(&(xa_str_in(string_downcase(x.to_string()), "record", "!record"))) {
+                true
+            } else {
+                xa_rec_forms_use_loop(tail(stk), (n + 1))
+            }
+        } else if pairp(x) {
+            xa_rec_forms_use_loop(cons(head(x), cons(tail(x), tail(stk))), (n + 1))
+        } else {
+            xa_rec_forms_use_loop(tail(stk), (n + 1))
+        }
+    }
+}
+
+/// True for a quoted keyword literal `':k`, the only key spelling record literal inference accepts.
+pub fn xa_rec_kw_lit_p(x: Val) -> Val {
+    if pairp(x) {
+        if al_truthy(&(xa_rec_sym_is_p(head(x), "quote"))) {
+            (pairp(tail(x)) && (tail(tail(x)).is_none() && (!(xa_rec_kw_name(nth(1, x))).is_none())))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True for an expanded keyword-key map literal step `(map-put m ':k v)` (the reader expands `(map ':k v ...)` into
+/// a `map-put` chain), so the pre-scans route the unit through the generic checker that infers literal records.
+pub fn xa_rec_kw_put_p(hn: Val, args: Val) -> Val {
+    if (hn == "map-put") {
+        if pairp(args) {
+            (if pairp(tail(args)) { xa_rec_kw_lit_p(nth(1, args)) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rejects a declared type name that starts with a space: `|...|` symbols can spell one, and names starting with
+/// `" rec"` are reserved for the checker's record encoding.
+pub fn xa_rec_chk_decl_name(nm: Val) -> Val {
+    if (stringp(nm) && (nm.len() > 0) && (al_at(nm, 0) == 32)) {
+        panic!("{}", concat("Type error: type name |", concat(nm, "| is reserved: names may not start with a space")));
+    } else {
+        true
+    }
+}
+
+/// Raw field types of a record form, in canonical order (used by the surface walkers).
+pub fn xa_rec_raw_field_types(typ: Val) -> Val {
+    xa_rec_raw_field_types_loop(xa_rec_p_fields(xa_rec_parse(typ)), None)
+}
+
+/// Worker of `xa-rec-raw-field-types`.
+pub fn xa_rec_raw_field_types_loop(fields: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else {
+        xa_rec_raw_field_types_loop(tail(fields), cons(nth(2, head(fields)), acc))
+    }
+}
+
+/// Interface spelling of a raw type: every record form inside it gets its fields sorted by key (row variable and
+/// field spellings kept), so reordering a record's fields in the source leaves the export interface text unchanged.
+pub fn xa_rec_sort_raw(typ: Val) -> Val {
+    if al_truthy(&(xa_rec_type_p(typ))) {
+        let pr = xa_rec_parse(typ);
+        cons(
+            head(typ),
+            xa_append_fast(
+                xa_rec_sort_raw_fields(xa_rec_p_fields(pr), None),
+                (if (!xa_rec_p_row(pr).is_none()) { vec![sym("&open"), string_to_symbol(xa_rec_p_row(pr))] } else { (if al_truthy(&(xa_rec_p_open(pr))) { vec![sym("&open")] } else { None }) })
+            )
+        )
+    } else if (pairp(typ) &&
+        al_truthy(&(xa_proper_list_p(typ))) &&
+        (!(al_truthy(&(xa_rec_sym_is_p(head(typ), "quote")))))) {
+        xa_rec_sort_raw_list(typ, None)
+    } else {
+        typ
+    }
+}
+
+/// Maps `xa-rec-sort-raw` over a type application.
+pub fn xa_rec_sort_raw_list(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_rec_sort_raw_list(tail(xs), cons(xa_rec_sort_raw(head(xs)), acc))
+    }
+}
+
+/// Sorted raw field entries of a parsed record.
+pub fn xa_rec_sort_raw_fields(fields: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fields);
+        let k = string_to_symbol(head(f));
+        let rt = xa_rec_sort_raw(nth(2, f));
+        xa_rec_sort_raw_fields(tail(fields), cons((if al_truthy(&(nth(1, f))) { vec![k, rt] } else { vec![k, sym(":opt"), rt] }), acc))
+    }
+}
+
+/// Interface parameter list with record types in sorted spelling (`xa-rec-sort-raw`); markers kept verbatim.
+pub fn xa_rec_sort_raw_params(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else if pairp(ps).is_none() {
+        xa_rev_prepend(acc, ps)
+    } else if (pairp(head(ps)) && pairp(tail(head(ps)))) {
+        xa_rec_sort_raw_params(tail(ps), cons(cons(head(head(ps)), cons(xa_rec_sort_raw(nth(1, head(ps))), tail(tail(head(ps))))), acc))
+    } else {
+        xa_rec_sort_raw_params(tail(ps), cons(head(ps), acc))
+    }
+}
+
+/// Collects the unit's record-valued aliases `(type Name (record ...))` (and plain aliases of them) into a table
+/// name -> record form, so the refinement desugar can read a parameter typed `Config` as its record. A
+/// parameterized alias `(type (Cfg a) T)` records `(" ?palias" params T)`, instantiated at each `(Cfg X)` use.
+pub fn xa_rec_collect_aliases(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "type") &&
+            al_truthy(&(xa_proper_list_p(f))) &&
+            (xa_list_len(f) == 3)) {
+            xa_rec_collect_aliases(tail(forms), xa_rec_alias_entry(nth(1, f), nth(2, f), acc))
+        } else {
+            xa_rec_collect_aliases(tail(forms), acc)
+        }
+    }
+}
+
+/// Adds one `type` declaration (header `hdr`, target `tgt`) to the record alias table when it can denote a
+/// record: a plain alias of a record form or a name, or a parameterized alias of a record form, name or application.
+pub fn xa_rec_alias_entry(hdr: Val, tgt: Val, acc: Val) -> Val {
+    if (symbolp(hdr) &&
+        (!hdr.is_none()) &&
+        (al_truthy(&(xa_rec_type_p(tgt))) || (symbolp(tgt) && (!tgt.is_none())))) {
+        xa_avl_put(string_downcase(hdr.to_string()), tgt, acc)
+    } else if (pairp(hdr) &&
+        al_truthy(&(xa_proper_list_p(hdr))) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()) &&
+        pairp(tail(hdr)) &&
+        (al_truthy(&(xa_rec_type_p(tgt))) ||
+            (symbolp(tgt) && (!tgt.is_none())) ||
+            (pairp(tgt) && al_truthy(&(xa_proper_list_p(tgt)))))) {
+        xa_avl_put(
+            string_downcase(head(hdr).to_string()),
+            vec![" ?palias", xa_rec_hdr_params(tail(hdr), None), tgt],
+            acc
+        )
+    } else {
+        acc
+    }
+}
+
+/// Lowercased parameter names of a parameterized alias header (a constrained `(a Trait)` parameter by its name).
+pub fn xa_rec_hdr_params(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        reverse(acc)
+    } else if (pairp(head(ps)) && symbolp(head(head(ps)))) {
+        xa_rec_hdr_params(tail(ps), cons(string_downcase(head(head(ps)).to_string()), acc))
+    } else if symbolp(head(ps)) {
+        xa_rec_hdr_params(tail(ps), cons(string_downcase(head(ps).to_string()), acc))
+    } else {
+        xa_rec_hdr_params(tail(ps), cons("", acc))
+    }
+}
+
+/// Record form a raw annotation denotes for refinement purposes: the form itself, or the target of a
+/// record-valued alias; nil otherwise.
+pub fn xa_rec_refine_target(rawt: Val, ratab: Val) -> Val {
+    xa_rec_refine_target_loop(rawt, ratab, 0)
+}
+
+/// Follows plain alias chains (`(type Cfg2 Cfg1)`) and parameterized alias applications (`(Cfg str)`, its
+/// parameters substituted) up to 16 hops to the record form they name, else nil.
+pub fn xa_rec_refine_target_loop(x: Val, ratab: Val, n: Val) -> Val {
+    if al_truthy(&(xa_rec_type_p(x))) {
+        x
+    } else if (ratab.is_none() || (n >= 16)) {
+        None
+    } else if (symbolp(x) && (!x.is_none())) {
+        let e = xa_sb_get_val(string_downcase(x.to_string()), ratab);
+        if al_truthy(&(xa_rec_palias_p(e))) {
+            None
+        } else {
+            xa_rec_refine_target_loop(e, ratab, (n + 1))
+        }
+    } else if (pairp(x) && al_truthy(&(xa_proper_list_p(x))) && symbolp(head(x)) && (!head(x).is_none())) {
+        xa_rec_refine_target_loop(xa_rec_palias_app(xa_sb_get_val(string_downcase(head(x).to_string()), ratab), tail(x)), ratab, (n + 1))
+    } else {
+        None
+    }
+}
+
+/// True for a parameterized alias entry of the record alias table.
+pub fn xa_rec_palias_p(e: Val) -> Val {
+    (pairp(e) && (head(e) == " ?palias"))
+}
+
+/// Body of parameterized alias entry `e` instantiated with type arguments `args`, or nil when `e` is no such
+/// entry or the arity differs.
+pub fn xa_rec_palias_app(e: Val, args: Val) -> Val {
+    if (al_truthy(&(xa_rec_palias_p(e))) && (xa_list_len(nth(1, e)) == xa_list_len(args))) {
+        xa_rec_psubst(nth(2, e), xa_rec_zip_env(nth(1, e), args, None))
+    } else {
+        None
+    }
+}
+
+/// Lookup table parameter name -> type argument.
+pub fn xa_rec_zip_env(ps: Val, args: Val, acc: Val) -> Val {
+    if (ps.is_none() || args.is_none()) {
+        acc
+    } else {
+        xa_rec_zip_env(tail(ps), tail(args), xa_avl_put(head(ps), head(args), acc))
+    }
+}
+
+/// Raw type `x` with every parameter symbol bound in `env` replaced by its argument (a row name after `&open`
+/// stays verbatim, so the record form always parses).
+pub fn xa_rec_psubst(x: Val, env: Val) -> Val {
+    if (symbolp(x) &&
+        (!x.is_none()) &&
+        (!(al_eq(x, true))) &&
+        (!(xa_sb_has_p(string_downcase(x.to_string()), env)).is_none())) {
+        xa_sb_get_val(string_downcase(x.to_string()), env)
+    } else if (pairp(x) && al_truthy(&(xa_proper_list_p(x)))) {
+        xa_rec_psubst_list(x, env, None)
+    } else {
+        x
+    }
+}
+
+/// Maps `xa-rec-psubst` over the elements of a raw type application.
+pub fn xa_rec_psubst_list(xs: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_rec_sym_is_p(head(xs), "&open"))) {
+        xa_rev_prepend(acc, xs)
+    } else {
+        xa_rec_psubst_list(tail(xs), env, cons(xa_rec_psubst(head(xs), env), acc))
+    }
+}
+
+/// Base spelling of a raw type for the record refinement lowering: an inline refinement `(i64 p (> p 0))` on a
+/// record field (at any record depth, also under `(? ...)`) is replaced by its base, its predicate going to the
+/// synthesized contract; every other type is kept verbatim.
+pub fn xa_rec_strip_ref(typ: Val, tnames: Val, tpset: Val) -> Val {
+    let uw = xa_ref_unwrap_opt(typ, 0);
+    if (tail(uw) == 0) {
+        xa_rec_strip_ref_core(typ, tnames, tpset)
+    } else {
+        xa_ref_rewrap_opt(xa_rec_strip_ref_core(head(uw), tnames, tpset), tail(uw))
+    }
+}
+
+/// `xa-rec-strip-ref` of a type with its `(? ...)` wrappers already peeled.
+pub fn xa_rec_strip_ref_core(typ: Val, tnames: Val, tpset: Val) -> Val {
+    if al_truthy(&(xa_rec_type_p(typ))) {
+        cons(head(typ), xa_rec_strip_ref_items(tail(typ), tnames, tpset, None))
+    } else if (xa_ref_spec_kind(typ, tnames, tpset) == 2) {
+        head(typ)
+    } else {
+        typ
+    }
+}
+
+/// Strips the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+pub fn xa_rec_strip_ref_items(items: Val, tnames: Val, tpset: Val, acc: Val) -> Val {
+    if pairp(items).is_none() {
+        xa_rev_prepend(acc, items)
+    } else if al_truthy(&(xa_rec_sym_is_p(head(items), "&open"))) {
+        xa_rev_prepend(acc, items)
+    } else if (pairp(head(items)) &&
+        al_truthy(&(xa_proper_list_p(head(items)))) &&
+        (xa_list_len(head(items)) == 2)) {
+        xa_rec_strip_ref_items(tail(items), tnames, tpset, cons(vec![head(head(items)), xa_rec_strip_ref(nth(1, head(items)), tnames, tpset)], acc))
+    } else if (pairp(head(items)) &&
+        al_truthy(&(xa_proper_list_p(head(items)))) &&
+        (xa_list_len(head(items)) == 3)) {
+        xa_rec_strip_ref_items(tail(items), tnames, tpset, cons(
+            vec![head(head(items)), nth(1, head(items)), xa_rec_strip_ref(nth(2, head(items)), tnames, tpset)],
+            acc
+        ))
+    } else {
+        xa_rec_strip_ref_items(tail(items), tnames, tpset, cons(head(items), acc))
+    }
+}
+
+/// Fresh local naming a field read below value `to`: distinct from every enclosing one (it extends `to`'s own
+/// name), so a nested `null` / `has` test narrows a variable, never a `map-get` expression.
+pub fn xa_rec_rf_var(to: Val) -> Val {
+    if (symbolp(to) && (!to.is_none()) && al_truthy(&(xa_ref_prefix_p(to.to_string(), "__xa_rf")))) {
+        string_to_symbol(concat(to.to_string(), "_"))
+    } else {
+        string_to_symbol("__xa_rf")
+    }
+}
+
+/// Conjoins the field predicates of a record over local `to`. Each field is read with the shadow-proof
+/// `__xa_b_map-get` into a fresh `let` local the field predicate tests; an optional field only checks when its
+/// key is present (`(or (not (__xa_b_map-has to ...)) pred)`, which narrows `to`), so an absent field never traps.
+pub fn xa_rec_refine_fields(fields: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, ratab: Val, depth: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        acc
+    } else {
+        let f = head(fields);
+        let qk = vec![sym("quote"), string_to_symbol(head(f))];
+        let v = xa_rec_rf_var(to);
+        let p0 = xa_rec_refine_one(nth(2, f), v, rtab, tnames, tpset, ctx, ratab, depth);
+        let p = if p0.is_none() {
+            None
+        } else {
+            vec![sym("let"), vec![vec![v, vec![sym("__xa_b_map-get"), to, qk]]], p0]
+        };
+        let gp = (if p.is_none() { None } else { (if al_truthy(&(nth(1, f))) { p } else { vec![sym("or"), vec![sym("__xa_b_not"), vec![sym("__xa_b_map-has"), to, qk]], p] }) });
+        xa_rec_refine_fields(tail(fields), to, rtab, tnames, tpset, ctx, ratab, depth, xa_ref_conj(acc, gp))
+    }
+}
+
+/// Predicate a field type contributes over `to`: a nested record recurses (bounded by the depth limit), any
+/// other type goes through the ordinary refinement split `xa-ref-type-pred`.
+pub fn xa_rec_refine_one(ftype: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, ratab: Val, depth: Val) -> Val {
+    let rt = xa_rec_refine_target(ftype, ratab);
+    if (!rt.is_none()) {
+        let _d = xa_rec_chk_depth((depth + 1));
+        xa_rec_refine_fields(xa_rec_p_fields(xa_rec_parse(rt)), to, rtab, tnames, tpset, ctx, ratab, (depth + 1), None)
+    } else {
+        let r = xa_ref_type_pred(ftype, to, rtab, tnames, tpset, ctx);
+        if r.is_none() {
+            None
+        } else {
+            tail(r)
+        }
+    }
+}
+
+/// Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+/// the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
+/// expansion reduces refined field aliases to their base later.
+pub fn xa_rec_refine_pred(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, ratab: Val) -> Val {
+    let rt = xa_rec_refine_target(rawt, ratab);
+    if rt.is_none() {
+        None
+    } else {
+        let p = xa_rec_refine_fields(xa_rec_p_fields(xa_rec_parse(rt)), to, rtab, tnames, tpset, ctx, ratab, 1, None);
+        if p.is_none() {
+            None
+        } else {
+            cons(xa_rec_strip_ref(rawt, tnames, tpset), p)
+        }
+    }
+}
+
+/// True when a record type (directly, under `(? ...)`, or nested in a field) has a field type that may be an
+/// inline refinement spec (a list of 3+ items), so the refinement desugar's shallow scan runs on its unit.
+pub fn xa_rec_ref_scan_p(typ: Val) -> Val {
+    xa_rec_ref_scan_loop(vec![typ], 0)
+}
+
+/// Worklist worker of `xa-rec-ref-scan-p`, bounded by a node budget.
+pub fn xa_rec_ref_scan_loop(stk: Val, n: Val) -> Val {
+    if (stk.is_none() || (n > 4096)) {
+        None
+    } else {
+        let x = head(stk);
+        if al_truthy(&(xa_rec_type_p(x))) {
+            xa_rec_ref_scan_loop(xa_rec_ref_scan_items(tail(x), tail(stk)), (n + 1))
+        } else if (pairp(x) &&
+            al_truthy(&(xa_proper_list_p(x))) &&
+            (xa_list_len(x) == 2) &&
+            al_truthy(&(xa_rec_sym_is_p(head(x), "?")))) {
+            xa_rec_ref_scan_loop(cons(nth(1, x), tail(stk)), (n + 1))
+        } else if (pairp(x) && al_truthy(&(xa_proper_list_p(x))) && (xa_list_len(x) >= 3) && (n > 0)) {
+            true
+        } else {
+            xa_rec_ref_scan_loop(tail(stk), (n + 1))
+        }
+    }
+}
+
+/// Pushes the field type of every `(:k T)` / `(:k :opt T)` item of a record form onto `stk`.
+pub fn xa_rec_ref_scan_items(items: Val, stk: Val) -> Val {
+    if pairp(items).is_none() {
+        stk
+    } else if (pairp(head(items)) &&
+        al_truthy(&(xa_proper_list_p(head(items)))) &&
+        (xa_list_len(head(items)) >= 2)) {
+        xa_rec_ref_scan_items(tail(items), cons(head(reverse(head(items))), stk))
+    } else {
+        xa_rec_ref_scan_items(tail(items), stk)
+    }
+}
+

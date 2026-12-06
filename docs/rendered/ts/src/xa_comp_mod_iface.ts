@@ -521,7 +521,7 @@ export function xaTrmHdrTp(p: unknown): unknown {
 
 /** Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order. */
 export function xaTrmHdrBareTail(ps: unknown, acc: unknown): unknown {
-  if ((pairp(ps) === null)) {
+  if (((pairp(ps) === null) || al_truthy(xaTrmpKwP(head(ps))))) {
     return reverse(acc);
   } else {
     return xaTrmHdrBareTail(tail(ps), cons(xaTrmHdrTp(head(ps)), acc));
@@ -564,7 +564,7 @@ export function xaTrmImplFormP(f: unknown): unknown {
  * itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
  */
 export function xaTrmImplConstrainedP(f: unknown): unknown {
-  return (pairp(f) && (pairp(tail(f)) && (pairp(nth(1n, f)) && pairp(head(nth(1n, f))))));
+  return (pairp(f) ? xaTrmpPimplFormP(f) : null);
 }
 
 /**
@@ -631,8 +631,7 @@ export function xaTrmTraitSuperNames(ms: unknown, acc: unknown): unknown {
     return acc;
   } else if (al_truthy(xaTrmSuperKwP(head(ms)))) {
     const sp = (pairp(tail(ms)) ? nth(1n, ms) : null);
-    const sn = ((symbolp(sp) && (!(sp === null))) ? sp : ((pairp(sp) && symbolp(head(sp)) && (!(head(sp) === null))) ? head(sp) : null));
-    return xaTrmTraitSuperNames((pairp(tail(ms)) ? tail(tail(ms)) : null), ((sn === null) ? acc : cons(stringDowncase(al_str(sn)), acc)));
+    return xaTrmTraitSuperNames((pairp(tail(ms)) ? tail(tail(ms)) : null), xaTrmpSuperSpecNames(sp, acc));
   } else {
     return xaTrmTraitSuperNames(tail(ms), acc);
   }
@@ -656,6 +655,12 @@ export function xaTrmTraitMemberName(m: unknown): unknown {
     }
   } else if ((head(m) === null)) {
     return null;
+  } else if (al_truthy(xaTrmpAssocEntryP(m))) {
+    if ((pairp(tail(m)) && symbolp(nth(1n, m)))) {
+      return nth(1n, m);
+    } else {
+      return null;
+    }
   } else if ((al_truthy(xaTrTraitDefHeadP(stringDowncase(al_str(head(m))))) && pairp(tail(m)))) {
     const h = nth(1n, m);
     if ((symbolp(h) && (!(h === null)))) {
@@ -750,18 +755,14 @@ export function xaTrmLowerImpls(forms: unknown, acc: unknown): unknown {
     return reverse(acc);
   } else {
     const f = head(forms);
-    return xaTrmLowerImpls(tail(forms), (
-      al_truthy(xaTrmImplFormP(f))
-        ? (() => {
-          const hd = xaTrmImplHead(f);
-          if ((hd === null)) {
-            return acc;
-          } else {
-            return xaRevPrepend(xaTrmLowerImplMethods(xaTrmImplMethodForms(f), head(hd), tail(hd), null), acc);
-          }
-        })()
-        : acc
-    ));
+    return xaTrmLowerImpls(tail(forms), ((xaTrmImplFormP(f) === null) ? acc : (al_truthy(xaTrmpIfaceMpImplP(f)) ? xaRevPrepend(xaTrmpIfaceLowerImpl(f), acc) : (() => {
+      const hd = xaTrmImplHead(f);
+      if ((hd === null)) {
+        return acc;
+      } else {
+        return xaRevPrepend(xaTrmLowerImplMethods(xaTrmImplMethodForms(f), head(hd), tail(hd), null), acc);
+      }
+    })())));
   }
 }
 
@@ -803,7 +804,7 @@ export function xaTrmFormTriggers(forms: unknown, acc: unknown): unknown {
       return xaTrmFormTriggers(tail(forms), xaTrmTraitMethodNames(tail(tail(f)), acc2));
     } else if (al_truthy(xaTrmImplFormP(f))) {
       const hd = xaTrmImplHead(f);
-      return xaTrmFormTriggers(tail(forms), ((hd === null) ? acc : cons(head(hd), cons(tail(hd), acc))));
+      return xaTrmFormTriggers(tail(forms), xaTrmpIfaceImplTrigs(f, ((hd === null) ? acc : cons(head(hd), cons(tail(hd), acc)))));
     } else {
       return xaTrmFormTriggers(tail(forms), acc);
     }
@@ -988,7 +989,9 @@ export function xaXifStripRetRef(rawret: unknown, fntpset: unknown): unknown {
         al_equal(stringDowncase(al_str(t0)), "?") ||
         al_equal(stringDowncase(al_str(t0)), "or") ||
         al_equal(stringDowncase(al_str(t0)), "tuple") ||
-        al_equal(stringDowncase(al_str(t0)), "future")))) {
+        al_equal(stringDowncase(al_str(t0)), "future") ||
+        al_equal(stringDowncase(al_str(t0)), "record") ||
+        al_equal(stringDowncase(al_str(t0)), "!record")))) {
       return rawret;
     } else if (al_truthy(xaXifUnionTypeArgP(p0, mentRes))) {
       return rawret;
@@ -1018,7 +1021,7 @@ export function xaXifUnionTypeArgP(p0: unknown, mentRes: unknown): unknown {
  * vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
  */
 export function xaXifHdrTpset(ps: unknown, acc: unknown): unknown {
-  if ((pairp(ps) === null)) {
+  if (((pairp(ps) === null) || al_truthy(xaTrmpKwP(head(ps))))) {
     return acc;
   } else {
     const p = xaTrmHdrTp(head(ps));
@@ -1190,7 +1193,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
   const params = nth(2n, f);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
   const hasret = head(sig);
-  const rawret = (al_truthy(hasret) ? xaXifStripRetRef(nth(1n, sig), fntpset) : null);
+  const rawret = (al_truthy(hasret) ? xaRecSortRaw(xaXifStripRetRef(nth(1n, sig), fntpset)) : null);
   const hascap = nth(2n, sig);
   const rawcap = nth(3n, sig);
   const mvCnt = (al_truthy(hasret) ? 1n : xaXifBodyMvCount(nth(4n, sig)));
@@ -1199,7 +1202,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
     al_truthy(hasret) ||
     al_truthy(xaXifParamsTypedP(params)) ||
     (xaRestMarkerIdx(params, 0n) >= 0n))) {
-    const sp = xaXifStripParams(params, null);
+    const sp = xaRecSortRawParams(xaXifStripParams(params, null), null);
     const pts = xaXifParamRawTypes(sp, null);
     const rawtypes = (al_truthy(hasret) ? cons(rawret, pts) : pts);
     const keepCap = (
@@ -1513,21 +1516,23 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const gpubSet = tail(gpub);
   const gpubKeys = ((privmap === null) ? null : xaAvlKeysStk([gpubSet], null));
   const udefs0 = xaXifPick(mforms, ["def", "defun"], null);
-  const implDefs0 = xaXifPick(xaTrmLowerImpls(mforms, null), ["def", "defun"], null);
+  const implDefs0 = xaXifPick(xaTrmpIfaceAddInherited(mforms, xaTrmLowerImpls(mforms, null)), ["def", "defun"], null);
   const implDefs = ((privmap === null) ? implDefs0 : head(xaModFilterPubDefs(implDefs0, privmap, null, null)));
   const udefs = ((implDefs === null) ? udefs0 : xaAppendFast(udefs0, implDefs));
   const tgen = xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial);
   const sigTypes = ((privmap === null) ? null : xaXifCollectTypeSyms([tgen], xaXifUdefsSigTypes(udefs, null)));
   const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
-  const metas = xaAppendFast(
-    modMetas,
-    xaAppendFast(
-      pubMetas,
-      xaAppendFast(xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null), tgen)
-    )
+  const trmetas = xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null);
+  const metas0 = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(trmetas, tgen)));
+  const feat = (
+    (al_truthy(xaTrmpHasMeta2P(trmetas)) || al_truthy(xaRecFormsUseP([udefs, gdefs, metas0])))
+      ? [[sym("__xa_xif_feat"), "t15"]]
+      : null
   );
-  const r1 = xaXifSigLines(reverse(udefs), stypes, null, null, null);
-  const r2 = xaXifSigLines(reverse(gdefs), stypes, true, tail(r1), head(r1));
+  const metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaAppendFast(xaAppendFast(feat, trmetas), tgen)));
+  const atset = xaTratIfaceNames(xaAppendFast(mforms, ifm), null);
+  const r1 = xaXifSigLines(reverse(xaTratIfaceStrip(udefs, atset, null)), stypes, null, null, null);
+  const r2 = xaXifSigLines(reverse(xaTratIfaceStrip(gdefs, atset, null)), stypes, true, tail(r1), head(r1));
   const trigs0 = xaTgxTriggerNames(
     tgen,
     xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)))

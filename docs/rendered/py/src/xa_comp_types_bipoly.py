@@ -2338,6 +2338,7 @@ def xa_gtyp_bind_mvlet_slots(vars, ts, env, state, dyn):
             if ((declt is None) or al_equal(st, "__err__")):
                 return xa_gtyp_bind_mvlet_slots(tail(vars), rts, xa_gtyp_env_put(nm, declt, env), state, dyn)
             else:
+                _bc = xa_gtrec_chk_binder_cast(st, declt, head(dyn), "bind binder")
                 ur = xa_gtyp_unify_one(st, declt, dyn)
                 if al_truthy(head(ur)):
                     dyn1 = tail(ur)
@@ -2365,6 +2366,11 @@ def xa_gtyp_bind_mvlet_any(vars, prod, env, state, dyn):
             rawt = nth(1, v)
             _v = xa_gtyp_validate_binder_type(rawt, state)
             declt = xa_gtyp_raw_eval(rawt, state[7], st0, None)
+            _rc = (
+                True
+                if al_equal(prod, "__err__")
+                else xa_gtrec_chk_binder_cast(None, declt, head(dyn), "bind binder")
+            )
             _c = (
                 raise_err(("Type error in " + (state[0] + (": bind/mv-let binder " + (nm + (" expected " + (xa_gtyp_fmt_eval(declt, head(dyn), None) + ", got any")))))))
                 if ((not al_equal(prod, "__err__")) and al_truthy(xa_gtyp_eff_cast_bad_p(declt, head(dyn))))

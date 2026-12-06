@@ -551,7 +551,7 @@ export function xaDwScanSource(s: unknown, file: unknown, m: unknown): unknown {
   const lm = xaDwOffLineMap(sorted, xaDwOffsLines(s, sorted, 0n, 1n, null), new Map());
   return [
     xaDwLinesMap(xaDwEntsNames(ents, null), xaDwEntsLines(ents, lm, null), file, m),
-    ((al_at(r, 1n) < 0n) ? -1n : lm.get(al_at(r, 1n))),
+    ((al_at(r, 1n) < 0n) ? -1n : (lm.get(al_at(r, 1n)) ?? null)),
     xaDwFormsLines(fofs, lm, null)
   ];
 }
@@ -570,7 +570,7 @@ export function xaDwFormsLines(fofs: unknown, lm: unknown, acc: unknown): unknow
   if ((fofs === null)) {
     return reverse(acc);
   } else {
-    return xaDwFormsLines(tail(fofs), lm, cons(cons(lm.get(head(head(fofs))), tail(head(fofs))), acc));
+    return xaDwFormsLines(tail(fofs), lm, cons(cons((lm.get(head(head(fofs))) ?? null), tail(head(fofs))), acc));
   }
 }
 
@@ -597,7 +597,7 @@ export function xaDwEntsLines(ents: unknown, lm: unknown, acc: unknown): unknown
   if ((ents === null)) {
     return reverse(acc);
   } else {
-    return xaDwEntsLines(tail(ents), lm, cons(lm.get(tail(head(ents))), acc));
+    return xaDwEntsLines(tail(ents), lm, cons((lm.get(tail(head(ents))) ?? null), acc));
   }
 }
 
@@ -645,9 +645,9 @@ export function xaDwCodeLabels(lbls: unknown, tbl: unknown, lo: unknown, hi: unk
     return m;
   } else {
     const l = head(lbls);
-    const a = (stringp(l) ? xaDwLblAddr(tbl.get(l)) : null);
+    const a = (stringp(l) ? xaDwLblAddr((tbl.get(l) ?? null)) : null);
     if ((numberp(a) && (a >= lo) && (a < hi) && al_truthy(xaDwFnLabelP(l)))) {
-      return xaDwCodeLabels(tail(lbls), tbl, lo, hi, mapPut(m, a, cons(l, m.get(a))));
+      return xaDwCodeLabels(tail(lbls), tbl, lo, hi, mapPut(m, a, cons(l, (m.get(a) ?? null))));
     } else {
       return xaDwCodeLabels(tail(lbls), tbl, lo, hi, m);
     }
@@ -721,8 +721,8 @@ export function xaDwUserName(lbl: unknown, fidn: unknown, lamo: unknown): unknow
   } else if (al_truthy(xaDwPrefixP(tail(xaDwChunkSplit(lbl)), "xfn_lam_"))) {
     const cs = xaDwChunkSplit(lbl);
     const idx = xaDwDigits(tail(cs), 8n);
-    const ofid = ((idx === null) ? null : lamo.get(xaDwLamKey(head(cs), idx)));
-    const owner = ((ofid === null) ? null : ((ofid < 0n) ? "toplevel" : fidn.get(ofid)));
+    const ofid = ((idx === null) ? null : (lamo.get(xaDwLamKey(head(cs), idx)) ?? null));
+    const owner = ((ofid === null) ? null : ((ofid < 0n) ? "toplevel" : (fidn.get(ofid) ?? null)));
     if ((idx === null)) {
       return null;
     } else {
@@ -733,7 +733,7 @@ export function xaDwUserName(lbl: unknown, fidn: unknown, lamo: unknown): unknow
     if ((fid === null)) {
       return null;
     } else {
-      return fidn.get(fid);
+      return (fidn.get(fid) ?? null);
     }
   } else if (al_truthy(xaDwPrefixP(lbl, "xfn:"))) {
     return al_sub(lbl, 4n, al_len(lbl));
@@ -829,7 +829,7 @@ export function xaDwRtLine(lbls: unknown, m: unknown, pseudo: unknown): unknown 
   if ((lbls === null)) {
     return cons(pseudo, 1n);
   } else if (m.has(head(lbls))) {
-    return m.get(head(lbls));
+    return (m.get(head(lbls)) ?? null);
   } else {
     return xaDwRtLine(tail(lbls), m, pseudo);
   }
@@ -846,7 +846,7 @@ export function xaDwFnRecords(starts: unknown, hi: unknown, ctx: unknown, acc: u
   } else {
     const a = head(starts);
     const end = ((tail(starts) === null) ? hi : head(tail(starts)));
-    const lbls = (al_at(ctx, 0n)).get(a);
+    const lbls = ((al_at(ctx, 0n)).get(a) ?? null);
     const prim = xaDwPrimaryLabel(lbls, null);
     const uname = xaDwUserName(prim, al_at(ctx, 1n), al_at(ctx, 2n));
     const topP = al_equal(prim, "xfn___air_top_init");
@@ -887,9 +887,9 @@ export function xaDwUserFl(uname: unknown, ctx: unknown): unknown {
 
 /** Value of key `a` in map `m`, else of key `b` (nil when neither is present). */
 export function xaDwGet2(m: unknown, a: unknown, b: unknown): unknown {
-  const v = m.get(a);
+  const v = (m.get(a) ?? null);
   if ((v === null)) {
-    return m.get(b);
+    return (m.get(b) ?? null);
   } else {
     return v;
   }
@@ -959,16 +959,16 @@ export function xaDwFormBetween(forms: unknown, lo: unknown, hi: unknown): unkno
 export function xaDwFallbackLine(u: unknown, km: unknown, ks: unknown, fm: unknown): unknown {
   const lo = xaDwBelow(ks, u, -1n);
   const hi = xaDwAbove(ks, u);
-  const lof = ((lo < 0n) ? null : km.get(lo));
-  const hif = ((hi < 0n) ? null : km.get(hi));
+  const lof = ((lo < 0n) ? null : (km.get(lo) ?? null));
+  const hif = ((hi < 0n) ? null : (km.get(hi) ?? null));
   const file = (al_truthy(lof) ? head(lof) : (al_truthy(hif) ? head(hif) : 1n));
   const lol = ((al_truthy(lof) && (head(lof) === file)) ? tail(lof) : 0n);
   const hil = ((al_truthy(hif) && (head(hif) === file)) ? tail(hif) : 1073741823n);
-  const between = xaDwFormBetween(fm.get(file), lol, hil);
+  const between = xaDwFormBetween((fm.get(file) ?? null), lol, hil);
   return cons(
     file,
     ((between > 0n) ? between : ((lol > 0n) ? lol : ((hil < 1073741823n) ? hil : (() => {
-      const fs = fm.get(file);
+      const fs = (fm.get(file) ?? null);
       if ((fs === null)) {
         return 1n;
       } else {
@@ -1002,12 +1002,12 @@ export function xaDwFillPass(fs: unknown, km: unknown, ks: unknown, fm: unknown,
   } else {
     const f = head(fs);
     const fid = xaDwRecFid(al_at(f, 7n));
-    const owner = ((nm === null) ? null : nm.get(xaDwLineKey(al_at(f, 2n))));
+    const owner = ((nm === null) ? null : (nm.get(xaDwLineKey(al_at(f, 2n))) ?? null));
     return xaDwFillPass(tail(fs), km, ks, fm, nm, cons(
       (((!(al_truthy(al_at(f, 3n)))) || (al_at(f, 5n) > 0n)) ? f : (((nm === null) && (fid >= 0n)) ? xaDwWithLine(f, xaDwFallbackLine(fid, km, ks, fm)) : ((nm === null) ? f : (al_truthy(owner) ? xaDwWithLine(f, owner) : xaDwWithLine(f, cons(
         1n,
         (() => {
-          const fs1 = fm.get(1n);
+          const fs1 = (fm.get(1n) ?? null);
           if ((fs1 === null)) {
             return 1n;
           } else {
@@ -1480,7 +1480,7 @@ export function xaDwSubprogramDies(fs: unknown, pm: unknown, ty: unknown, acc: u
     return reverse(acc);
   } else {
     const f = head(fs);
-    const ps = ((al_truthy(pm) && (al_at(f, 5n) > 0n)) ? pm.get(al_at(f, 0n)) : null);
+    const ps = ((al_truthy(pm) && (al_at(f, 5n) > 0n)) ? (pm.get(al_at(f, 0n)) ?? null) : null);
     return xaDwSubprogramDies(tail(fs), pm, ty, cons(((ps === null) ? xaDwSubprogramDie(f) : xaDwSubprogramDieParams(f, ps, ty)), acc));
   }
 }

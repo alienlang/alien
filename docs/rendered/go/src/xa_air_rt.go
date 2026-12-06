@@ -105,7 +105,31 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -116,7 +140,7 @@ func xaAirRtKwStr(x any) any {
 	if (x == nil) {
 		return "nil"
 	} else if symbolp(x) {
-		return symbolToString(x)
+		return alStr(x)
 	} else if stringp(x) {
 		return stringDowncase(x)
 	} else {
@@ -129,7 +153,7 @@ func xaAirRtLblStr(x any) any {
 	if stringp(x) {
 		return x
 	} else if symbolp(x) {
-		return symbolToString(x)
+		return alStr(x)
 	} else {
 		return nil
 	}
@@ -139,7 +163,7 @@ func xaAirRtLblStr(x any) any {
 // `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 func xaAirRtParseTy(x any) any {
 	if symbolp(x) {
-		s := symbolToString(x)
+		s := alStr(x)
 		if alTruthy(xaAirTypeValidP(s)) {
 			return s
 		} else {
@@ -431,7 +455,7 @@ func xaAirRtStSetLoops(st any, loops any) any {
 
 // Probes prefixed numeric candidates until finding an unused SSA value or block name.
 func xaAirRtFreshNameLoop(pfx any, id any, used any) any {
-	cand := alCat(pfx, numberToString(id))
+	cand := alCat(pfx, alStr(id))
 	if alTruthy(xaSbHasP(cand, used)) {
 		return xaAirRtFreshNameLoop(pfx, alWrap((id + 1)), used)
 	} else {
@@ -2962,11 +2986,11 @@ func xaAirRtEvalArgs(kind any, extra any, exprs any, isStmt any, kstk any, st an
 // Lowers one value-producing Alien-S v2 expression (literals, vars, TC/heap regs, ALU, loads, calls, if-expr) via CPS.
 func xaAirRtStepExpr(form any, kstk any, st any) any {
 	if f64p(form) {
-		return xaAirRtApplyKVal(alCons([]any{alSym("imm-f"), f64ToStr(form)}, "f64"), kstk, st)
+		return xaAirRtApplyKVal(alCons([]any{alSym("imm-f"), alStr(form)}, "f64"), kstk, st)
 	} else if numberp(form) {
 		return xaAirRtApplyKVal(alCons([]any{alSym("imm-i"), form}, "i64"), kstk, st)
 	} else if symbolp(form) {
-		nm := symbolToString(form)
+		nm := alStr(form)
 		res := xaAirRtEvalVar(nm, st)
 		return xaAirRtApplyKVal(res, kstk, st)
 	} else if stringp(form) {
@@ -3514,7 +3538,7 @@ func xaAirRtStepExprSimd(hd any, form any, kstk any, st any) any {
 	} else if alEqual(hd, "vmask") {
 		return xaAirRtEvalArgs(alSym("vmask"), nil, []any{nth(1, form)}, nil, kstk, st)
 	} else if alEqual(hd, "vred") {
-		rop := func() any { if symbolp(nth(1, form)) { return symbolToString(nth(1, form)) }; return "" }()
+		rop := func() any { if symbolp(nth(1, form)) { return alStr(nth(1, form)) }; return "" }()
 		if (!(xaListLen(form) == 3)) {
 			panic("xa-air-rt: vred expects (vred OP v)")
 		} else if (!(alEqual(rop, "add") ||

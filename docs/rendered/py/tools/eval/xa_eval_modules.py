@@ -1603,7 +1603,9 @@ def xae_mod_type_expr_p(expr, typs, aliases, modmap, tpset):
         is_bang = xae_sym_bang_p(hd)
         s = xae_unbang_type_str(hd)
         n = xae_proper_list_len_loop(args, 0)
-        if (al_truthy(is_bang) and al_equal(s, "vec")):
+        if al_truthy(xae_t15_record_head_p(s)):
+            return True
+        elif (al_truthy(is_bang) and al_equal(s, "vec")):
             return (xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) if al_num_eq(n, 1) else None)
         elif (al_truthy(is_bang) and al_equal(s, "map")):
             return (xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) if al_num_eq(n, 2) else None)
@@ -1952,7 +1954,9 @@ def xae_mod_rw_trait_msig(rest, lex, tpset, env):
 # module and every type and contract expression is resolved in the module's scope. A default `(def m ...)` method
 # is qualified like an impl method, with the trait's type parameter kept unqualified.
 def xae_mod_rw_trait_method(m, curmod, tpset, env, tdisp: str):
-    if (pairp(m) and al_truthy(xae_impl_def_head_p(head(m)))):
+    if al_truthy(xae_t15_assoc_form_p(m)):
+        return xae_t15_mod_rw_assoc_decl(m, curmod, env, tdisp)
+    elif (pairp(m) and al_truthy(xae_impl_def_head_p(head(m)))):
         return xae_mod_rw_impl_method(m, curmod, xae_mod_env_with_tpset(env, tpset), tdisp)
     elif (not (pairp(m) and
         symbolp(head(m)) and
@@ -2038,7 +2042,9 @@ def xae_mod_tp_set(ps, acc: XaeStrSet) -> XaeStrSet:
 # Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
 # module writing the impl, and its signature, contracts and body are resolved in that module's scope.
 def xae_mod_rw_impl_method(d, curmod, env, tdisp: str):
-    if (not (pairp(d) and
+    if al_truthy(xae_t15_assoc_form_p(d)):
+        return xae_t15_mod_rw_assoc_bind(d, env)
+    elif (not (pairp(d) and
         symbolp(head(d)) and
         al_truthy(xae_proper_list_p(d)) and
         al_truthy(xae_impl_def_head_p(head(d))) and
@@ -2108,26 +2114,26 @@ def xae_mod_rw_impl_par_form(f, env):
     env1 = xae_mod_env_with_tpset(env, tpset)
     ncs = xae_mod_rw_hdr_tcons(cs, env, None)
     ntr = xae_mod_rw_sym(head(h), {}, None, env)
-    nty = xae_mod_rw_type(head(tail(h)), tpset, env1)
+    ntys = xae_mod_rw_type_list(tail(h), tpset, env1, None)
     nds = xae_mod_rw_impl_methods(tail(tail(tail(f))), curmod, env1, tdisp, None)
-    return cons(head(f), cons(ncs, cons([ntr, nty], nds)))
+    return cons(head(f), cons(ncs, cons(cons(ntr, ntys), nds)))
 
-# Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+# Qualifies a plain `(impl (Trait Type ...) defs ...)` (see xae-mod-rw-impl-form).
 def xae_mod_rw_impl_plain_form(f, env):
     curmod = al_at(env, 0)
     hdr = (head(tail(f)) if pairp(tail(f)) else None)
     if (not (al_truthy(xae_proper_list_p(f)) and
         pairp(hdr) and
-        al_num_eq(xae_proper_list_len_loop(hdr, 0), 2) and
+        (xae_proper_list_len_loop(hdr, 0) >= 2) and
         symbolp(head(hdr)) and
         (not (head(hdr) is None)))):
         return xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
     else:
         tdisp = string_downcase(str(head(hdr)))
         ntr = xae_mod_rw_sym(head(hdr), {}, None, env)
-        nty = xae_mod_rw_type(head(tail(hdr)), {}, env)
+        ntys = xae_mod_rw_type_list(tail(hdr), {}, env, None)
         nds = xae_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None)
-        return cons(head(f), cons([ntr, nty], nds))
+        return cons(head(f), cons(cons(ntr, ntys), nds))
 
 # Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
 # scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
@@ -2163,6 +2169,10 @@ def xae_mod_rw_hdr_tcons(ps, env, acc):
         return reverse(acc)
     elif (not pairp(ps)):
         return xae_rev_onto(acc, ps)
+    elif (symbolp(head(ps)) and
+        (not (head(ps) is None)) and
+        al_equal(string_downcase(str(head(ps))), ":where")):
+        return append(reverse(acc), cons(head(ps), xae_t15_mod_rw_where_list(tail(ps), env, None)))
     else:
         return xae_mod_rw_hdr_tcons(tail(ps), env, cons(xae_mod_rw_hdr_tcon(head(ps), env), acc))
 

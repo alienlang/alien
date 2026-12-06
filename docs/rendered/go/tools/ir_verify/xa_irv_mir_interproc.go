@@ -78,11 +78,34 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -102,11 +125,35 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
@@ -274,7 +321,7 @@ func xavAmirTrapLeafBlkP(imap XaiInstVec, idx int64, end int64, sawTrap bool) bo
 		} else if ((op == 1) && (alEqual(xavI2(ins), 4) || alEqual(xavI2(ins), 5))) {
 			return nil
 		} else if alTruthy(func() any {
-			mk, _b, _d, _w := xavAmirMemInfo(ins)
+			mk, _, _, _ := xavAmirMemInfo(ins)
 			return (!(mk == 0))
 		}()) {
 			return nil
@@ -530,7 +577,7 @@ func xavAmirBlkArgXfer(imap XaiInstVec, ins []any, idx int64, end int64, l2b Xai
 // setcc, bsf/bsr or syscall) defines its destination.
 // local
 func xavAmirBlkArgPlain(imap XaiInstVec, ins []any, op int64, idx int64, end int64, l2b XaiStrIntMap, isJtbl bool, trapSucc bool, used int64, defd int64, callees []any, avail int64) any {
-	rm, wm, _xr, _xw := xavAmirRwMasks(ins)
+	rm, wm, _, _ := xavAmirRwMasks(ins)
 	fullW := (!((op == 76) || (op == 140) || (op == 78) || (op == 139) || (op == 53)))
 	return xavAmirBlkArgSum(
 		imap,
@@ -554,7 +601,7 @@ func xavAmirFnArgBlks(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist 
 	if (b >= nb) {
 		return true, acc, acyc
 	} else {
-		succs, isJtbl, err, _dt := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtbl, jtblMap)
+		succs, isJtbl, err, _ := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtbl, jtblMap)
 		if (!(err == nil)) {
 			return xavAmirFnArgBlks(
 				alWrap((b + 1)),
@@ -620,8 +667,8 @@ func xavAmirSuccsAfterP(succs XaiIntList, b int64) bool {
 // local
 func xavAmirFnLiveIn(nb int64, bsum map[int64]any, masks XaiStrIntMap, acyc bool) int64 {
 	if alTruthy(acyc) {
-		lin2, _chg := xavAmirFnLivenessPass(alWrap((nb - 1)), bsum, masks, map[any]any{}, nil)
-		return alMapGetOr(lin2, 0, 0)
+		lin2, _ := xavAmirFnLivenessPass(alWrap((nb - 1)), bsum, masks, map[any]any{}, nil)
+		return alNarrow[int64](alMapGetOr(lin2, 0, 0))
 	} else {
 		return xavAmirFnLivenessFix(nb, bsum, masks, map[any]any{}, alWrap((24 + nb)))
 	}
@@ -654,7 +701,7 @@ func xavAmirFnLivenessPass(b int64, bsum map[int64]any, masks XaiStrIntMap, lin 
 	if (b < 0) {
 		return lin, chg
 	} else {
-		v := alGet(bsum, b)
+		v := bsum[b]
 		cs := alAt(v, 3)
 		u := func() any { if (cs == nil) { return alAt(v, 0) }; return xavAmirArgEdgesOr(cs, masks, alAt(v, 0)) }()
 		nv := (u | (xavAmirSuccLiveOr(alAt(v, 2), lin, 0) & (53199 & (alAt(v, 1) ^ 65535))))
@@ -677,7 +724,7 @@ func xavAmirFnLivenessFix(nb int64, bsum map[int64]any, masks XaiStrIntMap, lin 
 		if alTruthy(chg) {
 			return xavAmirFnLivenessFix(nb, bsum, masks, lin2, alWrap((steps - 1)))
 		} else {
-			return alMapGetOr(lin2, 0, 0)
+			return alNarrow[int64](alMapGetOr(lin2, 0, 0))
 		}
 	}
 }
@@ -687,7 +734,7 @@ func xavAmirFnLivenessFix(nb int64, bsum map[int64]any, masks XaiStrIntMap, lin 
 func xavAmirFnHasCalleesP(b int64, nb int64, bsum map[int64]any) bool {
 	if (b >= nb) {
 		return nil
-	} else if (!(alAt(alGet(bsum, b), 3) == nil)) {
+	} else if (!(alAt(bsum[b], 3) == nil)) {
 		return true
 	} else {
 		return xavAmirFnHasCalleesP(alWrap((b + 1)), nb, bsum)
@@ -723,7 +770,7 @@ func xavAmirFnMvScan(imap XaiInstVec, i int64, n int64, l2b XaiStrIntMap, mink i
 				return 1, nil
 			}
 		} else if (op == 60) {
-			_jl, tlbl := xavAmirJtblLoadSite(imap, 0, alWrap((i - 1)), xavI1(ins), 3)
+			_, tlbl := xavAmirJtblLoadSite(imap, 0, alWrap((i - 1)), xavI1(ins), 3)
 			if (tlbl == nil) {
 				return 1, nil
 			} else {
@@ -750,7 +797,7 @@ func xavAmirInterprocFn(fe any, masks XaiStrIntMap, cfgs []any, mvmap XaiStrIntM
 	hasJtbl := (xavListLen(fe) == 6)
 	jmap := func() any {
 		if alTruthy(hasJtbl) {
-			jok, _je, jm, _cl := xavAmirBuildJtblMap(nth(5, fe), l2b, fnName, map[any]any{}, map[any]any{})
+			jok, _, jm, _ := xavAmirBuildJtblMap(nth(5, fe), l2b, fnName, map[any]any{}, map[any]any{})
 			if alTruthy(jok) {
 				return jm
 			} else {

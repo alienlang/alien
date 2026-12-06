@@ -106,6 +106,9 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     } else {
       return xaGtypJoinCont(null, kstk, dyn, n1, strictP);
     }
+  } else if ((al_truthy(xaGtrecTermP(d1)) || al_truthy(xaGtrecTermP(d2)))) {
+    const jr = xaGtrecJoin(d1, d2, dyn, strictP);
+    return xaGtypJoinCont(head(jr), kstk, tail(jr), n1, strictP);
   } else if ((pairp(d1) && al_equal(head(d1), "eff") && pairp(d2) && al_equal(head(d2), "eff"))) {
     if (al_equal(xaGtypFmtEff(d1), xaGtypFmtEff(d2))) {
       return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
@@ -959,6 +962,7 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
             (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pvec")))) ||
         (al_equal(bn, "mapp") &&
           (al_equal(inner, "map") ||
+            al_truthy(xaGtrecTermP(inner)) ||
             (pairp(inner) &&
               (al_equal(head(inner), "g") || al_equal(head(inner), "m")) &&
               al_equal(nth(1n, inner), "map")))) ||
@@ -1089,6 +1093,7 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
     }
   } else if (al_equal(bn, "mapp")) {
     if ((al_equal(inner, "map") ||
+      al_truthy(xaGtrecTermP(inner)) ||
       (pairp(inner) &&
         (al_equal(head(inner), "g") || al_equal(head(inner), "m")) &&
         al_equal(nth(1n, inner), "map")))) {
@@ -1482,6 +1487,17 @@ export function xaGtypNarrowEnvLoop(stk: unknown, env: unknown, state: unknown, 
                 }
               }
             }
+          } else if ((al_truthy(truth) &&
+            al_truthy(xaStrIn(bn, "has", "map-has")) &&
+            al_truthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            (tail(tail(args)) === null) &&
+            symbolp(head(args)) &&
+            (!(head(args) === null)) &&
+            al_truthy(xaRecKwLitP(nth(1n, args))) &&
+            (xaSbHasP(al_str(head(args)), mset) === null))) {
+            return xaGtypNarrowEnvLoop(rem, xaGtrecNarrowHasEnv(al_str(head(args)), al_str(nth(1n, nth(1n, args))), env, dyn), state, dyn);
           } else if ((al_truthy(xaStrIn(bn, "eq", "equal")) &&
             al_truthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
             pairp(args) &&
@@ -1686,6 +1702,7 @@ export function xaGtypChkArgPairsRaise(hn: unknown, args: unknown, exps: unknown
           (!(al_truthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk))))))) {
           throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": function effect " + (xaGtypFmtEff(xaGtypFnEff(da)) + (" exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dk))))))));
         } else {
+          const _w = xaGtrecRaiseWhy(state, ta, tk, head(dyn));
           throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected " + (xaGtypFmtEval(tk, head(dyn), null) + (", got " + (xaGtypFmtEval(ta, head(dyn), null) + xaVecnArgLenNote(da, dk, head(dyn)))))))))));
         }
       }

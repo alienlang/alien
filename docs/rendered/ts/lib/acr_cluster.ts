@@ -144,7 +144,7 @@ export namespace acr_cluster {
     } else {
       const k = head(ks);
       if (names.has(k)) {
-        return namesToAlistLoop(tail(ks), names, cons(cons(k, cons(names.get(k), null)), acc));
+        return namesToAlistLoop(tail(ks), names, cons(cons(k, cons((names.get(k) ?? null), null)), acc));
       } else {
         return namesToAlistLoop(tail(ks), names, acc);
       }
@@ -187,7 +187,7 @@ export namespace acr_cluster {
     } else {
       const nid = head(ks);
       if (peers.has(nid)) {
-        regSend(peers.get(nid), msg);
+        regSend((peers.get(nid) ?? null), msg);
       }
       return broadcastPeersLoop(tail(ks), peers, msg);
     }
@@ -209,7 +209,7 @@ export namespace acr_cluster {
     } else {
       const key = head(keys);
       if (refs.has(key)) {
-        demonitor(refs.get(key));
+        demonitor((refs.get(key) ?? null));
       }
       return demonitorMapRefs(tail(keys), refs);
     }
@@ -233,7 +233,7 @@ export namespace acr_cluster {
       return acc;
     } else {
       const k = head(ks);
-      if (al_equal(localWatchKey(names.get(k), nid), targetKey)) {
+      if (al_equal(localWatchKey((names.get(k) ?? null), nid), targetKey)) {
         return findNamesForPid(tail(ks), names, nid, targetKey, cons(k, acc));
       } else {
         return findNamesForPid(tail(ks), names, nid, targetKey, acc);
@@ -265,7 +265,7 @@ export namespace acr_cluster {
       return state;
     } else {
       const k = head(ks);
-      broadcastPeers(peers, [sym("peer-unreg"), k, (al_at(state, 0n)).get(k)]);
+      broadcastPeers(peers, [sym("peer-unreg"), k, ((al_at(state, 0n)).get(k) ?? null)]);
       return evictNamesLoop(tail(ks), regUnbindName(k, state), peers);
     }
   }
@@ -324,7 +324,7 @@ export namespace acr_cluster {
   /** @caps !actors */
   function regTrackPeer(peerNid: bigint, peerReg: RegistryPid, peers: ReadonlyMap<bigint, RegistryPid>, peerRmons: ReadonlyMap<bigint, bigint>, nodeRmons: ReadonlyMap<bigint, bigint>): [ReadonlyMap<bigint, RegistryPid>, ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>] {
     const hadOld = al_bool(nodeRmons.has(peerNid));
-    const oldRef = (al_truthy(hadOld) ? nodeRmons.get(peerNid) : 0n);
+    const oldRef = (al_truthy(hadOld) ? (nodeRmons.get(peerNid) ?? null) : 0n);
     const _dm = (al_truthy(hadOld) ? demonitor(oldRef) : null);
     const peerRmons1 = (al_truthy(hadOld) ? mapDel(peerRmons, oldRef) : peerRmons);
     const nodeRmons1 = (al_truthy(hadOld) ? mapDel(nodeRmons, peerNid) : nodeRmons);
@@ -962,7 +962,7 @@ export namespace acr_cluster {
       tlsaccstateStop(st),
       mapDel(tlsaccstateHs(st), fd),
       mapDel(conns, fd),
-      mapDel(tlsaccstateFds(st), conns.get(fd)),
+      mapDel(tlsaccstateFds(st), (conns.get(fd) ?? null)),
       tlsaccstateNextSweep(st)
     );
   }
@@ -979,7 +979,7 @@ export namespace acr_cluster {
       const p = head(tail(__xar_m));
       const fds = tlsaccstateFds(st);
       if ((al_truthy(pidp(p)) && fds.has(p))) {
-        const fd = fds.get(p);
+        const fd = (fds.get(p) ?? null);
         net.acrTcpClose(fd);
         return tlsAccRemove(st, fd);
       } else {
@@ -1026,8 +1026,8 @@ export namespace acr_cluster {
     } else {
       const fd = head(ks);
       const hs = tlsaccstateHs(st);
-      const st1 = ((net.acrTcpReadOpt(fd, 0n, 0n) === null) ? tlsAccRemove(st, fd) : ((hs.has(fd) && (hs.get(fd) <= cutoffNs)) ? (() => {
-        tlsCloseWorker(tlsaccstateConns(st).get(fd), fd);
+      const st1 = ((net.acrTcpReadOpt(fd, 0n, 0n) === null) ? tlsAccRemove(st, fd) : ((hs.has(fd) && ((hs.get(fd) ?? null) <= cutoffNs)) ? (() => {
+        tlsCloseWorker((tlsaccstateConns(st).get(fd) ?? null), fd);
         return tlsAccRemove(st, fd);
       })() : st));
       return tlsReapConns(st1, tail(ks), cutoffNs);
@@ -1054,7 +1054,7 @@ export namespace acr_cluster {
       return true;
     } else {
       const fd = head(ks);
-      tlsCloseWorker(conns.get(fd), fd);
+      tlsCloseWorker((conns.get(fd) ?? null), fd);
       return tlsAccShutdown(conns, tail(ks));
     }
   }

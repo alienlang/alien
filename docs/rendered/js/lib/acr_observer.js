@@ -491,7 +491,7 @@ function acr_observer__ringCollectLoop(slots, cap, cur, endSeq, acc) {
   } else {
     const slot = al_mod(al_wrap((cur - 1n)), cap);
     if (slots.has(slot)) {
-      return acr_observer__ringCollectLoop(slots, cap, al_wrap((cur + 1n)), endSeq, cons(slots.get(slot), acc));
+      return acr_observer__ringCollectLoop(slots, cap, al_wrap((cur + 1n)), endSeq, cons((slots.get(slot) ?? null), acc));
     } else {
       return acr_observer__ringCollectLoop(slots, cap, al_wrap((cur + 1n)), endSeq, acc);
     }
@@ -534,7 +534,8 @@ function acr_observer__filterLiveDeadIds(procs, xs, acc, cnt) {
     return cons(reverse(acc), cnt);
   } else {
     const id = head(xs);
-    if ((procs.has(id) && (!(al_eq(acr_observer__obsprocessStatus(procs.get(id)), sym("alive")))))) {
+    if ((procs.has(id) &&
+      (!(al_eq(acr_observer__obsprocessStatus((procs.get(id) ?? null)), sym("alive")))))) {
       return acr_observer__filterLiveDeadIds(procs, tail(xs), cons(id, acc), al_wrap((cnt + 1n)));
     } else {
       return acr_observer__filterLiveDeadIds(procs, tail(xs), acc, cnt);
@@ -567,11 +568,12 @@ function acr_observer__evictDeadLoop(procs, p2id, head_2, tail_2, cnt, qLen, max
     const id = head(head_2);
     const rest = tail(head_2);
     const q1 = ((qLen > 0n) ? al_wrap((qLen - 1n)) : 0n);
-    if ((procs.has(id) && (!(al_eq(acr_observer__obsprocessStatus(procs.get(id)), sym("alive")))))) {
-      const p = procs.get(id);
+    if ((procs.has(id) &&
+      (!(al_eq(acr_observer__obsprocessStatus((procs.get(id) ?? null)), sym("alive")))))) {
+      const p = (procs.get(id) ?? null);
       const pid = acr_observer__obsprocessPid(p);
       const procs1 = mapDel(procs, id);
-      const p2id1 = ((p2id.has(pid) && (p2id.get(pid) === id)) ? mapDel(p2id, pid) : p2id);
+      const p2id1 = ((p2id.has(pid) && ((p2id.get(pid) ?? null) === id)) ? mapDel(p2id, pid) : p2id);
       return acr_observer__evictDeadLoop(procs1, p2id1, rest, tail_2, al_wrap((cnt - 1n)), q1, maxDead);
     } else {
       return acr_observer__evictDeadLoop(procs, p2id, rest, tail_2, cnt, q1, maxDead);
@@ -591,7 +593,7 @@ function acr_observer__filterLiveDeadSupIds(sups, xs, acc, cnt) {
     return cons(reverse(acc), cnt);
   } else {
     const sid = head(xs);
-    if ((sups.has(sid) && al_equal(acr_observer__obssupnodeHealth(sups.get(sid)), "dead"))) {
+    if ((sups.has(sid) && al_equal(acr_observer__obssupnodeHealth((sups.get(sid) ?? null)), "dead"))) {
       return acr_observer__filterLiveDeadSupIds(sups, tail(xs), cons(sid, acc), al_wrap((cnt + 1n)));
     } else {
       return acr_observer__filterLiveDeadSupIds(sups, tail(xs), acc, cnt);
@@ -624,11 +626,11 @@ function acr_observer__evictDeadSupsLoop(sups, sp2id, head_2, tail_2, cnt, qLen,
     const sid = head(head_2);
     const rest = tail(head_2);
     const q1 = ((qLen > 0n) ? al_wrap((qLen - 1n)) : 0n);
-    if ((sups.has(sid) && al_equal(acr_observer__obssupnodeHealth(sups.get(sid)), "dead"))) {
-      const sn = sups.get(sid);
+    if ((sups.has(sid) && al_equal(acr_observer__obssupnodeHealth((sups.get(sid) ?? null)), "dead"))) {
+      const sn = (sups.get(sid) ?? null);
       const spid = acr_observer__obssupnodePid(sn);
       const sups1 = mapDel(sups, sid);
-      const sp2id1 = ((sp2id.has(spid) && (sp2id.get(spid) === sid)) ? mapDel(sp2id, spid) : sp2id);
+      const sp2id1 = ((sp2id.has(spid) && ((sp2id.get(spid) ?? null) === sid)) ? mapDel(sp2id, spid) : sp2id);
       return acr_observer__evictDeadSupsLoop(sups1, sp2id1, rest, tail_2, al_wrap((cnt - 1n)), q1, maxDead);
     } else {
       return acr_observer__evictDeadSupsLoop(sups, sp2id, rest, tail_2, cnt, q1, maxDead);
@@ -685,7 +687,7 @@ function acr_observer__collectProcsByIds(procs, ids, acc) {
   if ((ids === null)) {
     return reverse(acc);
   } else if (procs.has(head(ids))) {
-    return acr_observer__collectProcsByIds(procs, tail(ids), cons(procs.get(head(ids)), acc));
+    return acr_observer__collectProcsByIds(procs, tail(ids), cons((procs.get(head(ids)) ?? null), acc));
   } else {
     return acr_observer__collectProcsByIds(procs, tail(ids), acc);
   }
@@ -706,7 +708,7 @@ function acr_observer__collectSupsByIds(sups, ids, acc) {
   if ((ids === null)) {
     return reverse(acc);
   } else if (sups.has(head(ids))) {
-    return acr_observer__collectSupsByIds(sups, tail(ids), cons(sups.get(head(ids)), acc));
+    return acr_observer__collectSupsByIds(sups, tail(ids), cons((sups.get(head(ids)) ?? null), acc));
   } else {
     return acr_observer__collectSupsByIds(sups, tail(ids), acc);
   }
@@ -852,7 +854,7 @@ function acr_observer__supChildProcsJson(childIds, procs, acc) {
     const item = (
       procs.has(cid)
         ? (() => {
-          const p = procs.get(cid);
+          const p = (procs.get(cid) ?? null);
           return bytesConcat(
             [
               "{\"id\":",
@@ -1120,7 +1122,7 @@ function acr_observer__targetStillTrackedP(st, target) {
 /** @param {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} mon @param {AcrObserver__ObsTargetPid} target @param {bigint} myNode @caps !actors @returns {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} */
 function acr_observer__ensureMonitored(mon, target, myNode) {
   if (mon.has(target)) {
-    if ((mon.get(target) < 0n)) {
+    if (((mon.get(target) ?? null) < 0n)) {
       return mapPut(mon, target, 0n);
     } else {
       return mon;
@@ -1143,10 +1145,10 @@ function acr_observer__ensureMonitored(mon, target, myNode) {
 function acr_observer__unwatchTarget(mon, target) {
   if ((!mon.has(target))) {
     return mon;
-  } else if ((mon.get(target) <= 0n)) {
+  } else if (((mon.get(target) ?? null) <= 0n)) {
     return mapPut(mon, target, -1n);
   } else {
-    acr_observer____acr_rt_demonitor(mon.get(target));
+    acr_observer____acr_rt_demonitor((mon.get(target) ?? null));
     return mapDel(mon, target);
   }
 }
@@ -1158,8 +1160,8 @@ function acr_observer__unwatchAllLoop(ks, mon) {
   if ((ks === null)) {
     return true;
   } else {
-    if ((mon.has(head(ks)) && (mon.get(head(ks)) > 0n))) {
-      acr_observer____acr_rt_demonitor(mon.get(head(ks)));
+    if ((mon.has(head(ks)) && ((mon.get(head(ks)) ?? null) > 0n))) {
+      acr_observer____acr_rt_demonitor((mon.get(head(ks)) ?? null));
     }
     return acr_observer__unwatchAllLoop(tail(ks), mon);
   }
@@ -1172,7 +1174,7 @@ function acr_observer__activeWatchCount(ks, mon, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    return acr_observer__activeWatchCount(tail(ks), mon, ((mon.get(head(ks)) >= 0n) ? al_wrap((acc + 1n)) : acc));
+    return acr_observer__activeWatchCount(tail(ks), mon, (((mon.get(head(ks)) ?? null) >= 0n) ? al_wrap((acc + 1n)) : acc));
   }
 }
 
@@ -1194,9 +1196,9 @@ function acr_observer__handleDownNotice(st, deadPid, reason) {
   const st1 = (
     p2id.has(deadPid)
       ? (() => {
-        const id = p2id.get(deadPid);
+        const id = (p2id.get(deadPid) ?? null);
         if (procs0.has(id)) {
-          const p = procs0.get(id);
+          const p = (procs0.get(id) ?? null);
           const wasAlive = al_eq(acr_observer__obsprocessStatus(p), sym("alive"));
           if ((!al_truthy(wasAlive))) {
             return st0;
@@ -1260,9 +1262,9 @@ function acr_observer__handleDownNotice(st, deadPid, reason) {
   const sp2id = acr_observer__obsstateSupPidToId(st1);
   const sups0 = acr_observer__obsstateSups(st1);
   if (sp2id.has(deadPid)) {
-    const sid = sp2id.get(deadPid);
+    const sid = (sp2id.get(deadPid) ?? null);
     if (sups0.has(sid)) {
-      const sn = sups0.get(sid);
+      const sn = (sups0.get(sid) ?? null);
       if (al_equal(acr_observer__obssupnodeHealth(sn), "dead")) {
         return st1;
       } else {
@@ -1314,9 +1316,9 @@ function acr_observer__handleReg(st, replyTo, ref, target, name, role, tags) {
   const p2id = acr_observer__obsstatePidToId(st);
   const procs0 = acr_observer__obsstateProcs(st);
   const existing = al_bool(p2id.has(target));
-  const id = (al_truthy(existing) ? p2id.get(target) : acr_observer__obsstateNextId(st));
+  const id = (al_truthy(existing) ? (p2id.get(target) ?? null) : acr_observer__obsstateNextId(st));
   const nextId = (al_truthy(existing) ? acr_observer__obsstateNextId(st) : al_wrap((id + 1n)));
-  const oldP = ((al_truthy(existing) && procs0.has(id)) ? procs0.get(id) : null);
+  const oldP = ((al_truthy(existing) && procs0.has(id)) ? (procs0.get(id) ?? null) : null);
   const wasDead = (
     al_bool((!(oldP === null))) &&
     al_bool((!(al_eq(acr_observer__obsprocessStatus(oldP), sym("alive")))))
@@ -1386,10 +1388,10 @@ function acr_observer__handleUnreg(st, replyTo, ref, target) {
     return st;
   } else {
     const nowMs = acr_observer__elapsedMs(acr_observer__obsstateStartNs(st));
-    const id = p2id.get(target);
+    const id = (p2id.get(target) ?? null);
     const procs0 = acr_observer__obsstateProcs(st);
     const hasP = al_bool(procs0.has(id));
-    const oldP = (al_truthy(hasP) ? procs0.get(id) : null);
+    const oldP = (al_truthy(hasP) ? (procs0.get(id) ?? null) : null);
     const pname = ((oldP === null) ? "" : acr_observer__obsprocessName(oldP));
     const wasDead = (
       al_bool((!(oldP === null))) &&
@@ -1455,13 +1457,13 @@ function acr_observer__handleMetric(st, replyTo, ref, target, msgDelta, latencyU
     acr_observer__trySendReply(replyTo, AcrObserver__ObsAck(ref, null));
     return st;
   } else {
-    const id = p2id.get(target);
+    const id = (p2id.get(target) ?? null);
     const procs0 = acr_observer__obsstateProcs(st);
     if ((!procs0.has(id))) {
       acr_observer__trySendReply(replyTo, AcrObserver__ObsAck(ref, null));
       return st;
     } else {
-      const p = procs0.get(id);
+      const p = (procs0.get(id) ?? null);
       const delta = ((msgDelta < 0n) ? 0n : msgDelta);
       const lat = ((latencyUs < 0n) ? 0n : latencyUs);
       const p2 = acr_observer__makeObsprocess(
@@ -1506,9 +1508,9 @@ function acr_observer__handleRegSup(st, replyTo, ref, supPid, name, strategy, pa
   const sp2id = acr_observer__obsstateSupPidToId(st);
   const sups0 = acr_observer__obsstateSups(st);
   const existing = al_bool(sp2id.has(supPid));
-  const sid = (al_truthy(existing) ? sp2id.get(supPid) : acr_observer__obsstateNextSupId(st));
+  const sid = (al_truthy(existing) ? (sp2id.get(supPid) ?? null) : acr_observer__obsstateNextSupId(st));
   const nextSid = (al_truthy(existing) ? acr_observer__obsstateNextSupId(st) : al_wrap((sid + 1n)));
-  const oldSn = ((al_truthy(existing) && sups0.has(sid)) ? sups0.get(sid) : null);
+  const oldSn = ((al_truthy(existing) && sups0.has(sid)) ? (sups0.get(sid) ?? null) : null);
   const wasDead = (al_bool((!(oldSn === null))) && al_equal(acr_observer__obssupnodeHealth(oldSn), "dead"));
   const node = acr_observer__makeObssupnode(
     sid,
@@ -1568,10 +1570,10 @@ function acr_observer__handleUnregSup(st, replyTo, ref, supPid) {
     return st;
   } else {
     const nowMs = acr_observer__elapsedMs(acr_observer__obsstateStartNs(st));
-    const sid = sp2id.get(supPid);
+    const sid = (sp2id.get(supPid) ?? null);
     const sups0 = acr_observer__obsstateSups(st);
     const hasSn = al_bool(sups0.has(sid));
-    const oldSn = (al_truthy(hasSn) ? sups0.get(sid) : null);
+    const oldSn = (al_truthy(hasSn) ? (sups0.get(sid) ?? null) : null);
     const sname = ((oldSn === null) ? "" : acr_observer__obssupnodeName(oldSn));
     const wasDead = (al_bool((!(oldSn === null))) && al_equal(acr_observer__obssupnodeHealth(oldSn), "dead"));
     const sdc1 = (
@@ -1635,7 +1637,7 @@ function acr_observer__handleRecordRestart(st, replyTo, ref, supId, detail) {
     return st;
   } else {
     const nowMs = acr_observer__elapsedMs(acr_observer__obsstateStartNs(st));
-    const sn = sups0.get(supId);
+    const sn = (sups0.get(supId) ?? null);
     const sn2 = acr_observer__obssupnodeWithRestarts(sn, al_wrap((acr_observer__obssupnodeRestarts(sn) + 1n)));
     const pr = acr_observer__ringPush(acr_observer__obsstateRing(st), nowMs, "restart", supId, acr_observer__obssupnodeName(sn), detail, 0n);
     const st1 = acr_observer__obsstateWithRing(
@@ -1662,7 +1664,7 @@ function acr_observer__handleKillById(st, replyTo, ref, id, origin) {
     acr_observer__trySendReply(replyTo, AcrObserver__ObsKillReply(ref, 404n, "{\"ok\":false,\"error\":\"not_found\"}"));
     return st;
   } else {
-    const p = acr_observer__obsstateProcs(st).get(id);
+    const p = (acr_observer__obsstateProcs(st).get(id) ?? null);
     const target = acr_observer__obsprocessPid(p);
     const parts = acr_observer__parsePidParts(target);
     const dstNode = head(parts);
@@ -1787,10 +1789,14 @@ function acr_observer__obsEngineLoop(st) {
     {
       const p2id = acr_observer__obsstatePidToId(st);
       if (p2id.has(target)) {
-        const id = p2id.get(target);
+        const id = (p2id.get(target) ?? null);
         acr_observer__trySendReply(replyTo, AcrObserver__ObsProcInfoReply(
           ref,
-          (acr_observer__obsstateProcs(st).has(id) ? acr_observer__obsstateProcs(st).get(id) : null)
+          (
+            acr_observer__obsstateProcs(st).has(id)
+              ? (acr_observer__obsstateProcs(st).get(id) ?? null)
+              : null
+          )
         ));
       } else {
         acr_observer__trySendReply(replyTo, AcrObserver__ObsProcInfoReply(ref, null));
@@ -1934,7 +1940,7 @@ function acr_observer__obsEngineLoop(st) {
     const sub = __xar_msg.sub;
     const subs0 = acr_observer__obsstateWsSubs(st);
     if (subs0.has(sub)) {
-      const n = subs0.get(sub);
+      const n = (subs0.get(sub) ?? null);
       return acr_observer__obsEngineLoop(acr_observer__obsstateWithWsSubs(st, mapPut(subs0, sub, ((n > 0n) ? al_wrap((n - 1n)) : 0n))));
     } else {
       return acr_observer__obsEngineLoop(st);
@@ -2446,7 +2452,7 @@ function acr_observer__httpHtmlResp(status, body) {
 function acr_observer__reqStr(req0, k) {
   const req = ((0n === 1n) ? sym("req") : req0);
   if (req.has(k)) {
-    const val = req.get(k);
+    const val = (req.get(k) ?? null);
     if (stringp(val)) {
       return val;
     } else {
@@ -2463,9 +2469,9 @@ function acr_observer__reqStr(req0, k) {
 function acr_observer__reqHeader(req0, hname) {
   const req = ((0n === 1n) ? sym("req") : req0);
   if (req.has(sym(":headers"))) {
-    const hdrs = req.get(sym(":headers"));
+    const hdrs = (req.get(sym(":headers")) ?? null);
     if ((mapp(hdrs) && hdrs.has(hname))) {
-      const val = hdrs.get(hname);
+      const val = (hdrs.get(hname) ?? null);
       if (stringp(val)) {
         return val;
       } else {
@@ -2487,7 +2493,7 @@ function acr_observer__reqHasHeader(req0, hname) {
   return (
     req.has(sym(":headers"))
       ? (() => {
-        const hdrs = req.get(sym(":headers"));
+        const hdrs = (req.get(sym(":headers")) ?? null);
         return (mapp(hdrs) && al_bool(hdrs.has(hname)));
       })()
       : null

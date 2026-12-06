@@ -219,7 +219,7 @@ export function xaModTraitMethodNames(ms: unknown, mname: unknown, acc: unknown)
   } else {
     const m = head(ms);
     const _pv = xaTrChkTraitEntry(m, ("in module " + mname));
-    const mh = (al_truthy(xaModTraitDefEntryP(m)) ? nth(1n, m) : (pairp(m) ? head(m) : null));
+    const mh = (al_truthy(xaModTraitDefEntryP(m)) ? nth(1n, m) : (al_truthy(xaTrmpAssocEntryP(m)) ? xaNthSafe(1n, m) : (pairp(m) ? head(m) : null)));
     return xaModTraitMethodNames(tail(ms), mname, (
       (symbolp(mh) && (!(mh === null)))
         ? cons(xaModCheckNoSlashSym(mh, ("trait method in module " + mname)), acc)
@@ -653,7 +653,7 @@ export function xaModScanBody(body: unknown, mname: unknown, exps: unknown, defm
           return xaModScanBody(tail(body), mname, exps, xaAvlPut(tname, true, defmap), xaAvlPut(tname, nth(1n, hinfo), typmap), adtset, fieldDecls, modExptyps);
         }
       } else if (al_equal(hn, "trait")) {
-        return xaModScanBody(tail(body), mname, exps, xaModAddTraitDefs(cons(xaModTraitDeclName(f, mname), xaModTraitMethodNames(tail(tail(f)), mname, null)), defmap), typmap, adtset, fieldDecls, modExptyps);
+        return xaModScanBody(tail(body), mname, exps, xaModAddTraitDefs(cons(xaModTraitDeclName(f, mname), xaModTraitMethodNames(tail(tail(f)), mname, null)), defmap), xaTratModAssocTypes(f, typmap), adtset, fieldDecls, modExptyps);
       } else {
         return xaModScanBody(tail(body), mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps);
       }

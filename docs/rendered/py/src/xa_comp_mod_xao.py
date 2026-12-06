@@ -324,7 +324,7 @@ def xa_xao_fmt_uniq_exports(names, utbl, acc):
 
 # Insertion-sort helper placing a `(key . val)` pair in lexicographical key order.
 def xa_xao_ins_pair_loop[V](p: tuple[str, V], xs: XaCompStrAlist[V], revpfx: XaCompStrAlist[V]) -> XaCompStrAlist[V]:
-    if ((xs is None) or (xa_str_cmp(head(p), head(head(xs))) <= 0)):
+    if ((xs is None) or (xa_str_cmp(p[0], head(head(xs))) <= 0)):
         return xa_rev_prepend(revpfx, cons(p, xs))
     else:
         return xa_xao_ins_pair_loop(p, tail(xs), cons(head(xs), revpfx))
@@ -490,7 +490,7 @@ def xa_xao_format(objid, initsym, tres, gres, mres, cres, expnames, mod, user_te
     __th_1 = a13d
     __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod), __th_1)
     __th_3 = xa_xao_fmt_uniq_checked(mod, __th_2)
-    __th_4 = xa_xao_fmt_cap_exports(pubs, mod, __th_3)
+    __th_4 = xa_trmp_fmt_cap_gid(pubs, mod, objid, __th_3)
     __th_5 = xa_xao_fmt_cap_checked(mod, __th_4)
     __th_6 = xa_xao_fmt_glob_flag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
     __th_7 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)
@@ -1084,7 +1084,7 @@ def xa_xao7_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
     pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(mod), xa_cmod_xcmlocals(mod), None)
     ue_bin = xa_xao6_pack_u64_map(xa_xao6_collect_uexp(pubs, xa_cmod_utbl(mod), {}))
     uc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_uchk(mod))
-    ce_bin = xa_xao6_pack_u64_map(xa_xao6_collect_cexp(pubs, mod, {}))
+    ce_bin = xa_xao6_pack_u64_map(xa_trmp_cexp_gid(pubs, mod, objid))
     cc_bin = xa_xao6_pack_u64_map(xa_xao6_collect_cchk(mod))
     eff_esc = xa_xao6_glob_flag_p(mod, " ?xe ")
     pure_ind = xa_xao6_glob_flag_p(mod, " ?xi ")
@@ -1652,14 +1652,13 @@ def xa_xao_chk_ifitems(xs):
                                                         lambda: al_or(
                                                             (xa_mod_valid_meta_p(m) if al_equal(mh, "__xa_mod_meta") else None),
                                                             lambda: al_or(
-                                                                (
-                                                                    xa_tr_valid_meta_p(m)
-                                                                    if al_truthy(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta"))
-                                                                    else None
-                                                                ),
+                                                                (xa_tr_valid_meta_p(m) if al_truthy(xa_trmp_trait_meta_head_p(mh)) else None),
                                                                 lambda: al_or(
                                                                     (xa_tgx_valid_meta_p(m) if al_equal(mh, "__xa_tgen_meta") else None),
-                                                                    lambda: (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None)
+                                                                    lambda: al_or(
+                                                                        (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None),
+                                                                        lambda: (al_equal(mh, "__xa_xif_feat") and al_equal(tail(m), ["t15"]))
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -1778,7 +1777,7 @@ def xa_xao_format_a64(objid, initsym, tres, gres, mres, cres, expnames, mod, use
     __th_1 = a13d
     __th_2 = xa_xao_fmt_uniq_exports(pubs, xa_cmod_utbl(mod), __th_1)
     __th_3 = xa_xao_fmt_uniq_checked(mod, __th_2)
-    __th_4 = xa_xao_fmt_cap_exports(pubs, mod, __th_3)
+    __th_4 = xa_trmp_fmt_cap_gid(pubs, mod, objid, __th_3)
     __th_5 = xa_xao_fmt_cap_checked(mod, __th_4)
     __th_6 = xa_xao_fmt_glob_flag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
     __th_7 = xa_xao_fmt_glob_flag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)

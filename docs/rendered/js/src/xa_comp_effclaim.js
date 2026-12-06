@@ -68,6 +68,8 @@ function xaGtypEffClaimNegP(t0, subst) {
 function xaGtypAnyClaimPush(a, b, rem) {
   if (((pairp(a) === null) || (pairp(b) === null))) {
     return rem;
+  } else if ((al_truthy(xaGtrecTermP(a)) && al_truthy(xaGtrecTermP(b)))) {
+    return xaGtrecClaimPairs(a, b, rem);
   } else if ((al_equal(head(a), "fn") &&
     al_equal(head(b), "fn") &&
     al_equal(xaListLen(nth(1n, a)), xaListLen(nth(1n, b))))) {

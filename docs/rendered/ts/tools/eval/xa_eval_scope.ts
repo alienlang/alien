@@ -502,7 +502,7 @@ export function xaeModImportBinds(body: unknown, modmap: ReadonlyMap<string, rea
         ? stringDowncase(al_str(head(tail(f))))
         : null
     );
-    const mrec = ((tname === null) ? null : modmap.get(tname));
+    const mrec = ((tname === null) ? null : (modmap.get(tname) ?? null));
     const opts = (
       (mrec === null)
         ? null
@@ -534,7 +534,7 @@ export function xaeModScopeBindsAll(forms: unknown, modmap: ReadonlyMap<string, 
         ? stringDowncase(al_str(head(tail(f))))
         : null
     );
-    const mrec = ((mname === null) ? null : modmap.get(mname));
+    const mrec = ((mname === null) ? null : (modmap.get(mname) ?? null));
     const body = ((mrec === null) ? null : tail(tail(f)));
     const uses = ((mrec === null) ? new Map() : xaeModBodyUses(body, new Map()));
     return xaeModScopeBindsAll(tail(forms), modmap, (
@@ -592,7 +592,7 @@ export function xaeModChkScopeBinds(forms: unknown, binds: XaeStrMap): boolean {
     if ((hit === null)) {
       return true;
     } else {
-      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with " + binds.get(head(hit))));
+      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with " + (binds.get(head(hit)) ?? null)));
     }
   }
 }
@@ -602,7 +602,7 @@ export function xaeModChkScopeBinds(forms: unknown, binds: XaeStrMap): boolean {
  * as the trait it implements and a `<mod>/<fn>__xat_<suffix>` specialization as `<mod>/<fn>` (`xa-mod-priv-hit`).
  */
 export function xaeModPrivHit(low: string, privmap: XaeStrMap): unknown {
-  const pmod = privmap.get(low);
+  const pmod = (privmap.get(low) ?? null);
   if ((!(pmod === null))) {
     return cons(low, pmod);
   } else {
@@ -686,7 +686,7 @@ export function xaeTraitChkUnqualNames(forms: unknown, unqual: unknown): boolean
         ? stringDowncase(al_str(head(head(tail(f)))))
         : null
     );
-    const hit = ((tn === null) ? null : unqual.get(tn));
+    const hit = ((tn === null) ? null : (unqual.get(tn) ?? null));
     if ((hit === null)) {
       return xaeTraitChkUnqualNames(tail(forms), unqual);
     } else {

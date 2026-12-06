@@ -413,7 +413,7 @@ function acr_h2_conn__hdrJoinSep(k) {
 // local
 /** @param {ReadonlyMap<string, readonly string[]>} frags @param {string} k @param {string} v @returns {ReadonlyMap<string, readonly string[]>} */
 function acr_h2_conn__hdrFragAdd(frags, k, v) {
-  return mapPut(frags, k, cons(v, (frags.has(k) ? frags.get(k) : null)));
+  return mapPut(frags, k, cons(v, (frags.has(k) ? (frags.get(k) ?? null) : null)));
 }
 
 /** Join each field's collected values once with its separator into the regular header map. */
@@ -424,7 +424,7 @@ function acr_h2_conn__hdrJoinFrags(frags, keys, hdrs) {
     return hdrs;
   } else {
     const k = head(keys);
-    return acr_h2_conn__hdrJoinFrags(frags, tail(keys), mapPut(hdrs, k, stringJoin(reverse(frags.get(k)), acr_h2_conn__hdrJoinSep(k))));
+    return acr_h2_conn__hdrJoinFrags(frags, tail(keys), mapPut(hdrs, k, stringJoin(reverse((frags.get(k) ?? null)), acr_h2_conn__hdrJoinSep(k))));
   }
 }
 
@@ -597,7 +597,7 @@ function acr_h2_conn__mapToHeaderPairs(m, keys, acc) {
   } else {
     const k = head(keys);
     const kl = stringDowncase(k);
-    const v = m.get(k);
+    const v = (m.get(k) ?? null);
     if (((!al_truthy(acr_h2_conn__hdrNameOk(kl))) ||
       (al_at(kl, 0n) === 58n) ||
       al_truthy(acr_h2_conn__connSpecificHdrP(kl)) ||
@@ -633,7 +633,7 @@ function acr_h2_conn__adjustStreamWins(swins, ks, delta) {
     return swins;
   } else {
     const sid = head(ks);
-    return acr_h2_conn__adjustStreamWins(mapPut(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta);
+    return acr_h2_conn__adjustStreamWins(mapPut(swins, sid, al_wrap(((swins.get(sid) ?? null) + delta))), tail(ks), delta);
   }
 }
 
@@ -642,7 +642,7 @@ function acr_h2_conn__adjustStreamWins(swins, ks, delta) {
 function acr_h2_conn__streamWinsOverflowP(swins, ks) {
   if ((ks === null)) {
     return null;
-  } else if ((swins.get(head(ks)) > 2147483647n)) {
+  } else if (((swins.get(head(ks)) ?? null) > 2147483647n)) {
     return true;
   } else {
     return acr_h2_conn__streamWinsOverflowP(swins, tail(ks));
@@ -802,7 +802,7 @@ function acr_h2_conn__activeClear(act, sid, bit) {
   if ((!act.has(sid))) {
     return act;
   } else {
-    const nv = (act.get(sid) & al_wrap((3n - bit)));
+    const nv = ((act.get(sid) ?? null) & al_wrap((3n - bit)));
     if ((nv === 0n)) {
       return mapDel(act, sid);
     } else {
@@ -850,7 +850,7 @@ function acr_h2_conn__srvDropStream(ss, sid) {
         ss,
         fxMax(
           0n,
-          al_wrap((acr_h2_conn__h2srvstateBuffered(ss) - acr_h2_conn__h2srvstreamRecvBytes(streams.get(sid))))
+          al_wrap((acr_h2_conn__h2srvstateBuffered(ss) - acr_h2_conn__h2srvstreamRecvBytes((streams.get(sid) ?? null))))
         )
       ),
       mapDel(streams, sid)
@@ -1212,7 +1212,7 @@ function acr_h2_conn__srvWorkerCancel(ss, sid) {
     return acr_h2_conn__h2srvstateWithWsid(
       acr_h2_conn__h2srvstateWithWorkers(
         ss,
-        mapPut(acr_h2_conn__h2srvstateWorkers(ss), m.get(sid), al_wrap((0n - sid)))
+        mapPut(acr_h2_conn__h2srvstateWorkers(ss), (m.get(sid) ?? null), al_wrap((0n - sid)))
       ),
       mapDel(m, sid)
     );
@@ -1283,7 +1283,7 @@ function acr_h2_conn__srvWorkerDone(ss, sid, w, reuse) {
  */
 /** @param {AcrH2Conn__H2SrvState} ss @param {Pid<AcrH2Conn__H2WorkerMsg>} p @caps !actors @returns {AcrH2Conn__H2SrvState} */
 function acr_h2_conn__srvWorkerDown(ss, p) {
-  const st = acr_h2_conn__h2srvstateWorkers(ss).get(p);
+  const st = (acr_h2_conn__h2srvstateWorkers(ss).get(p) ?? null);
   const ss1 = acr_h2_conn__h2srvstateWithWorkers(ss, mapDel(acr_h2_conn__h2srvstateWorkers(ss), p));
   if ((st === acr_h2_conn__srvRetiredTag())) {
     return ss1;
@@ -1316,7 +1316,7 @@ function acr_h2_conn__srvWorkerDown(ss, p) {
 /** @param {AcrH2Conn__H2SrvState} ss @param {Pid<AcrH2Conn__H2WorkerMsg>} w @caps !actors @returns {AcrH2Conn__H2SrvState} */
 function acr_h2_conn__srvWorkerIdleExit(ss, w) {
   const workers = acr_h2_conn__h2srvstateWorkers(ss);
-  if ((workers.has(w) && (workers.get(w) === 0n))) {
+  if ((workers.has(w) && ((workers.get(w) ?? null) === 0n))) {
     return acr_h2_conn__srvRetireWorker(acr_h2_conn__h2srvstateWithIdle(
       ss,
       acr_h2_conn__removePid(acr_h2_conn__h2srvstateIdle(ss), w, null)

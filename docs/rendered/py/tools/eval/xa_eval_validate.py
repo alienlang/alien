@@ -647,7 +647,7 @@ def xae_pv_trait_form(hn, args):
     if al_equal(hn, "trait"):
         return xae_pv_impl_clauses(xae_pv_def_items(xae_trait_body_items((tail(args) if pairp(args) else None)), None))
     else:
-        return xae_pv_impl_clauses((tail(args) if pairp(args) else None))
+        return xae_pv_impl_clauses(xae_pv_def_items((tail(args) if pairp(args) else None), None))
 
 # The `(def ...)` default-method items of a trait body.
 def xae_pv_def_items(xs, acc):

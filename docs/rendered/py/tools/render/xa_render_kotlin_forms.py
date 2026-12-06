@@ -125,7 +125,13 @@ def xar_kt_let_prep_loop(bnds, body, outer_env, env, stbl, acc):
             if (not al_equal(nm, "_"))
             else None
         )
-        stbl2 = (xar_kt_put_in(stbl, "__kt_lstrs", nm, True) if al_truthy(is_str) else stbl)
+        stbl2 = xar_t15_sk_bind_var_ty(
+            (xar_kt_put_in(stbl, "__kt_lstrs", nm, True) if al_truthy(is_str) else stbl),
+            sym_2,
+            has_ty,
+            ty,
+            rhs
+        )
         return xar_kt_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons([nm, rstr, ty_s, is_mut, is_u], acc))
 
 # Emit prepared Kotlin `val`/`var` declarations at the requested indentation level.
@@ -158,7 +164,13 @@ def xar_kt_letstar_emit_loop(bnds, body, lvl: int, env, stbl, acc):
             if (not al_equal(nm, "_"))
             else None
         )
-        stbl2 = (xar_kt_put_in(stbl, "__kt_lstrs", nm, True) if al_truthy(is_str) else stbl)
+        stbl2 = xar_t15_sk_bind_var_ty(
+            (xar_kt_put_in(stbl, "__kt_lstrs", nm, True) if al_truthy(is_str) else stbl),
+            sym_2,
+            has_ty,
+            ty,
+            rhs
+        )
         line = xar_kt_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_kt_indent(lvl))
         return xar_kt_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
 
@@ -959,7 +971,16 @@ def xar_kt_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
                 tail_2 = ("" if al_equal(mode, "void") else xar_kt_emit_ret_str("null", mode, lvl))
                 return bytes_concat(reverse(cons((pad + "while (" + cstr + ") {\n" + bstr + pad + "}\n" + tail_2), acc)))
         else:
-            return bytes_concat(reverse(cons(xar_kt_emit_ret_str(xar_kt_render_expr(cur, env, stbl), mode, lvl), acc)))
+            es0 = xar_kt_render_expr(cur, env, stbl)
+            es = (
+                (es0 + ".toLong()")
+                if ((al_equal(mode, "ret-typed") or al_equal(mode, "expr-typed")) and
+                    (not (stbl is None)) and
+                    al_truthy(stbl.get("__kt_ret_long")) and
+                    al_truthy(xar_t15_kt_len_call_p(cur)))
+                else es0
+            )
+            return bytes_concat(reverse(cons(xar_kt_emit_ret_str(es, mode, lvl), acc)))
 
 # Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 def xar_kt_render_stmts(stmts, mode: str, lvl: int, env, stbl, acc) -> str:
@@ -1102,26 +1123,33 @@ def xar_kt_render_defun_env(form, kind_tag: str, lvl: int, env0, stbl) -> str:
     fn_name = xar_kt_sanitize_ident(fn_raw, kw)
     mod_ctx = xar_env_to_mod_ctx(env0)
     tvars, tpset0 = xar_disambig_tparams(tparams, kw, True)
-    tpset = xar_t12_tpset_with_lens(tpset0, lenvs)
-    tdecl = ("" if (tvars is None) else ("<" + string_join(tvars, ", ") + "> "))
+    tpset_own = xar_t12_tpset_with_lens(tpset0, lenvs)
+    tpset = xar_t15_sk_merge_tpset((None if (stbl is None) else stbl.get("__cur_tpset")), tpset_own)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
     stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
-    vis = ("private " if al_equal(kind_tag, "local") else "")
+    vis = ("private " if al_equal(kind_tag, "local") else ("override " if al_equal(kind_tag, "override") else ""))
     if (not ((params is None) or pairp(params) or symbolp(params))):
         return (pad + vis + "val " + fn_name + " = " + xar_kt_render_expr(params, env0, stbl) + "\n\n")
     else:
+        tvars_all, wparams, stbl_w = xar_t15_kt_prep_where(xar_t15_where(head(tail(form))), tvars, params, tpset, env0, stbl_tp)
         has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body = xar_split_defun_parts_ev(rest, evset)
         ret_ty_expr, has_rpred, rpred = (
-    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+    xar_split_ret_refinement_tp(raw_ret, stbl_w, tpset, mod_ctx)
     if al_truthy(has_ret)
     else (None, None, None)
 )
-        pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_kt_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
-        stbl_m = map_put(map_put(map_put(stbl_tp, "__kt_lbools", {}), "__kt_lstrs", {}), "__kt_muts", xar_sk_collect_muts(body, {}))
-        stbl_fn = xar_kt_record_param_types(pnames, ptypes, stbl_m)
+        pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_kt_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_w)
+        tdecl = ("" if (tvars_all is None) else ("<" + string_join(tvars_all, ", ") + "> "))
+        stbl_m = map_put(map_put(map_put(stbl_w, "__kt_lbools", {}), "__kt_lstrs", {}), "__kt_muts", xar_sk_collect_muts(body, {}))
+        stbl_fn0 = xar_stbl_with_param_tys(xar_kt_record_param_types(pnames, ptypes, stbl_m), params)
         reqs = xar_append_fast(param_reqs, reqs0)
         ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
-        ret_ann = (xar_kt_render_type_tp(ret_ty_expr, kw, env1, stbl_fn, tpset) if al_truthy(has_ret) else "Any?")
+        ret_ann = (
+            xar_kt_render_type_tp(ret_ty_expr, kw, env1, stbl_fn0, tpset)
+            if al_truthy(has_ret)
+            else "Any?"
+        )
+        stbl_fn = (map_put(stbl_fn0, "__kt_ret_long", True) if al_equal(ret_ann, "Long") else stbl_fn0)
         ret_mode = ("ret" if al_equal(ret_ann, "Any?") else "ret-typed")
         cap_s = (xar_fmt_cap_spec(cap_spec) if al_truthy(has_cap) else (string_join(evars, " ") if (not (evars is None)) else None))
         m_cmt = ((pad + "// macro\n") if al_equal(kind_tag, "macro") else "")
@@ -1136,8 +1164,9 @@ def xar_kt_render_defun_env(form, kind_tag: str, lvl: int, env0, stbl) -> str:
             if (u_all is None)
             else (pad + "// !unique: " + xar_sanitize_comment(string_join(u_all, ", "), None) + "\n")
         )
+        pstr = xar_t15_sk_join_params(wparams, xar_kt_fmt_fn_params(pnames, ptypes, has_rest, None))
         blvl = al_wrap((lvl + 1))
-        return (m_cmt + c_cmt + u_cmt + pad + vis + "fun " + tdecl + fn_name + "(" + xar_kt_fmt_fn_params(pnames, ptypes, has_rest, None) + "): " + ret_ann + " {\n" + xar_kt_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None) + xar_kt_render_contracts(reqs, "require", "requires", blvl, env1, stbl_fn, None) + xar_kt_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn) + pad + "}\n\n")
+        return (m_cmt + c_cmt + u_cmt + pad + vis + "fun " + tdecl + fn_name + "(" + pstr + "): " + ret_ann + " {\n" + xar_kt_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None) + xar_kt_render_contracts(reqs, "require", "requires", blvl, env1, stbl_fn, None) + xar_kt_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn) + pad + "}\n\n")
 
 # Format Kotlin `data class` constructor properties (`val field: Type`).
 # local
@@ -1284,25 +1313,31 @@ def xar_kt_trait_methods(ms, lvl: int, env, stbl, kw, tpset, acc) -> str:
             acc
         ))
 
-# Render a `(trait ...)` declaration as a Kotlin `interface`.
+# Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces).
 # local
 def xar_kt_render_trait_env(f, lvl: int, env, stbl) -> str:
-    traw, tyvar = xar_trait_hdr(f)
-    kw = xar_env_kw(env)
-    pad = xar_kt_indent(lvl)
-    tname = xar_kt_lookup_pascal(traw, env, stbl, kw)
-    tv = ("" if al_equal(tyvar, "") else xar_kt_pascal_ident(tyvar, kw))
-    tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, tv))
-    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
-    return (pad + "interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + ">")) + " {\n" + xar_kt_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
+    if al_truthy(xar_t15_trait_p(f)):
+        return xar_t15_kt_render_trait(f, lvl, env, stbl)
+    else:
+        traw, tyvar = xar_trait_hdr(f)
+        kw = xar_env_kw(env)
+        pad = xar_kt_indent(lvl)
+        tname = xar_kt_lookup_pascal(traw, env, stbl, kw)
+        tv = ("" if al_equal(tyvar, "") else xar_kt_pascal_ident(tyvar, kw))
+        tpset = (None if al_equal(tyvar, "") else map_put({}, tyvar, tv))
+        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        return (pad + "interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + ">")) + " {\n" + xar_kt_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None) + pad + "}\n\n")
 
-# Render an `(impl ...)` block in Kotlin as a commented group of functions implementing the trait.
+# Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations).
 # local
 def xar_kt_render_impl_env(f, lvl: int, env, stbl) -> str:
-    traw, ty = xar_impl_hdr(f)
-    pad = xar_kt_indent(lvl)
-    hdr = (pad + "// impl (" + xar_sanitize_comment((traw + " " + xar_ty_expr_label(ty)), None) + ")\n")
-    return (hdr + xar_kt_render_impl_bodies(xar_impl_members(f), lvl, env, stbl, None))
+    if al_truthy(xar_t15_impl_p(f, env, stbl)):
+        return xar_t15_kt_render_impl(f, lvl, env, stbl)
+    else:
+        traw, ty = xar_impl_hdr(f)
+        pad = xar_kt_indent(lvl)
+        hdr = (pad + "// impl (" + xar_sanitize_comment((traw + " " + xar_ty_expr_label(ty)), None) + ")\n")
+        return (hdr + xar_kt_render_impl_bodies(xar_impl_members(f), lvl, env, stbl, None))
 
 # Render each method of an `(impl ...)` block as a Kotlin `fun`.
 # local
@@ -1578,7 +1613,8 @@ def xar_kt_prescan_extras(forms, mod_pfx, kw, stbl):
                 fkey = (string_downcase(fraw) if (mod_pfx is None) else (mod_pfx + "/" + string_downcase(fraw)))
                 s1 = (xar_kt_put_in(stbl, "__kt_bfns", fkey, True) if al_truthy(is_b) else stbl)
                 s2 = (xar_kt_put_in(s1, "__kt_sfns", fkey, True) if al_truthy(is_s) else s1)
-                return xar_kt_prescan_extras(rem, mod_pfx, kw, s2)
+                s3 = (map_put(s2, ("__t15_ret_" + fkey), raw_ret) if al_truthy(has_ret) else s2)
+                return xar_kt_prescan_extras(rem, mod_pfx, kw, s3)
             elif (al_truthy(xar_str_eq2(hn, "struct", "defstruct")) and
                 (flen >= 2) and
                 (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):

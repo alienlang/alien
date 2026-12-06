@@ -83,7 +83,7 @@ xa_air_m4b_tmpl_int(S, I, J) ->
         false -> I
     end,
     case ((D < J) andalso (al_wrap((J - D)) =< 19) andalso al_truthy(xa_air_m4b_tmpl_digits_p(S, D, J))) of
-        true -> string_to_number(al_sub(S, I, J));
+        true -> al_int(al_sub(S, I, J));
         false -> xa_air_m4b_tmpl_corrupt()
     end.
 

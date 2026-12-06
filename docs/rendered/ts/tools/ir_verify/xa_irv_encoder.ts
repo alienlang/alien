@@ -675,7 +675,7 @@ export function xavNormRipExpr(s: string, ripTgt: unknown, a2i: XaiIntIntMap, ba
     } else {
       const rep = (
         a2i.has(ripTgt)
-          ? ("[rip->TGT#" + al_str(a2i.get(ripTgt)) + "]")
+          ? ("[rip->TGT#" + al_str((a2i.get(ripTgt) ?? null)) + "]")
           : ("[rip->OFF#" + al_str((ripTgt - baseAddr)) + "]")
       );
       return [true, (al_sub(s, 0n, p) + rep + al_sub(s, al_wrap((rb + 1n)), al_len(s))), null];
@@ -843,7 +843,7 @@ export function xavNormDisasmInsn(raw: string, a2i: XaiIntIntMap, baseAddr: unkn
         al_truthy(xavAllHexP((al_truthy(xavStrStartsWithP(ops, "0x")) ? al_sub(ops, 2n, al_len(ops)) : ops))))) {
         const btgt = xavParseHex(ops);
         if (((!(btgt === null)) && a2i.has(btgt))) {
-          return [true, (mnem + " TGT#" + al_str(a2i.get(btgt))), null];
+          return [true, (mnem + " TGT#" + al_str((a2i.get(btgt) ?? null))), null];
         } else {
           return [null, s5, ("branch/call target address " + ops + " does not land on an instruction boundary")];
         }
@@ -922,7 +922,7 @@ export function xavParseObjdumpP2(rawList: readonly [bigint, string][], a2i: Xai
   if ((rawList === null)) {
     return [true, reverse(acc), null];
   } else {
-    const body = tail(head(rawList));
+    const body = head(rawList)[1];
     const [ok, norm, err] = xavNormDisasmInsn(body, a2i, baseAddr);
     if ((ok === null)) {
       return [null, null, err];

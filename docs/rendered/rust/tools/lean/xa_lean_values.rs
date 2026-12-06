@@ -786,6 +786,8 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
                 }
             } else if ((s == "i64") || (s == "fixnum")) {
                 "aIn61"
+            } else if al_truthy(&(xal_t15_rec_sym_ok_p(s))) {
+                concat("aIsRec_", (&s[10..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
             } else if ((s == "int") || (s == "integer")) {
                 "aIsInt"
             } else if ((s == "num") || (s == "number")) {

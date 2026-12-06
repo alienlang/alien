@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -258,6 +258,8 @@ def xa_vecn_roles_push(typ, rem):
             return cons(cons(nth(1, pr), None), rem1)
     elif ((xa_proper_list_p(typ) if pairp(typ) else None) is None):
         return rem
+    elif al_truthy(xa_rec_type_p(typ)):
+        return xa_rec_roles_push(tail(typ), rem)
     elif (symbolp(head(typ)) and al_equal(string_downcase(str(head(typ))), "fn") and pairp(tail(typ))):
         return xa_vecn_roles_push_args(xa_nth_safe(1, typ), xa_vecn_roles_push_args(tail(tail(typ)), rem))
     elif symbolp(head(typ)):
@@ -282,7 +284,10 @@ def xa_vecn_roles_loop(stk, tpset, lens, vals):
         typ = head(it)
         islen = tail(it)
         rem = tail(stk)
-        if (al_truthy(islen) and symbolp(typ)):
+        if (al_eq(islen, sym("row")) and symbolp(typ)):
+            s = string_downcase(str(typ))
+            return xa_vecn_roles_loop(rem, tpset, (xa_avl_put((" row:" + s), True, lens) if al_truthy(xa_sb_has_p(s, tpset)) else lens), vals)
+        elif (al_truthy(islen) and symbolp(typ)):
             nm = xa_vecn_len_sym_name(typ)
             if ((not (nm is None)) and (not (xa_sb_has_p(nm, tpset) is None))):
                 return xa_vecn_roles_loop(rem, tpset, xa_avl_put(nm, True, lens), vals)
@@ -338,6 +343,7 @@ def xa_vecn_chk_sig_roles(hi, args):
         stk = xa_vecn_sig_ret_types(tail(tail(args)), xa_vecn_sig_param_types(nth(1, args), None))
         rr = xa_vecn_roles_loop(stk, tpset, None, None)
         bad = xa_vecn_roles_clash(xa_avl_keys_stk([head(rr)], None), tail(rr))
+        _rw = xa_rec_chk_row_roles(xa_avl_keys_stk([head(rr)], None), head(rr), tail(rr), nth(0, hi))
         if (bad is None):
             return True
         else:
@@ -792,7 +798,11 @@ def xa_vecn_len_conj(psym, popt, peers, acc):
 # the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
 # emitted), and the nil-tolerant pairwise conjunction otherwise.
 def xa_vecn_len_guard_of(psym, pt, peers):
-    popt = xa_vecn_ptype_opt_p(pt)
+    return xa_vecn_len_guard_opt(psym, xa_vecn_ptype_opt_p(pt), peers)
+
+# `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
+# the caller already knows.
+def xa_vecn_len_guard_opt(psym, popt, peers):
     if (peers is None):
         return None
     elif al_truthy(xa_vecn_peers_any_opt_p(popt, peers)):
@@ -800,14 +810,51 @@ def xa_vecn_len_guard_of(psym, pt, peers):
     else:
         return xa_vecn_len_eq_guard(psym, head(head(peers)))
 
-# Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
-# walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
-def xa_vecn_param_len_guard(psym, pt, rparams, rptypes):
+# Symbolic-length occurrences `(expr name nullable)` of one parameter or result: the value itself when its type
+# has a symbolic length, then every record field (Wave-T15) with one, read through `__xa_b_map-get`.
+def xa_vecn_occs_of(psym, pt):
     nm = xa_vecn_ptype_sym(pt)
+    rs = xa_rec_len_occs(psym, pt)
     if (nm is None):
+        return rs
+    else:
+        return cons([psym, nm, xa_vecn_ptype_opt_p(pt)], rs)
+
+# Every occurrence of the parameters of a reversed prefix, in source order.
+def xa_vecn_prefix_occs(rparams, rptypes, acc):
+    if ((rparams is None) or (rptypes is None)):
+        return acc
+    else:
+        return xa_vecn_prefix_occs(tail(rparams), tail(rptypes), xa_append_fast(xa_vecn_occs_of(head(rparams), head(rptypes)), acc))
+
+# Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`.
+def xa_vecn_occ_peers(occs, nm, self, acc):
+    if (occs is None):
+        return reverse(acc)
+    elif (al_equal(nth(1, head(occs)), nm) and (not al_equal(nth(0, head(occs)), self))):
+        return xa_vecn_occ_peers(tail(occs), nm, self, cons(cons(nth(0, head(occs)), nth(2, head(occs))), acc))
+    else:
+        return xa_vecn_occ_peers(tail(occs), nm, self, acc)
+
+# Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
+# ones of `own` itself).
+def xa_vecn_occs_guards(own, prior, acc):
+    if (own is None):
+        return xa_vecn_conj_list(reverse(acc))
+    else:
+        o = head(own)
+        g = xa_vecn_len_guard_opt(nth(0, o), nth(2, o), xa_vecn_occ_peers(prior, nth(1, o), nth(0, o), None))
+        return xa_vecn_occs_guards(tail(own), xa_append_fast(prior, [o]), (acc if (g is None) else cons(g, acc)))
+
+# Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
+# walked before it, or `nil` when no length of it is symbolic and shared. Record parameters contribute their
+# fields' lengths (Wave-T15), nil-tolerant below an optional key.
+def xa_vecn_param_len_guard(psym, pt, rparams, rptypes):
+    own = xa_vecn_occs_of(psym, pt)
+    if (own is None):
         return None
     else:
-        return xa_vecn_len_guard_of(psym, pt, xa_vecn_drop_self(xa_vecn_len_peers(rparams, rptypes, nm, None), psym, None))
+        return xa_vecn_occs_guards(own, xa_vecn_prefix_occs(rparams, rptypes, None), None)
 
 # Removes the parameter itself from its own peer group, so a repeated binder name never compares a value
 # against itself and the leftmost remaining peer stays the anchor.
@@ -841,7 +888,7 @@ def xa_vecn_cw_drop_types(pts, drops, acc):
         return xa_vecn_cw_drop_types(tail(pts), (tail(drops) if pairp(drops) else None), cons(
             (
                 0
-                if (pairp(drops) and al_truthy(head(drops)) and (xa_vecn_ptype_sym(head(pts)) is None))
+                if (pairp(drops) and al_truthy(head(drops)) and (xa_vecn_occs_of(sym("x"), head(pts)) is None))
                 else head(pts)
             ),
             acc
@@ -852,12 +899,12 @@ def xa_vecn_cw_drop_types(pts, drops, acc):
 # reads as `n`, and without this check a body may return a vector of any length, which later indexes and
 # `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
 def xa_vecn_ret_len_guard(rsym, rtype, params, ptypes):
-    nm = xa_vecn_ptype_sym(rtype)
-    if (nm is None):
+    own = xa_vecn_occs_of(rsym, rtype)
+    if (own is None):
         return None
     else:
         rp = xa_air_l_cmod_rev_param_types(params, ptypes, None, None)
-        return xa_vecn_len_guard_of(rsym, rtype, xa_vecn_len_peers(head(rp), tail(rp), nm, None))
+        return xa_vecn_occs_guards(own, xa_vecn_prefix_occs(head(rp), tail(rp), None), None)
 
 # Wraps a definition body in its symbolic-length return check, binding the result once so the body is
 # evaluated exactly as before and a failure traps with the same `Runtime type error` every other

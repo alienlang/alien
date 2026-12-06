@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -138,12 +138,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -163,13 +187,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Registry key of a declared trait record inside the struct/type metadata map.
 func xaeTraitKey(nm string) AlSym {
@@ -719,6 +767,7 @@ func xaeParseTraitHdr(hdr any, smap any) any {
 		return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
 	} else {
 		raw := alStr(alHead(hdr))
+		_sp := xaeT15ChkNoLeadSpace(raw)
 		low := stringDowncase(raw)
 		one := ((xaeProperListLenLoop(hdr, 0) == 2) &&
 			symbolp(alHead(alTail(hdr))) &&
@@ -1016,10 +1065,18 @@ func xaeTraitBodyItems(xs any) any {
 	}
 }
 
-// Name symbol one trait body item declares: a signature's head or a default `(def m ...)`'s method name, or nil.
+// Name symbol one trait body item declares: a signature's head, an associated type `(:type Name ...)`,
+// or a default `(def m ...)`'s method name, or nil.
 func xaeTraitItemHead(m any) any {
 	if (!pairp(m)) {
 		return nil
+	} else if (symbolp(alHead(m)) &&
+		(!(alHead(m) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(m))), ":type") &&
+		pairp(alTail(m)) &&
+		symbolp(alHead(alTail(m))) &&
+		(!(alHead(alTail(m)) == nil))) {
+		return alHead(alTail(m))
 	} else if (alTruthy(xaeImplDefHeadP(alHead(m))) &&
 		pairp(alTail(m)) &&
 		symbolp(alHead(alTail(m))) &&
@@ -1125,9 +1182,11 @@ func xaeTraitChkDefaults(ms any, tname string, tp string, sups any, smap any) bo
 // Evaluates a `(trait (Name a) [:super spec] (m ((x a) ...) -> T) (def d ((x a) ...) -> T body) ...)` declaration,
 // registering the trait record #(name tparam methods supertraits), its method signatures and default bodies, and
 // one dispatcher per method. A trait with supertraits may declare no methods of its own.
-func xaeEvalTrait(args any, genv any) (any, any) {
+func xaeEvalTrait(args any, genv any) any {
 	if ((!pairp(args)) || (!alTruthy(xaeProperListP(args)))) {
 		return xaeRaise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+	} else if alTruthy(xaeT15TraitNeedsMpP(args)) {
+		return xaeT15EvalTrait(args, genv)
 	} else {
 		smap := xaeGenvStructs(genv)
 		tname, tp := xaeParseTraitHdr(alHead(args), smap)
@@ -1145,7 +1204,7 @@ func xaeEvalTrait(args any, genv any) (any, any) {
 			)
 			g2 := xaeTraitRegisterMethods(ms, tname, g1)
 			_dc := xaeTraitChkDefaults(ms, tname, tp, sups, xaeGenvStructs(g2))
-			return alSym(tname), g2
+			return alValues(alSym(tname), g2)
 		}
 	}
 }
@@ -2167,6 +2226,321 @@ func xaeImplChkPending(ps any, smap any) bool {
 	}
 }
 
+// Picks elements from `xs` at 0-based indices `idxs` in order for index-mapped supertrait obligations.
+// local
+func xaeT15PickIdxs(xs any, idxs any, acc any) any {
+	if (!pairp(idxs)) {
+		return reverse(acc)
+	} else {
+		return xaeT15PickIdxs(xs, alTail(idxs), alCons(xaeListNth(xs, alHead(idxs)), acc))
+	}
+}
+
+// True when `want` is in `trs` or in the transitive supertraits of any trait in `trs`.
+// local
+func xaeT15TraitsCoverP(trs any, want string, smap any, depth int64) bool {
+	if ((!pairp(trs)) || (depth > 16)) {
+		return nil
+	} else if alEqual(alHead(trs), want) {
+		return true
+	} else {
+		trec := xaeLookupTrait(alHead(trs), smap)
+		sups := func() any { if ((!(trec == nil)) && (alLen(trec) >= 4)) { return alAt(trec, 3) }; return nil }()
+		if alTruthy(xaeT15TraitsCoverP(sups, want, smap, alWrap((depth + 1)))) {
+			return true
+		} else {
+			return xaeT15TraitsCoverP(alTail(trs), want, smap, depth)
+		}
+	}
+}
+
+// Expands non-variable type aliases on a single target expression while leaving impl variables intact.
+// local
+func xaeT15ExpandReqTy(ty any, tpset any, smap any) any {
+	if (symbolp(ty) && (!(ty == nil)) && alHas(tpset, stringDowncase(alStr(ty)))) {
+		return ty
+	} else {
+		return xaeExpandType(ty, smap, tpset, map[any]any{}, map[any]any{})
+	}
+}
+
+// Expands non-variable elements across a target tuple.
+// local
+func xaeT15ExpandReqTuple(xs any, tpset any, smap any, acc any) any {
+	if (!pairp(xs)) {
+		return reverse(acc)
+	} else {
+		return xaeT15ExpandReqTuple(
+			alTail(xs),
+			tpset,
+			smap,
+			alCons(xaeT15ExpandReqTy(alHead(xs), tpset, smap), acc),
+		)
+	}
+}
+
+// True when every element of `xs` is a concrete symbol not in `tpset`.
+// local
+func xaeT15AllConcSymsP(xs any, tpset any) bool {
+	if (!pairp(xs)) {
+		return true
+	} else if (symbolp(alHead(xs)) &&
+		(!(alHead(xs) == nil)) &&
+		(!(alHas(tpset, stringDowncase(alStr(alHead(xs))))))) {
+		return xaeT15AllConcSymsP(alTail(xs), tpset)
+	} else {
+		return nil
+	}
+}
+
+// Binds constructor pattern variables `vars` to argument types `args` in `sub`.
+// local
+func xaeT15BindPatVars(vars any, args any, sub any) any {
+	if ((!pairp(vars)) || (!pairp(args))) {
+		return sub
+	} else {
+		return xaeT15BindPatVars(alTail(vars), alTail(args), alPut(sub, alHead(vars), alHead(args)))
+	}
+}
+
+// Matches a registered impl pattern tuple `epats` against `req`, returning `(values ok sub)`.
+// local
+func xaeT15MatchEpats(epats any, req any, tpset any, smap any, sub any) any {
+	if ((epats == nil) && (req == nil)) {
+		return alValues(true, sub)
+	} else if ((epats == nil) || (req == nil)) {
+		return alValues(nil, sub)
+	} else {
+		pat := alHead(epats)
+		k := alAt(pat, 0)
+		a := xaeT15ExpandReqTy(alHead(req), tpset, smap)
+		if alEq(k, alSym("var")) {
+			return xaeT15MatchEpats(alTail(epats), alTail(req), tpset, smap, alPut(sub, alAt(pat, 1), a))
+		} else if alEq(k, alSym("conc")) {
+			if (symbolp(a) &&
+				(!(a == nil)) &&
+				(!(alHas(tpset, stringDowncase(alStr(a))))) &&
+				alEqual(stringDowncase(alStr(a)), alAt(pat, 1))) {
+				return xaeT15MatchEpats(alTail(epats), alTail(req), tpset, smap, sub)
+			} else {
+				return alValues(nil, sub)
+			}
+		} else if alEq(k, alSym("ctor")) {
+			if (pairp(a) &&
+				alTruthy(xaeProperListP(a)) &&
+				symbolp(alHead(a)) &&
+				(!(alHead(a) == nil)) &&
+				alEqual(stringDowncase(alStr(alHead(a))), alAt(pat, 1)) &&
+				(xaeProperListLenLoop(alTail(a), 0) == xaeProperListLenLoop(alAt(pat, 2), 0))) {
+				return xaeT15MatchEpats(
+					alTail(epats),
+					alTail(req),
+					tpset,
+					smap,
+					xaeT15BindPatVars(alAt(pat, 2), alTail(a), sub),
+				)
+			} else {
+				return alValues(nil, sub)
+			}
+		} else {
+			return alValues(nil, sub)
+		}
+	}
+}
+
+// Checks every trait in `trs` is entailed for single type `ty` under `tpset`/`cns`.
+// local
+func xaeT15EntailTyTraitsP(trs any, ty any, tpset any, cns any, smap any, depth int64) bool {
+	if (!pairp(trs)) {
+		return true
+	} else if alTruthy(xaeT15EntailTupleP(alHead(trs), []any{ty}, tpset, cns, smap, depth)) {
+		return xaeT15EntailTyTraitsP(alTail(trs), ty, tpset, cns, smap, depth)
+	} else {
+		return nil
+	}
+}
+
+// Checks every element constraint `(var tr ...)` of a matched parameterized impl against `sub`.
+// local
+func xaeT15EntailCnsP(ecns any, sub any, tpset any, cns any, smap any, depth int64) bool {
+	if (!pairp(ecns)) {
+		return true
+	} else if alTruthy(xaeT15EntailTyTraitsP(
+		alTail(alHead(ecns)),
+		alGet(sub, alHead(alHead(ecns))),
+		tpset,
+		cns,
+		smap,
+		depth,
+	)) {
+		return xaeT15EntailCnsP(alTail(ecns), sub, tpset, cns, smap, depth)
+	} else {
+		return nil
+	}
+}
+
+// Checks Wave-T11 parameterized impl element trait lists against constructor argument types.
+// local
+func xaeT15EntailParArgsP(args any, traitsList any, tpset any, cns any, smap any, depth int64) bool {
+	if ((!pairp(args)) || (!pairp(traitsList))) {
+		return true
+	} else if alTruthy(xaeT15EntailTyTraitsP(alHead(traitsList), alHead(args), tpset, cns, smap, depth)) {
+		return xaeT15EntailParArgsP(alTail(args), alTail(traitsList), tpset, cns, smap, depth)
+	} else {
+		return nil
+	}
+}
+
+// Searches T15 `__impl_pats` entries for a matching impl whose own element constraints hold under `tpset`/`cns`.
+// local
+func xaeT15EntailPatsLoop(entries any, req any, tpset any, cns any, smap any, depth int64) bool {
+	if (!pairp(entries)) {
+		return nil
+	} else {
+		e := alHead(entries)
+		ok, sub := xaeT15MatchEpats(alAt(e, 1), req, tpset, smap, map[any]any{})
+		if (alTruthy(ok) &&
+			alTruthy(xaeT15EntailCnsP(alAt(e, 2), sub, tpset, cns, smap, alWrap((depth + 1))))) {
+			return true
+		} else {
+			return xaeT15EntailPatsLoop(alTail(entries), req, tpset, cns, smap, depth)
+		}
+	}
+}
+
+// Lowercases concrete symbol elements into a list of strings for tuple-key lookup.
+// local
+func xaeT15ReqSymStrs(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return reverse(acc)
+	} else {
+		return xaeT15ReqSymStrs(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	}
+}
+
+// True when target tuple `req` implements trait `tr` under impl variables `tpset` and bounds `cns`.
+// local
+func xaeT15EntailTupleP(tr string, req any, tpset any, cns any, smap any, depth int64) bool {
+	if ((depth > 16) || (!pairp(req))) {
+		return nil
+	} else if (alTail(req) == nil) {
+		ty := xaeT15ExpandReqTy(alHead(req), tpset, smap)
+		if (symbolp(ty) && (!(ty == nil)) && alHas(tpset, stringDowncase(alStr(ty)))) {
+			return xaeT15TraitsCoverP(xaeTconTraitsOf(cns, stringDowncase(alStr(ty))), tr, smap, 0)
+		} else if (symbolp(ty) && (!(ty == nil))) {
+			return ((!(xaeTraitResolveName(tr, stringDowncase(alStr(ty)), smap) == nil)) ||
+				alTruthy(xaeT15EntailPatsLoop(
+					alMapGetOr(smap, alSym(alCat("__impl_pats:", tr)), nil),
+					[]any{ty},
+					tpset,
+					cns,
+					smap,
+					depth,
+				)))
+		} else if (pairp(ty) && alTruthy(xaeProperListP(ty)) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+			ctor := stringDowncase(alStr(alHead(ty)))
+			par := alGet(smap, xaeImplParKey(tr, ctor))
+			if ((!(par == nil)) &&
+				(xaeProperListLenLoop(alAt(par, 1), 0) == xaeProperListLenLoop(alTail(ty), 0)) &&
+				alTruthy(xaeT15EntailParArgsP(alTail(ty), alAt(par, 2), tpset, cns, smap, alWrap((depth + 1))))) {
+				return true
+			} else {
+				return xaeT15EntailPatsLoop(
+					alMapGetOr(smap, alSym(alCat("__impl_pats:", tr)), nil),
+					[]any{ty},
+					tpset,
+					cns,
+					smap,
+					depth,
+				)
+			}
+		} else {
+			return nil
+		}
+	} else {
+		ereq := xaeT15ExpandReqTuple(req, tpset, smap, nil)
+		return ((alTruthy(xaeT15AllConcSymsP(ereq, tpset)) &&
+				(!(xaeLookupImpl(tr, xaeT15TupleKey(xaeT15ReqSymStrs(ereq, nil)), smap) == nil))) ||
+			alTruthy(xaeT15EntailPatsLoop(
+				alMapGetOr(smap, alSym(alCat("__impl_pats:", tr)), nil),
+				ereq,
+				tpset,
+				cns,
+				smap,
+				depth,
+			)))
+	}
+}
+
+// Checks all index-mapped supertrait obligations of one Wave-T15 impl.
+// local
+func xaeT15ChkPendingSupers(smaps any, tname string, targets any, tpset any, cns any, smap any) bool {
+	if (!pairp(smaps)) {
+		return true
+	} else {
+		sm := alHead(smaps)
+		slow := alHead(sm)
+		req := xaeT15PickIdxs(targets, alTail(sm), nil)
+		if alTruthy(xaeT15EntailTupleP(slow, req, tpset, cns, smap, 0)) {
+			return xaeT15ChkPendingSupers(alTail(smaps), tname, targets, tpset, cns, smap)
+		} else {
+			return xaeRaise(alCat("Impl error: ", func() any { if (alTail(req) == nil) { return alCat("type ", xaeFormatSexp(alHead(req))) }; return alCat("types ", xaeFormatSexp(req)) }(), " must implement supertrait ", slow, " required by ", tname))
+		}
+	}
+}
+
+// Checks one associated type's declared trait bounds against the type an impl bound it to.
+// local
+func xaeT15ChkOneAbound(bnds any, anm string, tname string, key string, bty any, tpset any, cns any, smap any) bool {
+	if (!pairp(bnds)) {
+		return true
+	} else if alTruthy(xaeT15EntailTupleP(alHead(bnds), []any{bty}, tpset, cns, smap, 0)) {
+		return xaeT15ChkOneAbound(alTail(bnds), anm, tname, key, bty, tpset, cns, smap)
+	} else {
+		return xaeRaise(alCat("Impl error: associated type ", anm, " of impl of trait ", tname, " for ", key, " is bound to ", xaeFormatSexp(bty), ", which does not implement its bound ", alHead(bnds)))
+	}
+}
+
+// Checks all declared associated-type bounds for one Wave-T15 impl.
+// local
+func xaeT15ChkPendingAbounds(assocs any, tname string, key string, abinds any, tpset any, cns any, smap any) bool {
+	if (!pairp(assocs)) {
+		return true
+	} else {
+		a := alHead(assocs)
+		anm := alAt(a, 0)
+		bnds := alAt(a, 1)
+		bty := func() any { if alHas(abinds, anm) { return alGet(abinds, anm) }; return alGet(abinds, xaeBaseName(anm)) }()
+		if (pairp(bnds) && (!(bty == nil))) {
+			xaeT15ChkOneAbound(bnds, anm, tname, key, bty, tpset, cns, smap)
+		} else {
+			_ = true
+		}
+		return xaeT15ChkPendingAbounds(alTail(assocs), tname, key, abinds, tpset, cns, smap)
+	}
+}
+
+// End-of-load audit verifying index-mapped supertraits and associated-type bounds for every Wave-T15 impl.
+func xaeT15ChkPending(ps any, smap any) bool {
+	if (!pairp(ps)) {
+		return true
+	} else {
+		p := alHead(ps)
+		tname := alAt(p, 0)
+		key := alAt(p, 1)
+		targets := alAt(p, 2)
+		tpset := alAt(p, 3)
+		cns := alAt(p, 4)
+		abinds := alAt(p, 5)
+		trec := alAt(p, 6)
+		smaps := func() any { if (alLen(trec) >= 7) { return alAt(trec, 6) }; return nil }()
+		assocs := xaeT15TrecAssocs(trec)
+		xaeT15ChkPendingSupers(smaps, tname, targets, tpset, cns, smap)
+		xaeT15ChkPendingAbounds(assocs, tname, key, abinds, tpset, cns, smap)
+		return xaeT15ChkPending(alTail(ps), smap)
+	}
+}
+
 // Shared tail of plain and parameterized impls: method clauses, inherited defaults, completeness, then registration
 // of the method table (and of a parameterized impl's element constraints `par`) plus the deferred supertrait audit.
 func xaeImplFinish(dfs any, trec any, tname string, ty string, tysym any, btp any, par any, genv any) (any, any) {
@@ -2202,7 +2576,9 @@ func xaeImplChkComplete(ms any, tbl any, tname string, ty string) any {
 // unknown traits, checks every method against the trait signature, and registers the impl for dispatch. The
 // parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) ...)` shape is handled by xae-eval-impl-par.
 func xaeEvalImpl(args any, genv any) any {
-	if (alTruthy(xaeImplParFormP(args)) &&
+	if alTruthy(xaeT15ImplNeedsMpP(args, xaeGenvStructs(genv))) {
+		return xaeT15EvalImpl(args, genv)
+	} else if (alTruthy(xaeImplParFormP(args)) &&
 		(!(alTruthy(xaeImplPlainHdrP(alHead(args), xaeGenvStructs(genv)))))) {
 		return xaeEvalImplPar(args, genv)
 	} else if ((!pairp(args)) ||
@@ -2233,21 +2609,10 @@ func xaeEvalImpl(args any, genv any) any {
 	}
 }
 
-// Recognizes the Wave-T11 parameterized impl shape `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: a type
-// parameter list followed by a `(Trait <type application>)` header (a plain impl's second item is a def clause).
+// Recognizes a parameterized impl using the shared Section 2.2 rule: the second element is a proper list
+// whose head is a symbol whose base name is none of def/defun/def-/defun-local and is not a keyword.
 func xaeImplParFormP(args any) bool {
-	return (pairp(args) &&
-		pairp(alTail(args)) &&
-		alTruthy(xaeProperListP(args)) &&
-		alTruthy(xaeProperListP(alHead(args))) &&
-		alTruthy(func() any {
-			h := alHead(alTail(args))
-			return (pairp(h) &&
-				(xaeProperListLenLoop(h, 0) == 2) &&
-				symbolp(alHead(h)) &&
-				(!(alHead(h) == nil)) &&
-				pairp(alHead(alTail(h))))
-		}()))
+	return xaeT15ImplParFormP(args)
 }
 
 // Recognizes a plain `(KnownTrait Type)` impl header, so a malformed plain impl whose first method clause happens to
@@ -2366,7 +2731,7 @@ func xaeEvalImplPar(args any, genv any) any {
 	} else {
 		key := stringDowncase(alStr(alHead(tysym)))
 		kind, arity := xaeImplParCtor(key, smap)
-		tps, eps, cns := xaeParseFnTparamsLoop(alHead(args), alCat("impl ", tname), map[any]any{}, nil, nil, nil)
+		tps, eps, cns, _ := xaeParseFnTparamsLoop(alHead(args), alCat("impl ", tname), map[any]any{}, nil, nil, nil)
 		if alEqual(kind, "") {
 			return xaeRaise(alCat("Impl error: invalid target type ", xaeFormatSexp(tysym), " for trait ", tname))
 		} else if pairp(eps) {
@@ -3636,6 +4001,8 @@ func xaeXatAuditCall(hn string, args any, atys any, sh any, smap any, chkImpls b
 				got := xaeProperListLenLoop(args, 0)
 				if (!(got == ar)) {
 					return xaeRaise(alCat("Type error: trait method ", hn, " expects ", alStr(ar), " arguments"))
+				} else if alTruthy(xaeT15MpTraitP(trec)) {
+					return ""
 				} else {
 					dty := xaeXatDispTy(ps, atys, tp, tr, self, got, smap)
 					if (alTruthy(chkImpls) && (!(alEqual(dty, ""))) && (xaeTraitResolveName(tr, dty, smap) == nil)) {
@@ -3860,7 +4227,7 @@ func xaeXatAuditForm(f any, sh any, smap any, chkImpls bool) string {
 	} else if symbolp(f) {
 		s := stringDowncase(alStr(f))
 		if alHas(sh, s) {
-			return alMapGetOr(sh, s, "")
+			return alNarrow[string](alMapGetOr(sh, s, ""))
 		} else if (!(xaeTraitOfMethod(s, smap) == nil)) {
 			return xaeRaise(alCat("Unbound variable: ", alStr(f)))
 		} else if (!(alGet(smap, alSym(alCat("__xat_gcons:", s))) == nil)) {

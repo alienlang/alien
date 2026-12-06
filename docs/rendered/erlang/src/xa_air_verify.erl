@@ -5410,7 +5410,7 @@ xa_air_v_check_entry_names_loop(Xs, FnName, FnMap, SeenAliases, Errs) ->
             case (is_list(X) orelse is_atom(X)) of
                 true -> Anm = case is_list(X) of
                     true -> X;
-                    false -> symbol_to_string(X)
+                    false -> al_str(X)
                 end,
                 E1 = case (not al_truthy(xa_sb_has_p(Anm, SeenAliases))) of
                     true -> Errs;

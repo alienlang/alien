@@ -113,12 +113,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -138,7 +162,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // module acr_grpc_codec
 
@@ -518,7 +542,7 @@ func mdToWire(md map[string]string, keys []string, acc []struct{ Head string; Ta
 	} else {
 		k0 := alHead(keys)
 		k := stringDowncase(k0)
-		v0 := alGet(md, k0)
+		v0 := md[k0]
 		start := mdLeft(v0, 0, alLen(v0))
 		v := func() any { if alTruthy(endsWith(k, "-bin")) { return v0 }; return alSub(v0, start, mdRight(v0, start, alLen(v0))) }()
 		if ((!alTruthy(mdNameOk(k))) || alTruthy(mdReserved(k))) {
@@ -580,9 +604,9 @@ func mdBinKey(k string) string {
 func grpcBinaryMetadataValues(md map[string]string, k string) []string {
 	multi := mdBinKey(k)
 	if alHas(md, multi) {
-		return mdBinDecode(alGet(md, multi), 0, nil)
+		return mdBinDecode(md[multi], 0, nil)
 	} else if (alTruthy(endsWith(k, "-bin")) && alHas(md, k)) {
-		return []any{alGet(md, k)}
+		return []any{md[k]}
 	} else {
 		return nil
 	}
@@ -595,7 +619,7 @@ func mdFromWire(hdrs map[string]string, keys []string, acc map[string]string) ma
 		return acc
 	} else {
 		k := alHead(keys)
-		v := alGet(hdrs, k)
+		v := hdrs[k]
 		if alTruthy(endsWith(k, "-bin")) {
 			ds := mdBinDecode(v, 0, nil)
 			return mdFromWire(
@@ -717,7 +741,7 @@ func gsJoinHdrs(frags map[string][]string, ks []string, out map[string]string) m
 		return out
 	} else {
 		k := alHead(ks)
-		parts := alGet(frags, k)
+		parts := frags[k]
 		return gsJoinHdrs(frags, alTail(ks), alPut(out, k, bytesConcat(reverse(parts))))
 	}
 }

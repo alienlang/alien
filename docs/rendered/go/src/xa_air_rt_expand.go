@@ -88,6 +88,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -107,7 +132,7 @@ func xaAirRtSFormP(x any, n any) any {
 // Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names.
 func xaAirRtSName(x any) any {
 	if (symbolp(x) && (!(x == nil)) && (!(alEq(x, true)))) {
-		s := symbolToString(x)
+		s := alStr(x)
 		if (alLen(s) == 0) {
 			panic("Alien-S: empty identifier")
 		} else if ((alLen(s) >= 5) && alEqual(alSub(s, 0, 5), "xa-s-")) {
@@ -540,7 +565,7 @@ func xaAirRtSAssigned(stk any, acc any) any {
 	} else if (alEq(alHead(alHead(stk)), alSym("set!")) &&
 		pairp(alTail(alHead(stk))) &&
 		symbolp(nth(1, alHead(stk)))) {
-		nm := symbolToString(nth(1, alHead(stk)))
+		nm := alStr(nth(1, alHead(stk)))
 		return xaAirRtSAssigned(
 			alTail(stk),
 			func() any { if alTruthy(xaAirRtInListP(nm, acc)) { return acc }; return alCons(nm, acc) }(),
@@ -822,7 +847,7 @@ func xaAirRtSRelMap(syms any, m any) any {
 	if (syms == nil) {
 		return m
 	} else {
-		return xaAirRtSRelMap(alTail(syms), xaSbPut(symbolToString(alHead(syms)), true, m))
+		return xaAirRtSRelMap(alTail(syms), xaSbPut(alStr(alHead(syms)), true, m))
 	}
 }
 
@@ -862,7 +887,7 @@ func xaAirRtSConstForm(x any, env any) any {
 	if ((stbl == nil) || (!pairp(x))) {
 		return nil
 	} else if (alTruthy(xaAirRtSFormP(x, 2)) && alEq(alHead(x), alSym("sizeof")) && symbolp(nth(1, x))) {
-		se := xaSbGet(symbolToString(nth(1, x)), stbl)
+		se := xaSbGet(alStr(nth(1, x)), stbl)
 		if (se == nil) {
 			return nil
 		} else {
@@ -872,11 +897,11 @@ func xaAirRtSConstForm(x any, env any) any {
 		alEq(alHead(x), alSym("offsetof")) &&
 		symbolp(nth(1, x)) &&
 		symbolp(nth(2, x))) {
-		se := xaSbGet(symbolToString(nth(1, x)), stbl)
+		se := xaSbGet(alStr(nth(1, x)), stbl)
 		if (se == nil) {
 			return nil
 		} else {
-			fe := xaSbGet(symbolToString(nth(2, x)), nth(2, alTail(se)))
+			fe := xaSbGet(alStr(nth(2, x)), nth(2, alTail(se)))
 			if (fe == nil) {
 				return nil
 			} else {
@@ -909,16 +934,16 @@ func xaAirRtSLinAtom(x any, env any) any {
 	if (!(k == nil)) {
 		return alCons(xaAirRtSZero(), k)
 	} else if symbolp(x) {
-		e := func() any { if (x == nil) { return nil }; return xaSbGet(symbolToString(x), env) }()
+		e := func() any { if (x == nil) { return nil }; return xaSbGet(alStr(x), env) }()
 		if ((!(e == nil)) && alEq(alTail(e), alSym("i64"))) {
-			return alCons(symbolToString(x), 0)
+			return alCons(alStr(x), 0)
 		} else {
 			return nil
 		}
 	} else if (alTruthy(xaAirRtSFormP(x, 2)) && alEq(alHead(x), alSym("len")) && symbolp(nth(1, x))) {
-		e := func() any { if (nth(1, x) == nil) { return nil }; return xaSbGet(symbolToString(nth(1, x)), env) }()
+		e := func() any { if (nth(1, x) == nil) { return nil }; return xaSbGet(alStr(nth(1, x)), env) }()
 		if ((!(e == nil)) && pairp(alTail(e))) {
-			return alCons(symbolToString(nth(1, alTail(e))), 0)
+			return alCons(alStr(nth(1, alTail(e))), 0)
 		} else {
 			return nil
 		}
@@ -1255,7 +1280,7 @@ func xaAirRtSAssignLin(fs any, x any, l any) any {
 // Selects residual guards. A proven minimum length permits one unsigned index comparison for wide accesses.
 func xaAirRtSCheckMode(idx any, sl any, w any, env any, fs any) any {
 	l := xaAirRtSLin(idx, env, fs)
-	n := symbolToString(nth(1, sl))
+	n := alStr(nth(1, sl))
 	lo := xaAirRtSNonnegP(fs, l)
 	hi := alAnd(
 		(!(l == nil)),
@@ -1357,7 +1382,7 @@ func xaAirRtSExpr(x any, want any, env any, fs any) any {
 	if alEq(actual, want) {
 		return alTail(typed)
 	} else {
-		panic(alCat("Alien-S: expected ", symbolToString(want), ", got ", symbolToString(actual)))
+		panic(alCat("Alien-S: expected ", alStr(want), ", got ", alStr(actual)))
 	}
 }
 
@@ -1605,7 +1630,7 @@ func xaAirRtSReadSpan(e any, env any) any {
 // Learns the minimum length and index bounds on the continuation of a checked access.
 // Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
 func xaAirRtSAfterAccess(sl any, index any, span any, env any, entry any, fs any) any {
-	n := symbolToString(nth(1, sl))
+	n := alStr(nth(1, sl))
 	z := xaAirRtSZero()
 	idx := xaAirRtSRelLin(index, env, entry)
 	next := xaAirRtSFactAdd(fs, z, n, (0 - span))
@@ -1690,7 +1715,7 @@ func xaAirRtSSymNames(syms any, acc any) any {
 	if (syms == nil) {
 		return acc
 	} else {
-		return xaAirRtSSymNames(alTail(syms), alCons(symbolToString(alHead(syms)), acc))
+		return xaAirRtSSymNames(alTail(syms), alCons(alStr(alHead(syms)), acc))
 	}
 }
 
@@ -1784,7 +1809,7 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			if alEq(xaAirRtSBinding(v, env), alSym("i64")) {
 				return []any{
 					[]any{alSym("set!"), v, xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)},
-					xaAirRtSAssign(fs, symbolToString(v), nth(2, x), env),
+					xaAirRtSAssign(fs, alStr(v), nth(2, x), env),
 					nil,
 					brk,
 				}
@@ -1993,7 +2018,7 @@ func xaAirRtSParseFields(fs any, packedP any, off any, maxa any, fmap any) any {
 // Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
 func xaAirRtSParseStruct(form any, stbl any) any {
 	rest := alTail(form)
-	packedP := (pairp(rest) && symbolp(alHead(rest)) && alEqual(symbolToString(alHead(rest)), ":packed"))
+	packedP := (pairp(rest) && symbolp(alHead(rest)) && alEqual(alStr(alHead(rest)), ":packed"))
 	after := func() any { if alTruthy(packedP) { return alTail(rest) }; return rest }()
 	if (!(pairp(after) && pairp(alTail(after)))) {
 		panic("Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
@@ -2152,7 +2177,7 @@ func xaAirRtSCollectDeps(stk any, callees any, sync any) any {
 					sync,
 				)
 			} else if (alEq(op, alSym("call-leaf")) && pairp(args) && symbolp(alHead(args))) {
-				nm := symbolToString(alHead(args))
+				nm := alStr(alHead(args))
 				cs := func() any { if alTruthy(xaAirRtInListP(nm, callees)) { return callees }; return alCons(nm, callees) }()
 				return xaAirRtSCollectDeps(xaAppendFast(alTail(args), rest), cs, sync)
 			} else {

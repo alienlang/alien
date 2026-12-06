@@ -1851,7 +1851,7 @@ xa_be_wasm_q_intern(Qv, Mc) ->
                 false -> al_put(Mc, "cmod", al_cdr(xa_cmod_intern_sym(string:lowercase(al_str(Qv)), maps:get("cmod", Mc, nil))))
             end;
             false -> case (is_number(Qv) andalso (not is_float(Qv)) andalso (not al_truthy(xa_be_a64_fixnum_fits(Qv)))) of
-                true -> al_put(Mc, "cmod", al_cdr(xa_cmod_intern_big(number_to_string(Qv), maps:get("cmod", Mc, nil))));
+                true -> al_put(Mc, "cmod", al_cdr(xa_cmod_intern_big(al_str(Qv), maps:get("cmod", Mc, nil))));
                 false -> case (is_list(Qv) andalso Qv =/= []) of
                     true -> xa_be_wasm_q_intern_list(Qv, Mc);
                     false -> Mc

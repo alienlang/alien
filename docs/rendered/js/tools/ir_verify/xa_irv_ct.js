@@ -51,7 +51,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** Register accessor (an absent register is fail-closed top). */
 /** @param {bigint} r */
 function xcbReg(st, r) {
-  const v = (al_at(st, 0n)).get(r);
+  const v = ((al_at(st, 0n)).get(r) ?? null);
   if ((v === null)) {
     return xctTop();
   } else {
@@ -79,7 +79,7 @@ function xcbSetVn(st, r, av, vn) {
 /** Dynamic value number of register r in the current block, or nil. */
 /** @param {bigint} r */
 function xcbVn(st, r) {
-  return (al_at(st, 3n)).get(r);
+  return ((al_at(st, 3n)).get(r) ?? null);
 }
 
 /** Record that value number vn is (shl orig 3) in the current block. */
@@ -114,7 +114,7 @@ function xcbSp(st) {
 /** Stack slot read (missing or caller-frame slots are fail-closed top). */
 /** @param {bigint} off */
 function xcbSlot(st, off) {
-  const v = (al_at(st, 2n)).get(off);
+  const v = ((al_at(st, 2n)).get(off) ?? null);
   if (((v === null) || (off >= 0n))) {
     return xctTop();
   } else {
@@ -139,8 +139,8 @@ function xcbJoinMap(a, b) {
   const ks = mapKeys(xavMapUnion(xcbKeyset(a), xcbKeyset(b)));
   return xavListFold(
     ((acc, k) => {
-      const x = a.get(k);
-      const y = b.get(k);
+      const x = (a.get(k) ?? null);
+      const y = (b.get(k) ?? null);
       return mapPut(acc, k, (((x === null) || (y === null)) ? xctTop() : xctJoin(x, y)));
     }),
     new Map(),
@@ -181,7 +181,7 @@ function xcbJoin(a, b) {
 function xcbSerMap(m) {
   return xavListFold(
     ((acc, k) => {
-      return (acc + " " + al_str(k) + "=" + xctSer(m.get(k)));
+      return (acc + " " + al_str(k) + "=" + xctSer((m.get(k) ?? null)));
     }),
     "",
     mapKeys(m)
@@ -201,7 +201,7 @@ function xcbSer(st) {
 /** Location string for violation messages. */
 /** @param {XaiCfgMap} c @param {bigint} idx @returns {string} */
 function xcbWhere(c, idx) {
-  return ("[B] " + c.get("fnname") + " (" + c.get("fn") + "): inst " + al_str(idx));
+  return ("[B] " + (c.get("fnname") ?? null) + " (" + (c.get("fn") ?? null) + "): inst " + al_str(idx));
 }
 
 /** Canonical condition-code name (aliases folded). */
@@ -517,7 +517,7 @@ function xcbUnkStore(c, st, v) {
   );
   const st2 = xcbTaintSlots(st, d);
   const c2 = (
-    (al_truthy(s) && (!al_truthy(c.get("unkst"))))
+    (al_truthy(s) && (!(al_truthy((c.get("unkst") ?? null)))))
       ? mapPut(mapPut(c, "unkst", true), "sver", al_wrap((al_map_get_or(c, "sver", 0n) + 1n)))
       : c
   );
@@ -652,7 +652,7 @@ function xcbStepShiftK(c, st, ins, idx) {
   const r = ((op === 34n) ? xctShlK(a, k) : ((op === 35n) ? xctShrK(a, k, null) : xctShrK(a, k, true)));
   const orig = (
     ((op === 36n) && (k === 3n) && (!(vn === null)))
-      ? (al_at(st, 3n)).get(("h" + al_str(vn)))
+      ? ((al_at(st, 3n)).get(("h" + al_str(vn))) ?? null)
       : null
   );
   const nvn = ((orig === null) ? xcbFresh(idx) : orig);
@@ -974,16 +974,16 @@ function xcbStepStack(c, st, ins, idx) {
 function xcbStepGlobal(c, st, ins, idx) {
   const op = nth(0n, ins);
   if ((op === 70n)) {
-    return [c, xcbSetVn(st, nth(1n, ins), al_map_get_or(c.get("gs"), nth(2n, ins), xctPub()), xcbFresh(idx)), 0n, null];
+    return [c, xcbSetVn(st, nth(1n, ins), al_map_get_or((c.get("gs") ?? null), nth(2n, ins), xctPub()), xcbFresh(idx)), 0n, null];
   } else if ((op === 71n)) {
     const c1 = (
       al_truthy(xctS(xcbReg(st, nth(2n, ins))))
         ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
         : c
     );
-    return [mapPut(c1, "gs", mapPut(c1.get("gs"), nth(1n, ins), xctJoin(c1.get("gs").get(nth(1n, ins)), xcbReg(st, nth(2n, ins))))), st, 0n, null];
+    return [mapPut(c1, "gs", mapPut((c1.get("gs") ?? null), nth(1n, ins), xctJoin(((c1.get("gs") ?? null).get(nth(1n, ins)) ?? null), xcbReg(st, nth(2n, ins))))), st, 0n, null];
   } else if ((op === 150n)) {
-    return [mapPut(c, "gs", mapPut(c.get("gs"), nth(1n, ins), xctJoin(c.get("gs").get(nth(1n, ins)), xctConst(nth(2n, ins))))), st, 0n, null];
+    return [mapPut(c, "gs", mapPut((c.get("gs") ?? null), nth(1n, ins), xctJoin(((c.get("gs") ?? null).get(nth(1n, ins)) ?? null), xctConst(nth(2n, ins))))), st, 0n, null];
   } else if ((op === 15n)) {
     return [c, xcbSet(st, nth(1n, ins), xctPtrAv(("g:" + al_str(nth(2n, ins))), "obj")), 0n, null];
   } else if (((op === 16n) || (op === 180n))) {
@@ -1179,13 +1179,13 @@ function xcbClobber(st, mask, base, r) {
  */
 /** @param {XaiCfgMap} c @param {string} name @param {bigint} idx */
 function xcbRtCall(c, st, name, idx) {
-  const [c2, r, handled] = xctRtApply(c, name, xcbArgAvs(st), (c.get("fn") + "@" + al_str(idx)), xcbWhere(c, idx));
+  const [c2, r, handled] = xctRtApply(c, name, xcbArgAvs(st), ((c.get("fn") ?? null) + "@" + al_str(idx)), xcbWhere(c, idx));
   if ((!al_truthy(handled))) {
     return [xctViol(c2, (xcbWhere(c, idx) + ": call to unaudited runtime helper " + name + " (fail closed)")), null];
   } else if ((r === null)) {
     return [c2, null];
   } else {
-    const [gset, gclr, xset, xclr] = xavCallClobberMasks(name, c.get("rt"), new Map());
+    const [gset, gclr, xset, xclr] = xavCallClobberMasks(name, (c.get("rt") ?? null), new Map());
     const st2 = xcbClobber(xcbClobber(st, gset, 0n, 0n), xset, 16n, 0n);
     return [c2, xcbSetFlags(xcbSet(st2, 0n, r), true, null)];
   }
@@ -1199,7 +1199,7 @@ function xcbRtCall(c, st, name, idx) {
 function xcbRebase(m, delta, floor) {
   return xavListFold(
     ((acc, k) => {
-      const v = m.get(k);
+      const v = (m.get(k) ?? null);
       const so = xctSo(v);
       if ((so === null)) {
         return mapPut(acc, k, v);
@@ -1243,7 +1243,7 @@ function xcbUserCall(c, st, lbl, entryOff, tailP, idx) {
  */
 /** @param {XaiCfgMap} c */
 function xcbAfterCall(c, st) {
-  if (al_truthy(c.get("unkst"))) {
+  if (al_truthy((c.get("unkst") ?? null))) {
     return xcbTaintSlots(st, xctSec());
   } else {
     return st;
@@ -1256,7 +1256,7 @@ function xcbAddExit(c, st) {
   if ((st === null)) {
     return c;
   } else {
-    const old = c.get("exit");
+    const old = (c.get("exit") ?? null);
     const nv = xcbJoin(old, st);
     if (((!(old === null)) && al_equal(xcbSer(old), xcbSer(nv)))) {
       return c;
@@ -1273,7 +1273,7 @@ function xcbStepCall(c, st, ins, idx) {
   const sp = xcbSp(st);
   if ((sp === null)) {
     return [xctViol(c, (xcbWhere(c, idx) + ": call with untracked stack pointer")), st, 3n, null];
-  } else if ((stringp(tgt) && c.get("mfns").has(tgt))) {
+  } else if ((stringp(tgt) && (c.get("mfns") ?? null).has(tgt))) {
     const [c2, st2] = xcbUserCall(c, st, tgt, al_wrap((sp - 8n)), null, idx);
     if ((st2 === null)) {
       return [c2, st, 3n, null];
@@ -1296,7 +1296,7 @@ function xcbStepCall(c, st, ins, idx) {
 /** @param {XaiCfgMap} c @param {string} tgt @param {bigint} idx */
 function xcbTail(c, st, tgt, idx) {
   const sp = xcbSp(st);
-  if ((c.get("mfns").has(tgt) && (!(sp === null)))) {
+  if (((c.get("mfns") ?? null).has(tgt) && (!(sp === null)))) {
     const [c2, ex] = xcbUserCall(c, st, tgt, sp, true, idx);
     return xcbAddExit(c2, ex);
   } else if (al_truthy(xavStrStartsWithP(tgt, "rt_"))) {
@@ -1313,7 +1313,7 @@ function xcbTail(c, st, tgt, idx) {
  */
 /** @param {XaiCfgMap} c @param {bigint} i @param {bigint} n @returns {boolean} */
 function xcbPureTailP(c, i, n) {
-  const iv = c.get("iv");
+  const iv = (c.get("iv") ?? null);
   const ins = ((i < al_len(iv)) ? al_at(iv, i) : null);
   const op = ((ins === null) ? -1n : nth(0n, ins));
   if (((ins === null) || (n > 32n))) {
@@ -1324,8 +1324,10 @@ function xcbPureTailP(c, i, n) {
     return xcbPureTailP(c, al_wrap((i + 1n)), al_wrap((n + 1n)));
   } else if (((op === 2n) && ((nth(2n, ins) === 5n) || (nth(2n, ins) === 4n)))) {
     return xcbPureTailP(c, al_wrap((i + 1n)), al_wrap((n + 1n)));
-  } else if ((((op === 7n) || (op === 8n)) && numberp(nth(1n, ins)) && c.get("lmap").has(nth(1n, ins)))) {
-    return xcbPureTailP(c, c.get("lmap").get(nth(1n, ins)), al_wrap((n + 1n)));
+  } else if ((((op === 7n) || (op === 8n)) &&
+    numberp(nth(1n, ins)) &&
+    (c.get("lmap") ?? null).has(nth(1n, ins)))) {
+    return xcbPureTailP(c, ((c.get("lmap") ?? null).get(nth(1n, ins)) ?? null), al_wrap((n + 1n)));
   } else {
     return null;
   }
@@ -1340,13 +1342,13 @@ function xcbStepJcc(c, st, ins, idx) {
   const fl = xcbFlags(st);
   const dec = xcbDecide(nth(1n, ins), al_at(fl, 1n));
   const tgt = nth(2n, ins);
-  const local = (numberp(tgt) && al_bool(c.get("lmap").has(tgt)));
+  const local = (numberp(tgt) && al_bool((c.get("lmap") ?? null).has(tgt)));
   const sel = (
     al_truthy(local)
       ? (
-        al_truthy(xctDeclassP(c, c.get("fnname")))
+        al_truthy(xctDeclassP(c, (c.get("fnname") ?? null)))
           ? (
-            al_truthy(xcbPureTailP(c, c.get("lmap").get(tgt), 0n))
+            al_truthy(xcbPureTailP(c, ((c.get("lmap") ?? null).get(tgt) ?? null), 0n))
               ? xcbPureTailP(c, al_wrap((idx + 1n)), 0n)
               : null
           )
@@ -1383,7 +1385,7 @@ function xcbJccOut(c0, c1, st, ins, idx, dec, tgt, local) {
   if ((dec === 0n)) {
     return [c1, st, 0n, null];
   } else if (al_truthy(local)) {
-    return [c1, st, ((dec === 1n) ? 2n : 1n), c.get("lmap").get(tgt)];
+    return [c1, st, ((dec === 1n) ? 2n : 1n), ((c.get("lmap") ?? null).get(tgt) ?? null)];
   } else if ((stringp(tgt) && al_equal(xctRtKind(tgt), "abort"))) {
     return [c1, st, ((dec === 1n) ? 3n : 0n), null];
   } else if (stringp(tgt)) {
@@ -1402,15 +1404,15 @@ function xcbJtblIdxs(c) {
       return xavAppendFast((pairp(jt) ? tail(jt) : null), acc);
     }),
     null,
-    c.get("jtbls")
+    (c.get("jtbls") ?? null)
   );
   return xavListFold(
     ((acc, tg) => {
       const k = (numberp(tg) ? tg : ((stringp(tg) && (al_len(tg) > 0n) && al_truthy(xavAllDigitsP(tg, 0n, al_len(tg)))) ? xcbDigits(tg, 0n, 0n) : null));
-      if ((al_eq(acc, sym("bad")) || (k === null) || (!c.get("lmap").has(k)))) {
+      if ((al_eq(acc, sym("bad")) || (k === null) || (!(c.get("lmap") ?? null).has(k)))) {
         return sym("bad");
       } else {
-        return cons(c.get("lmap").get(k), acc);
+        return cons(((c.get("lmap") ?? null).get(k) ?? null), acc);
       }
     }),
     null,
@@ -1428,8 +1430,10 @@ function xcbStepJmp(c, st, ins, idx) {
     } else {
       return [xctViol(c, (xcbWhere(c, idx) + ": ret with unbalanced or untracked stack (fail closed)")), st, 3n, null];
     }
-  } else if ((((op === 7n) || (op === 8n)) && numberp(nth(1n, ins)) && c.get("lmap").has(nth(1n, ins)))) {
-    return [c, st, 2n, c.get("lmap").get(nth(1n, ins))];
+  } else if ((((op === 7n) || (op === 8n)) &&
+    numberp(nth(1n, ins)) &&
+    (c.get("lmap") ?? null).has(nth(1n, ins)))) {
+    return [c, st, 2n, ((c.get("lmap") ?? null).get(nth(1n, ins)) ?? null)];
   } else if (((op === 7n) && stringp(nth(1n, ins)))) {
     return [xcbTail(c, st, nth(1n, ins), idx), st, 3n, null];
   } else if ((op === 59n)) {
@@ -1597,21 +1601,21 @@ function xcbStep(c, st, ins, idx) {
 /** Join state st into the entry state of the label at instruction index j, queueing it when it changed. */
 /** @param {XaiCfgMap} c @param {bigint} j @returns {XaiCfgMap} */
 function xcbPropagate(c, j, st) {
-  const old = c.get("states").get(j);
+  const old = ((c.get("states") ?? null).get(j) ?? null);
   const nst = xcbJoin(old, [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), new Map()]);
   if (((!(old === null)) && al_equal(xcbSer(old), xcbSer(nst)))) {
     return c;
   } else {
-    return mapPut(mapPut(mapPut(c, "states", mapPut(c.get("states"), j, nst)), "work", cons(j, c.get("work"))), "chg", true);
+    return mapPut(mapPut(mapPut(c, "states", mapPut((c.get("states") ?? null), j, nst)), "work", cons(j, (c.get("work") ?? null))), "chg", true);
   }
 }
 
 /** Walk straight-line code from index i with state st until a stop, a jump, or fallthrough into a label. */
 /** @param {XaiCfgMap} c @param {bigint} i @param {bigint} start @returns {XaiCfgMap} */
 function xcbWalk(c, st, i, start) {
-  const iv = c.get("iv");
+  const iv = (c.get("iv") ?? null);
   if ((i >= al_len(iv))) {
-    return xctViol(c, ("[B] " + c.get("fnname") + ": control falls off the end of the function"));
+    return xctViol(c, ("[B] " + (c.get("fnname") ?? null) + ": control falls off the end of the function"));
   } else if (((i > start) && numberp(nth(0n, al_at(iv, i))) && (nth(0n, al_at(iv, i)) === 0n))) {
     return xcbPropagate(c, i, st);
   } else if (((i === start) && (xavListLen(mapKeys(al_at(st, 3n))) === 0n))) {
@@ -1643,18 +1647,18 @@ function xcbEntryVns(start, r, m) {
 /** Drain the worklist (bounded; failing to converge is a violation). */
 /** @param {XaiCfgMap} c @param {bigint} n @returns {XaiCfgMap} */
 function xcbWorkLoop(c, n) {
-  const w = c.get("work");
+  const w = (c.get("work") ?? null);
   if ((w === null)) {
     return c;
   } else if ((n > 20000n)) {
     return xctViol(
       mapPut(c, "check", true),
-      ("[B] " + c.get("fnname") + ": taint fixpoint did not converge (fail closed)")
+      ("[B] " + (c.get("fnname") ?? null) + ": taint fixpoint did not converge (fail closed)")
     );
   } else {
     const j = head(w);
     const c1 = mapPut(c, "work", tail(w));
-    return xcbWorkLoop(xcbWalk(c1, c1.get("states").get(j), j, j), al_wrap((n + 1n)));
+    return xcbWorkLoop(xcbWalk(c1, ((c1.get("states") ?? null).get(j) ?? null), j, j), al_wrap((n + 1n)));
   }
 }
 
@@ -1664,10 +1668,10 @@ function xcbCheckPass(c) {
   const c1 = mapPut(c, "check", true);
   return xavListFold(
     ((acc, j) => {
-      return xcbWalk(acc, acc.get("states").get(j), j, j);
+      return xcbWalk(acc, ((acc.get("states") ?? null).get(j) ?? null), j, j);
     }),
     c1,
-    mapKeys(c1.get("states"))
+    mapKeys((c1.get("states") ?? null))
   );
 }
 
@@ -1692,14 +1696,14 @@ function xcbFrameKeys() {
 /** Analyze MIR function lbl from entry state st to its fixpoint plus a checking pass: (values c exit-state). */
 /** @param {XaiCfgMap} c @param {string} lbl */
 function xcbRunFn(c, lbl, st) {
-  const ent = c.get("mfns").get(lbl);
+  const ent = ((c.get("mfns") ?? null).get(lbl) ?? null);
   const iv = vec(...(nth(4n, ent)));
   const c0 = xctCopyKeys(new Map(), c, xcbFrameKeys());
-  const c1 = mapPut(mapPut(mapPut(mapPut(c, "fn", lbl), "fnname", al_map_get_or(c.get("mnames"), lbl, lbl)), "iv", iv), "lmap", xcbIndexLabels(iv, 0n, new Map()));
+  const c1 = mapPut(mapPut(mapPut(mapPut(c, "fn", lbl), "fnname", al_map_get_or((c.get("mnames") ?? null), lbl, lbl)), "iv", iv), "lmap", xcbIndexLabels(iv, 0n, new Map()));
   const c2 = mapPut(mapPut(mapPut(mapPut(mapPut(c1, "jtbls", ((xavListLen(ent) > 5n) ? nth(5n, ent) : null)), "states", mapPut(new Map(), 0n, st)), "work", [0n]), "exit", null), "check", null);
   const c3 = xcbWorkLoop(c2, 0n);
   const c4 = xcbCheckPass(c3);
-  const ex = c4.get("exit");
+  const ex = (c4.get("exit") ?? null);
   return [xctCopyKeys(c4, c0, xcbFrameKeys()), ex];
 }
 
@@ -1708,7 +1712,7 @@ function xcbRunFn(c, lbl, st) {
 function xcbWidenMap(m) {
   return xavListFold(
     ((acc, k) => {
-      return mapPut(acc, k, xctWiden(m.get(k)));
+      return mapPut(acc, k, xctWiden((m.get(k) ?? null)));
     }),
     new Map(),
     mapKeys(m)
@@ -1718,16 +1722,20 @@ function xcbWidenMap(m) {
 /** Interprocedural call of MIR function lbl, memoized per round by entry register context (see xct-call-fn). */
 /** @param {XaiCfgMap} c @param {string} lbl */
 function xcbCallFn(c, lbl, st0) {
-  const n = al_map_get_or(c.get("nctx"), lbl, 0n);
+  const n = al_map_get_or((c.get("nctx") ?? null), lbl, 0n);
   const st = ((n >= 16n) ? [xcbWidenMap(al_at(st0, 0n)), al_at(st0, 1n), al_at(st0, 2n), new Map()] : st0);
   const key = (lbl + "|" + xcbSerMap(al_at(st, 0n)));
-  if ((c.get("rdone").has(key) || c.get("inprog").has(key))) {
-    return [c, c.get("memo").get(key)];
+  if (((c.get("rdone") ?? null).has(key) || (c.get("inprog") ?? null).has(key))) {
+    return [c, ((c.get("memo") ?? null).get(key) ?? null)];
   } else {
-    const [c2, ex] = xcbRunFn(mapPut(mapPut(c, "nctx", mapPut(c.get("nctx"), lbl, al_wrap((n + 1n)))), "inprog", mapPut(c.get("inprog"), key, true)), lbl, st);
-    const old = c2.get("memo").get(key);
-    const c3 = ((c2.get("memo").has(key) && al_equal(xcbSer(old), xcbSer(ex))) ? c2 : mapPut(c2, "mchg", true));
-    return [mapPut(mapPut(mapPut(c3, "memo", mapPut(c3.get("memo"), key, ex)), "rdone", mapPut(c3.get("rdone"), key, true)), "inprog", mapDel(c3.get("inprog"), key)), ex];
+    const [c2, ex] = xcbRunFn(mapPut(mapPut(c, "nctx", mapPut((c.get("nctx") ?? null), lbl, al_wrap((n + 1n)))), "inprog", mapPut((c.get("inprog") ?? null), key, true)), lbl, st);
+    const old = ((c2.get("memo") ?? null).get(key) ?? null);
+    const c3 = (
+      ((c2.get("memo") ?? null).has(key) && al_equal(xcbSer(old), xcbSer(ex)))
+        ? c2
+        : mapPut(c2, "mchg", true)
+    );
+    return [mapPut(mapPut(mapPut(c3, "memo", mapPut((c3.get("memo") ?? null), key, ex)), "rdone", mapPut((c3.get("rdone") ?? null), key, true)), "inprog", mapDel((c3.get("inprog") ?? null), key)), ex];
   }
 }
 
@@ -1735,17 +1743,17 @@ function xcbCallFn(c, lbl, st0) {
 /** @param {XaiCfgMap} c @param {string} lbl @param {bigint} n @returns {XaiCfgMap} */
 function xcbRounds(c, lbl, st, n) {
   const sv = al_map_get_or(c, "sver", 0n);
-  const gs0 = xcbSerMap(c.get("gs"));
+  const gs0 = xcbSerMap((c.get("gs") ?? null));
   const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c, "viol", null), "vseen", new Map()), "rdone", new Map()), "mchg", null), "inprog", new Map()), "nctx", new Map());
   const [c2, ex] = xcbCallFn(c1, lbl, st);
-  if (((!al_truthy(c2.get("mchg"))) &&
+  if (((!(al_truthy((c2.get("mchg") ?? null)))) &&
     (sv === al_map_get_or(c2, "sver", 0n)) &&
-    al_equal(gs0, xcbSerMap(c2.get("gs"))))) {
+    al_equal(gs0, xcbSerMap((c2.get("gs") ?? null))))) {
     return c2;
   } else if ((n > 40n)) {
     return mapPut(c2, "viol", cons(
       ("[B] " + lbl + ": interprocedural taint rounds did not converge (fail closed)"),
-      c2.get("viol")
+      (c2.get("viol") ?? null)
     ));
   } else {
     return xcbRounds(c2, lbl, st, al_wrap((n + 1n)));
@@ -1848,7 +1856,7 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls) {
 );
   const lbl = (mfns.has(want) ? want : ((byAir === null) ? null : xavListFold(
     ((acc, l) => {
-      if (al_equal(mnames.get(l), byAir)) {
+      if (al_equal((mnames.get(l) ?? null), byAir)) {
         return l;
       } else {
         return acc;
@@ -1857,7 +1865,7 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls) {
     null,
     labels
   )));
-  const f = ((byAir === null) ? null : fns.get(byAir));
+  const f = ((byAir === null) ? null : (fns.get(byAir) ?? null));
   const kinds = (
     (f === null)
       ? xcbRawKinds(idxs)
@@ -1892,7 +1900,7 @@ function xcbCheckMir(lmod, mir, want, idxs, ovr, declass, rtTbls) {
   } else {
     const c0 = mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "mfns", mfns), "mnames", mnames), "rt", rtTbls), "gs", new Map());
     const [c1, avs] = xctEntryArgsLoop(c0, kinds, 0n, idxs, ovr, null);
-    const viols = reverse((xcbRounds(c1, lbl, xcbEntryState(avs), 0n)).get("viol"));
+    const viols = reverse(((xcbRounds(c1, lbl, xcbEntryState(avs), 0n)).get("viol") ?? null));
     return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols];
   }
 }

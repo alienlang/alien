@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -28,8 +28,16 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
   }
   return Uint8Array.from(out);
 }
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 
 /**
@@ -752,6 +760,66 @@ function xarT12PrescanFlags(forms, stbl) {
     return mapPut(s1, "__has_refine", true);
   } else {
     return s1;
+  }
+}
+
+/** True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`. */
+/** @param {string} klow @param {string} kstem @returns {boolean} */
+function xarT15KstemCollP(fields, klow, kstem, kw) {
+  if ((!pairp(fields))) {
+    return null;
+  } else if (al_truthy((() => {
+    const k2 = al_str(head(head(fields)));
+    return (
+      al_bool((!(al_equal(stringDowncase(k2), klow)))) &&
+      al_equal(xarPascalIdent(al_sub(k2, 1n, al_len(k2)), kw), kstem)
+    );
+  })())) {
+    return true;
+  } else {
+    return xarT15KstemCollP(tail(fields), klow, kstem, kw);
+  }
+}
+
+/** Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings. */
+function xarT15MatchPatSt(pat, st) {
+  if ((symbolp(pat) && (!(pat === null)) && (!(al_eq(pat, true))))) {
+    const low = stringDowncase(al_str(pat));
+    if ((al_equal(low, "_") || al_equal(low, "else"))) {
+      return st;
+    } else {
+      return xarT15Var(st, pat, null);
+    }
+  } else if ((pairp(pat) && symbolp(head(pat)) && (!(head(pat) === null)))) {
+    const sig = xarT15Find(
+      (st.get("registry") ?? null),
+      "sig/",
+      head(pat),
+      (st.get("scope") ?? null),
+      (st.get("imports") ?? null)
+    );
+    return xarT15MatchPatFields(tail(pat), (al_truthy(sig) ? head(tail(sig)) : null), st);
+  } else {
+    return st;
+  }
+}
+
+/** Bind constructor pattern field variables to their variant field types (or nil when untyped/nested). */
+// local
+function xarT15MatchPatFields(ps, ftys, st) {
+  if ((!pairp(ps))) {
+    return st;
+  } else {
+    const p = head(ps);
+    const ft = (pairp(ftys) ? head(ftys) : null);
+    return xarT15MatchPatFields(tail(ps), (pairp(ftys) ? tail(ftys) : null), (
+      (symbolp(p) &&
+        (!(p === null)) &&
+        (!(al_eq(p, true))) &&
+        (!(al_equal(stringDowncase(al_str(p)), "_"))))
+        ? xarT15Var(st, p, ft)
+        : xarT15MatchPatSt(p, st)
+    ));
   }
 }
 

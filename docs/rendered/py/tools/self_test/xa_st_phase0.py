@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 108 fns, 0 structs | 11 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -491,22 +491,95 @@ def xat_sl_def_name(s, i, n):
     nm, _e = xat_sl_token(s, (al_wrap((j + 1)) if ((j < n) and al_num_eq(al_at(s, j), 40)) else j), n)
     return nm
 
-# Parse an `impl` header `(Trait Type)` at i into `(values trait type end)` (trait nil when malformed); a compound
-# type keeps its raw source text so distinct instantiations never share a scope.
+# Parse an `impl` header at i into `(values trait types end)` (trait nil when malformed): the concrete
+# `(Trait T1 ... Tn)` or, for a parameterized `(impl (vars ...) (Trait P1 ... Pn) ...)`, the trait application after
+# the variable list (the shared Wave-T15 rule: the second element is a list headed by a symbol that is no
+# definition keyword and no keyword). Each target keeps its raw source text, the tuple space-joined, so distinct
+# instantiations never share a scope and a single-target key reads exactly as before.
 # local
 def xat_sl_impl_hdr(s, i, n):
     j = xat_sl_ws(s, i, n)
     if ((j >= n) or (not al_num_eq(al_at(s, j), 40))):
         return (None, None, j)
     else:
-        tr, te = xat_sl_token(s, al_wrap((j + 1)), n)
-        k = xat_sl_ws(s, te, n)
-        ke = (-1 if (tr is None) else xat_sl_skip_datum(s, k, n))
-        cl = (n if (ke < 0) else xat_sl_ws(s, ke, n))
-        if ((cl >= n) or (not al_num_eq(al_at(s, cl), 41))):
-            return (None, None, j)
+        xe = xat_sl_skip_datum(s, j, n)
+        k = (n if (xe < 0) else xat_sl_ws(s, xe, n))
+        if al_truthy(xat_sl_pimpl_y_p(s, k, n)):
+            return xat_sl_hdr_list(s, k, n)
         else:
-            return (tr, al_sub(s, k, ke), al_wrap((cl + 1)))
+            return xat_sl_hdr_list(s, j, n)
+
+# Report whether the datum at k is a list headed by a symbol that is no definition keyword (by base name) and no
+# keyword: the trait application of a parameterized impl.
+# local
+def xat_sl_pimpl_y_p(s, k, n):
+    return (
+        (
+            (
+                lambda h, _he:
+                    (
+                        al_bool((not (h is None))) and
+                        (
+                            al_bool((al_len(h) > 0)) and
+                            (
+                                al_bool((not al_num_eq(al_at(h, 0), 58))) and
+                                al_bool((not al_truthy(xat_sl_def_head_p(string_downcase(xat_sl_base_name(h))))))
+                            )
+                        )
+                    )
+            )(*(xat_sl_token(s, al_wrap((k + 1)), n)))
+            if al_num_eq(al_at(s, k), 40)
+            else None
+        )
+        if (k < n)
+        else None
+    )
+
+# Base name of a possibly module-qualified symbol text: everything after its last `/`.
+# local
+def xat_sl_base_name(h):
+    sl = xat_sl_last_slash(h, 0, -1)
+    if (sl < 0):
+        return h
+    else:
+        return al_sub(h, al_wrap((sl + 1)), al_len(h))
+
+# Index of the last `/` of a string, or -1.
+# local
+def xat_sl_last_slash(h, i, best):
+    if (i >= al_len(h)):
+        return best
+    elif al_num_eq(al_at(h, i), 47):
+        return xat_sl_last_slash(h, al_wrap((i + 1)), i)
+    else:
+        return xat_sl_last_slash(h, al_wrap((i + 1)), best)
+
+# Read the trait application list at j as `(values trait "T1 ... Tn" end)`, trait nil when malformed or empty.
+# local
+def xat_sl_hdr_list(s, j, n):
+    tr, te = xat_sl_token(s, al_wrap((j + 1)), n)
+    if (tr is None):
+        return (None, None, j)
+    else:
+        return xat_sl_hdr_tys(s, te, n, tr, None, j)
+
+# Collect the raw target texts of a trait application up to its `)`.
+# local
+def xat_sl_hdr_tys(s, i, n, tr, acc, j0):
+    k = xat_sl_ws(s, i, n)
+    if (k >= n):
+        return (None, None, j0)
+    elif al_num_eq(al_at(s, k), 41):
+        if (acc is None):
+            return (None, None, j0)
+        else:
+            return (tr, string_join(reverse(acc), " "), al_wrap((k + 1)))
+    else:
+        ke = xat_sl_skip_datum(s, k, n)
+        if (ke < 0):
+            return (None, None, j0)
+        else:
+            return xat_sl_hdr_tys(s, ke, n, tr, cons(al_sub(s, k, ke), acc), j0)
 
 # Classify the list at j by its head: a definition is recorded as `(vec scope name start end)` and skipped whole (so
 # quoted templates inside it never count), `module`/`impl` bodies are walked at their allowed depth, and any other list
@@ -1508,6 +1581,20 @@ def xat_sl_selfcheck_scan():
             xat_sl_expect("module-long", rt0, [cons("src/a.aln", ("(module m\n" + big + ")\n"))], "(mod \"m\") \"xa-big\": 155 LOC"),
             xat_sl_expect("module-ratcheted", xat_sl_rt(0, "", " (\"src/a.aln\" (mod \"m\") \"xa-big\" 170)"), [cons("src/a.aln", ("(module m\n" + big + ")\n"))], None),
             xat_sl_expect("impl-long", rt0, [cons("src/a.aln", ("(impl (Show i64)\n" + big + ")\n"))], "(impl \"Show\" \"i64\") \"xa-big\": 155 LOC"),
+            xat_sl_expect("impl-nary-long", rt0, [cons("src/a.aln", ("(impl (Convert i64 str)\n" + big + ")\n"))], "(impl \"Convert\" \"i64 str\") \"xa-big\": 155 LOC"),
+            xat_sl_expect("impl-param-151", rt0, [
+                cons(
+                    "src/a.aln",
+                    ("(impl ((a Show) b) (Convert (pair a b) str)\n" + xat_sl_fake_fn("def", "xa-p", 151) + ")\n")
+                )
+            ], "(impl \"Convert\" \"(pair a b) str\") \"xa-p\": 151 LOC"),
+            xat_sl_expect("impl-param-150-ok", rt0, [
+                cons(
+                    "src/a.aln",
+                    ("(impl (a) (Seq (list a))\n  (:type Elem a)\n" + xat_sl_fake_fn("def", "xa-p", 150) + ")\n")
+                )
+            ], None),
+            xat_sl_expect("impl-defminus-151", rt0, [cons("src/a.aln", ("(impl (T i64)\n" + xat_sl_fake_fn("def-", "xa-q", 151) + ")\n"))], "(impl \"T\" \"i64\") \"xa-q\": 151 LOC"),
             xat_sl_expect("mod-impl-long", rt0, [cons("lib/a.aln", ("(module m\n  (impl (Ord str)\n" + big + "))\n"))], "(mod-impl \"m\" \"Ord\" \"str\") \"xa-big\": 155 LOC"),
             xat_sl_expect("generic-long", rt0, [cons("tools/t.aln", xat_sl_fake_fn("def", "(xa-gen a !e)", 155))], "top \"xa-gen\": 155 LOC"),
             xat_sl_expect("defmacro-long", rt0, [cons("tools/t.aln", xat_sl_fake_fn("defmacro", "xa-mac", 151))], "top \"xa-mac\": 151 LOC")

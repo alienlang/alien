@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 41 fns, 0 structs | 10 effectful]
+// [Alien pure view (ts) | 42 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -217,12 +217,12 @@ function xalStSigsReader(): string | null {
   const extE3: XalStranypair = cons("um", cons(2n, cons(1n, 257n)));
   const extStr = xalFormatExterns([extE0, extE1, extE2, extE3]);
   if ((!((al_len(df) === 4n) &&
-    (df.get("g-str") === 0n) &&
-    (df.get("after-str") === 1n) &&
-    (df.get("add-two") === 2n) &&
-    (df.get("zero-nil") === 0n)))) {
+    ((df.get("g-str") ?? null) === 0n) &&
+    ((df.get("after-str") ?? null) === 1n) &&
+    ((df.get("add-two") ?? null) === 2n) &&
+    ((df.get("zero-nil") ?? null) === 0n)))) {
     return "Self-test failed: bad defuns map";
-  } else if ((!((al_len(ldf) === 1n) && (ldf.get("helper") === 0n)))) {
+  } else if ((!((al_len(ldf) === 1n) && ((ldf.get("helper") ?? null) === 0n)))) {
     return "Self-test failed: bad local-defuns map";
   } else if ((!(refs.has("*ext-g*") && refs.has("ext-fn")))) {
     return "Self-test failed: missing referenced_syms";
@@ -272,12 +272,12 @@ function xalStSigsModule(): string | null {
   const mldf = al_at(msig, 1n);
   const mimps = al_at(msig, 4n);
   if ((!((al_len(mdf) === 2n) &&
-    (mdf.get("util.math/add") === 2n) &&
-    (mdf.get("util.math/typed") === 2n)))) {
+    ((mdf.get("util.math/add") ?? null) === 2n) &&
+    ((mdf.get("util.math/typed") ?? null) === 2n)))) {
     return "Self-test failed: bad module exported defuns map";
   } else if ((!((al_len(mldf) === 2n) &&
-    (mldf.get("util.math/priv") === 1n) &&
-    (mldf.get("util.math/unexp") === 0n)))) {
+    ((mldf.get("util.math/priv") ?? null) === 1n) &&
+    ((mldf.get("util.math/unexp") ?? null) === 0n)))) {
     return "Self-test failed: bad module local-defuns map";
   } else if ((!(mimps.has("base") && mimps.has("helper")))) {
     return "Self-test failed: missing module imports";
@@ -348,8 +348,8 @@ function xalStSigsCache(): string | null {
     al_equal(sD1, sD2) ||
     al_equal(sD1, sD3) ||
     al_equal(sD1, sD4) ||
-    (!(al_equal(al_at(cmap1.get("u.aln"), 7n), sA1))) ||
-    (stringFind(al_at(cmap1.get("u.aln"), 10n), fTok, 0n) < 0n))) {
+    (!(al_equal(al_at((cmap1.get("u.aln") ?? null), 7n), sA1))) ||
+    (stringFind(al_at((cmap1.get("u.aln") ?? null), 10n), fTok, 0n) < 0n))) {
     return "Self-test failed: XSG8 decl signature or pruned-refs round-trip mismatch";
   } else {
     return null;
@@ -389,11 +389,11 @@ function xalStSigsUnique(): string | null {
     "4444444444444444444444444444444444444444444444444444444444444444"
   );
   const umapMod = xalUnpackU64Map(al_at(sumMod, 8n));
-  if (((!(al_equal(umapU.get("mut"), 1n))) ||
+  if (((!(al_equal((umapU.get("mut") ?? null), 1n))) ||
     umapS.has("mut") ||
     al_equal(al_at(sumU, 7n), al_at(sumS, 7n)) ||
-    (!(al_equal(umapM.get("mfn"), 10n))) ||
-    (!(al_equal(umapMod.get("um/mu"), 1n))) ||
+    (!(al_equal((umapM.get("mfn") ?? null), 10n))) ||
+    (!(al_equal((umapMod.get("um/mu") ?? null), 1n))) ||
     umapMod.has("um/hu"))) {
     return "Self-test failed: !unique umask extraction or hash invalidation";
   } else if (((!(al_equal(extU, "((\"mut\" 1 . 1))\n"))) || (!(al_equal(extS, "((\"mut\" . 1))\n"))))) {
@@ -478,16 +478,16 @@ function xalStSigsEffects(): string | null {
   const cblob = xalEncSigEntries(["c.aln"], ccache0, [bytesU32(1n), "XSG8"]);
   const ccache1 = xalDecSigEntries(cblob, 8n, al_len(cblob), 1n, new Map());
   if ((cpmC0.has("cfn") ||
-    (!(al_equal(cpmC1.get("cfn"), 1n))) ||
+    (!(al_equal((cpmC1.get("cfn") ?? null), 1n))) ||
     al_equal(al_at(sumC0, 7n), al_at(sumC1, 7n)) ||
-    (!(al_equal(cpmC2.get("cret"), 258n))) ||
-    (!(al_equal(cpmC3.get("cnil"), 129n))) ||
-    (!(al_equal(cpmCm.get("cm/cpub"), 16n))) ||
+    (!(al_equal((cpmC2.get("cret") ?? null), 258n))) ||
+    (!(al_equal((cpmC3.get("cnil") ?? null), 129n))) ||
+    (!(al_equal((cpmCm.get("cm/cpub") ?? null), 16n))) ||
     cpmCm.has("cm/chid") ||
-    (!(al_equal(al_at(ccache1.get("c.aln"), 9n), al_at(sumC1, 9n)))) ||
-    (!(al_equal(cpmF1.get("f1"), 512n))) ||
-    (!(al_equal(cpmF2.get("f2"), 512n))) ||
-    (!(al_equal(cpmF3.get("f3"), 513n))) ||
+    (!(al_equal(al_at((ccache1.get("c.aln") ?? null), 9n), al_at(sumC1, 9n)))) ||
+    (!(al_equal((cpmF1.get("f1") ?? null), 512n))) ||
+    (!(al_equal((cpmF2.get("f2") ?? null), 512n))) ||
+    (!(al_equal((cpmF3.get("f3") ?? null), 513n))) ||
     al_equal(al_at(sumExt1, 7n), al_at(sumExt2, 7n)) ||
     (!al_truthy(xalCchkMaskValidP(512n))) ||
     (!al_truthy(xalCchkMaskValidP(1023n))) ||
@@ -517,7 +517,10 @@ export function xalRunSelfTestSigs(): string | null {
             xalStSigsPrivacy(),
             () => al_or(
               xalStSigsCache(),
-              () => al_or(xalStSigsUnique(), () => al_or(xalStSigsEffects(), () => xalRunSelfTestT14Tgen()))
+              () => al_or(
+                xalStSigsUnique(),
+                () => al_or(xalStSigsEffects(), () => al_or(xalRunSelfTestT14Tgen(), () => xalRunSelfTestT15()))
+              )
             )
           )
         )
@@ -578,6 +581,45 @@ export function xalRunSelfTestXif(): unknown {
   }
 }
 
+/**
+ * Wave-T15 Feature B: signature stubs carrying record types must follow the record grammar (keyword keys, one type
+ * or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
+ * `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
+ */
+export function xalRunSelfTestT15Records(): unknown {
+  if ((!(al_truthy(xalXifValidStubP(
+    "f",
+    "(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)"
+  ))))) {
+    return "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub";
+  } else if ((!(al_truthy(xalXifValidStubP("g", "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)"))))) {
+    return "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub";
+  } else if ((!(al_truthy(xalXifValidStubP("f", "(def f ((record i64)) -> i64 nil)")) &&
+    al_truthy(xalXifValidStubP("g", "(def g (record x) -> i64 nil)"))))) {
+    return "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type";
+  } else if (al_truthy(xalXifValidStubP("f", "(def f ((c (record (:a i64) &open t))) -> i64 nil)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable";
+  } else if (al_truthy(xalXifValidStubP("f", "(def f ((c (record (:k)))) -> i64 nil)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)";
+  } else if (al_truthy(xalXifValidStubP("f", "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key";
+  } else if (al_truthy(xalXifValidStubP("f", "(def f ((c (record &open (:k i64)))) -> i64 nil)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open";
+  } else if (al_truthy(xalXifValidStubP("f", "(def f ((c (record (k i64)))) -> i64 nil)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key";
+  } else if (al_truthy(xalXifValidStubP("f", "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)"))) {
+    return "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record";
+  } else if ((!(al_truthy(xalXifValidMetaP("(__xa_xif_feat \"t15\")"))))) {
+    return "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker";
+  } else if (al_truthy(xalXifValidMetaP("(__xa_xif_feat \"t99\")"))) {
+    return "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker";
+  } else if ((!(xalXifMetaDupKey("(__xa_xif_feat \"t15\")") === null))) {
+    return "Self-test failed: the t15 feature marker got a duplicate-detection key";
+  } else {
+    return null;
+  }
+}
+
 /** Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types. */
 export function xalRunSelfTestT7Types(): unknown {
   const stubOpt = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)";
@@ -608,14 +650,14 @@ export function xalRunSelfTestT7Types(): unknown {
     return "Self-test failed: xal-xif-valid-stub-p accepted non-symbol generic header";
   } else if (al_truthy(xalXifValidStubP("bad-dot", "(def (bad-dot a) (x) nil . tail)"))) {
     return "Self-test failed: xal-xif-valid-stub-p accepted improper stub list";
-  } else if ((!(((al_at(sigEff, 0n)).get("option-map") === 2n) &&
+  } else if ((!((((al_at(sigEff, 0n)).get("option-map") ?? null) === 2n) &&
     (!(al_at(sigEff, 9n)).has("option-map")) &&
-    ((al_at(sigIoe, 0n)).get("option-map") === 2n) &&
-    ((al_at(sigIoe, 9n)).get("option-map") === 1n) &&
-    ((al_at(sigRev, 0n)).get("rev-cap") === 1n) &&
-    ((al_at(sigRev, 9n)).get("rev-cap") === 8n) &&
-    ((al_at(sigMod, 0n)).get("em/om") === 2n) &&
-    ((al_at(sigMod, 9n)).get("em/om") === 1n) &&
+    (((al_at(sigIoe, 0n)).get("option-map") ?? null) === 2n) &&
+    (((al_at(sigIoe, 9n)).get("option-map") ?? null) === 1n) &&
+    (((al_at(sigRev, 0n)).get("rev-cap") ?? null) === 1n) &&
+    (((al_at(sigRev, 9n)).get("rev-cap") ?? null) === 8n) &&
+    (((al_at(sigMod, 0n)).get("em/om") ?? null) === 2n) &&
+    (((al_at(sigMod, 9n)).get("em/om") ?? null) === 1n) &&
     (al_len(al_at(xalScanSigs("(def (. a) (x) x)\n(def (g . b) (x) x)\n"), 0n)) === 0n)))) {
     return "Self-test failed: XSG8 scanner missed generic/effect-poly def arity, cap mask, or malformed header rejection";
   } else if (al_equal(dhT1, dhT2)) {
@@ -642,7 +684,7 @@ export function xalRunSelfTestT7Types(): unknown {
         kt2(mt2)(xalIfaceHeaderKey(srcT7b, "t2")),
         kt3(mt3)(xalIfaceHeaderKey(srcT7c, "t3"))
       ),
-      ((!(al_truthy(me1) && al_truthy(me2) && al_equal(ke1, ke2) && (!(al_equal(ke1, "e1"))))) ? "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit" : (((!al_truthy(me3)) || al_equal(ke1, ke3)) ? "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change" : (((!al_truthy(me4)) || al_equal(ke1, ke4)) ? "Self-test failed: xal-iface-header-key missed fn effect param change" : (((!al_truthy(mc1)) || (!al_truthy(mc2)) || al_equal(kc1, kc2)) ? "Self-test failed: xal-iface-header-key missed !io -> !net cap change" : ((!(al_truthy(mt1) && al_truthy(mt2) && al_equal(kt1, kt2) && (!(al_equal(kt1, "t1"))))) ? "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit" : (((!al_truthy(mt3)) || al_equal(kt1, kt3)) ? "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change" : xalRunSelfTestT7MultiUnitEff()))))))
+      ((!(al_truthy(me1) && al_truthy(me2) && al_equal(ke1, ke2) && (!(al_equal(ke1, "e1"))))) ? "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit" : (((!al_truthy(me3)) || al_equal(ke1, ke3)) ? "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change" : (((!al_truthy(me4)) || al_equal(ke1, ke4)) ? "Self-test failed: xal-iface-header-key missed fn effect param change" : (((!al_truthy(mc1)) || (!al_truthy(mc2)) || al_equal(kc1, kc2)) ? "Self-test failed: xal-iface-header-key missed !io -> !net cap change" : ((!(al_truthy(mt1) && al_truthy(mt2) && al_equal(kt1, kt2) && (!(al_equal(kt1, "t1"))))) ? "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit" : (((!al_truthy(mt3)) || al_equal(kt1, kt3)) ? "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change" : al_or(xalRunSelfTestT15Records(), () => xalRunSelfTestT7MultiUnitEff())))))))
     );
   }
 }
@@ -695,7 +737,7 @@ export function xalRunSelfTestT7MultiUnitEff(): unknown {
         kn2(mn2)(xalIfaceHeaderKey(srcU0NoretIoe, "an2"))
       ),
       ((stringFind(xifForU1, ("(xif-sig \"apply-e\" 2 " + stubAe + ")"), 0n) < 0n) ? "Self-test failed: multi-unit XIF1 did not propagate apply-e effect-poly stub to caller unit" : ((cmU0E.has("apply-e") ||
-        (!(cmU0Ioe.get("apply-e") === 1n)) ||
+        (!((cmU0Ioe.get("apply-e") ?? null) === 1n)) ||
         al_equal(al_at(sumU0E, 7n), al_at(sumU0Ioe, 7n))) ? "Self-test failed: XSG8 cmask or decl-hash missed apply-e !e -> (!io !e) change" : ((!(al_truthy(ma1) && al_truthy(ma2) && al_equal(ka1, ka2) && (!(al_equal(ka1, "ae1"))))) ? "Self-test failed: xal-iface-header-key changed on apply-e body-only edit" : (((!al_truthy(ma3)) || al_equal(ka1, ka3)) ? "Self-test failed: xal-iface-header-key missed apply-e !e -> (!io !e) invalidation" : (((!al_truthy(mn1)) || (!al_truthy(mn2)) || al_equal(kn1, kn2)) ? "Self-test failed: xal-iface-header-key missed no-ret apply-e !e -> (!io !e) invalidation" : xalRunSelfTestW8Fixes())))))
     );
   }
@@ -744,7 +786,7 @@ export function xalRunSelfTestW8Fixes(): unknown {
       _op4(e4)(xalParseCli(["--no-typecheck", "--strict-types"], baseOpts)),
       _xo(eXao1Hi)(xalParseXao1(xao1Hi))
     ),
-    ((!(cmStr.get("f") === 1n)) ? "Self-test failed: XSG8 missed !io after string literal return type" : ((cmSb1.has("f") || cmSb2.has("f")) ? "Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause" : (((!al_truthy(xalUnitMayHaveIfaceP(mvSrc))) || (!al_truthy(mmv)) || (!(al_equal(kmv, "mv1")))) ? "Self-test failed: untyped (values ...) must trigger XIF1 extraction" : ((!(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkOk, cexpIo, new Map()) === null)) ? "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass" : (((!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkHi, cexpIo, new Map()), wantBad))) ||
+    ((!((cmStr.get("f") ?? null) === 1n)) ? "Self-test failed: XSG8 missed !io after string literal return type" : ((cmSb1.has("f") || cmSb2.has("f")) ? "Self-test failed: XSG8 misparsed sole-body !io or (!io) as capability clause" : (((!al_truthy(xalUnitMayHaveIfaceP(mvSrc))) || (!al_truthy(mmv)) || (!(al_equal(kmv, "mv1")))) ? "Self-test failed: untyped (values ...) must trigger XIF1 extraction" : ((!(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkOk, cexpIo, new Map()) === null)) ? "Self-test failed: bit-16 clo-ok flag in obj-cchk must allow verified effect-poly closure pass" : (((!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkHi, cexpIo, new Map()), wantBad))) ||
       (!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkHiClo, cexpIo, new Map()), wantBad))) ||
       (!(al_equal(xalCheckOneCap(sym("fn"), "noisy", 0n, null, cchkMid, cexpIo, new Map()), wantBad))) ||
       (!(al_equal(xalCheckOneCap(sym("clo"), "noisy", 0n, null, cchkBare, cexpIo, new Map()), wantBad))) ||
@@ -1218,8 +1260,8 @@ export function xalStUniqLinkChecks(): unknown {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
           );
           const cbin = al_at(sMr, 5n);
-          if ((!(uMap.get("f") === 3n))) {
-            return ("Self-test failed: (!unique vec) + !map umask expected 3, got " + al_str(uMap.get("f")));
+          if ((!((uMap.get("f") ?? null) === 3n))) {
+            return ("Self-test failed: (!unique vec) + !map umask expected 3, got " + al_str((uMap.get("f") ?? null)));
           } else if ((stringFind(cbin, (bytesU32(6n) + "helper"), 0n) < 0n)) {
             return "Self-test failed: mod-raw hid top-level external helper";
           } else if ((!(al_truthy(xalMayHaveDefmacroP("(defmacro foo (x) x)"))))) {
@@ -1730,10 +1772,16 @@ export function xalRunSelfTestT14Tgen(): string | null {
     "(__XA_TGEN_RETRY)"
   ];
   const inst = "xfn:m/sort__xat_i64";
-  const o1 = xalStDupObj("o11111111_", [inst, "xfn:m/a"], mapPut(new Map(), "m/sort__xat_i64", 1n));
-  const o2 = xalStDupObj("o22222222_", [inst, "xfn:m/b"], mapPut(new Map(), "m/sort__xat_i64", 1n));
+  const gid = mapPut(mapPut(new Map(), "m/sort__xat_i64", 1n), "__xat_gid:m/sort__xat_i64", 77n);
+  const o1 = xalStDupObj("o11111111_", [inst, "xfn:m/a"], gid);
+  const o2 = xalStDupObj("o22222222_", [inst, "xfn:m/b"], gid);
   const o3 = xalStDupObj("o33333333_", [inst], new Map());
   const o4 = xalStDupObj("o44444444_", ["xfn:m/a"], new Map());
+  const o5 = xalStDupObj("o55555555_", [inst], mapPut(gid, "__xat_gid:m/sort__xat_i64", 78n));
+  const o6 = xalStDupObj("o66666666_", [inst], mapPut(new Map(), "m/sort__xat_i64", 1n));
+  const clo = "xclo:m/sort__xat_str";
+  const o7 = xalStDupObj("o77777777_", [clo], mapPut(new Map(), "__xat_gid:m/sort__xat_str", 5n));
+  const o8 = xalStDupObj("o88888888_", [clo], mapPut(new Map(), "__xat_gid:m/sort__xat_str", 6n));
   if ((!(al_truthy(xalXifValidMetaP(recOk)) &&
     al_truthy(xalXifValidMetaP(recCaps)) &&
     al_truthy(xalXifValidMetaP(noneOk)) &&
@@ -1749,6 +1797,12 @@ export function xalRunSelfTestT14Tgen(): string | null {
     return "Self-test failed: template instances with different exports were folded";
   } else if ((!(al_truthy(xalStHasP(xalCheckDupSyms([cons(0n, o1), cons(1n, o4)]), "is defined by both units"))))) {
     return "Self-test failed: an ordinary symbol defined by two units was accepted";
+  } else if ((!(al_truthy(xalStHasP(xalCheckDupSyms([cons(0n, o1), cons(1n, o5)]), "differs between"))))) {
+    return "Self-test failed: generated instances with different body identities were folded (t15c_comdat_assoc_mismatch_rej)";
+  } else if ((!(al_truthy(xalStHasP(xalCheckDupSyms([cons(0n, o1), cons(1n, o6)]), "differs between"))))) {
+    return "Self-test failed: a generated instance without a body identity was folded";
+  } else if ((!(al_truthy(xalStHasP(xalCheckDupSyms([cons(0n, o7), cons(1n, o8)]), "differs between"))))) {
+    return "Self-test failed: generated closures with different body identities were folded (t15c_comdat_closure_mismatch_rej)";
   } else if ((!(al_truthy(xalComdatSymP(inst)) &&
     al_truthy(xalComdatSymP("xclo:m/sort__xat_str")) &&
     (!al_truthy(xalComdatSymP("xfn:m/sort"))) &&

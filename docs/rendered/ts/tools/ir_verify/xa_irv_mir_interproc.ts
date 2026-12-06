@@ -1,6 +1,9 @@
 // [Alien pure view (ts) | 31 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
@@ -553,7 +556,7 @@ function xavAmirFnLivenessPass(b: bigint, bsum: ReadonlyMap<bigint, unknown>, ma
   if ((b < 0n)) {
     return [lin, chg];
   } else {
-    const v = bsum.get(b);
+    const v = (bsum.get(b) ?? null);
     const cs = al_at(v, 3n);
     const u = ((cs === null) ? al_at(v, 0n) : xavAmirArgEdgesOr(cs, masks, al_at(v, 0n)));
     const nv = (u | (xavAmirSuccLiveOr(al_at(v, 2n), lin, 0n) & (53199n & (al_at(v, 1n) ^ 65535n))));
@@ -586,7 +589,7 @@ function xavAmirFnLivenessFix(nb: bigint, bsum: ReadonlyMap<bigint, unknown>, ma
 function xavAmirFnHasCalleesP(b: bigint, nb: bigint, bsum: ReadonlyMap<bigint, unknown>): boolean {
   if ((b >= nb)) {
     return null;
-  } else if ((!(al_at(bsum.get(b), 3n) === null))) {
+  } else if ((!(al_at((bsum.get(b) ?? null), 3n) === null))) {
     return true;
   } else {
     return xavAmirFnHasCalleesP(al_wrap((b + 1n)), nb, bsum);

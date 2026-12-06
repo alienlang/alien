@@ -110,7 +110,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -120,14 +120,43 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // module acr_otp
 
@@ -613,7 +642,7 @@ func dsupPidsOf[M any](ks []AlSym, ch map[AlSym]AlPid[M], acc []AlPid[M]) []AlPi
 	if (ks == nil) {
 		return acc
 	} else {
-		return dsupPidsOf(alTail(ks), ch, alCons(alGet(ch, alHead(ks)), acc))
+		return dsupPidsOf(alTail(ks), ch, alCons(ch[alHead(ks)], acc))
 	}
 }
 
@@ -633,7 +662,7 @@ func dsupChildrenList[M any](ks []AlSym, ch map[AlSym]AlPid[M], acc []struct{ He
 		return reverse(acc)
 	} else {
 		k := alHead(ks)
-		return dsupChildrenList(alTail(ks), ch, alCons(alCons(k, alGet(ch, k)), acc))
+		return dsupChildrenList(alTail(ks), ch, alCons(alCons(k, ch[k]), acc))
 	}
 }
 
@@ -642,8 +671,8 @@ func dsupChildrenList[M any](ks []AlSym, ch map[AlSym]AlPid[M], acc []struct{ He
 func dsupFindIdByPid[M any](ks []AlSym, ch map[AlSym]AlPid[M], deadPid AlPid[M]) *AlSym {
 	if (ks == nil) {
 		return nil
-	} else if alEqual(alGet(ch, alHead(ks)), deadPid) {
-		return alHead(ks)
+	} else if alEqual(ch[alHead(ks)], deadPid) {
+		return alSliceHeadOpt(ks)
 	} else {
 		return dsupFindIdByPid(alTail(ks), ch, deadPid)
 	}
@@ -1119,7 +1148,7 @@ func tpPopLive[A any, R any](st TpState[A, R]) struct{ Head *TpPending[A, R]; Ta
 	front := tpstateFront(st)
 	back := tpstateBack(st)
 	if ((front == nil) && (back == nil)) {
-		return alCons(nil, st)
+		return struct{ Head *TpPending[A, R]; Tail TpState[A, R] }{Head: nil, Tail: st}
 	} else if (front == nil) {
 		return tpPopLive(updTpstate(st, _front(reverse(back)), _back(nil)))
 	} else {
@@ -1129,7 +1158,7 @@ func tpPopLive[A any, R any](st TpState[A, R]) struct{ Head *TpPending[A, R]; Ta
 		if ((dl > 0) && (sysTimeNs() > dl)) {
 			return tpPopLive(st1)
 		} else {
-			return alCons(task, st1)
+			return struct{ Head *TpPending[A, R]; Tail TpState[A, R] }{Head: task, Tail: st1}
 		}
 	}
 }
@@ -1174,7 +1203,7 @@ func tpFailBusy[A any, R any](ks []AlPid[TpWorkerCmd[A, R]], busy map[AlPid[TpWo
 	if (ks == nil) {
 		return true
 	} else {
-		inf := alGet(busy, alHead(ks))
+		inf := busy[alHead(ks)]
 		send(tpinflightCaller(inf), TpError{Ref: tpinflightRef(inf)})
 		return tpFailBusy(alTail(ks), busy)
 	}
@@ -1419,7 +1448,7 @@ func psEvictFromAll[P any](topics map[AlSym]map[P]bool, ks []AlSym, dead P) map[
 		return topics
 	} else {
 		k := alHead(ks)
-		subs := alGet(topics, k)
+		subs := topics[k]
 		subs1 := func() any { if alHas(subs, dead) { return alDel(subs, dead) }; return subs }()
 		topics1 := func() any { if (alLen(subs1) == 0) { return alDel(topics, k) }; return alPut(topics, k, subs1) }()
 		return psEvictFromAll(topics1, alTail(ks), dead)
@@ -1431,7 +1460,7 @@ func psEvictFromAll[P any](topics map[AlSym]map[P]bool, ks []AlSym, dead P) map[
 func psSubscribedP[P any](topics map[AlSym]map[P]bool, ks []AlSym, who P) bool {
 	if (ks == nil) {
 		return nil
-	} else if alHas(alGet(topics, alHead(ks)), who) {
+	} else if alHas(topics[alHead(ks)], who) {
 		return true
 	} else {
 		return psSubscribedP(topics, alTail(ks), who)
@@ -1471,10 +1500,10 @@ func psFanout[Q any](ks []AlPid[PubSubSubMsg[Q]], topic AlSym, payload Q) bool {
 // !caps: !actors
 func psPrune[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored map[AlPid[PubSubSubMsg[Q]]]int64, who AlPid[PubSubSubMsg[Q]]) map[AlPid[PubSubSubMsg[Q]]]int64 {
 	if (alHas(monitored, who) &&
-		(alGet(monitored, who) > 0) &&
+		(monitored[who] > 0) &&
 		(!(alTruthy(psSubscribedP(topics, mapKeys(topics), who))))) {
-		otpDemonitor(alGet(monitored, who))
-		return alDel(monitored, who)
+		otpDemonitor(monitored[who])
+		return alNarrow[map[AlPid[PubSubSubMsg[Q]]]int64](alDel(monitored, who))
 	} else {
 		return monitored
 	}
@@ -1531,7 +1560,7 @@ func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored m
 		_ = topic
 		subscriber := __xar_v.Sub
 		_ = subscriber
-		subs := func() any { if alHas(topics, topic) { return alGet(topics, topic) }; return map[any]any{} }()
+		subs := func() any { if alHas(topics, topic) { return topics[topic] }; return map[any]any{} }()
 		subs1 := alPut(subs, subscriber, true)
 		topics1 := alPut(topics, topic, subs1)
 		monitored1 := func() any {
@@ -1550,7 +1579,7 @@ func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored m
 		subscriber := __xar_v.Sub
 		_ = subscriber
 		if alHas(topics, topic) {
-			subs := alGet(topics, topic)
+			subs := topics[topic]
 			subs1 := func() any { if alHas(subs, subscriber) { return alDel(subs, subscriber) }; return subs }()
 			topics1 := func() any { if (alLen(subs1) == 0) { return alDel(topics, topic) }; return alPut(topics, topic, subs1) }()
 			return psLoop(topics1, psPrune(topics1, monitored, subscriber))
@@ -1564,7 +1593,7 @@ func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored m
 		payload := __xar_v.Payload
 		_ = payload
 		if alHas(topics, topic) {
-			subs := alGet(topics, topic)
+			subs := topics[topic]
 			psFanout(mapKeys(subs), topic, payload)
 			return psLoop(topics, monitored)
 		} else {
@@ -1593,7 +1622,7 @@ func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored m
 		_ = mr
 		deadPid := alHead(alTail(alTail(__xar_msg)))
 		_ = deadPid
-		if (alTruthy(pidp(deadPid)) && alHas(monitored, deadPid) && alEqual(alGet(monitored, deadPid), mr)) {
+		if (alTruthy(pidp(deadPid)) && alHas(monitored, deadPid) && alEqual(monitored[deadPid], mr)) {
 			return psLoop(psEvictFromAll(topics, mapKeys(topics), deadPid), alDel(monitored, deadPid))
 		} else {
 			return psLoop(topics, monitored)

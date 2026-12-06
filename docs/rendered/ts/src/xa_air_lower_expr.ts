@@ -3585,7 +3585,7 @@ export function xaAirLLowerFfiCb(expr: unknown, inTail: unknown, wantMv: unknown
     return xaAirLCont([sym("err"), "air-lower: malformed internal ffi-callback form"], kstk, st);
   } else {
     const cb = xaFfiCbDecode(expr);
-    const lbl = xaAirLStDatatbl(st).get(("CB:" + xaFfiCbSigKey(nth(1n, cb), nth(2n, cb), nth(3n, cb))));
+    const lbl = (xaAirLStDatatbl(st).get(("CB:" + xaFfiCbSigKey(nth(1n, cb), nth(2n, cb), nth(3n, cb)))) ?? null);
     if ((!stringp(lbl))) {
       return xaAirLCont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1n, cb))], kstk, st);
     } else {
@@ -3608,7 +3608,7 @@ export function xaAirLSeedCbTbl(ks: unknown, cbMap: unknown, tbl: unknown): unkn
   if ((ks === null)) {
     return tbl;
   } else {
-    return xaAirLSeedCbTbl(tail(ks), cbMap, mapPut(tbl, ("CB:" + head(ks)), cbMap.get(head(ks))));
+    return xaAirLSeedCbTbl(tail(ks), cbMap, mapPut(tbl, ("CB:" + head(ks)), (cbMap.get(head(ks)) ?? null)));
   }
 }
 

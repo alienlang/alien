@@ -426,30 +426,39 @@ export function xrtBuildConfig(argv0: unknown): unknown {
     "OMP_THREAD_LIMIT"
   ]);
   const cur = sysGetcwd();
-  const home = (envm.has("HOME") ? envm.get("HOME") : "");
-  const basePath = (envm.has("PATH") ? envm.get("PATH") : "/usr/bin:/bin");
+  const home = (envm.has("HOME") ? (envm.get("HOME") ?? null) : "");
+  const basePath = (envm.has("PATH") ? (envm.get("PATH") ?? null) : "/usr/bin:/bin");
   const augPath = xrtAugmentPath(home, basePath);
   const selfExe = xrtSelfExe(argv0, augPath);
-  const envRepo = (envm.has("ALIEN_REPO_ROOT") ? envm.get("ALIEN_REPO_ROOT") : null);
-  const envScript = (envm.has("ALIEN_SCRIPT_PATH") ? envm.get("ALIEN_SCRIPT_PATH") : null);
+  const envRepo = (envm.has("ALIEN_REPO_ROOT") ? (envm.get("ALIEN_REPO_ROOT") ?? null) : null);
+  const envScript = (envm.has("ALIEN_SCRIPT_PATH") ? (envm.get("ALIEN_SCRIPT_PATH") ?? null) : null);
   const repo = xrtDetectRepoRoot(envRepo, cur, selfExe, envScript);
   const scriptPath = s.joinNonempty([sh.pathJoin(repo, "build"), augPath], ":");
-  const ccVal = (envm.has("CC") ? envm.get("CC") : "cc");
-  const makeVal = (envm.has("MAKE") ? envm.get("MAKE") : "make");
+  const ccVal = (envm.has("CC") ? (envm.get("CC") ?? null) : "cc");
+  const makeVal = (envm.has("MAKE") ? (envm.get("MAKE") ?? null) : "make");
   const fullA64 = (
-    (envm.has("FULL_A64_COMPILER") && (al_len(envm.get("FULL_A64_COMPILER")) > 0n))
-      ? envm.get("FULL_A64_COMPILER")
+    (envm.has("FULL_A64_COMPILER") && (al_len((envm.get("FULL_A64_COMPILER") ?? null)) > 0n))
+      ? (envm.get("FULL_A64_COMPILER") ?? null)
       : "1"
   );
-  const depsDone = (al_bool(envm.has("ALIEN_DEPS_DONE")) && al_bool((al_len(envm.get("ALIEN_DEPS_DONE")) > 0n)));
+  const depsDone = (
+    al_bool(envm.has("ALIEN_DEPS_DONE")) &&
+    al_bool((al_len((envm.get("ALIEN_DEPS_DONE") ?? null)) > 0n))
+  );
   const hasEnvJobs = al_bool(envm.has("ALIEN_TEST_JOBS"));
-  const envJobs = (al_truthy(hasEnvJobs) ? envm.get("ALIEN_TEST_JOBS") : null);
+  const envJobs = (al_truthy(hasEnvJobs) ? (envm.get("ALIEN_TEST_JOBS") ?? null) : null);
   const hasOmpEnv = (
-    (al_bool(envm.has("OMP_NUM_THREADS")) && al_bool((al_len(envm.get("OMP_NUM_THREADS")) > 0n))) ||
-    (al_bool(envm.has("OMP_THREAD_LIMIT")) && al_bool((al_len(envm.get("OMP_THREAD_LIMIT")) > 0n)))
+    (
+      al_bool(envm.has("OMP_NUM_THREADS")) &&
+      al_bool((al_len((envm.get("OMP_NUM_THREADS") ?? null)) > 0n))
+    ) ||
+    (
+      al_bool(envm.has("OMP_THREAD_LIMIT")) &&
+      al_bool((al_len((envm.get("OMP_THREAD_LIMIT") ?? null)) > 0n))
+    )
   );
   const needCd = al_bool((!(al_equal(cur, repo))));
-  return new Map([
+  return new Map<any, any>([
     ["repo", repo],
     ["cwd", cur],
     ["need-cd", needCd],
@@ -611,7 +620,7 @@ function xrtSumCpuRanges(rs: readonly [bigint, bigint][], acc: bigint): bigint {
     return acc;
   } else {
     const r = head(rs);
-    return xrtSumCpuRanges(tail(rs), al_wrap((acc + al_wrap((al_wrap((tail(r) - head(r))) + 1n)))));
+    return xrtSumCpuRanges(tail(rs), al_wrap((acc + al_wrap((al_wrap((r[1] - r[0])) + 1n)))));
   }
 }
 
@@ -623,10 +632,10 @@ function xrtIntersectCpuRanges(a: readonly [bigint, bigint][], b: readonly [bigi
   } else {
     const ra = head(a);
     const rb = head(b);
-    const alo = head(ra);
-    const ahi = tail(ra);
-    const blo = head(rb);
-    const bhi = tail(rb);
+    const alo = ra[0];
+    const ahi = ra[1];
+    const blo = rb[0];
+    const bhi = rb[1];
     const lo = ((alo > blo) ? alo : blo);
     const hi = ((ahi < bhi) ? ahi : bhi);
     const add = ((lo <= hi) ? al_wrap((al_wrap((hi - lo)) + 1n)) : 0n);
@@ -1734,6 +1743,8 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_traits.aln",
     "src/xa_comp_traits_mono.aln",
     "src/xa_comp_traits_prepass.aln",
+    "src/xa_comp_traits_mp.aln",
+    "src/xa_comp_traits_at.aln",
     "src/xa_comp_types.aln",
     "src/xa_comp_types_unify.aln",
     "src/xa_comp_types_join.aln",
@@ -1750,6 +1761,8 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_sym.aln",
     "src/xa_comp_vecn.aln",
     "src/xa_comp_refine.aln",
+    "src/xa_comp_rec.aln",
+    "src/xa_comp_rec_ty.aln",
     "src/xa_comp_mod.aln",
     "src/xa_comp_mod_xao.aln",
     "src/xa_comp_mod_iface.aln",
@@ -2439,7 +2452,7 @@ export function xrtWaveCoordLoop(remItems: readonly XrtIdxJob[], pending: bigint
       if ((!active.has(wpid))) {
         return xrtWaveCoordLoop(remItems, pending, results, active, live1);
       } else {
-        const item = active.get(wpid);
+        const item = (active.get(wpid) ?? null);
         const idx = al_at(item, 0n);
         const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + al_str(reason) + "\n"), 0n];
         const results1 = mapPut(results, idx, errRes);
@@ -2482,7 +2495,7 @@ export function xrtRecordActorResults(st: XrtState, jobs: readonly XrtJob[], idx
     return st;
   } else {
     const j = head(jobs);
-    const raw = (results.has(idx) ? results.get(idx) : null);
+    const raw = (results.has(idx) ? (results.get(idx) ?? null) : null);
     const r = ((!(raw === null)) ? raw : [1n, "", "[FAIL] wave job produced no result\n", 0n]);
     const comb = xrtCombineOutput(al_at(r, 1n), al_at(r, 2n));
     const secStr = (al_str(al_div(al_at(r, 3n), 1000n)) + "s");
@@ -2951,9 +2964,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
 
 /** Adds the experimental compression gates to the regular test wave. */
 export function xrtCompressionJobs(cfg: unknown): unknown {
-  const repo = cfg.get("repo");
-  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
-  const env = [cons("PATH", cfg.get("script-path"))];
+  const repo = (cfg.get("repo") ?? null);
+  const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
+  const env = [cons("PATH", (cfg.get("script-path") ?? null))];
   return [
     xrtCmdJob("exp-zstd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["zstd"]), env, wd, null),
     xrtCmdJob("exp-lz4-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, null)
@@ -3113,9 +3126,9 @@ function xrtWave1ToolJobs(cfg: unknown, repo: unknown, needCd: unknown, wd: unkn
       xrtShScript("tests/node_auth_check.sh", null),
       [cons("PATH", scriptPath), cons("TARGET", "aarch64")]
     ]),
-    xrtMkJob(sym("assemble-atomicity"), "assemble-atomicity", "", [repo, cfg.get("make"), augPath]),
+    xrtMkJob(sym("assemble-atomicity"), "assemble-atomicity", "", [repo, (cfg.get("make") ?? null), augPath]),
     xrtMkJob(sym("stage0-map"), "stage0-map-vs-vm", "", repo),
-    xrtMkJob(sym("stage0-vm"), "stage0_vm --self-test", "", [repo, cfg.get("cc"), augPath]),
+    xrtMkJob(sym("stage0-vm"), "stage0_vm --self-test", "", [repo, (cfg.get("cc") ?? null), augPath]),
     xrtCmdJob("alien-opt --self-test", "", ["build/alien-opt", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-render --self-test", "", ["build/alien-render", "--self-test"], envS, wd, null),
     xrtCmdJob("alien --reader-self-test", "", ["build/alien", "--reader-self-test"], envS, wd, null),
@@ -3131,14 +3144,14 @@ function xrtWave1ToolJobs(cfg: unknown, repo: unknown, needCd: unknown, wd: unkn
 /** Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites. */
 /** @caps !fs-ro */
 export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
-  const repo = cfg.get("repo");
-  const needCd = cfg.get("need-cd");
+  const repo = (cfg.get("repo") ?? null);
+  const needCd = (cfg.get("need-cd") ?? null);
   const wd = (al_truthy(needCd) ? repo : null);
-  const selfExe = cfg.get("self-exe");
-  const augPath = cfg.get("aug-path");
-  const scriptPath = cfg.get("script-path");
+  const selfExe = (cfg.get("self-exe") ?? null);
+  const augPath = (cfg.get("aug-path") ?? null);
+  const scriptPath = (cfg.get("script-path") ?? null);
   const envS = [cons("PATH", scriptPath)];
-  const envM5b = [cons("PATH", scriptPath), cons("FULL_A64_COMPILER", cfg.get("full-a64"))];
+  const envM5b = [cons("PATH", scriptPath), cons("FULL_A64_COMPILER", (cfg.get("full-a64") ?? null))];
   const fmtFiles = xrtFmtCheckFiles(repo);
   return append(
     xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
@@ -3152,9 +3165,9 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
 /** Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie. */
 /** @caps !fs-ro */
 export function xrtWave2Jobs(cfg: unknown, testConfig: unknown, testJobs: unknown, leanJobs: unknown, fuzzJobs: unknown, leanLog: unknown): unknown {
-  const repo = cfg.get("repo");
-  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
-  const scriptPath = cfg.get("script-path");
+  const repo = (cfg.get("repo") ?? null);
+  const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
+  const scriptPath = (cfg.get("script-path") ?? null);
   const tjStr = al_str(xrtCap16(testJobs));
   const ljStr = al_str(xrtCap16(leanJobs));
   const fjStr = al_str(xrtCap16(fuzzJobs));
@@ -3198,9 +3211,9 @@ function xrtDarwinArm64P(): boolean {
 // local
 /** @caps (!io !fs !exec !try) */
 function xrtDarwinTestBody(st: XrtState, cfg: unknown): XrtState {
-  const repo = cfg.get("repo");
-  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
-  const envp = [cons("PATH", cfg.get("script-path"))];
+  const repo = (cfg.get("repo") ?? null);
+  const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
+  const envp = [cons("PATH", (cfg.get("script-path") ?? null))];
   return xrtRunSerialList(st, [
     xrtCmdJob("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, null),
     xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [xrtFmtCheckFiles(repo), envp, wd]),
@@ -3247,10 +3260,10 @@ export function xrtDoTestBody(st: unknown, cfg: unknown, jobs: unknown, leanLog:
 /** Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xrtRunExamplesWork(st: unknown, cfg: unknown, work: unknown, jobs: unknown): unknown {
-  const repo = cfg.get("repo");
-  const needCd = cfg.get("need-cd");
+  const repo = (cfg.get("repo") ?? null);
+  const needCd = (cfg.get("need-cd") ?? null);
   const wd = (al_truthy(needCd) ? repo : null);
-  const scriptPath = cfg.get("script-path");
+  const scriptPath = (cfg.get("script-path") ?? null);
   const envS = [cons("PATH", scriptPath)];
   const exJobs = [
     xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
@@ -3396,10 +3409,10 @@ export function xrtIrvLogReusableP(logPath: unknown): unknown {
 /** Run deps preflight unless ALIEN_DEPS_DONE is set, returning 0 on success or 1 on fatal missing binaries. */
 /** @caps (!io !fs-ro !exec) */
 export function xrtEnsureDeps(cfg: unknown): unknown {
-  if (al_truthy(cfg.get("deps-done"))) {
+  if (al_truthy((cfg.get("deps-done") ?? null))) {
     return 0n;
   } else {
-    return xrtRunDeps(cfg.get("repo"), cfg.get("aug-path"));
+    return xrtRunDeps((cfg.get("repo") ?? null), (cfg.get("aug-path") ?? null));
   }
 }
 
@@ -3419,19 +3432,19 @@ export function xrtCmdTest(cfg: unknown, jobs: unknown): unknown {
 // local
 /** @caps (!io !fs-ro !exec) */
 function xrtCmdWeb(cfg: unknown, jobs: unknown, opts: unknown): unknown {
-  const repo = cfg.get("repo");
+  const repo = (cfg.get("repo") ?? null);
   const runner = sh.pathJoin(repo, "build/alien-run");
   const script = "tests/web/run_web_tests.aln";
   const args = append(
     ["--lib-dir", "lib", script, "--jobs", al_str(xrtCap16(jobs))],
-    (al_truthy(opts.get("fast")) ? ["--fast"] : null),
-    (al_truthy(opts.get("full")) ? ["--full"] : null)
+    (al_truthy((opts.get("fast") ?? null)) ? ["--fast"] : null),
+    (al_truthy((opts.get("full") ?? null)) ? ["--full"] : null)
   );
   if ((!(al_truthy(sh.fileP(runner)) && al_truthy(sh.execP(runner))))) {
     printErr("[FAIL] web: build/alien-run not found or not executable");
     return 1n;
   } else {
-    const r = xrtExecInRepo(repo, cfg.get("need-cd"), [cons("PATH", cfg.get("script-path"))], cons(runner, args));
+    const r = xrtExecInRepo(repo, (cfg.get("need-cd") ?? null), [cons("PATH", (cfg.get("script-path") ?? null))], cons(runner, args));
     xrtWriteStdout(al_at(r, 1n));
     xrtWriteStderr(al_at(r, 2n));
     return al_at(r, 0n);
@@ -3457,7 +3470,7 @@ export function xrtCmdVerify(cfg: unknown): unknown {
   if ((!(drc === 0n))) {
     return drc;
   } else {
-    const job = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), null]);
+    const job = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [(cfg.get("repo") ?? null), (cfg.get("need-cd") ?? null), (cfg.get("script-path") ?? null), null]);
     const st = xrtRunSerialStep(xrtNewState(null), job);
     return head(xrtSummary(st));
   }
@@ -3481,7 +3494,7 @@ export function xrtCmdAll(cfg: unknown, jobs: unknown): unknown {
       const st2 = xrtDoExamplesBody(st1, cfg, jobs);
       const vargs1 = (al_truthy(xrtLeanLogReusableP(leanLog)) ? ["--lean-selftest-log", leanLog] : null);
       const vargs2 = (al_truthy(xrtIrvLogReusableP(irvLog)) ? append(vargs1, ["--ir-verify-log", irvLog]) : vargs1);
-      const vjob = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vargs2]);
+      const vjob = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [(cfg.get("repo") ?? null), (cfg.get("need-cd") ?? null), (cfg.get("script-path") ?? null), vargs2]);
       const st3 = xrtRunSerialStep(st2, vjob);
       sh.rmRf(vdir);
       return head(xrtSummary(st3));
@@ -3496,8 +3509,8 @@ export function xrtCmdFuzz(cfg: unknown, jobs: unknown): unknown {
   if ((!(drc === 0n))) {
     return drc;
   } else {
-    const wd = (al_truthy(cfg.get("need-cd")) ? cfg.get("repo") : null);
-    const envS = [cons("PATH", cfg.get("script-path"))];
+    const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? (cfg.get("repo") ?? null) : null);
+    const envS = [cons("PATH", (cfg.get("script-path") ?? null))];
     const job = xrtCmdJob("alien-fuzz --self-test --lean-oracle --ir-verify", "", [
       "build/alien-fuzz",
       "--self-test",
@@ -3640,10 +3653,10 @@ export function xrtStBadCliLoop(selfExe: unknown, cases: unknown, fail: unknown)
 function xrtStSerialCases(f: unknown): unknown {
   const s1a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-clean", "", ["/bin/sh", "-c", "echo ok"], null, null, null));
   const r1 = xrtSummary(s1a);
-  const l1 = s.splitLines(xrtCapturedText(tail(r1)));
+  const l1 = s.splitLines(xrtCapturedText(r1[1]));
   const f0 = xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", f);
   const f1 = xrtStCheck(xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0);
-  const f2 = xrtStCheck(al_bool((head(r1) === 0n)), "case1 clean rc", f1);
+  const f2 = xrtStCheck(al_bool((r1[0] === 0n)), "case1 clean rc", f1);
   const s2a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], null, null, null));
   const s2b = xrtRunSerialStep(s2a, xrtCmdJob("fake-skip", "", [
     "/bin/sh",
@@ -3651,19 +3664,19 @@ function xrtStSerialCases(f: unknown): unknown {
     "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
   ], null, null, null));
   const r2 = xrtSummary(s2b);
-  const l2 = s.splitLines(xrtCapturedText(tail(r2)));
+  const l2 = s.splitLines(xrtCapturedText(r2[1]));
   const f3 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2);
   const f4 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir"))))), "case2 ir plain PASS absent", f3);
   const f5 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4);
   const f6 = xrtStCheck(xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5);
   const f7 = xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6);
   const f8 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "all steps passed"))))), "case2 no plain all-passed", f7);
-  const f9 = xrtStCheck(al_bool((head(r2) === 0n)), "case2 skip rc must stay 0", f8);
+  const f9 = xrtStCheck(al_bool((r2[0] === 0n)), "case2 skip rc must stay 0", f8);
   const s3a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-bad", "", ["/bin/sh", "-c", "exit 3"], null, null, null));
   const r3 = xrtSummary(s3a);
-  const l3 = s.splitLines(xrtCapturedText(tail(r3)));
+  const l3 = s.splitLines(xrtCapturedText(r3[1]));
   const f10 = xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9);
-  return xrtStCheck(al_bool((head(r3) === 1n)), "case3 fail rc", f10);
+  return xrtStCheck(al_bool((r3[0] === 1n)), "case3 fail rc", f10);
 }
 
 /** Run summary-selftest Cases 3b-3e covering dup-defs-check on clean, duplicate, multiline-literal, and unterminated trees. */
@@ -3726,7 +3739,7 @@ function xrtStWaveCases(tdir: unknown, ddRoot: unknown, ddSrc: unknown, f: unkno
     xrtCmdJob("fake-p4", p4Log, ["/bin/sh", "-c", "echo saved-line; exit 0"], null, null, null)
   ]);
   const r4 = xrtSummary(s4a);
-  const l4 = s.splitLines(xrtCapturedText(tail(r4)));
+  const l4 = s.splitLines(xrtCapturedText(r4[1]));
   const i4a = xrtLineIndex(l4, ">>> fake-p1", 0n);
   const i4b = xrtLineIndex(l4, ">>> fake-p2", 0n);
   const i4c = xrtLineIndex(l4, ">>> fake-p3", 0n);
@@ -3738,7 +3751,7 @@ function xrtStWaveCases(tdir: unknown, ddRoot: unknown, ddSrc: unknown, f: unkno
   const f19 = xrtStCheck(xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18);
   const f20 = xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19);
   const f21 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l4, "all steps passed"))))), "case4 wave no plain all-passed", f20);
-  const f22 = xrtStCheck(al_bool((head(r4) === 0n)), "case4 wave skip rc must stay 0", f21);
+  const f22 = xrtStCheck(al_bool((r4[0] === 0n)), "case4 wave skip rc must stay 0", f21);
   const f23 = xrtStCheck((
     al_bool((i4a >= 0n)) &&
     (al_bool((i4b > i4a)) && (al_bool((i4c > i4b)) && al_bool((i4d > i4c))))
@@ -3765,7 +3778,7 @@ function xrtStWaveCases(tdir: unknown, ddRoot: unknown, ddSrc: unknown, f: unkno
     xrtCmdJob("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], null, null, null)
   ]);
   const r5 = xrtSummary(s5a);
-  const l5 = s.splitLines(xrtCapturedText(tail(r5)));
+  const l5 = s.splitLines(xrtCapturedText(r5[1]));
   const i5a = xrtLineIndex(l5, ">>> fake-ok1", 0n);
   const i5b = xrtLineIndex(l5, ">>> fake-bad2", 0n);
   const i5c = xrtLineIndex(l5, ">>> fake-ok3", 0n);
@@ -3773,17 +3786,17 @@ function xrtStWaveCases(tdir: unknown, ddRoot: unknown, ddSrc: unknown, f: unkno
   const f26 = xrtStCheck(xrtHasExactLineP(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25);
   const f27 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok3"), "case5 ok3", f26);
   const f28 = xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27);
-  const f29 = xrtStCheck(al_bool((head(r5) === 1n)), "case5 wave fail rc must be 1", f28);
+  const f29 = xrtStCheck(al_bool((r5[0] === 1n)), "case5 wave fail rc must be 1", f28);
   const f30 = xrtStCheck((al_bool((i5a >= 0n)) && (al_bool((i5b > i5a)) && al_bool((i5c > i5b)))), "case5 wave ordering broken", f29);
   const s6a = xrtRunWave(xrtNewState(true), 0n, [
     xrtCmdJob("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], null, null, null),
     xrtCmdJob("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], null, null, null)
   ]);
   const r6 = xrtSummary(s6a);
-  const l6 = s.splitLines(xrtCapturedText(tail(r6)));
+  const l6 = s.splitLines(xrtCapturedText(r6[1]));
   const f31 = xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30);
   const f32 = xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31);
-  const f33 = xrtStCheck(al_bool((head(r6) === 1n)), "case6 SIGKILLed job rc must be 1", f32);
+  const f33 = xrtStCheck(al_bool((r6[0] === 1n)), "case6 SIGKILLed job rc must be 1", f32);
   const _w8 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
   const s6b = xrtRunWave(xrtNewState(true), 2n, [
     xrtCmdJob("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], null, null, null),
@@ -3791,12 +3804,12 @@ function xrtStWaveCases(tdir: unknown, ddRoot: unknown, ddSrc: unknown, f: unkno
     xrtCmdJob("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], null, null, null)
   ]);
   const r6b = xrtSummary(s6b);
-  const l6b = s.splitLines(xrtCapturedText(tail(r6b)));
+  const l6b = s.splitLines(xrtCapturedText(r6b[1]));
   const i6a = xrtLineIndex(l6b, ">>> actor-cmd1", 0n);
   const i6b = xrtLineIndex(l6b, ">>> actor-dup-clean", 0n);
   const i6c = xrtLineIndex(l6b, ">>> actor-cmd2", 0n);
   return xrtStCheck((
-    (head(r6b) === 0n)
+    (r6b[0] === 0n)
       ? (
         al_truthy(xrtHasPassDurLineP(l6b, "actor-dup-clean"))
           ? (al_bool((i6a >= 0n)) && (al_bool((i6b > i6a)) && al_bool((i6c > i6b))))
@@ -3855,7 +3868,7 @@ export function xrtCmdSummarySelftest(cfg: unknown): unknown {
     print("[FAIL] summary-selftest: failed to create temp dir");
     return 1n;
   } else {
-    const selfExe = cfg.get("self-exe");
+    const selfExe = (cfg.get("self-exe") ?? null);
     const ddRoot = sh.pathJoin(tdir, "dd");
     const ddTools = sh.pathJoin(ddRoot, "tools");
     const ddSrc = sh.pathJoin(ddRoot, "src");
@@ -3892,12 +3905,12 @@ export function xaCliMain(): unknown {
       return 2n;
     } else {
       const opts = tail(parsed);
-      if (al_truthy(opts.get("help"))) {
+      if (al_truthy((opts.get("help") ?? null))) {
         print(xrtUsageText(prog));
         return 0n;
       } else {
-        const gcSzRes = xrtValidateGcOpt("--gc-size", opts.get("gc-size"));
-        const gcThRes = xrtValidateGcOpt("--gc-thresh", opts.get("gc-thresh"));
+        const gcSzRes = xrtValidateGcOpt("--gc-size", (opts.get("gc-size") ?? null));
+        const gcThRes = xrtValidateGcOpt("--gc-thresh", (opts.get("gc-thresh") ?? null));
         if ((!al_truthy(cli.okP(gcSzRes)))) {
           printErr(tail(gcSzRes));
           return 2n;
@@ -3905,7 +3918,7 @@ export function xaCliMain(): unknown {
           printErr(tail(gcThRes));
           return 2n;
         } else {
-          const pos = opts.get("_pos");
+          const pos = (opts.get("_pos") ?? null);
           if ((pairp(pos) && (!(tail(pos) === null)))) {
             printErr(("ERROR: unexpected extra argument '" + head(tail(pos)) + "'"));
             printErr(xrtUsageText(prog));
@@ -3918,8 +3931,8 @@ export function xaCliMain(): unknown {
               return 2n;
             } else {
               const cfg = xrtBuildConfig(prog);
-              const cliJobs = opts.get("jobs");
-              const jobsRes = ((!(cliJobs === null)) ? xrtValidateJobs(cliJobs) : (al_truthy(cfg.get("has-env-jobs")) ? xrtValidateJobs(cfg.get("env-jobs")) : cli.ok(xrtDetectJobsWith(cfg.get("has-omp-env")))));
+              const cliJobs = (opts.get("jobs") ?? null);
+              const jobsRes = ((!(cliJobs === null)) ? xrtValidateJobs(cliJobs) : (al_truthy((cfg.get("has-env-jobs") ?? null)) ? xrtValidateJobs((cfg.get("env-jobs") ?? null)) : cli.ok(xrtDetectJobsWith((cfg.get("has-omp-env") ?? null)))));
               if ((!al_truthy(cli.okP(jobsRes)))) {
                 printErr(tail(jobsRes));
                 return 2n;
@@ -3927,11 +3940,11 @@ export function xaCliMain(): unknown {
                 const jobs = tail(jobsRes);
                 if (al_equal(cmd, "web")) {
                   return xrtCmdWeb(cfg, jobs, opts);
-                } else if ((al_truthy(opts.get("fast")) || al_truthy(opts.get("full")))) {
+                } else if ((al_truthy((opts.get("fast") ?? null)) || al_truthy((opts.get("full") ?? null)))) {
                   printErr("ERROR: --fast and --full are only supported by web");
                   return 2n;
                 } else if (al_equal(cmd, "deps")) {
-                  return xrtRunDeps(cfg.get("repo"), cfg.get("aug-path"));
+                  return xrtRunDeps((cfg.get("repo") ?? null), (cfg.get("aug-path") ?? null));
                 } else if (al_equal(cmd, "summary-selftest")) {
                   return xrtCmdSummarySelftest(cfg);
                 } else if (al_equal(cmd, "test")) {

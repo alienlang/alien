@@ -262,7 +262,7 @@ xa_air_opt_licm_nonptr_facts_p(Facts) ->
 %% Fresh name `base` + `sfx` + n (n >= 0) not present in valtbl or the `taken` map.
 % -spec xa_air_opt_licm_fresh(any(), any(), integer(), any(), any()) -> any().
 xa_air_opt_licm_fresh(Base, Sfx, N, Valtbl, Taken) ->
-    Cand = (Base ++ (Sfx ++ number_to_string(N))),
+    Cand = (Base ++ (Sfx ++ al_str(N))),
     case (maps:is_key(Cand, Valtbl) orelse maps:is_key(Cand, Taken)) of
         true -> xa_air_opt_licm_fresh(Base, Sfx, al_wrap((N + 1)), Valtbl, Taken);
         false -> Cand
@@ -271,7 +271,7 @@ xa_air_opt_licm_fresh(Base, Sfx, N, Valtbl, Taken) ->
 %% Fresh block name `pfx` + n not present in the block-name index.
 % -spec xa_air_opt_licm_fresh_blk(any(), integer(), any()) -> any().
 xa_air_opt_licm_fresh_blk(Pfx, N, Blkidx) ->
-    Cand = (Pfx ++ number_to_string(N)),
+    Cand = (Pfx ++ al_str(N)),
     case maps:is_key(Cand, Blkidx) of
         true -> xa_air_opt_licm_fresh_blk(Pfx, al_wrap((N + 1)), Blkidx);
         false -> Cand

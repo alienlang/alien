@@ -229,6 +229,8 @@ function xaAirLCmodPrimGuardExpr(varSym, pt) {
 function xaAirLCmodStructGuardNonopt(varSym, pt, cmod) {
   if ((!stringp(pt))) {
     return null;
+  } else if (al_truthy(xaTypRecCodeP(pt))) {
+    return xaRecPredCall(varSym, pt, cmod);
   } else if (al_truthy(xaSymLitP(pt))) {
     return xaSymGuardAst(varSym, xaSymLitName(pt));
   } else if ((!(xaAirLVnSpec(pt) === null))) {
@@ -595,6 +597,10 @@ function xaAirLCmodGuardReservedNames() {
     "__xa_b_i32-vecp",
     "__xa_b_u8-vecp",
     "__xa_b_len",
+    "__xa_b_map-has",
+    "__xa_b_map-get",
+    "__xa_b_map-len",
+    "__xa_b_fx+",
     "__xa_b_error",
     "and",
     "or",
@@ -603,6 +609,7 @@ function xaAirLCmodGuardReservedNames() {
     "quote",
     "__air_ret",
     "__air_tag",
+    "__air_rv",
     "__air_pcnt",
     "__air_pshf",
     "__air_proot",
@@ -685,6 +692,7 @@ function xaAirLCmodTypeSymName(tc, allowbig) {
     return null;
   } else if (stringp(tc)) {
     if ((((al_len(tc) >= 7n) && al_equal(al_sub(tc, 0n, 7n), "struct:")) ||
+      al_truthy(xaTypRecCodeP(tc)) ||
       ((al_len(tc) >= 4n) && al_equal(al_sub(tc, 0n, 4n), "adt:")) ||
       ((al_len(tc) >= 5n) && al_equal(al_sub(tc, 0n, 4n), "tup:")) ||
       ((al_len(tc) >= 5n) && al_equal(al_sub(tc, 0n, 4n), "opt:")))) {
@@ -758,6 +766,8 @@ function xaAirLCmodStructRetGuardNonopt(pt, cmod) {
     return null;
   } else if (al_truthy(xaSymLitP(pt))) {
     return [sym("symlit"), xaSymLitName(pt)];
+  } else if (al_truthy(xaTypRecCodeP(pt))) {
+    return [sym("rec"), xaRecCodeCanon(pt), xaRecPredName(pt, cmod)];
   } else if (al_equal(pt, "pvec")) {
     return [sym("pvec")];
   } else if (al_equal(pt, "future")) {
@@ -884,6 +894,10 @@ function xaAirLCmodGuardRetType(fname, rtype, cmod) {
     return rtype;
   } else if (al_truthy(xaSymLitP(rtype))) {
     return "sym";
+  } else if (al_truthy(xaTypRecCodeP(rtype))) {
+    return "map";
+  } else if ((stringp(rtype) && (al_len(rtype) >= 8n) && al_equal(al_sub(rtype, 0n, 8n), "opt:rec:"))) {
+    return "opt:map";
   } else if ((al_truthy(xaAirLTyOrP(rtype)) ||
     al_truthy(xaAirLTyOptP(rtype)) ||
     (stringp(rtype) && (al_len(rtype) >= 5n) && al_equal(al_sub(rtype, 0n, 4n), "opt:")))) {
@@ -1134,8 +1148,8 @@ function xaAirLCmodParseOpts(opts) {
   } else if (al_eq(opts, true)) {
     return ["module", true, null];
   } else if (mapp(opts)) {
-    const mn = opts.get("mod-name");
-    return [(stringp(mn) ? mn : "module"), opts.get("pure-clo"), opts.get("ext-sigs")];
+    const mn = (opts.get("mod-name") ?? null);
+    return [(stringp(mn) ? mn : "module"), (opts.get("pure-clo") ?? null), (opts.get("ext-sigs") ?? null)];
   } else if (pairp(opts)) {
     if (symbolp(head(opts))) {
       return xaAirLCmodParsePlist(opts, "module", null, null);
@@ -1679,6 +1693,8 @@ function xaAirLCwRetKind(nm, ctx) {
 function xaAirLCwRetDescKind(d) {
   if (al_truthy(xaAirLGkSymlitP(d))) {
     return "symbol";
+  } else if (al_truthy(xaAirLGkRecP(d))) {
+    return "map";
   } else if ((al_truthy(xaAirLGkOrP(d)) && al_truthy(xaAirLCwAllSymlitP(tail(d))))) {
     return "symbol";
   } else {
@@ -4434,7 +4450,7 @@ function xaAirLBceParams(ps, ge0s, lenks, groups, acc) {
  * and resolve return arities.
  */
 function xaAirLScanCmod(cmod0, topFn, extSigs) {
-  const cmod = xaRstlLowerCmod(cmod0);
+  const cmod = xaRecCmodAddPreds(xaRstlLowerCmod(cmod0));
   const tfn = ((topFn === null) ? "xa_main" : ((stringp(topFn) && (al_len(topFn) > 0n)) ? topFn : (() => {
     const ts = xaAirIdentStr(topFn);
     if (stringp(ts)) {

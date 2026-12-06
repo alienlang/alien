@@ -351,12 +351,12 @@ func xarStSwift(td any) any {
 	if ((alHead(cp) == nil) || (alHead(ep) == nil) || (alHead(mp) == nil) || (alHead(rp) == nil)) {
 		return xarStReport("swift-renderer", nil, "self-test source parse error")
 	} else {
-		sw1, _d1, _s1, _e1, _l1 := xarRenderProgramSrc(csrc, alTail(cp), "swift", nil)
-		sw2, _d2, _s2, _e2, _l2 := xarRenderProgramSrc(csrc, alTail(cp), "swift", nil)
-		swAnn, _d3, _s3, _e3, _l3 := xarRenderProgramSrc(csrc, alTail(cp), "swift", true)
-		swEdge, _d4, _s4, _e4, _l4 := xarRenderProgramSrc(esrc, alTail(ep), "swift", nil)
-		swMob, _d5, _s5, _e5, _l5 := xarRenderProgramSrc(msrc, alTail(mp), "swift", nil)
-		swReg, _d6, _s6, _e6, _l6 := xarRenderProgramSrc(rsrc, alTail(rp), "swift", nil)
+		sw1, _, _, _, _ := xarRenderProgramSrc(csrc, alTail(cp), "swift", nil)
+		sw2, _, _, _, _ := xarRenderProgramSrc(csrc, alTail(cp), "swift", nil)
+		swAnn, _, _, _, _ := xarRenderProgramSrc(csrc, alTail(cp), "swift", true)
+		swEdge, _, _, _, _ := xarRenderProgramSrc(esrc, alTail(ep), "swift", nil)
+		swMob, _, _, _, _ := xarRenderProgramSrc(msrc, alTail(mp), "swift", nil)
+		swReg, _, _, _, _ := xarRenderProgramSrc(rsrc, alTail(rp), "swift", nil)
 		det := alEqual(sw1, sw2)
 		bal := alAnd(
 			xarStSkBalancedP(sw1),
@@ -495,12 +495,12 @@ func xarStKotlin(td any) any {
 	if ((alHead(cp) == nil) || (alHead(ep) == nil) || (alHead(mp) == nil) || (alHead(rp) == nil)) {
 		return xarStReport("kotlin-renderer", nil, "self-test source parse error")
 	} else {
-		kt1, _d1, _s1, _e1, _l1 := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", nil)
-		kt2, _d2, _s2, _e2, _l2 := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", nil)
-		ktAnn, _d3, _s3, _e3, _l3 := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", true)
-		ktEdge, _d4, _s4, _e4, _l4 := xarRenderProgramSrc(esrc, alTail(ep), "kotlin", nil)
-		ktMob, _d5, _s5, _e5, _l5 := xarRenderProgramSrc(msrc, alTail(mp), "kotlin", nil)
-		ktReg, _d6, _s6, _e6, _l6 := xarRenderProgramSrc(rsrc, alTail(rp), "kotlin", nil)
+		kt1, _, _, _, _ := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", nil)
+		kt2, _, _, _, _ := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", nil)
+		ktAnn, _, _, _, _ := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", true)
+		ktEdge, _, _, _, _ := xarRenderProgramSrc(esrc, alTail(ep), "kotlin", nil)
+		ktMob, _, _, _, _ := xarRenderProgramSrc(msrc, alTail(mp), "kotlin", nil)
+		ktReg, _, _, _, _ := xarRenderProgramSrc(rsrc, alTail(rp), "kotlin", nil)
 		det := alEqual(kt1, kt2)
 		bal := alAnd(
 			xarStSkBalancedP(kt1),

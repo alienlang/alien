@@ -110,7 +110,7 @@ func alLen(v any) int64 {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -130,13 +130,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
 // unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
@@ -186,7 +210,7 @@ func xavFpmDelReg(fpm XaiFpMap, r int64) XaiFpMap {
 	} else {
 		f1 := func() any { if alHas(fpm, r) { return alDel(fpm, r) }; return fpm }()
 		if alHas(f1, alWrap((r + 16))) {
-			return alDel(f1, alWrap((r + 16)))
+			return alNarrow[XaiFpMap](alDel(f1, alWrap((r + 16))))
 		} else {
 			return f1
 		}
@@ -303,7 +327,7 @@ func xavFpmDropCatchFacts(fpm XaiFpMap) XaiFpMap {
 	f1 := func() any { if alHas(fpm, 32) { return alDel(fpm, 32) }; return fpm }()
 	f2 := func() any { if alHas(f1, 33) { return alDel(f1, 33) }; return f1 }()
 	if alHas(f2, 34) {
-		return alDel(f2, 34)
+		return alNarrow[XaiFpMap](alDel(f2, 34))
 	} else {
 		return f2
 	}
@@ -440,7 +464,7 @@ func xavFpmLoadDst(f0 XaiFpMap, fpm XaiFpMap, d int64, base int64, disp any, w i
 	if ((tm & 1) == 0) {
 		return f1
 	} else {
-		return alPut(f1, alWrap((d + 16)), alSym("raw"))
+		return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), alSym("raw")))
 	}
 }
 
@@ -514,7 +538,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 			if (tp == nil) {
 				return f1
 			} else {
-				return alPut(f1, alWrap((d + 16)), tp)
+				return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), tp))
 			}
 		}
 	case 14:
@@ -531,7 +555,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 			if (tp == nil) {
 				return f1
 			} else {
-				return alPut(f1, alWrap((d + 16)), tp)
+				return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), tp))
 			}
 		}
 	case 11, 12:
@@ -555,7 +579,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 			if (tp == nil) {
 				return f1
 			} else {
-				return alPut(f1, alWrap((d + 16)), tp)
+				return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), tp))
 			}
 		}
 	case 76:
@@ -580,7 +604,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 			if (tp == nil) {
 				return f1
 			} else {
-				return alPut(f1, alWrap((d + 16)), tp)
+				return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), tp))
 			}
 		}
 	case 148:
@@ -598,7 +622,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 				}
 			}()
 			if ((!(xavFpmTcProv(fpm, xavI2(ins)) == nil)) || (!(xavFpmTcProv(fpm, xavI3(ins)) == nil))) {
-				return alPut(f1, alWrap((d + 16)), alSym("raw"))
+				return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), alSym("raw")))
 			} else {
 				return f1
 			}
@@ -615,7 +639,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 			if (tp == nil) {
 				return f1
 			} else {
-				return alPut(f1, alWrap((d + 16)), tp)
+				return alNarrow[XaiFpMap](alPut(f1, alWrap((d + 16)), tp))
 			}
 		}
 	case 2:
@@ -626,7 +650,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 		if ((d == 4) || (d == 5)) {
 			return f0
 		} else if (alEq(xavFpmTcKind(fpm, base), alSym("ctop")) && alEqual(disp, 0)) {
-			return alPut(f0, alWrap((d + 16)), alCons(alSym("cprev"), 0))
+			return alNarrow[XaiFpMap](alPut(f0, alWrap((d + 16)), alCons(alSym("cprev"), 0)))
 		} else {
 			return xavFpmLoadDst(f0, fpm, d, base, disp, 8)
 		}
@@ -657,7 +681,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 			((xavFpmTcProv(fpm, xavI2(ins)) == nil) && (xavFpmTcProv(fpm, xavI3(ins)) == nil))) {
 			return f0
 		} else {
-			return alPut(alPut(f0, d, alSym("raw")), alWrap((d + 16)), alSym("raw"))
+			return alNarrow[XaiFpMap](alPut(alPut(f0, d, alSym("raw")), alWrap((d + 16)), alSym("raw")))
 		}
 	case 72, 73:
 		d := xavI3(ins)
@@ -672,7 +696,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 		tm := xavTcLoadTaint(xavFpmTcProv(fpm, xavI1(ins)), xavI2(ins), 8)
 		f1 := func() any { if (alHas(fpm, 0) || (!((tm & 2) == 0))) { return alPut(f0, 0, alSym("raw")) }; return f0 }()
 		if (alHas(fpm, 16) || (!((tm & 1) == 0))) {
-			return alPut(f1, 16, alSym("raw"))
+			return alNarrow[XaiFpMap](alPut(f1, 16, alSym("raw")))
 		} else {
 			return f1
 		}
@@ -1958,7 +1982,7 @@ func xavGprWriteSuperset(ins []any) int64 {
 	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 186:
 		return 0
 	default:
-		_r, wm, _xr, _xw := xavAmirRwMasks(ins)
+		_, wm, _, _ := xavAmirRwMasks(ins)
 		if (wm == 0) {
 			return 65535
 		} else {
@@ -2265,7 +2289,7 @@ func xavImplGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 			if (blk < 0) {
 				return -1, 0
 			} else {
-				_vids, impl := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0)
+				_, impl := xavEqiSimLoop(imap, s, s, alWrap((i0 - 1)), map[any]any{}, 16, impl0)
 				w := xavImplGet(impl, f)
 				if (w < 0) {
 					return -1, 0
@@ -2343,7 +2367,7 @@ func xavEqWl(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []a
 		b := alHead(wl)
 		br := alAt(bmap, b)
 		out := xavEqiTransfer(imap, alHead(br), alTail(br), alGet(inM, b))
-		succs, _isJtbl, err, _disp := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap)
+		succs, _, err, _ := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap)
 		if (!(err == nil)) {
 			return xavEqWl(
 				alTail(wl),

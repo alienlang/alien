@@ -113,7 +113,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -133,14 +133,38 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_qos
 
@@ -711,10 +735,10 @@ func qosBoundedMs(ms int64) int64 {
 // local
 func qosTakeIdFor[A any, R any](xs []QosTask[A, R], id int64, owner *AlPid[QosReply[R]], pre []QosTask[A, R]) struct{ Head *QosTask[A, R]; Tail []QosTask[A, R] } {
 	if (xs == nil) {
-		return alCons(nil, reverse(pre))
+		return struct{ Head *QosTask[A, R]; Tail []QosTask[A, R] }{Head: nil, Tail: reverse(pre)}
 	} else if ((qostaskId(alHead(xs)) == id) &&
 		((owner == nil) || alEqual(qostaskReplyTo(alHead(xs)), owner))) {
-		return alCons(alHead(xs), append(reverse(pre), alTail(xs)))
+		return struct{ Head *QosTask[A, R]; Tail []QosTask[A, R] }{Head: alHead(xs), Tail: append(reverse(pre), alTail(xs))}
 	} else {
 		return qosTakeIdFor(alTail(xs), id, owner, alCons(alHead(xs), pre))
 	}
@@ -726,23 +750,23 @@ func qosQRemoveFor[A any, R any](q QosQueue[A, R], id int64, owner *AlPid[QosRep
 	all := append(qosqueueFront(q), reverse(qosqueueBack(q)))
 	hit := qosTakeIdFor(all, id, owner, nil)
 	if (alHead(hit) == nil) {
-		return alCons(nil, q)
+		return struct{ Head *QosTask[A, R]; Tail QosQueue[A, R] }{Head: nil, Tail: q}
 	} else {
-		return alCons(alHead(hit), makeQosqueue(alTail(hit), nil, alWrap((qosqueueN(q) - 1))))
+		return struct{ Head *QosTask[A, R]; Tail QosQueue[A, R] }{Head: alHead(hit), Tail: makeQosqueue(alTail(hit), nil, alWrap((qosqueueN(q) - 1)))}
 	}
 }
 
 // Add delta to one named counter.
 // local
 func qosBump(ctr map[string]int64, k string, delta int64) map[string]int64 {
-	return alPut(ctr, k, alWrap((alMapGetOr(ctr, k, 0) + delta)))
+	return alNarrow[map[string]int64](alPut(ctr, k, alWrap((alMapGetOr(ctr, k, 0) + delta))))
 }
 
 // Raise one named counter to at least v.
 // local
 func qosRaise(ctr map[string]int64, k string, v int64) map[string]int64 {
 	if (v > alMapGetOr(ctr, k, 0)) {
-		return alPut(ctr, k, v)
+		return alNarrow[map[string]int64](alPut(ctr, k, v))
 	} else {
 		return ctr
 	}
@@ -863,7 +887,7 @@ func qosStBump[A any, R any](st QosSt[A, R], k string) QosSt[A, R] {
 // Idle worker list of one class.
 // local
 func qosIdleOf[A any, R any](st QosSt[A, R], cls AlSym) []AlPid[QosWorkerCmd[A, R]] {
-	return alMapGetOr(qosstIdle(st), cls, nil)
+	return alNarrow[[]AlPid[QosWorkerCmd[A, R]]](alMapGetOr(qosstIdle(st), cls, nil))
 }
 
 // Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
@@ -921,24 +945,24 @@ func qosPickLane[A any, R any](st QosSt[A, R], now int64) struct{ Head *AlSym; T
 	}()
 	if (wh >= 0) {
 		if (alTruthy(share) && (!(lower == nil))) {
-			return alCons(lower, alSym(":burst"))
+			return struct{ Head *AlSym; Tail AlSym }{Head: lower, Tail: alSym(":burst")}
 		} else {
-			return alCons(alSym(":high"), alSym(":strict"))
+			return struct{ Head *AlSym; Tail AlSym }{Head: alSym(":high"), Tail: alSym(":strict")}
 		}
 	} else if ((wn >= 0) && (wl >= 0)) {
 		if ((wl >= qosstAgingNs(st)) && (qosstStreak(st) >= 1)) {
-			return alCons(alSym(":low"), alSym(":aged"))
+			return struct{ Head *AlSym; Tail AlSym }{Head: alSym(":low"), Tail: alSym(":aged")}
 		} else if alTruthy(share) {
-			return alCons(alSym(":low"), alSym(":burst"))
+			return struct{ Head *AlSym; Tail AlSym }{Head: alSym(":low"), Tail: alSym(":burst")}
 		} else {
-			return alCons(alSym(":normal"), alSym(":strict"))
+			return struct{ Head *AlSym; Tail AlSym }{Head: alSym(":normal"), Tail: alSym(":strict")}
 		}
 	} else if (wn >= 0) {
-		return alCons(alSym(":normal"), alSym(":strict"))
+		return struct{ Head *AlSym; Tail AlSym }{Head: alSym(":normal"), Tail: alSym(":strict")}
 	} else if (wl >= 0) {
-		return alCons(alSym(":low"), alSym(":strict"))
+		return struct{ Head *AlSym; Tail AlSym }{Head: alSym(":low"), Tail: alSym(":strict")}
 	} else {
-		return alCons(nil, alSym(":strict"))
+		return struct{ Head *AlSym; Tail AlSym }{Head: nil, Tail: alSym(":strict")}
 	}
 }
 
@@ -1120,13 +1144,13 @@ func qosAddWorkers[A any, R any](st QosSt[A, R], sched AlPid[QosCmd[A, R]], work
 func qosFindIdle[A any, R any](st QosSt[A, R], lane AlSym) struct{ Head *AlSym; Tail []AlPid[QosWorkerCmd[A, R]] } {
 	ded := qosIdleOf(st, lane)
 	if (!(ded == nil)) {
-		return alCons(lane, ded)
+		return struct{ Head *AlSym; Tail []AlPid[QosWorkerCmd[A, R]] }{Head: lane, Tail: ded}
 	} else {
 		gen := qosIdleOf(st, alSym(":any"))
 		if (gen == nil) {
-			return alCons(nil, nil)
+			return struct{ Head *AlSym; Tail []AlPid[QosWorkerCmd[A, R]] }{Head: nil, Tail: nil}
 		} else {
-			return alCons(alSym(":any"), gen)
+			return struct{ Head *AlSym; Tail []AlPid[QosWorkerCmd[A, R]] }{Head: alSym(":any"), Tail: gen}
 		}
 	}
 }
@@ -1166,17 +1190,17 @@ func qosAdmit[A any, R any](st0 QosSt[A, R], ref int64, task0 QosTask[A, R]) Qos
 func qosRemoveAnyFor[A any, R any](st QosSt[A, R], id int64, owner *AlPid[QosReply[R]]) struct{ Head *QosTask[A, R]; Tail QosSt[A, R] } {
 	h := qosQRemoveFor(qosstHi(st), id, owner)
 	if (!(alHead(h) == nil)) {
-		return alCons(alHead(h), qosStSetQueue(st, alSym(":high"), alTail(h)))
+		return struct{ Head *QosTask[A, R]; Tail QosSt[A, R] }{Head: alHead(h), Tail: qosStSetQueue(st, alSym(":high"), alTail(h))}
 	} else {
 		n := qosQRemoveFor(qosstNm(st), id, owner)
 		if (!(alHead(n) == nil)) {
-			return alCons(alHead(n), qosStSetQueue(st, alSym(":normal"), alTail(n)))
+			return struct{ Head *QosTask[A, R]; Tail QosSt[A, R] }{Head: alHead(n), Tail: qosStSetQueue(st, alSym(":normal"), alTail(n))}
 		} else {
 			l := qosQRemoveFor(qosstLo(st), id, owner)
 			if (!(alHead(l) == nil)) {
-				return alCons(alHead(l), qosStSetQueue(st, alSym(":low"), alTail(l)))
+				return struct{ Head *QosTask[A, R]; Tail QosSt[A, R] }{Head: alHead(l), Tail: qosStSetQueue(st, alSym(":low"), alTail(l))}
 			} else {
-				return alCons(nil, st)
+				return struct{ Head *QosTask[A, R]; Tail QosSt[A, R] }{Head: nil, Tail: st}
 			}
 		}
 	}
@@ -1190,11 +1214,11 @@ func qosReprio[A any, R any](st QosSt[A, R], id int64, lane AlSym, from AlPid[Qo
 	rm := qosRemoveAnyFor(st, id, from)
 	found := alHead(rm)
 	if (found == nil) {
-		return alCons(alSym(":missing"), st)
+		return struct{ Head AlSym; Tail QosSt[A, R] }{Head: alSym(":missing"), Tail: st}
 	} else if alEq(qostaskLane(found), lane) {
-		return alCons(alSym(":same"), st)
+		return struct{ Head AlSym; Tail QosSt[A, R] }{Head: alSym(":same"), Tail: st}
 	} else if (qosqueueN(qosStQueue(st, lane)) >= qosstCap(st)) {
-		return alCons(alSym(":capped"), qosStBump(st, "reprio_rejected"))
+		return struct{ Head AlSym; Tail QosSt[A, R] }{Head: alSym(":capped"), Tail: qosStBump(st, "reprio_rejected")}
 	} else {
 		st1 := qosStBump(alTail(rm), "reprioritized")
 		moved := makeQostask(
@@ -1204,7 +1228,7 @@ func qosReprio[A any, R any](st QosSt[A, R], id int64, lane AlSym, from AlPid[Qo
 			qostaskReplyTo(found),
 			qostaskSubmitNs(found),
 		)
-		return alCons(alSym(":moved"), qosStSetQueue(st1, lane, qosQPush(qosStQueue(st1, lane), moved)))
+		return struct{ Head AlSym; Tail QosSt[A, R] }{Head: alSym(":moved"), Tail: qosStSetQueue(st1, lane, qosQPush(qosStQueue(st1, lane), moved))}
 	}
 }
 
@@ -1214,7 +1238,7 @@ func qosBusyIdForP[A any, R any](ws []AlPid[QosWorkerCmd[A, R]], busy map[AlPid[
 	if (ws == nil) {
 		return nil
 	} else if alTruthy(func() any {
-		tsk := alGet(busy, alHead(ws))
+		tsk := busy[alHead(ws)]
 		return ((qostaskId(tsk) == id) && alEqual(qostaskReplyTo(tsk), owner))
 	}()) {
 		return true
@@ -1232,7 +1256,7 @@ func qosIdleCount[A any, R any](idle map[AlSym][]AlPid[QosWorkerCmd[A, R]]) int6
 // Telemetry snapshot of the dispatcher state.
 // local
 func qosSnapshot[A any, R any](st QosSt[A, R]) QosStats {
-	return alPut(alPut(alPut(alPut(alPut(alPut(alPut(qosstCtr(st), "queued.high", qosqueueN(qosstHi(st))), "queued.normal", qosqueueN(qosstNm(st))), "queued.low", qosqueueN(qosstLo(st))), "workers", alLen(qosstClasses(st))), "idle", qosIdleCount(qosstIdle(st))), "abandoned", alLen(qosstAbandoned(st))), "cap", qosstCap(st))
+	return alNarrow[QosStats](alPut(alPut(alPut(alPut(alPut(alPut(alPut(qosstCtr(st), "queued.high", qosqueueN(qosstHi(st))), "queued.normal", qosqueueN(qosstNm(st))), "queued.low", qosqueueN(qosstLo(st))), "workers", alLen(qosstClasses(st))), "idle", qosIdleCount(qosstIdle(st))), "abandoned", alLen(qosstAbandoned(st))), "cap", qosstCap(st)))
 }
 
 // Reply QosFailed to every task in a list.
@@ -1285,7 +1309,7 @@ func qosComplete[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], id i
 				QosDone{Sched: qosMe(), Id: id, Lane: lane, Val: v, WaitNs: wait, RunNs: run},
 			)
 		}
-		return alCons(true, qosStSetIds(
+		return struct{ Head bool; Tail QosSt[A, R] }{Head: true, Tail: qosStSetIds(
 			qosStSetWorkers(
 				qosStBump(st, alCat("done.", qosLaneKey(lane))),
 				qosstIdle(st),
@@ -1294,9 +1318,9 @@ func qosComplete[A any, R any](st QosSt[A, R], w AlPid[QosWorkerCmd[A, R]], id i
 			),
 			qosstSeq(st),
 			alDel(abd, id),
-		))
+		)}
 	} else {
-		return alCons(nil, st)
+		return struct{ Head bool; Tail QosSt[A, R] }{Head: nil, Tail: st}
 	}
 }
 
@@ -2148,7 +2172,7 @@ func qosCheckQuota(m QosMeter, bytes int64) bool {
 
 // Meter telemetry: "used", "peak", "quota", "remaining", "charges".
 func qosQuotaStats(m QosMeter) map[string]int64 {
-	return alPut(alPut(alPut(alPut(alPut(map[any]any{}, "used", qosmeterUsed(m)), "peak", qosmeterPeak(m)), "quota", qosmeterQuota(m)), "remaining", alWrap((qosmeterQuota(m) - qosmeterUsed(m)))), "charges", qosmeterCharges(m))
+	return alNarrow[map[string]int64](alPut(alPut(alPut(alPut(alPut(map[any]any{}, "used", qosmeterUsed(m)), "peak", qosmeterPeak(m)), "quota", qosmeterQuota(m)), "remaining", alWrap((qosmeterQuota(m) - qosmeterUsed(m)))), "charges", qosmeterCharges(m)))
 }
 
 // Map a local exit reason onto the notice reason vocabulary.
@@ -2812,7 +2836,7 @@ func qosCsPop[V any](st QosChanSt[V]) struct{ Head []V; Tail QosChanSt[V] } {
 	front := func() any { if (front0 == nil) { return reverse(qoschanstBack(st)) }; return front0 }()
 	back := func() any { if (front0 == nil) { return nil }; return qoschanstBack(st) }()
 	if (front == nil) {
-		return alCons(nil, st)
+		return struct{ Head []V; Tail QosChanSt[V] }{Head: nil, Tail: st}
 	} else {
 		d := alWrap((qoschanstDepth(st) - 1))
 		st1 := qosCsItems(st, alTail(front), back, d)
@@ -2822,7 +2846,7 @@ func qosCsPop[V any](st QosChanSt[V]) struct{ Head []V; Tail QosChanSt[V] } {
 			alAnd(qoschanstBp(st1), func() any { return (!alTruthy(release)) }),
 			qosBump(qoschanstCtr(st1), "received", 1),
 		)
-		return alCons([]any{alHead(front)}, func() any { if alTruthy(release) { return qosCsAdmit(st2) }; return st2 }())
+		return struct{ Head []V; Tail QosChanSt[V] }{Head: []any{alHead(front)}, Tail: func() any { if alTruthy(release) { return qosCsAdmit(st2) }; return st2 }()}
 	}
 }
 
@@ -2855,9 +2879,9 @@ func qosWakeWaiter[V any](w *QosWaiter[V], res QosRecvResult[V]) bool {
 // local
 func qosUnpark[V any](ps []QosParked[V], ref int64, from AlPid[QosChanReply[V]], pre []QosParked[V]) struct{ Head bool; Tail []QosParked[V] } {
 	if (ps == nil) {
-		return alCons(nil, reverse(pre))
+		return struct{ Head bool; Tail []QosParked[V] }{Head: nil, Tail: reverse(pre)}
 	} else if ((qosparkedRef(alHead(ps)) == ref) && alEqual(qosparkedReplyTo(alHead(ps)), from)) {
-		return alCons(true, append(reverse(pre), alTail(ps)))
+		return struct{ Head bool; Tail []QosParked[V] }{Head: true, Tail: append(reverse(pre), alTail(ps))}
 	} else {
 		return qosUnpark(alTail(ps), ref, from, alCons(alHead(ps), pre))
 	}
@@ -2867,7 +2891,7 @@ func qosUnpark[V any](ps []QosParked[V], ref int64, from AlPid[QosChanReply[V]],
 // local
 func qosPrune[V any](ps []QosParked[V], who AlPid[QosChanReply[V]], n int64, acc []QosParked[V]) struct{ Head int64; Tail []QosParked[V] } {
 	if (ps == nil) {
-		return alCons(n, reverse(acc))
+		return struct{ Head int64; Tail []QosParked[V] }{Head: n, Tail: reverse(acc)}
 	} else if alEqual(qosparkedReplyTo(alHead(ps)), who) {
 		return qosPrune(alTail(ps), who, alWrap((n + 1)), acc)
 	} else {
@@ -2886,7 +2910,7 @@ func qosCsBind[V any](st QosChanSt[V], c AlPid[QosChanReply[V]]) QosChanSt[V] {
 // Telemetry snapshot of a broker.
 // local
 func qosCsSnapshot[V any](st QosChanSt[V]) QosChanStats {
-	return alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(qoschanstCtr(st), "depth", qoschanstDepth(st)), "high", qoschanstHigh(st)), "low", qoschanstLow(st)), "backpressure", func() any { if alTruthy(qoschanstBp(st)) { return 1 }; return 0 }()), "blocked", qoschanstNpark(st)), "waiting", func() any { if (qoschanstWaiter(st) == nil) { return 0 }; return 1 }()), "dead", func() any { if alTruthy(qoschanstDead(st)) { return 1 }; return 0 }()), "closed", func() any { if alTruthy(qoschanstClosed(st)) { return 1 }; return 0 }())
+	return alNarrow[QosChanStats](alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(qoschanstCtr(st), "depth", qoschanstDepth(st)), "high", qoschanstHigh(st)), "low", qoschanstLow(st)), "backpressure", func() any { if alTruthy(qoschanstBp(st)) { return 1 }; return 0 }()), "blocked", qoschanstNpark(st)), "waiting", func() any { if (qoschanstWaiter(st) == nil) { return 0 }; return 1 }()), "dead", func() any { if alTruthy(qoschanstDead(st)) { return 1 }; return 0 }()), "closed", func() any { if alTruthy(qoschanstClosed(st)) { return 1 }; return 0 }()))
 }
 
 // Answer one put request according to the channel state; a blocking put that must wait is parked
@@ -3363,7 +3387,7 @@ func qosSendSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosSendResult
 		if (got == nil) {
 			return QosClosed{}
 		} else {
-			return got
+			return *got
 		}
 	} else {
 		__xar_m := rep
@@ -3382,7 +3406,7 @@ func qosSendSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosSendResult
 			if alTruthy(canceled) {
 				return QosTimedOut{}
 			} else if (!(got == nil)) {
-				return got
+				return *got
 			} else {
 				return qosSendSettle(ch, ref, nil, true)
 			}
@@ -3402,7 +3426,7 @@ func qosRecvSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosRecvResult
 		if (got == nil) {
 			return QosRecvClosed[V]{}
 		} else {
-			return got
+			return *got
 		}
 	} else {
 		__xar_m := rep
@@ -3430,7 +3454,7 @@ func qosRecvSettle[V any](ch AlPid[QosChanCmd[V]], ref int64, got *QosRecvResult
 			if alTruthy(canceled) {
 				return QosRecvTimedOut[V]{}
 			} else if (!(got == nil)) {
-				return got
+				return *got
 			} else {
 				return qosRecvSettle(ch, ref, nil, true)
 			}

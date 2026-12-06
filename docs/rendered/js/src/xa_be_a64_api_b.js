@@ -166,7 +166,7 @@ function xaBeA64SwRewritePfx(xs, pro, remLbl, fallLbl, fallRestores, fullRest, s
       const tgt = nth(2n, it);
       const stub = nth(3n, it);
       const stag = (pairp(stub) ? head(stub) : null);
-      const hc = hrefM.get(tgt);
+      const hc = (hrefM.get(tgt) ?? null);
       const href1 = (
         al_eq(stag, sym("framed"))
           ? hrefM
@@ -230,7 +230,7 @@ function xaBeA64SwRewritePfx(xs, pro, remLbl, fallLbl, fallRestores, fullRest, s
       } else {
         const key = cons(tgt, stub);
         if (stubLblM.has(key)) {
-          return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, stubLblM, href1, cmod, cons(xaBeA64SwRetargetBr(brIns, stubLblM.get(key)), pfxAcc), stubsAcc);
+          return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, stubLblM, href1, cmod, cons(xaBeA64SwRetargetBr(brIns, (stubLblM.get(key) ?? null)), pfxAcc), stubsAcc);
         } else {
           const lp = xaCmodLabel(".Lsw_", cmod);
           const slbl = head(lp);
@@ -251,9 +251,9 @@ function xaBeA64SwDeadLbls(ks, hrefM, refM, fallM, cleanM, acc) {
     return acc;
   } else {
     const l = head(ks);
-    const hc = hrefM.get(l);
-    const rc = refM.get(l);
-    const eb = cleanM.get(l);
+    const hc = (hrefM.get(l) ?? null);
+    const rc = (refM.get(l) ?? null);
+    const eb = (cleanM.get(l) ?? null);
     return xaBeA64SwDeadLbls(tail(ks), hrefM, refM, fallM, cleanM, (
       (al_truthy(xaBeA64PeepLocalLblP(l)) &&
         (!fallM.has(l)) &&
@@ -363,7 +363,7 @@ function xaBeA64SwClassifyLoopTgts(tgts, intM, ex2M, fullRest, x16Ok, x17Ok, exi
     if ((intM.has(tgt) || exitM.has(tgt) || frM.has(tgt))) {
       return xaBeA64SwClassifyLoopTgts(tail(tgts), intM, ex2M, fullRest, x16Ok, x17Ok, exitM, frM, frCnt);
     } else if (ex2M.has(tgt)) {
-      const st = xaBeA64SwBuildStubR6(ex2M.get(tgt), new Map(), null, 536608768n, null, null);
+      const st = xaBeA64SwBuildStubR6((ex2M.get(tgt) ?? null), new Map(), null, 536608768n, null, null);
       if ((st === null)) {
         return null;
       } else {
@@ -408,12 +408,12 @@ function xaBeA64SwCloneLoopInsns(xs, lmap, acc) {
     const ins = head(xs);
     const op = head(ins);
     if (al_eq(op, sym("lbl"))) {
-      return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons([sym("lbl"), lmap.get(nth(1n, ins))], acc));
+      return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons([sym("lbl"), (lmap.get(nth(1n, ins)) ?? null)], acc));
     } else if (al_eq(op, sym("b"))) {
-      return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons([sym("b"), lmap.get(nth(1n, ins))], acc));
+      return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons([sym("b"), (lmap.get(nth(1n, ins)) ?? null)], acc));
     } else if ((!(xaBeA64SwBrInfo(ins) === null))) {
       const tgt = nth(2n, xaBeA64SwBrInfo(ins));
-      return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons(xaBeA64SwRetargetBr(ins, lmap.get(tgt)), acc));
+      return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons(xaBeA64SwRetargetBr(ins, (lmap.get(tgt) ?? null)), acc));
     } else {
       return xaBeA64SwCloneLoopInsns(tail(xs), lmap, cons(ins, acc));
     }
@@ -426,8 +426,8 @@ function xaBeA64SwEmitLoopExits(ks, exitM, lmap, pro, cmod, acc) {
     return cons(reverse(acc), cmod);
   } else {
     const k = head(ks);
-    const slbl = lmap.get(k);
-    const stub = exitM.get(k);
+    const slbl = (lmap.get(k) ?? null);
+    const stub = (exitM.get(k) ?? null);
     const stag = (pairp(stub) ? head(stub) : null);
     if (al_eq(stag, sym("exit2"))) {
       const em = xaBeA64SwEmitSteps(nth(1n, stub), pro, cmod, new Map(), [[sym("lbl"), slbl]], acc);
@@ -481,7 +481,7 @@ function xaBeA64SwEmitLoopFrs(ks, pro, lmap, acc) {
     return reverse(acc);
   } else {
     const k = head(ks);
-    return xaBeA64SwEmitLoopFrs(tail(ks), pro, lmap, cons([sym("b"), k], xaRevPrepend(pro, cons([sym("lbl"), lmap.get(k)], acc))));
+    return xaBeA64SwEmitLoopFrs(tail(ks), pro, lmap, cons([sym("b"), k], xaRevPrepend(pro, cons([sym("lbl"), (lmap.get(k) ?? null)], acc))));
   }
 }
 
@@ -708,7 +708,7 @@ function xaBeA64TcoMatchEpi(xs, nrest, seenClr, epiM, acc) {
         tail(tail(tail(xs)))
       );
     } else if (((nrest === 0n) && al_eq(op, sym("b")) && (!(epiM === null)) && epiM.has(nth(1n, ins)))) {
-      return cons(epiM.get(nth(1n, ins)), tail(xs));
+      return cons((epiM.get(nth(1n, ins)) ?? null), tail(xs));
     } else {
       return null;
     }
@@ -1177,7 +1177,7 @@ function xaBeA64CcswItemsMask(items, callUseM, mask) {
       const m1 = xaBeA64CcswInsnsMask(nth(2n, it), callUseM, mask);
       const cm = (
         ((!(callUseM === null)) && callUseM.has(nth(3n, it)))
-          ? callUseM.get(nth(3n, it))
+          ? (callUseM.get(nth(3n, it)) ?? null)
           : xaBeA64CcswRtArgMask(nth(3n, it))
       );
       const m2 = xaBeA64CcswInsnsMask(nth(4n, it), callUseM, (m1 | (cm | 1n)));
@@ -1276,7 +1276,7 @@ function xaBeA64CcswSolveColdLives(rest, csMask, csOffM, coldLblM, callUseM) {
     if ((linM === null)) {
       return null;
     } else {
-      const e0 = linM.get(0n);
+      const e0 = (linM.get(0n) ?? null);
       if ((!((((e0 === null) ? 0n : e0) & csMask) === 0n))) {
         return null;
       } else {
@@ -1355,7 +1355,7 @@ function xaBeA64CcswSlotPairs(csList, liveM, remapM, off, acc) {
   } else {
     const r = head(csList);
     if ((!((liveM & al_wrap((1n << (r & 63n)))) === 0n))) {
-      return xaBeA64CcswSlotPairs(tail(csList), liveM, remapM, al_wrap((off - 8n)), cons(cons(remapM.get(r), off), acc));
+      return xaBeA64CcswSlotPairs(tail(csList), liveM, remapM, al_wrap((off - 8n)), cons(cons((remapM.get(r) ?? null), off), acc));
     } else {
       return xaBeA64CcswSlotPairs(tail(csList), liveM, remapM, off, acc);
     }
@@ -1474,7 +1474,7 @@ function xaBeA64CcswEmitItems(items, fr, pro, anyFp, csGc, csRaw, remapM, coldLi
         const a4 = cons(nth(5n, it), cons([sym("ldp-post"), 29n, 30n, 31n, 2n], cons([sym("mov-rr"), 31n, 29n], a3)));
         return xaBeA64CcswEmitItems(tail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a4);
       } else {
-        const a1 = xaBeA64CcswEmitBridgeA(it, fr, csGc, csRaw, remapM, coldLiveM.get(nth(1n, it)), acc);
+        const a1 = xaBeA64CcswEmitBridgeA(it, fr, csGc, csRaw, remapM, (coldLiveM.get(nth(1n, it)) ?? null), acc);
         return xaBeA64CcswEmitItems(tail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a1);
       }
     } else {
@@ -1729,7 +1729,7 @@ function xaBeA64ShrinkWrap(ir, fr, noguardP, hasFpGetP, cmod) {
 function xaBeA64JtblRegBref(bref0, airFn, ctx0, jmap, cmod) {
   const bjoinM = al_at(ctx0, 9n);
   const bref = ((bjoinM === null) ? bref0 : xaBeA64ResolveBref(bref0, bjoinM, 6n));
-  const dstBid = (al_at(ctx0, 7n)).get(xaAirVOpArg1(bref));
+  const dstBid = ((al_at(ctx0, 7n)).get(xaAirVOpArg1(bref)) ?? null);
   if (((dstBid === null) ||
     jmap.has(dstBid) ||
     al_truthy(xaBeA64EdgeHasConstP(xaAirVOpArg2(bref))) ||
@@ -2199,7 +2199,7 @@ function xaBeA64ScmMatch(xs, d, dbit, sbit, refM, nfM, insM, fuel) {
         const tgt = (al_truthy(isTb) ? nth(3n, ins) : nth(2n, ins));
         if (((al_truthy(isBc) || (!(head(tail(ins)) === d))) &&
           al_truthy(xaBeA64PeepLocalLblP(tgt)) &&
-          al_equal(refM.get(tgt), 1n) &&
+          al_equal((refM.get(tgt) ?? null), 1n) &&
           nfM.has(tgt) &&
           (!insM.has(tgt)) &&
           al_truthy(xaBeA64ScmDeadFtP(tail(xs), dbit, 5n)))) {
@@ -2272,7 +2272,7 @@ function xaBeA64ScmApply(xs, idx, dropM, insM, acc) {
     if (dropM.has(idx)) {
       return xaBeA64ScmApply(tail(xs), al_wrap((idx + 1n)), dropM, insM, acc);
     } else if ((al_eq(head(ins), sym("lbl")) && insM.has(head(tail(ins))))) {
-      return xaBeA64ScmApply(tail(xs), al_wrap((idx + 1n)), dropM, insM, cons(insM.get(head(tail(ins))), cons(ins, acc)));
+      return xaBeA64ScmApply(tail(xs), al_wrap((idx + 1n)), dropM, insM, cons((insM.get(head(tail(ins))) ?? null), cons(ins, acc)));
     } else {
       return xaBeA64ScmApply(tail(xs), al_wrap((idx + 1n)), dropM, insM, cons(ins, acc));
     }

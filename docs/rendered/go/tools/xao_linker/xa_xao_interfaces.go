@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 47 effectful]
+// [Alien pure view (go) | 233 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -140,13 +140,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -166,16 +190,40 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecv() any { return nil }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 // !caps: !actors
@@ -248,7 +296,7 @@ func xalHashWorkerFn(parent AlPid[any], batch []XalIntstrpair) any {
 
 // Prepend an item into bucket bi of a round-robin worker batch vector.
 func xalBucketAdd[A any](bvec [][]A, bi int64, item A) [][]A {
-	return alPut(bvec, bi, alCons(item, alAt(bvec, bi)))
+	return alNarrow[[][]A](alPut(bvec, bi, alCons(item, alAt(bvec, bi))))
 }
 
 // Partition manifest paths round-robin across nw worker buckets for parallel content hashing.
@@ -533,7 +581,7 @@ func xalSpawnScanWorkers(parent AlPid[any], n int64, acc []AlPid[any]) []AlPid[a
 // !caps: (!fs-ro !actors !try)
 func xalRunScanMissesWith(misses XalVeclist, workers int64, srcMap any) map[int64]any {
 	if (misses == nil) {
-		return map[any]any{}
+		return map[int64]any{}
 	} else if ((!(srcMap == nil)) || (workers <= 1) || (alTail(misses) == nil)) {
 		return xalRunScanSeqWith(misses, srcMap, map[any]any{})
 	} else {
@@ -809,7 +857,7 @@ func xalExecIfaceJobNt(job []any, ts string) any {
 			} else {
 				txt := readFile(outTmp)
 				sysUnlink(outTmp)
-				_rec, perr := xalXifParse(txt)
+				_, perr := xalXifParse(txt)
 				if alTruthy(perr) {
 					return alCat("Compiler produced malformed interface for ", origPath, ": ", perr)
 				} else if alTruthy(xalAtomicWriteAuthTs(alAt(job, 7), txt, out, 420, alCat("xif", alStr(idx)), ts)) {
@@ -1470,7 +1518,7 @@ func xalTryLoadPlan(key string, planPath string, mkey string, cacheDir string) (
 	if (buf == nil) {
 		return nil, nil, nil, nil
 	} else {
-		ok, incStd, paths, _parallelWork := xalPlanPaths(buf, mkey, cacheDir, 1)
+		ok, incStd, paths, _ := xalPlanPaths(buf, mkey, cacheDir, 1)
 		if (!alTruthy(ok)) {
 			return nil, nil, nil, nil
 		} else {
@@ -1538,7 +1586,7 @@ func xalMergeSummaries(paths XalStrlist, idx int64, hitMap XalIdxvecmap, missMap
 	} else {
 		p := alHead(paths)
 		h := alGet(hitMap, idx)
-		sum := alOr(h, func() any { return alGet(missMap, idx) })
+		sum := alOr(h, func() any { return missMap[idx] })
 		ncache := func() any { if alTruthy(h) { return sigCache }; return alPut(sigCache, p, sum) }()
 		nhstd := alOr(hasStd, func() any { return alAt(sum, 3) })
 		return xalMergeSummaries(
@@ -1565,7 +1613,7 @@ func xalFirstMissingScan(jobs XalVeclist, scans map[int64]any) any {
 		return nil
 	} else {
 		job := alHead(jobs)
-		if alTruthy(alGet(scans, alAt(job, 0))) {
+		if alTruthy(scans[alAt(job, 0)]) {
 			return xalFirstMissingScan(alTail(jobs), scans)
 		} else {
 			return alVecGetOr(job, 5, alAt(job, 1))
@@ -1721,7 +1769,7 @@ func xalBuildModSigMap(sums XalVeclist, gmap XalIntmap, umap XalIntmap, cmap Xal
 	if alTruthy(xalAnyImportsP(sums)) {
 		return xalBuildModSigMapLoop(mapKeys(gmap), gmap, umap, cmap, map[any]any{})
 	} else {
-		return map[any]any{}
+		return map[string][]XalStranypair{}
 	}
 }
 
@@ -1790,7 +1838,7 @@ func xalMapToAlist[K any, V any](keys []K, mp map[K]V, acc []struct{ Head K; Tai
 		return acc
 	} else {
 		key := alHead(keys)
-		return xalMapToAlist(alTail(keys), mp, alCons(alCons(key, alGet(mp, key)), acc))
+		return xalMapToAlist(alTail(keys), mp, alCons(alCons(key, mp[key]), acc))
 	}
 }
 
@@ -2316,6 +2364,8 @@ func xalXifValidMetaP(m string) bool {
 														)
 													},
 												)
+											} else if alEqual(h, "__xa_xif_feat") {
+												return (alEqual(m, "(__xa_xif_feat \"t15\")") && (xalListLen(f) == 2))
 											} else if alEqual(h, "__xa_mod_meta") {
 												return alAnd(
 													(xalListLen(f) == 6),
@@ -2343,6 +2393,8 @@ func xalXifValidMetaP(m string) bool {
 														)
 													},
 												)
+											} else if alTruthy(xalT15MemberP(h, []any{"__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"})) {
+												return xalXifValidMeta2P(h, m, f)
 											} else {
 												return nil
 											}
@@ -2448,22 +2500,27 @@ func xalXifValidStubArP(name string, ar int64, stub string) bool {
 																			xalXifProperListP(nth(2, f)),
 																			func() any {
 																				return alAnd(
-																					((ar < 0) || (xalXifParamCount(nth(2, f), 0) == ar)),
+																					xalXifRecordsOkP(xalXifStubParamTypes(nth(2, f), []any{alTail(alTail(alTail(f)))}), 0),
 																					func() any {
-																						return func() any {
-																							hdr := nth(1, f)
-																							if (symbolp(hdr) && (!(hdr == nil))) {
-																								return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
-																							} else if (pairp(hdr) &&
-																								symbolp(alHead(hdr)) &&
-																								(!(alHead(hdr) == nil)) &&
-																								pairp(alTail(hdr)) &&
-																								alTruthy(xalXifHdrTparamListP(alTail(hdr)))) {
-																								return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
-																							} else {
-																								return nil
-																							}
-																						}()
+																						return alAnd(
+																							((ar < 0) || (xalXifParamCount(nth(2, f), 0) == ar)),
+																							func() any {
+																								return func() any {
+																									hdr := nth(1, f)
+																									if (symbolp(hdr) && (!(hdr == nil))) {
+																										return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
+																									} else if (pairp(hdr) &&
+																										symbolp(alHead(hdr)) &&
+																										(!(alHead(hdr) == nil)) &&
+																										pairp(alTail(hdr)) &&
+																										alTruthy(xalXifHdrTparamListP(alTail(hdr)))) {
+																										return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
+																									} else {
+																										return nil
+																									}
+																								}()
+																							},
+																						)
 																					},
 																				)
 																			},
@@ -2483,6 +2540,116 @@ func xalXifValidStubArP(name string, ar int64, stub string) bool {
 					},
 				)
 			}()))
+	}
+}
+
+// Wave-T15: every `(record ...)` / `(!record ...)` form inside a stub's parameter list and return spec must follow
+// the record grammar (keyword keys, `(:k T)` or `(:k :opt T)`, no duplicate key, `&open [r]` last), so a hand-edited
+// `(record (:k))` is rejected rather than accepted as a well-formed list. Explicit stack; bounded node count.
+func xalXifRecordsOkP(stk any, n int64) bool {
+	if (stk == nil) {
+		return true
+	} else if (n > 100000) {
+		return nil
+	} else if (!pairp(alHead(stk))) {
+		return xalXifRecordsOkP(alTail(stk), alWrap((n + 1)))
+	} else if alTruthy(xalXifRecHeadP(alHead(alHead(stk)))) {
+		return (alTruthy(xalXifRecItemsOkP(alTail(alHead(stk)), nil)) &&
+			alTruthy(xalXifRecordsOkP(xalXifRecPushTypes(alTail(alHead(stk)), alTail(stk)), alWrap((n + 1)))))
+	} else {
+		return xalXifRecordsOkP(xalXifPushElems(alHead(stk), alTail(stk)), alWrap((n + 1)))
+	}
+}
+
+// Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`.
+func xalXifPushElems(xs any, rem any) any {
+	if (xs == nil) {
+		return rem
+	} else if (!pairp(xs)) {
+		return alCons(xs, rem)
+	} else {
+		return xalXifPushElems(alTail(xs), alCons(alHead(xs), rem))
+	}
+}
+
+// Type positions of a stub: each typed parameter's annotation (never a binder name, so a parameter called `record`
+// is not read as a type), pushed in front of `acc` (the return spec and capability tail).
+func xalXifStubParamTypes(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return acc
+	} else if (pairp(alHead(ps)) && pairp(alTail(alHead(ps)))) {
+		return xalXifStubParamTypes(alTail(ps), alCons(alTail(alHead(ps)), acc))
+	} else {
+		return xalXifStubParamTypes(alTail(ps), acc)
+	}
+}
+
+// True for the `record` / `!record` type heads.
+func xalXifRecHeadP(h any) bool {
+	return (symbolp(h) &&
+		(!(h == nil)) &&
+		(alEqual(stringDowncase(alStr(h)), "record") || alEqual(stringDowncase(alStr(h)), "!record")))
+}
+
+// True for a keyword record key symbol (`:k`, at least one byte after the colon).
+func xalXifRecKwP(k any) bool {
+	return (symbolp(k) && (!(k == nil)) && (alLen(alStr(k)) >= 2) && (alAt(alStr(k), 0) == 58))
+}
+
+// True when string `s` is in list `xs`.
+func xalXifRecSeenP(s string, xs any) bool {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), s) {
+		return true
+	} else {
+		return xalXifRecSeenP(s, alTail(xs))
+	}
+}
+
+// Validates the items of one record form: fields, then an optional `&open [row]` tail, with no duplicate key.
+func xalXifRecItemsOkP(items any, seen any) bool {
+	if (items == nil) {
+		return true
+	} else if (!pairp(items)) {
+		return nil
+	} else if (symbolp(alHead(items)) &&
+		(!(alHead(items) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), "&open")) {
+		return ((alTail(items) == nil) ||
+			(pairp(alTail(items)) &&
+				(alTail(alTail(items)) == nil) &&
+				symbolp(alHead(alTail(items))) &&
+				(!(alHead(alTail(items)) == nil)) &&
+				(!(alEq(alHead(alTail(items)), true))) &&
+				(!(alAt(alStr(alHead(alTail(items))), 0) == 33)) &&
+				(!alTruthy(xalXifRecKwP(alHead(alTail(items)))))))
+	} else {
+		it := alHead(items)
+		return (pairp(it) &&
+			alTruthy(xalXifProperListP(it)) &&
+			alTruthy(xalXifRecKwP(alHead(it))) &&
+			((xalListLen(it) == 2) ||
+				((xalListLen(it) == 3) &&
+					symbolp(nth(1, it)) &&
+					(!(nth(1, it) == nil)) &&
+					alEqual(stringDowncase(alStr(nth(1, it))), ":opt"))) &&
+			(!(alTruthy(xalXifRecSeenP(alStr(alHead(it)), seen)))) &&
+			alTruthy(xalXifRecItemsOkP(alTail(items), alCons(alStr(alHead(it)), seen))))
+	}
+}
+
+// Pushes the field types of a (validated) record form's items onto the walk stack, so nested records are checked.
+func xalXifRecPushTypes(items any, rem any) any {
+	if (!pairp(items)) {
+		return rem
+	} else if (pairp(alHead(items)) && pairp(alTail(alHead(items)))) {
+		return xalXifRecPushTypes(
+			alTail(items),
+			alCons(func() any { if pairp(alTail(alTail(alHead(items)))) { return nth(2, alHead(items)) }; return nth(1, alHead(items)) }(), rem),
+		)
+	} else {
+		return xalXifRecPushTypes(alTail(items), rem)
 	}
 }
 
@@ -3578,7 +3745,7 @@ func xalXifPinFor(ictx []any, idx int64) string {
 	if (pm == nil) {
 		return ""
 	} else {
-		return alMapGetOr(pm, idx, "")
+		return alNarrow[string](alMapGetOr(pm, idx, ""))
 	}
 }
 
@@ -3656,7 +3823,7 @@ func xalXifRefinePlan(idx any, mode any, pins any, imap any, ictx any, sums any,
 			cachedSrc := func() any { if alTruthy(srcMap) { return alGet(srcMap, idx) }; return nil }()
 			src := alOr(cachedSrc, func() any { return xalReadMatchingSource(p, h16) })
 			nprev := func() any { if alEq(mode, alSym("pin")) { return prevItems }; return alPut(prevItems, idx, items) }()
-			hkey, _may := xalIfaceHeaderKey(src, h16)
+			hkey, _ := xalIfaceHeaderKey(src, h16)
 			xp := xalXifPath(cacheDir, compKey, xalHash16Multi([]any{"xifr3", hkey, items}))
 			txt := xalReadAuthentic(secret, xp)
 			if alTruthy(txt) {
@@ -3875,7 +4042,7 @@ func xalXifRefine(imap any, ictx any, sums any, origPaths any, paths any, hashes
 			nw,
 		)
 	} else {
-		imap1, perr, _ch, _np := xalXifRefineRound(
+		imap1, perr, _, _ := xalXifRefineRound(
 	alSym("pin"),
 	pins,
 	imap,
@@ -3975,7 +4142,16 @@ func xalXifMetaName(m string) any {
 // Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
 // name, or a (trait, type) impl pair, which two units must never both provide.
 func xalXifMetaDupKey(m string) any {
-	if alTruthy(stringEqAt(m, 0, "(__xa_impl_meta")) {
+	if alTruthy(xalT15MemberP(xalT15MetaHead(m), []any{"__xa_impl_meta2", "__xa_xif_feat"})) {
+		return nil
+	} else {
+		return xalXifMetaDupKey1(m)
+	}
+}
+
+// Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass).
+func xalXifMetaDupKey1(m string) any {
+	if alEqual(xalT15MetaHead(m), "__xa_impl_meta") {
 		r := tryParseLisp(m)
 		if (!(alEq(alAt(r, 0), alSym("ok")))) {
 			return nil
@@ -4021,7 +4197,7 @@ func xalXifDupKindMsg(kind string) string {
 // reject cross-file module, type, or (trait, type) impl collisions.
 func xalXifDupMetas(ms XalStrlist, idx int64, paths XalStrlist, seen XalIntmap) struct{ Head any; Tail XalIntmap } {
 	if (ms == nil) {
-		return alCons(nil, seen)
+		return struct{ Head any; Tail XalIntmap }{Head: nil, Tail: seen}
 	} else {
 		m := alHead(ms)
 		kn := xalXifMetaDupKey(m)
@@ -4031,7 +4207,7 @@ func xalXifDupMetas(ms XalStrlist, idx int64, paths XalStrlist, seen XalIntmap) 
 			key := alCat(alHead(kn), ":", alTail(kn))
 			prev := alGet(seen, key)
 			if ((!(prev == nil)) && (!(prev == idx))) {
-				return alCons(alCat(xalXifDupKindMsg(alHead(kn)), alTail(kn), " defined in both ", nth(prev, paths), " and ", nth(idx, paths)), seen)
+				return struct{ Head any; Tail XalIntmap }{Head: alCat(xalXifDupKindMsg(alHead(kn)), alTail(kn), " defined in both ", nth(prev, paths), " and ", nth(idx, paths)), Tail: seen}
 			} else {
 				return xalXifDupMetas(alTail(ms), idx, paths, alPut(seen, key, idx))
 			}
@@ -4045,11 +4221,20 @@ func xalXifTraitMethodsOf(ms XalStrlist, acc []any) []any {
 		return acc
 	} else {
 		m := alHead(ms)
-		r := func() any { if alTruthy(stringEqAt(m, 0, "(__xa_trait_meta")) { return tryParseLisp(m) }; return nil }()
+		h := xalT15MetaHead(m)
+		r := func() any { if alTruthy(xalT15MemberP(h, []any{"__xa_trait_meta", "__xa_trait_meta2"})) { return tryParseLisp(m) }; return nil }()
 		f := func() any { if ((!(r == nil)) && alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) { return alHead(alAt(r, 1)) }; return nil }()
 		return xalXifTraitMethodsOf(
 			alTail(ms),
-			func() any { if (pairp(f) && (xalListLen(f) == 5) && stringp(nth(1, f))) { return xalXifTraitMethNames(nth(4, f), nth(1, f), acc) }; return acc }(),
+			func() any {
+				if alEqual(h, "__xa_trait_meta2") {
+					return xalT15Trait2Members(f, acc)
+				} else if (pairp(f) && (xalListLen(f) == 5) && stringp(nth(1, f))) {
+					return xalXifTraitMethNames(nth(4, f), nth(1, f), acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
@@ -4507,7 +4692,7 @@ func xalImportedDescs(names XalStrlist, tname string, acc []any) []any {
 // Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 func xalXifDupCheck(i int64, n int64, imap XalIdxvecmap, paths XalStrlist, seen XalIntmap) any {
 	if (i >= n) {
-		return nil
+		return xalT15OverlapCheck(0, n, imap, paths, nil)
 	} else {
 		r := xalXifDupMetas(alAt(alGet(imap, i), 1), i, paths, seen)
 		if alTruthy(alHead(r)) {
@@ -4630,7 +4815,7 @@ func xalXifAddIdxs(idxs XalIntlist, self int64, mods XalIdxset) XalIdxset {
 func xalXifAddSig(nm string, self int64, smap XalVecmap, sigs XalStrset) XalStrset {
 	rec := alGet(smap, nm)
 	if (alTruthy(rec) && (!(alAt(rec, 0) == self))) {
-		return alPut(sigs, nm, true)
+		return alNarrow[XalStrset](alPut(sigs, nm, true))
 	} else {
 		return sigs
 	}
@@ -4649,7 +4834,7 @@ func xalXifAddSigNames(names XalStrlist, self int64, smap XalVecmap, sigs XalStr
 func xalXifTrigIdxs(tok string, tmap map[string]XalIntlist) XalIntlist {
 	hit := alMapGetOr(tmap, tok, nil)
 	if ((hit == nil) && (alLen(tok) > 1) && (alAt(tok, 0) == 33)) {
-		return alMapGetOr(tmap, alSub(tok, 1, alLen(tok)), nil)
+		return alNarrow[XalIntlist](alMapGetOr(tmap, alSub(tok, 1, alLen(tok)), nil))
 	} else {
 		return hit
 	}

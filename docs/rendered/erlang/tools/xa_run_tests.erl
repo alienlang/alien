@@ -466,7 +466,7 @@ xrt_validate_jobs(Raw) ->
                 true -> exp_cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer 1..9999)"));
                 false -> case (Nl =:= 0) of
                     true -> exp_cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer >= 1)"));
-                    false -> V = string_to_number(Norm),
+                    false -> V = al_int(Norm),
                     case (V < 1) of
                         true -> exp_cli:err(("ERROR: invalid jobs value '" ++ Raw ++ "' (expected positive integer >= 1)"));
                         false -> exp_cli:ok(V)
@@ -493,7 +493,7 @@ xrt_validate_gc_opt(Flag, Raw) ->
                 true -> exp_cli:ok(0);
                 false -> case (al_len(Norm) > 10) of
                     true -> exp_cli:err(("ERROR: invalid value '" ++ Raw ++ "' for '" ++ Flag ++ "' (expected integer 0..4294967296)"));
-                    false -> V = string_to_number(Norm),
+                    false -> V = al_int(Norm),
                     case (V > 4294967296) of
                         true -> exp_cli:err(("ERROR: invalid value '" ++ Raw ++ "' for '" ++ Flag ++ "' (expected integer 0..4294967296)"));
                         false -> exp_cli:ok(V)
@@ -535,7 +535,7 @@ xrt_parse_cpu_range_list(Parts, PrevHi, Acc) ->
                 false -> case (Dash < 0) of
                     true -> case al_truthy(exp_str:digits_p(Seg)) of
                         true ->
-                            V = string_to_number(Seg),
+                            V = al_int(Seg),
                             case ((V >= 0) andalso (V =< 65536) andalso (V > PrevHi)) of
                                 true -> xrt_parse_cpu_range_list(al_cdr(Parts), V, al_cons(al_cons(V, V), Acc));
                                 false -> nil
@@ -549,8 +549,8 @@ xrt_parse_cpu_range_list(Parts, PrevHi, Acc) ->
                         al_truthy(exp_str:digits_p(LoS)) andalso
                         al_truthy(exp_str:digits_p(HiS))) of
                         true ->
-                            Lo = string_to_number(LoS),
-                            Hi = string_to_number(HiS),
+                            Lo = al_int(LoS),
+                            Hi = al_int(HiS),
                             case ((Lo >= 0) andalso (Hi >= Lo) andalso (Hi =< 65536) andalso (Lo > PrevHi)) of
                                 true -> xrt_parse_cpu_range_list(al_cdr(Parts), Hi, al_cons(al_cons(Lo, Hi), Acc));
                                 false -> nil
@@ -1694,6 +1694,8 @@ xrt_compiler_modules() ->
         "src/xa_comp_traits.aln",
         "src/xa_comp_traits_mono.aln",
         "src/xa_comp_traits_prepass.aln",
+        "src/xa_comp_traits_mp.aln",
+        "src/xa_comp_traits_at.aln",
         "src/xa_comp_types.aln",
         "src/xa_comp_types_unify.aln",
         "src/xa_comp_types_join.aln",
@@ -1710,6 +1712,8 @@ xrt_compiler_modules() ->
         "src/xa_comp_sym.aln",
         "src/xa_comp_vecn.aln",
         "src/xa_comp_refine.aln",
+        "src/xa_comp_rec.aln",
+        "src/xa_comp_rec_ty.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_mod_xao.aln",
         "src/xa_comp_mod_iface.aln",
@@ -5164,6 +5168,14 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

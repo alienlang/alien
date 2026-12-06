@@ -2444,7 +2444,7 @@ function xaBeA64PcmixSeed(loc, regs, mem, fr) {
   if (stringp(loc)) {
     return cons(mapPut(regs, loc, loc), mem);
   } else {
-    return cons(regs, mapPut(mem, xaBeA64FrRawMap(fr).get(nth(1n, loc)), loc));
+    return cons(regs, mapPut(mem, (xaBeA64FrRawMap(fr).get(nth(1n, loc)) ?? null), loc));
   }
 }
 
@@ -2476,26 +2476,26 @@ function xaBeA64PcmixSim(xs, regs, mem) {
     switch (op) {
       case sym("mov-rr"):
       {
-        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + al_str(a)), regs.get(("x" + al_str(b)))), mem);
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + al_str(a)), (regs.get(("x" + al_str(b))) ?? null)), mem);
       }
       case sym("fmov-dd"):
       case sym("v-mov"):
       {
-        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + al_str(a)), regs.get(("d" + al_str(b)))), mem);
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + al_str(a)), (regs.get(("d" + al_str(b))) ?? null)), mem);
       }
       case sym("fmov-xd"):
       {
-        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + al_str(a)), regs.get(("d" + al_str(b)))), mem);
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + al_str(a)), (regs.get(("d" + al_str(b))) ?? null)), mem);
       }
       case sym("fmov-dx"):
       {
-        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + al_str(a)), regs.get(("x" + al_str(b)))), mem);
+        return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + al_str(a)), (regs.get(("x" + al_str(b))) ?? null)), mem);
       }
       case sym("ldur-x"):
       case sym("ldr-x"):
       {
         if (al_truthy(memP)) {
-          return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + al_str(a)), mem.get(off)), mem);
+          return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("x" + al_str(a)), (mem.get(off) ?? null)), mem);
         } else {
           return null;
         }
@@ -2504,7 +2504,7 @@ function xaBeA64PcmixSim(xs, regs, mem) {
       case sym("str-x"):
       {
         if (al_truthy(memP)) {
-          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mem, off, regs.get(("x" + al_str(a)))));
+          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mem, off, (regs.get(("x" + al_str(a))) ?? null)));
         } else {
           return null;
         }
@@ -2515,7 +2515,7 @@ function xaBeA64PcmixSim(xs, regs, mem) {
       case sym("ldr-q"):
       {
         if (al_truthy(memP)) {
-          return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + al_str(a)), mem.get(off)), mem);
+          return xaBeA64PcmixSim(tail(xs), mapPut(regs, ("d" + al_str(a)), (mem.get(off) ?? null)), mem);
         } else {
           return null;
         }
@@ -2524,7 +2524,7 @@ function xaBeA64PcmixSim(xs, regs, mem) {
       case sym("str-d"):
       {
         if (al_truthy(memP)) {
-          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mem, off, regs.get(("d" + al_str(a)))));
+          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mem, off, (regs.get(("d" + al_str(a))) ?? null)));
         } else {
           return null;
         }
@@ -2533,7 +2533,7 @@ function xaBeA64PcmixSim(xs, regs, mem) {
       case sym("str-q"):
       {
         if (al_truthy(memP)) {
-          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mapPut(mem, off, regs.get(("d" + al_str(a)))), al_wrap((off + 8n)), sym("hi")));
+          return xaBeA64PcmixSim(tail(xs), regs, mapPut(mapPut(mem, off, (regs.get(("d" + al_str(a))) ?? null)), al_wrap((off + 8n)), sym("hi")));
         } else {
           return null;
         }
@@ -2552,7 +2552,11 @@ function xaBeA64PcmixCheck(rem, regs, mem, fr) {
     return true;
   } else if (al_truthy((() => {
     const d = head(head(rem));
-    return al_equal((stringp(d) ? regs.get(d) : mem.get(xaBeA64FrRawMap(fr).get(nth(1n, d)))), tail(head(rem)));
+    return al_equal((
+      stringp(d)
+        ? (regs.get(d) ?? null)
+        : (mem.get((xaBeA64FrRawMap(fr).get(nth(1n, d)) ?? null)) ?? null)
+    ), tail(head(rem)));
   })())) {
     return xaBeA64PcmixCheck(tail(rem), regs, mem, fr);
   } else {

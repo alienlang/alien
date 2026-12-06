@@ -197,7 +197,7 @@ xae_t12_refine_bad_head_p(S) ->
             case xae_typed_vec_head_p(S) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    (S =:= "quote")
+                    ((S =:= "quote") orelse (S =:= "record") orelse (S =:= "!record"))
             end
     end.
 
@@ -419,7 +419,7 @@ xae_t12_preds_for(Texpr, Smap, Tpset, To) ->
         false ->
             R = xae_t12_refine_of(Texpr, Smap, Tpset),
             case (R =:= nil orelse R =:= []) of
-                true -> nil;
+                true -> xae_t15_rec_refine_preds(Texpr, Smap, Tpset, To);
                 false -> xae_t12_subst_preds(al_cdr(R), al_car(R), To, nil)
             end
     end.

@@ -573,7 +573,7 @@ xa_xao_format(Objid, Initsym, Tres, Gres, Mres, Cres, Expnames, Mod, UserTextEnd
     _Th1 = A13d,
     _Th2 = xa_xao_fmt_uniq_exports(Pubs, xa_cmod_utbl(Mod), _Th1),
     _Th3 = xa_xao_fmt_uniq_checked(Mod, _Th2),
-    _Th4 = xa_xao_fmt_cap_exports(Pubs, Mod, _Th3),
+    _Th4 = xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, _Th3),
     _Th5 = xa_xao_fmt_cap_checked(Mod, _Th4),
     _Th6 = xa_xao_fmt_glob_flag(Mod, " ?xe ", "EFF_ESCAPE 1\n", _Th5),
     _Th7 = xa_xao_fmt_glob_flag(Mod, " ?xi ", "PURE_IND_CALL 1\n", _Th6),
@@ -1382,7 +1382,7 @@ xa_xao7_format(Objid, Initsym, IsRt, Tres, Gres, Mres, Cres, Expnames, Mod, IsA6
     Pubs = xa_shake_collect_pub(xa_cmod_xcmfunord(Mod), xa_cmod_xcmlocals(Mod), nil),
     UeBin = xa_xao6_pack_u64_map(xa_xao6_collect_uexp(Pubs, xa_cmod_utbl(Mod), #{})),
     UcBin = xa_xao6_pack_u64_map(xa_xao6_collect_uchk(Mod)),
-    CeBin = xa_xao6_pack_u64_map(xa_xao6_collect_cexp(Pubs, Mod, #{})),
+    CeBin = xa_xao6_pack_u64_map(xa_trmp_cexp_gid(Pubs, Mod, Objid)),
     CcBin = xa_xao6_pack_u64_map(xa_xao6_collect_cchk(Mod)),
     EffEsc = xa_xao6_glob_flag_p(Mod, " ?xe "),
     PureInd = xa_xao6_glob_flag_p(Mod, " ?xi "),
@@ -2256,17 +2256,17 @@ xa_xao_chk_ifitems(Xs) ->
                                                                             case case (Mh =:= "__xa_mod_meta") of true -> xa_mod_valid_meta_p(M); false -> nil end of
                                                                                 AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                                                 _ ->
-                                                                                    case case al_truthy(xa_str_in(Mh, "__xa_trait_meta", "__xa_impl_meta")) of
-                                                                                        true ->
-                                                                                            xa_tr_valid_meta_p(M);
-                                                                                        false -> nil
-                                                                                    end of
+                                                                                    case case al_truthy(xa_trmp_trait_meta_head_p(Mh)) of true -> xa_tr_valid_meta_p(M); false -> nil end of
                                                                                         AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                                                         _ ->
                                                                                             case case (Mh =:= "__xa_tgen_meta") of true -> xa_tgx_valid_meta_p(M); false -> nil end of
                                                                                                 AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                                                                 _ ->
-                                                                                                    case (Mh =:= "__xa_tgen_none") of true -> xa_tgx_valid_none_p(M); false -> nil end
+                                                                                                    case case (Mh =:= "__xa_tgen_none") of true -> xa_tgx_valid_none_p(M); false -> nil end of
+                                                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                                                        _ ->
+                                                                                                            ((Mh =:= "__xa_xif_feat") andalso (al_cdr(M) =:= ["t15"]))
+                                                                                                    end
                                                                                             end
                                                                                     end
                                                                             end
@@ -2394,7 +2394,7 @@ xa_xao_format_a64(Objid, Initsym, Tres, Gres, Mres, Cres, Expnames, Mod, UserTex
     _Th1 = A13d,
     _Th2 = xa_xao_fmt_uniq_exports(Pubs, xa_cmod_utbl(Mod), _Th1),
     _Th3 = xa_xao_fmt_uniq_checked(Mod, _Th2),
-    _Th4 = xa_xao_fmt_cap_exports(Pubs, Mod, _Th3),
+    _Th4 = xa_trmp_fmt_cap_gid(Pubs, Mod, Objid, _Th3),
     _Th5 = xa_xao_fmt_cap_checked(Mod, _Th4),
     _Th6 = xa_xao_fmt_glob_flag(Mod, " ?xe ", "EFF_ESCAPE 1\n", _Th5),
     _Th7 = xa_xao_fmt_glob_flag(Mod, " ?xi ", "PURE_IND_CALL 1\n", _Th6),

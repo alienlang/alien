@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 224 fns, 0 structs | 47 effectful]
+# [Alien pure view (python) | 233 fns, 0 structs | 47 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1779,7 +1779,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_truthy(string_eq_at(m, 0, "(__xa_tgen_none "))
                                                 else None
-                                            ) if al_equal(h, "__xa_tgen_none") else ((
+                                            ) if al_equal(h, "__xa_tgen_none") else ((al_equal(m, "(__xa_xif_feat \"t15\")") and al_bool(al_num_eq(xal_list_len(f), 2))) if al_equal(h, "__xa_xif_feat") else ((
                                                 (
                                                     (
                                                         (
@@ -1799,7 +1799,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                 )
                                                 if al_num_eq(xal_list_len(f), 6)
                                                 else None
-                                            ) if al_equal(h, "__xa_mod_meta") else None))))))))))
+                                            ) if al_equal(h, "__xa_mod_meta") else (xal_xif_valid_meta2_p(h, m, f) if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"])) else None))))))))))))
                                     )(string_downcase(str(head(f))))
                                     if symbolp(head(f))
                                     else None
@@ -1893,14 +1893,18 @@ def xal_xif_valid_stub_ar_p(name: str, ar: int, stub: str) -> bool:
                                                     (
                                                         (
                                                             (
-                                                                lambda hdr:
-                                                                    (al_equal(string_downcase(str(hdr)), string_downcase(name)) if (symbolp(hdr) and (not (hdr is None))) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and
-                                                                        symbolp(head(hdr)) and
-                                                                        (not (head(hdr) is None)) and
-                                                                        pairp(tail(hdr)) and
-                                                                        al_truthy(xal_xif_hdr_tparam_list_p(tail(hdr)))) else None))
-                                                            )(nth(1, f))
-                                                            if ((ar < 0) or al_num_eq(xal_xif_param_count(nth(2, f), 0), ar))
+                                                                (
+                                                                    lambda hdr:
+                                                                        (al_equal(string_downcase(str(hdr)), string_downcase(name)) if (symbolp(hdr) and (not (hdr is None))) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and
+                                                                            symbolp(head(hdr)) and
+                                                                            (not (head(hdr) is None)) and
+                                                                            pairp(tail(hdr)) and
+                                                                            al_truthy(xal_xif_hdr_tparam_list_p(tail(hdr)))) else None))
+                                                                )(nth(1, f))
+                                                                if ((ar < 0) or al_num_eq(xal_xif_param_count(nth(2, f), 0), ar))
+                                                                else None
+                                                            )
+                                                            if al_truthy(xal_xif_records_ok_p(xal_xif_stub_param_types(nth(2, f), [tail(tail(tail(f)))]), 0))
                                                             else None
                                                         )
                                                         if al_truthy(xal_xif_proper_list_p(nth(2, f)))
@@ -1934,6 +1938,141 @@ def xal_xif_valid_stub_ar_p(name: str, ar: int, stub: str) -> bool:
             if pairp(fs)
             else None
         )
+
+# Wave-T15: every `(record ...)` / `(!record ...)` form inside a stub's parameter list and return spec must follow
+# the record grammar (keyword keys, `(:k T)` or `(:k :opt T)`, no duplicate key, `&open [r]` last), so a hand-edited
+# `(record (:k))` is rejected rather than accepted as a well-formed list. Explicit stack; bounded node count.
+def xal_xif_records_ok_p(stk, n: int) -> bool:
+    if (stk is None):
+        return True
+    elif (n > 100000):
+        return None
+    elif (not pairp(head(stk))):
+        return xal_xif_records_ok_p(tail(stk), al_wrap((n + 1)))
+    elif al_truthy(xal_xif_rec_head_p(head(head(stk)))):
+        return (
+            xal_xif_records_ok_p(xal_xif_rec_push_types(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+            if al_truthy(xal_xif_rec_items_ok_p(tail(head(stk)), None))
+            else None
+        )
+    else:
+        return xal_xif_records_ok_p(xal_xif_push_elems(head(stk), tail(stk)), al_wrap((n + 1)))
+
+# Pushes every element of list `xs` (and an improper tail atom) onto the walk stack `rem`.
+def xal_xif_push_elems(xs, rem):
+    if (xs is None):
+        return rem
+    elif (not pairp(xs)):
+        return cons(xs, rem)
+    else:
+        return xal_xif_push_elems(tail(xs), cons(head(xs), rem))
+
+# Type positions of a stub: each typed parameter's annotation (never a binder name, so a parameter called `record`
+# is not read as a type), pushed in front of `acc` (the return spec and capability tail).
+def xal_xif_stub_param_types(ps, acc):
+    if (not pairp(ps)):
+        return acc
+    elif (pairp(head(ps)) and pairp(tail(head(ps)))):
+        return xal_xif_stub_param_types(tail(ps), cons(tail(head(ps)), acc))
+    else:
+        return xal_xif_stub_param_types(tail(ps), acc)
+
+# True for the `record` / `!record` type heads.
+def xal_xif_rec_head_p(h) -> bool:
+    return (
+        symbolp(h) and
+        (
+            al_bool((not (h is None))) and
+            (al_equal(string_downcase(str(h)), "record") or al_equal(string_downcase(str(h)), "!record"))
+        )
+    )
+
+# True for a keyword record key symbol (`:k`, at least one byte after the colon).
+def xal_xif_rec_kw_p(k) -> bool:
+    return (
+        symbolp(k) and
+        (
+            al_bool((not (k is None))) and
+            (al_bool((al_len(str(k)) >= 2)) and al_bool(al_num_eq(al_at(str(k), 0), 58)))
+        )
+    )
+
+# True when string `s` is in list `xs`.
+def xal_xif_rec_seen_p(s: str, xs) -> bool:
+    if (xs is None):
+        return None
+    elif al_equal(head(xs), s):
+        return True
+    else:
+        return xal_xif_rec_seen_p(s, tail(xs))
+
+# Validates the items of one record form: fields, then an optional `&open [row]` tail, with no duplicate key.
+def xal_xif_rec_items_ok_p(items, seen) -> bool:
+    if (items is None):
+        return True
+    elif (not pairp(items)):
+        return None
+    elif (symbolp(head(items)) and
+        (not (head(items) is None)) and
+        al_equal(string_downcase(str(head(items))), "&open")):
+        return (
+            al_bool((tail(items) is None)) or
+            (
+                pairp(tail(items)) and
+                (
+                    al_bool((tail(tail(items)) is None)) and
+                    (
+                        symbolp(head(tail(items))) and
+                        (
+                            al_bool((not (head(tail(items)) is None))) and
+                            (
+                                al_bool((not al_eq(head(tail(items)), True))) and
+                                (
+                                    al_bool((not al_num_eq(al_at(str(head(tail(items))), 0), 33))) and
+                                    al_bool((not al_truthy(xal_xif_rec_kw_p(head(tail(items))))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    else:
+        it = head(items)
+        return (
+            (
+                (
+                    (
+                        (
+                            xal_xif_rec_items_ok_p(tail(items), cons(str(head(it)), seen))
+                            if (not al_truthy(xal_xif_rec_seen_p(str(head(it)), seen)))
+                            else None
+                        )
+                        if (al_num_eq(xal_list_len(it), 2) or
+                            (al_num_eq(xal_list_len(it), 3) and
+                                symbolp(nth(1, it)) and
+                                (not (nth(1, it) is None)) and
+                                al_equal(string_downcase(str(nth(1, it))), ":opt")))
+                        else None
+                    )
+                    if al_truthy(xal_xif_rec_kw_p(head(it)))
+                    else None
+                )
+                if al_truthy(xal_xif_proper_list_p(it))
+                else None
+            )
+            if pairp(it)
+            else None
+        )
+
+# Pushes the field types of a (validated) record form's items onto the walk stack, so nested records are checked.
+def xal_xif_rec_push_types(items, rem):
+    if (not pairp(items)):
+        return rem
+    elif (pairp(head(items)) and pairp(tail(head(items)))):
+        return xal_xif_rec_push_types(tail(items), cons((nth(2, head(items)) if pairp(tail(tail(head(items)))) else nth(1, head(items))), rem))
+    else:
+        return xal_xif_rec_push_types(tail(items), rem)
 
 # Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name with proper parameter list.
 def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
@@ -2915,7 +3054,14 @@ def xal_xif_meta_name(m: str):
 # Duplicate-detection kind and display name of one XIF1 'M' metadata record: a module, a struct/data/trait type
 # name, or a (trait, type) impl pair, which two units must never both provide.
 def xal_xif_meta_dup_key(m: str):
-    if al_truthy(string_eq_at(m, 0, "(__xa_impl_meta")):
+    if al_truthy(xal_t15_member_p(xal_t15_meta_head(m), ["__xa_impl_meta2", "__xa_xif_feat"])):
+        return None
+    else:
+        return xal_xif_meta_dup_key_1(m)
+
+# Duplicate key of a Wave-T11 record (`xal-xif-meta-dup-key`; a meta2 impl is covered by the overlap pass).
+def xal_xif_meta_dup_key_1(m: str):
+    if al_equal(xal_t15_meta_head(m), "__xa_impl_meta"):
         r = try_parse_lisp(m)
         if (not al_eq(al_at(r, 0), sym("ok"))):
             return None
@@ -2977,17 +3123,18 @@ def xal_xif_trait_methods_of(ms: XalStrlist, acc: list[Any]) -> list[Any]:
         return acc
     else:
         m = head(ms)
-        r = (try_parse_lisp(m) if al_truthy(string_eq_at(m, 0, "(__xa_trait_meta")) else None)
+        h = xal_t15_meta_head(m)
+        r = (
+            try_parse_lisp(m)
+            if al_truthy(xal_t15_member_p(h, ["__xa_trait_meta", "__xa_trait_meta2"]))
+            else None
+        )
         f = (
             head(al_at(r, 1))
             if ((not (r is None)) and al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1)))
             else None
         )
-        return xal_xif_trait_methods_of(tail(ms), (
-            xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc)
-            if (pairp(f) and al_num_eq(xal_list_len(f), 5) and stringp(nth(1, f)))
-            else acc
-        ))
+        return xal_xif_trait_methods_of(tail(ms), (xal_t15_trait2_members(f, acc) if al_equal(h, "__xa_trait_meta2") else (xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc) if (pairp(f) and al_num_eq(xal_list_len(f), 5) and stringp(nth(1, f))) else acc)))
 
 # Pairs each method name of one trait record's method list with the trait name.
 def xal_xif_trait_meth_names(ms, tname: str, acc: list[Any]) -> list[Any]:
@@ -3351,7 +3498,7 @@ def xal_imported_descs(names: XalStrlist, tname: str, acc: list[Any]) -> list[An
 # Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 def xal_xif_dup_check(i: int, n: int, imap: XalIdxvecmap, paths: XalStrlist, seen: XalIntmap):
     if (i >= n):
-        return None
+        return xal_t15_overlap_check(0, n, imap, paths, None)
     else:
         r = xal_xif_dup_metas(al_at(imap.get(i), 1), i, paths, seen)
         if al_truthy(head(r)):

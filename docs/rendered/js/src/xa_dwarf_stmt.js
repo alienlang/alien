@@ -409,7 +409,7 @@ function xaDwsAddRecs(recs, tb) {
     const owner = head(r);
     const form = head(tail(r));
     const src = nth(2n, r);
-    const cur = tb.get(owner);
+    const cur = (tb.get(owner) ?? null);
     const dsrc = ((cur === null) ? null : al_at(cur, 0n));
     const km = ((cur === null) ? new Map() : al_at(cur, 1n));
     return xaDwsAddRecs(tail(recs), mapPut(tb, owner, (
@@ -417,7 +417,7 @@ function xaDwsAddRecs(recs, tb) {
         ? [((dsrc === null) ? src : dsrc), km]
         : (() => {
           const k = xaDwsKey(form);
-          return [dsrc, mapPut(km, k, cons(cons(form, src), km.get(k)))];
+          return [dsrc, mapPut(km, k, cons(cons(form, src), (km.get(k) ?? null)))];
         })()
     )));
   }
@@ -454,9 +454,9 @@ function xaDwsDefInfo(fname, cmod) {
   if ((!vecp(d))) {
     return null;
   } else {
-    const hit = (al_at(d, 1n)).get(fname);
+    const hit = ((al_at(d, 1n)).get(fname) ?? null);
     if ((hit === null)) {
-      return (al_at(d, 1n)).get(xaDwLineKey(fname));
+      return ((al_at(d, 1n)).get(xaDwLineKey(fname)) ?? null);
     } else {
       return hit;
     }
@@ -522,7 +522,7 @@ function xaDwsPick(cs, form, cur, after, before) {
 
 /** Source position of list form `form` for the debug slot `d`, or nil when it has no different known line. */
 function xaDwsLSrc(form, d) {
-  const cs = (al_at(d, 1n)).get(xaDwsKey(form));
+  const cs = ((al_at(d, 1n)).get(xaDwsKey(form)) ?? null);
   const s = ((cs === null) ? null : xaDwsPick(cs, form, al_at(d, 0n), null, null));
   if (((s === null) || (s === al_at(d, 0n)))) {
     return null;
@@ -675,7 +675,7 @@ function xaDwsX64Bucket(rev, m) {
     return m;
   } else {
     const ins = head(head(rev));
-    return xaDwsX64Bucket(tail(rev), mapPut(m, ins, cons(head(rev), m.get(ins))));
+    return xaDwsX64Bucket(tail(rev), mapPut(m, ins, cons(head(rev), (m.get(ins) ?? null))));
   }
 }
 
@@ -728,7 +728,7 @@ function xaDwsX64LabelLoop(xs, dm, fl, cur, k, acc) {
     if (((!pairp(ins)) || al_eq(head(ins), 0n) || al_eq(head(ins), 150n))) {
       return xaDwsX64LabelLoop(tail(xs), dm, fl, cur, k, cons(ins, acc));
     } else {
-      const hit = xaDwsTakeEq(dm.get(ins), ins, null);
+      const hit = xaDwsTakeEq((dm.get(ins) ?? null), ins, null);
       const src = ((hit === null) ? null : head(hit));
       const dm1 = ((hit === null) ? dm : mapPut(dm, ins, tail(hit)));
       if (((src === null) || al_eq(src, cur))) {
@@ -778,7 +778,7 @@ function xaDwsSplit(xs, pend, acc, m) {
     return xaDwsSplit(tail(xs), pend, cons(head(xs), acc), m);
   } else {
     const ins = head(xs);
-    return xaDwsSplit(tail(xs), null, cons(ins, acc), mapPut(m, ins, append(m.get(ins), [cons(ins, reverse(pend))])));
+    return xaDwsSplit(tail(xs), null, cons(ins, acc), mapPut(m, ins, append((m.get(ins) ?? null), [cons(ins, reverse(pend))])));
   }
 }
 
@@ -791,7 +791,7 @@ function xaDwsMerge(xs, m, acc) {
     if (((!pairp(ins)) || al_eq(head(ins), 0n))) {
       return xaDwsMerge(tail(xs), m, cons(ins, acc));
     } else {
-      const hit = xaDwsTakeEq(m.get(ins), ins, null);
+      const hit = xaDwsTakeEq((m.get(ins) ?? null), ins, null);
       if ((hit === null)) {
         return xaDwsMerge(tail(xs), m, cons(ins, acc));
       } else {
@@ -855,8 +855,8 @@ function xaDwsLabelMap(lbls, tbl, lo, hi, m) {
   } else {
     const l = head(lbls);
     const ks = xaDwsParseLabel(l);
-    const a = ((ks === null) ? null : xaDwLblAddr(tbl.get(l)));
-    const old = (numberp(a) ? m.get(a) : null);
+    const a = ((ks === null) ? null : xaDwLblAddr((tbl.get(l) ?? null)));
+    const old = (numberp(a) ? (m.get(a) ?? null) : null);
     return xaDwsLabelMap(tail(lbls), tbl, lo, hi, (
       (numberp(a) && (a >= lo) && (a < hi) && ((old === null) || (head(ks) > head(old))))
         ? mapPut(m, a, ks)
@@ -876,7 +876,7 @@ function xaDwsRowsOf(as, m, acc) {
   if ((as === null)) {
     return reverse(acc);
   } else {
-    return xaDwsRowsOf(tail(as), m, cons(cons(head(as), tail(m.get(head(as)))), acc));
+    return xaDwsRowsOf(tail(as), m, cons(cons(head(as), tail((m.get(head(as)) ?? null))), acc));
   }
 }
 

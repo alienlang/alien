@@ -625,6 +625,10 @@ function xafEmitListNode(src, nd, col) {
       } else {
         return xafEmitClose(("(" + hdS + "\n" + xafEmitLinesLoop(src, args, al_wrap((col + 2n)), null)), trail, al_wrap((col + 2n)));
       }
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("type-rec"))) {
+      return xafT15EmitRecord(src, nd, hdS, args, trail, col);
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t15-where-hdr"))) {
+      return xafT15EmitWhereHdr(src, nd, col);
     } else {
       return xafEmitListDefault(src, nd, hdS, args, trail, col);
     }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1293,6 +1293,12 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
             hd = head(f)
             if (al_truthy(xao_defun_head_p(hd)) and al_truthy(xao_fn_hdr_valid_p(head(tail(f))))):
                 return xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, xao_fn_hdr_name(head(tail(f)))))
+            elif (al_truthy(xao_defun_head_p(hd)) and
+                pairp(head(tail(f))) and
+                al_truthy(xao_non_nil_sym_p(head(head(tail(f)))))):
+                return xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(head(tail(f)))))
+            elif (al_truthy(xao_defun_head_p(hd)) and al_truthy(xao_non_nil_sym_p(head(tail(f))))):
+                return xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(tail(f))))
             elif (al_eq(hd, sym("defvar")) and symbolp(head(tail(f)))):
                 return xao_collect_top_shadow(tail(forms), xao_put_sym_both(acc, head(tail(f))))
             elif (al_eq(hd, sym("defstruct")) or al_eq(hd, sym("struct"))):
@@ -1878,13 +1884,20 @@ def xao_opt_one_defun_form_a(f, laws, max_iters, node_cap, impure_fns, top_shado
             setq_vars = xao_collect_setq_vars_list(body, None)
             has_setq = al_bool((not (setq_vars is None)))
             piv = (xao_intvars_del_mut_syms(setq_vars, piv0) if al_truthy(has_setq) else piv0)
-            obody0, ok, chg0, body_certs0 = (
+            lg = (
+                xao_t15_litget_body(body, psh, piv, impure_fns)
+                if ((not al_truthy(has_setq)) and al_truthy(xao_t15_litget_on_p(require_lean_cert, bmap)))
+                else cons(body, 0)
+            )
+            lg_chg = (xao_litget_verify_list(body, head(lg), psh, piv, impure_fns) if (tail(lg) > 0) else None)
+            body1 = (head(lg) if al_truthy(lg_chg) else body)
+            obody00, ok, chg00, body_certs0 = (
     lambda root_k:
         (
-            xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, tctx, None, None, True, None)
+            xao_opt_expr_list(body1, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, tctx, None, None, True, None)
             if (root_k is None)
             else xao_opt_root_body(
-                head(body),
+                head(body1),
                 laws,
                 max_iters,
                 node_cap,
@@ -1896,7 +1909,9 @@ def xao_opt_one_defun_form_a(f, laws, max_iters, node_cap, impure_fns, top_shado
                 root_k
             )
         )
-)(xao_def_root_class(fhdr, prefix, body))
+)(xao_def_root_class(fhdr, prefix, body1))
+            chg0 = (chg00 if al_truthy(chg00) else lg_chg)
+            obody0 = (obody00 if al_truthy(chg00) else body1)
             obody = (xao_def_body_keep_header(prefix, body, obody0) if al_truthy(chg0) else obody0)
             chg = ((al_eq(obody, obody0) or al_bool((not al_equal(obody, body)))) if al_truthy(chg0) else None)
             body_certs = (body_certs0 if al_eq(obody, obody0) else (None if al_eq(obody, body) else cons(None, tail(body_certs0))))
@@ -2188,8 +2203,14 @@ def xao_opt_program_loop(forms: list[Any], laws, max_iters: int, node_cap: int, 
         return xao_opt_program_loop_ex_a(forms, laws, max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, {}), require_lean_cert, bmap, True, xao_pack_tdecls(al_at(ar, 1), al_at(ar, 2), xao_collect_taint_decls_al(forms, {}, al_at(ar, 1))))
 
 # Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
+# Wave-T15: `litget` enables the literal-get law (callers pass nil under `--equiv-orig`; it never runs under
+# `require-lean-cert` either way).
 # local
 def xao_optimize_program_cert_with_shadow_ex_t(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, top_shadow: XaoShadowSet, mod_exps: XaoModExports, mod_tdecls):
+    return xao_optimize_program_cert_with_shadow_ex_tl(forms, laws, max_iters, node_cap, require_lean_cert, top_shadow, mod_exps, mod_tdecls, al_bool((not al_truthy(require_lean_cert))))
+
+# Optimize a whole program under an initial `top-shadow`, `mod-exps`, external `mod-tdecls` and the literal-get switch.
+def xao_optimize_program_cert_with_shadow_ex_tl(forms: list[Any], laws, max_iters: int, node_cap: int, require_lean_cert: bool, top_shadow: XaoShadowSet, mod_exps: XaoModExports, mod_tdecls, litget: bool):
     orig_nodes = xao_prog_ast_size(forms)
     ar = xao_collect_and_validate_aliases_with(forms, {}, ({} if (mod_tdecls is None) else mod_tdecls))
     if (al_at(ar, 0) is None):
@@ -2198,7 +2219,12 @@ def xao_optimize_program_cert_with_shadow_ex_t(forms: list[Any], laws, max_iters
         aliases = xao_pack_tdecls(al_at(ar, 1), al_at(ar, 2), xao_collect_taint_decls_al(forms, {}, al_at(ar, 1)))
         impure_fns = xao_find_impure_defuns_with(forms, aliases)
         law_idx = xao_ensure_law_index(laws)
-        bmap = xao_builtin_law_names_map()
+        bmap0 = xao_builtin_law_names_map()
+        bmap = (
+            map_put(bmap0, xao_t15_litget_flag(), True)
+            if (al_truthy(litget) and (not al_truthy(require_lean_cert)))
+            else bmap0
+        )
         oforms, cnts, crecs = xao_opt_program_loop_ex_a(forms, law_idx, max_iters, node_cap, impure_fns, top_shadow, mod_exps, require_lean_cert, bmap, True, aliases)
         rcnt = al_at(cnts, 1)
         opt_nodes = (orig_nodes if al_num_eq(rcnt, 0) else xao_prog_ast_size(oforms))

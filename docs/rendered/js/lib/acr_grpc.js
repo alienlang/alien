@@ -1027,7 +1027,7 @@ function acr_grpc__gsDrop(st, sid) {
   if ((!ss.has(sid))) {
     return st;
   } else {
-    const s = ss.get(sid);
+    const s = (ss.get(sid) ?? null);
     const w = acr_grpc__gsstreamWatcher(s);
     if ((w === null)) {
       null;
@@ -1153,7 +1153,7 @@ function acr_grpc__gsStreamTail(st, sid) {
   if ((!ss.has(sid))) {
     return st;
   } else {
-    const s = ss.get(sid);
+    const s = (ss.get(sid) ?? null);
     const w = acr_grpc__gsstreamWaiter(s);
     const s1 = (
       ((!(w === null)) && (acr_grpc__gsstreamOutBytes(s) < acr_grpc__gsEmitBound()))
@@ -1185,7 +1185,7 @@ function acr_grpc__gsDrainPass(st, sids, progressed) {
     if ((!ss.has(sid))) {
       return acr_grpc__gsDrainPass(st, tail(sids), progressed);
     } else {
-      const r = acr_grpc__gsSendOne(st, sid, ss.get(sid));
+      const r = acr_grpc__gsSendOne(st, sid, (ss.get(sid) ?? null));
       const st1 = acr_grpc__gsStreamTail(acr_grpc__gspassSt(r), sid);
       return acr_grpc__gsDrainPass(st1, tail(sids), (al_truthy(progressed) ? progressed : acr_grpc__gspassProgressed(r)));
     }
@@ -1229,7 +1229,7 @@ function acr_grpc__gsSendableP(st, ks) {
   if (((ks === null) || (acr_grpc__gsconnConnSendWin(st) <= 0n))) {
     return null;
   } else if (al_truthy((() => {
-    const s = acr_grpc__gsconnStreams(st).get(head(ks));
+    const s = (acr_grpc__gsconnStreams(st).get(head(ks)) ?? null);
     return (
       al_bool((!(acr_grpc__gsstreamOut(s) === null))) &&
       al_bool((acr_grpc__gsstreamSendWin(s) > 0n))
@@ -1280,8 +1280,8 @@ function acr_grpc__gsOnEmit(st, sid, data, replyTo, token) {
   const ss = acr_grpc__gsconnStreams(st);
   const waiter = cons(replyTo, token);
   if (((!ss.has(sid)) ||
-    al_truthy(acr_grpc__gsstreamFinished(ss.get(sid))) ||
-    (!(acr_grpc__gsstreamWaiter(ss.get(sid)) === null)))) {
+    al_truthy(acr_grpc__gsstreamFinished((ss.get(sid) ?? null))) ||
+    (!(acr_grpc__gsstreamWaiter((ss.get(sid) ?? null)) === null)))) {
     acr_grpc__gsAck(waiter, null);
     return st;
   } else if ((al_len(data) > acr_grpc__grpcserveroptsMaxSend(acr_grpc__gsconnOpts(st)))) {
@@ -1294,8 +1294,8 @@ function acr_grpc__gsOnEmit(st, sid, data, replyTo, token) {
       return acr_grpc__gsOnFinish(st, sid, 8n, "response message exceeds gRPC framing limit", "", null, new Map());
     }
     if (false) {
-      const st1 = acr_grpc__gsQueueMsg(st, sid, ss.get(sid), wire);
-      const s1 = acr_grpc__gsconnStreams(st1).get(sid);
+      const st1 = acr_grpc__gsQueueMsg(st, sid, (ss.get(sid) ?? null), wire);
+      const s1 = (acr_grpc__gsconnStreams(st1).get(sid) ?? null);
       const st2 = acr_grpc__gsPut(st1, sid, acr_grpc__gsstreamWithWaiter(s1, waiter));
       return acr_grpc__gsDrain(st2);
     }
@@ -1311,7 +1311,7 @@ function acr_grpc__gsOnEmit(st, sid, data, replyTo, token) {
 /** @param {AcrGrpc__GsConn} st @param {bigint} sid @param {bigint} status @param {string} message @param {string} payload @param {boolean} unary @param {ReadonlyMap<string, string>} md @caps (!actors !e) @returns {AcrGrpc__GsConn} */
 function acr_grpc__gsOnFinish(st, sid, status, message, payload, unary, md) {
   const ss = acr_grpc__gsconnStreams(st);
-  if (((!ss.has(sid)) || al_truthy(acr_grpc__gsstreamFinished(ss.get(sid))))) {
+  if (((!ss.has(sid)) || al_truthy(acr_grpc__gsstreamFinished((ss.get(sid) ?? null))))) {
     return st;
   } else {
     const tooBig = (
@@ -1339,8 +1339,8 @@ function acr_grpc__gsOnFinish(st, sid, status, message, payload, unary, md) {
     const status1 = ((al_truthy(tooBig) || (framed === null)) ? 8n : status);
     const message1 = (al_truthy(tooBig) ? "response exceeds max send message size" : ((framed === null) ? "response exceeds gRPC framing limit" : message));
     const wire = ((framed === null) ? "" : framed);
-    const st1 = acr_grpc__gsBump(((al_len(wire) > 0n) ? acr_grpc__gsQueueMsg(st, sid, ss.get(sid), wire) : st));
-    const s1 = acr_grpc__gsconnStreams(st1).get(sid);
+    const st1 = acr_grpc__gsBump(((al_len(wire) > 0n) ? acr_grpc__gsQueueMsg(st, sid, (ss.get(sid) ?? null), wire) : st));
+    const s1 = (acr_grpc__gsconnStreams(st1).get(sid) ?? null);
     if (((!al_truthy(acr_grpc__gsstreamRespStarted(s1))) && (acr_grpc__gsstreamOut(s1) === null))) {
       return acr_grpc__gsDrop(acr_grpc__gsTrailersOnly(st1, sid, status1, message1, md), sid);
     } else {
@@ -1454,9 +1454,9 @@ function acr_grpc__grpcEmit(em, msg) {
 /** @param {Pid<AcrGrpc__GsMsg>} coord @param {bigint} sid @param {AcrGrpc__GrpcRoutesOf} routes @param {string} path @param {string} req @param {ReadonlyMap<string, string>} md @caps (!io !actors !e) @returns {boolean} */
 function acr_grpc__gsRunHandler(coord, sid, routes, path, req, md) {
   if (acr_grpc__grpcroutesofUnary(routes).has(path)) {
-    return acr_grpc__gsRunUnary(coord, sid, acr_grpc__grpcunarymF(acr_grpc__grpcroutesofUnary(routes).get(path)), req, md);
+    return acr_grpc__gsRunUnary(coord, sid, acr_grpc__grpcunarymF((acr_grpc__grpcroutesofUnary(routes).get(path) ?? null)), req, md);
   } else {
-    return acr_grpc__gsRunStream(coord, sid, acr_grpc__grpcstreammF(acr_grpc__grpcroutesofStream(routes).get(path)), req, md);
+    return acr_grpc__gsRunStream(coord, sid, acr_grpc__grpcstreammF((acr_grpc__grpcroutesofStream(routes).get(path) ?? null)), req, md);
   }
 }
 
@@ -1730,7 +1730,11 @@ function acr_grpc__gsHandlerMd(st, hdrs) {
 /** @param {AcrGrpc__GsConn} st @param {ReadonlyMap<string, string>} hdrs @param {bigint} atNs @caps !e @returns {bigint} */
 function acr_grpc__gsDeadline(st, hdrs, atNs) {
   const cap = acr_grpc__grpcserveroptsMaxHandlerMs(acr_grpc__gsconnOpts(st));
-  const tmo = (hdrs.has("grpc-timeout") ? acr_grpc__grpcParseTimeout(hdrs.get("grpc-timeout")) : -1n);
+  const tmo = (
+    hdrs.has("grpc-timeout")
+      ? acr_grpc__grpcParseTimeout((hdrs.get("grpc-timeout") ?? null))
+      : -1n
+  );
   const eff0 = ((tmo < 0n) ? ((cap > 0n) ? cap : -1n) : ((cap > 0n) ? gc.imin(cap, tmo) : tmo));
   const eff = ((eff0 > 1000000000n) ? 1000000000n : eff0);
   if ((eff < 0n)) {
@@ -1824,7 +1828,7 @@ function acr_grpc__gsOpenStream(st, sid, pairs, es, atNs) {
   const enc = al_map_get_or(hs, "grpc-encoding", "identity");
   if ((!(al_equal(gc.gsreqhdrsErr(r), "")))) {
     return acr_grpc__gsPush(st, h2.acrH2FrameRstStream(sid, 1n));
-  } else if ((!(al_equal(ps.get(":method"), "POST")))) {
+  } else if ((!(al_equal((ps.get(":method") ?? null), "POST")))) {
     return acr_grpc__gsRejectHttp(st, sid, es, 405n);
   } else if ((!(al_truthy(gc.grpcContentTypeP(al_map_get_or(hs, "content-type", "")))))) {
     return acr_grpc__gsRejectHttp(st, sid, es, 415n);
@@ -1880,7 +1884,7 @@ function acr_grpc__gsFinishHeaders(st, sid, block, es, atNs) {
     const st1 = acr_grpc__gsconnWithDec(st, dec1);
     const ss = acr_grpc__gsconnStreams(st1);
     if (ss.has(sid)) {
-      const s = ss.get(sid);
+      const s = (ss.get(sid) ?? null);
       if (al_truthy(acr_grpc__gsstreamRemoteClosed(s))) {
         return acr_grpc__gsReset(st1, sid, 5n);
       } else if ((!al_truthy(es))) {
@@ -2023,12 +2027,12 @@ function acr_grpc__gsOnData(st, frame, atNs) {
       return acr_grpc__gsFatal(st0, 1n, "DATA on idle stream");
     } else if ((!ss.has(sid))) {
       return st0;
-    } else if (al_truthy(acr_grpc__gsstreamRemoteClosed(ss.get(sid)))) {
+    } else if (al_truthy(acr_grpc__gsstreamRemoteClosed((ss.get(sid) ?? null)))) {
       return acr_grpc__gsReset(st0, sid, 5n);
-    } else if ((al_wrap((acr_grpc__gsstreamRecvWin(ss.get(sid)) - n)) < 0n)) {
+    } else if ((al_wrap((acr_grpc__gsstreamRecvWin((ss.get(sid) ?? null)) - n)) < 0n)) {
       return acr_grpc__gsReset(st0, sid, 3n);
     } else {
-      const s = ss.get(sid);
+      const s = (ss.get(sid) ?? null);
       const data = gc.stripData(flags, payload);
       const total = al_wrap((acr_grpc__gsstreamRecvBytes(s) + al_len(data)));
       if ((total > al_wrap((acr_grpc__grpcserveroptsMaxRecv(acr_grpc__gsconnOpts(st0)) + 5n)))) {
@@ -2074,7 +2078,7 @@ function acr_grpc__gsAdjustWins(ss, ks, delta, over) {
   if ((ks === null)) {
     return cons(ss, over);
   } else {
-    const s = ss.get(head(ks));
+    const s = (ss.get(head(ks)) ?? null);
     const nw = al_wrap((acr_grpc__gsstreamSendWin(s) + delta));
     return acr_grpc__gsAdjustWins(mapPut(ss, head(ks), acr_grpc__gsstreamWithSendWin(s, nw)), tail(ks), delta, (al_truthy(over) ? over : al_bool((nw > 2147483647n))));
   }
@@ -2148,11 +2152,11 @@ function acr_grpc__gsOnWindowUpdate(st, sid, inc) {
       return acr_grpc__gsDrain(acr_grpc__gsconnWithConnSendWin(st, nw));
     }
   } else if (ss.has(sid)) {
-    const nw = al_wrap((acr_grpc__gsstreamSendWin(ss.get(sid)) + inc));
+    const nw = al_wrap((acr_grpc__gsstreamSendWin((ss.get(sid) ?? null)) + inc));
     if ((nw > 2147483647n)) {
       return acr_grpc__gsReset(st, sid, 3n);
     } else {
-      return acr_grpc__gsDrain(acr_grpc__gsPut(st, sid, acr_grpc__gsstreamWithSendWin(ss.get(sid), nw)));
+      return acr_grpc__gsDrain(acr_grpc__gsPut(st, sid, acr_grpc__gsstreamWithSendWin((ss.get(sid) ?? null), nw)));
     }
   } else if (al_truthy(acr_grpc__gsIdleSidP(st, sid))) {
     return acr_grpc__gsFatal(st, 1n, "WINDOW_UPDATE on idle stream");
@@ -2358,7 +2362,7 @@ function acr_grpc__gsExpireDue(st, keys, now) {
     return st;
   } else {
     const sid = head(keys);
-    const s = acr_grpc__gsconnStreams(st).get(sid);
+    const s = (acr_grpc__gsconnStreams(st).get(sid) ?? null);
     return acr_grpc__gsExpireDue((al_truthy(acr_grpc__gsExpiredP(s, now)) ? acr_grpc__gsExpire(st, sid, s) : (al_truthy(acr_grpc__gsStalledP(s, now, acr_grpc__gsIdleNs(st))) ? acr_grpc__gsReject(st, sid, null, 1n, "request idle timeout") : st)), tail(keys), now);
   }
 }
@@ -2377,7 +2381,7 @@ function acr_grpc__gsNextDeadline(streams, keys, until, idleNs) {
   if ((keys === null)) {
     return until;
   } else {
-    const s = streams.get(head(keys));
+    const s = (streams.get(head(keys)) ?? null);
     const d = acr_grpc__gsstreamDeadline(s);
     const u1 = ((d > 0n) ? gc.imin(until, d) : until);
     const u2 = (
@@ -2396,7 +2400,7 @@ function acr_grpc__gsBusyP(streams, keys) {
   if ((keys === null)) {
     return null;
   } else if (al_truthy((() => {
-    const s = streams.get(head(keys));
+    const s = (streams.get(head(keys)) ?? null);
     return (
       al_bool((!(acr_grpc__gsstreamWatcher(s) === null))) &&
       al_bool((!al_truthy(acr_grpc__gsstreamFinished(s))))
@@ -2435,7 +2439,7 @@ function acr_grpc__gsWatcherDown(st, w) {
   if ((!acr_grpc__gsconnWatchers(st).has(w))) {
     return st;
   } else {
-    const sid = acr_grpc__gsconnWatchers(st).get(w);
+    const sid = (acr_grpc__gsconnWatchers(st).get(w) ?? null);
     const st1 = acr_grpc__gsconnWithIdle(
       acr_grpc__gsconnWithWatchers(st, mapDel(acr_grpc__gsconnWatchers(st), w)),
       acr_grpc__gsWithout(acr_grpc__gsconnIdle(st), w, null)
@@ -2693,7 +2697,7 @@ function acr_grpc__gsConnDown(conns, p, reason) {
   if ((!conns.has(p))) {
     return conns;
   } else {
-    const tr = conns.get(p);
+    const tr = (conns.get(p) ?? null);
     if (al_eq(reason, sym("normal"))) {
       null;
     } else {
@@ -2860,7 +2864,7 @@ function acr_grpc__gsHsReap(hs) {
     if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
       const a = head(tail(__xar_m));
       if (hs.has(a)) {
-        net.acrTcpClose(hs.get(a));
+        net.acrTcpClose((hs.get(a) ?? null));
       }
       return acr_grpc__gsHsReap(mapDel(hs, a));
     }
@@ -2875,7 +2879,7 @@ function acr_grpc__gsHsCancel(hs, ks) {
   if ((ks === null)) {
     return true;
   } else {
-    net.acrTcpClose(hs.get(head(ks)));
+    net.acrTcpClose((hs.get(head(ks)) ?? null));
     return acr_grpc__gsHsCancel(hs, tail(ks));
   }
 }

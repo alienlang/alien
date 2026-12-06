@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 73 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -93,7 +93,7 @@ function xarGoEmitLetLine(nm, rstr, tyS, isU, pad) {
 /** Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Go names for the LHS bindings. */
 function xarGoLetPrepLoop(bnds, outerEnv, env, stbl, acc) {
   if ((bnds === null)) {
-    return [reverse(acc), env];
+    return [reverse(acc), env, stbl];
   } else {
     const b = head(bnds);
     const lhs = (pairp(b) ? head(b) : b);
@@ -102,8 +102,14 @@ function xarGoLetPrepLoop(bnds, outerEnv, env, stbl, acc) {
     const [sym_2, hasTy, ty] = xarSplitLetLhs(lhs);
     const [nm, env2] = xarGoEnvAllocWild(sym_2, env);
     const tyS = (al_truthy(hasTy) ? xarGoRenderType(ty, xarEnvKw(env), outerEnv, stbl) : null);
+    const ity = ((tyS === null) ? xarT15GoLetInferredTy(rhs, outerEnv, stbl) : tyS);
+    const stbl2 = (
+      ((!(stbl === null)) && stringp(ity) && (!(al_equal(nm, "_"))) && (!(al_equal(ity, "any"))))
+        ? mapPut(stbl, ("__go_ltype_" + nm), ity)
+        : stbl
+    );
     const isU = (al_truthy(hasTy) ? xarTyIsUniqueP(ty) : null);
-    return xarGoLetPrepLoop(tail(bnds), outerEnv, env2, stbl, cons([nm, rstr, tyS, isU], acc));
+    return xarGoLetPrepLoop(tail(bnds), outerEnv, env2, stbl2, cons([nm, rstr, tyS, isU], acc));
   }
 }
 
@@ -121,7 +127,7 @@ function xarGoEmitLetBnds(pbnds, lvl, acc) {
 /** Emit sequential `let*` bindings in Go, extending the lexical scope after each binding so later RHS forms see earlier names. */
 function xarGoLetstarEmitLoop(bnds, lvl, env, stbl, acc) {
   if ((bnds === null)) {
-    return [env, bytesConcat(reverse(acc))];
+    return [env, stbl, bytesConcat(reverse(acc))];
   } else {
     const b = head(bnds);
     const lhs = (pairp(b) ? head(b) : b);
@@ -131,29 +137,55 @@ function xarGoLetstarEmitLoop(bnds, lvl, env, stbl, acc) {
     const tyS = (al_truthy(hasTy) ? xarGoRenderType(ty, xarEnvKw(env), env, stbl) : null);
     const isU = (al_truthy(hasTy) ? xarTyIsUniqueP(ty) : null);
     const [nm, env2] = xarGoEnvAllocWild(sym_2, env);
+    const ity = ((tyS === null) ? xarT15GoLetInferredTy(rhs, env, stbl) : tyS);
+    const stbl2 = (
+      ((!(stbl === null)) && stringp(ity) && (!(al_equal(nm, "_"))) && (!(al_equal(ity, "any"))))
+        ? mapPut(stbl, ("__go_ltype_" + nm), ity)
+        : stbl
+    );
     const line = xarGoEmitLetLine(nm, rstr, tyS, isU, xarGoIndent(lvl));
-    return xarGoLetstarEmitLoop(tail(bnds), lvl, env2, stbl, cons(line, acc));
+    return xarGoLetstarEmitLoop(tail(bnds), lvl, env2, stbl2, cons(line, acc));
+  }
+}
+
+/** Check whether raw symbol `sym` appears anywhere inside AST `x` so unused Go `bind` variables can emit `_`. */
+// local
+/** @returns {boolean} */
+function xarGoSymInBodyP(sym_2, x) {
+  if (symbolp(x)) {
+    return al_eq(x, sym_2);
+  } else if (pairp(x)) {
+    return al_or(xarGoSymInBodyP(sym_2, head(x)), () => xarGoSymInBodyP(sym_2, tail(x)));
+  } else {
+    return null;
   }
 }
 
 /** Allocate Go target variable names for `mv-let`/`bind` and track whether at least one non-blank variable requires `:=`. */
-function xarGoMvletBindLoop(vars, env, acc, hasNonwild) {
+function xarGoMvletBindLoop(vars, body, env, acc, hasNonwild) {
   if ((vars === null)) {
     return [reverse(acc), env, hasNonwild];
   } else {
     const [sym_2, _ht, _ty] = xarSplitLetLhs(head(vars));
-    const [nm, env2] = xarGoEnvAllocWild(sym_2, env);
-    return xarGoMvletBindLoop(tail(vars), env2, cons(nm, acc), (al_truthy(hasNonwild) ? hasNonwild : al_bool((!(al_equal(nm, "_"))))));
+    const useSym = (
+      (symbolp(sym_2) &&
+        (!(al_equal(al_str(sym_2), "_"))) &&
+        (!(al_truthy(xarGoSymInBodyP(sym_2, body)))))
+        ? sym("_")
+        : sym_2
+    );
+    const [nm, env2] = xarGoEnvAllocWild(useSym, env);
+    return xarGoMvletBindLoop(tail(vars), body, env2, cons(nm, acc), (al_truthy(hasNonwild) ? hasNonwild : al_bool((!(al_equal(nm, "_"))))));
   }
 }
 
 /** Emit a Go multi-value destructuring assignment for `mv-let`/`bind`, unpacking direct `(values ...)` producers cleanly. */
-function xarGoEmitMvlet(vars, prod, lvl, env, stbl) {
+function xarGoEmitMvlet(vars, prod, body, lvl, env, stbl) {
   const pad = xarGoIndent(lvl);
   if (((vars === null) || (!al_truthy(xarProperListP(vars))))) {
     return [env, xarGoEmitRetStr(xarGoRenderExpr(prod, env, stbl), "void", lvl, null)];
   } else {
-    const [nms, env2, hasNw] = xarGoMvletBindLoop(vars, env, null, null);
+    const [nms, env2, hasNw] = xarGoMvletBindLoop(vars, body, env, null, null);
     const op = (al_truthy(hasNw) ? " := " : " = ");
     const rhs = (
       (pairp(prod) &&
@@ -228,7 +260,7 @@ function xarGoRenderCondChain(clauses, mode, lvl, env, stbl, isFirst, multiRet, 
       const noBody = al_bool((tail(cl) === null));
       const body = (al_truthy(noBody) ? [tst] : tail(cl));
       const isElse = (
-        (al_eq(tst, true) && al_bool((xarEnvRmap(env).get("t") === null))) ||
+        (al_eq(tst, true) && al_bool(((xarEnvRmap(env).get("t") ?? null) === null))) ||
         (pairp(tst) && (al_eq(head(tst), sym("quote")) && al_eq(head(tail(tst)), true)))
       );
       const pad = xarGoIndent(lvl);
@@ -330,12 +362,16 @@ function xarGoRenderMatchStmt(scrut, clauses, mode, lvl, env, stbl, multiRet) {
     ),
     () => (
       symbolp(scrut)
-        ? ((xarEnvRmap(env).get(al_str(scrut)) === null) ? xarAdtZeroFieldInP(scrut, env, stbl) : null)
+        ? (
+          ((xarEnvRmap(env).get(al_str(scrut)) ?? null) === null)
+            ? xarAdtZeroFieldInP(scrut, env, stbl)
+            : null
+        )
         : null
     )
   );
   const [mv, env2] = xarGoEnvAlloc(sym("__xar_m"), env);
-  const slt = ((symbolp(scrut) && (!(stbl === null))) ? stbl.get(("__go_ltype_" + sstr)) : null);
+  const slt = ((symbolp(scrut) && (!(stbl === null))) ? (stbl.get(("__go_ltype_" + sstr)) ?? null) : null);
   const stbl2 = (stringp(slt) ? mapPut(stbl, ("__go_ltype_" + mv), slt) : stbl);
   const mstr = xarGoRenderMatchClauses(mv, clauses, mode, lvl, env2, stbl2, true, isAdt, multiRet, null);
   const bindS = ((!(al_truthy(xarStrContainsP(mstr, mv)))) ? (pad + "_ = " + sstr + "\n") : (al_truthy(isAdtLit) ? (pad + "var " + mv + " any = " + sstr + "\n") : (pad + mv + " := " + sstr + "\n")));
@@ -421,10 +457,10 @@ function xarGoRenderStmts(stmts, mode, lvl, env, stbl, multiRet, acc) {
         if ((!al_truthy(xarProperListP(bnds)))) {
           return xarGoRenderStmts(body, mode, lvl, env, stbl, multiRet, acc);
         } else {
-          const [pbnds, env2] = xarGoLetPrepLoop(bnds, env, env, stbl, null);
+          const [pbnds, env2, stbl2] = xarGoLetPrepLoop(bnds, env, env, stbl, null);
           const cmt = (al_truthy(isPar) ? (pad + "// par-let\n") : "");
           const bstr = (cmt + xarGoEmitLetBnds(pbnds, lvl, null));
-          return xarGoRenderStmts(body, mode, lvl, env2, stbl, multiRet, cons(bstr, acc));
+          return xarGoRenderStmts(body, mode, lvl, env2, stbl2, multiRet, cons(bstr, acc));
         }
       } else if ((al_equal(hn, "let*") && pairp(args))) {
         const bnds = head(args);
@@ -432,14 +468,14 @@ function xarGoRenderStmts(stmts, mode, lvl, env, stbl, multiRet, acc) {
         if ((!al_truthy(xarProperListP(bnds)))) {
           return xarGoRenderStmts(body, mode, lvl, env, stbl, multiRet, acc);
         } else {
-          const [env2, bstr] = xarGoLetstarEmitLoop(bnds, lvl, env, stbl, null);
-          return xarGoRenderStmts(body, mode, lvl, env2, stbl, multiRet, cons(bstr, acc));
+          const [env2, stbl2, bstr] = xarGoLetstarEmitLoop(bnds, lvl, env, stbl, null);
+          return xarGoRenderStmts(body, mode, lvl, env2, stbl2, multiRet, cons(bstr, acc));
         }
       } else if ((al_truthy(xarStrEq2(hn, "mv-let", "bind")) && pairp(args) && pairp(tail(args)))) {
         const vars = head(args);
         const prod = head(tail(args));
         const body = ((tail(tail(args)) === null) ? [null] : tail(tail(args)));
-        const [env2, bstr] = xarGoEmitMvlet(vars, prod, lvl, env, stbl);
+        const [env2, bstr] = xarGoEmitMvlet(vars, prod, body, lvl, env, stbl);
         return xarGoRenderStmts(body, mode, lvl, env2, stbl, multiRet, cons(bstr, acc));
       } else if (al_equal(hn, "if")) {
         const n = xarProperListLen(args);
@@ -652,17 +688,18 @@ function xarGoRenderDefunEnv(form, kindTag, env0, stbl) {
       : baseFn
   );
   const modCtx = xarEnvToModCtx(env0);
-  const [tvars, tpset0] = xarDisambigTparams(tparams, kw, true);
+  const [tvars0, tpset0] = xarDisambigTparams(tparams, kw, true);
   const tpset = xarT12TpsetWithLens(tpset0, lenvs);
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
+  const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
+  const stblTp0 = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
+  const [tvars, dnames, dtypes, stblTp] = xarT15GoDefunWhere(head(tail(form)), tvars0, tpset, env0, stblTp0);
   const tdecl = xarGoFmtTparamsDecl(tvars, null);
   const reqNote = (
     al_truthy(xarAnyBoundsP(bounds))
-      ? ("// requires: " + xarSanitizeComment(xarBoundsNote(tvars, bounds, stbl, kw, null), null) + " (checked by Alien; Go reaches impls through the trait forwarders)\n")
+      ? ("// requires: " + xarSanitizeComment(xarBoundsNote(tvars0, bounds, stbl, kw, null), null) + " (checked by Alien; Go reaches impls through the trait forwarders)\n")
       : ""
   );
-  const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
-  const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return ("var " + fnName + " = " + xarGoRenderExpr(params, env0, stbl) + "\n\n");
   } else {
@@ -672,8 +709,12 @@ function xarGoRenderDefunEnv(form, kindTag, env0, stbl) {
     ? xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx)
     : [null, null, null]
 );
-    const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1] = xarGoBindParams(params, al_equal(kindTag, "macro"), env0, stblTp);
-    const stblFn = xarGoRecordParamTypes(pnames, ptypes, stblTp);
+    const [pnames0, ptypes0, hasRest, paramReqs, uniqPs, env1Raw] = xarGoBindParams(params, al_equal(kindTag, "macro"), env0, stblTp);
+    const pnames = xarAppendFast(dnames, pnames0);
+    const ptypes = xarAppendFast(dtypes, ptypes0);
+    const env1 = xarT15GoBindDictsEnv(dnames, env1Raw);
+    const stblFn0 = xarGoRecordParamTypes(pnames, ptypes, stblTp);
+    const stblFn = xarT15GoRecordParamAtys(pnames0, params, stblFn0);
     const reqs = xarAppendFast(paramReqs, reqs0);
     const ens = (al_truthy(hasRpred) ? cons(rpred, ens0) : ens0);
     const inferredMv = (al_truthy(hasRet) ? 0n : xarGoBodyValuesArity(body));
@@ -807,20 +848,24 @@ function xarGoTraitMethods(ms, env, stbl, kw, tpset, acc) {
  * struct its impls embed.
  */
 function xarGoRenderTraitEnv(f, env, stbl) {
-  const [traw, tyvar] = xarTraitHdr(f);
-  const kw = xarEnvKw(env);
-  const tname = xarGoTraitNameIn(traw, env, stbl, kw);
-  const tv = (al_equal(tyvar, "") ? "" : xarGoPascalIdent(tyvar, kw));
-  const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, tv));
-  const stblTp = xarStblWithTpset(stbl, tpset);
-  const body = xarGoTraitMethods(xarTraitMethods(f), env, stblTp, kw, tpset, null);
-  const sups = xarMapList(
-    xarTraitSuperRaws(f),
-    ((r) => {
-      return ("\t" + xarGoTraitNameIn(r, env, stbl, kw) + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "\n");
-    })
-  );
-  return ("// " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + "type " + tname + (al_equal(tv, "") ? "" : ("[" + tv + " any]")) + " interface {\n" + bytesConcat(sups) + body + "}\n\n" + xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset));
+  if (al_truthy(xarT15TraitP(f))) {
+    return xarT15GoRenderTrait(f, env, stbl);
+  } else {
+    const [traw, tyvar] = xarTraitHdr(f);
+    const kw = xarEnvKw(env);
+    const tname = xarGoTraitNameIn(traw, env, stbl, kw);
+    const tv = (al_equal(tyvar, "") ? "" : xarGoPascalIdent(tyvar, kw));
+    const tpset = (al_equal(tyvar, "") ? null : mapPut(new Map(), tyvar, tv));
+    const stblTp = xarStblWithTpset(stbl, tpset);
+    const body = xarGoTraitMethods(xarTraitMethods(f), env, stblTp, kw, tpset, null);
+    const sups = xarMapList(
+      xarTraitSuperRaws(f),
+      ((r) => {
+        return ("\t" + xarGoTraitNameIn(r, env, stbl, kw) + (al_equal(tv, "") ? "" : ("[" + tv + "]")) + "\n");
+      })
+    );
+    return ("// " + xarSanitizeComment(xarTraitNote(tname), null) + "\n" + "type " + tname + (al_equal(tv, "") ? "" : ("[" + tv + " any]")) + " interface {\n" + bytesConcat(sups) + body + "}\n\n" + xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset));
+  }
 }
 
 /**
@@ -1142,80 +1187,84 @@ function xarGoImplTyLabel(ty, env, stbl) {
  * impls of declared traits), and the monomorphic forwarders.
  */
 function xarGoRenderImplEnv(f, env, stbl) {
-  const [traw, ty] = xarImplHdr(f);
-  const kw = xarEnvKw(env);
-  const cm = xarEnvCurmod(env);
-  const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
-  const tname = xarGoTraitNameIn(traw, env, stbl, kw);
-  const base = xarImplBaseRawIn(tkey, cm, ty);
-  const cs = xarImplCons(f);
-  const tvars = xarMapList(
-    cs,
-    ((c) => {
-      return xarGoPascalIdent(stringDowncase(al_str(head(c))), kw);
-    })
-  );
-  const tpset = xarGoImplTpset(cs, tvars, new Map());
-  const stblIp = ((cs === null) ? stbl : xarStblWithTpset(stbl, tpset));
-  const recv0 = xarGoImplRecvIn(f, env, stbl, kw);
-  const recv = ((tvars === null) ? recv0 : (recv0 + "[" + stringJoin(tvars, ", ") + "]"));
-  const ds = xarFilter(
-    xarImplMembers(f),
-    ((d) => {
-      return (
-        (!(al_truthy(xarImplMemberStubP(f, d))))
-          ? true
-          : xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))
-      );
-    })
-  );
-  const bodies = xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, null);
-  const tf = xarTraitFormOf(tkey, stbl);
-  const recs = xarTraitImplRecs(tkey, stbl);
-  const gen = (
-    (tf === null)
-      ? null
-      : (() => {
-        const [_tr, tyv] = xarTraitHdr(tf);
-        return al_bool((!(al_equal(tyv, ""))));
-      })()
-  );
-  const tystr = xarGoRenderType(ty, kw, env, stblIp);
-  const embeds = ((tf === null) ? null : xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw));
-  const conf = (
-    ((tf === null) || (!(cs === null)))
-      ? ""
-      : ("var _ " + tname + (al_truthy(gen) ? ("[" + tystr + "]") : "") + " = " + recv0 + "{}\n\n")
-  );
-  const fwd = (
-    al_truthy(xarImplIsLastRecP(f, cm, recs))
-      ? xarGoTraitForwarders(xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, null)
-      : ""
-  );
-  return (bodies + "// " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + "type " + recv0 + (
-    (tvars === null)
-      ? ""
-      : ("[" + stringJoin(
-        xarMapList(
-          tvars,
-          ((v) => {
-            return (v + " any");
-          })
-        ),
-        ", "
-      ) + "]")
-  ) + (
-    (embeds === null)
-      ? " struct{}\n\n"
-      : (" struct {\n" + bytesConcat(
-        xarMapList(
-          embeds,
-          ((e) => {
-            return ("\t" + e + "\n");
-          })
-        )
-      ) + "}\n\n")
-  ) + xarGoImplMethods(ds, recv, base, env, stblIp, kw, null) + conf + fwd);
+  if (al_truthy(xarT15ImplP(f, env, stbl))) {
+    return xarT15GoRenderImpl(f, env, stbl);
+  } else {
+    const [traw, ty] = xarImplHdr(f);
+    const kw = xarEnvKw(env);
+    const cm = xarEnvCurmod(env);
+    const tkey = xarResolveTraitKeyEnv(traw, env, stbl);
+    const tname = xarGoTraitNameIn(traw, env, stbl, kw);
+    const base = xarImplBaseRawIn(tkey, cm, ty);
+    const cs = xarImplCons(f);
+    const tvars = xarMapList(
+      cs,
+      ((c) => {
+        return xarGoPascalIdent(stringDowncase(al_str(head(c))), kw);
+      })
+    );
+    const tpset = xarGoImplTpset(cs, tvars, new Map());
+    const stblIp = ((cs === null) ? stbl : xarStblWithTpset(stbl, tpset));
+    const recv0 = xarGoImplRecvIn(f, env, stbl, kw);
+    const recv = ((tvars === null) ? recv0 : (recv0 + "[" + stringJoin(tvars, ", ") + "]"));
+    const ds = xarFilter(
+      xarImplMembers(f),
+      ((d) => {
+        return (
+          (!(al_truthy(xarImplMemberStubP(f, d))))
+            ? true
+            : xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))
+        );
+      })
+    );
+    const bodies = xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, null);
+    const tf = xarTraitFormOf(tkey, stbl);
+    const recs = xarTraitImplRecs(tkey, stbl);
+    const gen = (
+      (tf === null)
+        ? null
+        : (() => {
+          const [_tr, tyv] = xarTraitHdr(tf);
+          return al_bool((!(al_equal(tyv, ""))));
+        })()
+    );
+    const tystr = xarGoRenderType(ty, kw, env, stblIp);
+    const embeds = ((tf === null) ? null : xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw));
+    const conf = (
+      ((tf === null) || (!(cs === null)))
+        ? ""
+        : ("var _ " + tname + (al_truthy(gen) ? ("[" + tystr + "]") : "") + " = " + recv0 + "{}\n\n")
+    );
+    const fwd = (
+      al_truthy(xarImplIsLastRecP(f, cm, recs))
+        ? xarGoTraitForwarders(xarTraitMethodLows(tf, xarTraitImpls(tkey, stbl)), tkey, tf, recs, env, stbl, kw, null)
+        : ""
+    );
+    return (bodies + "// " + xarSanitizeComment(("Alien impl (" + tname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + "type " + recv0 + (
+      (tvars === null)
+        ? ""
+        : ("[" + stringJoin(
+          xarMapList(
+            tvars,
+            ((v) => {
+              return (v + " any");
+            })
+          ),
+          ", "
+        ) + "]")
+    ) + (
+      (embeds === null)
+        ? " struct{}\n\n"
+        : (" struct {\n" + bytesConcat(
+          xarMapList(
+            embeds,
+            ((e) => {
+              return ("\t" + e + "\n");
+            })
+          )
+        ) + "}\n\n")
+    ) + xarGoImplMethods(ds, recv, base, env, stblIp, kw, null) + conf + fwd);
+  }
 }
 
 /** Map each lowercased parameterized-impl type parameter to its Go name. */
@@ -1410,7 +1459,7 @@ function xarGoRenderDefstructEnv(form, env, stbl) {
       : ("type " + cname + tdecl + " struct {\n" + xarGoStructFieldLines(fnames, ftypes, null) + "}\n\n")
   );
   const makeRaw = ("make-" + snameRaw);
-  const userHasMake = al_bool((!(xarEnvRmap(env).get(makeRaw) === null)));
+  const userHasMake = al_bool((!((xarEnvRmap(env).get(makeRaw) ?? null) === null)));
   const makeBase = xarGoSanitizeIdent(makeRaw, kw);
   const makeFn = (
     ((!(cm === null)) && (!(al_truthy(xarGoSoleModP(cm, stbl)))))
@@ -1874,14 +1923,50 @@ function xarGoPreludeRuntime(used) {
       "\tswitch v := x.(type) {\n",
       "\tcase int64:\n",
       "\t\treturn v\n",
+      "\tcase int:\n",
+      "\t\treturn int64(v)\n",
       "\tcase float64:\n",
       "\t\treturn int64(v)\n",
+      "\tcase string:\n",
+      "\t\tvar n int64\n",
+      "\t\tneg := false\n",
+      "\t\ti := 0\n",
+      "\t\tif i < len(v) && v[i] == '-' { neg = true; i++ }\n",
+      "\t\tfor ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }\n",
+      "\t\tif neg { return -n }\n",
+      "\t\treturn n\n",
       "\tdefault:\n",
       "\t\treturn 0\n",
       "\t}\n",
       "}\n"
     ),
-    "alStr"("func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n"),
+    "alStr"(
+      "func alStr(x any) string {\n",
+      "\tswitch v := x.(type) {\n",
+      "\tcase string:\n",
+      "\t\treturn v\n",
+      "\tcase int64:\n",
+      "\t\tif v == 0 { return \"0\" }\n",
+      "\t\tneg := v < 0\n",
+      "\t\tvar u uint64\n",
+      "\t\tif neg { u = uint64(-v) } else { u = uint64(v) }\n",
+      "\t\tvar buf [20]byte\n",
+      "\t\ti := len(buf)\n",
+      "\t\tfor u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }\n",
+      "\t\tif neg { i--; buf[i] = '-' }\n",
+      "\t\treturn string(buf[i:])\n",
+      "\tcase int:\n",
+      "\t\treturn alStr(int64(v))\n",
+      "\tcase bool:\n",
+      "\t\tif v { return \"t\" }\n",
+      "\t\treturn \"nil\"\n",
+      "\tcase nil:\n",
+      "\t\treturn \"nil\"\n",
+      "\tdefault:\n",
+      "\t\treturn \"\"\n",
+      "\t}\n",
+      "}\n"
+    ),
     "alCat"("func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n"),
     "alCons"("func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n"),
     "alHead"("func alHead(x any) any { return x.(AlPair).Head }\n"),
@@ -1907,7 +1992,7 @@ function xarGoPreludeRuntime(used) {
     "alIsPair"("func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n"),
     "alIsVec"("func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n"),
     "alList"("func alList(xs ...any) []any { return xs }\n"),
-    "alGet"("func alGet(m map[any]any, k any) any { return m[k] }\n"),
+    "alGet"("func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic(\"get: expected map[any]any\") }\n"),
     "alMapGetOr"(
       "func alMapGetOr(m any, k any, d any) any {\n",
       "\tmp, ok := m.(map[any]any)\n",
@@ -1931,11 +2016,13 @@ function xarGoPreludeRuntime(used) {
       "\treturn m\n",
       "}\n"
     ),
-    "alHas"("func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n"),
+    "alHas"("func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic(\"map-has: expected map\") }\n"),
     "alDel"(
-      "func alDel(m map[any]any, k any) map[any]any {\n",
-      "\tout := make(map[any]any, len(m))\n",
-      "\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n",
+      "func alDel(m any, k any) map[any]any {\n",
+      "\tmp, ok := m.(map[any]any)\n",
+      "\tif !ok { panic(\"map-del: expected map\") }\n",
+      "\tout := make(map[any]any, len(mp))\n",
+      "\tfor mk, mv := range mp { if mk != k { out[mk] = mv } }\n",
       "\treturn out\n",
       "}\n"
     ),
@@ -1968,14 +2055,15 @@ function xarGoPreludeRuntime(used) {
 
 /** Emit selected Go helpers in declaration dependency order. */
 function xarGoPreludeCode(used) {
-  return (xarGoPreludeValues(used) + xarGoPreludeVectorAccess(used) + xarGoPreludeVectorOps(used) + xarGoPreludeRuntime(used));
+  return (xarGoPreludeValues(used) + xarGoPreludeVectorAccess(used) + xarGoPreludeVectorOps(used) + xarGoPreludeRuntime(used) + xarT15GoPreludeNarrow(used));
 }
 
 /** Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude. */
 function xarGoRenderPrelude(body) {
   const names = xarHelpersUsedLoop(xarGoHelperNames(), body, null);
   const u0 = xarListToSet(names);
-  const u1 = ((u0.has("alAnd") || u0.has("alOr")) ? mapPut(u0, "alTruthy", true) : u0);
+  const u0b = (al_truthy(xarStrContainsP(body, "alNarrow[")) ? mapPut(u0, "alNarrow", true) : u0);
+  const u1 = ((u0b.has("alAnd") || u0b.has("alOr")) ? mapPut(u0b, "alTruthy", true) : u0b);
   const u2 = (u1.has("alVecRef") ? mapPut(u1, "alAt", true) : u1);
   const u2b = (u2.has("alEqual") ? mapPut(u2, "alEq", true) : u2);
   const u3 = (al_truthy(xarStrContainsP(body, "AlSym")) ? mapPut(u2b, "AlSym", true) : u2b);
@@ -2084,7 +2172,9 @@ function xarGoPrescanExtras(forms, modPfx, kw, stbl) {
         const ptys = (pairp(params) ? xarGoExtractParamTys(params, stbl, null) : null);
         const flow = stringDowncase(fraw);
         const fkey = ((modPfx === null) ? flow : (modPfx + "/" + flow));
-        const s1 = ((ptys === null) ? stbl : mapPut(stbl, ("__go_fn_ptys_" + fkey), ptys));
+        const wcs = xarT15Where(head(tail(f)));
+        const s0 = ((ptys === null) ? stbl : mapPut(stbl, ("__go_fn_ptys_" + fkey), ptys));
+        const s1 = ((wcs === null) ? s0 : mapPut(s0, ("__go_fn_where_" + fkey), wcs));
         return xarGoPrescanExtras(rem, modPfx, kw, s1);
       } else {
         return xarGoPrescanExtras(rem, modPfx, kw, stbl);

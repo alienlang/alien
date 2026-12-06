@@ -389,7 +389,7 @@ function xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, i, wl, seen, bu
       case 6n:
       {
         const tgt = nth(2n, ins);
-        const ti = lblPos.get(tgt);
+        const ti = (lblPos.get(tgt) ?? null);
         if ((!(ti === null))) {
           return xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, al_wrap((i + 1n)), cons(ti, wl), seen, b1);
         } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
@@ -407,7 +407,7 @@ function xaBeX64ShDeadWalk(iv, n, lblPos, kind, dst, callArityM, i, wl, seen, bu
       case 8n:
       {
         const tgt = nth(1n, ins);
-        const ti = lblPos.get(tgt);
+        const ti = (lblPos.get(tgt) ?? null);
         if ((!(ti === null))) {
           return xaBeX64ShDeadP(iv, n, lblPos, kind, dst, callArityM, cons(ti, wl), seen, b1);
         } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
@@ -902,12 +902,12 @@ function xaBeX64ShCollect(iv, i, n, lblPos, callArityM, safeMin, gcLo, hasSeteP,
     if (((head(ins) === 5n) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))) {
       const fs = al_vec_ref(iv, al_wrap((i - 1n)));
       const fm = (al_truthy(xaBeX64ShHotArmP(fs, nth(1n, ins))) ? xaBeX64ShFlagSrcMask(fs) : -1n);
-      const si = ((fm < 0n) ? null : lblPos.get(nth(2n, ins)));
+      const si = ((fm < 0n) ? null : (lblPos.get(nth(2n, ins)) ?? null));
       const sb = ((si === null) ? null : xaBeX64ShStub(iv, al_wrap((si + 1n)), n, 0n, null));
       const ks = ((sb === null) ? null : xaBeX64ShLocs(head(sb), null));
       if (((!(sb === null)) &&
         (!(al_equal(tail(sb), nth(2n, ins)))) &&
-        (!(lblPos.get(tail(sb)) === null)) &&
+        (!((lblPos.get(tail(sb)) ?? null) === null)) &&
         ((fm & xaBeX64ShMovesWmask(head(sb), 0n)) === 0n) &&
         al_truthy(xaBeX64ShMovesSafeP(head(sb), safeMin)) &&
         (!(al_truthy(xaBeX64ShGuardHazardP(iv, al_wrap((i - 1n)), head(sb), hasSeteP)))) &&
@@ -929,9 +929,9 @@ function xaBeX64ShApply(iv, i, n, insM, tgtM, acc) {
     return reverse(acc);
   } else {
     const ins = al_vec_ref(iv, i);
-    const pre = insM.get(i);
+    const pre = (insM.get(i) ?? null);
     const acc1 = ((pre === null) ? acc : xaRevPrepend(pre, acc));
-    const nt = tgtM.get(i);
+    const nt = (tgtM.get(i) ?? null);
     return xaBeX64ShApply(iv, al_wrap((i + 1n)), n, insM, tgtM, cons(((nt === null) ? ins : [5n, nth(1n, ins), nt]), acc1));
   }
 }
@@ -1059,12 +1059,12 @@ function xaBeX64JrfPreds(iv, i, n, lblPos, m) {
     if (((l === null) || (!lblPos.has(l)))) {
       return xaBeX64JrfPreds(iv, al_wrap((i + 1n)), n, lblPos, m);
     } else {
-      const tgt = lblPos.get(l);
+      const tgt = (lblPos.get(l) ?? null);
       const first = xaBeX64GsSkipLbls(iv, tgt, n);
       const ld = ((first < n) ? al_vec_ref(iv, first) : null);
       const off = ((pairp(ld) && (head(ld) === 2n) && (nth(2n, ld) === 5n)) ? nth(3n, ld) : null);
       const f = ((off === null) ? sym("bad") : (((op === 5n) || (op === 6n) || (op === 7n) || (op === 8n)) ? xaBeX64JrfFact(iv, al_wrap((i - 1n)), off) : sym("bad")));
-      const old = m.get(l);
+      const old = (m.get(l) ?? null);
       return xaBeX64JrfPreds(iv, al_wrap((i + 1n)), n, lblPos, mapPut(m, l, cons(((f === null) ? sym("bad") : f), ((old === null) ? null : old))));
     }
   }
@@ -1153,7 +1153,7 @@ function xaBeX64JrfLabelFacts(ls, pm, acc) {
   } else if ((!al_truthy(xaBeX64PeepLocalLblP(head(ls))))) {
     return sym("bad");
   } else {
-    const fs = pm.get(head(ls));
+    const fs = (pm.get(head(ls)) ?? null);
     if (al_truthy(xaBeX64JrfAnyBadP(fs))) {
       return sym("bad");
     } else {
@@ -1537,7 +1537,7 @@ function xaBeX64GsReachWalk(iv, n, lblPos, i, wl, seen, budget) {
       return null;
     } else if (((op === 5n) || (op === 6n))) {
       const tgt = nth(2n, ins);
-      const ti = lblPos.get(tgt);
+      const ti = (lblPos.get(tgt) ?? null);
       if ((!(ti === null))) {
         return xaBeX64GsReachWalk(iv, n, lblPos, al_wrap((i + 1n)), cons(ti, wl), seen, b1);
       } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
@@ -1547,7 +1547,7 @@ function xaBeX64GsReachWalk(iv, n, lblPos, i, wl, seen, budget) {
       }
     } else if (((op === 7n) || (op === 8n))) {
       const tgt = nth(1n, ins);
-      const ti = lblPos.get(tgt);
+      const ti = (lblPos.get(tgt) ?? null);
       if ((!(ti === null))) {
         return xaBeX64GsReachOkP(iv, n, lblPos, cons(ti, wl), seen, b1);
       } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
@@ -1622,7 +1622,7 @@ function xaBeX64GsFlagsWalk(iv, n, lblPos, i, wl, seen, budget) {
       return null;
     } else if (((op === 7n) || (op === 8n))) {
       const tgt = nth(1n, ins);
-      const ti = lblPos.get(tgt);
+      const ti = (lblPos.get(tgt) ?? null);
       if ((!(ti === null))) {
         return xaBeX64GsFlagsDeadP(iv, n, lblPos, cons(ti, wl), seen, b1);
       } else if (al_truthy(xaBeX64PeepLocalLblP(tgt))) {
@@ -2201,7 +2201,7 @@ function xaBeX64GcdHasBackP(succs, bid, lblM) {
   if ((succs === null)) {
     return null;
   } else if (al_truthy((() => {
-    const tbid = lblM.get(head(succs));
+    const tbid = (lblM.get(head(succs)) ?? null);
     return (al_bool((!(tbid === null))) && al_bool((tbid <= bid)));
   })())) {
     return true;
@@ -2225,7 +2225,7 @@ function xaBeX64GcdSuccInLoopP(succs, lblM, inLoop) {
   if ((succs === null)) {
     return null;
   } else if (al_truthy((() => {
-    const tbid = lblM.get(head(succs));
+    const tbid = (lblM.get(head(succs)) ?? null);
     return (al_bool((!(tbid === null))) && al_bool(inLoop.has(tbid)));
   })())) {
     return true;
@@ -3053,7 +3053,7 @@ function xaBeX64IpraTgtMask(tgt, own, lblM) {
   } else if (al_truthy(xaBeX64NoreturnRtP(tgt))) {
     return 0n;
   } else if (lblM.has(tgt)) {
-    return lblM.get(tgt);
+    return (lblM.get(tgt) ?? null);
   } else {
     return -1n;
   }
@@ -3288,7 +3288,7 @@ function xaBeX64IpraSiteMask(ins, mi, ipraM, valtbl) {
     al_truthy(xaBeX64IpraIntArgsP(tail(args), valtbl)) &&
     al_truthy(xaBeX64IpraIntDstsP(xaAirInstDsts(ins))) &&
     al_truthy(xaBeX64LeafCallP(al_str(xaAirInstOp(ins)), callee, xaAirInstAttrs(ins), ipraM)))) {
-    return (ipraM.get(callee) | (1n | xaBeX64IpraArgMask(xaListLen(tail(args)))));
+    return ((ipraM.get(callee) ?? null) | (1n | xaBeX64IpraArgMask(xaListLen(tail(args)))));
   } else {
     return -1n;
   }
@@ -3651,7 +3651,7 @@ function xaBeX64JitSeedTbl(symalist, localLbls, tbl) {
 
 /** Look up an external host symbol address, failing closed on names missing from `rt_jit_symtab`. */
 function xaBeX64JitLookupExt(sym_2, extTbl) {
-  const hit = extTbl.get(sym_2);
+  const hit = (extTbl.get(sym_2) ?? null);
   if ((hit === null)) {
     throw new Error(("Unknown x86-64 JIT symbol: " + al_str(sym_2)));
   } else {
@@ -3806,7 +3806,7 @@ function xaBeX64JitFreeVenId(id, localLbls, extTbl) {
  * Preserves every GPR (including r11 live into rt_tail_guard / rt_tail_guard_chk), flags, and stack.
  */
 function xaBeX64JitAddVeneer(sym_2, jc, nextId, venMap, venRev) {
-  const hit = venMap.get(sym_2);
+  const hit = (venMap.get(sym_2) ?? null);
   if ((!(hit === null))) {
     return [hit, nextId, venMap, venRev];
   } else {
@@ -4224,14 +4224,14 @@ function xaBeX64JitParRenLbl(ins, ren) {
     case 17n:
     case 47n:
     {
-      return ren.get(nth(1n, ins));
+      return (ren.get(nth(1n, ins)) ?? null);
     }
     case 5n:
     case 6n:
     case 15n:
     case 16n:
     {
-      return ren.get(nth(2n, ins));
+      return (ren.get(nth(2n, ins)) ?? null);
     }
     default:
     {

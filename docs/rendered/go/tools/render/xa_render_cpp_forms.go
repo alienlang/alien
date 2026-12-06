@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -135,7 +159,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -145,7 +169,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
 
 // Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
@@ -171,7 +195,7 @@ func xarCppScrutIsVariantP(scrut any, hn any, env any, stbl any) any {
 	if (stbl == nil) {
 		return nil
 	} else {
-		ak, _bk, _m, _tm := xarResolveAdtVar(hn, env, stbl)
+		ak, _, _, _ := xarResolveAdtVar(hn, env, stbl)
 		adtTname := func() any { if (ak == nil) { return nil }; return alGet(stbl, alCat("__cpp_vowner_", ak)) }()
 		lt := alGet(stbl, alCat("__cpp_ltype_", scrut))
 		return alAnd(
@@ -663,7 +687,7 @@ func xarCppMatchHasGuardP(clauses any) any {
 	} else if (!pairp(alHead(clauses))) {
 		return xarCppMatchHasGuardP(alTail(clauses))
 	} else {
-		_p, hasG, _g, _b := xarSplitMatchClause(alHead(clauses))
+		_, hasG, _, _ := xarSplitMatchClause(alHead(clauses))
 		if alTruthy(hasG) {
 			return true
 		} else {
@@ -967,10 +991,12 @@ func xarCppEmitLetLine(nm any, rstr any, tyS any, isMut any, isU any, isUnused a
 	}
 }
 
-// Check whether an expression is a call to a prescanned `-> (? T)` function so unannotated `let` bindings track `std::optional<>` for narrowing.
+// Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing.
 func xarCppExprIsOptCallP(e any, env any, stbl any) any {
 	if ((stbl == nil) || (!(pairp(e) && symbolp(alHead(e))))) {
 		return nil
+	} else if (alEqual(alStr(alHead(e)), "__xar_t15_call") && pairp(alTail(e)) && pairp(alHead(alTail(e)))) {
+		return xarTyOptP(nth(5, alHead(alTail(e))))
 	} else {
 		ofns := alGet(stbl, "__cpp_fn_opt")
 		if (ofns == nil) {
@@ -1094,7 +1120,7 @@ func xarCppMvletBindLoop(vars any, env any, stbl any, accN any, accM any, accU a
 	if (vars == nil) {
 		return reverse(accN), reverse(accM), reverse(accU), reverse(accDisc), env
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		sym, _, _ := xarSplitLetLhs(alHead(vars))
 		isWild := (symbolp(sym) && alEqual(alStr(sym), "_"))
 		allocSym := func() any { if alTruthy(isWild) { return alSym("xar_unused") }; return sym }()
 		isMut := alAnd((!alTruthy(isWild)), func() any { return xarCppSymMutInP(sym, stbl) })
@@ -1147,7 +1173,7 @@ func xarCppEmitMvletDirect(nms any, muts any, unuses any, vars any, exprs any, p
 			alCons(alCat(pad, "(void)(", xarIndentCont(alHead(exprs), pad), ");\n"), acc),
 		)
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		sym, _, _ := xarSplitLetLhs(alHead(vars))
 		isWild := (symbolp(sym) && alEqual(alStr(sym), "_"))
 		e2 := xarIndentCont(alHead(exprs), pad)
 		line := func() any {
@@ -1869,13 +1895,13 @@ func xarCppRawParamNamesLoop(ps any, isMacro any, acc any) any {
 		return reverse(acc)
 	} else if (pairp(ps) && symbolp(alHead(ps)) && alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
 		if pairp(alTail(ps)) {
-			sym, _ht, _ty, _hp, _pr := xarSplitTypedParam(alHead(alTail(ps)))
+			sym, _, _, _, _ := xarSplitTypedParam(alHead(alTail(ps)))
 			return reverse(alCons(func() any { if symbolp(sym) { return alStr(sym) }; return "_" }(), acc))
 		} else {
 			return reverse(acc)
 		}
 	} else if pairp(ps) {
-		sym, _ht, _ty, _hp, _pr := xarSplitTypedParam(alHead(ps))
+		sym, _, _, _, _ := xarSplitTypedParam(alHead(ps))
 		return xarCppRawParamNamesLoop(
 			alTail(ps),
 			isMacro,
@@ -1906,10 +1932,10 @@ func xarTyMentionsTpsetP(ty any, tpset any) bool {
 	if (tpset == nil) {
 		return nil
 	} else if symbolp(ty) {
-		_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+		_, nm := xarStripBang(stringDowncase(alStr(ty)))
 		return alHas(tpset, nm)
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		if alTruthy(xarStrEq2(hn, "fn", "function")) {
 			args := alTail(ty)
 			return ((pairp(args) && alTruthy(xarTyListMentionsTpsetP(alHead(args), tpset))) ||
@@ -1967,7 +1993,7 @@ func xarCppRecordParamLists(pnames any, rawParams any, isMacro any, env any, stb
 			return alPut(stbl, alCat("__cpp_is_list_", nm), true)
 		}
 	} else if pairp(rawParams) {
-		_sym, hasTy, ty, _hp, _pr := xarSplitTypedParam(alHead(rawParams))
+		_, hasTy, ty, _, _ := xarSplitTypedParam(alHead(rawParams))
 		nm := alHead(pnames)
 		st2 := func() any { if ((!(alEqual(nm, "_"))) && alTruthy(hasTy) && alTruthy(xarCppAlienTyIsListP(ty, env, stbl))) { return alPut(stbl, alCat("__cpp_is_list_", nm), true) }; return stbl }()
 		return xarCppRecordParamLists(alTail(pnames), alTail(rawParams), isMacro, env, st2)
@@ -2056,7 +2082,7 @@ func xarCppClausesValuesArity(clauses any, isMatch any) any {
 			if (!pairp(cl)) {
 				return 0
 			} else if alTruthy(isMatch) {
-				_p, _hg, _g, b := xarSplitMatchClause(cl)
+				_, _, _, b := xarSplitMatchClause(cl)
 				return xarCppBodyValuesArity(b)
 			} else if pairp(alTail(cl)) {
 				return xarCppBodyValuesArity(alTail(cl))
@@ -2118,7 +2144,7 @@ func xarCppExprValuesArity(e any) any {
 
 // Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return.
 func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
-	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
+	_, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
@@ -2134,12 +2160,20 @@ func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
 		tvars, tpset0 := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
 		tpset := xarT12TpsetWithLens(tpset0, lenvs)
 		bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
-		tdecl := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, nil, nil) }; return xarCppFmtTparamsDeclOpts(tvars, true, nil) }()
 		evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 		stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
-		hasRet, rawRet, _hc, _cs, _rq, _en, _dc, body := xarSplitDefunPartsEv(rest, evset)
-		retTyExpr, _hrp, _rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
-		pnames, ptypes, hasRest, _pr, _up, env1 := xarCppBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
+		tdecl := func() any {
+			if (!(xarT15Where(alHead(alTail(form))) == nil)) {
+				return xarT15CppTparamsDecl(alHead(alTail(form)), tvars, bounds, env0, stblTp, kw, tpset)
+			} else if alTruthy(xarAnyBoundsP(bounds)) {
+				return xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, nil, nil)
+			} else {
+				return xarCppFmtTparamsDeclOpts(tvars, true, nil)
+			}
+		}()
+		hasRet, rawRet, _, _, _, _, _, body := xarSplitDefunPartsEv(rest, evset)
+		retTyExpr, _, _ := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
+		pnames, ptypes, hasRest, _, _, env1 := xarCppBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
 		inferredMv := func() any { if alTruthy(hasRet) { return 0 }; return xarCppBodyValuesArity(body) }()
 		retAnn := func() any {
 			if alTruthy(hasRet) {
@@ -2313,7 +2347,7 @@ func xarCppFnFormInfo(f any) (any, any) {
 		if alEq(hn, alSym("defmacro")) {
 			return alStr(alHead(alTail(f))), "macro"
 		} else {
-			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
 			return fraw, func() any { if (alEq(hn, alSym("def-")) || alEq(hn, alSym("defun-local"))) { return "local" }; return "pub" }()
 		}
 	}
@@ -2331,14 +2365,14 @@ func xarCppCollectStructFwdsLoop(forms any, idx any, lastTy any, env any, stbl a
 			(alEq(alHead(f), alSym("struct")) || alEq(alHead(f), alSym("defstruct"))) &&
 			pairp(alTail(f)) &&
 			(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-			_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(f)))
+			_, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(f)))
 			kw := xarEnvKw(env)
 			cm := xarEnvCurmod(env)
 			cname := xarCppDeclPascal(snameRaw, cm, stbl, kw)
 			if (!(alEqual(alGet(lastTy, cname), idx))) {
 				return xarCppCollectStructFwdsLoop(rem, alWrap((idx + 1)), lastTy, env, stbl, acc)
 			} else {
-				tvars, _tpset := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cname})
+				tvars, _ := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cname})
 				tdecl := xarCppFmtTparamsDecl(tvars, nil)
 				return xarCppCollectStructFwdsLoop(
 					rem,
@@ -2397,7 +2431,7 @@ func xarCppCollectFwdDeclsLoop(forms any, idx any, lastVal any, wantFns any, see
 
 // Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
-	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
+	_, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
@@ -2412,9 +2446,17 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	tvars, tpset0 := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
 	tpset := xarT12TpsetWithLens(tpset0, lenvs)
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
-	tdecl := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, nil, nil) }; return xarCppFmtTparamsDeclOpts(tvars, (!alTruthy(wasFwd)), nil) }()
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
+	tdecl := func() any {
+		if (!(xarT15Where(alHead(alTail(form))) == nil)) {
+			return xarT15CppTparamsDecl(alHead(alTail(form)), tvars, bounds, env0, stblTp, kw, tpset)
+		} else if alTruthy(xarAnyBoundsP(bounds)) {
+			return xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, nil, nil)
+		} else {
+			return xarCppFmtTparamsDeclOpts(tvars, (!alTruthy(wasFwd)), nil)
+		}
+	}()
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return alCat("inline const auto ", fnName, " = ", xarCppRenderExpr(params, env0, stbl), ";\n\n")
 	} else {
@@ -2541,7 +2583,7 @@ func xarCppCtorInits(pnames any, acc any) any {
 
 // Render `(struct ...)` / `(defstruct ...)` as a C++20 `struct Name { ... };` plus an inline `make_name` constructor unless user-defined.
 func xarCppRenderDefstructEnv(form any, env any, stbl any, fwdTypes any, boxSet any) any {
-	_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cm := xarEnvCurmod(env)
 	slow := stringDowncase(snameRaw)
@@ -2594,10 +2636,10 @@ func xarCppTyRefsSetP(ty any, tset any) any {
 	if (tset == nil) {
 		return nil
 	} else if symbolp(ty) {
-		_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+		_, nm := xarStripBang(stringDowncase(alStr(ty)))
 		return alHas(tset, nm)
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		if alHas(tset, hn) {
 			return true
 		} else if (alEqual(hn, "?") || alEqual(hn, "tuple") || alEqual(hn, "pair") || alEqual(hn, "struct")) {
@@ -2626,14 +2668,14 @@ func xarCppCollectTyRefs(ty any, candSet any, acc any) any {
 	if (candSet == nil) {
 		return acc
 	} else if symbolp(ty) {
-		_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+		_, nm := xarStripBang(stringDowncase(alStr(ty)))
 		if alHas(candSet, nm) {
 			return alPut(acc, nm, true)
 		} else {
 			return acc
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		a1 := func() any { if alHas(candSet, hn) { return alPut(acc, hn, true) }; return acc }()
 		return xarCppCollectTyListRefs(alTail(ty), candSet, a1)
 	} else {
@@ -2655,7 +2697,7 @@ func xarCppCollectFieldsTyRefs(fields any, candSet any, acc any) any {
 	if (!pairp(fields)) {
 		return acc
 	} else {
-		_fs, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		return xarCppCollectFieldsTyRefs(
 			alTail(fields),
 			candSet,
@@ -2683,7 +2725,7 @@ func xarCppFieldsRefSelfP(fields any, tlow any) any {
 	if (!pairp(fields)) {
 		return nil
 	} else {
-		_fs, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		if (alTruthy(hasTy) && alTruthy(xarCppTyRefsSetP(ty, alPut(map[any]any{}, tlow, true)))) {
 			return true
 		} else {
@@ -2763,7 +2805,7 @@ func xarCppRenderDataVariants(variants any, env any, tname any, tvars any, tpset
 		vname := func() any { if ((!alTruthy(singleSame)) && alEqual(vname0, tname)) { return alCat(vname0, "Variant") }; return vname0 }()
 		fields := func() any { if pairp(v) { return alTail(v) }; return nil }()
 		tdecl := xarCppFmtTparamsDeclOpts(tvars, withDefs, nil)
-		fnames, _pnames, ftypes := xarCppPrepStructFields(fields, env, stbl, kw, tpset, boxSet, nil, nil, nil, map[any]any{})
+		fnames, _, ftypes := xarCppPrepStructFields(fields, env, stbl, kw, tpset, boxSet, nil, nil, nil, map[any]any{})
 		vdef := func() any { if (fnames == nil) { return alCat(tdecl, "struct ", vname, " {};\n\n") }; return alCat(tdecl, "struct ", vname, " {\n", xarCppStructFieldLines(fnames, ftypes, nil), "};\n\n") }()
 		return xarCppRenderDataVariants(
 			alTail(variants),
@@ -2783,7 +2825,7 @@ func xarCppRenderDataVariants(variants any, env any, tname any, tvars any, tpset
 
 // Render an algebraic `(data ...)` / `(deftype ...)` type as variant structs + `using Name = std::variant<...>;` (or `std::monostate` when empty).
 func xarCppRenderDataEnv(form any, env any, stbl any, fwdTypes any, boxSet any) any {
-	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cm := xarEnvCurmod(env)
 	tlow := stringDowncase(tnameRaw)
@@ -2837,7 +2879,7 @@ func xarCppRenderDataEnv(form any, env any, stbl any, fwdTypes any, boxSet any) 
 
 // Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a C++20 `using` alias.
 func xarCppRenderTypeAliasEnv(form any, env any, stbl any) any {
-	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cname := xarCppDeclPascal(tnameRaw, xarEnvCurmod(env), stbl, kw)
 	tvars, tpset := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cname})
@@ -2880,7 +2922,7 @@ func xarCppScopeLastDefs(forms any, idx any, env any, stbl any, lastVal any, las
 			hn := alStr(alHead(f))
 			flen := xarProperListLen(f)
 			if alTruthy(xarCppIsFnOrMacroP(f)) {
-				fraw, _kt := xarCppFnFormInfo(f)
+				fraw, _ := xarCppFnFormInfo(f)
 				cn := xarCppFnNameFor(fraw, cm, kw)
 				return xarCppScopeLastDefs(
 					rem,
@@ -2910,7 +2952,7 @@ func xarCppScopeLastDefs(forms any, idx any, env any, stbl any, lastVal any, las
 					alEqual(hn, "type")) &&
 				(flen >= 2) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_ts, traw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, traw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				cn := xarCppDeclPascal(traw, cm, stbl, kw)
 				tlow := stringDowncase(traw)
 				return xarCppScopeLastDefs(
@@ -2938,7 +2980,7 @@ func xarCppModLocalVals(forms any, acc any) any {
 		f := alHead(forms)
 		rem := alTail(forms)
 		if alTruthy(xarCppIsFnOrMacroP(f)) {
-			fraw, _kt := xarCppFnFormInfo(f)
+			fraw, _ := xarCppFnFormInfo(f)
 			return xarCppModLocalVals(rem, alPut(acc, fraw, true))
 		} else if (pairp(f) &&
 			symbolp(alHead(f)) &&
@@ -3068,7 +3110,7 @@ func xarCppFindFwdTypes(forms any, idx any, lastTy any, allTys any, defined any,
 			return xarCppFindFwdTypes(rem, alWrap((idx + 1)), lastTy, allTys, defined, env, stbl, needFwd)
 		} else {
 			hn := alStr(alHead(f))
-			_ts, traw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+			_, traw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 			cn := xarCppDeclPascal(traw, cm, stbl, kw)
 			tlow := stringDowncase(traw)
 			if (!(alEqual(alGet(lastTy, cn), idx))) {
@@ -3134,13 +3176,13 @@ func xarCppEmitFwdTypesLoop(forms any, idx any, lastTy any, needFwd any, env any
 			return xarCppEmitFwdTypesLoop(rem, alWrap((idx + 1)), lastTy, needFwd, env, stbl, acc)
 		} else {
 			hn := alStr(alHead(f))
-			_ts, traw, tparams := xarSplitTypeHdr(alHead(alTail(f)))
+			_, traw, tparams := xarSplitTypeHdr(alHead(alTail(f)))
 			cn := xarCppDeclPascal(traw, cm, stbl, kw)
 			tlow := stringDowncase(traw)
 			if ((!(alEqual(alGet(lastTy, cn), idx))) || (!(alHas(needFwd, tlow)))) {
 				return xarCppEmitFwdTypesLoop(rem, alWrap((idx + 1)), lastTy, needFwd, env, stbl, acc)
 			} else if alTruthy(xarStrEq2(hn, "struct", "defstruct")) {
-				tvars, _tpset := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cn})
+				tvars, _ := xarCppDisambigTparams(tparams, kw, env, stbl, []any{cn})
 				tdecl := xarCppFmtTparamsDeclOpts(tvars, true, nil)
 				return xarCppEmitFwdTypesLoop(
 					rem,
@@ -3169,7 +3211,7 @@ func xarCppEmitFwdTypesLoop(forms any, idx any, lastTy any, needFwd any, env any
 					},
 				)
 				declNames := xarCppDataDeclNames(vs, cn, cm, stbl, kw, singleSame, nil)
-				tvars, _tpset := xarCppDisambigTparams(tparams, kw, env, stbl, declNames)
+				tvars, _ := xarCppDisambigTparams(tparams, kw, env, stbl, declNames)
 				tdecl := xarCppFmtTparamsDeclOpts(tvars, true, nil)
 				vtypes := xarCppDataVariantTypes(vs, cn, tvars, cm, stbl, kw, singleSame, nil)
 				vfwds := xarCppRenderDataFwdDecls(vs, cn, tvars, cm, stbl, kw, singleSame, nil)
@@ -3455,7 +3497,7 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 				)
 			}
 		} else {
-			_ts, traw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+			_, traw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 			cn := xarCppDeclPascal(traw, cm, stbl, kw)
 			tlow := stringDowncase(traw)
 			if (!(alEqual(alGet(lastTy, cn), idx))) {
@@ -3773,6 +3815,7 @@ func xarCppRenderScope(forms any, env any, stbl any, annotate any, docmap any, d
 	docPfx,
 	nil,
 )
+	t15Specs := xarT15CppCollectImplDecls(forms, env1, stbl, nil)
 	fnFwds0, fwdSet := xarCppCollectFwdDeclsLoop(
 	forms,
 	0,
@@ -3797,7 +3840,7 @@ func xarCppRenderScope(forms any, env any, stbl any, annotate any, docmap any, d
 		docPfx,
 		nil,
 	)
-	return alCat(typeFwds, p1Str, fnFwds, splitFwds, p2Str)
+	return alCat(typeFwds, p1Str, t15Specs, fnFwds, splitFwds, p2Str)
 }
 
 // Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.

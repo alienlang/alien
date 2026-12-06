@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -730,11 +754,69 @@ func xaTrBuiltinTy(hn any, tys any) any {
 	}
 }
 
-// Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read
-// or a builtin. A plain generic's open return type (an ADT accessor's `a`) is instantiated from the argument
-// types at this call site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on
-// it. `args` carries the call's own arguments, the only place a literal slot index can be read from.
-func xaTrCallTy(hn0 any, tys any, args any, ctx any) any {
+// Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+func xaTrRecTy(ty any, tps any, ctx any) any {
+	if (ty == nil) {
+		return nil
+	} else if alTruthy(xaRecTypeP(ty)) {
+		return ty
+	} else if (xaAvlGet(" ?ta", ctx) == nil) {
+		return nil
+	} else {
+		tvs := func() any { if (tps == nil) { return nil }; return xaAvlKeysStk([]any{tps}, nil) }()
+		et := xaTrExpTy(ty, tvs, ctx)
+		if alTruthy(xaRecTypeP(et)) {
+			return et
+		} else {
+			return nil
+		}
+	}
+}
+
+// Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+func xaTrRecKey(arg any, kt any) any {
+	if (pairp(arg) &&
+		symbolp(alHead(arg)) &&
+		alEqual(stringDowncase(alStr(alHead(arg))), "quote") &&
+		pairp(alTail(arg))) {
+		return xaRecKwName(nth(1, arg))
+	} else if (pairp(kt) &&
+		symbolp(alHead(kt)) &&
+		alEqual(stringDowncase(alStr(alHead(kt))), "quote") &&
+		pairp(alTail(kt))) {
+		return xaRecKwName(nth(1, kt))
+	} else {
+		return nil
+	}
+}
+
+// Field type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` / `(map-get-or r k d)`
+// (`is-or` t) when `r` has a record type (including record aliases) and `k` is a literal or singleton keyword.
+func xaTrRecReadTy(isOr any, tys any, args any, tps any, ctx any) any {
+	rty := func() any { if pairp(tys) { return xaTrRecTy(alHead(tys), tps, ctx) }; return nil }()
+	k := func() any { if (rty == nil) { return nil }; return xaTrRecKey(xaNthSafe(1, args), xaNthSafe(1, tys)) }()
+	f := func() any { if (k == nil) { return nil }; return xaRecFieldOf(xaRecPFields(xaRecParse(rty)), k) }()
+	if (f == nil) {
+		return nil
+	} else {
+		ft := xaTratFixTy(nth(2, f), tps, ctx)
+		req := nth(1, f)
+		opt := ((req == nil) && ((isOr == nil) || (xaNthSafe(2, args) == nil)))
+		if (alTruthy(opt) &&
+			((pairp(ft) && symbolp(alHead(ft)) && alEqual(stringDowncase(alStr(alHead(ft))), "?")) == nil)) {
+			return []any{alSym("?"), ft}
+		} else {
+			return ft
+		}
+	}
+}
+
+// Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read,
+// a structural record field read or a builtin. A plain generic's open return type (an ADT accessor's `a`) is
+// instantiated from the argument types at this call site, so reading a field of a `(Box i64)` yields `i64` and a
+// trait method can dispatch on it. `args` carries the call's own arguments, the only place a literal slot index
+// or record key can be read from.
+func xaTrCallTy(hn0 any, tys any, args any, tps any, ctx any) any {
 	hn := xaBiName(hn0)
 	fh := xaAvlGet(alCat("f:", hn0), ctx)
 	mk := xaAvlGet(alCat("mk:", hn0), ctx)
@@ -759,6 +841,10 @@ func xaTrCallTy(hn0 any, tys any, args any, ctx any) any {
 		return xaTrCdrTy(alHead(tys))
 	} else if (alTruthy(xaTrElemReadHeadP(hn)) && pairp(tys)) {
 		return xaTrElemReadTy(alHead(tys), args)
+	} else if (alTruthy(xaStrIn(hn, "get", "map-get")) && alEqual(xaListLen(args), 2)) {
+		return xaTrRecReadTy(nil, tys, args, tps, ctx)
+	} else if (alTruthy(xaStrIn(hn, "get-or", "map-get-or")) && alEqual(xaListLen(args), 3)) {
+		return xaTrRecReadTy(true, tys, args, tps, ctx)
 	} else {
 		return xaTrBuiltinTy(hn, tys)
 	}
@@ -787,10 +873,25 @@ func xaTrUnify(pat any, ty any, tpset any, tyenv any) any {
 		} else {
 			return tyenv
 		}
+	} else if (alTruthy(xaRecTypeP(pat)) && alTruthy(xaRecTypeP(ty))) {
+		return xaTrUnifyPairs(xaTrmpRecPairs(pat, ty, nil), tpset, tyenv)
 	} else if (pairp(pat) && pairp(ty)) {
 		return xaTrUnifyL(alTail(pat), alTail(ty), tpset, xaTrUnify1(alHead(pat), alHead(ty), tpset, tyenv))
 	} else {
 		return tyenv
+	}
+}
+
+// Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+func xaTrUnifyPairs(prs any, tpset any, tyenv any) any {
+	if (prs == nil) {
+		return tyenv
+	} else {
+		return xaTrUnifyPairs(
+			alTail(prs),
+			tpset,
+			xaTrUnify1(alHead(alHead(prs)), alTail(alHead(prs)), tpset, tyenv),
+		)
 	}
 }
 
@@ -1044,7 +1145,7 @@ func xaTrSubstParams(ps any, tyenv any, acc any) any {
 		return xaTrSubstParams(
 			alTail(ps),
 			tyenv,
-			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xaTrSubstEnv(nth(1, p), tyenv), alTail(alTail(p)))) }; return p }(), acc),
+			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xaTratSubstSub(nth(1, p), tyenv), alTail(alTail(p)))) }; return p }(), acc),
 		)
 	}
 }
@@ -1119,11 +1220,11 @@ func xaTrSubstBinder(v any, sub any) any {
 	if ((sub == nil) || (pairp(v) == nil)) {
 		return v
 	} else if pairp(alTail(v)) {
-		return alCons(alHead(v), alCons(xaTrSubstEnv(nth(1, v), sub), alTail(alTail(v))))
+		return alCons(alHead(v), alCons(xaTratSubstSub(nth(1, v), sub), alTail(alTail(v))))
 	} else if (alTail(v) == nil) {
 		return v
 	} else {
-		return alCons(alHead(v), xaTrSubstEnv(alTail(v), sub))
+		return alCons(alHead(v), xaTratSubstSub(alTail(v), sub))
 	}
 }
 
@@ -1141,7 +1242,7 @@ func xaTrRwArgs(xs any, env any, tps any, ctx any, st any, acc any, tacc any) an
 	if (pairp(xs) == nil) {
 		return []any{reverse(acc), reverse(tacc), st}
 	} else {
-		r := xaTrRwExpr(alHead(xs), env, tps, ctx, st)
+		r := xaTrRwExpr(alHead(xs), env, xaTrmpWantClear(tps), ctx, st)
 		return xaTrRwArgs(
 			alTail(xs),
 			env,
@@ -1159,7 +1260,13 @@ func xaTrRwBody(xs any, env any, tps any, ctx any, st any, acc any) any {
 	if (pairp(xs) == nil) {
 		return []any{reverse(acc), nil, st}
 	} else {
-		r := xaTrRwExpr(alHead(xs), env, tps, ctx, st)
+		r := xaTrRwExpr(
+			alHead(xs),
+			env,
+			func() any { if pairp(alTail(xs)) { return xaTrmpWantClear(tps) }; return tps }(),
+			ctx,
+			st,
+		)
 		if pairp(alTail(xs)) {
 			return xaTrRwBody(alTail(xs), env, tps, ctx, nth(2, r), alCons(nth(0, r), acc))
 		} else {
@@ -1197,7 +1304,7 @@ func xaTrRwBnds(bnds any, ienv any, benv any, seq any, tps any, ctx any, st any,
 				return alTail(v)
 			}
 		}()
-		r := xaTrRwExpr(init, ienv, tps, ctx, st)
+		r := xaTrRwExpr(init, ienv, xaTrmpWantPut(tps, dty), ctx, st)
 		ity := func() any { if (nth(1, r) == nil) { return xaTrAdtFieldTy(init, ienv, ctx) }; return nth(1, r) }()
 		ty := func() any { if (dty == nil) { return ity }; return dty }()
 		benv2 := func() any { if (nm == nil) { return benv }; return xaAvlPut(nm, ty, benv) }()
@@ -1414,6 +1521,15 @@ func xaTrImplHit(tlow any, dty any, hn any, ctx any) any {
 // among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
 // receiver with no impl of its own shape goes to the parameterized impl of its constructor.
 func xaTrRwMethod(hn any, args any, tys any, tps any, ctx any, st any) any {
+	if alTruthy(xaTrmpMpTrecP(xaTrmpTrec(alTail(xaAvlGet(alCat("m:", hn), ctx)), ctx))) {
+		return xaTrmpRwMethod(hn, args, tys, tps, ctx, st)
+	} else {
+		return xaTrRwMethod1(hn, args, tys, tps, ctx, st)
+	}
+}
+
+// The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
+func xaTrRwMethod1(hn any, args any, tys any, tps any, ctx any, st any) any {
 	tlow := alTail(xaAvlGet(alCat("m:", hn), ctx))
 	trec := alTail(xaAvlGet(alCat("t:", tlow), ctx))
 	tdisp := nth(0, trec)
@@ -1558,24 +1674,7 @@ func xaTrChkEntail(cps any, tys any, tps any, ctx any, fname any) any {
 // template's abstract check copy the call goes to the callee's own check copy instead, once the bounds of the
 // template's type variables are shown to cover the callee's constraints; no instance is queued from there.
 func xaTrRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
-	g := alTail(xaAvlGet(alCat("g:", hn), ctx))
-	ps := nth(2, g)
-	cps := nth(8, g)
-	tpset := nth(9, g)
-	_ar := func() any { if alEqual(xaListLen(args), xaListLen(ps)) { return true }; return func() any { panic(alCat("Type error: constrained generic ", alCat(hn, alCat(" expects ", alCat(alStr(xaListLen(ps)), " arguments"))))) }() }()
-	tyenv := xaTrUnifyParams(ps, tys, tpset, nil)
-	tyargs := xaTrCpTypes(cps, tyenv, hn, nil)
-	rty := func() any { if alTruthy(nth(3, g)) { return xaTrInstTy(nth(4, g), tyenv, tpset) }; return nil }()
-	if alTruthy(xaTrAbsP(tps)) {
-		_en := xaTrChkEntail(cps, tyargs, tps, ctx, hn)
-		return []any{alCons(alSym(xaTrChkName(hn)), args), rty, st}
-	} else {
-		idents := xaTrCpIdents(tyargs, cps, hn, nil)
-		_im := xaTrChkImpls(cps, tyargs, ctx)
-		spec := xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, nil))
-		st1 := xaTrEnqueue(hn, spec, idents, tyargs, nil, nil, st)
-		return []any{alCons(alSym(spec), args), rty, st1}
-	}
+	return xaTrmpRwGeneric(hn, args, tys, tps, ctx, st)
 }
 
 // Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
@@ -1608,11 +1707,11 @@ func xaTrTyOpenLoop(stk any, tpset any) any {
 
 // Rewrites one call form, resolving trait methods and constrained generics by their argument types.
 func xaTrRwCall(hn any, e any, env any, tps any, ctx any, st any) any {
-	r := xaTrRwArgs(alTail(e), env, tps, ctx, st, nil, nil)
+	r := xaTrmpRwCallArgs(hn, alTail(e), env, tps, ctx, st)
 	if alTruthy(xaTrEnvHasP(hn, env)) {
 		return []any{alCons(alHead(e), nth(0, r)), nil, nth(2, r)}
 	} else if alTruthy(xaSbHasP(alCat("f:", hn), ctx)) {
-		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), nth(0, r), ctx), nth(2, r)}
+		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)}
 	} else if alTruthy(xaSbHasP(alCat("m:", hn), ctx)) {
 		return xaTrRwMethod(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
 	} else if alTruthy(xaSbHasP(alCat("g:", hn), ctx)) {
@@ -1620,7 +1719,7 @@ func xaTrRwCall(hn any, e any, env any, tps any, ctx any, st any) any {
 	} else if (stringFind(hn, "__xat__chk", 0) >= 0) {
 		panic(alCat("Trait error: forbidden internal compiler name ", alCat(hn, ": a template check copy is never callable")))
 	} else {
-		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), nth(0, r), ctx), nth(2, r)}
+		return []any{alCons(alHead(e), nth(0, r)), xaTrCallTy(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)}
 	}
 }
 
@@ -1630,9 +1729,16 @@ func xaTrRwLambda(hd any, args any, env any, tps any, ctx any, st any) any {
 	lh := xaParseLambdaHdr(args)
 	sub := xaTrSubOf(tps)
 	lps := xaTrSubstPlist(nth(0, lh), sub)
-	lret := func() any { if (sub == nil) { return nth(3, lh) }; return xaTrSubstEnv(nth(3, lh), sub) }()
+	lret := func() any { if (sub == nil) { return nth(3, lh) }; return xaTratSubstSub(nth(3, lh), sub) }()
 	benv := xaTrParamsEnv(lps, env)
-	r := xaTrRwBody(nth(4, lh), benv, tps, ctx, st, nil)
+	r := xaTrRwBody(
+		nth(4, lh),
+		benv,
+		xaTrmpWantPut(tps, func() any { if alTruthy(nth(2, lh)) { return lret }; return nil }()),
+		ctx,
+		st,
+		nil,
+	)
 	pfx := func() any { if alTruthy(nth(2, lh)) { return []any{hd, lps, alSym("->"), lret} }; return []any{hd, lps} }()
 	return []any{xaAppendFast(pfx, nth(0, r)), nil, nth(2, r)}
 }
@@ -1644,22 +1750,42 @@ func xaTrRwBind(hd any, args any, e any, env any, tps any, ctx any, st any) any 
 		return []any{e, nil, st}
 	} else {
 		bnds := xaTrSubstPlist(alHead(args), xaTrSubOf(tps))
-		rp := xaTrRwExpr(nth(1, args), env, tps, ctx, st)
+		rp := xaTrRwExpr(nth(1, args), env, xaTrmpWantPut(tps, xaTrmpValuesWant(bnds)), ctx, st)
 		benv := func() any { if alTruthy(xaProperListP(bnds)) { return xaTrParamsEnv(bnds, env) }; return xaTrPatEnv([]any{bnds}, env) }()
 		r := xaTrRwBody(alTail(alTail(args)), benv, tps, ctx, nth(2, rp), nil)
 		return []any{alCons(hd, alCons(bnds, alCons(nth(0, rp), nth(0, r)))), nth(1, r), nth(2, r)}
 	}
 }
 
-// Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization.
+// Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
+// associated-type projection it carries, and failing closed if an unresolved projection remains.
 func xaTrRwUniq(hd any, args any, env any, tps any, ctx any, st any) any {
-	r := xaTrRwArgs(args, env, tps, ctx, st, nil, nil)
 	q0 := xaNthSafe(2, args)
 	qq := (pairp(q0) && symbolp(alHead(q0)) && alEqual(alStr(alHead(q0)), "quote") && pairp(alTail(q0)))
 	sub := xaTrSubOf(tps)
-	q := func() any { if (alTruthy(qq) && alTruthy(sub)) { return []any{alSym("quote"), xaTrSubstEnv(nth(1, q0), sub)} }; return q0 }()
+	qt := func() any { if alTruthy(qq) { return func() any { if alTruthy(sub) { return xaTratSubstSub(nth(1, q0), sub) }; return xaTratFixTy(nth(1, q0), tps, ctx) }() }; return nil }()
+	_up := func() any { if (alTruthy(qq) && alTruthy(xaTratHasProjP(qt, ctx))) { return func() any { panic(alCat("Type error: cannot resolve associated type projection ", formatSexp(qt))) }() }; return true }()
+	r := xaTrmpRwArgsW(
+		args,
+		[]any{nil, func() any { if alTruthy(qq) { return xaTratFixTy(qt, tps, ctx) }; return nil }()},
+		nil,
+		nil,
+		env,
+		xaTrmpWantClear(tps),
+		ctx,
+		st,
+		nil,
+		nil,
+	)
+	chg := alAnd(
+		qq,
+		func() any {
+			return alOr(sub, func() any { return xaTratHasProjP(nth(1, q0), ctx) })
+		},
+	)
+	q := func() any { if alTruthy(chg) { return []any{alSym("quote"), qt} }; return q0 }()
 	ra := nth(0, r)
-	na := func() any { if (alTruthy(qq) && alTruthy(sub)) { return alCons(alHead(ra), alCons(nth(1, ra), alCons(q, alTail(alTail(alTail(ra)))))) }; return ra }()
+	na := func() any { if alTruthy(chg) { return alCons(alHead(ra), alCons(nth(1, ra), alCons(q, alTail(alTail(alTail(ra)))))) }; return ra }()
 	return []any{
 		alCons(hd, na),
 		func() any { if alTruthy(qq) { return nth(1, q) }; return xaNthSafe(1, nth(1, r)) }(),
@@ -1677,7 +1803,7 @@ func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st a
 		}
 	} else if alTruthy(xaStrIn(hn, "let", "let*", "par-let")) {
 		seq := alEqual(hn, "let*")
-		rb := xaTrRwBnds(alHead(args), env, env, seq, tps, ctx, st, nil)
+		rb := xaTrRwBnds(alHead(args), env, env, seq, xaTrmpWantClear(tps), ctx, st, nil)
 		r := xaTrRwBody(alTail(args), nth(1, rb), tps, ctx, nth(2, rb), nil)
 		return []any{alCons(hd, alCons(nth(0, rb), nth(0, r))), nth(1, r), nth(2, r)}
 	} else if alEqual(hn, "lambda") {
@@ -1685,7 +1811,7 @@ func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st a
 	} else if alTruthy(xaStrIn(hn, "mv-let", "bind")) {
 		return xaTrRwBind(hd, args, e, env, tps, ctx, st)
 	} else if alEqual(hn, "if") {
-		r := xaTrRwArgs(args, env, tps, ctx, st, nil, nil)
+		r := xaTrmpRwIfArgs(args, env, tps, ctx, st)
 		return []any{
 			alCons(hd, nth(0, r)),
 			func() any { if alEqual(xaListLen(args), 3) { return xaTrJoinTy(nth(1, nth(1, r)), nth(2, nth(1, r))) }; return nil }(),
@@ -1695,11 +1821,11 @@ func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st a
 		r := xaTrRwCls(args, env, tps, ctx, st, nil, nil, true)
 		return []any{alCons(hd, nth(0, r)), nth(1, r), nth(2, r)}
 	} else if alEqual(hn, "case") {
-		rk := xaTrRwExpr(alHead(args), env, tps, ctx, st)
+		rk := xaTrRwExpr(alHead(args), env, xaTrmpWantClear(tps), ctx, st)
 		r := xaTrRwCaseCls(alTail(args), xaTrCaseTagVar(alHead(args)), env, tps, ctx, nth(2, rk), nil)
 		return []any{alCons(hd, alCons(nth(0, rk), nth(0, r))), nil, nth(1, r)}
 	} else if alEqual(hn, "match") {
-		rk := xaTrRwExpr(alHead(args), env, tps, ctx, st)
+		rk := xaTrRwExpr(alHead(args), env, xaTrmpWantClear(tps), ctx, st)
 		r := xaTrRwMatchCls(alTail(args), env, tps, ctx, nth(2, rk), nil)
 		return []any{alCons(hd, alCons(nth(0, rk), nth(0, r))), nil, nth(1, r)}
 	} else if alEqual(hn, "recv-match") {
@@ -1774,7 +1900,7 @@ func xaTrCnames(xs any, fname any, nm any, acc any) any {
 
 // Collects the trait-constrained type parameters of one `def` header in declaration order.
 func xaTrHdrCparams(ps any, fname any, acc any) any {
-	if (pairp(ps) == nil) {
+	if ((pairp(ps) == nil) || alTruthy(xaTrmpKwP(alHead(ps)))) {
 		return reverse(acc)
 	} else if pairp(alHead(ps)) {
 		return xaTrHdrCparams(
@@ -1869,7 +1995,10 @@ func xaTrAddSig(f any, ctx any) any {
 	cps0 := func() any { if pairp(hdr) { return xaTrHdrCparams(alTail(hdr), fname, nil) }; return nil }()
 	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
 	ret := func() any { if alTruthy(nth(0, sig)) { return nth(1, sig) }; return nil }()
-	if ((cps0 == nil) && (xaTrBimplNameP(fname) == nil)) {
+	_c := xaTrChkCparams(cps0, fname, ctx)
+	gc := func() any { if alTruthy(xaTrBimplNameP(fname)) { return []any{cps0, nil, nil} }; return xaTrmpGenericCons(hdr, fname, alltp, cps0, nth(2, f), ret, ctx) }()
+	cps1 := alHead(gc)
+	if ((cps1 == nil) && (xaTrBimplNameP(fname) == nil)) {
 		return xaAvlPut(
 			alCat("f:", fname),
 			[]any{
@@ -1881,7 +2010,6 @@ func xaTrAddSig(f any, ctx any) any {
 			ctx,
 		)
 	} else {
-		_c := xaTrChkCparams(cps0, fname, ctx)
 		return xaAvlPut(
 			alCat("g:", fname),
 			[]any{
@@ -1893,10 +2021,12 @@ func xaTrAddSig(f any, ctx any) any {
 				nth(2, sig),
 				nth(3, sig),
 				nth(4, sig),
-				xaTrCpsWithSupers(cps0, ctx, nil),
+				xaTrCpsWithSupers(cps1, ctx, nil),
 				tpset,
 				alltp,
 				eps,
+				nth(1, gc),
+				nth(2, gc),
 			},
 			ctx,
 		)
@@ -1967,10 +2097,10 @@ func xaTrMacroHit(forms any, mset any) any {
 		hit := func() any {
 			if (alEqual(hn, "trait") && pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))) {
 				return xaTrMacroHitMs(alTail(alTail(f)), stringDowncase(alStr(alHead(nth(1, f)))), mset, nil)
-			} else if (alEqual(hn, "__xa_trait_meta") &&
+			} else if (alTruthy(xaStrIn(hn, "__xa_trait_meta", "__xa_trait_meta2")) &&
 				pairp(alTail(alTail(alTail(alTail(f))))) &&
 				stringp(nth(1, f))) {
-				return xaTrMacroHitMs(nth(4, f), nth(1, f), mset, true)
+				return xaTrMacroHitMs(xaAppendFast(nth(4, f), xaNthSafe(6, f)), nth(1, f), mset, true)
 			} else {
 				return nil
 			}
@@ -1994,6 +2124,8 @@ func xaTrMacroHitMs(ms any, tlow any, mset any, meta any) any {
 		nm := func() any {
 			if (alTruthy(meta) && pairp(m) && stringp(alHead(m))) {
 				return stringDowncase(alHead(m))
+			} else if ((meta == nil) && alTruthy(xaTrmpAssocEntryP(m)) && pairp(alTail(m)) && symbolp(nth(1, m))) {
+				return stringDowncase(alStr(nth(1, m)))
 			} else if ((meta == nil) && pairp(m) && symbolp(alHead(m)) && (!(alHead(m) == nil))) {
 				return stringDowncase(alStr(alHead(m)))
 			} else {
@@ -2160,7 +2292,14 @@ func xaTrRwSigBody(ps any, body any, env any, rty any, rpred any, tps any, ctx a
 	renv := xaAvlPut("result", rty, env)
 	rr := func() any { if (rpred == nil) { return []any{nil, nil, nth(1, pr)} }; return xaTrRwExpr(rpred, renv, tps, ctx, nth(1, pr)) }()
 	cr := xaTrRwCtrs(body, env, renv, tps, ctx, nth(2, rr), nil)
-	br := xaTrRwBody(nth(1, cr), env, tps, ctx, nth(2, cr), nil)
+	br := xaTrRwBody(
+		nth(1, cr),
+		env,
+		xaTrmpWantPut(tps, xaTratFixTy(rty, tps, ctx)),
+		ctx,
+		nth(2, cr),
+		nil,
+	)
 	return []any{nth(0, pr), nth(0, rr), xaAppendFast(nth(0, cr), nth(0, br)), nth(2, br)}
 }
 
@@ -2175,7 +2314,7 @@ func xaTrRwDef(f any, hi any, ctx any, st any) any {
 		xaTrParamsEnv(ps, nil),
 		alHead(spl),
 		alTail(spl),
-		xaStrListToAvl(nth(2, hi), nil),
+		xaTrmpDefTps(nth(0, hi), xaStrListToAvl(nth(2, hi), nil), ctx),
 		ctx,
 		st,
 	)
@@ -2197,20 +2336,23 @@ func xaTrMakeSpec(it any, ctx any, st any) any {
 	g := alTail(xaAvlGet(alCat("g:", fnlow), ctx))
 	cps := nth(8, g)
 	benv := xaNthSafe(4, it)
-	tyenv := func() any { if (benv == nil) { return xaTrBindCps(cps, nth(2, it), nil) }; return benv }()
+	tyenv := xaTrmpSpecEnv(
+		func() any { if (benv == nil) { return xaTrBindCps(cps, nth(2, it), nil) }; return benv }(),
+		ctx,
+	)
 	rest := func() any { if (benv == nil) { return xaTrFreeTps(nth(10, g), cps, nil) }; return nil }()
 	hps := xaAppendFast(xaTrSyms(rest, nil), xaTrEffSyms(nth(11, g), nil))
 	nps := xaTrSubstParams(nth(2, g), tyenv, nil)
 	nhdr := func() any { if (hps == nil) { return alSym(nth(1, it)) }; return alCons(alSym(nth(1, it)), hps) }()
 	spl := func() any { if alTruthy(nth(3, g)) { return xaTrSplitRet(nth(4, g)) }; return alCons(nil, nil) }()
-	rty := xaTrSubstEnv(alHead(spl), tyenv)
+	rty := xaTratSubstSub(alHead(spl), tyenv)
 	r := xaTrRwSigBody(
 		nps,
 		nth(7, g),
 		xaTrParamsEnv(nps, nil),
 		rty,
 		alTail(spl),
-		xaAvlPut(" ?sub", tyenv, xaStrListToAvl(rest, nil)),
+		xaTrmpSpecTps(fnlow, g, tyenv, xaStrListToAvl(rest, nil), ctx),
 		ctx,
 		[]any{nth(0, st), nth(1, st), nth(3, it)},
 	)
@@ -2259,21 +2401,15 @@ func xaTrAbsTps(alltp any, cps any, acc any) any {
 func xaTrMakeChk(fnlow any, ctx any, st any) any {
 	g := alTail(xaAvlGet(alCat("g:", fnlow), ctx))
 	alltp := nth(10, g)
-	tps := xaAvlPut(" ?abs", true, xaTrAbsTps(alltp, nth(8, g), nil))
-	hps := xaAppendFast(xaTrSyms(alltp, nil), xaTrEffSyms(nth(11, g), nil))
+	ab := xaTrmpChkTps(fnlow, g, xaAvlPut(" ?abs", true, xaTrAbsTps(alltp, nth(8, g), nil)), ctx)
+	tps := alHead(ab)
+	hps := xaAppendFast(xaTrSyms(alltp, nil), xaAppendFast(alTail(ab), xaTrEffSyms(nth(11, g), nil)))
 	nhdr := alCons(alSym(xaTrChkName(fnlow)), hps)
-	spl := func() any { if alTruthy(nth(3, g)) { return xaTrSplitRet(nth(4, g)) }; return alCons(nil, nil) }()
-	r := xaTrRwSigBody(
-		nth(2, g),
-		nth(7, g),
-		xaTrParamsEnv(nth(2, g), nil),
-		alHead(spl),
-		alTail(spl),
-		tps,
-		ctx,
-		st,
-	)
-	ret := func() any { if (alTail(spl) == nil) { return nth(4, g) }; return []any{alHead(spl), nth(1, r)} }()
+	ps := xaTrmpFixParams(nth(2, g), tps, ctx, nil)
+	ret0 := xaTratFixTy(nth(4, g), tps, ctx)
+	spl := func() any { if alTruthy(nth(3, g)) { return xaTrSplitRet(ret0) }; return alCons(nil, nil) }()
+	r := xaTrRwSigBody(ps, nth(7, g), xaTrParamsEnv(ps, nil), alHead(spl), alTail(spl), tps, ctx, st)
+	ret := func() any { if (alTail(spl) == nil) { return ret0 }; return []any{alHead(spl), nth(1, r)} }()
 	tail := func() any { if alTruthy(nth(5, g)) { return alCons(nth(6, g), nth(2, r)) }; return nth(2, r) }()
 	full := func() any { if alTruthy(nth(3, g)) { return alCons(alSym("->"), alCons(ret, tail)) }; return tail }()
 	return []any{alCons(alSym("defun-local"), alCons(nhdr, alCons(nth(0, r), full))), nth(3, r)}
@@ -2512,6 +2648,7 @@ func xaTrPassBX(forms any, extra any, ctx0 any) any {
 		xaTrCollectDmetas(forms, ctx0),
 	)
 	_col := xaTrChkCollisions(xaAvlKeysStk([]any{ctx}, nil), ctx)
+	_atc := xaTratChkDefCollisions(xaAvlKeysStk([]any{ctx}, nil), ctx)
 	r := xaTrRwTop(forms, ctx, []any{nil, nil, 0}, nil)
 	d := xaTrDrain(nth(1, r), ctx, nil)
 	seen := nth(0, alTail(d))
@@ -2732,7 +2869,7 @@ func xaExpandSeededPreB(forms0 any, ifm any, force any) any {
 			return alOr(xaTrNeedsP(forms0), func() any { return xaTrIfmNeedsP(ifm) })
 		},
 	)
-	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTrSeedCtx(ifm, nil)) }; return nil }()
+	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTratRefinedSeedInto(forms0, xaTrSeedCtx(ifm, nil))) }; return nil }()
 	forms := xaExpandTypeAliasesIf(
 		func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
 		ifm,
@@ -2747,7 +2884,7 @@ func xaExpandSeededPreB(forms0 any, ifm any, force any) any {
 		}
 	}()
 	st1 := xaMacCollectHdrs(forms, seed, alltp)
-	stbl := xaMacCollectBodies(forms, st1)
+	stbl := xaTratMacAssocMap(pa, xaMacCollectBodies(forms, st1))
 	return alCons(xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil), pa)
 }
 

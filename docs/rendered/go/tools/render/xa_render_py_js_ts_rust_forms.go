@@ -136,7 +136,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -157,7 +181,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -177,10 +201,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
@@ -277,7 +303,7 @@ func xarEmitPass(mode any, lvl any, lang any) any {
 // `(values t param-types ret-type)`, or `(values nil nil nil)` for non-function types.
 func xarUnwrapFnType(ty any) (any, any, any) {
 	if (pairp(ty) && symbolp(alHead(ty))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		args := alTail(ty)
 		if (alEqual(hn, "struct") && pairp(args) && (alTail(args) == nil)) {
 			return xarUnwrapFnType(alHead(args))
@@ -313,13 +339,13 @@ func xarFmtRustClosureParams(ps any, ptys any, acc any) any {
 // Render a Rust `(lambda ...)` bound to a local `(fn (P...) R)` type with explicit closure parameter
 // and concrete return types so omitting `: impl Fn(...)` on `let` still guides `rustc` inference.
 func xarRenderRustTypedLambda(params any, rest any, fnPtys any, fnRty any, env any, stbl any) any {
-	_hasRet, _rawRet, body := xarSplitDefunBody(rest)
+	_, _, body := xarSplitDefunBody(rest)
 	ps, hasRest, env2 := xarBindParams(params, env, stbl, "rust")
 	kw := xarEnvKw(env)
 	stblDyn := xarStblRustDyn(stbl, "rust")
 	rptys := xarRenderTypeListIn(fnPtys, "rust", kw, env, stblDyn, nil)
 	if ((!alTruthy(hasRest)) && (xarProperListLen(ps) == xarProperListLen(rptys))) {
-		rIsFn, _rp, _rr := xarUnwrapFnType(fnRty)
+		rIsFn, _, _ := xarUnwrapFnType(fnRty)
 		pstr := xarFmtRustClosureParams(ps, rptys, nil)
 		rstr := func() any { if alTruthy(rIsFn) { return "" }; return alCat(" -> ", xarRenderTypeIn(fnRty, "rust", kw, env, stblDyn)) }()
 		b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
@@ -357,7 +383,7 @@ func xarRustRhsBoundedVarP(rhs any, stbl any) bool {
 			(!(tpset == nil)) &&
 			(!(bm == nil)) &&
 			alTruthy(func() any {
-				_isb, nm := xarStripBang(stringDowncase(alStr(aty)))
+				_, nm := xarStripBang(stringDowncase(alStr(aty)))
 				tv := alGet(tpset, nm)
 				return alAnd((!(tv == nil)), func() any { return xarBoundsHasTvLoop(mapKeys(bm), bm, tv) })
 			}()))
@@ -474,7 +500,7 @@ func xarLetstarEmitLoop(bnds any, lvl any, env any, stbl any, lang any, acc any)
 		nm, env2 := xarEnvAllocWild(sym, env, lang, true)
 		pad := xarLangIndent(lang, lvl)
 		line := xarEmitLetLine(nm, rstr, tyS, isU, pad, lang)
-		stbl2 := xarStblLetTys(stbl, []any{b}, nil, lang)
+		stbl2 := xarT15PjtrLetTys(stbl, []any{b}, nil, env, lang)
 		return xarLetstarEmitLoop(alTail(bnds), lvl, env2, stbl2, lang, alCons(line, acc))
 	}
 }
@@ -1248,7 +1274,7 @@ func xarRenderStmts(stmts any, mode any, lvl any, env any, stbl any, lang any, a
 					pbnds, env2 := xarLetPrepLoop(bnds, env, env, stbl, lang, dedup, nil)
 					cmt := func() any { if alTruthy(isPar) { return alCat(pad, func() any { if alEqual(lang, "py") { return "# par-let\n" }; return "// par-let\n" }()) }; return "" }()
 					bstr := alCat(cmt, xarEmitLetBnds(pbnds, lvl, lang, nil))
-					stbl2 := xarStblLetTys(stbl, bnds, nil, lang)
+					stbl2 := xarT15PjtrLetTys(stbl, bnds, nil, env, lang)
 					return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, alCons(bstr, acc))
 				}
 			} else if (alEqual(hn, "let*") && pairp(args)) {
@@ -1258,7 +1284,7 @@ func xarRenderStmts(stmts any, mode any, lvl any, env any, stbl any, lang any, a
 					return xarRenderStmts(body, mode, lvl, env, stbl, lang, acc)
 				} else {
 					env2, bstr := xarLetstarEmitLoop(bnds, lvl, env, stbl, lang, nil)
-					stbl2 := xarStblLetTys(stbl, bnds, true, lang)
+					stbl2 := xarT15PjtrLetTys(stbl, bnds, true, env, lang)
 					return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, alCons(bstr, acc))
 				}
 			} else if (alTruthy(xarStrEq2(hn, "mv-let", "bind")) && pairp(args) && pairp(alTail(args))) {
@@ -1266,7 +1292,7 @@ func xarRenderStmts(stmts any, mode any, lvl any, env any, stbl any, lang any, a
 				prod := alHead(alTail(args))
 				body := func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }()
 				env2, bstr := xarEmitMvlet(vars, prod, lvl, env, stbl, lang)
-				stbl2 := xarStblMvletTys(stbl, vars, prod, lang)
+				stbl2 := xarT15PjtrMvletTys(stbl, vars, prod, lang)
 				return xarRenderStmts(body, mode, lvl, env2, stbl2, lang, alCons(bstr, acc))
 			} else if alEqual(hn, "if") {
 				n := xarProperListLen(args)
@@ -1422,14 +1448,14 @@ func xarBindTypedParamsRest(ps any, isMacro any, env any, stbl any, lang any, ac
 // Bind function parameters and return `(values param-names param-types has-rest new-env)` without
 // refinement or uniqueness lists (non-macro).
 func xarBindTypedParamsLoop(ps any, env any, stbl any, lang any, accN any, accT any) (any, any, any, any) {
-	nms, tys, hasRest, _ps, _us, env2 := xarBindTypedParamsRest(ps, nil, env, stbl, lang, accN, accT, nil, nil)
+	nms, tys, hasRest, _, _, env2 := xarBindTypedParamsRest(ps, nil, env, stbl, lang, accN, accT, nil, nil)
 	return nms, tys, hasRest, env2
 }
 
 // Bind parameter names and variadic rest flag in lexical scope, discarding type annotations (used for
 // untyped lambdas).
 func xarBindParams(ps any, env any, stbl any, lang any) (any, any, any) {
-	nms, _tys, hasRest, env2 := xarBindTypedParamsLoop(ps, env, stbl, lang, nil, nil)
+	nms, _, hasRest, env2 := xarBindTypedParamsLoop(ps, env, stbl, lang, nil, nil)
 	return nms, hasRest, env2
 }
 
@@ -1803,7 +1829,7 @@ func xarOuterTpset(otps any, onames any, kw any, tpset any) any {
 // Render one definition. A symbol table carrying `__outer_tparams` (and optional `__outer_tp_names`)
 // scopes and bounds those enclosing type parameters without declaring them on this definition.
 func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any, lang any) any {
-	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
+	_, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
@@ -1832,13 +1858,12 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 	bnote := func() any { if alTruthy(hasBounds) { return xarBoundsNoteIn(tvars, bounds, env0, stbl, kw, lang, nil) }; return "" }()
 	stblTp0 := xarStblWithEvset(xarStblWithTpset(stblIn, tpset), evset)
 	stblTp1 := func() any { if alTruthy(hasAllBounds) { return xarStblWithBoundsIn(stblTp0, env0, allTps, allBounds, tpset) }; return stblTp0 }()
-	stblTp := func() any { if (alEqual(lang, "rust") && alTruthy(hasAllBounds)) { return xarStblWithParamTys(stblTp1, params) }; return stblTp1 }()
-	tgenPy := xarPyTgen(tvars, bounds, env0, stbl, kw, nil)
-	tgenTs := xarBrTgen(tvars, bounds, env0, stbl, kw, "ts", nil)
+	stblTp2 := func() any { if (alEqual(lang, "rust") && alTruthy(hasAllBounds)) { return xarStblWithParamTys(stblTp1, params) }; return stblTp1 }()
+	tgenPy0 := xarPyTgen(tvars, bounds, env0, stbl, kw, nil)
+	tgenTs0 := xarBrTgen(tvars, bounds, env0, stbl, kw, "ts", nil)
 	tgenRs := xarBrTgen(tvars, bounds, env0, stbl, kw, "rust", nil)
-	tgenBr := func() any { if alEqual(lang, "rust") { return tgenRs }; return tgenTs }()
 	reqCmt := func() any { if (alTruthy(hasBounds) && alEqual(lang, "py") && alTruthy(xarMultiBoundP(bounds))) { return alCat("# requires: ", xarSanitizeComment(bnote, true), "\n") }; return "" }()
-	tmplAcc := func() any {
+	tmplAcc0 := func() any {
 		if (tvars == nil) {
 			return nil
 		} else {
@@ -1850,6 +1875,19 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 			}
 		}
 	}()
+	tgenPy, tgenTs, wPs, wDocs, rsWhere, stblTp := xarT15PjtrDefunWhere(
+	alHead(alTail(form)),
+	params,
+	env0,
+	stblTp2,
+	lang,
+	kw,
+	tgenPy0,
+	tgenTs0,
+	tpset,
+)
+	tgenBr := func() any { if alEqual(lang, "rust") { return tgenRs }; return tgenTs }()
+	tmplAcc := xarAppendFast(tmplAcc0, wDocs)
 	hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEv(rest, evset)
 	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 	pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarBindDefunParamsKeepUsed(params, isMacro, env0, stblTp, lang)
@@ -1870,7 +1908,7 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 	uniqTag := func() any { if (uniqAll == nil) { return nil }; return []any{alCat("@unique ", xarSanitizeComment(stringJoin(uniqAll, ", "), true))} }()
 	ensEnv := xarMakeEnsEnv(env1, lang)
 	decS := xarRenderDecreasesComments(decs, env1, stblTp, lang, nil)
-	pstr := func() any {
+	pstr0 := func() any {
 		if alEqual(lang, "py") {
 			return xarFmtPyParamsEx(pnames, ptypes, hasRest, nil)
 		} else if alEqual(lang, "ts") {
@@ -1881,6 +1919,7 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 			return xarFmtJsParams(pnames, hasRest, nil)
 		}
 	}()
+	pstr := xarT15PjtrPrependParams(wPs, pstr0)
 	locCmt := func() any {
 		if alTruthy(inTraitImpl) {
 			return ""
@@ -1951,7 +1990,7 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 				return alCat(resBind, xarRenderContractAsserts(ens, "ensures", ensEnv, stblTp, "rust", nil), "    result\n")
 			}
 		}()
-		return alCat(locCmt, reqCmt, capCmt, uniqCmt, pub, "fn ", fnName, tgenBr, "(", pstr, ") -> ", retAnn, " {\n", decS, reqS, bstr, "}\n\n")
+		return alCat(locCmt, reqCmt, capCmt, uniqCmt, pub, "fn ", fnName, tgenBr, "(", pstr, ") -> ", retAnn, rsWhere, " {\n", decS, reqS, bstr, "}\n\n")
 	}
 }
 
@@ -1986,7 +2025,7 @@ func xarPascalTparams(tparams any, kw any, acc any) any {
 // Render a `struct`/`defstruct` declaration as a frozen Python dataclass, frozen JS class, TS
 // interface, or Rust struct plus its `make_*` constructor.
 func xarRenderDefstructEnv(form any, env any, stbl any, lang any) any {
-	_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cname := xarLookupPascalIn(snameRaw, env, stbl, kw, lang)
 	tvars, tpset := xarDisambigTparams(tparams, kw, nil)

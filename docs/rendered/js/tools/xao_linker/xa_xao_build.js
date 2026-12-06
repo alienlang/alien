@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 52 effectful]
+// [Alien pure view (js) | 136 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -303,7 +303,7 @@ function xalAnyHasDefmacroLoopWith(fstats, srcMap) {
     const idx = al_at(fs, 0n);
     const p = al_at(fs, 1n);
     const h16 = al_at(fs, 4n);
-    const cached = (al_truthy(srcMap) ? srcMap.get(idx) : null);
+    const cached = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
     const src = (al_truthy(cached) ? cached : xalReadMatchingSource(p, h16));
     if ((src === null)) {
       return [null, ("Source changed during XAO build: " + p)];
@@ -736,7 +736,7 @@ function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin
           return xalMapToAlist(mapKeys(em1), em1, null);
         })()
     );
-    const selfrec = (al_at(ictx, 0n)).get(idx);
+    const selfrec = ((al_at(ictx, 0n)).get(idx) ?? null);
     const exts = xalSortByCarStr(
       xalXifDropSelf(
         xalTgenAddExterns(extsRaw, al_at(xms, 3n)),
@@ -2479,6 +2479,8 @@ function xalTgenTpP(x) {
 function xalTgenTpsP(xs, seen) {
   if ((xs === null)) {
     return seen;
+  } else if ((pairp(xs) && symbolp(head(xs)) && al_equal(stringDowncase(al_str(head(xs))), ":where"))) {
+    return xalT15WhereP(tail(xs));
   } else if ((pairp(xs) && al_truthy(xalTgenTpP(head(xs))))) {
     return xalTgenTpsP(tail(xs), (al_truthy(seen) ? seen : pairp(head(xs))));
   } else {
@@ -2954,7 +2956,7 @@ function xalTgenAddExternsLoop(ks, lm, have, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    return xalTgenAddExternsLoop(tail(ks), lm, have, (have.has(head(ks)) ? acc : cons(cons(head(ks), lm.get(head(ks))), acc)));
+    return xalTgenAddExternsLoop(tail(ks), lm, have, (have.has(head(ks)) ? acc : cons(cons(head(ks), (lm.get(head(ks)) ?? null)), acc)));
   }
 }
 
@@ -2983,9 +2985,23 @@ function xalDupSymFn(sym_2) {
 function xalComdatAgreeP(sym_2, a, b) {
   const fn = xalDupSymFn(sym_2);
   return (
-    al_equal((xalUnpackU64Map(al_at(a, 18n))).get(fn), (xalUnpackU64Map(al_at(b, 18n))).get(fn)) &&
-    al_equal((xalUnpackU64Map(al_at(a, 16n))).get(fn), (xalUnpackU64Map(al_at(b, 16n))).get(fn))
+    al_equal(((xalUnpackU64Map(al_at(a, 18n))).get(fn) ?? null), ((xalUnpackU64Map(al_at(b, 18n))).get(fn) ?? null)) &&
+    al_equal(((xalUnpackU64Map(al_at(a, 16n))).get(fn) ?? null), ((xalUnpackU64Map(al_at(b, 16n))).get(fn) ?? null))
   );
+}
+
+/**
+ * Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+ * for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+ * records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+ * a name no function can take, so every object format and cache path carries it unchanged.
+ */
+/** @param {string} sym_2 @param {readonly unknown[]} a @param {readonly unknown[]} b @returns {boolean} */
+function xalComdatIdentP(sym_2, a, b) {
+  const k = ("__xat_gid:" + xalDupSymFn(sym_2));
+  const ia = ((xalUnpackU64Map(al_at(a, 18n))).get(k) ?? null);
+  const ib = ((xalUnpackU64Map(al_at(b, 18n))).get(k) ?? null);
+  return (al_bool((!(ia === null))) && (al_bool((!(ib === null))) && al_equal(ia, ib)));
 }
 
 /** Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far. */
@@ -2999,7 +3015,7 @@ function xalDupSymsBin(bin, pos, n, idx, obj, owners, objs) {
     const sym_2 = xalReadSliceAt(bin, s0, slen, "def sym");
     const prev = (
       (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) || al_truthy(stringEqAt(sym_2, 0n, "xclo:")))
-        ? owners.get(sym_2)
+        ? (owners.get(sym_2) ?? null)
         : null
     );
     if (((prev === null) || (prev === idx))) {
@@ -3011,12 +3027,17 @@ function xalDupSymsBin(bin, pos, n, idx, obj, owners, objs) {
     } else if ((!al_truthy(xalComdatSymP(sym_2)))) {
       return [
         owners,
-        ("Link error: symbol " + sym_2 + " is defined by both units " + al_at(objs.get(prev), 0n) + " and " + al_at(obj, 0n))
+        ("Link error: symbol " + sym_2 + " is defined by both units " + al_at((objs.get(prev) ?? null), 0n) + " and " + al_at(obj, 0n))
       ];
-    } else if ((!(al_truthy(xalComdatAgreeP(sym_2, objs.get(prev), obj))))) {
+    } else if ((!(al_truthy(xalComdatAgreeP(sym_2, (objs.get(prev) ?? null), obj))))) {
       return [
         owners,
-        ("Link error: template instance " + sym_2 + " has different capability or uniqueness exports in units " + al_at(objs.get(prev), 0n) + " and " + al_at(obj, 0n))
+        ("Link error: template instance " + sym_2 + " has different capability or uniqueness exports in units " + al_at((objs.get(prev) ?? null), 0n) + " and " + al_at(obj, 0n))
+      ];
+    } else if ((!(al_truthy(xalComdatIdentP(sym_2, (objs.get(prev) ?? null), obj))))) {
+      return [
+        owners,
+        ("Link error: generated symbol " + sym_2 + " differs between " + al_at((objs.get(prev) ?? null), 0n) + " and " + al_at(obj, 0n))
       ];
     } else {
       return xalDupSymsBin(bin, al_wrap((s0 + slen)), n, idx, obj, owners, objs);
@@ -3099,7 +3120,7 @@ function xalXifSeedImplCaps(names, smap, cmap) {
     return xalXifSeedImplCaps(tail(names), smap, (
       (al_truthy(stringEqAt(nm, 0n, "__xat_impl_")) && (!cmap.has(nm)))
         ? (() => {
-          const r = tryParseLisp(al_at(smap.get(nm), 2n));
+          const r = tryParseLisp(al_at((smap.get(nm) ?? null), 2n));
           const st = ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n))) ? head(al_at(r, 1n)) : null);
           const cm = ((st === null) ? 0n : xalStubCapMask(st));
           if ((cm > 0n)) {

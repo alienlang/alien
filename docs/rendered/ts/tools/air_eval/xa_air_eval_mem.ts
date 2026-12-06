@@ -189,7 +189,7 @@ export function xaireWordAsVal(w: unknown): unknown {
 export function xaireReadByte(mem: XaaeMemMap, addr: unknown): bigint {
   const off = al_mod(addr, 8n);
   const waddr = (addr - off);
-  const u = xaireWordAsU64(mem.get(waddr));
+  const u = xaireWordAsU64((mem.get(waddr) ?? null));
   return al_mod(al_div(u, xairePow2((off * 8n))), 256n);
 }
 
@@ -197,7 +197,7 @@ export function xaireReadByte(mem: XaaeMemMap, addr: unknown): bigint {
 export function xaireWriteByte(mem: XaaeMemMap, addr: unknown, b: unknown): XaaeMemMap {
   const off = al_mod(addr, 8n);
   const waddr = (addr - off);
-  const u = xaireWordAsU64(mem.get(waddr));
+  const u = xaireWordAsU64((mem.get(waddr) ?? null));
   const sh = xairePow2((off * 8n));
   const oldb = al_mod(al_div(u, sh), 256n);
   const nu = ((u - (oldb * sh)) + (al_mod(b, 256n) * sh));
@@ -226,20 +226,20 @@ export function xaireWriteBytesLeLoop(mem: XaaeMemMap, addr: unknown, u: unknown
 /** Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads. */
 export function xaireMemLoad(mem: XaaeMemMap, addr: unknown, ty: unknown): unknown {
   if ((al_equal(ty, "val") && (al_mod(addr, 8n) === 0n))) {
-    return xaireWordAsVal(mem.get(addr));
+    return xaireWordAsVal((mem.get(addr) ?? null));
   } else if (al_equal(ty, "val")) {
     return xaireWord64ToVal(xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n));
   } else if (al_equal(ty, "ptr")) {
     const u = (
       (al_mod(addr, 8n) === 0n)
-        ? xaireWordAsU64(mem.get(addr))
+        ? xaireWordAsU64((mem.get(addr) ?? null))
         : xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n)
     );
     return xaireMkPtr(u);
   } else if (al_equal(ty, "f64")) {
     const u = (
       (al_mod(addr, 8n) === 0n)
-        ? xaireWordAsU64(mem.get(addr))
+        ? xaireWordAsU64((mem.get(addr) ?? null))
         : xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n)
     );
     return xaireMkF64(xaireBitsToF64(u));
@@ -252,7 +252,7 @@ export function xaireMemLoad(mem: XaaeMemMap, addr: unknown, ty: unknown): unkno
   } else if (al_equal(ty, "i64")) {
     const u = (
       (al_mod(addr, 8n) === 0n)
-        ? xaireWordAsU64(mem.get(addr))
+        ? xaireWordAsU64((mem.get(addr) ?? null))
         : xaireReadBytesLeLoop(mem, addr, 0n, 8n, 0n)
     );
     return xaireMkI64(u);
@@ -336,7 +336,7 @@ export function xaireMemStoreSafe(mem: XaaeMemMap, addr: unknown, ty: unknown, v
 /** Checks whether the 8-byte word containing an address belongs to a dead arena generation, trapping on UAF. */
 export function xaireCheckAddrLive(addr: unknown, deadGens: XaaeGenSet, allocGens: XaaeIntMap): unknown {
   const aligned = (addr - al_mod(addr, 8n));
-  const agen = allocGens.get(aligned);
+  const agen = (allocGens.get(aligned) ?? null);
   if ((numberp(agen) && deadGens.has(agen))) {
     return [null, [sym("trap"), "arena-use-after-free", ("access to dead arena address 0x" + xaireToHex(addr))]];
   } else {
@@ -364,7 +364,7 @@ export function xaireMemcpyWordsLoop(mem: XaaeMemMap, dst: unknown, src: unknown
   if ((i >= n)) {
     return mem;
   } else {
-    const w = mem.get((src + i));
+    const w = (mem.get((src + i)) ?? null);
     const nm = ((w === null) ? mapDel(mem, (dst + i)) : mapPut(mem, (dst + i), w));
     return xaireMemcpyWordsLoop(nm, dst, src, (i + 8n), n);
   }
@@ -384,7 +384,7 @@ export function xaireMemcpyWordsRevLoop(mem: XaaeMemMap, dst: unknown, src: unkn
   if ((i < 0n)) {
     return mem;
   } else {
-    const w = mem.get((src + i));
+    const w = (mem.get((src + i)) ?? null);
     const nm = ((w === null) ? mapDel(mem, (dst + i)) : mapPut(mem, (dst + i), w));
     return xaireMemcpyWordsRevLoop(nm, dst, src, (i - 8n));
   }
@@ -1650,8 +1650,8 @@ export function xaireParseInst(form: unknown): XaaeParseRes {
       }
     } else {
       const split = xaireSplitTailClauses(reverse(tail(form)), null);
-      const rawArgs = head(split);
-      const clauses = tail(split);
+      const rawArgs = split[0];
+      const clauses = split[1];
       const ar = ((hd === null) ? xaireErr("empty op") : xaireParseOpArgs(hd, rawArgs));
       const cr = xaireParseClauses(clauses, null, null, null);
       if (al_truthy(xaireErrP(ar))) {
@@ -1712,8 +1712,8 @@ export function xaireParseTerm(form: unknown): XaaeParseRes {
         return xaireErr("jump requires target");
       } else {
         const split = xaireSplitTailClauses(reverse(tail(raw)), null);
-        const ra = cons(head(raw), head(split));
-        const cr = xaireParseClauses(tail(split), null, null, null);
+        const ra = cons(head(raw), split[0]);
+        const cr = xaireParseClauses(split[1], null, null, null);
         const br1 = (
           ((xaireListLen(ra) === 1n) && pairp(head(ra)))
             ? xaireParseBlkRef(head(ra))
@@ -1781,8 +1781,8 @@ export function xaireParseTerm(form: unknown): XaaeParseRes {
       }
     } else {
       const split = xaireSplitTailClauses(reverse(tail(form)), null);
-      const ar = xaireParseOpArgs(op, head(split));
-      const cr = xaireParseClauses(tail(split), null, null, null);
+      const ar = xaireParseOpArgs(op, split[0]);
+      const cr = xaireParseClauses(split[1], null, null, null);
       if (al_truthy(xaireErrP(ar))) {
         return ar;
       } else if (al_truthy(xaireErrP(cr))) {
@@ -2538,7 +2538,7 @@ export function xaireCheckParamsFacts(params: XaaeAnyList, env: XaaeEnvMap, dead
     if ((facts === null)) {
       return xaireCheckParamsFacts(tail(params), env, deadGens, mem, ctx);
     } else {
-      const [ok, err] = xaireCheckFactsList(env.get(nm), facts, env, deadGens, mem, (ctx + " param " + nm));
+      const [ok, err] = xaireCheckFactsList((env.get(nm) ?? null), facts, env, deadGens, mem, (ctx + " param " + nm));
       if ((ok === null)) {
         return [null, err];
       } else {
@@ -2598,7 +2598,7 @@ function xaireBindDstsLoop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap
 /** Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control. */
 export function xaireJumpToBlk(st: XaaeState, fn: XaaeAnyList, bname: string, edgeArgOps: XaaeAnyList): unknown {
   const blkMap = nth(4n, fn);
-  const tblk = blkMap.get(bname);
+  const tblk = (blkMap.get(bname) ?? null);
   if ((tblk === null)) {
     return [null, [sym("trap"), "user", ("unknown block: " + bname)]];
   } else {
@@ -2772,7 +2772,7 @@ export function xaireCheckStrRange(sOp: unknown, iOp: unknown, jOp: unknown, dge
 
 /** Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word. */
 export function xaireHrefTotb(addr: unknown, mem: XaaeMemMap): unknown {
-  const w = mem.get(addr);
+  const w = (mem.get(addr) ?? null);
   if (al_truthy(xaireTagHeadP(w, sym("wraw")))) {
     return al_div(nth(1n, w), 256n);
   } else if (numberp(w)) {
@@ -4451,11 +4451,11 @@ export function xaireFormatSexpLoop(stk: XaaeFmtStk, out: XaaeStrList): string {
     } else if (pairp(item)) {
       const col = xaireCollectReifiedPair(item, null);
       return xaireFormatSexpLoop(xairePushSepItems(
-        reverse(head(col)),
+        reverse(col[0]),
         (
-          (tail(col) === null)
+          (col[1] === null)
             ? cons(cons(0n, ")"), rem)
-            : cons(cons(0n, " . "), cons(cons(1n, tail(col)), cons(cons(0n, ")"), rem)))
+            : cons(cons(0n, " . "), cons(cons(1n, col[1]), cons(cons(0n, ")"), rem)))
         )
       ), cons("(", out));
     } else if (vecp(item)) {
@@ -4509,8 +4509,8 @@ export function xaireSubstRawLoop(mode: string, v: unknown, stk: XaaeAnyList, pf
       return xaireSubstRawLoop(sym("ret"), stringToSymbol(tok), stk, pfx, al_wrap((idx + 1n)), cons(cons(tok, tail(v)), subs));
     } else if (pairp(v)) {
       const col = xaireCollectReifiedPair(v, null);
-      const elems = reverse(head(col));
-      const tail_2 = tail(col);
+      const elems = reverse(col[0]);
+      const tail_2 = col[1];
       return xaireSubstRawLoop(sym("enter"), head(elems), cons([sym("list-elems"), tail(elems), null, al_bool((!(tail_2 === null))), tail_2], stk), pfx, idx, subs);
     } else if (vecp(v)) {
       const items = xaireVecToList(v);

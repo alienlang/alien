@@ -2375,7 +2375,7 @@ xa_be_x64_sv_scan_blks(Blks, I, N, FnLblMap, Deps) ->
                     Top = case is_list(Top0) of
                         true -> Top0;
                         false -> case is_atom(Top0) of
-                            true -> symbol_to_string(Top0);
+                            true -> al_str(Top0);
                             false -> al_str(Top0)
                         end
                     end,

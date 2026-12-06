@@ -172,7 +172,7 @@ function xaAirH2lPropSinglePred(blocks, b, nb, emap, irefs, kindMap) {
     const blk = al_vec_ref(blocks, b);
     const ps = xaAirBlkParams(blk);
     const bname = xaAirBlkName(blk);
-    const edges = (pairp(ps) ? emap.get(bname) : null);
+    const edges = (pairp(ps) ? (emap.get(bname) ?? null) : null);
     const edge = ((pairp(edges) && (tail(edges) === null)) ? head(edges) : null);
     const nkm = (
       (pairp(edge) &&
@@ -196,7 +196,7 @@ function xaAirH2lRecEdgeArgs(ops, b, emap) {
     const opnd = head(ops);
     if (al_eq(xaAirVOpTag(opnd), sym("blk-ref"))) {
       const tname = nth(1n, opnd);
-      return xaAirH2lRecEdgeArgs(tail(ops), b, mapPut(emap, tname, cons(cons(b, nth(2n, opnd)), emap.get(tname))));
+      return xaAirH2lRecEdgeArgs(tail(ops), b, mapPut(emap, tname, cons(cons(b, nth(2n, opnd)), (emap.get(tname) ?? null))));
     } else if ((pairp(opnd) && al_eq(head(opnd), sym("sw-arm")))) {
       return xaAirH2lRecEdgeArgs(cons(nth(2n, opnd), tail(ops)), b, emap);
     } else {
@@ -1223,10 +1223,10 @@ function xaAirH2lFpErReach(stk, blocks, bidx, er, seen) {
     return seen;
   } else if ((al_truthy(xaSbHasP(head(stk), seen)) ||
     (!(al_truthy(xaSbHasP(head(stk), er)))) ||
-    (bidx.get(head(stk)) === null))) {
+    ((bidx.get(head(stk)) ?? null) === null))) {
     return xaAirH2lFpErReach(tail(stk), blocks, bidx, er, seen);
   } else {
-    return xaAirH2lFpErReach(xaRevPrepend(xaAirH2lFpBlkSuccs(al_vec_ref(blocks, bidx.get(head(stk)))), tail(stk)), blocks, bidx, er, xaSbPut(head(stk), true, seen));
+    return xaAirH2lFpErReach(xaRevPrepend(xaAirH2lFpBlkSuccs(al_vec_ref(blocks, (bidx.get(head(stk)) ?? null))), tail(stk)), blocks, bidx, er, xaSbPut(head(stk), true, seen));
   }
 }
 
@@ -1264,7 +1264,7 @@ function xaAirH2lFpMatBad(us, mat, r1, anc, al, cands, ercs, blocks, bidx, er, a
     return acc;
   } else {
     const evs = xaAirH2lFpEvs(head(us), mat, r1);
-    const rs = mapKeys(xaAirH2lFpErReach(xaAirH2lFpBlkSuccs(al_vec_ref(blocks, bidx.get(head(us)))), blocks, bidx, er, new Map()));
+    const rs = mapKeys(xaAirH2lFpErReach(xaAirH2lFpBlkSuccs(al_vec_ref(blocks, (bidx.get(head(us)) ?? null))), blocks, bidx, er, new Map()));
     return xaAirH2lFpMatBad(tail(us), mat, r1, anc, al, cands, ercs, blocks, bidx, er, xaAirH2lFpPairBad(evs, evs, xaAirH2lFpEvsOf(rs, mat, r1, null), anc, al, cands, ercs, acc));
   }
 }
@@ -1498,7 +1498,7 @@ function xaAirH2lFpAlPass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, chan
         ? null
         : xaAirH2lFpEdgePairs(xaSbGetVal(tn, bpm), nth(2n, head(es)), cands, null)
     );
-    const r = xaAirH2lFpAlEdge(prs, prs, ncap, dmap, blkidx.get(tn), idom, al, null);
+    const r = xaAirH2lFpAlEdge(prs, prs, ncap, dmap, (blkidx.get(tn) ?? null), idom, al, null);
     return xaAirH2lFpAlPass(tail(es), bpm, er, cands, ncap, dmap, blkidx, idom, head(r), (al_truthy(changed) ? changed : tail(r)));
   }
 }
@@ -2029,7 +2029,7 @@ function xaAirH2lFpMatVt(ps, subst, valtbl) {
   if ((ps === null)) {
     return valtbl;
   } else if (al_truthy(xaSbHasP(head(ps), subst))) {
-    return xaAirH2lFpMatVt(tail(ps), subst, mapPut(valtbl, xaSbGetVal(head(ps), subst), valtbl.get(head(ps))));
+    return xaAirH2lFpMatVt(tail(ps), subst, mapPut(valtbl, xaSbGetVal(head(ps), subst), (valtbl.get(head(ps)) ?? null)));
   } else {
     return xaAirH2lFpMatVt(tail(ps), subst, valtbl);
   }
@@ -3826,7 +3826,7 @@ function xaAirH2lFuseCand(blk, blkidx, emap, irefs) {
       al_truthy(xaAirH2lMpVecFamP(kd)) &&
       al_eq(xaAirVOpTag(nth(1n, iargs)), sym("var")) &&
       al_truthy((() => {
-        const edges = emap.get(nth(1n, tref));
+        const edges = (emap.get(nth(1n, tref)) ?? null);
         return (pairp(edges) && al_bool((tail(edges) === null)));
       })()) &&
       (xaSbGetVal(nth(1n, tref), irefs) === null) &&

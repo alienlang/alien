@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1840,6 +1840,25 @@ def xan_parse_def_header(hdr):
     else:
         return None
 
+# Split a def header's parameter tail at a Wave-T15 `:where` keyword into `(cons pre post)`: `post` is nil
+# without one and the `(:where c ...)` tail with one, so module flattening can read both halves.
+def xan_mod_where_split(ps, acc):
+    if (not pairp(ps)):
+        return cons(reverse(acc), None)
+    elif al_eq(head(ps), sym(":where")):
+        return cons(reverse(acc), ps)
+    else:
+        return xan_mod_where_split(tail(ps), cons(head(ps), acc))
+
+# Read a def header that may carry a `:where` tail: `(cons hdr post)` with `hdr` the pre-`:where` header as
+# xan-parse-def-header reads it (nil when unreadable) and `post` the `(:where ...)` tail or nil.
+def xan_mod_parse_where_hdr(h):
+    if (pairp(h) and al_truthy(xan_proper_list_p(h))):
+        sp = xan_mod_where_split(tail(h), None)
+        return cons(xan_parse_def_header((head(h) if (head(sp) is None) else cons(head(h), head(sp)))), tail(sp))
+    else:
+        return cons(xan_parse_def_header(h), None)
+
 # Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
 # admitting Wave-T9B effect binders (!e) alongside value type parameters.
 def xan_validate_tparams_loop(tps, seen, ctx):
@@ -2190,7 +2209,7 @@ def xan_mod_add_data_vars(tname, vars, defmap, adtset):
                         xan_mod_add_data_vars(tname, tail(vars), fr, a1)
                 )(map_put(adtset, vn, (sym("nullary") if (fspecs is None) else sym("ctor")))))
 
-# Collect and validate symbol names from an (export ...) declaration, rejecting duplicates.
+# Collect and validate symbol names from an (export ...) declaration, keeping each distinct name once.
 def xan_mod_collect_exps(syms, mname, exps, seen):
     if (syms is None):
         return cons(True, cons(exps, seen))
@@ -2201,9 +2220,33 @@ def xan_mod_collect_exps(syms, mname, exps, seen):
         else:
             nm = string_downcase(str(s))
             if (nm in seen):
-                return cons(None, ("Module error: duplicate export '" + nm + "' in module " + mname))
+                return xan_mod_collect_exps(tail(syms), mname, exps, seen)
             else:
                 return xan_mod_collect_exps(tail(syms), mname, cons(nm, exps), map_put(seen, nm, True))
+
+# A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+def xan_mod_assoc_entry_p(e):
+    return (
+        pairp(e) and
+        (
+            symbolp(head(e)) and
+            (al_bool((not (head(e) is None))) and al_equal(string_downcase(str(head(e))), ":type"))
+        )
+    )
+
+# Lowercased name an associated type declaration `(:type Name Bound ...)` introduces into its module's type
+# scope (exported and imported as `m/Name`, like the compiler); a missing, qualified or builtin name fails.
+def xan_mod_assoc_name(e, mname):
+    nm = (head(tail(e)) if pairp(tail(e)) else None)
+    if ((not symbolp(nm)) or (nm is None) or al_eq(nm, True) or al_truthy(xan_has_slash_p(str(nm)))):
+        return xan_err_cat("Module error: malformed associated type in module ", mname)
+    elif al_truthy(xan_decl_reserved_type_name_p(string_downcase(str(nm)))):
+        return cons(
+            None,
+            ("Module error: associated type '" + string_downcase(str(nm)) + "' shadows a builtin type name in module " + mname)
+        )
+    else:
+        return cons(True, string_downcase(str(nm)))
 
 # Register the names a module-scoped trait declaration introduces: the trait name itself, so an impl and a
 # bound can resolve it like a type, and every method name, so a call inside the module qualifies to it.
@@ -2218,6 +2261,8 @@ def xan_mod_scan_trait_items(items, mname, defmap, typmap):
         al_truthy(xan_proper_list_p(head(items))) and
         symbolp(head(head(items))))):
         return xan_err_cat("Module error: malformed trait member in module ", mname)
+    elif al_truthy(xan_mod_assoc_entry_p(head(items))):
+        return xan_let_ok((an(xan_mod_assoc_name(head(items), mname)))(), xan_mod_scan_trait_items(tail(items), mname, defmap, map_put(typmap, an, True)))
     else:
         it = head(items)
         msym = (
@@ -2234,16 +2279,27 @@ def xan_mod_scan_trait_items(items, mname, defmap, typmap):
         else:
             return xan_mod_scan_trait_items(tail(items), mname, map_put(defmap, string_downcase(str(msym)), True), typmap)
 
+# True when every entry of a trait header's parameter list is a non-nil symbol; the Wave-T15 trait pass still
+# checks distinctness, keywords and reserved spellings after flattening, as it does for a top-level trait.
+def xan_mod_tyvar_list_p(xs):
+    if (xs is None):
+        return True
+    elif (not (pairp(xs) and symbolp(head(xs)) and (not (head(xs) is None)) and (not al_eq(head(xs), True)))):
+        return None
+    else:
+        return xan_mod_tyvar_list_p(tail(xs))
+
 # Validate a module-scoped trait header and index the names it contributes to its module's scope.
 def xan_mod_scan_trait(f, mname, defmap, typmap):
     hdr = (head(tail(f)) if pairp(tail(f)) else None)
     if (not (pairp(hdr) and
         al_truthy(xan_proper_list_p(hdr)) and
-        al_num_eq(xan_proper_list_len(hdr), 2) and
+        (xan_proper_list_len(hdr) >= 2) and
         symbolp(head(hdr)) and
         (not (head(hdr) is None)) and
         (not al_eq(head(hdr), True)) and
-        (not al_truthy(xan_has_slash_p(str(head(hdr))))))):
+        (not al_truthy(xan_has_slash_p(str(head(hdr))))) and
+        al_truthy(xan_mod_tyvar_list_p(tail(hdr))))):
         return xan_err_cat("Module error: malformed trait header in module ", mname)
     else:
         tn = string_downcase(str(head(hdr)))
@@ -2274,7 +2330,7 @@ def xan_mod_scan_body(body, mname, exps, expseen, defmap, typmap, adtset, imps):
             elif al_eq(hd, sym("export")):
                 return xan_let_ok((er(xan_mod_collect_exps(tail(f), mname, exps, expseen)))(), xan_mod_scan_body(tail(body), mname, head(er), tail(er), defmap, typmap, adtset, imps))
             elif al_truthy(xan_def_head_p(hd)):
-                hdr = (xan_parse_def_header(head(tail(f))) if pairp(tail(f)) else None)
+                hdr = (head(xan_mod_parse_where_hdr(head(tail(f)))) if pairp(tail(f)) else None)
                 if ((xan_proper_list_len(f) < 4) or
                     (hdr is None) or
                     al_truthy(xan_has_slash_p(str(head(hdr)))) or
@@ -3268,61 +3324,99 @@ def xan_mod_rw_trait_items(items, cur_mod, ldefs, ltyps, impenv, mods, tps, acc)
         al_truthy(xan_proper_list_p(head(items))) and
         symbolp(head(head(items))))):
         return cons(None, "Module error: malformed trait member")
+    elif al_truthy(xan_mod_assoc_entry_p(head(items))):
+        return xan_let_ok((ar(xan_mod_rw_assoc_decl(head(items), cur_mod, ltyps, impenv, mods)))(), xan_mod_rw_trait_items(tail(items), cur_mod, ldefs, ltyps, impenv, mods, tps, cons(ar, acc)))
     elif al_truthy(xan_def_head_p(head(head(items)))):
         return xan_let_ok((dr(xan_mod_rw_trait_def(head(items), cur_mod, ldefs, ltyps, impenv, mods, tps, None)))(), xan_mod_rw_trait_items(tail(items), cur_mod, ldefs, ltyps, impenv, mods, tps, cons(dr, acc)))
     else:
         return xan_let_ok((sr(xan_mod_rw_method_spec(head(items), cur_mod, ldefs, ltyps, impenv, mods, tps)))(), xan_mod_rw_trait_items(tail(items), cur_mod, ldefs, ltyps, impenv, mods, tps, cons(sr, acc)))
 
-# Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
-# module m becomes m's own trait with m's own method names and no two modules can collide on either.
+# Flatten a trait's `(:type Name Bound ...)` declaration: the name becomes the module member `m__name` (the
+# spelling every reference in the module's type scope resolves to) and each bound resolves as a trait name.
+def xan_mod_rw_assoc_decl(e, cur_mod, ltyps, impenv, mods):
+    return xan_let_ok((an(xan_mod_assoc_name(e, ("<top>" if (cur_mod is None) else cur_mod))))(bs(xan_mod_rw_trait_names(tail(tail(e)), cur_mod, ltyps, impenv, mods, None))), cons(
+        True,
+        cons(head(e), cons((head(tail(e)) if (cur_mod is None) else xan_mod_qual_sym(cur_mod, an)), bs))
+    ))
+
+# Flatten an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports to
+# the trait's own `m__name` member (an unresolvable name stays bare, so the trait pass refuses it) and `T` is
+# rewritten as a type with the impl's own type parameters kept.
+def xan_mod_rw_assoc_bind(e, cur_mod, ltyps, impenv, mods, tps):
+    if (not (al_truthy(xan_proper_list_p(e)) and
+        al_num_eq(xan_proper_list_len(e), 3) and
+        symbolp(head(tail(e))) and
+        (not (head(tail(e)) is None)))):
+        return cons(None, "Module error: malformed associated type binding, expected (:type Name T)")
+    else:
+        return xan_let_ok((nr(xan_mod_rewrite_sym(head(tail(e)), cur_mod, {}, ltyps, impenv, mods, tps)))(tr(xan_mod_rw_type(nth(2, e), cur_mod, ltyps, impenv, mods, tps))), cons(True, [head(e), nr, tr]))
+
+# Flatten a module-scoped `(trait (Name tv ...) ...)` into a qualified top-level trait, so a trait declared in
+# module m becomes m's own trait with m's own method and associated type names and no two modules collide.
+# A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 def xan_mod_rw_trait(f, cur_mod, ldefs, ltyps, impenv, mods):
     hdr = (head(tail(f)) if pairp(tail(f)) else None)
     if (not (pairp(hdr) and
         al_truthy(xan_proper_list_p(hdr)) and
-        al_num_eq(xan_proper_list_len(hdr), 2) and
+        (xan_proper_list_len(hdr) >= 2) and
         symbolp(head(hdr)) and
-        symbolp(nth(1, hdr)) and
         (not (head(hdr) is None)) and
-        (not (nth(1, hdr) is None)))):
-        return cons(None, "Module error: malformed trait header, expected (trait (Name a) method ...)")
+        al_truthy(xan_mod_tyvar_list_p(tail(hdr))))):
+        return cons(None, "Module error: malformed trait header, expected (trait (Name a ...) method ...)")
     else:
         tn = head(hdr)
-        tv = nth(1, hdr)
+        tvs = tail(hdr)
         ntn = (tn if (cur_mod is None) else xan_mod_qual_sym(cur_mod, string_downcase(str(tn))))
-        tps = xan_mod_bind_syms([tv], {})
-        return xan_let_ok((mr(xan_mod_rw_trait_items(tail(tail(f)), cur_mod, ldefs, ltyps, impenv, mods, tps, None)))(), cons(True, [cons(sym("trait"), cons([ntn, tv], mr))]))
+        tps = xan_mod_bind_syms(tvs, {})
+        return xan_let_ok((mr(xan_mod_rw_trait_items(tail(tail(f)), cur_mod, ldefs, ltyps, impenv, mods, tps, None)))(), cons(True, [cons(sym("trait"), cons(cons(ntn, tvs), mr))]))
 
 # Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
-# declaration used, so an impl's lowered method is the one its trait declares.
+# declaration used, so an impl's lowered method is the one its trait declares; a Wave-T15 `(:type Name T)`
+# binding resolves its name in the type scope instead.
 def xan_mod_rw_impl_defs(ds, cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx, acc):
     if (ds is None):
         return cons(True, reverse(acc))
     else:
-        return xan_let_ok((dr(xan_mod_rw_trait_def(head(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx)))(), xan_mod_rw_impl_defs(tail(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx, cons(dr, acc)))
+        return xan_let_ok((dr(
+            (
+                xan_mod_rw_assoc_bind(head(ds), cur_mod, ltyps, impenv, mods, tps)
+                if al_truthy(xan_mod_assoc_entry_p(head(ds)))
+                else xan_mod_rw_trait_def(head(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx)
+            )
+        ))(), xan_mod_rw_impl_defs(tail(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx, cons(dr, acc)))
 
-# Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
-# `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+# Flatten a module-scoped `(impl (Trait T ...) def ...)`, including the parameterized
+# `(impl ((a Ord)) (Ord (list a)) def ...)` and bare `(impl (a b) (C a (list b)) ...)` shapes, into a qualified
+# top-level impl block. The parameterized shape is told apart by the trait pass's own rule (`xan-t15-pimpl-p`),
+# so flattening and trait lowering never disagree about a form, and an N-ary header rewrites every type.
 def xan_mod_rw_impl(f, cur_mod, ldefs, ltyps, impenv, mods):
+    parm = xan_t15_pimpl_p(f)
     a1 = (head(tail(f)) if pairp(tail(f)) else None)
-    parm = ((pairp(head(a1)) if al_truthy(xan_proper_list_p(a1)) else None) if pairp(a1) else None)
-    hdr = ((nth(2, f) if pairp(tail(tail(f))) else None) if al_truthy(parm) else a1)
+    hdr = (nth(2, f) if al_truthy(parm) else a1)
     cons_ps = (a1 if al_truthy(parm) else None)
-    ds = ((tail(tail(tail(f))) if pairp(tail(tail(f))) else None) if al_truthy(parm) else (tail(tail(f)) if pairp(tail(f)) else None))
+    ds = (tail(tail(tail(f))) if al_truthy(parm) else (tail(tail(f)) if pairp(tail(f)) else None))
     if (not (pairp(hdr) and
         al_truthy(xan_proper_list_p(hdr)) and
-        al_num_eq(xan_proper_list_len(hdr), 2) and
+        (xan_proper_list_len(hdr) >= 2) and
         symbolp(head(hdr)) and
-        (not (head(hdr) is None)))):
-        return cons(None, "Module error: malformed impl header, expected (impl (Trait Type) def ...)")
+        (not (head(hdr) is None)) and
+        al_truthy(xan_proper_list_p(ds)) and
+        ((not al_truthy(parm)) or al_truthy(xan_proper_list_p(cons_ps))))):
+        return cons(None, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
     else:
         tps = xan_mod_bind_syms(xan_mod_impl_tyvars(cons_ps, None), {})
         return xan_let_ok((trn(xan_mod_rewrite_sym(head(hdr), cur_mod, {}, ltyps, impenv, mods, {})))(
             cps(xan_mod_rw_hdr_params(cons_ps, cur_mod, ltyps, impenv, mods, None)),
-            tyr(xan_mod_rw_type(nth(1, hdr), cur_mod, ltyps, impenv, mods, tps)),
+            tyr(xan_mod_rw_type_list(tail(hdr), cur_mod, ltyps, impenv, mods, tps, None)),
             dr(xan_mod_rw_impl_defs(ds, cur_mod, ldefs, ltyps, impenv, mods, tps, xan_mod_trait_prefix(trn, head(hdr)), None))
         ), cons(
             True,
-            [cons(sym("impl"), (cons(cps, cons([trn, tyr], dr)) if al_truthy(parm) else cons([trn, tyr], dr)))]
+            [
+                cons(
+                    sym("impl"),
+                    (cons(cps, cons(cons(trn, tyr), dr)) if al_truthy(parm) else cons(cons(trn, tyr), dr))
+                )
+            ]
         ))
 
 # Type variables a parameterized impl's constraint list binds, which its implemented type may mention.
@@ -3342,6 +3436,83 @@ def xan_mod_qual_type_hdr(tn, tps, cur_mod):
     else:
         return cons(ntn, tps)
 
+# Qualify the constraints of a Wave-T15 `:where` tail in module scope, exactly as the compiler's module pass
+# does: each trait name resolves through the module's own declarations and imports, and every type argument
+# and both sides of an `(= (m/Elem c) T)` equality are rewritten as types with the header's parameters `tps` kept.
+def xan_mod_rw_where_cons(cs, cur_mod, ltyps, impenv, mods, tps, acc):
+    if (cs is None):
+        return cons(True, reverse(acc))
+    elif (not pairp(cs)):
+        return cons(None, "Module error: malformed :where constraint list")
+    else:
+        c = head(cs)
+        if (pairp(c) and al_truthy(xan_proper_list_p(c)) and al_eq(head(c), sym("="))):
+            return xan_let_ok((r(xan_mod_rw_type_list(tail(c), cur_mod, ltyps, impenv, mods, tps, None)))(), xan_mod_rw_where_cons(tail(cs), cur_mod, ltyps, impenv, mods, tps, cons(cons(head(c), r), acc)))
+        elif (pairp(c) and al_truthy(xan_proper_list_p(c)) and symbolp(head(c)) and (not (head(c) is None))):
+            return xan_let_ok((tn(xan_mod_rewrite_sym(head(c), cur_mod, {}, ltyps, impenv, mods, {})))(r(xan_mod_rw_type_list(tail(c), cur_mod, ltyps, impenv, mods, tps, None))), xan_mod_rw_where_cons(tail(cs), cur_mod, ltyps, impenv, mods, tps, cons(cons(tn, r), acc)))
+        else:
+            return xan_mod_rw_where_cons(tail(cs), cur_mod, ltyps, impenv, mods, tps, cons(c, acc))
+
+# Flatten one def/defun/def-/defun-local form into qualified top-level form: its name, its generic header (the
+# Wave-T9C constraint entries and a Wave-T15 `:where` tail alike), its parameters, return spec and body.
+def xan_mod_rw_def_form(f, cur_mod, ldefs, ltyps, impenv, mods):
+    hd = head(f)
+    hw = (xan_mod_parse_where_hdr(head(tail(f))) if pairp(tail(f)) else cons(None, None))
+    hdr = head(hw)
+    wtail = tail(hw)
+    if ((xan_proper_list_len(f) < 4) or (hdr is None) or (not al_truthy(xan_proper_list_p(nth(2, f))))):
+        return cons(None, "Module error: malformed def/defun form")
+    else:
+        nm = head(hdr)
+        raw_ps = tail(hdr)
+        nnm = (nm if (cur_mod is None) else xan_mod_qual_sym(cur_mod, string_downcase(str(nm))))
+        ps = nth(2, f)
+        return xan_let_ok((sp(xan_split_def_params(raw_ps, ("def " + str(nm)))))(rps(xan_mod_rw_hdr_params(raw_ps, cur_mod, ltyps, impenv, mods, None))), (
+            lambda tp_set:
+                xan_let_ok((wr(xan_mod_rw_where_cons(tail(wtail), cur_mod, ltyps, impenv, mods, tp_set, None)))(), (
+                    lambda nhdr:
+                        xan_let_ok((pr(xan_mod_rw_params(ps, cur_mod, ldefs, ltyps, impenv, mods, tp_set, {}, None)))(), xan_mod_rw_def_tail(f, hd, nhdr, head(pr), tail(pr), cur_mod, ldefs, ltyps, impenv, mods, tp_set))
+                )((cons(nnm, xan_append_fast(rps, cons(head(wtail), wr))) if (not (wtail is None)) else (nnm if (raw_ps is None) else cons(nnm, rps)))))
+        )(xan_mod_bind_syms(head(sp), {})))
+
+# Rewrite the `-> R [cap] contracts... body...` tail of a def being flattened and assemble the qualified form.
+def xan_mod_rw_def_tail(f, hd, nhdr, ps1, bnd, cur_mod, ldefs, ltyps, impenv, mods, tp_set):
+    rest0 = tail(tail(tail(f)))
+    has_ret = (
+        (pairp(tail(rest0)) if al_truthy(xan_arrow_sym_p(head(rest0))) else None)
+        if pairp(rest0)
+        else None
+    )
+    return xan_let_ok((rr(
+        (
+            xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd)
+            if al_truthy(has_ret)
+            else cons(True, None)
+        )
+    ))(), (
+        lambda rest1:
+            (
+                lambda has_cap:
+                    (
+                        lambda cap_tok:
+                            (
+                                lambda rest2:
+                                    xan_let_ok((br(xan_mod_rw_clauses_and_body(rest2, cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd, None)))(), (
+                                        lambda tail1:
+                                            (
+                                                lambda tail2:
+                                                    cons(True, [cons(hd, cons(nhdr, cons(ps1, tail2)))])
+                                            )((cons(sym("->"), cons(rr, tail1)) if al_truthy(has_ret) else tail1))
+                                    )((cons(cap_tok, br) if al_truthy(has_cap) else br)))
+                            )((tail(rest1) if al_truthy(has_cap) else rest1))
+                    )((head(rest1) if al_truthy(has_cap) else None))
+            )((
+                    (pairp(tail(rest1)) if al_truthy(xan_cap_form_p(head(rest1))) else None)
+                    if pairp(rest1)
+                    else None
+                ))
+    )((tail(tail(rest0)) if al_truthy(has_ret) else rest0)))
+
 # Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
 def xan_mod_rw_form(f, cur_mod, ldefs, ltyps, impenv, mods):
     if ((not pairp(f)) or (not al_truthy(xan_proper_list_p(f))) or (not symbolp(head(f)))):
@@ -3355,62 +3526,7 @@ def xan_mod_rw_form(f, cur_mod, ldefs, ltyps, impenv, mods):
         elif al_eq(hd, sym("impl")):
             return xan_mod_rw_impl(f, cur_mod, ldefs, ltyps, impenv, mods)
         elif al_truthy(xan_def_head_p(hd)):
-            hdr = (xan_parse_def_header(head(tail(f))) if pairp(tail(f)) else None)
-            if ((xan_proper_list_len(f) < 4) or (hdr is None) or (not al_truthy(xan_proper_list_p(nth(2, f))))):
-                return cons(None, "Module error: malformed def/defun form")
-            else:
-                nm = head(hdr)
-                raw_ps = tail(hdr)
-                nnm = (nm if (cur_mod is None) else xan_mod_qual_sym(cur_mod, string_downcase(str(nm))))
-                ps = nth(2, f)
-                return xan_let_ok((sp(xan_split_def_params(raw_ps, ("def " + str(nm)))))(rps(xan_mod_rw_hdr_params(raw_ps, cur_mod, ltyps, impenv, mods, None))), (
-                    lambda tp_set, nhdr:
-                        xan_let_ok((pr(xan_mod_rw_params(ps, cur_mod, ldefs, ltyps, impenv, mods, tp_set, {}, None)))(), (
-                            lambda ps1:
-                                (
-                                    lambda bnd:
-                                        (
-                                            lambda rest0:
-                                                (
-                                                    lambda has_ret:
-                                                        xan_let_ok((rr(
-                                                            (
-                                                                xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd)
-                                                                if al_truthy(has_ret)
-                                                                else cons(True, None)
-                                                            )
-                                                        ))(), (
-                                                            lambda rest1:
-                                                                (
-                                                                    lambda has_cap:
-                                                                        (
-                                                                            lambda cap_tok:
-                                                                                (
-                                                                                    lambda rest2:
-                                                                                        xan_let_ok((br(xan_mod_rw_clauses_and_body(rest2, cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd, None)))(), (
-                                                                                            lambda tail1:
-                                                                                                (
-                                                                                                    lambda tail2:
-                                                                                                        cons(True, [cons(hd, cons(nhdr, cons(ps1, tail2)))])
-                                                                                                )((cons(sym("->"), cons(rr, tail1)) if al_truthy(has_ret) else tail1))
-                                                                                        )((cons(cap_tok, br) if al_truthy(has_cap) else br)))
-                                                                                )((tail(rest1) if al_truthy(has_cap) else rest1))
-                                                                        )((head(rest1) if al_truthy(has_cap) else None))
-                                                                )((
-                                                                        (pairp(tail(rest1)) if al_truthy(xan_cap_form_p(head(rest1))) else None)
-                                                                        if pairp(rest1)
-                                                                        else None
-                                                                    ))
-                                                        )((tail(tail(rest0)) if al_truthy(has_ret) else rest0)))
-                                                )((
-                                                        (pairp(tail(rest0)) if al_truthy(xan_arrow_sym_p(head(rest0))) else None)
-                                                        if pairp(rest0)
-                                                        else None
-                                                    ))
-                                        )(tail(tail(tail(f))))
-                                )(tail(pr))
-                        )(head(pr)))
-                )(xan_mod_bind_syms(head(sp), {}), (nnm if (raw_ps is None) else cons(nnm, rps))))
+            return xan_mod_rw_def_form(f, cur_mod, ldefs, ltyps, impenv, mods)
         elif al_eq(hd, sym("type")):
             hdr = (xan_parse_type_header(head(tail(f))) if al_num_eq(xan_proper_list_len(f), 3) else None)
             if (hdr is None):
@@ -3498,7 +3614,8 @@ def xan_mod_collect_all(forms, mods, mod_order, top_imps, top_forms):
         else:
             return xan_mod_collect_all(tail(forms), mods, mod_order, top_imps, cons(f, top_forms))
 
-# Method names one trait declaration introduces, in declaration order.
+# Member names one trait declaration introduces, in declaration order: its methods and, as in the compiler's
+# module pass, its associated types, so exporting a trait exports `m/Elem` with it.
 def xan_mod_trait_method_names(items, acc):
     if (items is None):
         return reverse(acc)
@@ -3514,7 +3631,7 @@ def xan_mod_trait_method_names(items, acc):
         it = head(items)
         msym = (
             (head(tail(it)) if pairp(tail(it)) else None)
-            if al_truthy(xan_def_head_p(head(it)))
+            if (al_truthy(xan_def_head_p(head(it))) or al_truthy(xan_mod_assoc_entry_p(it)))
             else head(it)
         )
         return xan_mod_trait_method_names(tail(items), (cons(string_downcase(str(msym)), acc) if symbolp(msym) else acc))
@@ -3565,13 +3682,28 @@ def xan_mod_flatten_mods(morder, mods, acc):
         minfo = mods.get(mn)
         return xan_let_ok((ier(xan_mod_build_impenv(al_at(minfo, 4), mn, mods, {}, {}, {}, {}, {})))(fr(xan_mod_rw_form_list(al_at(minfo, 6), mn, al_at(minfo, 1), al_at(minfo, 2), ier, mods, None))), xan_mod_flatten_mods(tail(morder), mods, xan_rev_append(fr, acc)))
 
-# Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads.
+# Add the associated type names a top-level trait body declares to the top-level type scope.
+def xan_mod_top_assoc_typs(items, acc):
+    if (not pairp(items)):
+        return acc
+    elif (al_truthy(xan_mod_assoc_entry_p(head(items))) and
+        pairp(tail(head(items))) and
+        symbolp(head(tail(head(items)))) and
+        (not (head(tail(head(items))) is None))):
+        return xan_mod_top_assoc_typs(tail(items), map_put(acc, string_downcase(str(head(tail(head(items))))), True))
+    else:
+        return xan_mod_top_assoc_typs(tail(items), acc)
+
+# Collect top-level struct, data, type alias and associated type names so top-level signatures recognize local
+# type heads, and an unqualified import never captures a name the program itself declares.
 def xan_mod_collect_top_typs(forms, acc):
     if (forms is None):
         return acc
     else:
         f = head(forms)
-        if (pairp(f) and
+        if (pairp(f) and al_truthy(xan_proper_list_p(f)) and al_eq(head(f), sym("trait"))):
+            return xan_mod_collect_top_typs(tail(forms), xan_mod_top_assoc_typs(tail(tail(f)), acc))
+        elif (pairp(f) and
             al_truthy(xan_proper_list_p(f)) and
             pairp(tail(f)) and
             symbolp(head(f)) and
@@ -3598,7 +3730,7 @@ def xan_mod_collect_top_defs(forms, acc):
             pairp(tail(f)) and
             symbolp(head(f)) and
             al_truthy(xan_def_head_p(head(f)))):
-            hdr = xan_parse_def_header(head(tail(f)))
+            hdr = head(xan_mod_parse_where_hdr(head(tail(f))))
             if (hdr is None):
                 return xan_mod_collect_top_defs(tail(forms), acc)
             else:

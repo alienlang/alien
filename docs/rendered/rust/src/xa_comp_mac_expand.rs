@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -591,6 +591,21 @@ pub fn xa_mac_top_count_new(acc: Val, prev: Val, cnt: Val, lim: Val) -> Val {
     }
 }
 
+/// Scopes `stbl` with `__fn_tparams` when a `__xa_mod_top` form wraps a generic `def`/`defun`, so `let` binder
+/// validation inside module-scoped generics sees the function's type parameters.
+pub fn xa_mac_mod_top_stbl(inner: Val, stbl: Val) -> Val {
+    if (pairp(inner) &&
+        symbolp(head(inner)) &&
+        pairp(tail(inner)) &&
+        pairp(nth(1, inner)) &&
+        al_truthy(&(xa_str_in(string_downcase(head(inner).to_string()), "def", "def-", "defun", "defun-local")))) {
+        let hi = xa_parse_fn_hdr(nth(1, inner), "Function error");
+        xa_avl_put("__fn_tparams", xa_str_list_to_avl(nth(2, hi), None), stbl)
+    } else {
+        stbl
+    }
+}
+
 /// Check the size of newly emitted forms before expanding the next top-level form.
 pub fn xa_mac_top_next(forms: Val, stbl: Val, gid: Val, acc: Val, prev: Val, lim: Val, cnt: Val) -> Val {
     let n = (if lim.is_none() { cnt } else { xa_mac_top_count_new(acc, prev, cnt, lim) });
@@ -623,7 +638,7 @@ pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim:
                 if xa_mac_has_match_loop(vec![inner]).is_none() {
                     xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
                 } else {
-                    let rw = xa_mac_rw_eval(inner, None, stbl, gid);
+                    let rw = xa_mac_rw_eval(inner, None, xa_mac_mod_top_stbl(inner, stbl), gid);
                     xa_mac_top_next(rem, stbl, tail(rw), cons(vec![sym("__xa_mod_top"), nth(1, f), head(rw)], acc), acc, lim, cnt)
                 }
             } else if ((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) {
