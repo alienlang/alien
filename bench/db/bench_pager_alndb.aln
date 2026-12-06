@@ -46,7 +46,7 @@
 (def- ops-per-s ((cnt i64) (ns i64)) -> i64 (if (fx<= ns 0) 0 (fx/ (fx* cnt 1000000) (fx/ (fx+ ns 999) 1000))))
 
 ;; Load phase: insert keys 0..n-1 in scattered order, committing every 10,000 puts.
-(def- load-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- load-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i n)
     (pg/pager-commit st)
     (let* ((k (load-key i n))
@@ -54,7 +54,7 @@
       (load-loop (if (fx= (fxmod i 10000) 9999) (pg/pager-commit s1) s1) (fx+ i 1) n))))
 
 ;; Get phase: cnt random point lookups over 0..n-1 summing found values into the scan-n register.
-(def- get-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
+(def- get-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i cnt)
     (i64-vec-set st (pg/pager-ix-scan-n) acc)
     (let* (((s1 !i64-vec) (pg/pager-get st (probe-key i n)))
@@ -62,7 +62,7 @@
       (get-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
 
 ;; Scan phase: cnt scans of 100 keys from a random start, summing every returned value.
-(def- scan-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
+(def- scan-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i cnt)
     (i64-vec-set st (pg/pager-ix-scan-n) acc)
     (let* ((lo (fxmod (probe-key i n) (fx- n 100)))
@@ -71,7 +71,7 @@
       (scan-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
 
 ;; Update phase: cnt random updates (value + 1), committing every 1,000.
-(def- update-loop ((st !i64-vec) (i i64) (cnt i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- update-loop ((st !i64-vec) (i i64) (cnt i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i cnt)
     (pg/pager-commit st)
     (let* ((k (probe-key (fx+ i 5000000) n))
