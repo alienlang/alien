@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_kt_render_stmts/6, xar_kt_bind_params/4, xar_kt_collect_field_names/3, xar_render_kotlin_program_full/4]).
+-export([xar_kt_render_stmts/6, xar_kt_bind_params/4, xar_kt_record_param_types/3, xar_kt_collect_field_names/3, xar_render_kotlin_program_full/4]).
 
 %% Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
 % local
@@ -59,11 +59,15 @@ xar_kt_emit_pass(Mode, Lvl) ->
         end
     end.
 
-%% Format a single Kotlin local `val` binding line, emitting a bare expression for `_` discards.
+%% Format a single Kotlin local `val` or mutable `var` binding line, emitting a bare expression for `_` discards.
 % local
-% -spec xar_kt_emit_let_line(string(), string(), any(), boolean(), string()) -> string().
-xar_kt_emit_let_line(Nm, Rstr, TyS, IsU, Pad) ->
+% -spec xar_kt_emit_let_line(string(), string(), any(), boolean(), boolean(), string()) -> string().
+xar_kt_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, Pad) ->
     R2 = xar_indent_cont(Rstr, Pad),
+    Kw = case al_truthy(IsMut) of
+        true -> "var ";
+        false -> "val "
+    end,
     Ucmt = case al_truthy(IsU) of
         true -> " // !unique";
         false -> ""
@@ -71,16 +75,16 @@ xar_kt_emit_let_line(Nm, Rstr, TyS, IsU, Pad) ->
     case (Nm =:= "_") of
         true -> (Pad ++ R2 ++ Ucmt ++ "\n");
         false -> case (not (TyS =:= nil orelse TyS =:= [])) of
-            true -> (Pad ++ "val " ++ Nm ++ ": " ++ TyS ++ " = " ++ R2 ++ Ucmt ++ "\n");
-            false -> (Pad ++ "val " ++ Nm ++ " = " ++ R2 ++ Ucmt ++ "\n")
+            true -> (Pad ++ Kw ++ Nm ++ ": " ++ TyS ++ " = " ++ R2 ++ Ucmt ++ "\n");
+            false -> (Pad ++ Kw ++ Nm ++ " = " ++ R2 ++ Ucmt ++ "\n")
         end
     end.
 
 %% Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Kotlin names.
 % local
-xar_kt_let_prep_loop(Bnds, OuterEnv, Env, Stbl, Acc) ->
+xar_kt_let_prep_loop(Bnds, Body, OuterEnv, Env, Stbl, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> {values, lists:reverse(Acc), Env};
+        true -> {values, lists:reverse(Acc), Env, Stbl};
         false ->
             B = al_car(Bnds),
             Lhs = case (is_list(B) andalso B =/= []) of
@@ -98,11 +102,31 @@ xar_kt_let_prep_loop(Bnds, OuterEnv, Env, Stbl, Acc) ->
                 true -> xar_kt_render_type(Ty, xar_env_kw(Env), OuterEnv, Stbl);
                 false -> nil
             end,
+            IsMut = xar_sk_sym_mut_p(Sym, Body, "__kt_muts", Stbl),
             IsU = case al_truthy(HasTy) of true -> xar_ty_is_unique_p(Ty); false -> nil end,
-            xar_kt_let_prep_loop(al_cdr(Bnds), OuterEnv, Env2, Stbl, al_cons(al_vec([Nm, Rstr, TyS, IsU]), Acc))
+            IsStr = case (not (Nm =:= "_")) of
+                true ->
+                    case is_list(TyS) of
+                        true -> xar_kt_is_string_ty_p(TyS);
+                        false -> xar_kt_str_expr_p(Rhs, OuterEnv, Stbl)
+                    end;
+                false -> nil
+            end,
+            Stbl2 = case al_truthy(IsStr) of
+                true -> xar_kt_put_in(Stbl, "__kt_lstrs", Nm, true);
+                false -> Stbl
+            end,
+            xar_kt_let_prep_loop(
+                al_cdr(Bnds),
+                Body,
+                OuterEnv,
+                Env2,
+                Stbl2,
+                al_cons(al_vec([Nm, Rstr, TyS, IsMut, IsU]), Acc)
+            )
     end.
 
-%% Emit prepared Kotlin `val` declarations at the requested indentation level.
+%% Emit prepared Kotlin `val`/`var` declarations at the requested indentation level.
 % local
 % -spec xar_kt_emit_let_bnds(any(), integer(), any()) -> string().
 xar_kt_emit_let_bnds(Pbnds, Lvl, Acc) ->
@@ -110,16 +134,23 @@ xar_kt_emit_let_bnds(Pbnds, Lvl, Acc) ->
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             B = al_car(Pbnds),
-            Line = xar_kt_emit_let_line(al_at(B, 0), al_at(B, 1), al_at(B, 2), al_at(B, 3), xar_kt_indent(Lvl)),
+            Line = xar_kt_emit_let_line(
+                al_at(B, 0),
+                al_at(B, 1),
+                al_at(B, 2),
+                al_at(B, 3),
+                al_at(B, 4),
+                xar_kt_indent(Lvl)
+            ),
             xar_kt_emit_let_bnds(al_cdr(Pbnds), Lvl, al_cons(Line, Acc))
     end.
 
-%% Emit sequential `let*` bindings in Kotlin, extending lexical scope after each binding.
+%% Emit sequential `let*` bindings in Kotlin, extending lexical scope and string-type tracking after each binding.
 % local
-% -spec xar_kt_letstar_emit_loop(any(), integer(), any(), any(), any()) -> any().
-xar_kt_letstar_emit_loop(Bnds, Lvl, Env, Stbl, Acc) ->
+% -spec xar_kt_letstar_emit_loop(any(), any(), integer(), any(), any(), any()) -> any().
+xar_kt_letstar_emit_loop(Bnds, Body, Lvl, Env, Stbl, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> {values, Env, bytes_concat(lists:reverse(Acc))};
+        true -> {values, Env, Stbl, bytes_concat(lists:reverse(Acc))};
         false ->
             B = al_car(Bnds),
             Lhs = case (is_list(B) andalso B =/= []) of
@@ -136,10 +167,37 @@ xar_kt_letstar_emit_loop(Bnds, Lvl, Env, Stbl, Acc) ->
                 true -> xar_kt_render_type(Ty, xar_env_kw(Env), Env, Stbl);
                 false -> nil
             end,
+            IsMut = xar_sk_sym_mut_p(Sym, al_cons(al_cdr(Bnds), Body), "__kt_muts", Stbl),
             IsU = case al_truthy(HasTy) of true -> xar_ty_is_unique_p(Ty); false -> nil end,
             {values, Nm, Env2} = xar_kt_env_alloc_wild(Sym, Env),
-            Line = xar_kt_emit_let_line(Nm, Rstr, TyS, IsU, xar_kt_indent(Lvl)),
-            xar_kt_letstar_emit_loop(al_cdr(Bnds), Lvl, Env2, Stbl, al_cons(Line, Acc))
+            IsStr = case (not (Nm =:= "_")) of
+                true ->
+                    case is_list(TyS) of
+                        true -> xar_kt_is_string_ty_p(TyS);
+                        false -> xar_kt_str_expr_p(Rhs, Env, Stbl)
+                    end;
+                false -> nil
+            end,
+            Stbl2 = case al_truthy(IsStr) of
+                true -> xar_kt_put_in(Stbl, "__kt_lstrs", Nm, true);
+                false -> Stbl
+            end,
+            Line = xar_kt_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, xar_kt_indent(Lvl)),
+            xar_kt_letstar_emit_loop(al_cdr(Bnds), Body, Lvl, Env2, Stbl2, al_cons(Line, Acc))
+    end.
+
+%% Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+% local
+% -spec xar_kt_mvlet_any_mut_p(any(), any(), any()) -> boolean().
+xar_kt_mvlet_any_mut_p(Vars, Body, Stbl) ->
+    case (Vars =:= nil orelse Vars =:= []) of
+        true -> nil;
+        false ->
+            {values, Sym, _Ht, _Ty} = xar_split_let_lhs(al_car(Vars)),
+            case al_truthy(xar_sk_sym_mut_p(Sym, Body, "__kt_muts", Stbl)) of
+                true -> true;
+                false -> xar_kt_mvlet_any_mut_p(al_cdr(Vars), Body, Stbl)
+            end
     end.
 
 %% Allocate Kotlin destructuring target variable names for `mv-let`/`bind`.
@@ -153,21 +211,25 @@ xar_kt_mvlet_bind_loop(Vars, Env, Acc) ->
             xar_kt_mvlet_bind_loop(al_cdr(Vars), Env2, al_cons(Nm, Acc))
     end.
 
-%% Emit a Kotlin destructuring `val (a, b) = ...` declaration for `mv-let`/`bind`.
+%% Emit a Kotlin destructuring `val (a, b) = ...` (or `var` when mutated) declaration for `mv-let`/`bind`.
 % local
-% -spec xar_kt_emit_mvlet(any(), any(), integer(), any(), any()) -> any().
-xar_kt_emit_mvlet(Vars, Prod, Lvl, Env, Stbl) ->
+% -spec xar_kt_emit_mvlet(any(), any(), any(), integer(), any(), any()) -> any().
+xar_kt_emit_mvlet(Vars, Prod, Body, Lvl, Env, Stbl) ->
     Pad = xar_kt_indent(Lvl),
     case ((Vars =:= nil orelse Vars =:= []) orelse (not al_truthy(xar_proper_list_p(Vars)))) of
         true -> {values, Env, xar_kt_emit_ret_str(xar_kt_render_expr(Prod, Env, Stbl), "void", Lvl)};
         false ->
             {values, Nms, Env2} = xar_kt_mvlet_bind_loop(Vars, Env, nil),
             Rhs = xar_indent_cont(xar_kt_render_expr(Prod, Env, Stbl), Pad),
+            Kw = case al_truthy(xar_kt_mvlet_any_mut_p(Vars, Body, Stbl)) of
+                true -> "var ";
+                false -> "val "
+            end,
             Lhs = case al_null(al_cdr(Nms)) of
                 true -> al_car(Nms);
                 false -> ("(" ++ string_join(Nms, ", ") ++ ")")
             end,
-            {values, Env2, (Pad ++ "val " ++ Lhs ++ " = " ++ Rhs ++ "\n")}
+            {values, Env2, (Pad ++ Kw ++ Lhs ++ " = " ++ Rhs ++ "\n")}
     end.
 
 %% Render nested `(if ...)` trees as flat Kotlin `if (...) { ... } else if (...) { ... } else { ... }` chains.
@@ -328,7 +390,6 @@ xar_kt_render_case_stmt(Key, Clauses, Mode, Lvl, Env, Stbl) ->
     Kstr = xar_indent_cont(xar_kt_render_expr(Key, Env, Stbl), Pad),
     (Pad ++ "when (" ++ Kstr ++ ") {\n" ++ xar_kt_render_case_clauses(Clauses, Mode, al_wrap((Lvl + 1)), Env, Stbl, nil, nil) ++ Pad ++ "}\n").
 
-%% Check whether a single pattern can be used directly as a Kotlin `when (expr)` subject branch (no nested conditions).
 %% Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor).
 % local
 % -spec xar_kt_plain_var_pat_p(any(), any(), any()) -> boolean().
@@ -370,6 +431,54 @@ xar_kt_when_subj_pat_p(Pat, Env, Stbl) ->
         end
     end.
 
+%% Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+% local
+xar_kt_collect_pat_adt(Pat, Env, Stbl, OwnerKey, Seen) ->
+    case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat)) andalso (al_car(Pat) =:= 'or')) of
+        true -> xar_kt_collect_pat_adt_list(al_cdr(Pat), Env, Stbl, OwnerKey, Seen);
+        false -> Vraw = case is_atom(Pat) of
+            true -> al_str(Pat);
+            false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                is_atom(al_car(Pat)) andalso
+                al_truthy(xar_all_p(al_cdr(Pat), fun(A) -> xar_kt_plain_var_pat_p(A, Env, Stbl) end))) of
+                true -> al_str(al_car(Pat));
+                false -> nil
+            end
+        end,
+        Vinfo = case (Vraw =:= nil orelse Vraw =:= []) of
+            true -> nil;
+            false -> xar_kt_prescan_lookup("__kt_adts", Vraw, Env, Stbl)
+        end,
+        case (Vinfo =:= nil orelse Vinfo =:= []) of
+            true -> {values, OwnerKey, Seen};
+            false ->
+                Ok2 = case (OwnerKey =:= nil orelse OwnerKey =:= []) of
+                    true -> al_at(Vinfo, 6);
+                    false -> OwnerKey
+                end,
+                case (not (Ok2 =:= al_at(Vinfo, 6))) of
+                    true -> {values, OwnerKey, Seen};
+                    false ->
+                        {values, _Tm, Mem} = xar_resolve_mod_sym(Vraw, nil, Env, Stbl),
+                        Bare = case (Mem =:= nil orelse Mem =:= []) of
+                            true -> Vraw;
+                            false -> Mem
+                        end,
+                        {values, Ok2, al_put(Seen, string:lowercase(Bare), true)}
+                end
+        end
+    end.
+
+%% Fold `xar-kt-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+% local
+xar_kt_collect_pat_adt_list(Pats, Env, Stbl, OwnerKey, Seen) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> {values, OwnerKey, Seen};
+        false ->
+            {values, Ok2, Seen2} = xar_kt_collect_pat_adt(al_car(Pats), Env, Stbl, OwnerKey, Seen),
+            xar_kt_collect_pat_adt_list(al_cdr(Pats), Env, Stbl, Ok2, Seen2)
+    end.
+
 %% Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 % local
 xar_kt_collect_adt_covered(Clauses, Env, Stbl, OwnerKey, Seen) ->
@@ -381,34 +490,11 @@ xar_kt_collect_adt_covered(Clauses, Env, Stbl, OwnerKey, Seen) ->
                 true -> xar_kt_collect_adt_covered(al_cdr(Clauses), Env, Stbl, OwnerKey, Seen);
                 false ->
                     {values, Pat, HasG, _G, _B} = xar_split_match_clause(Cl),
-                    Vraw = case ((not al_truthy(HasG)) andalso is_atom(Pat)) of
-                        true -> al_str(Pat);
-                        false -> case ((not al_truthy(HasG)) andalso
-                            (is_list(Pat) andalso Pat =/= []) andalso
-                            is_atom(al_car(Pat)) andalso
-                            al_truthy(xar_all_p(al_cdr(Pat), fun(A) -> xar_kt_plain_var_pat_p(A, Env, Stbl) end))) of
-                            true -> al_str(al_car(Pat));
-                            false -> nil
-                        end
-                    end,
-                    Vinfo = case (Vraw =:= nil orelse Vraw =:= []) of
-                        true -> nil;
-                        false -> xar_kt_prescan_lookup("__kt_adts", Vraw, Env, Stbl)
-                    end,
-                    case (Vinfo =:= nil orelse Vinfo =:= []) of
+                    case al_truthy(HasG) of
                         true -> xar_kt_collect_adt_covered(al_cdr(Clauses), Env, Stbl, OwnerKey, Seen);
                         false ->
-                            Ok2 = case (OwnerKey =:= nil orelse OwnerKey =:= []) of
-                                true -> al_at(Vinfo, 6);
-                                false -> OwnerKey
-                            end,
-                            xar_kt_collect_adt_covered(
-                                al_cdr(Clauses),
-                                Env,
-                                Stbl,
-                                Ok2,
-                                al_put(Seen, string:lowercase(Vraw), true)
-                            )
+                            {values, Ok2, Seen2} = xar_kt_collect_pat_adt(Pat, Env, Stbl, OwnerKey, Seen),
+                            xar_kt_collect_adt_covered(al_cdr(Clauses), Env, Stbl, Ok2, Seen2)
                     end
             end
     end.
@@ -429,17 +515,23 @@ xar_kt_adt_exhaustive_p(Clauses, Env, Stbl) ->
             end
     end.
 
-%% Extract a deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
+%% Extract a canonical deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
 % local
 xar_kt_pat_head_key(Pat, Env, Stbl) ->
-    case (is_atom(Pat) andalso (not al_null(xar_kt_prescan_lookup("__kt_adts", al_str(Pat), Env, Stbl)))) of
-        true -> ("adt:" ++ string:lowercase(al_str(Pat)));
-        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-            is_atom(al_car(Pat)) andalso
-            (not al_null(xar_kt_prescan_lookup("__kt_adts", al_str(al_car(Pat)), Env, Stbl)))) of
-            true -> ("adt:" ++ string:lowercase(al_str(al_car(Pat))));
+    Vraw = case is_atom(Pat) of
+        true -> al_str(Pat);
+        false -> case ((is_list(Pat) andalso Pat =/= []) andalso is_atom(al_car(Pat))) of
+            true -> al_str(al_car(Pat));
             false -> nil
         end
+    end,
+    Vinfo = case (Vraw =:= nil orelse Vraw =:= []) of
+        true -> nil;
+        false -> xar_kt_prescan_lookup("__kt_adts", Vraw, Env, Stbl)
+    end,
+    case (Vinfo =:= nil orelse Vinfo =:= []) of
+        true -> nil;
+        false -> ("adt:" ++ al_at(Vinfo, 6) ++ ":" ++ al_at(Vinfo, 2))
     end.
 
 %% Verify that all `match` clauses are unguarded, subject-compatible, and have distinct ADT branch heads.
@@ -885,10 +977,148 @@ xar_kt_render_match_when_clauses(Scrut, Clauses, Mode, Lvl, Env, Stbl, IsAdt, Ha
             end
     end.
 
+%% Check whether any pattern in `pats` binds a variable in Kotlin matching.
+% local
+% -spec xar_kt_pats_any_bind_p(any(), any(), any()) -> boolean().
+xar_kt_pats_any_bind_p(Pats, Env, Stbl) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> nil;
+        false -> case al_truthy(xar_kt_pat_has_bind_p(al_car(Pats), Env, Stbl)) of
+            true -> true;
+            false -> xar_kt_pats_any_bind_p(al_cdr(Pats), Env, Stbl)
+        end
+    end.
+
+%% Return true when a Kotlin match pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+% local
+% -spec xar_kt_pat_has_bind_p(any(), any(), any()) -> boolean().
+xar_kt_pat_has_bind_p(Pat, Env, Stbl) ->
+    case is_atom(Pat) of
+        true -> Nm = al_str(Pat),
+        ((not (Nm =:= "_")) andalso
+            (not (Nm =:= "nil")) andalso
+            (not (Nm =:= "t")) andalso
+            al_null(xar_kt_prescan_lookup("__kt_adts", Nm, Env, Stbl)));
+        false -> case (not (is_list(Pat) andalso Pat =/= [])) of
+            true -> nil;
+            false -> case (is_atom(al_car(Pat)) andalso (al_car(Pat) =:= quote)) of
+                true -> nil;
+                false -> xar_kt_pats_any_bind_p(al_cdr(Pat), Env, Stbl)
+            end
+        end
+    end.
+
+%% Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+% local
+xar_kt_rev_prepend(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xar_kt_rev_prepend(al_cdr(Xs), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Flatten expanded alternatives of a binding `(or ...)` pattern for Kotlin matching.
+% local
+xar_kt_expand_or_alts(Alts, Env, Stbl, Acc) ->
+    case (Alts =:= nil orelse Alts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xar_kt_expand_or_alts(
+                al_cdr(Alts),
+                Env,
+                Stbl,
+                xar_kt_rev_prepend(xar_kt_expand_binding_or_pat(al_car(Alts), Env, Stbl), Acc)
+            )
+    end.
+
+%% Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+% local
+xar_kt_pat_prod_one(H, TailCombos, Acc) ->
+    case (TailCombos =:= nil orelse TailCombos =:= []) of
+        true -> Acc;
+        false -> xar_kt_pat_prod_one(H, al_cdr(TailCombos), al_cons(al_cons(H, al_car(TailCombos)), Acc))
+    end.
+
+%% Compute the Cartesian product of head pattern choices and tail argument combinations.
+% local
+xar_kt_pat_product(Heads, TailCombos, Acc) ->
+    case (Heads =:= nil orelse Heads =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xar_kt_pat_product(al_cdr(Heads), TailCombos, xar_kt_pat_prod_one(al_car(Heads), TailCombos, Acc))
+    end.
+
+%% Expand each sub-pattern of a compound pattern into argument-list combinations.
+% local
+xar_kt_expand_pat_args(Args, Env, Stbl) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> [nil];
+        false ->
+            Hs = xar_kt_expand_binding_or_pat(al_car(Args), Env, Stbl),
+            Tcs = xar_kt_expand_pat_args(al_cdr(Args), Env, Stbl),
+            case ((is_list(Hs) andalso Hs =/= []) andalso
+                al_null(al_cdr(Hs)) andalso
+                (is_list(Tcs) andalso Tcs =/= []) andalso
+                al_null(al_cdr(Tcs))) of
+                true -> [al_cons(al_car(Hs), al_car(Tcs))];
+                false -> xar_kt_pat_product(Hs, Tcs, nil)
+            end
+    end.
+
+%% Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+% local
+xar_kt_expand_binding_or_pat(Pat, Env, Stbl) ->
+    case ((not (is_list(Pat) andalso Pat =/= [])) orelse
+        (not is_atom(al_car(Pat))) orelse
+        (al_car(Pat) =:= quote)) of
+        true -> [Pat];
+        false -> case (al_car(Pat) =:= 'or') of
+            true -> case al_truthy(xar_kt_pats_any_bind_p(al_cdr(Pat), Env, Stbl)) of
+                true -> xar_kt_expand_or_alts(al_cdr(Pat), Env, Stbl, nil);
+                false -> [Pat]
+            end;
+            false -> case (not al_truthy(xar_kt_pats_any_bind_p(al_cdr(Pat), Env, Stbl))) of
+                true -> [Pat];
+                false -> Combos = xar_kt_expand_pat_args(al_cdr(Pat), Env, Stbl),
+                case ((is_list(Combos) andalso Combos =/= []) andalso al_null(al_cdr(Combos))) of
+                    true -> [Pat];
+                    false -> xar_map_list(Combos, fun(As) -> al_cons(al_car(Pat), As) end)
+                end
+            end
+        end
+    end.
+
+%% Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+% local
+xar_kt_prepend_expanded(Pats, Tail, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> Acc;
+        false -> xar_kt_prepend_expanded(al_cdr(Pats), Tail, al_cons(al_cons(al_car(Pats), Tail), Acc))
+    end.
+
+%% Expand Kotlin match clauses containing binding `(or ...)` patterns into separate per-alternative clauses.
+% local
+xar_kt_expand_match_clauses(Clauses, Env, Stbl, Acc) ->
+    case (Clauses =:= nil orelse Clauses =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Cl = al_car(Clauses),
+            case (not (is_list(Cl) andalso Cl =/= [])) of
+                true -> xar_kt_expand_match_clauses(al_cdr(Clauses), Env, Stbl, al_cons(Cl, Acc));
+                false ->
+                    Pats = xar_kt_expand_binding_or_pat(al_car(Cl), Env, Stbl),
+                    xar_kt_expand_match_clauses(
+                        al_cdr(Clauses),
+                        Env,
+                        Stbl,
+                        xar_kt_prepend_expanded(Pats, al_cdr(Cl), Acc)
+                    )
+            end
+    end.
+
 %% Render `(match scrut ...)` as Kotlin `when (scrut)` when unguarded/distinct or `when { ... }` otherwise.
 % local
 % -spec xar_kt_render_match_stmt(any(), any(), string(), integer(), any(), any()) -> string().
-xar_kt_render_match_stmt(Scrut, Clauses, Mode, Lvl, Env, Stbl) ->
+xar_kt_render_match_stmt(Scrut, RawClauses, Mode, Lvl, Env, Stbl) ->
+    Clauses = xar_kt_expand_match_clauses(RawClauses, Env, Stbl, nil),
     Pad = xar_kt_indent(Lvl),
     Sstr = xar_indent_cont(xar_kt_render_expr(Scrut, Env, Stbl), Pad),
     IsAdt = xar_match_adt_in_p(Clauses, Env, Stbl),
@@ -1009,13 +1239,13 @@ xar_kt_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                 case (not al_truthy(xar_proper_list_p(Bnds))) of
                                     true -> xar_kt_render_stmts(Body, Mode, Lvl, Env, Stbl, Acc);
                                     false ->
-                                        {values, Pbnds, Env2} = xar_kt_let_prep_loop(Bnds, Env, Env, Stbl, nil),
+                                        {values, Pbnds, Env2, Stbl2} = xar_kt_let_prep_loop(Bnds, Body, Env, Env, Stbl, nil),
                                         Cmt = case (Hn =:= "par-let") of
                                             true -> (xar_kt_indent(Lvl) ++ "// par-let\n");
                                             false -> ""
                                         end,
                                         Bstr = (Cmt ++ xar_kt_emit_let_bnds(Pbnds, Lvl, nil)),
-                                        xar_kt_render_stmts(Body, Mode, Lvl, Env2, Stbl, al_cons(Bstr, Acc))
+                                        xar_kt_render_stmts(Body, Mode, Lvl, Env2, Stbl2, al_cons(Bstr, Acc))
                                 end
                         end;
                         false -> case (Hn =:= "let*") of
@@ -1030,26 +1260,20 @@ xar_kt_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                     case (not al_truthy(xar_proper_list_p(Bnds_1))) of
                                         true -> xar_kt_render_stmts(Body_1, Mode, Lvl, Env, Stbl, Acc);
                                         false ->
-                                            {values, Env2_1, Bstr_1} = xar_kt_letstar_emit_loop(Bnds_1, Lvl, Env, Stbl, nil),
-                                            xar_kt_render_stmts(Body_1, Mode, Lvl, Env2_1, Stbl, al_cons(Bstr_1, Acc))
+                                            {values, Env2_1, Stbl2_1, Bstr_1} = xar_kt_letstar_emit_loop(Bnds_1, Body_1, Lvl, Env, Stbl, nil),
+                                            xar_kt_render_stmts(Body_1, Mode, Lvl, Env2_1, Stbl2_1, al_cons(Bstr_1, Acc))
                                     end
                             end;
                             false -> case al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) of
                                 true -> case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
                                     true -> bytes_concat(lists:reverse(al_cons(xar_kt_emit_pass(Mode, Lvl), Acc)));
                                     false ->
-                                        {values, Env2_2, Bstr_2} = xar_kt_emit_mvlet(al_car(Args), al_car(al_cdr(Args)), Lvl, Env, Stbl),
-                                        xar_kt_render_stmts(
-                                            case al_null(al_cdr(al_cdr(Args))) of
-                                                true -> [nil];
-                                                false -> al_cdr(al_cdr(Args))
-                                            end,
-                                            Mode,
-                                            Lvl,
-                                            Env2_2,
-                                            Stbl,
-                                            al_cons(Bstr_2, Acc)
-                                        )
+                                        Body_2 = case al_null(al_cdr(al_cdr(Args))) of
+                                            true -> [nil];
+                                            false -> al_cdr(al_cdr(Args))
+                                        end,
+                                        {values, Env2_2, Bstr_2} = xar_kt_emit_mvlet(al_car(Args), al_car(al_cdr(Args)), Body_2, Lvl, Env, Stbl),
+                                        xar_kt_render_stmts(Body_2, Mode, Lvl, Env2_2, Stbl, al_cons(Bstr_2, Acc))
                                 end;
                                 false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 2)) of
                                     true -> Els = case al_pairp(al_cdr(al_cdr(Args))) of
@@ -1277,17 +1501,22 @@ xar_kt_render_fn_body(Body, RetMode, RetAnn, Lvl, Ens, Env1, Stbl) ->
             (ResBind ++ xar_kt_render_contracts(Ens, "check", "ensures", Lvl, EnvEns, Stbl, nil) ++ Pad ++ "return " ++ ResNm ++ "\n")
     end.
 
-%% Record `Boolean`-typed Kotlin parameters in `stbl["__kt_lbools"]` so conditions test them directly without `!= null`.
-% local
-xar_kt_record_bool_params(Pnames, Ptypes, Stbl) ->
+%% Record `Boolean` and `String`-typed Kotlin parameters in `stbl` so conditions and `len` lower natively.
+xar_kt_record_param_types(Pnames, Ptypes, Stbl) ->
     case ((Pnames =:= nil orelse Pnames =:= []) orelse (Ptypes =:= nil orelse Ptypes =:= [])) of
         true -> Stbl;
         false ->
-            S1 = case (al_car(Ptypes) =:= "Boolean") of
-                true -> xar_kt_put_in(Stbl, "__kt_lbools", al_car(Pnames), true);
+            Nm = al_car(Pnames),
+            Ty = al_car(Ptypes),
+            S1 = case (Ty =:= "Boolean") of
+                true -> xar_kt_put_in(Stbl, "__kt_lbools", Nm, true);
                 false -> Stbl
             end,
-            xar_kt_record_bool_params(al_cdr(Pnames), al_cdr(Ptypes), S1)
+            S2 = case al_truthy(xar_kt_is_string_ty_p(Ty)) of
+                true -> xar_kt_put_in(S1, "__kt_lstrs", Nm, true);
+                false -> S1
+            end,
+            xar_kt_record_param_types(al_cdr(Pnames), al_cdr(Ptypes), S2)
     end.
 
 %% Render a `def`/`def-`/`defun`/`defmacro` form as an idiomatic Kotlin `fun` or `private fun`.
@@ -1330,7 +1559,8 @@ xar_kt_render_defun_env(Form, KindTag, Lvl, Env0, Stbl) ->
                 false -> {values, nil, nil, nil}
             end,
             {values, Pnames, Ptypes, HasRest, ParamReqs, UniqPs, Env1} = xar_kt_bind_params(Params, (KindTag =:= "macro"), Env0, StblTp),
-            StblFn = xar_kt_record_bool_params(Pnames, Ptypes, al_put(StblTp, "__kt_lbools", #{})),
+            StblM = al_put(al_put(al_put(StblTp, "__kt_lbools", #{}), "__kt_lstrs", #{}), "__kt_muts", xar_sk_collect_muts(Body, #{})),
+            StblFn = xar_kt_record_param_types(Pnames, Ptypes, StblM),
             Reqs = xar_append_fast(ParamReqs, Reqs0),
             Ens = case al_truthy(HasRpred) of
                 true -> al_cons(Rpred, Ens0);
@@ -1752,9 +1982,9 @@ xar_kt_render_top_form(F, Lvl, Env, Stbl, Annotate, Docmap, DocPfx, Idx) ->
                                 false -> case (Hn =:= "export") of
                                     true -> (Pad ++ "// export: " ++ xar_sanitize_comment(string_join(xar_export_names(al_cdr(F), nil), ", "), nil) ++ "\n\n");
                                     false -> case (Hn =:= "extern-c") of
-                                        true -> xar_render_extern_c(F, Env, "kotlin");
+                                        true -> xar_kt_indent_block(xar_render_extern_c(F, Env, "kotlin"), Pad);
                                         false -> case (Hn =:= "export-c") of
-                                            true -> xar_render_export_c(F, Env, "kotlin");
+                                            true -> xar_kt_indent_block(xar_render_export_c(F, Env, "kotlin"), Pad);
                                             false -> case (Hn =:= "import") of
                                                 true -> xar_kt_render_import(al_cdr(F), Lvl, Stbl);
                                                 false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
@@ -1883,14 +2113,48 @@ xar_kt_collect_field_names(Fields, Kw, Acc) ->
             xar_kt_collect_field_names(al_cdr(Fields), Kw, al_cons(Fnm, Acc))
     end.
 
-%% Register Kotlin `<struct>-<field>` accessors and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
+%% Check whether a raw Alien type expression denotes a `String` type (including refined `(str ...)` and `'sym`).
+% local
+% -spec xar_kt_alien_str_ty_p(any()) -> boolean().
+xar_kt_alien_str_ty_p(Ty) ->
+    case is_atom(Ty) of
+        true -> {values, _B, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+        ((Nm =:= "str") orelse
+            (Nm =:= "string") orelse
+            (Nm =:= "slice") orelse
+            (Nm =:= "sym") orelse
+            (Nm =:= "symbol"));
+        false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
+            true -> true;
+            false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                true -> Hn = string:lowercase(al_str(al_car(Ty))),
+                case ((Hn =:= "str") orelse
+                    (Hn =:= "string") orelse
+                    (Hn =:= "slice") orelse
+                    (Hn =:= "sym") orelse
+                    (Hn =:= "symbol")) of
+                    true -> true;
+                    false -> case ((Hn =:= "?") andalso al_pairp(al_cdr(Ty))) of
+                        true -> xar_kt_alien_str_ty_p(al_car(al_cdr(Ty)));
+                        false -> case (Hn =:= "or") of
+                            true -> (not al_null(xar_t12_sym_union_names(xar_flatten_or_args(al_cdr(Ty)))));
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Register Kotlin `<struct>-<field>` accessors, string-field markers, and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
 % local
 % -spec xar_kt_prescan_struct_fields(any(), string(), any(), any(), any()) -> any().
 xar_kt_prescan_struct_fields(ModPfx, Slow, Fields, Kw, Stbl) ->
     case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> Stbl;
         false ->
-            {values, Fsym, _Ht, _Ty} = xar_split_typed_item(al_car(Fields)),
+            {values, Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),
             Flow = string:lowercase(al_str(Fsym)),
             Fnm = xar_kt_field_ident(al_str(Fsym), Kw),
             Akey = case (ModPfx =:= nil orelse ModPfx =:= []) of
@@ -1903,7 +2167,11 @@ xar_kt_prescan_struct_fields(ModPfx, Slow, Fields, Kw, Stbl) ->
             end,
             S1 = xar_kt_put_in(Stbl, "__kt_accs", Akey, Fnm),
             S2 = xar_kt_put_in(S1, "__kt_upds", Ukey, Fnm),
-            xar_kt_prescan_struct_fields(ModPfx, Slow, al_cdr(Fields), Kw, S2)
+            S3 = case (al_truthy(HasTy) andalso al_truthy(xar_kt_alien_str_ty_p(Ty))) of
+                true -> xar_kt_put_in(S2, "__kt_saccs", Akey, true);
+                false -> S2
+            end,
+            xar_kt_prescan_struct_fields(ModPfx, Slow, al_cdr(Fields), Kw, S3)
     end.
 
 %% Register Kotlin ADT variant constructors `(vec mod owner variant-class is-zero is-data-object field-names owner-key)` in `stbl`.
@@ -1947,7 +2215,39 @@ xar_kt_prescan_data_variants(Vs, ModPfx, Tname, Okey, IsObjOk, Kw, Stbl) ->
             xar_kt_prescan_data_variants(al_cdr(Vs), ModPfx, Tname, Okey, IsObjOk, Kw, S1)
     end.
 
-%% Prescan structs, ADTs, and `-> bool` functions across top-level and inline module forms.
+%% Register `-> bool` and `-> str` trait method signatures in `stbl` for Kotlin expression type tracking.
+% local
+xar_kt_prescan_trait_methods(Ms, ModPfx, Stbl) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Stbl;
+        false ->
+            {values, Mraw, _Ps, HasRet, Ret} = xar_trait_method_parts(al_car(Ms)),
+            Mkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                true -> string:lowercase(Mraw);
+                false -> (ModPfx ++ "/" ++ string:lowercase(Mraw))
+            end,
+            IsB = case al_truthy(HasRet) of
+                true ->
+                    case is_atom(Ret) of
+                        true ->
+                            xar_str_eq2(string:lowercase(al_str(Ret)), "bool", "boolean");
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            IsS = case al_truthy(HasRet) of true -> xar_kt_alien_str_ty_p(Ret); false -> nil end,
+            S1 = case al_truthy(IsB) of
+                true -> xar_kt_put_in(Stbl, "__kt_bfns", Mkey, true);
+                false -> Stbl
+            end,
+            S2 = case al_truthy(IsS) of
+                true -> xar_kt_put_in(S1, "__kt_sfns", Mkey, true);
+                false -> S1
+            end,
+            xar_kt_prescan_trait_methods(al_cdr(Ms), ModPfx, S2)
+    end.
+
+%% Prescan structs, ADTs, traits/impls, and `-> bool`/`-> str` functions across top-level and inline module forms.
 % local
 xar_kt_prescan_extras(Forms, ModPfx, Kw, Stbl) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -1963,70 +2263,83 @@ xar_kt_prescan_extras(Forms, ModPfx, Kw, Stbl) ->
                     case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
                         true -> S1 = xar_kt_prescan_extras(al_cdr(al_cdr(F)), string:lowercase(al_str(al_car(al_cdr(F)))), Kw, Stbl),
                         xar_kt_prescan_extras(Rem, ModPfx, Kw, S1);
-                        false -> case ((Flen >= 3) andalso
-                            ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
-                            al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
-                            true -> {values, _Fsym, Fraw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
-                            {values, HasRet, RawRet, _Hc, _Cs, _Rq, _En, _Dc, _Bd} = xar_split_defun_parts_ev(al_cdr(al_cdr(al_cdr(F))), nil),
-                            IsB = case al_truthy(HasRet) of
-                                true ->
-                                    case is_atom(RawRet) of
-                                        true ->
-                                            xar_str_eq2(string:lowercase(al_str(RawRet)), "bool", "boolean");
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end,
-                            Fkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                true -> string:lowercase(Fraw);
-                                false -> (ModPfx ++ "/" ++ string:lowercase(Fraw))
-                            end,
-                            S1_1 = case al_truthy(IsB) of
-                                true -> xar_kt_put_in(Stbl, "__kt_bfns", Fkey, true);
-                                false -> Stbl
-                            end,
+                        false -> case al_truthy(xar_impl_form_p(F)) of
+                            true -> S1_1 = xar_kt_prescan_extras(xar_impl_members(F), ModPfx, Kw, Stbl),
                             xar_kt_prescan_extras(Rem, ModPfx, Kw, S1_1);
-                            false -> case (al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) andalso
-                                (Flen >= 2) andalso
-                                (is_atom(al_car(al_cdr(F))) orelse
-                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                true -> {values, _Ssym, Sraw, _Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                Slow = string:lowercase(Sraw),
-                                Menv = xar_env_with_mod(xar_kt_env_empty(Stbl), ModPfx, #{}, #{}),
-                                Sname = xar_kt_lookup_pascal(Sraw, Menv, Stbl, Kw),
-                                Fields = xar_struct_fields_ctx(F, Stbl, #{}, xar_env_to_mod_ctx(Menv)),
-                                Mkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                    true -> ("make-" ++ Slow);
-                                    false -> (ModPfx ++ "/make-" ++ Slow)
-                                end,
-                                Pkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                    true -> (Slow ++ "-p");
-                                    false -> (ModPfx ++ "/" ++ Slow ++ "-p")
-                                end,
-                                S1_2 = xar_kt_put_in(Stbl, "__kt_ctors", Mkey, al_vec([ModPfx, Sname])),
-                                _Th1 = Sname,
-                                _Th2 = al_vec([ModPfx, _Th1]),
-                                _Th3 = xar_kt_put_in(S1_2, "__kt_preds", Pkey, _Th2),
-                                _Th4 = xar_kt_prescan_struct_fields(ModPfx, Slow, Fields, Kw, _Th3),
-                                xar_kt_prescan_extras(Rem, ModPfx, Kw, _Th4);
-                                false -> case ((Hn =:= "data") andalso
-                                    (Flen >= 3) andalso
-                                    (is_atom(al_car(al_cdr(F))) orelse
-                                        (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                    true -> {values, _Tsym, Traw, Tparams} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                    {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
-                                    Menv_1 = xar_env_with_mod(xar_kt_env_empty(Stbl), ModPfx, #{}, #{}),
-                                    Tname = xar_kt_lookup_pascal(Traw, Menv_1, Stbl, Kw),
-                                    Tlow = string:lowercase(Traw),
-                                    Okey = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                        true -> Tlow;
-                                        false -> (ModPfx ++ "/" ++ Tlow)
+                            false -> case al_truthy(xar_trait_form_p(F)) of
+                                true -> S1_2 = xar_kt_prescan_trait_methods(xar_trait_methods(F), ModPfx, Stbl),
+                                xar_kt_prescan_extras(Rem, ModPfx, Kw, S1_2);
+                                false -> case ((Flen >= 3) andalso
+                                    ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                                    al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
+                                    true -> {values, _Fsym, Fraw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
+                                    {values, HasRet, RawRet, _Hc, _Cs, _Rq, _En, _Dc, _Bd} = xar_split_defun_parts_ev(al_cdr(al_cdr(al_cdr(F))), nil),
+                                    IsB = case al_truthy(HasRet) of
+                                        true ->
+                                            case is_atom(RawRet) of
+                                                true ->
+                                                    xar_str_eq2(string:lowercase(al_str(RawRet)), "bool", "boolean");
+                                                false -> nil
+                                            end;
+                                        false -> nil
                                     end,
-                                    Vs = al_cdr(al_cdr(F)),
-                                    IsObjOk = ((Tvars =:= nil orelse Tvars =:= []) orelse (not al_truthy(xar_kt_contra_ty_p(Vs, Tpset)))),
-                                    S1_3 = xar_kt_prescan_data_variants(Vs, ModPfx, Tname, Okey, IsObjOk, Kw, Stbl),
-                                    xar_kt_prescan_extras(Rem, ModPfx, Kw, S1_3);
-                                    false -> xar_kt_prescan_extras(Rem, ModPfx, Kw, Stbl)
+                                    IsS = case al_truthy(HasRet) of true -> xar_kt_alien_str_ty_p(RawRet); false -> nil end,
+                                    Fkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                        true -> string:lowercase(Fraw);
+                                        false -> (ModPfx ++ "/" ++ string:lowercase(Fraw))
+                                    end,
+                                    S1_3 = case al_truthy(IsB) of
+                                        true -> xar_kt_put_in(Stbl, "__kt_bfns", Fkey, true);
+                                        false -> Stbl
+                                    end,
+                                    S2 = case al_truthy(IsS) of
+                                        true -> xar_kt_put_in(S1_3, "__kt_sfns", Fkey, true);
+                                        false -> S1_3
+                                    end,
+                                    xar_kt_prescan_extras(Rem, ModPfx, Kw, S2);
+                                    false -> case (al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) andalso
+                                        (Flen >= 2) andalso
+                                        (is_atom(al_car(al_cdr(F))) orelse
+                                            (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                        true -> {values, _Ssym, Sraw, _Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                        Slow = string:lowercase(Sraw),
+                                        Menv = xar_env_with_mod(xar_kt_env_empty(Stbl), ModPfx, #{}, #{}),
+                                        Sname = xar_kt_lookup_pascal(Sraw, Menv, Stbl, Kw),
+                                        Fields = xar_struct_fields_ctx(F, Stbl, #{}, xar_env_to_mod_ctx(Menv)),
+                                        Mkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                            true -> ("make-" ++ Slow);
+                                            false -> (ModPfx ++ "/make-" ++ Slow)
+                                        end,
+                                        Pkey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                            true -> (Slow ++ "-p");
+                                            false -> (ModPfx ++ "/" ++ Slow ++ "-p")
+                                        end,
+                                        S1_4 = xar_kt_put_in(Stbl, "__kt_ctors", Mkey, al_vec([ModPfx, Sname])),
+                                        _Th1 = Sname,
+                                        _Th2 = al_vec([ModPfx, _Th1]),
+                                        _Th3 = xar_kt_put_in(S1_4, "__kt_preds", Pkey, _Th2),
+                                        _Th4 = xar_kt_prescan_struct_fields(ModPfx, Slow, Fields, Kw, _Th3),
+                                        xar_kt_prescan_extras(Rem, ModPfx, Kw, _Th4);
+                                        false -> case ((Hn =:= "data") andalso
+                                            (Flen >= 3) andalso
+                                            (is_atom(al_car(al_cdr(F))) orelse
+                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                            true -> {values, _Tsym, Traw, Tparams} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                            {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
+                                            Menv_1 = xar_env_with_mod(xar_kt_env_empty(Stbl), ModPfx, #{}, #{}),
+                                            Tname = xar_kt_lookup_pascal(Traw, Menv_1, Stbl, Kw),
+                                            Tlow = string:lowercase(Traw),
+                                            Okey = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                true -> Tlow;
+                                                false -> (ModPfx ++ "/" ++ Tlow)
+                                            end,
+                                            Vs = al_cdr(al_cdr(F)),
+                                            IsObjOk = ((Tvars =:= nil orelse Tvars =:= []) orelse (not al_truthy(xar_kt_contra_ty_p(Vs, Tpset)))),
+                                            S1_5 = xar_kt_prescan_data_variants(Vs, ModPfx, Tname, Okey, IsObjOk, Kw, Stbl),
+                                            xar_kt_prescan_extras(Rem, ModPfx, Kw, S1_5);
+                                            false -> xar_kt_prescan_extras(Rem, ModPfx, Kw, Stbl)
+                                        end
+                                    end
                                 end
                             end
                         end

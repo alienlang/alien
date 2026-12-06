@@ -17,6 +17,32 @@
                (text-muted) "\">" (xesc text) "</text>")
           acc))
 
+  ;; Tests whether the ratio between v and every drawn reference in refs is finite and >= 1.0051.
+  (def- stack-refs-finite-ratio-p (v above refs)
+    (if (null refs)
+      t
+      (let* ((rv (at (car refs) 0))
+             (r (if above (f64/ v rv) (f64/ rv v))))
+        (if (and (f64-finite-p r) (f64-ge r 1.0051))
+          (stack-refs-finite-ratio-p v above (cdr refs))
+          nil))))
+
+  ;; Builds a width-checked verbal note, avoiding bsvg/vis-verbal-note when v/ref overflows f64 to infinity.
+  (def- stack-verbal-note (v win drawn-refs above-v below-v bw-max note-fs)
+    (cond
+      ((or (null v) (null win) (null drawn-refs))
+       (bsvg/vis-verbal-note v win drawn-refs above-v below-v nil bw-max note-fs))
+      ((stack-refs-finite-ratio-p v (f64> v (cdr win)) drawn-refs)
+       (bsvg/vis-verbal-note v win drawn-refs above-v below-v nil bw-max note-fs))
+      ((f64> v (cdr win))
+       (bsvg/vis-pick-fitting
+         (list "gap too large to show on a linear chart" "gap too large for a linear chart" "gap too large")
+         note-fs bw-max))
+      (t
+       (bsvg/vis-pick-fitting
+         (list "too small to show on a linear chart" "too small for a linear chart" "too small")
+         note-fs bw-max))))
+
   ;; Emits all single-series rows (linear bars inside win, verbal note outside win) with configurable pitch and bar height.
   (def- emit-stack-panel-rows (rows idx px py0 stride bar-h panel-w win drawn-refs above-v below-v fmt-fn acc)
     (if (null rows)
@@ -31,7 +57,7 @@
              (vstr (funcall fmt-fn v))
              (acc2 (if (and (pos-f64-p v) (not (bsvg/vis-in-window-p v win)))
                      (bsvg/emit-verbal-track-row px panel-w ry lbl vstr
-                       (bsvg/vis-verbal-note v win drawn-refs above-v below-v nil bw-max 8.8)
+                       (stack-verbal-note v win drawn-refs above-v below-v bw-max 8.8)
                        "10.6" (if bold "700" "600") (if bold (text-primary) (text-secondary))
                        "10.6" "700" (if bold (arm-color "alien_pure") (text-primary))
                        13.0 "8.8" acc)
@@ -89,6 +115,18 @@
                      (t i)))))
       (if (fx= n 0) "" (sub tr 0 (funcall scan scan 0 0)))))
 
+  ;; Tests whether a/b is a finite positive ratio >= 1.0051 (displaying >= 1.01x) with no upper cutoff.
+  (def- stack-beats-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b)
+         (let ((r (f64/ a b)))
+           (and (f64-finite-p r) (f64-ge r 1.0051)))))
+
+  ;; Tests whether a exceeds b by >= 1.0051x, including positive ratios that overflow f64 to infinity.
+  (def- stack-faster-any-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b)
+         (let ((r (f64/ a b)))
+           (or (not (f64-finite-p r)) (f64-ge r 1.0051)))))
+
   ;; ===========================================================================
   ;; Chart 9: AlienDB vs. 6 Open-Source Databases (2x2 Grid, Linear Scale)
   ;; ===========================================================================
@@ -114,40 +152,75 @@
   (def- db-fmt-ms (v)
     (cond
       ((null v) "n/a")
-      ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "ms"))
+      ((or (f64-ge v 1.0e10) (f64-ge (round-even-f64 v 0) 1.0e9)) (conc-fmt-sci v "ms"))
       (t (cat (fmt2c v) " ms"))))
 
   ;; Comparator sorting (val . label) database competitor pairs ascending by latency.
   (def- db-pair-le (a b)
     (f64-le (car a) (car b)))
 
-  ;; Builds a dynamic speedup callout badge comparing AlienDB against beaten open-source databases in rows, or nil.
+  ;; Builds a neutral slate badge when at least one competitor beats Alien, width-checked against 354 px.
+  (def- db-loss-badge (al beaten losses tot mdot-sep)
+    (let* ((n-beat (length beaten))
+           (n-loss (length losses))
+           (best-loss (car losses))
+           (lead-r (if (stack-beats-p al (car best-loss))
+                     (ml-fmt-x2 (f64/ al (car best-loss)))
+                     nil))
+           (cands (if (fx> n-beat 0)
+                    (keep-some
+                      (list
+                        (if (not (null lead-r))
+                          (cat "Faster than " (str n-beat) " of " (str tot)
+                               mdot-sep (cdr best-loss) " leads (" lead-r ")")
+                          nil)
+                        (cat "Faster than " (str n-beat) " of " (str tot)
+                             " (" (str n-loss) " faster)")))
+                    (keep-some
+                      (list
+                        (if (not (null lead-r))
+                          (cat (cdr best-loss) " faster (" lead-r ")"
+                               mdot-sep "trails " (str n-loss) " of " (str tot))
+                          nil)
+                        (cat "Trails " (str n-loss) " of " (str tot) " competitors"))))))
+      (cons nil (bsvg/vis-pick-fitting cands 9.0 344.0))))
+
+  ;; Builds a dynamic speedup callout badge comparing AlienDB/AlienDW against competitors, using neutral slate when trailing.
   (def- db-panel-badge (rows)
     (let* ((al-list (lfilter-map (lambda (r) (if (and (at r 4) (pos-f64-p (at r 2))) (at r 2) nil)) rows))
            (al (if (null al-list) nil (car al-list))))
       (if (not (pos-f64-p al))
         nil
-        (let* ((beaten (sort-by
-                         (lfilter-map
-                           (lambda (r)
-                             (let ((v (at r 2)))
-                               (if (and (not (at r 4)) (conc-beats-p v al))
-                                 (cons v (bsvg/vis-short-label (at r 1)))
-                                 nil)))
-                           rows)
-                         db-pair-le))
+        (let* ((others (lfilter-map
+                         (lambda (r)
+                           (let ((v (at r 2)))
+                             (if (and (not (at r 4)) (pos-f64-p v))
+                               (cons v (bsvg/vis-short-label (at r 1)))
+                               nil)))
+                         rows))
+               (tot (length others))
+               (beaten (sort-by (lfilter-map (lambda (p) (if (stack-beats-p (car p) al) p nil)) others) db-pair-le))
+               (losses (sort-by (lfilter-map (lambda (p) (if (stack-faster-any-p al (car p)) p nil)) others) db-pair-le))
                (n (length beaten))
                (mdot-sep (cat " " (u-mdot) " ")))
           (cond
+            ((fx= tot 0) nil)
+            ((not (null losses)) (db-loss-badge al beaten losses tot mdot-sep))
             ((fx= n 0) nil)
             ((fx= n 1)
-             (let ((p0 (car beaten)))
-               (cons t (cat (ml-fmt-x2 (f64/ (car p0) al)) " faster than " (cdr p0)))))
+             (let* ((p0 (car beaten))
+                    (r0 (ml-fmt-x2 (f64/ (car p0) al))))
+               (cons t (bsvg/vis-pick-fitting
+                         (list (cat r0 " faster than " (cdr p0)) (cat r0 " vs " (cdr p0)))
+                         9.0 344.0))))
             ((fx= n 2)
-             (let ((p0 (nth 0 beaten))
-                   (p1 (nth 1 beaten)))
-               (cons t (cat (ml-fmt-x2 (f64/ (car p0) al)) " faster vs " (cdr p0)
-                            mdot-sep (ml-fmt-x2 (f64/ (car p1) al)) " vs " (cdr p1)))))
+             (let* ((p0 (nth 0 beaten))
+                    (p1 (nth 1 beaten))
+                    (r0 (ml-fmt-x2 (f64/ (car p0) al)))
+                    (r1 (ml-fmt-x2 (f64/ (car p1) al)))
+                    (c1 (cat r0 " faster vs " (cdr p0) mdot-sep r1 " vs " (cdr p1)))
+                    (c2 (cat r0 (u-ndash) r1 " faster (" r0 " vs " (cdr p0) ")")))
+               (cons t (bsvg/vis-pick-fitting (list c1 c2) 9.0 344.0))))
             (t
              (let* ((p0 (nth 0 beaten))
                     (p1 (nth 1 beaten))
@@ -155,9 +228,11 @@
                     (r0 (ml-fmt-x2 (f64/ (car p0) al)))
                     (r1 (ml-fmt-x2 (f64/ (car p1) al)))
                     (rl (ml-fmt-x2 (f64/ (car pl) al)))
+                    (rng (if (equal r0 rl) r0 (cat r0 (u-ndash) rl)))
                     (c1 (cat r0 " faster vs " (cdr p0) mdot-sep r1 " vs " (cdr p1) mdot-sep rl " vs " (cdr pl)))
-                    (c2 (cat r0 (u-ndash) rl " faster (" r0 " vs " (cdr p0) ")")))
-               (cons t (if (fx<= (utf8-char-len c1) 64) c1 c2)))))))))
+                    (c2 (cat rng " faster (" r0 " vs " (cdr p0) ")"))
+                    (c3 (cat rng " faster")))
+               (cons t (bsvg/vis-pick-fitting (list c1 c2 c3) 9.0 344.0)))))))))
 
   ;; Builds the optional footer note for AlienDB from platform, 8-shard ACR, and M4 Pro JSON metadata.
   (def- db-footer-text (db mdot-sep)
@@ -167,14 +242,16 @@
            (acr-al (valid-pos-float (jget-raw acr "aliendb_acr_ms")))
            (acr-sq (valid-pos-float (jget-raw acr "sqlite3_pthreads_ms")))
            (acr-tag (cond
-                      ((and (pos-f64-p acr-al) (pos-f64-p acr-sq))
-                       (cat "8-shard ACR W5: " (fmt2 acr-al) " ms (" (ml-fmt-x (f64/ acr-sq acr-al)) " SQLite3)"))
-                      ((pos-f64-p acr-al) (cat "8-shard ACR W5: " (fmt2 acr-al) " ms"))
+                      ((stack-beats-p acr-sq acr-al)
+                       (cat "8-shard ACR W5: " (db-fmt-ms acr-al) " (" (ml-fmt-x (f64/ acr-sq acr-al)) " SQLite3)"))
+                      ((stack-beats-p acr-al acr-sq)
+                       (cat "8-shard ACR W5: " (db-fmt-ms acr-al) " (" (ml-fmt-x (f64/ acr-al acr-sq)) " slower than SQLite3)"))
+                      ((pos-f64-p acr-al) (cat "8-shard ACR W5: " (db-fmt-ms acr-al)))
                       (t nil)))
            (m4 (j/jget-map db "mobile_m4_pro" (map)))
            (m4-w1 (j/jget-map m4 "w1_pk_500k_ms" (map)))
            (m4-al (valid-pos-float (jget-raw m4-w1 "aliendb")))
-           (m4-tag (if (pos-f64-p m4-al) (cat "M4 Pro W1: " (fmt2 m4-al) " ms") nil))
+           (m4-tag (if (pos-f64-p m4-al) (cat "M4 Pro W1: " (db-fmt-ms m4-al)) nil))
            (parts (keep-some (list "Source: bench/db/results.json" (if (fx> (len plat) 0) plat nil) acr-tag m4-tag))))
       (string-join parts mdot-sep)))
 
@@ -264,21 +341,40 @@
   (def- web-fmt-rate (v unit)
     (cond
       ((null v) "n/a")
-      ((f64-ge (round-even-f64 (f64/ v 1000000.0) 1) 1000.0) (conc-fmt-sci v unit))
+      ((or (f64-ge v 1.0e10) (f64-ge (round-even-f64 (f64/ v 1000000.0) 1) 1000.0)) (conc-fmt-sci v unit))
       ((f64-ge (round-even-f64 (f64/ v 1000.0) 1) 1000.0) (cat (fmt1 (f64/ v 1000000.0)) "M " unit))
       ((f64-ge (round-even-f64 v 0) 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k " unit))
       (t (cat (fmt0 v) " " unit))))
 
-  ;; Formats AlienWeb vs one competitor as "<ratio> <label>" when faster, else "<pct>% of <label>".
+  ;; Formats AlienWeb vs one competitor as "<ratio> <label>" when faster, else "<pct>% of <label>", guarding f64 overflow.
   (def- web-cmp-seg (al base lbl)
-    (cond
-      ((not (and (pos-f64-p al) (pos-f64-p base))) nil)
-      ((conc-beats-p al base) (cat (fmt-ratio al base 2) " " lbl))
-      (t
-       (let ((pct (round-even-int (f64* (f64/ al base) 100.0))))
-         (cat (str pct) "% of " lbl)))))
+    (if (not (and (pos-f64-p al) (pos-f64-p base)))
+      nil
+      (let ((r (f64/ al base)))
+        (cond
+          ((not (f64-finite-p r)) nil)
+          ((f64-ge r 1.0051) (cat (ml-fmt-x2 r) " " lbl))
+          (t
+           (let ((pct-f (f64* r 100.0)))
+             (if (f64-finite-p pct-f)
+               (cat (str (round-even-int pct-f)) "% of " lbl)
+               nil)))))))
 
-  ;; Builds an honest dynamic callout badge showing AlienWeb vs Go, Node.js, and percentage of minimal C -O3.
+  ;; Formats AlienWeb vs C as "<ratio> C" at >= 10x or "<pct>% of C" below 10x, guarding f64 overflow.
+  (def- web-c-seg (al cv)
+    (if (not (and (pos-f64-p al) (pos-f64-p cv)))
+      nil
+      (let ((r (f64/ al cv)))
+        (cond
+          ((not (f64-finite-p r)) nil)
+          ((f64-ge r 10.0) (cat (ml-fmt-x2 r) " C"))
+          (t
+           (let ((pct-f (f64* r 100.0)))
+             (if (f64-finite-p pct-f)
+               (cat (str (round-even-int pct-f)) "% of C")
+               nil)))))))
+
+  ;; Builds an honest width-checked callout badge showing AlienWeb vs Go, Node.js, and minimal C -O3.
   (def- web-panel-badge (web wkey alien-key)
     (let* ((al0 (get-web-rate web wkey alien-key))
            (al (if (pos-f64-p al0) al0 (get-web-rate web wkey "alien")))
@@ -289,15 +385,19 @@
         nil
         (let* ((g-seg (web-cmp-seg al gv "Go"))
                (n-seg (web-cmp-seg al nv "Node.js"))
-               (c-seg (if (pos-f64-p cv)
-                        (cat (str (round-even-int (f64* (f64/ al cv) 100.0))) "% of C")
-                        nil))
+               (c-seg (web-c-seg al cv))
                (parts (keep-some (list g-seg n-seg c-seg)))
-               (pos (or (conc-beats-p al gv) (conc-beats-p al nv)
+               (pos (or (stack-beats-p al gv) (stack-beats-p al nv)
                         (and (pos-f64-p cv) (f64-ge al cv)))))
           (if (null parts)
             nil
-            (cons pos (string-join parts (cat " " (u-mdot) " "))))))))
+            (let* ((mdot-sep (cat " " (u-mdot) " "))
+                   (full (string-join parts mdot-sep))
+                   (two (if (>= (length parts) 2)
+                          (string-join (list (nth 0 parts) (nth 1 parts)) mdot-sep)
+                          full))
+                   (one (car parts)))
+              (cons pos (bsvg/vis-pick-fitting (list full two one) 9.0 344.0))))))))
 
   ;; Builds the optional footer note for AlienWeb including W4 default 16 KiB nursery throughput when present.
   (def- web-footer-text (web mdot-sep)
@@ -305,10 +405,10 @@
            (plat (conc-safe-str (jget-raw meta "platform") ""))
            (def4 (get-web-rate web "w4_ssr_html" "alien"))
            (c4 (get-web-rate web "w4_ssr_html" "c"))
+           (c4-seg (web-c-seg def4 c4))
            (def-tag (cond
-                      ((and (pos-f64-p def4) (pos-f64-p c4))
-                       (cat "W4 default 16 KiB: " (web-fmt-rate def4 "pages/s")
-                            " (" (str (round-even-int (f64* (f64/ def4 c4) 100.0))) "% of C)"))
+                      ((and (pos-f64-p def4) (not (null c4-seg)))
+                       (cat "W4 default 16 KiB: " (web-fmt-rate def4 "pages/s") " (" c4-seg ")"))
                       ((pos-f64-p def4) (cat "W4 default 16 KiB: " (web-fmt-rate def4 "pages/s")))
                       (t nil)))
            (parts (keep-some
@@ -389,20 +489,30 @@
     (let* ((q6-al (get-db-ms dw "q6_asof_join_t1" "aliendw"))
            (q6-pl (get-db-ms dw "q6_asof_join_t1" "polars"))
            (q6-dk (get-db-ms dw "q6_asof_join_t1" "duckdb"))
+           (q6-pl-ok (stack-beats-p q6-pl q6-al))
+           (q6-dk-ok (stack-beats-p q6-dk q6-al))
            (q6-tag (cond
-                     ((and (pos-f64-p q6-al) (pos-f64-p q6-pl) (pos-f64-p q6-dk))
-                      (cat "Q6 ASOF: " (fmt2 q6-al) " ms (" (ml-fmt-x2 (f64/ q6-pl q6-al)) " Polars, "
+                     ((and q6-pl-ok q6-dk-ok)
+                      (cat "Q6 ASOF: " (db-fmt-ms q6-al) " (" (ml-fmt-x2 (f64/ q6-pl q6-al)) " Polars, "
                            (ml-fmt-x2 (f64/ q6-dk q6-al)) " DuckDB)"))
-                     ((pos-f64-p q6-al) (cat "Q6 ASOF: " (fmt2 q6-al) " ms"))
+                     (q6-pl-ok
+                      (cat "Q6 ASOF: " (db-fmt-ms q6-al) " (" (ml-fmt-x2 (f64/ q6-pl q6-al)) " Polars)"))
+                     (q6-dk-ok
+                      (cat "Q6 ASOF: " (db-fmt-ms q6-al) " (" (ml-fmt-x2 (f64/ q6-dk q6-al)) " DuckDB)"))
+                     ((pos-f64-p q6-al) (cat "Q6 ASOF: " (db-fmt-ms q6-al)))
                      (t nil)))
            (q7-al (get-db-ms dw "q7_alndw1_mmap_q1" "aliendw_mmap"))
            (q7-dk (get-db-ms dw "q7_alndw1_mmap_q1" "duckdb_parquet"))
            (q7-df (get-db-ms dw "q7_alndw1_mmap_q1" "datafusion_parquet"))
            (q7-tag (cond
-                     ((and (pos-f64-p q7-al) (pos-f64-p q7-dk) (pos-f64-p q7-df))
-                      (cat "Q7 ALNDW1 mmap: " (fmt2 q7-al) " ms (" (ml-fmt-x2 (f64/ q7-dk q7-al))
-                           (u-ndash) (ml-fmt-x2 (f64/ q7-df q7-al)) " Parquet)"))
-                     ((pos-f64-p q7-al) (cat "Q7 ALNDW1 mmap: " (fmt2 q7-al) " ms"))
+                     ((and (stack-beats-p q7-dk q7-al) (stack-beats-p q7-df q7-al))
+                      (let* ((r-dk (f64/ q7-dk q7-al))
+                             (r-df (f64/ q7-df q7-al))
+                             (s-lo (ml-fmt-x2 (f64-min r-dk r-df)))
+                             (s-hi (ml-fmt-x2 (f64-max r-dk r-df)))
+                             (rng (if (equal s-lo s-hi) s-lo (cat s-lo (u-ndash) s-hi))))
+                        (cat "Q7 ALNDW1 mmap: " (db-fmt-ms q7-al) " (" rng " Parquet)")))
+                     ((pos-f64-p q7-al) (cat "Q7 ALNDW1 mmap: " (db-fmt-ms q7-al)))
                      (t nil)))
            (parts (keep-some (list "Source: bench/dw/results.json" q6-tag q7-tag))))
       (string-join parts mdot-sep)))
@@ -464,7 +574,7 @@
       (bsvg/svg-finish (emit-stack-footer "568.0" "9.3" (dw-footer-text dw mdot-sep) acc7))))
 
   ;; ===========================================================================
-  ;; Chart 11: Alien-ML vs. PyTorch on NVIDIA A100-80GB (1x2 Paired Panels)
+  ;; Chart 12: Alien-ML vs. PyTorch on NVIDIA A100-80GB (1x2 Paired Panels)
   ;; ===========================================================================
 
   ;; Reads one paired (aln-ms . pt-ms) latency from head_to_head.<model>.<dtype>.<phase>.<cell>.
@@ -496,9 +606,30 @@
       ((or (pos-f64-p (at (car rows) 1)) (pos-f64-p (at (car rows) 2))) t)
       (t (a100-rows-any-p (cdr rows)))))
 
-  ;; Builds the dynamic A100 badge combining chart speedup range with full-sweep win counts from all_win_summary.
+  ;; Tallies paired A100 latency rows (aln . pt) into #(total wins losses ties win-pairs) using stack-beats-p.
+  (def- a100-tally-loop (pairs total wins losses ties win-rev)
+    (if (null pairs)
+      (vec total wins losses ties (reverse win-rev))
+      (let* ((pr (car pairs))
+             (al (car pr))
+             (pt (cdr pr)))
+        (if (and (pos-f64-p al) (pos-f64-p pt))
+          (cond
+            ((stack-beats-p pt al)
+             (a100-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
+            ((stack-beats-p al pt)
+             (a100-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            ((not (f64-finite-p (f64/ pt al)))
+             (a100-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
+            ((not (f64-finite-p (f64/ al pt)))
+             (a100-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            (t
+             (a100-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
+          (a100-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+
+  ;; Builds the dynamic A100 badge combining chart speedup range with verified full-sweep win counts.
   (def- a100-panel-badge (pairs a100 kind win-key pt-key tie-key show-pt-zero)
-    (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
+    (let* ((res (a100-tally-loop pairs 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))
            (losses (at res 2))
@@ -508,20 +639,30 @@
            (sw-aln (valid-nonneg-int (jget-raw ws win-key)))
            (sw-pt (valid-nonneg-int (jget-raw ws pt-key)))
            (sw-tie (valid-nonneg-int (jget-raw ws tie-key)))
-           (sw-tag (if (and (not (null sw-aln)) (not (null sw-pt)) (not (null sw-tie))
-                            (> (+ sw-aln (+ sw-pt sw-tie)) 0))
+           (sw-ok (and (not (null sw-aln)) (not (null sw-pt)) (not (null sw-tie))
+                       (> (+ sw-aln (+ sw-pt sw-tie)) 0)
+                       (>= sw-aln wins)
+                       (>= sw-pt losses)))
+           (sw-tag (if sw-ok
                      (let ((sw-tot (+ sw-aln (+ sw-pt sw-tie))))
                        (cat (str sw-aln) "/" (str sw-tot) " " kind " wins"
                             (if (and show-pt-zero (= sw-pt 0)) " (0 PT wins)" "")))
                      nil))
-           (mdot-sep (cat " " (u-mdot) " ")))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (positive (and (fx> wins 0) (fx> wins losses))))
       (cond
         ((fx= total 0) nil)
         ((fx> wins 0)
-         (let ((rstr (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
-           (cons t (if (null sw-tag)
-                     (cat "Alien faster on " (str wins) " of " (str total) " (" rstr ")")
-                     (cat rstr " faster" mdot-sep sw-tag)))))
+         (let* ((rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+                (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
+                (txt (cond
+                       ((and positive (not (null sw-tag)) (fx> (len rstr) 0))
+                        (cat rstr " faster" mdot-sep sw-tag))
+                       ((and positive (not (null sw-tag)))
+                        sw-tag)
+                       (t
+                        (cat "Alien faster on " (str wins) " of " (str total) rtag)))))
+           (cons positive txt)))
         ((fx> ties 0) (cons nil (cat "Parity on " (str ties) " of " (str total))))
         (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
 
@@ -546,8 +687,8 @@
                             "vs PyTorch torch.compile + CUDA Graphs" par-tag leak-tag))))
         (string-join parts mdot-sep))))
 
-  ;; Builds the A100 chart footer from git commit, GPU hardware model, process count, and TF32 setting.
-  (def- a100-footer-text (a100 mdot-sep)
+  ;; Builds the A100 chart footer from git commit, GPU hardware model, sweep tag (when data present), and TF32 setting.
+  (def- a100-footer-text (a100 has-any mdot-sep)
     (let* ((prov (j/jget-map a100 "provenance" (map)))
            (commit-raw (conc-safe-str (jget-raw prov "git_commit") ""))
            (commit (if (fx> (len commit-raw) 8) (sub commit-raw 0 8) commit-raw))
@@ -559,12 +700,12 @@
            (sw (j/jget-map a100 "software" (map)))
            (tf32 (jget-bool-tri sw "tf32_enabled"))
            (tf32-tag (cond ((eq tf32 'false) "TF32 disabled") ((eq tf32 'true) "TF32 enabled") (t nil)))
+           (sweep-tag (if has-any "60-cell Llama-3 sweep (BF16, W8A16, W4A16, F32)" nil))
            (parts (keep-some
-                    (list src-tag (if (fx> (len gpu) 0) gpu nil)
-                          "60-cell Llama-3 sweep (BF16, W8A16, W4A16, F32)" tf32-tag))))
+                    (list src-tag (if (fx> (len gpu) 0) gpu nil) sweep-tag tf32-tag))))
       (string-join parts mdot-sep)))
 
-  ;; Builds Chart 11: 1x2 linear-scale Alien-ML vs PyTorch inference comparison on NVIDIA A100-80GB.
+  ;; Builds Chart 12: 1x2 linear-scale Alien-ML vs PyTorch inference comparison on NVIDIA A100-80GB.
   (def build-svg-ml-a100 (a100)
     (let* ((w 820)
            (h 420)
@@ -619,6 +760,6 @@
            (acc5 (bsvg/emit-ml-paired-panel p2 y1 pw ph "Prefill Latency, S=512 (ms)"
                    (cat "Linear scale" mdot-sep "W4A16 on own scale" mdot-sep "Lower is better")
                    pf-groups 56.0 31.5 5.5 9.5 11.5 16.0 ml-fmt-ms pf-badge acc4)))
-      (bsvg/svg-finish (emit-stack-footer "406.0" "9.4" (a100-footer-text a100 mdot-sep) acc5))))
+      (bsvg/svg-finish (emit-stack-footer "406.0" "9.4" (a100-footer-text a100 has-any mdot-sep) acc5))))
 
 )

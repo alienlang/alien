@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -136,6 +136,37 @@ def xar_sk_make_optional(inner: str) -> str:
 def xar_sk_sym_cmt(names) -> str:
     joined = string_join(xar_map_list(names, (lambda n: ("'" + n))), " | ")
     return (" /* " + xar_sk_sanitize_blk_cmt(joined) + " */")
+
+# Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks.
+def xar_sk_collect_muts(forms, acc) -> dict[Any, Any]:
+    if (not pairp(forms)):
+        return acc
+    else:
+        a = head(forms)
+        if symbolp(a):
+            if al_eq(a, sym("quote")):
+                return acc
+            elif (al_eq(a, sym("setq")) and pairp(tail(forms)) and symbolp(head(tail(forms)))):
+                s = str(head(tail(forms)))
+                acc1 = (acc if (s in acc) else map_put(acc, s, True))
+                return xar_sk_collect_muts(tail(tail(forms)), acc1)
+            else:
+                return xar_sk_collect_muts(tail(forms), acc)
+        elif pairp(a):
+            return xar_sk_collect_muts(tail(forms), xar_sk_collect_muts(a, acc))
+        else:
+            return xar_sk_collect_muts(tail(forms), acc)
+
+# Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter.
+def xar_sk_sym_mut_p(sym_2, scope_forms, key: str, stbl) -> bool:
+    if (not symbolp(sym_2)):
+        return None
+    else:
+        m = (None if (stbl is None) else stbl.get(key))
+        if (m is None):
+            return al_bool((str(sym_2) in xar_sk_collect_muts(scope_forms, {})))
+        else:
+            return (al_bool((str(sym_2) in m)) and al_bool((str(sym_2) in xar_sk_collect_muts(scope_forms, {}))))
 
 # Return the set of Swift reserved keywords escaped with backticks when used as identifiers.
 def xar_sw_kw_map() -> dict[Any, Any]:

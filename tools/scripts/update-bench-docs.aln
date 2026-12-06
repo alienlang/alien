@@ -435,7 +435,7 @@
         r
         (preflight-safe-outputs (cdr outputs) root)))))
 
-  ;; Loads an optional JSON input file with fail-closed semantics when required or non-regular on disk.
+;; Loads an optional JSON input file with fail-closed semantics when required or non-regular on disk.
 (def- load-optional-json (path required label) (!fs-ro !try)
   (cond
     ((sh/file-p path) (load-json-object path label))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 88 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -111,25 +111,26 @@ function xarKtEmitPass(mode: string, lvl: bigint): string {
   }
 }
 
-/** Format a single Kotlin local `val` binding line, emitting a bare expression for `_` discards. */
+/** Format a single Kotlin local `val` or mutable `var` binding line, emitting a bare expression for `_` discards. */
 // local
-function xarKtEmitLetLine(nm: string, rstr: string, tyS: unknown, isU: boolean, pad: string): string {
+function xarKtEmitLetLine(nm: string, rstr: string, tyS: unknown, isMut: boolean, isU: boolean, pad: string): string {
   const r2 = xarIndentCont(rstr, pad);
+  const kw = (al_truthy(isMut) ? "var " : "val ");
   const ucmt = (al_truthy(isU) ? " // !unique" : "");
   if (al_equal(nm, "_")) {
     return (pad + r2 + ucmt + "\n");
   } else if ((!(tyS === null))) {
-    return (pad + "val " + nm + ": " + tyS + " = " + r2 + ucmt + "\n");
+    return (pad + kw + nm + ": " + tyS + " = " + r2 + ucmt + "\n");
   } else {
-    return (pad + "val " + nm + " = " + r2 + ucmt + "\n");
+    return (pad + kw + nm + " = " + r2 + ucmt + "\n");
   }
 }
 
 /** Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Kotlin names. */
 // local
-function xarKtLetPrepLoop(bnds: unknown, outerEnv: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
+function xarKtLetPrepLoop(bnds: unknown, body: unknown, outerEnv: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
   if ((bnds === null)) {
-    return [reverse(acc), env];
+    return [reverse(acc), env, stbl];
   } else {
     const b = head(bnds);
     const lhs = (pairp(b) ? head(b) : b);
@@ -138,28 +139,35 @@ function xarKtLetPrepLoop(bnds: unknown, outerEnv: unknown, env: unknown, stbl: 
     const [sym_2, hasTy, ty] = xarSplitLetLhs(lhs);
     const [nm, env2] = xarKtEnvAllocWild(sym_2, env);
     const tyS = (al_truthy(hasTy) ? xarKtRenderType(ty, xarEnvKw(env), outerEnv, stbl) : null);
+    const isMut = xarSkSymMutP(sym_2, body, "__kt_muts", stbl);
     const isU = (al_truthy(hasTy) ? xarTyIsUniqueP(ty) : null);
-    return xarKtLetPrepLoop(tail(bnds), outerEnv, env2, stbl, cons([nm, rstr, tyS, isU], acc));
+    const isStr = (
+      (!(al_equal(nm, "_")))
+        ? (stringp(tyS) ? xarKtIsStringTyP(tyS) : xarKtStrExprP(rhs, outerEnv, stbl))
+        : null
+    );
+    const stbl2 = (al_truthy(isStr) ? xarKtPutIn(stbl, "__kt_lstrs", nm, true) : stbl);
+    return xarKtLetPrepLoop(tail(bnds), body, outerEnv, env2, stbl2, cons([nm, rstr, tyS, isMut, isU], acc));
   }
 }
 
-/** Emit prepared Kotlin `val` declarations at the requested indentation level. */
+/** Emit prepared Kotlin `val`/`var` declarations at the requested indentation level. */
 // local
 function xarKtEmitLetBnds(pbnds: unknown, lvl: bigint, acc: unknown): string {
   if ((pbnds === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const b = head(pbnds);
-    const line = xarKtEmitLetLine(al_at(b, 0n), al_at(b, 1n), al_at(b, 2n), al_at(b, 3n), xarKtIndent(lvl));
+    const line = xarKtEmitLetLine(al_at(b, 0n), al_at(b, 1n), al_at(b, 2n), al_at(b, 3n), al_at(b, 4n), xarKtIndent(lvl));
     return xarKtEmitLetBnds(tail(pbnds), lvl, cons(line, acc));
   }
 }
 
-/** Emit sequential `let*` bindings in Kotlin, extending lexical scope after each binding. */
+/** Emit sequential `let*` bindings in Kotlin, extending lexical scope and string-type tracking after each binding. */
 // local
-function xarKtLetstarEmitLoop(bnds: unknown, lvl: bigint, env: unknown, stbl: unknown, acc: unknown): unknown {
+function xarKtLetstarEmitLoop(bnds: unknown, body: unknown, lvl: bigint, env: unknown, stbl: unknown, acc: unknown): unknown {
   if ((bnds === null)) {
-    return [env, bytesConcat(reverse(acc))];
+    return [env, stbl, bytesConcat(reverse(acc))];
   } else {
     const b = head(bnds);
     const lhs = (pairp(b) ? head(b) : b);
@@ -167,10 +175,32 @@ function xarKtLetstarEmitLoop(bnds: unknown, lvl: bigint, env: unknown, stbl: un
     const rstr = xarKtRenderExpr(rhs, env, stbl);
     const [sym_2, hasTy, ty] = xarSplitLetLhs(lhs);
     const tyS = (al_truthy(hasTy) ? xarKtRenderType(ty, xarEnvKw(env), env, stbl) : null);
+    const isMut = xarSkSymMutP(sym_2, cons(tail(bnds), body), "__kt_muts", stbl);
     const isU = (al_truthy(hasTy) ? xarTyIsUniqueP(ty) : null);
     const [nm, env2] = xarKtEnvAllocWild(sym_2, env);
-    const line = xarKtEmitLetLine(nm, rstr, tyS, isU, xarKtIndent(lvl));
-    return xarKtLetstarEmitLoop(tail(bnds), lvl, env2, stbl, cons(line, acc));
+    const isStr = (
+      (!(al_equal(nm, "_")))
+        ? (stringp(tyS) ? xarKtIsStringTyP(tyS) : xarKtStrExprP(rhs, env, stbl))
+        : null
+    );
+    const stbl2 = (al_truthy(isStr) ? xarKtPutIn(stbl, "__kt_lstrs", nm, true) : stbl);
+    const line = xarKtEmitLetLine(nm, rstr, tyS, isMut, isU, xarKtIndent(lvl));
+    return xarKtLetstarEmitLoop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc));
+  }
+}
+
+/** Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`. */
+// local
+function xarKtMvletAnyMutP(vars: unknown, body: unknown, stbl: unknown): boolean {
+  if ((vars === null)) {
+    return null;
+  } else {
+    const [sym_2, _ht, _ty] = xarSplitLetLhs(head(vars));
+    if (al_truthy(xarSkSymMutP(sym_2, body, "__kt_muts", stbl))) {
+      return true;
+    } else {
+      return xarKtMvletAnyMutP(tail(vars), body, stbl);
+    }
   }
 }
 
@@ -186,17 +216,18 @@ function xarKtMvletBindLoop(vars: unknown, env: unknown, acc: unknown): unknown 
   }
 }
 
-/** Emit a Kotlin destructuring `val (a, b) = ...` declaration for `mv-let`/`bind`. */
+/** Emit a Kotlin destructuring `val (a, b) = ...` (or `var` when mutated) declaration for `mv-let`/`bind`. */
 // local
-function xarKtEmitMvlet(vars: unknown, prod: unknown, lvl: bigint, env: unknown, stbl: unknown): unknown {
+function xarKtEmitMvlet(vars: unknown, prod: unknown, body: unknown, lvl: bigint, env: unknown, stbl: unknown): unknown {
   const pad = xarKtIndent(lvl);
   if (((vars === null) || (!al_truthy(xarProperListP(vars))))) {
     return [env, xarKtEmitRetStr(xarKtRenderExpr(prod, env, stbl), "void", lvl)];
   } else {
     const [nms, env2] = xarKtMvletBindLoop(vars, env, null);
     const rhs = xarIndentCont(xarKtRenderExpr(prod, env, stbl), pad);
+    const kw = (al_truthy(xarKtMvletAnyMutP(vars, body, stbl)) ? "var " : "val ");
     const lhs = ((tail(nms) === null) ? head(nms) : ("(" + stringJoin(nms, ", ") + ")"));
-    return [env2, (pad + "val " + lhs + " = " + rhs + "\n")];
+    return [env2, (pad + kw + lhs + " = " + rhs + "\n")];
   }
 }
 
@@ -316,10 +347,7 @@ function xarKtRenderCaseStmt(key: unknown, clauses: unknown, mode: string, lvl: 
   return (pad + "when (" + kstr + ") {\n" + xarKtRenderCaseClauses(clauses, mode, al_wrap((lvl + 1n)), env, stbl, null, null) + pad + "}\n");
 }
 
-/**
- * Check whether a single pattern can be used directly as a Kotlin `when (expr)` subject branch (no nested conditions).
- * Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor).
- */
+/** Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor). */
 // local
 function xarKtPlainVarPatP(p: unknown, env: unknown, stbl: unknown): boolean {
   return (
@@ -362,6 +390,47 @@ function xarKtWhenSubjPatP(pat: unknown, env: unknown, stbl: unknown): boolean {
   }
 }
 
+/** Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names. */
+// local
+function xarKtCollectPatAdt(pat: unknown, env: unknown, stbl: unknown, ownerKey: unknown, seen: unknown): unknown {
+  if ((pairp(pat) && symbolp(head(pat)) && al_eq(head(pat), sym("or")))) {
+    return xarKtCollectPatAdtList(tail(pat), env, stbl, ownerKey, seen);
+  } else {
+    const vraw = (symbolp(pat) ? al_str(pat) : ((pairp(pat) &&
+      symbolp(head(pat)) &&
+      al_truthy(xarAllP(
+        tail(pat),
+        ((a) => {
+          return xarKtPlainVarPatP(a, env, stbl);
+        })
+      ))) ? al_str(head(pat)) : null));
+    const vinfo = ((vraw === null) ? null : xarKtPrescanLookup("__kt_adts", vraw, env, stbl));
+    if ((vinfo === null)) {
+      return [ownerKey, seen];
+    } else {
+      const ok2 = ((ownerKey === null) ? al_at(vinfo, 6n) : ownerKey);
+      if ((!(al_equal(ok2, al_at(vinfo, 6n))))) {
+        return [ownerKey, seen];
+      } else {
+        const [_tm, mem] = xarResolveModSym(vraw, null, env, stbl);
+        const bare = ((mem === null) ? vraw : mem);
+        return [ok2, mapPut(seen, stringDowncase(bare), true)];
+      }
+    }
+  }
+}
+
+/** Fold `xar-kt-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern. */
+// local
+function xarKtCollectPatAdtList(pats: unknown, env: unknown, stbl: unknown, ownerKey: unknown, seen: unknown): unknown {
+  if ((pats === null)) {
+    return [ownerKey, seen];
+  } else {
+    const [ok2, seen2] = xarKtCollectPatAdt(head(pats), env, stbl, ownerKey, seen);
+    return xarKtCollectPatAdtList(tail(pats), env, stbl, ok2, seen2);
+  }
+}
+
 /** Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness. */
 // local
 function xarKtCollectAdtCovered(clauses: unknown, env: unknown, stbl: unknown, ownerKey: unknown, seen: unknown): unknown {
@@ -373,21 +442,11 @@ function xarKtCollectAdtCovered(clauses: unknown, env: unknown, stbl: unknown, o
       return xarKtCollectAdtCovered(tail(clauses), env, stbl, ownerKey, seen);
     } else {
       const [pat, hasG, _g, _b] = xarSplitMatchClause(cl);
-      const vraw = (((!al_truthy(hasG)) && symbolp(pat)) ? al_str(pat) : (((!al_truthy(hasG)) &&
-        pairp(pat) &&
-        symbolp(head(pat)) &&
-        al_truthy(xarAllP(
-          tail(pat),
-          ((a) => {
-            return xarKtPlainVarPatP(a, env, stbl);
-          })
-        ))) ? al_str(head(pat)) : null));
-      const vinfo = ((vraw === null) ? null : xarKtPrescanLookup("__kt_adts", vraw, env, stbl));
-      if ((vinfo === null)) {
+      if (al_truthy(hasG)) {
         return xarKtCollectAdtCovered(tail(clauses), env, stbl, ownerKey, seen);
       } else {
-        const ok2 = ((ownerKey === null) ? al_at(vinfo, 6n) : ownerKey);
-        return xarKtCollectAdtCovered(tail(clauses), env, stbl, ok2, mapPut(seen, stringDowncase(vraw), true));
+        const [ok2, seen2] = xarKtCollectPatAdt(pat, env, stbl, ownerKey, seen);
+        return xarKtCollectAdtCovered(tail(clauses), env, stbl, ok2, seen2);
       }
     }
   }
@@ -414,17 +473,15 @@ function xarKtAdtExhaustiveP(clauses: unknown, env: unknown, stbl: unknown): boo
   }
 }
 
-/** Extract a deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default). */
+/** Extract a canonical deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default). */
 // local
 function xarKtPatHeadKey(pat: unknown, env: unknown, stbl: unknown): unknown {
-  if ((symbolp(pat) && (!(xarKtPrescanLookup("__kt_adts", al_str(pat), env, stbl) === null)))) {
-    return ("adt:" + stringDowncase(al_str(pat)));
-  } else if ((pairp(pat) &&
-    symbolp(head(pat)) &&
-    (!(xarKtPrescanLookup("__kt_adts", al_str(head(pat)), env, stbl) === null)))) {
-    return ("adt:" + stringDowncase(al_str(head(pat))));
-  } else {
+  const vraw = (symbolp(pat) ? al_str(pat) : ((pairp(pat) && symbolp(head(pat))) ? al_str(head(pat)) : null));
+  const vinfo = ((vraw === null) ? null : xarKtPrescanLookup("__kt_adts", vraw, env, stbl));
+  if ((vinfo === null)) {
     return null;
+  } else {
+    return ("adt:" + al_at(vinfo, 6n) + ":" + al_at(vinfo, 2n));
   }
 }
 
@@ -754,9 +811,156 @@ function xarKtRenderMatchWhenClauses(scrut: string, clauses: unknown, mode: stri
   }
 }
 
+/** Check whether any pattern in `pats` binds a variable in Kotlin matching. */
+// local
+function xarKtPatsAnyBindP(pats: unknown, env: unknown, stbl: unknown): boolean {
+  if ((pats === null)) {
+    return null;
+  } else if (al_truthy(xarKtPatHasBindP(head(pats), env, stbl))) {
+    return true;
+  } else {
+    return xarKtPatsAnyBindP(tail(pats), env, stbl);
+  }
+}
+
+/** Return true when a Kotlin match pattern binds at least one variable (excluding wildcards, literals, and ADT constructors). */
+// local
+function xarKtPatHasBindP(pat: unknown, env: unknown, stbl: unknown): boolean {
+  if (symbolp(pat)) {
+    const nm = al_str(pat);
+    return (
+      al_bool((!(al_equal(nm, "_")))) &&
+      (
+        al_bool((!(al_equal(nm, "nil")))) &&
+        (
+          al_bool((!(al_equal(nm, "t")))) &&
+          al_bool((xarKtPrescanLookup("__kt_adts", nm, env, stbl) === null))
+        )
+      )
+    );
+  } else if ((!pairp(pat))) {
+    return null;
+  } else if ((symbolp(head(pat)) && al_eq(head(pat), sym("quote")))) {
+    return null;
+  } else {
+    return xarKtPatsAnyBindP(tail(pat), env, stbl);
+  }
+}
+
+/** Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation. */
+// local
+function xarKtRevPrepend(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xarKtRevPrepend(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Flatten expanded alternatives of a binding `(or ...)` pattern for Kotlin matching. */
+// local
+function xarKtExpandOrAlts(alts: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((alts === null)) {
+    return reverse(acc);
+  } else {
+    return xarKtExpandOrAlts(tail(alts), env, stbl, xarKtRevPrepend(xarKtExpandBindingOrPat(head(alts), env, stbl), acc));
+  }
+}
+
+/** Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`. */
+// local
+function xarKtPatProdOne(h: unknown, tailCombos: unknown, acc: unknown): unknown {
+  if ((tailCombos === null)) {
+    return acc;
+  } else {
+    return xarKtPatProdOne(h, tail(tailCombos), cons(cons(h, head(tailCombos)), acc));
+  }
+}
+
+/** Compute the Cartesian product of head pattern choices and tail argument combinations. */
+// local
+function xarKtPatProduct(heads: unknown, tailCombos: unknown, acc: unknown): unknown {
+  if ((heads === null)) {
+    return reverse(acc);
+  } else {
+    return xarKtPatProduct(tail(heads), tailCombos, xarKtPatProdOne(head(heads), tailCombos, acc));
+  }
+}
+
+/** Expand each sub-pattern of a compound pattern into argument-list combinations. */
+// local
+function xarKtExpandPatArgs(args: unknown, env: unknown, stbl: unknown): unknown {
+  if ((args === null)) {
+    return [null];
+  } else {
+    const hs = xarKtExpandBindingOrPat(head(args), env, stbl);
+    const tcs = xarKtExpandPatArgs(tail(args), env, stbl);
+    if ((pairp(hs) && (tail(hs) === null) && pairp(tcs) && (tail(tcs) === null))) {
+      return [cons(head(hs), head(tcs))];
+    } else {
+      return xarKtPatProduct(hs, tcs, null);
+    }
+  }
+}
+
+/** Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact. */
+// local
+function xarKtExpandBindingOrPat(pat: unknown, env: unknown, stbl: unknown): unknown {
+  if (((!pairp(pat)) || (!symbolp(head(pat))) || al_eq(head(pat), sym("quote")))) {
+    return [pat];
+  } else if (al_eq(head(pat), sym("or"))) {
+    if (al_truthy(xarKtPatsAnyBindP(tail(pat), env, stbl))) {
+      return xarKtExpandOrAlts(tail(pat), env, stbl, null);
+    } else {
+      return [pat];
+    }
+  } else if ((!(al_truthy(xarKtPatsAnyBindP(tail(pat), env, stbl))))) {
+    return [pat];
+  } else {
+    const combos = xarKtExpandPatArgs(tail(pat), env, stbl);
+    if ((pairp(combos) && (tail(combos) === null))) {
+      return [pat];
+    } else {
+      return xarMapList(
+        combos,
+        ((as) => {
+          return cons(head(pat), as);
+        })
+      );
+    }
+  }
+}
+
+/** Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`. */
+// local
+function xarKtPrependExpanded(pats: unknown, tail_2: unknown, acc: unknown): unknown {
+  if ((pats === null)) {
+    return acc;
+  } else {
+    return xarKtPrependExpanded(tail(pats), tail_2, cons(cons(head(pats), tail_2), acc));
+  }
+}
+
+/** Expand Kotlin match clauses containing binding `(or ...)` patterns into separate per-alternative clauses. */
+// local
+function xarKtExpandMatchClauses(clauses: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
+  if ((clauses === null)) {
+    return reverse(acc);
+  } else {
+    const cl = head(clauses);
+    if ((!pairp(cl))) {
+      return xarKtExpandMatchClauses(tail(clauses), env, stbl, cons(cl, acc));
+    } else {
+      const pats = xarKtExpandBindingOrPat(head(cl), env, stbl);
+      return xarKtExpandMatchClauses(tail(clauses), env, stbl, xarKtPrependExpanded(pats, tail(cl), acc));
+    }
+  }
+}
+
 /** Render `(match scrut ...)` as Kotlin `when (scrut)` when unguarded/distinct or `when { ... }` otherwise. */
 // local
-function xarKtRenderMatchStmt(scrut: unknown, clauses: unknown, mode: string, lvl: bigint, env: unknown, stbl: unknown): string {
+function xarKtRenderMatchStmt(scrut: unknown, rawClauses: unknown, mode: string, lvl: bigint, env: unknown, stbl: unknown): string {
+  const clauses = xarKtExpandMatchClauses(rawClauses, env, stbl, null);
   const pad = xarKtIndent(lvl);
   const sstr = xarIndentCont(xarKtRenderExpr(scrut, env, stbl), pad);
   const isAdt = xarMatchAdtInP(clauses, env, stbl);
@@ -837,10 +1041,10 @@ function xarKtRenderOneStmt(cur: unknown, mode: string, lvl: bigint, env: unknow
         if ((!al_truthy(xarProperListP(bnds)))) {
           return xarKtRenderStmts(body, mode, lvl, env, stbl, acc);
         } else {
-          const [pbnds, env2] = xarKtLetPrepLoop(bnds, env, env, stbl, null);
+          const [pbnds, env2, stbl2] = xarKtLetPrepLoop(bnds, body, env, env, stbl, null);
           const cmt = (al_equal(hn, "par-let") ? (xarKtIndent(lvl) + "// par-let\n") : "");
           const bstr = (cmt + xarKtEmitLetBnds(pbnds, lvl, null));
-          return xarKtRenderStmts(body, mode, lvl, env2, stbl, cons(bstr, acc));
+          return xarKtRenderStmts(body, mode, lvl, env2, stbl2, cons(bstr, acc));
         }
       }
     } else if (al_equal(hn, "let*")) {
@@ -852,16 +1056,17 @@ function xarKtRenderOneStmt(cur: unknown, mode: string, lvl: bigint, env: unknow
         if ((!al_truthy(xarProperListP(bnds)))) {
           return xarKtRenderStmts(body, mode, lvl, env, stbl, acc);
         } else {
-          const [env2, bstr] = xarKtLetstarEmitLoop(bnds, lvl, env, stbl, null);
-          return xarKtRenderStmts(body, mode, lvl, env2, stbl, cons(bstr, acc));
+          const [env2, stbl2, bstr] = xarKtLetstarEmitLoop(bnds, body, lvl, env, stbl, null);
+          return xarKtRenderStmts(body, mode, lvl, env2, stbl2, cons(bstr, acc));
         }
       }
     } else if (al_truthy(xarStrEq2(hn, "mv-let", "bind"))) {
       if ((!(pairp(args) && pairp(tail(args))))) {
         return bytesConcat(reverse(cons(xarKtEmitPass(mode, lvl), acc)));
       } else {
-        const [env2, bstr] = xarKtEmitMvlet(head(args), head(tail(args)), lvl, env, stbl);
-        return xarKtRenderStmts(((tail(tail(args)) === null) ? [null] : tail(tail(args))), mode, lvl, env2, stbl, cons(bstr, acc));
+        const body = ((tail(tail(args)) === null) ? [null] : tail(tail(args)));
+        const [env2, bstr] = xarKtEmitMvlet(head(args), head(tail(args)), body, lvl, env, stbl);
+        return xarKtRenderStmts(body, mode, lvl, env2, stbl, cons(bstr, acc));
       }
     } else if ((al_equal(hn, "if") && (xarProperListLen(args) >= 2n))) {
       const els = (pairp(tail(tail(args))) ? head(tail(tail(args))) : null);
@@ -1038,14 +1243,16 @@ function xarKtRenderFnBody(body: unknown, retMode: string, retAnn: string, lvl: 
   }
 }
 
-/** Record `Boolean`-typed Kotlin parameters in `stbl["__kt_lbools"]` so conditions test them directly without `!= null`. */
-// local
-function xarKtRecordBoolParams(pnames: unknown, ptypes: unknown, stbl: unknown): unknown {
+/** Record `Boolean` and `String`-typed Kotlin parameters in `stbl` so conditions and `len` lower natively. */
+export function xarKtRecordParamTypes(pnames: unknown, ptypes: unknown, stbl: unknown): unknown {
   if (((pnames === null) || (ptypes === null))) {
     return stbl;
   } else {
-    const s1 = (al_equal(head(ptypes), "Boolean") ? xarKtPutIn(stbl, "__kt_lbools", head(pnames), true) : stbl);
-    return xarKtRecordBoolParams(tail(pnames), tail(ptypes), s1);
+    const nm = head(pnames);
+    const ty = head(ptypes);
+    const s1 = (al_equal(ty, "Boolean") ? xarKtPutIn(stbl, "__kt_lbools", nm, true) : stbl);
+    const s2 = (al_truthy(xarKtIsStringTyP(ty)) ? xarKtPutIn(s1, "__kt_lstrs", nm, true) : s1);
+    return xarKtRecordParamTypes(tail(pnames), tail(ptypes), s2);
   }
 }
 
@@ -1078,7 +1285,8 @@ function xarKtRenderDefunEnv(form: unknown, kindTag: string, lvl: bigint, env0: 
     : [null, null, null]
 );
     const [pnames, ptypes, hasRest, paramReqs, uniqPs, env1] = xarKtBindParams(params, al_equal(kindTag, "macro"), env0, stblTp);
-    const stblFn = xarKtRecordBoolParams(pnames, ptypes, mapPut(stblTp, "__kt_lbools", new Map()));
+    const stblM = mapPut(mapPut(mapPut(stblTp, "__kt_lbools", new Map()), "__kt_lstrs", new Map()), "__kt_muts", xarSkCollectMuts(body, new Map()));
+    const stblFn = xarKtRecordParamTypes(pnames, ptypes, stblM);
     const reqs = xarAppendFast(paramReqs, reqs0);
     const ens = (al_truthy(hasRpred) ? cons(rpred, ens0) : ens0);
     const retAnn = (al_truthy(hasRet) ? xarKtRenderTypeTp(retTyExpr, kw, env1, stblFn, tpset) : "Any?");
@@ -1386,9 +1594,9 @@ function xarKtRenderTopForm(f: unknown, lvl: bigint, env: unknown, stbl: unknown
     } else if (al_equal(hn, "export")) {
       return (pad + "// export: " + xarSanitizeComment(stringJoin(xarExportNames(tail(f), null), ", "), null) + "\n\n");
     } else if (al_equal(hn, "extern-c")) {
-      return xarRenderExternC(f, env, "kotlin");
+      return xarKtIndentBlock(xarRenderExternC(f, env, "kotlin"), pad);
     } else if (al_equal(hn, "export-c")) {
-      return xarRenderExportC(f, env, "kotlin");
+      return xarKtIndentBlock(xarRenderExportC(f, env, "kotlin"), pad);
     } else if (al_equal(hn, "import")) {
       return xarKtRenderImport(tail(f), lvl, stbl);
     } else if ((al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))) {
@@ -1466,20 +1674,59 @@ export function xarKtCollectFieldNames(fields: unknown, kw: unknown, acc: unknow
   }
 }
 
-/** Register Kotlin `<struct>-<field>` accessors and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`. */
+/** Check whether a raw Alien type expression denotes a `String` type (including refined `(str ...)` and `'sym`). */
+// local
+function xarKtAlienStrTyP(ty: unknown): boolean {
+  if (symbolp(ty)) {
+    const [_b, nm] = xarStripBang(stringDowncase(al_str(ty)));
+    return (
+      al_equal(nm, "str") ||
+      (
+        al_equal(nm, "string") ||
+        (al_equal(nm, "slice") || (al_equal(nm, "sym") || al_equal(nm, "symbol")))
+      )
+    );
+  } else if (al_truthy(xarT12SymLitP(ty))) {
+    return true;
+  } else if ((pairp(ty) && symbolp(head(ty)))) {
+    const hn = stringDowncase(al_str(head(ty)));
+    if ((al_equal(hn, "str") ||
+      al_equal(hn, "string") ||
+      al_equal(hn, "slice") ||
+      al_equal(hn, "sym") ||
+      al_equal(hn, "symbol"))) {
+      return true;
+    } else if ((al_equal(hn, "?") && pairp(tail(ty)))) {
+      return xarKtAlienStrTyP(head(tail(ty)));
+    } else if (al_equal(hn, "or")) {
+      return al_bool((!(xarT12SymUnionNames(xarFlattenOrArgs(tail(ty))) === null)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Register Kotlin `<struct>-<field>` accessors, string-field markers, and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`. */
 // local
 function xarKtPrescanStructFields(modPfx: unknown, slow: string, fields: unknown, kw: unknown, stbl: unknown): unknown {
   if ((!pairp(fields))) {
     return stbl;
   } else {
-    const [fsym, _ht, _ty] = xarSplitTypedItem(head(fields));
+    const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
     const flow = stringDowncase(al_str(fsym));
     const fnm = xarKtFieldIdent(al_str(fsym), kw);
     const akey = ((modPfx === null) ? (slow + "-" + flow) : (modPfx + "/" + slow + "-" + flow));
     const ukey = ((modPfx === null) ? (slow + "-with-" + flow) : (modPfx + "/" + slow + "-with-" + flow));
     const s1 = xarKtPutIn(stbl, "__kt_accs", akey, fnm);
     const s2 = xarKtPutIn(s1, "__kt_upds", ukey, fnm);
-    return xarKtPrescanStructFields(modPfx, slow, tail(fields), kw, s2);
+    const s3 = (
+      (al_truthy(hasTy) && al_truthy(xarKtAlienStrTyP(ty)))
+        ? xarKtPutIn(s2, "__kt_saccs", akey, true)
+        : s2
+    );
+    return xarKtPrescanStructFields(modPfx, slow, tail(fields), kw, s3);
   }
 }
 
@@ -1502,7 +1749,27 @@ function xarKtPrescanDataVariants(vs: unknown, modPfx: unknown, tname: string, o
   }
 }
 
-/** Prescan structs, ADTs, and `-> bool` functions across top-level and inline module forms. */
+/** Register `-> bool` and `-> str` trait method signatures in `stbl` for Kotlin expression type tracking. */
+// local
+function xarKtPrescanTraitMethods(ms: unknown, modPfx: unknown, stbl: unknown): unknown {
+  if ((ms === null)) {
+    return stbl;
+  } else {
+    const [mraw, _ps, hasRet, ret] = xarTraitMethodParts(head(ms));
+    const mkey = ((modPfx === null) ? stringDowncase(mraw) : (modPfx + "/" + stringDowncase(mraw)));
+    const isB = (
+      al_truthy(hasRet)
+        ? (symbolp(ret) ? xarStrEq2(stringDowncase(al_str(ret)), "bool", "boolean") : null)
+        : null
+    );
+    const isS = (al_truthy(hasRet) ? xarKtAlienStrTyP(ret) : null);
+    const s1 = (al_truthy(isB) ? xarKtPutIn(stbl, "__kt_bfns", mkey, true) : stbl);
+    const s2 = (al_truthy(isS) ? xarKtPutIn(s1, "__kt_sfns", mkey, true) : s1);
+    return xarKtPrescanTraitMethods(tail(ms), modPfx, s2);
+  }
+}
+
+/** Prescan structs, ADTs, traits/impls, and `-> bool`/`-> str` functions across top-level and inline module forms. */
 // local
 function xarKtPrescanExtras(forms: unknown, modPfx: unknown, kw: unknown, stbl: unknown): unknown {
   if ((forms === null)) {
@@ -1518,6 +1785,12 @@ function xarKtPrescanExtras(forms: unknown, modPfx: unknown, kw: unknown, stbl: 
       if ((al_equal(hn, "module") && (flen >= 2n) && symbolp(head(tail(f))))) {
         const s1 = xarKtPrescanExtras(tail(tail(f)), stringDowncase(al_str(head(tail(f)))), kw, stbl);
         return xarKtPrescanExtras(rem, modPfx, kw, s1);
+      } else if (al_truthy(xarImplFormP(f))) {
+        const s1 = xarKtPrescanExtras(xarImplMembers(f), modPfx, kw, stbl);
+        return xarKtPrescanExtras(rem, modPfx, kw, s1);
+      } else if (al_truthy(xarTraitFormP(f))) {
+        const s1 = xarKtPrescanTraitMethods(xarTraitMethods(f), modPfx, stbl);
+        return xarKtPrescanExtras(rem, modPfx, kw, s1);
       } else if (((flen >= 3n) &&
         (al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
@@ -1531,9 +1804,11 @@ function xarKtPrescanExtras(forms: unknown, modPfx: unknown, kw: unknown, stbl: 
             ? (symbolp(rawRet) ? xarStrEq2(stringDowncase(al_str(rawRet)), "bool", "boolean") : null)
             : null
         );
+        const isS = (al_truthy(hasRet) ? xarKtAlienStrTyP(rawRet) : null);
         const fkey = ((modPfx === null) ? stringDowncase(fraw) : (modPfx + "/" + stringDowncase(fraw)));
         const s1 = (al_truthy(isB) ? xarKtPutIn(stbl, "__kt_bfns", fkey, true) : stbl);
-        return xarKtPrescanExtras(rem, modPfx, kw, s1);
+        const s2 = (al_truthy(isS) ? xarKtPutIn(s1, "__kt_sfns", fkey, true) : s1);
+        return xarKtPrescanExtras(rem, modPfx, kw, s2);
       } else if ((al_truthy(xarStrEq2(hn, "struct", "defstruct")) &&
         (flen >= 2n) &&
         (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f)))))))) {

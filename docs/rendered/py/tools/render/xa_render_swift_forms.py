@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 71 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -73,21 +73,22 @@ def xar_sw_emit_pass(mode: str, lvl: int) -> str:
     else:
         return (xar_sw_indent(lvl) + "return nil\n")
 
-# Format a single Swift local `let` binding line, using `_ =` for wildcards and optional `: Type`.
+# Format a single Swift local `let` or mutable `var` binding line, using `_ =` for wildcards and optional `: Type`.
 # local
-def xar_sw_emit_let_line(nm: str, rstr: str, ty_s, is_u: bool, pad: str) -> str:
+def xar_sw_emit_let_line(nm: str, rstr: str, ty_s, is_mut: bool, is_u: bool, pad: str) -> str:
     r2 = xar_indent_cont(rstr, pad)
+    kw = ("var " if al_truthy(is_mut) else "let ")
     ucmt = (" // !unique" if al_truthy(is_u) else "")
     if al_equal(nm, "_"):
         return (pad + "_ = " + r2 + ucmt + "\n")
     elif (not (ty_s is None)):
-        return (pad + "let " + nm + ": " + ty_s + " = " + r2 + ucmt + "\n")
+        return (pad + kw + nm + ": " + ty_s + " = " + r2 + ucmt + "\n")
     else:
-        return (pad + "let " + nm + " = " + r2 + ucmt + "\n")
+        return (pad + kw + nm + " = " + r2 + ucmt + "\n")
 
 # Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Swift names.
 # local
-def xar_sw_let_prep_loop(bnds, outer_env, env, stbl, acc):
+def xar_sw_let_prep_loop(bnds, body, outer_env, env, stbl, acc):
     if (bnds is None):
         return (reverse(acc), env)
     else:
@@ -98,22 +99,23 @@ def xar_sw_let_prep_loop(bnds, outer_env, env, stbl, acc):
         sym_2, has_ty, ty = xar_split_let_lhs(lhs)
         nm, env2 = xar_sw_env_alloc_wild(sym_2, env)
         ty_s = (xar_sw_render_type(ty, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
+        is_mut = xar_sk_sym_mut_p(sym_2, body, "__sw_muts", stbl)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
-        return xar_sw_let_prep_loop(tail(bnds), outer_env, env2, stbl, cons([nm, rstr, ty_s, is_u], acc))
+        return xar_sw_let_prep_loop(tail(bnds), body, outer_env, env2, stbl, cons([nm, rstr, ty_s, is_mut, is_u], acc))
 
-# Emit prepared Swift `let` declarations at the requested indentation level.
+# Emit prepared Swift `let`/`var` declarations at the requested indentation level.
 # local
 def xar_sw_emit_let_bnds(pbnds, lvl: int, acc) -> str:
     if (pbnds is None):
         return bytes_concat(reverse(acc))
     else:
         b = head(pbnds)
-        line = xar_sw_emit_let_line(al_at(b, 0), al_at(b, 1), al_at(b, 2), al_at(b, 3), xar_sw_indent(lvl))
+        line = xar_sw_emit_let_line(al_at(b, 0), al_at(b, 1), al_at(b, 2), al_at(b, 3), al_at(b, 4), xar_sw_indent(lvl))
         return xar_sw_emit_let_bnds(tail(pbnds), lvl, cons(line, acc))
 
 # Emit sequential `let*` bindings in Swift, extending scope after each binding.
 # local
-def xar_sw_letstar_emit_loop(bnds, lvl: int, env, stbl, acc):
+def xar_sw_letstar_emit_loop(bnds, body, lvl: int, env, stbl, acc):
     if (bnds is None):
         return (env, bytes_concat(reverse(acc)))
     else:
@@ -123,10 +125,23 @@ def xar_sw_letstar_emit_loop(bnds, lvl: int, env, stbl, acc):
         rstr = xar_sw_render_expr(rhs, env, stbl)
         sym_2, has_ty, ty = xar_split_let_lhs(lhs)
         ty_s = (xar_sw_render_type(ty, xar_env_kw(env), env, stbl) if al_truthy(has_ty) else None)
+        is_mut = xar_sk_sym_mut_p(sym_2, cons(tail(bnds), body), "__sw_muts", stbl)
         is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
         nm, env2 = xar_sw_env_alloc_wild(sym_2, env)
-        line = xar_sw_emit_let_line(nm, rstr, ty_s, is_u, xar_sw_indent(lvl))
-        return xar_sw_letstar_emit_loop(tail(bnds), lvl, env2, stbl, cons(line, acc))
+        line = xar_sw_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_sw_indent(lvl))
+        return xar_sw_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl, cons(line, acc))
+
+# Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+# local
+def xar_sw_mvlet_any_mut_p(vars, body, stbl) -> bool:
+    if (vars is None):
+        return None
+    else:
+        sym_2, _ht, _ty = xar_split_let_lhs(head(vars))
+        if al_truthy(xar_sk_sym_mut_p(sym_2, body, "__sw_muts", stbl)):
+            return True
+        else:
+            return xar_sw_mvlet_any_mut_p(tail(vars), body, stbl)
 
 # Allocate Swift local variable names for `mv-let`/`bind` tuple destructuring.
 # local
@@ -138,17 +153,18 @@ def xar_sw_mvlet_bind_loop(vars, env, acc):
         nm, env2 = xar_sw_env_alloc_wild(sym_2, env)
         return xar_sw_mvlet_bind_loop(tail(vars), env2, cons(nm, acc))
 
-# Emit a Swift tuple destructuring `let (a, b) = ...` for `mv-let`/`bind`.
+# Emit a Swift tuple destructuring `let (a, b) = ...` (or `var` when mutated) for `mv-let`/`bind`.
 # local
-def xar_sw_emit_mvlet(vars, prod, lvl: int, env, stbl):
+def xar_sw_emit_mvlet(vars, prod, body, lvl: int, env, stbl):
     pad = xar_sw_indent(lvl)
     if ((vars is None) or (not al_truthy(xar_proper_list_p(vars)))):
         return (env, xar_sw_emit_ret_str(xar_sw_render_expr(prod, env, stbl), "void", lvl))
     else:
         nms, env2 = xar_sw_mvlet_bind_loop(vars, env, None)
         rhs = xar_indent_cont(xar_sw_render_expr(prod, env, stbl), pad)
+        kw = ("var " if al_truthy(xar_sw_mvlet_any_mut_p(vars, body, stbl)) else "let ")
         lhs = (head(nms) if (tail(nms) is None) else ("(" + string_join(nms, ", ") + ")"))
-        return (env2, (pad + "let " + lhs + " = " + rhs + "\n"))
+        return (env2, (pad + kw + lhs + " = " + rhs + "\n"))
 
 # Render nested `(if ...)` trees as flat Swift `if` / `else if` / `else` chains.
 # local
@@ -306,6 +322,48 @@ def xar_sw_switch_clauses_p(clauses, env, stbl) -> bool:
             else:
                 return None
 
+# Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+# local
+def xar_sw_collect_pat_adt(pat, env, stbl, owner_key, seen):
+    if (pairp(pat) and symbolp(head(pat)) and al_eq(head(pat), sym("or"))):
+        return xar_sw_collect_pat_adt_list(tail(pat), env, stbl, owner_key, seen)
+    else:
+        vraw = (str(pat) if symbolp(pat) else (str(head(pat)) if (pairp(pat) and
+            symbolp(head(pat)) and
+            al_truthy(xar_all_p(
+                tail(pat),
+                (lambda a: (
+                    symbolp(a) and
+                    (
+                        al_bool((not al_equal(str(a), "nil"))) and
+                        (
+                            al_bool((not al_equal(str(a), "t"))) and
+                            al_bool((xar_sw_prescan_lookup("__sw_adts", str(a), env, stbl) is None))
+                        )
+                    )
+                ))
+            ))) else None))
+        vinfo = (None if (vraw is None) else xar_sw_prescan_lookup("__sw_adts", vraw, env, stbl))
+        if (vinfo is None):
+            return (owner_key, seen)
+        else:
+            ok2 = (al_at(vinfo, 4) if (owner_key is None) else owner_key)
+            if (not al_equal(ok2, al_at(vinfo, 4))):
+                return (owner_key, seen)
+            else:
+                _tm, mem = xar_resolve_mod_sym(vraw, None, env, stbl)
+                bare = (vraw if (mem is None) else mem)
+                return (ok2, map_put(seen, string_downcase(bare), True))
+
+# Fold `xar-sw-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+# local
+def xar_sw_collect_pat_adt_list(pats, env, stbl, owner_key, seen):
+    if (pats is None):
+        return (owner_key, seen)
+    else:
+        ok2, seen2 = xar_sw_collect_pat_adt(head(pats), env, stbl, owner_key, seen)
+        return xar_sw_collect_pat_adt_list(tail(pats), env, stbl, ok2, seen2)
+
 # Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 # local
 def xar_sw_collect_adt_covered(clauses, env, stbl, owner_key, seen):
@@ -317,28 +375,11 @@ def xar_sw_collect_adt_covered(clauses, env, stbl, owner_key, seen):
             return xar_sw_collect_adt_covered(tail(clauses), env, stbl, owner_key, seen)
         else:
             pat, has_g, _g, _b = xar_split_match_clause(cl)
-            vraw = (str(pat) if ((not al_truthy(has_g)) and symbolp(pat)) else (str(head(pat)) if ((not al_truthy(has_g)) and
-                pairp(pat) and
-                symbolp(head(pat)) and
-                al_truthy(xar_all_p(
-                    tail(pat),
-                    (lambda a: (
-                        symbolp(a) and
-                        (
-                            al_bool((not al_equal(str(a), "nil"))) and
-                            (
-                                al_bool((not al_equal(str(a), "t"))) and
-                                al_bool((xar_sw_prescan_lookup("__sw_adts", str(a), env, stbl) is None))
-                            )
-                        )
-                    ))
-                ))) else None))
-            vinfo = (None if (vraw is None) else xar_sw_prescan_lookup("__sw_adts", vraw, env, stbl))
-            if (vinfo is None):
+            if al_truthy(has_g):
                 return xar_sw_collect_adt_covered(tail(clauses), env, stbl, owner_key, seen)
             else:
-                ok2 = (al_at(vinfo, 4) if (owner_key is None) else owner_key)
-                return xar_sw_collect_adt_covered(tail(clauses), env, stbl, ok2, map_put(seen, string_downcase(vraw), True))
+                ok2, seen2 = xar_sw_collect_pat_adt(pat, env, stbl, owner_key, seen)
+                return xar_sw_collect_adt_covered(tail(clauses), env, stbl, ok2, seen2)
 
 # Check whether all variants of the matched ADT are unconditionally covered (so no `default:` is needed).
 # local
@@ -353,6 +394,28 @@ def xar_sw_adt_exhaustive_p(clauses, env, stbl) -> bool:
             if pairp(vraws)
             else None
         )
+
+# Merge two Swift environments produced by sibling `(or ...)` pattern alternatives from a shared pre-`or` base.
+# local
+def xar_sw_merge_or_env(env1, env2):
+    return [
+        xar_merge_map(xar_env_rmap(env1), xar_env_rmap(env2)),
+        xar_merge_map(xar_env_used(env1), xar_env_used(env2)),
+        xar_env_kw(env1),
+        xar_env_curmod(env1),
+        xar_env_aliases(env1),
+        xar_env_unqual(env1)
+    ]
+
+# Render each alternative of a Swift `switch` `(or ...)` pattern from the same pre-`or` `env` so shared binder names match.
+# local
+def xar_sw_render_switch_or_pats(pats, base_env, env_acc, stbl, acc):
+    if (pats is None):
+        return (reverse(acc), (base_env if (env_acc is None) else env_acc))
+    else:
+        ps, env2 = xar_sw_render_switch_pat(head(pats), base_env, stbl)
+        next_env = (env2 if (env_acc is None) else xar_sw_merge_or_env(env_acc, env2))
+        return xar_sw_render_switch_or_pats(tail(pats), base_env, next_env, stbl, cons(ps, acc))
 
 # Render a list of Swift `switch` sub-patterns while accumulating newly bound pattern variables in `env`.
 # local
@@ -394,7 +457,8 @@ def xar_sw_render_switch_pat(pat, env, stbl):
     elif (pairp(pat) and symbolp(head(pat)) and al_eq(head(pat), sym("quote"))):
         return (xar_sw_render_quote(head(tail(pat))), env)
     elif (pairp(pat) and symbolp(head(pat)) and al_eq(head(pat), sym("or"))):
-        return xar_sw_render_switch_subpats(tail(pat), env, stbl, None)
+        plist, env2 = xar_sw_render_switch_or_pats(tail(pat), env, None, stbl, None)
+        return (string_join(plist, ", "), env2)
     elif (pairp(pat) and symbolp(head(pat))):
         vinfo = xar_sw_prescan_lookup("__sw_adts", str(head(pat)), env, stbl)
         if (not (vinfo is None)):
@@ -421,6 +485,24 @@ def xar_sw_catchall_pat_p(pstr: str, has_g: bool) -> bool:
         if (not al_truthy(has_g))
         else None
     )
+
+# Format a Swift `case ...:` header, attaching `where <guard>` to each alternative of a guarded `(or ...)` pattern.
+# local
+def xar_sw_fmt_switch_case_hdr(pat, has_g, guard, pad: str, env, stbl):
+    if (al_truthy(has_g) and pairp(pat) and symbolp(head(pat)) and al_eq(head(pat), sym("or"))):
+        plist, env2 = xar_sw_render_switch_or_pats(tail(pat), env, None, stbl, None)
+        gstr = xar_sw_render_cond(guard, env2, stbl)
+        items = xar_map_list(plist, (lambda p: (p + " where " + gstr)))
+        return ((pad + "case " + string_join(items, ", ") + ":\n"), string_join(plist, ", "), env2)
+    else:
+        pstr, env2 = xar_sw_render_switch_pat(pat, env, stbl)
+        gstr = ((" where " + xar_sw_render_cond(guard, env2, stbl)) if al_truthy(has_g) else "")
+        hdr = (
+            (pad + "default:\n")
+            if (al_equal(pstr, "_") and (not al_truthy(has_g)))
+            else (pad + "case " + pstr + gstr + ":\n")
+        )
+        return (hdr, pstr, env2)
 
 # Emit Swift `switch` arms for a switch-compatible `(match ...)` with native `where` guards and exhaustiveness fallback.
 # local
@@ -458,13 +540,7 @@ def xar_sw_render_match_switch_clauses(clauses, mode: str, lvl: int, env, stbl, 
                 bstr = xar_sw_nonempty_case_body(xar_sw_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, None), al_wrap((lvl + 1)))
                 return bytes_concat(reverse(cons(bstr, cons((pad + "default:\n"), acc))))
             else:
-                pstr, env2 = xar_sw_render_switch_pat(pat, env, stbl)
-                gstr = ((" where " + xar_sw_render_cond(guard, env2, stbl)) if al_truthy(has_g) else "")
-                hdr = (
-                    (pad + "default:\n")
-                    if (al_equal(pstr, "_") and (not al_truthy(has_g)))
-                    else (pad + "case " + pstr + gstr + ":\n")
-                )
+                hdr, pstr, env2 = xar_sw_fmt_switch_case_hdr(pat, has_g, guard, pad, env, stbl)
                 bstr = xar_sw_nonempty_case_body(xar_sw_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, None), al_wrap((lvl + 1)))
                 now_def = (has_def if al_truthy(has_def) else xar_sw_catchall_pat_p(pstr, has_g))
                 return xar_sw_render_match_switch_clauses((None if al_truthy(now_def) else rem), mode, lvl, env, stbl, is_adt, is_exh, now_def, cons(bstr, cons(hdr, acc)))
@@ -647,6 +723,141 @@ def xar_sw_emit_pat_binds(bnds, lvl: int, env, acc):
         line = (xar_sw_indent(lvl) + "let " + nm + " = " + tail(head(bnds)) + "\n")
         return xar_sw_emit_pat_binds(tail(bnds), lvl, env2, cons(line, acc))
 
+# Map pattern variable symbols directly to their access expressions inside a Swift fallback `:when` guard.
+# local
+def xar_sw_guard_env(bnds, env):
+    if (bnds is None):
+        return env
+    else:
+        sym_2 = head(head(bnds))
+        ax = tail(head(bnds))
+        rm = map_put(xar_env_rmap(env), str(sym_2), ax)
+        return xar_sw_guard_env(tail(bnds), [
+            rm,
+            xar_env_used(env),
+            xar_env_kw(env),
+            xar_env_curmod(env),
+            xar_env_aliases(env),
+            xar_env_unqual(env)
+        ])
+
+# Check whether any pattern in `pats` binds a variable in Swift fallback matching.
+# local
+def xar_sw_pats_any_bind_p(pats, env, stbl) -> bool:
+    if (pats is None):
+        return None
+    elif al_truthy(xar_sw_pat_has_bind_p(head(pats), env, stbl)):
+        return True
+    else:
+        return xar_sw_pats_any_bind_p(tail(pats), env, stbl)
+
+# Return true when a Swift fallback pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+# local
+def xar_sw_pat_has_bind_p(pat, env, stbl) -> bool:
+    if symbolp(pat):
+        nm = str(pat)
+        return (
+            al_bool((not al_equal(nm, "_"))) and
+            (
+                al_bool((not al_equal(nm, "nil"))) and
+                (
+                    al_bool((not al_equal(nm, "t"))) and
+                    al_bool((xar_sw_prescan_lookup("__sw_adts", nm, env, stbl) is None))
+                )
+            )
+        )
+    elif (not pairp(pat)):
+        return None
+    elif (symbolp(head(pat)) and al_eq(head(pat), sym("quote"))):
+        return None
+    else:
+        return xar_sw_pats_any_bind_p(tail(pat), env, stbl)
+
+# Flatten expanded alternatives of a binding `(or ...)` pattern for Swift fallback matching.
+# local
+def xar_sw_expand_or_alts(alts, env, stbl, acc):
+    if (alts is None):
+        return reverse(acc)
+    else:
+        return xar_sw_expand_or_alts(tail(alts), env, stbl, xar_rev_prepend(xar_sw_expand_binding_or_pat(head(alts), env, stbl), acc))
+
+# Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+# local
+def xar_rev_prepend(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xar_rev_prepend(tail(xs), cons(head(xs), acc))
+
+# Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+# local
+def xar_sw_pat_prod_one(h, tail_combos, acc):
+    if (tail_combos is None):
+        return acc
+    else:
+        return xar_sw_pat_prod_one(h, tail(tail_combos), cons(cons(h, head(tail_combos)), acc))
+
+# Compute the Cartesian product of head pattern choices and tail argument combinations.
+# local
+def xar_sw_pat_product(heads, tail_combos, acc):
+    if (heads is None):
+        return reverse(acc)
+    else:
+        return xar_sw_pat_product(tail(heads), tail_combos, xar_sw_pat_prod_one(head(heads), tail_combos, acc))
+
+# Expand each sub-pattern of a compound pattern into argument-list combinations.
+# local
+def xar_sw_expand_pat_args(args, env, stbl):
+    if (args is None):
+        return [None]
+    else:
+        hs = xar_sw_expand_binding_or_pat(head(args), env, stbl)
+        tcs = xar_sw_expand_pat_args(tail(args), env, stbl)
+        if (pairp(hs) and (tail(hs) is None) and pairp(tcs) and (tail(tcs) is None)):
+            return [cons(head(hs), head(tcs))]
+        else:
+            return xar_sw_pat_product(hs, tcs, None)
+
+# Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+# local
+def xar_sw_expand_binding_or_pat(pat, env, stbl):
+    if ((not pairp(pat)) or (not symbolp(head(pat))) or al_eq(head(pat), sym("quote"))):
+        return [pat]
+    elif al_eq(head(pat), sym("or")):
+        if al_truthy(xar_sw_pats_any_bind_p(tail(pat), env, stbl)):
+            return xar_sw_expand_or_alts(tail(pat), env, stbl, None)
+        else:
+            return [pat]
+    elif (not al_truthy(xar_sw_pats_any_bind_p(tail(pat), env, stbl))):
+        return [pat]
+    else:
+        combos = xar_sw_expand_pat_args(tail(pat), env, stbl)
+        if (pairp(combos) and (tail(combos) is None)):
+            return [pat]
+        else:
+            return xar_map_list(combos, (lambda as_: cons(head(pat), as_)))
+
+# Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+# local
+def xar_sw_prepend_expanded(pats, tail_2, acc):
+    if (pats is None):
+        return acc
+    else:
+        return xar_sw_prepend_expanded(tail(pats), tail_2, cons(cons(head(pats), tail_2), acc))
+
+# Expand Swift fallback match clauses containing binding `(or ...)` patterns into per-alternative clauses.
+# local
+def xar_sw_expand_match_clauses(clauses, env, stbl, acc):
+    if (clauses is None):
+        return reverse(acc)
+    else:
+        cl = head(clauses)
+        if (not pairp(cl)):
+            return xar_sw_expand_match_clauses(tail(clauses), env, stbl, cons(cl, acc))
+        else:
+            pats = xar_sw_expand_binding_or_pat(head(cl), env, stbl)
+            return xar_sw_expand_match_clauses(tail(clauses), env, stbl, xar_sw_prepend_expanded(pats, tail(cl), acc))
+
 # Emit `if`/`else if`/`else` fallback clauses for non-switch `(match ...)` forms in Swift.
 # local
 def xar_sw_render_match_if_clauses(scrut: str, clauses, mode: str, lvl: int, env, stbl, first: bool, acc) -> str:
@@ -677,10 +888,11 @@ def xar_sw_render_match_if_clauses(scrut: str, clauses, mode: str, lvl: int, env
             bstr = xar_sw_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, None)
             return bytes_concat(reverse(cons((pad + "}\n"), cons(bstr, cons(bs, cons((pad + "} else {\n"), acc))))))
         else:
-            env2, bs = xar_sw_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
-            gstr = (xar_sw_render_cond(guard, env2, stbl) if al_truthy(has_g) else None)
+            genv = (xar_sw_guard_env(bnds, env) if al_truthy(has_g) else env)
+            gstr = (xar_sw_render_cond(guard, genv, stbl) if al_truthy(has_g) else None)
             cfull = (cond_base if (not al_truthy(has_g)) else (gstr if al_equal(cond_base, "true") else (cond_base + " && " + gstr)))
             hdr = (pad + ("if " if al_truthy(first) else "} else if ") + cfull + " {\n")
+            env2, bs = xar_sw_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
             bstr = xar_sw_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, None)
             return xar_sw_render_match_if_clauses(scrut, tail(clauses), mode, lvl, env, stbl, None, cons(bstr, cons(bs, cons(hdr, acc))))
 
@@ -694,8 +906,9 @@ def xar_sw_render_match_stmt(scrut, clauses, mode: str, lvl: int, env, stbl) -> 
         is_exh = (xar_sw_adt_exhaustive_p(clauses, env, stbl) if al_truthy(is_adt) else None)
         return (pad + "switch " + sstr + " {\n" + xar_sw_render_match_switch_clauses(clauses, mode, lvl, env, stbl, is_adt, is_exh, None, None) + pad + "}\n")
     else:
+        cls2 = xar_sw_expand_match_clauses(clauses, env, stbl, None)
         mv, env2 = xar_sw_env_alloc(sym("__match"), env)
-        return (pad + "let " + mv + " = " + sstr + "\n" + xar_sw_render_match_if_clauses(mv, clauses, mode, lvl, env2, stbl, True, None))
+        return (pad + "let " + mv + " = " + sstr + "\n" + xar_sw_render_match_if_clauses(mv, cls2, mode, lvl, env2, stbl, True, None))
 
 # Render `(recv-match ...)` in Swift via `alRecv()` / `alRecvTimeout(...)` followed by pattern matching.
 # local
@@ -752,7 +965,7 @@ def xar_sw_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
                 if (not al_truthy(xar_proper_list_p(bnds))):
                     return xar_sw_render_stmts(body, mode, lvl, env, stbl, acc)
                 else:
-                    pbnds, env2 = xar_sw_let_prep_loop(bnds, env, env, stbl, None)
+                    pbnds, env2 = xar_sw_let_prep_loop(bnds, body, env, env, stbl, None)
                     cmt = ((xar_sw_indent(lvl) + "// par-let\n") if al_equal(hn, "par-let") else "")
                     bstr = (cmt + xar_sw_emit_let_bnds(pbnds, lvl, None))
                     return xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
@@ -765,14 +978,15 @@ def xar_sw_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
                 if (not al_truthy(xar_proper_list_p(bnds))):
                     return xar_sw_render_stmts(body, mode, lvl, env, stbl, acc)
                 else:
-                    env2, bstr = xar_sw_letstar_emit_loop(bnds, lvl, env, stbl, None)
+                    env2, bstr = xar_sw_letstar_emit_loop(bnds, body, lvl, env, stbl, None)
                     return xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
         elif al_truthy(xar_str_eq2(hn, "mv-let", "bind")):
             if (not (pairp(args) and pairp(tail(args)))):
                 return bytes_concat(reverse(cons(xar_sw_emit_pass(mode, lvl), acc)))
             else:
-                env2, bstr = xar_sw_emit_mvlet(head(args), head(tail(args)), lvl, env, stbl)
-                return xar_sw_render_stmts(([None] if (tail(tail(args)) is None) else tail(tail(args))), mode, lvl, env2, stbl, cons(bstr, acc))
+                body = ([None] if (tail(tail(args)) is None) else tail(tail(args)))
+                env2, bstr = xar_sw_emit_mvlet(head(args), head(tail(args)), body, lvl, env, stbl)
+                return xar_sw_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
         elif (al_equal(hn, "if") and (xar_proper_list_len(args) >= 2)):
             els = (head(tail(tail(args))) if pairp(tail(tail(args))) else None)
             return bytes_concat(
@@ -880,7 +1094,7 @@ def xar_sw_bind_params(params, is_macro, env0, stbl):
     env1 = xar_env_with_used(env1_raw, xar_merge_used_loop(map_keys(xar_env_used(env1_raw)), top_used))
     return (pnames, ptypes, has_rest, preqs, uniq_ps, env1)
 
-# Format Swift function parameter declarations using unlabeled `_ name: Type` style (and `Type...` for `&rest`).
+# Format Swift function parameter declarations using unlabeled `_ name: Type` (or `_: Type` for wildcards and `Type...` for `&rest`).
 # local
 def xar_sw_fmt_fn_params(pnames, ptypes, has_rest, acc) -> str:
     if (pnames is None):
@@ -889,10 +1103,11 @@ def xar_sw_fmt_fn_params(pnames, ptypes, has_rest, acc) -> str:
         nm = head(pnames)
         ty = head(ptypes)
         is_last = al_bool((tail(pnames) is None))
+        pname = ("_" if al_equal(nm, "_") else ("_ " + nm))
         entry = (
-            ("_ " + nm + ": " + ty + "...")
+            (pname + ": " + ty + "...")
             if (al_truthy(has_rest) and al_truthy(is_last))
-            else ("_ " + nm + ": " + ty)
+            else (pname + ": " + ty)
         )
         return xar_sw_fmt_fn_params(tail(pnames), tail(ptypes), has_rest, cons(entry, acc))
 
@@ -973,7 +1188,8 @@ def xar_sw_render_defun_env(form, kind_tag: str, lvl: int, in_mod: bool, env0, s
     else (None, None, None)
 )
         pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_sw_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
-        stbl_fn = xar_sw_record_bool_params(pnames, ptypes, map_put(stbl_tp, "__sw_lbools", {}))
+        stbl_m = map_put(map_put(stbl_tp, "__sw_lbools", {}), "__sw_muts", xar_sk_collect_muts(body, {}))
+        stbl_fn = xar_sw_record_bool_params(pnames, ptypes, stbl_m)
         reqs = xar_append_fast(param_reqs, reqs0)
         ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
         ret_ann = (xar_sw_render_type_tp(ret_ty_expr, kw, env1, stbl_fn, tpset) if al_truthy(has_ret) else "Any?")
@@ -1209,9 +1425,9 @@ def xar_sw_render_top_form(f, lvl: int, in_mod: bool, env, stbl, annotate, docma
         elif al_equal(hn, "export"):
             return (pad + "// export: " + xar_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None) + "\n\n")
         elif al_equal(hn, "extern-c"):
-            return xar_render_extern_c(f, env, "swift")
+            return xar_sw_indent_block(xar_render_extern_c(f, env, "swift"), pad)
         elif al_equal(hn, "export-c"):
-            return xar_render_export_c(f, env, "swift")
+            return xar_sw_indent_block(xar_render_export_c(f, env, "swift"), pad)
         elif al_equal(hn, "import"):
             return xar_sw_render_import(tail(f), lvl, stbl)
         elif (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):

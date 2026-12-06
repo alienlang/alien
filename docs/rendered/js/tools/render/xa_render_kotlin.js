@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -896,6 +896,129 @@ function xarKtBoolExprP(expr, env, stbl) {
   }
 }
 
+/** Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings). */
+/** @param {string} ty @returns {boolean} */
+function xarKtIsStringTyP(ty) {
+  return (
+    al_equal(ty, "String")
+      ? true
+      : (
+        (al_len(ty) >= 7n)
+          ? al_or(stringEqAt(ty, 0n, "String "), () => stringEqAt(ty, 0n, "String?"))
+          : null
+      )
+  );
+}
+
+/** Check whether a built-in Alien operation always returns a `String` in Kotlin. */
+// local
+/** @param {string} hn @returns {boolean} */
+function xarKtStrBuiltinP(hn) {
+  return (
+    al_equal(hn, "cat") ||
+    (
+      al_equal(hn, "string-append") ||
+      (
+        al_equal(hn, "str-cat") ||
+        (
+          al_equal(hn, "str") ||
+          (
+            al_equal(hn, "sub") ||
+            (
+              al_equal(hn, "substring") ||
+              (
+                al_equal(hn, "slice") ||
+                (
+                  al_equal(hn, "string-downcase") ||
+                  (
+                    al_equal(hn, "string-upcase") ||
+                    (
+                      al_equal(hn, "int->str") ||
+                      (
+                        al_equal(hn, "f64->str") ||
+                        (
+                          al_equal(hn, "sym->str") ||
+                          (
+                            al_equal(hn, "string-join") ||
+                            (
+                              al_equal(hn, "bytes-concat") ||
+                              (
+                                al_equal(hn, "string-trim") ||
+                                (
+                                  al_equal(hn, "string-replace") ||
+                                  (
+                                    al_equal(hn, "format-sexp") ||
+                                    (al_equal(hn, "char->str") || (al_equal(hn, "read-file") || al_equal(hn, "read-line")))
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`). */
+/** @returns {boolean} */
+function xarKtStrExprP(expr, env, stbl) {
+  if (stringp(expr)) {
+    return true;
+  } else if (symbolp(expr)) {
+    return (
+      (!(stbl === null))
+        ? (() => {
+          const sm = stbl.get("__kt_lstrs");
+          return (al_bool((!(sm === null))) && al_bool(sm.has(xarKtEnvLookup(al_str(expr), env, stbl))));
+        })()
+        : null
+    );
+  } else if ((pairp(expr) && symbolp(head(expr)))) {
+    const hn = al_str(head(expr));
+    const args = tail(expr);
+    if (((xarEnvRmap(env).get(hn) === null) && al_truthy(xarKtStrBuiltinP(hn)))) {
+      return true;
+    } else if ((al_equal(hn, "quote") && pairp(args))) {
+      return (stringp(head(args)) || symbolp(head(args)));
+    } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
+      return (pairp(args) ? xarKtStrExprP(xarListLast(args), env, stbl) : null);
+    } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
+      pairp(args) &&
+      pairp(tail(args)))) {
+      return xarKtStrExprP(xarListLast(tail(args)), env, stbl);
+    } else if ((al_truthy(xarStrEq2(hn, "mv-let", "bind")) &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      pairp(tail(tail(args))))) {
+      return xarKtStrExprP(xarListLast(tail(tail(args))), env, stbl);
+    } else if ((al_equal(hn, "if") && (xarProperListLen(args) >= 3n))) {
+      return (
+        al_truthy(xarKtStrExprP(head(tail(args)), env, stbl))
+          ? xarKtStrExprP(head(tail(tail(args))), env, stbl)
+          : null
+      );
+    } else if (((xarProperListLen(args) === 1n) &&
+      (!(xarKtPrescanLookup("__kt_saccs", hn, env, stbl) === null)))) {
+      return true;
+    } else if ((!(xarKtPrescanLookup("__kt_sfns", hn, env, stbl) === null))) {
+      return true;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans. */
 /** @returns {string} */
 function xarKtRenderCond(expr, env, stbl) {
@@ -995,13 +1118,14 @@ function xarKtRenderCmpChain(op, vals, acc) {
   }
 }
 
-/** Render an infix operand in Kotlin, parenthesizing nested binary or conditional subexpressions. */
+/** Render an infix operand in Kotlin, parenthesizing nested binary or inline conditional subexpressions. */
 // local
 /** @returns {string} */
 function xarKtRenderInfixArg(arg, env, stbl) {
   const s = xarKtRenderExpr(arg, env, stbl);
   if ((pairp(arg) &&
     symbolp(head(arg)) &&
+    (!((al_len(s) >= 5n) && al_truthy(stringEqAt(s, 0n, "run {")))) &&
     al_truthy((() => {
       const h = al_str(head(arg));
       return (
@@ -1206,11 +1330,12 @@ function xarKtFmtLambdaParams(pnames, ptypes, acc) {
 function xarKtRenderLambdaExpr(params, rest, env, stbl) {
   const [_hasRet, _rawRet, body] = xarSplitDefunBody(rest);
   const [pnames, ptypes, _hr, _preqs, _uniqs, env2] = xarKtBindParams(params, null, env, stbl);
+  const stbl2 = xarKtRecordParamTypes(pnames, ptypes, stbl);
   const pstr = xarKtFmtLambdaParams(pnames, ptypes, null);
   const hdr = ((pnames === null) ? "" : (pstr + " ->"));
   const b1 = ((body === null) ? [null] : body);
   if (((tail(b1) === null) && (!al_truthy(xarGoCompoundFormP(head(b1)))))) {
-    const es = xarKtRenderExpr(head(b1), env2, stbl);
+    const es = xarKtRenderExpr(head(b1), env2, stbl2);
     if (((stringFind(es, "\n", 0n) < 0n) && (al_wrap((al_len(hdr) + al_len(es))) <= 84n))) {
       if ((al_len(hdr) === 0n)) {
         return ("{ " + es + " }");
@@ -1218,10 +1343,10 @@ function xarKtRenderLambdaExpr(params, rest, env, stbl) {
         return ("{ " + hdr + " " + es + " }");
       }
     } else {
-      return ("{" + ((al_len(hdr) === 0n) ? "" : (" " + hdr)) + "\n" + xarKtRenderStmts(b1, "expr", 1n, env2, stbl, null) + "}");
+      return ("{" + ((al_len(hdr) === 0n) ? "" : (" " + hdr)) + "\n" + xarKtRenderStmts(b1, "expr", 1n, env2, stbl2, null) + "}");
     }
   } else {
-    return ("{" + ((al_len(hdr) === 0n) ? "" : (" " + hdr)) + "\n" + xarKtRenderStmts(b1, "expr", 1n, env2, stbl, null) + "}");
+    return ("{" + ((al_len(hdr) === 0n) ? "" : (" " + hdr)) + "\n" + xarKtRenderStmts(b1, "expr", 1n, env2, stbl2, null) + "}");
   }
 }
 
@@ -1338,13 +1463,12 @@ function xarKtRenderStdBuiltin(hn, args, n, env, stbl) {
   } else if ((al_equal(hn, "null") && (n === 1n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + " == null");
   } else if ((al_equal(hn, "string-append") || al_equal(hn, "cat") || al_equal(hn, "str-cat"))) {
-    const vals = xarKtRenderExprList(args, env, stbl, null);
-    if ((vals === null)) {
+    if ((args === null)) {
       return "\"\"";
-    } else if ((tail(vals) === null)) {
-      return head(vals);
+    } else if ((tail(args) === null)) {
+      return xarKtRenderExpr(head(args), env, stbl);
     } else {
-      return stringJoin(vals, " + ");
+      return stringJoin(xarKtRenderInfixArgs(args, env, stbl, null), " + ");
     }
   } else if ((al_truthy(xarStrEq2(hn, "str", "int->str")) && (n === 1n))) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".toString()");
@@ -1383,7 +1507,7 @@ function xarKtRenderStdBuiltin(hn, args, n, env, stbl) {
     return (xarKtWrapRecv(xarKtRenderExpr(head(args), env, stbl)) + ".length");
   } else if ((al_equal(hn, "len") && (n === 1n))) {
     const a0 = head(args);
-    return (xarKtWrapRecv(xarKtRenderExpr(a0, env, stbl)) + (stringp(a0) ? ".length" : ".size"));
+    return (xarKtWrapRecv(xarKtRenderExpr(a0, env, stbl)) + (al_truthy(xarKtStrExprP(a0, env, stbl)) ? ".length" : ".size"));
   } else if (((al_equal(hn, "vec-len") ||
       al_equal(hn, "map-len") ||
       al_equal(hn, "length") ||

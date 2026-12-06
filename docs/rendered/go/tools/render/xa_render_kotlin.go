@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -969,6 +969,81 @@ func xarKtBoolExprP(expr any, env any, stbl any) bool {
 	}
 }
 
+// Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
+func xarKtIsStringTyP(ty string) bool {
+	return (alEqual(ty, "String") ||
+		((alLen(ty) >= 7) &&
+			(alTruthy(stringEqAt(ty, 0, "String ")) || alTruthy(stringEqAt(ty, 0, "String?")))))
+}
+
+// Check whether a built-in Alien operation always returns a `String` in Kotlin.
+// local
+func xarKtStrBuiltinP(hn string) bool {
+	return (alEqual(hn, "cat") ||
+		alEqual(hn, "string-append") ||
+		alEqual(hn, "str-cat") ||
+		alEqual(hn, "str") ||
+		alEqual(hn, "sub") ||
+		alEqual(hn, "substring") ||
+		alEqual(hn, "slice") ||
+		alEqual(hn, "string-downcase") ||
+		alEqual(hn, "string-upcase") ||
+		alEqual(hn, "int->str") ||
+		alEqual(hn, "f64->str") ||
+		alEqual(hn, "sym->str") ||
+		alEqual(hn, "string-join") ||
+		alEqual(hn, "bytes-concat") ||
+		alEqual(hn, "string-trim") ||
+		alEqual(hn, "string-replace") ||
+		alEqual(hn, "format-sexp") ||
+		alEqual(hn, "char->str") ||
+		alEqual(hn, "read-file") ||
+		alEqual(hn, "read-line"))
+}
+
+// Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`).
+func xarKtStrExprP(expr any, env any, stbl any) bool {
+	if stringp(expr) {
+		return true
+	} else if symbolp(expr) {
+		return ((!(stbl == nil)) &&
+			alTruthy(func() any {
+				sm := alGet(stbl, "__kt_lstrs")
+				return ((!(sm == nil)) && alHas(sm, xarKtEnvLookup(alStr(expr), env, stbl)))
+			}()))
+	} else if (pairp(expr) && symbolp(alHead(expr))) {
+		hn := alStr(alHead(expr))
+		args := alTail(expr)
+		if ((alGet(xarEnvRmap(env), hn) == nil) && alTruthy(xarKtStrBuiltinP(hn))) {
+			return true
+		} else if (alEqual(hn, "quote") && pairp(args)) {
+			return (stringp(alHead(args)) || symbolp(alHead(args)))
+		} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
+			return (pairp(args) && alTruthy(xarKtStrExprP(xarListLast(args), env, stbl)))
+		} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			return xarKtStrExprP(xarListLast(alTail(args)), env, stbl)
+		} else if (alTruthy(xarStrEq2(hn, "mv-let", "bind")) &&
+			pairp(args) &&
+			pairp(alTail(args)) &&
+			pairp(alTail(alTail(args)))) {
+			return xarKtStrExprP(xarListLast(alTail(alTail(args))), env, stbl)
+		} else if (alEqual(hn, "if") && (xarProperListLen(args) >= 3)) {
+			return (alTruthy(xarKtStrExprP(alHead(alTail(args)), env, stbl)) &&
+				alTruthy(xarKtStrExprP(alHead(alTail(alTail(args))), env, stbl)))
+		} else if ((xarProperListLen(args) == 1) && (!(xarKtPrescanLookup("__kt_saccs", hn, env, stbl) == nil))) {
+			return true
+		} else if (!(xarKtPrescanLookup("__kt_sfns", hn, env, stbl) == nil)) {
+			return true
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans.
 func xarKtRenderCond(expr any, env any, stbl any) string {
 	hn := func() any { if (pairp(expr) && symbolp(alHead(expr))) { return alStr(alHead(expr)) }; return "" }()
@@ -1069,12 +1144,13 @@ func xarKtRenderCmpChain(op string, vals any, acc any) string {
 	}
 }
 
-// Render an infix operand in Kotlin, parenthesizing nested binary or conditional subexpressions.
+// Render an infix operand in Kotlin, parenthesizing nested binary or inline conditional subexpressions.
 // local
 func xarKtRenderInfixArg(arg any, env any, stbl any) string {
 	s := xarKtRenderExpr(arg, env, stbl)
 	if (pairp(arg) &&
 		symbolp(alHead(arg)) &&
+		(!((alLen(s) >= 5) && alTruthy(stringEqAt(s, 0, "run {")))) &&
 		alTruthy(func() any {
 			h := alStr(alHead(arg))
 			return alOr(
@@ -1265,11 +1341,12 @@ func xarKtFmtLambdaParams(pnames any, ptypes any, acc any) string {
 func xarKtRenderLambdaExpr(params any, rest any, env any, stbl any) string {
 	_hasRet, _rawRet, body := xarSplitDefunBody(rest)
 	pnames, ptypes, _hr, _preqs, _uniqs, env2 := xarKtBindParams(params, nil, env, stbl)
+	stbl2 := xarKtRecordParamTypes(pnames, ptypes, stbl)
 	pstr := xarKtFmtLambdaParams(pnames, ptypes, nil)
 	hdr := func() any { if (pnames == nil) { return "" }; return alCat(pstr, " ->") }()
 	b1 := func() any { if (body == nil) { return []any{nil} }; return body }()
 	if ((alTail(b1) == nil) && (!alTruthy(xarGoCompoundFormP(alHead(b1))))) {
-		es := xarKtRenderExpr(alHead(b1), env2, stbl)
+		es := xarKtRenderExpr(alHead(b1), env2, stbl2)
 		if ((stringFind(es, "\n", 0) < 0) && (alWrap((alLen(hdr) + alLen(es))) <= 84)) {
 			if (alLen(hdr) == 0) {
 				return alCat("{ ", es, " }")
@@ -1277,10 +1354,10 @@ func xarKtRenderLambdaExpr(params any, rest any, env any, stbl any) string {
 				return alCat("{ ", hdr, " ", es, " }")
 			}
 		} else {
-			return alCat("{", func() any { if (alLen(hdr) == 0) { return "" }; return alCat(" ", hdr) }(), "\n", xarKtRenderStmts(b1, "expr", 1, env2, stbl, nil), "}")
+			return alCat("{", func() any { if (alLen(hdr) == 0) { return "" }; return alCat(" ", hdr) }(), "\n", xarKtRenderStmts(b1, "expr", 1, env2, stbl2, nil), "}")
 		}
 	} else {
-		return alCat("{", func() any { if (alLen(hdr) == 0) { return "" }; return alCat(" ", hdr) }(), "\n", xarKtRenderStmts(b1, "expr", 1, env2, stbl, nil), "}")
+		return alCat("{", func() any { if (alLen(hdr) == 0) { return "" }; return alCat(" ", hdr) }(), "\n", xarKtRenderStmts(b1, "expr", 1, env2, stbl2, nil), "}")
 	}
 }
 
@@ -1398,13 +1475,12 @@ func xarKtRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 	} else if (alEqual(hn, "null") && (n == 1)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), " == null")
 	} else if (alEqual(hn, "string-append") || alEqual(hn, "cat") || alEqual(hn, "str-cat")) {
-		vals := xarKtRenderExprList(args, env, stbl, nil)
-		if (vals == nil) {
+		if (args == nil) {
 			return "\"\""
-		} else if (alTail(vals) == nil) {
-			return alHead(vals)
+		} else if (alTail(args) == nil) {
+			return xarKtRenderExpr(alHead(args), env, stbl)
 		} else {
-			return stringJoin(vals, " + ")
+			return stringJoin(xarKtRenderInfixArgs(args, env, stbl, nil), " + ")
 		}
 	} else if (alTruthy(xarStrEq2(hn, "str", "int->str")) && (n == 1)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".toString()")
@@ -1443,7 +1519,7 @@ func xarKtRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".length")
 	} else if (alEqual(hn, "len") && (n == 1)) {
 		a0 := alHead(args)
-		return alCat(xarKtWrapRecv(xarKtRenderExpr(a0, env, stbl)), func() any { if stringp(a0) { return ".length" }; return ".size" }())
+		return alCat(xarKtWrapRecv(xarKtRenderExpr(a0, env, stbl)), func() any { if alTruthy(xarKtStrExprP(a0, env, stbl)) { return ".length" }; return ".size" }())
 	} else if ((alEqual(hn, "vec-len") ||
 			alEqual(hn, "map-len") ||
 			alEqual(hn, "length") ||
