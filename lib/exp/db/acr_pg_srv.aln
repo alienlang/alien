@@ -22,6 +22,7 @@
   (import exp.db.acr_pg_auth :as auth)
   (import exp.db.acr_shard :as sh)
   (import exp.db.pg_w7_dispatch :as w7)
+  (import exp.db.pg_w8_ext :as w8)
 
   ;; Configuration for the loopback PostgreSQL v3.0 wire server.
   (struct PgSrvConfig
@@ -130,10 +131,15 @@
                     (pgsrvconn-savepoints c) (pgsrvconn-skip-until-sync c) (pgsrvconn-database c)
                     (pgsrvconn-next-ref c) (pgsrvconn-cached-snap c) (pgsrvconn-out-buf c) (pgsrvconn-out-bytes c) s))
 
-  ;; Connection whose Wave 7 session has left its SERIALIZABLE transaction (unchanged when none was open).
+  ;; Replace the connection's Wave 8 sub-session inside its Wave 7 session.
+  (def- conn-with-w8 ((c PgSrvConn) (w8s w8/W8Sess)) -> PgSrvConn
+    (conn-with-w7 c (w7/w7-sess-with-w8 (pgsrvconn-w7 c) w8s)))
+
+  ;; Connection whose Wave 7/8 session has left its transaction (discarding staged notifications on abort/rollback).
   (def- end-w7 ((c PgSrvConn)) -> PgSrvConn
-    (let ((s (pgsrvconn-w7 c)))
-      (if (and (fx= (w7/w7sess-ssi-id s) 0) (null (w7/w7sess-reads s)) (not (w7/w7sess-queried s))) c (conn-with-w7 c (w7/w7-sess-end s)))))
+    (let* ((s (pgsrvconn-w7 c)) (w8s (w8/w8-sess-clear-tx (w7/w7sess-w8 s)))
+           (s2 (w7/w7-sess-with-w8 (w7/w7-sess-end s) w8s)))
+      (if (and (eq s2 s)) c (conn-with-w7 c s2))))
 
   ;; Append response bytes to the connection's coalesced write buffer.
   (def- queue-resp ((c PgSrvConn) (bs str)) -> PgSrvConn
@@ -598,7 +604,7 @@
   ;; A W7 write (w7 true) stages through pg_w7_dispatch; every staged statement is then checked against the W7
   ;; FOREIGN KEY / CHECK catalog (one map lookup when no catalog exists).
   (def- stage-isolated ((tx st/DbTxn) (sql str) (cmd (? se/SqlCommand)) (params (list dbt/DbVal)) (w7 bool) (s w7/W7Sess))
-      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr) !try
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr) (!actors !try)
     (match (res/from-try (xa-try (lambda () -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
                                    (match (if w7 (w7/w7-stage tx s sql params) (sqlc/db-sql-stage-cmd tx sql cmd params))
                                      ((res/Err e) (res/Err e))
@@ -645,7 +651,7 @@
 
   ;; Stage DML in tx and return the updated connection plus PostgreSQL command tag.
   (def- stage-dml ((c PgSrvConn) (tx st/DbTxn) (kind str) (sql str) (cmd (? se/SqlCommand)) (params (list dbt/DbVal))
-                    (w7 bool)) -> (res/Result PgSrvExec str) !try
+                    (w7 bool)) -> (res/Result PgSrvExec str) (!actors !try)
     (match (stage-isolated tx sql cmd params w7 (pgsrvconn-w7 c))
       ((res/Err e) (res/Err (dbt/db-err-msg e)))
       ((res/Ok pr)
@@ -689,9 +695,13 @@
         (if (null tx)
           (res/Err "transaction state unavailable")
           (match (if (fx> (w7/w7sess-ssi-id (pgsrvconn-w7 c)) 0) (w7/w7-ssi-commit (pgsrvconn-w7 c) tx (fresh-ref c 201) tmo)
-                   (sh/db-shard-commit-si-ref shard tx (fresh-ref c 2) tmo))
+                   (sh/db-shard-commit-si-tx-ref shard tx (fresh-ref c 2) tmo))
             ((res/Err e) (res/Err e))
-            ((res/Ok _) (res/Ok (mk-exec (end-tx-portals (end-w7 (update-conn-tx c 73 nil nil))) nil nil "COMMIT"))))))))
+            ((res/Ok pr)
+             (let* ((w80 (w7/w7sess-w8 (pgsrvconn-w7 c)))
+                    (_ (w8/w8-on-commit w80 tx (car pr) (cdr pr) (fresh-ref c 205)))
+                    (w81 (w8/w8-publish-staged w80 (fresh-ref c 206))))
+               (res/Ok (mk-exec (end-tx-portals (end-w7 (conn-with-w8 (update-conn-tx c 73 nil nil) w81))) nil nil "COMMIT")))))))))
 
   ;; Find the savepoint stack tail starting at name (case-insensitive), or nil if absent.
   (def- find-savepoint ((sps (list (pair str st/DbTxn))) (name str)) -> (? (list (pair str st/DbTxn)))
@@ -707,8 +717,8 @@
         ((not (fx= (pgsrvconn-tx-status c) 84)) (res/Err "SAVEPOINT can only be used in transaction blocks"))
         ((null tx) (res/Err "transaction state unavailable"))
         ((fx>= (len (pgsrvconn-savepoints c)) 64) (res/Err "limit: savepoint depth exceeds 64"))
-        (t (let ((c2 (update-conn-tx c 84 tx
-                                     (cons (cons (string-downcase name) tx) (pgsrvconn-savepoints c)))))
+        (t (let ((c2 (conn-with-w8 (update-conn-tx c 84 tx (cons (cons (string-downcase name) tx) (pgsrvconn-savepoints c)))
+                                   (w8/w8-sess-savepoint (w7/w7sess-w8 (pgsrvconn-w7 c)) name))))
              (res/Ok (mk-exec c2 nil nil "SAVEPOINT")))))))
 
   ;; Release a named savepoint and any nested savepoints created after it.
@@ -718,7 +728,9 @@
       (let ((hit (find-savepoint (pgsrvconn-savepoints c) (string-downcase name))))
         (if (null hit)
           (res/Err (cat "savepoint \"" name "\" does not exist"))
-          (res/Ok (mk-exec (update-conn-tx c 84 (pgsrvconn-txn c) (cdr hit)) nil nil "RELEASE"))))))
+          (res/Ok (mk-exec (conn-with-w8 (update-conn-tx c 84 (pgsrvconn-txn c) (cdr hit))
+                                         (w8/w8-sess-release-sp (w7/w7sess-w8 (pgsrvconn-w7 c)) name))
+                           nil nil "RELEASE"))))))
 
   ;; Roll back to a named savepoint (recovering from aborted 'E' state back to 'T' while keeping the savepoint).
   (def- exec-rollback-to-sp ((c PgSrvConn) (name str)) -> (res/Result PgSrvExec str)
@@ -728,9 +740,10 @@
         (if (null hit)
           (res/Err (cat "savepoint \"" name "\" does not exist"))
           (let ((saved-tx (cdr (car hit))))
-            (res/Ok (mk-exec (update-conn (update-conn-tx c 84 saved-tx hit) (pgsrvconn-stmts c)
-                                          (drop-run-portals (pgsrvconn-portals c) (map-keys (pgsrvconn-portals c)))
-                                          84 saved-tx (pgsrvconn-skip-until-sync c))
+            (res/Ok (mk-exec (conn-with-w8 (update-conn (update-conn-tx c 84 saved-tx hit) (pgsrvconn-stmts c)
+                                                        (drop-run-portals (pgsrvconn-portals c) (map-keys (pgsrvconn-portals c)))
+                                                        84 saved-tx (pgsrvconn-skip-until-sync c))
+                                           (w8/w8-sess-rollback-to-sp (w7/w7sess-w8 (pgsrvconn-w7 c)) name))
                              nil nil "ROLLBACK")))))))
 
   ;; True when byte b is a valid continuation byte of an unquoted SQL savepoint identifier.
@@ -790,10 +803,12 @@
            (let ((staged (pgsrvconn-txn (pgsrvexec-conn out))))
              (if (null staged)
                (let ((_ (sh/db-shard-release-si shard tx))) (res/Err "staged transaction unavailable"))
-               (match (sh/db-shard-commit-si-ref shard staged (fresh-ref c (fx+ 17 (fx* 2 (fx- 32 tries)))) tmo)
-                 ((res/Ok _) (res/Ok (make-pgsrvexec (conn-with-snap c (st/dbtxn-base-snap tx))
-                                                     (pgsrvexec-cols out) (pgsrvexec-rows out) (pgsrvexec-tag out)
-                                                     (st/dbtxn-staging-snap staged))))
+               (match (sh/db-shard-commit-si-tx-ref shard staged (fresh-ref c (fx+ 17 (fx* 2 (fx- 32 tries)))) tmo)
+                 ((res/Ok pr)
+                  (let ((_ (w8/w8-on-commit (w7/w7sess-w8 (pgsrvconn-w7 c)) staged (car pr) (cdr pr) (fresh-ref c 208))))
+                    (res/Ok (make-pgsrvexec (conn-with-snap c (st/dbtxn-base-snap tx))
+                                            (pgsrvexec-cols out) (pgsrvexec-rows out) (pgsrvexec-tag out)
+                                            (st/dbtxn-staging-snap staged)))))
                  ((res/Err e)
                   (let ((_ (sh/db-shard-release-si shard staged)))
                     (if (and (fx> tries 1) (string-eq-at e 0 "conflict:"))
@@ -812,10 +827,9 @@
     (let ((rest (cdr words)))
       (or (null rest) (equal rest (list "transaction")) (equal rest (list "work")))))
 
-  ;; Explicit rollback and aborted COMMIT both discard pending changes, savepoints, and unpin history; ending an open
-  ;; transaction also drops its portals.
+  ;; Explicit rollback and aborted COMMIT discard pending changes, savepoints, and staged NOTIFYs while preserving LISTEN.
   (def- rollback-session ((c PgSrvConn) (shard sh/DbShard)) -> PgSrvConn !actors
-    (let* ((_ (release-conn shard c))
+    (let* ((_ (release-tx shard c))
            (c2 (end-w7 (update-conn-tx c 73 nil nil))))
       (if (fx= (pgsrvconn-tx-status c) 73) c2 (end-tx-portals c2))))
 
@@ -901,7 +915,7 @@
 
   ;; w7-query under xa-try, for the same reason as query-isolated.
   (def- query-w7-isolated ((snap st/DbSnap) (s w7/W7Sess) (sql str) (params (list dbt/DbVal)) (cache bool))
-      -> (? (res/Result w7/W7Q str)) (!io !try)
+      -> (? (res/Result w7/W7Q str)) (!actors !io !try)
     (match (res/from-try (xa-try (lambda () -> (? (res/Result w7/W7Q str)) (w7/w7-query snap s sql params cache))))
       ((res/Ok r) r)
       ((res/Err m) (res/Err (cat "sql: query aborted by a runtime error: " m)))))
@@ -946,12 +960,19 @@
          (res/Ok (mk-exec c (list "default_transaction_isolation") (list (list (dbt/DbText (iso-name (w7/w7sess-default-ser s))))) "SHOW")))
         (t nil))))
 
-  ;; Wave 7 statements: isolation control, W7 SELECT / EXPLAIN (windows, subqueries, pgvector, FTS, JSONB, sql_plan),
-  ;; and W7 DDL / cast-normalized DML; nil hands the statement to the relational path.
-  (def- exec-w7 ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (words (list str)) (tmo i64))
-      -> (? (res/Result PgSrvExec str)) (!actors !io !try)
-    (let ((kind (list-head-or words "")))
+  ;; Wave 7/8 statements: LISTEN/UNLISTEN/NOTIFY/pg_notify, isolation control, W7/W8 SELECT / EXPLAIN,
+  ;; and W7/W8 DDL / cast-normalized DML; nil hands the statement to the relational path.
+  (def- exec-w7 ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (words (list str)) (tmo i64)) -> (? (res/Result PgSrvExec str)) (!actors !io !try)
+    (let* ((kind (list-head-or words ""))
+           (ps (if (or (equal kind "listen") (equal kind "unlisten") (equal kind "notify") (equal kind "select"))
+                 (w8/w8-try-pubsub (w7/w7sess-w8 (pgsrvconn-w7 c)) sql params (fx= (pgsrvconn-tx-status c) 84) (fresh-ref c 202))
+                 nil)))
       (cond
+        ((not (null ps))
+         (match ps
+           ((res/Err e) (res/Err e))
+           ((res/Ok r) (res/Ok (mk-exec (conn-with-w8 c (w8/w8execres-sess r))
+                                        (w8/w8execres-cols r) (w8/w8execres-rows r) (w8/w8execres-tag r))))))
         ((or (equal kind "begin") (equal kind "start") (equal kind "set") (equal kind "show")) (exec-iso c shard sql tmo))
         ((or (equal kind "select") (equal kind "with") (equal kind "values") (equal kind "explain"))
          (let* ((sp (connection-snap-pair c shard tmo 4)) (snap (car sp)) (c1 (cdr sp)))
@@ -1148,9 +1169,11 @@
           (match (copy-stage-validated tx table rows)
             ((res/Err e) (let ((_ (sh/db-shard-release-si shard tx))) (res/Err e)))
             ((res/Ok pr)
-             (match (sh/db-shard-commit-si-ref shard (car pr) (fresh-ref c 101) tmo)
+             (match (sh/db-shard-commit-si-tx-ref shard (car pr) (fresh-ref c 101) tmo)
                ((res/Err e) (let ((_ (sh/db-shard-release-si shard (car pr)))) (res/Err e)))
-               ((res/Ok _) (res/Ok (cons c (cdr pr)))))))))))
+               ((res/Ok cpr)
+                (let ((_ (w8/w8-on-commit (w7/w7sess-w8 (pgsrvconn-w7 c)) (car pr) (car cpr) (cdr cpr) (fresh-ref c 102))))
+                  (res/Ok (cons c (cdr pr))))))))))))
 
   ;; Fail a COPY IN step with ErrorResponse, returning (tr, conn, buf) or nil on write failure.
   (def- copy-in-fail ((tr auth/PgTransport) (c PgSrvConn) (state str) (em str) (buf str) (ready bool) (tmo i64))
@@ -1243,7 +1266,8 @@
             (match (pg/pg-encode-ready (pgsrvconn-tx-status (pgsrvexec-conn out)))
               ((res/Err _) (let ((_ (release-conn shard (pgsrvexec-conn out)))) nil))
               ((res/Ok rz)
-               (let ((tr2 (auth/pg-tr-write-all tr (cat payload rz) tmo)))
+               (let* ((nf (w8/w8-drain-frames (w7/w7sess-w8 (pgsrvconn-w7 (pgsrvexec-conn out))) (fresh-ref c 210)))
+                      (tr2 (auth/pg-tr-write-all tr (cat payload (cat nf rz)) tmo)))
                  (if (null tr2)
                    (let ((_ (release-conn shard (pgsrvexec-conn out)))) nil)
                    (vec tr2 (pgsrvexec-conn out) buf))))))))))))
@@ -1312,7 +1336,7 @@
                                (nv (be-u16-at frame p1)) (oids (pgsrvstmt-oids stmt))
                                (inf-oids (if (and (any-bin-fmt-p pfmts) (any-zero-oid-p oids))
                                            (let ((snap (connection-snap c shard tmo 8)))
-                                             (if (null snap) oids (adv/sql-infer-param-oids snap (pgsrvstmt-sql stmt) oids)))
+                                             (if (null snap) oids (adv/sql-infer-param-oids (w8/w8-snap-with-alters snap) (pgsrvstmt-sql stmt) oids)))
                                            oids))
                                (vals-r (if (and (fx= nv (len oids)) (or (fx= nf 0) (fx= nf 1) (fx= nf nv)))
                                            (decode-bind-values frame (fx+ p1 2) oids inf-oids pfmts 0 end nil)
@@ -1385,8 +1409,8 @@
                  (match (show-setting c (car (cdr words)))
                    ((res/Err e) (res/Err e)) ((res/Ok out) (res/Ok (pgsrvexec-cols out)))))
                 (t (describe-select snap sql params)))))))
-        ((equal kind "insert")
-         (let* ((up-q (adv/sql-upsert-returning-query sql))
+        ((or (equal kind "insert") (equal kind "update") (equal kind "delete"))
+         (let* ((up-q (if (equal kind "insert") (adv/sql-upsert-returning-query sql) nil))
                 (ret-r (if (null up-q) (se/sql-returning-query sql) up-q)))
            (match ret-r
              ((res/Err e) (res/Err (dbt/db-err-msg e)))
@@ -1397,19 +1421,23 @@
                   ((res/Ok out) (res/Ok (pgsrvexec-cols out)))))))))
         (t (res/Ok nil)))))
 
-  ;; Infer column OIDs for Describe by probing schema column types when no rows are materialized.
+  ;; Infer column OIDs for Describe by probing referenced tables first, then any non-hidden table (honoring ALTER).
   (def- describe-col-oids ((snap st/DbSnap) (sql str) (cols (list str)) (acc (list i64))) -> (list i64)
     (if (null cols)
       (reverse acc)
-      (let ((oid (lookup-any-col-oid snap (map-keys (st/dbsnap-tables snap)) (string-downcase (car cols)))))
+      (let* ((cn (string-downcase (car cols)))
+             (o1 (w8/w8-lookup-col-oid snap sql cn))
+             (oid (if (fx> o1 0) o1 (lookup-any-col-oid snap (map-keys (st/dbsnap-tables snap)) cn))))
         (describe-col-oids snap sql (cdr cols) (cons (if (fx> oid 0) oid 25) acc)))))
 
-  ;; Look up a column's storage OID across non-hidden tables in snap for RowDescription metadata.
+  ;; Look up a column's storage OID across non-hidden tables in snap (resolving active ALTER TABLE shadow schemas).
   (def- lookup-any-col-oid ((snap st/DbSnap) (tids (list i64)) (cname str)) -> i64
     (if (null tids)
       0
-      (let* ((sc (st/tabledata-schema (get (st/dbsnap-tables snap) (car tids))))
-             (hit (if (se/sql-hidden-table-p (dbt/tableschema-name sc)) 0 (find-col-oid (dbt/tableschema-cols sc) cname))))
+      (let* ((sc0 (st/tabledata-schema (get (st/dbsnap-tables snap) (car tids))))
+             (tn (dbt/tableschema-name sc0))
+             (td (if (se/sql-hidden-table-p tn) nil (w8/w8-resolve-phys-table snap tn)))
+             (hit (if (null td) 0 (find-col-oid (dbt/tableschema-cols (st/tabledata-schema td)) cname))))
         (if (fx> hit 0) hit (lookup-any-col-oid snap (cdr tids) cname)))))
 
   ;; Find storage OID for cname in a table's ColDef list, or 0 if absent.
@@ -1447,7 +1475,7 @@
   ;; Result columns of sql plus, for Wave 7 queries, the sample rows their OIDs are inferred from (W7 writes are
   ;; described after cast normalization).
   (def- describe-shape ((c PgSrvConn) (snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
-      -> (res/Result (pair (list str) (list (list dbt/DbVal))) str) (!io !try)
+      -> (res/Result (pair (list str) (list (list dbt/DbVal))) str) (!actors !io !try)
     (let ((kind (sql-kind sql)) (routed (se/sql-w7-route-p sql)))
       (cond
         ((and routed (or (equal kind "select") (equal kind "with") (equal kind "values") (equal kind "explain")))
@@ -1474,7 +1502,7 @@
            (if (null stmt) (res/Err "protocol: unknown statement")
              (let* ((snap (connection-snap c shard tmo 9))
                     (raw-oids (pgsrvstmt-oids stmt))
-                    (oids (if (null snap) raw-oids (adv/sql-infer-param-oids snap (pgsrvstmt-sql stmt) raw-oids))))
+                    (oids (if (null snap) raw-oids (adv/sql-infer-param-oids (w8/w8-snap-with-alters snap) (pgsrvstmt-sql stmt) raw-oids))))
                (match (describe-result c shard (pgsrvstmt-sql stmt) (describe-params raw-oids nil) nil tmo)
                  ((res/Err e) (res/Err e))
                  ((res/Ok desc)
@@ -1683,7 +1711,8 @@
                                    (pgsrvconn-tx-status c) (pgsrvconn-txn c) (pgsrvconn-skip-until-sync c))))
              (vec tr (queue-resp c2 (backend-empty 51)) rem)))))
       ((fx= mtype 72)
-       (let ((fl (flush-out tr c tmo)))
+       (let* ((nf (w8/w8-drain-frames (w7/w7sess-w8 (pgsrvconn-w7 c)) (fresh-ref c 211)))
+              (fl (flush-out tr (queue-resp c nf) tmo)))
          (if (null fl) nil (vec (car fl) (cdr fl) rem))))
       ((fx= mtype 83)
        (let ((c2 (update-conn c (pgsrvconn-stmts c) (pgsrvconn-portals c) (pgsrvconn-tx-status c)
@@ -1691,14 +1720,20 @@
          (match (pg/pg-encode-ready (pgsrvconn-tx-status c))
            ((res/Err _) nil)
            ((res/Ok rz)
-            (let ((fl (flush-out tr (queue-resp c2 rz) tmo)))
+            (let* ((nf (w8/w8-drain-frames (w7/w7sess-w8 (pgsrvconn-w7 c2)) (fresh-ref c2 211)))
+                   (fl (flush-out tr (queue-resp c2 (cat nf rz)) tmo)))
               (if (null fl) nil (vec (car fl) (cdr fl) rem)))))))
       (t (ext-fail tr c "0A000" "unsupported PG message type" rem tmo))))
 
-  ;; Release a snapshot lease when a client disconnects without completing its transaction.
-  (def- release-conn ((shard sh/DbShard) (c PgSrvConn)) -> bool !actors
-    (let ((tx (pgsrvconn-txn c)) (_ (w7/w7-sess-abort (pgsrvconn-w7 c))))
+  ;; Release a transaction's SI snapshot lease and SSI state without dropping connection-level LISTEN subscriptions.
+  (def- release-tx ((shard sh/DbShard) (c PgSrvConn)) -> bool !actors
+    (let* ((tx (pgsrvconn-txn c)) (_ (w7/w7-sess-abort (pgsrvconn-w7 c))))
       (if (null tx) t (sh/db-shard-release-si shard tx))))
+
+  ;; Release a snapshot lease and unregister pubsub state when a client disconnects.
+  (def- release-conn ((shard sh/DbShard) (c PgSrvConn)) -> bool !actors
+    (let ((_ (w8/w8-sess-disconnect (w7/w7sess-w8 (pgsrvconn-w7 c)))))
+      (release-tx shard c)))
 
   ;; process-frame under xa-try: a runtime error raised while handling one frame (a decoder or engine defect) comes
   ;; back as Err, so the read loop ends the session through release-conn, releasing the block's SI lease, instead of
@@ -1719,7 +1754,7 @@
                 (flush-out-isolated tr c tmo))))
       (if (null fl) (release-conn shard c)
         (let* ((tr0 (car fl)) (c0 (cdr fl))
-               (r1 (auth/pg-tr-read-at-least tr0 buf 5 tmo)))
+               (r1 (w8/w8-read-idle-or-notify tr0 (w7/w7sess-w8 (pgsrvconn-w7 c0)) buf tmo (fresh-ref c0 212))))
           (if (null r1) (release-conn shard c0)
             (let* ((tr1 (car r1)) (b1 (cdr r1)) (mtype (at b1 0)) (mlen (be-u32-at b1 1)) (total (fx+ 1 mlen)))
               (cond
@@ -1797,7 +1832,7 @@
 
   ;; Authenticate using trust, cleartext, or SCRAM-SHA-256 (threading updated TLS state on error), then enter query loop.
   (def- start-session ((tr auth/PgTransport) (cfg PgSrvConfig) (acfg auth/PgAuthConfig)
-                       (shard sh/DbShard) (hub (pid w7/W7Cmd)) (buf str) (db str)) -> bool (!actors !io !try !fs-ro)
+                       (shard sh/DbShard) (hub (pid w7/W7Cmd)) (w8hub (pid w8/W8Cmd)) (buf str) (db str)) -> bool (!actors !io !try !fs-ro)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
            (mode (auth/pgauthconfig-auth-mode acfg))
            (pw (auth/pgauthconfig-password acfg))
@@ -1815,7 +1850,7 @@
          (let ((tr2 (send-startup-ready (car ok-pr) tmo)))
            (if (null tr2) nil
              (conn-query-loop tr2 shard (make-pgsrvconn (map) (map) 73 nil nil nil db (sh/SHARD-NONCE-FLOOR) nil nil 0
-                                                           (w7/w7-sess-new hub)) (cdr ok-pr) tmo)))))))
+                                                           (w7/w7-sess-new hub w8hub)) (cdr ok-pr) tmo)))))))
 
   ;; True when acfg supplies both TLS certificate and private key for SSLRequest upgrade.
   (def- tls-configured-p ((acfg auth/PgAuthConfig)) -> bool
@@ -1824,7 +1859,7 @@
 
   ;; Handle SSLRequest/GSSENCRequest/CancelRequest/StartupMessage with CVE-2021-23222 STARTTLS injection defense.
   (def- handle-startup ((tr auth/PgTransport) (cfg PgSrvConfig) (acfg auth/PgAuthConfig)
-                        (shard sh/DbShard) (hub (pid w7/W7Cmd)) (buf str) (negotiations i64)) -> bool (!actors !io !try !fs-ro)
+                        (shard sh/DbShard) (hub (pid w7/W7Cmd)) (w8hub (pid w8/W8Cmd)) (buf str) (negotiations i64)) -> bool (!actors !io !try !fs-ro)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
            (r1 (auth/pg-tr-read-at-least tr buf 8 tmo)))
       (if (null r1) nil
@@ -1836,10 +1871,10 @@
                (let ((tr2 (auth/pg-try-tls-upgrade tr1 acfg tmo)))
                  (if (null tr2) nil
                    (let ((next-buf (if (auth/pg-tr-is-tls-p tr2) "" (sub head 8 (len head)))))
-                     (handle-startup tr2 cfg acfg shard hub next-buf (fx+ negotiations 1)))))))
+                     (handle-startup tr2 cfg acfg shard hub w8hub next-buf (fx+ negotiations 1)))))))
             ((and (fx= n 8) (fx= code 80877104) (fx< negotiations 2) (not (auth/pg-tr-is-tls-p tr1)))
              (let ((tr2 (auth/pg-tr-write-all tr1 "N" tmo)))
-               (if (null tr2) nil (handle-startup tr2 cfg acfg shard hub (sub head 8 (len head)) (fx+ negotiations 1)))))
+               (if (null tr2) nil (handle-startup tr2 cfg acfg shard hub w8hub (sub head 8 (len head)) (fx+ negotiations 1)))))
             ((and (fx= n 16) (fx= code 80877102)) (not (null (auth/pg-tr-read-at-least tr1 head 16 tmo))))
             ((and (fx>= n 9) (fx<= n 10000) (fx= code (pg/PG-PROTOCOL-V3)))
              (if (and (auth/pgauthconfig-require-tls acfg) (not (auth/pg-tr-is-tls-p tr1)))
@@ -1848,21 +1883,22 @@
                  (if (null r2) nil
                    (let* ((tr2 (car r2)) (body (cdr r2)) (db (startup-database body 8 n "" "")))
                      (if (null db) (let ((_ (send-pg-error tr2 "08P01" "invalid startup parameters" tmo))) nil)
-                       (start-session tr2 cfg acfg shard hub (sub body n (len body)) db)))))))
+                       (start-session tr2 cfg acfg shard hub w8hub (sub body n (len body)) db)))))))
             (t (let ((_ (send-pg-error tr1 "08P01" "invalid startup packet" tmo))) nil)))))))
 
-  ;; Spawn argument struct bundling connection or listener fd with server config, auth config, target shard, and the
-  ;; server-level Wave 7 SERIALIZABLE coordinator.
+  ;; Spawn argument struct bundling connection or listener fd with server config, auth config, shard, and W7/W8 hubs.
   (struct ConnArg
     (fd i64)
     (cfg PgSrvConfig)
     (acfg auth/PgAuthConfig)
     (shard sh/DbShard)
-    (hub (pid w7/W7Cmd)))
+    (hub (pid w7/W7Cmd))
+    (w8hub (pid w8/W8Cmd)))
 
   ;; The listener owns the socket and reclaims it after the connection worker exits.
   (def- conn-actor-entry ((arg ConnArg)) -> bool (!actors !io !try !fs-ro)
-    (handle-startup (auth/PgTcp (connarg-fd arg)) (connarg-cfg arg) (connarg-acfg arg) (connarg-shard arg) (connarg-hub arg) "" 0))
+    (handle-startup (auth/PgTcp (connarg-fd arg)) (connarg-cfg arg) (connarg-acfg arg)
+                    (connarg-shard arg) (connarg-hub arg) (connarg-w8hub arg) "" 0))
 
   ;; Close only fds owned by the listener, including when a worker raises unexpectedly.
   (def- reap-client ((clients (map (pid sym) i64)) (who (pid sym))) -> (map (pid sym) i64) !io
@@ -1885,20 +1921,21 @@
 
   ;; Cap live actors and reclaim each slot on a monitor notification, not an actor's final send.
   (def- accept-loop ((lfd i64) (cfg PgSrvConfig) (acfg auth/PgAuthConfig) (shard sh/DbShard) (hub (pid w7/W7Cmd))
-                     (clients (map (pid sym) i64))) -> bool (!actors !io !try !fs-ro)
+                     (w8hub (pid w8/W8Cmd)) (clients (map (pid sym) i64))) -> bool (!actors !io !try !fs-ro)
     (let ((full (fx>= (len clients) 16)))
       (recv-match
-        ('stop (let* ((_ (net/acr-tcp-close lfd)) (r (drain-clients clients)) (_ (w7/w7-hub-stop hub))) r))
-        ((cons 'down (cons who (cons _ nil))) (accept-loop lfd cfg acfg shard hub (reap-client clients who)))
+        ('stop (let* ((_ (net/acr-tcp-close lfd)) (r (drain-clients clients)) (_ (w7/w7-hub-stop hub)) (_ (w8/w8-hub-stop w8hub))) r))
+        ((cons 'down (cons who (cons _ nil))) (accept-loop lfd cfg acfg shard hub w8hub (reap-client clients who)))
         ((:after (if full 50 0))
-         (if full (accept-loop lfd cfg acfg shard hub clients)
+         (if full (accept-loop lfd cfg acfg shard hub w8hub clients)
            (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
-             (accept-loop lfd cfg acfg shard hub
-                          (if (null cfd) clients (admit-client (make-connarg cfd cfg acfg shard hub) clients)))))))))
+             (accept-loop lfd cfg acfg shard hub w8hub
+                          (if (null cfd) clients (admit-client (make-connarg cfd cfg acfg shard hub w8hub) clients)))))))))
 
   ;; Spawn entrypoint for the loopback listener actor.
   (def- accept-actor-entry ((arg ConnArg)) -> bool (!actors !io !try !fs-ro)
-    (accept-loop (connarg-fd arg) (connarg-cfg arg) (connarg-acfg arg) (connarg-shard arg) (connarg-hub arg) (map)))
+    (accept-loop (connarg-fd arg) (connarg-cfg arg) (connarg-acfg arg) (connarg-shard arg)
+                 (connarg-hub arg) (connarg-w8hub arg) (map)))
 
   ;; Start the loopback-only PG v3.0 wire server with explicit auth and TLS options.
   (def pg-srv-start-opts ((cfg PgSrvConfig) (acfg auth/PgAuthConfig) (shard sh/DbShard))
@@ -1926,7 +1963,8 @@
              (let* ((lfd (car fp))
                     (bound-port (cdr fp))
                     (hub (w7/w7-hub-start shard))
-                    (spid (spawn accept-actor-entry (list (make-connarg lfd cfg acfg shard hub)))))
+                    (w8hub (w8/w8-hub-start))
+                    (spid (spawn accept-actor-entry (list (make-connarg lfd cfg acfg shard hub w8hub)))))
                (res/Ok (make-pgserverhandle bound-port spid)))))))))
 
   ;; Start the loopback-only PG v3.0 wire server with legacy PgSrvConfig settings.

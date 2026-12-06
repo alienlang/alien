@@ -7,6 +7,7 @@
   (export
     W7Cmd W7Begin W7Commit W7Abort W7Stop
     W7Sess make-w7sess w7sess-hub w7sess-default-ser w7sess-ssi-id w7sess-reads w7sess-queried w7-sess-mark-queried
+    w7sess-w8 w7-sess-with-w8
     w7-sess-new w7-sess-start w7-sess-end w7-sess-with-default w7-sess-add-reads w7-sess-abort
     w7-hub-start w7-hub-stop w7-ssi-begin w7-ssi-commit
     W7Q make-w7q w7q-cols w7q-rows w7q-tag w7q-sess
@@ -28,6 +29,7 @@
   (import exp.db.jsonb :as jb)
   (import exp.db.ssi :as ssi)
   (import exp.db.acr_shard :as sh)
+  (import exp.db.pg_w8_ext :as w8)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Coordinator protocol and per-connection session state
@@ -58,14 +60,21 @@
     (reads (list ssi/PredLock))
     (queried bool)
     (vcache (map str VecBuilt))
-    (fcache (map str FtsBuilt)))
+    (fcache (map str FtsBuilt))
+    (w8 w8/W8Sess))
 
-  ;; Fresh session bound to the server coordinator.
-  (def w7-sess-new ((hub (pid W7Cmd))) -> W7Sess (make-w7sess hub nil 0 nil nil (map) (map)))
+  ;; Fresh session bound to the server coordinators.
+  (def w7-sess-new ((hub (pid W7Cmd)) (w8hub (pid w8/W8Cmd))) -> W7Sess
+    (make-w7sess hub nil 0 nil nil (map) (map) (w8/w8-sess-new w8hub)))
+
+  ;; Session with an updated Wave 8 sub-session.
+  (def w7-sess-with-w8 ((s W7Sess) (w8s w8/W8Sess)) -> W7Sess
+    (make-w7sess (w7sess-hub s) (w7sess-default-ser s) (w7sess-ssi-id s) (w7sess-reads s)
+                 (w7sess-queried s) (w7sess-vcache s) (w7sess-fcache s) w8s))
 
   ;; Session with an open SERIALIZABLE transaction sid, no SIREAD locks and no query run yet.
   (def w7-sess-start ((s W7Sess) (sid i64)) -> W7Sess
-    (make-w7sess (w7sess-hub s) (w7sess-default-ser s) sid nil nil (w7sess-vcache s) (w7sess-fcache s)))
+    (make-w7sess (w7sess-hub s) (w7sess-default-ser s) sid nil nil (w7sess-vcache s) (w7sess-fcache s) (w7sess-w8 s)))
 
   ;; Session after its transaction ended (no SSI id, no locks, no query).
   (def w7-sess-end ((s W7Sess)) -> W7Sess
@@ -74,15 +83,18 @@
   ;; Session whose open transaction block has run a query (unchanged when already marked).
   (def w7-sess-mark-queried ((s W7Sess)) -> W7Sess
     (if (w7sess-queried s) s
-      (make-w7sess (w7sess-hub s) (w7sess-default-ser s) (w7sess-ssi-id s) (w7sess-reads s) t (w7sess-vcache s) (w7sess-fcache s))))
+      (make-w7sess (w7sess-hub s) (w7sess-default-ser s) (w7sess-ssi-id s) (w7sess-reads s) t
+                   (w7sess-vcache s) (w7sess-fcache s) (w7sess-w8 s))))
 
   ;; Session with a new default isolation (true for SERIALIZABLE).
   (def w7-sess-with-default ((s W7Sess) (ser bool)) -> W7Sess
-    (make-w7sess (w7sess-hub s) ser (w7sess-ssi-id s) (w7sess-reads s) (w7sess-queried s) (w7sess-vcache s) (w7sess-fcache s)))
+    (make-w7sess (w7sess-hub s) ser (w7sess-ssi-id s) (w7sess-reads s) (w7sess-queried s)
+                 (w7sess-vcache s) (w7sess-fcache s) (w7sess-w8 s)))
 
   ;; Session with refreshed index caches.
   (def- sess-with-caches ((s W7Sess) (vc (map str VecBuilt)) (fc (map str FtsBuilt))) -> W7Sess
-    (make-w7sess (w7sess-hub s) (w7sess-default-ser s) (w7sess-ssi-id s) (w7sess-reads s) (w7sess-queried s) vc fc))
+    (make-w7sess (w7sess-hub s) (w7sess-default-ser s) (w7sess-ssi-id s) (w7sess-reads s)
+                 (w7sess-queried s) vc fc (w7sess-w8 s)))
 
   ;; True when lock l is already in ls.
   (def- lock-member-p ((l ssi/PredLock) (ls (list ssi/PredLock))) -> bool
@@ -94,7 +106,8 @@
       ((or (null ls) (fx= (w7sess-ssi-id s) 0)) s)
       ((lock-member-p (car ls) (w7sess-reads s)) (w7-sess-add-reads s (cdr ls)))
       (t (w7-sess-add-reads (make-w7sess (w7sess-hub s) (w7sess-default-ser s) (w7sess-ssi-id s)
-                                         (cons (car ls) (w7sess-reads s)) (w7sess-queried s) (w7sess-vcache s) (w7sess-fcache s))
+                                         (cons (car ls) (w7sess-reads s)) (w7sess-queried s)
+                                         (w7sess-vcache s) (w7sess-fcache s) (w7sess-w8 s))
                             (cdr ls)))))
 
   ;; Tell the coordinator to abort the open SERIALIZABLE transaction, if any (fire and forget).
@@ -179,15 +192,20 @@
   (def- ssi-fail-msg ((e ssi/SsiErr)) -> str
     (if (ssi/ssi-is-serialization-failure-p e) (cat "serialization: " (ssi/ssi-err-msg e)) (cat "SSI: " (ssi/ssi-err-msg e))))
 
+  ;; Allocate a fresh monotonic W8Hub correlation ref from s's W8Sess.
+  (def- alloc-w8-ref ((s W7Sess)) -> (pair W7Sess i64)
+    (let ((pr (w8/w8-sess-alloc-ref (w7sess-w8 s))))
+      (cons (w7-sess-with-w8 s (car pr)) (cdr pr))))
+
   ;; Hub state after a failed commit of sid (the transaction is aborted in the manager).
-  (def- hub-fail ((h HubSt) (m ssi/SsiMgr) (sid i64) (e ssi/SsiErr)) -> (pair HubSt str)
-    (cons (make-hubst (hub-gc (ssi/ssi-err-mgr e (ssi/ssi-abort m sid))) (hubst-shard h) (hubst-next-ref h))
-          (ssi-fail-msg e)))
+  (def- hub-fail ((h HubSt) (m ssi/SsiMgr) (sid i64) (e ssi/SsiErr)) -> (tuple HubSt str i64 i64)
+    (vec (make-hubst (hub-gc (ssi/ssi-err-mgr e (ssi/ssi-abort m sid))) (hubst-shard h) (hubst-next-ref h))
+         (ssi-fail-msg e) -1 -1))
 
   ;; Register sid's reads and writes, run the SSI commit check, then publish tx to the shard (still inside this one
-  ;; coordinator step, so SSI commit order equals shard commit order); "" on success, else the failure message.
-  (def- hub-commit ((h HubSt) (sid i64) (tx st/DbTxn) (reads (list ssi/PredLock)) (tmo i64)) -> (pair HubSt str)
-      (!actors !io)
+  ;; coordinator step, so SSI commit order equals shard commit order); "" + (pre-tx, post-tx) on success.
+  (def- hub-commit ((h HubSt) (sid i64) (tx st/DbTxn) (reads (list ssi/PredLock)) (tmo i64))
+      -> (tuple HubSt str i64 i64) (!actors !io)
     (let* ((ks (op-keys (st/dbtxn-ops tx) nil))
            (m1 (shadow-all (hubst-mgr h) sid (lock-tids reads ks nil))))
       (match (hub-reads m1 sid reads)
@@ -200,18 +218,18 @@
               ((res/Err e) (hub-fail h m3 sid e))
               ((res/Ok m4)
                (let ((ref (hubst-next-ref h)))
-                 (match (sh/db-shard-commit-si-ref (hubst-shard h) tx ref tmo)
-                   ((res/Ok _) (cons (make-hubst (hub-gc m4) (hubst-shard h) (fx+ ref 1)) ""))
+                 (match (sh/db-shard-commit-si-tx-ref (hubst-shard h) tx ref tmo)
+                   ((res/Ok pr) (vec (make-hubst (hub-gc m4) (hubst-shard h) (fx+ ref 1)) "" (car pr) (cdr pr)))
                    ((res/Err msg)
-                    (cons (make-hubst (hub-gc (ssi/ssi-abort m3 sid)) (hubst-shard h) (fx+ ref 1)) msg))))))))))))
+                    (vec (make-hubst (hub-gc (ssi/ssi-abort m3 sid)) (hubst-shard h) (fx+ ref 1)) msg -1 -1))))))))))))
 
   ;; hub-commit under xa-try so a defect fails only that commit instead of killing the coordinator.
   (def- hub-commit-isolated ((h HubSt) (sid i64) (tx st/DbTxn) (reads (list ssi/PredLock)) (tmo i64))
-      -> (pair HubSt str) (!actors !io !try)
-    (match (res/from-try (xa-try (lambda () -> (pair HubSt str) (hub-commit h sid tx reads tmo))))
+      -> (tuple HubSt str i64 i64) (!actors !io !try)
+    (match (res/from-try (xa-try (lambda () -> (tuple HubSt str i64 i64) (hub-commit h sid tx reads tmo))))
       ((res/Ok r) r)
-      ((res/Err m) (cons (make-hubst (ssi/ssi-abort (hubst-mgr h) sid) (hubst-shard h) (fx+ (hubst-next-ref h) 1))
-                         (cat "SSI: internal error: " m)))))
+      ((res/Err m) (vec (make-hubst (ssi/ssi-abort (hubst-mgr h) sid) (hubst-shard h) (fx+ (hubst-next-ref h) 1))
+                        (cat "SSI: internal error: " m) -1 -1))))
 
   ;; Abort sid when it is still active (idempotent for already finished transactions).
   (def- hub-abort ((m ssi/SsiMgr) (sid i64)) -> ssi/SsiMgr
@@ -235,8 +253,10 @@
          (hub-loop (make-hubst (car pr) (hubst-shard h) (hubst-next-ref h)))))
       ((W7Commit sid tx reads rto ref tmo)
        (let* ((out (hub-commit-isolated h sid tx reads tmo))
-              (_ (send rto (if (equal (cdr out) "") (sh/ShardOk ref) (sh/ShardErr ref (cdr out))))))
-         (hub-loop (car out))))
+              (_ (send rto (if (equal (at out 1) "")
+                             (sh/ShardCommitOk ref (at out 2) (at out 3))
+                             (sh/ShardErr ref (at out 1))))))
+         (hub-loop (at out 0))))
       ((W7Abort sid) (hub-loop (make-hubst (hub-abort (hubst-mgr h) sid) (hubst-shard h) (hubst-next-ref h))))
       (W7Stop t)))
 
@@ -258,6 +278,7 @@
     (recv-match
       ((sh/ShardCountReply r id) :when (= r ref) (sh/ShardCountReply r id))
       ((sh/ShardOk r) :when (= r ref) (sh/ShardOk r))
+      ((sh/ShardCommitOk r pre post) :when (= r ref) (sh/ShardCommitOk r pre post))
       ((sh/ShardErr r m) :when (= r ref) (sh/ShardErr r m))
       ((sh/ShardCountReply r id) :when (>= r (sh/SHARD-NONCE-FLOOR))
        (let ((_ (send hub (W7Abort id)))) (await-hub hub ref tmo)))
@@ -271,15 +292,16 @@
         ((sh/ShardCountReply _ id) id)
         (_ 0))))
 
-  ;; Commit tx through the coordinator (SSI check then shard publish), returning Err "serialization: ..." on 40001.
-  (def w7-ssi-commit ((s W7Sess) (tx st/DbTxn) (ref i64) (tmo i64)) -> (res/Result bool str) !actors
+  ;; Commit tx through the coordinator (SSI check then shard publish), returning (pre-tx . post-tx) or 40001 Err.
+  (def w7-ssi-commit ((s W7Sess) (tx st/DbTxn) (ref i64) (tmo i64)) -> (res/Result (pair i64 i64) str) !actors
     (let* ((bs (st/dbtxn-base-snap tx))
            (slim (st/make-dbsnap (st/dbsnap-db-uuid bs) (st/dbsnap-tx-id bs) (st/dbsnap-lsn bs) (map) (map)))
            (lean (st/make-dbtxn slim slim (st/dbtxn-ops tx) (st/dbtxn-touched-keys tx) (st/dbtxn-touched-tables tx)
                                 (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx)))
            (_ (send (w7sess-hub s) (W7Commit (w7sess-ssi-id s) lean (w7sess-reads s) (self) ref tmo))))
       (match (await-hub (w7sess-hub s) ref (fx+ (fx* 2 tmo) 1000))
-        ((sh/ShardOk _) (res/Ok t))
+        ((sh/ShardCommitOk _ pre post) (res/Ok (cons pre post)))
+        ((sh/ShardOk _) (res/Ok (cons -1 -1)))
         ((sh/ShardErr _ m) (res/Err m))
         (_ (res/Err "unexpected SSI coordinator reply")))))
 
@@ -417,19 +439,9 @@
     (fx>= (string-find " where join inner left right full cross outer on group order limit offset union having window natural using as select from set values returning lateral and or except intersect fetch "
                        (cat " " w " ") 0) 0))
 
-  ;; Table of snap named name, case-insensitively.
+  ;; Table of snap named name, case-insensitively (honoring ALTER TABLE shadow table redirects).
   (def- table-ci ((snap st/DbSnap) (name str)) -> (? st/TableData)
-    (match (st/db-table-by-name snap name)
-      ((res/Ok td) td)
-      ((res/Err _) (table-ci-loop snap (map-keys (st/dbsnap-name-to-id snap)) (string-downcase name)))))
-
-  ;; Case-folded name scan of table-ci.
-  (def- table-ci-loop ((snap st/DbSnap) (names (list str)) (low str)) -> (? st/TableData)
-    (cond
-      ((null names) nil)
-      ((and (equal (string-downcase (car names)) low) (not (se/sql-hidden-table-p (car names))))
-       (get (st/dbsnap-tables snap) (get (st/dbsnap-name-to-id snap) (car names))))
-      (t (table-ci-loop snap (cdr names) low))))
+    (w8/w8-resolve-phys-table snap name))
 
   ;; Position of column name (case-insensitive) in cols from i, or -1.
   (def- col-idx ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
@@ -491,10 +503,10 @@
   (def- row-col ((row dbt/DbRow) (ci i64)) -> dbt/DbVal
     (let ((vs (dbt/dbrow-vals row))) (if (fx< ci (len vs)) (at vs ci) (dbt/DbNull))))
 
-  ;; Rows of the resolved table, bounded so the generated CASE / IN lists stay small.
+  ;; Rows of the resolved table, bounded so unindexed generated CASE / IN lists stay within memory limits.
   (def- res-rows ((snap st/DbSnap) (r ColRes)) -> (res/Result (list dbt/DbRow) str)
     (let ((tid (dbt/tableschema-id (tschema (colres-td r)))))
-      (if (fx> (st/db-snap-count snap tid) 20000) (res/Err "limit: W7 operator rewrite supports at most 20000 rows per table")
+      (if (fx> (st/db-snap-count snap tid) 200000) (res/Err "limit: W7 operator rewrite supports at most 200000 rows per table")
         (res/Ok (st/db-snap-all-rows snap tid)))))
 
   ;; ---------------------------------------------------------------------------
@@ -833,22 +845,49 @@
   ;; Larger of two i64 values.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-  ;; Rewrite fts_match / fts_bm25 / fts_rank / fts_hybrid calls into pk IN predicates or CASE scores.
-  (def- rw-fts ((x RwCtx) (s W7Sess) (f str) (close i64) (args (list (pair i64 i64)))) -> (? (res/Result Hit str))
+  ;; True when CREATE FTS INDEX registered English stemming for tbl.col.
+  (def- fts-english-p ((rows (list CatRow)) (tbl str) (col str)) -> bool
+    (cond
+      ((null rows) nil)
+      ((and (equal (catrow-kind (car rows)) "fts") (equal (catrow-tbl (car rows)) tbl)
+            (equal (car (tab-split (catrow-spec (car rows)) 0 nil)) col))
+       (fx>= (string-find (catrow-spec (car rows)) "english" 0) 0))
+      (t (fts-english-p (cdr rows) tbl col))))
+
+  ;; Rewrite fts_match / fts_bm25 / fts_rank / fts_hybrid calls using the server-level incremental FTS cache when possible.
+  (def- rw-fts ((x RwCtx) (s W7Sess) (f str) (close i64) (args (list (pair i64 i64)))) -> (? (res/Result Hit str)) !actors
     (let* ((ts (rwctx-ts x)) (cr (if (null args) nil (range-colref ts (car args))))
            (q (if (or (null args) (null (cdr args)) (not (fx= (tkk ts (car (car (cdr args)))) 3))) nil (tkt ts (car (car (cdr args))))))
            (r (if (or (null cr) (null q)) nil (resolve-col (rwctx-snap x) (rwctx-am x) (car cr) (cdr cr)))))
       (if (null r) nil
-        (match (res-rows (rwctx-snap x) r)
-          ((res/Err m) (res/Err m))
-          ((res/Ok rows)
-           (let* ((bs (fts-get x s r rows)) (b (car bs)) (n (imax 1 (len (ftsbuilt-pks b)))))
-             (if (equal f "fts_hybrid") (rw-hybrid x (cdr bs) r b rows q close (cdr (cdr args)))
-               (let ((hits (doc-hits b (fts/fts-search-bm25 (ftsbuilt-idx b) q n) nil)))
+        (let* ((sc (tschema (colres-td r)))
+               (tbl (w8/w8-logical-table-name (rwctx-snap x) (dbt/tableschema-id sc)))
+               (col (string-downcase (dbt/coldef-name (nth (colres-ci r) (dbt/tableschema-cols sc)))))
+               (eng (fts-english-p (rwctx-cat x) tbl col)))
+          (if (and (rwctx-cache x) (not (equal f "fts_hybrid")))
+            (let* ((rp (alloc-w8-ref s)) (s1 (car rp)) (ref (cdr rp)))
+              (match (w8/w8-fts-search-cached (w7sess-w8 s1) (rwctx-snap x) tbl col eng q 0 ref)
+                ((res/Ok hits)
                  (res/Ok (make-hit (fx+ close 1)
                                    (if (equal f "fts_match") (in-sql (colres-pkx r) (hit-pks hits nil))
                                      (case-sql (colres-pkx r) (hit-arms hits nil) "0.0"))
-                                   (cdr bs)))))))))))
+                                   s1)))
+                ((res/Err _) (rw-fts-local x s1 f close args r q))))
+            (rw-fts-local x s f close args r q))))))
+
+  ;; Uncached / hybrid fallback of rw-fts over local snapshot rows.
+  (def- rw-fts-local ((x RwCtx) (s W7Sess) (f str) (close i64) (args (list (pair i64 i64)))
+                      (r ColRes) (q str)) -> (? (res/Result Hit str))
+    (match (res-rows (rwctx-snap x) r)
+      ((res/Err m) (res/Err m))
+      ((res/Ok rows)
+       (let* ((bs (fts-get x s r rows)) (b (car bs)) (n (imax 1 (len (ftsbuilt-pks b)))))
+         (if (equal f "fts_hybrid") (rw-hybrid x (cdr bs) r b rows q close (cdr (cdr args)))
+           (let ((hits (doc-hits b (fts/fts-search-bm25 (ftsbuilt-idx b) q n) nil)))
+             (res/Ok (make-hit (fx+ close 1)
+                               (if (equal f "fts_match") (in-sql (colres-pkx r) (hit-pks hits nil))
+                                 (case-sql (colres-pkx r) (hit-arms hits nil) "0.0"))
+                               (cdr bs)))))))))
 
   ;; fts_hybrid tail: vector column and query vector arguments, then the RRF CASE score.
   (def- rw-hybrid ((x RwCtx) (s W7Sess) (r ColRes) (b FtsBuilt) (rows (list dbt/DbRow)) (q str) (close i64)
@@ -907,7 +946,7 @@
              ((res/Ok rows) (res/Ok (make-hit end (case-sql (colres-pkx r) (dist-arms rows (colres-ci r) op qv nil) "NULL") s)))))))))
 
   ;; Rewrite a recognized function call at token i (FTS, JSONB extract and build functions).
-  (def- rw-call ((x RwCtx) (s W7Sess) (i i64)) -> (? (res/Result Hit str))
+  (def- rw-call ((x RwCtx) (s W7Sess) (i i64)) -> (? (res/Result Hit str)) !actors
     (let* ((ts (rwctx-ts x)) (f (tkt ts i)) (close (close-of ts (fx+ i 1) 0)))
       (if (fx< close 0) nil
         (let ((args (split-commas ts (fx+ i 2) close (fx+ i 2) 0 nil)))
@@ -921,13 +960,13 @@
             (t nil))))))
 
   ;; Rewrite attempt at token i.
-  (def- rw-at ((x RwCtx) (s W7Sess) (i i64)) -> (? (res/Result Hit str))
+  (def- rw-at ((x RwCtx) (s W7Sess) (i i64)) -> (? (res/Result Hit str)) !actors
     (let ((ts (rwctx-ts x)))
       (if (and (fx= (tkk ts i) 1) (isw ts (fx+ i 1) "(")) (rw-call x s i)
         (let ((v (rw-vecop x s i))) (if (null v) (rw-jsonb x s i) v)))))
 
   ;; Token walk applying every rewrite, returning (sql session rewrite-count).
-  (def- rw-loop ((x RwCtx) (s W7Sess) (i i64) (pos i64) (acc (list str)) (n i64)) -> (res/Result (tuple str W7Sess i64) str)
+  (def- rw-loop ((x RwCtx) (s W7Sess) (i i64) (pos i64) (acc (list str)) (n i64)) -> (res/Result (tuple str W7Sess i64) str) !actors
     (let ((ts (rwctx-ts x)) (src (rwctx-src x)))
       (if (fx>= i (len ts)) (res/Ok (vec (bytes-concat (reverse (cons (sub src pos (len src)) acc))) s n))
         (let ((h (rw-at x s i)))
@@ -1107,43 +1146,105 @@
                 (vec-bindings snap (if cache (sess-with-caches s (put (w7sess-vcache s) key (make-vecbuilt txid b)) (w7sess-fcache s)) s)
                               cache (cdr rows) tbl (cons b acc)))))))))
 
-  ;; pgvector k-NN SELECT through exp.db.vector_sql with the registered hnsw / flat / bq1 indexes, or nil when the
-  ;; statement is outside the vector_sql grammar (it is then rewritten into per-row CASE distances instead).
+  ;; Collect (index-name . ddl) specs for vector indexes registered on table tbl.
+  (def- vec-cat-specs ((rows (list CatRow)) (tbl str) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null rows) (reverse acc)
+      (let ((r (car rows)))
+        (vec-cat-specs (cdr rows) tbl
+                       (if (and (equal (catrow-kind r) "vec") (equal (catrow-tbl r) tbl))
+                         (cons (cons (catrow-name r) (catrow-spec r)) acc) acc)))))
+
+  ;; pgvector k-NN SELECT through exp.db.vector_sql with the server-level incremental index cache (zero-copy search
+  ;; in W8Hub for unfiltered k-NN, cached bindings for filtered k-NN), or nil outside the vector_sql grammar.
   (def- vec-exact ((snap st/DbSnap) (s W7Sess) (a str) (ts (vec se/WTok)) (crows (list CatRow)) (cache bool))
-      -> (? (res/Result W7Q str))
+      -> (? (res/Result W7Q str)) !actors
     (match (vs/vec-sql-parse-select a)
       ((res/Err _) nil)
       ((res/Ok q)
        (let ((td (table-ci snap (vs/vecquery-table q))))
          (if (null td) nil
-           (let* ((bp (vec-bindings snap s cache crows (string-downcase (dbt/tableschema-name (tschema td))) nil))
+           (let* ((tbl (w8/w8-logical-table-name snap (dbt/tableschema-id (tschema td))))
+                  (specs (vec-cat-specs crows tbl nil))
                   (fr (top-from ts 1 0))
-                  (names (item-names ts (split-commas ts 1 fr 1 0 nil) td nil)))
-             (match (vs/vec-sql-execute snap (car bp) q)
-               ((res/Err m) (res/Err m))
-               ((res/Ok rs) (res/Ok (make-w7q names (vres-rows rs nil) (cat "SELECT " (str (len rs))) (cdr bp)))))))))))
+                  (names (item-names ts (split-commas ts 1 fr 1 0 nil) td nil))
+                  (esnap (w8/w8-snap-with-alters snap)))
+             (if (and cache (not (null specs)) (null (vs/vecquery-preds q)))
+               (let* ((rp (alloc-w8-ref s)) (s1 (car rp)) (ref (cdr rp)))
+                 (match (w8/w8-vec-search-cached (w7sess-w8 s1) snap tbl (string-downcase (vs/vecquery-column q))
+                                                 (vs/vecquery-op q) (vs/vecquery-qv q) (vs/vecquery-limit q) specs ref)
+                   ((res/Ok hits)
+                    (let ((tiny (w8/w8-tiny-snap-for-pks snap td (hit-pks hits nil))))
+                      (match (vs/vec-sql-execute tiny nil q)
+                        ((res/Err m) (res/Err m))
+                        ((res/Ok rs) (res/Ok (make-w7q names (vres-rows rs nil) (cat "SELECT " (str (len rs))) s1))))))
+                   ((res/Err em)
+                    (if (string-eq-at em 0 "err:")
+                      (res/Err (sub em 4 (len em)))
+                      (let ((bp (vec-bindings esnap s1 cache crows tbl nil)))
+                        (match (vs/vec-sql-execute esnap (car bp) q)
+                          ((res/Err m) (res/Err m))
+                          ((res/Ok rs) (res/Ok (make-w7q names (vres-rows rs nil) (cat "SELECT " (str (len rs))) (cdr bp))))))))))
+               (let* ((rp (if (and cache (not (null specs))) (alloc-w8-ref s) (cons s 0)))
+                      (s1 (car rp))
+                      (bs (if (and cache (not (null specs)))
+                            (w8/w8-vec-bindings-cached (w7sess-w8 s1) snap tbl specs (cdr rp))
+                            (car (vec-bindings esnap s1 cache crows tbl nil)))))
+                 (match (vs/vec-sql-execute esnap bs q)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok rs) (res/Ok (make-w7q names (vres-rows rs nil) (cat "SELECT " (str (len rs))) s1))))))))))))
+
+  ;; Narrow snap to matching primary keys ONLY when ts has a verified top-level positive WHERE fts_match(...) conjunct.
+  (def- try-fts-tiny-snap ((snap st/DbSnap) (s W7Sess) (ts (vec se/WTok)) (am (map str str)) (crows (list CatRow))
+                            (cache bool)) -> (pair st/DbSnap W7Sess) !actors
+    (let ((fi (if (and cache (fx= (len am) 1)) (w8/w8-fts-narrow-idx ts) -1)))
+      (if (fx< fi 0) (cons snap s)
+        (let* ((cl (close-of ts (fx+ fi 1) 0))
+               (args (if (fx< cl 0) nil (split-commas ts (fx+ fi 2) cl (fx+ fi 2) 0 nil)))
+               (cr (if (null args) nil (range-colref ts (car args))))
+               (q (if (or (null args) (null (cdr args)) (not (fx= (tkk ts (car (car (cdr args)))) 3))) nil
+                    (tkt ts (car (car (cdr args))))))
+               (r (if (or (null cr) (null q)) nil (resolve-col snap am (car cr) (cdr cr)))))
+          (if (null r) (cons snap s)
+            (let* ((sc (tschema (colres-td r)))
+                   (tbl (w8/w8-logical-table-name snap (dbt/tableschema-id sc)))
+                   (col (string-downcase (dbt/coldef-name (nth (colres-ci r) (dbt/tableschema-cols sc)))))
+                   (eng (fts-english-p crows tbl col))
+                   (rp (alloc-w8-ref s)) (s1 (car rp)))
+              (match (w8/w8-fts-search-cached (w7sess-w8 s1) snap tbl col eng q 0 (cdr rp))
+                ((res/Ok hits) (cons (w8/w8-tiny-snap-for-pks snap (colres-td r) (hit-pks hits nil)) s1))
+                ((res/Err _) (cons snap s1)))))))))
 
   ;; Cast normalization plus JSONB / FTS / vector rewriting of sql: (final SQL, session, rewrite count).
-  (def- prep-sql ((snap st/DbSnap) (s W7Sess) (sql str) (cache bool)) -> (res/Result (tuple str W7Sess i64) str)
+  (def- prep-sql ((snap st/DbSnap) (s W7Sess) (sql str) (cache bool)) -> (res/Result (tuple str W7Sess i64) str) !actors
     (let* ((a (casts sql nil)) (ts (lexv a)))
       (match (rw-loop (make-rwctx snap a ts (from-aliases snap ts 0 (map)) cache (cat-rows snap)) s 0 0 nil 0)
         ((res/Err m) (res/Err m))
         ((res/Ok o) (res/Ok (vec (casts (at o 0) t) (at o 1) (at o 2)))))))
 
-  ;; W7 SELECT: k-NN fast path, else rewrite and run; nil when nothing W7-specific applies (unless force).
-  (def- w7-select ((snap st/DbSnap) (s W7Sess) (sql str) (cache bool)) -> (? (res/Result W7Q str))
-    (let* ((a (casts sql nil)) (ts (lexv a))
-           (ex (if (has-vop-p ts 0) (vec-exact snap s a ts (cat-rows snap) cache) nil)))
-      (if (not (null ex)) ex
-        (match (prep-sql snap s sql cache)
+  ;; W7 SELECT: DISTINCT ON, k-NN fast path, else rewrite and run (narrowing single-table fts_match snapshots).
+  (def- w7-select ((snap st/DbSnap) (s W7Sess) (sql str) (cache bool)) -> (? (res/Result W7Q str)) !actors
+    (let ((don (w8/w8-exec-distinct-on snap sql)))
+      (if (not (null don))
+        (match don
           ((res/Err m) (res/Err m))
-          ((res/Ok o)
-           (let* ((c (at o 0)) (win (needs-win-p (lexv c) 0)))
-             (if (and (fx= (at o 2) 0) (not win) (equal c sql)) nil
-               (match (run-sql snap c win)
-                 ((res/Err m) (res/Err m))
-                 ((res/Ok qr) (res/Ok (make-w7q (sqlc/sqlcompatresult-cols qr) (sqlc/sqlcompatresult-rows qr)
-                                                (cat "SELECT " (str (len (sqlc/sqlcompatresult-rows qr)))) (at o 1))))))))))))
+          ((res/Ok qr) (res/Ok (make-w7q (sqlc/sqlcompatresult-cols qr) (sqlc/sqlcompatresult-rows qr)
+                                         (cat "SELECT " (str (len (sqlc/sqlcompatresult-rows qr)))) s))))
+        (let* ((a (casts sql nil)) (ts (lexv a))
+               (ex (if (has-vop-p ts 0) (vec-exact snap s a ts (cat-rows snap) cache) nil)))
+          (if (not (null ex)) ex
+            (match (prep-sql snap s sql cache)
+              ((res/Err m) (res/Err m))
+              ((res/Ok o)
+               (let* ((c (at o 0)) (win (needs-win-p (lexv c) 0)))
+                 (if (and (fx= (at o 2) 0) (not win) (equal c sql)) nil
+                   (let* ((np (if (fx> (at o 2) 0)
+                                (try-fts-tiny-snap snap (at o 1) ts (from-aliases snap ts 0 (map)) (cat-rows snap) cache)
+                                (cons snap (at o 1))))
+                          (eff-snap (car np)) (s2 (cdr np)))
+                     (match (run-sql eff-snap c win)
+                       ((res/Err m) (res/Err m))
+                       ((res/Ok qr) (res/Ok (make-w7q (sqlc/sqlcompatresult-cols qr) (sqlc/sqlcompatresult-rows qr)
+                                                      (cat "SELECT " (str (len (sqlc/sqlcompatresult-rows qr)))) s2))))))))))))))
 
   ;; True when an EXPLAIN option list (i, c) enables ANALYZE.
   (def- opt-analyze-p ((ts (vec se/WTok)) (i i64) (c i64)) -> bool
@@ -1190,7 +1291,7 @@
                       ((res/Err e) (res/Err (dbt/db-err-msg e))))))))
 
   ;; EXPLAIN [ANALYZE] of a SELECT through exp.db.sql_plan (nil for other statements or when the planner declines).
-  (def- w7-explain ((snap st/DbSnap) (s W7Sess) (sql str) (cache bool)) -> (? (res/Result W7Q str)) !io
+  (def- w7-explain ((snap st/DbSnap) (s W7Sess) (sql str) (cache bool)) -> (? (res/Result W7Q str)) (!actors !io)
     (let* ((ts (lexv sql)) (op (explain-opts ts 1 nil)) (i (cdr op)))
       (if (not (or (isw ts i "select") (isw ts i "with") (isw ts i "values"))) nil
         (match (prep-sql snap s (sub sql (se/wtok-lo (tk ts i)) (len sql)) cache)
@@ -1203,7 +1304,8 @@
 
   ;; Run a W7 SELECT / EXPLAIN over snap with $n parameters inlined, or nil when it needs none of the W7 engines (the
   ;; caller then keeps its relational fast paths); cache allows index reuse since snap is the shared committed one.
-  (def w7-query ((snap st/DbSnap) (s W7Sess) (sql0 str) (params (list dbt/DbVal)) (cache bool)) -> (? (res/Result W7Q str)) !io
+  (def w7-query ((snap st/DbSnap) (s W7Sess) (sql0 str) (params (list dbt/DbVal)) (cache bool))
+      -> (? (res/Result W7Q str)) (!actors !io)
     (match (se/sql-w7-inline-params sql0 params)
       ((res/Err m) (res/Err m))
       ((res/Ok sql)
@@ -1232,24 +1334,27 @@
          (or (and (fx= (tkk ts i) 5)
                   (fx>= (string-find " -> ->> #> #>> @> <@ ? ?| ?& :: <-> <=> <#> " (cat " " (tkt ts i) " ") 0) 0))
              (and (fx= (tkk ts i) 1) (or (string-eq-at (tkt ts i) 0 "fts_") (string-eq-at (tkt ts i) 0 "jsonb_")
-                                         (string-eq-at (tkt ts i) 0 "json_")))
+                                         (string-eq-at (tkt ts i) 0 "json_") (equal (tkt ts i) "pg_notify")))
              (w7-only-p ts (fx+ i 1)))))
 
   ;; Shape of a W7 query for Describe: run with the bound (or probe) parameters, else static select-list names; nil
   ;; when sql is not a W7 query and plain relational syntax (the caller then uses its own describe).
   (def w7-describe ((snap st/DbSnap) (s W7Sess) (sql str) (params (list dbt/DbVal)))
-      -> (? (res/Result (pair (list str) (list (list dbt/DbVal))) str)) !io
-    (let* ((r (w7-query snap s sql params nil))
-           (only (w7-only-p (lexv sql) 0)))
-      (cond
-        ((and (null r) (not only)) nil)
-        ((and (not (null r)) (match r ((res/Ok _) t) ((res/Err _) nil)))
-         (match r ((res/Ok q) (res/Ok (cons (w7q-cols q) (w7q-rows q)))) ((res/Err m) (res/Err m))))
-        (t
-         (let ((r2 (w7-query snap s sql (probe-params params nil) nil)))
-           (match (if (null r2) (res/Err "") r2)
-             ((res/Ok q) (res/Ok (cons (w7q-cols q) nil)))
-             ((res/Err _) (res/Ok (cons (static-names snap sql) nil)))))))))
+      -> (? (res/Result (pair (list str) (list (list dbt/DbVal))) str)) (!actors !io)
+    (let ((ts (lexv sql)))
+      (if (and (isw ts 0 "select") (isw ts 1 "pg_notify") (isw ts 2 "("))
+        (res/Ok (cons (list "pg_notify") (list (list (dbt/DbText "")))))
+        (let* ((r (w7-query snap s sql params nil))
+               (only (w7-only-p ts 0)))
+          (cond
+            ((and (null r) (not only)) nil)
+            ((and (not (null r)) (match r ((res/Ok _) t) ((res/Err _) nil)))
+             (match r ((res/Ok q) (res/Ok (cons (w7q-cols q) (w7q-rows q)))) ((res/Err m) (res/Err m))))
+            (t
+             (let ((r2 (w7-query snap s sql (probe-params params nil) nil)))
+               (match (if (null r2) (res/Err "") r2)
+                 ((res/Ok q) (res/Ok (cons (w7q-cols q) nil)))
+                 ((res/Err _) (res/Ok (cons (static-names snap sql) nil)))))))))))
 
   ;; PostgreSQL OID of a native column type.
   (def- type-oid ((ty sym)) -> i64
@@ -1311,19 +1416,21 @@
                   (fx>= (string-find " vector halfvec jsonb json references foreign check " (cat " " (tkt ts i) " ") 0) 0))
              (table-ddl-p ts (fx+ i 1)))))
 
-  ;; Command kind of a W7 write ("CREATE TABLE", "CREATE INDEX", "insert", "update", "delete"), or "" when the
-  ;; statement needs no W7 handling.
+  ;; Command kind of a W7/W8 write ("CREATE TABLE", "CREATE INDEX", "ALTER TABLE", "CREATE VIEW", "DROP VIEW",
+  ;; "insert", "update", "delete"), or "" when the statement needs no W7/W8 handling.
   (def w7-write-kind ((sql str)) -> str
-    (let ((ts (lexv sql)))
-      (cond
-        ((isw ts 0 "create")
-         (cond
-           ((and (isw ts 1 "fts") (isw ts 2 "index")) "CREATE INDEX")
-           ((and (or (isw ts 1 "index") (and (isw ts 1 "unique") (isw ts 2 "index"))) (vec-using-p ts 2)) "CREATE INDEX")
-           ((and (isw ts 1 "table") (table-ddl-p ts 2)) "CREATE TABLE")
-           (t "")))
-        ((or (isw ts 0 "insert") (isw ts 0 "update") (isw ts 0 "delete")) (if (w7-only-p ts 0) (tkt ts 0) ""))
-        (t ""))))
+    (let ((w8k (w8/w8-ddl-kind sql)))
+      (if (not (equal w8k "")) w8k
+        (let ((ts (lexv sql)))
+          (cond
+            ((isw ts 0 "create")
+             (cond
+               ((and (isw ts 1 "fts") (isw ts 2 "index")) "CREATE INDEX")
+               ((and (or (isw ts 1 "index") (and (isw ts 1 "unique") (isw ts 2 "index"))) (vec-using-p ts 2)) "CREATE INDEX")
+               ((and (isw ts 1 "table") (table-ddl-p ts 2)) "CREATE TABLE")
+               (t "")))
+            ((or (isw ts 0 "insert") (isw ts 0 "update") (isw ts 0 "delete")) (if (w7-only-p ts 0) (tkt ts 0) ""))
+            (t ""))))))
 
   ;; Empty statement result.
   (def- empty-qr () -> sqlc/SqlCompatResult (sqlc/make-sqlcompatresult nil nil 0))
@@ -1464,21 +1571,23 @@
                                  ((res/Err e) (res/Err e))
                                  ((res/Ok tx3) (res/Ok (cons tx3 (cdr pr))))))))))))))
 
-  ;; Stage one W7 write (see w7-write-kind) in tx with $n parameters inlined; DML gets the same cast, JSONB, FTS
+  ;; Stage one W7/W8 write (see w7-write-kind) in tx with $n parameters inlined; DML gets the same cast, JSONB, FTS
   ;; and pgvector rewriting as SELECT, evaluated on the transaction's staging snapshot.
   (def w7-stage ((tx st/DbTxn) (s W7Sess) (sql0 str) (params (list dbt/DbVal)))
-      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr) !actors
     (match (se/sql-w7-inline-params sql0 params)
       ((res/Err m) (res/Err (dbt/DbErrSql m)))
       ((res/Ok sql)
-       (let ((ts (lexv sql)))
-         (cond
-           ((and (isw ts 0 "create") (isw ts 1 "fts")) (stage-fts-index tx ts))
-           ((and (isw ts 0 "create") (not (isw ts 1 "table"))) (stage-vec-index tx sql ts))
-           ((isw ts 0 "create") (stage-table tx sql ts))
-           (t (match (prep-sql (st/dbtxn-staging-snap tx) s sql nil)
-                ((res/Err m) (res/Err (dbt/DbErrSql m)))
-                ((res/Ok o) (sqlc/db-sql-stage-cmd tx (at o 0) nil nil)))))))))
+       (if (not (equal (w8/w8-ddl-kind sql) ""))
+         (w8/w8-stage-ddl tx sql)
+         (let ((ts (lexv sql)))
+           (cond
+             ((and (isw ts 0 "create") (isw ts 1 "fts")) (stage-fts-index tx ts))
+             ((and (isw ts 0 "create") (not (isw ts 1 "table"))) (stage-vec-index tx sql ts))
+             ((isw ts 0 "create") (stage-table tx sql ts))
+             (t (match (prep-sql (st/dbtxn-staging-snap tx) s sql nil)
+                  ((res/Err m) (res/Err (dbt/DbErrSql m)))
+                  ((res/Ok o) (sqlc/db-sql-stage-cmd tx (at o 0) nil nil))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 10. FOREIGN KEY (RESTRICT / CASCADE / SET NULL) and CHECK enforcement after every staged statement
@@ -1502,9 +1611,11 @@
   (def- qid ((name str)) -> str
     (match (sr/sql-quote-ident name) ((res/Ok q) q) ((res/Err _) (cat "\"" (se/sql-w7-replace name "\"" "\"\"") "\""))))
 
-  ;; Quoted real name of table name in snap (case-insensitive resolution) or of name itself when absent.
+  ;; Quoted logical name of table name in snap (case-insensitive resolution, mapping ALTER shadow names back to
+  ;; their logical table) or of name itself when absent.
   (def- qtbl ((snap st/DbSnap) (name str)) -> str
-    (let ((td (table-ci snap name))) (qid (if (null td) name (dbt/tableschema-name (tschema td))))))
+    (let ((td (table-ci snap name)))
+      (qid (if (null td) name (w8/w8-logical-table-name snap (dbt/tableschema-id (tschema td)))))))
 
   ;; Quoted real name of column col of table name in snap, or of col itself when it does not resolve.
   (def- qcol ((snap st/DbSnap) (name str) (col str)) -> str
@@ -1619,13 +1730,13 @@
                   (upd (map i64 bool))) -> (res/Result st/DbTxn dbt/DbErr)
     (match op
       ((st/TxnPut tid pk row)
-       (let* ((tn (tname-of after tid)) (td (get (st/dbsnap-tables after) tid)))
+       (let* ((tn (w8/w8-logical-table-name after tid)) (td (get (st/dbsnap-tables after) tid)))
          (match (check-checks after tn (if (null td) "" (dbt/tableschema-pk-col (tschema td))) pk chks)
            ((res/Err e) (res/Err e))
            ((res/Ok _) (match (check-child-fks after tn row fks)
                          ((res/Err e) (res/Err e))
                          ((res/Ok _) (check-parent before after acc tid pk tn fks nil)))))))
-      ((st/TxnDel tid pk) (check-parent before after acc tid pk (tname-of before tid) fks (not (has upd tid))))
+      ((st/TxnDel tid pk) (check-parent before after acc tid pk (w8/w8-logical-table-name before tid) fks (not (has upd tid))))
       ((st/TxnSchemaReg _) (res/Ok acc))))
 
   ;; Fold check-op over the new operations of a statement.

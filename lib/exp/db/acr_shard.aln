@@ -7,7 +7,7 @@
 (module exp.db.acr_shard
   (export
     DbChangeMsg DbChangeRow DbChangeGap
-    ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardSnapUnchanged ShardTxnReply
+    ShardReply ShardOk ShardCommitOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardSnapUnchanged ShardTxnReply
     ShardBeginFull ShardBeginDelta ShardErr
     ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardApplyOps ShardBeginSi ShardBeginSiCached
     ShardCommitSi ShardReleaseSi ShardSiLeases
@@ -21,7 +21,7 @@
     db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del db-shard-apply-ops
     db-shard-begin-si db-shard-commit-si db-shard-release-si db-shard-si-lease-count
     SHARD-NONCE-FLOOR db-shard-snap-ref db-shard-snap-if-changed-ref
-    db-shard-begin-si-ref db-shard-begin-si-cached-ref db-shard-commit-si-ref
+    db-shard-begin-si-ref db-shard-begin-si-cached-ref db-shard-commit-si-ref db-shard-commit-si-tx-ref
     db-shard-index-eq db-shard-index-range db-shard-count
     db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
     db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
@@ -52,6 +52,7 @@
   ;; Reply messages returned from a DbShard actor to its caller.
   (data ShardReply
     (ShardOk (ref i64))
+    (ShardCommitOk (ref i64) (pre-tx i64) (post-tx i64))
     (ShardRow (ref i64) (row (? dbt/DbRow)))
     (ShardRows (ref i64) (rows (list dbt/DbRow)))
     (ShardCountReply (ref i64) (cnt i64))
@@ -269,7 +270,8 @@
       subs
       (let* ((w (car wins))
              (subs2 (notify-op-list subs (groupwin-ops w) (groupwin-txid w)))
-             (_ (send (groupwin-rto w) (ShardOk (groupwin-ref w)))))
+             (_ (send (groupwin-rto w)
+                      (ShardCommitOk (groupwin-ref w) (st/dbsnap-tx-id (groupwin-snap-before w)) (groupwin-txid w)))))
         (finish-group-wins (cdr wins) subs2))))
 
   ;; Validate each queued SI commit in FIFO order against advancing eng, rejecting conflicts immediately.
@@ -406,10 +408,11 @@
          (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
            (vec ddb-f subs deltas)))
         ((stor/DiskTxnOk ddb2 _)
-         (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+         (let* ((pre-tx (st/dbsnap-tx-id (stor/diskdb-snap ddb)))
+                (txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
                 (subs2 (notify-op-list subs ops txid))
                 (deltas2 (push-delta deltas txid ops))
-                (_ (send rto (ShardOk ref))))
+                (_ (send rto (ShardCommitOk ref pre-tx txid))))
            (vec ddb2 subs2 deltas2))))))
 
   ;; Commit a non-empty list of SI requests sequentially via commit-si-single (fallback when no WAL fd is open).
@@ -619,6 +622,7 @@
   (def- await-reply ((ref i64) (timeout-ms i64)) -> ShardReply !actors
     (recv-match
       ((ShardOk r) :when (= r ref) (ShardOk r))
+      ((ShardCommitOk r pre post) :when (= r ref) (ShardCommitOk r pre post))
       ((ShardRow r rw) :when (= r ref) (ShardRow r rw))
       ((ShardRows r rws) :when (= r ref) (ShardRows r rws))
       ((ShardCountReply r c) :when (= r ref) (ShardCountReply r c))
@@ -651,6 +655,7 @@
         ((ShardBeginFull r lid dl sn o) :when (= r ref) (ShardBeginFull r lid dl sn o))
         ((ShardBeginDelta r lid dl txid lsn ops o) :when (= r ref) (ShardBeginDelta r lid dl txid lsn ops o))
         ((ShardOk r) :when (= r ref) (ShardOk r))
+        ((ShardCommitOk r pre post) :when (= r ref) (ShardCommitOk r pre post))
         ((ShardErr r m) :when (= r ref) (ShardErr r m))
         ((ShardSnapReply r _) :when (>= r fl) (nonce-wait ref deadline-ns))
         ((ShardSnapUnchanged r) :when (>= r fl) (nonce-wait ref deadline-ns))
@@ -661,6 +666,7 @@
         ((ShardBeginDelta r lid _ _ _ _ o) :when (>= r fl)
          (let ((_ (send o (ShardReleaseSi lid)))) (nonce-wait ref deadline-ns)))
         ((ShardOk r) :when (>= r fl) (nonce-wait ref deadline-ns))
+        ((ShardCommitOk r _ _) :when (>= r fl) (nonce-wait ref deadline-ns))
         ((ShardErr r _) :when (>= r fl) (nonce-wait ref deadline-ns))
         ((:after left-ms) (ShardErr ref "shard request timeout")))))
 
@@ -739,6 +745,18 @@
       (let ((_ (send (dbshard-pid sh) (ShardCommitSi (strip-txn-for-commit tx) (self) ref))))
         (match (await-nonce-reply ref timeout-ms)
           ((ShardOk _) (res/Ok t))
+          ((ShardCommitOk _ _ _) (res/Ok t))
+          ((ShardErr _ m) (res/Err m))
+          (_ (res/Err "unexpected reply"))))))
+
+  ;; Commit a shard-owned SI transaction under a caller-unique ref, returning (pre-tx-id . post-tx-id) on success.
+  (def db-shard-commit-si-tx-ref ((sh DbShard) (tx st/DbTxn) (ref i64) (timeout-ms i64))
+      -> (res/Result (pair i64 i64) str) (!actors !io)
+    (if (not (nonce-ref-p ref)) (res/Err "invalid shard nonce ref")
+      (let ((_ (send (dbshard-pid sh) (ShardCommitSi (strip-txn-for-commit tx) (self) ref))))
+        (match (await-nonce-reply ref timeout-ms)
+          ((ShardCommitOk _ pre post) (res/Ok (cons pre post)))
+          ((ShardOk _) (res/Ok (cons -1 -1)))
           ((ShardErr _ m) (res/Err m))
           (_ (res/Err "unexpected reply"))))))
 
@@ -788,6 +806,7 @@
     (let ((_ (send (dbshard-pid sh) (ShardCommitSi tx (self) 14))))
       (match (await-reply 14 timeout-ms)
         ((ShardOk _) (res/Ok t))
+        ((ShardCommitOk _ _ _) (res/Ok t))
         ((ShardErr _ m) (res/Err m))
         (_ (res/Err "unexpected reply")))))
 

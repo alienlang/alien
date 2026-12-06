@@ -1,0 +1,1513 @@
+;;; lib/exp/db/pg_w8_ext.aln -- Wave 8 PostgreSQL extensions: transactional LISTEN/NOTIFY broker,
+;;; server-level shared incremental Vector & FTS index cache, ALTER TABLE, CREATE/DROP VIEW, and DISTINCT ON.
+
+(module exp.db.pg_w8_ext
+  (export
+    W8Notif make-w8notif w8notif-pid w8notif-channel w8notif-payload
+    W8Reply W8Ok W8Err W8ConnId W8Notifs W8Hits W8Miss W8VecBind
+    W8Cmd W8RegConn W8UnregConn W8Listen W8Unlisten W8UnlistenAll W8Publish W8Drain
+    W8OnCommit W8VecSearchFast W8VecBuildSearch W8VecGetBindingsFast W8VecGetBindings
+    W8FtsSearchFast W8FtsBuildSearch W8Stop
+    W8Sess make-w8sess w8sess-hub w8sess-cid w8sess-subs w8sess-staged w8sess-sp-staged w8sess-next-ref
+    w8-hub-start w8-hub-stop w8-sess-new w8-sess-alloc-ref w8-has-subs-p w8-sess-clear-tx w8-sess-disconnect
+    w8-sess-savepoint w8-sess-release-sp w8-sess-rollback-to-sp w8-publish-staged w8-on-commit
+    w8-drain-frames w8-encode-notifs w8-read-idle-or-notify
+    W8ExecRes make-w8execres w8execres-sess w8execres-cols w8execres-rows w8execres-tag
+    w8-try-pubsub w8-vec-search-cached w8-fts-search-cached w8-vec-bindings-cached w8-tiny-snap-for-pks
+    w8-fts-narrow-idx w8-resolve-phys-table w8-logical-table-name w8-snap-with-alters w8-lookup-col-oid
+    w8-ddl-kind w8-stage-ddl w8-exec-distinct-on)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.sql_exec :as se)
+  (import exp.db.sql_compat :as sqlc)
+  (import exp.db.acr_pg_auth :as auth)
+  (import exp.db.vector :as vec)
+  (import exp.db.vector_sql :as vs)
+  (import exp.db.vector_quant :as vq)
+  (import exp.db.fts :as fts)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Protocol types and server-level W8Hub state
+  ;; ---------------------------------------------------------------------------
+
+  ;; One PostgreSQL NotificationResponse payload queued for a listening connection.
+  (struct W8Notif (pid i64) (channel str) (payload str))
+
+  ;; Replies sent from the W8Hub actor back to connection actors.
+  (data W8Reply
+    (W8Ok (ref i64))
+    (W8Err (ref i64) (msg str))
+    (W8ConnId (ref i64) (cid i64))
+    (W8Notifs (ref i64) (items (list W8Notif)))
+    (W8Hits (ref i64) (hits (list (pair i64 f64))))
+    (W8Miss (ref i64))
+    (W8VecBind (ref i64) (bindings (list vs/VecBinding))))
+
+  ;; Commands accepted by the server-level W8Hub actor (pubsub broker + shared incremental index cache).
+  (data W8Cmd
+    (W8RegConn (reply-to (pid W8Reply)) (ref i64))
+    (W8UnregConn (cid i64))
+    (W8Listen (cid i64) (channel str) (reply-to (pid W8Reply)) (ref i64))
+    (W8Unlisten (cid i64) (channel str) (reply-to (pid W8Reply)) (ref i64))
+    (W8UnlistenAll (cid i64) (reply-to (pid W8Reply)) (ref i64))
+    (W8Publish (pid i64) (items (list (pair str str))) (reply-to (pid W8Reply)) (ref i64))
+    (W8Drain (cid i64) (reply-to (pid W8Reply)) (ref i64))
+    (W8OnCommit (pre-tx i64) (post-tx i64) (ops (list st/TxnOp)) (reply-to (pid W8Reply)) (ref i64))
+    (W8VecSearchFast (tx-id i64) (tbl str) (col str) (op vs/VecOp) (qv f32-vec) (k i64)
+                     (reply-to (pid W8Reply)) (ref i64))
+    (W8VecBuildSearch (snap st/DbSnap) (tbl str) (col str) (op vs/VecOp) (qv f32-vec) (k i64)
+                      (specs (list (pair str str))) (reply-to (pid W8Reply)) (ref i64))
+    (W8VecGetBindingsFast (tx-id i64) (tbl str) (specs (list (pair str str)))
+                          (reply-to (pid W8Reply)) (ref i64))
+    (W8VecGetBindings (snap st/DbSnap) (tbl str) (specs (list (pair str str)))
+                      (reply-to (pid W8Reply)) (ref i64))
+    (W8FtsSearchFast (tx-id i64) (tbl str) (col str) (english bool) (query str) (k i64)
+                     (reply-to (pid W8Reply)) (ref i64))
+    (W8FtsBuildSearch (snap st/DbSnap) (tbl str) (col str) (english bool) (query str) (k i64)
+                      (reply-to (pid W8Reply)) (ref i64))
+    (W8Stop))
+
+  ;; Cached server-level vector index with pk <-> slot mappings for O(log N) incremental updates.
+  (struct W8VecEntry
+    (tx-id i64)
+    (tid i64)
+    (col-idx i64)
+    (tbl str)
+    (col str)
+    (spec vs/VecIndexSpec)
+    (binding vs/VecBinding)
+    (pk-to-slot (map i64 i64))
+    (slot-to-pk (map i64 i64))
+    (next-slot i64)
+    (tombstones i64))
+
+  ;; Cached server-level BM25 FTS index with pk <-> doc-id mappings for incremental updates.
+  (struct W8FtsEntry
+    (tx-id i64)
+    (tid i64)
+    (col-idx i64)
+    (english bool)
+    (idx fts/FtsIndex)
+    (pk-to-doc (map i64 i64))
+    (doc-to-pk (map i64 i64))
+    (tombstones i64))
+
+  ;; Server-level W8Hub state holding pubsub subscriptions, per-conn notification queues, and shared index caches.
+  (struct W8HubSt
+    (next-cid i64)
+    (subs (map str (map i64 bool)))
+    (conn-subs (map i64 (map str bool)))
+    (queues (map i64 (list W8Notif)))
+    (vcache (map str W8VecEntry))
+    (fcache (map str W8FtsEntry)))
+
+  ;; Per-connection Wave 8 state embedded in W7Sess (zero messages sent when LISTEN/NOTIFY is unused).
+  (struct W8Sess
+    (hub (pid W8Cmd))
+    (cid i64)
+    (subs (map str bool))
+    (staged (list (pair str str)))
+    (sp-staged (list (pair str (list (pair str str)))))
+    (next-ref i64))
+
+  ;; Result of executing a Wave 8 pubsub statement.
+  (struct W8ExecRes
+    (sess W8Sess)
+    (cols (list str))
+    (rows (list (list dbt/DbVal)))
+    (tag str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pubsub broker state transitions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Larger of two i64 values.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Subscribe connection cid to channel ch in hub state h.
+  (def- hub-listen ((h W8HubSt) (cid i64) (ch str)) -> W8HubSt
+    (let* ((subs (w8hubst-subs h))
+           (cset (let ((m (get subs ch))) (if (null m) (map) m)))
+           (csubs (w8hubst-conn-subs h))
+           (chs (let ((m (get csubs cid))) (if (null m) (map) m))))
+      (make-w8hubst (w8hubst-next-cid h) (put subs ch (put cset cid t)) (put csubs cid (put chs ch t))
+                    (w8hubst-queues h) (w8hubst-vcache h) (w8hubst-fcache h))))
+
+  ;; Remove cid from channel ch in the channel -> subscribers map.
+  (def- drop-sub-from-ch ((subs (map str (map i64 bool))) (ch str) (cid i64)) -> (map str (map i64 bool))
+    (let ((cset (get subs ch)))
+      (if (null cset) subs
+        (let ((cset2 (del cset cid)))
+          (if (fx= (len cset2) 0) (del subs ch) (put subs ch cset2))))))
+
+  ;; Remove notifications for channel ch from a connection's pending queue.
+  (def- filter-notifs-drop-ch ((q (list W8Notif)) (ch str) (acc (list W8Notif))) -> (list W8Notif)
+    (if (null q) (reverse acc)
+      (filter-notifs-drop-ch (cdr q) ch (if (equal (w8notif-channel (car q)) ch) acc (cons (car q) acc)))))
+
+  ;; Unsubscribe connection cid from one channel ch and drop any queued notifications on ch.
+  (def- hub-unlisten ((h W8HubSt) (cid i64) (ch str)) -> W8HubSt
+    (let* ((subs2 (drop-sub-from-ch (w8hubst-subs h) ch cid))
+           (csubs (w8hubst-conn-subs h))
+           (chs (get csubs cid))
+           (csubs2 (if (null chs) csubs (put csubs cid (del chs ch))))
+           (qs (w8hubst-queues h))
+           (q (get qs cid))
+           (qs2 (if (null q) qs
+                  (let ((q2 (filter-notifs-drop-ch q ch nil)))
+                    (if (null q2) (del qs cid) (put qs cid q2))))))
+      (make-w8hubst (w8hubst-next-cid h) subs2 csubs2 qs2 (w8hubst-vcache h) (w8hubst-fcache h))))
+
+  ;; Remove cid from every channel in chs.
+  (def- drop-cid-channels ((subs (map str (map i64 bool))) (chs (list str)) (cid i64)) -> (map str (map i64 bool))
+    (if (null chs) subs (drop-cid-channels (drop-sub-from-ch subs (car chs) cid) (cdr chs) cid)))
+
+  ;; Unsubscribe connection cid from all channels and clear its pending queue.
+  (def- hub-unlisten-all ((h W8HubSt) (cid i64)) -> W8HubSt
+    (let* ((csubs (w8hubst-conn-subs h))
+           (chs (get csubs cid))
+           (subs2 (if (null chs) (w8hubst-subs h) (drop-cid-channels (w8hubst-subs h) (map-keys chs) cid))))
+      (make-w8hubst (w8hubst-next-cid h) subs2 (del csubs cid) (del (w8hubst-queues h) cid)
+                    (w8hubst-vcache h) (w8hubst-fcache h))))
+
+  ;; Unregister a disconnecting connection and drop its subscriptions and pending queue.
+  (def- hub-unreg ((h W8HubSt) (cid i64)) -> W8HubSt
+    (let ((h2 (hub-unlisten-all h cid)))
+      (make-w8hubst (w8hubst-next-cid h2) (w8hubst-subs h2) (w8hubst-conn-subs h2)
+                    (del (w8hubst-queues h2) cid) (w8hubst-vcache h2) (w8hubst-fcache h2))))
+
+  ;; Enqueue notification n onto every subscriber cid in cids (bounded at 4096 queued items per connection).
+  (def- enqueue-notifs ((qs (map i64 (list W8Notif))) (cids (list i64)) (n W8Notif)) -> (map i64 (list W8Notif))
+    (if (null cids) qs
+      (let* ((cid (car cids))
+             (cur (let ((q (get qs cid))) (if (null q) nil q)))
+             (qs2 (if (fx>= (len cur) 4096) qs (put qs cid (cons n cur)))))
+        (enqueue-notifs qs2 (cdr cids) n))))
+
+  ;; Broadcast a chronological list of (channel . payload) notifications from sender pid.
+  (def- hub-publish-loop ((subs (map str (map i64 bool))) (qs (map i64 (list W8Notif)))
+                           (pid i64) (items (list (pair str str)))) -> (map i64 (list W8Notif))
+    (if (null items) qs
+      (let* ((it (car items)) (ch (car it)) (pl (cdr it)) (cset (get subs ch))
+             (qs2 (if (null cset) qs (enqueue-notifs qs (map-keys cset) (make-w8notif pid ch pl)))))
+        (hub-publish-loop subs qs2 pid (cdr items)))))
+
+  ;; Publish items from sender pid to all matching listeners.
+  (def- hub-publish ((h W8HubSt) (pid i64) (items (list (pair str str)))) -> W8HubSt
+    (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h)
+                  (hub-publish-loop (w8hubst-subs h) (w8hubst-queues h) pid items)
+                  (w8hubst-vcache h) (w8hubst-fcache h)))
+
+  ;; Drain pending notifications for cid in FIFO order and clear its queue.
+  (def- hub-drain ((h W8HubSt) (cid i64)) -> (pair W8HubSt (list W8Notif))
+    (let ((q (get (w8hubst-queues h) cid)))
+      (if (null q) (cons h nil)
+        (cons (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h)
+                            (del (w8hubst-queues h) cid) (w8hubst-vcache h) (w8hubst-fcache h))
+              (reverse q)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Shared incremental Vector & FTS index cache inside W8Hub
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when any operation in ops registers a new table schema (invalidates cached indexes).
+  (def- has-schema-op-p ((ops (list st/TxnOp))) -> bool
+    (and (not (null ops))
+         (or (match (car ops) ((st/TxnSchemaReg _) t) (_ nil)) (has-schema-op-p (cdr ops)))))
+
+  ;; Filter ops to those touching table tid, preserving chronological order.
+  (def- ops-for-tid ((ops (list st/TxnOp)) (tid i64) (acc (list st/TxnOp))) -> (list st/TxnOp)
+    (if (null ops) (reverse acc)
+      (let ((op (car ops)))
+        (ops-for-tid (cdr ops) tid
+                     (match op
+                       ((st/TxnPut t0 _ _) (if (fx= t0 tid) (cons op acc) acc))
+                       ((st/TxnDel t0 _) (if (fx= t0 tid) (cons op acc) acc))
+                       (_ acc))))))
+
+  ;; Build pk->slot and slot->pk maps from an i64-vec of primary keys.
+  (def- build-slot-maps ((slots i64-vec) (i i64) (n i64) (p2s (map i64 i64)) (s2p (map i64 i64)))
+      -> (pair (map i64 i64) (map i64 i64))
+    (if (fx>= i n) (cons p2s s2p)
+      (let ((pk (i64-vec-ref slots i)))
+        (build-slot-maps slots (fx+ i 1) n (put p2s pk i) (put s2p i pk)))))
+
+  ;; Convert slot->pk map into a dense i64-vec of length n for filtered VecBinding fallback.
+  (def- slots-vec-from-map ((s2p (map i64 i64)) (i i64) (n i64) (acc (list i64))) -> i64-vec
+    (if (fx>= i n) (i64-vec-from-list (reverse acc))
+      (let ((pk (get s2p i))) (slots-vec-from-map s2p (fx+ i 1) n (cons (if (null pk) -1 pk) acc)))))
+
+  ;; Apply incremental HNSW insert/delete deltas to one cached W8VecEntry; nil triggers a clean rebuild.
+  (def- apply-hnsw-ops ((e W8VecEntry) (ops (list st/TxnOp))) -> (? W8VecEntry)
+    (if (null ops) e
+      (let* ((b (w8vecentry-binding e)) (dim (vs/vecbinding-dim b)) (ci (w8vecentry-col-idx e))
+             (p2s (w8vecentry-pk-to-slot e)) (s2p (w8vecentry-slot-to-pk e))
+             (ns (w8vecentry-next-slot e)) (tomb (w8vecentry-tombstones e)))
+        (match (vs/vecbinding-index b)
+          ((vs/VecAttHnsw ix)
+           (match (car ops)
+             ((st/TxnDel _ pk)
+              (let ((old (get p2s pk)))
+                (if (null old) (apply-hnsw-ops e (cdr ops))
+                  (let* ((ix2 (vec/hnsw-delete ix old))
+                         (b2 (vs/make-vecbinding (vs/vecbinding-spec b) ci dim (vs/VecAttHnsw ix2) (vs/vecbinding-slots b))))
+                    (apply-hnsw-ops (make-w8vecentry (w8vecentry-tx-id e) (w8vecentry-tid e) ci (w8vecentry-tbl e)
+                                                     (w8vecentry-col e) (w8vecentry-spec e) b2
+                                                     (del p2s pk) (del s2p old) ns (fx+ tomb 1))
+                                    (cdr ops))))))
+             ((st/TxnPut _ pk row)
+              (let* ((old (get p2s pk))
+                     (ix1 (if (null old) ix (vec/hnsw-delete ix old)))
+                     (p2s1 (if (null old) p2s (del p2s pk)))
+                     (s2p1 (if (null old) s2p (del s2p old)))
+                     (tomb1 (if (null old) tomb (fx+ tomb 1)))
+                     (v (vs/vec-sql-row-vector row ci)))
+                (cond
+                  ((null v)
+                   (let ((b2 (vs/make-vecbinding (vs/vecbinding-spec b) ci dim (vs/VecAttHnsw ix1) (vs/vecbinding-slots b))))
+                     (apply-hnsw-ops (make-w8vecentry (w8vecentry-tx-id e) (w8vecentry-tid e) ci (w8vecentry-tbl e)
+                                                      (w8vecentry-col e) (w8vecentry-spec e) b2 p2s1 s2p1 ns tomb1)
+                                     (cdr ops))))
+                  ((not (fx= (f32-vec-len v) dim)) nil)
+                  (t
+                   (let* ((ix2 (vec/hnsw-insert ix1 v))
+                          (b2 (vs/make-vecbinding (vs/vecbinding-spec b) ci dim (vs/VecAttHnsw ix2) (vs/vecbinding-slots b))))
+                     (apply-hnsw-ops (make-w8vecentry (w8vecentry-tx-id e) (w8vecentry-tid e) ci (w8vecentry-tbl e)
+                                                      (w8vecentry-col e) (w8vecentry-spec e) b2
+                                                      (put p2s1 pk ns) (put s2p1 ns pk) (fx+ ns 1) tomb1)
+                                     (cdr ops)))))))
+             (_ (apply-hnsw-ops e (cdr ops)))))
+          (_ nil)))))
+
+  ;; Incrementally advance every cached vector index across one committed transaction's ops.
+  ;; Only advances entries whose tx-id strictly matches pre-tx (evicting stale/out-of-order entries).
+  (def- vcache-on-commit ((vc (map str W8VecEntry)) (ks (list str)) (pre-tx i64) (post-tx i64) (ops (list st/TxnOp))
+                          (acc (map str W8VecEntry))) -> (map str W8VecEntry)
+    (if (null ks) acc
+      (let* ((k (car ks)) (e (get vc k)))
+        (if (or (fx< pre-tx 0) (not (fx= (w8vecentry-tx-id e) pre-tx)))
+          (vcache-on-commit vc (cdr ks) pre-tx post-tx ops acc)
+          (let ((rel (ops-for-tid ops (w8vecentry-tid e) nil)))
+            (cond
+              ((null rel)
+               (vcache-on-commit vc (cdr ks) pre-tx post-tx ops
+                                 (put acc k (make-w8vecentry post-tx (w8vecentry-tid e) (w8vecentry-col-idx e)
+                                                             (w8vecentry-tbl e) (w8vecentry-col e) (w8vecentry-spec e)
+                                                             (w8vecentry-binding e) (w8vecentry-pk-to-slot e)
+                                                             (w8vecentry-slot-to-pk e) (w8vecentry-next-slot e)
+                                                             (w8vecentry-tombstones e)))))
+              ((fx> (len rel) 512) (vcache-on-commit vc (cdr ks) pre-tx post-tx ops acc))
+              (t
+               (let ((e2 (apply-hnsw-ops e rel)))
+                 (if (or (null e2) (fx> (w8vecentry-tombstones e2) (imax 64 (fx/ (w8vecentry-next-slot e2) 4))))
+                   (vcache-on-commit vc (cdr ks) pre-tx post-tx ops acc)
+                   (vcache-on-commit vc (cdr ks) pre-tx post-tx ops
+                                     (put acc k (make-w8vecentry post-tx (w8vecentry-tid e2) (w8vecentry-col-idx e2)
+                                                                 (w8vecentry-tbl e2) (w8vecentry-col e2) (w8vecentry-spec e2)
+                                                                 (w8vecentry-binding e2) (w8vecentry-pk-to-slot e2)
+                                                                 (w8vecentry-slot-to-pk e2) (w8vecentry-next-slot e2)
+                                                                 (w8vecentry-tombstones e2)))))))))))))
+
+  ;; Extract document text for FTS indexing from row at column ci.
+  (def- row-fts-text ((row dbt/DbRow) (ci i64)) -> str
+    (let* ((vs (dbt/dbrow-vals row))
+           (v (if (fx< ci (len vs)) (at vs ci) (dbt/DbNull))))
+      (match v ((dbt/DbText s) s) (dbt/DbNull "") (_ (se/sql-w7-literal v)))))
+
+  ;; Apply incremental FTS add/delete deltas to one cached W8FtsEntry.
+  (def- apply-fts-ops ((e W8FtsEntry) (ops (list st/TxnOp))) -> W8FtsEntry
+    (if (null ops) e
+      (let* ((ci (w8ftsentry-col-idx e)) (idx (w8ftsentry-idx e))
+             (p2d (w8ftsentry-pk-to-doc e)) (d2p (w8ftsentry-doc-to-pk e)) (tomb (w8ftsentry-tombstones e)))
+        (match (car ops)
+          ((st/TxnDel _ pk)
+           (let ((old (get p2d pk)))
+             (if (null old) (apply-fts-ops e (cdr ops))
+               (apply-fts-ops (make-w8ftsentry (w8ftsentry-tx-id e) (w8ftsentry-tid e) ci (w8ftsentry-english e)
+                                               (fts/fts-delete-doc idx old) (del p2d pk) (del d2p old) (fx+ tomb 1))
+                              (cdr ops)))))
+          ((st/TxnPut _ pk row)
+           (let* ((old (get p2d pk))
+                  (idx1 (if (null old) idx (fts/fts-delete-doc idx old)))
+                  (d2p1 (if (null old) d2p (del d2p old)))
+                  (tomb1 (if (null old) tomb (fx+ tomb 1)))
+                  (pr (fts/fts-add-doc idx1 (row-fts-text row ci)))
+                  (idx2 (car pr)) (did (cdr pr)))
+             (apply-fts-ops (make-w8ftsentry (w8ftsentry-tx-id e) (w8ftsentry-tid e) ci (w8ftsentry-english e)
+                                             idx2 (put p2d pk did) (put d2p1 did pk) tomb1)
+                            (cdr ops))))
+          (_ (apply-fts-ops e (cdr ops)))))))
+
+  ;; Incrementally advance every cached FTS index across one committed transaction's ops.
+  ;; Only advances entries whose tx-id strictly matches pre-tx (evicting stale/out-of-order entries).
+  (def- fcache-on-commit ((fc (map str W8FtsEntry)) (ks (list str)) (pre-tx i64) (post-tx i64) (ops (list st/TxnOp))
+                          (acc (map str W8FtsEntry))) -> (map str W8FtsEntry)
+    (if (null ks) acc
+      (let* ((k (car ks)) (e (get fc k)))
+        (if (or (fx< pre-tx 0) (not (fx= (w8ftsentry-tx-id e) pre-tx)))
+          (fcache-on-commit fc (cdr ks) pre-tx post-tx ops acc)
+          (let ((rel (ops-for-tid ops (w8ftsentry-tid e) nil)))
+            (cond
+              ((null rel)
+               (fcache-on-commit fc (cdr ks) pre-tx post-tx ops
+                                 (put acc k (make-w8ftsentry post-tx (w8ftsentry-tid e) (w8ftsentry-col-idx e)
+                                                             (w8ftsentry-english e) (w8ftsentry-idx e)
+                                                             (w8ftsentry-pk-to-doc e) (w8ftsentry-doc-to-pk e)
+                                                             (w8ftsentry-tombstones e)))))
+              ((fx> (len rel) 512) (fcache-on-commit fc (cdr ks) pre-tx post-tx ops acc))
+              (t
+               (let ((e2 (apply-fts-ops e rel)))
+                 (if (fx> (w8ftsentry-tombstones e2) (imax 64 (fx/ (len (w8ftsentry-doc-to-pk e2)) 4)))
+                   (fcache-on-commit fc (cdr ks) pre-tx post-tx ops acc)
+                   (fcache-on-commit fc (cdr ks) pre-tx post-tx ops
+                                     (put acc k (make-w8ftsentry post-tx (w8ftsentry-tid e2) (w8ftsentry-col-idx e2)
+                                                                 (w8ftsentry-english e2) (w8ftsentry-idx e2)
+                                                                 (w8ftsentry-pk-to-doc e2) (w8ftsentry-doc-to-pk e2)
+                                                                 (w8ftsentry-tombstones e2)))))))))))))
+
+  ;; Apply committed transaction ops to all server-cached vector and FTS indexes.
+  (def- hub-on-commit ((h W8HubSt) (pre-tx i64) (post-tx i64) (ops (list st/TxnOp))) -> W8HubSt
+    (if (has-schema-op-p ops)
+      (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h) (w8hubst-queues h) (map) (map))
+      (let* ((chron (reverse ops))
+             (vc (w8hubst-vcache h)) (fc (w8hubst-fcache h))
+             (vc2 (if (fx= (len vc) 0) vc (vcache-on-commit vc (map-keys vc) pre-tx post-tx chron (map))))
+             (fc2 (if (fx= (len fc) 0) fc (fcache-on-commit fc (map-keys fc) pre-tx post-tx chron (map)))))
+        (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h) (w8hubst-queues h) vc2 fc2))))
+
+  ;; True when two VecOps match.
+  (def- vec-op-eq-p ((a vs/VecOp) (b vs/VecOp)) -> bool (equal (vs/vec-sql-op-symbol a) (vs/vec-sql-op-symbol b)))
+
+  ;; Find a cached vector index entry matching (tbl, col, op) at exact tx-id.
+  (def- find-vec-entry ((vc (map str W8VecEntry)) (ks (list str)) (tx-id i64) (tbl str) (col str) (op vs/VecOp))
+      -> (? W8VecEntry)
+    (if (null ks) nil
+      (let ((e (get vc (car ks))))
+        (if (and (fx= (w8vecentry-tx-id e) tx-id) (equal (w8vecentry-tbl e) tbl)
+                 (equal (w8vecentry-col e) col) (vec-op-eq-p (vs/vecindexspec-op (w8vecentry-spec e)) op))
+          e
+          (find-vec-entry vc (cdr ks) tx-id tbl col op)))))
+
+  ;; Convert raw HNSW/Flat/Bq1 search hits (slot . dist) into (pk . dist) using slot-to-pk.
+  (def- map-slot-hits ((s2p (map i64 i64)) (hits (list (pair i64 f64))) (acc (list (pair i64 f64))))
+      -> (list (pair i64 f64))
+    (if (null hits) (reverse acc)
+      (let* ((h (car hits)) (pk (get s2p (car h))))
+        (map-slot-hits s2p (cdr hits) (if (null pk) acc (cons (cons pk (cdr h)) acc))))))
+
+  ;; Execute top-k k-NN search directly inside W8Hub against cached W8VecEntry e, validating query dimension first.
+  (def- search-vec-entry ((e W8VecEntry) (qv f32-vec) (k i64)) -> (res/Result (list (pair i64 f64)) str)
+    (let* ((b (w8vecentry-binding e)) (dim (vs/vecbinding-dim b)) (qdim (f32-vec-len qv)))
+      (if (not (fx= qdim dim))
+        (res/Err (cat "vector dimension mismatch: expected " (str dim) ", got " (str qdim)))
+        (let* ((sp (w8vecentry-spec e))
+               (ef (imax (imax k 32) (vs/vec-sql-index-param sp "ef_search"))))
+          (res/Ok
+            (match (vs/vecbinding-index b)
+              ((vs/VecAttHnsw ix) (map-slot-hits (w8vecentry-slot-to-pk e) (vec/hnsw-search ix qv k ef) nil))
+              ((vs/VecAttFlat ix) (vec/flat-vec-search ix qv k))
+              ((vs/VecAttBq1 ix) (vq/bq1-search ix qv k))))))))
+
+  ;; Build and cache vector indexes in specs for table tbl at snap's tx-id (honoring ALTER TABLE redirects).
+  (def- build-vec-specs ((snap st/DbSnap) (tbl str) (specs (list (pair str str))) (vc (map str W8VecEntry)))
+      -> (map str W8VecEntry)
+    (if (null specs) vc
+      (let* ((pr (car specs)) (name (car pr)) (ddl (cdr pr)) (key (cat tbl ":" name))
+             (txid (st/dbsnap-tx-id snap)) (hit (get vc key)))
+        (if (and (not (null hit)) (fx= (w8vecentry-tx-id hit) txid))
+          (build-vec-specs snap tbl (cdr specs) vc)
+          (let ((esnap (w8-snap-with-alters snap)))
+            (match (vs/vec-sql-create-index esnap ddl)
+              ((res/Err _) (build-vec-specs snap tbl (cdr specs) vc))
+              ((res/Ok b)
+               (let* ((sp (vs/vecbinding-spec b))
+                      (td (w8-resolve-phys-table snap (vs/vecindexspec-table sp)))
+                      (tid (if (null td) -1 (dbt/tableschema-id (st/tabledata-schema td))))
+                      (slots (vs/vecbinding-slots b))
+                      (n (i64-vec-len slots))
+                      (maps (build-slot-maps slots 0 n (map) (map)))
+                      (ent (make-w8vecentry txid tid (vs/vecbinding-col b) tbl
+                                            (string-downcase (vs/vecindexspec-column sp)) sp b
+                                            (car maps) (cdr maps) n 0)))
+                 (build-vec-specs snap tbl (cdr specs) (put vc key ent))))))))))
+
+  ;; True when every spec in specs is present in vcache at exact tx-id.
+  (def- vec-specs-fresh-p ((vc (map str W8VecEntry)) (tbl str) (tx-id i64) (specs (list (pair str str)))) -> bool
+    (cond
+      ((null specs) t)
+      (t
+       (let ((e (get vc (cat tbl ":" (car (car specs))))))
+         (and (not (null e)) (fx= (w8vecentry-tx-id e) tx-id) (vec-specs-fresh-p vc tbl tx-id (cdr specs)))))))
+
+  ;; Collect fresh VecBindings for table tbl at exact tx-id from vcache (materializing slots vector if incremented).
+  (def- collect-vec-bindings ((vc (map str W8VecEntry)) (tbl str) (tx-id i64) (specs (list (pair str str)))
+                              (acc (list vs/VecBinding))) -> (list vs/VecBinding)
+    (if (null specs) (reverse acc)
+      (let* ((key (cat tbl ":" (car (car specs)))) (e (get vc key)))
+        (if (or (null e) (not (fx= (w8vecentry-tx-id e) tx-id)))
+          (collect-vec-bindings vc tbl tx-id (cdr specs) acc)
+          (let* ((b (w8vecentry-binding e))
+                 (slots (if (fx= (i64-vec-len (vs/vecbinding-slots b)) (w8vecentry-next-slot e))
+                          (vs/vecbinding-slots b)
+                          (slots-vec-from-map (w8vecentry-slot-to-pk e) 0 (w8vecentry-next-slot e) nil)))
+                 (b2 (vs/make-vecbinding (vs/vecbinding-spec b) (vs/vecbinding-col b) (vs/vecbinding-dim b)
+                                         (vs/vecbinding-index b) slots)))
+            (collect-vec-bindings vc tbl tx-id (cdr specs) (cons b2 acc)))))))
+
+  ;; Collect document texts and pk <-> doc-id maps for building a new FTS index.
+  (def- fts-build-prep ((rows (list dbt/DbRow)) (ci i64) (i i64) (docs (list str))
+                        (p2d (map i64 i64)) (d2p (map i64 i64))) -> (tuple (list str) (map i64 i64) (map i64 i64))
+    (if (null rows) (vec (reverse docs) p2d d2p)
+      (let* ((row (car rows)) (pk (dbt/dbrow-pk row)))
+        (fts-build-prep (cdr rows) ci (fx+ i 1) (cons (row-fts-text row ci) docs)
+                        (put p2d pk i) (put d2p i pk)))))
+
+  ;; Case-insensitive column position in cols from i (-1 if absent).
+  (def- col-pos-ci ((cols (list dbt/ColDef)) (col str) (i i64)) -> i64
+    (cond ((null cols) -1)
+          ((equal (string-downcase (dbt/coldef-name (car cols))) col) i)
+          (t (col-pos-ci (cdr cols) col (fx+ i 1)))))
+
+  ;; Case-insensitive table lookup on DbSnap.
+  (def- snap-table-ci ((snap st/DbSnap) (low str)) -> (? st/TableData)
+    (snap-table-ci-loop snap (map-keys (st/dbsnap-name-to-id snap)) low))
+
+  ;; Scan table names for snap-table-ci.
+  (def- snap-table-ci-loop ((snap st/DbSnap) (names (list str)) (low str)) -> (? st/TableData)
+    (cond ((null names) nil)
+          ((and (equal (string-downcase (car names)) low) (not (se/sql-hidden-table-p (car names))))
+           (get (st/dbsnap-tables snap) (get (st/dbsnap-name-to-id snap) (car names))))
+          (t (snap-table-ci-loop snap (cdr names) low))))
+
+  ;; Map FTS (doc-id . score) hits to (pk . score) using doc-to-pk.
+  (def- map-fts-hits ((d2p (map i64 i64)) (hits (list (pair i64 f64))) (acc (list (pair i64 f64))))
+      -> (list (pair i64 f64))
+    (if (null hits) (reverse acc)
+      (let* ((h (car hits)) (pk (get d2p (car h))))
+        (map-fts-hits d2p (cdr hits) (if (null pk) acc (cons (cons pk (cdr h)) acc))))))
+
+  ;; Build and cache an FTS index for tbl.col on snap (honoring ALTER TABLE redirects).
+  (def- build-fts-entry ((snap st/DbSnap) (tbl str) (col str) (english bool)) -> (? W8FtsEntry)
+    (let ((td (w8-resolve-phys-table snap tbl)))
+      (if (null td) nil
+        (let* ((sc (st/tabledata-schema td)) (tid (dbt/tableschema-id sc))
+               (ci (col-pos-ci (dbt/tableschema-cols sc) col 0)))
+          (if (fx< ci 0) nil
+            (let* ((prep (fts-build-prep (st/db-snap-all-rows snap tid) ci 0 nil (map) (map)))
+                   (cfg (if english (fts/fts-config-english) (fts/fts-config-default)))
+                   (idx (fts/fts-build cfg (apply vec (at prep 0)))))
+              (make-w8ftsentry (st/dbsnap-tx-id snap) tid ci english idx (at prep 1) (at prep 2) 0)))))))
+
+  ;; Cache key for an FTS index including table, column, and English stemmer flag.
+  (def- fts-cache-key ((tbl str) (col str) (english bool)) -> str
+    (cat tbl "." col (if english ":en" ":raw")))
+
+  ;; Search a cached W8FtsEntry and return (pk . score) hits.
+  (def- search-fts-entry ((e W8FtsEntry) (q str) (k i64)) -> (list (pair i64 f64))
+    (let ((lim (if (fx> k 0) k (imax 1 (len (w8ftsentry-doc-to-pk e))))))
+      (map-fts-hits (w8ftsentry-doc-to-pk e) (fts/fts-search-bm25 (w8ftsentry-idx e) q lim) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. W8Hub actor receive loop and client RPC wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reply with hits or error from a search-vec-entry result.
+  (def- send-vec-search-reply ((rto (pid W8Reply)) (ref i64) (r (res/Result (list (pair i64 f64)) str))) -> bool !actors
+    (match r
+      ((res/Ok hits) (send rto (W8Hits ref hits)))
+      ((res/Err msg) (send rto (W8Err ref msg)))))
+
+  ;; Extract (reply-to . ref) from a W8Cmd that expects a reply, or nil for one-way commands.
+  (def- cmd-reply-target ((cmd W8Cmd)) -> (? (pair (pid W8Reply) i64))
+    (match cmd
+      ((W8RegConn rto ref) (cons rto ref))
+      ((W8Listen _ _ rto ref) (cons rto ref))
+      ((W8Unlisten _ _ rto ref) (cons rto ref))
+      ((W8UnlistenAll _ rto ref) (cons rto ref))
+      ((W8Publish _ _ rto ref) (cons rto ref))
+      ((W8Drain _ rto ref) (cons rto ref))
+      ((W8OnCommit _ _ _ rto ref) (cons rto ref))
+      ((W8VecSearchFast _ _ _ _ _ _ rto ref) (cons rto ref))
+      ((W8VecBuildSearch _ _ _ _ _ _ _ rto ref) (cons rto ref))
+      ((W8VecGetBindingsFast _ _ _ rto ref) (cons rto ref))
+      ((W8VecGetBindings _ _ _ rto ref) (cons rto ref))
+      ((W8FtsSearchFast _ _ _ _ _ _ rto ref) (cons rto ref))
+      ((W8FtsBuildSearch _ _ _ _ _ _ rto ref) (cons rto ref))
+      (_ nil)))
+
+  ;; Handle one W8Cmd inside W8Hub, returning the updated W8HubSt.
+  (def- w8-hub-dispatch ((h W8HubSt) (cmd W8Cmd)) -> W8HubSt !actors
+    (match cmd
+      ((W8RegConn rto ref)
+       (let* ((cid (w8hubst-next-cid h)) (_ (send rto (W8ConnId ref cid))))
+         (make-w8hubst (fx+ cid 1) (w8hubst-subs h) (w8hubst-conn-subs h)
+                       (w8hubst-queues h) (w8hubst-vcache h) (w8hubst-fcache h))))
+      ((W8UnregConn cid) (hub-unreg h cid))
+      ((W8Listen cid ch rto ref)
+       (let* ((h2 (hub-listen h cid ch)) (_ (send rto (W8Ok ref)))) h2))
+      ((W8Unlisten cid ch rto ref)
+       (let* ((h2 (hub-unlisten h cid ch)) (_ (send rto (W8Ok ref)))) h2))
+      ((W8UnlistenAll cid rto ref)
+       (let* ((h2 (hub-unlisten-all h cid)) (_ (send rto (W8Ok ref)))) h2))
+      ((W8Publish pid items rto ref)
+       (let* ((h2 (hub-publish h pid items)) (_ (send rto (W8Ok ref)))) h2))
+      ((W8Drain cid rto ref)
+       (let* ((pr (hub-drain h cid)) (_ (send rto (W8Notifs ref (cdr pr))))) (car pr)))
+      ((W8OnCommit pre-tx post-tx ops rto ref)
+       (let* ((h2 (hub-on-commit h pre-tx post-tx ops)) (_ (send rto (W8Ok ref)))) h2))
+      ((W8VecSearchFast tx-id tbl col op qv k rto ref)
+       (let* ((ent (find-vec-entry (w8hubst-vcache h) (map-keys (w8hubst-vcache h)) tx-id tbl col op))
+              (_ (if (null ent) (send rto (W8Miss ref))
+                   (send-vec-search-reply rto ref (search-vec-entry ent qv k)))))
+         h))
+      ((W8VecBuildSearch snap tbl col op qv k specs rto ref)
+       (let* ((vc2 (build-vec-specs snap tbl specs (w8hubst-vcache h)))
+              (ent (find-vec-entry vc2 (map-keys vc2) (st/dbsnap-tx-id snap) tbl col op))
+              (_ (if (null ent) (send rto (W8Miss ref))
+                   (send-vec-search-reply rto ref (search-vec-entry ent qv k)))))
+         (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h)
+                       (w8hubst-queues h) vc2 (w8hubst-fcache h))))
+      ((W8VecGetBindingsFast tx-id tbl specs rto ref)
+       (let* ((vc (w8hubst-vcache h))
+              (_ (if (vec-specs-fresh-p vc tbl tx-id specs)
+                   (send rto (W8VecBind ref (collect-vec-bindings vc tbl tx-id specs nil)))
+                   (send rto (W8Miss ref)))))
+         h))
+      ((W8VecGetBindings snap tbl specs rto ref)
+       (let* ((vc2 (build-vec-specs snap tbl specs (w8hubst-vcache h)))
+              (bs (collect-vec-bindings vc2 tbl (st/dbsnap-tx-id snap) specs nil))
+              (_ (send rto (W8VecBind ref bs))))
+         (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h)
+                       (w8hubst-queues h) vc2 (w8hubst-fcache h))))
+      ((W8FtsSearchFast tx-id tbl col english q k rto ref)
+       (let* ((key (fts-cache-key tbl col english)) (ent (get (w8hubst-fcache h) key)))
+         (if (and (not (null ent)) (fx= (w8ftsentry-tx-id ent) tx-id))
+           (let ((_ (send rto (W8Hits ref (search-fts-entry ent q k))))) h)
+           (let ((_ (send rto (W8Miss ref)))) h))))
+      ((W8FtsBuildSearch snap tbl col english q k rto ref)
+       (let* ((key (fts-cache-key tbl col english)) (ent (build-fts-entry snap tbl col english)))
+         (if (null ent)
+           (let ((_ (send rto (W8Miss ref)))) h)
+           (let* ((fc2 (put (w8hubst-fcache h) key ent))
+                  (_ (send rto (W8Hits ref (search-fts-entry ent q k)))))
+             (make-w8hubst (w8hubst-next-cid h) (w8hubst-subs h) (w8hubst-conn-subs h)
+                           (w8hubst-queues h) (w8hubst-vcache h) fc2)))))
+      (W8Stop h)))
+
+  ;; Run w8-hub-dispatch under xa-try so no malformed query or exception can ever kill the server-wide W8Hub actor.
+  (def- w8-hub-dispatch-isolated ((h W8HubSt) (cmd W8Cmd)) -> W8HubSt (!actors !try)
+    (match (res/from-try (xa-try (lambda () -> W8HubSt (w8-hub-dispatch h cmd))))
+      ((res/Ok h2) h2)
+      ((res/Err m)
+       (let ((tgt (cmd-reply-target cmd)))
+         (if (null tgt) h
+           (let ((_ (send (car tgt) (W8Err (cdr tgt) (cat "W8Hub internal error: " m))))) h))))))
+
+  ;; W8Hub actor loop handling pubsub commands and shared incremental index queries with full fault isolation.
+  (def- w8-hub-loop ((h W8HubSt)) -> bool (!actors !io !try)
+    (let ((cmd (recv)))
+      (match cmd
+        (W8Stop t)
+        (_ (w8-hub-loop (w8-hub-dispatch-isolated h cmd))))))
+
+  ;; Spawn entry for W8Hub.
+  (def- w8-hub-entry ((_ i64)) -> bool (!actors !io !try)
+    (w8-hub-loop (make-w8hubst 1001 (map) (map) (map) (map) (map))))
+
+  ;; Start the server-level W8Hub actor.
+  (def w8-hub-start () -> (pid W8Cmd) (!actors !io !try)
+    (spawn w8-hub-entry (list 0)))
+
+  ;; Stop the server-level W8Hub actor.
+  (def w8-hub-stop ((hub (pid W8Cmd))) -> bool !actors
+    (send hub (W8Stop)))
+
+  ;; Wait for a W8Reply matching ref within tmo ms, discarding any stale replies to earlier timed-out requests.
+  (def- await-w8 ((ref i64) (tmo i64)) -> (? W8Reply) !actors
+    (recv-match
+      ((W8Ok r) :when (= r ref) (W8Ok r))
+      ((W8Err r m) :when (= r ref) (W8Err r m))
+      ((W8ConnId r id) :when (= r ref) (W8ConnId r id))
+      ((W8Notifs r items) :when (= r ref) (W8Notifs r items))
+      ((W8Hits r hits) :when (= r ref) (W8Hits r hits))
+      ((W8Miss r) :when (= r ref) (W8Miss r))
+      ((W8VecBind r bs) :when (= r ref) (W8VecBind r bs))
+      ((W8Ok _) (await-w8 ref tmo))
+      ((W8Err _ _) (await-w8 ref tmo))
+      ((W8ConnId _ _) (await-w8 ref tmo))
+      ((W8Notifs _ _) (await-w8 ref tmo))
+      ((W8Hits _ _) (await-w8 ref tmo))
+      ((W8Miss _) (await-w8 ref tmo))
+      ((W8VecBind _ _) (await-w8 ref tmo))
+      ((:after tmo) nil)))
+
+  ;; Fresh W8Sess bound to hub with cid 0 (lazy registration on first LISTEN/NOTIFY).
+  (def w8-sess-new ((hub (pid W8Cmd))) -> W8Sess (make-w8sess hub 0 (map) nil nil 100000))
+
+  ;; Allocate a fresh monotonic correlation ref stride (4 slots) from W8Sess.
+  (def w8-sess-alloc-ref ((s W8Sess)) -> (pair W8Sess i64)
+    (let ((r (w8sess-next-ref s)))
+      (cons (make-w8sess (w8sess-hub s) (w8sess-cid s) (w8sess-subs s) (w8sess-staged s) (w8sess-sp-staged s) (fx+ r 4))
+            r)))
+
+  ;; True when this session has active LISTEN subscriptions.
+  (def w8-has-subs-p ((s W8Sess)) -> bool (fx> (len (w8sess-subs s)) 0))
+
+  ;; Discard any staged transactional notifications and savepoint stacks on ROLLBACK or conflict abort.
+  (def w8-sess-clear-tx ((s W8Sess)) -> W8Sess
+    (if (and (null (w8sess-staged s)) (null (w8sess-sp-staged s))) s
+      (make-w8sess (w8sess-hub s) (w8sess-cid s) (w8sess-subs s) nil nil (w8sess-next-ref s))))
+
+  ;; Record current staged notifications at savepoint name.
+  (def w8-sess-savepoint ((s W8Sess) (name str)) -> W8Sess
+    (make-w8sess (w8sess-hub s) (w8sess-cid s) (w8sess-subs s) (w8sess-staged s)
+                 (cons (cons (string-downcase name) (w8sess-staged s)) (w8sess-sp-staged s))
+                 (w8sess-next-ref s)))
+
+  ;; Find savepoint entry in sp-staged stack.
+  (def- find-sp-notifs ((sps (list (pair str (list (pair str str))))) (name str))
+      -> (? (list (pair str (list (pair str str)))))
+    (cond ((null sps) nil) ((equal (car (car sps)) name) sps) (t (find-sp-notifs (cdr sps) name))))
+
+  ;; Drop savepoint name and newer entries from the notification savepoint stack.
+  (def w8-sess-release-sp ((s W8Sess) (name str)) -> W8Sess
+    (let ((hit (find-sp-notifs (w8sess-sp-staged s) (string-downcase name))))
+      (if (null hit) s
+        (make-w8sess (w8sess-hub s) (w8sess-cid s) (w8sess-subs s) (w8sess-staged s) (cdr hit) (w8sess-next-ref s)))))
+
+  ;; Restore staged notifications to savepoint name (discarding NOTIFY calls made after the savepoint).
+  (def w8-sess-rollback-to-sp ((s W8Sess) (name str)) -> W8Sess
+    (let ((hit (find-sp-notifs (w8sess-sp-staged s) (string-downcase name))))
+      (if (null hit) s
+        (make-w8sess (w8sess-hub s) (w8sess-cid s) (w8sess-subs s) (cdr (car hit)) hit (w8sess-next-ref s)))))
+
+  ;; Unregister connection from W8Hub on disconnect (no-op when never registered).
+  (def w8-sess-disconnect ((s W8Sess)) -> bool !actors
+    (if (fx<= (w8sess-cid s) 0) t (send (w8sess-hub s) (W8UnregConn (w8sess-cid s)))))
+
+  ;; Lazily register connection with W8Hub to obtain a unique backend pid/cid.
+  (def- ensure-cid ((s W8Sess) (ref i64)) -> W8Sess !actors
+    (if (fx> (w8sess-cid s) 0) s
+      (let ((_ (send (w8sess-hub s) (W8RegConn (self) ref))))
+        (match (await-w8 ref 5000)
+          ((W8ConnId _ cid)
+           (make-w8sess (w8sess-hub s) cid (w8sess-subs s) (w8sess-staged s) (w8sess-sp-staged s) (w8sess-next-ref s)))
+          (_ s)))))
+
+  ;; Publish all staged notifications on successful COMMIT and clear transaction staging.
+  (def w8-publish-staged ((s W8Sess) (ref i64)) -> W8Sess !actors
+    (let ((st (w8sess-staged s)))
+      (if (null st) (w8-sess-clear-tx s)
+        (let* ((s1 (ensure-cid s ref))
+               (_ (send (w8sess-hub s1) (W8Publish (w8sess-cid s1) (reverse st) (self) (fx+ ref 1))))
+               (_ (await-w8 (fx+ ref 1) 5000)))
+          (make-w8sess (w8sess-hub s1) (w8sess-cid s1) (w8sess-subs s1) nil nil (w8sess-next-ref s1))))))
+
+  ;; Notify W8Hub of committed ops with exact (pre-tx, post-tx) so shared indexes advance strictly or invalidate.
+  (def w8-on-commit ((s W8Sess) (tx st/DbTxn) (pre-tx i64) (post-tx i64) (ref i64)) -> bool !actors
+    (if (or (null (st/dbtxn-ops tx))
+            (not (has (st/dbsnap-name-to-id (st/dbtxn-staging-snap tx)) "__aliendb_w7_catalog")))
+      t
+      (let ((_ (send (w8sess-hub s) (W8OnCommit pre-tx post-tx (st/dbtxn-ops tx) (self) ref))))
+        (not (null (await-w8 ref 5000))))))
+
+  ;; Cached top-k vector search through W8Hub: fast zero-copy hit on matching tx-id, else build & cache once.
+  (def w8-vec-search-cached ((s W8Sess) (snap st/DbSnap) (tbl str) (col str) (op vs/VecOp) (qv f32-vec)
+                             (k i64) (specs (list (pair str str))) (ref i64)) -> (res/Result (list (pair i64 f64)) str) !actors
+    (let ((_ (send (w8sess-hub s) (W8VecSearchFast (st/dbsnap-tx-id snap) tbl col op qv k (self) ref))))
+      (match (await-w8 ref 15000)
+        ((W8Hits _ hits) (res/Ok hits))
+        ((W8Err _ msg) (res/Err (cat "err:" msg)))
+        ((W8Miss _)
+         (let ((_ (send (w8sess-hub s) (W8VecBuildSearch snap tbl col op qv k specs (self) (fx+ ref 1)))))
+           (match (await-w8 (fx+ ref 1) 60000)
+             ((W8Hits _ hits) (res/Ok hits))
+             ((W8Err _ msg) (res/Err (cat "err:" msg)))
+             (_ (res/Err "miss")))))
+        (_ (res/Err "timeout")))))
+
+  ;; Cached VecBindings through W8Hub for filtered k-NN: zero-copy fast check on tx-id, shipping snap only on miss.
+  (def w8-vec-bindings-cached ((s W8Sess) (snap st/DbSnap) (tbl str) (specs (list (pair str str))) (ref i64))
+      -> (list vs/VecBinding) !actors
+    (let ((_ (send (w8sess-hub s) (W8VecGetBindingsFast (st/dbsnap-tx-id snap) tbl specs (self) ref))))
+      (match (await-w8 ref 15000)
+        ((W8VecBind _ bs) bs)
+        ((W8Miss _)
+         (let ((_ (send (w8sess-hub s) (W8VecGetBindings snap tbl specs (self) (fx+ ref 1)))))
+           (match (await-w8 (fx+ ref 1) 60000)
+             ((W8VecBind _ bs) bs)
+             (_ nil))))
+        (_ nil))))
+
+  ;; Build a tiny DbSnap holding only the rows of td whose primary keys are in pks (O(|pks| log N) indexed fetch).
+  ;; Uses the logical table name when td is an ALTER TABLE physical shadow table so downstream SQL/vector queries match.
+  (def w8-tiny-snap-for-pks ((snap st/DbSnap) (td st/TableData) (pks (list i64))) -> st/DbSnap
+    (let* ((sc0 (st/tabledata-schema td)) (tid (dbt/tableschema-id sc0))
+           (log-name (w8-logical-table-name snap tid))
+           (sc (if (or (equal log-name "") (equal log-name (string-downcase (dbt/tableschema-name sc0)))) sc0
+                 (dbt/make-tableschema tid log-name (dbt/tableschema-version sc0) (dbt/tableschema-pk-col sc0)
+                                       (dbt/tableschema-cols sc0) (dbt/tableschema-indexes sc0)
+                                       (dbt/tableschema-sync-mode sc0))))
+           (s0 (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap) (map) (map))))
+      (match (st/db-create-table s0 sc)
+        ((res/Err _) snap)
+        ((res/Ok s1) (tiny-snap-fill snap s1 tid pks)))))
+
+  ;; Populate s1 with the rows of pks fetched by primary key from snap.
+  (def- tiny-snap-fill ((snap st/DbSnap) (s1 st/DbSnap) (tid i64) (pks (list i64))) -> st/DbSnap
+    (if (null pks) s1
+      (match (st/db-snap-get snap tid (car pks))
+        ((res/Err _) (tiny-snap-fill snap s1 tid (cdr pks)))
+        ((res/Ok row)
+         (match (st/db-snap-put s1 tid row)
+           ((res/Err _) (tiny-snap-fill snap s1 tid (cdr pks)))
+           ((res/Ok s2) (tiny-snap-fill snap s2 tid (cdr pks))))))))
+
+  ;; Cached BM25 FTS search through W8Hub: fast zero-copy hit on matching tx-id & english flag, else build once.
+  (def w8-fts-search-cached ((s W8Sess) (snap st/DbSnap) (tbl str) (col str) (english bool) (q str)
+                             (k i64) (ref i64)) -> (res/Result (list (pair i64 f64)) str) !actors
+    (let ((_ (send (w8sess-hub s) (W8FtsSearchFast (st/dbsnap-tx-id snap) tbl col english q k (self) ref))))
+      (match (await-w8 ref 15000)
+        ((W8Hits _ hits) (res/Ok hits))
+        ((W8Miss _)
+         (let ((_ (send (w8sess-hub s) (W8FtsBuildSearch snap tbl col english q k (self) (fx+ ref 1)))))
+           (match (await-w8 (fx+ ref 1) 60000)
+             ((W8Hits _ hits) (res/Ok hits))
+             (_ (res/Err "miss")))))
+        (_ (res/Err "timeout")))))
+
+  ;; True when token index i is a top-level WHERE clause boundary (end of WHERE conjunct list).
+  (def- where-end-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (or (fx>= i (len ts)) (isw ts i ";") (isw ts i "group") (isw ts i "order")
+        (isw ts i "having") (isw ts i "limit") (isw ts i "offset")))
+
+  ;; True when any token after index 0 is SELECT, or any top-level set op appears (disables FTS snapshot narrowing).
+  (def- has-subquery-or-setop-p ((ts (vec se/WTok)) (i i64) (depth i64)) -> bool
+    (cond
+      ((fx>= i (len ts)) nil)
+      ((and (fx> i 0) (isw ts i "select")) t)
+      ((isw ts i "(") (has-subquery-or-setop-p ts (fx+ i 1) (fx+ depth 1)))
+      ((isw ts i ")") (has-subquery-or-setop-p ts (fx+ i 1) (if (fx> depth 0) (fx- depth 1) 0)))
+      ((and (fx= depth 0) (or (isw ts i "union") (isw ts i "intersect") (isw ts i "except"))) t)
+      (t (has-subquery-or-setop-p ts (fx+ i 1) depth))))
+
+  ;; Find top-level WHERE token index in ts, or -1.
+  (def- find-top-where ((ts (vec se/WTok)) (i i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i (len ts)) -1)
+      ((isw ts i "(") (find-top-where ts (fx+ i 1) (fx+ depth 1)))
+      ((isw ts i ")") (find-top-where ts (fx+ i 1) (if (fx> depth 0) (fx- depth 1) 0)))
+      ((and (fx= depth 0) (isw ts i "where")) i)
+      (t (find-top-where ts (fx+ i 1) depth))))
+
+  ;; Scan top-level WHERE clause [i, end) for a safe positive fts_match(...) conjunct; returns -1 if OR/NOT appears.
+  (def- scan-where-fts ((ts (vec se/WTok)) (i i64) (depth i64) (found i64)) -> i64
+    (cond
+      ((and (fx= depth 0) (where-end-p ts i)) found)
+      ((fx>= i (len ts)) found)
+      ((isw ts i "(") (scan-where-fts ts (fx+ i 1) (fx+ depth 1) found))
+      ((isw ts i ")") (scan-where-fts ts (fx+ i 1) (if (fx> depth 0) (fx- depth 1) 0) found))
+      ((and (fx= depth 0) (or (isw ts i "or") (isw ts i "not"))) -1)
+      ((and (fx= depth 0) (fx< found 0) (isw ts i "fts_match") (isw ts (fx+ i 1) "(")
+            (or (isw ts (fx- i 1) "where") (isw ts (fx- i 1) "and")))
+       (let ((cl (close-paren ts (fx+ i 1) 0)))
+         (if (and (fx> cl 0) (or (isw ts (fx+ cl 1) "and") (where-end-p ts (fx+ cl 1))))
+           (scan-where-fts ts (fx+ cl 1) 0 i)
+           (scan-where-fts ts (fx+ i 1) 0 found))))
+      (t (scan-where-fts ts (fx+ i 1) depth found))))
+
+  ;; Token index of a safe top-level positive WHERE fts_match(...) conjunct for tiny-snapshot narrowing, or -1.
+  (def w8-fts-narrow-idx ((ts (vec se/WTok))) -> i64
+    (if (has-subquery-or-setop-p ts 0 0) -1
+      (let ((wi (find-top-where ts 0 0)))
+        (if (fx< wi 0) -1 (scan-where-fts ts (fx+ wi 1) 0 -1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. PostgreSQL v3.0 'A' NotificationResponse wire framing & async idle push
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an integer as four big-endian bytes.
+  (def- enc-i32-be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255))
+                        (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand v 255)))))
+
+  ;; Encode one W8Notif into a PostgreSQL v3.0 'A' (65) NotificationResponse frame.
+  (def- encode-one-notif ((n W8Notif)) -> str
+    (let ((body (bytes-concat (list (enc-i32-be (w8notif-pid n)) (w8notif-channel n) (bytes-byte 0)
+                                    (w8notif-payload n) (bytes-byte 0)))))
+      (cat (bytes-byte 65) (enc-i32-be (fx+ 4 (len body))) body)))
+
+  ;; Encode a list of W8Notif records into concatenated 'A' frames.
+  (def w8-encode-notifs ((items (list W8Notif))) -> str
+    (if (null items) "" (encode-notifs-loop items nil)))
+
+  ;; Accumulator loop of w8-encode-notifs.
+  (def- encode-notifs-loop ((items (list W8Notif)) (acc (list str))) -> str
+    (if (null items) (bytes-concat (reverse acc))
+      (encode-notifs-loop (cdr items) (cons (encode-one-notif (car items)) acc))))
+
+  ;; Drain pending notifications for session s as encoded 'A' frames (O(1) "" when unsubscribed).
+  (def w8-drain-frames ((s W8Sess) (ref i64)) -> str !actors
+    (if (or (not (w8-has-subs-p s)) (fx<= (w8sess-cid s) 0)) ""
+      (let ((_ (send (w8sess-hub s) (W8Drain (w8sess-cid s) (self) ref))))
+        (match (await-w8 ref 2000)
+          ((W8Notifs _ items) (w8-encode-notifs items))
+          (_ "")))))
+
+  ;; Poll an idle subscribed TCP connection in 20ms slices, pushing async 'A' frames until client bytes arrive or timeout.
+  (def w8-read-idle-or-notify ((tr auth/PgTransport) (s W8Sess) (buf str) (tmo i64) (ref i64))
+      -> (? (pair auth/PgTransport str)) (!actors !io)
+    (if (or (fx> (len buf) 0) (not (w8-has-subs-p s)))
+      (auth/pg-tr-read-at-least tr buf 5 tmo)
+      (match tr
+        ((auth/PgTcp fd) (idle-poll-loop tr fd s (fx+ (sys-time-ns) (fx* tmo 1000000)) tmo
+                                         (fx+ 1000000000000 (fx* ref 65536))))
+        ((auth/PgTls _) (auth/pg-tr-read-at-least tr buf 5 tmo)))))
+
+  ;; Slice-polling loop of w8-read-idle-or-notify (monotonic ref per slice prevents late-reply collision).
+  (def- idle-poll-loop ((tr auth/PgTransport) (fd i64) (s W8Sess) (dl-ns i64) (tmo i64) (ref i64))
+      -> (? (pair auth/PgTransport str)) (!actors !io)
+    (let* ((frames (w8-drain-frames s ref))
+           (tr1 (if (fx= (len frames) 0) tr (auth/pg-tr-write-all tr frames tmo))))
+      (if (null tr1) nil
+        (let ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+          (if (fx<= rem-ms 0) nil
+            (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem-ms 20) rem-ms 20))))
+              (cond
+                ((null chunk) (idle-poll-loop tr1 fd s dl-ns tmo (fx+ ref 1)))
+                ((fx= (len chunk) 0) nil)
+                (t (auth/pg-tr-read-at-least tr1 chunk 5 tmo)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. LISTEN / UNLISTEN / NOTIFY / SELECT pg_notify() parser and executor
+  ;; ---------------------------------------------------------------------------
+
+  ;; End-of-input sentinel token.
+  (def- eof-tk () -> se/WTok (se/make-wtok 0 "" 0 0))
+
+  ;; Token i of ts or sentinel.
+  (def- tk ((ts (vec se/WTok)) (i i64)) -> se/WTok (if (and (fx>= i 0) (fx< i (len ts))) (at ts i) (eof-tk)))
+
+  ;; Text of token i.
+  (def- tkt ((ts (vec se/WTok)) (i i64)) -> str (se/wtok-text (tk ts i)))
+
+  ;; Kind of token i.
+  (def- tkk ((ts (vec se/WTok)) (i i64)) -> i64 (se/wtok-kind (tk ts i)))
+
+  ;; True when token i is bare keyword/operator w.
+  (def- isw ((ts (vec se/WTok)) (i i64) (w str)) -> bool
+    (and (or (fx= (tkk ts i) 1) (fx= (tkk ts i) 5)) (equal (tkt ts i) w)))
+
+  ;; True when token i is an identifier (plain or quoted).
+  (def- ident-p ((ts (vec se/WTok)) (i i64)) -> bool (or (fx= (tkk ts i) 1) (fx= (tkk ts i) 2)))
+
+  ;; True when token i is end of statement (past end or single trailing ";").
+  (def- end-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (or (fx>= i (len ts)) (and (isw ts i ";") (fx= (fx+ i 1) (len ts)))))
+
+  ;; Validate PostgreSQL channel identifier (1..63 bytes, no NUL).
+  (def- valid-chan-p ((ch str)) -> bool
+    (and (fx>= (len ch) 1) (fx<= (len ch) 63) (not (dbt/has-nul-byte-p ch))))
+
+  ;; Validate PostgreSQL notification payload (<= 8000 bytes, no NUL).
+  (def- valid-payload-p ((pl str)) -> bool
+    (and (fx<= (len pl) 8000) (not (dbt/has-nul-byte-p pl))))
+
+  ;; True when raw token stream ts0 begins with a LISTEN/UNLISTEN/NOTIFY/SELECT pg_notify statement.
+  (def- pubsub-head-p ((ts (vec se/WTok))) -> bool
+    (or (isw ts 0 "listen") (isw ts 0 "unlisten") (isw ts 0 "notify")
+        (and (isw ts 0 "select") (isw ts 1 "pg_notify") (isw ts 2 "("))))
+
+  ;; Execute LISTEN / UNLISTEN / NOTIFY / SELECT pg_notify(...) returning nil if sql is not a pubsub statement.
+  (def w8-try-pubsub ((s W8Sess) (sql0 str) (params (list dbt/DbVal)) (in-tx bool) (ref i64))
+      -> (? (res/Result W8ExecRes str)) !actors
+    (let ((ts0 (apply vec (se/sql-w7-lex sql0))))
+      (if (not (pubsub-head-p ts0)) nil
+        (match (se/sql-w7-inline-params sql0 params)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sql)
+           (let ((ts (apply vec (se/sql-w7-lex sql))))
+             (cond
+               ((isw ts 0 "listen") (exec-listen s ts ref))
+               ((isw ts 0 "unlisten") (exec-unlisten s ts ref))
+               ((isw ts 0 "notify") (exec-notify s ts in-tx ref))
+               ((and (isw ts 0 "select") (isw ts 1 "pg_notify") (isw ts 2 "(")) (exec-pg-notify s ts in-tx ref))
+               (t nil))))))))
+
+  ;; Execute LISTEN <channel>.
+  (def- exec-listen ((s W8Sess) (ts (vec se/WTok)) (ref i64)) -> (res/Result W8ExecRes str) !actors
+    (if (not (and (ident-p ts 1) (end-p ts 2)))
+      (res/Err "syntax error in LISTEN")
+      (let ((ch (tkt ts 1)))
+        (if (not (valid-chan-p ch)) (res/Err "invalid LISTEN channel name")
+          (let* ((s1 (ensure-cid s ref))
+                 (_ (send (w8sess-hub s1) (W8Listen (w8sess-cid s1) ch (self) (fx+ ref 1))))
+                 (_ (await-w8 (fx+ ref 1) 5000))
+                 (s2 (make-w8sess (w8sess-hub s1) (w8sess-cid s1) (put (w8sess-subs s1) ch t)
+                                  (w8sess-staged s1) (w8sess-sp-staged s1) (w8sess-next-ref s1))))
+            (res/Ok (make-w8execres s2 nil nil "LISTEN")))))))
+
+  ;; Execute UNLISTEN * or UNLISTEN <channel>.
+  (def- exec-unlisten ((s W8Sess) (ts (vec se/WTok)) (ref i64)) -> (res/Result W8ExecRes str) !actors
+    (cond
+      ((and (isw ts 1 "*") (end-p ts 2))
+       (let ((_ (if (fx> (w8sess-cid s) 0)
+                  (let ((_ (send (w8sess-hub s) (W8UnlistenAll (w8sess-cid s) (self) ref)))) (await-w8 ref 5000))
+                  nil)))
+         (res/Ok (make-w8execres (make-w8sess (w8sess-hub s) (w8sess-cid s) (map)
+                                              (w8sess-staged s) (w8sess-sp-staged s) (w8sess-next-ref s))
+                                 nil nil "UNLISTEN"))))
+      ((and (ident-p ts 1) (end-p ts 2))
+       (let ((ch (tkt ts 1)))
+         (if (not (valid-chan-p ch)) (res/Err "invalid UNLISTEN channel name")
+           (let ((_ (if (fx> (w8sess-cid s) 0)
+                      (let ((_ (send (w8sess-hub s) (W8Unlisten (w8sess-cid s) ch (self) ref)))) (await-w8 ref 5000))
+                      nil)))
+             (res/Ok (make-w8execres (make-w8sess (w8sess-hub s) (w8sess-cid s) (del (w8sess-subs s) ch)
+                                                  (w8sess-staged s) (w8sess-sp-staged s) (w8sess-next-ref s))
+                                     nil nil "UNLISTEN"))))))
+      (t (res/Err "syntax error in UNLISTEN"))))
+
+  ;; Stage or immediately publish one notification (ch, pl).
+  (def- emit-notify ((s W8Sess) (ch str) (pl str) (in-tx bool) (ref i64)) -> (res/Result W8Sess str) !actors
+    (cond
+      ((not (valid-chan-p ch)) (res/Err "invalid NOTIFY channel name"))
+      ((not (valid-payload-p pl)) (res/Err "NOTIFY payload exceeds 8000 bytes or contains NUL"))
+      (in-tx (res/Ok (make-w8sess (w8sess-hub s) (w8sess-cid s) (w8sess-subs s)
+                                  (cons (cons ch pl) (w8sess-staged s)) (w8sess-sp-staged s) (w8sess-next-ref s))))
+      (t (let* ((s1 (ensure-cid s ref))
+                (_ (send (w8sess-hub s1) (W8Publish (w8sess-cid s1) (list (cons ch pl)) (self) (fx+ ref 1))))
+                (_ (await-w8 (fx+ ref 1) 5000)))
+           (res/Ok s1)))))
+
+  ;; Execute NOTIFY <channel> [, '<payload>'].
+  (def- exec-notify ((s W8Sess) (ts (vec se/WTok)) (in-tx bool) (ref i64)) -> (res/Result W8ExecRes str) !actors
+    (cond
+      ((and (ident-p ts 1) (end-p ts 2))
+       (match (emit-notify s (tkt ts 1) "" in-tx ref)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s2) (res/Ok (make-w8execres s2 nil nil "NOTIFY")))))
+      ((and (ident-p ts 1) (isw ts 2 ",") (fx= (tkk ts 3) 3) (end-p ts 4))
+       (match (emit-notify s (tkt ts 1) (tkt ts 3) in-tx ref)
+         ((res/Err e) (res/Err e))
+         ((res/Ok s2) (res/Ok (make-w8execres s2 nil nil "NOTIFY")))))
+      (t (res/Err "syntax error in NOTIFY"))))
+
+  ;; Execute SELECT pg_notify('<channel>', '<payload>' | NULL).
+  (def- exec-pg-notify ((s W8Sess) (ts (vec se/WTok)) (in-tx bool) (ref i64)) -> (res/Result W8ExecRes str) !actors
+    (let ((ok-pl (or (fx= (tkk ts 5) 3) (isw ts 5 "null"))))
+      (if (not (and (fx= (tkk ts 3) 3) (isw ts 4 ",") ok-pl (isw ts 6 ")") (end-p ts 7)))
+        (res/Err "syntax error in pg_notify(channel, payload)")
+        (let ((ch (tkt ts 3)) (pl (if (isw ts 5 "null") "" (tkt ts 5))))
+          (match (emit-notify s ch pl in-tx ref)
+            ((res/Err e) (res/Err e))
+            ((res/Ok s2) (res/Ok (make-w8execres s2 (list "pg_notify") (list (list (dbt/DbText ""))) "SELECT 1"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. ALTER TABLE (ADD / DROP COLUMN), CREATE [OR REPLACE] VIEW, DROP VIEW
+  ;; ---------------------------------------------------------------------------
+
+  ;; Command tag for W8 DDL statements ("ALTER TABLE", "CREATE VIEW", "DROP VIEW"), or "".
+  (def w8-ddl-kind ((sql str)) -> str
+    (let ((ts (apply vec (se/sql-w7-lex sql))))
+      (cond
+        ((and (isw ts 0 "alter") (isw ts 1 "table")) "ALTER TABLE")
+        ((and (isw ts 0 "create") (or (isw ts 1 "view")
+                                      (and (isw ts 1 "or") (isw ts 2 "replace") (isw ts 3 "view"))))
+         "CREATE VIEW")
+        ((and (isw ts 0 "drop") (isw ts 1 "view")) "DROP VIEW")
+        (t ""))))
+
+  ;; First unused key at or after i in map m.
+  (def- (free-key a) ((m (map i64 a)) (i i64)) -> i64 (if (has m i) (free-key m (fx+ i 1)) i))
+
+  ;; Ensure __aliendb_w7_catalog exists in tx and upsert (kind, name, tbl, spec) replacing any existing (kind, name).
+  (def- cat-upsert ((tx st/DbTxn) (kind str) (name str) (tbl str) (spc str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (r0 (if (has (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog") (res/Ok tx)
+                 (st/db-txn-create-table tx
+                   (dbt/make-tableschema (free-key (st/dbsnap-tables snap) 1) "__aliendb_w7_catalog" 1 "id"
+                     (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "kind" 'str nil "")
+                           (dbt/make-coldef "name" 'str nil "") (dbt/make-coldef "tbl" 'str nil "")
+                           (dbt/make-coldef "spec" 'str nil "")) nil 'local)))))
+      (match r0
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2)
+         (let* ((s2 (st/dbtxn-staging-snap tx2))
+                (cid (get (st/dbsnap-name-to-id s2) "__aliendb_w7_catalog"))
+                (rows (st/tabledata-rows (get (st/dbsnap-tables s2) cid)))
+                (hit (find-cat-pk (st/db-snap-all-rows s2 cid) kind name))
+                (pk (if (fx>= hit 0) hit (free-key rows 0))))
+           (st/db-txn-put tx2 cid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText kind) (dbt/DbText name)
+                                                          (dbt/DbText tbl) (dbt/DbText spc)))))))))
+
+  ;; Find primary key of catalog row matching (kind, name), or -1.
+  (def- find-cat-pk ((rows (list dbt/DbRow)) (kind str) (name str)) -> i64
+    (if (null rows) -1
+      (match (dbt/dbrow-vals (car rows))
+        ((vec (dbt/DbInt pk) (dbt/DbText k) (dbt/DbText n) _ _)
+         (if (and (equal k kind) (equal n name)) pk (find-cat-pk (cdr rows) kind name)))
+        (_ (find-cat-pk (cdr rows) kind name)))))
+
+  ;; Look up the active physical TableData for logical table name (honoring prior ALTER TABLE redirects).
+  (def w8-resolve-phys-table ((snap st/DbSnap) (tname str)) -> (? st/TableData)
+    (let* ((low (string-downcase tname))
+           (cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog"))
+           (alt (if (null cid) nil (find-alter-spec (st/db-snap-all-rows snap cid) low nil))))
+      (if (not (null alt))
+        (match (st/db-table-by-name snap alt) ((res/Ok td) td) (_ nil))
+        (snap-table-ci snap low))))
+
+  ;; Find the logical lowercase table name for physical table name phys in catalog "alter" rows, or "".
+  (def- find-logical-for-phys ((rows (list dbt/DbRow)) (phys str)) -> str
+    (if (null rows) ""
+      (match (dbt/dbrow-vals (car rows))
+        ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+         (if (and (equal k "alter") (equal spc phys)) (string-downcase n) (find-logical-for-phys (cdr rows) phys)))
+        (_ (find-logical-for-phys (cdr rows) phys)))))
+
+  ;; Logical table name (lowercase) for table id tid, mapping ALTER TABLE shadow names back to their logical table.
+  (def w8-logical-table-name ((snap st/DbSnap) (tid i64)) -> str
+    (let ((td (get (st/dbsnap-tables snap) tid)))
+      (if (null td) ""
+        (let* ((phys (dbt/tableschema-name (st/tabledata-schema td)))
+               (cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog"))
+               (log (if (null cid) "" (find-logical-for-phys (st/db-snap-all-rows snap cid) phys))))
+          (if (equal log "") (string-downcase phys) log)))))
+
+  ;; Apply catalog "alter" redirects onto name-to-id so vector_sql lookups transparently see altered physical tables.
+  (def- apply-alters-to-n2i ((snap st/DbSnap) (rows (list dbt/DbRow)) (n2i (map str i64))) -> (map str i64)
+    (if (null rows) n2i
+      (apply-alters-to-n2i snap (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+           (if (equal k "alter")
+             (let ((ptid (get (st/dbsnap-name-to-id snap) spc)))
+               (if (null ptid) n2i (put (put n2i n ptid) (string-downcase n) ptid)))
+             n2i))
+          (_ n2i)))))
+
+  ;; Return snap with logical altered table names redirected in name-to-id (O(1) no-op without catalog).
+  (def w8-snap-with-alters ((snap st/DbSnap)) -> st/DbSnap
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) snap
+        (let ((n2i (apply-alters-to-n2i snap (st/db-snap-all-rows snap cid) (st/dbsnap-name-to-id snap))))
+          (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap)
+                          (st/dbsnap-tables snap) n2i)))))
+
+  ;; Map native column type symbol to PostgreSQL wire OID.
+  (def- col-storage-oid ((ty sym)) -> i64
+    (cond ((eq ty 'i64) 20) ((or (eq ty 'f64) (eq ty 'real)) 701) ((eq ty 'bool) 16) ((eq ty 'bytes) 17) (t 25)))
+
+  ;; Find storage OID for lowercase column cname in cols, or 0 if absent.
+  (def- find-col-storage-oid ((cols (list dbt/ColDef)) (cname str)) -> i64
+    (cond
+      ((null cols) 0)
+      ((equal (string-downcase (dbt/coldef-name (car cols))) cname) (col-storage-oid (dbt/coldef-type (car cols))))
+      (t (find-col-storage-oid (cdr cols) cname))))
+
+  ;; Scan lexed SQL tokens for table names following FROM/JOIN and look up cname's OID via active shadow schemas.
+  (def- lookup-sql-col-oid-loop ((snap st/DbSnap) (ts (vec se/WTok)) (i i64) (cname str)) -> i64
+    (cond
+      ((fx>= (fx+ i 1) (len ts)) 0)
+      ((and (or (isw ts i "from") (isw ts i "join")) (ident-p ts (fx+ i 1)))
+       (let* ((td (w8-resolve-phys-table snap (tkt ts (fx+ i 1))))
+              (hit (if (null td) 0 (find-col-storage-oid (dbt/tableschema-cols (st/tabledata-schema td)) cname))))
+         (if (fx> hit 0) hit (lookup-sql-col-oid-loop snap ts (fx+ i 2) cname))))
+      (t (lookup-sql-col-oid-loop snap ts (fx+ i 1) cname))))
+
+  ;; Look up PostgreSQL storage OID for lowercase column cname across tables referenced by sql (honoring ALTER TABLE).
+  (def w8-lookup-col-oid ((snap st/DbSnap) (sql str) (cname str)) -> i64
+    (lookup-sql-col-oid-loop snap (apply vec (se/sql-w7-lex sql)) 0 cname))
+
+  ;; Find the latest "alter" physical table name for logical table low.
+  (def- find-alter-spec ((rows (list dbt/DbRow)) (low str) (cur (? str))) -> (? str)
+    (if (null rows) cur
+      (find-alter-spec (cdr rows) low
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+           (if (and (equal k "alter") (equal (string-downcase n) low)) spc cur))
+          (_ cur)))))
+
+  ;; Map SQL column type word to native storage type symbol.
+  (def- alter-col-type ((w str)) -> (? sym)
+    (cond
+      ((fx>= (string-find " int integer bigint smallint int2 int4 int8 " (cat " " w " ") 0) 0) 'i64)
+      ((fx>= (string-find " real float float4 float8 double numeric decimal " (cat " " w " ") 0) 0) 'f64)
+      ((fx>= (string-find " bool boolean " (cat " " w " ") 0) 0) 'bool)
+      ((fx>= (string-find " text varchar char character clob json jsonb vector halfvec " (cat " " w " ") 0) 0) 'str)
+      ((fx>= (string-find " bytea blob " (cat " " w " ") 0) 0) 'bytes)
+      (t nil)))
+
+  ;; Parse optional DEFAULT literal at token i, returning (DbVal . next-idx) or Err.
+  (def- parse-default-lit ((ts (vec se/WTok)) (i i64) (ty sym)) -> (res/Result (pair dbt/DbVal i64) dbt/DbErr)
+    (cond
+      ((not (isw ts i "default")) (res/Ok (cons (dbt/DbNull) i)))
+      ((isw ts (fx+ i 1) "null") (res/Ok (cons (dbt/DbNull) (fx+ i 2))))
+      ((isw ts (fx+ i 1) "true") (res/Ok (cons (if (eq ty 'bool) (dbt/DbBool t) (dbt/DbInt 1)) (fx+ i 2))))
+      ((isw ts (fx+ i 1) "false") (res/Ok (cons (if (eq ty 'bool) (dbt/DbBool nil) (dbt/DbInt 0)) (fx+ i 2))))
+      ((fx= (tkk ts (fx+ i 1)) 3) (res/Ok (cons (dbt/DbText (tkt ts (fx+ i 1))) (fx+ i 2))))
+      ((and (isw ts (fx+ i 1) "-") (fx= (tkk ts (fx+ i 2)) 4))
+       (let ((s (cat "-" (tkt ts (fx+ i 2)))))
+         (res/Ok (cons (if (or (eq ty 'f64) (fx>= (string-find s "." 0) 0)) (dbt/DbReal (f64 s)) (dbt/DbInt (int s)))
+                       (fx+ i 3)))))
+      ((fx= (tkk ts (fx+ i 1)) 4)
+       (let ((s (tkt ts (fx+ i 1))))
+         (res/Ok (cons (if (or (eq ty 'f64) (fx>= (string-find s "." 0) 0)) (dbt/DbReal (f64 s)) (dbt/DbInt (int s)))
+                       (fx+ i 2)))))
+      (t (res/Err (dbt/DbErrSql "unsupported DEFAULT literal in ALTER TABLE")))))
+
+  ;; Pick a fresh physical shadow table name __aliendb_alt_<t>_v<n>.
+  (def- next-alt-name ((snap st/DbSnap) (low str) (v i64)) -> str
+    (let ((cand (cat "__aliendb_alt_" low "_v" (str v))))
+      (if (has (st/dbsnap-name-to-id snap) cand) (next-alt-name snap low (fx+ v 1)) cand)))
+
+  ;; Append val to a DbRow's values vector.
+  (def- vec-append-val ((vs (vec dbt/DbVal)) (v dbt/DbVal) (i i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i (len vs)) (apply vec (reverse (cons v acc)))
+      (vec-append-val vs v (fx+ i 1) (cons (at vs i) acc))))
+
+  ;; Remove index drop-ci from a DbRow's values vector.
+  (def- vec-drop-val ((vs (vec dbt/DbVal)) (drop-ci i64) (i i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i (len vs)) (apply vec (reverse acc))
+      (vec-drop-val vs drop-ci (fx+ i 1) (if (fx= i drop-ci) acc (cons (at vs i) acc)))))
+
+  ;; Drop index drop-ci from a ColDef list.
+  (def- cols-drop-at ((cols (list dbt/ColDef)) (drop-ci i64) (i i64) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+    (if (null cols) (reverse acc)
+      (cols-drop-at (cdr cols) drop-ci (fx+ i 1) (if (fx= i drop-ci) acc (cons (car cols) acc)))))
+
+  ;; Copy all rows into new physical table new-tid, appending dflt (drop-ci < 0) or dropping column drop-ci.
+  (def- copy-altered-rows ((tx st/DbTxn) (new-tid i64) (rows (list dbt/DbRow)) (drop-ci i64) (dflt dbt/DbVal))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows) (res/Ok tx)
+      (let* ((r (car rows)) (vs (dbt/dbrow-vals r))
+             (vs2 (if (fx< drop-ci 0) (vec-append-val vs dflt 0 nil) (vec-drop-val vs drop-ci 0 nil))))
+        (match (st/db-txn-put tx new-tid (dbt/make-dbrow (dbt/dbrow-pk r) vs2))
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx2) (copy-altered-rows tx2 new-tid (cdr rows) drop-ci dflt))))))
+
+  ;; Drop native secondary indexes referencing dropped column clow (case-insensitive).
+  (def- idxs-drop-col ((idxs (list dbt/IndexDef)) (clow str) (acc (list dbt/IndexDef))) -> (list dbt/IndexDef)
+    (if (null idxs) (reverse acc)
+      (idxs-drop-col (cdr idxs) clow
+                     (if (equal (string-downcase (dbt/indexdef-col (car idxs))) clow) acc (cons (car idxs) acc)))))
+
+  ;; Split s on tab bytes for inspecting catalog FK specs ("child-col TAB parent TAB parent-col TAB action").
+  (def- fk-tab-split ((s str) (pos i64) (acc (list str))) -> (list str)
+    (let ((k (bytes-find-byte s pos 9)))
+      (if (fx< k 0) (reverse (cons (sub s pos (len s)) acc)) (fk-tab-split s (fx+ k 1) (cons (sub s pos k) acc)))))
+
+  ;; True when column clow of logical table tlow is referenced as a child or parent column in any catalog FOREIGN KEY.
+  (def- col-referenced-by-fk-p ((rows (list dbt/DbRow)) (tlow str) (clow str)) -> bool
+    (if (null rows) nil
+      (let ((hit
+              (match (dbt/dbrow-vals (car rows))
+                ((vec _ (dbt/DbText k) _ (dbt/DbText ctbl) (dbt/DbText spc))
+                 (if (not (equal k "fk")) nil
+                   (let ((ps (fk-tab-split spc 0 nil)))
+                     (and (fx= (len ps) 4)
+                          (or (and (equal (string-downcase ctbl) tlow) (equal (string-downcase (nth 0 ps)) clow))
+                              (and (equal (string-downcase (nth 1 ps)) tlow) (equal (string-downcase (nth 2 ps)) clow)))))))
+                (_ nil))))
+        (or hit (col-referenced-by-fk-p (cdr rows) tlow clow)))))
+
+  ;; True when column clow of logical table tlow (or physical plow) is referenced by any catalog FTS or vector index.
+  (def- col-referenced-by-idx-p ((rows (list dbt/DbRow)) (tlow str) (plow str) (clow str)) -> bool
+    (if (null rows) nil
+      (let ((hit
+              (match (dbt/dbrow-vals (car rows))
+                ((vec _ (dbt/DbText k) _ (dbt/DbText ctbl) (dbt/DbText spc))
+                 (let ((ct (string-downcase ctbl)))
+                   (cond
+                     ((not (or (equal ct tlow) (equal ct plow))) nil)
+                     ((equal k "fts")
+                      (let ((ps (fk-tab-split spc 0 nil)))
+                        (and (not (null ps)) (equal (string-downcase (car ps)) clow))))
+                     ((equal k "vec")
+                      (match (vs/vec-sql-parse-create-index spc)
+                        ((res/Ok sp) (equal (string-downcase (vs/vecindexspec-column sp)) clow))
+                        (_ nil)))
+                     (t nil))))
+                (_ nil))))
+        (or hit (col-referenced-by-idx-p (cdr rows) tlow plow clow)))))
+
+  ;; Stage ALTER TABLE t ADD [COLUMN] col type [DEFAULT lit], preserving indexes/sync-mode and persisting DEFAULT.
+  (def- stage-alter-add ((tx st/DbTxn) (tlow str) (td st/TableData) (ts (vec se/WTok)) (i i64))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((j (if (isw ts i "column") (fx+ i 1) i))
+           (cname (tkt ts j))
+           (ty (if (ident-p ts (fx+ j 1)) (alter-col-type (tkt ts (fx+ j 1))) nil))
+           (k0 (if (and (isw ts (fx+ j 2) "(") (fx>= (fx+ j 4) 0)) (fx+ j 5) (fx+ j 2)))
+           (has-def (isw ts k0 "default"))
+           (sc (st/tabledata-schema td)))
+      (cond
+        ((or (not (ident-p ts j)) (null ty)) (res/Err (dbt/DbErrSql "invalid ALTER TABLE ADD COLUMN syntax")))
+        ((fx>= (col-pos-ci (dbt/tableschema-cols sc) (string-downcase cname) 0) 0)
+         (res/Err (dbt/DbErrSql (cat "duplicate column name: " cname))))
+        (t
+         (match (parse-default-lit ts k0 ty)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((snap (st/dbtxn-staging-snap tx))
+                   (new-tid (free-key (st/dbsnap-tables snap) 1))
+                   (phys (next-alt-name snap tlow 1))
+                   (cols2 (append (dbt/tableschema-cols sc) (list (dbt/make-coldef cname ty t ""))))
+                   (sc2 (dbt/make-tableschema new-tid phys (fx+ (dbt/tableschema-version sc) 1)
+                                              (dbt/tableschema-pk-col sc) cols2
+                                              (dbt/tableschema-indexes sc) (dbt/tableschema-sync-mode sc)))
+                   (old-rows (st/db-snap-all-rows snap (dbt/tableschema-id sc))))
+              (match (st/db-txn-create-table tx sc2)
+                ((res/Err e) (res/Err e))
+                ((res/Ok tx2)
+                 (match (copy-altered-rows tx2 new-tid old-rows -1 (car pr))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx3)
+                    (match (cat-upsert tx3 "alter" tlow tlow phys)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx4)
+                       (if (not has-def) (res/Ok tx4)
+                         (cat-upsert tx4 "default" (cat tlow "." (string-downcase cname)) tlow
+                                     (se/sql-w7-literal (car pr)))))))))))))))))
+
+  ;; Stage ALTER TABLE t DROP [COLUMN] [IF EXISTS] col, rejecting PK/FK columns and preserving remaining indexes.
+  (def- stage-alter-drop ((tx st/DbTxn) (tlow str) (td st/TableData) (ts (vec se/WTok)) (i i64))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((j0 (if (isw ts i "column") (fx+ i 1) i))
+           (ife (and (isw ts j0 "if") (isw ts (fx+ j0 1) "exists")))
+           (j (if ife (fx+ j0 2) j0))
+           (cname (tkt ts j)) (clow (string-downcase cname)) (sc (st/tabledata-schema td))
+           (ci (col-pos-ci (dbt/tableschema-cols sc) clow 0))
+           (snap (st/dbtxn-staging-snap tx))
+           (cat-id (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog"))
+           (cat-rows (if (null cat-id) nil (st/db-snap-all-rows snap cat-id))))
+      (cond
+        ((not (and (ident-p ts j) (end-p ts (fx+ j 1)))) (res/Err (dbt/DbErrSql "invalid ALTER TABLE DROP COLUMN syntax")))
+        ((fx< ci 0) (if ife (res/Ok tx) (res/Err (dbt/DbErrSql (cat "sql: no such column: " cname)))))
+        ((equal (string-downcase (dbt/tableschema-pk-col sc)) clow)
+         (res/Err (dbt/DbErrConstraint "cannot drop primary key column")))
+        ((col-referenced-by-fk-p cat-rows tlow clow)
+         (res/Err (dbt/DbErrConstraint (cat "cannot drop column " cname " referenced by FOREIGN KEY"))))
+        ((col-referenced-by-idx-p cat-rows tlow (string-downcase (dbt/tableschema-name sc)) clow)
+         (res/Err (dbt/DbErrConstraint (cat "cannot drop column " cname " referenced by FTS or vector index"))))
+        (t
+         (let* ((new-tid (free-key (st/dbsnap-tables snap) 1))
+                (phys (next-alt-name snap tlow 1))
+                (cols2 (cols-drop-at (dbt/tableschema-cols sc) ci 0 nil))
+                (idxs2 (idxs-drop-col (dbt/tableschema-indexes sc) clow nil))
+                (sc2 (dbt/make-tableschema new-tid phys (fx+ (dbt/tableschema-version sc) 1)
+                                           (dbt/tableschema-pk-col sc) cols2 idxs2 (dbt/tableschema-sync-mode sc)))
+                (old-rows (st/db-snap-all-rows snap (dbt/tableschema-id sc))))
+           (match (st/db-txn-create-table tx sc2)
+             ((res/Err e) (res/Err e))
+             ((res/Ok tx2)
+              (match (copy-altered-rows tx2 new-tid old-rows ci (dbt/DbNull))
+                ((res/Err e) (res/Err e))
+                ((res/Ok tx3)
+                 (match (cat-upsert tx3 "alter" tlow tlow phys)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx4)
+                    (let ((dpk (if (null cat-id) -1 (find-cat-pk cat-rows "default" (cat tlow "." clow)))))
+                      (if (fx>= dpk 0) (st/db-txn-del tx4 cat-id dpk) (res/Ok tx4))))))))))))))
+
+  ;; Stage ALTER TABLE t ADD/DROP COLUMN.
+  (def- stage-alter-table ((tx st/DbTxn) (ts (vec se/WTok))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (not (ident-p ts 2)) (res/Err (dbt/DbErrSql "expected table name in ALTER TABLE"))
+      (let* ((tname (tkt ts 2)) (tlow (string-downcase tname))
+             (td (w8-resolve-phys-table (st/dbtxn-staging-snap tx) tlow)))
+        (cond
+          ((null td) (res/Err (dbt/DbErrNotFound (cat "table " tname))))
+          ((isw ts 3 "add") (stage-alter-add tx tlow td ts 4))
+          ((isw ts 3 "drop") (stage-alter-drop tx tlow td ts 4))
+          (t (res/Err (dbt/DbErrUnsupported "unsupported: ALTER TABLE action")))))))
+
+  ;; Strip trailing semicolon and whitespace from a SELECT view definition.
+  (def- trim-view-sql ((s str)) -> str
+    (trim-view-end s (len s)))
+
+  ;; Trim trailing whitespace and semicolons from s.
+  (def- trim-view-end ((s str) (n i64)) -> str
+    (if (fx<= n 0) ""
+      (let ((c (byte s (fx- n 1))))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 59))
+          (trim-view-end s (fx- n 1))
+          (sub s 0 n)))))
+
+  ;; Build map view-name-lower -> body-sql from catalog rows, overriding vlow with body.
+  (def- catalog-view-map ((rows (list dbt/DbRow)) (acc (map str str))) -> (map str str)
+    (if (null rows) acc
+      (catalog-view-map (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+           (if (equal k "view") (put acc (string-downcase n) spc) acc))
+          (_ acc)))))
+
+  ;; True when target view name is reachable from queue of view names via vmap (detects cyclic views).
+  (def- view-reaches-p ((vmap (map str str)) (target str) (queue (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null queue) nil)
+      ((equal (car queue) target) t)
+      ((has seen (car queue)) (view-reaches-p vmap target (cdr queue) seen))
+      (t
+       (let ((body (get vmap (car queue))))
+         (if (null body)
+           (view-reaches-p vmap target (cdr queue) (put seen (car queue) t))
+           (let ((refs (map-keys (se/sql-w7-idents body))))
+             (view-reaches-p vmap target (append refs (cdr queue)) (put seen (car queue) t))))))))
+
+  ;; Stage CREATE [OR REPLACE] VIEW v AS SELECT ... into __aliendb_w7_catalog, rejecting cyclic definitions.
+  (def- stage-create-view ((tx st/DbTxn) (sql str) (ts (vec se/WTok))) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((repl (and (isw ts 1 "or") (isw ts 2 "replace") (isw ts 3 "view")))
+           (ni (if repl 4 2))
+           (vname (tkt ts ni)) (vlow (string-downcase vname))
+           (snap (st/dbtxn-staging-snap tx)))
+      (cond
+        ((not (and (ident-p ts ni) (isw ts (fx+ ni 1) "as") (fx< (fx+ ni 2) (len ts))))
+         (res/Err (dbt/DbErrSql "expected CREATE [OR REPLACE] VIEW name AS SELECT ...")))
+        ((or (se/sql-hidden-table-p vlow) (not (null (snap-table-ci snap vlow))))
+         (res/Err (dbt/DbErrSql (cat "relation " vname " already exists"))))
+        (t
+         (let* ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog"))
+                (crows (if (null cid) nil (st/db-snap-all-rows snap cid)))
+                (exists (fx>= (find-cat-pk crows "view" vlow) 0))
+                (body (trim-view-sql (sub sql (se/wtok-lo (tk ts (fx+ ni 2))) (len sql))))
+                (vmap (put (catalog-view-map crows (map)) vlow body)))
+           (cond
+             ((and exists (not repl))
+              (res/Err (dbt/DbErrSql (cat "view " vname " already exists"))))
+             ((view-reaches-p vmap vlow (map-keys (se/sql-w7-idents body)) (map))
+              (res/Err (dbt/DbErrSql (cat "infinite recursion detected in rules for relation \"" vname "\""))))
+             (t
+              (match (sqlc/db-sql-query snap (cat "SELECT * FROM (" body ") AS __w8_vchk LIMIT 0") nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (cat-upsert tx "view" vlow vlow body))))))))))
+
+  ;; Stage DROP VIEW [IF EXISTS] v by deleting its catalog row.
+  (def- stage-drop-view ((tx st/DbTxn) (ts (vec se/WTok))) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((ife (and (isw ts 2 "if") (isw ts 3 "exists")))
+           (ni (if ife 4 2)) (vname (tkt ts ni)) (vlow (string-downcase vname))
+           (snap (st/dbtxn-staging-snap tx)))
+      (if (not (and (ident-p ts ni) (end-p ts (fx+ ni 1))))
+        (res/Err (dbt/DbErrSql "expected DROP VIEW [IF EXISTS] name"))
+        (let* ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog"))
+               (pk (if (null cid) -1 (find-cat-pk (st/db-snap-all-rows snap cid) "view" vlow))))
+          (cond
+            ((fx>= pk 0) (st/db-txn-del tx cid pk))
+            (ife (res/Ok tx))
+            (t (res/Err (dbt/DbErrNotFound (cat "table " vname)))))))))
+
+  ;; Stage a Wave 8 DDL statement (ALTER TABLE, CREATE VIEW, DROP VIEW) in tx.
+  (def w8-stage-ddl ((tx st/DbTxn) (sql str)) -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let* ((ts (apply vec (se/sql-w7-lex sql)))
+           (r (cond
+                ((and (isw ts 0 "alter") (isw ts 1 "table")) (stage-alter-table tx ts))
+                ((and (isw ts 0 "create") (or (isw ts 1 "view") (and (isw ts 1 "or") (isw ts 2 "replace") (isw ts 3 "view"))))
+                 (stage-create-view tx sql ts))
+                ((and (isw ts 0 "drop") (isw ts 1 "view")) (stage-drop-view tx ts))
+                (t (res/Err (dbt/DbErrUnsupported "unsupported: W8 DDL"))))))
+      (match r
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (res/Ok (cons tx2 (sqlc/make-sqlcompatresult nil nil 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. PostgreSQL SELECT DISTINCT ON (expr, ...) execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Index of matching ")" for "(" at i, or -1.
+  (def- close-paren ((ts (vec se/WTok)) (i i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i (len ts)) -1)
+      ((isw ts i "(") (close-paren ts (fx+ i 1) (fx+ depth 1)))
+      ((isw ts i ")") (if (fx= depth 1) i (close-paren ts (fx+ i 1) (fx- depth 1))))
+      (t (close-paren ts (fx+ i 1) depth))))
+
+  ;; Count top-level comma-separated expressions in [a, b).
+  (def- count-exprs ((ts (vec se/WTok)) (a i64) (b i64) (depth i64) (n i64)) -> i64
+    (cond
+      ((fx>= a b) n)
+      ((isw ts a "(") (count-exprs ts (fx+ a 1) b (fx+ depth 1) n))
+      ((isw ts a ")") (count-exprs ts (fx+ a 1) b (fx- depth 1) n))
+      ((and (fx= depth 0) (isw ts a ",")) (count-exprs ts (fx+ a 1) b depth (fx+ n 1)))
+      (t (count-exprs ts (fx+ a 1) b depth n))))
+
+  ;; Find top-level LIMIT or OFFSET token index from i, or len ts.
+  (def- find-limit-off ((ts (vec se/WTok)) (i i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i (len ts)) (len ts))
+      ((isw ts i "(") (find-limit-off ts (fx+ i 1) (fx+ depth 1)))
+      ((isw ts i ")") (find-limit-off ts (fx+ i 1) (fx- depth 1)))
+      ((and (fx= depth 0) (or (isw ts i "limit") (isw ts i "offset"))) i)
+      (t (find-limit-off ts (fx+ i 1) depth))))
+
+  ;; Parse trailing LIMIT / OFFSET integers from token i as (limit . offset), where limit < 0 means unlimited.
+  (def- parse-lim-off ((ts (vec se/WTok)) (i i64) (lim i64) (off i64)) -> (pair i64 i64)
+    (cond
+      ((or (fx>= i (len ts)) (isw ts i ";")) (cons lim off))
+      ((and (isw ts i "limit") (fx= (tkk ts (fx+ i 1)) 4))
+       (parse-lim-off ts (fx+ i 2) (int (tkt ts (fx+ i 1))) off))
+      ((and (isw ts i "offset") (fx= (tkk ts (fx+ i 1)) 4))
+       (parse-lim-off ts (fx+ i 2) lim (int (tkt ts (fx+ i 1)))))
+      (t (parse-lim-off ts (fx+ i 1) lim off))))
+
+  ;; Canonical string key of one DbVal for DISTINCT ON equality (NULL == NULL).
+  (def- val-key ((v dbt/DbVal)) -> str
+    (match v
+      (dbt/DbNull "N")
+      ((dbt/DbInt n) (cat "I:" (str n)))
+      ((dbt/DbReal r) (cat "R:" (f64->str r)))
+      ((dbt/DbText s) (cat "T:" (str (len s)) ":" s))
+      ((dbt/DbBool b) (if b "B:1" "B:0"))
+      ((dbt/DbBytes s) (cat "X:" (str (len s)) ":" s))))
+
+  ;; Build composite key from first k values of row.
+  (def- row-key ((row (list dbt/DbVal)) (k i64) (acc (list str))) -> str
+    (if (or (fx<= k 0) (null row)) (string-join (reverse acc) "\t")
+      (row-key (cdr row) (fx- k 1) (cons (val-key (car row)) acc))))
+
+  ;; Drop first k elements of a list.
+  (def- (drop-n a) ((xs (list a)) (k i64)) -> (list a)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Take at most n elements of a list.
+  (def- (take-n a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Keep only the first row per distinct k-column key prefix, stripping the k key columns.
+  (def- dedup-distinct-on ((rows (list (list dbt/DbVal))) (k i64) (seen (map str bool))
+                           (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null rows) (reverse acc)
+      (let* ((r (car rows)) (key (row-key r k nil)))
+        (if (has seen key)
+          (dedup-distinct-on (cdr rows) k seen acc)
+          (dedup-distinct-on (cdr rows) k (put seen key t) (cons (drop-n r k) acc))))))
+
+  ;; Execute SELECT DISTINCT ON (e1, ...) <cols> ... over snap, returning nil when sql is not DISTINCT ON.
+  (def w8-exec-distinct-on ((snap st/DbSnap) (sql str)) -> (? (res/Result sqlc/SqlCompatResult str))
+    (let ((ts (apply vec (se/sql-w7-lex sql))))
+      (if (not (and (isw ts 0 "select") (isw ts 1 "distinct") (isw ts 2 "on") (isw ts 3 "(")))
+        nil
+        (let ((cl (close-paren ts 3 0)))
+          (if (or (fx< cl 0) (fx<= cl 4)) (res/Err "syntax error in DISTINCT ON")
+            (let* ((k (count-exprs ts 4 cl 0 1))
+                   (keys-sql (sub sql (se/wtok-lo (tk ts 4)) (se/wtok-hi (tk ts (fx- cl 1)))))
+                   (lim-i (find-limit-off ts (fx+ cl 1) 0))
+                   (tail-end (if (fx< lim-i (len ts)) (se/wtok-lo (tk ts lim-i)) (len sql)))
+                   (rest-sql (trim-view-sql (sub sql (se/wtok-hi (tk ts cl)) tail-end)))
+                   (lo (parse-lim-off ts lim-i -1 0))
+                   (inner (cat "SELECT " keys-sql ", " rest-sql)))
+              (match (se/sql-normalize inner t)
+                ((res/Err e) (res/Err e))
+                ((res/Ok norm)
+                 (match (sqlc/db-sql-query snap norm nil)
+                   ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                   ((res/Ok qr)
+                    (let* ((cols (drop-n (sqlc/sqlcompatresult-cols qr) k))
+                           (dedup (dedup-distinct-on (sqlc/sqlcompatresult-rows qr) k (map) nil))
+                           (after-off (drop-n dedup (cdr lo)))
+                           (final-rows (if (fx< (car lo) 0) after-off (take-n after-off (car lo) nil))))
+                      (res/Ok (sqlc/make-sqlcompatresult cols final-rows 0))))))))))))))

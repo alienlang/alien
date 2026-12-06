@@ -8,6 +8,7 @@
 (import exp.db.store :as st)
 (import exp.db.sql_compat :as sqlc)
 (import exp.db.sql_win :as sw)
+(import exp.db.pg_w8_ext :as w8)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -153,15 +154,48 @@
     (irow 223 888 "ghost" -7 "cold")
     (irow 224 120 "beta" 0 "  x  ")))
 
-;; Build the seeded multi-table DbSnap used by both standalone and SQLite3 oracle runs.
+;; Build the metrics table schema before ALTER TABLE DDL adds/drops columns.
+(def- metrics-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 4 "metrics" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "label" 'str t "")
+          (dbt/make-coldef "val" 'i64 t ""))
+    nil 'local))
+
+;; Construct one metrics DbRow prior to ALTER TABLE.
+(def- mrow ((id i64) (lbl (? str)) (v (? i64))) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (os lbl) (oi v))))
+
+;; Deterministic seed rows for metrics.
+(def- seed-metrics () -> (list dbt/DbRow)
+  (list
+    (mrow 1 "m_a" 10) (mrow 2 "m_b" -5) (mrow 3 "m_c" 0) (mrow 4 "m_d" nil)
+    (mrow 5 "m_e" 100) (mrow 6 "m_f" 42) (mrow 7 "m_g" -100) (mrow 8 nil 25)))
+
+;; Apply a list of Wave 8 DDL statements (ALTER TABLE / CREATE VIEW) onto snap via DbTxn staging.
+(def- apply-w8-ddls ((snap st/DbSnap) (ddls (list str))) -> st/DbSnap
+  (if (null ddls) snap
+    (let ((tx (st/db-txn-begin snap 0 0)))
+      (match (w8/w8-stage-ddl tx (car ddls))
+        ((res/Ok pr) (apply-w8-ddls (st/dbtxn-staging-snap (car pr)) (cdr ddls)))
+        ((res/Err _) (apply-w8-ddls snap (cdr ddls)))))))
+
+;; Build the seeded multi-table DbSnap (plus ALTER TABLE metrics and 3 catalog views) for oracle runs.
 (def- build-oracle-snap () -> st/DbSnap
   (let* ((s0 (st/db-empty-snap "oracle-diff-0001"))
          (s1 (res/result-unwrap-or (st/db-create-table s0 (users-schema)) s0))
          (s2 (res/result-unwrap-or (st/db-create-table s1 (orders-schema)) s1))
          (s3 (res/result-unwrap-or (st/db-create-table s2 (items-schema)) s2))
-         (s4 (put-rows s3 1 (seed-users)))
-         (s5 (put-rows s4 2 (seed-orders))))
-    (put-rows s5 3 (seed-items))))
+         (s4 (res/result-unwrap-or (st/db-create-table s3 (metrics-schema)) s3))
+         (s5 (put-rows (put-rows (put-rows (put-rows s4 1 (seed-users)) 2 (seed-orders)) 3 (seed-items)) 4 (seed-metrics))))
+    (apply-w8-ddls s5
+      (list
+        "ALTER TABLE metrics ADD COLUMN bonus INTEGER DEFAULT 10"
+        "ALTER TABLE metrics ADD COLUMN note TEXT DEFAULT 'std'"
+        "ALTER TABLE metrics DROP COLUMN label"
+        "CREATE VIEW paid_orders AS SELECT id, user_id, amount, qty FROM orders WHERE status = 'paid'"
+        "CREATE VIEW user_summary AS SELECT id, name, dept, COALESCE(age, 0) AS eff_age, tier FROM users"
+        "CREATE VIEW high_paid AS SELECT id, user_id, amount FROM paid_orders WHERE amount >= 100"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic 270-Query Generator
@@ -553,7 +587,120 @@
       (t
        (cat "SELECT id, CASE WHEN amount IS NULL THEN 'null' WHEN amount > " thr " THEN 'hi' ELSE 'lo' END AS band, COALESCE(qty, -1) FROM orders ORDER BY id " ord)))))
 
-;; Build query i (0..599) deterministically across all SQL feature categories.
+;; Generate CASE WHEN queries (searched, simple, nested, aggregate) for idx 600..659.
+(def- gen-case-ext-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 600))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (thr (pick-v (vec "-50" "0" "20" "30" "100" "250") s1))
+         (ord (pick-v (vec "ASC" "DESC") s2)))
+    (cond
+      ((fx< k 15)
+       (cat "SELECT id, CASE dept WHEN 'eng' THEN 1 WHEN 'sales' THEN 2 WHEN 'ops' THEN 3 ELSE 0 END AS dc FROM users ORDER BY id " ord))
+      ((fx< k 30)
+       (cat "SELECT id, CASE WHEN age IS NULL THEN 'missing' WHEN age < 0 THEN 'neg' WHEN age <= " thr " THEN 'mid' ELSE 'hi' END AS b FROM users ORDER BY id " ord))
+      ((fx< k 45)
+       (cat "SELECT dept, SUM(CASE WHEN age >= " thr " THEN 1 ELSE 0 END) AS hi_cnt, COUNT(*) FROM users GROUP BY dept ORDER BY dept " ord))
+      (t
+       (cat "SELECT id, CASE WHEN amount IS NULL THEN -999 ELSE CASE WHEN qty > 0 THEN amount ELSE -amount END END AS eff FROM orders ORDER BY id " ord)))))
+
+;; Generate COALESCE and NULLIF queries (idx 660..719).
+(def- gen-coalesce-nullif-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 660))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (dflt (pick-v (vec "-1" "0" "7" "99") s1))
+         (nf (pick-v (vec "0" "1" "30" "-5" "100") s2))
+         (ord (pick-v (vec "ASC" "DESC") (lcg-next s2))))
+    (cond
+      ((fx< k 15)
+       (cat "SELECT id, COALESCE(age, tier, " dflt ") AS v FROM users ORDER BY id " ord))
+      ((fx< k 30)
+       (cat "SELECT id, COALESCE(name, dept, 'anon') AS lbl FROM users ORDER BY id " ord))
+      ((fx< k 45)
+       (cat "SELECT id, NULLIF(age, " nf ") AS na, COALESCE(NULLIF(tier, 1), " dflt ") AS nt FROM users ORDER BY id " ord))
+      (t
+       (cat "SELECT id, amount / NULLIF(qty, 0) AS unit_p, COALESCE(status, 'none') FROM orders ORDER BY id " ord)))))
+
+;; Generate BETWEEN / NOT BETWEEN queries (idx 720..779).
+(def- gen-between-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 720))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (lo (pick-v (vec "-100" "-10" "0" "10" "25" "50") s1))
+         (hi (pick-v (vec "0" "25" "30" "100" "300" "500") s2))
+         (neg (if (fx= (fxmod k 2) 0) "BETWEEN" "NOT BETWEEN"))
+         (ord (pick-v (vec "ASC" "DESC") (lcg-next s2))))
+    (cond
+      ((fx< k 20)
+       (cat "SELECT id, age FROM users WHERE age " neg " " lo " AND " hi " ORDER BY id " ord))
+      ((fx< k 40)
+       (cat "SELECT id, amount FROM orders WHERE amount " neg " " lo " AND " hi " ORDER BY id " ord))
+      (t
+       (cat "SELECT id, price FROM items WHERE price " neg " " lo " AND " hi " ORDER BY id " ord)))))
+
+;; Generate LIKE / NOT LIKE queries (idx 780..839).
+(def- gen-like-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 780))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (pat-u (pick-v (vec "'a%'" "'%e'" "'%b%'" "'___'" "'%''%'" "'  %'" "'%  '") s1))
+         (pat-i (pick-v (vec "'a%'" "'%a'" "'____'" "'%g%'" "'o%'" "'%x%'") s2))
+         (neg (if (fx= (fxmod k 2) 0) "LIKE" "NOT LIKE"))
+         (ord (pick-v (vec "ASC" "DESC") (lcg-next s2))))
+    (cond
+      ((fx< k 20)
+       (cat "SELECT id, name FROM users WHERE name " neg " " pat-u " ORDER BY id " ord))
+      ((fx< k 40)
+       (cat "SELECT id, status FROM orders WHERE status " neg " " (pick-v (vec "'p%'" "'o%'" "'%d'" "'____'" "'%''%'") s1) " ORDER BY id " ord))
+      (t
+       (cat "SELECT id, sku, tag FROM items WHERE sku " neg " " pat-i " ORDER BY id " ord)))))
+
+;; Generate VIEW queries (paid_orders, user_summary, high_paid, joins, aggregates, windows) for idx 840..899.
+(def- gen-view-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 840))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (thr (pick-v (vec "0" "50" "100" "200") s1))
+         (ord (pick-v (vec "ASC" "DESC") s2)))
+    (cond
+      ((fx< k 15)
+       (cat "SELECT id, user_id, amount FROM paid_orders WHERE COALESCE(amount, 0) >= " thr " ORDER BY id " ord))
+      ((fx< k 30)
+       (cat "SELECT id, name, eff_age FROM user_summary WHERE eff_age >= " thr " ORDER BY id " ord))
+      ((fx< k 45)
+       (cat "SELECT u.id, u.name, p.amount FROM user_summary u INNER JOIN high_paid p ON u.id = p.user_id ORDER BY u.id " ord ", p.id ASC"))
+      (t
+       (cat "SELECT user_id, COUNT(*), SUM(amount) FROM paid_orders GROUP BY user_id ORDER BY user_id " ord)))))
+
+;; Generate ALTER TABLE metrics queries (idx 900..949).
+(def- gen-alter-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 900))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (thr (pick-v (vec "-50" "0" "10" "25") s1))
+         (ord (pick-v (vec "ASC" "DESC") s2)))
+    (cond
+      ((fx< k 15)
+       (cat "SELECT id, val, bonus, note FROM metrics WHERE COALESCE(val, 0) >= " thr " ORDER BY id " ord))
+      ((fx< k 30)
+       (cat "SELECT note, COUNT(*), SUM(bonus), SUM(val) FROM metrics GROUP BY note ORDER BY note " ord))
+      ((fx< k 40)
+       (cat "SELECT m.id, u.name, COALESCE(m.val, 0) + m.bonus AS total FROM metrics m LEFT JOIN users u ON m.id = u.id ORDER BY m.id " ord))
+      (t
+       (cat "SELECT id, val, bonus, CASE WHEN val IS NULL THEN bonus ELSE val + bonus END AS adj FROM metrics ORDER BY id " ord)))))
+
+;; Generate NULL 3-valued logic, negative/edge arithmetic, and CTE queries (idx 950..999).
+(def- gen-null-arith-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 950))
+         (s1 (lcg-next seed)) (s2 (lcg-next s1))
+         (c1 (pick-v (vec "-10" "-1" "0" "1" "5" "30") s1))
+         (ord (pick-v (vec "ASC" "DESC") s2)))
+    (cond
+      ((fx< k 15)
+       (cat "SELECT id, age, tier FROM users WHERE (age > " c1 " OR tier IS NULL) AND NOT (dept = 'ops') ORDER BY id " ord))
+      ((fx< k 30)
+       (cat "SELECT id, -age AS neg_age, age + tier AS s, age - tier AS d FROM users ORDER BY id " ord))
+      ((fx< k 40)
+       (cat "SELECT id, amount * qty AS prod, amount + COALESCE(qty, 0) AS comb FROM orders WHERE amount IS NOT NULL ORDER BY id " ord))
+      (t
+       (cat "WITH ranked AS (SELECT id, dept, age FROM users WHERE age IS NOT NULL) SELECT id, dept, age FROM ranked WHERE age >= " c1 " ORDER BY id " ord)))))
+
+;; Build query i (0..999) deterministically across all SQL feature categories.
 (def- query-at ((idx i64)) -> str
   (let ((seed (fx+ (fx* idx 7919) 1337)))
     (cond
@@ -572,10 +719,17 @@
       ((fx< idx 480) (gen-exists-subquery idx seed))
       ((fx< idx 520) (gen-scalar-subquery idx seed))
       ((fx< idx 560) (gen-derived-query idx seed))
-      (t (gen-case-multijoin-query idx seed)))))
+      ((fx< idx 600) (gen-case-multijoin-query idx seed))
+      ((fx< idx 660) (gen-case-ext-query idx seed))
+      ((fx< idx 720) (gen-coalesce-nullif-query idx seed))
+      ((fx< idx 780) (gen-between-query idx seed))
+      ((fx< idx 840) (gen-like-query idx seed))
+      ((fx< idx 900) (gen-view-query idx seed))
+      ((fx< idx 950) (gen-alter-query idx seed))
+      (t (gen-null-arith-query idx seed)))))
 
 ;; Total number of queries in the differential suite.
-(def- total-queries () -> i64 600)
+(def- total-queries () -> i64 1000)
 
 ;; ---------------------------------------------------------------------------
 ;; Canonical Row Formatting (for SQLite3 oracle diffing)
