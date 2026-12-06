@@ -4,7 +4,6 @@
   (files
     ("lib/acr_http.aln" 2944)
     ("src/xa_acr_reactor.aln" 6764)
-    ("src/xa_comp_mac.aln" 12596)
     ("src/xa_comp_mod.aln" 16116)
     ("tools/xa_eval_ext.aln" 22615))
   (funcs
