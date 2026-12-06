@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2173,6 +2173,17 @@ pub fn xa_tr_spec_owner_ks(ks: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
+/// Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
+/// templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+pub fn xa_tr_own_ks_cons(nm: Val, own: Val, acc: Val) -> Val {
+    let acc1 = cons(cons(nm, own), acc);
+    if al_truthy(&(xa_tr_bimpl_name_p(nm))) {
+        cons(cons(xa_tr_chk_name(nm), own), acc1)
+    } else {
+        acc1
+    }
+}
+
 /// The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 /// `io:` keys of the trait table.
 pub fn xa_tr_own_ks(ks: Val, ctx: Val, acc: Val) -> Val {
@@ -2182,13 +2193,7 @@ pub fn xa_tr_own_ks(ks: Val, ctx: Val, acc: Val) -> Val {
         let k = head(ks);
         xa_tr_own_ks(tail(ks), ctx, if ((k.len() > 3) &&
                 ((&k[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "io:")) {
-            cons(
-                cons(
-                    (&k[3..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    tail(xa_avl_get(k, ctx))
-                ),
-                acc
-            )
+            xa_tr_own_ks_cons((&k[3..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tail(xa_avl_get(k, ctx)), acc)
         } else {
             acc
         })

@@ -398,7 +398,7 @@ xaire_builtin_rt_alias(Bname) ->
         "=" -> "rt_b_num_eq";
         "equal" -> "rt_b_equal";
         "cons" -> "rt_b_cons";
-        "numberp" -> "rt_b_numberp";
+        AlCase_1 when AlCase_1 =:= "numberp"; AlCase_1 =:= "integerp" -> "rt_b_numberp";
         "strbufp" -> "rt_b_strbufp";
         "strbuf-push-byte!" -> "rt_b_strbuf_push_byte";
         "strbuf-push-str!" -> "rt_b_strbuf_push_str";
@@ -410,13 +410,13 @@ xaire_builtin_rt_alias(Bname) ->
         "length" -> "rt_b_length";
         "vec-ref" -> "rt_b_vec_ref";
         "vec-set" -> "rt_b_vec_set";
-        AlCase_1 when AlCase_1 =:= "string-eq-at"; AlCase_1 =:= "bytes-span-eq" -> "rt_b_string_eq_at";
+        AlCase_2 when AlCase_2 =:= "string-eq-at"; AlCase_2 =:= "bytes-span-eq" -> "rt_b_string_eq_at";
         "string-join" -> "rt_b_string_join";
         "string-length" -> "rt_b_string_length";
         "string-find" -> "rt_b_string_find";
         "string-ref" -> "rt_b_string_ref";
         "char-code" -> "rt_b_char_code";
-        AlCase_2 when AlCase_2 =:= "sub"; AlCase_2 =:= "substring" -> "rt_b_substring";
+        AlCase_3 when AlCase_3 =:= "sub"; AlCase_3 =:= "substring" -> "rt_b_substring";
         "string-downcase" -> "rt_b_string_downcase";
         "string-to-number" -> "rt_b_string_to_number";
         "string-to-symbol" -> "rt_b_string_to_symbol";
@@ -426,12 +426,12 @@ xaire_builtin_rt_alias(Bname) ->
         "f64->int" -> "rt_b_f64_to_int";
         "f64->str" -> "rt_b_f64_to_str";
         "nth" -> "rt_b_nth";
-        AlCase_3 when AlCase_3 =:= "char-code-at"; AlCase_3 =:= "byte" -> "rt_b_char_code_at";
-        AlCase_4 when AlCase_4 =:= "cat"; AlCase_4 =:= "string-append" -> "rt_b_string_append";
+        AlCase_4 when AlCase_4 =:= "char-code-at"; AlCase_4 =:= "byte" -> "rt_b_char_code_at";
+        AlCase_5 when AlCase_5 =:= "cat"; AlCase_5 =:= "string-append" -> "rt_b_string_append";
         "make-map" -> "rt_b_make_map";
         "map-len" -> "rt_b_map_len";
-        AlCase_5 when AlCase_5 =:= "get"; AlCase_5 =:= "map-get" -> "rt_b_map_get";
-        AlCase_6 when AlCase_6 =:= "has"; AlCase_6 =:= "map-has" -> "rt_b_map_has";
+        AlCase_6 when AlCase_6 =:= "get"; AlCase_6 =:= "map-get" -> "rt_b_map_get";
+        AlCase_7 when AlCase_7 =:= "has"; AlCase_7 =:= "map-has" -> "rt_b_map_has";
         "map-put" -> "rt_b_map_put";
         "put" -> "rt_b_put";
         "len" -> "rt_b_len";
@@ -441,7 +441,7 @@ xaire_builtin_rt_alias(Bname) ->
         "assoc" -> "rt_b_assoc";
         "member" -> "rt_b_member";
         "map-keys" -> "rt_b_map_keys";
-        AlCase_7 when AlCase_7 =:= "del"; AlCase_7 =:= "map-del" -> "rt_b_map_del";
+        AlCase_8 when AlCase_8 =:= "del"; AlCase_8 =:= "map-del" -> "rt_b_map_del";
         "map-from-pairs" -> "rt_b_map_from_pairs";
         "map-merge" -> "rt_b_map_merge";
         "str" -> "rt_b_str";
@@ -550,7 +550,7 @@ xaire_call_builtin_vals(Bname, Vals, St) ->
                         ]}
                     )
                 );
-                AlCase_3 when AlCase_3 =:= "pairp"; AlCase_3 =:= "stringp"; AlCase_3 =:= "symbolp"; AlCase_3 =:= "vecp"; AlCase_3 =:= "mapp"; AlCase_3 =:= "f64p"; AlCase_3 =:= "slicep"; AlCase_3 =:= "functionp"; AlCase_3 =:= "pidp"; AlCase_3 =:= "futurep" -> xaire_req_arity(
+                AlCase_3 when AlCase_3 =:= "pairp"; AlCase_3 =:= "stringp"; AlCase_3 =:= "symbolp"; AlCase_3 =:= "vecp"; AlCase_3 =:= "mapp"; AlCase_3 =:= "f64p"; AlCase_3 =:= "slicep"; AlCase_3 =:= "functionp"; AlCase_3 =:= "pidp"; AlCase_3 =:= "futurep"; AlCase_3 =:= "fixnump" -> xaire_req_arity(
                     1,
                     Bname,
                     Vals,
@@ -559,6 +559,7 @@ xaire_call_builtin_vals(Bname, Vals, St) ->
                             "functionp" -> "closure";
                             "stringp" -> "string";
                             "mapp" -> "map";
+                            "fixnump" -> "fix";
                             _ -> al_sub(Bname, 0, al_wrap((al_len(Bname) - 1)))
                         end,
                         xaire_ok_star_(

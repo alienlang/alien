@@ -2783,6 +2783,8 @@ def xaire_byte_op(key: str):
             return ["rt_b_bytes_scan_atom", 2, sym("atom")]
         case "bytes-find-byte" | "rt_b_bytes_find_byte":
             return ["rt_b_bytes_find_byte", 3, sym("find")]
+        case "bytes-find-non-ascii" | "rt_b_bytes_find_non_ascii":
+            return ["rt_b_bytes_find_non_ascii", 2, sym("non-ascii")]
         case "bytes-find-byte-in" | "rt_b_bytes_find_byte_in":
             return ["rt_b_bytes_find_byte_in", 4, sym("find-in")]
         case "bytes-find-json-special" | "rt_b_bytes_find_json_special":
@@ -2824,6 +2826,11 @@ def xaire_byte_indexed(op: str, width: Any, text: str, args: XaaeAnyList, dgen: 
         return (True, [bytes_skip_ws(text, i)])
     elif al_eq(op, sym("atom")):
         return (True, [bytes_scan_atom(text, i)])
+    elif al_eq(op, sym("non-ascii")):
+        if ((i < 0) or (i > al_len(text))):
+            return (None, [sym("trap"), "bounds", "Index out of bounds"])
+        else:
+            return (True, [bytes_find_non_ascii(text, i)])
     elif al_eq(op, sym("patch")):
         ok_value, n = xaire_deref_mem(head(tail(args)), dgen, mem)
         if (ok_value is None):

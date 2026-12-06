@@ -1104,8 +1104,10 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
         al_truthy(xav_amir_tag_ptr_base_p(nth(1, ins), vk, amask, aux))) else ((u0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 14) and
         (al_num_eq(nth(3, ins), -5) or al_num_eq(nth(3, ins), -2) or al_num_eq(nth(3, ins), -1)) and
         al_truthy(xav_amir_tag_ptr_base_p(nth(2, ins), vk, amask, aux))) else ((u0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_untag_has_p(aux, nth(2, ins)))) else u0))))
-    fx1 = ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 34) and al_num_eq(nth(2, ins), 3)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 4) and al_equal((nth(2, ins) % 8), 0)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 31) and al_num_eq((nth(2, ins) & 7), 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 24) or al_num_eq(op, 27) or al_num_eq(op, 163)) and
-        al_num_eq(nth(1, ins), nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 77) and al_equal(nth(3, ins), 8)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 37) and
+    fx1 = ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 34) and
+        (((nth(2, ins) & 63) >= 3) or al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 4) and al_equal((nth(2, ins) % 8), 0)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 31) and al_num_eq((nth(2, ins) & 7), 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 24) or al_num_eq(op, 27) or al_num_eq(op, 163)) and
+        al_num_eq(nth(1, ins), nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 77) and
+        (al_equal((nth(3, ins) % 8), 0) or al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 37) and
         (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or
             al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 26) and
         (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or
@@ -1115,7 +1117,10 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
         al_num_eq((nth(2, ins) & 7), 0) and
         al_truthy(xav_amir_fx_has_p(aux, nth(1, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 14) and
         al_num_eq((nth(3, ins) & 7), 0) and
-        al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 12) and
+        al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 148) and
+        al_num_eq((nth(5, ins) & 7), 0) and
+        al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))) and
+        (al_num_eq(nth(4, ins), 3) or al_truthy(xav_amir_fx_has_p(aux, nth(3, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 12) and
         al_num_eq(nth(2, ins), 8) and
         (not (prev_ins is None)) and
         al_num_eq(head(prev_ins), 35) and
@@ -1127,7 +1132,7 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
         al_num_eq(head(prev_ins), 35) and
         al_num_eq(nth(1, prev_ins), nth(2, ins)) and
         al_num_eq(nth(2, prev_ins), 8) and
-        al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))))))
+        al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0))))))))))))))
     return xav_amir_pack_aux(h1, fx1, u1)
 
 # Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
@@ -1632,13 +1637,15 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
         dst = nth(1, ins)
         base = nth(2, ins)
         idx = nth(3, ins)
+        scale = nth(4, ins)
         disp = nth(5, ins)
         bk = xav_vk_get(vk, base)
-        ik = xav_vk_get(vk, idx)
+        ik = (1 if al_num_eq(scale, 3) else xav_vk_get(vk, idx))
+        infx = (None if al_num_eq(scale, 3) else xav_nfx_p(nfx, idx))
         k = (2 if (al_num_eq(bk, 2) or
             al_num_eq(ik, 2) or
             al_truthy(xav_nfx_p(nfx, base)) or
-            al_truthy(xav_nfx_p(nfx, idx)) or
+            al_truthy(infx) or
             (not al_num_eq((disp & 7), 0))) else (1 if (al_num_eq(bk, 1) and al_num_eq(ik, 1)) else 3))
         return (xav_vk_set(vk, dst, k), rslots, xav_nfx_clr(nfx, dst))
     elif al_equal(__xar_case_k, 150):

@@ -17087,6 +17087,8 @@ export function xaModChkPrivLoopEx(stk: unknown, privmap: unknown, ownmod: unkno
           return xaModChkPrivLoopEx(cons(head(args), xaModPushClauseBodies(tail(args), rem)), privmap, ownmod, chkTypesP);
         } else if (al_equal(hn, "__xa_setq")) {
           return xaModChkPrivLoopEx(cons(head(args), cons(nth(1n, args), rem)), privmap, ownmod, chkTypesP);
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaModChkPrivUniq(args, rem, privmap, ownmod, chkTypesP);
         } else {
           return xaModChkPrivLoopEx(cons(hd, xaRevPrependSafe(args, rem)), privmap, ownmod, chkTypesP);
         }
@@ -17246,7 +17248,11 @@ export function xaModOwnOfDef(lowfn: unknown, hassl: unknown, privmap: unknown):
   if (al_truthy(hassl)) {
     return xaModPrivOfFn(lowfn);
   } else {
-    const hit = (al_truthy(xaTrImplHelperP(lowfn)) ? xaAvlGet(("__xat_own:" + lowfn), privmap) : null);
+    const hit = (
+      (al_truthy(xaTrImplHelperP(lowfn)) || al_truthy(xaTrBimplNameP(lowfn)))
+        ? xaAvlGet(("__xat_own:" + lowfn), privmap)
+        : null
+    );
     if ((hit === null)) {
       return null;
     } else {

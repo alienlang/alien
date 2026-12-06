@@ -18254,7 +18254,10 @@ xa_mod_chk_priv_loop_ex(Stk, Privmap, Ownmod, ChkTypesP) ->
                                                 );
                                                 false -> case (Hn =:= "__xa_setq") of
                                                     true -> xa_mod_chk_priv_loop_ex([al_car(Args) | al_cons(al_nth(1, Args), Rem)], Privmap, Ownmod, ChkTypesP);
-                                                    false -> xa_mod_chk_priv_loop_ex(al_cons(Hd, xa_rev_prepend_safe(Args, Rem)), Privmap, Ownmod, ChkTypesP)
+                                                    false -> case (Hn =:= "__xa_uniq") of
+                                                        true -> xa_mod_chk_priv_uniq(Args, Rem, Privmap, Ownmod, ChkTypesP);
+                                                        false -> xa_mod_chk_priv_loop_ex(al_cons(Hd, xa_rev_prepend_safe(Args, Rem)), Privmap, Ownmod, ChkTypesP)
+                                                    end
                                                 end
                                             end
                                         end
@@ -18418,7 +18421,7 @@ xa_mod_own_of_def(Lowfn, Hassl, Privmap) ->
     case al_truthy(Hassl) of
         true -> xa_mod_priv_of_fn(Lowfn);
         false ->
-            Hit = case al_truthy(xa_tr_impl_helper_p(Lowfn)) of
+            Hit = case (al_truthy(xa_tr_impl_helper_p(Lowfn)) orelse al_truthy(xa_tr_bimpl_name_p(Lowfn))) of
                 true -> xa_avl_get(("__xat_own:" ++ Lowfn), Privmap);
                 false -> nil
             end,

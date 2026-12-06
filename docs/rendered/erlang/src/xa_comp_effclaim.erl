@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_join_any_claim/3]).
+-export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_join_any_claim/3, xa_gtyp_or_refine_mem/2]).
 
 %% True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
 xa_gtyp_eff_claim_neg_p(T0, Subst) ->
@@ -152,6 +152,20 @@ xa_gtyp_join_any_claim(D1, D2, Subst) ->
         false -> case ((D2 =:= nil orelse D2 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D1, Subst))) of
             true -> D1;
             false -> nil
+        end
+    end.
+
+%% Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+%% under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+xa_gtyp_or_refine_mem(Bn, M) ->
+    case ((Bn =:= "fixnump") andalso ((M =:= "int") orelse (M =:= "num"))) of
+        true -> "i64";
+        false -> case ((Bn =:= "integerp") andalso (M =:= "num")) of
+            true -> "int";
+            false -> case ((Bn =:= "f64p") andalso (M =:= "num")) of
+                true -> "f64";
+                false -> M
+            end
         end
     end.
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 93 fns, 0 structs | 16 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1374,5 +1374,16 @@ pub fn xa_esq_loop(stk: Val, seen: Val) -> Val {
             xa_esq_loop(cons(head(x), cons(tail(x), rest)), seen)
         }
     }
+}
+
+/// Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set.
+pub fn xa_mod_chk_priv_uniq(args: Val, rem: Val, privmap: Val, ownmod: Val, chk_types_p: Val) -> Val {
+    let _tok = if (al_truthy(&(chk_types_p)) && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
+        xa_mod_chk_priv_quote(vec![nth(2, args)], privmap, ownmod)
+    } else {
+        true
+    };
+    let next = (if (pairp(args) && pairp(tail(args))) { cons(nth(1, args), rem) } else { rem });
+    xa_mod_chk_priv_loop_ex(next, privmap, ownmod, chk_types_p)
 }
 

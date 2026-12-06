@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 92 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 93 fns, 0 structs | 16 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1140,4 +1140,14 @@ def xa_esq_loop(stk, seen):
                 return xa_esq_loop(rest, s1)
         else:
             return xa_esq_loop(cons(head(x), cons(tail(x), rest)), seen)
+
+# Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set.
+def xa_mod_chk_priv_uniq(args, rem, privmap, ownmod, chk_types_p):
+    _tok = (
+        xa_mod_chk_priv_quote([nth(2, args)], privmap, ownmod)
+        if (al_truthy(chk_types_p) and pairp(args) and pairp(tail(args)) and pairp(tail(tail(args))))
+        else True
+    )
+    next = (cons(nth(1, args), rem) if (pairp(args) and pairp(tail(args))) else rem)
+    return xa_mod_chk_priv_loop_ex(next, privmap, ownmod, chk_types_p)
 

@@ -184289,6 +184289,7 @@ zE U2 ^ !zE0 #AA
                   (xa-mod-chk-priv-loop-ex (cons (car args) (xa-mod-push-clause-bodies (cdr args) rem)) privmap ownmod chk-types-p))
                  ((equal hn "__xa_setq")
                   (xa-mod-chk-priv-loop-ex (cons (car args) (cons (nth 1 args) rem)) privmap ownmod chk-types-p))
+                 ((equal hn "__xa_uniq") (xa-mod-chk-priv-uniq args rem privmap ownmod chk-types-p))
                  (t
                   (xa-mod-chk-priv-loop-ex (cons hd (xa-rev-prepend-safe args rem)) privmap ownmod chk-types-p))))
              (xa-mod-chk-priv-loop-ex (cons hd (xa-rev-prepend-safe args rem)) privmap ownmod chk-types-p))))))))
@@ -184389,7 +184390,7 @@ zE U2 ^ !zE0 #AA
 (def xa-mod-own-of-def (lowfn hassl privmap)
   (if hassl
     (xa-mod-priv-of-fn lowfn)
-    (let ((hit (if (xa-tr-impl-helper-p lowfn) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
+    (let ((hit (if (or (xa-tr-impl-helper-p lowfn) (xa-tr-bimpl-name-p lowfn)) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
       (if (null hit) nil (cdr hit)))))
 
 ;; Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
@@ -185459,14 +185460,23 @@ zE U2 ^ !zE0 #AA
          nil
          (xa-tr-zdec-loop s (+ i 3) n (cat acc (bytes-byte (+ (* hi 16) lo)))))))))
 
-;; Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
-;; (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
-;; the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+;; Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
+;; (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
+(def xa-tr-helper-trait-off (nm)
+  (cond
+    ((and (> (len nm) 11) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_")) 11)
+    ((and (> (len nm) 12) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 12) "__xat_bimpl_")) 12)
+    (t 0)))
+
+;; Trait an impl helper `__xat_impl_<trait>_<type>_<method>` or parameterized-impl template
+;; `__xat_bimpl_<trait>_<ctor>_<method>` implements a method of, decoded from the first component (`mz2ford` -> `m/ord`),
+;; or nil for any other name. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
 (def xa-tr-helper-trait (nm)
-  (if (and (> (len nm) 11) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_"))
-    (let ((e (string-find nm "_" 11)))
-      (if (< e 12) nil (xa-tr-zdec-loop (sub nm 11 e) 0 (- e 11) "")))
-    nil))
+  (let ((off (xa-tr-helper-trait-off nm)))
+    (if (= off 0)
+      nil
+      (let ((e (string-find nm "_" off)))
+        (if (<= e off) nil (xa-tr-zdec-loop (sub nm off e) 0 (- e off) ""))))))
 
 ;; Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
 ;; it carries no module prefix.
@@ -188702,6 +188712,12 @@ zE U2 ^ !zE0 #AA
           (cons (cons (sub k 3 (len k)) (cdr (xa-avl-get k seen))) acc)
           acc)))))
 
+;; Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
+;; templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+(def xa-tr-own-ks-cons (nm own acc)
+  (let ((acc1 (cons (cons nm own) acc)))
+    (if (xa-tr-bimpl-name-p nm) (cons (cons (xa-tr-chk-name nm) own) acc1) acc1)))
+
 ;; The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 ;; `io:` keys of the trait table.
 (def xa-tr-own-ks (ks ctx acc)
@@ -188710,7 +188726,7 @@ zE U2 ^ !zE0 #AA
     (let ((k (car ks)))
       (xa-tr-own-ks (cdr ks) ctx
         (if (and (> (len k) 3) (equal (sub k 0 3) "io:"))
-          (cons (cons (sub k 3 (len k)) (cdr (xa-avl-get k ctx))) acc)
+          (xa-tr-own-ks-cons (sub k 3 (len k)) (cdr (xa-avl-get k ctx)) acc)
           acc)))))
 
 ;; Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
@@ -197402,7 +197418,7 @@ zE U2 ^ !zE0 #AA
   (if (null ms)
     (reverse acc)
     (xa-gtyp-or-filter-may bn (cdr ms)
-      (if (xa-gtyp-pred-kind-may-p bn (xa-gtyp-member-kind (car ms))) (cons (car ms) acc) acc))))
+      (if (xa-gtyp-pred-kind-may-p bn (xa-gtyp-member-kind (car ms))) (cons (xa-gtyp-or-refine-mem bn (car ms)) acc) acc))))
 
 ;; Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
 (def xa-gtyp-or-filter-keep (bn ms acc)
@@ -197543,7 +197559,6 @@ zE U2 ^ !zE0 #AA
                  (and (equal bn "f64p") (equal inner "f64"))
                  (and (equal bn "numberp") (or (equal inner "i64") (equal inner "int")))
                  (and (equal bn "integerp") (or (equal inner "i64") (equal inner "int")))
-                 (and (equal bn "fixnump") (equal inner "i64"))
                  (and (equal bn "symbolp") (equal inner "sym"))
                  (and (equal bn "slicep") (equal inner "slice"))
                  (and (equal bn "strbufp") (equal inner "strbuf"))
@@ -218763,6 +218778,15 @@ zE U2 ^ !zE0 #AA
     ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
     (t nil)))
 
+;; Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+;; under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+(def xa-gtyp-or-refine-mem (bn m)
+  (cond
+    ((and (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
+    ((and (equal bn "integerp") (equal m "num")) "int")
+    ((and (equal bn "f64p") (equal m "num")) "f64")
+    (t m)))
+
 ;;; xa_comp_sym.aln -- Wave-T12 literal (singleton) symbol types, closed symbol unions & exhaustive `case`
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
@@ -238072,6 +238096,14 @@ zE U2 ^ !zE0 #AA
         ((xa-esq-vec-p x)
          (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
         (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))
+
+;; Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set.
+(def xa-mod-chk-priv-uniq (args rem privmap ownmod chk-types-p)
+  (let* ((_tok (if (and chk-types-p (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                 (xa-mod-chk-priv-quote (list (nth 2 args)) privmap ownmod)
+                 t))
+         (next (if (and (pairp args) (pairp (cdr args))) (cons (nth 1 args) rem) rem)))
+    (xa-mod-chk-priv-loop-ex next privmap ownmod chk-types-p)))
 
 ;;; src/xa_dwarf_cfi.aln -- x86-64 Machine-Code Walker & DWARF Call-Frame Information for `-g` Builds
 ;;; Stage-0 compliant, pure Alien, zero external tool dependencies.
