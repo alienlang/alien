@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 3 structs | 67 effectful]
+// [Alien pure view (rust) | 170 fns, 3 structs | 67 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -916,7 +916,8 @@ pub mod acr_tls {
     }
 
     /// Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
-    /// single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket).
+    /// single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
+    /// scope, and anchored wall-clock second + monotonic nanosecond base).
     pub struct TLSConnMeta {
         pub update_owed: bool,
         pub cipher: i64,
@@ -931,10 +932,11 @@ pub mod acr_tls {
         pub ticket: String,
         pub ticket_scope: String,
         pub ticket_epoch: i64,
+        pub ticket_base_ns: i64,
     }
 
-    pub fn make_tlsconnmeta(update_owed: bool, cipher: i64, alpn: String, peer_cert: String, rbuf: String, roff: i64, epoch: i64, lane: i64, resumed: bool, res_secret: String, ticket: String, ticket_scope: String, ticket_epoch: i64) -> TLSConnMeta {
-        TLSConnMeta { update_owed, cipher, alpn, peer_cert, rbuf, roff, epoch, lane, resumed, res_secret, ticket, ticket_scope, ticket_epoch }
+    pub fn make_tlsconnmeta(update_owed: bool, cipher: i64, alpn: String, peer_cert: String, rbuf: String, roff: i64, epoch: i64, lane: i64, resumed: bool, res_secret: String, ticket: String, ticket_scope: String, ticket_epoch: i64, ticket_base_ns: i64) -> TLSConnMeta {
+        TLSConnMeta { update_owed, cipher, alpn, peer_cert, rbuf, roff, epoch, lane, resumed, res_secret, ticket, ticket_scope, ticket_epoch, ticket_base_ns }
     }
 
     /// Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
@@ -1359,11 +1361,24 @@ pub mod acr_tls {
         sha256(concat("alien-tls13-client-scope-v1", sha256(host), sha256(port.to_string()), sha256(tlsclientcfg_sni(cfg)), sha256(tlsclientcfg_pin(cfg)), sha256(tlsclientcfg_ca_pem(cfg)), sha256(tlsclientcfg_key(cfg)), sha256(tls_alpn_wire(tlsclientcfg_alpn(cfg), None)), sha256(tls_build_cert(tlsclientcfg_cert_chain(cfg))), sha256((if al_truthy(&(tlsclientcfg_insecure(cfg))) { "1" } else { "0" })), sha256(format_sexp(tlsclientcfg_groups(cfg)))))
     }
 
+    /// Advance an anchored wall-clock second base by whole elapsed monotonic seconds without phase-rollover skew:
+    /// floor(W0) + floor(t1 - t0) <= floor(W0 + (t1 - t0)) = floor(W1) always holds for monotonic wall clocks.
+    // local
+    fn tls_anchored_now_sec(base_sec: i64, base_ns: i64, now_ns: i64) -> i64 {
+        if (base_sec <= 0) {
+            0
+        } else {
+            let dt = al_wrap((now_ns - base_ns));
+            al_wrap((base_sec + (if (dt < 0) { 0 } else { al_wrap(al_div(dt, 1000000000)) })))
+        }
+    }
+
     /// Install the wall-clock anchor once, leaving application reads in the !io capability.
     // local
-    fn tls_client_install_ticket_context(c: TLSConnection, scope: String, epoch: i64) -> TLSConnection {
-        let meta = tlsconnmeta_with_ticket_scope(tlsconnection_meta(c), scope);
-        tlsconnection_with_meta(c, tlsconnmeta_with_ticket_epoch(meta, epoch))
+    fn tls_client_install_ticket_context(c: TLSConnection, scope: String, base_sec: i64, base_ns: i64) -> TLSConnection {
+        let m1 = tlsconnmeta_with_ticket_scope(tlsconnection_meta(c), scope);
+        let m2 = tlsconnmeta_with_ticket_epoch(m1, base_sec);
+        tlsconnection_with_meta(c, tlsconnmeta_with_ticket_base_ns(m2, base_ns))
     }
 
     /// One key share per configured group, reusing X25519 scalar priv inside X25519MLKEM768; nil if a share fails.
@@ -1399,7 +1414,7 @@ pub mod acr_tls {
     /// Fails closed before connecting unless tls-client-trust-ok holds.
     // local
     // !caps: (!io !fs-ro)
-    fn tls_connect_psk_impl(host: String, port: i64, cfg: Tlsclientcfg, timeout_ms: i64, tkt: Option<Tlsclientticket>, scope: String, epoch: i64) -> Option<TLSConnection> {
+    fn tls_connect_psk_impl(host: String, port: i64, cfg: Tlsclientcfg, timeout_ms: i64, tkt: Option<Tlsclientticket>, scope: String, base_sec: i64, base_ns: i64) -> Option<TLSConnection> {
         if (!al_truthy(&(tls_client_trust_ok(cfg)))) {
             None
         } else {
@@ -1423,9 +1438,10 @@ pub mod acr_tls {
                         tlsclientcfg_alpn(cfg)
                     )
                 };
-                let now = al_wrap((epoch + al_wrap(al_div(sys_time_ns(), 1000000000))));
+                let now = tls_anchored_now_sec(base_sec, base_ns, sys_time_ns());
                 let ch = if ((!shares.is_none()) &&
                         (!tkt.is_none()) &&
+                        (now > 0) &&
                         al_truthy(&(tls_psk_client_fresh_p(tkt, now))) &&
                         al_truthy(&(i64_member(tlsclientticket_cipher(tkt), tlsclientcfg_ciphers(cfg))))) {
                     tls_psk_append_ch_ext(ch0, tkt, now, "")
@@ -1469,7 +1485,7 @@ pub mod acr_tls {
                             if conn.is_none() {
                                 None
                             } else {
-                                tls_client_install_ticket_context(conn, scope, epoch)
+                                tls_client_install_ticket_context(conn, scope, base_sec, base_ns)
                             }
                         }
                     }
@@ -1482,7 +1498,7 @@ pub mod acr_tls {
     // local
     // !caps: (!io !fs-ro)
     fn tls_connect_impl(host: String, port: i64, cfg: Tlsclientcfg, timeout_ms: i64) -> Option<TLSConnection> {
-        tls_connect_psk_impl(host, port, cfg, timeout_ms, None, "", 0)
+        tls_connect_psk_impl(host, port, cfg, timeout_ms, None, "", 0, 0)
     }
 
     /// Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
@@ -1573,8 +1589,9 @@ pub mod acr_tls {
             );
             let scope = tls_client_ticket_scope(host, port, cfg);
             let now = x509_now_seconds();
-            let epoch = (if (now < 0) { 0 } else { al_wrap((now - al_wrap(al_div(sys_time_ns(), 1000000000)))) });
-            let tkt = if ((!(epoch == 0)) &&
+            let base_ns = sys_time_ns();
+            let base_sec = (if (now > 0) { now } else { 0 });
+            let tkt = if ((base_sec > 0) &&
                     (tkt_raw.len() > 32) &&
                     al_truthy(&(bytes_ct_eq(
                         (&tkt_raw[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
@@ -1582,12 +1599,12 @@ pub mod acr_tls {
                     )))) {
                 tls_psk_decode_client_ticket(
                     (&tkt_raw[32..tkt_raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    now
+                    base_sec
                 )
             } else {
                 None
             };
-            tls_connect_psk_impl(host, port, cfg, timeout, tkt, scope, epoch)
+            tls_connect_psk_impl(host, port, cfg, timeout, tkt, scope, base_sec, base_ns)
         }
     }
 
@@ -1910,7 +1927,7 @@ pub mod acr_tls {
             tls_seq_zero(),
             ak.get(sym("c-ap")),
             ak.get(sym("s-ap")),
-            make_tlsconnmeta(None, cipher, alpn, peer, "", 0, 0, 0, resumed, res_secret, "", "", 0)
+            make_tlsconnmeta(None, cipher, alpn, peer, "", 0, 0, 0, resumed, res_secret, "", "", 0, 0)
         )
     }
 
@@ -2661,7 +2678,7 @@ pub mod acr_tls {
             tls_seq_zero(),
             sec,
             sec,
-            make_tlsconnmeta(None, 4865, "", "", "", 0, 0, 0, None, "", "", "", 0)
+            make_tlsconnmeta(None, 4865, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
         );
         let b = tls_seal_batch(conn, "hi", 0, None, 0);
         let recs = (if b.is_none() { None } else { reverse(al_at(b, 2)) });
@@ -2683,7 +2700,7 @@ pub mod acr_tls {
             tls_seq_zero(),
             sec,
             sec,
-            make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0)
+            make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
         );
         if (!b.is_none()) {
             if (recs.len() == 2) {
@@ -2746,7 +2763,7 @@ pub mod acr_tls {
 
     /// Capture a validated NewSessionTicket into client connection metadata (rejecting lifetime > 604800).
     // local
-    fn tls_ph_capture_ticket(c: TLSConnection, m: String, now_sec: i64) -> Option<TLSConnection> {
+    fn tls_ph_capture_ticket(c: TLSConnection, m: String, now_ns: i64) -> Option<TLSConnection> {
         if (!al_truthy(&(tls_ticket_ok(m)))) {
             None
         } else {
@@ -2756,7 +2773,8 @@ pub mod acr_tls {
             } else {
                 let meta = tlsconnection_meta(c);
                 let rms = tlsconnmeta_res_secret(meta);
-                if ((rms == "") || (tlsconnmeta_ticket_epoch(meta) == 0)) {
+                let recv_sec = tls_anchored_now_sec(tlsconnmeta_ticket_epoch(meta), tlsconnmeta_ticket_base_ns(meta), now_ns);
+                if ((rms == "") || (recv_sec <= 0)) {
                     c
                 } else {
                     let tkt = tls_psk_parse_nst(
@@ -2765,7 +2783,7 @@ pub mod acr_tls {
                         tlsconnmeta_cipher(meta),
                         tlsconnmeta_alpn(meta),
                         tlsconnmeta_peer_cert(meta),
-                        al_wrap((now_sec + tlsconnmeta_ticket_epoch(meta)))
+                        recv_sec
                     );
                     if tkt.is_none() {
                         c
@@ -2786,17 +2804,17 @@ pub mod acr_tls {
     /// Apply complete post-handshake messages in order. A KeyUpdate must be the last message of its record
     /// with nothing held (it changes keys); NewSessionTicket is validated and captured for PSK resumption.
     // local
-    fn tls_ph_apply(c: TLSConnection, msgs: Vec<String>, aligned: bool, now_sec: i64) -> Option<TLSConnection> {
+    fn tls_ph_apply(c: TLSConnection, msgs: Vec<String>, aligned: bool, now_ns: i64) -> Option<TLSConnection> {
         if msgs.is_none() {
             c
         } else {
             let m = head(msgs);
             if (al_at(m, 0) == 4) {
-                let c1 = tls_ph_capture_ticket(c, m, now_sec);
+                let c1 = tls_ph_capture_ticket(c, m, now_ns);
                 if c1.is_none() {
                     None
                 } else {
-                    tls_ph_apply(c1, tail(msgs), aligned, now_sec)
+                    tls_ph_apply(c1, tail(msgs), aligned, now_ns)
                 }
             } else if ((al_at(m, 0) == 24) && al_truthy(&(aligned)) && tail(msgs).is_none() && (al_at(m, 4) <= 1)) {
                 tls_rotate(c, (!al_truthy(&(tlsconnection_client(c)))), al_or(tls_update_owed(c), || (al_at(m, 4) == 1)))
@@ -2842,7 +2860,7 @@ pub mod acr_tls {
                     if sp.is_none() {
                         None
                     } else {
-                        let c2 = tls_ph_apply(next, al_at(sp, 0), (al_at(sp, 2) == 0), al_wrap(al_div(sys_time_ns(), 1000000000)));
+                        let c2 = tls_ph_apply(next, al_at(sp, 0), (al_at(sp, 2) == 0), sys_time_ns());
                         if c2.is_none() {
                             None
                         } else {
@@ -2993,7 +3011,7 @@ pub mod acr_tls {
             make_word64(0, 7),
             sec,
             sec,
-            make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0)
+            make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
         );
         let ku = concat(bytes_byte(24), bytes_u24_be(1), bytes_byte(1));
         let nst = concat(bytes_byte(4), bytes_u24_be(15), bytes_u32_be(3600), bytes_u32_be(0), bytes_byte(1), "a", bytes_u16_be(1), "b", bytes_u16_be(0));
@@ -3026,6 +3044,23 @@ pub mod acr_tls {
             )
         };
         let late = tls_ph_split(concat(ku, nst), 0, None, 0, -1, None, true);
+        let anc = tls_client_install_ticket_context(make_tlsconnection(
+            -1,
+            true,
+            sec,
+            iv,
+            sec,
+            iv,
+            tls_seq_zero(),
+            tls_seq_zero(),
+            sec,
+            sec,
+            make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, sec, "", "", 0, 0)
+        ), sec, 1796577727, 27842997000000);
+        let cap0 = tls_ph_apply(anc, vec![nst], true, 27843017000000);
+        let tkt0 = (if cap0.is_none() { "" } else { acr_tls_take_ticket(cap0) });
+        let cap1 = tls_ph_apply(anc, vec![nst], true, 27844017000000);
+        let tkt1 = (if cap1.is_none() { "" } else { acr_tls_take_ticket(cap1) });
         if (!rot.is_none()) {
             if al_truthy(&(tls_update_owed(rot))) {
                 (
@@ -3035,28 +3070,52 @@ pub mod acr_tls {
                         (
                             (tlsconnection_c_secret(rot) == sec) &&
                             (
-                                (!half.is_none()) &&
+                                (tkt0.len() > 32) &&
                                 (
-                                    (al_at(half, 0)).is_none() &&
+                                    (!(tls_psk_decode_client_ticket(
+                                        (&tkt0[32..tkt0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                        1796577727
+                                    )).is_none()) &&
                                     (
-                                        (al_at(half, 2) == 2) &&
+                                        (tkt1.len() > 32) &&
                                         (
-                                            (!rest.is_none()) &&
+                                            (tls_psk_decode_client_ticket(
+                                                (&tkt1[32..tkt1.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                                1796577727
+                                            )).is_none() &&
                                             (
-                                                ((al_at(rest, 0)).len() == 1) &&
+                                                (!(tls_psk_decode_client_ticket(
+                                                    (&tkt1[32..tkt1.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                                    1796577728
+                                                )).is_none()) &&
                                                 (
-                                                    (al_at(rest, 2) == 0) &&
+                                                    (!half.is_none()) &&
                                                     (
-                                                        (!late.is_none()) &&
+                                                        (al_at(half, 0)).is_none() &&
                                                         (
-                                                            (tls_ph_apply(conn, al_at(late, 0), true, 0)).is_none() &&
+                                                            (al_at(half, 2) == 2) &&
                                                             (
-                                                                (tls_ph_apply(conn, vec![concat(bytes_byte(24), bytes_u24_be(1), bytes_byte(2))], true, 0)).is_none() &&
+                                                                (!rest.is_none()) &&
                                                                 (
-                                                                    (tls_ph_split(nst, 0, None, 0, -1, None, None)).is_none() &&
+                                                                    ((al_at(rest, 0)).len() == 1) &&
                                                                     (
-                                                                        (tls_ph_split(concat(bytes_byte(13), bytes_u24_be(1), bytes_byte(0)), 0, None, 0, -1, None, true)).is_none() &&
-                                                                        (tls_ph_split(concat(bytes_byte(24), bytes_u24_be(2), bytes_u16_be(0)), 0, None, 0, -1, None, true)).is_none()
+                                                                        (al_at(rest, 2) == 0) &&
+                                                                        (
+                                                                            (!late.is_none()) &&
+                                                                            (
+                                                                                (tls_ph_apply(conn, al_at(late, 0), true, 0)).is_none() &&
+                                                                                (
+                                                                                    (tls_ph_apply(conn, vec![concat(bytes_byte(24), bytes_u24_be(1), bytes_byte(2))], true, 0)).is_none() &&
+                                                                                    (
+                                                                                        (tls_ph_split(nst, 0, None, 0, -1, None, None)).is_none() &&
+                                                                                        (
+                                                                                            (tls_ph_split(concat(bytes_byte(13), bytes_u24_be(1), bytes_byte(0)), 0, None, 0, -1, None, true)).is_none() &&
+                                                                                            (tls_ph_split(concat(bytes_byte(24), bytes_u24_be(2), bytes_u16_be(0)), 0, None, 0, -1, None, true)).is_none()
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )

@@ -2814,6 +2814,11 @@ fn xa_air_rt_w2p_lock_part_10() -> Val {
                 ],
                 vec![
                     sym("if"),
+                    vec![sym("=="), sym("ab"), 1],
+                    vec![sym("tailcall"), "rt_w2p_poa_unref", vec![sym("load"), sym("i64"), sym("mp"), 0]]
+                ],
+                vec![
+                    sym("if"),
                     vec![sym("=="), sym("ab"), 256],
                     vec![
                         sym("let"),
