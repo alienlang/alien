@@ -106,6 +106,14 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) UITapGestureRecognizer *doubleTapGesture;
 @property(nonatomic, strong) UIPinchGestureRecognizer *pinchGesture;
 @property(nonatomic, strong) UIPanGestureRecognizer *panGesture;
+@property(nonatomic, strong) UILongPressGestureRecognizer *longPressGesture;
+@property(nonatomic, strong) NSArray<UISwipeGestureRecognizer *> *swipeGestures;
+@property(nonatomic, strong) UIRefreshControl *refreshControl;
+@property(nonatomic) uint32_t a11yTraitsMask;
+@property(nonatomic, copy) NSString *imageUri;
+@property(nonatomic, copy) NSString *imagePlaceholder;
+@property(nonatomic) uint64_t imageRequestGen;
+@property(nonatomic, strong) NSURLSessionDataTask *imageTask;
 @property(nonatomic) CGFloat pinchStartScale;
 @property(nonatomic) CGAffineTransform pinchStartTransform;
 @property(nonatomic) int32_t scaleQ8;
@@ -168,6 +176,11 @@ static UIFontWeight weight(int32_t w) {
     NSMutableDictionary<NSString *, AMUIKitNativeFactory *> *nativeViewFactories;
 @property(nonatomic, strong)
     NSMutableDictionary<NSString *, AMNativeEffectHandlerBlock> *nativeEffectHandlers;
+@property(nonatomic, copy) NSSet<NSString *> *allowedImageHostSet;
+@property(nonatomic, copy) NSSet<NSString *> *allowedDeepLinkHostSet;
+@property(nonatomic) CGFloat keyboardBottomPt;
+@property(nonatomic, strong) NSURLSession *imageSession;
+@property(nonatomic) uint64_t nextImageReqGen;
 @property(nonatomic) uint64_t nextMountGen;
 @property(nonatomic) BOOL suppressCallbacks;
 @property(nonatomic) BOOL suppressAnimations;
@@ -180,6 +193,11 @@ static UIFontWeight weight(int32_t w) {
 - (void)gestureDoubleTap:(UITapGestureRecognizer *)g;
 - (void)gesturePinch:(UIPinchGestureRecognizer *)g;
 - (void)gesturePan:(UIPanGestureRecognizer *)g;
+- (void)gestureLongPress:(UILongPressGestureRecognizer *)g;
+- (void)gestureSwipe:(UISwipeGestureRecognizer *)g;
+- (void)refreshTriggered:(UIRefreshControl *)rc;
+- (void)keyboardWillChangeFrame:(NSNotification *)n;
+- (void)keyboardWillHide:(NSNotification *)n;
 @end
 
 static AMUIKitViewController *VC(void *p) {
@@ -439,6 +457,8 @@ static int ui_destroy(void *c, uint32_t id) {
   if (!n)
     return AM_ERR_INVALID;
   if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
+  if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
+  if (n.refreshControl) { [n.refreshControl endRefreshing]; n.refreshControl = nil; }
   [n.view removeFromSuperview];
   [v.nodes removeObjectForKey:@(id)];
   return AM_OK;
@@ -869,6 +889,26 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_NAV_TRANSITION:
     n.navTransition = (uint8_t)x;
     break;
+  case AM_PROP_REFRESHING:
+    if (n.refreshControl) {
+      if (x != 0) [n.refreshControl beginRefreshing];
+      else [n.refreshControl endRefreshing];
+    }
+    break;
+  case AM_PROP_A11Y_TRAITS:
+    n.a11yTraitsMask = (uint32_t)x;
+    {
+      UIAccessibilityTraits traits = v.accessibilityTraits;
+      if (x & 1) traits |= UIAccessibilityTraitHeader;
+      else traits &= ~UIAccessibilityTraitHeader;
+      if (x & 2) traits |= UIAccessibilityTraitSelected;
+      else traits &= ~UIAccessibilityTraitSelected;
+      v.accessibilityTraits = traits;
+      BOOL hidden = (x & 4) != 0;
+      v.accessibilityElementsHidden = hidden;
+      if (hidden) v.isAccessibilityElement = NO;
+    }
+    break;
   default:
     break;
   }
@@ -935,12 +975,91 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       }
       iv.image = im;
     }
+  } else if (p == AM_PROP_IMAGE_PLACEHOLDER && n.kind == AM_VIEW_IMAGE) {
+    n.imagePlaceholder = x;
+    UIImageView *iv = (UIImageView *)n.view;
+    if (!iv.image && x.length) {
+      UIImage *ph = [photoAssetCache() objectForKey:x];
+      if (!ph) {
+        NSString *bp = [[NSBundle mainBundle] pathForResource:x ofType:@"jpg"];
+        if (!bp) bp = [[NSBundle mainBundle] pathForResource:x ofType:@"png"];
+        if (bp) ph = [UIImage imageWithContentsOfFile:bp];
+        if (ph) [photoAssetCache() setObject:ph forKey:x];
+      }
+      if (ph) iv.image = ph;
+    }
+  } else if (p == AM_PROP_IMAGE_URI && n.kind == AM_VIEW_IMAGE) {
+    if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
+    n.imageUri = x;
+    n.imageRequestGen = ++vc.nextImageReqGen;
+    UIImageView *iv = (UIImageView *)n.view;
+    NSData *ud = [x dataUsingEncoding:NSUTF8StringEncoding];
+    if (!ud || !am_ios_valid_image_uri(ud.bytes, ud.length)) {
+      iv.image = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
+      return AM_OK;
+    }
+    if ([x hasPrefix:@"bundle://"]) {
+      NSString *bid = [x substringFromIndex:9];
+      UIImage *im = [photoAssetCache() objectForKey:bid];
+      if (!im) {
+        NSString *bp = [[NSBundle mainBundle] pathForResource:bid ofType:@"jpg"];
+        if (!bp) bp = [[NSBundle mainBundle] pathForResource:bid ofType:@"png"];
+        if (bp) im = [UIImage imageWithContentsOfFile:bp];
+        if (im) [photoAssetCache() setObject:im forKey:bid];
+      }
+      iv.image = im;
+      return AM_OK;
+    }
+    UIImage *cached = [photoAssetCache() objectForKey:x];
+    if (cached) { iv.image = cached; return AM_OK; }
+    NSURL *url = [NSURL URLWithString:x];
+    if (!url.host || !vc.allowedImageHostSet || ![vc.allowedImageHostSet containsObject:url.host]) {
+      iv.image = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
+      return AM_OK;
+    }
+    if (!vc.imageSession) {
+      NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      sc.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+      sc.URLCache = nil;
+      vc.imageSession = [NSURLSession sessionWithConfiguration:sc];
+    }
+    uint64_t reqGen = n.imageRequestGen;
+    __weak AMUIKitViewController *wvc = vc;
+    __weak AMUIKitNode *wn = n;
+    NSURLSessionDataTask *task = [vc.imageSession dataTaskWithURL:url
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+          (void)resp;
+          if (err || !data || data.length == 0 || data.length > (4U * 1024U * 1024U)) return;
+          UIImage *decoded = [UIImage imageWithData:data];
+          if (!decoded) return;
+          [photoAssetCache() setObject:decoded forKey:x cost:(NSUInteger)(decoded.size.width * decoded.size.height * 4)];
+          dispatch_async(dispatch_get_main_queue(), ^{
+            AMUIKitViewController *svc = wvc;
+            AMUIKitNode *sn = wn;
+            if (!svc || !sn || sn.imageRequestGen != reqGen) return;
+            ((UIImageView *)sn.view).image = decoded;
+          });
+        }];
+    n.imageTask = task;
+    [task resume];
   } else if (p == AM_PROP_A11Y_LABEL)
     n.view.accessibilityLabel = x;
   else if (p == AM_PROP_A11Y_ROLE) {
-    n.view.accessibilityHint = x;
-    if ([x hasPrefix:@"chrome:"])
+    if ([x hasPrefix:@"chrome:"]) {
       applyChromeRole(vc, n, x);
+    } else {
+      UIAccessibilityTraits t = UIAccessibilityTraitNone;
+      if ([x isEqualToString:@"button"]) t = UIAccessibilityTraitButton;
+      else if ([x isEqualToString:@"image"]) t = UIAccessibilityTraitImage;
+      else if ([x isEqualToString:@"header"]) t = UIAccessibilityTraitHeader;
+      else if ([x isEqualToString:@"link"]) t = UIAccessibilityTraitLink;
+      else if ([x isEqualToString:@"text"]) t = UIAccessibilityTraitStaticText;
+      else if ([x isEqualToString:@"progress"] || [x isEqualToString:@"progressbar"])
+        t = UIAccessibilityTraitUpdatesFrequently;
+      if (n.a11yTraitsMask & 1) t |= UIAccessibilityTraitHeader;
+      if (n.a11yTraitsMask & 2) t |= UIAccessibilityTraitSelected;
+      n.view.accessibilityTraits = t;
+    }
   }
   else if (p == AM_PROP_TEST_ID)
     n.view.accessibilityIdentifier = x;
@@ -1047,6 +1166,53 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                   action:@selector(gesturePan:)];
       n.view.userInteractionEnabled = n.enabled;
       [n.view addGestureRecognizer:n.panGesture];
+    }
+  } else if (ev == AM_EV_LONG_PRESS) {
+    if (n.longPressGesture) {
+      [n.view removeGestureRecognizer:n.longPressGesture];
+      n.longPressGesture = nil;
+    }
+    if (hd) {
+      UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+          initWithTarget:vc action:@selector(gestureLongPress:)];
+      lp.minimumPressDuration = 0.5;
+      lp.allowableMovement = 8.0;
+      n.longPressGesture = lp;
+      n.view.userInteractionEnabled = n.enabled;
+      [n.view addGestureRecognizer:lp];
+    }
+  } else if (ev == AM_EV_SWIPE) {
+    for (UISwipeGestureRecognizer *sg in n.swipeGestures) [n.view removeGestureRecognizer:sg];
+    n.swipeGestures = nil;
+    if (hd) {
+      NSMutableArray<UISwipeGestureRecognizer *> *arr = [NSMutableArray arrayWithCapacity:4];
+      UISwipeGestureRecognizerDirection dirs[4] = {
+        UISwipeGestureRecognizerDirectionLeft, UISwipeGestureRecognizerDirectionRight,
+        UISwipeGestureRecognizerDirectionUp, UISwipeGestureRecognizerDirectionDown
+      };
+      for (int di = 0; di < 4; di++) {
+        UISwipeGestureRecognizer *sg = [[UISwipeGestureRecognizer alloc]
+            initWithTarget:vc action:@selector(gestureSwipe:)];
+        sg.direction = dirs[di];
+        [n.view addGestureRecognizer:sg];
+        [arr addObject:sg];
+      }
+      n.swipeGestures = arr;
+      n.view.userInteractionEnabled = n.enabled;
+    }
+  } else if (ev == AM_EV_REFRESH && (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST)) {
+    UIScrollView *sv = (UIScrollView *)n.view;
+    if (hd) {
+      if (!n.refreshControl) {
+        UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+        [rc addTarget:vc action:@selector(refreshTriggered:) forControlEvents:UIControlEventValueChanged];
+        n.refreshControl = rc;
+        sv.refreshControl = rc;
+      }
+    } else if (n.refreshControl) {
+      [n.refreshControl endRefreshing];
+      sv.refreshControl = nil;
+      n.refreshControl = nil;
     }
   }
   if (ev == AM_EV_TEXT_CHANGE && n.kind == AM_VIEW_TEXT_FIELD)
@@ -1166,8 +1332,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       }
     }
   }
-  /* Fast path: identical AM_PRES_NAV stack prefix — preserve existing overlays in place
-   * so likes/comments/scroll never flash, and animate only newly pushed nav screens! */
+  /* Fast path: identical AM_PRES_NAV stack prefix preserves existing overlays in place
+   * so likes/comments/scroll never flash, and animates only newly pushed nav screens. */
   if (samePrefix && vc.presentedSheets.count == 0) {
     BOOL allNav = YES;
     for (uint32_t i = 0; i < depth; i++) {
@@ -1177,7 +1343,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
         AMUIKitNode *n = N(vc, es[i].root_node_id);
         if (!n) return AM_ERR_INVALID;
-        UIView *underlay = vc.modalViews.count > 0 ? vc.modalViews.lastObject : vc.rootView;
+        UIView *underlay = vc.modalViews.count > 0 ? vc.modalViews.lastObject : vc.rootNodeView;
         UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
         overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         overlay.accessibilityViewIsModal = (i + 1U == depth);
@@ -1223,7 +1389,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     }
   }
   if (isNavPop && prevTop) {
-    UIView *underlay = depth > 0 ? vc.modalViews[depth - 1] : vc.rootView;
+    UIView *underlay = depth > 0 ? vc.modalViews[depth - 1] : vc.rootNodeView;
     animateNavPop(vc.view, prevTop, underlay, prevTopTx, vc.view.bounds.size.width);
     while (vc.modalViews.count > depth) {
       [vc.modalViews.lastObject removeFromSuperview];
@@ -1242,7 +1408,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     [v removeFromSuperview];
   [vc.modalViews removeAllObjects];
   [vc.modalScreenIds removeAllObjects];
-  if (vc.rootView) vc.rootView.transform = CGAffineTransformIdentity;
+  if (vc.rootNodeView) vc.rootNodeView.transform = CGAffineTransformIdentity;
   for (uint32_t i = 0; i < depth; i++) {
     AMUIKitNode *n = N(vc, es[i].root_node_id);
     if (!n)
@@ -1279,7 +1445,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
         [overlay addSubview:bar];
       }
       if (oldNavCount == 0 && i + 1U == depth) {
-        UIView *underlay = i > 0 ? vc.modalViews.lastObject : vc.rootView;
+        UIView *underlay = i > 0 ? vc.modalViews.lastObject : vc.rootNodeView;
         animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
       }
     } else if (es[i].pres_kind == AM_PRES_SHEET) {
@@ -1567,8 +1733,37 @@ AMUIKitOps am_uikit_host_ops(void) {
            selector:@selector(contentSizeCategoryDidChange:)
                name:UIContentSizeCategoryDidChangeNotification
              object:nil];
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(keyboardWillChangeFrame:)
+               name:UIKeyboardWillChangeFrameNotification
+             object:nil];
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(keyboardWillHide:)
+               name:UIKeyboardWillHideNotification
+             object:nil];
   }
   return self;
+}
+- (void)setAllowedImageHosts:(NSArray<NSString *> *)hosts {
+  _allowedImageHostSet = hosts ? [NSSet setWithArray:hosts] : nil;
+}
+- (void)setAllowedDeepLinkHosts:(NSArray<NSString *> *)hosts {
+  _allowedDeepLinkHostSet = hosts ? [NSSet setWithArray:hosts] : nil;
+}
+- (BOOL)handleDeepLinkURL:(NSURL *)url {
+  if (!_alienHost || !url || ![url.scheme isEqualToString:@"https"]) return NO;
+  if (!_allowedDeepLinkHostSet || !url.host || ![_allowedDeepLinkHostSet containsObject:url.host]) return NO;
+  if (url.query.length > 0 || url.fragment.length > 0 || url.port != nil || url.user != nil) return NO;
+  NSString *path = url.path.length > 0 ? url.path : @"/";
+  NSData *d = [path dataUsingEncoding:NSUTF8StringEncoding];
+  if (!d || d.length > UINT16_MAX || !am_ios_valid_deep_link_route(d.bytes, d.length)) return NO;
+  int rc = am_ios_host_enqueue_deep_link(_alienHost, d.bytes, (uint16_t)d.length);
+  if (rc != AM_OK) return NO;
+  (void)am_ios_host_drain_deep_link(_alienHost, 0);
+  [self dispatchCommittedEffects];
+  return YES;
 }
 - (void)registerNativeViewKind:(NSString *)kind
                         create:(AMNativeViewCreateBlock)createBlock
@@ -1755,6 +1950,56 @@ AMUIKitOps am_uikit_host_ops(void) {
              ? am_ios_host_load_bytecode(_alienHost, d.bytes, d.length)
              : AM_ERR_INVALID;
 }
+- (void)gestureLongPress:(UILongPressGestureRecognizer *)g {
+  if (g.state != UIGestureRecognizerStateBegan) return;
+  AMUIKitNode *n = nodeForView(self, g.view);
+  if (!n || n.longPressGesture != g || !n->_handlers[AM_EV_LONG_PRESS]) return;
+  (void)am_ios_host_send_long_press(_alienHost, n.nodeId, n->_handlers[AM_EV_LONG_PRESS],
+                                    n->_epochs[AM_EV_LONG_PRESS], 0);
+  [self dispatchCommittedEffects];
+}
+- (void)gestureSwipe:(UISwipeGestureRecognizer *)g {
+  AMUIKitNode *n = nodeForView(self, g.view);
+  if (!n || !n->_handlers[AM_EV_SWIPE]) return;
+  uint32_t dir = 2;
+  int32_t dx = 1024, dy = 0;
+  if (g.direction == UISwipeGestureRecognizerDirectionLeft) { dir = 1; dx = -1024; dy = 0; }
+  else if (g.direction == UISwipeGestureRecognizerDirectionUp) { dir = 3; dx = 0; dy = -1024; }
+  else if (g.direction == UISwipeGestureRecognizerDirectionDown) { dir = 4; dx = 0; dy = 1024; }
+  (void)am_ios_host_send_swipe(_alienHost, n.nodeId, n->_handlers[AM_EV_SWIPE],
+                               n->_epochs[AM_EV_SWIPE], dx, dir, dy, 120, 0);
+  [self dispatchCommittedEffects];
+}
+- (void)refreshTriggered:(UIRefreshControl *)rc {
+  AMUIKitNode *n = nodeForView(self, rc.superview);
+  if (!n || n.refreshControl != rc || !n->_handlers[AM_EV_REFRESH]) {
+    [rc endRefreshing];
+    return;
+  }
+  (void)am_ios_host_send_refresh(_alienHost, n.nodeId, n->_handlers[AM_EV_REFRESH],
+                                 n->_epochs[AM_EV_REFRESH], 1024, 0);
+  [self dispatchCommittedEffects];
+}
+- (void)keyboardWillChangeFrame:(NSNotification *)note {
+  NSValue *v = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+  if (!v || !self.viewIfLoaded.window) return;
+  CGRect endScreen = v.CGRectValue;
+  CGRect endLocal = [self.view convertRect:endScreen fromView:nil];
+  CGFloat occ = MAX(0.0, self.view.bounds.size.height - endLocal.origin.y);
+  BOOL docked = (endLocal.size.width >= self.view.bounds.size.width - 2.0) &&
+                (CGRectGetMaxY(endLocal) >= self.view.bounds.size.height - 2.0);
+  _keyboardBottomPt = docked ? occ : 0.0;
+  (void)[self sendViewportRequestReset:NO];
+}
+- (void)keyboardWillHide:(NSNotification *)note {
+  (void)note;
+  _keyboardBottomPt = 0.0;
+  (void)[self sendViewportRequestReset:NO];
+}
+- (void)viewSafeAreaInsetsDidChange {
+  [super viewSafeAreaInsetsDidChange];
+  (void)[self sendViewportRequestReset:NO];
+}
 - (int)sendViewportRequestReset:(BOOL)reset {
   NSCAssert([NSThread isMainThread], @"Alien viewport off main thread");
   UIView *view = self.viewIfLoaded;
@@ -1762,6 +2007,15 @@ AMUIKitOps am_uikit_host_ops(void) {
     return AM_ERR_INVALID;
   _displayScaleQ4 = MAX(AM_SCALE_Q4_MIN, q4(view.traitCollection.displayScale));
   UIEdgeInsets x = view.safeAreaInsets;
+  if (_uiProfile == AM_PROFILE_WAVE3_V1) {
+    int rc = am_ios_host_send_viewport_insets(
+        _alienHost, q4(self.view.bounds.size.width),
+        q4(self.view.bounds.size.height), q4(x.top), q4(x.bottom),
+        q4(x.left), q4(x.right), q4(_keyboardBottomPt), _displayScaleQ4,
+        reset, 0);
+    if (rc == AM_OK) (void)am_ios_host_drain_deep_link(_alienHost, 0);
+    return rc;
+  }
   if (reset)
     return am_ios_host_send_viewport_reset(
         _alienHost, q4(self.view.bounds.size.width),
@@ -1930,6 +2184,7 @@ AMUIKitOps am_uikit_host_ops(void) {
 }
 - (void)dealloc {
   [NSNotificationCenter.defaultCenter removeObserver:self];
+  [_imageSession invalidateAndCancel];
   if (_alienHost)
     am_ios_host_destroy(_alienHost);
 }
