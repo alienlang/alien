@@ -347,8 +347,8 @@
                      (let ((st (wt/parse-nonneg-i64-strict s-str))
                            (en (wt/parse-nonneg-i64-strict e-str)))
                        (cond
-                         ((or (null st) (null en)) (RangeIgnore))
-                         ((or (fx> st en) (fx<= total 0) (fx>= st total)) (RangeUnsatisfiable))
+                         ((or (null st) (null en) (fx> st en)) (RangeIgnore))
+                         ((or (fx<= total 0) (fx>= st total)) (RangeUnsatisfiable))
                          (t (RangeValid st (if (fx>= en total) (fx- total 1) en)))))))))))))))
 
   ;; True iff If-Range allows partial content (absent, or exact strong ETag match; weak ETags never match If-Range).
@@ -368,14 +368,15 @@
       (let ((r1 (wt/resp-add-header resp "vary" "Accept-Encoding")))
         (if (null enc) r1 (wt/resp-with-header r1 "content-encoding" enc)))))
 
-  ;; Build a full 200 or partial 206/416 response for an in-memory asset body with Range and If-Range handling.
+  ;; Build a full 200 or partial 206/416 response for an in-memory asset body with Range (GET only) and If-Range handling.
   (def- serve-in-memory ((b StaticBundle) (req wt/WebReq) (path str) (va wt/VerifiedAsset)
                          (body str) (etag str) (has-variants bool) (enc (? str))) -> wt/WebResp
     (let* ((ct (wt/verifiedasset-content-type va))
            (total (len body))
+           (is-get (equal (wt/webreq-method req) "GET"))
            (range-hdr (wt/req-header-get req "range"))
            (if-range (wt/req-header-get req "if-range"))
-           (rng (if (and (not (null range-hdr)) (if-range-allows-p if-range etag))
+           (rng (if (and is-get (not (null range-hdr)) (if-range-allows-p if-range etag))
                   (static-parse-byte-range range-hdr total)
                   (RangeIgnore))))
       (match rng
@@ -387,7 +388,7 @@
            (apply-encoding-headers r3 has-variants enc)))
         ((RangeValid s e)
          (let* ((slice (sub body s (fx+ e 1)))
-                (r0 (if (and (null enc) (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
+                (r0 (if (and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
                       (wt/resp-with-header (wt/resp-raw-html-unsafe 206 slice) "content-type" ct)
                       (wt/resp-bytes 206 ct slice)))
                 (r1 (wt/resp-with-header r0 "content-range" (cat "bytes " (str s) "-" (str e) "/" (str total))))
@@ -395,7 +396,7 @@
                 (r3 (apply-bundle-headers r2 b path etag)))
            (apply-encoding-headers r3 has-variants enc)))
         ((RangeIgnore)
-         (let* ((r0 (if (and (null enc) (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
+         (let* ((r0 (if (and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
                       (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body) "content-type" ct)
                       (wt/resp-bytes 200 ct body)))
                 (r1 (wt/resp-with-header r0 "accept-ranges" "bytes"))
