@@ -1,8 +1,17 @@
-// [Alien pure view (rust) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Returns static data forms for fd I/O error messages.
+/// Returns static data forms: the fd I/O error message and the 4 KiB CRC32C slicing table.
 pub fn xa_air_rt_w1f_data() -> Val {
-    vec![vec![sym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"]]
+    vec![
+        vec![sym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"],
+        vec![sym("data"), "rt_d_w1f_crc32c_tab", "raw", xa_air_rt_w1f_crc_table_bytes()]
+    ]
 }
 
 /// Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
@@ -728,6 +737,87 @@ pub fn xa_air_rt_w1f_fd_ftruncate_routine() -> Val {
     ]
 }
 
+/// Shared fd-fallocate body: Linux fallocate(fd, mode, off, len) with EINTR retry, returning 0 or -errno (-EBADF for
+/// an fd outside 0..2^31-1, -EINVAL for off < 0 or len <= 0, -ENOSYS on the Apple/Windows PAL).
+pub fn xa_air_rt_w1f_fallocate_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_w1f_fallocate",
+        vec![
+            vec![sym("fd_v"), sym("val")],
+            vec![sym("off_v"), sym("val")],
+            vec![sym("len_v"), sym("val")],
+            vec![sym("mode"), sym("i64")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("call-void"), "rt_w1s_chk_cap", 4],
+        vec![
+            sym("if"),
+            vec![
+                sym("or"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("fd_v")], 7], 0],
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
+            ],
+            vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+        ],
+        vec![
+            sym("let*"),
+            vec![
+                vec![sym("fd"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("fd_v")], 3]],
+                vec![sym("off"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("off_v")], 3]],
+                vec![sym("n"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("len_v")], 3]],
+                vec![sym("rc"), sym("i64"), -4]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("u>"), sym("fd"), 2147483647],
+                vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -9, 3]]]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("or"), vec![sym("<"), sym("off"), 0], vec![sym("<="), sym("n"), 0]],
+                vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -22, 3]]]
+            ],
+            vec![
+                sym("while"),
+                vec![sym("=="), sym("rc"), -4],
+                vec![
+                    sym("set!"),
+                    sym("rc"),
+                    vec![sym("sys"), sym("fallocate"), sym("fd"), sym("mode"), sym("off"), sym("n")]
+                ]
+            ],
+            vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("rc"), 3]]]
+        ]
+    ]
+}
+
+/// Returns fd-fallocate routine: mode 0 reserves the range and zero-extends the file size past it.
+pub fn xa_air_rt_w1f_fd_fallocate_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_fd_fallocate",
+        vec![vec![sym("fd_v"), sym("val")], vec![sym("off_v"), sym("val")], vec![sym("len_v"), sym("val")]],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("tailcall"), "rt_w1f_fallocate", sym("fd_v"), sym("off_v"), sym("len_v"), 0]
+    ]
+}
+
+/// Returns fd-fallocate-keep-size routine: FALLOC_FL_KEEP_SIZE (1) reserves blocks without moving EOF.
+pub fn xa_air_rt_w1f_fd_fallocate_keep_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_fd_fallocate_keep_size",
+        vec![vec![sym("fd_v"), sym("val")], vec![sym("off_v"), sym("val")], vec![sym("len_v"), sym("val")]],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("tailcall"), "rt_w1f_fallocate", sym("fd_v"), sym("off_v"), sym("len_v"), 1]
+    ]
+}
+
 /// Returns fd-fsync-dir routine: opens dir O_RDONLY|O_DIRECTORY|O_CLOEXEC, fsync, close.
 pub fn xa_air_rt_w1f_fd_fsync_dir_routine() -> Val {
     vec![
@@ -856,7 +946,407 @@ pub fn xa_air_rt_w1f_fd_flock_routine() -> Val {
     ]
 }
 
-/// Assembles all fd I/O routines into one flat list for the runtime linker.
+/// Fold 8 reflected CRC32C (polynomial 0x82F63B78) shift steps into c, for the build-time slicing table.
+pub fn xa_air_rt_w1f_crc_steps(c: Val, k: Val) -> Val {
+    if (k >= 8) {
+        c
+    } else {
+        xa_air_rt_w1f_crc_steps((if ((c & 1) == 1) { ((c >> 1) ^ 2197175160) } else { (c >> 1) }), al_wrap((k + 1)))
+    }
+}
+
+/// Build the 256-entry base CRC32C table T0 (byte -> CRC) as a list, accumulating in reverse.
+pub fn xa_air_rt_w1f_crc_t0(i: Val, acc: Val) -> Val {
+    if (i >= 256) {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1f_crc_t0(al_wrap((i + 1)), cons(xa_air_rt_w1f_crc_steps(i, 0), acc))
+    }
+}
+
+/// Derive the next slicing table Tk[i] = (Tk-1[i] >> 8) ^ T0[Tk-1[i] & 255] from the previous table list.
+pub fn xa_air_rt_w1f_crc_next(prev: Val, t0v: Val, acc: Val) -> Val {
+    if prev.is_none() {
+        reverse(acc)
+    } else {
+        let x = head(prev);
+        xa_air_rt_w1f_crc_next(tail(prev), t0v, cons(((x >> 8) ^ al_at(t0v, (x & 255))), acc))
+    }
+}
+
+/// Append the little-endian bytes of each u32 in ws onto acc (reversed), for the raw slicing-table data.
+pub fn xa_air_rt_w1f_crc_le_bytes(ws: Val, acc: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        let w = head(ws);
+        xa_air_rt_w1f_crc_le_bytes(tail(ws), cons(((w >> 24) & 255), cons(((w >> 16) & 255), cons(((w >> 8) & 255), cons((w & 255), acc)))))
+    }
+}
+
+/// Return the 4 KiB slicing-by-4 CRC32C table (T0..T3, 256 LE u32 each) as a raw byte list for the portable loop.
+pub fn xa_air_rt_w1f_crc_table_bytes() -> Val {
+    let t0 = xa_air_rt_w1f_crc_t0(0, None);
+    let t0v = apply(vec, t0);
+    let t1 = xa_air_rt_w1f_crc_next(t0, t0v, None);
+    let t2 = xa_air_rt_w1f_crc_next(t1, t0v, None);
+    let t3 = xa_air_rt_w1f_crc_next(t2, t0v, None);
+    reverse(xa_air_rt_w1f_crc_le_bytes(t3, xa_air_rt_w1f_crc_le_bytes(t2, xa_air_rt_w1f_crc_le_bytes(t1, xa_air_rt_w1f_crc_le_bytes(t0, None)))))
+}
+
+/// Portable CRC32C over raw bytes, chaining a finished CRC like dbt/crc32c-update: slicing-by-4 over the
+/// `rt_d_w1f_crc32c_tab` table, then a byte loop. The fallback on AArch64 and on x86-64 without SSE4.2.
+pub fn xa_air_rt_w1f_crc32c_sw_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_crc32c_sw",
+        vec![vec![sym("seed"), sym("i64")], vec![sym("base"), sym("i64")], vec![sym("len"), sym("i64")]],
+        sym("->"),
+        vec![sym("i64")],
+        vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("let*"),
+            vec![
+                vec![
+                    sym("crc"),
+                    sym("i64"),
+                    vec![sym("xor"), vec![sym("and"), sym("seed"), 4294967295], 4294967295]
+                ],
+                vec![sym("tab"), sym("i64"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1f_crc32c_tab"]]],
+                vec![sym("pos"), sym("i64"), 0]
+            ],
+            vec![
+                sym("while"),
+                vec![sym("<="), vec![sym("+"), sym("pos"), 4], sym("len")],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("x"),
+                            sym("i64"),
+                            vec![
+                                sym("xor"),
+                                sym("crc"),
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), vec![sym("+"), sym("base"), sym("pos")]], 0]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("crc"),
+                        vec![
+                            sym("xor"),
+                            vec![
+                                sym("xor"),
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i32"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("tab"), 3072]],
+                                        vec![sym("shl"), vec![sym("and"), sym("x"), 255], 2]
+                                    ]
+                                ],
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i32"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("tab"), 2048]],
+                                        vec![sym("shl"), vec![sym("and"), vec![sym("shr"), sym("x"), 8], 255], 2]
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("xor"),
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i32"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("tab"), 1024]],
+                                        vec![sym("shl"), vec![sym("and"), vec![sym("shr"), sym("x"), 16], 255], 2]
+                                    ]
+                                ],
+                                vec![
+                                    sym("zext"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i32"),
+                                        vec![sym("i64->ptr"), sym("tab")],
+                                        vec![sym("shl"), vec![sym("and"), vec![sym("shr"), sym("x"), 24], 255], 2]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("pos"), vec![sym("+"), sym("pos"), 4]]
+                ]
+            ],
+            vec![
+                sym("while"),
+                vec![sym("<"), sym("pos"), sym("len")],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("b"),
+                            sym("i64"),
+                            vec![
+                                sym("zext"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), vec![sym("+"), sym("base"), sym("pos")]], 0]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("crc"),
+                        vec![
+                            sym("xor"),
+                            vec![sym("shr"), sym("crc"), 8],
+                            vec![
+                                sym("zext"),
+                                sym("i64"),
+                                vec![
+                                    sym("load"),
+                                    sym("i32"),
+                                    vec![sym("i64->ptr"), sym("tab")],
+                                    vec![sym("shl"), vec![sym("and"), vec![sym("xor"), sym("crc"), sym("b")], 255], 2]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("pos"), vec![sym("+"), sym("pos"), 1]]
+                ]
+            ],
+            vec![sym("ret"), vec![sym("xor"), vec![sym("and"), sym("crc"), 4294967295], 4294967295]]
+        ]
+    ]
+}
+
+/// CRC32C dispatcher over raw bytes: the SSE4.2 `rt_crc32c_hw` leaf when `rt_has_sse42` is 1, else the portable
+/// `rt_crc32c_sw` loop (bit-identical, neither allocates). A flag still 0 (no static-ELF startup probe) is settled
+/// first by the leaf's probe mode; the AArch64 stub returns its first argument, 0, so it keeps the portable loop.
+pub fn xa_air_rt_w1f_crc32c_raw_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_crc32c_raw",
+        vec![vec![sym("seed"), sym("i64")], vec![sym("base"), sym("i64")], vec![sym("len"), sym("i64")]],
+        sym("->"),
+        vec![sym("i64")],
+        vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("let"),
+            vec![
+                vec![
+                    sym("f"),
+                    sym("i64"),
+                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sse42"]], 0]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("f"), 0],
+                vec![sym("set!"), sym("f"), vec![sym("call"), "rt_crc32c_hw", 0, 0, -1]]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("f"), 1],
+                vec![
+                    sym("tailcall"),
+                    "rt_crc32c_hw",
+                    vec![sym("and"), sym("seed"), 4294967295],
+                    sym("base"),
+                    sym("len")
+                ]
+            ],
+            vec![sym("tailcall"), "rt_crc32c_sw", sym("seed"), sym("base"), sym("len")]
+        ]
+    ]
+}
+
+/// Pure CRC32C builtin for u8-vec: (crc32c-u8-vec seed buf off len) -> i64.
+pub fn xa_air_rt_w1f_crc32c_u8_vec_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_crc32c_u8_vec",
+        vec![
+            vec![sym("seed_v"), sym("val")],
+            vec![sym("buf_v"), sym("val")],
+            vec![sym("off_v"), sym("val")],
+            vec![sym("len_v"), sym("val")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![
+            sym("let"),
+            vec![vec![sym("bw"), sym("i64"), vec![sym("val->i64"), sym("buf_v")]]],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), sym("bw"), 7], 5],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w1f_bad_u8v"]],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("seed_v")], 7], 0],
+                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
+                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
+                ],
+                vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![
+                sym("let"),
+                vec![vec![sym("vp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("bw"), 5]]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), vec![sym("load"), sym("i64"), sym("vp"), 0], 248], 248],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w1f_bad_u8v"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("vlen"), sym("i64"), vec![sym("load"), sym("i64"), sym("vp"), 8]],
+                        vec![sym("seed"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("seed_v")], 3]],
+                        vec![sym("off"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("off_v")], 3]],
+                        vec![sym("blen"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("len_v")], 3]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("<"), sym("off"), 0],
+                            vec![sym("<"), sym("blen"), 0],
+                            vec![sym("u>"), vec![sym("+"), sym("off"), sym("blen")], sym("vlen")]
+                        ],
+                        vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("base"), sym("i64"), vec![sym("+"), vec![sym("-"), sym("bw"), 5], 16, sym("off")]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("blen"), 0],
+                            vec![
+                                sym("ret"),
+                                vec![sym("fix-word"), vec![sym("shl"), vec![sym("and"), sym("seed"), 4294967295], 3]]
+                            ]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("crc"),
+                                    sym("i64"),
+                                    vec![sym("call"), "rt_crc32c_raw", sym("seed"), sym("base"), sym("blen")]
+                                ]
+                            ],
+                            vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("crc"), 3]]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Pure CRC32C builtin for str: (crc32c-str seed s off len) -> i64.
+pub fn xa_air_rt_w1f_crc32c_str_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_b_crc32c_str",
+        vec![
+            vec![sym("seed_v"), sym("val")],
+            vec![sym("s_v"), sym("val")],
+            vec![sym("off_v"), sym("val")],
+            vec![sym("len_v"), sym("val")]
+        ],
+        sym("->"),
+        vec![sym("val")],
+        vec![
+            sym("let"),
+            vec![vec![sym("sw"), sym("i64"), vec![sym("val->i64"), sym("s_v")]]],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), sym("sw"), 7], 2],
+                vec![sym("progn"), vec![sym("call-void"), "rt_err_not_str"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("seed_v")], 7], 0],
+                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
+                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
+                ],
+                vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("sp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("-"), sym("sw"), 2]]],
+                    vec![sym("slen"), sym("i64"), vec![sym("load"), sym("i64"), sym("sp"), 8]],
+                    vec![sym("seed"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("seed_v")], 3]],
+                    vec![sym("off"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("off_v")], 3]],
+                    vec![sym("blen"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("len_v")], 3]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("<"), sym("off"), 0],
+                        vec![sym("<"), sym("blen"), 0],
+                        vec![sym("u>"), vec![sym("+"), sym("off"), sym("blen")], sym("slen")]
+                    ],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("base"), sym("i64"), vec![sym("+"), vec![sym("-"), sym("sw"), 2], 16, sym("off")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("blen"), 0],
+                        vec![
+                            sym("ret"),
+                            vec![sym("fix-word"), vec![sym("shl"), vec![sym("and"), sym("seed"), 4294967295], 3]]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("crc"),
+                                sym("i64"),
+                                vec![sym("call"), "rt_crc32c_raw", sym("seed"), sym("base"), sym("blen")]
+                            ]
+                        ],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("crc"), 3]]]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Assembles all fd I/O and CRC32C routines into one flat list for the runtime linker.
 pub fn xa_air_rt_w1f_routines() -> Val {
     vec![
         xa_air_rt_w1f_open_flags_routine(),
@@ -871,7 +1361,14 @@ pub fn xa_air_rt_w1f_routines() -> Val {
         xa_air_rt_w1f_fd_fdatasync_routine(),
         xa_air_rt_w1f_fd_ftruncate_routine(),
         xa_air_rt_w1f_fd_fsync_dir_routine(),
-        xa_air_rt_w1f_fd_flock_routine()
+        xa_air_rt_w1f_fd_flock_routine(),
+        xa_air_rt_w1f_fallocate_routine(),
+        xa_air_rt_w1f_fd_fallocate_routine(),
+        xa_air_rt_w1f_fd_fallocate_keep_routine(),
+        xa_air_rt_w1f_crc32c_sw_routine(),
+        xa_air_rt_w1f_crc32c_raw_routine(),
+        xa_air_rt_w1f_crc32c_u8_vec_routine(),
+        xa_air_rt_w1f_crc32c_str_routine()
     ]
 }
 

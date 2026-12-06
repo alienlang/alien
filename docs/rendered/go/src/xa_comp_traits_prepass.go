@@ -2244,8 +2244,11 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "fd-pwrite") ||
 				alEqual(nm, "fd-write-append") ||
 				alEqual(nm, "fd-pwrite-u8") ||
+				alEqual(nm, "fd-pwrite-u8-slice") ||
 				alEqual(nm, "fd-fdatasync") ||
 				alEqual(nm, "fd-ftruncate") ||
+				alEqual(nm, "fd-fallocate") ||
+				alEqual(nm, "fd-fallocate-keep-size") ||
 				alEqual(nm, "fd-fsync-dir") ||
 				alEqual(nm, "fd-flock")) {
 				return "fs-rw"

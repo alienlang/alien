@@ -2466,8 +2466,11 @@ xa_op_required_cap(Hname0) ->
                             (Nm =:= "fd-pwrite") orelse
                             (Nm =:= "fd-write-append") orelse
                             (Nm =:= "fd-pwrite-u8") orelse
+                            (Nm =:= "fd-pwrite-u8-slice") orelse
                             (Nm =:= "fd-fdatasync") orelse
                             (Nm =:= "fd-ftruncate") orelse
+                            (Nm =:= "fd-fallocate") orelse
+                            (Nm =:= "fd-fallocate-keep-size") orelse
                             (Nm =:= "fd-fsync-dir") orelse
                             (Nm =:= "fd-flock")) of
                             true -> "fs-rw";

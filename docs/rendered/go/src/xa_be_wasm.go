@@ -1789,6 +1789,13 @@ func xaBeWasmStubSpecs() any {
 		[]any{"rt_call_clo", []any{"val", "i64", "ptr"}, []any{"val"}, []any{126, 126, 126}, []any{126}},
 		[]any{"rt_call_clo_vec", []any{"val", "val"}, []any{"val"}, []any{126, 126}, []any{126}},
 		[]any{"rt_sha256_blocks_shani", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
+		[]any{
+			"rt_crc32c_hw",
+			[]any{"i64", "i64", "i64"},
+			[]any{"i64"},
+			[]any{126, 126, 126},
+			[]any{126},
+		},
 		[]any{"rt_wasm_memory_size", nil, []any{"i64"}, nil, []any{126}},
 		[]any{"rt_wasm_memory_grow", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
 		[]any{
@@ -2035,6 +2042,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		),
 		"rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)),
 		("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([]any{nil, xaObjWasmUnreachable(nil)}),
+		"rt_crc32c_hw"([]any{nil, xaObjWasmI64Const(0, nil)}),
 		"rt_clone_thread"([]any{nil, xaObjWasmI64Const(-38, nil)}),
 		"rt_wasm_memory_size"([]any{[]any{126}, xaBeWasmAsm(nil, msize(), op(173), ltee(0), xaBeWasmSyncMemlim(), lget(0))}),
 		"rt_wasm_memory_grow"(

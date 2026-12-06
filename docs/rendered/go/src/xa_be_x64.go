@@ -618,7 +618,7 @@ func xaBeX64RtNogcP(rtName string) bool {
 		case 98:
 			return alEqual(rtName, "rt_big_cmp_abs")
 		case 99:
-			return (alEqual(rtName, "rt_cmp") || alEqual(rtName, "rt_cmp_i"))
+			return (alEqual(rtName, "rt_cmp") || alEqual(rtName, "rt_cmp_i") || alEqual(rtName, "rt_crc32c_hw"))
 		case 101:
 			return (alEqual(rtName, "rt_equal_bool") || alEqual(rtName, "rt_el_core"))
 		case 102:
@@ -1043,7 +1043,7 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_cstr_to_num") ||
 			alEqual(rtName, "rt_call_clo_vec")) {
 			return 2
-		} else if alEqual(rtName, "rt_call_clo") {
+		} else if (alEqual(rtName, "rt_call_clo") || alEqual(rtName, "rt_crc32c_hw")) {
 			return 3
 		} else if alEqual(rtName, "rt_clone_thread") {
 			return 4

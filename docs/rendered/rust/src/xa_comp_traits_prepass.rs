@@ -2059,8 +2059,11 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "fd-pwrite") ||
                     (nm == "fd-write-append") ||
                     (nm == "fd-pwrite-u8") ||
+                    (nm == "fd-pwrite-u8-slice") ||
                     (nm == "fd-fdatasync") ||
                     (nm == "fd-ftruncate") ||
+                    (nm == "fd-fallocate") ||
+                    (nm == "fd-fallocate-keep-size") ||
                     (nm == "fd-fsync-dir") ||
                     (nm == "fd-flock")) {
                     "fs-rw"

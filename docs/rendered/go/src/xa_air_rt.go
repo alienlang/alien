@@ -685,7 +685,7 @@ func xaAirRtParseRoutineHdr(form any) any {
 
 // Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 func xaAirRtNogcExtP(fnm any) any {
-	return alEqual(fnm, "rt_sha256_blocks_shani")
+	return (alEqual(fnm, "rt_sha256_blocks_shani") || alEqual(fnm, "rt_crc32c_hw"))
 }
 
 // Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
@@ -700,11 +700,12 @@ func xaAirRtDefaultSigs() any {
 	m_8 := xaSbPut("rt_jit_invoke_tramp", []any{"val"}, m_7)
 	m_9 := xaSbPut("rt_sb_longjmp", nil, m_8)
 	m_10 := xaSbPut("rt_sha256_blocks_shani", nil, m_9)
-	m_11 := xaSbPut("rt_b_xa_try", []any{"val"}, m_10)
-	m_12 := xaSbPut("rt_unwind_return", nil, m_11)
-	m_13 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_12)
-	m_14 := xaSbPut("xa_init_program", nil, m_13)
-	return m_14
+	m_11 := xaSbPut("rt_crc32c_hw", []any{"i64"}, m_10)
+	m_12 := xaSbPut("rt_b_xa_try", []any{"val"}, m_11)
+	m_13 := xaSbPut("rt_unwind_return", nil, m_12)
+	m_14 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_13)
+	m_15 := xaSbPut("xa_init_program", nil, m_14)
+	return m_15
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -970,6 +971,8 @@ func xaAirRtSysPalName(sname any) any {
 		return "rt_pal_sys_enosys1"
 	} else if alEqual(sname, "ftruncate") {
 		return "rt_pal_sys_enosys2"
+	} else if alEqual(sname, "fallocate") {
+		return "rt_pal_sys_enosys4"
 	} else if alEqual(sname, "fsync") {
 		return "rt_pal_sys_enosys1"
 	} else if alEqual(sname, "flock") {

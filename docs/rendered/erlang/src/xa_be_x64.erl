@@ -446,7 +446,7 @@ xa_be_x64_rt_nogc_p(RtName) ->
                             (RtName =:= "rt_arena_unwind_to") orelse
                             (RtName =:= "rt_arena_unwind_to_depth"));
                         98 -> (RtName =:= "rt_big_cmp_abs");
-                        99 -> ((RtName =:= "rt_cmp") orelse (RtName =:= "rt_cmp_i"));
+                        99 -> ((RtName =:= "rt_cmp") orelse (RtName =:= "rt_cmp_i") orelse (RtName =:= "rt_crc32c_hw"));
                         101 -> ((RtName =:= "rt_equal_bool") orelse (RtName =:= "rt_el_core"));
                         102 -> case (RtName =:= "rt_f64_unbox") of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -859,7 +859,7 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
             (RtName =:= "rt_cstr_to_num") orelse
             (RtName =:= "rt_call_clo_vec")) of
             true -> 2;
-            false -> case (RtName =:= "rt_call_clo") of
+            false -> case ((RtName =:= "rt_call_clo") orelse (RtName =:= "rt_crc32c_hw")) of
                 true -> 3;
                 false -> case (RtName =:= "rt_clone_thread") of
                     true -> 4;

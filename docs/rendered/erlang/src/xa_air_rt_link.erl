@@ -122,7 +122,8 @@ xa_air_rt_add_tramp_lbls(M) ->
     _Th9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", nil, 1], _Th8),
     _Th10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", nil, 1], _Th9),
     _Th11 = xa_sb_put("xa_init_program", ["xa_init_program", nil, 0], _Th10),
-    xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11).
+    _Th12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11),
+    xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", nil, 3], _Th12).
 
 %% Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
 xa_air_rt_full_merged_forms_for(Target) ->
@@ -521,6 +522,11 @@ xa_air_rt_bclo_table() ->
             ["fd_pwrite_u8", 5],
             ["fd_fdatasync", 1],
             ["fd_ftruncate", 2],
+            ["fd_fallocate", 3],
+            ["fd_fallocate_keep_size", 3],
+            ["fd_pwrite_u8_slice", 5, "rt_b_fd_pwrite_u8"],
+            ["crc32c_u8_vec", 4],
+            ["crc32c_str", 4],
             ["fd_fsync_dir", 1],
             ["fd_flock", 2],
             ["fd_mmap_ro", 3],
@@ -2010,6 +2016,7 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_jit_invoke_tramp",
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
+        "rt_crc32c_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2114,6 +2121,7 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_proc_tab",
         "rt_has_avx2_fma",
         "rt_has_sha_ni",
+        "rt_has_sse42",
         "rt_mmap_tab",
         "rt_uring_tab"
     ],
@@ -2352,7 +2360,8 @@ xa_air_rt_m4b_selftest() ->
         _Th9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", nil, 1], _Th8),
         _Th10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", nil, 1], _Th9),
         _Th11 = xa_sb_put("xa_init_program", ["xa_init_program", nil, 0], _Th10),
-        xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11)
+        _Th12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11),
+        xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", nil, 3], _Th12)
     end,
     E2 = case ((Lmap =:= LoweredLmap) andalso
         (al_cdr(xa_sb_get("rt_b_sha256", Lmap)) =:= ["rt_b_sha256", nil, 1]) andalso

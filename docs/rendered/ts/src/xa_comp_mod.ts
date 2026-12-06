@@ -14824,8 +14824,9 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_75 = xaRtDataQ("m4b_opt_sfile", 0n, __th_74);
   const __th_76 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_75);
   const __th_77 = xaRtDataQ("rt_has_sha_ni", 0n, __th_76);
-  const __th_78 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_77);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_78);
+  const __th_78 = xaRtDataQ("rt_has_sse42", 0n, __th_77);
+  const __th_79 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_78);
+  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_79);
 }
 
 /** Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align. */
@@ -15298,6 +15299,7 @@ export function xaAirM4bTrampCliHelpersIr(acc: unknown): unknown {
   return xaAsm(
     acc,
     label("m4b_detect_cpu_features"),
+    call("m4b_detect_sse42"),
     push(3n),
     movRi(0n, 0n),
     movRipr("rt_has_avx2_fma", 0n),
@@ -17168,12 +17170,12 @@ export function xaAirM4bTrampParSbIr(acc: unknown): unknown {
 }
 
 /**
- * Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+ * Emit the SSE4.2 `rt_crc32c_hw` leaf, then the M4b x86-64 SHA-NI multi-block SHA-256 trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
  * Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
  */
 export function xaAirM4bTrampShaniIr(acc: unknown): unknown {
   return xaAsm(
-    acc,
+    xaRtCrc32cHwOnto(acc),
     label("rt_sha256_blocks_shani"),
     cmpRi(2n, 0n),
     jcc("le", ".Lm4b_shani_ret"),

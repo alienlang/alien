@@ -15800,8 +15800,9 @@ xa_air_m4b_rt_data_scalars(Acc) ->
     _Th75 = xa_rt_data_q("m4b_opt_sfile", 0, _Th74),
     _Th76 = xa_rt_data_q("rt_has_avx2_fma", 0, _Th75),
     _Th77 = xa_rt_data_q("rt_has_sha_ni", 0, _Th76),
-    _Th78 = xa_rt_data_q("rt_nur_rsv_base", 0, _Th77),
-    xa_rt_data_q("rt_nur_rsv_end", 0, _Th78).
+    _Th78 = xa_rt_data_q("rt_has_sse42", 0, _Th77),
+    _Th79 = xa_rt_data_q("rt_nur_rsv_base", 0, _Th78),
+    xa_rt_data_q("rt_nur_rsv_end", 0, _Th79).
 
 %% Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 xa_air_m4b_rt_data_cstrs(Acc) ->
@@ -16260,6 +16261,7 @@ xa_air_m4b_tramp_cli_helpers_ir(Acc) ->
     xa_asm(
         Acc,
         label("m4b_detect_cpu_features"),
+        call("m4b_detect_sse42"),
         push(3),
         mov_ri(0, 0),
         mov_ripr("rt_has_avx2_fma", 0),
@@ -18102,11 +18104,11 @@ xa_air_m4b_tramp_par_sb_ir(Acc) ->
         ret()
     ).
 
-%% Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+%% Emit the SSE4.2 `rt_crc32c_hw` leaf, then the M4b x86-64 SHA-NI multi-block SHA-256 trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 %% Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
 xa_air_m4b_tramp_shani_ir(Acc) ->
     xa_asm(
-        Acc,
+        xa_rt_crc32c_hw_onto(Acc),
         label("rt_sha256_blocks_shani"),
         cmp_ri(2, 0),
         jcc("le", ".Lm4b_shani_ret"),

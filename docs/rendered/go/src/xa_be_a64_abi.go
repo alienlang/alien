@@ -278,7 +278,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_slice_chk") ||
 				alEqual(rtName, "rt_b_map_has") ||
 				alEqual(rtName, "rt_b_map_get") ||
-				alEqual(rtName, "rt_f64_unbox"))
+				alEqual(rtName, "rt_f64_unbox") ||
+				alEqual(rtName, "rt_crc32c_hw"))
 		case 13:
 			return (alEqual(rtName, "rt_b_fx_sub_v") ||
 				alEqual(rtName, "rt_b_f64_vecp") ||
@@ -497,7 +498,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				return 2
 			} else if (alEqual(rtName, "rt_b_map_put") ||
 				alEqual(rtName, "rt_b_vec_set") ||
-				alEqual(rtName, "rt_slice_chk")) {
+				alEqual(rtName, "rt_slice_chk") ||
+				alEqual(rtName, "rt_crc32c_hw")) {
 				return 3
 			} else if alEqual(rtName, "rt_alloc_clo") {
 				return 4

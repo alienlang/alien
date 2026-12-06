@@ -987,7 +987,7 @@
           (equal nm "fstat") (equal nm "stat") (equal nm "lstat") (equal nm "unlinkat")
           (equal nm "unlink") (equal nm "mkdirat") (equal nm "mkdir") (equal nm "renameat")
           (equal nm "rename") (equal nm "getdents64") (equal nm "readlinkat") (equal nm "getcwd")
-          (equal nm "ftruncate") (equal nm "lseek"))
+          (equal nm "ftruncate") (equal nm "fallocate") (equal nm "lseek"))
     (cat "unsupported on " (if wasi "wasm32-wasi" "wasm32") ": filesystem access ("
          (cond ((equal nm "openat") "open") ((equal nm "statx") "stat") (t nm)) ")")
     (cat "unsupported on wasm32: syscall " nm)))

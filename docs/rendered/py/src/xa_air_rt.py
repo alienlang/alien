@@ -458,7 +458,7 @@ def xa_air_rt_parse_routine_hdr(form):
 
 # Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 def xa_air_rt_nogc_ext_p(fnm):
-    return al_equal(fnm, "rt_sha256_blocks_shani")
+    return (al_equal(fnm, "rt_sha256_blocks_shani") or al_equal(fnm, "rt_crc32c_hw"))
 
 # Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 def xa_air_rt_default_sigs():
@@ -472,11 +472,12 @@ def xa_air_rt_default_sigs():
     m_8 = xa_sb_put("rt_jit_invoke_tramp", ["val"], m_7)
     m_9 = xa_sb_put("rt_sb_longjmp", None, m_8)
     m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9)
-    m_11 = xa_sb_put("rt_b_xa_try", ["val"], m_10)
-    m_12 = xa_sb_put("rt_unwind_return", None, m_11)
-    m_13 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_12)
-    m_14 = xa_sb_put("xa_init_program", None, m_13)
-    return m_14
+    m_11 = xa_sb_put("rt_crc32c_hw", ["i64"], m_10)
+    m_12 = xa_sb_put("rt_b_xa_try", ["val"], m_11)
+    m_13 = xa_sb_put("rt_unwind_return", None, m_12)
+    m_14 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_13)
+    m_15 = xa_sb_put("xa_init_program", None, m_14)
+    return m_15
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):
@@ -724,6 +725,8 @@ def xa_air_rt_sys_pal_name(sname):
         return "rt_pal_sys_enosys1"
     elif al_equal(sname, "ftruncate"):
         return "rt_pal_sys_enosys2"
+    elif al_equal(sname, "fallocate"):
+        return "rt_pal_sys_enosys4"
     elif al_equal(sname, "fsync"):
         return "rt_pal_sys_enosys1"
     elif al_equal(sname, "flock"):

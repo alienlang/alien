@@ -2509,6 +2509,8 @@ func xaBeA64SysNum(sname any) any {
 		return 38
 	} else if alEqual(sname, "ftruncate") {
 		return 46
+	} else if alEqual(sname, "fallocate") {
+		return 47
 	} else if alEqual(sname, "chdir") {
 		return 49
 	} else if alEqual(sname, "fchmod") {

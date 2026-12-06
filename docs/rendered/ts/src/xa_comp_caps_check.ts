@@ -1490,7 +1490,9 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
           } else if (((al_equal(argc, 1n) && al_truthy(xaUqRo1argP(bhn))) ||
             (al_equal(argc, 2n) && al_truthy(xaUqRo2argP(bhn))) ||
             (al_equal(argc, 3n) &&
-              al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))))) {
+              al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
+            (al_equal(argc, 4n) && al_equal(bhn, "crc32c-u8-vec")) ||
+            (al_equal(argc, 5n) && al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice"))))) {
             return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);
           } else {
             const tidx = xaUqUpdTargetIdx(bhn, argc);

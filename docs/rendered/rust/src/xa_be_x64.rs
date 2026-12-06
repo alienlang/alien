@@ -638,7 +638,7 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                 (rt_name == "rt_big_cmp_abs")
             }
             99 => {
-                ((rt_name == "rt_cmp") || (rt_name == "rt_cmp_i"))
+                ((rt_name == "rt_cmp") || ((rt_name == "rt_cmp_i") || (rt_name == "rt_crc32c_hw")))
             }
             101 => {
                 ((rt_name == "rt_equal_bool") || (rt_name == "rt_el_core"))
@@ -1091,7 +1091,7 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_cstr_to_num") ||
                 (rt_name == "rt_call_clo_vec")) {
                 2
-            } else if (rt_name == "rt_call_clo") {
+            } else if ((rt_name == "rt_call_clo") || (rt_name == "rt_crc32c_hw")) {
                 3
             } else if (rt_name == "rt_clone_thread") {
                 4

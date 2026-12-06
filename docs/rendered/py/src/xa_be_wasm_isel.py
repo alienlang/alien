@@ -1512,6 +1512,7 @@ def xa_be_wasm_unsup_sys_msg(nm, wasi):
         al_equal(nm, "readlinkat") or
         al_equal(nm, "getcwd") or
         al_equal(nm, "ftruncate") or
+        al_equal(nm, "fallocate") or
         al_equal(nm, "lseek")):
         return ("unsupported on " + ("wasm32-wasi" if al_truthy(wasi) else "wasm32") + ": filesystem access (" + ("open" if al_equal(nm, "openat") else ("stat" if al_equal(nm, "statx") else nm)) + ")")
     else:

@@ -1471,6 +1471,7 @@
     ((equal sname "unlinkat") 35)
     ((equal sname "renameat") 38)
     ((equal sname "ftruncate") 46)
+    ((equal sname "fallocate") 47)
     ((equal sname "chdir") 49)
     ((equal sname "fchmod") 52)
     ((equal sname "fchmodat") 53)

@@ -1292,7 +1292,7 @@
                (104 (case n
                       (10 (equal lbl "rt_hs_next"))
                       (11 (equal lbl "rt_hs_slots"))
-                      (12 (equal lbl "rt_hash_seed"))
+                      (12 (or (equal lbl "rt_hash_seed") (equal lbl "rt_has_sse42")))
                       (13 (equal lbl "rt_has_sha_ni"))
                       (15 (equal lbl "rt_has_avx2_fma"))
                       (else nil)))

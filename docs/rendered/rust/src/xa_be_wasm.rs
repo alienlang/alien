@@ -1530,6 +1530,7 @@ pub fn xa_be_wasm_stub_specs() -> Val {
         vec!["rt_call_clo", vec!["val", "i64", "ptr"], vec!["val"], vec![126, 126, 126], vec![126]],
         vec!["rt_call_clo_vec", vec!["val", "val"], vec!["val"], vec![126, 126], vec![126]],
         vec!["rt_sha256_blocks_shani", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+        vec!["rt_crc32c_hw", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
         vec!["rt_wasm_memory_size", None, vec!["i64"], None, vec![126]],
         vec!["rt_wasm_memory_grow", vec!["i64"], vec!["i64"], vec![126], vec![126]],
         vec!["rt_wasm_host_write", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
@@ -1619,7 +1620,7 @@ pub fn xa_be_wasm_stub_body(nm: Val, mc: Val) -> Val {
             vec![126],
             xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put(HashMap::new(), "ta", 3), mc), ricall(xa_be_wasm_clo_type()))
         ]
-    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))(vec![None, xa_obj_wasm_unreachable(None)]), "rt_clone_thread"(vec![None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"(vec![vec![126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
+    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))(vec![None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"(vec![None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"(vec![None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"(vec![vec![126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
         vec![
             vec![127],
             xa_be_wasm_asm(None, lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), if_(64), msize(), op(173), xa_be_wasm_sync_memlim(), end(), lget(1), op(172))

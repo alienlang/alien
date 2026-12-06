@@ -1092,6 +1092,10 @@ func xaBuiltinInfoC(name any) any {
 		return []any{2, "rt_b_char_code_at", "rt_clo_char_code_at"}
 	} else if alEqual(name, "cli-args") {
 		return []any{0, "rt_b_cli_args", "rt_clo_cli_args"}
+	} else if alEqual(name, "crc32c-u8-vec") {
+		return []any{4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"}
+	} else if alEqual(name, "crc32c-str") {
+		return []any{4, "rt_b_crc32c_str", "rt_clo_crc32c_str"}
 	} else {
 		return nil
 	}
@@ -1379,10 +1383,16 @@ func xaBuiltinInfoFd(name any) any {
 		return []any{3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"}
 	} else if alEqual(name, "fd-pwrite-u8") {
 		return []any{5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"}
+	} else if alEqual(name, "fd-pwrite-u8-slice") {
+		return []any{5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8_slice"}
 	} else if alEqual(name, "fd-fdatasync") {
 		return []any{1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"}
 	} else if alEqual(name, "fd-ftruncate") {
 		return []any{2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"}
+	} else if alEqual(name, "fd-fallocate") {
+		return []any{3, "rt_b_fd_fallocate", "rt_clo_fd_fallocate"}
+	} else if alEqual(name, "fd-fallocate-keep-size") {
+		return []any{3, "rt_b_fd_fallocate_keep_size", "rt_clo_fd_fallocate_keep_size"}
 	} else if alEqual(name, "fd-fsync-dir") {
 		return []any{1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"}
 	} else if alEqual(name, "fd-flock") {
@@ -3899,7 +3909,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 4) {
-		if alTruthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes")) {
+		if alTruthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str")) {
 			return 1
 		} else {
 			return 0

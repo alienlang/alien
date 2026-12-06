@@ -244,7 +244,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                                             al_equal(rt_name, "rt_slice_chk") or
                                             (
                                                 al_equal(rt_name, "rt_b_map_has") or
-                                                (al_equal(rt_name, "rt_b_map_get") or al_equal(rt_name, "rt_f64_unbox"))
+                                                (
+                                                    al_equal(rt_name, "rt_b_map_get") or
+                                                    (al_equal(rt_name, "rt_f64_unbox") or al_equal(rt_name, "rt_crc32c_hw"))
+                                                )
                                             )
                                         )
                                     )
@@ -524,7 +527,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 return 2
             elif (al_equal(rt_name, "rt_b_map_put") or
                 al_equal(rt_name, "rt_b_vec_set") or
-                al_equal(rt_name, "rt_slice_chk")):
+                al_equal(rt_name, "rt_slice_chk") or
+                al_equal(rt_name, "rt_crc32c_hw")):
                 return 3
             elif al_equal(rt_name, "rt_alloc_clo"):
                 return 4

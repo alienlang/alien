@@ -2345,7 +2345,7 @@ function xaBeA64PeepAligned8LblP(lbl) {
                   }
                   case 12n:
                   {
-                    return al_equal(lbl, "rt_hash_seed");
+                    return (al_equal(lbl, "rt_hash_seed") || al_equal(lbl, "rt_has_sse42"));
                   }
                   case 13n:
                   {

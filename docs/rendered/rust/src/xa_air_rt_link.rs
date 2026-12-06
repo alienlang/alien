@@ -169,7 +169,8 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
     let __th_10 = xa_sb_put("rt_lib_run_init_on_tc", vec!["rt_lib_run_init_on_tc", None, 1], __th_9);
     let __th_11 = xa_sb_put("xa_init_program", vec!["xa_init_program", None, 0], __th_10);
-    xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11)
+    let __th_12 = xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11);
+    xa_sb_put("rt_crc32c_hw", vec!["rt_crc32c_hw", None, 3], __th_12)
 }
 
 /// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
@@ -559,6 +560,11 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["fd_pwrite_u8", 5],
         vec!["fd_fdatasync", 1],
         vec!["fd_ftruncate", 2],
+        vec!["fd_fallocate", 3],
+        vec!["fd_fallocate_keep_size", 3],
+        vec!["fd_pwrite_u8_slice", 5, "rt_b_fd_pwrite_u8"],
+        vec!["crc32c_u8_vec", 4],
+        vec!["crc32c_str", 4],
         vec!["fd_fsync_dir", 1],
         vec!["fd_flock", 2],
         vec!["fd_mmap_ro", 3],
@@ -1920,6 +1926,7 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_jit_invoke_tramp",
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
+        "rt_crc32c_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2024,6 +2031,7 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_proc_tab",
         "rt_has_avx2_fma",
         "rt_has_sha_ni",
+        "rt_has_sse42",
         "rt_mmap_tab",
         "rt_uring_tab"
     ];
@@ -2254,7 +2262,8 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
         let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
         let __th_10 = xa_sb_put("rt_lib_run_init_on_tc", vec!["rt_lib_run_init_on_tc", None, 1], __th_9);
         let __th_11 = xa_sb_put("xa_init_program", vec!["xa_init_program", None, 0], __th_10);
-        xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11)
+        let __th_12 = xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11);
+        xa_sb_put("rt_crc32c_hw", vec!["rt_crc32c_hw", None, 3], __th_12)
     };
     let e2 = if ((lmap == lowered_lmap) &&
             (tail(xa_sb_get("rt_b_sha256", lmap)) == vec!["rt_b_sha256", None, 1]) &&

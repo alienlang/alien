@@ -2656,10 +2656,20 @@ def xa_air_l_rt_builtin_lo(hn):
         return [3, 3, "rt_b_fd_pread_u8", "fs-ro"]
     elif al_equal(hn, "fd-pwrite-u8"):
         return [5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
+    elif al_equal(hn, "fd-pwrite-u8-slice"):
+        return [5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
+    elif al_equal(hn, "crc32c-u8-vec"):
+        return [4, 4, "rt_b_crc32c_u8_vec", None]
+    elif al_equal(hn, "crc32c-str"):
+        return [4, 4, "rt_b_crc32c_str", None]
     elif al_equal(hn, "fd-fdatasync"):
         return [1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     elif al_equal(hn, "fd-ftruncate"):
         return [2, 2, "rt_b_fd_ftruncate", "fs-rw"]
+    elif al_equal(hn, "fd-fallocate"):
+        return [3, 3, "rt_b_fd_fallocate", "fs-rw"]
+    elif al_equal(hn, "fd-fallocate-keep-size"):
+        return [3, 3, "rt_b_fd_fallocate_keep_size", "fs-rw"]
     elif al_equal(hn, "fd-fsync-dir"):
         return [1, 1, "rt_b_fd_fsync_dir", "fs-rw"]
     elif al_equal(hn, "fd-flock"):

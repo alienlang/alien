@@ -2109,8 +2109,11 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "fd-pwrite") ||
           al_equal(nm, "fd-write-append") ||
           al_equal(nm, "fd-pwrite-u8") ||
+          al_equal(nm, "fd-pwrite-u8-slice") ||
           al_equal(nm, "fd-fdatasync") ||
           al_equal(nm, "fd-ftruncate") ||
+          al_equal(nm, "fd-fallocate") ||
+          al_equal(nm, "fd-fallocate-keep-size") ||
           al_equal(nm, "fd-fsync-dir") ||
           al_equal(nm, "fd-flock"))) {
           return "fs-rw";

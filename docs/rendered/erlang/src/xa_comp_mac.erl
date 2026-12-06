@@ -895,7 +895,13 @@ xa_builtin_info_c(Name) ->
                                             true -> [2, "rt_b_char_code_at", "rt_clo_char_code_at"];
                                             false -> case (Name =:= "cli-args") of
                                                 true -> [0, "rt_b_cli_args", "rt_clo_cli_args"];
-                                                false -> nil
+                                                false -> case (Name =:= "crc32c-u8-vec") of
+                                                    true -> [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"];
+                                                    false -> case (Name =:= "crc32c-str") of
+                                                        true -> [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"];
+                                                        false -> nil
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -1255,33 +1261,42 @@ xa_builtin_info_fd(Name) ->
                                 true -> [3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"];
                                 false -> case (Name =:= "fd-pwrite-u8") of
                                     true -> [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"];
-                                    false -> case (Name =:= "fd-fdatasync") of
-                                        true -> [1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"];
-                                        false -> case (Name =:= "fd-ftruncate") of
-                                            true -> [2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"];
-                                            false -> case (Name =:= "fd-fsync-dir") of
-                                                true -> [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
-                                                false -> case (Name =:= "fd-flock") of
-                                                    true -> [2, "rt_b_fd_flock", "rt_clo_fd_flock"];
-                                                    false -> case (Name =:= "fd-mmap-ro") of
-                                                        true -> [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"];
-                                                        false -> case (Name =:= "fd-munmap") of
-                                                            true -> [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"];
-                                                            false -> case (Name =:= "fd-mmap-len") of
-                                                                true -> [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"];
-                                                                false -> case (Name =:= "fd-mmap-read-u8") of
-                                                                    true -> [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"];
-                                                                    false -> case (Name =:= "fd-mmap-read-i64") of
-                                                                        true -> [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"];
-                                                                        false -> case (Name =:= "fd-mmap-read-i64-vec") of
-                                                                            true -> [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
-                                                                            false -> case (Name =:= "fd-mmap-read-f64-vec") of
-                                                                                true -> [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
-                                                                                false -> case (Name =:= "fd-mmap-read-i32-vec") of
-                                                                                    true -> [3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"];
-                                                                                    false -> case (Name =:= "fd-mmap-read-f32-vec") of
-                                                                                        true -> [3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"];
-                                                                                        false -> nil
+                                    false -> case (Name =:= "fd-pwrite-u8-slice") of
+                                        true -> [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8_slice"];
+                                        false -> case (Name =:= "fd-fdatasync") of
+                                            true -> [1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"];
+                                            false -> case (Name =:= "fd-ftruncate") of
+                                                true -> [2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"];
+                                                false -> case (Name =:= "fd-fallocate") of
+                                                    true -> [3, "rt_b_fd_fallocate", "rt_clo_fd_fallocate"];
+                                                    false -> case (Name =:= "fd-fallocate-keep-size") of
+                                                        true -> [3, "rt_b_fd_fallocate_keep_size", "rt_clo_fd_fallocate_keep_size"];
+                                                        false -> case (Name =:= "fd-fsync-dir") of
+                                                            true -> [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
+                                                            false -> case (Name =:= "fd-flock") of
+                                                                true -> [2, "rt_b_fd_flock", "rt_clo_fd_flock"];
+                                                                false -> case (Name =:= "fd-mmap-ro") of
+                                                                    true -> [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"];
+                                                                    false -> case (Name =:= "fd-munmap") of
+                                                                        true -> [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"];
+                                                                        false -> case (Name =:= "fd-mmap-len") of
+                                                                            true -> [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"];
+                                                                            false -> case (Name =:= "fd-mmap-read-u8") of
+                                                                                true -> [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"];
+                                                                                false -> case (Name =:= "fd-mmap-read-i64") of
+                                                                                    true -> [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"];
+                                                                                    false -> case (Name =:= "fd-mmap-read-i64-vec") of
+                                                                                        true -> [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
+                                                                                        false -> case (Name =:= "fd-mmap-read-f64-vec") of
+                                                                                            true -> [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
+                                                                                            false -> case (Name =:= "fd-mmap-read-i32-vec") of
+                                                                                                true -> [3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"];
+                                                                                                false -> case (Name =:= "fd-mmap-read-f32-vec") of
+                                                                                                    true -> [3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"];
+                                                                                                    false -> nil
+                                                                                                end
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -3868,7 +3883,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                         false -> 0
                     end;
                     false -> case (Argc =:= 4) of
-                        true -> case al_truthy(xa_str_in(Hname, ["bytes-find-byte-in", "sys-fd-write-bytes"])) of
+                        true -> case al_truthy(xa_str_in(Hname, ["bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str"])) of
                             true -> 1;
                             false -> 0
                         end;

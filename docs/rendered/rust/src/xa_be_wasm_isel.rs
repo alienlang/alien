@@ -1540,6 +1540,7 @@ pub fn xa_be_wasm_unsup_sys_msg(nm: Val, wasi: Val) -> Val {
         (nm == "readlinkat") ||
         (nm == "getcwd") ||
         (nm == "ftruncate") ||
+        (nm == "fallocate") ||
         (nm == "lseek")) {
         concat("unsupported on ", (if al_truthy(&(wasi)) { "wasm32-wasi" } else { "wasm32" }), ": filesystem access (", (if (nm == "openat") { "open" } else { (if (nm == "statx") { "stat" } else { nm }) }), ")")
     } else {

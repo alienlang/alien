@@ -241,7 +241,8 @@
     (list 'lbl "a64_bench_t0") (list 'zeros 16)
     (list 'lbl "a64_bench_t1") (list 'zeros 16)
     (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
-    (list 'lbl "rt_has_sha_ni") (list 'u64 0)))
+    (list 'lbl "rt_has_sha_ni") (list 'u64 0)
+    (list 'lbl "rt_has_sse42") (list 'u64 2)))
 
 ;; Emit core runtime globals followed by an empty `rt_jit_symtab` terminator.
 (def xa-be-a64-rt-data-globals ()
@@ -2597,4 +2598,7 @@
     (list 'br 16)
     ;; AArch64 stub for x86-64 SHA-NI multi-block trampoline (unreachable since rt_has_sha_ni == 0 on AArch64)
     (list 'lbl "rt_sha256_blocks_shani")
+    (list 'ret)
+    ;; AArch64 stub for the x86-64 SSE4.2 CRC32C leaf: its probe mode returns x0 (0), so the portable loop is kept
+    (list 'lbl "rt_crc32c_hw")
     (list 'ret)))

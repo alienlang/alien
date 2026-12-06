@@ -1497,6 +1497,7 @@ export function xaBeWasmStubSpecs(): unknown {
     ["rt_call_clo", ["val", "i64", "ptr"], ["val"], [126n, 126n, 126n], [126n]],
     ["rt_call_clo_vec", ["val", "val"], ["val"], [126n, 126n], [126n]],
     ["rt_sha256_blocks_shani", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
+    ["rt_crc32c_hw", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
     ["rt_wasm_memory_size", null, ["i64"], null, [126n]],
     ["rt_wasm_memory_grow", ["i64"], ["i64"], [126n], [126n]],
     ["rt_wasm_host_write", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
@@ -1580,7 +1581,7 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
       [126n],
       xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(0n), lget(2n), op(167n), lget(1n), op(167n), xaBeWasmLoadCloIndex(0n, mapPut(new Map(), "ta", 3n), mc), ricall(xaBeWasmCloType()))
     ]
-  ), "rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([null, xaObjWasmUnreachable(null)]), "rt_clone_thread"([null, xaObjWasmI64Const(-38n, null)]), "rt_wasm_memory_size"([[126n], xaBeWasmAsm(null, msize(), op(173n), ltee(0n), xaBeWasmSyncMemlim(), lget(0n))]), "rt_wasm_memory_grow"(
+  ), "rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([null, xaObjWasmUnreachable(null)]), "rt_crc32c_hw"([null, xaObjWasmI64Const(0n, null)]), "rt_clone_thread"([null, xaObjWasmI64Const(-38n, null)]), "rt_wasm_memory_size"([[126n], xaBeWasmAsm(null, msize(), op(173n), ltee(0n), xaBeWasmSyncMemlim(), lget(0n))]), "rt_wasm_memory_grow"(
     [
       [127n],
       xaBeWasmAsm(null, lget(0n), op(167n), mgrow(), ltee(1n), i32(-1n), op(71n), if_(64n), msize(), op(173n), xaBeWasmSyncMemlim(), end(), lget(1n), op(172n))

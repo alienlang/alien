@@ -384,7 +384,9 @@ function xaBeA64RtDataGlobalsBase() {
     [sym("lbl"), "rt_has_avx2_fma"],
     [sym("u64"), 1n],
     [sym("lbl"), "rt_has_sha_ni"],
-    [sym("u64"), 0n]
+    [sym("u64"), 0n],
+    [sym("lbl"), "rt_has_sse42"],
+    [sym("u64"), 2n]
   ];
 }
 
@@ -2912,6 +2914,8 @@ function xaBeA64TrampSbIrP4() {
     [sym("ldr-x"), 16n, 28n, 360n],
     [sym("br"), 16n],
     [sym("lbl"), "rt_sha256_blocks_shani"],
+    [sym("ret")],
+    [sym("lbl"), "rt_crc32c_hw"],
     [sym("ret")]
   ];
 }

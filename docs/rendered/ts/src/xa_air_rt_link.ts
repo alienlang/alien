@@ -200,7 +200,8 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
   const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
   const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
-  return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
+  const __th_12 = xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
+  return xaSbPut("rt_crc32c_hw", ["rt_crc32c_hw", null, 3n], __th_12);
 }
 
 /** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets. */
@@ -590,6 +591,11 @@ export function xaAirRtBcloTable(): unknown {
     ["fd_pwrite_u8", 5n],
     ["fd_fdatasync", 1n],
     ["fd_ftruncate", 2n],
+    ["fd_fallocate", 3n],
+    ["fd_fallocate_keep_size", 3n],
+    ["fd_pwrite_u8_slice", 5n, "rt_b_fd_pwrite_u8"],
+    ["crc32c_u8_vec", 4n],
+    ["crc32c_str", 4n],
     ["fd_fsync_dir", 1n],
     ["fd_flock", 2n],
     ["fd_mmap_ro", 3n],
@@ -1916,6 +1922,7 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_jit_invoke_tramp",
     "rt_sb_longjmp",
     "rt_sha256_blocks_shani",
+    "rt_crc32c_hw",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",
@@ -2020,6 +2027,7 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_proc_tab",
     "rt_has_avx2_fma",
     "rt_has_sha_ni",
+    "rt_has_sse42",
     "rt_mmap_tab",
     "rt_uring_tab"
   ];
@@ -2266,7 +2274,8 @@ export function xaAirRtM4bSelftest(): unknown {
     const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
     const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
     const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
-    return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
+    const __th_12 = xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
+    return xaSbPut("rt_crc32c_hw", ["rt_crc32c_hw", null, 3n], __th_12);
   })();
   const e2 = (
     (al_equal(lmap, loweredLmap) &&

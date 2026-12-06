@@ -125,7 +125,8 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_slice_chk") orelse
                     (RtName =:= "rt_b_map_has") orelse
                     (RtName =:= "rt_b_map_get") orelse
-                    (RtName =:= "rt_f64_unbox"));
+                    (RtName =:= "rt_f64_unbox") orelse
+                    (RtName =:= "rt_crc32c_hw"));
                 13 -> ((RtName =:= "rt_b_fx_sub_v") orelse
                     (RtName =:= "rt_b_f64_vecp") orelse
                     (RtName =:= "rt_b_i64_vecp") orelse
@@ -325,7 +326,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                         true -> 2;
                         false -> case ((RtName =:= "rt_b_map_put") orelse
                             (RtName =:= "rt_b_vec_set") orelse
-                            (RtName =:= "rt_slice_chk")) of
+                            (RtName =:= "rt_slice_chk") orelse
+                            (RtName =:= "rt_crc32c_hw")) of
                             true -> 3;
                             false -> case (RtName =:= "rt_alloc_clo") of
                                 true -> 4;
