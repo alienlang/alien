@@ -568,12 +568,12 @@
   ;; Fast private byte-size accumulator for validated DbVal vector (returns -1 to delegate error diagnostics).
   (def- w-vals-size-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
     (cond
-      ((fx> acc (dbt/DB-MAX-ROW-BYTES)) -1)
+      ((fx> acc 4194304) -1)
       ((fx>= i n) acc)
       (t
        (match (at vs i)
          ((dbt/DbInt x)
-          (if (and (fx>= x (dbt/DB-I61-MIN)) (fx<= x (dbt/DB-I61-MAX)))
+          (if (and (fx>= x -1152921504606846976) (fx<= x 1152921504606846975))
             (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 9))
             -1))
          (dbt/DbNull (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 1)))
@@ -749,7 +749,8 @@
   (def wal-put-frame-size ((pk i64) (row dbt/DbRow)) -> i64
     (let* ((vs (dbt/dbrow-vals row))
            (ncols (len vs)))
-      (if (and (fx= (dbt/dbrow-pk row) pk) (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)) (fx<= ncols 65535))
+      (if (and (fx= (dbt/dbrow-pk row) pk) (fx>= pk -1152921504606846976) (fx<= pk 1152921504606846975)
+               (fx<= ncols 65535))
         (let ((rlen (w-vals-size-loop vs 0 ncols 14)))
           (if (or (fx< rlen 0) (fx> (fx+ 21 rlen) (WAL-MAX-FRAME-BYTES))) -1 (fx+ 57 rlen)))
         -1)))
@@ -767,12 +768,20 @@
       ((dbt/DbText ts) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 4)) (len ts)) ts))
       ((dbt/DbBytes bs) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 5)) (len bs)) bs))))
 
-  ;; Append row values vs[i..n) to the affine builder via sb-push-dbval.
+  ;; Append row values vs[i..n) to the affine builder: a DbInt inline (tag plus low byte, then the upper 7 bytes),
+  ;; any other kind through sb-push-dbval.
   (def- sb-push-dbvals ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (sb-push-dbvals (sb-push-dbval sb (at vs i)) vs (fx+ i 1) n)))
+    (if (fx>= i n)
+      sb
+      (let ((v (at vs i)))
+        (match v
+          ((dbt/DbInt x)
+           (sb-push-dbvals (strbuf-push-u56! (strbuf-push-u16! sb (fxor 2 (fxshl (fxand x 255) 8))) (fxshr x 8))
+                           vs (fx+ i 1) n))
+          (_ (sb-push-dbvals (sb-push-dbval sb v) vs (fx+ i 1) n))))))
 
-  ;; Append the header CRC and the PUT payload: op byte, u32 table id and u32 pk width (one 56-bit and one 16-bit
-  ;; store), i61 pk, u32 row length, then the row (u32 schema version, i61 pk, u16 column count, values).
+  ;; Append the header CRC slot hcrc and the PUT payload: op byte, u32 table id and u32 pk width (one 56-bit and one
+  ;; 16-bit store), i61 pk, u32 row length, then the row (u32 schema version, i61 pk, u16 column count, values).
   (def- sb-put-payload ((sb !strbuf) (hcrc i64) (snap st/DbSnap) (tid i64) (pk i64) (row dbt/DbRow) (plen i64))
       -> !strbuf
     (let* ((vs (dbt/dbrow-vals row))
@@ -793,36 +802,27 @@
           ncols)
         vs 0 ncols)))
 
-  ;; Append the payload CRC32C (chained from hcrc over the header CRC and payload) and return the finished frame.
-  (def- sb-seal-frame ((sb !strbuf) (hcrc i64) (plen i64)) -> str
-    (let ((pcrc (crc32c-str hcrc (strbuf-to-str sb) 28 (fx+ 4 plen))))
-      (strbuf-to-str (strbuf-push-u32! sb pcrc))))
-
-  ;; Header CRC32C of a WAL-F-SINGLE-OP frame from its three variable fields (five Slicing-by-4 folds over tbl, no
-  ;; buffer): "ADBF", the opcode, lsn, tx-id and plen in frame byte order.
-  (def- single-op-hcrc ((tbl i64-vec) (lsn i64) (tx-id i64) (plen i64)) -> i64
-    (fxxor (w-crc-u32 tbl (w-crc-i61 tbl (w-crc-i61 tbl (w-crc-u32 tbl (w-crc-u32 tbl 4294967295 1178747969) (WAL-F-SINGLE-OP))
-                                                    lsn)
-                                     tx-id)
-                      plen)
-           4294967295))
-
   ;; Encode the PUT frame of wal-put-frame-size total bytes as one string through a single string builder (word
-  ;; stores instead of per-byte u8-vec updates), byte-identical to wal-write-single-into for the same TxnPut: header
-  ;; ("ADBF" and the opcode as one 64-bit store), header CRC, payload, then the payload CRC32C by crc32c-str (SSE4.2
-  ;; on x86-64) over the built bytes. lsn and tx-id must be u60.
+  ;; stores instead of per-byte u8-vec updates), byte-identical to wal-write-single-into for the same TxnPut: the frame
+  ;; is built once with zero CRC slots, then both CRC32Cs come from crc32c-str (SSE4.2 on x86-64) over the built bytes
+  ;; and are patched in, so no software table fold runs. tbl is unused (kept for the stable signature); lsn and tx-id
+  ;; must be u60.
   (def wal-encode-put-frame ((tbl i64-vec) (snap st/DbSnap) (lsn i64) (tx-id i64) (tid i64) (pk i64) (row dbt/DbRow)
                              (total i64)) -> str
     (let* ((plen (fx- total 36))
-           (hcrc (single-op-hcrc tbl lsn tx-id plen)))
-      (sb-seal-frame
-        (sb-put-payload
-          (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ total 8)) 26948551745)
-                                                                lsn)
-                                              tx-id)
-                            plen)
-          hcrc snap tid pk row plen)
-        hcrc plen)))
+           (s0 (strbuf-to-str
+                 (strbuf-push-u32!
+                   (sb-put-payload
+                     (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ total 8))
+                                                                                                26948551745)
+                                                                         lsn)
+                                                       tx-id)
+                                     plen)
+                     0 snap tid pk row plen)
+                   0)))
+           (hcrc (crc32c-str 0 s0 0 28))
+           (s1 (bytes-patch-u32 s0 28 hcrc)))
+      (bytes-patch-u32 s1 (fx+ 32 plen) (crc32c-str hcrc s1 28 (fx+ 4 plen)))))
 
   ;; Encode a complete transaction directly into a flat u8-vec for zero-string fd-pwrite-u8 commits.
   (def wal-encode-txn-u8 ((tbl i64-vec) (snap st/DbSnap) (first-lsn i64) (tx-id i64) (ops (list st/TxnOp)))
