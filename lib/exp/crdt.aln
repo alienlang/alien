@@ -83,25 +83,6 @@
       ((fx> (byte a i) (byte b i)) 1)
       (t (str-cmp-at a b (fx+ i 1)))))
 
-  ;; Ascending merge sort of strings (byte order).
-  (def- sort-strs ((xs (list str))) -> (list str)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((h (take-split-s xs (fx/ (length xs) 2) nil)))
-        (merge-strs (sort-strs (car h)) (sort-strs (cdr h)) nil))))
-
-  ;; take-split over strings.
-  (def- take-split-s ((xs (list str)) (k i64) (acc (list str))) -> (pair (list str) (list str))
-    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (take-split-s (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Merge of two ascending string lists.
-  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx<= (str-cmp (car a) (car b)) 0) (merge-strs (cdr a) b (cons (car a) acc)))
-      (t (merge-strs a (cdr b) (cons (car b) acc)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Vector clocks
   ;; ---------------------------------------------------------------------------
@@ -313,9 +294,9 @@
   (def orset-contains ((s ORSet) (e str)) -> bool
     (has (orset-live s) e))
 
-  ;; Present elements in ascending byte order.
+  ;; Present elements in ascending byte order (the canonical string-key order).
   (def orset-members ((s ORSet)) -> (list str)
-    (sort-strs (map-keys (orset-live s))))
+    (map-keys (orset-live s)))
 
   ;; True when dot d is covered by version vector vv.
   (def- seen ((vv (map i64 i64)) (d i64)) -> bool
@@ -332,17 +313,18 @@
   (def- merge-dots ((da (map i64 bool)) (db (map i64 bool)) (avv (map i64 i64)) (bvv (map i64 i64))) -> (map i64 bool)
     (keep-dots (map-keys db) da avv (keep-dots (map-keys da) db bvv (map))))
 
-  ;; Merged live map over the listed elements.
-  (def- merge-live ((es (list str)) (a ORSet) (b ORSet) (acc (map str (map i64 bool)))) -> (map str (map i64 bool))
+  ;; Merged live map over the listed elements, skipping keys already visited on the first side.
+  (def- merge-live ((es (list str)) (a ORSet) (b ORSet) (second bool) (acc (map str (map i64 bool)))) -> (map str (map i64 bool))
     (if (null es)
       acc
-      (let* ((e (car es))
-             (ds (merge-dots (get-or (orset-live a) e (map)) (get-or (orset-live b) e (map)) (orset-vv a) (orset-vv b))))
-        (merge-live (cdr es) a b (if (fx= (len ds) 0) acc (put acc e ds))))))
+      (let* ((e (car es)) (da (get-or (orset-live a) e (map))))
+        (if (and second (fx> (len da) 0)) (merge-live (cdr es) a b second acc)
+          (let ((ds (merge-dots da (get-or (orset-live b) e (map)) (orset-vv a) (orset-vv b))))
+            (merge-live (cdr es) a b second (if (fx= (len ds) 0) acc (put acc e ds))))))))
 
-  ;; Join of two OR-sets.
+  ;; Join of two OR-sets; evaluate dots for overlapping keys only once.
   (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
-    (make-orset (merge-live (append (map-keys (orset-live a)) (map-keys (orset-live b))) a b (map))
+    (make-orset (merge-live (map-keys (orset-live b)) a b t (merge-live (map-keys (orset-live a)) a b nil (map)))
                 (vclock-m (vc-merge (make-vclock (orset-vv a)) (make-vclock (orset-vv b))))))
 
   ;; True when the dot sets of the listed elements agree.
@@ -421,7 +403,7 @@
 
   ;; Live (key . value) pairs in ascending key order.
   (def lww-entries ((m LwwMap)) -> (list (pair str str))
-    (lww-pairs (sort-strs (map-keys (lwwmap-m m))) (lwwmap-m m) nil))
+    (lww-pairs (map-keys (lwwmap-m m)) (lwwmap-m m) nil))
 
   ;; Pairs of the live listed keys.
   (def- lww-pairs ((ks (list str)) (m (map str LwwEntry)) (acc (list (pair str str)))) -> (list (pair str str))
