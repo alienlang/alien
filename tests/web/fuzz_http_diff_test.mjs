@@ -34,17 +34,7 @@ const STRICT_KNOWN = argv.includes("--strict-known");
 // Known findings in contended modules (reported to the controller with exact repro bytes, fixed outside this lane).
 // Each classifier matches the request bytes; a matching ACCEPTS-MORE case is printed as [KNOWN] and does not fail
 // the run unless --strict-known is given. Remove an entry once the owning module is fixed.
-const KNOWN = [
-  {
-    id: "SRV-PCT",
-    note: "lib/exp/web/server.aln valid-target-loop accepts a request-target with malformed percent-encoding "
-      + "('%' not followed by two hex digits, RFC 3986 2.1); Go net/http answers 400",
-    match: (b) => b.toString("latin1").split(/\r?\n/).some((l) => {
-      const m = /^[!-~]+ (\S*) HTTP\/\d\.\d$/.exec(l.replace(/\r$/, ""));
-      return m !== null && /%(?![0-9A-Fa-f]{2})/.test(m[1]);
-    }),
-  },
-];
+const KNOWN = [];
 const knownOf = (bytes) => KNOWN.find((k) => k.match(bytes));
 
 for (const [tool, p] of [["alien", ALIEN], ["go", GO]]) {
