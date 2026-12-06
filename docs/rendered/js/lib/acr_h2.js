@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 143 fns, 19 structs | 82 effectful]
-// effects: spawn=12
+// [Alien pure view (js) | 145 fns, 19 structs | 84 effectful]
+// effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1450,53 +1450,98 @@ function acr_h2__h2SrvReaderLoop(tr, buf, maxFrame, coord, credits) {
 }
 
 /**
- * Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
- * crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
+ * Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
+ * worker is free, so a stream's handler slot is released only once its response is queued.
  */
 // local
-/** @param {bigint} sid @param {AcrH2__H2ReqMap} req @param {((a0: AcrH2__H2ReqMap) => AcrH2__H2RespMap)} handler @param {Pid<H2writercmd>} writer @param {Pid<H2srvcoordmsg>} coord @caps (!io !actors !e) @returns {boolean} */
-function acr_h2__spawnSrvHandler(sid, req, handler, writer, coord) {
-  spawn(
-    (() => {
-      const wme = self();
-      const hp_2 = spawn(
-        (() => {
-          const resp = handler(req);
-          const status = acr_h2__acrH2RespStatus(resp);
-          const hdrs = acr_h2__acrH2RespHeaders(resp);
-          const body = acr_h2__acrH2RespBody(resp);
-          send(writer, h2wsendresp(sid, status, hdrs, body));
-          send(wme, h2handlerfin());
-          return sym("done");
-        }),
-        null
-      );
-      monitor(hp_2);
-      {
-        const __xar_msg = recv(); // recv-match
-        if (false) {
-          null;
-        } else if (((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null)))) &&
-          ((p) => al_equal(p, hp_2))(head(tail(__xar_msg))))) {
-          const p = head(tail(__xar_msg));
-          send(writer, h2wresetifopen(sid, 2n));
-        }
-      }
-      send(coord, h2srvhandlerdone(sid));
-      return sym("watched");
-    }),
-    null
+/** @param {((a0: AcrH2__H2ReqMap) => AcrH2__H2RespMap)} handler @param {Pid<H2writercmd>} writer @param {Pid<H2srvcoordmsg>} coord @param {bigint} sid @param {AcrH2__H2ReqMap} req @caps (!io !actors !e) @returns {boolean} */
+function acr_h2__srvWorkerRun(handler, writer, coord, sid, req) {
+  const resp = handler(req);
+  send(
+    writer,
+    h2wsendresp(
+      sid,
+      acr_h2__acrH2RespStatus(resp),
+      acr_h2__acrH2RespHeaders(resp),
+      acr_h2__acrH2RespBody(resp)
+    )
   );
+  send(coord, h2srvworkerdone(sid, self()));
   return true;
 }
 
-/** Dispatch a complete request on sid to a watched handler and mark the handler live. */
+/**
+ * Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
+ * only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
+ * or a minute idle (asking first, so a job already sent is still served); stray messages are dropped while idle.
+ */
+// local
+/** @param {((a0: AcrH2__H2ReqMap) => AcrH2__H2RespMap)} handler @param {Pid<H2writercmd>} writer @param {Pid<H2srvcoordmsg>} coord @param {boolean} retiring @caps (!io !actors !e) @returns {string} */
+function acr_h2__h2SrvWorkerLoop(handler, writer, coord, retiring) {
+  const __xar_msg = recvTimeout((al_truthy(retiring) ? 5000n : 60000n)); // recv-match
+  if (__xar_msg === null) {
+    if (al_truthy(retiring)) {
+      return sym("retired");
+    } else {
+      send(coord, h2srvworkeridleexit(self()));
+      return acr_h2__h2SrvWorkerLoop(handler, writer, coord, true);
+    }
+  } else {
+    const __xar_m = __xar_msg[1];
+    if (false) {
+      acr_h2__srvWorkerRun(handler, writer, coord, sid, acr_h2__makeReqMap(method, path, scheme, authority, headers, trailers, body));
+      if (al_truthy(srvWorkerVerdict(coord, al_wrap((sysTimeNs() + 10000000000n))))) {
+        return acr_h2__h2SrvWorkerLoop(handler, writer, coord, null);
+      } else {
+        return sym("stopped");
+      }
+    }
+    if (false) {
+      return sym("stopped");
+    }
+    if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const p = head(tail(__xar_m));
+      if (al_equal(p, coord)) {
+        return sym("orphaned");
+      }
+    }
+    return acr_h2__h2SrvWorkerLoop(handler, writer, coord, retiring);
+  }
+}
+
+/**
+ * Spawn a pooled worker, each side monitoring the other; the handler closure is copied once per worker
+ * rather than once per stream.
+ */
+// local
+/** @param {((a0: AcrH2__H2ReqMap) => AcrH2__H2RespMap)} handler @param {Pid<H2writercmd>} writer @caps (!io !actors !e) @returns {Pid<H2workermsg>} */
+function acr_h2__spawnSrvWorker(handler, writer) {
+  const coord = self();
+  const w = spawn(
+    (() => {
+      monitor(coord);
+      return acr_h2__h2SrvWorkerLoop(handler, writer, coord, null);
+    }),
+    null
+  );
+  monitor(w);
+  return w;
+}
+
+/**
+ * Dispatch a complete request on sid to an idle pooled worker (spawning one only when none is idle) and
+ * mark the handler live.
+ */
 // local
 /** @param {H2srvstate} ss @param {bigint} sid @param {string} method @param {string} path @param {string} scheme @param {string} authority @param {ReadonlyMap<string, string>} headers @param {ReadonlyMap<string, string>} trailers @param {string} body @param {((a0: AcrH2__H2ReqMap) => AcrH2__H2RespMap)} handler @caps (!io !actors !e) @returns {H2srvstate} */
 function acr_h2__srvDispatch(ss, sid, method, path, scheme, authority, headers, trailers, body, handler) {
-  const req = acr_h2__makeReqMap(method, path, scheme, authority, headers, trailers, body);
-  acr_h2__spawnSrvHandler(sid, req, handler, h2srvstateWriter(ss), self());
-  return h2srvstateWithActive(srvDropStream(ss, sid), activeSet(h2srvstateActive(ss), sid, 2n));
+  const pooled = srvWorkerTake(ss);
+  const w = ((pooled === null) ? acr_h2__spawnSrvWorker(handler, h2srvstateWriter(ss)) : pooled);
+  send(w, h2wkrun(sid, method, path, scheme, authority, headers, trailers, body));
+  return h2srvstateWithActive(
+    srvDropStream(srvWorkerAssign(ss, w, sid), sid),
+    activeSet(h2srvstateActive(ss), sid, 2n)
+  );
 }
 
 /**
@@ -1746,7 +1791,10 @@ function acr_h2__srvOnFrame(ss, frame, handler) {
       return srvGoaway(ss, 1n, "RST_STREAM on idle stream");
     } else {
       send(writer, h2wcancelstream(sid));
-      return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1n));
+      return srvWorkerCancel(
+        h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1n)),
+        sid
+      );
     }
   } else if ((ftype === 7n)) {
     send(writer, h2wstop(null));
@@ -1771,16 +1819,19 @@ function acr_h2__h2SrvCoordLoop(ss, handler) {
   if (false) {
     send(h2srvstateWriter(ss), h2wgoawayandclose(h2srvstateLastSid(ss), 0n, "server stopping", null));
     srvWakeReader(ss);
+    srvStopWorkers(ss);
     return sym("stopped");
   }
   if (false) {
     send(h2srvstateWriter(ss), h2wstop(null));
     srvWakeReader(ss);
+    srvStopWorkers(ss);
     return sym("eof");
   }
   if (false) {
     send(h2srvstateWriter(ss), h2wgoawayandclose(h2srvstateLastSid(ss), code, detail, null));
     srvWakeReader(ss);
+    srvStopWorkers(ss);
     return sym("proto-err");
   }
   if (false) {
@@ -1790,11 +1841,21 @@ function acr_h2__h2SrvCoordLoop(ss, handler) {
     return acr_h2__h2SrvCoordLoop(h2srvstateWithCtlPending(ss, hp.fxMax(0n, al_wrap((h2srvstateCtlPending(ss) - 1n)))), handler);
   }
   if (false) {
-    return acr_h2__h2SrvCoordLoop(h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 2n)), handler);
+    return acr_h2__h2SrvCoordLoop(srvWorkerDone(ss, sid, w), handler);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (h2srvstateWorkers(ss).has(p)) {
+      return acr_h2__h2SrvCoordLoop(srvWorkerDown(ss, p), handler);
+    }
+  }
+  if (false) {
+    return acr_h2__h2SrvCoordLoop(srvWorkerIdleExit(ss, w), handler);
   }
   if (false) {
     const r = acr_h2__srvOnFrame(ss, frame, handler);
     if ((r === null)) {
+      srvStopWorkers(ss);
       return sym("closed");
     } else {
       return acr_h2__h2SrvCoordLoop(srvGrantCredit(r), handler);
@@ -1873,7 +1934,10 @@ function acr_h2__acrH2ServeTransportOpts(tr, handler, maxBody, maxStreams) {
           hp.fxMax(acr_h2__acrH2MaxConnBuffer(), maxBody),
           0n,
           0n,
-          0n
+          0n,
+          new Map(),
+          null,
+          new Map()
         ), handler);
       }
     }
