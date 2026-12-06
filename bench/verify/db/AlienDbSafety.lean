@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves core database invariants in sections 1-13 and 16-19 (129 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 139 total, 37 private helper lemmas, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-23 (172 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 182 total, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -64,6 +64,30 @@
    19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-aql-merge`): merge conserves
        every key across dual-write drain, cutover read equivalence, epoch strict monotonicity
        with stale-epoch rejection, split-then-merge round trip, and auto-rebalance bounds/cooldown.
+   20. Composite Index (`cidx.aln`) Order-Preserving Encoding & Range Soundness: tag-prefix
+       ordering (`NULL < BOOL < INT < REAL < TEXT < BYTES`), strict monotonicity, 15-hex-digit
+       bounds, and injectivity of `cidx.aln`'s sign-split integer encoding (`"20" + biased` for
+       negatives, `"21" + val` for non-negatives), NUL-free byte escaping (`0x00 -> 0x02 0x01`,
+       `0x01 -> 0x02 0x02`, `0x02 -> 0x02 0x03`) injectivity and lexicographic order
+       preservation (including field-terminator `0x01`), IEEE-754 64-bit sign-bit-flip float
+       order preservation (negative, `-0.0 == +0.0`, positive, finite < NaN), and inclusive
+       prefix-range bounds inclusion/exclusion.
+   21. AlienQL Relational Algebra & Join Soundness (`aql.aln`): genuine hash-bucket map build
+       (`hjBuild`) and probe (`hjProbe`) equivalence to Nested-Loop INNER and LEFT outer joins
+       (proved inductively, with NULL-key exclusion/preservation), Sort-Merge Join == Nested-Loop
+       Join equivalence on sorted inputs, filter conjunction/projection algebraic laws, columnar
+       `colSumGe` pushdown soundness, `AqlAgg` (COUNT/SUM/MIN/MAX) associativity/commutativity/
+       shard homomorphism, and Materialized View stale-version detection & refresh idempotence.
+   22. ADBW v1 Group-Commit WAL Framing, Torn-Tail Prefix Recovery & Atomic Transfer Conservation
+       (`wal.aln`): ADBW v1 file-header fail-closed validation, ADBF frame magic + header/payload
+       CRC32C gating, batch execution serializability, all-or-nothing group-commit durability,
+       torn-tail prefix recovery, append homomorphism, and atomic transfer balance conservation
+       across batches and crash recovery.
+   23. 4 KiB Fixed-Slot APG1 Leaf & Variable-Schema Heap+Index Invariants (`pager.aln`):
+       4 KiB APG1 page `w4` free-start/free-end/first-slot packing over 252 fixed 16-byte slots,
+       cascading neighbor redistribution preserving well-formedness, total entry count, and
+       sorted parent separators, variable-schema heap page insert/delete/compaction accounting,
+       and distinct heap+index `.update` (delete old key + insert new key) coherence.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -3135,6 +3159,1601 @@ theorem auto_rebalance_respects_bounds (p : RebalPolicy) :
           · exact ⟨h1, h2⟩
     exact ih _ hstep.1 hstep.2
 
+/-! ## 20. Composite Index (`cidx.aln`) Order-Preserving Encoding & Range Soundness -/
+
+/-- Value types encoded by `exp.db.cidx` (`NULL < BOOL < INT < REAL < TEXT < BYTES`). -/
+inductive CidxVal where
+  | cNull
+  | cBool (b : Bool)
+  | cInt (n : Int)
+  | cReal (sign : Bool) (expMant : Nat)
+  | cText (bs : List Nat)
+  | cBytes (bs : List Nat)
+  deriving DecidableEq, Repr
+
+/-- Type-prefix tag matching `cidx-enc-one` ("0".."5"). -/
+def cidxTag : CidxVal → Nat
+  | .cNull => 0
+  | .cBool _ => 1
+  | .cInt _ => 2
+  | .cReal _ _ => 3
+  | .cText _ => 4
+  | .cBytes _ => 5
+
+/-- 61-bit signed fixnum magnitude bias `2^60 = 16^15` used by `cidx-enc-one`. -/
+def CidxIntBias : Int := 1152921504606846976
+
+/-- 60-bit unsigned range `16^15 = 2^60` for 15-hex-digit fixed-width integer payloads. -/
+def CidxIntHexCap : Nat := 1152921504606846976
+
+/-- Sign-split integer key encoding matching `cidx-enc-one` in `lib/exp/db/cidx.aln`:
+    negatives emit prefix `"20"` (`[2, 0]`) + `(n + 2^60)` in 15 big-endian hex digits;
+    non-negatives emit prefix `"21"` (`[2, 1]`) + `n` in 15 big-endian hex digits. -/
+def cidxEncIntKey (n : Int) : List Nat :=
+  if n < 0 then [2, 0, (n + CidxIntBias).toNat]
+  else [2, 1, n.toNat]
+
+/-- Extract the 60-bit unsigned payload from `cidxEncIntKey`. -/
+def cidxEncIntPayload (n : Int) : Nat :=
+  if n < 0 then (n + CidxIntBias).toNat else n.toNat
+
+/-- Single-byte NUL-free escaping matching `escape-text` in `lib/exp/db/cidx.aln`:
+    `0x00 -> 0x02 0x01`, `0x01 -> 0x02 0x02`, `0x02 -> 0x02 0x03`, `b >= 3 -> b`. -/
+def cidxEscByte : Nat → List Nat
+  | 0 => [2, 1]
+  | 1 => [2, 2]
+  | 2 => [2, 3]
+  | b => [b]
+
+/-- Escape a byte sequence so `0x00` never appears and `0x01` can terminate fields cleanly. -/
+def cidxEscBytes : List Nat → List Nat
+  | [] => []
+  | b :: bs => cidxEscByte b ++ cidxEscBytes bs
+
+/-- IEEE-754 64-bit sign bit (`2^63`) and all-ones mask (`2^64 - 1`) matching `enc-real`. -/
+def F64SignBit : Nat := 9223372036854775808
+def F64AllOnes : Nat := 18446744073709551615
+
+/-- Finite IEEE-754 64-bit float decomposed into `(sign, expMant)` with `expMant < 2^63`. -/
+structure FloatKey where
+  sign : Bool
+  expMant : Nat
+  deriving DecidableEq, Repr
+
+/-- Canonicalize `-0.0` (`sign = true, expMant = 0`) to `+0.0` (`sign = false, expMant = 0`). -/
+def cidxCanonFloat (f : FloatKey) : FloatKey :=
+  if f.expMant == 0 then ⟨false, 0⟩ else f
+
+/-- Raw 64-bit unsigned IEEE-754 bit pattern `(sign << 63) | expMant`. -/
+def f64ToBits (f : FloatKey) : Nat :=
+  if f.sign then F64SignBit + f.expMant else f.expMant
+
+/-- Exact `cidx.aln` `enc-real` sign-bit-flip transform on 64-bit IEEE-754 bits:
+    `-0.0` canonicalizes to `+0.0`; negative floats flip all 64 bits (`2^64 - 1 - bits`);
+    non-negative floats flip the sign bit (`bits + 2^63`). -/
+def cidxEncRealOrd (f : FloatKey) : Nat :=
+  let bits := f64ToBits (cidxCanonFloat f)
+  if F64SignBit ≤ bits then F64AllOnes - bits else bits + F64SignBit
+
+/-- Full `cidx-enc-one` REAL key: `some f` (finite/inf) emits `"31"` + 16-hex `ord`;
+    `none` (`NaN`) emits `"32"`, sorting strictly after all finite/infinite reals. -/
+def cidxEncRealKey : Option FloatKey → List Nat
+  | some f => [3, 1, cidxEncRealOrd f]
+  | none => [3, 2]
+
+/-- Mathematical strict total order on finite IEEE-754 floats (with `-0.0 == +0.0`). -/
+def FloatLt (a b : FloatKey) : Prop :=
+  let ca := cidxCanonFloat a
+  let cb := cidxCanonFloat b
+  (ca.sign = true ∧ cb.sign = false) ∨
+  (ca.sign = true ∧ cb.sign = true ∧ cb.expMant < ca.expMant) ∨
+  (ca.sign = false ∧ cb.sign = false ∧ ca.expMant < cb.expMant)
+
+/-- Strict lexicographic order on byte lists. -/
+inductive LexLt : List Nat → List Nat → Prop where
+  | nil_cons (b : Nat) (bs : List Nat) : LexLt [] (b :: bs)
+  | head_lt {a b : Nat} (as bs : List Nat) (h : a < b) : LexLt (a :: as) (b :: bs)
+  | head_eq (a : Nat) {as bs : List Nat} (h : LexLt as bs) : LexLt (a :: as) (a :: bs)
+
+/-- Reflexive lexicographic order on byte lists. -/
+def LexLe (a b : List Nat) : Prop := a = b ∨ LexLt a b
+
+private theorem lexLt_irrefl (a : List Nat) : ¬ LexLt a a := by
+  induction a with
+  | nil => intro h; cases h
+  | cons x xs ih =>
+    intro h
+    cases h with
+    | head_lt _ _ hlt => omega
+    | head_eq _ hrest => exact ih hrest
+
+private theorem lexLt_trans {a b c : List Nat} (hab : LexLt a b) (hbc : LexLt b c) : LexLt a c := by
+  induction hab generalizing c with
+  | nil_cons x xs =>
+    cases hbc with
+    | head_lt _ _ _ => exact LexLt.nil_cons _ _
+    | head_eq _ _ => exact LexLt.nil_cons _ _
+  | head_lt as bs hlt =>
+    cases hbc with
+    | head_lt _ _ hlt2 => exact LexLt.head_lt _ _ (Nat.lt_trans hlt hlt2)
+    | head_eq _ _ => exact LexLt.head_lt _ _ hlt
+  | head_eq x _ ih =>
+    cases hbc with
+    | head_lt _ _ hlt => exact LexLt.head_lt _ _ hlt
+    | head_eq _ hrest => exact LexLt.head_eq x (ih hrest)
+
+private theorem lexLt_append_left (p : List Nat) {a b : List Nat} (h : LexLt a b) :
+    LexLt (p ++ a) (p ++ b) := by
+  induction p with
+  | nil => exact h
+  | cons x xs ih => exact LexLt.head_eq x ih
+
+private theorem lexLt_append_left_cancel (p : List Nat) {a b : List Nat}
+    (h : LexLt (p ++ a) (p ++ b)) : LexLt a b := by
+  induction p with
+  | nil => exact h
+  | cons x xs ih =>
+    cases h with
+    | head_lt _ _ hlt => omega
+    | head_eq _ hrest => exact ih hrest
+
+private theorem cidxEscByte_head_ge_two (b : Nat) :
+    ∃ h t, cidxEscByte b = h :: t ∧ 2 ≤ h := by
+  match b with
+  | 0 => exact ⟨2, [1], rfl, by omega⟩
+  | 1 => exact ⟨2, [2], rfl, by omega⟩
+  | 2 => exact ⟨2, [3], rfl, by omega⟩
+  | n + 3 => exact ⟨n + 3, [], rfl, by omega⟩
+
+private theorem cidxEscByte_no_nul (b : Nat) : 0 ∉ cidxEscByte b := by
+  match b with
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | n + 3 => simp [cidxEscByte]
+
+private theorem cidxEscByte_lt {a b : Nat} (hab : a < b) (as bs : List Nat) :
+    LexLt (cidxEscByte a ++ as) (cidxEscByte b ++ bs) := by
+  match a, b with
+  | 0, 1 => exact LexLt.head_eq 2 (LexLt.head_lt _ _ (by omega))
+  | 0, 2 => exact LexLt.head_eq 2 (LexLt.head_lt _ _ (by omega))
+  | 0, n + 3 => exact LexLt.head_lt _ _ (by omega)
+  | 1, 2 => exact LexLt.head_eq 2 (LexLt.head_lt _ _ (by omega))
+  | 1, n + 3 => exact LexLt.head_lt _ _ (by omega)
+  | 2, n + 3 => exact LexLt.head_lt _ _ (by omega)
+  | m + 3, n + 3 => exact LexLt.head_lt _ _ (by omega)
+
+/-- 20.1 Composite index type-tag ordering: `NULL < BOOL < INT < REAL < TEXT < BYTES`. -/
+theorem cidx_tag_strict_order (b : Bool) (n : Int) (s : Bool) (m : Nat) (t1 t2 : List Nat) :
+    cidxTag .cNull < cidxTag (.cBool b) ∧
+    cidxTag (.cBool b) < cidxTag (.cInt n) ∧
+    cidxTag (.cInt n) < cidxTag (.cReal s m) ∧
+    cidxTag (.cReal s m) < cidxTag (.cText t1) ∧
+    cidxTag (.cText t1) < cidxTag (.cBytes t2) := by
+  simp [cidxTag]
+
+private theorem lexLt_triple_inv {a b c d : Nat} (h : LexLt [2, a, b] [2, c, d]) :
+    a < c ∨ (a = c ∧ b < d) := by
+  cases h with
+  | head_lt _ _ hlt => omega
+  | head_eq _ h1 =>
+    cases h1 with
+    | head_lt _ _ hlt => exact Or.inl hlt
+    | head_eq _ h2 =>
+      cases h2 with
+      | head_lt _ _ hlt => exact Or.inr ⟨rfl, hlt⟩
+      | head_eq _ h3 => cases h3
+
+/-- 20.2 Sign-split integer encoding (`neg -> "20" + (n + 2^60)`, `nonneg -> "21" + n`)
+    is strictly monotone across negative, zero, and positive boundaries. -/
+theorem cidx_enc_int_strict_mono (x y : Int)
+    (hx : -CidxIntBias ≤ x) (hy : -CidxIntBias ≤ y) :
+    x < y ↔ LexLt (cidxEncIntKey x) (cidxEncIntKey y) := by
+  unfold cidxEncIntKey
+  by_cases hxn : x < 0 <;> by_cases hyn : y < 0
+  · simp only [hxn, hyn, ↓reduceIte]
+    constructor
+    · intro hxy
+      exact LexLt.head_eq 2 (LexLt.head_eq 0 (LexLt.head_lt [] [] (by omega)))
+    · intro hlex
+      rcases lexLt_triple_inv hlex with h | ⟨_, h⟩ <;> omega
+  · simp only [hxn, hyn, ↓reduceIte]
+    constructor
+    · intro _
+      exact LexLt.head_eq 2 (LexLt.head_lt _ _ (by omega))
+    · intro _; omega
+  · simp only [hxn, hyn, ↓reduceIte]
+    constructor
+    · intro hxy; omega
+    · intro hlex
+      rcases lexLt_triple_inv hlex with h | ⟨h, _⟩ <;> omega
+  · simp only [hxn, hyn, ↓reduceIte]
+    constructor
+    · intro hxy
+      exact LexLt.head_eq 2 (LexLt.head_eq 1 (LexLt.head_lt [] [] (by omega)))
+    · intro hlex
+      rcases lexLt_triple_inv hlex with h | ⟨_, h⟩ <;> omega
+
+/-- 20.3 Sign-split integer payload fits strictly inside 15 big-endian hex digits (`< 2^60`)
+    for every 61-bit signed fixnum `n ∈ [-2^60, 2^60 - 1]`. -/
+theorem cidx_enc_int_payload_fits_15hex (n : Int)
+    (hlo : -CidxIntBias ≤ n) (hhi : n < CidxIntBias) :
+    cidxEncIntPayload n < CidxIntHexCap := by
+  unfold cidxEncIntPayload CidxIntBias CidxIntHexCap at *
+  split <;> omega
+
+/-- 20.4 Sign-split integer encoding is injective on all inputs `x, y ≥ -2^60`. -/
+theorem cidx_enc_int_injective (x y : Int)
+    (hx : -CidxIntBias ≤ x) (hy : -CidxIntBias ≤ y)
+    (h : cidxEncIntKey x = cidxEncIntKey y) : x = y := by
+  unfold cidxEncIntKey at h
+  by_cases hxn : x < 0 <;> by_cases hyn : y < 0 <;> simp [hxn, hyn] at h <;> omega
+
+/-- 20.5 Escaped byte sequences are strictly NUL-free (`0x00` never appears). -/
+theorem cidx_escape_no_nul (bs : List Nat) : 0 ∉ cidxEscBytes bs := by
+  induction bs with
+  | nil => simp [cidxEscBytes]
+  | cons b rest ih =>
+    simp only [cidxEscBytes, List.mem_append, not_or]
+    exact ⟨cidxEscByte_no_nul b, ih⟩
+
+/-- 20.6 Byte escaping is injective on arbitrary byte sequences. -/
+theorem cidx_escape_injective (a b : List Nat) (h : cidxEscBytes a = cidxEscBytes b) : a = b := by
+  induction a generalizing b with
+  | nil =>
+    cases b with
+    | nil => rfl
+    | cons b0 bs =>
+      obtain ⟨hd, tl, heq, _⟩ := cidxEscByte_head_ge_two b0
+      simp [cidxEscBytes, heq] at h
+  | cons a0 as ih =>
+    cases b with
+    | nil =>
+      obtain ⟨hd, tl, heq, _⟩ := cidxEscByte_head_ge_two a0
+      simp [cidxEscBytes, heq] at h
+    | cons b0 bs =>
+      simp only [cidxEscBytes] at h
+      match a0, b0 with
+      | 0, 0 => simp [cidxEscByte] at h; exact congrArg (0 :: ·) (ih bs h)
+      | 0, 1 => simp [cidxEscByte] at h
+      | 0, 2 => simp [cidxEscByte] at h
+      | 0, n + 3 => simp [cidxEscByte] at h
+      | 1, 0 => simp [cidxEscByte] at h
+      | 1, 1 => simp [cidxEscByte] at h; exact congrArg (1 :: ·) (ih bs h)
+      | 1, 2 => simp [cidxEscByte] at h
+      | 1, n + 3 => simp [cidxEscByte] at h
+      | 2, 0 => simp [cidxEscByte] at h
+      | 2, 1 => simp [cidxEscByte] at h
+      | 2, 2 => simp [cidxEscByte] at h; exact congrArg (2 :: ·) (ih bs h)
+      | 2, n + 3 => simp [cidxEscByte] at h
+      | m + 3, 0 => simp [cidxEscByte] at h
+      | m + 3, 1 => simp [cidxEscByte] at h
+      | m + 3, 2 => simp [cidxEscByte] at h
+      | m + 3, n + 3 =>
+        simp [cidxEscByte] at h
+        obtain ⟨hm, hrest⟩ := h
+        subst hm
+        exact congrArg ((m + 3) :: ·) (ih bs hrest)
+
+/-- 20.7 Byte escaping strictly preserves lexicographic order. -/
+theorem cidx_escape_lex_mono (a b : List Nat) (h : LexLt a b) :
+    LexLt (cidxEscBytes a) (cidxEscBytes b) := by
+  induction h with
+  | nil_cons x xs =>
+    obtain ⟨hd, tl, heq, _⟩ := cidxEscByte_head_ge_two x
+    simp only [cidxEscBytes, heq, List.cons_append]
+    exact LexLt.nil_cons _ _
+  | head_lt as bs hlt =>
+    simp only [cidxEscBytes]
+    exact cidxEscByte_lt hlt _ _
+  | head_eq x _ ih =>
+    simp only [cidxEscBytes]
+    exact lexLt_append_left (cidxEscByte x) ih
+
+/-- 20.8 Escaped byte sequences with field terminator `0x01` preserve lexicographic order
+    in both directions (`LexLt a b <-> LexLt (esc a ++ [1]) (esc b ++ [1])`). -/
+theorem cidx_escape_terminated_lex_mono (a b : List Nat) :
+    LexLt a b ↔ LexLt (cidxEscBytes a ++ [1]) (cidxEscBytes b ++ [1]) := by
+  constructor
+  · intro h
+    induction h with
+    | nil_cons x xs =>
+      obtain ⟨hd, tl, heq, hge⟩ := cidxEscByte_head_ge_two x
+      simp only [cidxEscBytes, List.nil_append, heq, List.cons_append]
+      exact LexLt.head_lt _ _ (by omega)
+    | head_lt as bs hlt =>
+      simp only [cidxEscBytes, List.append_assoc]
+      exact cidxEscByte_lt hlt _ _
+    | head_eq x _ ih =>
+      simp only [cidxEscBytes, List.append_assoc]
+      exact lexLt_append_left (cidxEscByte x) ih
+  · intro h
+    induction a generalizing b with
+    | nil =>
+      cases b with
+      | nil => exact absurd h (lexLt_irrefl _)
+      | cons b0 bs => exact LexLt.nil_cons b0 bs
+    | cons a0 as ih =>
+      cases b with
+      | nil =>
+        obtain ⟨hd, tl, heq, hge⟩ := cidxEscByte_head_ge_two a0
+        simp only [cidxEscBytes, List.nil_append, heq, List.cons_append] at h
+        cases h with
+        | head_lt _ _ hlt => omega
+        | head_eq _ _ => omega
+      | cons b0 bs =>
+        rcases Nat.lt_trichotomy a0 b0 with hlt | heq | hgt
+        · exact LexLt.head_lt as bs hlt
+        · subst heq
+          simp only [cidxEscBytes, List.append_assoc] at h
+          exact LexLt.head_eq a0 (ih bs (lexLt_append_left_cancel (cidxEscByte a0) h))
+        · have hrev : LexLt (cidxEscBytes (b0 :: bs) ++ [1]) (cidxEscBytes (a0 :: as) ++ [1]) := by
+            simp only [cidxEscBytes, List.append_assoc]
+            exact cidxEscByte_lt hgt _ _
+          exact absurd (lexLt_trans h hrev) (lexLt_irrefl _)
+
+private theorem cidxEncRealOrd_eq_of_canon (f : FloatKey) (hm : f.expMant < F64SignBit) :
+    (cidxCanonFloat f).sign = true →
+      cidxEncRealOrd f = F64SignBit - 1 - (cidxCanonFloat f).expMant := by
+  intro hs
+  have hcm : (cidxCanonFloat f).expMant < F64SignBit := by
+    unfold cidxCanonFloat
+    split <;> simp [F64SignBit] at * <;> omega
+  have hge : F64SignBit ≤ F64SignBit + (cidxCanonFloat f).expMant := by omega
+  simp only [cidxEncRealOrd, f64ToBits, hs, ↓reduceIte, hge]
+  unfold F64AllOnes F64SignBit at *
+  omega
+
+private theorem cidxEncRealOrd_eq_nonneg (f : FloatKey) (hm : f.expMant < F64SignBit) :
+    (cidxCanonFloat f).sign = false →
+      cidxEncRealOrd f = F64SignBit + (cidxCanonFloat f).expMant := by
+  intro hs
+  have hcm : (cidxCanonFloat f).expMant < F64SignBit := by
+    unfold cidxCanonFloat
+    split <;> simp [F64SignBit] at * <;> omega
+  have hlt : ¬ (F64SignBit ≤ (cidxCanonFloat f).expMant) := by omega
+  simp only [cidxEncRealOrd, f64ToBits, hs, Bool.false_eq_true, ↓reduceIte, hlt]
+  exact Nat.add_comm _ _
+
+/-- 20.9 IEEE-754 sign-bit-flip encoding maps `-0.0` and `+0.0` to the exact same 64-bit
+    sortable key (`2^63`). -/
+theorem cidx_float_neg_zero_eq_pos_zero :
+    cidxEncRealOrd ⟨true, 0⟩ = cidxEncRealOrd ⟨false, 0⟩ ∧
+    cidxEncRealOrd ⟨false, 0⟩ = F64SignBit := by
+  decide
+
+/-- 20.10 IEEE-754 64-bit sign-bit-flip encoding (`enc-real`) strictly preserves order across
+    all negative, `-0.0 == +0.0`, and positive finite floats. -/
+theorem cidx_float_strict_order (a b : FloatKey)
+    (ha : a.expMant < F64SignBit) (hb : b.expMant < F64SignBit) :
+    FloatLt a b ↔ cidxEncRealOrd a < cidxEncRealOrd b := by
+  have hca_lt : (cidxCanonFloat a).expMant < F64SignBit := by
+    unfold cidxCanonFloat; split <;> simp [F64SignBit] at * <;> omega
+  have hcb_lt : (cidxCanonFloat b).expMant < F64SignBit := by
+    unfold cidxCanonFloat; split <;> simp [F64SignBit] at * <;> omega
+  cases hsa : (cidxCanonFloat a).sign <;> cases hsb : (cidxCanonFloat b).sign
+  · -- both non-negative
+    have hoa := cidxEncRealOrd_eq_nonneg a ha hsa
+    have hob := cidxEncRealOrd_eq_nonneg b hb hsb
+    unfold FloatLt
+    simp only [hsa, hsb, hoa, hob, Bool.false_eq_true, false_and, true_and, false_or]
+    omega
+  · -- a non-negative, b negative
+    have hoa := cidxEncRealOrd_eq_nonneg a ha hsa
+    have hob := cidxEncRealOrd_eq_of_canon b hb hsb
+    unfold FloatLt
+    simp only [hsa, hsb, hoa, hob, Bool.false_eq_true, Bool.true_eq_false, false_and, true_and, false_or]
+    unfold F64SignBit at *
+    constructor
+    · intro h; exact False.elim h
+    · intro h; omega
+  · -- a negative, b non-negative
+    have hoa := cidxEncRealOrd_eq_of_canon a ha hsa
+    have hob := cidxEncRealOrd_eq_nonneg b hb hsb
+    unfold FloatLt
+    simp only [hsa, hsb, hoa, hob, Bool.true_eq_false, true_and, true_or]
+    unfold F64SignBit at *
+    constructor
+    · intro _; omega
+    · intro _; trivial
+  · -- both negative: larger magnitude is strictly smaller float
+    have hoa := cidxEncRealOrd_eq_of_canon a ha hsa
+    have hob := cidxEncRealOrd_eq_of_canon b hb hsb
+    unfold FloatLt
+    simp only [hsa, hsb, hoa, hob, Bool.true_eq_false, true_and, false_and, and_false, false_or, or_false]
+    unfold F64SignBit at *
+    omega
+
+/-- 20.11 Every finite/infinite IEEE-754 float key (`"31" + ord`) sorts strictly before `NaN` (`"32"`). -/
+theorem cidx_float_finite_lt_nan (f : FloatKey) :
+    LexLt (cidxEncRealKey (some f)) (cidxEncRealKey none) := by
+  exact LexLt.head_eq 3 (LexLt.head_lt _ _ (by omega))
+
+/-- 20.12 Inclusive prefix-range bounds `[pfx, pfx ++ [255]]` contain every composite key
+    `pfx ++ (c :: rest)` whose first suffix byte is strictly less than the `0xFF` sentinel. -/
+theorem cidx_prefix_bounds_include_matching (pfx rest : List Nat) (c : Nat) (hc : c < 255) :
+    LexLe pfx (pfx ++ c :: rest) ∧ LexLe (pfx ++ c :: rest) (pfx ++ [255]) := by
+  constructor
+  · right
+    have h : LexLt ([] : List Nat) (c :: rest) := LexLt.nil_cons c rest
+    simpa [List.append_nil] using lexLt_append_left pfx h
+  · right
+    exact lexLt_append_left pfx (LexLt.head_lt rest [] hc)
+
+/-- 20.13 Inclusive prefix-range bounds `[pfx, pfx ++ [255]]` exclude any key `k` whose
+    leading `pfx.length` bytes differ from `pfx` (for `k.length >= pfx.length`). -/
+theorem cidx_prefix_bounds_exclude_nonmatching (pfx k : List Nat)
+    (hlen : pfx.length ≤ k.length) (hne : k.take pfx.length ≠ pfx) :
+    ¬ (LexLe pfx k ∧ LexLe k (pfx ++ [255])) := by
+  induction pfx generalizing k with
+  | nil => simp at hne
+  | cons p ps ih =>
+    cases k with
+    | nil => simp at hlen
+    | cons k0 ks =>
+      intro ⟨hlo, hhi⟩
+      rcases Nat.lt_trichotomy k0 p with hlt | heq | hgt
+      · rcases hlo with heq1 | hlt'
+        · have := (List.cons.inj heq1).1; omega
+        · cases hlt' with
+          | head_lt _ _ h1 => omega
+          | head_eq _ _ => omega
+      · subst heq
+        have hne' : ks.take ps.length ≠ ps := by
+          intro h; apply hne; simp [h]
+        have hlen' : ps.length ≤ ks.length := by simp at hlen; omega
+        have hlo' : LexLe ps ks := by
+          rcases hlo with heq1 | hlt1
+          · left; exact List.cons.inj heq1 |>.2
+          · right
+            cases hlt1 with
+            | head_lt _ _ h1 => omega
+            | head_eq _ hrest => exact hrest
+        have hhi' : LexLe ks (ps ++ [255]) := by
+          rcases hhi with heq2 | hlt2
+          · left; exact List.cons.inj heq2 |>.2
+          · right
+            cases hlt2 with
+            | head_lt _ _ h1 => omega
+            | head_eq _ hrest => exact hrest
+        exact ih ks hlen' hne' ⟨hlo', hhi'⟩
+      · rcases hhi with heq2 | hlt2
+        · have := List.cons.inj heq2 |>.1; omega
+        · cases hlt2 with
+          | head_lt _ _ h1 => omega
+          | head_eq _ _ => omega
+
+/-! ## 21. AlienQL Relational Algebra & Join Soundness (`aql.aln`) -/
+
+/-- Row with an optional canonical join key (`none` models `NULL` or `NaN`, which never match). -/
+structure AqlRow where
+  key : Option Nat
+  val : Nat
+  deriving DecidableEq, Repr
+
+/-- Nested-loop INNER join reference semantics. -/
+def nlInnerJoin (ls rs : List AqlRow) : List (AqlRow × AqlRow) :=
+  ls.flatMap fun l =>
+    match l.key with
+    | none => []
+    | some k => (rs.filter fun r => r.key == some k).map fun r => (l, r)
+
+/-- Hash-bucket map (`key -> rows in reverse arrival order`) matching `hj-build` in `aql.aln`. -/
+abbrev HjBucketMap := Nat → List AqlRow
+
+/-- Empty hash-bucket map. -/
+def hjEmpty : HjBucketMap := fun _ => []
+
+/-- Insert one right row onto the front of bucket `k` (matching `(put ht k (cons r (get-or ht k nil)))`). -/
+def hjPut (ht : HjBucketMap) (k : Nat) (r : AqlRow) : HjBucketMap :=
+  fun q => if q == k then r :: ht q else ht q
+
+/-- Build phase matching `hj-build`: folds right rows into the bucket map, skipping NULL/NaN (`none`). -/
+def hjBuild : List AqlRow → HjBucketMap → HjBucketMap
+  | [], ht => ht
+  | r :: rest, ht =>
+    match r.key with
+    | none => hjBuild rest ht
+    | some k => hjBuild rest (hjPut ht k r)
+
+private theorem hjBuild_lookup (rs : List AqlRow) (ht : HjBucketMap) (k : Nat) :
+    (hjBuild rs ht k).reverse = (ht k).reverse ++ rs.filter (fun r => r.key == some k) := by
+  induction rs generalizing ht with
+  | nil => simp [hjBuild]
+  | cons r rest ih =>
+    cases hk : r.key with
+    | none =>
+      simp only [hjBuild, hk, List.filter_cons]
+      exact ih ht
+    | some rk =>
+      simp only [hjBuild, hk, List.filter_cons]
+      rw [ih (hjPut ht rk r)]
+      by_cases heq : rk = k
+      · subst heq
+        simp [hjPut, List.reverse_cons, List.append_assoc]
+      · have hne1 : (k == rk) = false := by simp [beq_eq_false_iff_ne]; omega
+        have hne2 : (some rk == some k) = false := by simp [beq_eq_false_iff_ne, heq]
+        simp [hjPut, hne1, hne2]
+
+/-- Probe phase for INNER join matching `hj-probe`: looks up `l.key` in `ht` and reverses the bucket. -/
+def hjProbeInner (ls : List AqlRow) (ht : HjBucketMap) : List (AqlRow × AqlRow) :=
+  ls.flatMap fun l =>
+    match l.key with
+    | none => []
+    | some k => (ht k).reverse.map fun r => (l, r)
+
+/-- Hash INNER join (`hjBuild` + `hjProbeInner`) matching `aql-hash-join AqlInner`. -/
+def hashInnerJoin (ls rs : List AqlRow) : List (AqlRow × AqlRow) :=
+  hjProbeInner ls (hjBuild rs hjEmpty)
+
+/-- Nested-loop LEFT outer join reference semantics (NULL-padded via `none`). -/
+def nlLeftJoin (ls rs : List AqlRow) : List (AqlRow × Option AqlRow) :=
+  ls.flatMap fun l =>
+    match l.key with
+    | none => [(l, none)]
+    | some k =>
+      let matches_ := rs.filter fun r => r.key == some k
+      if matches_.isEmpty then [(l, none)] else matches_.map fun r => (l, some r)
+
+/-- Probe phase for LEFT outer join matching `hj-probe`: reverses matched bucket or pads with `none`. -/
+def hjProbeLeft (ls : List AqlRow) (ht : HjBucketMap) : List (AqlRow × Option AqlRow) :=
+  ls.flatMap fun l =>
+    match l.key with
+    | none => [(l, none)]
+    | some k =>
+      let matches_ := (ht k).reverse
+      if matches_.isEmpty then [(l, none)] else matches_.map fun r => (l, some r)
+
+/-- Hash LEFT outer join (`hjBuild` + `hjProbeLeft`) matching `aql-hash-join AqlLeft`. -/
+def hashLeftJoin (ls rs : List AqlRow) : List (AqlRow × Option AqlRow) :=
+  hjProbeLeft ls (hjBuild rs hjEmpty)
+
+/-- Keyed row with a non-NULL integer key (used for sort-merge join). -/
+structure KeyedRow where
+  k : Nat
+  v : Nat
+  deriving DecidableEq, Repr
+
+/-- Sortedness predicate on `List KeyedRow` by ascending key `k`. -/
+def SortedKeyed : List KeyedRow → Prop
+  | [] => True
+  | [_] => True
+  | a :: b :: rest => a.k ≤ b.k ∧ SortedKeyed (b :: rest)
+
+private theorem sortedKeyed_all_ge {x : KeyedRow} {xs : List KeyedRow}
+    (hs : SortedKeyed (x :: xs)) : ∀ y ∈ xs, x.k ≤ y.k := by
+  induction xs generalizing x with
+  | nil => intro y hy; cases hy
+  | cons z zs ih =>
+    intro y hy
+    obtain ⟨hxz, hzs⟩ := hs
+    rcases List.mem_cons.mp hy with rfl | hy'
+    · exact hxz
+    · exact Nat.le_trans hxz (ih hzs y hy')
+
+private theorem sortedKeyed_tail {x : KeyedRow} {xs : List KeyedRow}
+    (hs : SortedKeyed (x :: xs)) : SortedKeyed xs := by
+  cases xs with
+  | nil => trivial
+  | cons z zs => exact hs.2
+
+private theorem sortedKeyed_dropWhile {xs : List KeyedRow} (hs : SortedKeyed xs) (p : KeyedRow → Bool) :
+    SortedKeyed (xs.dropWhile p) := by
+  induction xs with
+  | nil => trivial
+  | cons x rest ih =>
+    simp only [List.dropWhile]
+    split
+    · exact ih (sortedKeyed_tail hs)
+    · exact hs
+
+/-- Sort-merge INNER join on sorted `KeyedRow` lists (advances past smaller keys, emits cross-product
+    of equal-key runs, matching `aql-sort-merge-join`). -/
+def mergeInnerJoin : List KeyedRow → List KeyedRow → List (KeyedRow × KeyedRow)
+  | [], _ => []
+  | _, [] => []
+  | l :: ls, r :: rs =>
+    if l.k < r.k then
+      mergeInnerJoin ls (r :: rs)
+    else if r.k < l.k then
+      mergeInnerJoin (l :: ls) rs
+    else
+      let rRun := (r :: rs).takeWhile (fun x => x.k == l.k)
+      (rRun.map fun x => (l, x)) ++ mergeInnerJoin ls (r :: rs)
+termination_by a b => a.length + b.length
+
+/-- Nested-loop INNER join on `KeyedRow` lists. -/
+def nlKeyedInnerJoin (ls rs : List KeyedRow) : List (KeyedRow × KeyedRow) :=
+  ls.flatMap fun l => (rs.filter fun r => r.k == l.k).map fun r => (l, r)
+
+private theorem filter_eq_empty_of_lt {k : Nat} {rs : List KeyedRow}
+    (hs : SortedKeyed rs) (hlt : ∀ r ∈ rs, k < r.k) :
+    rs.filter (fun r => r.k == k) = [] := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    have hr : k < r.k := hlt r (by simp)
+    have hne : (r.k == k) = false := by
+      simp [beq_eq_false_iff_ne]; omega
+    simp only [List.filter, hne]
+    exact ih (sortedKeyed_tail hs) (fun x hx => hlt x (by simp [hx]))
+
+private theorem takeWhile_eq_filter_of_sorted {k : Nat} {rs : List KeyedRow}
+    (hs : SortedKeyed rs) (hge : ∀ r ∈ rs, k ≤ r.k) :
+    rs.takeWhile (fun r => r.k == k) = rs.filter (fun r => r.k == k) := by
+  induction rs with
+  | nil => rfl
+  | cons r rest ih =>
+    by_cases heq : r.k = k
+    · have hbeq : (r.k == k) = true := by simp [heq]
+      simp only [List.takeWhile, List.filter, hbeq]
+      exact congrArg (r :: ·) (ih (sortedKeyed_tail hs) (fun x hx => hge x (by simp [hx])))
+    · have hbeq : (r.k == k) = false := by simp [heq]
+      have hgt : k < r.k := by
+        have := hge r (by simp); omega
+      have hall : ∀ x ∈ rest, k < x.k := fun x hx =>
+        Nat.lt_of_lt_of_le hgt (sortedKeyed_all_ge hs x hx)
+      simp only [List.takeWhile, List.filter, hbeq]
+      exact (filter_eq_empty_of_lt (sortedKeyed_tail hs) hall).symm
+
+/-- Columnar `aql-sum-ge` pushdown over an integer column segment. -/
+def colSumGe (xs : List Nat) (thresh : Nat) : Nat × Nat :=
+  xs.foldl (fun acc x => if thresh ≤ x then (acc.1 + x, acc.2 + 1) else acc) (0, 0)
+
+/-- Abstract `AqlAgg` partial aggregate over non-NULL `Nat` values (COUNT, SUM, MIN, MAX). -/
+structure AqlAggState where
+  count : Nat
+  sum : Nat
+  minVal : Option Nat
+  maxVal : Option Nat
+  deriving DecidableEq, Repr
+
+/-- Empty partial aggregate (`aql-agg-empty`). -/
+def aqlAggEmpty : AqlAggState := ⟨0, 0, none, none⟩
+
+/-- Optional minimum combiner. -/
+def optMin : Option Nat → Option Nat → Option Nat
+  | none, b => b
+  | a, none => a
+  | some x, some y => some (Nat.min x y)
+
+/-- Optional maximum combiner. -/
+def optMax : Option Nat → Option Nat → Option Nat
+  | none, b => b
+  | a, none => a
+  | some x, some y => some (Nat.max x y)
+
+/-- Merge two partial aggregates (`aql-agg-merge`). -/
+def aqlAggMerge (a b : AqlAggState) : AqlAggState :=
+  ⟨a.count + b.count, a.sum + b.sum, optMin a.minVal b.minVal, optMax a.maxVal b.maxVal⟩
+
+/-- Single-element partial aggregate. -/
+def aqlAggSingle (x : Nat) : AqlAggState :=
+  ⟨1, x, some x, some x⟩
+
+/-- Aggregate over a list of values. -/
+def aqlAggOf : List Nat → AqlAggState
+  | [] => aqlAggEmpty
+  | x :: xs => aqlAggMerge (aqlAggSingle x) (aqlAggOf xs)
+
+/-- Abstract Materialized View state (`AqlMatView`). -/
+structure MatView (Snap RowTy PlanTy : Type) where
+  plan : PlanTy
+  rows : List RowTy
+  snapTx : Nat
+  refreshes : Nat
+
+/-- Refresh a materialized view against `snap` at transaction id `txId`. -/
+def matViewRefresh {Snap RowTy PlanTy : Type} (eval : PlanTy → Snap → List RowTy)
+    (mv : MatView Snap RowTy PlanTy) (snap : Snap) (txId : Nat) : MatView Snap RowTy PlanTy :=
+  ⟨mv.plan, eval mv.plan snap, txId, mv.refreshes + 1⟩
+
+/-- Staleness check (`aql-matview-stale-p`). -/
+def matViewStale {Snap RowTy PlanTy : Type} (mv : MatView Snap RowTy PlanTy) (curTx : Nat) : Bool :=
+  mv.snapTx != curTx
+
+/-- Apply `k` consecutive refreshes of a materialized view against `(snap, txId)`. -/
+def matViewRefreshN {Snap RowTy PlanTy : Type} (eval : PlanTy → Snap → List RowTy)
+    (mv : MatView Snap RowTy PlanTy) (snap : Snap) (txId : Nat) : Nat → MatView Snap RowTy PlanTy
+  | 0 => mv
+  | k + 1 => matViewRefresh eval (matViewRefreshN eval mv snap txId k) snap txId
+
+/-- 21.1 Hash INNER join (`hjBuild` + `hjProbeInner`) equals Nested-Loop INNER join,
+    proved by structural induction over the build bucket map and left relation. -/
+theorem aql_hash_inner_eq_nl (ls rs : List AqlRow) :
+    hashInnerJoin ls rs = nlInnerJoin ls rs := by
+  unfold hashInnerJoin hjProbeInner nlInnerJoin
+  induction ls with
+  | nil => rfl
+  | cons l rest ih =>
+    simp only [List.flatMap_cons, ih]
+    cases hk : l.key with
+    | none => rfl
+    | some k =>
+      have hlu : (hjBuild rs hjEmpty k).reverse = rs.filter (fun r => r.key == some k) := by
+        simpa [hjEmpty] using hjBuild_lookup rs hjEmpty k
+      simp [hlu]
+
+/-- 21.2 Hash LEFT outer join (`hjBuild` + `hjProbeLeft`) equals Nested-Loop LEFT outer join,
+    proved by structural induction over the build bucket map and left relation. -/
+theorem aql_hash_left_eq_nl (ls rs : List AqlRow) :
+    hashLeftJoin ls rs = nlLeftJoin ls rs := by
+  unfold hashLeftJoin hjProbeLeft nlLeftJoin
+  induction ls with
+  | nil => rfl
+  | cons l rest ih =>
+    simp only [List.flatMap_cons, ih]
+    cases hk : l.key with
+    | none => rfl
+    | some k =>
+      have hlu : (hjBuild rs hjEmpty k).reverse = rs.filter (fun r => r.key == some k) := by
+        simpa [hjEmpty] using hjBuild_lookup rs hjEmpty k
+      simp [hlu]
+
+/-- 21.3 INNER join excludes rows with NULL/NaN (`none`) join keys. -/
+theorem aql_inner_excludes_null_key (v : Nat) (rs : List AqlRow) :
+    hashInnerJoin [⟨none, v⟩] rs = [] := by
+  simp [hashInnerJoin, hjProbeInner]
+
+/-- 21.4 LEFT outer join preserves rows with NULL/NaN (`none`) join keys with `none` right padding. -/
+theorem aql_left_preserves_null_key (v : Nat) (rs : List AqlRow) :
+    hashLeftJoin [⟨none, v⟩] rs = [(⟨none, v⟩, none)] := by
+  simp [hashLeftJoin, hjProbeLeft]
+
+/-- 21.5 Sort-Merge INNER join equals Nested-Loop INNER join on arbitrary sorted inputs. -/
+theorem aql_merge_inner_eq_nl (ls rs : List KeyedRow)
+    (hls : SortedKeyed ls) (hrs : SortedKeyed rs) :
+    mergeInnerJoin ls rs = nlKeyedInnerJoin ls rs := by
+  match ls, rs with
+  | [], _ => simp [mergeInnerJoin, nlKeyedInnerJoin]
+  | l :: ls', [] =>
+    simp [mergeInnerJoin, nlKeyedInnerJoin]
+  | l :: ls', r :: rs' =>
+    unfold mergeInnerJoin
+    split
+    · rename_i hlt
+      have hall : ∀ x ∈ (r :: rs'), l.k < x.k := by
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx'
+        · exact hlt
+        · exact Nat.lt_of_lt_of_le hlt (sortedKeyed_all_ge hrs x hx')
+      have hempty := filter_eq_empty_of_lt hrs hall
+      simp only [nlKeyedInnerJoin, List.flatMap_cons, hempty, List.map_nil, List.nil_append]
+      exact aql_merge_inner_eq_nl ls' (r :: rs') (sortedKeyed_tail hls) hrs
+    · split
+      · rename_i _ hgt
+        have hdrop : ∀ x ∈ (l :: ls'), (r.k == x.k) = false := by
+          intro x hx
+          have hge : l.k ≤ x.k := by
+            rcases List.mem_cons.mp hx with rfl | hx'
+            · exact Nat.le_refl _
+            · exact sortedKeyed_all_ge hls x hx'
+          simp [beq_eq_false_iff_ne]; omega
+        have hstep : nlKeyedInnerJoin (l :: ls') (r :: rs') = nlKeyedInnerJoin (l :: ls') rs' := by
+          have go : ∀ (xs : List KeyedRow), (∀ x ∈ xs, (r.k == x.k) = false) →
+              nlKeyedInnerJoin xs (r :: rs') = nlKeyedInnerJoin xs rs' := by
+            intro xs hxs
+            induction xs with
+            | nil => rfl
+            | cons x rest ihx =>
+              have hx := hxs x (by simp)
+              have hrest := ihx (fun y hy => hxs y (by simp [hy]))
+              unfold nlKeyedInnerJoin at hrest ⊢
+              simp only [List.flatMap_cons]
+              rw [List.filter_cons, hx]
+              simp only [Bool.false_eq_true, ↓reduceIte, hrest]
+          exact go (l :: ls') hdrop
+        rw [hstep]
+        exact aql_merge_inner_eq_nl (l :: ls') rs' hls (sortedKeyed_tail hrs)
+      · rename_i h1 h2
+        have heq : l.k = r.k := by omega
+        have hge : ∀ x ∈ (r :: rs'), l.k ≤ x.k := by
+          intro x hx
+          rcases List.mem_cons.mp hx with rfl | hx'
+          · omega
+          · have := sortedKeyed_all_ge hrs x hx'; omega
+        have htw := takeWhile_eq_filter_of_sorted hrs hge
+        simp only [nlKeyedInnerJoin, List.flatMap_cons, htw]
+        exact congrArg _ (aql_merge_inner_eq_nl ls' (r :: rs') (sortedKeyed_tail hls) hrs)
+termination_by ls.length + rs.length
+
+/-- 21.6 Filter conjunction law: chaining two filters equals one conjunctive filter. -/
+theorem aql_filter_conj {α : Type} (p q : α → Bool) (xs : List α) :
+    (xs.filter q).filter p = xs.filter (fun x => p x && q x) := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    cases hq : q x <;> cases hp : p x <;> simp [List.filter, hq, hp, ih]
+
+/-- 21.7 Filter-Map / Projection commutativity: filtering before projection equals projecting then filtering. -/
+theorem aql_filter_map_commute {α β : Type} (f : α → β) (p : β → Bool) (xs : List α) :
+    (xs.filter (fun x => p (f x))).map f = (xs.map f).filter p := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    cases hp : p (f x) <;> simp [List.filter, List.map, hp, ih]
+
+private theorem colSumGe_foldl_acc (xs : List Nat) (thresh s c : Nat) :
+    xs.foldl (fun acc x => if thresh ≤ x then (acc.1 + x, acc.2 + 1) else acc) (s, c) =
+    ((xs.filter (fun x => decide (thresh ≤ x))).foldl (· + ·) s,
+     c + (xs.filter (fun x => decide (thresh ≤ x))).length) := by
+  induction xs generalizing s c with
+  | nil => simp
+  | cons x rest ih =>
+    by_cases h : thresh ≤ x
+    · simp only [List.foldl_cons, List.filter_cons, h, decide_true, ↓reduceIte, List.length_cons]
+      rw [ih (s + x) (c + 1)]
+      exact Prod.ext rfl (by omega)
+    · simp only [List.foldl_cons, List.filter_cons, h, decide_false, ↓reduceIte]
+      exact ih s c
+
+/-- 21.8 Columnar `colSumGe` pushdown equals exact `List.foldl` sum and count of filtered rows. -/
+theorem aql_col_sum_ge_eq_foldl (xs : List Nat) (thresh : Nat) :
+    colSumGe xs thresh =
+      ((xs.filter (fun x => decide (thresh ≤ x))).foldl (· + ·) 0,
+       (xs.filter (fun x => decide (thresh ≤ x))).length) := by
+  simpa [colSumGe] using colSumGe_foldl_acc xs thresh 0 0
+
+private theorem optMin_assoc (a b c : Option Nat) : optMin (optMin a b) c = optMin a (optMin b c) := by
+  cases a <;> cases b <;> cases c <;> simp [optMin, Nat.min_assoc]
+
+private theorem optMax_assoc (a b c : Option Nat) : optMax (optMax a b) c = optMax a (optMax b c) := by
+  cases a <;> cases b <;> cases c <;> simp [optMax, Nat.max_assoc]
+
+private theorem optMin_comm (a b : Option Nat) : optMin a b = optMin b a := by
+  cases a <;> cases b <;> simp [optMin, Nat.min_comm]
+
+private theorem optMax_comm (a b : Option Nat) : optMax a b = optMax b a := by
+  cases a <;> cases b <;> simp [optMax, Nat.max_comm]
+
+/-- 21.9 `AqlAgg` partition merge is associative (COUNT, SUM, MIN, MAX across arbitrary shard trees). -/
+theorem aql_agg_merge_assoc (a b c : AqlAggState) :
+    aqlAggMerge (aqlAggMerge a b) c = aqlAggMerge a (aqlAggMerge b c) := by
+  cases a; cases b; cases c
+  simp [aqlAggMerge, Nat.add_assoc, optMin_assoc, optMax_assoc]
+
+/-- 21.10 `AqlAgg` partition merge is commutative across shards. -/
+theorem aql_agg_merge_comm (a b : AqlAggState) :
+    aqlAggMerge a b = aqlAggMerge b a := by
+  cases a; cases b
+  simp [aqlAggMerge, Nat.add_comm, optMin_comm, optMax_comm]
+
+/-- 21.11 `AqlAgg` is a monoid homomorphism over list concatenation (distributed shard pushdown). -/
+theorem aql_agg_merge_homomorphism (xs ys : List Nat) :
+    aqlAggOf (xs ++ ys) = aqlAggMerge (aqlAggOf xs) (aqlAggOf ys) := by
+  induction xs with
+  | nil =>
+    cases h : aqlAggOf ys
+    simp [aqlAggOf, aqlAggEmpty, aqlAggMerge, optMin, optMax]
+    exact h
+  | cons x rest ih =>
+    simp [aqlAggOf, ih, aql_agg_merge_assoc]
+
+/-- 21.12 Materialized View stale-version detection & repeated-refresh idempotence:
+    any snapshot advance `txId ≠ mv.snapTx` marks `mv` stale; after `k + 1` refreshes on
+    `(snap, txId)`, rows equal `eval mv.plan snap`, staleness is cleared, refresh count advances
+    by `k + 1`, and further refreshes are idempotent on `(plan, rows, snapTx)`. -/
+theorem aql_matview_stale_and_refresh_idempotent {Snap RowTy PlanTy : Type}
+    (eval : PlanTy → Snap → List RowTy) (mv : MatView Snap RowTy PlanTy)
+    (snap : Snap) (txId : Nat) (k : Nat) :
+    (txId ≠ mv.snapTx → matViewStale mv txId = true) ∧
+    (matViewRefreshN eval mv snap txId (k + 1)).plan = mv.plan ∧
+    (matViewRefreshN eval mv snap txId (k + 1)).rows = eval mv.plan snap ∧
+    matViewStale (matViewRefreshN eval mv snap txId (k + 1)) txId = false ∧
+    (matViewRefreshN eval mv snap txId (k + 1)).refreshes = mv.refreshes + (k + 1) := by
+  have hplan : ∀ n, (matViewRefreshN eval mv snap txId n).plan = mv.plan := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ m ih => simp [matViewRefreshN, matViewRefresh, ih]
+  have href : ∀ n, (matViewRefreshN eval mv snap txId n).refreshes = mv.refreshes + n := by
+    intro n
+    induction n with
+    | zero => simp [matViewRefreshN]
+    | succ m ih => simp [matViewRefreshN, matViewRefresh, ih]; omega
+  refine ⟨?_, hplan (k + 1), ?_, ?_, href (k + 1)⟩
+  · intro hne
+    unfold matViewStale
+    simp [bne_iff_ne, Ne.symm hne]
+  · simp [matViewRefreshN, matViewRefresh, hplan k]
+  · simp [matViewRefreshN, matViewRefresh, matViewStale]
+
+/-! ## 22. ADBW v1 Group-Commit WAL Framing, Torn-Tail Prefix Recovery & Atomic Transfer Conservation (`wal.aln`) -/
+
+/-- ADBW v1 file-header magic `"ADBW"` (`0x41444257`) and frame magic `"ADBF"` (`0x41444246`). -/
+def ADBW_MAGIC : Nat := 0x41444257
+def ADBF_MAGIC : Nat := 0x41444246
+
+/-- 36-byte ADBW v1 WAL file header (`"ADBW"`, version 1, epoch, header CRC32C validity). -/
+structure AdbwHeader where
+  magic : Nat
+  version : Nat
+  epoch : Nat
+  hdrCrcOk : Bool
+  deriving DecidableEq, Repr
+
+/-- Validate an ADBW v1 file header matching `wal-header-decode` in `lib/exp/db/wal.aln`. -/
+def adbwHeaderValid (h : AdbwHeader) (expEpoch : Nat) : Bool :=
+  h.magic == ADBW_MAGIC && h.version == 1 && h.epoch == expEpoch && h.hdrCrcOk
+
+/-- One ADBF-framed record in an ADBW v1 WAL segment: frame magic (`"ADBF"`), transaction id,
+    payload transaction batch (single txn or concatenated group-commit batch), and two-stage
+    header + payload CRC32C validity predicates matching `lib/exp/db/wal.aln`. -/
+structure AdbwFrame (Txn : Type) where
+  magic : Nat
+  txId : Nat
+  payload : List Txn
+  hdrCrcOk : Bool
+  payCrcOk : Bool
+
+/-- Two-stage ADBF frame integrity predicate (magic + header CRC32C + payload CRC32C). -/
+def adbwFrameValid {Txn : Type} (f : AdbwFrame Txn) : Bool :=
+  f.magic == ADBF_MAGIC && f.hdrCrcOk && f.payCrcOk
+
+/-- Helper to construct a valid ADBF frame for transaction id `txId` and payload `txns`. -/
+def mkValidAdbwFrame {Txn : Type} (txId : Nat) (txns : List Txn) : AdbwFrame Txn :=
+  ⟨ADBF_MAGIC, txId, txns, true, true⟩
+
+/-- Apply a list of transactions sequentially to a state. -/
+def applyTxnBatch {St Txn : Type} (step : St → Txn → St) (st : St) (txns : List Txn) : St :=
+  txns.foldl step st
+
+/-- Replay a sequence of ADBF frames, stopping cleanly at the first torn or CRC-corrupt frame. -/
+def replayAdbwFrames {St Txn : Type} (step : St → Txn → St) (st : St) : List (AdbwFrame Txn) → St
+  | [] => st
+  | f :: fs =>
+    if adbwFrameValid f then replayAdbwFrames step (applyTxnBatch step st f.payload) fs
+    else st
+
+/-- Replay a complete ADBW v1 WAL segment (36-byte header + ADBF frame list), failing closed
+    (`none`) on any bad file header magic, version, epoch, or header CRC32C. -/
+def replayAdbwLog {St Txn : Type} (step : St → Txn → St) (st : St)
+    (hdr : AdbwHeader) (expEpoch : Nat) (frames : List (AdbwFrame Txn)) : Option St :=
+  if adbwHeaderValid hdr expEpoch then some (replayAdbwFrames step st frames) else none
+
+/-- Atomic balance transfer (`fromAcct` -> `toAcct`, `amount`). -/
+structure BankTransfer where
+  fromAcct : Nat
+  toAcct : Nat
+  amount : Nat
+  deriving DecidableEq, Repr
+
+/-- Apply one checked transfer on a finite account vector (`List Nat`). -/
+def applyBankTransfer (bal : List Nat) (tx : BankTransfer) : List Nat :=
+  if h1 : tx.fromAcct < bal.length then
+    if h2 : tx.toAcct < bal.length then
+      if tx.fromAcct == tx.toAcct then bal
+      else if tx.amount ≤ bal[tx.fromAcct] then
+        let bal1 := bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount)
+        bal1.set tx.toAcct (bal1[tx.toAcct]'(by simp [bal1]; exact h2) + tx.amount)
+      else bal
+    else bal
+  else bal
+
+/-- Sum of all account balances. -/
+def totalBalance (bal : List Nat) : Nat :=
+  bal.foldl (· + ·) 0
+
+private theorem foldl_add_init (xs : List Nat) (acc : Nat) :
+    xs.foldl (· + ·) acc = acc + xs.foldl (· + ·) 0 := by
+  induction xs generalizing acc with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    rw [ih (acc + x), ih (0 + x)]
+    omega
+
+private theorem totalBalance_set (xs : List Nat) (i v : Nat) (hi : i < xs.length) :
+    totalBalance (xs.set i v) + xs[i] = totalBalance xs + v := by
+  induction xs generalizing i with
+  | nil => simp at hi
+  | cons x rest ih =>
+    cases i with
+    | zero =>
+      simp only [List.set, totalBalance, List.foldl_cons, List.getElem_cons_zero]
+      rw [foldl_add_init rest (0 + v), foldl_add_init rest (0 + x)]
+      omega
+    | succ j =>
+      have hj : j < rest.length := by simp at hi; omega
+      simp only [List.set, totalBalance, List.foldl_cons, List.getElem_cons_succ]
+      rw [foldl_add_init (rest.set j v) (0 + x), foldl_add_init rest (0 + x)]
+      have hsub := ih j hj
+      unfold totalBalance at hsub
+      omega
+
+/-- 22.1 ADBW v1 file-header validation fails closed on bad magic, wrong version, wrong epoch,
+    or corrupted header CRC32C. -/
+theorem adbw_header_fail_closed {St Txn : Type} (step : St → Txn → St) (st : St)
+    (hdr : AdbwHeader) (expEpoch : Nat) (frames : List (AdbwFrame Txn))
+    (hbad : hdr.magic ≠ ADBW_MAGIC ∨ hdr.version ≠ 1 ∨ hdr.epoch ≠ expEpoch ∨ hdr.hdrCrcOk = false) :
+    replayAdbwLog step st hdr expEpoch frames = none := by
+  unfold replayAdbwLog adbwHeaderValid
+  rcases hbad with hm | hv | he | hc
+  · simp [beq_iff_eq, hm]
+  · simp [beq_iff_eq, hv]
+  · simp [beq_iff_eq, he]
+  · simp [hc]
+
+/-- 22.2 Group-commit batch serializability: committing a batch `[t1, ..., tk]` in one valid
+    ADBF frame yields the exact same state as concatenating individual single-txn ADBF frames. -/
+theorem gc_batch_apply_eq_sequential {St Txn : Type} (step : St → Txn → St)
+    (st : St) (txId : Nat) (batch : List Txn) :
+    replayAdbwFrames step st [mkValidAdbwFrame txId batch] =
+    replayAdbwFrames step st (batch.map fun t => mkValidAdbwFrame txId [t]) := by
+  induction batch generalizing st with
+  | nil => simp [replayAdbwFrames, mkValidAdbwFrame, adbwFrameValid, applyTxnBatch]
+  | cons t rest ih =>
+    simp only [replayAdbwFrames, mkValidAdbwFrame, adbwFrameValid, applyTxnBatch,
+      beq_self_eq_true, Bool.and_self, ↓reduceIte, List.foldl_cons, List.map_cons] at ih ⊢
+    exact ih (step st t)
+
+/-- 22.3 Group-commit all-or-nothing durability: a valid ADBF frame commits all transactions in
+    its payload, whereas a frame with bad magic or failed header/payload CRC exposes zero partial
+    transactions. -/
+theorem gc_batch_durability_all_or_nothing {St Txn : Type} (step : St → Txn → St)
+    (st : St) (txId : Nat) (batch : List Txn) (f : AdbwFrame Txn)
+    (hbad : f.magic ≠ ADBF_MAGIC ∨ f.hdrCrcOk = false ∨ f.payCrcOk = false) :
+    replayAdbwFrames step st [mkValidAdbwFrame txId batch] = applyTxnBatch step st batch ∧
+    replayAdbwFrames step st [f] = st := by
+  constructor
+  · simp [replayAdbwFrames, mkValidAdbwFrame, adbwFrameValid]
+  · unfold replayAdbwFrames adbwFrameValid
+    rcases hbad with hm | hh | hp
+    · simp [beq_iff_eq, hm]
+    · simp [hh]
+    · simp [hp]
+
+/-- 22.4 Torn-tail crash recovery (models salvage-mode prefix recovery): a torn/corrupt ADBF frame
+    followed by arbitrary trailing bytes recovers the exact committed prefix with zero
+    partial-transaction visibility. -/
+theorem gc_torn_tail_recovers_valid_prefix {St Txn : Type} (step : St → Txn → St)
+    (st : St) (good trailing : List (AdbwFrame Txn)) (torn : AdbwFrame Txn)
+    (hgood : ∀ f ∈ good, adbwFrameValid f = true) (htorn : adbwFrameValid torn = false) :
+    replayAdbwFrames step st (good ++ torn :: trailing) = replayAdbwFrames step st good := by
+  induction good generalizing st with
+  | nil => simp [replayAdbwFrames, htorn]
+  | cons f rest ih =>
+    have hf : adbwFrameValid f = true := hgood f (by simp)
+    simp only [List.cons_append, replayAdbwFrames, hf, ↓reduceIte]
+    exact ih (applyTxnBatch step st f.payload) (fun g hg => hgood g (by simp [hg]))
+
+/-- 22.5 Empty group-commit ADBF frame is an exact state identity. -/
+theorem gc_empty_batch_identity {St Txn : Type} (step : St → Txn → St) (st : St) (txId : Nat) :
+    replayAdbwFrames step st [mkValidAdbwFrame txId []] = st := by
+  simp [replayAdbwFrames, mkValidAdbwFrame, adbwFrameValid, applyTxnBatch]
+
+/-- 22.6 Replay append homomorphism over valid ADBW v1 frame sequences. -/
+theorem gc_append_homomorphism {St Txn : Type} (step : St → Txn → St)
+    (st : St) (f1 f2 : List (AdbwFrame Txn)) (h1 : ∀ f ∈ f1, adbwFrameValid f = true) :
+    replayAdbwFrames step st (f1 ++ f2) = replayAdbwFrames step (replayAdbwFrames step st f1) f2 := by
+  induction f1 generalizing st with
+  | nil => rfl
+  | cons f rest ih =>
+    have hf : adbwFrameValid f = true := h1 f (by simp)
+    simp only [List.cons_append, replayAdbwFrames, hf, ↓reduceIte]
+    exact ih (applyTxnBatch step st f.payload) (fun g hg => h1 g (by simp [hg]))
+
+/-- 22.7 Single atomic balance transfer strictly conserves total balance. -/
+theorem gc_transfer_conserves_balance (bal : List Nat) (tx : BankTransfer) :
+    totalBalance (applyBankTransfer bal tx) = totalBalance bal := by
+  unfold applyBankTransfer
+  split
+  · rename_i h1
+    split
+    · rename_i h2
+      split
+      · rfl
+      · rename_i hne
+        split
+        · rename_i hle
+          have hne' : tx.fromAcct ≠ tx.toAcct := by simpa using hne
+          have h2' : tx.toAcct < (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount)).length := by
+            simp; exact h2
+          have hget : (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount))[tx.toAcct]'h2' = bal[tx.toAcct]'h2 := by
+            simp [List.getElem_set_ne hne']
+          have hset1 := totalBalance_set bal tx.fromAcct (bal[tx.fromAcct] - tx.amount) h1
+          have hset2 := totalBalance_set (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount))
+            tx.toAcct ((bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount))[tx.toAcct]'h2' + tx.amount) h2'
+          dsimp only
+          omega
+        · rfl
+    · rfl
+  · rfl
+
+/-- 22.8 Arbitrary group-commit batch of balance transfers strictly conserves total balance. -/
+theorem gc_transfer_batch_conserves_balance (bal : List Nat) (batch : List BankTransfer) :
+    totalBalance (applyTxnBatch applyBankTransfer bal batch) = totalBalance bal := by
+  induction batch generalizing bal with
+  | nil => rfl
+  | cons tx rest ih =>
+    simp only [applyTxnBatch, List.foldl_cons]
+    have h1 := ih (applyBankTransfer bal tx)
+    simp only [applyTxnBatch] at h1
+    rw [h1, gc_transfer_conserves_balance]
+
+/-- 22.9 ADBW v1 group-commit WAL replay of balance transfers conserves total balance even
+    under arbitrary torn or CRC-corrupted frames. -/
+theorem gc_transfer_wal_crash_conserves_balance (bal : List Nat)
+    (frames : List (AdbwFrame BankTransfer)) :
+    totalBalance (replayAdbwFrames applyBankTransfer bal frames) = totalBalance bal := by
+  induction frames generalizing bal with
+  | nil => rfl
+  | cons f rest ih =>
+    simp only [replayAdbwFrames]
+    split
+    · rw [ih (applyTxnBatch applyBankTransfer bal f.payload), gc_transfer_batch_conserves_balance]
+    · rfl
+
+/-! ## 23. 4 KiB Fixed-Slot APG1 Leaf & Variable-Schema Heap+Index Invariants (`pager.aln`) -/
+
+/-- Exact APG1 4 KiB page geometry constants matching `lib/exp/db/pager.aln`. -/
+def APG1_PAGE_BYTES : Nat := 4096
+def APG1_HDR_BYTES : Nat := 64
+def APG1_SLOT_BYTES : Nat := 16
+def APG1_MAX_SLOTS : Nat := 252
+
+/-- Strictly ascending key order on packed APG1 `(key, val)` leaf entries. -/
+def Apg1Sorted : List (Nat × Nat) → Prop
+  | [] => True
+  | [_] => True
+  | a :: b :: rest => a.1 < b.1 ∧ Apg1Sorted (b :: rest)
+
+/-- 4 KiB APG1 fixed-slot leaf page matching `lib/exp/db/pager.aln`:
+    64-byte header (`w0..w7`) + 252 fixed 16-byte `(key, val)` slots with live entries
+    occupying contiguous slots `[firstSlot, firstSlot + entries.length)`. -/
+structure Apg1LeafPage where
+  firstSlot : Nat
+  entries : List (Nat × Nat)
+  deriving DecidableEq, Repr
+
+/-- `w4` free-start byte offset (`64 + (firstSlot + n) * 16`, first byte past live entries),
+    matching `pager_wb.aln`'s `layout-word` and `pager.aln`'s `set-count`. -/
+def apg1FreeStart (p : Apg1LeafPage) : Nat :=
+  APG1_HDR_BYTES + (p.firstSlot + p.entries.length) * APG1_SLOT_BYTES
+
+/-- `w4` free-end byte offset (`4096`), matching `pager_wb.aln`'s `layout-word`. -/
+def apg1FreeEnd (_p : Apg1LeafPage) : Nat :=
+  APG1_PAGE_BYTES
+
+/-- Exact `w4` header word for `(n, start)` matching `layout-word` in `lib/exp/db/pager_wb.aln`:
+    `(64 + (start + n) * 16) + 4096 * 2^16 + start * 2^32`. -/
+def apg1LayoutWord (n start : Nat) : Nat :=
+  (APG1_HDR_BYTES + (start + n) * APG1_SLOT_BYTES) + APG1_PAGE_BYTES * 65536 + start * 4294967296
+
+/-- Exact `w4` header word packing for a leaf page: `freeStart + freeEnd * 2^16 + firstSlot * 2^32`. -/
+def apg1PackW4 (p : Apg1LeafPage) : Nat :=
+  apg1FreeStart p + apg1FreeEnd p * 65536 + p.firstSlot * 4294967296
+
+/-- Exact `layout-ok-p` predicate from `lib/exp/db/pager_wb.aln` on raw decoded `(n, w4)` words. -/
+def apg1LayoutOk (n w4 : Nat) : Bool :=
+  let start := (w4 / 4294967296) % 65536
+  decide (n ≤ APG1_MAX_SLOTS ∧ w4 < 1099511627776 ∧ start + n ≤ APG1_MAX_SLOTS ∧
+    w4 = apg1LayoutWord n start)
+
+/-- Unpack `freeStart`, `freeEnd`, and `firstSlot` from `w4`. -/
+def apg1UnpackFreeStart (w4 : Nat) : Nat := w4 % 65536
+def apg1UnpackFreeEnd (w4 : Nat) : Nat := (w4 / 65536) % 65536
+def apg1UnpackFirstSlot (w4 : Nat) : Nat := w4 / 4294967296
+
+/-- APG1 leaf well-formedness: slot window `[firstSlot, firstSlot + n)` fits inside 252 slots
+    and all live entries are strictly sorted by key. -/
+def Apg1LeafWf (p : Apg1LeafPage) : Prop :=
+  p.firstSlot + p.entries.length ≤ APG1_MAX_SLOTS ∧ Apg1Sorted p.entries
+
+private theorem apg1Sorted_all_gt {x : Nat × Nat} {xs : List (Nat × Nat)}
+    (hs : Apg1Sorted (x :: xs)) : ∀ y ∈ xs, x.1 < y.1 := by
+  induction xs generalizing x with
+  | nil => intro y hy; cases hy
+  | cons z zs ih =>
+    intro y hy
+    obtain ⟨hxz, hzs⟩ := hs
+    rcases List.mem_cons.mp hy with rfl | hy'
+    · exact hxz
+    · exact Nat.lt_trans hxz (ih hzs y hy')
+
+private theorem apg1Sorted_tail {x : Nat × Nat} {xs : List (Nat × Nat)}
+    (hs : Apg1Sorted (x :: xs)) : Apg1Sorted xs := by
+  cases xs with
+  | nil => trivial
+  | cons z zs => exact hs.2
+
+private theorem apg1Sorted_take {xs : List (Nat × Nat)} (hs : Apg1Sorted xs) (n : Nat) :
+    Apg1Sorted (xs.take n) := by
+  induction xs generalizing n with
+  | nil => simp [Apg1Sorted]
+  | cons x rest ih =>
+    cases n with
+    | zero => simp [Apg1Sorted]
+    | succ m =>
+      simp only [List.take_succ_cons]
+      cases rest with
+      | nil => simp [Apg1Sorted]
+      | cons y ys =>
+        cases m with
+        | zero => simp [Apg1Sorted]
+        | succ m' =>
+          simp only [List.take_succ_cons, Apg1Sorted]
+          exact ⟨hs.1, ih hs.2 (m' + 1)⟩
+
+private theorem apg1Sorted_drop {xs : List (Nat × Nat)} (hs : Apg1Sorted xs) (n : Nat) :
+    Apg1Sorted (xs.drop n) := by
+  induction xs generalizing n with
+  | nil => simp [Apg1Sorted]
+  | cons x rest ih =>
+    cases n with
+    | zero => exact hs
+    | succ m => exact ih (apg1Sorted_tail hs) m
+
+private theorem apg1Sorted_append {a b : List (Nat × Nat)}
+    (ha : Apg1Sorted a) (hb : Apg1Sorted b) (hsep : ∀ x ∈ a, ∀ y ∈ b, x.1 < y.1) :
+    Apg1Sorted (a ++ b) := by
+  induction a with
+  | nil => simpa using hb
+  | cons x rest ih =>
+    cases rest with
+    | nil =>
+      cases b with
+      | nil => trivial
+      | cons y ys =>
+        simp only [List.singleton_append, Apg1Sorted]
+        exact ⟨hsep x (by simp) y (by simp), hb⟩
+    | cons z zs =>
+      simp only [List.cons_append, Apg1Sorted]
+      exact ⟨ha.1, ih ha.2 (fun u hu y hy => hsep u (by simp [hu]) y hy)⟩
+
+/-- Shift `k` trailing entries from `left` into the front of `right` (re-centering both slot
+    windows at `firstSlot = 0`), matching `pager.aln`'s `ltrim` + `bulk` sibling redistribution. -/
+def apg1RedistRight (left right : Apg1LeafPage) (k : Nat) : Apg1LeafPage × Apg1LeafPage :=
+  let keep := left.entries.length - k
+  let moved := left.entries.drop keep
+  (⟨0, left.entries.take keep⟩, ⟨0, moved ++ right.entries⟩)
+
+/-- Shift `k` leading entries from `right` into the tail of `left` (re-centering both slot
+    windows at `firstSlot = 0`), matching `pager.aln`'s left-neighbor redistribution. -/
+def apg1RedistLeft (left right : Apg1LeafPage) (k : Nat) : Apg1LeafPage × Apg1LeafPage :=
+  let moved := right.entries.take k
+  (⟨0, left.entries ++ moved⟩, ⟨0, right.entries.drop k⟩)
+
+/-- 23.1 Empty 4 KiB APG1 leaf at any `firstSlot ≤ 252` is well-formed. -/
+theorem apg1_empty_wf (firstSlot : Nat) (h : firstSlot ≤ APG1_MAX_SLOTS) :
+    Apg1LeafWf ⟨firstSlot, []⟩ := by
+  simp [Apg1LeafWf, Apg1Sorted, h]
+
+/-- 23.2 APG1 `w4` header word bounds, exact round-trip unpacking, and `layout-ok-p` equivalence
+    for every well-formed 4 KiB leaf page (`64 ≤ freeStart ≤ freeEnd = 4096`,
+    `freeEnd - freeStart = 4096 - 64 - (firstSlot + n) * 16`, and exact `layout-ok-p` iff). -/
+theorem apg1_w4_bounds_and_roundtrip (p : Apg1LeafPage) (hwf : Apg1LeafWf p) :
+    APG1_HDR_BYTES ≤ apg1FreeStart p ∧
+    apg1FreeStart p ≤ apg1FreeEnd p ∧
+    apg1FreeEnd p = APG1_PAGE_BYTES ∧
+    apg1FreeEnd p - apg1FreeStart p =
+      APG1_PAGE_BYTES - APG1_HDR_BYTES - (p.firstSlot + p.entries.length) * APG1_SLOT_BYTES ∧
+    apg1UnpackFreeStart (apg1PackW4 p) = apg1FreeStart p ∧
+    apg1UnpackFreeEnd (apg1PackW4 p) = apg1FreeEnd p ∧
+    apg1UnpackFirstSlot (apg1PackW4 p) = p.firstSlot ∧
+    apg1LayoutOk p.entries.length (apg1PackW4 p) = true ∧
+    (∀ n w4, apg1LayoutOk n w4 = true ↔
+      ∃ start, start + n ≤ APG1_MAX_SLOTS ∧ w4 = apg1LayoutWord n start) := by
+  obtain ⟨hcap, _⟩ := hwf
+  have hiff : ∀ n w4, apg1LayoutOk n w4 = true ↔
+      ∃ start, start + n ≤ APG1_MAX_SLOTS ∧ w4 = apg1LayoutWord n start := by
+    intro n w4
+    unfold apg1LayoutOk apg1LayoutWord APG1_PAGE_BYTES APG1_HDR_BYTES APG1_SLOT_BYTES APG1_MAX_SLOTS
+    simp only [decide_eq_true_eq]
+    constructor
+    · rintro ⟨_, _, hsum, hw4⟩
+      exact ⟨(w4 / 4294967296) % 65536, hsum, hw4⟩
+    · rintro ⟨start, hsum, rfl⟩
+      have hstart : ((64 + (start + n) * 16 + 4096 * 65536 + start * 4294967296) / 4294967296) % 65536 = start := by
+        omega
+      refine ⟨by omega, by omega, ?_, ?_⟩
+      · rw [hstart]; exact hsum
+      · rw [hstart]
+  have hok : apg1LayoutOk p.entries.length (apg1PackW4 p) = true :=
+    (hiff p.entries.length (apg1PackW4 p)).mpr ⟨p.firstSlot, hcap, rfl⟩
+  simp only [apg1PackW4, apg1UnpackFreeStart, apg1UnpackFreeEnd, apg1UnpackFirstSlot,
+    apg1FreeStart, apg1FreeEnd, APG1_PAGE_BYTES, APG1_HDR_BYTES, APG1_SLOT_BYTES,
+    APG1_MAX_SLOTS] at hcap ⊢
+  have hdiv : (64 + (p.firstSlot + p.entries.length) * 16 + 4096 * 65536 +
+      p.firstSlot * 4294967296) / 65536 =
+      4096 + p.firstSlot * 65536 := by omega
+  refine ⟨by omega, by omega, trivial, by omega, by omega, ?_, by omega, hok, hiff⟩
+  rw [hdiv]; omega
+
+/-- 23.3 Right-neighbor redistribution (`apg1RedistRight`) preserves `Apg1LeafWf` on both
+    leaves, conserves total entry count and concatenated sequence, and establishes a valid
+    sorted parent separator `newSep` (`∀ e ∈ left', e.1 < newSep` and `∀ e ∈ right', newSep ≤ e.1`). -/
+theorem apg1_redist_right_preserves_wf_and_count (left right : Apg1LeafPage) (sep k : Nat)
+    (hl : Apg1LeafWf left) (hr : Apg1LeafWf right)
+    (hsepL : ∀ e ∈ left.entries, e.1 < sep) (hsepR : ∀ e ∈ right.entries, sep ≤ e.1)
+    (hk1 : 1 ≤ k) (hk2 : k ≤ left.entries.length)
+    (hroom : right.entries.length + k ≤ APG1_MAX_SLOTS) :
+    let res := apg1RedistRight left right k
+    Apg1LeafWf res.1 ∧ Apg1LeafWf res.2 ∧
+    res.1.entries.length + res.2.entries.length = left.entries.length + right.entries.length ∧
+    res.1.entries ++ res.2.entries = left.entries ++ right.entries ∧
+    ∃ newSep, (∀ e ∈ res.1.entries, e.1 < newSep) ∧ (∀ e ∈ res.2.entries, newSep ≤ e.1) := by
+  have hall : Apg1Sorted (left.entries ++ right.entries) :=
+    apg1Sorted_append hl.2 hr.2 (fun x hx y hy => Nat.lt_of_lt_of_le (hsepL x hx) (hsepR y hy))
+  have hkeep : left.entries.length - k ≤ left.entries.length := Nat.sub_le _ _
+  have hcat : left.entries.take (left.entries.length - k) ++
+      (left.entries.drop (left.entries.length - k) ++ right.entries) =
+      left.entries ++ right.entries := by
+    rw [← List.append_assoc, List.take_append_drop]
+  have hmoved_len : (left.entries.drop (left.entries.length - k)).length = k := by
+    simp; omega
+  have hres1_wf : Apg1LeafWf ⟨0, left.entries.take (left.entries.length - k)⟩ := by
+    refine ⟨?_, apg1Sorted_take hl.2 _⟩
+    have := hl.1
+    simp; omega
+  have hres2_sorted : Apg1Sorted (left.entries.drop (left.entries.length - k) ++ right.entries) := by
+    have hdrop := apg1Sorted_drop hall (left.entries.length - k)
+    rwa [List.drop_append_of_le_length hkeep] at hdrop
+  have hres2_wf : Apg1LeafWf ⟨0, left.entries.drop (left.entries.length - k) ++ right.entries⟩ := by
+    refine ⟨?_, hres2_sorted⟩
+    simp [hmoved_len]; omega
+  refine ⟨hres1_wf, hres2_wf, ?_, hcat, ?_⟩
+  · simp [apg1RedistRight, hmoved_len]; omega
+  · cases hhd : (left.entries.drop (left.entries.length - k) ++ right.entries) with
+    | nil =>
+      have hlen0 := congrArg List.length hhd
+      simp [hmoved_len] at hlen0
+      omega
+    | cons m ms =>
+      refine ⟨m.1, ?_, ?_⟩
+      · intro e he
+        dsimp only [apg1RedistRight] at he
+        have hall' : Apg1Sorted (left.entries.take (left.entries.length - k) ++ m :: ms) := by
+          rw [← hcat, hhd] at hall
+          exact hall
+        have hlt_all : ∀ (a b : List (Nat × Nat)),
+            Apg1Sorted (a ++ m :: b) → ∀ u ∈ a, u.1 < m.1 := by
+          intro a b hs
+          induction a with
+          | nil => intro u hu; cases hu
+          | cons x xs iha =>
+            intro u hu
+            rcases List.mem_cons.mp hu with rfl | hu'
+            · exact apg1Sorted_all_gt hs m (by simp)
+            · exact iha (apg1Sorted_tail hs) u hu'
+        exact hlt_all _ ms hall' e he
+      · intro e he
+        dsimp only [apg1RedistRight] at he
+        rw [hhd] at he
+        rcases List.mem_cons.mp he with rfl | he'
+        · exact Nat.le_refl _
+        · rw [hhd] at hres2_sorted
+          exact Nat.le_of_lt (apg1Sorted_all_gt hres2_sorted e he')
+
+/-- 23.4 Left-neighbor redistribution (`apg1RedistLeft`) preserves `Apg1LeafWf` on both leaves,
+    conserves total entry count and concatenated sequence, and establishes a valid sorted parent
+    separator whenever `right'` remains non-empty. -/
+theorem apg1_redist_left_preserves_wf_and_count (left right : Apg1LeafPage) (sep k : Nat)
+    (hl : Apg1LeafWf left) (hr : Apg1LeafWf right)
+    (hsepL : ∀ e ∈ left.entries, e.1 < sep) (hsepR : ∀ e ∈ right.entries, sep ≤ e.1)
+    (hk : k < right.entries.length) (hroom : left.entries.length + k ≤ APG1_MAX_SLOTS) :
+    let res := apg1RedistLeft left right k
+    Apg1LeafWf res.1 ∧ Apg1LeafWf res.2 ∧
+    res.1.entries.length + res.2.entries.length = left.entries.length + right.entries.length ∧
+    res.1.entries ++ res.2.entries = left.entries ++ right.entries ∧
+    ∃ newSep, (∀ e ∈ res.1.entries, e.1 < newSep) ∧ (∀ e ∈ res.2.entries, newSep ≤ e.1) := by
+  have hall : Apg1Sorted (left.entries ++ right.entries) :=
+    apg1Sorted_append hl.2 hr.2 (fun x hx y hy => Nat.lt_of_lt_of_le (hsepL x hx) (hsepR y hy))
+  have hcat : (left.entries ++ right.entries.take k) ++ right.entries.drop k =
+      left.entries ++ right.entries := by
+    rw [List.append_assoc, List.take_append_drop]
+  have hres1_sorted : Apg1Sorted (left.entries ++ right.entries.take k) := by
+    have htk := apg1Sorted_take hall (left.entries.length + k)
+    rw [List.take_append, List.take_of_length_le (Nat.le_add_right _ _), Nat.add_sub_cancel_left] at htk
+    exact htk
+  have hres1_wf : Apg1LeafWf ⟨0, left.entries ++ right.entries.take k⟩ := by
+    refine ⟨?_, hres1_sorted⟩
+    simp; omega
+  have hres2_wf : Apg1LeafWf ⟨0, right.entries.drop k⟩ := by
+    refine ⟨?_, apg1Sorted_drop hr.2 k⟩
+    have := hr.1
+    simp; omega
+  refine ⟨hres1_wf, hres2_wf, ?_, hcat, ?_⟩
+  · simp [apg1RedistLeft]; omega
+  · cases hhd : right.entries.drop k with
+    | nil =>
+      have hlen0 := congrArg List.length hhd
+      simp at hlen0
+      omega
+    | cons m ms =>
+      refine ⟨m.1, ?_, ?_⟩
+      · intro e he
+        dsimp only [apg1RedistLeft] at he
+        have hall' : Apg1Sorted ((left.entries ++ right.entries.take k) ++ m :: ms) := by
+          rw [← hcat, hhd] at hall
+          exact hall
+        have hlt_all : ∀ (a b : List (Nat × Nat)),
+            Apg1Sorted (a ++ m :: b) → ∀ u ∈ a, u.1 < m.1 := by
+          intro a b hs
+          induction a with
+          | nil => intro u hu; cases hu
+          | cons x xs iha =>
+            intro u hu
+            rcases List.mem_cons.mp hu with rfl | hu'
+            · exact apg1Sorted_all_gt hs m (by simp)
+            · exact iha (apg1Sorted_tail hs) u hu'
+        exact hlt_all _ ms hall' e he
+      · intro e he
+        dsimp only [apg1RedistLeft] at he
+        rw [hhd] at he
+        rcases List.mem_cons.mp he with rfl | he'
+        · exact Nat.le_refl _
+        · have hs2 := apg1Sorted_drop hr.2 k
+          rw [hhd] at hs2
+          exact Nat.le_of_lt (apg1Sorted_all_gt hs2 e he')
+
+/-- Variable-schema heap slotted page state (for variable-length records). -/
+structure SlottedPage where
+  pageSize : Nat
+  hdrSize : Nat
+  slotSize : Nat
+  slots : List (Option Nat)
+  usedPayload : Nat
+  deriving DecidableEq, Repr
+
+/-- Total payload bytes currently referenced by live (non-tombstone) slots. -/
+def sumLivePayload : List (Option Nat) → Nat
+  | [] => 0
+  | none :: rest => sumLivePayload rest
+  | some n :: rest => n + sumLivePayload rest
+
+/-- Slotted-page well-formedness invariant: header + slot directory + payload fits in `pageSize`,
+    and live payload never exceeds bump-allocated `usedPayload`. -/
+def PageWf (p : SlottedPage) : Prop :=
+  p.hdrSize + p.slots.length * p.slotSize + p.usedPayload ≤ p.pageSize ∧
+  sumLivePayload p.slots ≤ p.usedPayload
+
+/-- Free bytes remaining between slot directory and payload heap. -/
+def pageFreeBytes (p : SlottedPage) : Nat :=
+  p.pageSize - (p.hdrSize + p.slots.length * p.slotSize + p.usedPayload)
+
+/-- Append a new live slot of length `recLen` to the variable-schema heap page. -/
+def pageInsert (p : SlottedPage) (recLen : Nat) : SlottedPage :=
+  ⟨p.pageSize, p.hdrSize, p.slotSize, p.slots ++ [some recLen], p.usedPayload + recLen⟩
+
+/-- Mark slot `idx` as deleted (tombstone `none`), preserving slot directory offsets. -/
+def pageDelete (p : SlottedPage) (idx : Nat) : SlottedPage :=
+  ⟨p.pageSize, p.hdrSize, p.slotSize, p.slots.set idx none, p.usedPayload⟩
+
+/-- Compact the slotted page by reclaiming dead payload bytes from tombstoned slots. -/
+def pageCompact (p : SlottedPage) : SlottedPage :=
+  ⟨p.pageSize, p.hdrSize, p.slotSize, p.slots, sumLivePayload p.slots⟩
+
+private theorem sumLivePayload_append (a b : List (Option Nat)) :
+    sumLivePayload (a ++ b) = sumLivePayload a + sumLivePayload b := by
+  induction a with
+  | nil => simp [sumLivePayload]
+  | cons x rest ih =>
+    cases x <;> simp [sumLivePayload, ih, Nat.add_assoc]
+
+private theorem sumLivePayload_set_none (slots : List (Option Nat)) (idx : Nat) :
+    sumLivePayload (slots.set idx none) ≤ sumLivePayload slots := by
+  induction slots generalizing idx with
+  | nil => simp [sumLivePayload]
+  | cons x rest ih =>
+    cases idx with
+    | zero =>
+      cases x <;> simp [List.set, sumLivePayload]
+    | succ j =>
+      cases x with
+      | none => simpa [List.set, sumLivePayload] using ih j
+      | some n =>
+        simp only [List.set, sumLivePayload]
+        have := ih j
+        omega
+
+/-- 23.5 Variable-schema heap page insert preserves `PageWf` and decrements `pageFreeBytes`
+    by exactly `slotSize + recLen`. -/
+theorem slotted_page_insert_wf (p : SlottedPage) (recLen : Nat)
+    (hwf : PageWf p) (hfit : p.slotSize + recLen ≤ pageFreeBytes p) :
+    PageWf (pageInsert p recLen) ∧
+    pageFreeBytes (pageInsert p recLen) = pageFreeBytes p - (p.slotSize + recLen) := by
+  obtain ⟨hbound, hlive⟩ := hwf
+  unfold pageFreeBytes at *
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · simp only [pageInsert, List.length_append, List.length_singleton, Nat.add_mul, Nat.one_mul]
+    omega
+  · simp only [pageInsert, sumLivePayload_append, sumLivePayload]
+    omega
+  · simp only [pageInsert, List.length_append, List.length_singleton, Nat.add_mul, Nat.one_mul]
+    omega
+
+/-- 23.6 Variable-schema heap page delete preserves `PageWf`, and compaction reclaims all dead
+    payload bytes while preserving live slots and never decreasing `pageFreeBytes`. -/
+theorem slotted_page_delete_and_compact_wf (p : SlottedPage) (idx : Nat) (hwf : PageWf p) :
+    PageWf (pageDelete p idx) ∧
+    PageWf (pageCompact (pageDelete p idx)) ∧
+    (pageCompact (pageDelete p idx)).usedPayload = sumLivePayload (pageDelete p idx).slots ∧
+    pageFreeBytes p ≤ pageFreeBytes (pageCompact (pageDelete p idx)) := by
+  obtain ⟨hbound, hlive⟩ := hwf
+  have hdel_live : sumLivePayload (p.slots.set idx none) ≤ p.usedPayload :=
+    Nat.le_trans (sumLivePayload_set_none p.slots idx) hlive
+  refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, rfl, ?_⟩
+  · simp [pageDelete, hbound]
+  · exact hdel_live
+  · simp only [pageCompact, pageDelete, List.length_set]; omega
+  · simp [pageCompact]
+  · simp only [pageFreeBytes, pageCompact, pageDelete, List.length_set]; omega
+
+/-- Distinct heap+index operations: `.put` inserts a row, `.update` explicitly deletes the old
+    primary row and old secondary-index key before inserting the updated row, `.del` deletes pk. -/
+inductive PagerIdxOp where
+  | put (r : Row)
+  | update (r : Row)
+  | del (pk : Nat)
+
+/-- Explicit heap+index update semantics: delete old `(pk, oldIdxKey)` entry first, then insert
+    the replacement row and its new `(pk, r.idxKey)` index entry (distinct from `.put`). -/
+def heapUpdateRow (st : Table × SecIdx) (r : Row) : Table × SecIdx :=
+  let tbl1 := tblDel st.1 r.pk
+  let idx1 := idxDel st.1 st.2 r.pk
+  (tblPut tbl1 r, idxPut tbl1 idx1 r)
+
+/-- Apply one `PagerIdxOp` to the `(Table, SecIdx)` pair. -/
+def applyPagerIdxOp (st : Table × SecIdx) : PagerIdxOp → Table × SecIdx
+  | .put r => (tblPut st.1 r, idxPut st.1 st.2 r)
+  | .update r => heapUpdateRow st r
+  | .del pk => (tblDel st.1 pk, idxDel st.1 st.2 pk)
+
+/-- 23.7 Updating a row to a new indexed key via `.update` explicitly removes `r.pk` from the
+    old secondary-index bucket and inserts `r.pk` into the new bucket. -/
+theorem pager_secidx_update_removes_old_key (tbl : Table) (idx : SecIdx) (old r : Row)
+    (hwk : WellKeyed tbl) (hcoh : IndexCoherent tbl idx)
+    (_hold : tbl r.pk = some old) (hne : old.idxKey ≠ r.idxKey) :
+    let res := applyPagerIdxOp (tbl, idx) (.update r)
+    res.2 old.idxKey r.pk = false ∧ res.2 r.idxKey r.pk = true := by
+  have hwk1 : WellKeyed (tblDel tbl r.pk) := del_wellKeyed tbl r.pk hwk
+  have hcoh1 : IndexCoherent (tblDel tbl r.pk) (idxDel tbl idx r.pk) :=
+    index_coherent_del tbl idx r.pk hwk hcoh
+  have hcoh2 : IndexCoherent (tblPut (tblDel tbl r.pk) r) (idxPut (tblDel tbl r.pk) (idxDel tbl idx r.pk) r) :=
+    index_coherent_put (tblDel tbl r.pk) (idxDel tbl idx r.pk) r hwk1 hcoh1
+  refine ⟨?_, ?_⟩
+  · cases hval : (applyPagerIdxOp (tbl, idx) (.update r)).2 old.idxKey r.pk with
+    | false => rfl
+    | true =>
+      obtain ⟨r', hr', hk', _⟩ := (hcoh2 old.idxKey r.pk).mp hval
+      simp [tblPut] at hr'
+      subst hr'
+      exact absurd hk' hne.symm
+  · exact (hcoh2 r.idxKey r.pk).mpr ⟨r, by simp [tblPut], rfl, rfl⟩
+
+/-- 23.8 Distinct `.update` (explicit delete-old + insert-new) maintains `WellKeyed` and exact
+    secondary index bijection. -/
+theorem pager_secidx_update_coherent (tbl : Table) (idx : SecIdx) (r : Row)
+    (hwk : WellKeyed tbl) (hcoh : IndexCoherent tbl idx) :
+    WellKeyed (applyPagerIdxOp (tbl, idx) (.update r)).1 ∧
+    IndexCoherent (applyPagerIdxOp (tbl, idx) (.update r)).1
+                  (applyPagerIdxOp (tbl, idx) (.update r)).2 := by
+  have hwk1 := del_wellKeyed tbl r.pk hwk
+  have hcoh1 := index_coherent_del tbl idx r.pk hwk hcoh
+  exact ⟨put_wellKeyed _ r hwk1, index_coherent_put _ _ r hwk1 hcoh1⟩
+
+/-- 23.9 Arbitrary sequences of `put`, `update`, and `del` on primary page entries maintain
+    `WellKeyed` and exact secondary index bijection. -/
+theorem pager_secidx_batch_put_update_del_coherent (ops : List PagerIdxOp)
+    (tbl : Table) (idx : SecIdx) (hwk : WellKeyed tbl) (hcoh : IndexCoherent tbl idx) :
+    let res := ops.foldl applyPagerIdxOp (tbl, idx)
+    WellKeyed res.1 ∧ IndexCoherent res.1 res.2 := by
+  induction ops generalizing tbl idx with
+  | nil => exact ⟨hwk, hcoh⟩
+  | cons op rest ih =>
+    cases op with
+    | put r =>
+      exact ih (tblPut tbl r) (idxPut tbl idx r)
+        (put_wellKeyed tbl r hwk) (index_coherent_put tbl idx r hwk hcoh)
+    | update r =>
+      have hupd := pager_secidx_update_coherent tbl idx r hwk hcoh
+      exact ih (applyPagerIdxOp (tbl, idx) (.update r)).1
+               (applyPagerIdxOp (tbl, idx) (.update r)).2 hupd.1 hupd.2
+    | del pk =>
+      exact ih (tblDel tbl pk) (idxDel tbl idx pk)
+        (del_wellKeyed tbl pk hwk) (index_coherent_del tbl idx pk hwk hcoh)
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -3264,5 +4883,48 @@ theorem auto_rebalance_respects_bounds (p : RebalPolicy) :
 #print axioms merge_epoch_monotone_stale_rejected
 #print axioms split_then_merge_roundtrip
 #print axioms auto_rebalance_respects_bounds
+#print axioms cidx_tag_strict_order
+#print axioms cidx_enc_int_strict_mono
+#print axioms cidx_enc_int_payload_fits_15hex
+#print axioms cidx_enc_int_injective
+#print axioms cidx_escape_no_nul
+#print axioms cidx_escape_injective
+#print axioms cidx_escape_lex_mono
+#print axioms cidx_escape_terminated_lex_mono
+#print axioms cidx_float_neg_zero_eq_pos_zero
+#print axioms cidx_float_strict_order
+#print axioms cidx_float_finite_lt_nan
+#print axioms cidx_prefix_bounds_include_matching
+#print axioms cidx_prefix_bounds_exclude_nonmatching
+#print axioms aql_hash_inner_eq_nl
+#print axioms aql_hash_left_eq_nl
+#print axioms aql_inner_excludes_null_key
+#print axioms aql_left_preserves_null_key
+#print axioms aql_merge_inner_eq_nl
+#print axioms aql_filter_conj
+#print axioms aql_filter_map_commute
+#print axioms aql_col_sum_ge_eq_foldl
+#print axioms aql_agg_merge_assoc
+#print axioms aql_agg_merge_comm
+#print axioms aql_agg_merge_homomorphism
+#print axioms aql_matview_stale_and_refresh_idempotent
+#print axioms adbw_header_fail_closed
+#print axioms gc_batch_apply_eq_sequential
+#print axioms gc_batch_durability_all_or_nothing
+#print axioms gc_torn_tail_recovers_valid_prefix
+#print axioms gc_empty_batch_identity
+#print axioms gc_append_homomorphism
+#print axioms gc_transfer_conserves_balance
+#print axioms gc_transfer_batch_conserves_balance
+#print axioms gc_transfer_wal_crash_conserves_balance
+#print axioms apg1_empty_wf
+#print axioms apg1_w4_bounds_and_roundtrip
+#print axioms apg1_redist_right_preserves_wf_and_count
+#print axioms apg1_redist_left_preserves_wf_and_count
+#print axioms slotted_page_insert_wf
+#print axioms slotted_page_delete_and_compact_wf
+#print axioms pager_secidx_update_removes_old_key
+#print axioms pager_secidx_update_coherent
+#print axioms pager_secidx_batch_put_update_del_coherent
 
 end AlienDbSafety
