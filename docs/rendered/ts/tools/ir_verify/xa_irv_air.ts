@@ -1542,8 +1542,11 @@ export function xavAirOpRows(): readonly unknown[] {
     ["v.load", 3n, 3n, null],
     ["v.store", 4n, 4n, null],
     ["v.add", 2n, 2n, null],
+    ["v.sub", 2n, 2n, null],
     ["v.mul", 2n, 2n, null],
     ["v.or", 2n, 2n, null],
+    ["v.and", 2n, 2n, null],
+    ["v.xor", 2n, 2n, null],
     ["v.fma", 3n, 3n, null],
     ["v.broadcast", 1n, 2n, null],
     ["v.cmpeq", 2n, 2n, null],
@@ -3170,11 +3173,14 @@ export function xavAirVTypingErr(dsts: XaiStrPairList, op: string, args: unknown
   const rem = xavAirAfterTy(args);
   const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
   if ((al_equal(op, "v.add") ||
+    al_equal(op, "v.sub") ||
     al_equal(op, "v.mul") ||
     al_equal(op, "v.fma") ||
     al_equal(op, "v.cmpeq") ||
     al_equal(op, "v.cmpgt") ||
-    al_equal(op, "v.or"))) {
+    al_equal(op, "v.or") ||
+    al_equal(op, "v.and") ||
+    al_equal(op, "v.xor"))) {
     return al_or(xavAirDst1Err(dsts, "vec", op), () => xavAirOpndsInErr(args, "vec", valTy, op, 0n));
   } else if (al_equal(op, "v.broadcast")) {
     return al_or(

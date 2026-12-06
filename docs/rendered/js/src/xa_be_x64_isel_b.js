@@ -1326,7 +1326,7 @@ function xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, opC, locMap, vmap, fr,
     const __th_1 = s5;
     const __th_2 = xaBeX64Emit([97n, t2, 4n, 16n], __th_1);
     const __th_3 = xaBeX64Emit([97n, tx, 4n, 0n], __th_2);
-    return xaBeX64Emit([12n, 4n, -32n], __th_3);
+    return xaBeX64Emit([11n, 4n, 32n], __th_3);
   })();
   const dx = xaBeX64OpXmmId(d0Xloc);
   if ((dx >= 0n)) {
@@ -1336,7 +1336,7 @@ function xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, opC, locMap, vmap, fr,
   }
 }
 
-/** Lower v.add, v.mul, and v.cmpeq using native SSE2 (addpd, mulpd, pcmpeqb) when available, else lane emulation. */
+/** Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation. */
 function xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st) {
   const opA = nth(0n, args);
   const opB = nth(1n, args);
@@ -1344,16 +1344,9 @@ function xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMa
   const vi = xaBeX64VecInfo(vty);
   const ety = nth(0n, vi);
   const lanes = nth(1n, vi);
-  if ((al_equal(opstr, "v.add") && al_equal(ety, "f64") && (lanes === 2n))) {
-    return xaBeX64EmitXmmBinopEx(99n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
-  } else if ((al_equal(opstr, "v.mul") && al_equal(ety, "f64") && (lanes === 2n))) {
-    return xaBeX64EmitXmmBinopEx(100n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
-  } else if ((al_equal(opstr, "v.add") && al_equal(ety, "i8") && (lanes === 16n))) {
-    return xaBeX64EmitXmmBinopEx(179n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
-  } else if ((al_equal(opstr, "v.cmpeq") && al_equal(ety, "i8") && (lanes === 16n))) {
-    return xaBeX64EmitXmmBinopEx(82n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
-  } else if ((al_equal(opstr, "v.cmpgt") && al_equal(ety, "i8") && (lanes === 16n))) {
-    return xaBeX64EmitXmmBinopEx(181n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
+  const opc = ((al_equal(ety, "f64") && (lanes === 2n)) ? (al_equal(opstr, "v.add") ? 99n : (al_equal(opstr, "v.sub") ? 194n : (al_equal(opstr, "v.mul") ? 100n : 0n))) : ((al_equal(ety, "i64") && (lanes === 2n)) ? (al_equal(opstr, "v.add") ? 192n : (al_equal(opstr, "v.sub") ? 193n : 0n)) : ((al_equal(ety, "i8") && (lanes === 16n)) ? (al_equal(opstr, "v.add") ? 179n : (al_equal(opstr, "v.cmpeq") ? 82n : (al_equal(opstr, "v.cmpgt") ? 181n : 0n))) : 0n)));
+  if ((opc > 0n)) {
+    return xaBeX64EmitXmmBinopEx(opc, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, (al_equal(ety, "f64") ? "f64" : "i64"), null, true);
   } else {
     return xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, null, locMap, vmap, fr, dataMap, st);
   }
@@ -1734,7 +1727,7 @@ function xaBeX64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
     const s5 = (() => {
       const __th_1 = s4;
       const __th_2 = xaBeX64Emit([97n, t2, 4n, 0n], __th_1);
-      const __th_3 = xaBeX64Emit([12n, 4n, -16n], __th_2);
+      const __th_3 = xaBeX64Emit([11n, 4n, 16n], __th_2);
       return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3);
     })();
     if ((dx < 0n)) {
@@ -1753,7 +1746,7 @@ function xaBeX64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
       const __th_4 = xaBeX64LoadOpXmm(srcOp, tx, locMap, vmap, fr, dataMap, __th_3);
       const __th_5 = xaBeX64Emit([98n, 5n, tmp0, tx], __th_4);
       const __th_6 = xaBeX64Emit([97n, tx, 4n, 0n], __th_5);
-      return xaBeX64Emit([12n, 4n, -16n], __th_6);
+      return xaBeX64Emit([11n, 4n, 16n], __th_6);
     })();
     const s2 = (al_equal(ety, "i8") ? xaBeX64Emit([38n, rd, 5n, tmp0], s1) : (al_equal(ety, "i16") ? (() => {
       const __th_1 = s1;
@@ -2123,8 +2116,18 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
         return 169n;
       } else if (al_equal(ety, "i32")) {
         return 154n;
+      } else if (al_equal(ety, "i64")) {
+        return 192n;
       } else if (al_equal(ety, "i8")) {
         return 179n;
+      } else {
+        return null;
+      }
+    } else if (al_equal(opstr, "v.sub")) {
+      if (al_equal(ety, "f64")) {
+        return 194n;
+      } else if (al_equal(ety, "i64")) {
+        return 193n;
       } else {
         return null;
       }
@@ -2150,6 +2153,10 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
       }
     } else if (al_equal(opstr, "v.or")) {
       return 83n;
+    } else if (al_equal(opstr, "v.and")) {
+      return 195n;
+    } else if (al_equal(opstr, "v.xor")) {
+      return 168n;
     } else {
       return null;
     }
@@ -2195,7 +2202,10 @@ function xaBeX64VFastBinop(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, 
     const __th_1 = st;
     const __th_2 = xaBeX64Emit([152n, dx, ax], __th_1);
     return xaBeX64Emit([opc, dx, bx], __th_2);
-  } else if ((al_equal(opstr, "v.cmpgt") || (al_truthy(xaBeX64VFloatP(ety)) && (!(al_equal(opstr, "v.or")))))) {
+  } else if ((al_equal(opstr, "v.cmpgt") ||
+    al_equal(opstr, "v.sub") ||
+    (al_truthy(xaBeX64VFloatP(ety)) &&
+      (!(al_equal(opstr, "v.or") || al_equal(opstr, "v.and") || al_equal(opstr, "v.xor")))))) {
     return null;
   } else {
     return xaBeX64Emit([opc, dx, ax], st);
@@ -2377,10 +2387,13 @@ function xaBeX64EmitVFast(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, s
       return xaBeX64Emit([opc, nth(0n, ad), nth(1n, ad), sx], nth(2n, ad));
     }
   } else if ((al_equal(opstr, "v.add") ||
+    al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
-    al_equal(opstr, "v.or"))) {
+    al_equal(opstr, "v.or") ||
+    al_equal(opstr, "v.and") ||
+    al_equal(opstr, "v.xor"))) {
     return xaBeX64VFastBinop(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st);
@@ -2548,7 +2561,7 @@ function xaBeX64EmitVExtractMem(srcOp, k, d0Xloc, d0Ty, valtbl, locMap, vmap, fr
   );
   const __th_1 = s1;
   const __th_2 = xaBeX64Emit([97n, tx, 4n, 0n], __th_1);
-  return xaBeX64Emit([12n, 4n, -16n], __th_2);
+  return xaBeX64Emit([11n, 4n, 16n], __th_2);
 }
 
 /**
@@ -2575,7 +2588,7 @@ function xaBeX64EmitVWidenMem(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, dataMap, st
   const __th_3 = xaBeX64Emit([97n, tx, 5n, tmp1], __th_2);
   const __th_4 = xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3);
   const __th_5 = xaBeX64Emit([97n, tx, 4n, 0n], __th_4);
-  return xaBeX64Emit([12n, 4n, -16n], __th_5);
+  return xaBeX64Emit([11n, 4n, 16n], __th_5);
 }
 
 /** Converts staged lanes k..lanes-1 of `xa-be-x64-emit-v-widen-mem` (4-byte sources in tmp0, 8-byte results in tmp1). */
@@ -4216,6 +4229,7 @@ function xaBeX64LowerInstOpV(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dst
     const vty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : xaAirVOpType(nth(2n, rem), valtbl));
     return xaBeX64EmitVStore(vty, rem, locMap, vmap, fr, dataMap, st);
   } else if ((al_equal(opstr, "v.add") ||
+    al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt"))) {
@@ -4232,8 +4246,8 @@ function xaBeX64LowerInstOpV(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dst
     return xaBeX64EmitVBroadcast(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "v.reduce")) {
     return xaBeX64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
-  } else if (al_equal(opstr, "v.or")) {
-    return xaBeX64EmitXmmBinopEx(83n, d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st, "i64", null, true);
+  } else if ((al_equal(opstr, "v.or") || al_equal(opstr, "v.and") || al_equal(opstr, "v.xor"))) {
+    return xaBeX64EmitXmmBinopEx((al_equal(opstr, "v.or") ? 83n : (al_equal(opstr, "v.and") ? 195n : 168n)), d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else if (al_equal(opstr, "v.widen")) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));

@@ -2012,9 +2012,15 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 4, 4, 2, 16}
 	} else if alEqual(op, "v.add") {
 		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.sub") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.mul") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.or") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.and") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.xor") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.fma") {
 		return []any{"l", "op", 3, 3, 0, 0}

@@ -1638,6 +1638,12 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
         } else {
             sym("v-add")
         }
+    } else if (opstr == "v.sub") {
+        if al_truthy(&(fl)) {
+            sym("v-fsub")
+        } else {
+            sym("v-sub")
+        }
     } else if (opstr == "v.mul") {
         if al_truthy(&(fl)) {
             sym("v-fmul")
@@ -1668,6 +1674,10 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
         }
     } else if (opstr == "v.or") {
         sym("v-orr")
+    } else if (opstr == "v.and") {
+        sym("v-and")
+    } else if (opstr == "v.xor") {
+        sym("v-eor")
     } else {
         None
     }
@@ -1675,7 +1685,7 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
 
 /// Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
 pub fn xa_be_a64_v_op_arr(opstr: Val, vty: Val) -> Val {
-    if (opstr == "v.or") {
+    if ((opstr == "v.or") || (opstr == "v.and") || (opstr == "v.xor")) {
         if (nth(3, xa_be_a64_vec_info(vty)) > 8) {
             sym("b16")
         } else {
@@ -2522,10 +2532,13 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
             };
             xa_be_a64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st)
         } else if ((opstr == "v.add") ||
+            (opstr == "v.sub") ||
             (opstr == "v.mul") ||
             (opstr == "v.cmpeq") ||
             (opstr == "v.cmpgt") ||
-            (opstr == "v.or")) {
+            (opstr == "v.or") ||
+            (opstr == "v.and") ||
+            (opstr == "v.xor")) {
             let op_a = nth(0, args);
             let op_b = nth(1, args);
             let vty = xa_air_v_op_type(op_a, valtbl);

@@ -3841,16 +3841,20 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
@@ -4340,16 +4344,20 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("cnt-8b"):
       case sym("addv-8b"):
       case sym("v-add"):
+      case sym("v-sub"):
       case sym("v-mul"):
       case sym("v-mla"):
       case sym("v-cmeq"):
       case sym("v-cmgt"):
       case sym("v-fadd"):
+      case sym("v-fsub"):
       case sym("v-fmul"):
       case sym("v-fmla"):
       case sym("v-fcmeq"):
       case sym("v-fcmgt"):
       case sym("v-orr"):
+      case sym("v-and"):
+      case sym("v-eor"):
       case sym("v-mov"):
       case sym("v-fcvtl"):
       case sym("v-fcvtl2"):

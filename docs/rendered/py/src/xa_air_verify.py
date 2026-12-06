@@ -2731,14 +2731,23 @@ def xa_air_v_typing_vec_a_op_p(opstr) -> bool:
             (
                 al_equal(opstr, "v.add") or
                 (
-                    al_equal(opstr, "v.mul") or
+                    al_equal(opstr, "v.sub") or
                     (
-                        al_equal(opstr, "v.fma") or
+                        al_equal(opstr, "v.mul") or
                         (
-                            al_equal(opstr, "v.cmpeq") or
+                            al_equal(opstr, "v.fma") or
                             (
-                                al_equal(opstr, "v.cmpgt") or
-                                (al_equal(opstr, "v.or") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
+                                al_equal(opstr, "v.cmpeq") or
+                                (
+                                    al_equal(opstr, "v.cmpgt") or
+                                    (
+                                        al_equal(opstr, "v.or") or
+                                        (
+                                            al_equal(opstr, "v.and") or
+                                            (al_equal(opstr, "v.xor") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -2810,11 +2819,14 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
     elif (al_equal(opstr, "v.add") or
+        al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.fma") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt") or
-        al_equal(opstr, "v.or")):
+        al_equal(opstr, "v.or") or
+        al_equal(opstr, "v.and") or
+        al_equal(opstr, "v.xor")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty)))

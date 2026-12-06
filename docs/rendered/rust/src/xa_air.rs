@@ -1866,9 +1866,15 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
         vec!["l", "op", 4, 4, 2, 16]
     } else if (op == "v.add") {
         vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.sub") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.mul") {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.or") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.and") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.xor") {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.fma") {
         vec!["l", "op", 3, 3, 0, 0]

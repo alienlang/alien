@@ -1117,7 +1117,11 @@ export function xcbSimdOpP(op: bigint): boolean {
           168n,
           173n,
           179n,
-          181n
+          181n,
+          192n,
+          193n,
+          194n,
+          195n
         ]
       )
     )

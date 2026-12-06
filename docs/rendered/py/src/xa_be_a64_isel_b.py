@@ -1678,6 +1678,11 @@ def xa_be_a64_v_neon_mn(opstr, ety):
             return sym("v-fadd")
         else:
             return sym("v-add")
+    elif al_equal(opstr, "v.sub"):
+        if al_truthy(fl):
+            return sym("v-fsub")
+        else:
+            return sym("v-sub")
     elif al_equal(opstr, "v.mul"):
         if al_truthy(fl):
             return sym("v-fmul")
@@ -1704,12 +1709,16 @@ def xa_be_a64_v_neon_mn(opstr, ety):
             return sym("v-mla")
     elif al_equal(opstr, "v.or"):
         return sym("v-orr")
+    elif al_equal(opstr, "v.and"):
+        return sym("v-and")
+    elif al_equal(opstr, "v.xor"):
+        return sym("v-eor")
     else:
         return None
 
 # Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
 def xa_be_a64_v_op_arr(opstr, vty):
-    if al_equal(opstr, "v.or"):
+    if (al_equal(opstr, "v.or") or al_equal(opstr, "v.and") or al_equal(opstr, "v.xor")):
         if (nth(3, xa_be_a64_vec_info(vty)) > 8):
             return sym("b16")
         else:
@@ -2545,10 +2554,13 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
             vty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else xa_air_v_op_type(nth(2, rem), valtbl))
             return xa_be_a64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st)
         elif (al_equal(opstr, "v.add") or
+            al_equal(opstr, "v.sub") or
             al_equal(opstr, "v.mul") or
             al_equal(opstr, "v.cmpeq") or
             al_equal(opstr, "v.cmpgt") or
-            al_equal(opstr, "v.or")):
+            al_equal(opstr, "v.or") or
+            al_equal(opstr, "v.and") or
+            al_equal(opstr, "v.xor")):
             op_a = nth(0, args)
             op_b = nth(1, args)
             vty = xa_air_v_op_type(op_a, valtbl)

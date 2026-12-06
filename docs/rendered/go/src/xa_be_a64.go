@@ -1444,6 +1444,8 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc2Word(238139392, a1, a2, 0)
 	case alSym("v-add"):
 		return xaBeA64Dproc2Word((237011968 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
+	case alSym("v-sub"):
+		return xaBeA64Dproc2Word((773882880 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
 	case alSym("v-mul"):
 		return xaBeA64Dproc2Word((237018112 | xaBeA64VArrBits(a1, nil)), a2, a3, a4)
 	case alSym("v-mla"):
@@ -1452,6 +1454,8 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc2Word((773884928 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
 	case alSym("v-fadd"):
 		return xaBeA64Dproc2Word((237032448 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fsub"):
+		return xaBeA64Dproc2Word((245421056 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-fmul"):
 		return xaBeA64Dproc2Word((773905408 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	default:
@@ -1484,6 +1488,40 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 					return 1073741824
 				default:
 					panic("Invalid AArch64 NEON orr arrangement")
+				}
+			}()),
+			a2,
+			a3,
+			a4,
+		)
+	case alSym("v-and"):
+		return xaBeA64Dproc2Word(
+			(236985344 | func() any {
+				__xar_case_k_2 := a1
+				switch __xar_case_k_2 {
+				case alSym("b8"):
+					return 0
+				case alSym("b16"):
+					return 1073741824
+				default:
+					panic("Invalid AArch64 NEON and arrangement")
+				}
+			}()),
+			a2,
+			a3,
+			a4,
+		)
+	case alSym("v-eor"):
+		return xaBeA64Dproc2Word(
+			(773856256 | func() any {
+				__xar_case_k_2 := a1
+				switch __xar_case_k_2 {
+				case alSym("b8"):
+					return 0
+				case alSym("b16"):
+					return 1073741824
+				default:
+					panic("Invalid AArch64 NEON eor arrangement")
 				}
 			}()),
 			a2,

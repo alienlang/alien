@@ -2861,11 +2861,14 @@ xa_air_v_typing_vec_a_op_p(Opstr) ->
     ((Opstr =:= "v.load") orelse
         (Opstr =:= "v.store") orelse
         (Opstr =:= "v.add") orelse
+        (Opstr =:= "v.sub") orelse
         (Opstr =:= "v.mul") orelse
         (Opstr =:= "v.fma") orelse
         (Opstr =:= "v.cmpeq") orelse
         (Opstr =:= "v.cmpgt") orelse
         (Opstr =:= "v.or") orelse
+        (Opstr =:= "v.and") orelse
+        (Opstr =:= "v.xor") orelse
         (Opstr =:= "v.broadcast") orelse
         (Opstr =:= "v.widen")).
 
@@ -2958,11 +2961,14 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                 false -> xa_air_v_push_err(E3_1, FnName, BlkName, Src, "v.store value must be vec matching imm-type")
             end;
             false -> case ((Opstr =:= "v.add") orelse
+                (Opstr =:= "v.sub") orelse
                 (Opstr =:= "v.mul") orelse
                 (Opstr =:= "v.fma") orelse
                 (Opstr =:= "v.cmpeq") orelse
                 (Opstr =:= "v.cmpgt") orelse
-                (Opstr =:= "v.or")) of
+                (Opstr =:= "v.or") orelse
+                (Opstr =:= "v.and") orelse
+                (Opstr =:= "v.xor")) of
                 true -> E1_2 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_vec_type_p(D0ty))) of
                     true -> Errs;
                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce vec dst"))

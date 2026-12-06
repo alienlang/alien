@@ -1706,9 +1706,15 @@ def xa_air_op_info_v(op):
         return ["l", "op", 4, 4, 2, 16]
     elif al_equal(op, "v.add"):
         return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.sub"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.mul"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.or"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.and"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.xor"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.fma"):
         return ["l", "op", 3, 3, 0, 0]
