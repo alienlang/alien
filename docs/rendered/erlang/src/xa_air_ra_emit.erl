@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/8, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bench_suite/0]).
+-export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/8, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
 
 %% Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 xa_air_ra_fast_mark_ecs(Ecs, CrossM) ->
@@ -4779,6 +4779,111 @@ xa_air_ra_bs_catch_arena_snap(Tx64, Ta64) ->
     end,
     CeArOk.
 
+%% AIR-L fixture for the remat group: six fixnum, a nil and a negative constant all live across two calls.
+xa_air_ra_bs_remat_src() ->
+    ("(func rm_hp ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) " ++ "(= (c1 val) (h.const (i 101)) (facts fix)) (= (c2 val) (h.const (i 102)) (facts fix)) " ++ "(= (c3 val) (h.const (i 103)) (facts fix)) (= (c4 val) (h.const (i 104)) (facts fix)) " ++ "(= (c5 val) (h.const (i 105)) (facts fix)) (= (c6 val) (h.const (i 106)) (facts fix)) " ++ "(= (c7 val) (h.const nil)) (= (c8 val) (h.const (i -7))) " ++ "(= (r1 val) (call g x)) (= (r2 val) (call g r1)) " ++ "(= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g6 c7 c8 c1 c2 c3 r2)) " ++ "(= (s3 val) (call g6 c4 c5 c6 c7 c8 s1)) (= (s4 val) (call g6 s2 s3 c1 c2 c3 c4)) (ret s4)))").
+
+%% One target's remat check: the chosen allocation is the split function, its frame is strictly smaller than the
+%% spilling allocation's, the post-RA checker accepts it, and no surviving `h.const` vreg lives in a stack slot.
+xa_air_ra_bs_remat_ok_p(AirFn, Mir0, Rm, Target) ->
+    Ra0 = xa_air_ra_allocate(al_nth(0, Mir0), Target),
+    Fn1 = al_nth(0, Rm),
+    Mfn1 = al_nth(0, al_nth(1, Rm)),
+    Ra1 = al_nth(2, Rm),
+    Sc = xa_air_ra_remat_scan_blks(
+        xa_air_fn_blocks(Fn1),
+        0,
+        al_len(xa_air_fn_blocks(Fn1)),
+        xa_air_ra_tgt_name(Target),
+        #{},
+        #{}
+    ),
+    Left = xa_air_ra_remat_spilled(
+        al_at(Mfn1, 2),
+        0,
+        al_len(al_at(Mfn1, 2)),
+        xa_air_ra_res_loc_map(Ra1),
+        al_nth(0, Sc),
+        #{},
+        #{}
+    ),
+    ((not (Fn1 =:= AirFn)) andalso
+        (xa_air_ra_res_total_frame_bytes(Ra1) < xa_air_ra_res_total_frame_bytes(Ra0)) andalso
+        (xa_air_ra_res_n_gc_slots(Ra1) < xa_air_ra_res_n_gc_slots(Ra0)) andalso
+        (not al_null(al_car(xa_air_ra_check_result(Mfn1, Target, Ra1)))) andalso
+        (al_len(Left) =:= 0)).
+
+%% AIR-L fixture whose six constants cross calls only in an intermediate block, so the pre-allocation split leaves
+%% them and the allocator's spills drive the rematerializing retry.
+xa_air_ra_bs_remat_src2() ->
+    ("(func rm_mid ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) " ++ "(= (c1 val) (h.const (i 11)) (facts fix)) (= (c2 val) (h.const (i 12)) (facts fix)) " ++ "(= (c3 val) (h.const (i 13)) (facts fix)) (= (c4 val) (h.const (i 14)) (facts fix)) " ++ "(= (c5 val) (h.const nil)) (= (c6 val) (h.const (i -3))) (jump (mid))) " ++ "(block mid () (= (r1 val) (call g x)) (= (r2 val) (call g r1)) (jump (use r2))) " ++ "(block use ((p val)) (= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g2 p s1)) (ret s2)))").
+
+%% The backends' rematerializing allocation (xa-be-x64-ra-remat / xa-be-a64-ra-remat) over the generic AIR -> MIR
+%% bridge: pre-allocation split, allocation, then one spill-driven retry kept when the frame is no larger.
+xa_air_ra_bs_remat_run(AirFn0, Target) ->
+    AirFn = xa_air_ra_remat_presplit(AirFn0, Target),
+    Mfn0 = xa_air_ra_from_air_fn(AirFn, Target),
+    Ra0 = xa_air_ra_allocate(Mfn0, Target),
+    Fn1 = xa_air_ra_remat_fn(AirFn, Mfn0, Ra0, Target),
+    case (Fn1 =:= nil orelse Fn1 =:= []) of
+        true -> [AirFn, [Mfn0], Ra0];
+        false ->
+            Mfn1 = xa_air_ra_from_air_fn(Fn1, Target),
+            Ra1 = xa_air_ra_allocate(Mfn1, Target),
+            case al_truthy(xa_air_ra_remat_better_p(Ra0, Ra1)) of
+                true -> [Fn1, [Mfn1], Ra1];
+                false -> [AirFn, [Mfn0], Ra0]
+            end
+    end.
+
+%% Bench-suite group: constants live across calls on x86-64 and AArch64 are rematerialized at their uses, by the
+%% pre-allocation split (fixture 1) and by the spill-driven retry (fixture 2), removing GC slots with a clean post-RA
+%% check.
+xa_air_ra_bs_remat(Tx64, Ta64) ->
+    F1 = al_cdr(xa_air_parse_func(al_car(xa_std_parse_lisp(xa_air_ra_bs_remat_src())))),
+    F2 = al_cdr(xa_air_parse_func(al_car(xa_std_parse_lisp(xa_air_ra_bs_remat_src2())))),
+    case al_truthy(xa_air_ra_bs_remat_ok_p(
+        F1,
+        [xa_air_ra_from_air_fn(F1, Tx64)],
+        xa_air_ra_bs_remat_run(F1, Tx64),
+        Tx64
+    )) of
+        true ->
+            case al_truthy(xa_air_ra_bs_remat_ok_p(
+                F1,
+                [xa_air_ra_from_air_fn(F1, Ta64)],
+                xa_air_ra_bs_remat_run(F1, Ta64),
+                Ta64
+            )) of
+                true ->
+                    case (xa_air_ra_remat_presplit(F2, Tx64) =:= F2) of
+                        true ->
+                            case (xa_air_ra_remat_presplit(F2, Ta64) =:= F2) of
+                                true ->
+                                    case al_truthy(xa_air_ra_bs_remat_ok_p(
+                                        F2,
+                                        [xa_air_ra_from_air_fn(F2, Tx64)],
+                                        xa_air_ra_bs_remat_run(F2, Tx64),
+                                        Tx64
+                                    )) of
+                                        true ->
+                                            xa_air_ra_bs_remat_ok_p(
+                                                F2,
+                                                [xa_air_ra_from_air_fn(F2, Ta64)],
+                                                xa_air_ra_bs_remat_run(F2, Ta64),
+                                                Ta64
+                                            );
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 xa_air_ra_bench_suite() ->
     Tx64 = xa_air_ra_target_x64(),
@@ -4831,6 +4936,7 @@ xa_air_ra_bench_suite() ->
     FastAeChkX64 = al_nth(1, Fae),
     FastAeChkA64 = al_nth(2, Fae),
     CeArOk = xa_air_ra_bs_catch_arena_snap(Tx64, Ta64),
+    RematOk = xa_air_ra_bs_remat(Tx64, Ta64),
     [
         case al_truthy(Pc1) of
             true ->
@@ -4880,19 +4986,23 @@ xa_air_ra_bench_suite() ->
                                                                                                                                                                                             true ->
                                                                                                                                                                                                 case al_truthy(CeArOk) of
                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                        case al_truthy(xa_air_ra_spill_homes_test()) of
+                                                                                                                                                                                                        case al_truthy(RematOk) of
                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                case al_truthy(xa_air_ra_compact_crossing_test(Tx64)) of
+                                                                                                                                                                                                                case al_truthy(xa_air_ra_spill_homes_test()) of
                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                        case al_truthy(xa_air_ra_compact_crossing_test(Ta64)) of
+                                                                                                                                                                                                                        case al_truthy(xa_air_ra_compact_crossing_test(Tx64)) of
                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                case al_null(al_nth(0, NegChk)) of
+                                                                                                                                                                                                                                case al_truthy(xa_air_ra_compact_crossing_test(Ta64)) of
                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                        case al_truthy(al_nth(0, BStressX64)) of
+                                                                                                                                                                                                                                        case al_null(al_nth(0, NegChk)) of
                                                                                                                                                                                                                                             true ->
-                                                                                                                                                                                                                                                case al_truthy(al_nth(1, BStressX64)) of
+                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressX64)) of
                                                                                                                                                                                                                                                     true ->
-                                                                                                                                                                                                                                                        case al_truthy(al_nth(0, BStressA64)) of true -> al_nth(1, BStressA64); false -> nil end;
+                                                                                                                                                                                                                                                        case al_truthy(al_nth(1, BStressX64)) of
+                                                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                                                case al_truthy(al_nth(0, BStressA64)) of true -> al_nth(1, BStressA64); false -> nil end;
+                                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                                        end;
                                                                                                                                                                                                                                                     false -> nil
                                                                                                                                                                                                                                                 end;
                                                                                                                                                                                                                                             false -> nil
@@ -4969,6 +5079,7 @@ xa_air_ra_bench_suite() ->
         ['cc-chain', CcChainOk],
         ['fast-ae', FastAeOk, FastAeChkX64, FastAeChkA64],
         ['catch-arena-snap', CeArOk],
+        [remat, RematOk],
         ['neg-caught', al_null(al_nth(0, NegChk))],
         ['stress-x64', BStressX64],
         ['stress-a64', BStressA64]

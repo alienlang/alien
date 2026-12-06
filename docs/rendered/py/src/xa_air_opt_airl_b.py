@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3653,8 +3653,12 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # Public AIR-L Entry Points
 # Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
 # availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-# and alloc coalescing.
+# and alloc coalescing, followed by natural-loop invariant code motion (xa-air-opt-licm-fn).
 def xa_air_opt_l_fn(fn0):
+    return xa_air_opt_licm_fn(xa_air_opt_l_fn_core(fn0))
+
+# The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion.
+def xa_air_opt_l_fn_core(fn0):
     fn = xa_air_opt_l_kind_guard_fold(fn0)
     blocks0 = xa_air_fn_blocks(fn)
     valtbl0 = xa_air_fn_valtbl(fn)

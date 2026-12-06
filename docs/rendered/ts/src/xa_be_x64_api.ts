@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 169 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2625,19 +2625,45 @@ export function xaBeX64MapOrNil(m: unknown): unknown {
   }
 }
 
+/**
+ * MIR build (with the `nogc-fns` callee set) plus allocation `(air-fn mir-res ra-res)`: small constants live across a
+ * safepoint are first cloned at their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function
+ * is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
+ * larger. The O(N) fast allocator does neither.
+ */
+export function xaBeX64RaRemat(airFn0: unknown, fastRaP: unknown, checkP: unknown, target: unknown, nogcFns: unknown): unknown {
+  const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
+  const mir0 = xaBeX64BuildMirNogc(airFn, target, nogcFns);
+  const ra0 = (
+    al_truthy(fastRaP)
+      ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
+      : xaAirRaAllocateOpts(nth(0n, mir0), target, checkP)
+  );
+  const fn1 = (al_truthy(fastRaP) ? null : xaAirRaRematFn(airFn, nth(0n, mir0), ra0, target));
+  if ((fn1 === null)) {
+    return [airFn, mir0, ra0];
+  } else {
+    const mir1 = xaBeX64BuildMirNogc(fn1, target, nogcFns);
+    const ra1 = xaAirRaAllocateOpts(nth(0n, mir1), target, checkP);
+    if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
+      return [fn1, mir1, ra1];
+    } else {
+      return [airFn, mir0, ra0];
+    }
+  }
+}
+
 /** Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`. */
-export function xaBeX64CompileFnRaSvTd(airLFn: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, td: unknown, nogcFns: unknown): unknown {
-  const mirRes = xaBeX64BuildMirNogc(airLFn, target, nogcFns);
+export function xaBeX64CompileFnRaSvTd(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, td: unknown, nogcFns: unknown): unknown {
+  const rm = xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, nogcFns);
+  const airLFn = nth(0n, rm);
+  const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
   const vmap = nth(1n, mirRes);
   const vrepM = nth(2n, mirRes);
   const bmap = nth(3n, mirRes);
   const cloSelfVids = nth(4n, mirRes);
-  const raRes = (
-    al_truthy(fastRaP)
-      ? xaAirRaAllocateFastOpts(mfn, target, checkP)
-      : xaAirRaAllocateOpts(mfn, target, checkP)
-  );
+  const raRes = nth(2n, rm);
   const raChk = (al_truthy(checkP) ? xaAirRaCheckResult(mfn, target, raRes) : [true, null]);
   if ((nth(0n, raChk) === null)) {
     return xaAirErr(("Post-RA check failed in " + (xaAirFnName(airLFn) + (": " + xaBeX64JoinErrs(nth(1n, raChk))))));

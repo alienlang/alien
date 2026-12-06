@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4964,6 +4964,102 @@ func xaAirRaBsCatchArenaSnap(tx64 any, ta64 any) any {
 	return ceArOk
 }
 
+// AIR-L fixture for the remat group: six fixnum, a nil and a negative constant all live across two calls.
+func xaAirRaBsRematSrc() any {
+	return alCat("(func rm_hp ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) ", "(= (c1 val) (h.const (i 101)) (facts fix)) (= (c2 val) (h.const (i 102)) (facts fix)) ", "(= (c3 val) (h.const (i 103)) (facts fix)) (= (c4 val) (h.const (i 104)) (facts fix)) ", "(= (c5 val) (h.const (i 105)) (facts fix)) (= (c6 val) (h.const (i 106)) (facts fix)) ", "(= (c7 val) (h.const nil)) (= (c8 val) (h.const (i -7))) ", "(= (r1 val) (call g x)) (= (r2 val) (call g r1)) ", "(= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g6 c7 c8 c1 c2 c3 r2)) ", "(= (s3 val) (call g6 c4 c5 c6 c7 c8 s1)) (= (s4 val) (call g6 s2 s3 c1 c2 c3 c4)) (ret s4)))")
+}
+
+// One target's remat check: the chosen allocation is the split function, its frame is strictly smaller than the
+// spilling allocation's, the post-RA checker accepts it, and no surviving `h.const` vreg lives in a stack slot.
+func xaAirRaBsRematOkP(airFn any, mir0 any, rm any, target any) any {
+	ra0 := xaAirRaAllocate(nth(0, mir0), target)
+	fn1 := nth(0, rm)
+	mfn1 := nth(0, nth(1, rm))
+	ra1 := nth(2, rm)
+	sc := xaAirRaRematScanBlks(
+		xaAirFnBlocks(fn1),
+		0,
+		alLen(xaAirFnBlocks(fn1)),
+		xaAirRaTgtName(target),
+		map[any]any{},
+		map[any]any{},
+	)
+	left := xaAirRaRematSpilled(
+		alVecRef(mfn1, 2),
+		0,
+		alLen(alVecRef(mfn1, 2)),
+		xaAirRaResLocMap(ra1),
+		nth(0, sc),
+		map[any]any{},
+		map[any]any{},
+	)
+	return ((!(alEq(fn1, airFn))) &&
+		(xaAirRaResTotalFrameBytes(ra1) < xaAirRaResTotalFrameBytes(ra0)) &&
+		(xaAirRaResNGcSlots(ra1) < xaAirRaResNGcSlots(ra0)) &&
+		(!(alHead(xaAirRaCheckResult(mfn1, target, ra1)) == nil)) &&
+		(alLen(left) == 0))
+}
+
+// AIR-L fixture whose six constants cross calls only in an intermediate block, so the pre-allocation split leaves
+// them and the allocator's spills drive the rematerializing retry.
+func xaAirRaBsRematSrc2() any {
+	return alCat("(func rm_mid ((x val)) -> (val) (attrs (effects read write alloc move hp trap div)) (block entry ((x val)) ", "(= (c1 val) (h.const (i 11)) (facts fix)) (= (c2 val) (h.const (i 12)) (facts fix)) ", "(= (c3 val) (h.const (i 13)) (facts fix)) (= (c4 val) (h.const (i 14)) (facts fix)) ", "(= (c5 val) (h.const nil)) (= (c6 val) (h.const (i -3))) (jump (mid))) ", "(block mid () (= (r1 val) (call g x)) (= (r2 val) (call g r1)) (jump (use r2))) ", "(block use ((p val)) (= (s1 val) (call g6 c1 c2 c3 c4 c5 c6)) (= (s2 val) (call g2 p s1)) (ret s2)))")
+}
+
+// The backends' rematerializing allocation (xa-be-x64-ra-remat / xa-be-a64-ra-remat) over the generic AIR -> MIR
+// bridge: pre-allocation split, allocation, then one spill-driven retry kept when the frame is no larger.
+func xaAirRaBsRematRun(airFn0 any, target any) any {
+	airFn := xaAirRaRematPresplit(airFn0, target)
+	mfn0 := xaAirRaFromAirFn(airFn, target)
+	ra0 := xaAirRaAllocate(mfn0, target)
+	fn1 := xaAirRaRematFn(airFn, mfn0, ra0, target)
+	if (fn1 == nil) {
+		return []any{airFn, []any{mfn0}, ra0}
+	} else {
+		mfn1 := xaAirRaFromAirFn(fn1, target)
+		ra1 := xaAirRaAllocate(mfn1, target)
+		if alTruthy(xaAirRaRematBetterP(ra0, ra1)) {
+			return []any{fn1, []any{mfn1}, ra1}
+		} else {
+			return []any{airFn, []any{mfn0}, ra0}
+		}
+	}
+}
+
+// Bench-suite group: constants live across calls on x86-64 and AArch64 are rematerialized at their uses, by the
+// pre-allocation split (fixture 1) and by the spill-driven retry (fixture 2), removing GC slots with a clean post-RA
+// check.
+func xaAirRaBsRemat(tx64 any, ta64 any) any {
+	f1 := alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaBsRematSrc()))))
+	f2 := alTail(xaAirParseFunc(alHead(xaStdParseLisp(xaAirRaBsRematSrc2()))))
+	return alAnd(
+		xaAirRaBsRematOkP(f1, []any{xaAirRaFromAirFn(f1, tx64)}, xaAirRaBsRematRun(f1, tx64), tx64),
+		func() any {
+			return alAnd(
+				xaAirRaBsRematOkP(f1, []any{xaAirRaFromAirFn(f1, ta64)}, xaAirRaBsRematRun(f1, ta64), ta64),
+				func() any {
+					return alAnd(
+						alEq(xaAirRaRematPresplit(f2, tx64), f2),
+						func() any {
+							return alAnd(
+								alEq(xaAirRaRematPresplit(f2, ta64), f2),
+								func() any {
+									return alAnd(
+										xaAirRaBsRematOkP(f2, []any{xaAirRaFromAirFn(f2, tx64)}, xaAirRaBsRematRun(f2, tx64), tx64),
+										func() any {
+											return xaAirRaBsRematOkP(f2, []any{xaAirRaFromAirFn(f2, ta64)}, xaAirRaBsRematRun(f2, ta64), ta64)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 func xaAirRaBenchSuite() any {
 	tx64 := xaAirRaTargetX64()
@@ -5015,6 +5111,7 @@ func xaAirRaBenchSuite() any {
 	fastAeChkX64 := nth(1, fae)
 	fastAeChkA64 := nth(2, fae)
 	ceArOk := xaAirRaBsCatchArenaSnap(tx64, ta64)
+	rematOk := xaAirRaBsRemat(tx64, ta64)
 	return []any{
 		alAnd(
 			pc1,
@@ -5089,24 +5186,29 @@ func xaAirRaBenchSuite() any {
 																																																	ceArOk,
 																																																	func() any {
 																																																		return alAnd(
-																																																			xaAirRaSpillHomesTest(),
+																																																			rematOk,
 																																																			func() any {
 																																																				return alAnd(
-																																																					xaAirRaCompactCrossingTest(tx64),
+																																																					xaAirRaSpillHomesTest(),
 																																																					func() any {
 																																																						return alAnd(
-																																																							xaAirRaCompactCrossingTest(ta64),
+																																																							xaAirRaCompactCrossingTest(tx64),
 																																																							func() any {
 																																																								return alAnd(
-																																																									(nth(0, negChk) == nil),
+																																																									xaAirRaCompactCrossingTest(ta64),
 																																																									func() any {
 																																																										return alAnd(
-																																																											nth(0, bStressX64),
+																																																											(nth(0, negChk) == nil),
 																																																											func() any {
 																																																												return alAnd(
-																																																													nth(1, bStressX64),
+																																																													nth(0, bStressX64),
 																																																													func() any {
-																																																														return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																														return alAnd(
+																																																															nth(1, bStressX64),
+																																																															func() any {
+																																																																return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																															},
+																																																														)
 																																																													},
 																																																												)
 																																																											},
@@ -5183,6 +5285,7 @@ func xaAirRaBenchSuite() any {
 		[]any{alSym("cc-chain"), ccChainOk},
 		[]any{alSym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64},
 		[]any{alSym("catch-arena-snap"), ceArOk},
+		[]any{alSym("remat"), rematOk},
 		[]any{alSym("neg-caught"), (nth(0, negChk) == nil)},
 		[]any{alSym("stress-x64"), bStressX64},
 		[]any{alSym("stress-a64"), bStressA64},
