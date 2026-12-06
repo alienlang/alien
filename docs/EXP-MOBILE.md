@@ -1,7 +1,7 @@
-# Alien-Mobile: Experimental Cross-Platform Native Mobile UI & Core Extension (`exp.mobile`)
+# Alien-Mobile: Cross-Platform Native Mobile UI & Core Engine (`exp.mobile`)
 
 - **Status**: Approved v1.0 (Unanimously converged across Opus, Codex, and Neon in Round 68; 0 CRITICAL, 0 HIGH)
-- **Scope**: Opt-in Experimental Extension (`lib/exp/mobile/`, `ext/mobile/`, `tests/mobile/`, `examples/mobile/`, `bench/mobile/`, `docs/EXP-MOBILE.md`)
+- **Scope**: Opt-in Extension (`lib/exp/mobile/`, `ext/mobile/`, `tests/mobile/`, `examples/mobile/`, `bench/mobile/`, `docs/EXP-MOBILE.md`)
 - **Core Alien Impact**: **Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static Linux ELF64 binaries**
 
 ---
