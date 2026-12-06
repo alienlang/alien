@@ -1482,6 +1482,11 @@
       (print-err (cat "[FAIL] Failed to write verification certificate: " cert-path)))
     final-tally))
 
+;; Environment pairs of every physical-GPU child in the cuda section: mock CUDA / cuBLAS loading disabled and the
+;; override paths unset, so an inherited ALIEN_ML_ALLOW_MOCK=1 + ALIEN_ML_CUDA_LIB cannot stand in for silicon.
+(def- physical-gpu-env () -> (list any)
+  (list (cons "ALIEN_ML_ALLOW_MOCK" "0") (cons "ALIEN_ML_CUDA_LIB" nil) (cons "ALIEN_ML_CUBLAS_LIB" nil)))
+
 ;; Compile and run m6_cuda_cert_test with --require-gpu for live NVIDIA GPU silicon certification.
 (def run-cuda (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((bin-path (sh/path-join tmp-dir "m6_cuda_cert_bin"))
@@ -1497,7 +1502,7 @@
         (let ((cout (cat (at comp 1) (at comp 2))))
           (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil))
         (tally-fail tally))
-      (let* ((res (sh/exec-in-dir repo-dir nil (list bin-path "--call" "main" "--" "--require-gpu") ""))
+      (let* ((res (sh/exec-in-dir repo-dir (physical-gpu-env) (list bin-path "--call" "main" "--" "--require-gpu") ""))
              (rc (at res 0))
              (stdout (at res 1))
              (out (cat stdout (at res 2))))
@@ -1548,7 +1553,8 @@
 
 ;; Runs tests/ml/m13_gpu_plan_perf_test.aln in each mode under env (name . value) gating pairs: the m13
 ;; section runs its CPU + mock CUDA gates (ALIEN_ML_SKIP_GPU), the cuda section its physical GPU gate alone
-;; (ALIEN_ML_M13_GPU_ONLY + ALIEN_ML_REQUIRE_GPU); each pins the opposite flags to 0 so inherited env cannot empty-pass.
+;; (ALIEN_ML_M13_GPU_ONLY + ALIEN_ML_REQUIRE_GPU); each pins the opposite flags to 0 so inherited env cannot empty-pass,
+;; and the cuda section also disables mock CUDA (physical-gpu-env) so an inherited mock cannot pass for silicon.
 (def- run-gpu-plan-perf ((repo-dir str) (alien str) (gate (list any)) (modes (list any)) (tally (list i64)))
   -> (list i64) (!io !exec)
   (if (null modes)
@@ -1562,6 +1568,43 @@
       (run-gpu-plan-perf repo-dir alien gate (cdr modes)
                          (run-marker-check repo-dir (cat "m13_gpu_plan_perf_test " (mode-label m)) argv env
                                            "M13_GPU_PLAN_PERF_PASSED" tally)))))
+
+;; Builds ext/ml/<name>.c as the shared library tmp-dir/<name>.so with cc; returns its path, or nil on failure.
+(def- build-mock-so ((repo-dir str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
+  (let* ((so (sh/path-join tmp-dir (cat name ".so")))
+         (r (sh/exec-in-dir repo-dir nil (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
+                                             (cat "ext/ml/" name ".c") "-lm") "")))
+    (if (fx= 0 (at r 0))
+      so
+      (let ((_m (print (s/rstrip-nl (cat (at r 1) (at r 2)))))) nil))))
+
+;; Inherited-mock regression for the cuda section's M13 physical gate: with CUDA hidden and the mock CUDA /
+;; cuBLAS overrides set, the GPU-only, GPU-required run must fail on its missing GPU, without the pass marker.
+(def- run-gpu-plan-perf-spoof ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64))) -> (list i64)
+  (!io !fs-ro !exec)
+  (let* ((label "m13_gpu_plan_perf_test inherited-mock regression (CUDA hidden, ALIEN_ML_ALLOW_MOCK=1)")
+         (cc (sh/which "cc")))
+    (if (not (stringp cc))
+      (let ((_m (print (cat "[SKIP] " label ": cc not found")))) (tally-skip tally))
+      (let ((mc (build-mock-so repo-dir cc tmp-dir "mock_libcuda"))
+            (mb (build-mock-so repo-dir cc tmp-dir "mock_libcublas")))
+        (if (or (null mc) (null mb))
+          (let ((_m (print (cat "[FAIL] " label ": mock CUDA / cuBLAS build failed")))) (tally-fail tally))
+          (let* ((env (list (cons "CUDA_VISIBLE_DEVICES" "") (cons "ALIEN_ML_M13_GPU_ONLY" "1")
+                            (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0")
+                            (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_MOCK_CUDA_BCOPY" "1")
+                            (cons "ALIEN_ML_CUDA_LIB" mc) (cons "ALIEN_ML_CUBLAS_LIB" mb)))
+                 (res (sh/exec-in-dir repo-dir env
+                        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m13_gpu_plan_perf_test.aln" "--run" "xa-cli-main")
+                        ""))
+                 (out (cat (at res 1) "\n" (at res 2))))
+            (if (and (not (fx= 0 (at res 0))) (not (s/contains (at res 1) "M13_GPU_PLAN_PERF_PASSED"))
+                     (s/contains out "physical GPU required"))
+              (let ((_m (print (cat "[PASS] " label ": exited " (str (at res 0)) " on the missing GPU, no pass marker"))))
+                (tally-pass tally))
+              (let ((_m (print (cat "[FAIL] " label ": expected a non-zero exit on the missing GPU without "
+                                    "M13_GPU_PLAN_PERF_PASSED (exit " (str (at res 0)) ")\n" (s/rstrip-nl out)))))
+                (tally-fail tally)))))))))
 
 ;; Runs M13 on its own or after the existing all-suite dispatch, without coupling it to M12.
 ;; Runs M13 on its own or after the existing all-suite dispatch, without coupling it to M12. The two
@@ -1589,7 +1632,8 @@
           "[PASS] m13_bug_swarm_opus_rev2_r67_test")
         (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes))
         (run-gpu-plan-perf repo-dir alien
-          (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes)))
+          (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
+        (run-gpu-plan-perf-spoof repo-dir alien tmp-dir))
       tally)))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
@@ -1616,9 +1660,10 @@
      (let ((tally (run-cuda repo-dir alien tmp-dir (tally-init))))
        (->> (run-marker-check repo-dir "cuda adversarial numerics and graph replay"
               (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu_numerics_fuzz_test.aln" "--run" "xa-cli-main")
-              nil "GPU_NUMERICS_FUZZ_PASSED" tally)
+              (physical-gpu-env) "GPU_NUMERICS_FUZZ_PASSED" tally)
          (run-gpu-plan-perf repo-dir alien
-           (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0"))
+           (append (physical-gpu-env)
+                   (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0")))
            (list 'o1)))))
     ((equal section "m8_llama")
      (run-modes-entry repo-dir alien "m8_llama_test" "tests/ml/m8_llama_test.aln"
