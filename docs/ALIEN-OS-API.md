@@ -51,6 +51,8 @@ POSIX compatibility, file descriptors, `fork`, signals, blocking I/O, and hardwa
 
 Dependencies (acyclic): `os_sys <- os <- apps`; `os_sys <- os_vfs <- os_ref <- os_ref_ipc <- os_ref_life`; `os_ref* <- os_service`; `os_ref* + os <- os_host`; `os_kernel + os_sys + os <- os_app_driver`.
 
+The reference kernel keeps a private [capability index](../lib/exp/os_ref_index.aln) on live state. Derive quota checks, durable receive lookups, and selection of the oldest invalid unreserved slot no longer sort or scan the capability table. Revocation visits the affected slots and their descendants, and changing eviction eligibility can walk the ordered queue (at most 512 slots). The index is not part of service replies or diagnostic snapshots. Those snapshots are not kernel checkpoints. A low-level state without a matching index uses the original table checks.
+
 ---
 
 ## 3. Common Conventions (`exp.os_sys`)
@@ -318,7 +320,7 @@ All `fs_*` ops require a VFS slot whose prefix contains `path` (segment-exact). 
 
 - **Every transition to `FAILED`** (crash during recovery, budget exhausted, generation exhausted, `domain_fail` from any state) performs the section 6.4 frame, transfer and queue cleanup in the same transition, and rule 2 treats all slots owned by a `FAILED` domain as stale (and evictable), so its delegations die too.
 - Protected domains `kernel` and `init` cannot be targeted (`ERR_PERM`). Lifecycle ops from any other caller fail `ERR_PERM`; from a wrong state `ERR_STATE`.
-- The generation bump makes every slot owned by the old instance stale in O(1); descendants die by the ancestor rule.
+- The generation bump makes every slot owned by the old instance stale; descendants die by the ancestor rule.
 - **Hydration** (inside `domain_begin_recovery`): re-mints the domain's manifest `default_caps` at the new generation, bound to each object's current epoch, skipping objects marked `op_revoked` and `(dom, index)` pairs in `op_revoked_slots`. Object epochs and `framed_ro` are never reset. Hydration is manifest-derived, so it is allowed under `framed_ro`. The successor principal is only released by `domain_finish_respawn`, so no request can run as the new instance while it is `RECOVERING`.
 
 ---

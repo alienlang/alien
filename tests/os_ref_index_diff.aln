@@ -1,0 +1,211 @@
+#!/usr/bin/env alien-run
+;;; tests/os_ref_index_diff.aln -- Reproducible differential runner for exp.os_ref vs indexed W6-B
+;;; Extracts the pre-index baseline from git history into a temporary staging tree (zero duplicated
+;;; baseline in git), compiles a single native -O2 lockstep binary against the candidate lib tree,
+;;; and verifies 0 diffs across targeted edge-case scenarios plus 100,000 randomized operations.
+;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+(export xa-cli-main)
+
+;; Run a bounded external command and return stdout, aborting on failure.
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((res (sh/exec-timeout secs nil argv nil)))
+    (if (fx= (at res 0) 0) (at res 1)
+      (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
+
+;; Read one baseline file from either `--base-lib` or `git show <base-rev>:lib/exp/<name>`.
+(def- load-base-src ((base-rev str) (base-lib str) (name str)) -> str (!fs-ro !exec)
+  (if (not (equal base-lib ""))
+    (read-file (cat base-lib "/exp/" name))
+    (run 30 (list "git" "show" (cat base-rev ":lib/exp/" name)))))
+
+;; Rewrite module and internal import names of the baseline triad into `exp.os_ref*_base`.
+(def- rename-base-src ((src str) (name str)) -> str
+  (let* ((s0 (cond ((equal name "os_ref.aln")
+                    (s/replace-all (s/replace-all src "(module exp.os_ref\n" "(module exp.os_ref_base\n")
+                                   "(module exp.os_ref " "(module exp.os_ref_base "))
+                   ((equal name "os_ref_ipc.aln")
+                    (s/replace-all (s/replace-all src "(module exp.os_ref_ipc\n" "(module exp.os_ref_ipc_base\n")
+                                   "(module exp.os_ref_ipc " "(module exp.os_ref_ipc_base "))
+                   ((equal name "os_ref_life.aln")
+                    (s/replace-all (s/replace-all src "(module exp.os_ref_life\n" "(module exp.os_ref_life_base\n")
+                                   "(module exp.os_ref_life " "(module exp.os_ref_life_base "))
+                   (t src)))
+         (s1 (s/replace-all (s/replace-all s0 "(import exp.os_ref " "(import exp.os_ref_base ")
+                            "(import exp.os_ref)" "(import exp.os_ref_base)"))
+         (s2 (s/replace-all (s/replace-all s1 "(import exp.os_ref_ipc " "(import exp.os_ref_ipc_base ")
+                            "(import exp.os_ref_ipc)" "(import exp.os_ref_ipc_base)")))
+    (s/replace-all (s/replace-all s2 "(import exp.os_ref_life " "(import exp.os_ref_life_base ")
+                   "(import exp.os_ref_life)" "(import exp.os_ref_life_base)")))
+
+;; Lowercase ASCII letters in `text` so even escaped uppercase module symbols are caught.
+(def- ascii-lower-loop ((text str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len text)) (apply cat (reverse acc))
+    (let* ((b (byte text i))
+           (ch (if (and (fx>= b 65) (fx<= b 90))
+                 (sub "abcdefghijklmnopqrstuvwxyz" (fx- b 65) (fx- b 64))
+                 (sub text i (fx+ i 1)))))
+      (ascii-lower-loop text (fx+ i 1) (cons ch acc)))))
+
+;; Lowercase ASCII letters in a symbol name.
+(def- ascii-lower ((text str)) -> str
+  (ascii-lower-loop text 0 nil))
+
+;; True when `mod-name` is an unsuffixed `exp.os_ref` or `exp.os_ref_*` module reference.
+(def- unsuffixed-os-ref-p ((mod-name str)) -> bool
+  (and (or (equal mod-name "exp.os_ref") (s/starts-with mod-name "exp.os_ref_"))
+       (not (s/ends-with mod-name "_base"))))
+
+;; Recursively reject any unsuffixed `(import exp.os_ref...)` form in a parsed AST.
+(def- check-base-imports ((forms (list any)) (file str)) -> nil
+  (if (null forms) nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (ascii-lower (str (car f))) "import") (pairp (cdr f)))
+        (let ((dep (ascii-lower (str (cadr f)))))
+          (if (unsuffixed-os-ref-p dep)
+            (error (cat "baseline " file " contains unsuffixed import: " dep)))))
+      (if (pairp f) (check-base-imports f file))
+      (check-base-imports (cdr forms) file))))
+
+;; Parse rewritten baseline source with `parse-lisp`, verifying module name and zero unsuffixed imports.
+(def- verify-base-src ((src str) (file str) (want-mod str)) -> str
+  (let ((forms (parse-lisp src)))
+    (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms))
+                  (equal (ascii-lower (str (car (car forms)))) "module")
+                  (pairp (cdr (car forms)))
+                  (equal (ascii-lower (str (cadr (car forms)))) want-mod)))
+      (error (cat "baseline " file " failed module header check (expected " want-mod ")")))
+    (check-base-imports (cdr (cdr (car forms))) file)
+    src))
+
+;; Copy one regular file from `src` to `dst` via read-file/write-file (never symlinks).
+(def- copy-file ((src str) (dst str)) -> nil (!fs-ro !fs)
+  (write-file dst (read-file src))
+  nil)
+
+;; Return the filename component after the last `/`.
+(def- base-name ((path str)) -> str
+  (let ((parts (s/split-char path "/")))
+    (if (null parts) path (car (reverse parts)))))
+
+;; Copy a list of support modules from `cand-lib/exp` into `dst-exp`.
+(def- copy-fixed ((cand-exp str) (dst-exp str) (names (list str))) -> nil (!fs-ro !fs)
+  (if (null names) nil
+    (progn
+      (copy-file (cat cand-exp "/" (car names)) (cat dst-exp "/" (car names)))
+      (copy-fixed cand-exp dst-exp (cdr names)))))
+
+;; Copy all candidate `os_ref*.aln` modules (including `os_ref_index.aln`) into `dst-exp`.
+(def- copy-cand-os-ref ((paths (list str)) (dst-exp str)) -> nil (!fs-ro !fs)
+  (if (null paths) nil
+    (let* ((p (s/trim (car paths))) (bn (base-name p)))
+      (if (and (not (equal p "")) (not (s/ends-with bn "_base.aln")))
+        (copy-file p (cat dst-exp "/" bn)))
+      (copy-cand-os-ref (cdr paths) dst-exp))))
+
+;; Emit the thin compiled driver wiring baseline and candidate `KernelOps` into the diff core.
+(def- driver-source () -> str
+  (cat "(import exp.os_ref_base :as rb)\n"
+       "(import exp.os_ref_life_base :as lb)\n"
+       "(import exp.os_ref :as rc)\n"
+       "(import exp.os_ref_life :as lc)\n"
+       "(import exp.str :as s)\n"
+       "(import os_ref_index_diff_core :as core)\n"
+       "(export xa-cli-main)\n\n"
+       "(def- print-stats ((ks (list str)) (m (map str i64))) -> nil !io\n"
+       "  (if (null ks) nil\n"
+       "    (progn (print (cat \"  \" (car ks) \"=\" (str (get m (car ks)))))\n"
+       "           (print-stats (cdr ks) m))))\n\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((args (cdr (sys-argv)))\n"
+       "         (ops (if (fx>= (length args) 1) (int (car args)) 100000))\n"
+       "         (seed (if (fx>= (length args) 2) (int (cadr args)) 20261206))\n"
+       "         (ob (core/make-kernelops \"base\" rb/ref-boot lb/ref-trap lb/ref-drain\n"
+       "                                  rb/ref-mint-slot rb/ref-default-manifest rb/ref-principal-of))\n"
+       "         (oc (core/make-kernelops \"cand\" rc/ref-boot lc/ref-trap lc/ref-drain\n"
+       "                                  rc/ref-mint-slot rc/ref-default-manifest rc/ref-principal-of))\n"
+       "         (t0 (sys-time-ns))\n"
+       "         (stats (core/run-diff-suite ob oc ops seed))\n"
+       "         (dt-ms (/ (fx- (sys-time-ns) t0) 1000000))\n"
+       "         (ft (get-or stats \"fuzz_transitions\" 0))\n"
+       "         (tt (get-or stats \"total_transitions\" 0)))\n"
+       "    (if (or (fx< ft ops) (fx< tt ft))\n"
+       "      (error (cat \"invalid transition counts: requested=\" (str ops) \" fuzz=\" (str ft) \" total=\" (str tt))))\n"
+       "    (print (cat \"PASS os_ref_index_diff: diffs=0 requested_ops=\" (str ops) \" seed=\" (str seed)\n"
+       "                \" fuzz_transitions=\" (str ft) \" total_transitions=\" (str tt) \" elapsed_ms=\" (str dt-ms)))\n"
+       "    (print-stats (s/sort-strings (map-keys stats)) stats)\n"
+       "    0))\n"))
+
+;; Stage baseline + candidate modules and compile the native lockstep diff binary.
+(def- stage-and-run ((work str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((base-rev (get opts "base_rev")) (base-lib (get opts "base_lib"))
+         (cand-lib (get opts "cand_lib")) (ops (get opts "ops")) (seed (get opts "seed"))
+         (lib-dir (cat work "/lib")) (exp-dir (cat lib-dir "/exp"))
+         (cand-exp (cat cand-lib "/exp")))
+    (if (not (sh/mkdir-p exp-dir)) (error (cat "failed to create " exp-dir)))
+    (copy-fixed cand-exp exp-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
+    (let ((found (s/split-lines (run 15 (list "find" cand-exp "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
+      (copy-cand-os-ref found exp-dir))
+    (write-file (cat exp-dir "/os_ref_base.aln")
+                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref.aln") "os_ref.aln")
+                                 "os_ref.aln" "exp.os_ref_base"))
+    (write-file (cat exp-dir "/os_ref_ipc_base.aln")
+                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref_ipc.aln") "os_ref_ipc.aln")
+                                 "os_ref_ipc.aln" "exp.os_ref_ipc_base"))
+    (write-file (cat exp-dir "/os_ref_life_base.aln")
+                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref_life.aln") "os_ref_life.aln")
+                                 "os_ref_life.aln" "exp.os_ref_life_base"))
+    (copy-file "tests/os_ref_index_diff_core.aln" (cat lib-dir "/os_ref_index_diff_core.aln"))
+    (let ((drv-src (cat work "/diff_driver.aln")) (drv-bin (cat work "/diff_driver")))
+      (write-file drv-src (driver-source))
+      (let ((clog (run 180 (list "./build/alien" "-O2" "--lib-dir" lib-dir "--file" drv-src "--out-elf" drv-bin))))
+        (if (not (equal (s/trim clog) "")) (print (s/trim clog))))
+      (let ((res (sh/exec-timeout 600 nil (list drv-bin (str ops) (str seed)) nil)))
+        (if (not (equal (at res 1) "")) (print (s/trim (at res 1))))
+        (if (not (equal (at res 2) "")) (print (s/trim (at res 2))))
+        (at res 0)))))
+
+;; Create a fresh unique staging subdirectory inside `parent` without ever removing `parent`.
+(def- run-in-work-subdir ((parent str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io !try)
+  (if (not (sh/mkdir-p parent)) (error (cat "failed to create " parent)))
+  (let* ((stage (s/trim (run 15 (list "mktemp" "-d" "--" (cat parent "/os-ref-diff.XXXXXX")))))
+         (keep (get opts "keep")))
+    (if (equal stage "") (error (cat "mktemp -d failed under " parent)))
+    (if keep
+      (progn (print (cat "keeping staging dir: " stage)) (stage-and-run stage opts))
+      (let* ((tr (xa-try (lambda () (stage-and-run stage opts))))
+             (_rm (sh/rm-rf stage)))
+        (if (eq (at tr 0) 'ok) (at tr 1) (error (at tr 1)))))))
+
+;; Parse CLI arguments into an options map.
+(def- parse-args ((xs (list str)) (opts (map str any))) -> (map str any)
+  (if (null xs) opts
+    (let ((a (car xs)))
+      (cond ((and (equal a "--base-rev") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "base_rev" (cadr xs))))
+            ((and (equal a "--base-lib") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "base_lib" (cadr xs))))
+            ((and (equal a "--cand-lib") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "cand_lib" (cadr xs))))
+            ((and (equal a "--ops") (pairp (cdr xs)))
+             (let ((n (s/parse-pos-int (cadr xs))))
+               (if (null n) (error (cat "--ops must be a positive integer: " (cadr xs)))
+                 (parse-args (cddr xs) (put opts "ops" n)))))
+            ((and (equal a "--seed") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "seed" (int (cadr xs)))))
+            ((and (equal a "--work") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "work" (cadr xs))))
+            ((equal a "--keep-work") (parse-args (cdr xs) (put opts "keep" t)))
+            (t (error (cat "unknown argument: " a)))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((defaults (map "base_rev" "12edc5a6a" "base_lib" "" "cand_lib" "lib"
+                        "ops" 100000 "seed" 20261206 "work" "" "keep" nil))
+         (opts (parse-args (cdr (sys-argv)) defaults))
+         (work (get opts "work")))
+    (cond
+      ((not (equal work "")) (run-in-work-subdir work opts))
+      ((get opts "keep")
+       (let ((d (sh/mktemp-dir "os-ref-diff")))
+         (if (null d) (error "mktemp-dir failed"))
+         (print (cat "keeping staging dir: " d))
+         (stage-and-run d opts)))
+      (t (sh/with-temp-dir "os-ref-diff" (lambda (d) (stage-and-run d opts)))))))

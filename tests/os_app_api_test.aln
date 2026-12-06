@@ -13,6 +13,7 @@
 (import exp.os_sys :as y)
 (import exp.os_vfs :as v)
 (import exp.os_ref :as r)
+(import exp.os_ref_index :as ci)
 (import exp.os_ref_life :as l)
 (import exp.os_service :as sv)
 (import exp.os_host :as h)
@@ -159,6 +160,24 @@
          (rl (expect (tr (at rv 0) "ramfs" "ipc_release_frame" (vec k1)) "OK" "release")))
     (expect (tr (at rl 0) "ramfs" "frame_read" (vec k1)) "ERR_MOVED" "released frame")))
 
+;; A second durable receiver survives the first revoke. A missing or stale cache must agree with a table scan.
+(def- test-ipc-receive-index () -> any
+  (let* ((d (expect (tr (boot) "shell" "cap_derive" (vec "c7" "ramfs" 16 0 "" "")) "OK" "second receiver"))
+         (cid (at d 2))
+         (r1 (expect (tr (at d 0) "ramfs" "cap_revoke" (vec "c4" "slot")) "OK" "revoke first receiver"))
+         (a (expect (tr (at r1 0) "shell" "mem_alloc_pages" (vec 1 "m" "indexed")) "OK" "allocate indexed send"))
+         (st (at a 0)) (args (vec "c7" (at (at a 2) 0) "ramfs"))
+         (legacy (del st "_cap_index")) (caps (get st "caps"))
+         (replaced (put st "caps" (put caps cid (put (get caps cid) "active" nil))))
+         (sent (expect (tr st "shell" "ipc_send_move" args) "OK" "second receiver remains"))
+         (old (expect (tr legacy "shell" "ipc_send_move" args) "OK" "restored state without index"))
+         (r2 (expect (tr st "ramfs" "cap_revoke" (vec cid "slot")) "OK" "revoke last receiver")))
+    (check (and (mapp (ci/current st)) (mapp (ci/current (at r2 0))) (null (ci/current replaced)))
+           "slot changes keep the live index and external replacement disables it")
+    (check (equal (put sent 0 (del (at sent 0) "_cap_index")) old) "restored send agrees with indexed send")
+    (expect (tr (at r2 0) "shell" "ipc_send_move" args) "ERR_PERM" "last receiver removed from index")
+    (expect (tr replaced "shell" "ipc_send_move" args) "ERR_PERM" "cache with a replaced cap table ignored")))
+
 ;; Manifest with a restricted channel: allowed_dst and max_bytes.
 (def- chan-manifest () -> (map str any)
   (let ((m (r/ref-default-manifest)))
@@ -211,6 +230,28 @@
          (rk (expect (tr (at r1 0) "shell" "cap_revoke" (vec (at d1 2) "slot")) "OK" "revoke consumed one-shot"))
          (q (tr (at rk 0) "shell" "ipc_commit_detach" (vec (at r1 2)))))
     (check (equal (get (at q 2) "outcome") "quarantined") "revocation between reserve and commit quarantines")))
+
+;; Full-table eviction orders numeric IDs and leaves consumed one-shot slots pinned until abort.
+(def- test-cap-eviction-index () -> any
+  (let* ((st (boot))
+         (small (put st "limits" (put (get st "limits") "caps" 12)))
+         (r10 (expect (tr small "shell" "cap_revoke" (vec "c10" "slot")) "OK" "revoke c10 first"))
+         (r9 (expect (tr (at r10 0) "init" "cap_revoke" (vec "c9" "slot")) "OK" "revoke older c9"))
+         (n (r/ref-mint-slot (at r9 0) "o2" "nic" 16 "")))
+    (check (and (not (null n)) (equal (at n 1) "c13") (not (has (get (at n 0) "caps") "c9"))
+                (has (get (at n 0) "caps") "c10")) "evict the numeric oldest slot"))
+  (let* ((st (boot))
+         (small (put st "limits" (put (get st "limits") "caps" 13)))
+         (a (expect (tr small "shell" "mem_alloc_pages" (vec 1 "m" "pinned")) "OK" "allocate pinned frame"))
+         (h0 (at (at a 2) 0))
+         (d (expect (tr (at a 0) "shell" "cap_derive" (vec "c7" "shell" 8 1 h0 "")) "OK" "derive one-shot sender"))
+         (rs (expect (tr (at d 0) "shell" "ipc_reserve_move" (vec (at d 2) h0 "ramfs")) "OK" "pin consumed slot"))
+         (full (at rs 0))
+         (ab (expect (tr full "shell" "ipc_abort_move" (vec (at rs 2))) "OK" "release pin"))
+         (n (r/ref-mint-slot (at ab 0) "o2" "nic" 16 "")))
+    (check (null (r/ref-mint-slot full "o2" "nic" 16 "")) "invalid but reserved slot cannot be evicted")
+    (check (and (not (null n)) (mapp (ci/current (at n 0))) (equal (at n 1) "c14") (not (has (get (at n 0) "caps") (at d 2))))
+           "unpinning an invalid slot makes it evictable")))
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle and framed_ro
@@ -493,6 +534,64 @@
       (check (fx> pages 1) "multi-page snapshot")
       (snap-pages (at e 0) k0 (get out "next") (fx+ id 1) (fx+ pages 1)))))
 
+;; Assert one public service JSON response contains no private index leakage.
+(def- check-no-index-leak ((js str) (label str)) -> bool
+  (check (and (not (has-p js "_cap_index")) (not (has-p js "CapCache")) (not (has-p js "capcache")))
+         (cat label " leaked private index: " (s/trunc js 120 "..."))))
+
+;; Execute a service request, check zero index leakage, and return `#(svc' json-text)`.
+(def- svc-step ((svc (map str any)) (id i64) (dom str) (op str) (args (vec any)) (label str)) -> (vec any)
+  (let* ((k (sv/os-service-kst svc))
+         (e (sv/os-service-exec svc "e" (req id k dom op args)))
+         (js (at (sv/os-service-read (at e 0) id "e") 1)))
+    (check (fx= (at e 1) id) (cat label " status " (str (at e 1))))
+    (check-no-index-leak js label)
+    (vec (at e 0) js)))
+
+;; Compare every public snapshot table across indexed, dropped-index, and JSON-decoded-index states.
+(def- check-snap-tables ((svc-i (map str any)) (svc-u (map str any)) (svc-j (map str any)) (id i64) (tbls (list str))) -> bool
+  (if (null tbls) t
+    (let* ((tb (car tbls))
+           (ri (svc-step svc-i id "init" "snapshot" (vec "c9" tb "") (cat "snap-idx-" tb)))
+           (ru (svc-step svc-u id "init" "snapshot" (vec "c9" tb "") (cat "snap-unidx-" tb)))
+           (rj (svc-step svc-j id "init" "snapshot" (vec "c9" tb "") (cat "snap-jsonidx-" tb)))
+           (pr (json/parse-unique (at ri 1))))
+      (check (and (car pr) (json/json-true-p (get (cdr pr) "ok"))) (cat "snapshot " tb " ok JSON"))
+      (check (and (equal (at ri 1) (at ru 1)) (equal (at ri 1) (at rj 1)))
+             (cat "snapshot " tb " JSON mismatch across indexed / unindexed / json-index states"))
+      (check-snap-tables (at ri 0) (at ru 0) (at rj 0) (fx+ id 1) (cdr tbls)))))
+
+;; Real public service JSON boundary: boot, traps, and all six diagnostic snapshot tables never leak
+;; `_cap_index`, agree byte-for-byte with dropped-index state, and reject JSON-decoded index maps.
+(def- test-service-snapshot-index-boundary () -> any
+  (let* ((b (sv/os-service-boot 7 0 nil))
+         (_ (check-no-index-leak (at b 1) "service boot"))
+         (s1 (svc-step (at b 0) 1 "shell" "cap_derive" (vec "c1" "shell" 35 0 "" "/docs") "derive-mid"))
+         (cid1 (get (cdr (json/parse-unique (at s1 1))) "output"))
+         (s2 (svc-step (at s1 0) 2 "shell" "cap_derive" (vec cid1 "sandbox" 1 0 "" "/docs") "derive-leaf"))
+         (s3 (svc-step (at s2 0) 3 "shell" "cap_revoke" (vec cid1 "slot") "revoke-mid"))
+         (s4 (svc-step (at s3 0) 4 "shell" "mem_alloc_pages" (vec 1 "js" "ok") "alloc-js"))
+         (hd (at (get (cdr (json/parse-unique (at s4 1))) "output") 0))
+         (s5 (svc-step (at s4 0) 5 "shell" "ipc_reserve_move" (vec "c7" hd "ramfs") "reserve-js"))
+         (xid (get (cdr (json/parse-unique (at s5 1))) "output"))
+         (s6 (svc-step (at s5 0) 6 "shell" "ipc_abort_move" (vec xid) "abort-js"))
+         (svc-i (at s6 0)) (k-i (sv/os-service-kst svc-i))
+         (fake-idx (cdr (json/parse-unique "{\"owners\":{},\"recv\":{},\"pins\":{},\"chans\":{},\"cevq\":[]}")))
+         (svc-u (put svc-i "kst" (del k-i "_cap_index")))
+         (svc-j (put svc-i "kst" (put k-i "_cap_index" fake-idx))))
+    (check (and (mapp (ci/current k-i)) (null (ci/current (sv/os-service-kst svc-u)))
+                (null (ci/current (sv/os-service-kst svc-j))))
+           "live index present only on unmodified indexed service state")
+    (check-snap-tables svc-i svc-u svc-j 7 '("domains" "objects" "caps" "frames" "vfs" "audit"))
+    (let* ((sh-i (svc-step svc-i 20 "shell" "snapshot" (vec "c10" "caps" "") "shell-caps-idx"))
+           (sh-u (svc-step svc-u 20 "shell" "snapshot" (vec "c10" "caps" "") "shell-caps-unidx"))
+           (sn-i (svc-step svc-i 21 "shell" "ipc_send_move" (vec "c7" (cat (y/os-handle-fid hd) "@1") "ramfs") "send-idx"))
+           (sn-u (svc-step svc-u 21 "shell" "ipc_send_move" (vec "c7" (cat (y/os-handle-fid hd) "@1") "ramfs") "send-unidx"))
+           (sn-j (svc-step svc-j 21 "shell" "ipc_send_move" (vec "c7" (cat (y/os-handle-fid hd) "@1") "ramfs") "send-jsonidx")))
+      (check (and (equal (at sh-i 1) (at sh-u 1)) (has-p (at sh-i 1) "\"valid\":false")) "non-op caps snapshot agrees")
+      (check (and (equal (at sn-i 1) (at sn-u 1)) (equal (at sn-i 1) (at sn-j 1)) (has-p (at sn-i 1) "\"ok\":true"))
+             "post-snapshot service send JSON agrees across all index states"))))
+
 ;; Scheduler: forged FrameCap in derive-oneshot, bad masks, effect-log overflow.
 (def- forged-frame-main ((ctx os/AppCtx)) -> os/OsProg
   (let ((tx (os/os-bag-tx ctx "tx")) (root (os/os-bag-dir ctx "root")))
@@ -564,6 +663,7 @@
     (check (caps-none-ok-p root work "exp.os" "(m/os-tier1-ops)") "os --caps none")
     (check (caps-none-ok-p root work "exp.os_vfs" "(m/os-vfs-canon-p \"/a\")") "os_vfs --caps none")
     (check (caps-none-ok-p root work "exp.os_ref" "(m/ref-boot 1 0 nil)") "os_ref --caps none")
+    (check (caps-none-ok-p root work "exp.os_ref_index" "(m/start (map \"caps\" (map) \"doms\" (map) \"objs\" (map) \"xfers\" (map) \"boot_id\" 1 \"next_cap\" 1))") "os_ref_index --caps none")
     (check (caps-none-ok-p root work "exp.os_ref_ipc" "(m/ipc-crash-cleanup (map) \"x\")") "os_ref_ipc --caps none")
     (check (caps-none-ok-p root work "exp.os_ref_life" "(m/os-ref-driver)") "os_ref_life --caps none")
     (check (caps-none-ok-p root work "exp.os_service" "(m/os-service-new)") "os_service --caps none")
@@ -590,10 +690,11 @@
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
          (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/abs-path script))))))
     (test-boot) (test-caps) (test-oneshot) (test-vfs)
-    (test-ipc-direct) (test-ipc-limits) (test-ipc-staged)
+    (test-ipc-direct) (test-ipc-receive-index) (test-ipc-limits) (test-ipc-staged) (test-cap-eviction-index)
     (test-lifecycle) (test-latch) (test-scheduler)
     (test-service) (test-broker) (test-host)
     (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-snapshot-bound)
+    (test-service-snapshot-index-boundary)
     (test-scheduler-regress) (test-host-clobber)
     (test-caps-none root) (test-demo-child root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")

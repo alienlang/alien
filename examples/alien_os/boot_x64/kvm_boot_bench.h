@@ -1,15 +1,23 @@
-/* Private host header for kvm_boot.c: cold-boot benchmark & Linux baselines.
+/* Private host header for kvm_boot.c: cold-boot and warm-VM benchmarks & Linux baselines.
  *
- * Included by kvm_boot.c after vm_boot_bench_one() and monotonic_ns() are
- * defined so the VMM remains a single C compilation unit.
+ * Included by kvm_boot.c after vm_boot_bench_one(), vm_warm_init(),
+ * vm_boot_warm_one(), vm_warm_destroy(), and monotonic_ns() are defined so
+ * the VMM remains a single C compilation unit.
  *
- * Measures 31 fresh AlienOS KVM VMs from before open("/dev/kvm") through the
- * exact banner "AlienOS x86-64 blk=ok\nos> " and first "ps\n" command through
- * exact "ps active=0\nos> " (with "halt\n" and VM teardown outside timing),
- * alongside Linux posix_spawn, fork+exec, util-linux `unshare --user
- * --map-root-user --mount --pid --fork`, and raw `clone(CLONE_NEWUSER |
- * CLONE_NEWNS | CLONE_NEWPID)` running the same tiny static baseline program
- * emitting "ready\n" (with waitpid/reaping outside timing).
+ * Cold-boot mode (--bench-boot): measures 31 fresh AlienOS KVM VMs from before
+ * open("/dev/kvm") through exact "AlienOS x86-64 blk=ok\nos> " (banner) and
+ * first "ps\n" through exact "ps active=0\nos> " (ps), alongside Linux
+ * posix_spawn, fork+exec, util-linux `unshare --user --map-root-user --mount
+ * --pid --fork`, and raw `clone(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)`.
+ *
+ * Warm-VM mode (--bench-warm): pre-creates one KVM VM, vCPU, 8 MiB guest RAM
+ * mapping, CPUID, open disk fd, and validated ELF image once outside timing,
+ * then times 31 full warm resets + boots (draining pending userspace IO
+ * completion, wiping all 8 MiB guest RAM, reloading ELF PT_LOAD segments and
+ * PVH start_info, restoring the PVH vCPU snapshot, resetting VirtIO-MMIO
+ * including ident_reads=0 and COM1 UART, and booting through exact banner and
+ * ps reply; halt stays outside timing). Can be run standalone (--bench-warm
+ * [--baseline PATH]) or combined with --bench-boot in one JSON report.
  *
  * Strict CPU pinning: pins to CPUs {28, 29} whenever both are in the allowed
  * affinity mask, otherwise to the two lowest allowed CPUs, and records the
@@ -396,12 +404,18 @@ static void bench_get_host_meta(char *kernel_buf, size_t kernel_sz, char *cpu_bu
     }
 }
 
-static void bench_write_arm_json(FILE *f, const char *name, const BenchArm *arm, int comma) {
+static void bench_write_arm_json(FILE *f, const char *name, const char *scope,
+                                 const BenchArm *arm, int *need_comma) {
+    if (*need_comma) fputs(",\n", f);
+    *need_comma = 1;
     fprintf(f, "    \"%s\": {\n", name);
+    fputs("      \"timing_scope\": ", f);
+    bench_json_str(f, scope);
+    fputs(",\n", f);
     if (!arm->ok) {
         fputs("      \"status\": \"skipped\",\n      \"skip_reason\": ", f);
         bench_json_str(f, arm->skip_reason);
-        fprintf(f, "\n    }%s\n", comma ? "," : "");
+        fputs("\n    }", f);
         return;
     }
     fprintf(f,
@@ -418,12 +432,14 @@ static void bench_write_arm_json(FILE *f, const char *name, const BenchArm *arm,
     for (size_t i = 0; i < BENCH_RUNS; ++i) {
         fprintf(f, "%s%" PRIu64, i == 0 ? "" : ", ", arm->samples[i]);
     }
-    fprintf(f, "]\n    }%s\n", comma ? "," : "");
+    fputs("]\n    }", f);
 }
 
 static int bench_write_json(const char *json_path, const int cpus[2], int cpu_fallback,
-                            uint64_t disk_bytes, const BenchArm *vm_banner,
-                            const BenchArm *vm_ps, const BenchArm *vm_ps_delta,
+                            uint64_t disk_bytes, int do_cold, int do_warm, int has_baseline,
+                            const BenchArm *vm_banner, const BenchArm *vm_ps,
+                            const BenchArm *vm_ps_delta, const BenchArm *warm_banner,
+                            const BenchArm *warm_ps, const BenchArm *warm_ps_delta,
                             const BenchArm *lin_spawn, const BenchArm *lin_fork,
                             const BenchArm *lin_unshare_cli, const BenchArm *lin_clone_ns) {
     char kernel_buf[128], cpu_buf[256];
@@ -472,16 +488,27 @@ static int bench_write_json(const char *json_path, const int cpus[2], int cpu_fa
     bench_json_str(f, BOOT_PS_REPLY_STR);
     fputs(",\n    \"baseline_reply\": ", f);
     bench_json_str(f, BENCH_READY_STR);
+    if (do_warm) fputs(",\n    \"warm_witness\": \"spawn-and-rejected-write-after-ps\"", f);
     fputs("\n  },\n", f);
     fputs("  \"results\": {\n", f);
-    bench_write_arm_json(f, "alienos_kvm_banner", vm_banner, 1);
-    bench_write_arm_json(f, "alienos_kvm_ps", vm_ps, 1);
-    bench_write_arm_json(f, "alienos_kvm_ps_delta", vm_ps_delta, 1);
-    bench_write_arm_json(f, "linux_posix_spawn", lin_spawn, 1);
-    bench_write_arm_json(f, "linux_fork_exec", lin_fork, 1);
-    bench_write_arm_json(f, "linux_unshare_user_mnt_pid", lin_unshare_cli, 1);
-    bench_write_arm_json(f, "linux_clone_user_mnt_pid", lin_clone_ns, 0);
-    fputs("  }\n}\n", f);
+    int need_comma = 0;
+    if (do_cold) {
+        bench_write_arm_json(f, "alienos_kvm_banner", "host-open-to-banner", vm_banner, &need_comma);
+        bench_write_arm_json(f, "alienos_kvm_ps", "host-open-to-ps", vm_ps, &need_comma);
+        bench_write_arm_json(f, "alienos_kvm_ps_delta", "banner-to-ps", vm_ps_delta, &need_comma);
+    }
+    if (do_warm) {
+        bench_write_arm_json(f, "alienos_kvm_warm_banner", "reset-to-banner", warm_banner, &need_comma);
+        bench_write_arm_json(f, "alienos_kvm_warm_ps", "reset-to-ps", warm_ps, &need_comma);
+        bench_write_arm_json(f, "alienos_kvm_warm_ps_delta", "banner-to-ps", warm_ps_delta, &need_comma);
+    }
+    if (has_baseline) {
+        bench_write_arm_json(f, "linux_posix_spawn", "spawn-to-ready", lin_spawn, &need_comma);
+        bench_write_arm_json(f, "linux_fork_exec", "fork-to-ready", lin_fork, &need_comma);
+        bench_write_arm_json(f, "linux_unshare_user_mnt_pid", "unshare-launch-to-ready", lin_unshare_cli, &need_comma);
+        bench_write_arm_json(f, "linux_clone_user_mnt_pid", "clone-to-ready", lin_clone_ns, &need_comma);
+    }
+    fputs("\n  }\n}\n", f);
 
     int err = ferror(f);
     if (fclose(f) != 0 || err != 0) {
@@ -511,54 +538,30 @@ static void bench_print_row(const char *label, const BenchArm *arm) {
            (double)arm->max_ns / 1000.0);
 }
 
-static int run_bench_boot(const char *kernel_path, const char *disk_path, const char *baseline_path,
-                          const char *json_path) {
-    struct stat bst;
-    if (stat(baseline_path, &bst) != 0 || !S_ISREG(bst.st_mode) || access(baseline_path, X_OK) != 0) {
-        fprintf(stderr, "kvm_boot: baseline '%s' must be an executable regular file\n", baseline_path);
-        return 1;
-    }
+typedef struct {
+    BenchArm vm_banner;
+    BenchArm vm_ps;
+    BenchArm vm_ps_delta;
+    BenchArm warm_banner;
+    BenchArm warm_ps;
+    BenchArm warm_ps_delta;
+    BenchArm lin_spawn;
+    BenchArm lin_fork;
+    BenchArm lin_unshare_cli;
+    BenchArm lin_clone_ns;
+} BenchSuiteArms;
 
-    char pin_skip[96];
-    int cpus[2], cpu_fallback = 0;
-    if (bench_pin_cpus(cpus, &cpu_fallback, pin_skip, sizeof pin_skip) != 0) {
-        printf("[SKIP] bench-boot: %s\n", pin_skip);
-        return EXIT_NO_KVM;
-    }
-
-    const char *unshare_bin = bench_find_unshare_bin();
-    UnshareMaps maps;
-    bench_init_unshare_maps(&maps);
-
-    BenchArm vm_banner, vm_ps, vm_ps_delta, lin_spawn, lin_fork, lin_unshare_cli, lin_clone_ns;
-    memset(&vm_banner, 0, sizeof vm_banner);
-    memset(&vm_ps, 0, sizeof vm_ps);
-    memset(&vm_ps_delta, 0, sizeof vm_ps_delta);
-    memset(&lin_spawn, 0, sizeof lin_spawn);
-    memset(&lin_fork, 0, sizeof lin_fork);
-    memset(&lin_unshare_cli, 0, sizeof lin_unshare_cli);
-    memset(&lin_clone_ns, 0, sizeof lin_clone_ns);
-
-    vm_banner.ok = 1;
-    vm_ps.ok = 1;
-    vm_ps_delta.ok = 1;
-    lin_spawn.ok = 1;
-    lin_fork.ok = 1;
-    lin_clone_ns.ok = 1;
-    if (unshare_bin != NULL) {
-        lin_unshare_cli.ok = 1;
-    } else {
-        lin_unshare_cli.ok = 0;
-        snprintf(lin_unshare_cli.skip_reason, sizeof lin_unshare_cli.skip_reason, "unshare not found");
-    }
-
-    uint64_t disk_bytes = 0;
-
-    /* Untimed warmup pass for every enabled arm. */
+static int bench_run_cold_warmup(const char *kernel_path, const char *disk_path,
+                                 const char *baseline_path, const char *unshare_bin,
+                                 const UnshareMaps *maps, int do_cold, int has_baseline,
+                                 BenchSuiteArms *arms, uint64_t *disk_bytes) {
     for (unsigned w = 0; w < BENCH_WARMUP; ++w) {
         uint64_t b_ns = 0, p_ns = 0, d_ns = 0, dummy = 0;
-        int rc = vm_boot_bench_one(kernel_path, disk_path, &b_ns, &p_ns, &d_ns, &disk_bytes);
-        if (rc != 0) return rc;
+        if (do_cold) {
+            int rc = vm_boot_bench_one(kernel_path, disk_path, &b_ns, &p_ns, &d_ns, disk_bytes);
+            if (rc != 0) return rc;
+        }
+        if (!has_baseline) continue;
         if (bench_run_posix_spawn(baseline_path, &dummy) != 0) {
             fprintf(stderr, "kvm_boot: linux posix_spawn warmup failed\n");
             return 1;
@@ -567,22 +570,22 @@ static int run_bench_boot(const char *kernel_path, const char *disk_path, const 
             fprintf(stderr, "kvm_boot: linux fork-exec warmup failed\n");
             return 1;
         }
-        if (lin_unshare_cli.ok) {
+        if (arms->lin_unshare_cli.ok) {
             int urc = bench_run_unshare_cli(unshare_bin, baseline_path, &dummy);
             if (urc == 1) {
-                lin_unshare_cli.ok = 0;
-                snprintf(lin_unshare_cli.skip_reason, sizeof lin_unshare_cli.skip_reason,
+                arms->lin_unshare_cli.ok = 0;
+                snprintf(arms->lin_unshare_cli.skip_reason, sizeof arms->lin_unshare_cli.skip_reason,
                          "unshare user/mount/pid unavailable");
             } else if (urc != 0) {
                 fprintf(stderr, "kvm_boot: linux unshare CLI warmup failed\n");
                 return 1;
             }
         }
-        if (lin_clone_ns.ok) {
-            int crc = bench_run_clone_ns(baseline_path, &maps, &dummy);
+        if (arms->lin_clone_ns.ok) {
+            int crc = bench_run_clone_ns(baseline_path, maps, &dummy);
             if (crc == 1) {
-                lin_clone_ns.ok = 0;
-                snprintf(lin_clone_ns.skip_reason, sizeof lin_clone_ns.skip_reason,
+                arms->lin_clone_ns.ok = 0;
+                snprintf(arms->lin_clone_ns.skip_reason, sizeof arms->lin_clone_ns.skip_reason,
                          "unprivileged user/mount/pid namespaces unavailable");
             } else if (crc != 0) {
                 fprintf(stderr, "kvm_boot: linux clone namespace warmup failed\n");
@@ -590,67 +593,197 @@ static int run_bench_boot(const char *kernel_path, const char *disk_path, const 
             }
         }
     }
+    return 0;
+}
 
-    /* 31 measured rounds, rotating arm order to cancel drift. Every failure here is fatal:
-     * a skip after measurement has started would silently drop collected samples. */
+static int bench_run_samples(const char *kernel_path, const char *disk_path,
+                             const char *baseline_path, const char *unshare_bin,
+                             const UnshareMaps *maps, int do_cold, int has_baseline,
+                             WarmVm *warm, BenchSuiteArms *arms, uint64_t *disk_bytes) {
+    /* Keep the cold-only rotation, or add warm reset to the same rotated schedule.
+     * Once measurement starts every failure is fatal rather than dropping a sample. */
+    size_t n_arms = warm == NULL ? 5u : 6u;
     for (size_t r = 0; r < BENCH_RUNS; ++r) {
-        for (size_t j = 0; j < 5u; ++j) {
-            size_t arm = (r + j) % 5u;
-            if (arm == 0u) {
+        for (size_t j = 0; j < n_arms; ++j) {
+            size_t arm = (r + j) % n_arms;
+            if (arm == 0u && do_cold) {
                 uint64_t b_ns = 0, p_ns = 0, d_ns = 0;
-                if (vm_boot_bench_one(kernel_path, disk_path, &b_ns, &p_ns, &d_ns, &disk_bytes) != 0) {
+                if (vm_boot_bench_one(kernel_path, disk_path, &b_ns, &p_ns, &d_ns, disk_bytes) != 0) {
                     fprintf(stderr, "kvm_boot: AlienOS VM boot failed at run %zu\n", r);
                     return 1;
                 }
-                vm_banner.samples[r] = b_ns;
-                vm_ps.samples[r] = p_ns;
-                vm_ps_delta.samples[r] = d_ns;
-            } else if (arm == 1u) {
-                if (bench_run_posix_spawn(baseline_path, &lin_spawn.samples[r]) != 0) {
+                arms->vm_banner.samples[r] = b_ns;
+                arms->vm_ps.samples[r] = p_ns;
+                arms->vm_ps_delta.samples[r] = d_ns;
+            } else if (arm == 1u && has_baseline) {
+                if (bench_run_posix_spawn(baseline_path, &arms->lin_spawn.samples[r]) != 0) {
                     fprintf(stderr, "kvm_boot: linux posix_spawn failed at run %zu\n", r);
                     return 1;
                 }
-            } else if (arm == 2u) {
-                if (bench_run_fork_exec(baseline_path, &lin_fork.samples[r]) != 0) {
+            } else if (arm == 2u && has_baseline) {
+                if (bench_run_fork_exec(baseline_path, &arms->lin_fork.samples[r]) != 0) {
                     fprintf(stderr, "kvm_boot: linux fork-exec failed at run %zu\n", r);
                     return 1;
                 }
-            } else if (arm == 3u && lin_unshare_cli.ok) {
-                if (bench_run_unshare_cli(unshare_bin, baseline_path, &lin_unshare_cli.samples[r]) != 0) {
+            } else if (arm == 3u && has_baseline && arms->lin_unshare_cli.ok) {
+                if (bench_run_unshare_cli(unshare_bin, baseline_path, &arms->lin_unshare_cli.samples[r]) != 0) {
                     fprintf(stderr, "kvm_boot: linux unshare CLI failed at run %zu\n", r);
                     return 1;
                 }
-            } else if (arm == 4u && lin_clone_ns.ok) {
-                if (bench_run_clone_ns(baseline_path, &maps, &lin_clone_ns.samples[r]) != 0) {
+            } else if (arm == 4u && has_baseline && arms->lin_clone_ns.ok) {
+                if (bench_run_clone_ns(baseline_path, maps, &arms->lin_clone_ns.samples[r]) != 0) {
                     fprintf(stderr, "kvm_boot: linux clone namespace failed at run %zu\n", r);
+                    return 1;
+                }
+            } else if (arm == 5u && warm != NULL) {
+                if (vm_boot_warm_one(warm, &arms->warm_banner.samples[r], &arms->warm_ps.samples[r],
+                                     &arms->warm_ps_delta.samples[r], disk_bytes) != 0) {
+                    fprintf(stderr, "kvm_boot: AlienOS warm VM boot failed at run %zu\n", r);
                     return 1;
                 }
             }
         }
     }
+    return 0;
+}
 
-    bench_compute_stats(&vm_banner);
-    bench_compute_stats(&vm_ps);
-    bench_compute_stats(&vm_ps_delta);
-    bench_compute_stats(&lin_spawn);
-    bench_compute_stats(&lin_fork);
-    if (lin_unshare_cli.ok) bench_compute_stats(&lin_unshare_cli);
-    if (lin_clone_ns.ok) bench_compute_stats(&lin_clone_ns);
+/* Fault host RAM and EPT/NPT, then leave dirty device and guest state to reset. */
+static int bench_warmup_vm(WarmVm *warm, uint64_t *disk_bytes) {
+    for (unsigned w = 0; w < BENCH_WARMUP; ++w) {
+        uint64_t b_ns = 0, p_ns = 0, d_ns = 0;
+        if (vm_boot_warm_one(warm, &b_ns, &p_ns, &d_ns, disk_bytes) != 0) {
+            fprintf(stderr, "kvm_boot: AlienOS warm VM warmup failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
 
-    if (bench_write_json(json_path, cpus, cpu_fallback, disk_bytes, &vm_banner, &vm_ps, &vm_ps_delta,
-                         &lin_spawn, &lin_fork, &lin_unshare_cli, &lin_clone_ns) != 0) {
+static void bench_print_summary(const int cpus[2], int cpu_fallback, int do_cold, int do_warm,
+                                int has_baseline, const BenchSuiteArms *arms) {
+    const char *mode_label = (do_cold && do_warm) ? "cold+warm boot" : (do_warm ? "warm-boot" : "cold-boot");
+    printf("AlienOS KVM %s benchmark (%u runs, nearest-rank p99, pin=%d,%d%s):\n", mode_label,
+           BENCH_RUNS, cpus[0], cpus[1], cpu_fallback ? " fallback" : "");
+    if (do_cold) {
+        bench_print_row("alienos_kvm_banner", &arms->vm_banner);
+        bench_print_row("alienos_kvm_ps", &arms->vm_ps);
+        bench_print_row("alienos_kvm_ps_delta", &arms->vm_ps_delta);
+    }
+    if (do_warm) {
+        bench_print_row("alienos_kvm_warm_banner", &arms->warm_banner);
+        bench_print_row("alienos_kvm_warm_ps", &arms->warm_ps);
+        bench_print_row("alienos_kvm_warm_ps_delta", &arms->warm_ps_delta);
+    }
+    if (has_baseline) {
+        bench_print_row("linux_posix_spawn", &arms->lin_spawn);
+        bench_print_row("linux_fork_exec", &arms->lin_fork);
+        bench_print_row("linux_unshare_user_mnt_pid", &arms->lin_unshare_cli);
+        bench_print_row("linux_clone_user_mnt_pid", &arms->lin_clone_ns);
+    }
+}
+
+/* Refuse a report destination that would replace the warm VM's backing file. */
+static int bench_report_aliases_disk(const char *disk_path, const char *json_path) {
+    struct stat disk, json;
+    return strcmp(disk_path, json_path) == 0 ||
+           (stat(disk_path, &disk) == 0 && stat(json_path, &json) == 0 &&
+            disk.st_dev == json.st_dev && disk.st_ino == json.st_ino);
+}
+
+static int run_bench_suite(const char *kernel_path, const char *disk_path, const char *baseline_path,
+                           const char *json_path, int do_cold, int do_warm) {
+    int has_baseline = (baseline_path != NULL);
+    if (do_warm && bench_report_aliases_disk(disk_path, json_path)) {
+        fprintf(stderr, "kvm_boot: warm benchmark disk and JSON destination must be distinct\n");
         return 1;
     }
+    if (has_baseline) {
+        struct stat bst;
+        if (stat(baseline_path, &bst) != 0 || !S_ISREG(bst.st_mode) || access(baseline_path, X_OK) != 0) {
+            fprintf(stderr, "kvm_boot: baseline '%s' must be an executable regular file\n", baseline_path);
+            return 1;
+        }
+    }
 
-    printf("AlienOS KVM cold-boot benchmark (%u runs, nearest-rank p99, pin=%d,%d%s):\n", BENCH_RUNS,
-           cpus[0], cpus[1], cpu_fallback ? " fallback" : "");
-    bench_print_row("alienos_kvm_banner", &vm_banner);
-    bench_print_row("alienos_kvm_ps", &vm_ps);
-    bench_print_row("alienos_kvm_ps_delta", &vm_ps_delta);
-    bench_print_row("linux_posix_spawn", &lin_spawn);
-    bench_print_row("linux_fork_exec", &lin_fork);
-    bench_print_row("linux_unshare_user_mnt_pid", &lin_unshare_cli);
-    bench_print_row("linux_clone_user_mnt_pid", &lin_clone_ns);
+    char pin_skip[96];
+    int cpus[2], cpu_fallback = 0;
+    if (bench_pin_cpus(cpus, &cpu_fallback, pin_skip, sizeof pin_skip) != 0) {
+        const char *mode = do_warm ? (do_cold ? "bench-boot + bench-warm" : "bench-warm") : "bench-boot";
+        printf("[SKIP] %s: %s\n", mode, pin_skip);
+        return EXIT_NO_KVM;
+    }
+
+    const char *unshare_bin = has_baseline ? bench_find_unshare_bin() : NULL;
+    UnshareMaps maps;
+    if (has_baseline) bench_init_unshare_maps(&maps);
+
+    BenchSuiteArms arms;
+    memset(&arms, 0, sizeof arms);
+    if (do_cold) arms.vm_banner.ok = arms.vm_ps.ok = arms.vm_ps_delta.ok = 1;
+    if (do_warm) arms.warm_banner.ok = arms.warm_ps.ok = arms.warm_ps_delta.ok = 1;
+    if (has_baseline) {
+        arms.lin_spawn.ok = arms.lin_fork.ok = arms.lin_clone_ns.ok = 1;
+        if (unshare_bin != NULL) {
+            arms.lin_unshare_cli.ok = 1;
+        } else {
+            snprintf(arms.lin_unshare_cli.skip_reason, sizeof arms.lin_unshare_cli.skip_reason,
+                     "unshare not found");
+        }
+    }
+
+    uint64_t disk_bytes = 0;
+    if (do_cold || has_baseline) {
+        int rc = bench_run_cold_warmup(kernel_path, disk_path, baseline_path, unshare_bin, &maps,
+                                       do_cold, has_baseline, &arms, &disk_bytes);
+        if (rc != 0) return rc;
+    }
+    WarmVm reuse;
+    WarmVm *warm = NULL;
+    if (do_warm) {
+        /* Cold warmup can create a disk, so also check paths that now resolve to an inode. */
+        if (bench_report_aliases_disk(disk_path, json_path)) {
+            fprintf(stderr, "kvm_boot: warm benchmark disk and JSON destination must be distinct\n");
+            return 1;
+        }
+        int rc = vm_warm_init(&reuse, kernel_path, disk_path);
+        if (rc != 0) return rc;
+        warm = &reuse;
+        rc = bench_warmup_vm(warm, &disk_bytes);
+        if (rc != 0) {
+            vm_warm_destroy(warm);
+            return rc;
+        }
+    }
+    int rc = bench_run_samples(kernel_path, disk_path, baseline_path, unshare_bin, &maps,
+                               do_cold, has_baseline, warm, &arms, &disk_bytes);
+    if (warm != NULL) vm_warm_destroy(warm);
+    if (rc != 0) return rc;
+
+    if (do_cold) {
+        bench_compute_stats(&arms.vm_banner);
+        bench_compute_stats(&arms.vm_ps);
+        bench_compute_stats(&arms.vm_ps_delta);
+    }
+    if (do_warm) {
+        bench_compute_stats(&arms.warm_banner);
+        bench_compute_stats(&arms.warm_ps);
+        bench_compute_stats(&arms.warm_ps_delta);
+    }
+    if (has_baseline) {
+        bench_compute_stats(&arms.lin_spawn);
+        bench_compute_stats(&arms.lin_fork);
+        if (arms.lin_unshare_cli.ok) bench_compute_stats(&arms.lin_unshare_cli);
+        if (arms.lin_clone_ns.ok) bench_compute_stats(&arms.lin_clone_ns);
+    }
+
+    if (bench_write_json(json_path, cpus, cpu_fallback, disk_bytes, do_cold, do_warm, has_baseline,
+                         &arms.vm_banner, &arms.vm_ps, &arms.vm_ps_delta,
+                         &arms.warm_banner, &arms.warm_ps, &arms.warm_ps_delta,
+                         &arms.lin_spawn, &arms.lin_fork, &arms.lin_unshare_cli,
+                         &arms.lin_clone_ns) != 0) {
+        return 1;
+    }
+    bench_print_summary(cpus, cpu_fallback, do_cold, do_warm, has_baseline, &arms);
     return 0;
 }
 

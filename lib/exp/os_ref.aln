@@ -18,6 +18,7 @@
   (import exp.json :as json)
   (import exp.os_sys :as y)
   (import exp.os_vfs :as v)
+  (import exp.os_ref_index :as ci)
 
   ;; ---------------------------------------------------------------------------
   ;; Small helpers: argument decoding, names, truthiness, bounded logs
@@ -241,7 +242,7 @@
                          "vfs" fs "effects" (vec) "audit" (vec) "dcaps" crows "op_revoked_slots" (map)
                          "restart_budget" rb
                          "limits" (map "caps" 512 "frames" 256 "queue" 64)))
-               (st1 (ref-mint-defaults st0 crows 0 "")))
+               (st1 (ref-mint-defaults (ci/start st0) crows 0 "")))
           (if (null st1) (vec nil (y/os-err "ERR_LIMIT" "default caps exceed the slot table"))
             (vec t (ref-audit st1 (cat "BOOT: boot_id=" (str boot-id) (if ro " framed_ro" "")))))))))
 
@@ -318,8 +319,7 @@
   ;; Consume a one-shot slot after its authorized use (no-op for durable slots).
   (def ref-consume ((st (map str any)) (c (map str any))) -> (map str any)
     (if (fx= (get c "flags") 0) st
-      (put st "caps" (put (get st "caps") (get c "id")
-                          (put (put c "active" nil) "slot_epoch" (fx+ (get c "slot_epoch") 1))))))
+      (ci/deactivate-slot st (put (put c "active" nil) "slot_epoch" (fx+ (get c "slot_epoch") 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Slot table: minting, eviction, derive, revoke, inspect
@@ -345,11 +345,14 @@
           (evict-pick (cdr ks) st (car ks))
           (evict-pick (cdr ks) st best)))))
 
-  ;; Make room for one slot; nil when the table is full of valid slots.
+  ;; Evict the oldest invalid, unreserved slot, using the legacy scan only without a live index.
   (def- slot-room ((st (map str any))) -> (? (map str any))
-    (if (fx< (map-len (get st "caps")) (ref-limit st "caps")) st
-      (let ((victim (evict-pick (map-keys (get st "caps")) st "")))
-        (if (equal victim "") nil (put st "caps" (del (get st "caps") victim))))))
+    (let ((caps (get st "caps")))
+      (if (fx< (map-len caps) (ref-limit st "caps")) st
+        (let* ((idx (ci/current st)) (victim (if (null idx) (evict-pick (map-keys caps) st "") (ci/oldest idx))))
+          (cond ((equal victim "") nil)
+                ((null idx) (put st "caps" (del caps victim)))
+                (t (ci/evict-slot st idx victim)))))))
 
   ;; Insert a slot record bound to the current object epoch and owner generation: `#(st' id)` or nil.
   (def ref-new-slot ((st0 (map str any)) (oid str) (owner str) (rights i64) (flags i64) (arg str) (prefix str) (parent str) (depth i64) (hyd i64)) -> (? (vec any))
@@ -360,7 +363,7 @@
                        "owner_gen" (get (ref-dom st owner) "gen") "boot_id" (get st "boot_id") "rights" rights
                        "slot_epoch" 1 "flags" flags "arg" arg "prefix" prefix "parent" parent "depth" depth
                        "active" t "hyd" hyd)))
-          (vec (put (put st "caps" (put (get st "caps") id c)) "next_cap" (fx+ n 1)) id)))))
+          (vec (ci/insert-slot st c (fx+ n 1) (ref-slot-valid-p st c)) id)))))
 
   ;; Trusted launcher path: mint a root-level slot for `owner` on `oid` (no parent).
   (def ref-mint-slot ((st (map str any)) (oid str) (owner str) (rights i64) (prefix str)) -> (? (vec any))
@@ -377,7 +380,7 @@
             ((not (y/os-rights-p mask)) (y/os-err "ERR_ARG" "mask outside 0..255"))
             ((not (or (fx= flags 0) (fx= flags 1))) (y/os-err "ERR_ARG" "unknown flags"))
             ((fx>= (get pc "depth") 8) (y/os-err "ERR_LIMIT" "derivation depth 8 reached"))
-            ((fx>= (owned-valid st to (map-keys (get st "caps")) 0) 128) (y/os-err "ERR_LIMIT" (cat to " holds 128 valid slots")))
+            ((fx>= (owned-count st to) 128) (y/os-err "ERR_LIMIT" (cat to " holds 128 valid slots")))
             ((and (equal kind "vfs") (not (and (v/os-vfs-canon-p cpre) (v/os-vfs-under-p cpre (get pc "prefix")))))
              (y/os-err "ERR_PATH" "child prefix must lie under the parent prefix"))
             ((and (not (equal kind "vfs")) (not (equal prefix ""))) (y/os-err "ERR_ARG" "prefix only applies to vfs objects"))
@@ -388,7 +391,12 @@
             ((and (fx= flags 1) (equal kind "ipc-chan") (fx< (y/os-handle-gen arg) 0)) (y/os-err "ERR_ARG" "one-shot channel arg must be a frame handle"))
             (t ""))))
 
-  ;; Count valid slots owned by `dom` (the per-domain derive quota of section 9.3).
+  ;; Use the live owner index for the per-domain derive quota of section 9.3.
+  (def- owned-count ((st (map str any)) (dom str)) -> i64
+    (let ((idx (ci/current st)))
+      (if (null idx) (owned-valid st dom (map-keys (get st "caps")) 0) (ci/owned-count idx dom))))
+
+  ;; Count valid owned slots on legacy or deserialized states.
   (def- owned-valid ((st (map str any)) (dom str) (ks (list str)) (n i64)) -> i64
     (if (null ks) n
       (let ((c (get (get st "caps") (car ks))))
@@ -444,7 +452,7 @@
   ;; Deactivate one slot; an operator revoking a hydrated default cap records a hydration mark.
   (def- revoke-slot ((st (map str any)) (p y/Principal) (c (map str any))) -> (vec any)
     (let* ((c1 (put (put c "active" nil) "slot_epoch" (fx+ (get c "slot_epoch") 1)))
-           (st1 (put st "caps" (put (get st "caps") (get c "id") c1)))
+           (st1 (ci/deactivate-slot st c1))
            (st2 (if (and (ref-operator-p p) (fx>= (get c "hyd") 0))
                   (put st1 "op_revoked_slots" (put (get st1 "op_revoked_slots") (cat (get c "owner") "#" (str (get c "hyd"))) t))
                   st1)))
@@ -455,7 +463,7 @@
     (let* ((oid (get c "obj")) (o (ref-obj st oid)) (ne (y/os-ctr-next (get o "epoch")))
            (o1 (if (fx< ne 0) (put o "active" nil) (put o "epoch" ne)))
            (o2 (if (ref-operator-p p) (put o1 "op_revoked" t) o1)))
-      (vec (ref-audit (put st "objs" (put (get st "objs") oid o2)) (cat "REVOKE-OBJ " oid " epoch " (str (get o2 "epoch"))))
+      (vec (ref-audit (ci/revoke-object st o2) (cat "REVOKE-OBJ " oid " epoch " (str (get o2 "epoch"))))
            t t)))
 
   ;; cap_inspect: describe a slot the caller owns, valid or not.

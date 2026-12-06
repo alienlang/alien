@@ -209,17 +209,15 @@
           (return 0))))
 
     ;; Reads current authoritative 64-bit epoch from ObjectTable[obj_id].
+    ;; Check against the number of whole 16-byte entries before computing the byte offset.
     (def obj_get_epoch ((objs (slice u8)) (obj_id i64)) -> i64
-      (let ((off i64 (* obj_id (sizeof ObjEntry))))
-        (if (or (< obj_id 0) (< (len objs) (sizeof ObjEntry)) (> off (- (len objs) (sizeof ObjEntry))))
-          (return -1))
-        (return (field-get ObjEntry obj-epoch objs off))))
+      (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1))
+      (return (field-get ObjEntry obj-epoch objs (* obj_id (sizeof ObjEntry)))))
 
     ;; Initializes ObjectTable[obj_id] with epoch=1, owner_dom, kind, active state=1.
     (def obj_init ((objs (slice u8 mut)) (obj_id i64) (owner i64) (kind i64)) -> i64
+      (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1))
       (let ((off i64 (* obj_id (sizeof ObjEntry))))
-        (if (or (< obj_id 0) (< (len objs) (sizeof ObjEntry)) (> off (- (len objs) (sizeof ObjEntry))))
-          (return -1))
         (field-put! ObjEntry obj-epoch objs off 1)
         (field-put! ObjEntry owner-dom objs off owner)
         (field-put! ObjEntry kind objs off kind)
@@ -228,9 +226,8 @@
 
     ;; O(1) per-object revoke-all: bumps 64-bit epoch, retiring object permanently on saturation (-1 unsigned).
     (def obj_revoke_all ((objs (slice u8 mut)) (obj_id i64)) -> i64
+      (if (or (< obj_id 0) (>= obj_id (sar (len objs) 4))) (return -1))
       (let ((off i64 (* obj_id (sizeof ObjEntry))))
-        (if (or (< obj_id 0) (< (len objs) (sizeof ObjEntry)) (> off (- (len objs) (sizeof ObjEntry))))
-          (return -1))
         (let ((ep i64 (field-get ObjEntry obj-epoch objs off)))
           (if (= ep -1)
             (progn
@@ -241,6 +238,7 @@
               (return (+ ep 1)))))))
 
     ;; Writes a capability slot (`slot_obj` packs slot in low 32b, obj_id in high 32b) via call-leaf mut->ro narrowing.
+    ;; The low-32-bit slot cannot overflow when scaled by the 32-byte entry size.
     (def cap_mint ((caps (slice u8 mut)) (objs (slice u8)) (slot_obj i64) (rights i64)) -> i64
       (let* ((slot i64 (bit-and slot_obj 4294967295))
              (obj_id i64 (shr slot_obj 32))
@@ -257,10 +255,10 @@
         (return 0)))
 
     ;; Validates a capability slot against authoritative ObjectTable epoch and required rights bitmask.
+    ;; Reject out-of-range indices before scaling by the 32-byte slot size.
     (def cap_check ((caps (slice u8)) (objs (slice u8)) (slot i64) (req_rights i64)) -> i64
+      (if (or (< slot 0) (>= slot (sar (len caps) 5))) (return 0))
       (let ((off i64 (* slot (sizeof CapSlot))))
-        (if (or (< slot 0) (< (len caps) (sizeof CapSlot)) (> off (- (len caps) (sizeof CapSlot))))
-          (return 0))
         (if (= (field-get CapSlot flags caps off) 0) (return 0))
         (let* ((oid i64 (field-get CapSlot obj-id caps off))
                (cep i64 (field-get CapSlot obj-epoch caps off))
@@ -271,6 +269,7 @@
           (return 1))))
 
     ;; Derives a child capability (`slots` packs src in low 32b, dst in high 32b) with monotonically attenuated rights.
+    ;; Both packed indices fit in 32 bits, so scaling either one cannot overflow.
     (def cap_derive ((caps (slice u8 mut)) (objs (slice u8)) (slots i64) (mask i64)) -> i64
       (let* ((src_slot i64 (bit-and slots 4294967295))
              (dst_slot i64 (shr slots 32)))
@@ -293,9 +292,8 @@
 
     ;; O(1) single-slot revocation clearing flags and bumping slot-epoch.
     (def cap_revoke_slot ((caps (slice u8 mut)) (slot i64)) -> i64
+      (if (or (< slot 0) (>= slot (sar (len caps) 5))) (return -1))
       (let ((off i64 (* slot (sizeof CapSlot))))
-        (if (or (< slot 0) (< (len caps) (sizeof CapSlot)) (> off (- (len caps) (sizeof CapSlot))))
-          (return -1))
         (let ((se i64 (field-get CapSlot slot-epoch caps off)))
           (field-put! CapSlot flags caps off 0)
           (if (u< se 4294967295) (field-put! CapSlot slot-epoch caps off (+ se 1)))
@@ -344,6 +342,23 @@
              (r i64 (call-leaf pte_check q 1)))
         (return (+ (+ (+ c d) (+ e f)) (+ (+ g h) (+ (shr p 12) (+ (bit-and q 4095) r)))))))
 
+    ;; Check sentinels for an out-of-range index, including index zero on malformed negative-length slices.
+    (def os_slot_reject_check ((objs (slice u8 mut)) (caps (slice u8 mut)) (bad i64)) -> i64
+      (if (!= (call-leaf cap_check caps objs bad 1) 0) (return 60))
+      (if (!= (call-leaf cap_revoke_slot caps bad) -1) (return 61))
+      (if (!= (call-leaf obj_get_epoch objs bad) -1) (return 62))
+      (if (!= (call-leaf obj_init objs bad 7 3) -1) (return 63))
+      (if (!= (call-leaf obj_revoke_all objs bad) -1) (return 64))
+      (return 0))
+
+    ;; An out-of-range index must neither read nor mutate entry zero after byte-offset wraparound.
+    (def os_slot_bounds_check ((objs (slice u8 mut)) (caps (slice u8 mut)) (bad i64)) -> i64
+      (let ((rc i64 (call-leaf os_slot_reject_check objs caps bad)))
+        (if (!= rc 0) (return rc)))
+      (if (!= (call-leaf cap_check caps objs 0 1) 1) (return 65))
+      (if (!= (call-leaf obj_get_epoch objs 0) 2) (return 66))
+      (return 0))
+
     ;; Master end-to-end kernel primitives driver returning 42 on full pass (unique error code on failure).
     (def os_kernel_e2e ((buf (slice u8 mut)) (objs (slice u8 mut)) (caps (slice u8 mut))) -> i64
       ;; 1. Verify ALU ops
@@ -390,6 +405,17 @@
       ;; 6. Verify ObjectTable + CapSlot attenuation, per-slot revoke, and per-object revoke-all
       (if (!= (call-leaf obj_init objs 1 10 2) 0) (return 40))
       (if (!= (call-leaf cap_mint caps objs (shl 1 32) 39) 0) (return 41))
+      (if (!= (call-leaf obj_init objs 0 10 2) 0) (return 67))
+      (if (!= (call-leaf obj_revoke_all objs 0) 2) (return 68))
+      ;; Include the wrap-to-zero boundary for 32-, 16-, and 8-byte entries.
+      (let* ((a i64 (call-leaf os_slot_bounds_check objs caps (shl 1 59)))
+             (b i64 (call-leaf os_slot_bounds_check objs caps (shl 1 60)))
+             (c i64 (call-leaf os_slot_bounds_check objs caps (shl 1 61)))
+             (d i64 (call-leaf os_slot_bounds_check objs caps -1)))
+        (if (!= a 0) (return a))
+        (if (!= b 0) (return b))
+        (if (!= c 0) (return c))
+        (if (!= d 0) (return d)))
       (if (!= (call-leaf cap_derive caps objs (shl 1 32) 3) 3) (return 43))
       (if (!= (call-leaf cap_derive caps objs (shl 2 32) 1) 1) (return 44))
       (if (!= (call-leaf cap_check caps objs 1 3) 1) (return 45))
@@ -424,17 +450,26 @@
          ;; Deliberately leave x86 GS unset and clear x28 on AArch64. Raw leaves must not need an Alien TC.
          (entry-x64 (reverse (xa-asm nil
                                (label "_start")
+                               (lea-rip 7 "os_objs") (mov-ri 6 -1)
+                               (lea-rip 2 "os_caps") (mov-ri 1 -1) (mov-ri 8 0)
+                               (call "os_slot_reject_check")
+                               (test-rr 0 0) (jcc "ne" "os_test_exit")
                                (lea-rip 7 "os_buf") (mov-ri 6 256)
                                (lea-rip 2 "os_objs") (mov-ri 1 128)
                                (lea-rip 8 "os_caps") (mov-ri 9 256)
                                (call "os_kernel_e2e")
+                               (label "os_test_exit")
                                (mov-rr 7 0) (mov-ri 0 60) (syscall))))
          (entry-a64 '((lbl "_start")
                       (movz 28 0 0)
+                      (adr-lbl 0 "os_objs") (movn 1 0 0)
+                      (adr-lbl 2 "os_caps") (movn 3 0 0) (movz 4 0 0)
+                      (bl "os_slot_reject_check") (cbnz 0 "os_test_exit")
                       (adr-lbl 0 "os_buf") (movz 1 256 0)
                       (adr-lbl 2 "os_objs") (movz 3 128 0)
                       (adr-lbl 4 "os_caps") (movz 5 256 0)
                       (bl "os_kernel_e2e")
+                      (lbl "os_test_exit")
                       (movz 8 93 0) (svc 0))))
     (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
 
