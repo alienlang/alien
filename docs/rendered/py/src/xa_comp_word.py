@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 32 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 34 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -448,27 +448,43 @@ def xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, sblk, src, st
         )
         return xa_air_h2l_open_blk(lblk, None, None, s0)
 
-# Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
-# "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
-# index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+# Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
+# reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
 def xa_air_h2l_emit_str_word(s_op, idx_op, is_i64_idx, known_str, known_fix_idx, const_k, ty, rtn, dst, st):
     src = xa_air_h2l_st_src(st)
     has_const_k = al_bool((not (const_k is None)))
+    span = xa_air_h2l_word_span(ty)
     mem = xa_air_h2l_word_mem(ty)
-    brf = xa_air_h2l_fresh_blk(st)
-    fblk = head(brf)
-    brs = xa_air_h2l_fresh_blk(tail(brf))
-    sblk = head(brs)
-    brj = xa_air_h2l_fresh_blk(tail(brs))
-    jblk = head(brj)
-    st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, (
+    idx_known = (
         is_i64_idx
         if al_truthy(is_i64_idx)
         else (known_fix_idx if al_truthy(known_fix_idx) else has_const_k)
-    ), sblk, src, tail(brj))
+    )
+    brg = xa_air_h2l_fresh_blk(st)
+    brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg))
+    st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, head(brg), src, tail(brt))
     uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4)
-    ui_op = head(uir)
-    st6 = xa_air_h2l_word_bounds(s_op, ui_op, xa_air_h2l_word_span(ty), fblk, sblk, src, tail(uir))
+    lr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        [[sym("imm-type"), "i64"], s_op, [sym("imm-i"), 6]],
+        tail(uir)
+    )
+    cr = xa_air_h2l_word_bounds_tr(head(uir), head(lr), span, (al_bool(al_num_eq(span, 1)) and al_bool((not al_truthy(has_const_k)))), head(brt), src, tail(lr))
+    st5 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_word_guard_trap((idx_known if al_truthy(known_str) else None), head(brg), s_op, idx_op, is_i64_idx, rtn, src, __th_2)
+            )(xa_air_h2l_finish_local_trap_blk("bounds", head(brt), src, __th_1))
+    )(tail(tail(cr)))
+    st6 = xa_air_h2l_open_blk(
+        head(cr),
+        (None if (nth(1, cr) is None) else [[nth(1, cr), "i64", None]]),
+        None,
+        st5
+    )
+    ui_op = (head(uir) if (nth(1, cr) is None) else [sym("var"), nth(1, cr)])
     b8r = (
         xa_air_h2l_emit_fresh(
             head(mem),
@@ -486,19 +502,87 @@ def xa_air_h2l_emit_str_word(s_op, idx_op, is_i64_idx, known_str, known_fix_idx,
     )
     zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r))
     shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3]], tail(zr))
-    fwr = xa_air_h2l_emit_fresh_attrs(
+    return xa_air_h2l_emit_dst(
+        dst,
         "val",
         "l.fix.word",
         [[sym("var"), head(shr)]],
         [["tag0", True]],
         tail(shr)
     )
-    st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fwr)], src), tail(fwr))
-    st8 = xa_air_h2l_open_blk(sblk, None, ["cold"], st7)
-    boxr = (xa_air_h2l_box_i64_idx(idx_op, st8) if al_truthy(is_i64_idx) else cons(idx_op, st8))
-    svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rtn], s_op, head(boxr)], tail(boxr))
-    st9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr))
-    return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st9)
+
+# Check untagged `ui-op` (first byte, then a word's last) against length `n` into a fresh load block, else `tblk`;
+# `rebase` re-enters a negative index plus `n` from a cold block. Returns `(load-blk index-param-or-nil . st)`.
+def xa_air_h2l_word_bounds_tr(ui_op, n, span, rebase, tblk, src, st):
+    brl = xa_air_h2l_fresh_blk(st)
+    pr = (xa_air_h2l_fresh_val(tail(brl)) if al_truthy(rebase) else cons(None, tail(brl)))
+    st1 = ((
+        lambda ar:
+            (
+                lambda c2:
+                    xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c2), head(brl), [head(ar)], tblk, None, src), tail(c2))
+            )(xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), n]], tail(ar)))
+    )(xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), n], ui_op], tail(pr))) if (al_truthy(rebase) and (not al_eq(xa_air_v_op_tag(ui_op), sym("var")))) else ((
+        lambda c1:
+            (
+                lambda brn:
+                    (
+                        lambda s0:
+                            (
+                                lambda ar:
+                                    (
+                                        lambda c2:
+                                            xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c2), head(brl), [head(ar)], tblk, None, src), tail(c2))
+                                    )(xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), n]], tail(ar)))
+                            )(xa_air_h2l_emit_fresh("i64", "l.add", [ui_op, [sym("var"), n]], s0))
+                    )((
+                            lambda __th_1:
+                                (
+                                    lambda __th_2:
+                                        xa_air_h2l_open_blk(head(brn), None, ["cold"], __th_2)
+                                )(xa_air_h2l_close_blk(
+                                        xa_air_h2l_br_term(head(c1), head(brl), [xa_air_v_op_arg1(ui_op)], head(brn), None, src),
+                                        __th_1
+                                    ))
+                        )(tail(brn)))
+            )(xa_air_h2l_fresh_blk(tail(c1)))
+    )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), n]], tail(pr))) if al_truthy(rebase) else (
+        lambda c1:
+            (
+                lambda more:
+                    (
+                        lambda c2:
+                            xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c2), head(brl), None, tblk, None, src), tail(c2))
+                    )((
+                            cons(head(c1), tail(more))
+                            if al_num_eq(span, 1)
+                            else (
+                                lambda s0:
+                                    (
+                                        lambda last:
+                                            xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(last)], [sym("var"), n]], tail(last))
+                                    )(xa_air_h2l_emit_fresh("i64", "l.add", [ui_op, [sym("imm-i"), al_wrap((span - 1))]], s0))
+                            )((
+                                    lambda __th_1:
+                                        (
+                                            lambda __th_2:
+                                                xa_air_h2l_open_blk(head(more), None, None, __th_2)
+                                        )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c1), head(more), None, tblk, None, src), __th_1))
+                                )(tail(more)))
+                        ))
+            )(xa_air_h2l_fresh_blk(tail(c1)))
+    )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), n]], tail(pr)))))
+    return cons(head(brl), cons(head(pr), st1))
+
+# Unless `skip`, emit the cold block `gblk` of a failed string or index guard: `rtn` on the original operands (a raw
+# i64 index boxed, saturating) raises the exact error.
+def xa_air_h2l_word_guard_trap(skip, gblk, s_op, idx_op, is_i64_idx, rtn, src, st):
+    if al_truthy(skip):
+        return st
+    else:
+        st1 = xa_air_h2l_open_blk(gblk, None, ["cold"], st)
+        boxr = (xa_air_h2l_box_i64_idx(idx_op, st1) if al_truthy(is_i64_idx) else cons(idx_op, st1))
+        return xa_air_h2l_close_trap_call(rtn, s_op, head(boxr), src, tail(boxr))
 
 # Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum
 # index, as `(operand . state)`.

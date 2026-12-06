@@ -159,9 +159,98 @@
             (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st7)))))
 
-;; Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
-;; bounds comparison when `inb` proves the constant index is inside the vector's length.
+;; Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
+;; `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 (def xa-air-h2l-emit-tvec-ref-chk (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
+  (if (xa-air-h2l-tvec-trap-p ek rtn known)
+    (xa-air-h2l-emit-tvec-ref-trap ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
+    (xa-air-h2l-emit-tvec-ref-join ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
+
+;; True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
+;; receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+(def- xa-air-h2l-tvec-trap-p (ek rtn known)
+  (and (not (eq ek 'i64)) (or known (not (equal rtn "rt_b_at")))))
+
+;; Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
+;; error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+(def xa-air-h2l-emit-tvec-ref-trap (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (brg (xa-air-h2l-fresh-blk st))
+         (gblk (car brg))
+         (bce (and inb (not (null const-k))))
+         (brt (if bce (cons nil (cdr brg)) (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg))))
+         (tblk (car brt))
+         (st1 (if known (cdr brt) (xa-air-h2l-emit-subtag-guard x-op (xa-air-h2l-tvec-subtag ek) gblk src (cdr brt))))
+         (st2 (if (or (not (null const-k)) known-fix) st1 (xa-air-h2l-emit-fix-guard i-op tblk src st1)))
+         (cr (cond
+               ((null const-k) (xa-air-h2l-tvec-vidx-chk x-op i-op tblk src st2))
+               ((not inb) (xa-air-h2l-tvec-cidx-chk const-k x-op tblk src st2))
+               (known nil)
+               (t (let ((brl (xa-air-h2l-fresh-blk st2)))
+                    (cons (car brl) (cons nil (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car brl) nil src) (cdr brl))))))))
+         (st3 (if (null cr)
+                st2
+                (let* ((s0 (if bce (cdr (cdr cr)) (xa-air-h2l-finish-local-trap-blk "bounds" tblk src (cdr (cdr cr)))))
+                       (s1 (if known s0 (xa-air-h2l-tvec-emit-trap-blk gblk rtn x-op i-op src s0))))
+                  (xa-air-h2l-open-blk (car cr) (if (null (nth 1 cr)) nil (list (list (nth 1 cr) "i64" nil))) nil s1))))
+         (ui-op (if (and (not (null cr)) (not (null (nth 1 cr)))) (list 'var (nth 1 cr)) nil))
+         (er (xa-air-h2l-tvec-load-raw ek x-op ui-op const-k st3)))
+    (xa-air-h2l-tvec-ref-finish-tr ek er dst facts attrs (cdr er))))
+
+;; Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
+;; enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+(def- xa-air-h2l-tvec-vidx-chk (x-op i-op tblk src st)
+  (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st))
+         (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir)))
+         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr sr)))
+         (cr (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car sr)) (list 'var (car lr))) (cdr lr)))
+         (brl (xa-air-h2l-fresh-blk (cdr cr)))
+         (brn (xa-air-h2l-fresh-blk (cdr brl)))
+         (st1 (->> (cdr brn)
+                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car cr) (car brl) (list (car sr)) (car brn) nil src))
+                (xa-air-h2l-open-blk (car brn) nil (list "cold"))))
+         (ar (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sr)) (list 'var (car lr))) st1))
+         (c2r (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car ar)) (list 'var (car lr))) (cdr ar)))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2r) (car brl) (list (car ar)) tblk nil src) (cdr c2r)))
+         (pr (xa-air-h2l-fresh-val st2)))
+    (cons (car brl) (cons (car pr) (cdr pr)))))
+
+;; Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
+;; returns `(load-blk nil . st)`.
+(def- xa-air-h2l-tvec-cidx-chk (const-k x-op tblk src st)
+  (let* ((lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) st))
+         (cr (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'imm-i const-k) (list 'var (car lr))) (cdr lr)))
+         (brl (xa-air-h2l-fresh-blk (cdr cr))))
+    (cons (car brl)
+      (cons nil (xa-air-h2l-close-blk (xa-air-h2l-br-term (car cr) (car brl) nil tblk nil src) (cdr brl))))))
+
+;; Cold block `tblk` of a failed receiver guard: `rtn` on the original operands raises the exact type error.
+(def- xa-air-h2l-tvec-emit-trap-blk (tblk rtn x-op i-op src st)
+  (xa-air-h2l-close-trap-call rtn x-op i-op src (xa-air-h2l-open-blk tblk nil (list "cold") st)))
+
+;; Close the open cold block with `rtn x i`, a runtime reader call on operands it rejects (it raises and never
+;; returns), then `unreachable`. Shared by the typed-vector and string reads.
+(def xa-air-h2l-close-trap-call (rtn x-op i-op src st)
+  (let ((cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st)))
+    (xa-air-h2l-close-blk (xa-air-mk-term "unreachable" nil src nil) (cdr cr))))
+
+;; Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
+;; fixnums directly in `dst`.
+(def- xa-air-h2l-tvec-ref-finish-tr (ek er dst facts attrs st)
+  (cond
+    ((eq ek 'f64) (cdr (xa-air-h2l-box-f64-to (car er) dst facts attrs st)))
+    ((eq ek 'f32)
+     (let ((wr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car er))) st)))
+       (cdr (xa-air-h2l-box-f64-to (car wr) dst facts attrs (cdr wr)))))
+    (t
+     (let* ((xr (xa-air-h2l-emit-fresh "i64" (if (eq ek 'u8) "l.zext" "l.sext")
+                  (list (list 'imm-type "i64") (list 'var (car er))) st))
+            (sr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car xr)) (list 'imm-i 3)) (cdr xr))))
+       (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car sr))) (list (list "tag0" t)) (cdr sr))))))
+
+;; Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
+;; failing check calls `rtn` in one cold block that rejoins the fast path's result.
+(def xa-air-h2l-emit-tvec-ref-join (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
   (let* ((src (xa-air-h2l-st-src st))
          (brs (xa-air-h2l-fresh-blk st))
          (sblk (car brs))

@@ -2273,7 +2273,26 @@ end),
                         true -> xa_be_x64_emit([3, 5, Tmp0, Areg], St);
                         false -> St
                     end,
-                    St1 = xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, St0_4),
+                    Lsh = case (ScVal =:= 1) of
+                        true -> 0;
+                        false -> case (ScVal =:= 2) of
+                            true -> 1;
+                            false -> case (ScVal =:= 4) of
+                                true -> 2;
+                                false -> case (ScVal =:= 8) of
+                                    true -> 3;
+                                    false -> -1
+                                end
+                            end
+                        end
+                    end,
+                    St1 = case ((not al_truthy(UseT0)) andalso
+                        al_truthy(SibBoth) andalso
+                        (not (DispVal =:= nil orelse DispVal =:= [])) andalso
+                        (Lsh >= 0)) of
+                        true -> xa_be_x64_emit([148, 11, Bg, Ig, Lsh, DispVal], St0_4);
+                        false -> xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, St0_4)
+                    end,
                     St2 = case (al_truthy(ZextP) andalso (Mty =:= "i8")) of
                         true -> Rd_3 = case (Dg >= 0) of
                             true -> Dg;

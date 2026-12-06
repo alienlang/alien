@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -416,6 +416,29 @@ def xa_air_h2l_kind_may_be_p(known, target):
 def xa_air_h2l_op_may_be_kind_p(op, kind_map, valtbl, blocks, target):
     return xa_air_h2l_kind_may_be_p(xa_air_h2l_op_known_kind(op, kind_map, valtbl, blocks), target)
 
+# True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+# fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+def xa_air_h2l_at_fix_p(rtn, args, kind_map):
+    return (
+        (
+            (
+                (
+                    lambda k:
+                        (
+                            al_equal(k, "i32-vec") or
+                            (al_equal(k, "u8-vec") or (al_equal(k, "string") or al_equal(k, "str")))
+                        )
+                )(xa_sb_get_val(xa_air_v_op_arg1(nth(1, args)), kind_map))
+                if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))
+                else None
+            )
+            if al_num_eq(xa_list_len(args), 3)
+            else None
+        )
+        if al_equal(rtn, "rt_b_at")
+        else None
+    )
+
 # Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 # payload, or runtime callee.
 def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
@@ -584,7 +607,8 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_bytes_find_byte_in") or
             al_equal(rtn, "rt_b_bytes_find_json_special") or
             al_equal(rtn, "rt_b_bytes_skip_json_ws") or
-            al_equal(rtn, "rt_b_strbuf_len")):
+            al_equal(rtn, "rt_b_strbuf_len") or
+            al_truthy(xa_air_h2l_at_fix_p(rtn, args, kind_map))):
             return "fix"
         else:
             return xa_word_rt_kind(rtn)
