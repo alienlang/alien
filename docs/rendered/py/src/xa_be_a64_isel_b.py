@@ -852,7 +852,6 @@ def xa_be_a64_parse_major_loop(s, i, n, acc):
             return acc
 
 # Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
-# local
 def xa_be_a64_minos_major(v):
     if (v is None):
         return 17

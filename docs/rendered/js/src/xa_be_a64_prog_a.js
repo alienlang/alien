@@ -1,10 +1,22 @@
-// [Alien pure view (js) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 61 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
   for (const ch of s) {
@@ -185,11 +197,7 @@ function xaBeA64RtDataStrs() {
   );
 }
 
-/**
- * Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
- * symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
- * Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
- */
+/** Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper). */
 // local
 function xaBeA64U32ListBytesLoop(ws, acc) {
   if ((ws === null)) {
@@ -270,9 +278,34 @@ function xaBeA64Sha256K64Bytes() {
   ], null);
 }
 
-/** Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`. */
+/**
+ * Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
+ * (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
+ */
 // local
-function xaBeA64RtDataHwTail(appleP) {
+function xaBeA64StaticCrc32P(tgtDesc, minos) {
+  if ((tgtDesc === null)) {
+    return null;
+  } else {
+    const os = xaTgtOs(tgtDesc);
+    if ((al_equal(os, "darwin") || al_equal(os, "ios-sim"))) {
+      return true;
+    } else if (al_equal(os, "ios")) {
+      return al_bool((xaBeA64MinosMajor(minos) >= 16n));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+ * `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+ */
+// local
+function xaBeA64RtDataHwTail(tgtDesc, minos) {
+  const appleP = ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null);
+  const crc32P = xaBeA64StaticCrc32P(tgtDesc, minos);
   return xaAppendFast(
     [
       [sym("lbl"), "rt_has_avx2_fma"],
@@ -280,7 +313,7 @@ function xaBeA64RtDataHwTail(appleP) {
       [sym("lbl"), "rt_has_sha_ni"],
       [sym("u64"), (al_truthy(appleP) ? 1n : 0n)],
       [sym("lbl"), "rt_has_sse42"],
-      [sym("u64"), (al_truthy(appleP) ? 1n : 2n)],
+      [sym("u64"), (al_truthy(crc32P) ? 1n : 2n)],
       [sym("align16")],
       [sym("lbl"), "a64_sha256_k64"],
       [sym("bytes"), xaBeA64Sha256K64Bytes()]
@@ -295,17 +328,20 @@ function xaBeA64RtDataHwTail(appleP) {
   );
 }
 
-/** Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2). */
-function xaBeA64RtDataGlobalsBaseTgt(appleP) {
-  return xaAppendFast(xaBeA64RtDataGlobalsBaseCore(), xaBeA64RtDataHwTail(appleP));
+/** Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines. */
+function xaBeA64RtDataGlobalsBaseTgt(tgtDesc, minos) {
+  return xaAppendFast(xaBeA64RtDataGlobalsBaseCore(), xaBeA64RtDataHwTail(tgtDesc, minos));
 }
 
 /** Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup). */
 function xaBeA64RtDataGlobalsBase() {
-  return xaBeA64RtDataGlobalsBaseTgt(null);
+  return xaBeA64RtDataGlobalsBaseTgt(null, null);
 }
 
-/** Emit core RW runtime data layout before the hardware feature tail. */
+/**
+ * Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
+ * symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
+ */
 // local
 function xaBeA64RtDataGlobalsBaseCore() {
   return [
@@ -541,9 +577,9 @@ function xaBeA64RtJitSymtabData(syms) {
 
 /**
  * Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
- * with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
+ * with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
  */
-function xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, appleP) {
+function xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos) {
   const bcloData = (
     (bcloRefs === null)
       ? null
@@ -575,14 +611,14 @@ function xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, appleP) {
     ],
     xaAppendFast(
       xaBeA64RtDataStrs(),
-      xaAppendFast(xaBeA64RtDataGlobalsBaseTgt(appleP), xaAppendFast(bcloData, symtabData))
+      xaAppendFast(xaBeA64RtDataGlobalsBaseTgt(tgtDesc, minos), xaAppendFast(bcloData, symtabData))
     )
   );
 }
 
 /** Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags. */
 function xaBeA64RtDataForOpts(bcloRefs, jitSyms) {
-  return xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, null);
+  return xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, null, null);
 }
 
 /**
@@ -3118,7 +3154,7 @@ function xaBeA64TrampSha256HwIr() {
   );
 }
 
-/** Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`. */
+/** Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`. */
 // local
 function xaBeA64TrampCrc32cHwIr() {
   return [
@@ -3165,7 +3201,8 @@ function xaBeA64TrampCrc32cHwIr() {
 
 /**
  * Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
- * `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+ * `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
+ * honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
  */
 // local
 function xaBeA64TrampCpuDetectIr() {
@@ -3202,6 +3239,7 @@ function xaBeA64TrampCpuDetectIr() {
     [sym("mov-rr"), 4n, 0n],
     [sym("movn"), 5n, 0n, 0n],
     [sym("movn"), 6n, 0n, 0n],
+    [sym("movz"), 9n, 0n, 0n],
     [sym("mov-rr"), 7n, 30n],
     [sym("lbl"), ".La_cpu_env_lp"],
     [sym("ldr-x"), 8n, 4n, 0n],
@@ -3230,7 +3268,7 @@ function xaBeA64TrampCpuDetectIr() {
     [sym("bl"), "a64_env_prefix_val"],
     [sym("cmp-i"), 0n, 1n],
     [sym("bcond"), "ne", ".La_cpu_env_lp"],
-    [sym("movz"), 6n, 0n, 0n],
+    [sym("movz"), 9n, 1n, 0n],
     [sym("b"), ".La_cpu_env_lp"],
     [sym("lbl"), ".La_cpu_auxv"],
     [sym("movz"), 8n, 0n, 0n],
@@ -3244,21 +3282,21 @@ function xaBeA64TrampCpuDetectIr() {
     [sym("mov-rr"), 8n, 1n],
     [sym("b"), ".La_cpu_aux_lp"],
     [sym("lbl"), ".La_cpu_apply"],
-    [sym("tbnz"), 5n, 63n, ".La_cpu_crc_hw"],
-    [sym("b"), ".La_cpu_crc_st"],
-    [sym("lbl"), ".La_cpu_crc_hw"],
+    [sym("cmp-i"), 5n, 2n],
+    [sym("bcond"), "eq", ".La_cpu_crc_st"],
     [sym("movz"), 5n, 2n, 0n],
     [sym("tbz"), 8n, 7n, ".La_cpu_crc_st"],
     [sym("movz"), 5n, 1n, 0n],
     [sym("lbl"), ".La_cpu_crc_st"],
     [sym("adr-lbl"), 16n, "rt_has_sse42"],
     [sym("str-x"), 5n, 16n, 0n],
-    [sym("tbnz"), 6n, 63n, ".La_cpu_sha_hw"],
-    [sym("b"), ".La_cpu_sha_st"],
-    [sym("lbl"), ".La_cpu_sha_hw"],
-    [sym("movz"), 6n, 0n, 0n],
-    [sym("tbz"), 8n, 6n, ".La_cpu_sha_st"],
+    [sym("cbnz"), 9n, ".La_cpu_sha_off"],
+    [sym("cbz"), 6n, ".La_cpu_sha_st"],
+    [sym("tbz"), 8n, 6n, ".La_cpu_sha_off"],
     [sym("movz"), 6n, 1n, 0n],
+    [sym("b"), ".La_cpu_sha_st"],
+    [sym("lbl"), ".La_cpu_sha_off"],
+    [sym("movz"), 6n, 0n, 0n],
     [sym("lbl"), ".La_cpu_sha_st"],
     [sym("adr-lbl"), 16n, "rt_has_sha_ni"],
     [sym("str-x"), 6n, 16n, 0n],

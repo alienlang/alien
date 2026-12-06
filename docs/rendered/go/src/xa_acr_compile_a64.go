@@ -1545,7 +1545,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				nil,
 			)
 			rtSplit := xaRtBssSplit(
-				xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefsF, nil, appleP), xaBeA64RtDataPal(appleP)),
+				xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefsF, nil, td1, nil), xaBeA64RtDataPal(appleP)),
 				alSym("lbl"),
 				alSym("zeros"),
 			)
