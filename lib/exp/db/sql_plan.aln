@@ -722,6 +722,31 @@
       (let ((jn (choose-join-node cur (car rest) jcond is-equi prefer-sorted)))
         (build-joins jn (cdr rest) jcond is-equi prefer-sorted))))
 
+  ;; Skip past a single-quoted SQL string literal starting at index i (pointing at opening quote).
+  (def- skip-sq-lit ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 39)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+         (skip-sq-lit s (fx+ i 2) n)
+         (fx+ i 1)))
+      (t (skip-sq-lit s (fx+ i 1) n))))
+
+  ;; True when s contains a bare '=' operator (not '<=', '>=', '!=', '==', and not inside single quotes).
+  (def- has-bare-eq-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 39) (has-bare-eq-p s (skip-sq-lit s (fx+ i 1) n) n))
+          ((fx= c 61)
+           (let ((prev (if (fx> i 0) (byte s (fx- i 1)) 0))
+                 (nxt (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+             (if (and (not (fx= prev 60)) (not (fx= prev 62)) (not (fx= prev 33))
+                      (not (fx= prev 61)) (not (fx= nxt 61)))
+               t
+               (has-bare-eq-p s (fx+ i 1) n))))
+          (t (has-bare-eq-p s (fx+ i 1) n))))))
+
   ;; Extract the first ON join condition text from FROM..from-end, or "" if none.
   (def- extract-join-cond ((sql str) (frm i64) (from-end i64)) -> str
     (let ((onp (find-kw sql "ON" frm from-end 0)))
@@ -754,7 +779,7 @@
                (cidxs (load-composite-indexes snap))
                (jcond0 (extract-join-cond sql frm from-end))
                (is-cross (fx>= (find-kw sql "CROSS" frm from-end 0) 0))
-               (is-equi (and (not is-cross) (or (fx= (len jcond0) 0) (fx>= (string-find jcond0 "=" 0) 0))))
+               (is-equi (and (not is-cross) (or (fx= (len jcond0) 0) (has-bare-eq-p jcond0 0 (len jcond0)))))
                (jcond
                  (cond
                    ((fx> (len jcond0) 0) jcond0)
