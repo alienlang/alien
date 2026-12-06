@@ -570,8 +570,8 @@ def xa_uq_env_ldepth(env):
 def xa_uq_env_adepth(env):
     return nth(2, env)
 
-# Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment to reject capturing outer
-# `!T` variables.
+# Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment: the first uid the innermost closure
+# binds, so only an outer `!T` variable (uid below it) counts as captured.
 def xa_uq_env_lamfloor(env):
     return nth(3, env)
 
@@ -879,7 +879,7 @@ def xa_uq_sym_readable_ent(nm, borrow_p, env, dead):
     if al_truthy(borrow_p)
     else "Uniqueness error: aliased/double use of unique variable "
 ) + nm))
-            elif (vuid <= xa_uq_env_lamfloor(env)):
+            elif (vuid < xa_uq_env_lamfloor(env)):
                 raise RuntimeError(("Uniqueness error: cannot capture unique variable in closure: " + nm))
             elif al_truthy(borrow_p):
                 return sym("shared")

@@ -898,8 +898,8 @@ func xaUqEnvAdepth(env any) any {
 	return nth(2, env)
 }
 
-// Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment to reject capturing outer
-// `!T` variables.
+// Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment: the first uid the innermost closure
+// binds, so only an outer `!T` variable (uid below it) counts as captured.
 func xaUqEnvLamfloor(env any) any {
 	return nth(3, env)
 }
@@ -1240,7 +1240,7 @@ func xaUqSymReadableEnt(nm any, borrowP any, env any, dead any) any {
 			vuid := nth(3, ent)
 			if alTruthy(xaUqDeadHasP(vuid, dead)) {
 				panic(alCat(func() any { if alTruthy(borrowP) { return "Uniqueness error: use after consume of " }; return "Uniqueness error: aliased/double use of unique variable " }(), nm))
-			} else if (vuid <= xaUqEnvLamfloor(env)) {
+			} else if (vuid < xaUqEnvLamfloor(env)) {
 				panic(alCat("Uniqueness error: cannot capture unique variable in closure: ", nm))
 			} else if alTruthy(borrowP) {
 				return alSym("shared")

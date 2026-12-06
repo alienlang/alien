@@ -688,8 +688,8 @@ function xaUqEnvAdepth(env) {
 }
 
 /**
- * Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment to reject capturing outer
- * `!T` variables.
+ * Extracts the closure-entry `uid` floor from slot 3 of a uniqueness environment: the first uid the innermost closure
+ * binds, so only an outer `!T` variable (uid below it) counts as captured.
  */
 function xaUqEnvLamfloor(env) {
   return nth(3n, env);
@@ -1041,7 +1041,7 @@ function xaUqSymReadableEnt(nm, borrowP, env, dead) {
     ? "Uniqueness error: use after consume of "
     : "Uniqueness error: aliased/double use of unique variable "
 ) + nm));
-      } else if ((vuid <= xaUqEnvLamfloor(env))) {
+      } else if ((vuid < xaUqEnvLamfloor(env))) {
         throw new Error(("Uniqueness error: cannot capture unique variable in closure: " + nm));
       } else if (al_truthy(borrowP)) {
         return sym("shared");
