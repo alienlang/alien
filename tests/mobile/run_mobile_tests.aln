@@ -37,7 +37,8 @@
 ;; independently under strict types.
 (def- pure-mobile-modules () -> (list str)
   (list "proto_ids" "ui" "dsl" "layout" "reconcile" "codec" "app" "fe_sexpr"
-        "fe_builtins" "fe" "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
+        "fe_builtins" "fe" "bc_emit" "aot_c11" "aot_arm64" "verify_mobile"
+        "dev_server"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -559,18 +560,21 @@
       "tests/mobile/test_r79_vnode_admission.aln"
       "tests/mobile/test_r79_aot_str_pool.aln"
       "tests/mobile/test_wave3_amev_validation.aln"
+      "tests/mobile/test_aot_arm64_minimal.aln"
       "tests/mobile/ui_v1_native_fixture.aln"
       "lib/exp/mobile/gen_proto_ids.aln"
       "tests/mobile/r15_textfield.aln"
       "tests/mobile/r72_mcache_thrash.aln"
       "bench/mobile/native_bench.aln"
       "bench/mobile/run_mobile_bench.aln"
+      "bench/mobile/bench_aot_arm64.aln"
       "bench/mobile/workloads/w1_flex500.aln"
       "bench/mobile/workloads/w2_diff1k.aln"
       "bench/mobile/workloads/w3_lazy10k.aln"
       "bench/mobile/workloads/w4_bump10k.aln"
       "bench/mobile/compile/pulse_feed_bench.aln"
-      "bench/mobile/workloads/w5_chat60.aln")))
+      "bench/mobile/workloads/w5_chat60.aln"
+      "examples/mobile/emit_arm64.aln")))
 
 ;; Enforce formatting and isolation from the default compiler/runtime surface.
 (def- hygiene ((dir str)) -> i64 (!io !exec)
@@ -911,8 +915,15 @@
          ;; R60: construction, then lay_build_roots/lay_fill, then layout, across every root and lazy row.
          (f22 (r60-order-suite r48))
          ;; Wave 3 AMEV + runtime admission parity (pure Alien + C driver).
-         (f23 (wave3-suite (cat root "/wave3"))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 f23))))))))))))))))))))))))
+         (f23 (wave3-suite (cat root "/wave3")))
+         ;; Wave 3 direct ARM64 AOT (lib/exp/mobile/aot_arm64.aln) milestone 1:
+         ;; byte-exact Mach-O + ELF64 relocatable object writers, structural §B.5
+         ;; assertions, metadata validation, and double-write determinism.
+         (f24 (run "Wave 3 direct ARM64 AOT minimal emitter"
+                (list "build/alien-run" "--no-cache"
+                      "tests/mobile/test_aot_arm64_minimal.aln"
+                      (cat root "/aot_arm64")))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 f24)))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
