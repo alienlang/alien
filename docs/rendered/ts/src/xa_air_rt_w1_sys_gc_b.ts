@@ -1057,19 +1057,43 @@ function xaAirRtW1sRtGcRunPathCForm(): unknown {
         sym("if"),
         [sym("u>="), sym("new_sz"), 4294967296n],
         [
-          sym("progn"),
-          [sym("tc-store"), sym("is-major"), 0n],
-          [sym("call-void"), "rt_gc_oom"],
-          [sym("ret")]
-        ]
-      ],
-      [
-        sym("let"),
-        [[sym("dbl"), sym("i64"), [sym("shl"), sym("new_sz"), 1n]]],
+          sym("if"),
+          [sym("u>"), sym("need"), 8589934592n],
+          [
+            sym("progn"),
+            [sym("tc-store"), sym("is-major"), 0n],
+            [sym("call-void"), "rt_gc_oom"],
+            [sym("ret")]
+          ],
+          [
+            sym("let"),
+            [
+              [
+                sym("ns_need"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym("=="), [sym("arch-id")], 1n],
+                  [sym("and"), [sym("+"), sym("need"), 16383n], -16384n],
+                  [sym("and"), [sym("+"), sym("need"), 4095n], -4096n]
+                ]
+              ]
+            ],
+            [
+              sym("set!"),
+              sym("new_sz"),
+              [sym("if"), [sym("u>"), sym("ns_need"), 8589934592n], 8589934592n, sym("ns_need")]
+            ]
+          ]
+        ],
         [
-          sym("set!"),
-          sym("new_sz"),
-          [sym("if"), [sym("u>"), sym("dbl"), 4294967296n], 4294967296n, sym("dbl")]
+          sym("let"),
+          [[sym("dbl"), sym("i64"), [sym("shl"), sym("new_sz"), 1n]]],
+          [
+            sym("set!"),
+            sym("new_sz"),
+            [sym("if"), [sym("u>"), sym("dbl"), 4294967296n], 4294967296n, sym("dbl")]
+          ]
         ]
       ]
     ],

@@ -151,7 +151,8 @@ func formatHttpRequestWire[K any, U any](host string, port int64, method string,
 	hasConn := alAt(ft, 2)
 	hasTe := alAt(ft, 3)
 	hasHost := alAt(ft, 4)
-	h2 := func() any { if alTruthy(hasHost) { return h1 }; return alCons(alCat("Host: ", host, ":", alStr(port), "\r\n"), h1) }()
+	hostHdr := func() any { if ((alLen(host) > 0) && (bytesFindByte(host, 0, 58) >= 0) && (!(alAt(host, 0) == 91))) { return alCat("[", host, "]") }; return host }()
+	h2 := func() any { if alTruthy(hasHost) { return h1 }; return alCons(alCat("Host: ", hostHdr, ":", alStr(port), "\r\n"), h1) }()
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(keepAlive) { return "Connection: keep-alive\r\n" }; return "Connection: close\r\n" }(), h2) }()
 	h4 := func() any {
 		if (alTruthy(hasCl) ||
@@ -180,7 +181,7 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
 		sline := func() any { if (firstCrlf >= 0) { return alSub(hdrBlock, 0, firstCrlf) }; return hdrBlock }()
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
-		sl := parseStatusLine(sline)
+		sl := func() any { if alTruthy(httpHeadFramingOkP(hdrBlock)) { return parseStatusLine(sline) }; return []any{alSym("err"), "invalid header framing", 0, ""} }()
 		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
 			return alCons(nil, nil)
 		} else {
@@ -200,14 +201,14 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 					return (alEqual(method, "HEAD") || (status == 204) || (status == 304))
 				},
 			)
-			if alTruthy(isInterim) {
+			if (headers0 == nil) {
+				return alCons(nil, nil)
+			} else if alTruthy(isInterim) {
 				if (rem1xx <= 0) {
 					return alCons(nil, nil)
 				} else {
 					return readHttpResponseLoop(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
 				}
-			} else if (headers0 == nil) {
-				return alCons(nil, nil)
 			} else if alTruthy(noBody) {
 				return alCons(hrec(
 					map[any]any{
@@ -330,7 +331,7 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
 		sline := func() any { if (firstCrlf >= 0) { return alSub(hdrBlock, 0, firstCrlf) }; return hdrBlock }()
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
-		sl := parseStatusLine(sline)
+		sl := func() any { if alTruthy(httpHeadFramingOkP(hdrBlock)) { return parseStatusLine(sline) }; return []any{alSym("err"), "invalid header framing", 0, ""} }()
 		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
 			return []any{alSym("err"), nil, "", c1}
 		} else {
@@ -343,8 +344,16 @@ func tlsReadHttpResponseLoop[V any](conn tls.Tlsconnection, buf string, method s
 			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
 			hasCl := alHas(headers, "content-length")
 			isInterim := ((status >= 100) && (status < 200) && (!(status == 101)))
-			noBody := (alEqual(method, "HEAD") || (status == 101) || (status == 204) || (status == 304))
-			if alTruthy(isInterim) {
+			upgrade := ((status == 101) || (alEqual(method, "CONNECT") && (status >= 200) && (status < 300)))
+			noBody := alOr(
+				upgrade,
+				func() any {
+					return (alEqual(method, "HEAD") || (status == 204) || (status == 304))
+				},
+			)
+			if (headers0 == nil) {
+				return []any{alSym("err"), nil, "", c1}
+			} else if alTruthy(isInterim) {
 				if (rem1xx <= 0) {
 					return []any{alSym("err"), nil, "", c1}
 				} else {
