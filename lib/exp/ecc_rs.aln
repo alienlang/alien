@@ -10,7 +10,7 @@
   (struct EccLimits (lanes int) (work int))
 
   ;; Narrow a dynamic value only after a structural predicate has accepted it.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Check a policy field against the packed-vector runtime ceiling.
   (def- capacity? ((x int)) -> bool

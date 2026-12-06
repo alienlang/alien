@@ -286,7 +286,7 @@
 
   ;; Erase the declared type of a value already narrowed by a runtime predicate (raw JSON nodes).
   (def- (erase a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Decoded member name a JSON reader sees for json/quote-str of s (invalid UTF-8 bytes read back as U+00XX), so
   ;; "\xC3\xA9" and "\xE9" share one dedup key and no emitted object ever repeats a key.

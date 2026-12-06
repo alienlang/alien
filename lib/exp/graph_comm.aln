@@ -32,7 +32,7 @@
          (fx>= cells 0) (fx<= cells 33554432)))
 
   ;; Narrows only after testing the dynamic representation and the packed lane domains.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Rejects a truncated or forged policy before reading its fields or allocating.
   (def- (limits-ok? a) ((raw a)) -> bool

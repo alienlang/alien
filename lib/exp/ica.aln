@@ -16,7 +16,7 @@
     (iterations int) (converged bool))
 
   ;; Converts a reader value only after checking its representation and all field tags.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Recognizes a full-length whitening vector record before using generated typed accessors.
   (def- (whitening-shape? a) ((x a)) -> bool

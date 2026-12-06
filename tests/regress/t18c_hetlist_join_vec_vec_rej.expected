@@ -1,1 +1,1 @@
-COMPILE-ERROR: vec-ref cannot type an element of vec (heterogeneous)
+COMPILE-ERROR: Capability error in main: function effect !io exceeds expected ()
