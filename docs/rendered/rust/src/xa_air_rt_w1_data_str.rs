@@ -7412,6 +7412,13 @@ pub fn xa_air_rt_w1d_rng() -> Val {
                     sym("totb")
                 ],
                 vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), sym("p")],
+                    0,
+                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0], -5]
+                ],
+                vec![
                     sym("if"),
                     vec![
                         sym("=="),

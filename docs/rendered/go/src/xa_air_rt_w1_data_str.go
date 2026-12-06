@@ -8809,6 +8809,17 @@ func xaAirRtW1dRng() any {
 					alSym("totb"),
 				},
 				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), alSym("p")},
+					0,
+					[]any{
+						alSym("and"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
+						-5,
+					},
+				},
+				[]any{
 					alSym("if"),
 					[]any{
 						alSym("=="),
