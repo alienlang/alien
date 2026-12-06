@@ -453,19 +453,35 @@
           ((res/Ok ddb2) (DiskTxnOk ddb2 ret)))
         (DiskTxnOk ddb1 ret))))
 
+  ;; Fallback WAL append when pwrite64 returns ENOSYS (-38, e.g. Apple/Windows PAL stubs).
+  (def- wal-write-append-fallback ((tbl i64-vec) (snap st/DbSnap) (flsn i64) (txid i64) (ops (list st/TxnOp))
+                                   (wfd i64) (sync-p bool)) -> i64 (!fs)
+    (with-arena
+      (match (wal/wal-encode-txn-with-table tbl snap flsn txid ops)
+        ((res/Err _) -1)
+        ((res/Ok fbs)
+         (let* ((blen (len fbs))
+                (rc (fd-write-append wfd fbs)))
+           (cond
+             ((or (< rc 0) (not (= rc blen))) -2)
+             (sync-p (if (< (fd-fdatasync wfd) 0) -2 blen))
+             (t blen)))))))
+
   ;; Encode and write one WAL transaction via u8-vec (returns >= 0 bytes written, or -1/-2 on error).
-  ;; Uses fd-pwrite-u8 at tracked offset for zero-string single-syscall commits.
+  ;; Uses fd-pwrite-u8 at tracked offset for zero-string single-syscall commits, falling back to
+  ;; fd-write-append on ENOSYS (-38) so Tier 1 stays portable on targets without pwrite64.
   (def- wal-write-u8-fast ((tbl i64-vec) (snap st/DbSnap) (flsn i64) (txid i64) (ops (list st/TxnOp))
                            (wfd i64) (foff i64) (sync-p bool)) -> i64 (!fs)
     (match (wal/wal-encode-txn-u8 tbl snap flsn txid ops)
       ((res/Err _) -1)
       ((res/Ok u8v)
-        (let* ((blen (u8-vec-len u8v))
-               (rc (fd-pwrite-u8 wfd u8v 0 blen foff)))
-          (cond
-            ((or (< rc 0) (not (= rc blen))) -2)
-            (sync-p (if (< (fd-fdatasync wfd) 0) -2 blen))
-            (t blen))))))
+       (let* ((blen (u8-vec-len u8v))
+              (rc (fd-pwrite-u8 wfd u8v 0 blen foff)))
+         (cond
+           ((= rc -38) (wal-write-append-fallback tbl snap flsn txid ops wfd sync-p))
+           ((or (< rc 0) (not (= rc blen))) -2)
+           (sync-p (if (< (fd-fdatasync wfd) 0) -2 blen))
+           (t blen))))))
 
   ;; Fast-path single-row PUT bypassing closure/DbTxn allocation, writing to OS page cache immediately.
   ;; Encodes WAL frame via zero-string u8-vec and writes via fd-pwrite-u8 on EVERY transaction.
