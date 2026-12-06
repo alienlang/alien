@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 116 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 120 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/1, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/11, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_finish_a64/13, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
+-export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/1, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/11, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/11, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/13, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/14, xa_obj_finish_isa/7, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
 %% Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
 xa_obj_parse_ver_parts(S, I, N, Cur, Parts) ->
@@ -958,8 +958,9 @@ xa_obj_a64_jit_syms(UsesJitP, RtLblMap, TrampIr, RtIrs, RtData0) ->
         false -> nil
     end.
 
-%% Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sdk, Exps, Exts, TgtDesc, NurseryBytes) ->
+%% Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
+%% so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
+xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Exts, TgtDesc, NurseryBytes) ->
     AppleP = xa_tgt_apple_p(TgtDesc),
     BcloTbl = xa_air_rt_bclo_table(),
     BcloRefs0 = xa_air_rt_collect_bclo_refs(Lmod, Cmod0),
@@ -1092,6 +1093,10 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
             xa_obj_a64_label_set(CodeAll, xa_obj_pair_key_set(al_cdr(al_cdr(RtSplit)), #{}))
         )
     ),
+    [CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, al_cdr(al_cdr(RtSplit))].
+
+%% Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
+xa_obj_a64_build_bundle(Ir, LibP, LibPfx, Minos, Sdk, Exts, TgtDesc) ->
     Opts = [
         al_cons('lib-p', LibP),
         al_cons('lib-pfx', case is_list(LibPfx) of
@@ -1100,11 +1105,44 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
         end),
         al_cons(minos, xa_obj_parse_ver(Minos)),
         al_cons(sdk, xa_obj_parse_ver(Sdk)),
-        al_cons('bss-lbls', al_cdr(al_cdr(RtSplit)))
+        al_cons('bss-lbls', al_nth(4, Ir))
     ],
-    Bundle = xa_be_a64_emit_obj_bundle(CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, nil, TgtDesc, Opts),
+    Bundle = xa_be_a64_emit_obj_bundle(
+        al_nth(0, Ir),
+        al_nth(1, Ir),
+        al_nth(2, Ir),
+        al_nth(3, Ir),
+        nil,
+        TgtDesc,
+        Opts
+    ),
     _Xchk = xa_obj_check_exts(xa_obj_b_exts(Bundle), xa_obj_allowed_exts_td(Exts, TgtDesc)),
-    case al_truthy(AppleP) of
+    Bundle.
+
+%% Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sdk, Exps, Exts, TgtDesc, NurseryBytes) ->
+    Bundle = xa_obj_a64_build_bundle(
+        xa_obj_a64_build_ir(
+            Cmod0,
+            Lmod,
+            TopFn,
+            FnLblMap,
+            DataMap,
+            LibP,
+            LibPfx,
+            Exps,
+            Exts,
+            TgtDesc,
+            NurseryBytes
+        ),
+        LibP,
+        LibPfx,
+        Minos,
+        Sdk,
+        Exts,
+        TgtDesc
+    ),
+    case al_truthy(xa_tgt_apple_p(TgtDesc)) of
         true -> xa_obj_macho_emit(Bundle);
         false -> xa_obj_elf_emit(Bundle)
     end.
@@ -1310,32 +1348,12 @@ xa_compile_air_obj_opts(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, Modma
         nil
     ).
 
-%% `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-%% evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+%% Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
+%% `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 % !caps: (!io !fs !try !jit)
-xa_compile_air_obj_opts_stash(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, NurseryBytes, AllowStash) ->
-    Td = case is_list(TgtDesc) of
-        true -> xa_tgt_lookup(TgtDesc);
-        false -> TgtDesc
-    end,
-    _Tchk = case (Td =:= nil orelse Td =:= []) of
-        true -> error(("Target error: unknown target: " ++ al_str(TgtDesc)));
-        false -> true
-    end,
-    _Ichk = case (al_truthy(xa_tgt_ios_p(Td)) andalso (not al_truthy(LibP))) of
-        true -> error(("Target error: " ++ (xa_tgt_name(Td) ++ " requires --lib (iOS targets are library-only)")));
-        false -> true
-    end,
+xa_obj_prep_lmod(Forms, Td, LibP, Pfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, AllowStash) ->
     HasHdr = (is_list(HdrPath) andalso (al_len(HdrPath) > 0)),
     HasMm = (is_list(ModmapPath) andalso (al_len(ModmapPath) > 0)),
-    _Mchk = case (al_truthy(HasMm) andalso (not al_truthy(HasHdr))) of
-        true -> error("Target error: --emit-modulemap requires --emit-header <path>");
-        false -> true
-    end,
-    Pfx = case is_list(LibPfx) of
-        true -> LibPfx;
-        false -> ""
-    end,
     MtOpts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td, true, LibP, Pfx, Minos, Sdk), xa_be_a64_cli_lse_p()),
     Cmod0 = xa_air_prep_cmod_mt_stash(Forms, CapsStr, Shk, O2, Contracts, TcMode, MtOpts, AllowStash),
     Ffi = xa_cmod_ffi(Cmod0),
@@ -1377,43 +1395,110 @@ xa_compile_air_obj_opts_stash(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath,
     Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod_opts(nil, Hmod, nil),
+    [Cmod0p, Lmod, TopFn, FnLblMap, DataMap, Exps, Exts].
+
+%% Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes) ->
     Isa = xa_tgt_isa(Td),
-    ObjBytes = case (Isa =:= "x86-64") of
-        true -> xa_obj_finish_x64(Cmod0p, Lmod, TopFn, FnLblMap, DataMap, LibP, Pfx, Exps, Exts, Td, NurseryBytes);
+    case (Isa =:= "x86-64") of
+        true -> xa_obj_finish_x64(
+            al_nth(0, Prep),
+            al_nth(1, Prep),
+            al_nth(2, Prep),
+            al_nth(3, Prep),
+            al_nth(4, Prep),
+            LibP,
+            Pfx,
+            al_nth(5, Prep),
+            al_nth(6, Prep),
+            Td,
+            NurseryBytes
+        );
         false -> case (Isa =:= "aarch64") of
             true -> xa_obj_finish_a64(
-                Cmod0p,
-                Lmod,
-                TopFn,
-                FnLblMap,
-                DataMap,
+                al_nth(0, Prep),
+                al_nth(1, Prep),
+                al_nth(2, Prep),
+                al_nth(3, Prep),
+                al_nth(4, Prep),
                 LibP,
                 Pfx,
                 Minos,
                 Sdk,
-                Exps,
-                Exts,
+                al_nth(5, Prep),
+                al_nth(6, Prep),
                 Td,
                 NurseryBytes
             );
             false -> case (Isa =:= "wasm32") of
                 true -> xa_be_wasm_compile_mod(
-                    Cmod0p,
-                    Lmod,
-                    TopFn,
-                    FnLblMap,
-                    DataMap,
+                    al_nth(0, Prep),
+                    al_nth(1, Prep),
+                    al_nth(2, Prep),
+                    al_nth(3, Prep),
+                    al_nth(4, Prep),
                     LibP,
                     Pfx,
-                    Exps,
-                    Exts,
+                    al_nth(5, Prep),
+                    al_nth(6, Prep),
                     Td,
                     NurseryBytes
                 );
                 false -> error(("xa-compile-air-obj: unsupported target ISA: " ++ al_str(Isa)))
             end
         end
+    end.
+
+%% `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+%% evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+% !caps: (!io !fs !try !jit)
+xa_compile_air_obj_opts_stash(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, NurseryBytes, AllowStash) ->
+    Td = case is_list(TgtDesc) of
+        true -> xa_tgt_lookup(TgtDesc);
+        false -> TgtDesc
     end,
+    _Tchk = case (Td =:= nil orelse Td =:= []) of
+        true -> error(("Target error: unknown target: " ++ al_str(TgtDesc)));
+        false -> true
+    end,
+    _Ichk = case (al_truthy(xa_tgt_ios_p(Td)) andalso (not al_truthy(LibP))) of
+        true -> error(("Target error: " ++ (xa_tgt_name(Td) ++ " requires --lib (iOS targets are library-only)")));
+        false -> true
+    end,
+    HasHdr = (is_list(HdrPath) andalso (al_len(HdrPath) > 0)),
+    HasMm = (is_list(ModmapPath) andalso (al_len(ModmapPath) > 0)),
+    _Mchk = case (al_truthy(HasMm) andalso (not al_truthy(HasHdr))) of
+        true -> error("Target error: --emit-modulemap requires --emit-header <path>");
+        false -> true
+    end,
+    Pfx = case is_list(LibPfx) of
+        true -> LibPfx;
+        false -> ""
+    end,
+    ObjBytes = xa_obj_finish_isa(
+        xa_obj_prep_lmod(
+            Forms,
+            Td,
+            LibP,
+            Pfx,
+            HdrPath,
+            ModmapPath,
+            Minos,
+            Sdk,
+            CapsStr,
+            Shk,
+            O2,
+            Contracts,
+            TcMode,
+            AllowStash
+        ),
+        Td,
+        LibP,
+        Pfx,
+        Minos,
+        Sdk,
+        NurseryBytes
+    ),
     xa_obj_write_file(OutObjPath, ObjBytes),
     OutObjPath.
 
@@ -1617,7 +1702,6 @@ xa_compile_air_obj_cli() ->
             false -> error("xa-compile-air-obj-cli: missing --file or --aln-manifest")
         end
     end,
-    Forms = xa_obj_read_forms_loop(Paths, nil),
     Td = xa_tgt_lookup(maps:get("target", Opts, nil)),
     LibP = (not al_null(maps:get("lib", Opts, nil))),
     LibPfx = maps:get("lib-prefix", Opts, nil),
@@ -1632,7 +1716,7 @@ xa_compile_air_obj_cli() ->
     TcMode = maps:get("tc", Opts, nil),
     NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), Td),
     xa_compile_air_obj_opts_stash(
-        Forms,
+        xa_obj_read_forms_loop(Paths, nil),
         Td,
         OutObj,
         LibP,
