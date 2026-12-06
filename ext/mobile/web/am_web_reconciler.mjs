@@ -214,6 +214,7 @@ export class Reconciler {
       el.placeholder = str[101] ?? "";
     }
     if (k === 7 && /^[\w.-]+(\/[\w.-]+)*$/.test(str[102] || "") && !str[102].includes("..")) el.src = this.assetUrl(str[102]);
+    if (k === 7) el.style.objectFit = ["contain", "cover", "fill"][p[18] | 0] || "contain";
     if (k === SCROLL) r.box.style.height = (p[17] | 0) / 16 + "px";
     if (k === LAZY && n.lw) this.listWindow(n.lw, r, fresh);
     if (k === NATIVE) this.native(n, prev, fresh, r);
