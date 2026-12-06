@@ -7,15 +7,16 @@
 (module exp.db.acr_shard
   (export
     DbChangeMsg DbChangeRow DbChangeGap
-    ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardErr
-    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardIndexEq ShardIndexRange
+    ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardTxnReply ShardErr
+    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardApplyOps ShardBeginSi ShardCommitSi ShardReleaseSi ShardIndexEq ShardIndexRange
     ShardCount ShardSnap ShardSubscribe ShardAckCdc ShardStop
     DbShard make-dbshard dbshard-id dbshard-pid
     DbCluster make-dbcluster dbcluster-shards dbcluster-count
     DedupEntry make-dedupentry dedupentry-seq dedupentry-ok
     DedupState make-dedupstate dedupstate-min-client dedupstate-entries
     dedup-empty dedup-check-and-apply dedup-retire-clients
-    db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del
+    db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del db-shard-apply-ops
+    db-shard-begin-si db-shard-commit-si db-shard-release-si
     db-shard-index-eq db-shard-index-range db-shard-count
     db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
     db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
@@ -50,6 +51,7 @@
     (ShardRows (ref i64) (rows (list dbt/DbRow)))
     (ShardCountReply (ref i64) (cnt i64))
     (ShardSnapReply (ref i64) (snap st/DbSnap))
+    (ShardTxnReply (ref i64) (tx st/DbTxn))
     (ShardErr (ref i64) (msg str)))
 
   ;; Typed commands accepted by each shared-nothing DbShard green actor.
@@ -58,6 +60,10 @@
     (ShardPut (tid i64) (row dbt/DbRow) (reply-to (pid ShardReply)) (ref i64))
     (ShardGet (tid i64) (pk i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardDel (tid i64) (pk i64) (reply-to (pid ShardReply)) (ref i64))
+    (ShardApplyOps (ops (list st/TxnOp)) (reply-to (pid ShardReply)) (ref i64))
+    (ShardBeginSi (reply-to (pid ShardReply)) (ref i64))
+    (ShardCommitSi (tx st/DbTxn) (reply-to (pid ShardReply)) (ref i64))
+    (ShardReleaseSi (lease-id i64))
     (ShardIndexEq (tid i64) (idx-name str) (val dbt/DbVal) (reply-to (pid ShardReply)) (ref i64))
     (ShardIndexRange (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)
                      (reply-to (pid ShardReply)) (ref i64))
@@ -177,6 +183,36 @@
             (put subs sid (make-cdcsub (cdcsub-sub-pid sub) nc nil cur-tx)))
           (put subs sid (make-cdcsub (cdcsub-sub-pid sub) nc was-gap (cdcsub-last-tx sub)))))))
 
+  ;; Apply a chronological operation list into one shard-owned atomic transaction.
+  (def- apply-shard-ops ((tx st/DbTxn) (ops (list st/TxnOp))) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (if (null ops)
+      (res/Ok (cons tx t))
+      (match (car ops)
+        ((st/TxnPut tid _ row)
+         (match (st/db-txn-put tx tid row)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx2) (apply-shard-ops tx2 (cdr ops)))))
+        ((st/TxnDel tid pk)
+         (match (st/db-txn-del tx tid pk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx2) (apply-shard-ops tx2 (cdr ops)))))
+        ((st/TxnSchemaReg schema)
+         (match (st/db-txn-create-table tx schema)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx2) (apply-shard-ops tx2 (cdr ops))))))))
+
+  ;; Publish CDC notifications for each operation in one committed SQL transaction.
+  (def- notify-op-list ((subs (map i64 CdcSub)) (ops (list st/TxnOp)) (txid i64)) -> (map i64 CdcSub) !actors
+    (if (null ops)
+      subs
+      (match (car ops)
+        ((st/TxnPut tid pk row)
+         (notify-op-list (notify-subs-loop subs (map-keys subs) tid txid 'put pk row) (cdr ops) txid))
+        ((st/TxnDel tid pk)
+         (notify-op-list (notify-subs-loop subs (map-keys subs) tid txid 'del pk nil) (cdr ops) txid))
+        ((st/TxnSchemaReg _)
+         (notify-op-list subs (cdr ops) txid)))))
+
   ;; Tail-recursive ACR green-actor event loop owning one isolated DiskDb shard (threads FENCED state on error).
   (def- shard-actor-loop ((ddb stor/DiskDb) (subs (map i64 CdcSub))) -> bool (!actors !fs !try)
     (recv-match
@@ -206,6 +242,34 @@
                  (subs2 (notify-subs-loop subs (map-keys subs) tid txid 'put (dbt/dbrow-pk row) row))
                  (_ (send rto (ShardOk ref))))
             (shard-actor-loop ddb2 subs2)))))
+      ((ShardApplyOps ops rto ref)
+       (match (stor/disk-db-exec-txn-checked ddb
+                (lambda ((tx st/DbTxn)) (apply-shard-ops tx ops)))
+         ((stor/DiskTxnErr ddb-f e)
+          (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+            (shard-actor-loop ddb-f subs)))
+         ((stor/DiskTxnOk ddb2 _)
+          (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+                 (subs2 (notify-op-list subs ops txid))
+                 (_ (send rto (ShardOk ref))))
+            (shard-actor-loop ddb2 subs2)))))
+      ((ShardBeginSi rto ref)
+       (let* ((pr (stor/disk-db-begin-si ddb 0 (dbt/DB-I61-MAX)))
+              (_ (send rto (ShardTxnReply ref (cdr pr)))))
+         (shard-actor-loop (car pr) subs)))
+      ((ShardCommitSi tx rto ref)
+       (let ((ops (reverse (st/dbtxn-ops tx))))
+         (match (stor/disk-db-commit-si-checked ddb tx 0)
+           ((stor/DiskTxnErr ddb-f e)
+            (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+              (shard-actor-loop ddb-f subs)))
+           ((stor/DiskTxnOk ddb2 _)
+            (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+                   (subs2 (notify-op-list subs ops txid))
+                   (_ (send rto (ShardOk ref))))
+              (shard-actor-loop ddb2 subs2))))))
+      ((ShardReleaseSi lid)
+       (shard-actor-loop (stor/disk-db-release-si ddb lid) subs))
       ((ShardGet tid pk rto ref)
        (let* ((res (match (st/db-snap-get (stor/diskdb-snap ddb) tid pk)
                      ((res/Ok rw) (ShardRow ref rw))
@@ -272,6 +336,7 @@
       ((ShardRows r rws) :when (= r ref) (ShardRows r rws))
       ((ShardCountReply r c) :when (= r ref) (ShardCountReply r c))
       ((ShardSnapReply r sn) :when (= r ref) (ShardSnapReply r sn))
+      ((ShardTxnReply r tx) :when (= r ref) (ShardTxnReply r tx))
       ((ShardErr r m) :when (= r ref) (ShardErr r m))
       ((:after timeout-ms) (ShardErr ref "shard request timeout"))))
 
@@ -303,6 +368,33 @@
   (def db-shard-del ((sh DbShard) (tid i64) (pk i64) (timeout-ms i64)) -> (res/Result bool str) !actors
     (let ((_ (send (dbshard-pid sh) (ShardDel tid pk (self) 4))))
       (match (await-reply 4 timeout-ms)
+        ((ShardOk _) (res/Ok t))
+        ((ShardErr _ m) (res/Err m))
+        (_ (res/Err "unexpected reply")))))
+
+  ;; Begin a shard-owned SI transaction and pin its conflict history lease.
+  (def db-shard-begin-si ((sh DbShard) (timeout-ms i64)) -> (? st/DbTxn) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardBeginSi (self) 13))))
+      (match (await-reply 13 timeout-ms)
+        ((ShardTxnReply _ tx) tx)
+        (_ nil))))
+
+  ;; Commit a shard-owned SI transaction, rejecting overlapping concurrent writes.
+  (def db-shard-commit-si ((sh DbShard) (tx st/DbTxn) (timeout-ms i64)) -> (res/Result bool str) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardCommitSi tx (self) 14))))
+      (match (await-reply 14 timeout-ms)
+        ((ShardOk _) (res/Ok t))
+        ((ShardErr _ m) (res/Err m))
+        (_ (res/Err "unexpected reply")))))
+
+  ;; Release a shard-owned SI lease after rollback or connection teardown.
+  (def db-shard-release-si ((sh DbShard) (tx st/DbTxn)) -> bool !actors
+    (send (dbshard-pid sh) (ShardReleaseSi (st/dbtxn-lease-id tx))))
+
+  ;; Atomically apply a chronological SQL transaction operation list on shard sh.
+  (def db-shard-apply-ops ((sh DbShard) (ops (list st/TxnOp)) (timeout-ms i64)) -> (res/Result bool str) !actors
+    (let ((_ (send (dbshard-pid sh) (ShardApplyOps ops (self) 12))))
+      (match (await-reply 12 timeout-ms)
         ((ShardOk _) (res/Ok t))
         ((ShardErr _ m) (res/Err m))
         (_ (res/Err "unexpected reply")))))

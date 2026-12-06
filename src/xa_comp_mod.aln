@@ -1668,9 +1668,11 @@
 ;; error (and which error wins) is exactly the canonical one. User macros are pure (sandboxed expanders), so the
 ;; fallback may expand them again.
 (def xa-jit-aln-compile-x64 (forms symalist jitvbase entry) (!jit !io !try)
-  (let* ((uforms (xa-expand-user-macros forms))
+  (let* ((upm (xa-expand-user-macros-pm forms nil nil))
+         (uforms (car upm))
+         (pm (cdr upm))
          (embed (or (xa-forms-use-std-p (list uforms)) (xa-air-rest-apply-plp-p uforms)))
-         (r (xa-try (lambda () (xa-jit-aln-overlap uforms embed symalist jitvbase entry)))))
+         (r (xa-try (lambda () (xa-jit-aln-overlap uforms embed symalist jitvbase entry pm)))))
     (if (equal (at r 0) 'ok)
       (at r 1)
       (let ((fr (xa-be-x64-jit-frontend forms)))
@@ -3298,10 +3300,11 @@
       (list 'lbl "xfn___xa_f64_parse") (list 'b "xfn:xa-std-f64-parse"))))
 
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
-(def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
+(def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (mforms (xa-expand-program-if forms0 ifm))
-         (privmap (if (xa-mod-has-forms-p forms0) (cdr (xa-mod-unit-iface forms0 ifm)) nil))
+         (uforms (if xme-p (car (xa-mod-xao-privmeta forms0)) forms0))
+         (mforms (xa-expand-program-if uforms ifm))
+         (privmap (xa-mod-unit-privmap forms0 ifm xme-p))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -3394,11 +3397,11 @@
 
 ;; Compile one AArch64 module into `XAO1` text format.
 (def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
-  (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems nil))
+  (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems nil nil))
 
 ;; Compile one AArch64 module into `XAO7` binary format.
 (def xa-compile-xao7-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
-  (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems t))
+  (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
 
 ;; Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
 (def xa-compile-rt-xao-a64-fmt (xao7-p)
@@ -3590,10 +3593,11 @@
 
 ;; Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
 ;; x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
-(def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p) (!jit !io !try)
+(def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (mforms (xa-expand-program-if forms0 ifm))
-         (privmap (if (xa-mod-has-forms-p forms0) (cdr (xa-mod-unit-iface forms0 ifm)) nil))
+         (uforms (if xme-p (car (xa-mod-xao-privmeta forms0)) forms0))
+         (mforms (xa-expand-program-if uforms ifm))
+         (privmap (xa-mod-unit-privmap forms0 ifm xme-p))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -3680,11 +3684,11 @@
 
 ;; Compile one x86-64 AIR module into text-format `XAO1`.
 (def xa-compile-xao-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
-  (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems nil))
+  (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems nil nil))
 
 ;; Compile one x86-64 AIR module into binary `XAO7`.
 (def xa-compile-xao7-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
-  (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems t))
+  (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
 
 ;; Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 ;; a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
@@ -4377,7 +4381,7 @@
 
 ;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 (def xa-xao-iface (forms0) !jit
-  (xa-xao-iface-core forms0 nil nil t))
+  (xa-xao-iface-core forms0 nil nil t nil))
 
 ;; Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 ;; unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
@@ -4387,7 +4391,7 @@
          (items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems items))
          (ifm (xa-xif-pick-item-metas items nil)))
-    (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm))))
+    (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) nil)))
 
 ;; Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 ;; (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
@@ -4420,17 +4424,21 @@
 
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
-(def xa-xao-iface-core (forms0 ifm pins partial) !jit
-  (let* ((_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0 nil nil)))
-         (has-mac (xa-umac-has-defmacro-p forms0))
-         (has-mod (if has-mac nil (xa-mod-has-forms-p forms0)))
+(def xa-xao-iface-core (forms0 ifm pins partial xme-p) !jit
+  (let* ((tp0 (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (forms0b (car tp0))
+         (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
+         (has-mac (xa-umac-has-defmacro-p forms0b))
+         (has-mod (if has-mac nil (xa-mod-has-forms-p forms0b)))
          (mforms0 (cond
-                    (has-mac (xa-expand-program-if forms0 ifm))
-                    (has-mod (xa-xif-expand-mod-forms forms0 ifm partial))
-                    (t forms0)))
-         (uif (if (xa-mod-has-forms-p forms0) (xa-mod-unit-iface forms0 ifm) (cons nil nil)))
+                    (has-mac (xa-expand-program-if forms0b ifm))
+                    (has-mod (xa-xif-expand-mod-forms forms0b ifm partial))
+                    (t forms0b)))
+         (uif (if (xa-mod-has-forms-p forms0b) (xa-mod-unit-iface forms0b ifm) (cons nil nil)))
          (mod-metas (car uif))
-         (privmap (cdr uif))
+         (privmap (if (null (cdr tp0))
+                    (cdr uif)
+                    (xa-mod-priv-union (xa-avl-keys-stk (list (cdr tp0)) nil) (cdr tp0) (cdr uif))))
          (tares (xa-ta-xif-expand-if mforms0 ifm))
          (mforms (car tares))
          (tmetas (cdr tares))
@@ -4456,7 +4464,8 @@
          ;; `__xat_impl_<trait>_<type>_<method>` names, so a sibling unit links and typechecks a trait call
          ;; through the same `S` stubs it gets for any other definition. A `def-` method stays private, exactly
          ;; as a module-private top-level definition does.
-         (impl-defs (xa-xif-pick (xa-trm-lower-impls mforms nil) (list "def" "defun") nil))
+         (impl-defs0 (xa-xif-pick (xa-trm-lower-impls mforms nil) (list "def" "defun") nil))
+         (impl-defs (if (null privmap) impl-defs0 (car (xa-mod-filter-pub-defs impl-defs0 privmap nil nil))))
          (udefs (if (null impl-defs) udefs0 (xa-append-fast udefs0 impl-defs)))
          (sig-types (if (null privmap) nil (xa-xif-udefs-sig-types udefs nil)))
          (pub-metas (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil))
@@ -4464,13 +4473,14 @@
          ;; each, so a sibling unit's compile seeds its trait table (`xa-tr-seed-ctx`) and resolves trait-method
          ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
          ;; owner per trait and per `(trait, type)` impl.
-         (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-tr-metas mforms))))
+         (metas (xa-append-fast mod-metas
+                  (xa-append-fast pub-metas (xa-xif-pub-trait-metas (xa-tr-metas mforms) privmap sig-types nil))))
          (r1 (xa-xif-sig-lines (reverse udefs) stypes nil nil nil))
          (r2 (xa-xif-sig-lines (reverse gdefs) stypes t (cdr r1) (car r1)))
          ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).
          (trigs0 (xa-trm-form-triggers mforms (xa-xif-def-triggers gdefs (xa-xif-meta-triggers pub-metas nil))))
-         (mtrig (xa-xif-mod-triggers forms0 nil trigs0))
+         (mtrig (xa-xif-mod-triggers forms0b nil trigs0))
          (trigs (xa-xif-slash-mod-triggers trigs0 (car mtrig) (cdr mtrig)))
          (tline (xa-join-rev (cons "\n" (xa-xif-join-names trigs (list "T")))))
          (mlines (xa-xif-meta-lines metas nil)))
@@ -4849,16 +4859,17 @@
             (cons nil "file not found"))
            (t (cons t (xa-std-parse-lisp (read-file src-path))))))))))
 
-;; Compile pre-macro-expanded forms for a daemon `compile-v2` request through the AIR x86-64 pipeline (request caps,
-;; shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien` build) and write the ELF.
-(def xa-uxd-handle-compile-air (forms req) (!jit !try !fs)
+;; Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
+;; x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
+;; `alien` build) and write the ELF.
+(def xa-uxd-handle-compile-air (fpm req) (!jit !try !fs)
   (let* ((caps (nth 3 req))
          (trace-fn (nth 8 req))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
          (tc-raw (xa-nth-safe 13 req))
          (tc-mode (cond ((eq tc-raw 'strict) 'strict) ((not (null tc-raw)) t) (t nil)))
-         (cmod (xa-air-prep-cmod-tc forms (if (null caps) "all" caps) (nth 4 req) (nth 10 req) (nth 5 req) (nth 6 req)
-                 (nth 7 req) tfn t tc-mode t))
+         (cmod (xa-air-prep-cmod-tc (car fpm) (if (null caps) "all" caps) (nth 4 req) (nth 10 req) (nth 5 req) (nth 6 req)
+                 (nth 7 req) tfn t tc-mode (if (null (cdr fpm)) t (cdr fpm))))
          (packed (xa-compile-air-m4b-cmod-elf cmod (nth 10 req)))
          (_ (xa-write-elf-raw (nth 2 req) packed)))
     (cat "OK " (cat (str (car packed)) "\n"))))
@@ -4872,8 +4883,8 @@
   (cat "ERR " (cat (xa-uxd-one-line (xa-uxd-err-text v)) "\n")))
 
 ;; Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
-(def xa-uxd-compile-air-reply (req forms) (!jit !try !fs)
-  (let ((res (xa-try (lambda () (xa-uxd-handle-compile-air forms req)))))
+(def xa-uxd-compile-air-reply (req fpm) (!jit !try !fs)
+  (let ((res (xa-try (lambda () (xa-uxd-handle-compile-air fpm req)))))
     (if (equal (at res 0) 'ok) (at res 1) (xa-uxd-err-line (at res 1)))))
 
 ;; Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
@@ -4953,7 +4964,7 @@
       (xa-uxd-reply-close cfd "ERR eval worker failed or exceeded a resource limit\n"))))
 
 ;; Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
-;; and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+;; and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
 (def xa-uxd-prep-compile ((line str) fingerprint) (!try !fs !jit)
   (let ((pres (xa-std-parse-lisp-try line)))
     (if (not (eq (at pres 0) 'ok))
@@ -6559,8 +6570,9 @@
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (_tmc (xa-tr-chk-macro-collide mforms ifm))
-         (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1)))
-    (list hasm mforms start-id imp-unqual)))
+         (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1))
+         (scope (if hasm (xa-mod-scope-bind-map forms ifm) nil)))
+    (list hasm mforms start-id imp-unqual scope)))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 (def xa-umac-prep (forms0)
@@ -6789,7 +6801,8 @@
   (let* ((uforms (if allow-pre (xa-xao-after-sep forms) forms))
          (seen-unit2 (xa-tr-macro-names uforms seen-unit))
          (_tmc (xa-tr-chk-macro-set uforms ifm seen-unit2))
-         (_tic (xa-tr-chk-unqual-imports uforms ifm imp-unqual)))
+         (_tic (xa-tr-chk-unqual-imports uforms ifm imp-unqual))
+         (_tnc (xa-umac-chk-trait-names uforms imp-unqual)))
     (cond
       ((null (xa-umac-has-defmacro-p forms)) (cons t (list forms hset seen-unit2)))
       ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
@@ -6837,6 +6850,7 @@
                         (let* ((seen2 (xa-tr-macro-names forms seen-all))
                                (_tmc (xa-tr-chk-macro-set forms nil seen2))
                                (_tic (xa-tr-chk-unqual-imports forms nil imp-unqual))
+                               (_tnc (xa-umac-chk-trait-names forms imp-unqual))
                                (hasm (xa-umac-has-defmacro-p forms))
                                (_symc (if (and hasm (> pass-num 0) (not (null mpm-allowed)))
                                         (xa-mpm-chk-wave-syms-loop (list forms) mpm-allowed)
@@ -6905,17 +6919,31 @@
 (def xa-mh-strip (forms)
   (xa-mh-strip-loop forms nil))
 
+;; Privacy map of the `__xa_mod_priv_meta` record that module flattening put in macro-expanded `forms` (nil without
+;; modules): enforcement strips the record before struct/data/trait expansion runs, so callers keep the map.
+(def xa-umac-out-privmap (hasm forms)
+  (if hasm (nth 1 (xa-mod-find-privmeta forms nil nil nil nil)) nil))
+
+;; Give the helpers struct/data/trait expansion generated after a user-macro expansion stripped `__xa_mod_priv_meta`
+;; (`make-*`, predicates, accessors, updaters, impl helpers, specializations of a private generic) the module privacy
+;; the final enforcement of a macro-free build gives them, so `--no-macro-cache` matches a warm Tier-1 build byte for
+;; byte.
+(def xa-mod-localize-gen-privs (forms pm)
+  (xa-mod-localize-priv-defs forms pm nil))
+
 ;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
-;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
+;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
+;; `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
 (def xa-expand-user-macros-safe-opts (forms0 allow-stash ifm) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
     (let ((_chkx (xa-umac-chk-no-xam-defs forms0)))
-      (cons t forms0))
+      (cons t (cons forms0 nil)))
     (let* ((pr (xa-umac-prep-opts forms0 allow-stash ifm))
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
            (start-id (nth 2 pr))
            (imp-unqual (nth 3 pr))
+           (scope (nth 4 pr))
            (res (xa-umac-run-pass-core mforms start-id 0 nil nil (xa-umac-total-fuel) ifm nil imp-unqual)))
       (if (null (car res))
         res
@@ -6923,10 +6951,11 @@
                (hset (nth 1 (cdr res)))
                (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
                (_chk (xa-check-no-internal-ops-opts out1 allow-stash))
+               (_msc (xa-umac-chk-scope-traits out1 scope))
                (out (xa-umac-prune-dead-helpers out1 hset)))
-          (cons t out))))))
+          (cons t (cons out (xa-umac-out-privmap hasm out0))))))))
 
-;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
+;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
 (def xa-expand-user-macros-try (forms0) (!try !jit)
   (let ((htry (xa-try (lambda () (xa-umac-has-defmacro-p forms0)))))
     (cond
@@ -6935,7 +6964,7 @@
       ((null (at htry 1))
        (let ((xtry (xa-try (lambda () (xa-umac-chk-no-xam-defs forms0)))))
          (if (equal (at xtry 0) 'ok)
-           (cons t forms0)
+           (cons t (cons forms0 nil))
            (cons nil (if (stringp (at xtry 1)) (at xtry 1) (format-sexp (at xtry 1)))))))
       (t
        (let ((ptry (xa-try (lambda () (xa-umac-prep forms0)))))
@@ -6946,6 +6975,7 @@
                   (mforms (nth 1 pr))
                   (start-id (nth 2 pr))
                   (imp-unqual (nth 3 pr))
+                  (scope (nth 4 pr))
                   (res (xa-umac-run-pass-try-core mforms start-id 0 nil (xa-umac-total-fuel) nil imp-unqual)))
              (if (null (car res))
                res
@@ -6953,8 +6983,9 @@
                                      (let* ((out0 (car (cdr res)))
                                             (hset (cdr (cdr res)))
                                             (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
-                                            (_chk (xa-check-no-internal-ops out1)))
-                                       (xa-umac-prune-dead-helpers out1 hset))))))
+                                            (_chk (xa-check-no-internal-ops out1))
+                                            (_msc (xa-umac-chk-scope-traits out1 scope)))
+                                       (cons (xa-umac-prune-dead-helpers out1 hset) (xa-umac-out-privmap hasm out0)))))))
                  (if (equal (at etry 0) 'ok)
                    (cons t (at etry 1))
                    (cons nil (if (stringp (at etry 1)) (at etry 1) (format-sexp (at etry 1))))))))))))))
@@ -6963,15 +6994,22 @@
 (def xa-expand-user-macros-opts (forms0 allow-stash) !jit
   (xa-expand-user-macros-if forms0 allow-stash nil))
 
+;; Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
+;; returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
+(def xa-expand-user-macros-pm (forms0 allow-stash ifm) !jit
+  (let* ((forms1 forms0)
+         (spm nil))
+    (if (null (xa-umac-has-defmacro-p forms1))
+      (let ((_chkx (xa-umac-chk-no-xam-defs forms1)))
+        (cons forms1 spm))
+      (let ((r (xa-expand-user-macros-safe-opts forms1 allow-stash ifm)))
+        (if (car r)
+          (cons (car (cdr r)) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
+          (error (cat "Macro expansion error: " (cdr r))))))))
+
 ;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.
 (def xa-expand-user-macros-if (forms0 allow-stash ifm) !jit
-  (if (null (xa-umac-has-defmacro-p forms0))
-    (let ((_chkx (xa-umac-chk-no-xam-defs forms0)))
-      forms0)
-    (let ((r (xa-expand-user-macros-safe-opts forms0 allow-stash ifm)))
-      (if (car r)
-        (cdr r)
-        (error (cat "Macro expansion error: " (cdr r)))))))
+  (car (xa-expand-user-macros-pm forms0 allow-stash ifm)))
 
 ;; Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists).
 (def xa-expand-user-macros (forms0) !jit
@@ -6980,19 +7018,6 @@
 ;; Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
 (def xa-expand-program (forms0) !jit
   (xa-expand-program-if forms0 nil))
-
-;; Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
-(def xa-expand-program-if (forms0 ifm) !jit
-  (if (xa-umac-has-defmacro-p forms0)
-    (xa-expand-user-macros-if forms0 nil ifm)
-    (let* ((forms (xa-norm-vec-lits forms0))
-           (_chk (xa-check-no-internal-ops forms))
-           (_chkx (xa-umac-chk-no-xam-defs forms))
-           (_nchk (xa-mod-chk-nested-modimp forms))
-           (hasm (xa-mod-has-forms-p forms)))
-      (if hasm
-        (xa-mod-enforce-privs (xa-expand-modules-if forms ifm))
-        forms))))
 
 ;; Check whether a formatted `f64` string already contains `.`, `e`, or `E` so integer-valued floats get a `.0` suffix.
 (def xa-fmt-f64-has-dot-exp-p (s i n)
@@ -7177,15 +7202,6 @@
       (if (null nxt)
         (xa-fmt-src-prog-loop nxt (cons fstr acc) lp rp)
         (xa-fmt-src-prog-loop nxt (cons "\n\n" (cons fstr acc)) lp rp)))))
-
-;; Expand macros and modules in `forms0` and print the resulting canonical Alien source program.
-(def xa-expand-program-source (forms0) !jit
-  (let ((forms (xa-expand-program forms0)))
-    (if (null forms)
-      ""
-      (let* ((lp (xa-std-lparen))
-             (rp (xa-std-rparen)))
-        (xa-fmt-src-prog-loop forms nil lp rp)))))
 
 ;;; ============================================================================
 ;;; Cross-File .xao / Manifest Macro Prelude & Per-Unit Expansion
@@ -8393,7 +8409,7 @@
     (if (and (null (xa-umac-has-defmacro-p uforms))
              (null hasm)
              (null (xa-umac-mentions-any uforms pmset)))
-      (list uforms nil nil)
+      (list uforms nil nil (if hasm (cdr (xa-mod-unit-iface uforms nil)) nil))
       (let* ((_clash0 (xa-umac-chk-fn-macro-clash umforms (xa-umac-top-macro-names umforms nil)))
              (start-id (+ (xa-umac-max-mg-loop (list other-p umforms) 0) 1))
              (combined (xa-append-fast other-p (cons (list '__xa_xao_unit_sep__) umforms)))
@@ -8406,18 +8422,22 @@
                  (mac-names (if (null seen-unit) nil (xa-avl-keys-stk (list seen-unit) nil)))
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
-            (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names)))))))
+            (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names
+              (xa-umac-out-privmap hasm uout0))))))))
 
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
   (nth 0 (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str)))
 
 ;; Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
+;; a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
 (def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
   (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
          (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
-         (body (if (null (nth 0 res)) "" (xa-fmt-src-prog-loop (nth 0 res) nil (xa-std-lparen) (xa-std-rparen)))))
+         (pmf (xa-mod-privmeta-src (nth 3 res)))
+         (out (if (null pmf) (nth 0 res) (xa-append-fast (nth 0 res) (list pmf))))
+         (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
     (cat hdr body)))
 
 ;; ============================================================================
@@ -8712,7 +8732,8 @@
   (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil))
 
 ;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
-;; instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
+;; instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
+;; the module privacy map their expansion enforced (`xa-expand-user-macros-try`).
 (def xa-air-prep-cmod-tc (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p) (!jit !try)
   (xa-air-prep-cmod-core forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p nil nil))
 
@@ -8745,7 +8766,8 @@
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags (xa-cflags-with-mt (xa-cflags-with-tc cflags0 no-tc strict-tc) mt-opts))
-         (uforms (if pre-p forms (xa-expand-user-macros-opts forms allow-stash)))
+         (upm (if pre-p (cons forms (if (eq pre-p t) nil pre-p)) (xa-expand-user-macros-pm forms allow-stash nil)))
+         (uforms (car upm))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
          (needs-plp (xa-air-rest-apply-plp-p uforms))
@@ -8754,7 +8776,7 @@
                          needs-plp
                          (not (null tfn))
                          (not (fx= (fxand hmask 96) 0))))
-         (pforms (xa-prep-forms-opts uforms need-embed allow-stash))
+         (pforms (xa-mod-localize-gen-privs (xa-prep-forms-opts uforms need-embed allow-stash) (cdr upm)))
          ;; The portable runtime implements the other hooks itself. Let source reachability select just the
          ;; referenced prelude helpers instead of rooting the entire public prelude on any stdlib reference.
          (std-roots0 (xa-air-std-roots no-std-hooks-p (if (and shk no-std-hooks-p) 0 hmask) tfn))
@@ -14516,12 +14538,13 @@
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags1 (xa-cflags-with-tc cflags0 no-tc strict-tc))
          (cflags (xa-cflags-with-mt cflags1 mt-opts))
-         (uforms (xa-expand-user-macros-opts forms allow-stash))
+         (upm (xa-expand-user-macros-pm forms allow-stash nil))
+         (uforms (car upm))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
          (needs-plp (xa-air-rest-apply-plp-p uforms))
          (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
-         (pforms (xa-prep-forms-opts uforms need-embed allow-stash))
+         (pforms (xa-mod-localize-gen-privs (xa-prep-forms-opts uforms need-embed allow-stash) (cdr upm)))
          (std-roots0a (xa-air-std-roots t (if shk 0 hmask) nil))
          (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
@@ -15540,20 +15563,21 @@
 ;; the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
 ;; in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
 ;; hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
-(def xa-jit-aln-prep-fast (uforms embed)
+(def xa-jit-aln-prep-fast (uforms embed pm)
   (if embed
-    (cons (xa-prep-forms-with uforms t) nil)
+    (cons (xa-mod-localize-gen-privs (xa-prep-forms-with uforms t) pm) nil)
     (let* ((flags (xa-fe-scan-forms-opts uforms nil))
            (forms (if (not (equal (fxand flags 1) 0)) (xa-nvl-forms uforms) uforms))
            (hasmod (not (equal (fxand flags 2) 0)))
            (modded (if hasmod (xa-expand-modules forms) forms))
-           (expanded
+           (expanded0
              (cond
                (hasmod (xa-expand-macros modded))
                ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
                ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
-               (t modded))))
-      (cons expanded (cons uforms expanded)))))
+               (t modded)))
+           (expanded (xa-mod-localize-gen-privs expanded0 pm)))
+      (cons expanded (list uforms expanded pm)))))
 
 ;; Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
 ;; check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
@@ -15561,7 +15585,7 @@
 (def xa-jit-aln-chk-prep (rchk)
   (cond
     ((null rchk) t)
-    ((equal (xa-prep-forms-with (car rchk) nil) (cdr rchk)) t)
+    ((equal (xa-mod-localize-gen-privs (xa-prep-forms-with (nth 0 rchk) nil) (nth 2 rchk)) (nth 1 rchk)) t)
     (t (error "xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with"))))
 
 ;; Canonical demand compile of a checked module: the whole program `full` goes through the same AIR lowering call the
@@ -15684,8 +15708,8 @@
 ;; lowering and the speculative compile of the kept functions; a compile that turns out to need the whole program
 ;; recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
 ;; package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
-(def xa-jit-aln-overlap (uforms embed symalist jitvbase entry) (!jit !io !try)
-  (let* ((pr (xa-jit-aln-prep-fast uforms embed))
+(def xa-jit-aln-overlap (uforms embed symalist jitvbase entry pm) (!jit !io !try)
+  (let* ((pr (xa-jit-aln-prep-fast uforms embed pm))
          (rchk (cdr pr))
          (mod1c (xa-jit-aln-fe-mod (car pr)))
          (tr (xa-infer-types-mod-core (xa-infer-fixparams (xa-shake-mod mod1c nil)) t t t))

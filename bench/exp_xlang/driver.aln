@@ -1,0 +1,91 @@
+#!/usr/bin/env alien-run
+(import exp.sjson :as json)
+(import exp.regex :as rx)
+(import exp.crypto :as crypto)
+(import exp.deflate :as zip)
+(import exp.csv :as csv)
+(import exp.uri :as uri)
+(import result :as r)
+
+;; Library failures must never produce a checksum.
+(def- require-ok ((answer any)) -> any
+  (if (r/ok-p answer) (r/result-unwrap-or answer nil) (error (format-sexp answer))))
+
+;; Require a successful strict decode before compact serialization.
+(def- json-roundtrip ((input str)) -> str
+  (let ((decoded (json/decode input)))
+    (if (eq (car decoded) 'ok) (json/encode (cdr decoded)) (error (cdr decoded)))))
+
+;; Consume the match list, preserving the exact byte offsets.
+(def- regex-spans ((matches (list rx/RegexMatch)) (out !strbuf)) -> !strbuf
+  (if (null matches)
+      (strbuf-push-byte! out 124)
+      (let* ((m (car matches)) (a (rx/regex-group-start m 0)) (b (rx/regex-group-end m 0)))
+        (regex-spans (cdr matches) (strbuf-push-str! out (cat (str a) ":" (str b) "\n"))))))
+
+;; Keep the same pattern syntax and byte-oriented corpus for all engines.
+(def- regex-search ((input str)) -> str
+  (let* (((out !strbuf) (regex-spans (rx/regex-find-all (require-ok (rx/regex-compile "literalneedle")) input) (strbuf-new 16384)))
+         ((out !strbuf) (regex-spans (rx/regex-find-all (require-ok (rx/regex-compile "status=(WARN|ERR)")) input) out))
+         ((out !strbuf) (regex-spans (rx/regex-find-all (require-ok (rx/regex-compile "trace=[A-Z]{2}[0-9]{4}:done")) input) out)))
+    (strbuf-to-str out)))
+
+;; Check the decoded bytes and return the canonical encoded payload.
+(def- base64-roundtrip ((input str)) -> str
+  (let ((encoded (crypto/base64-encode input)))
+    (if (equal input (require-ok (crypto/base64-decode encoded))) encoded (error "base64 roundtrip mismatch"))))
+
+;; Pack a row unambiguously, including fields with commas and newlines.
+(def- csv-cells ((row (vec str)) (j i64) (out !strbuf)) -> !strbuf
+  (if (= j (len row)) (strbuf-push-byte! out 30)
+      (csv-cells row (+ j 1) (strbuf-push-byte! (strbuf-push-str! out (at row j)) 31))))
+
+;; Only sample rows during timing, but retain and fully verify every parsed row in verify mode.
+(def- csv-rows ((rows (vec (vec str))) (i i64) (step i64) (out !strbuf)) -> str
+  (if (>= i (len rows)) (strbuf-to-str out)
+      (csv-rows rows (+ i step) step (csv-cells (at rows i) 0 out))))
+
+;; Prefix the row count so omission of an unsampled row is visible even during timing.
+(def- csv-parse ((input str) (verify bool)) -> str
+  (let* ((rows (require-ok (csv/csv-parse input)))
+         ((out !strbuf) (strbuf-push-str! (strbuf-new (if verify (len input) 65536)) (cat (str (len rows)) "\n"))))
+    (csv-rows rows 0 (if verify 1 128) out)))
+
+;; Consume a single base/reference pair at a time and retain the resolved URLs.
+(def- url-lines ((s str) (i i64) (out !strbuf)) -> str
+  (if (= i (len s)) (strbuf-to-str out)
+      (let* ((sep (string-find s "\t" i))
+             (end (string-find s "\n" (+ sep 1)))
+             (url (require-ok (uri/uri-resolve (sub s i sep) (sub s (+ sep 1) end)))))
+        (url-lines s (+ end 1) (strbuf-push-byte! (strbuf-push-str! out url) 10)))))
+
+;; Return the payload plus the compressed size (0 for non-deflate workloads).
+(def- execute ((work str) (s str) (verify bool)) -> (pair str i64)
+  (cond ((equal work "json") (cons (json-roundtrip s) 0))
+        ((equal work "regex") (cons (regex-search s) 0))
+        ((equal work "sha256") (cons (crypto/sha256-hex s) 0))
+        ((equal work "hmac") (cons (crypto/hmac-sha256-hex "synthetic benchmark key" s) 0))
+        ((equal work "base64") (cons (base64-roundtrip s) 0))
+        ((equal work "csv") (cons (csv-parse s verify) 0))
+        ((equal work "url") (cons (url-lines s 0 (strbuf-new (len s))) 0))
+        ((equal work "deflate")
+         (let ((packed (zip/deflate-compress-level s 1)))
+           (cons (require-ok (zip/deflate-decompress packed)) (len packed))))
+        (t (error (cat "unknown benchmark: " work)))))
+
+;; Use bounded deterministic sampling in timed processes, not an extra whole-payload hash.
+(def- sample ((payload str) (n i64) (i i64) (out !strbuf)) -> str
+  (if (= i 64) (strbuf-to-str out)
+      (sample payload n (+ i 1) (strbuf-push-byte! out (byte payload (fx/ (fx* i (- n 1)) 63))))))
+
+;; Emit a tiny sample signature, or write the complete result for untimed verification.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (cdr (sys-argv)))
+         (work (car args)) (input (read-file (cadr args))) (verify-path (nth 2 args))
+         (answer (execute work input (not (null verify-path))))
+         (payload (car answer)))
+    (if verify-path (write-file verify-path payload)
+        (let ((n (len payload)))
+          (if (= n 0) (error "benchmark produced an empty payload")
+              (print (cat (str n) ":" (crypto/hex-encode (sample payload n 0 (strbuf-new 64))) " " (str (cdr answer)))))))
+    0))

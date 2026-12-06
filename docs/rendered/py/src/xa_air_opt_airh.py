@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -289,7 +289,8 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_f64_box") or
         al_equal(rtn, "rt_b_f64_vec_ref") or
         al_equal(rtn, "rt_b_f64_vec_sum") or
-        al_equal(rtn, "rt_b_f64_vec_dot")):
+        al_equal(rtn, "rt_b_f64_vec_dot") or
+        al_equal(rtn, "rt_ffi_read_f64")):
         return ["kind", "f64"]
     elif (al_equal(rtn, "rt_b_f64_to_str") or
         al_equal(rtn, "rt_b_number_to_string") or
@@ -307,7 +308,9 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_str_range_to_str") or
         al_equal(rtn, "rt_b_mmap_file") or
         al_equal(rtn, "rt_b_read_file") or
-        al_equal(rtn, "rt_b_bytes_concat")):
+        al_equal(rtn, "rt_b_bytes_concat") or
+        al_equal(rtn, "rt_b_bytes_byte") or
+        al_equal(rtn, "rt_ffi_read_str")):
         return ["kind", "string"]
     elif (al_equal(rtn, "rt_b_string_length") or
         al_equal(rtn, "rt_b_vec_len") or
@@ -321,8 +324,24 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_bytes_skip_ws") or
         al_equal(rtn, "rt_b_bytes_scan_atom") or
         al_equal(rtn, "rt_b_bytes_find_byte") or
-        al_equal(rtn, "rt_b_bytes_u32_at")):
+        al_equal(rtn, "rt_b_bytes_u32_at") or
+        al_equal(rtn, "rt_b_bytes_find_json_special") or
+        al_equal(rtn, "rt_b_bytes_skip_json_ws") or
+        al_equal(rtn, "rt_b_bytes_find_byte_in") or
+        al_equal(rtn, "rt_b_bytes_find_non_ascii") or
+        al_equal(rtn, "rt_ffi_read_u8") or
+        al_equal(rtn, "rt_ffi_memcpy") or
+        al_equal(rtn, "rt_ffi_memset") or
+        al_equal(rtn, "rt_ffi_find_json_special") or
+        al_equal(rtn, "rt_ffi_skip_json_ws") or
+        al_equal(rtn, "rt_ffi_copy_at")):
         return "fix"
+    elif (al_equal(rtn, "rt_ffi_write_i64") or
+        al_equal(rtn, "rt_ffi_write_u8") or
+        al_equal(rtn, "rt_ffi_write_f64")):
+        return ["tag", 7]
+    elif al_equal(rtn, "rt_ffi_read_i64_vec"):
+        return ["kind", "i64-vec"]
     elif (al_equal(rtn, "rt_b_make_map") or
         al_equal(rtn, "rt_b_map_put") or
         al_equal(rtn, "rt_fbip_map_put") or
@@ -343,7 +362,8 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f64_vec_mul") or
         al_equal(rtn, "rt_b_f64_vec_scale") or
         al_equal(rtn, "rt_b_f64_vec_axpy") or
-        al_equal(rtn, "rt_fbip_f64_vec_axpy")):
+        al_equal(rtn, "rt_fbip_f64_vec_axpy") or
+        al_equal(rtn, "rt_ffi_read_f64_vec")):
         return ["kind", "f64-vec"]
     else:
         return None
@@ -2158,7 +2178,7 @@ def xa_air_opt_h_inline_acyclic_p(blocks, blkidx):
 
 # Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 # safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
-# into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+# into a jump passing all return values to the caller's split continuation block.
 def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, data_kinds, tot_insts, ret_count, max_insts):
     if (b >= nb):
         return al_bool((ret_count >= 1))
@@ -2182,7 +2202,7 @@ def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, da
 # Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 # `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
 # with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-# per-callee cap and the `<= 6`-block window.
+# per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
 def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
     if al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn)):
         return None
@@ -2192,7 +2212,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         valtbl = xa_air_fn_valtbl(fn)
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
-        max_insts = (320 if al_truthy(pure_p) else 35)
+        max_insts = ((64 if (nrets > 1) else 320) if al_truthy(pure_p) else 35)
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -2218,7 +2238,9 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                 if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))
                 else None
             )
-        elif ((nb >= 2) and (nrets <= 1) and ((al_truthy(pure_p) and (nb <= 48)) or (nb <= 6))):
+        elif ((nb >= 2) and
+            (nrets <= 4) and
+            ((al_truthy(pure_p) and (nb <= (12 if (nrets > 1) else 48))) or (nb <= 6))):
             blk0 = blocks[0]
             blkidx = xa_air_fn_blkidx(fn)
             return (
@@ -2534,8 +2556,16 @@ def xa_air_opt_h_inline_clone_blks_rpo(crpo, cblocks, bname_map, post_bname, cal
         __th_4 = map_put(extra_blks_m, next_bid, __th_3)
         return xa_air_opt_h_inline_clone_blks_rpo(tail(crpo), cblocks, bname_map, post_bname, call_src, nth(0, cl), nth(1, cl), nth(2, cl), nth(3, cl), al_wrap((next_bid + 1)), __th_4)
 
-# Scans a caller block to inline eligible direct calls (enforcing caps, noinline, unique facts, types, and the 200-inst cap),
-# splicing single-block leaves inline and splitting the block around cloned multi-block DAG callees.
+# Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
+def xa_air_opt_h_inline_post_params(dsts, facts, acc):
+    if (dsts is None):
+        return reverse(acc)
+    else:
+        d0 = head(dsts)
+        return xa_air_opt_h_inline_post_params(tail(dsts), None, cons([xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), facts], acc))
+
+# Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
+# types and a caller growth budget of 360 for pure callees or 200 for impure ones.
 def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, acc, chg):
     if (i >= n):
         return [
@@ -2574,6 +2604,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 pairp(args) and
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
                 (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline"))) and
+                (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard"))) and
                 (not al_truthy(xa_air_v_has_attr_p(attrs, "cap"))) and
                 (not al_truthy(xa_air_v_has_attr_p(attrs, "caps"))) and
                 (not al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique"))) and
@@ -2595,19 +2626,11 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 else xa_air_opt_h_inline_count_insts_blks(cblocks, 0, cnb, 0)
             )
             est_max = al_wrap((tot_cni + al_wrap((xa_list_len(cargs) + al_wrap((xa_list_len(dsts) + cnb))))))
-            rets_ok = (
-                al_bool(al_num_eq(xa_list_len(dsts), xa_list_len(xa_air_term_args(xa_air_blk_term(cblk0)))))
-                if al_num_eq(cnb, 1)
-                else (
-                    al_bool((xa_list_len(dsts) <= 1)) and
-                    al_bool(al_num_eq(xa_list_len(dsts), xa_list_len(xa_air_fn_rets(callee))))
-                )
-            )
             caller_budget = (360 if al_num_eq(callee_caps, 0) else 200)
             can_inline = (
                 (
                     (
-                        (xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee)) if al_truthy(rets_ok) else None)
+                        xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee))
                         if al_truthy(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt))
                         else None
                     )
@@ -2668,14 +2691,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 ex2 = nth(5, clb)
                 post_bid = next_bid1
                 next_bid2 = al_wrap((post_bid + 1))
-                post_params = (
-                    (
-                        lambda d0:
-                            [[xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), xa_air_inst_facts(ins)]]
-                    )(head(dsts))
-                    if pairp(dsts)
-                    else None
-                )
+                post_params = xa_air_opt_h_inline_post_params(dsts, (xa_air_inst_facts(ins) if (tail(dsts) is None) else None), None)
                 net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))))
                 return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, True)
 

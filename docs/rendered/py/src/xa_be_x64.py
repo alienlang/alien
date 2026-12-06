@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 991 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 992 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -779,6 +779,7 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
     elif al_equal(__xar_case_k, 114):
         if (al_equal(rt_name, "rt_b_reverse") or
             al_equal(rt_name, "rt_b_read_file") or
+            al_equal(rt_name, "rt_b_sys_random_bytes") or
             al_equal(rt_name, "rt_b_recv_timeout") or
             al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
@@ -8377,6 +8378,36 @@ def xa_be_x64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st):
     __th_7 = xa_be_x64_emit([2, areg, 5, tmp1], __th_6)
     return xa_be_x64_emit([97, tx, 5, tmp0], __th_7)
 
+# Precompute the 64-bit replicated lane pattern for a compile-time integer v.broadcast constant (i8/i16/i32/i64).
+# Returns a signed two's-complement i64 suitable for opcode 4 (mov-ri / movabs), or nil for non-integer lanes.
+def xa_be_x64_const_bcast_rep64(ety, imm):
+    if al_equal(ety, "i8"):
+        c = (imm % 256)
+        if al_num_eq(c, 0):
+            return 0
+        else:
+            return xa_be_x64_u64_to_i64((c * 72340172838076673))
+    elif al_equal(ety, "i16"):
+        c = (imm % 65536)
+        if al_num_eq(c, 0):
+            return 0
+        else:
+            return xa_be_x64_u64_to_i64((c * 281479271743489))
+    elif al_equal(ety, "i32"):
+        c = (imm % 4294967296)
+        if al_num_eq(c, 0):
+            return 0
+        else:
+            return xa_be_x64_u64_to_i64((c * 4294967297))
+    elif al_equal(ety, "i64"):
+        c = (imm % 18446744073709551616)
+        if al_num_eq(c, 0):
+            return 0
+        else:
+            return xa_be_x64_u64_to_i64(c)
+    else:
+        return None
+
 # Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st):
     vi = xa_be_x64_vec_info(d0_ty)
@@ -8385,6 +8416,11 @@ def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_m
     tx = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(None))
     tmp0 = xa_be_x64_fr_tmp0(fr)
     tmp1 = xa_be_x64_fr_tmp1(fr)
+    const_rep = (
+        xa_be_x64_const_bcast_rep64(ety, xa_air_v_op_arg1(src_op))
+        if al_eq(xa_air_v_op_tag(src_op), sym("imm-i"))
+        else None
+    )
     s0 = (xa_be_x64_emit([98, 5, tmp0, tx], st) if (dx < 0) else st)
     s1 = ((
         lambda __th_1:
@@ -8426,6 +8462,16 @@ def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_m
                     )(xa_be_x64_emit([3, 5, tmp1, t0], __th_1))
             )(s0)
     )(xa_be_x64_pick_gpr_temp(None)) if al_equal(ety, "f32") else ((
+        xa_be_x64_emit([168, tx, tx], s0)
+        if al_num_eq(const_rep, 0)
+        else (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (lambda __th_3: xa_be_x64_emit([85, tx, tx], __th_3))(xa_be_x64_emit([79, tx, 11], __th_2))
+                )(xa_be_x64_emit([4, 11, const_rep], __th_1))
+        )(s0)
+    ) if (not (const_rep is None)) else ((
         lambda __th_1:
             (
                 lambda __th_2:
@@ -8482,7 +8528,7 @@ def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_m
                             )(xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, data_map, __th_2))
                     )(xa_be_x64_emit([3, 5, tmp1, t0], __th_1))
             )(s0)
-    )(xa_be_x64_pick_gpr_temp(None), (65535 if al_equal(ety, "i16") else 255), (281479271743489 if al_equal(ety, "i16") else 72340172838076673))))))
+    )(xa_be_x64_pick_gpr_temp(None), (65535 if al_equal(ety, "i16") else 255), (281479271743489 if al_equal(ety, "i16") else 72340172838076673)))))))
     s2 = xa_be_x64_store_xmm(d0_xloc, tx, fr, s1)
     if (dx < 0):
         return xa_be_x64_emit([97, tx, 5, tmp0], s2)
@@ -24613,10 +24659,14 @@ def xa_be_x64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
 # error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 # !caps: (!jit !io !try)
 def xa_be_x64_jit_frontend(forms):
-    uforms = xa_expand_user_macros(forms)
-    mforms = xa_prep_forms_with(
-        uforms,
-        al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
+    upm = xa_expand_user_macros_pm(forms, None, None)
+    uforms = head(upm)
+    mforms = xa_mod_localize_gen_privs(
+        xa_prep_forms_with(
+            uforms,
+            al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
+        ),
+        tail(upm)
     )
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = xa_cli_strict_types_p()
@@ -28877,8 +28927,8 @@ def xa_be_x64_tramp_save_fprs(i, n, acc):
     else:
         return xa_be_x64_tramp_save_fprs(al_wrap((i + 1)), n, cons([96, 4, al_wrap((48 + al_wrap((i * 8)))), i], acc))
 
-# Emit leaf-entry argument range checks (rax scratch, no C argument register modified): i64/int outside the 61-bit
-# fixnum range and u64/c-ptr at or above 2^60 jump to lslow, where the general trampoline marshals them exactly.
+# Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
+# branching per argument; all C argument registers remain intact until the single guard branch completes.
 def xa_be_x64_tramp_leaf_chk_args(params, gi, lslow, acc):
     if (params is None):
         return acc
@@ -28890,16 +28940,15 @@ def xa_be_x64_tramp_leaf_chk_args(params, gi, lslow, acc):
             __th_2 = cons([1, 0, reg], __th_1)
             __th_3 = cons([34, 0, 3], __th_2)
             __th_4 = cons([36, 0, 3], __th_3)
-            __th_5 = cons([22, 0, reg], __th_4)
-            __th_6 = cons([5, "ne", lslow], __th_5)
+            __th_5 = cons([27, 0, reg], __th_4)
+            __th_6 = cons([25, 11, 0], __th_5)
             return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_6)
         elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
             __th_1 = acc
             __th_2 = cons([1, 0, reg], __th_1)
             __th_3 = cons([35, 0, 60], __th_2)
-            __th_4 = cons([28, 0, 0], __th_3)
-            __th_5 = cons([5, "ne", lslow], __th_4)
-            return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_5)
+            __th_4 = cons([25, 11, 0], __th_3)
+            return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_4)
         else:
             return xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, acc)
 
@@ -31522,20 +31571,15 @@ def xa_be_x64_emit_export_c_tramp_leaf(c_sym, alien_fn, params, ret_ty, clone):
                                         lambda __th_5:
                                             (
                                                 lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (lambda __th_9: cons([5, "ne", l_slow], __th_9))(cons([13, 11, 255], __th_8))
-                                                            )(cons([16, 11, "rt_lib_init_errbuf"], __th_7))
-                                                    )(cons([5, "ne", l_slow], __th_6))
-                                            )(cons([28, 11, 11], __th_5))
-                                    )(cons([16, 11, "rt_lib_err_active"], __th_4))
-                            )(cons([5, "ne", l_slow], __th_3))
-                    )(cons([10, 11, 1], __th_2))
+                                                    (lambda __th_7: cons([25, 11, 10], __th_7))(cons([31, 10, 255], __th_6))
+                                            )(cons([16, 10, "rt_lib_init_errbuf"], __th_5))
+                                    )(cons([25, 11, 10], __th_4))
+                            )(cons([16, 10, "rt_lib_err_active"], __th_3))
+                    )(cons([33, 11, 1], __th_2))
             )(cons([16, 11, "rt_lib_init_state"], __th_1))
     )([[0, c_sym]])
-    g2 = xa_be_x64_tramp_leaf_tag_args(params, 0, xa_be_x64_tramp_leaf_chk_args(params, 0, l_slow, g0))
+    g1 = cons([5, "ne", l_slow], xa_be_x64_tramp_leaf_chk_args(params, 0, l_slow, g0))
+    g2 = xa_be_x64_tramp_leaf_tag_args(params, 0, g1)
     if al_equal(head(slow), [0, c_sym]):
         return xa_rev_prepend(g2, xa_append_fast(clone, cons([0, l_slow], tail(slow))))
     else:
