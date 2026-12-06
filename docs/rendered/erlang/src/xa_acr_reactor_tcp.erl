@@ -107,7 +107,11 @@ xa_acr_reactor_tcp_read_routines() ->
                                     ]
                                 ],
                                 [epp, i64, [call, "rt_acr_reactor_fdep_ptr", fd]],
-                                [dtok, i64, [load, i64, ['i64->ptr', tslot], 16]],
+                                [
+                                    dtok,
+                                    i64,
+                                    ['if', ['==', [load, i64, ['i64->ptr', tslot], 24], 1], [load, i64, ['i64->ptr', tslot], 16], 0]
+                                ],
                                 [wtok, i64, ['if', ['and', ['!=', dtok, 0], ['!=', epp, 0], ['!=', tmo_ms, 0]], dtok, 0]],
                                 [dlp, i64, ['ptr->i64', [alloca, 8]]],
                                 [rel_used, i64, 0]
