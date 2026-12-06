@@ -4,6 +4,8 @@
 ;;; statistics, RowGroup sizes and null-row placeholders. Every case must return Ok or a clean Err.
 (import exp.parquet :as pq)
 (import exp.parquet_meta :as m)
+(import exp.parquet_delta :as pd)
+(import exp.parquet_bits :as pb_bits)
 (import exp.parquet_write :as pw)
 (import exp.thrift_compact :as tc)
 (import exp.columnar_wire :as w)
@@ -259,6 +261,83 @@
 (def- chunk-raw-sum ((cs (vec m/Chunk)) (i i64) (acc i64)) -> i64
   (if (fx= i (len cs)) acc (chunk-raw-sum cs (fx+ i 1) (fx+ acc (m/chunk-raw-size (at cs i))))))
 
+;; Appends n copies of chunk into sb without quadratic string copies.
+(def- push-copies ((n i64) (chunk str) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0) sb (push-copies (fx- n 1) chunk (strbuf-push-str! sb chunk))))
+
+;; R63: decimal-unscaled on large negative BYTE_ARRAY must not stack-overflow and must stay exact.
+(def- decimal-big-ok? () -> bool
+  (let* ((big-neg1 (rep (bytes-byte 255) 262144))
+         (big-min (cat (bytes-byte 128) (rep (bytes-byte 0) 4095)))
+         (neg129 (cat (bytes-byte 255) (bytes-byte 127)))
+         (neg128 (cat (bytes-byte 255) (bytes-byte 128)))
+         (pos128 (cat (bytes-byte 0) (bytes-byte 128)))
+         (neg127 (cat (bytes-byte 128) (rep (bytes-byte 0) 15))))
+    (match (pw/write (list (pw/binary-column "d" (list big-neg1 big-min neg129 neg128 pos128 neg127) nil)) 0 10)
+      ((r/Ok bytes)
+       (match (pq/open bytes)
+         ((r/Ok f)
+          (match (pq/read-column f 0 0)
+            ((r/Ok col)
+             (let ((v0 (pq/decimal-unscaled col 0))
+                   (v1 (pq/decimal-unscaled col 1))
+                   (v2 (pq/decimal-unscaled col 2))
+                   (v3 (pq/decimal-unscaled col 3))
+                   (v4 (pq/decimal-unscaled col 4))
+                   (v5 (pq/decimal-unscaled col 5)))
+               (and (= v0 -1) (< v1 0) (= (mod v1 256) 0) (= v2 -129) (= v3 -128) (= v4 128)
+                    (= v5 -170141183460469231731687303715884105728))))
+            (_ nil)))
+         (_ nil)))
+      (_ nil))))
+
+;; R63: 1,048,576 empty row groups of 2^40 rows (10 MiB footer under default caps) must reject fixnum row-count wrap.
+(def- row-count-wrap-ok? () -> bool
+  (let* ((root (enc (fields (list (cons 4 (tc/Binary "schema")) (cons 5 (i32f 0))) (map))))
+         (rg (enc (fields (list (cons 1 (tc/Seq 9 12 nil)) (cons 3 (i64f 1099511627776))) (map))))
+         (n-rg 1048576)
+         (hdr (cat (bytes-byte 21) (bytes-byte 2) (bytes-byte 25) (bytes-byte 28) root
+                   (bytes-byte 22) (bytes-byte 0) (bytes-byte 25) (bytes-byte 252) (w/uvar n-rg)))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len hdr) (fx+ (fx* n-rg (len rg)) 16))) hdr))
+         ((sb1 !strbuf) (push-copies n-rg rg sb0))
+         (footer (strbuf-to-str (strbuf-push-byte! sb1 0)))
+         (file-bytes (cat "PAR1" footer (bytes-u32 (len footer)) "PAR1")))
+    (r/err-p (pq/open file-bytes))))
+
+;; R63: empty 0-byte chunk without data_page_offset keeps normalized valid bounds, even under parquet-mr pad.
+(def- empty-chunk-bounds-ok? () -> bool
+  (let* ((sch (schema 1 0 nil))
+         (cmeta (fields (list (cons 1 (i32f 1)) (cons 2 (tc/Seq 9 5 (list (i32f 0))))
+                              (cons 3 (tc/Seq 9 8 (list (tc/Binary "v")))) (cons 4 (i32f 0))
+                              (cons 5 (i64f 0)) (cons 6 (i64f 0)) (cons 7 (i64f 0))) (map)))
+         (rg (fields (list (cons 1 (tc/Seq 9 12 (list (fields (list (cons 2 (i64f 0)) (cons 3 cmeta)) (map)))))
+                           (cons 2 (i64f 0)) (cons 3 (i64f 0))) (map)))
+         (footer (enc (fields (list (cons 1 (i32f 1)) (cons 2 sch) (cons 3 (i64f 0))
+                                    (cons 4 (tc/Seq 9 12 (list rg))) (cons 6 (tc/Binary "parquet-mr version 1.0.0"))) (map))))
+         (file-bytes (cat "PAR1" footer (bytes-u32 (len footer)) "PAR1")))
+    (match (pq/open file-bytes)
+      ((r/Ok f) (let ((c (pq/chunk-of f 0 0)))
+                  (and (not (null c)) (fx= (m/chunk-start c) 4) (fx= (m/chunk-end c) 4)
+                       (fx= (m/chunk-data c) 4) (r/ok-p (pq/read f)))))
+      (_ nil))))
+
+;; R63: INT32 DELTA_BINARY_PACKED rejects 64-bit first/min_delta; hybrid RLE rejects v > 2^wd - 1; single-bits clamps
+;; out-of-range doubles; parquet_write rejects oversized column names and Fixed widths.
+(def- r63-codec-guards-ok? () -> bool
+  (let* ((d1 (cat (w/uvar 128) (w/uvar 4) (w/uvar 1) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 16)))
+         (d2 (cat (w/uvar 128) (w/uvar 4) (w/uvar 2) (w/zz-uvar 0) (w/zz-uvar 100000000000) (rep (bytes-byte 0) 4)))
+         (rle-bad (cat (w/uvar 2) (bytes-byte 9)))
+         (tab (m/pow2-table)))
+    (and (fx< (pd/scan d1 0 (len d1) 1 32) 0)
+         (fx< (pd/scan d2 0 (len d2) 2 32) 0)
+         (r/err-p (pb_bits/hybrid rle-bad 0 (len rle-bad) 3 10 1))
+         (= (pq/single-bits 1e300 tab) 2139095040)
+         (= (pq/single-bits -1e300 tab) 4286578688)
+         (= (pq/single-bits 1e-200 tab) 0)
+         (= (pq/single-bits -1e-200 tab) 2147483648)
+         (r/err-p (pw/write (list (pw/int32-column (rep "a" 66000) (i64-vec-from-list (list 1)) nil)) 0 10))
+         (r/err-p (pw/write (list (pw/fixed-column "x" 67108865 nil nil)) 0 10)))))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -273,4 +352,8 @@
     ((not (float-shift-ok?)) "FAIL: FLOAT rounding at a 60-bit shift")
     ((not (signed-zero-stats-ok?)) "FAIL: signed-zero statistics")
     ((not (writer-meta-ok?)) "FAIL: writer row group sizes or null placeholders")
+    ((not (decimal-big-ok?)) "FAIL: decimal-unscaled large negative BYTE_ARRAY")
+    ((not (row-count-wrap-ok?)) "FAIL: row-count fixnum overflow wrap")
+    ((not (empty-chunk-bounds-ok?)) "FAIL: empty chunk bounds normalization")
+    ((not (r63-codec-guards-ok?)) "FAIL: delta i32 / RLE mask / single-bits / write limits")
     (t "ALL_TESTS_PASSED")))

@@ -1177,7 +1177,27 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
       (ck "M9: skip-groups with reject-unknown rejects groups" (and (err? (dec-o s "t.All" "0b08010c" rj))
                                                                     (err? (dec-o s "t.All" "ba01040b0c0801" rj))))
       (ck "M9: dotted enum lookups" (and (equal (pb/pb-enum-name s ".t.E" 1) (res/Some "E1"))
-                                         (equal (pb/pb-enum-value s ".t.E" "ENEG") (res/Some -1)))))))
+                                         (equal (pb/pb-enum-value s ".t.E" "ENEG") (res/Some -1))))
+      (ck "R63: pb-encode-fields and all 7 packers accept empty list nil"
+          (and (equal (pb/pb-encode-fields nil) (res/Ok ""))
+               (match (pb/pb-parse-fields "") ((res/Ok fs) (equal (pb/pb-encode-fields fs) (res/Ok ""))) ((res/Err _) nil))
+               (equal (pb/pb-pack-varints nil) (res/Ok ""))
+               (equal (pb/pb-pack-sint32 nil) (res/Ok ""))
+               (equal (pb/pb-pack-sint64 nil) (res/Ok ""))
+               (equal (pb/pb-pack-fixed32 nil) (res/Ok ""))
+               (equal (pb/pb-pack-fixed64 nil) (res/Ok ""))
+               (equal (pb/pb-pack-float nil) (res/Ok ""))
+               (equal (pb/pb-pack-double nil) (res/Ok ""))))
+      (ck "R63: clip preserves UTF-8 boundaries in error messages"
+          (let* ((u2 (cat (bytes-byte 195) (bytes-byte 169)))
+                 (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+                 (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+                 (e2 (pb/pb-msg-new s (cat "a" (rep u2 80))))
+                 (e3 (pb/pb-msg-new s (rep u3 50)))
+                 (e4 (pb/pb-msg-new s (cat "a" (rep u4 40)))))
+            (and (match e2 ((res/Err m) (and (pb/pb-valid-utf8? m) (fx< (len m) 200))) ((res/Ok _) nil))
+                 (match e3 ((res/Err m) (and (pb/pb-valid-utf8? m) (fx< (len m) 200))) ((res/Ok _) nil))
+                 (match e4 ((res/Err m) (and (pb/pb-valid-utf8? m) (fx< (len m) 200))) ((res/Ok _) nil))))))))
 
 ;; Next state of a 31-bit linear congruential generator.
 (def- lcg ((x i64)) -> i64
