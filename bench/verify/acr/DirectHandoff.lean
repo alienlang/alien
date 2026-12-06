@@ -39,11 +39,11 @@
         cache hits, misses/swaps, self-sends, TC detach, and actor reap/transfer,
         each target actor's refcount equals the exact count of active cache pins
         (0 leaks, 0 double-releases / UAF).
-   4. `ReactorUring` (multishot `io_uring` 46-bit per-ring generation tokens,
+   4. `ReactorUring` (multishot `io_uring` 44-bit per-ring generation tokens,
       owner check, closing bit `131072`, and live `io_uring -> epoll` migration,
       `src/xa_acr_reactor.aln:763-795, 828-915, 2029-2066, 3870-3880`):
       - `mkToken_bounded_inj` & `reachable_tokens_bounded`: explicit 64-bit bounds
-        (`gen < 2^46`, `fd < 2^17 - 1`, covering `fd < 65536 < 2^18`), proving
+        (`gen < 2^44`, `fd < 2^17 - 1`, covering `fd < 65536 < 2^18`), proving
         `mkToken gen fd < 2^63 < 2^64`, injectivity on bounded pairs, and that
         every reachable `watchToken` stays strictly below `2^64`.
       - `stale_cqe_rejected_on_rehome_or_reuse`: `delFd` preserves the slot's
@@ -1226,7 +1226,7 @@ theorem dest_cache_pinned_pos {nA nW : Nat} {s : CacheState nA nW}
 end KillAndDestCache
 
 /-! =========================================================================
-    Pillar 4: Multishot `io_uring` 46-Bit Per-Ring Generation, Owner Check,
+    Pillar 4: Multishot `io_uring` 44-Bit Per-Ring Generation, Owner Check,
               Closing Bit & Live `io_uring -> epoll` Migration
     ========================================================================= -/
 namespace ReactorUring
@@ -1234,8 +1234,9 @@ namespace ReactorUring
 /-- Reactor ring / shard identifier (`sb+64` owner id). -/
 abbrev RingId := Nat
 
-/-- 46-bit generation ceiling (`2^46 = 70368744177664`, `src/xa_acr_reactor.aln:773`). -/
-def MAX_GEN : Nat := 70368744177664
+/-- 44-bit generation ceiling (`2^44 = 17592186044416`): `rt_acr_uring_watch_locked` rejects
+    `gen >= 2^44` (`src/xa_acr_reactor_uring.aln`), so every stored generation stays `< 2^44`. -/
+def MAX_GEN : Nat := 17592186044416
 
 /-- Numeric FD table bound (`65536 < 2^17 - 1 < 2^18`, `src/xa_acr_reactor.aln:894`). -/
 def MAX_FD : Nat := 65536
@@ -1248,7 +1249,7 @@ def U64_LIMIT : Nat := 18446744073709551616
 
 /-- Pack `(gen, fd)` into the 64-bit `io_uring` `user_data` token:
     `(gen << 17) | (fd + 1)` (`src/xa_acr_reactor.aln:772`).
-    With `gen < 2^46` and `fd + 1 < 2^17` (covering all `fd < 65536 < 2^18`),
+    With `gen < 2^44` and `fd + 1 < 2^17` (covering all `fd < 65536 < 2^18`),
     the packed token is strictly below `2^63 < 2^64` (never colliding with
     negative `ASYNC_CANCEL` tokens) and injective on `(gen, fd)`. -/
 def mkToken (gen fd : Nat) : Nat :=

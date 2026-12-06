@@ -3170,7 +3170,7 @@ private theorem activeClearBit_le3 {v bit : Nat} (hv : v ≤ 3) : activeClearBit
   unfold activeClearBit
   split <;> split <;> omega
 
-private theorem activeClearBit_zero : activeClearBit 0 bit = 0 := by
+private theorem activeClearBit_zero {bit : Nat} : activeClearBit 0 bit = 0 := by
   unfold activeClearBit; split <;> simp
 
 /-- Inductive proof of monotonic odd client stream IDs, zero stream ID reuse, active-bit
