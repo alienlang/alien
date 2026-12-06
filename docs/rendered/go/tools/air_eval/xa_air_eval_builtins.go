@@ -553,7 +553,7 @@ func xaireBuiltinRtAlias(bname string) *string {
 		return "rt_b_equal"
 	case "cons":
 		return "rt_b_cons"
-	case "numberp":
+	case "numberp", "integerp":
 		return "rt_b_numberp"
 	case "strbufp":
 		return "rt_b_strbufp"
@@ -777,7 +777,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 					alValues(true, []any{func() any { if (dv == nil) { return true }; return nil }()}),
 				),
 			)
-		case "pairp", "stringp", "symbolp", "vecp", "mapp", "f64p", "slicep", "functionp", "pidp", "futurep":
+		case "pairp", "stringp", "symbolp", "vecp", "mapp", "f64p", "slicep", "functionp", "pidp", "futurep", "fixnump":
 			return xaireReqArity(
 				1,
 				bname,
@@ -792,6 +792,8 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 							return "string"
 						case "mapp":
 							return "map"
+						case "fixnump":
+							return "fix"
 						default:
 							return alSub(bname, 0, alWrap((alLen(bname) - 1)))
 						}

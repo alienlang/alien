@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2469,6 +2469,17 @@ func xaTrSpecOwnerKs(ks any, seen any, acc any) any {
 	}
 }
 
+// Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
+// templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+func xaTrOwnKsCons(nm any, own any, acc any) any {
+	acc1 := alCons(alCons(nm, own), acc)
+	if alTruthy(xaTrBimplNameP(nm)) {
+		return alCons(alCons(xaTrChkName(nm), own), acc1)
+	} else {
+		return acc1
+	}
+}
+
 // The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 // `io:` keys of the trait table.
 func xaTrOwnKs(ks any, ctx any, acc any) any {
@@ -2479,7 +2490,7 @@ func xaTrOwnKs(ks any, ctx any, acc any) any {
 		return xaTrOwnKs(
 			alTail(ks),
 			ctx,
-			func() any { if ((alLen(k) > 3) && alEqual(alSub(k, 0, 3), "io:")) { return alCons(alCons(alSub(k, 3, alLen(k)), alTail(xaAvlGet(k, ctx))), acc) }; return acc }(),
+			func() any { if ((alLen(k) > 3) && alEqual(alSub(k, 0, 3), "io:")) { return xaTrOwnKsCons(alSub(k, 3, alLen(k)), alTail(xaAvlGet(k, ctx)), acc) }; return acc }(),
 		)
 	}
 }

@@ -14456,6 +14456,8 @@ def xa_mod_chk_priv_loop_ex(stk, privmap, ownmod, chk_types_p):
                     return xa_mod_chk_priv_loop_ex(cons(head(args), xa_mod_push_clause_bodies(tail(args), rem)), privmap, ownmod, chk_types_p)
                 elif al_equal(hn, "__xa_setq"):
                     return xa_mod_chk_priv_loop_ex(cons(head(args), cons(nth(1, args), rem)), privmap, ownmod, chk_types_p)
+                elif al_equal(hn, "__xa_uniq"):
+                    return xa_mod_chk_priv_uniq(args, rem, privmap, ownmod, chk_types_p)
                 else:
                     return xa_mod_chk_priv_loop_ex(cons(hd, xa_rev_prepend_safe(args, rem)), privmap, ownmod, chk_types_p)
             else:
@@ -14588,7 +14590,11 @@ def xa_mod_own_of_def(lowfn, hassl, privmap):
     if al_truthy(hassl):
         return xa_mod_priv_of_fn(lowfn)
     else:
-        hit = (xa_avl_get(("__xat_own:" + lowfn), privmap) if al_truthy(xa_tr_impl_helper_p(lowfn)) else None)
+        hit = (
+            xa_avl_get(("__xat_own:" + lowfn), privmap)
+            if (al_truthy(xa_tr_impl_helper_p(lowfn)) or al_truthy(xa_tr_bimpl_name_p(lowfn)))
+            else None
+        )
         if (hit is None):
             return None
         else:

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 10 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 11 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -211,6 +211,20 @@ func xaGtypJoinAnyClaim(d1 any, d2 any, subst any) any {
 		return d1
 	} else {
 		return nil
+	}
+}
+
+// Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+// under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+func xaGtypOrRefineMem(bn any, m any) any {
+	if (alEqual(bn, "fixnump") && (alEqual(m, "int") || alEqual(m, "num"))) {
+		return "i64"
+	} else if (alEqual(bn, "integerp") && alEqual(m, "num")) {
+		return "int"
+	} else if (alEqual(bn, "f64p") && alEqual(m, "num")) {
+		return "f64"
+	} else {
+		return m
 	}
 }
 

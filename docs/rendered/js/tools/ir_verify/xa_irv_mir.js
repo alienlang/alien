@@ -1255,13 +1255,17 @@ function xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask) {
     al_truthy(xavAmirTagPtrBaseP(nth(1n, ins), vk, amask, aux))) ? (u0 | xavBit(nth(1n, ins))) : (((op === 14n) &&
     ((nth(3n, ins) === -5n) || (nth(3n, ins) === -2n) || (nth(3n, ins) === -1n)) &&
     al_truthy(xavAmirTagPtrBaseP(nth(2n, ins), vk, amask, aux))) ? (u0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirUntagHasP(aux, nth(2n, ins)))) ? (u0 | xavBit(nth(1n, ins))) : u0))));
-  const fx1 = (((op === 34n) && (nth(2n, ins) === 3n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 4n) && al_equal(al_mod(nth(2n, ins), 8n), 0n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 31n) && ((nth(2n, ins) & 7n) === 0n)) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 24n) || (op === 27n) || (op === 163n)) && (nth(1n, ins) === nth(2n, ins))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 77n) && al_equal(nth(3n, ins), 8n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 37n) &&
+  const fx1 = (((op === 34n) && (((nth(2n, ins) & 63n) >= 3n) || al_truthy(xavAmirFxHasP(aux, nth(1n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 4n) && al_equal(al_mod(nth(2n, ins), 8n), 0n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 31n) && ((nth(2n, ins) & 7n) === 0n)) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 24n) || (op === 27n) || (op === 163n)) && (nth(1n, ins) === nth(2n, ins))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 77n) &&
+    (al_equal(al_mod(nth(3n, ins), 8n), 0n) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 37n) &&
     (al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 26n) &&
     (al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 23n) || (op === 24n) || (op === 25n) || (op === 27n)) &&
     al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) &&
     al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 11n) || (op === 12n)) &&
     ((nth(2n, ins) & 7n) === 0n) &&
-    al_truthy(xavAmirFxHasP(aux, nth(1n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 14n) && ((nth(3n, ins) & 7n) === 0n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 12n) &&
+    al_truthy(xavAmirFxHasP(aux, nth(1n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 14n) && ((nth(3n, ins) & 7n) === 0n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 148n) &&
+    ((nth(5n, ins) & 7n) === 0n) &&
+    al_truthy(xavAmirFxHasP(aux, nth(2n, ins))) &&
+    ((nth(4n, ins) === 3n) || al_truthy(xavAmirFxHasP(aux, nth(3n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 12n) &&
     (nth(2n, ins) === 8n) &&
     (!(prevIns === null)) &&
     (head(prevIns) === 35n) &&
@@ -1273,7 +1277,7 @@ function xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask) {
     (head(prevIns) === 35n) &&
     (nth(1n, prevIns) === nth(2n, ins)) &&
     (nth(2n, prevIns) === 8n) &&
-    al_truthy(xavAmirHdrHasP(prevAux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : fx0)))))))))))));
+    al_truthy(xavAmirHdrHasP(prevAux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : fx0))))))))))))));
   return xavAmirPackAux(h1, fx1, u1);
 }
 
@@ -1919,13 +1923,15 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed,
       const dst = nth(1n, ins);
       const base = nth(2n, ins);
       const idx = nth(3n, ins);
+      const scale = nth(4n, ins);
       const disp = nth(5n, ins);
       const bk = xavVkGet(vk, base);
-      const ik = xavVkGet(vk, idx);
+      const ik = ((scale === 3n) ? 1n : xavVkGet(vk, idx));
+      const infx = ((scale === 3n) ? null : xavNfxP(nfx, idx));
       const k = (((bk === 2n) ||
         (ik === 2n) ||
         al_truthy(xavNfxP(nfx, base)) ||
-        al_truthy(xavNfxP(nfx, idx)) ||
+        al_truthy(infx) ||
         (!((disp & 7n) === 0n))) ? 2n : (((bk === 1n) && (ik === 1n)) ? 1n : 3n));
       return [xavVkSet(vk, dst, k), rslots, xavNfxClr(nfx, dst)];
     }

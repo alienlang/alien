@@ -510,6 +510,7 @@ function xaireBuiltinRtAlias(bname) {
       return "rt_b_cons";
     }
     case "numberp":
+    case "integerp":
     {
       return "rt_b_numberp";
     }
@@ -886,6 +887,7 @@ function xaireCallBuiltinVals(bname, vals, st) {
       case "functionp":
       case "pidp":
       case "futurep":
+      case "fixnump":
       {
         return xaireReqArity(
           1n,
@@ -905,6 +907,10 @@ function xaireCallBuiltinVals(bname, vals, st) {
                 case "mapp":
                 {
                   return "map";
+                }
+                case "fixnump":
+                {
+                  return "fix";
                 }
                 default:
                 {

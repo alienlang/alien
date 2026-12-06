@@ -502,6 +502,7 @@ function xaireBuiltinRtAlias(bname: string): string | null {
       return "rt_b_cons";
     }
     case "numberp":
+    case "integerp":
     {
       return "rt_b_numberp";
     }
@@ -878,6 +879,7 @@ export function xaireCallBuiltinVals(bname: string, vals: XaaeAnyList, st: XaaeS
       case "functionp":
       case "pidp":
       case "futurep":
+      case "fixnump":
       {
         return xaireReqArity(
           1n,
@@ -897,6 +899,10 @@ export function xaireCallBuiltinVals(bname: string, vals: XaaeAnyList, st: XaaeS
                 case "mapp":
                 {
                   return "map";
+                }
+                case "fixnump":
+                {
+                  return "fix";
                 }
                 default:
                 {

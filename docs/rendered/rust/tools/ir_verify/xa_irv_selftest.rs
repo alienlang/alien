@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 20 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 20 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -684,11 +684,76 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
     ]
 }
 
+/// Positive MIR/AIR-H fixtures 04: recent builtin closures, lea-sib scale=3, and shl>=3 compact-constant provenance.
+// local
+fn xav_air_mir_pos_group_04() -> Vec<Val> {
+    vec![
+        cons(
+            "air-h-pos-recent-builtin-clos",
+            vec![
+                sym("xa-air-mir-dump"),
+                "m4b",
+                vec![
+                    sym("air-module"),
+                    sym("m"),
+                    vec![
+                        sym("func"),
+                        sym("f"),
+                        None,
+                        sym("->"),
+                        vec![sym("val")],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            None,
+                            vec![
+                                sym("="),
+                                vec![sym("c0"), sym("val")],
+                                vec![sym("h.clo.new"), vec![sym("sym"), sym("integerp")]]
+                            ],
+                            vec![
+                                sym("="),
+                                vec![sym("c1"), sym("val")],
+                                vec![sym("h.clo.new"), vec![sym("sym"), sym("fd-open")]]
+                            ],
+                            vec![
+                                sym("="),
+                                vec![sym("c2"), sym("val")],
+                                vec![sym("h.clo.new"), vec![sym("sym"), sym("fd-mmap-ro")]]
+                            ],
+                            vec![
+                                sym("="),
+                                vec![sym("c3"), sym("val")],
+                                vec![sym("h.clo.new"), vec![sym("sym"), sym("ffi-f64-dot-ptr")]]
+                            ],
+                            vec![
+                                sym("="),
+                                vec![sym("c4"), sym("val")],
+                                vec![sym("h.clo.new"), vec![sym("sym"), sym("uring-probe")]]
+                            ],
+                            vec![sym("ret"), sym("c0")]
+                        ]
+                    ]
+                ],
+                vec![sym("air-module"), sym("m")],
+                None
+            ]
+        ),
+        xav_amir_pos("air-mir-pos-leasib-scale3-fx", "xfn_apos11", 2, true, vec![0, "xfn_apos11"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 6, 5], vec![34, 6, 3], vec![4, 0, 5], vec![148, 2, 6, 0, 3, 0], vec![3, 5, -24, 2], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-shl31-const-imul-fx", "xfn_apos12", 2, true, vec![0, "xfn_apos12"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 1, 104], vec![34, 1, 31], vec![4, 0, 5], vec![37, 0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
+    ]
+}
+
 /// Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 /// --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 pub fn xav_air_mir_positive_tests() -> Val {
     xav_amir_cat_segs(
-        vec![xav_air_mir_pos_group_01(), xav_air_mir_pos_group_02(), xav_air_mir_pos_group_03()],
+        vec![
+            xav_air_mir_pos_group_01(),
+            xav_air_mir_pos_group_02(),
+            xav_air_mir_pos_group_03(),
+            xav_air_mir_pos_group_04()
+        ],
         None
     )
 }
@@ -3109,6 +3174,18 @@ fn xav_air_neg_expected_group_06() -> XaiStrPairList {
         cons(
             "air-mir-neg-o2r37-l2-quad-undefined-numeric",
             "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"
+        ),
+        cons(
+            "air-mir-neg-leasib-scale2-raw",
+            "xfn_r16_673@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-leasib-scale3-nfx-base",
+            "xfn_r16_674@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-shl2-raw-imul",
+            "xfn_r16_675@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         )
     ]
 }
@@ -3235,14 +3312,15 @@ pub fn xav_air_mulfx_path() -> String {
     "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
 }
 
-/// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
+/// Run AIR and AIR-M4b verification on representative programs, including the funcall MV and lea-sib regressions.
 pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![
         cons("hello_pure", "examples/hello_pure.aln"),
         cons("multicore_actors", "examples/multicore_actors.aln"),
         cons("verif_targets", "bench/verify/verif_targets.aln"),
         cons("mini_alien", "bench/mini_alien.aln"),
-        cons("funcall_mv", xav_air_funcall_mv_path())
+        cons("funcall_mv", xav_air_funcall_mv_path()),
+        cons("leasib_scale3_fx", "tests/regress/fuzz_r16_leasib_scale3_fx.aln")
     ]
 }
 
@@ -3547,7 +3625,8 @@ pub fn xav_air_o2_self_test_targets() -> XaiStrPairList {
         cons("multicore_actors", "examples/multicore_actors.aln"),
         cons("verif_targets", "bench/verify/verif_targets.aln"),
         cons("mini_alien", "bench/mini_alien.aln"),
-        cons("funcall_mv", xav_air_funcall_mv_path())
+        cons("funcall_mv", xav_air_funcall_mv_path()),
+        cons("leasib_scale3_fx", "tests/regress/fuzz_r16_leasib_scale3_fx.aln")
     ]
 }
 
@@ -4170,6 +4249,26 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
+        vec![
+            sym("air"),
+            "air:leasib_scale3_fx:air",
+            "tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+            "leasib_scale3_fx_air",
+            None
+        ],
+        vec![
+            sym("air"),
+            "air:leasib_scale3_fx:m4b",
+            "tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+            "leasib_scale3_fx_m4b",
+            true
+        ],
+        vec![
+            sym("air-o2"),
+            "air:leasib_scale3_fx:o2",
+            "tests/regress/fuzz_r16_leasib_scale3_fx.aln",
+            "leasib_scale3_fx_air_o2"
+        ],
         vec![sym("gcd"), "gcd"],
         vec![sym("sh"), "sh"],
         vec![sym("neg-air"), "neg:air"]
@@ -4203,7 +4302,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                         if (al_at(renc, 0)).is_none() {
                             (None, concat("encoder cross-check failed: ", al_at(renc, 1)))
                         } else {
-                            xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+5xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string()), al_at(renc, 1))
+                            xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=", xav_list_len(xav_air_self_test_targets()).to_string(), "x2+", xav_list_len(xav_air_o2_self_test_targets()).to_string(), "xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string()), al_at(renc, 1))
                         }
                     }
                 }
