@@ -2330,7 +2330,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
-        "bench/raft/driver.aln"
+        "bench/raft/driver.aln",
+        "bench/crypto_proto/alien_arm.aln",
+        "bench/crypto_proto/run.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2384,6 +2386,8 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_compression_mutations_test.aln",
         "tests/exp_crypto_test.aln",
         "tests/exp_crypto_mem_test.aln",
+        "tests/exp_crypto_proto_test.aln",
+        "tests/exp_crypto_proto_hostile_test.aln",
         "tests/exp_webauth_test.aln",
         "tests/exp_wasm_test.aln",
         "tests/exp_wasm_e2e_test.aln",
@@ -2646,7 +2650,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["x509"]), env_s, wd, None),
         xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["gif"]), env_s, wd, None),
         xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["automata"]), env_s, wd, None),
-        xrt_cmd_job("exp-raft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raft"]), env_s, wd, None)
+        xrt_cmd_job("exp-raft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raft"]), env_s, wd, None),
+        xrt_cmd_job("exp-cryptoproto-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cryptoproto"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
