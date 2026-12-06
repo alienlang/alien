@@ -2397,8 +2397,9 @@ def xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st):
         return xa_be_x64_emit([opc, dx, ax, bx], __th_2)
 
 # Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
-# vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
-# in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+# vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
+# destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
+# pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
 def xa_be_x64_v_fast_broadcast(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
     vi = xa_be_x64_vec_info(d0_ty)
     ety = nth(0, vi)
@@ -2420,10 +2421,15 @@ def xa_be_x64_v_fast_broadcast(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
             return None
     elif (al_num_eq(tb, 32) and (al_equal(ety, "f64") or al_equal(ety, "f32"))):
         sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
-        if (sx < 0):
-            return None
+        opc = (165 if al_equal(ety, "f64") else 166)
+        if (sx >= 0):
+            return xa_be_x64_emit([opc, dx, sx], st)
+        elif al_eq(tag, sym("var")):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1)
+            return xa_be_x64_emit([opc, dx, dx], __th_2)
         else:
-            return xa_be_x64_emit([(165 if al_equal(ety, "f64") else 166), dx, sx], st)
+            return None
     elif (al_num_eq(tb, 32) and al_equal(ety, "i8")):
         sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr)
         if (sg < 0):

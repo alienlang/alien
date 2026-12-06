@@ -5010,6 +5010,14 @@
 (def- xa-obj-x64-section-payload (chunks flat-p)
   (if flat-p (xa-obj-chunks-str chunks) (xa-obj-unpack-chunks-loop (reverse chunks) nil)))
 
+;; Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
+;; relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
+;; old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+(def- xa-obj-x64-chk-sec-size (bytes sz what)
+  (if (fx= (len bytes) sz)
+    bytes
+    (error (cat "xa-emit-x64-obj-bundle: pass 2 emitted " (cat (str (len bytes)) (cat " " (cat what (cat " bytes but pass 1 sized " (str sz)))))))))
+
 ;; Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 (def- xa-emit-x64-obj-bundle-format (code-insts data-insts bss-size global-defs ext-syms opts flat-p)
   (let* ((ncode0 (xa-norm-insts code-insts))
@@ -5042,9 +5050,9 @@
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
          (cp2 (xa-obj-x64-pass2-code ncode 0 text-m data-m bss-m ext-m nil nil))
-         (text-bytes (xa-obj-x64-section-payload (car cp2) flat-p))
+         (text-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car cp2) flat-p) text-sz ".text"))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
-         (data-bytes (xa-obj-x64-section-payload (car dp2) flat-p))
+         (data-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car dp2) flat-p) data-sz ".data"))
          ;; Numeric AIR block labels (catch-return handlers) referenced by relocations get local `.Lxa_blk_<n>` defs.
          (tmap (xa-obj-map-num-trelocs (cdr cp2) text-m data-m (map) nil nil))
          (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
@@ -5076,16 +5084,15 @@
       (cons (xa-pk3-u32 73 199 135 o32))
       (cons (xa-pk-u32 i32)))))
 
-;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
+;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
+;; pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
 (def xa-inst-size-opts (ins pos tc-r15-p)
-  (if tc-r15-p
-    (let ((op (car ins)))
-      (cond
-        ((or (fx= op 70) (fx= op 71)) 7)
-        ((fx= op 150) 11)
-        ((fx= op 182) 8)
-        (t (xa-inst-size ins pos))))
-    (xa-inst-size ins pos)))
+  (let ((op (car ins)))
+    (cond
+      ((fx= op 182) 8)
+      ((and tc-r15-p (or (fx= op 70) (fx= op 71))) 7)
+      ((and tc-r15-p (fx= op 150)) 11)
+      (t (xa-inst-size ins pos)))))
 
 ;; Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
 (def xa-enc-inst-raw-opts (ins vaddr lbls acc tc-r15-p win64-p)
@@ -5409,10 +5416,10 @@
              (sym-m (xa-obj-x64-sym-map local-defs (map)))
              (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
              (cp2 (xa-obj-x64-pass2-code-opts ncode 0 text-m data-m bss-m ext-m nil nil tc-r15-p win64-p))
-             (text-bytes (xa-obj-x64-section-payload (car cp2) flat-p))
+             (text-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car cp2) flat-p) text-sz ".text"))
              (trelocs (cdr cp2))
              (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
-             (data-bytes (xa-obj-x64-section-payload (car dp2) flat-p))
+             (data-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car dp2) flat-p) data-sz ".data"))
              (drelocs (cdr dp2))
              (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
              (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))
@@ -59379,7 +59386,7 @@
    ))
 
 ;; Part 8 of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:
-;; `rt_w1x_find_byte_sse` .. `rt_w1x_skip_ws_avx` (2 routines), verbatim in template order.
+;; `rt_w1x_find_byte_sse`, verbatim in template order.
 (def- xa-air-rt-w1d-simd-part-08 ()
   '(
     ;; SSE2 first index >= start of byte `target` as a fixnum val (-1 when absent): 32 bytes per iteration (two
@@ -59454,7 +59461,12 @@
                   (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
               (ret (i64->val -8)))))
         (portable (ret (i64->val -8)))))
+   ))
 
+;; Part 8b of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:
+;; `rt_w1x_skip_ws_avx`, verbatim in template order.
+(def- xa-air-rt-w1d-simd-part-08b ()
+  '(
     ;; AVX2 bytes-skip-ws from pos (slen - pos >= 32): 32-byte blocks matched against the 9/10/13/32 splats of
     ;; rt_d_simd_ws, then one overlapping block ending at slen with the already-scanned bytes masked off.
     (routine "rt_w1x_skip_ws_avx" ((sp ptr) (pos i64) (slen i64)) -> (val)
@@ -59483,6 +59495,31 @@
                               (load i64 hm (shl (- pos last) 3)))))
                 (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ last (ctz m)) 3)))))))
             (vzeroupper)
+            (ret (fix-word (shl slen 3)))))
+        ;; Windows x64 allocates only xmm0..xmm5 (xmm6..xmm15 are callee-saved), too few to keep the four 32-byte
+        ;; splats and the loop vector of the x86-64 arm in registers, and a spilled 256-bit vector has no lowering:
+        ;; the AArch64 scheme on 16-byte SSE2 blocks (128-bit values may be spilled), with pmovmskb in place of SMAXV.
+        (windows
+          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_ws"))))
+                 (k0 (vec i8 16) (vload (vec i8 16) tb 0))
+                 (k1 (vec i8 16) (vload (vec i8 16) tb 32))
+                 (k2 (vec i8 16) (vload (vec i8 16) tb 64))
+                 (k3 (vec i8 16) (vload (vec i8 16) tb 96))
+                 (cur ptr (ptr+ sp pos)))
+            (while (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) cur 0))
+                     (m i64 (xor (vmask (vor (vor (veq v k0) (veq v k1)) (vor (veq v k2) (veq v k3)))) 65535)))
+                (if (!= m 0)
+                  (ret (fix-word (shl (+ pos (ctz m)) 3)))))
+              (set! cur (ptr+ cur 16))
+              (set! pos (+ pos 16)))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 16))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (m i64 (and (xor (vmask (vor (vor (veq v k0) (veq v k1)) (vor (veq v k2) (veq v k3)))) 65535)
+                              (load i64 hm (shl (- pos last) 3)))))
+                (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
             (ret (fix-word (shl slen 3)))))
         ;; AArch64 (NEON, slen - pos >= 16): 16-byte blocks matched against the first 16 bytes of each 9/10/13/32 splat
         ;; row (SMAXV tests for an all-whitespace block), then one overlapping block ending at slen with the
@@ -59570,6 +59607,36 @@
                        (m i64 (and (vmask acc) (load i64 hm (shl (- pos last) 3)))))
                   (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ last (ctz m)) 3))))))))
             (vzeroupper)
+            (ret (fix-word (shl slen 3)))))
+        ;; Windows x64 allocates only xmm0..xmm5, too few for the eleven 32-byte delimiter splats of the x86-64 arm:
+        ;; the AArch64 range+eq classifier on 16-byte SSE2 blocks (as rt_b_bytes_scan_atom's own 16-byte loop), every
+        ;; candidate byte of the pmovmskb mask confirmed in rt_d_lut_delim, then the masked overlapping tail block.
+        (windows
+          (let* ((ak ptr (i64->ptr (val->i64 (data "rt_d_simd_atom_k"))))
+                 (k211 (vec i8 16) (vload (vec i8 16) ak 0))
+                 (k59 (vec i8 16) (vload (vec i8 16) ak 32))
+                 (k96 (vec i8 16) (vload (vec i8 16) ak 64))
+                 (lut ptr (i64->ptr (val->i64 (data "rt_d_lut_delim")))))
+            (while (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) sp pos))
+                     (m i64 (vmask (vor (vor (vadd v k211) v) (vor (veq v k59) (veq v k96))))))
+                (while (!= m 0)
+                  (let ((idx i64 (+ pos (ctz m))))
+                    (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                      (ret (fix-word (shl idx 3))))
+                    (set! m (and m (- m 1))))))
+              (set! pos (+ pos 16)))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 16))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (m i64 (and (vmask (vor (vor (vadd v k211) v) (vor (veq v k59) (veq v k96))))
+                                 (load i64 hm (shl (- pos last) 3)))))
+                (while (!= m 0)
+                  (let ((idx i64 (+ last (ctz m))))
+                    (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                      (ret (fix-word (shl idx 3))))
+                    (set! m (and m (- m 1)))))))
             (ret (fix-word (shl slen 3)))))
         (aarch64
           (let* ((ak ptr (i64->ptr (val->i64 (data "rt_d_simd_atom_k"))))
@@ -59783,6 +59850,21 @@
                     (set! mb (and mb (- mb 1)))))
                 (storex i8 dp bi 1 0 (trunc i8 ob)))
               (set! bi (+ bi 1)))))
+        ;; Windows x64 allocates only xmm0..xmm5 and passes mn and mx on the stack: the two splats, the two scalar
+        ;; bounds the tail keeps live, a loaded vector and its compare temps exceed that budget and would spill a
+        ;; 256-bit value (which has no lowering), so every mask byte is refined with the x86-64 arm's scalar tail.
+        (windows
+          (let ((bi i64 0))
+            (while (< bi nb)
+              (let ((mb i64 (zext i64 (loadx i8 mp bi 1 0))) (base i64 (+ lo (shl bi 3))) (ob i64 0))
+                (while (!= mb 0)
+                  (let* ((tz i64 (ctz mb)) (idx i64 (+ base tz)))
+                    (if (u>= idx vn) (tailcall "rt_prim_oob"))
+                    (let ((x f64 (loadx f64 vp idx 8 0)))
+                      (set! ob (or ob (shl (and (select (f>= x mn) 1 0) (select (f<= x mx) 1 0)) tz))))
+                    (set! mb (and mb (- mb 1)))))
+                (storex i8 dp bi 1 0 (trunc i8 ob)))
+              (set! bi (+ bi 1)))))
         (portable (ret))))
 
     ;; AVX2 8-lane/iter bitmask refinement for x < mx (100% NaN-safe via ordered mx > x: 1 vcmppd per 4 f64s!).
@@ -59830,6 +59912,7 @@
           (xa-air-rt-w1d-simd-part-06)
           (xa-air-rt-w1d-simd-part-07)
           (xa-air-rt-w1d-simd-part-08)
+          (xa-air-rt-w1d-simd-part-08b)
           (xa-air-rt-w1d-simd-part-09)
           (xa-air-rt-w1d-simd-filter-i32)
           (xa-air-rt-w1d-simd-mask-f64)))
@@ -66112,6 +66195,54 @@
               (ret (i64->val (or cur 5))))))))
    ))
 
+;; Windows x64 one-row gather-dot loop of rt_w1d_f32_dots (src/xa_air_rt_w1_data_bytes.aln, kept here for that file's
+;; size cap): Win64 allocates only xmm0..xmm5, so the x86-64 arm's eight 8-lane accumulators spill and a spilled
+;; 256-bit value has no lowering. Each row keeps its own two accumulators (the same 16 canonical lanes, f64 reduction
+;; xa-air-rt-w1d-f32-red-x64 and unfused tail), so every result is bit-identical to the x86-64 arm.
+(def xa-air-rt-w1d-f32-dots-win ()
+  (list 'windows
+    (list 'let '((has i64 (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0))
+                 (rb4 i64 (shl rs 2))
+                 (lim16 i64 (and dim -16))
+                 (i i64 0))
+      '(if (== has 0)
+         (progn
+           (while (< i cnt)
+             (let ((r i64 (if (== idp 0) (+ start i) (sext i64 (loadx i32 (i64->ptr idp) i 4 0)))))
+               (storex f64 (i64->ptr op) i 8 0 (call "rt_w1d_f32_dot32_sc" qp (+ fp (* r rb4)) dim)))
+             (set! i (+ i 1)))
+           (ret)))
+      (list 'while '(< i cnt)
+        (list 'let* '((r0 i64 (if (== idp 0) (+ start i) (sext i64 (loadx i32 (i64->ptr idp) i 4 0))))
+                      (pa ptr (i64->ptr (+ fp (* r0 rb4))))
+                      (pq ptr (i64->ptr qp))
+                      (a0 (vec f32 8) (vzero (vec f32 8)))
+                      (a1 (vec f32 8) (vzero (vec f32 8)))
+                      (k i64 0)
+                      (da f64 (f 0.0)))
+          '(while (< k lim16)
+             (set! a0 (vfma (vload (vec f32 8) pa 0) (vload (vec f32 8) pq 0) a0))
+             (set! a1 (vfma (vload (vec f32 8) pa 32) (vload (vec f32 8) pq 32) a1))
+             (set! pq (ptr+ pq 64))
+             (set! pa (ptr+ pa 64))
+             (set! k (+ k 16)))
+          '(if (<= (+ k 8) dim)
+             (progn
+               (set! a0 (vfma (vload (vec f32 8) pa 0) (vload (vec f32 8) pq 0) a0))
+               (set! pq (ptr+ pq 32))
+               (set! pa (ptr+ pa 32))
+               (set! k (+ k 8))))
+          (xa-air-rt-w1d-f32-red-x64 'a0 'a1 'da)
+          '(vzeroupper)
+          '(while (< k dim)
+             (set! da (fadd da (fmul (f32->f64 (load f32 pq 0)) (f32->f64 (load f32 pa 0)))))
+             (set! pq (ptr+ pq 4))
+             (set! pa (ptr+ pa 4))
+             (set! k (+ k 1)))
+          '(storex f64 (i64->ptr op) i 8 0 da)
+          '(set! i (+ i 1))))
+      '(ret))))
+
 ;;; ============================================================================
 ;;; xa_air_rt_w1_data_pvec.aln - M4b Wave 1 Data, Group D
 ;;; in Alien-S v2: packed typed vectors (i64, f64, f32, i32, u8), FBIP in-place
@@ -71525,7 +71656,7 @@
 
 ;; Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 ;; canonical order (x86-64 form).
-(def- xa-air-rt-w1d-f32-red-x64 (lo hi dst)
+(def xa-air-rt-w1d-f32-red-x64 (lo hi dst)
   (list 'let* (list (list 'sv '(vec f32 8) (list 'vadd lo hi))
                     '(wv (vec f64 4) (vadd (vwiden (vec f64 4) (vget (vec f32 4) sv 0))
                                            (vwiden (vec f64 4) (vget (vec f32 4) sv 1))))
@@ -71681,6 +71812,7 @@
       '(attrs noguard)
       (list 'impl
         (xa-air-rt-w1d-f32-dots-x64)
+        (xa-air-rt-w1d-f32-dots-win)
         (xa-air-rt-w1d-f32-dots-a64)
         '(portable
            (let ((rb4 i64 (shl rs 2))
@@ -130401,8 +130533,9 @@ zE U2 ^ !zE0 #AA
       (t (->> st (xa-be-x64-emit (list 164 dx cx)) (xa-be-x64-emit (list opc dx ax bx)))))))
 
 ;; Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
-;; vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
-;; in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+;; vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
+;; destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
+;; pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
 (def xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
@@ -130419,8 +130552,17 @@ zE U2 ^ !zE0 #AA
          ((fx= tb 16) (xa-be-x64-emit (list 168 dx dx) st))
          (t nil)))
       ((and (fx= tb 32) (or (equal ety "f64") (equal ety "f32")))
-       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
-         (if (fx< sx 0) nil (xa-be-x64-emit (list (if (equal ety "f64") 165 166) dx sx) st))))
+       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr))
+             (opc (if (equal ety "f64") 165 166)))
+         (cond
+           ((fx>= sx 0) (xa-be-x64-emit (list opc dx sx) st))
+           ;; Win64 passes a fifth f64 argument on the stack and allocates only xmm0..xmm5, so the scalar may be
+           ;; spilled: splat it from the destination register after loading it there (no scratch register).
+           ((eq tag 'var)
+            (->> st
+              (xa-be-x64-load-op-xmm src-op dx loc-map vmap fr nil)
+              (xa-be-x64-emit (list opc dx dx))))
+           (t nil))))
       ((and (fx= tb 32) (equal ety "i8"))
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
          (if (fx< sg 0) nil (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list 133 dx dx))))))
@@ -203578,7 +203720,7 @@ zE U2 ^ !zE0 #AA
 ;; that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
 ;; effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
 ;; A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
-;; re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+;; re-check marks (`xa-gtyp-tp-marked-p`, or `xa-gtyp-tp-nmarked-p` in the negative reading) claim too. A function's own parameters are negative: they only constrain
 ;; what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
 ;; a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 (def xa-gtyp-eff-claim-p (stk subst n)
@@ -203602,7 +203744,8 @@ zE U2 ^ !zE0 #AA
       (xa-gtyp-claim-push-g name (cdr args) pos (+ idx 1) subst rem1))))
 
 ;; Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
-;; and parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`).
+;; parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
+;; user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
 (def xa-gtyp-eff-claim-pol-p (stk subst n)
   (if (null stk)
     nil
@@ -203613,7 +203756,7 @@ zE U2 ^ !zE0 #AA
       (cond
         ((> n (* 4 (xa-gtyp-size-lim))) t)
         ((null (pairp t0))
-         (if (and pos (stringp t0) (xa-gtyp-nom-claim-p t0 subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
+         (if (and (stringp t0) (xa-gtyp-nom-pol-claim-p t0 pos subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "eff")
          (if (and pos (xa-gtyp-eff-definite-p t0)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "fn")
@@ -203622,14 +203765,16 @@ zE U2 ^ !zE0 #AA
            (xa-gtyp-eff-claim-pol-p (cons (cons (nth 2 t0) pos) (xa-gtyp-claim-push-pol (nth 1 t0) (not pos) rem))
              subst (+ n 1))))
         ((or (equal (car t0) "g") (equal (car t0) "m"))
-         (if (and pos (xa-gtyp-nom-claim-p t0 subst))
+         (if (xa-gtyp-nom-pol-claim-p t0 pos subst)
            t
            (let ((lits (xa-nth-safe 3 t0)))
              (xa-gtyp-eff-claim-pol-p
                (xa-gtyp-claim-push-g (nth 1 t0) (nth 2 t0) pos 0 subst (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
                subst (+ n 1)))))
         ((equal (car t0) "tp")
-         (if (and pos (xa-gtyp-tp-marked-p (nth 1 t0) subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
+         (if (if pos (xa-gtyp-tp-marked-p (nth 1 t0) subst) (xa-gtyp-tp-nmarked-p (nth 1 t0) subst))
+           t
+           (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
            (xa-gtyp-eff-claim-pol-p (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem) subst (+ n 1))))
@@ -203716,10 +203861,12 @@ zE U2 ^ !zE0 #AA
         (xa-gtyp-eff-erase-args-bad-p name mode (cdr args) (+ idx 1) subst)))))
 
 ;; Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-;; contravariant definite effect claim.
+;; contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+;; (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 (def xa-gtyp-eff-erase-bad-p (t1 subst)
   (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
-       (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)))
+       (or (xa-gtyp-eff-erase-args-bad-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
+           (xa-gtyp-erase-neg-p t1 subst))))
 
 ;; Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,
 ;; as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`, or `(pick x r)` of
@@ -203780,7 +203927,21 @@ zE U2 ^ !zE0 #AA
 ;; `" ?eclaims"` (`xa-gtyp-claim-noms`): one of its declared fields, such as the `r` of
 ;; `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
 (def xa-gtyp-nom-claim-p (t0 subst)
-  (let ((tbl (if (null subst) nil (get subst " ?eclaims"))))
+  (xa-gtyp-nom-tbl-claim-p t0 " ?eclaims" subst))
+
+;; True when the user nominal `t0` names is in the NEGATIVE effect-claim table (`" ?enclaims"`): a declared field owes
+;; an obligation its holder must supply, as `(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))` makes every caller of
+;; `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
+(def xa-gtyp-nom-negclaim-p (t0 subst)
+  (xa-gtyp-nom-tbl-claim-p t0 " ?enclaims" subst))
+
+;; The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
+(def xa-gtyp-nom-pol-claim-p (t0 pos subst)
+  (if pos (xa-gtyp-nom-claim-p t0 subst) (xa-gtyp-nom-negclaim-p t0 subst)))
+
+;; True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
+(def xa-gtyp-nom-tbl-claim-p (t0 key subst)
+  (let ((tbl (if (null subst) nil (get subst key))))
     (and (not (null tbl))
       (let ((nm (xa-gtyp-claim-nom-name t0)))
         (and (not (null nm)) (not (null (get tbl nm))))))))
@@ -203789,6 +203950,12 @@ zE U2 ^ !zE0 #AA
 ;; for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
 (def xa-gtyp-tp-marked-p (nm subst)
   (let ((ms (if (null subst) nil (get subst " ?efftp"))))
+    (and (not (null ms)) (xa-sb-has-p nm ms))))
+
+;; True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
+;; a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+(def xa-gtyp-tp-nmarked-p (nm subst)
+  (let ((ms (if (null subst) nil (get subst " ?effntp"))))
     (and (not (null ms)) (xa-sb-has-p nm ms))))
 
 ;; Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
@@ -203949,20 +204116,23 @@ zE U2 ^ !zE0 #AA
   (let ((tbl (xa-gtyp-tvar-noms keys st0)))
     (if (null tbl) st0 (put st0 " ?tvar" tbl))))
 
-;; `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
-;; `" ?eclaims"` when one qualifies.
+;; `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
+;; `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
 (def xa-gtyp-with-claim-noms (keys st0)
-  (let ((tbl (xa-gtyp-claim-noms keys st0)))
-    (if (null tbl) st0 (put st0 " ?eclaims" tbl))))
+  (let* ((tbls (xa-gtyp-claim-noms keys st0))
+         (st1 (if (null (car tbls)) st0 (put st0 " ?eclaims" (car tbls)))))
+    (if (null (cdr tbls)) st1 (put st1 " ?enclaims" (cdr tbls)))))
 
-;; Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
-;; ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
-;; type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
-;; or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+;; Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
+;; struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
+;; (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
+;; `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
+;; for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
+;; to a joint fixpoint over the finite set of declarations.
 (def xa-gtyp-claim-noms (keys st0)
   (let ((decls (xa-gtyp-claim-decls keys st0 nil))
         (tvtbl (xa-sb-get-val " ?tvar" st0)))
-    (if (null decls) nil (xa-gtyp-claim-fix decls nil tvtbl))))
+    (if (null decls) (cons nil nil) (xa-gtyp-claim-fix decls nil nil tvtbl))))
 
 ;; `(name . field-types)` for every user nominal recorded under `" ?typmeta:<name>"` among `keys` of `st0` (an
 ;; ADT's variants flattened), its field types evaluated with `xa-gtyp-claim-tmap`.
@@ -203987,21 +204157,31 @@ zE U2 ^ !zE0 #AA
     ((stringp (car tps)) (xa-gtyp-claim-tmap (cdr tps) (xa-avl-put (car tps) (list "tp" (car tps)) acc)))
     (t (xa-gtyp-claim-tmap (cdr tps) acc))))
 
-;; Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
-;; it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
-(def xa-gtyp-claim-fix (decls tbl tvtbl)
-  (let ((r (xa-gtyp-claim-pass decls tbl tvtbl nil nil)))
-    (if (nth 0 r) (xa-gtyp-claim-fix (nth 2 r) (nth 1 r) tvtbl) tbl)))
+;; Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
+;; every pending declaration's fields both ways under the current tables, enters it into the table of each reading
+;; that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
+;; per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
+(def xa-gtyp-claim-fix (decls ptbl ntbl tvtbl)
+  (let ((r (xa-gtyp-claim-pass decls ptbl ntbl tvtbl nil nil)))
+    (if (nth 0 r) (xa-gtyp-claim-fix (nth 3 r) (nth 1 r) (nth 2 r) tvtbl) (cons ptbl ntbl))))
 
-;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`.
-(def xa-gtyp-claim-pass (decls tbl tvtbl moved pend)
+;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
+(def xa-gtyp-claim-pass (decls ptbl ntbl tvtbl moved pend)
   (if (null decls)
-    (list moved tbl pend)
+    (list moved ptbl ntbl pend)
     (let* ((d (car decls))
-           (s0 (xa-avl-put " ?eclaims" tbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
-      (if (xa-gtyp-eff-claim-p (cdr d) s0 0)
-        (xa-gtyp-claim-pass (cdr decls) (xa-avl-put (car d) t tbl) tvtbl t pend)
-        (xa-gtyp-claim-pass (cdr decls) tbl tvtbl moved (cons d pend))))))
+           (nm (car d))
+           (s0 (xa-avl-put " ?enclaims" ntbl
+                 (xa-avl-put " ?eclaims" ptbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
+           (p0 (not (null (xa-sb-get-val nm ptbl))))
+           (n0 (not (null (xa-sb-get-val nm ntbl))))
+           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0)))
+           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)))
+           (moved1 (or moved (and p1 (not p0)) (and n1 (not n0)))))
+      (xa-gtyp-claim-pass (cdr decls)
+        (if (and p1 (not p0)) (xa-avl-put nm t ptbl) ptbl)
+        (if (and n1 (not n0)) (xa-avl-put nm t ntbl) ntbl)
+        tvtbl moved1 (if (and p1 n1) pend (cons d pend))))))
 
 ;;; Generic re-check (Wave-T9B): a generic body may cast a value of unknown type into one of its type parameters
 ;;; (`(def (sneak A) ((x A) (y any)) -> A y)`), which the body check alone accepts. A call instantiating such a
@@ -204009,13 +204189,14 @@ zE U2 ^ !zE0 #AA
 ;;; (`xa-gtyp-tp-marked-p`), so the cast is refused exactly where it would forge a `(Router !pure)`.
 
 ;; Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
-;; effect claim.
-(def xa-gtyp-eff-tp-bound (tps tmap subst acc)
+;; effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
+(def xa-gtyp-eff-tp-bound (tps tmap subst acc neg)
   (if (null tps)
     acc
     (let* ((hit (xa-avl-get (car tps) tmap))
-           (hot (and (not (null hit)) (not (null (cdr hit))) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0))))
-      (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc)))))
+           (hot (and (not (null hit)) (not (null (cdr hit)))
+                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0)))))
+      (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc) neg))))
 
 ;; Type parameters among `tps` through which a value can flow from the generic back to its caller, judged on the
 ;; generic's raw signature `ghit` (`(params . ret)`): those occurring in the result type, in a parameter of a
@@ -204122,17 +204303,20 @@ zE U2 ^ !zE0 #AA
 
 ;; Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
 ;; claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
-;; one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+;; one of them is refused, or with `neg` as owing a negative effect obligation (`" ?effntp"`), so a body letting one
+;; escape into `any` is refused. A generic declaring no result type is checked against the result inferred for its body
 ;; (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
-;; is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
-;; (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
-;; `state` has a budget.
-(def xa-gtyp-eff-tp-recheck (fn frec ghit tpavl state w)
+;; is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
+;; marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
+;; `w`, advanced by the re-check when `state` has a budget.
+(def xa-gtyp-eff-tp-recheck (fn frec ghit tpavl neg state w)
   (let* ((st0a (vec-ref state 3))
          (funs (vec-ref state 1))
          (grtbl (vec-ref state 5))
          (wlim (vec-ref state 8))
-         (st0 (xa-sb-put " ?efftp" tpavl (xa-sb-put (cat " ?efftp-active:" fn) tpavl st0a)))
+         (st0 (if neg
+                (xa-sb-put " ?efftp" nil (xa-sb-put " ?effntp" tpavl (xa-sb-put (cat " ?effntp-active:" fn) tpavl st0a)))
+                (xa-sb-put " ?effntp" nil (xa-sb-put " ?efftp" tpavl (xa-sb-put (cat " ?efftp-active:" fn) tpavl st0a)))))
          (rawps (car ghit))
          (fntps (xa-sb-get-val (cat " ?gfntp:" fn) st0))
          (sktmap (xa-gtyp-ret-only-tmap fn rawps st0 (if (null fntps) nil (xa-gtyp-skolem-tmap fntps nil))))
@@ -204154,21 +204338,23 @@ zE U2 ^ !zE0 #AA
 
 ;; At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 ;; (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
-;; instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
-;; body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
-;; so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
-;; work clock advanced in a sandbox.
+;; instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
+;; negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
+;; them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
+;; compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
+;; are inferred. Returns `dyn`, its work clock advanced in a sandbox.
 (def xa-gtyp-eff-tp-chk-call (hn tps tmap state dyn)
   (if (or (null tps) (not (null (vec-ref state 6))))
     dyn
     (let* ((st0 (vec-ref state 3))
            (ghit (xa-sb-get-val (cat " ?gfn:" hn) st0))
            (grhit (if (or (null ghit) (not (null (cdr ghit)))) nil (xa-sb-get-val hn (vec-ref state 5))))
-           (bound (if (null ghit) nil (xa-gtyp-eff-tp-bound (xa-gtyp-tp-out-filter tps ghit grhit nil) tmap (car dyn) nil)))
+           (bound (if (null ghit) nil (xa-gtyp-eff-tp-bound (xa-gtyp-tp-out-filter tps ghit grhit nil) tmap (car dyn) nil nil)))
+           (nbound (if (null ghit) nil (xa-gtyp-eff-tp-bound tps tmap (car dyn) nil t)))
            (funs (vec-ref state 1))
            (frec (if (null funs) nil (get funs hn))))
       (cond
-        ((null bound) dyn)
+        ((and (null bound) (null nbound)) dyn)
         ((or (null frec) (null (nth 3 frec)))
          (error
            (cat "Capability error in "
@@ -204176,12 +204362,20 @@ zE U2 ^ !zE0 #AA
                (cat ": generic " (cat hn
                  (cat " is defined in a separately compiled unit, so its body cannot be re-checked for the "
                    "effect-carrying instantiation of its type parameters; compile the units together")))))))
-        (t
-         (let ((prev (xa-sb-get-val (cat " ?efftp-active:" hn) st0)))
-           (if (xa-gtyp-str-list-in-avl-p bound prev)
-             dyn
-             (let ((w (xa-gtyp-eff-tp-recheck hn frec ghit (xa-str-list-to-avl bound prev) state (cdr dyn))))
-               (if (null (vec-ref state 8)) dyn (cons (car dyn) w))))))))))
+        (t (xa-gtyp-eff-tp-recheck-if hn frec ghit nbound t state
+             (xa-gtyp-eff-tp-recheck-if hn frec ghit bound nil state dyn)))))))
+
+;; Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
+;; as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+;; `dyn`, its work clock advanced in a sandbox.
+(def xa-gtyp-eff-tp-recheck-if (hn frec ghit bound neg state dyn)
+  (if (null bound)
+    dyn
+    (let ((prev (xa-sb-get-val (cat (if neg " ?effntp-active:" " ?efftp-active:") hn) (vec-ref state 3))))
+      (if (xa-gtyp-str-list-in-avl-p bound prev)
+        dyn
+        (let ((w (xa-gtyp-eff-tp-recheck hn frec ghit (xa-str-list-to-avl bound prev) neg state (cdr dyn))))
+          (if (null (vec-ref state 8)) dyn (cons (car dyn) w)))))))
 
 ;; `dyn` with an instantiation `tmap` of generic `nm` (type parameters `tps`), a direct call or a first-class
 ;; reference, recorded under `" ?efftp-refs"` in its substitution, so `xa-gtyp-eff-tp-drain` re-checks the body
@@ -204590,12 +204784,14 @@ zE U2 ^ !zE0 #AA
         ((and (stringp t1) (stringp t2)) (xa-gtyp-unify-strs t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-h-h t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "h") (stringp t2))
-         (if (xa-gtyp-het-compat-str-p t1 t2) (xa-gtyp-unify-loop-n rem subst n) (cons nil subst)))
+         (if (and (xa-gtyp-het-compat-str-p t1 t2) (null (xa-gtyp-eff-claim-neg-p t1 subst)))
+           (xa-gtyp-unify-loop-n rem subst n)
+           (cons nil subst)))
         ((and (stringp t1) (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-str-h t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "g")) (xa-gtyp-unify-h-g t1 t2 rem subst n))
         ((and (pairp t1) (equal (car t1) "g") (pairp t2) (equal (car t2) "h")) (xa-gtyp-unify-g-h t1 t2 rem subst n))
         ((and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m")) (stringp t2))
-         (if (xa-gtyp-gradual-compat-p t1 t2)
+         (if (and (xa-gtyp-gradual-compat-p t1 t2) (null (xa-gtyp-erase-neg-p t1 subst)))
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
         ((and (stringp t1) (pairp t2) (or (equal (car t2) "g") (equal (car t2) "m")))
@@ -204659,13 +204855,15 @@ zE U2 ^ !zE0 #AA
     (if (car r) (xa-gtyp-unify-loop-n rem (cdr r) n) (cons nil subst))))
 
 ;; `unify-loop-n` bare-name/bare-name arm: identical, numeric-widenable, symbol-widenable, or the handful of accepted
-;; vec/struct, list/pair relations unify, and a bare `vec` never satisfies a struct's own field claims.
+;; vec/struct, list/pair relations unify; a bare `vec` never satisfies a struct's own field claims, and a struct owing
+;; a negative effect obligation never passes for a bare `vec` (whose reads are `any`).
 (def- xa-gtyp-unify-strs (t1 t2 rem subst n)
   (cond
     ((equal t1 t2) (xa-gtyp-unify-loop-n rem subst n))
     ((xa-gtyp-num-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
     ((xa-sym-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
     ((and (equal t1 "vec") (xa-typ-is-struct-p t2) (xa-gtyp-nom-claim-p t2 subst)) (cons nil subst))
+    ((and (equal t2 "vec") (xa-typ-is-struct-p t1) (xa-gtyp-nom-negclaim-p t1 subst)) (cons nil subst))
     ((or (and (xa-typ-is-struct-p t1) (equal t2 "vec"))
        (and (xa-typ-is-struct-p t2) (equal t1 "vec"))
        (and (equal t1 "list") (equal t2 "pair"))
@@ -204922,21 +205120,26 @@ zE U2 ^ !zE0 #AA
 ;; Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
 ;; sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
 ;; (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
-;; effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
-;; `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
+;; effect-claim tables (`" ?eclaims"`, `" ?enclaims"`) and the type parameters a generic re-check marks
+;; (`" ?efftp"`, `" ?effntp"`), all read by `xa-gtyp-eff-claim-pol-p`. Unification variable ids are fixnums, so the string keys
+;; never meet a binding.
 (def xa-gtyp-init-dyn (st0 wlim w)
   (let ((gid (if (null wlim) 1 w)))
     (if (null st0)
       (cons nil gid)
       (let* ((cl (xa-sb-get-val " ?eclaims" st0))
+             (ncl (xa-sb-get-val " ?enclaims" st0))
              (tv (xa-sb-get-val " ?tvar" st0))
              (mk (xa-sb-get-val " ?efftp" st0))
+             (nmk (xa-sb-get-val " ?effntp" st0))
              (ec (xa-sb-get-val " ?effcov" st0))
-             (s1 (xa-avl-put " ?st0" st0 nil))
+             (s0 (xa-avl-put " ?st0" st0 nil))
+             (s1 (if (null ncl) s0 (xa-avl-put " ?enclaims" ncl s0)))
              (s2 (if (null cl) s1 (xa-avl-put " ?eclaims" cl s1)))
              (s3 (if (null tv) s2 (xa-avl-put " ?tvar" tv s2)))
-             (s4 (if (null ec) s3 (xa-avl-put " ?effcov" ec s3))))
-        (cons (if (null mk) s4 (xa-avl-put " ?efftp" mk s4)) gid)))))
+             (s4 (if (null ec) s3 (xa-avl-put " ?effcov" ec s3)))
+             (s5 (if (null nmk) s4 (xa-avl-put " ?effntp" nmk s4))))
+        (cons (if (null mk) s5 (xa-avl-put " ?efftp" mk s5)) gid)))))
 
 ;; True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 ;; compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
@@ -205926,8 +206129,8 @@ zE U2 ^ !zE0 #AA
       ((and (null d1) (pairp d2) (equal (car d2) "eff")) (xa-gtyp-join-cont d2 kstk dyn n1 strict-p))
       ((and (null d2) (pairp d1) (equal (car d1) "eff")) (xa-gtyp-join-cont d1 kstk dyn n1 strict-p))
       ((or (null d1) (null d2)) (xa-gtyp-join-cont (xa-gtyp-join-any-claim d1 d2 subst) kstk dyn n1 strict-p))
-      ((equal d1 "nil") (xa-gtyp-join-cont (xa-gtyp-join-nil-with d2 strict-p) kstk dyn n1 strict-p))
-      ((equal d2 "nil") (xa-gtyp-join-cont (xa-gtyp-join-nil-with d1 strict-p) kstk dyn n1 strict-p))
+      ((equal d1 "nil") (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (xa-gtyp-join-nil-with d2 strict-p) d1 d2 subst) kstk dyn n1 strict-p))
+      ((equal d2 "nil") (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (xa-gtyp-join-nil-with d1 strict-p) d1 d2 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (equal (car d1) "?") (pairp d2) (equal (car d2) "?"))
        (xa-gtyp-join-eval (nth 1 d1) (nth 1 d2) (cons (list 4 (and (xa-nth-safe 2 d1) (xa-nth-safe 2 d2))) kstk) dyn n1 strict-p))
       ((and (pairp d1) (equal (car d1) "?"))
@@ -205964,7 +206167,7 @@ zE U2 ^ !zE0 #AA
       ((or (xa-gtyp-vn-p d1) (xa-gtyp-vn-p d2))
        (xa-gtyp-join-cont (xa-gtyp-join-vn d1 d2 subst) kstk dyn n1 strict-p))
       ((and (stringp d1) (stringp d2))
-       (xa-gtyp-join-cont (xa-gtyp-join-strs d1 d2) kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (xa-gtyp-join-strs d1 d2) d1 d2 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "tp") (equal (car d2) "tp"))
        (xa-gtyp-join-cont (xa-gtyp-join-tp-tp d1 d2) kstk dyn n1 strict-p))
       ((or (and (xa-gtyp-vec-tp-p d1) (xa-gtyp-vec-any-p d2 subst))
@@ -206003,7 +206206,7 @@ zE U2 ^ !zE0 #AA
               (cat "Strict type error: branches join function types "
                 (cat (xa-gtyp-fmt-eval d1 subst nil)
                   (cat " and " (cat (xa-gtyp-fmt-eval d2 subst nil) " whose parameter types admit no common argument"))))))
-           (t (xa-gtyp-join-cont "fn" kstk dyn n1 strict-p)))))
+           (t (xa-gtyp-join-cont (xa-gtyp-join-keep-neg "fn" d1 d2 subst) kstk dyn n1 strict-p)))))
       ((and (stringp d2) (pairp d1) (or (equal (car d1) "g") (equal (car d1) "m")) (xa-gtyp-gradual-compat-p d1 d2))
        (xa-gtyp-join-cont
          (cond
@@ -206045,7 +206248,7 @@ zE U2 ^ !zE0 #AA
       ;; The other shapes: the side the other unifies into, with its bottom slots filled (`xa-gtyp-bot-keep`).
       (t
        (let ((jr (xa-gtyp-join-eval-fallback d1 d2 dyn)))
-         (xa-gtyp-join-cont (car jr) kstk (cdr jr) n1 strict-p))))))
+         (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (car jr) d1 d2 subst) kstk (cdr jr) n1 strict-p))))))
 
 ;; Join arm for two bare type names: numeric lattice, pair/list -> list, vec/struct -> vec, else nil.
 (def- xa-gtyp-join-strs (d1 d2)
@@ -206121,13 +206324,15 @@ zE U2 ^ !zE0 #AA
         (t
          (xa-gtyp-join-cont (xa-gtyp-mk-opt-k val (nth 1 fr)) rem dyn n strict-p))))))
 
-;; Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
+;; Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+;; except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
 (def xa-gtyp-join2 (t1 t2 dyn)
-  (xa-gtyp-join-eval t1 t2 nil dyn 0 nil))
+  (xa-gtyp-join-top-keep-neg t1 t2 (xa-gtyp-join-eval t1 t2 nil dyn 0 nil)))
 
-;; Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`).
+;; Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+;; negative effect obligation as `xa-gtyp-join2` does.
 (def xa-gtyp-join2-strict (t1 t2 dyn strict-p)
-  (xa-gtyp-join-eval t1 t2 nil dyn 0 strict-p))
+  (xa-gtyp-join-top-keep-neg t1 t2 (xa-gtyp-join-eval t1 t2 nil dyn 0 strict-p)))
 
 ;; Rebinds a local and replaces its variant/alias facts while advancing the binding version.
 (def xa-gtyp-env-rebind (vn tp alias env)
@@ -207464,7 +207669,7 @@ zE U2 ^ !zE0 #AA
       ((and (pairp t0) (equal (car t0) "h"))
        (if (or (equal (nth 1 t0) "vec") (and (equal hn "at") (equal (nth 1 t0) "list")))
          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
-           (cons nil dyn1))
+           (xa-gtyp-vecref-neg-chk hn t0 idx state (cons nil dyn1)))
          (error
            (cat "Type error in "
              (cat (vec-ref state 0)
@@ -207529,11 +207734,11 @@ zE U2 ^ !zE0 #AA
             (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub t0 7 (len t0))) st0)))
               (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
                 (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
-                (cons (xa-gtyp-norm-base (xa-typ-st-field t0 idx st0)) dyn1))))
-           (t (xa-gtyp-eval-vecref-prim t0 dyn1)))))
+                (xa-gtyp-nom-at-type t0 idx tm st0 dyn1))))
+           (t (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1))))))
       (t
        (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
-         (xa-gtyp-eval-vecref-prim t0 dyn1))))))
+         (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1)))))))
 
 ;; Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
 ;; `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown, and is also
@@ -208361,9 +208566,16 @@ zE U2 ^ !zE0 #AA
   (or (xa-gtyp-eval-bi-poly-vec hn argc arg_vals state dyn)
       (xa-gtyp-eval-bi-poly-actor hn argc arg_vals state dyn)
       (xa-gtyp-eval-bi-poly-cons hn argc args_orig arg_vals state dyn)
-      (xa-gtyp-eval-bi-poly-cxr hn argc arg_vals state dyn)
-      (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn)
+      (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-cxr hn argc arg_vals state dyn))
+      (xa-gtyp-read-neg-chk hn (if (equal hn "nth") (nth 1 arg_vals) (car arg_vals)) state
+        (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn))
       (xa-gtyp-eval-bi-poly-map hn argc args_orig arg_vals state dyn)))
+
+;; `eval-bi-poly` answer `res` of a read (`car`/`cdr`/`cadr`/`cddr`, `nth`, `elt`) from the container type `tc`, refused
+;; when it is `any` while `tc` owes a negative effect obligation (`xa-gtyp-vecref-neg-chk`), as a heterogeneous
+;; `(list 1 pure-g)` does; nil when the bucket did not handle the call.
+(def- xa-gtyp-read-neg-chk (hn tc state res)
+  (if (null res) nil (xa-gtyp-vecref-neg-chk hn tc nil state res)))
 
 ;; `eval-bi-poly` bucket for `vec-len`/`len`: bare-tagged arguments raise, every other shape resolves to `i64`.
 (def- xa-gtyp-eval-bi-poly-vec (hn argc arg_vals state dyn)
@@ -210514,13 +210726,14 @@ zE U2 ^ !zE0 #AA
 
 ;; Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 ;; arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
-;; `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments.
+;; `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
+;; callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
 (def xa-gtyp-call-fn-type (callee ftype arg_vals args_orig env state dyn)
   (let ((ft (xa-gtyp-deref ftype (car dyn))))
     (cond
       ((or (null ft) (equal ft "fn") (equal ft "__err__"))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
-         (cons nil dyn)))
+         (cons nil (if (equal ft "__err__") dyn (xa-gtyp-chk-any-args callee arg_vals state dyn)))))
       ((and (pairp ft) (equal (car ft) "fn"))
        (let* ((fps (nth 1 ft))
               (fret (nth 2 ft))
@@ -210759,11 +210972,12 @@ zE U2 ^ !zE0 #AA
     nil))
 
 ;; Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
-;; claim (`xa-gtyp-eff-claim-p`) is kept. A missing key yields `nil`, through which no callback can run, so a lookup
-;; in a typed `(map str (Router !pure))` stays usable although no value of unknown type may pass for that type.
+;; claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+;; which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+;; unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
 (def xa-gtyp-get-claim-val (vt subst)
   (let ((r (xa-gtyp-resolve-eval vt subst nil)))
-    (if (and (not (null r)) (xa-gtyp-eff-claim-p (list r) subst 0)) r nil)))
+    (if (and (not (null r)) (or (xa-gtyp-eff-claim-p (list r) subst 0) (xa-gtyp-eff-claim-neg-p r subst))) r nil)))
 
 ;; At a direct call of `hn`, a verified pure higher-order function (`" ?xsafe <hn>"` from the capability pass: its
 ;; dynamic calls of the parameters at those indices need no `!dyn`), refuses an argument there whose function type
@@ -210814,10 +211028,14 @@ zE U2 ^ !zE0 #AA
 ;; `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 ;; fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 ;; `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-;; recorded element types may put any of them anywhere, and any other list holds elements of unknown type.
+;; recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
+;; holds elements of unknown type.
 (def xa-gtyp-chk-apply-rest-claims (lt lo ps env state dyn)
   (cond
     ((or (null ps) (equal lt "nil")) dyn)
+    ((xa-gtyp-or-p lt) (xa-gtyp-chk-apply-rest-or (nth 1 lt) ps env state dyn))
+    ((and (pairp lt) (equal (car lt) "?"))
+     (xa-gtyp-chk-apply-rest-claims (xa-gtyp-deref (nth 1 lt) (car dyn)) nil ps env state dyn))
     ((and (pairp lo) (symbolp (car lo)) (equal (xa-bi-name (str (car lo))) "list")
           (xa-gtyp-builtin-head-p (str (car lo)) env state) (xa-proper-list-p lo))
      (xa-gtyp-chk-apply-lit-claims (cdr lo) ps env state dyn))
@@ -210829,6 +211047,13 @@ zE U2 ^ !zE0 #AA
     ((and (pairp lt) (equal (car lt) "h") (equal (nth 1 lt) "list") (pairp (xa-nth-safe 2 lt)))
      (xa-gtyp-chk-apply-same-claims (nth 2 lt) ps state dyn))
     (t (xa-gtyp-chk-apply-same-claims (list nil) ps state dyn))))
+
+;; `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
+(def xa-gtyp-chk-apply-rest-or (ms ps env state dyn)
+  (if (null ms)
+    dyn
+    (xa-gtyp-chk-apply-rest-or (cdr ms) ps env state
+      (xa-gtyp-chk-apply-rest-claims (xa-gtyp-deref (car ms) (car dyn)) nil ps env state dyn))))
 
 ;; Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
 (def xa-gtyp-chk-apply-lit-claims (es ps env state dyn)
@@ -210846,14 +211071,26 @@ zE U2 ^ !zE0 #AA
 
 ;; Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
 ;; direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`) is unified with
-;; each of them and raises the direct call's type error on a mismatch. Any other parameter is unified with all of them
-;; in turn (`xa-gtyp-apply-soft-loop`), so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are
-;; bound to the types they receive: `(apply id (list r))` then types as `r` does, never as an open variable a later
-;; use could claim as `(Router !pure)` while `r` is an `(Router !io)` or unknown.
+;; each of them and raises the direct call's type error on a mismatch, and so is every one of them that owes a negative
+;; effect obligation (`xa-gtyp-eff-claim-neg-p`), which a mismatch left to the callee's runtime guards would hand to an
+;; `any` or bare-`fn` parameter that never discharges it (`(apply id-untyped (list pure-g))`). Any other value is
+;; unified with the parameter in turn (`xa-gtyp-apply-soft-loop`, after the obligated ones), so its open variables,
+;; such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive: `(apply id (list r))` then
+;; types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
 (def xa-gtyp-chk-apply-each-claim (ets tk state dyn)
   (if (or (xa-gtyp-eff-claim-p (list tk) (car dyn) 0) (xa-gtyp-chk-apply-sinks ets tk state dyn))
     (xa-gtyp-chk-apply-hard-loop ets tk state dyn)
-    (xa-gtyp-apply-soft-loop ets tk dyn dyn)))
+    (let* ((neg (xa-gtyp-apply-neg-ets ets (car dyn) t nil))
+           (dyn1 (if (null neg) dyn (xa-gtyp-chk-apply-hard-loop neg tk state dyn)))
+           (rest (if (null neg) ets (xa-gtyp-apply-neg-ets ets (car dyn) nil nil))))
+      (xa-gtyp-apply-soft-loop rest tk dyn1 dyn1))))
+
+;; The members of `ets` that owe a negative effect obligation (`want` t) or that owe none (`want` nil), in order.
+(def xa-gtyp-apply-neg-ets (ets subst want acc)
+  (if (null ets)
+    (reverse acc)
+    (xa-gtyp-apply-neg-ets (cdr ets) subst want
+      (if (eq (not (xa-gtyp-eff-claim-neg-p (car ets) subst)) (not want)) (cons (car ets) acc) acc))))
 
 ;; Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
 ;; (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
@@ -210885,12 +211122,18 @@ zE U2 ^ !zE0 #AA
 ;;; xa_comp_types_apply.aln -- Higher-order builtins, call dispatcher (`xa-gtyp-apply-call-val`), uvar erasure, flags, `mv-let` binding
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+;; its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+(def xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
+  (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state
+    (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
+
 ;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 ;; `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 ;; `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 ;; effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 ;; its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
-(def xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
+(def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
     ((and (equal hn "funcall") (pairp arg_vals))
      (let ((_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t)))
@@ -211616,6 +211859,7 @@ zE U2 ^ !zE0 #AA
          (par (if (not (null fnent)) (at fnent 0) (xa-list-len ptypes)))
          (_sl (if (vec-ref state 10) (xa-gtyp-chk-strict-lam-args args_orig ptypes state dyn) t))
          (dyn1 (cond
+                 ((xa-gtyp-gen-pred-call-p hn argc state) dyn)
                  ((and hasf (fx= argc par) (or (null fnent) (null (at fnent 4))))
                   (let ((la (if (or (null fnent) (at fnent 3))
                               (xa-gtyp-lit-args args_orig arg_vals ptypes env state dyn nil)
@@ -212567,11 +212811,13 @@ zE U2 ^ !zE0 #AA
                    (cat (xa-gtyp-fmt-eval exp (car dyn1) nil)
                      (cat ", got " (xa-gtyp-fmt-eval tr (car dyn1) nil)))))))))))))
 
-;; Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression.
+;; Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+;; variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
 (def xa-gtyp-chk-push-seq (exprs env exp stk)
   (cond
     ((null exprs) stk)
     ((null (cdr exprs)) (cons (list (car exprs) env exp) stk))
+    ((symbolp (car exprs)) (xa-gtyp-chk-push-seq (cdr exprs) env exp stk))
     (t
      (xa-gtyp-chk-push-seq (cdr exprs) env exp (cons (list (car exprs) env nil) stk)))))
 
@@ -212668,7 +212914,9 @@ zE U2 ^ !zE0 #AA
            (env (nth 1 item))
            (exp (nth 2 item)))
       (if (null (pairp expr))
-        (if (and (null exp) (null (vec-ref state 8)))
+        ;; A variable is typed even with nothing expected: one owing a negative effect obligation must not be
+        ;; returned as `any` (`xa-gtyp-chk-ret`), as in `(def (launder A) ((x A)) -> any x)` instantiated with one.
+        (if (and (null exp) (null (vec-ref state 8)) (null (symbolp expr)))
           (xa-gtyp-chk-loop rem state dyn)
           (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn)))
         (let* ((hd (car expr))
@@ -227971,10 +228219,13 @@ zE U2 ^ !zE0 #AA
 ;;; reads its argument both ways, which is what these predicates give the guards.
 ;;; ============================================================================
 
-;; True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
+;; True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
+;; nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
 (def xa-gtyp-eff-claim-neg-p (t0 subst)
-  (and (pairp t0)
-    (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0)))
+  (if (stringp t0)
+    (xa-gtyp-nom-negclaim-p t0 subst)
+    (and (pairp t0)
+      (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0))))
 
 ;; Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
 (def xa-gtyp-any-claim-push (a b rem)
@@ -228045,6 +228296,101 @@ zE U2 ^ !zE0 #AA
   (or (and (null tk) (null (xa-gtyp-eff-claim-neg-p ta (car dyn))))
       (and (null ta) (null (xa-gtyp-eff-cast-bad-p tk (xa-gtyp-absorb-unk-deep tk (car dyn)))))))
 
+;; True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
+;; obligation that its readers would then see as `any`: one owed through a covariant argument or a literal slot
+;; (`(list pure-g)` as `list`), or a user nominal's own fields. Invariant and contravariant arguments are left to the
+;; either-polarity erasure rule (`xa-gtyp-eff-erase-args-bad-p`), so a typed pure-protocol pid still meets a bare pid.
+(def xa-gtyp-erase-neg-p (t1 subst)
+  (and (pairp t1) (or (equal (car t1) "g") (equal (car t1) "m"))
+       (or (xa-gtyp-nom-negclaim-p t1 subst)
+           (xa-gtyp-erase-neg-args-p (nth 1 t1) (xa-gtyp-inv-mode (nth 1 t1)) (nth 2 t1) 0 subst)
+           (xa-gtyp-any-neg-p (xa-nth-safe 3 t1) subst))))
+
+;; Worker of `xa-gtyp-erase-neg-p` over the type arguments `args` of `name` from position `idx`.
+(def xa-gtyp-erase-neg-args-p (name mode args idx subst)
+  (if (null (pairp args))
+    nil
+    (let ((m (xa-gtyp-inv-mode-at name mode idx subst)))
+      (if (and (not (eq m 'strict)) (not (eq m 'contra)) (xa-gtyp-eff-claim-neg-p (car args) subst))
+        t
+        (xa-gtyp-erase-neg-args-p name mode (cdr args) (+ idx 1) subst)))))
+
+;; True when a type of the list `ts` (nil or not a list: none) owes a negative effect obligation.
+(def xa-gtyp-any-neg-p (ts subst)
+  (cond
+    ((null (pairp ts)) nil)
+    ((xa-gtyp-eff-claim-neg-p (car ts) subst) t)
+    (t (xa-gtyp-any-neg-p (cdr ts) subst))))
+
+;; Join result `r` of two branch types, kept as their closed union when a side owes a negative effect obligation that
+;; `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
+;; `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
+;; demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
+;; so it stands.
+(def xa-gtyp-join-keep-neg (r d1 d2 subst)
+  (if (and (or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst))
+           (null (xa-gtyp-eff-claim-neg-p r subst))
+           (null (xa-gtyp-bot-pos-loop (list (cons r nil)) subst 0 nil)))
+    (xa-gtyp-mk-or (list d1 d2))
+    r))
+
+;; `xa-gtyp-join-keep-neg` over a whole branch join of `t1` and `t2`, whose `(type . dyn)` answer is `res`, so every
+;; arm of `xa-gtyp-join-eval` (`values`, fixed-length vectors, failed variable joins included) keeps the obligation.
+(def xa-gtyp-join-top-keep-neg (t1 t2 res)
+  (let ((subst (car (cdr res))))
+    (if (or (xa-gtyp-eff-claim-neg-p t1 subst) (xa-gtyp-eff-claim-neg-p t2 subst))
+      (cons (xa-gtyp-join-keep-neg (car res) (xa-gtyp-resolve-eval t1 subst nil) (xa-gtyp-resolve-eval t2 subst nil) subst)
+            (cdr res))
+      res)))
+
+;; Element type answer `res` (`(type . dyn)`) of `at`/`vec-ref` on `t0` at index form `idx`, refused when it is `any`
+;; while `t0` owes a negative effect obligation: a dynamic index into a `(struct Box (f (fn ((fn (i64) i64 !pure))
+;; i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
+;; Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
+(def xa-gtyp-vecref-neg-chk (hn t0 idx state res)
+  (if (and (null (car res))
+           (not (and (equal idx 0) (stringp t0) (xa-typ-is-struct-p t0)))
+           (xa-gtyp-eff-claim-neg-p t0 (car (cdr res))))
+    (error
+      (cat "Type error in "
+        (cat (vec-ref state 0)
+          (cat ": " (cat hn (cat " cannot type an element of " (cat (xa-gtyp-fmt-eval t0 (car (cdr res)) nil)
+            (cat ", which holds a value owing an effect obligation (give it a precise type, or read a struct field"
+              " with a literal index or its accessor)"))))))))
+    res))
+
+;; `(type . dyn1)` of `(at x idx)`, literal `idx >= 1`, on a struct or ADT `t0` the declared-field path does not type
+;; (type metadata `tm`): a slot of an ADT owing a negative effect obligation is the closed union of that slot over
+;; the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
+(def xa-gtyp-nom-at-type (t0 idx tm st0 dyn1)
+  (let ((nt (if (and (not (null tm)) (nth 3 tm) (xa-gtyp-nom-negclaim-p t0 (car dyn1)))
+              (xa-gtyp-adt-held-slots (nth 2 tm) idx st0 nil)
+              nil)))
+    (cons (if (null nt) (xa-gtyp-norm-base (xa-typ-st-field t0 idx st0)) (xa-gtyp-mk-or nt)) dyn1)))
+
+;; Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
+(def xa-gtyp-adt-held-slots (vars idx st0 acc)
+  (cond
+    ((null vars) (reverse acc))
+    ((or (null (pairp (car vars))) (< (xa-list-len (cdr (car vars))) idx)) (xa-gtyp-adt-held-slots (cdr vars) idx st0 acc))
+    (t (xa-gtyp-adt-held-slots (cdr vars) idx st0 (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) nil st0 nil) acc)))))
+
+;; At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
+;; filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
+;; negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+(def xa-gtyp-chk-apply-unk-callee (hn arg_vals args_orig env state dyn)
+  (if (and (equal hn "apply") (pairp arg_vals) (pairp (cdr arg_vals))
+           (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn)))) (or (null ft0) (equal ft0 "fn"))))
+    (let* ((lo (if (pairp args_orig) (car (reverse args_orig)) nil))
+           (n (+ (xa-list-len arg_vals) (if (and (pairp lo) (xa-proper-list-p lo)) (xa-list-len lo) 1))))
+      (xa-gtyp-chk-apply-claims (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) (xa-gtyp-any-params n nil)
+        env state dyn))
+    dyn))
+
+;; `n` parameters of unknown type (`any`), as a parameter type list.
+(def xa-gtyp-any-params (n acc)
+  (if (<= n 0) acc (xa-gtyp-any-params (- n 1) (cons nil acc))))
+
 ;; Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
 (def xa-gtyp-join-any-claim (d1 d2 subst)
   (cond
@@ -228063,12 +228409,30 @@ zE U2 ^ !zE0 #AA
     ((or (equal bn "integerp") (equal bn "numberp")) (if truth "int" "f64"))
     (t m)))
 
-;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+;; True when `hn` called with one argument is an unmodified compiler-generated struct or ADT predicate
+;; (`xa-gtyp-gen-pred-p`): it only tests its argument's tag, so a value owing a negative effect obligation may
+;; reach its `any` parameter without escaping, as `(Box-p u)` does when it narrows a `(or str Box)` union.
+(def xa-gtyp-gen-pred-call-p (hn argc state)
+  (let ((n (if (stringp hn) (len hn) 0)))
+    (and (fx= argc 1) (fx> n 2) (fx= (at hn (fx- n 2)) 45)
+         (or (fx= (at hn (fx- n 1)) 112) (fx= (at hn (fx- n 1)) 80))
+         (let* ((st0 (vec-ref state 3))
+                (base (sub (string-downcase hn) 0 (fx- n 2))))
+           (and (or (xa-sb-has-p (cat "struct:" base) st0) (xa-sb-has-p (cat "data:" base) st0))
+                (xa-gtyp-gen-pred-p hn base (vec-ref state 1) st0))))))
+
+;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 (def xa-gtyp-chk-any-args (hn args state dyn)
+  (if (xa-gtyp-gen-pred-call-p hn (xa-list-len args) state)
+    dyn
+    (xa-gtyp-chk-any-args-loop hn args state dyn)))
+
+;; Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual.
+(def xa-gtyp-chk-any-args-loop (hn args state dyn)
   (if (null args)
     dyn
     (let ((ta (car args)))
-      (if (and (pairp ta) (xa-gtyp-eff-claim-neg-p ta (car dyn)))
+      (if (xa-gtyp-eff-claim-neg-p ta (car dyn))
         (error
           (cat "Type error in "
             (cat (vec-ref state 0)
@@ -228076,7 +228440,7 @@ zE U2 ^ !zE0 #AA
                 (cat hn
                   (cat " expected any, got "
                     (xa-gtyp-fmt-eval ta (car dyn) nil)))))))
-        (xa-gtyp-chk-any-args hn (cdr args) state dyn)))))
+        (xa-gtyp-chk-any-args-loop hn (cdr args) state dyn)))))
 
 ;;; xa_comp_sym.aln -- Wave-T12 literal (singleton) symbol types, closed symbol unions & exhaustive `case`
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)

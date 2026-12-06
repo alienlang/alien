@@ -9747,8 +9747,7 @@ fn xa_air_rt_w1d_f32_dot_scalar() -> Val {
 
 /// Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 /// canonical order (x86-64 form).
-// local
-fn xa_air_rt_w1d_f32_red_x64(lo: Val, hi: Val, dst: Val) -> Val {
+pub fn xa_air_rt_w1d_f32_red_x64(lo: Val, hi: Val, dst: Val) -> Val {
     vec![
         sym("let*"),
         vec![
@@ -10490,6 +10489,7 @@ fn xa_air_rt_w1d_f32_dots() -> Val {
             vec![
                 sym("impl"),
                 xa_air_rt_w1d_f32_dots_x64(),
+                xa_air_rt_w1d_f32_dots_win(),
                 xa_air_rt_w1d_f32_dots_a64(),
                 vec![
                     sym("portable"),

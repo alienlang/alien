@@ -77,9 +77,9 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if (((d1 === null) || (d2 === null))) {
     return xaGtypJoinCont(xaGtypJoinAnyClaim(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (al_equal(d1, "nil")) {
-    return xaGtypJoinCont(xaGtypJoinNilWith(d2, strictP), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinNilWith(d2, strictP), d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (al_equal(d2, "nil")) {
-    return xaGtypJoinCont(xaGtypJoinNilWith(d1, strictP), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinNilWith(d1, strictP), d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) && al_equal(head(d1), "?") && pairp(d2) && al_equal(head(d2), "?"))) {
     return xaGtypJoinEval(nth(1n, d1), nth(1n, d2), cons([4n, (al_truthy(xaNthSafe(2n, d1)) ? xaNthSafe(2n, d2) : null)], kstk), dyn, n1, strictP);
   } else if ((pairp(d1) && al_equal(head(d1), "?"))) {
@@ -117,7 +117,7 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if ((al_truthy(xaGtypVnP(d1)) || al_truthy(xaGtypVnP(d2)))) {
     return xaGtypJoinCont(xaGtypJoinVn(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((stringp(d1) && stringp(d2))) {
-    return xaGtypJoinCont(xaGtypJoinStrs(d1, d2), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinStrs(d1, d2), d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) && pairp(d2) && al_equal(head(d1), "tp") && al_equal(head(d2), "tp"))) {
     return xaGtypJoinCont(xaGtypJoinTpTp(d1, d2), kstk, dyn, n1, strictP);
   } else if (((al_truthy(xaGtypVecTpP(d1)) && al_truthy(xaGtypVecAnyP(d2, subst))) ||
@@ -167,7 +167,7 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     } else if (al_truthy(xaGtypSubstStrictP(subst))) {
       throw new Error(("Strict type error: branches join function types " + (xaGtypFmtEval(d1, subst, null) + (" and " + (xaGtypFmtEval(d2, subst, null) + " whose parameter types admit no common argument")))));
     } else {
-      return xaGtypJoinCont("fn", kstk, dyn, n1, strictP);
+      return xaGtypJoinCont(xaGtypJoinKeepNeg("fn", d1, d2, subst), kstk, dyn, n1, strictP);
     }
   } else if ((stringp(d2) &&
     pairp(d1) &&
@@ -214,7 +214,7 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     return xaGtypJoinEval(head(l1), head(l2), cons([5n, null, tail(l1), tail(l2)], kstk), dyn, n1, strictP);
   } else {
     const jr = xaGtypJoinEvalFallback(d1, d2, dyn);
-    return xaGtypJoinCont(head(jr), kstk, tail(jr), n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinKeepNeg(head(jr), d1, d2, subst), kstk, tail(jr), n1, strictP);
   }
 }
 
@@ -325,14 +325,20 @@ export function xaGtypJoinCont(val: unknown, kstk: unknown, dyn: unknown, n: unk
   }
 }
 
-/** Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches. */
+/**
+ * Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+ * except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
+ */
 export function xaGtypJoin2(t1: unknown, t2: unknown, dyn: unknown): unknown {
-  return xaGtypJoinEval(t1, t2, null, dyn, 0n, null);
+  return xaGtypJoinTopKeepNeg(t1, t2, xaGtypJoinEval(t1, t2, null, dyn, 0n, null));
 }
 
-/** Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`). */
+/**
+ * Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+ * negative effect obligation as `xa-gtyp-join2` does.
+ */
 export function xaGtypJoin2Strict(t1: unknown, t2: unknown, dyn: unknown, strictP: unknown): unknown {
-  return xaGtypJoinEval(t1, t2, null, dyn, 0n, strictP);
+  return xaGtypJoinTopKeepNeg(t1, t2, xaGtypJoinEval(t1, t2, null, dyn, 0n, strictP));
 }
 
 /** Rebinds a local and replaces its variant/alias facts while advancing the binding version. */
@@ -2496,7 +2502,7 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
   } else if ((pairp(t0) && al_equal(head(t0), "h"))) {
     if ((al_equal(nth(1n, t0), "vec") || (al_equal(hn, "at") && al_equal(nth(1n, t0), "list")))) {
       const dyn1 = xaGtypChkArgPairs(hn, [nth(1n, arg_vals)], ["i64"], state, dyn);
-      return cons(null, dyn1);
+      return xaGtypVecrefNegChk(hn, t0, idx, state, cons(null, dyn1));
     } else {
       throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected vec, got " + xaGtypFmtEval(t0, head(dyn), null)))))));
     }
@@ -2548,14 +2554,14 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
       if (((!(tm === null)) && (nth(3n, tm) === null) && (idx <= xaListLen(nth(2n, tm))))) {
         return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), null, st0, null), dyn1);
       } else {
-        return cons(xaGtypNormBase(xaTypStField(t0, idx, st0)), dyn1);
+        return xaGtypNomAtType(t0, idx, tm, st0, dyn1);
       }
     } else {
-      return xaGtypEvalVecrefPrim(t0, dyn1);
+      return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1));
     }
   } else {
     const dyn1 = xaGtypChkArgPairs(hn, [nth(1n, arg_vals)], ["i64"], state, dyn);
-    return xaGtypEvalVecrefPrim(t0, dyn1);
+    return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1));
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4258,6 +4258,18 @@ func xaObjX64SectionPayload(chunks any, flatP any) any {
 	}
 }
 
+// Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
+// relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
+// old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+// local
+func xaObjX64ChkSecSize(bytes any, sz any, what any) any {
+	if (alLen(bytes) == sz) {
+		return bytes
+	} else {
+		panic(alCat("xa-emit-x64-obj-bundle: pass 2 emitted ", alCat(alStr(alLen(bytes)), alCat(" ", alCat(what, alCat(" bytes but pass 1 sized ", alStr(sz)))))))
+	}
+}
+
 // Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 // local
 func xaEmitX64ObjBundleFormat(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any, flatP any) any {
@@ -4290,9 +4302,9 @@ func xaEmitX64ObjBundleFormat(codeInsts any, dataInsts any, bssSize any, globalD
 	symM := xaObjX64SymMap(localDefs, map[any]any{})
 	gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
 	cp2 := xaObjX64Pass2Code(ncode, 0, textM, dataM, bssM, extM, nil, nil)
-	textBytes := xaObjX64SectionPayload(alHead(cp2), flatP)
+	textBytes := xaObjX64ChkSecSize(xaObjX64SectionPayload(alHead(cp2), flatP), textSz, ".text")
 	dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
-	dataBytes := xaObjX64SectionPayload(alHead(dp2), flatP)
+	dataBytes := xaObjX64ChkSecSize(xaObjX64SectionPayload(alHead(dp2), flatP), dataSz, ".data")
 	tmap := xaObjMapNumTrelocs(alTail(cp2), textM, dataM, map[any]any{}, nil, nil)
 	dmap := xaObjMapNumDrelocs(alTail(dp2), textM, dataM, nth(2, tmap), nth(1, tmap), nil)
 	trelocs := nth(0, tmap)
@@ -4341,19 +4353,16 @@ func xaEncMovR15i64Raw(off any, imm any, acc any) any {
 	return alCons(xaPkU32(i32), __th_2)
 }
 
-// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
+// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
+// pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
 func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
-	if alTruthy(tcR15P) {
-		op := alHead(ins)
-		if ((op == 70) || (op == 71)) {
-			return 7
-		} else if (op == 150) {
-			return 11
-		} else if (op == 182) {
-			return 8
-		} else {
-			return xaInstSize(ins, pos)
-		}
+	op := alHead(ins)
+	if (op == 182) {
+		return 8
+	} else if (alTruthy(tcR15P) && ((op == 70) || (op == 71))) {
+		return 7
+	} else if (alTruthy(tcR15P) && (op == 150)) {
+		return 11
 	} else {
 		return xaInstSize(ins, pos)
 	}
@@ -5034,10 +5043,10 @@ func xaEmitX64ObjBundleOpts(codeInsts any, dataInsts any, bssSize any, globalDef
 		symM := xaObjX64SymMap(localDefs, map[any]any{})
 		gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
 		cp2 := xaObjX64Pass2CodeOpts(ncode, 0, textM, dataM, bssM, extM, nil, nil, tcR15P, win64P)
-		textBytes := xaObjX64SectionPayload(alHead(cp2), flatP)
+		textBytes := xaObjX64ChkSecSize(xaObjX64SectionPayload(alHead(cp2), flatP), textSz, ".text")
 		trelocs := alTail(cp2)
 		dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
-		dataBytes := xaObjX64SectionPayload(alHead(dp2), flatP)
+		dataBytes := xaObjX64ChkSecSize(xaObjX64SectionPayload(alHead(dp2), flatP), dataSz, ".data")
 		drelocs := alTail(dp2)
 		libP := xaObjX64OptGet(opts, alSym("lib-p"), nil)
 		libPfx := xaObjX64OptGet(opts, alSym("lib-pfx"), "")

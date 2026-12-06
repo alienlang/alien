@@ -2414,7 +2414,7 @@
 
 ;; Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 ;; canonical order (x86-64 form).
-(def- xa-air-rt-w1d-f32-red-x64 (lo hi dst)
+(def xa-air-rt-w1d-f32-red-x64 (lo hi dst)
   (list 'let* (list (list 'sv '(vec f32 8) (list 'vadd lo hi))
                     '(wv (vec f64 4) (vadd (vwiden (vec f64 4) (vget (vec f32 4) sv 0))
                                            (vwiden (vec f64 4) (vget (vec f32 4) sv 1))))
@@ -2570,6 +2570,7 @@
       '(attrs noguard)
       (list 'impl
         (xa-air-rt-w1d-f32-dots-x64)
+        (xa-air-rt-w1d-f32-dots-win)
         (xa-air-rt-w1d-f32-dots-a64)
         '(portable
            (let ((rb4 i64 (shl rs 2))
