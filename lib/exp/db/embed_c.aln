@@ -1,6 +1,9 @@
 ;;; lib/exp/db/embed_c.aln -- Zero-copy C-ABI embedded library interface for AlienDB
 ;;; Pure stateless exports for mobile and desktop embedding via --lib --out-obj.
 ;;; All functions are deterministic, pure, and produce identical checksums across targets.
+;;; Every export validates its sizes before doing any work: a row or user count outside [1, 33554432] or a
+;;; non-positive loop count returns 0 at once, and probe keys are reduced without wrapping the 61-bit fixnum range,
+;;; so they match the C baseline's keys at any loop count.
 
 (module exp.db.embed_c
   (export
@@ -26,7 +29,9 @@
     (:col tier i64 (and (>= tier 0) (<= tier 3)))
     (:index idx-code code))
 
-  (dsl/defquery-pk q-acct-pk Acct "id")
+  ;; PK point lookups use (get tbl k) directly, the expansion dsl/defquery-pk now emits as a defmacro: a macro
+  ;; defined by a macro inside a (module ...) body is not visible to that module, so q-acct-pk calls failed with
+  ;; "Unbound variable: q-acct-pk" and this library no longer compiled.
   (dsl/defquery-sum-ge q-acct-sum-ge Acct "balance")
 
   ;; Deterministic balance generator matching C baseline bit-for-bit.
@@ -36,6 +41,26 @@
   ;; Deterministic secondary index code generator matching C baseline bit-for-bit.
   (def- gen-code ((id i64)) -> i64
     (fxmod (fx+ (fx* id 31337) 7) 50000))
+
+  ;; Largest row (or TAO user) count any export accepts, the column builders' bound. A larger request returns 0 at
+  ;; once; unchecked, it grew the heap for about 20 s before failing out of memory (a request near the bound can
+  ;; still exceed the default 4 GiB heap and fail with that error).
+  (def- EMBED-MAX-ROWS () -> i64 33554432)
+
+  ;; True when n is a buildable row or user count in [1, EMBED-MAX-ROWS].
+  (def- rows-ok-p ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n (EMBED-MAX-ROWS))))
+
+  ;; Probe key (i * mul) mod n computed as (im * cm) mod n from im = i mod n and cm = mul mod n. Both factors stay
+  ;; below n <= 2^25, so the product never wraps the 61-bit fixnum range (i * 2654435761 wraps from
+  ;; i = 434,337,693 on, which sent the PK and TAO probes to other keys than the C baseline's).
+  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
+    (fxmod (fx* im cm) n))
+
+  ;; Successor of im = i mod n, wrapping to 0 at n without a division.
+  (def- next-mod ((im i64) (n i64)) -> i64
+    (let ((j (fx+ im 1)))
+      (if (fx>= j n) 0 j)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Table & Index Builders
@@ -66,19 +91,20 @@
   ;; 3. PK Lookup Benchmark (W1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Inner loop: n_lookups PK HAMT lookups over a pre-built table.
-  (def- pk-loop ((tbl (map i64 Acct)) (n-rows i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
+  ;; Inner loop: rem more PK HAMT lookups over a pre-built table at keys (i * 2654435761) mod n_rows for
+  ;; consecutive i, carried as im = i mod n_rows with cm = 2654435761 mod n_rows.
+  (def- pk-loop ((tbl (map i64 Acct)) (n-rows i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
       acc
-      (let* ((k (fxmod (fx* i 2654435761) n-rows))
-             (r (q-acct-pk tbl k)))
-        (pk-loop tbl n-rows (fx+ i 1) n (if (null r) acc (fx+ acc (acct-balance r)))))))
+      (let ((r (get tbl (probe-key im cm n-rows))))
+        (pk-loop tbl n-rows cm (next-mod im n-rows) (fx- rem 1)
+                 (if (null r) acc (fx+ acc (acct-balance r)))))))
 
-  ;; Stateless PK benchmark: build n_rows Acct, run n_lookups, return checksum.
+  ;; Stateless PK benchmark: build n_rows Acct, run n_lookups, return checksum (0 for invalid sizes).
   (def alndb-bench-pk-500k ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (fx<= n-rows 0) (fx<= n-lookups 0)) 0
+    (if (or (not (rows-ok-p n-rows)) (fx<= n-lookups 0)) 0
       (let ((tbl (fill-tbl (map) 0 n-rows)))
-        (pk-loop tbl n-rows 0 n-lookups 0))))
+        (pk-loop tbl n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0))))
 
   (export-c "alndb_bench_pk_500k" alndb-bench-pk-500k ((n_rows i64) (n_lookups i64)) -> i64)
 
@@ -92,21 +118,21 @@
       acc
       (sum-bucket tbl (cdr pks) (fx+ acc (acct-balance (get tbl (car pks)))))))
 
-  ;; Inner loop: n_queries secondary index equality lookups.
+  ;; Inner loop: rem more secondary index equality lookups of codes (i * 12345) mod n_mod for consecutive i,
+  ;; carried as im = i mod n_mod with cm = 12345 mod n_mod.
   (def- idx-loop ((tbl (map i64 Acct)) (idx (map i64 (list i64)))
-                  (n-mod i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
+                  (n-mod i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
       acc
-      (let* ((c (fxmod (fx* i 12345) n-mod))
-             (pks (map-get-or idx c nil)))
-        (idx-loop tbl idx n-mod (fx+ i 1) n (sum-bucket tbl pks acc)))))
+      (let ((pks (map-get-or idx (probe-key im cm n-mod) nil)))
+        (idx-loop tbl idx n-mod cm (next-mod im n-mod) (fx- rem 1) (sum-bucket tbl pks acc)))))
 
-  ;; Stateless secondary index benchmark: build n_rows, run n_queries, return checksum.
+  ;; Stateless secondary index benchmark: build n_rows, run n_queries, return checksum (0 for invalid sizes).
   (def alndb-bench-idx-50k ((n-rows i64) (n-queries i64)) -> i64
-    (if (or (fx<= n-rows 0) (fx<= n-queries 0)) 0
+    (if (or (not (rows-ok-p n-rows)) (fx<= n-queries 0)) 0
       (let ((tbl (fill-tbl (map) 0 n-rows))
             (idx (fill-idx (map) 0 n-rows)))
-        (idx-loop tbl idx n-rows 0 n-queries 0))))
+        (idx-loop tbl idx n-rows (fxmod 12345 n-rows) 0 n-queries 0))))
 
   (export-c "alndb_bench_idx_50k" alndb-bench-idx-50k ((n_rows i64) (n_queries i64)) -> i64)
 
@@ -136,39 +162,39 @@
   (def- sum-ids ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (sum-ids (cdr xs) (fx+ acc (car xs)))))
 
-  ;; T1: n_edges obj_get lookups.
-  (def- tao-t1 ((objs (map i64 i64)) (n-users i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
+  ;; T1: rem more obj_get lookups of users (i * 2654435761) mod n_users for consecutive i, carried as
+  ;; im = i mod n_users with cm = 2654435761 mod n_users.
+  (def- tao-t1 ((objs (map i64 i64)) (n-users i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
       acc
-      (let ((k (fxmod (fx* i 2654435761) n-users)))
-        (tao-t1 objs n-users (fx+ i 1) n (fx+ acc (get objs k))))))
+      (tao-t1 objs n-users cm (next-mod im n-users) (fx- rem 1)
+              (fx+ acc (get objs (probe-key im cm n-users))))))
 
-  ;; T2: assoc_range top-10 descending lookups.
-  (def- tao-t2 ((adj (map i64 bt/IntOrdTree)) (n-users i64)
-                (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
+  ;; T2: rem more assoc_range top-10 descending lookups of users (i * 7919) mod n_users for consecutive i,
+  ;; carried as im = i mod n_users with cm = 7919 mod n_users.
+  (def- tao-t2 ((adj (map i64 bt/IntOrdTree)) (n-users i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
       acc
-      (let* ((u (fxmod (fx* i 7919) n-users))
-             (ids (bt/iord-top-desc (get adj u) 10)))
-        (tao-t2 adj n-users (fx+ i 1) n (sum-ids ids acc)))))
+      (let ((ids (bt/iord-top-desc (get adj (probe-key im cm n-users)) 10)))
+        (tao-t2 adj n-users cm (next-mod im n-users) (fx- rem 1) (sum-ids ids acc)))))
 
-  ;; T3: O(1) assoc_count lookups.
-  (def- tao-t3 ((adj (map i64 bt/IntOrdTree)) (n-users i64)
-                (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
+  ;; T3: rem more O(1) assoc_count lookups of the same user sequence as T2.
+  (def- tao-t3 ((adj (map i64 bt/IntOrdTree)) (n-users i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
       acc
-      (let ((u (fxmod (fx* i 7919) n-users)))
-        (tao-t3 adj n-users (fx+ i 1) n (fx+ acc (bt/iord-size (get adj u)))))))
+      (tao-t3 adj n-users cm (next-mod im n-users) (fx- rem 1)
+              (fx+ acc (bt/iord-size (get adj (probe-key im cm n-users)))))))
 
-  ;; Stateless TAO benchmark: load graph, run T1+T2+T3, return combined checksum.
+  ;; Stateless TAO benchmark: load graph, run T1+T2+T3, return combined checksum (0 for invalid sizes).
   (def alndb-bench-tao-200k ((n-users i64) (n-edges i64)) -> i64
-    (if (or (fx<= n-users 0) (fx<= n-edges 0)) 0
+    (if (or (not (rows-ok-p n-users)) (fx<= n-edges 0)) 0
       (let* ((pr (load-tao (map) (map) 0 n-users))
              (objs (car pr))
              (adj (cdr pr))
-             (c1 (tao-t1 objs n-users 0 n-edges 0))
-             (c2 (tao-t2 adj n-users 0 (fx/ n-edges 4) 0))
-             (c3 (tao-t3 adj n-users 0 n-edges 0)))
+             (c7919 (fxmod 7919 n-users))
+             (c1 (tao-t1 objs n-users (fxmod 2654435761 n-users) 0 n-edges 0))
+             (c2 (tao-t2 adj n-users c7919 0 (fx/ n-edges 4) 0))
+             (c3 (tao-t3 adj n-users c7919 0 n-edges 0)))
         (fx+ c1 (fx+ c2 c3)))))
 
   (export-c "alndb_bench_tao_200k" alndb-bench-tao-200k ((n_users i64) (n_edges i64)) -> i64)
@@ -205,9 +231,9 @@
   (export-c "alndb_validate_transfer" alndb-validate-transfer
     ((src_bal i64) (dst_bal i64) (amount i64)) -> i64)
 
-  ;; Columnar filtered sum: build n_rows balance column, return sum of balances >= threshold.
+  ;; Columnar filtered sum: build n_rows balance column, return sum of balances >= threshold (0 for invalid sizes).
   (def alndb-query-sum-ge ((n-rows i64) (threshold i64)) -> i64
-    (if (or (fx<= n-rows 0) (fx> n-rows 33554432)) 0
+    (if (not (rows-ok-p n-rows)) 0
       (let ((col (fill-bal-col (i64-vec-make n-rows 0) 0 n-rows)))
         (q-acct-sum-ge col threshold))))
 
@@ -223,9 +249,9 @@
       acc
       (agg-loop col threshold (fx+ i 1) n (fx+ acc (q-acct-sum-ge col threshold)))))
 
-  ;; Stateless multi-iteration aggregation: build column, run n_iters scans, return total sum.
+  ;; Stateless multi-iteration aggregation: build column, run n_iters scans, return total sum (0 for invalid sizes).
   (def alndb-bench-agg-ge ((n-rows i64) (threshold i64) (n-iters i64)) -> i64
-    (if (or (fx<= n-rows 0) (fx> n-rows 33554432) (fx<= n-iters 0)) 0
+    (if (or (not (rows-ok-p n-rows)) (fx<= n-iters 0)) 0
       (let ((col (fill-bal-col (i64-vec-make n-rows 0) 0 n-rows)))
         (agg-loop col threshold 0 n-iters 0))))
 

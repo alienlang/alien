@@ -1770,7 +1770,7 @@ function xaTypBuiltinArgType(hn, argc, idx) {
         } else if ((al_equal(argc, 1n) && al_equal(hn, "symbol-to-string"))) {
           return "sym";
         } else if ((al_equal(argc, 1n) && al_equal(hn, "number-to-string"))) {
-          return "num";
+          return "int";
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "send"))) {
           return "pid";
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "has"))) {
@@ -2193,14 +2193,14 @@ function xaTypPairpEnvLoop(stk, env, state) {
 }
 
 /**
- * Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+ * Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
  * `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
  */
 function xaTypChkBiArgs(hn, argc, args, idx, env, state) {
   if ((args === null)) {
     return true;
   } else {
-    const tk = xaTypBuiltinArgType(hn, argc, idx);
+    const tk = xaTypBiArgk(hn, argc, args, idx, env, state);
     if ((!(al_equal(tk, 0n)))) {
       const ta = xaTypInferVal(head(args), env, state);
       const ok = (
@@ -6437,6 +6437,8 @@ function xaGtypEvScan(stk, tbl, bad, n) {
       ), n1);
     } else if (((pairp(x) === null) || (xaProperListP(x) === null))) {
       return xaGtypEvScan(rem, tbl, bad, n1);
+    } else if (al_truthy(xaEffListTargP(x))) {
+      return xaGtypEvScan(xaGtypEvPush(x, pol, rem), tbl, bad, n1);
     } else if ((symbolp(head(x)) === null)) {
       return xaGtypEvScan(xaGtypEvPush(x, sym("inv"), rem), tbl, bad, n1);
     } else {
@@ -6500,12 +6502,12 @@ function xaGtypEvPass(decls, tbl, changed) {
 }
 
 /**
- * Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
- * reaches a stable table.
+ * Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+ * (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
  */
 function xaGtypEvFix(decls, tbl, rounds) {
   if ((rounds <= 0n)) {
-    return tbl;
+    return null;
   } else {
     const r = xaGtypEvPass(decls, tbl, null);
     if (al_truthy(head(r))) {
@@ -6537,7 +6539,7 @@ function xaGtypEffvarTbl(keys, st0) {
     if ((decls === null)) {
       return null;
     } else {
-      return xaGtypEvFix(decls, xaGtypEvSeed(decls, null), (xaListLen(decls) + 1n));
+      return xaGtypEvFix(decls, xaGtypEvSeed(decls, null), (xaGtypEvNparams(decls, 0n) + 1n));
     }
   }
 }
@@ -8107,9 +8109,9 @@ function xaGtypMemberKind(m) {
 
 /**
  * Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
- * conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
- * empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
- * union narrowing sound.
+ * conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+ * vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+ * are what keeps false-branch union narrowing sound.
  */
 function xaGtypPredKindMustP(bn, k) {
   if ((k === null)) {
@@ -8122,8 +8124,6 @@ function xaGtypPredKindMustP(bn, k) {
     return (al_equal(k, "i64") || al_equal(k, "int"));
   } else if (al_equal(bn, "integerp")) {
     return (al_equal(k, "i64") || al_equal(k, "int"));
-  } else if (al_equal(bn, "fixnump")) {
-    return al_equal(k, "i64");
   } else if (al_equal(bn, "symbolp")) {
     return al_equal(k, "sym");
   } else if (al_equal(bn, "slicep")) {
@@ -15777,10 +15777,10 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
                   dyn1
                 );
               } else if (al_truthy(xaStrIn(hn_2, "+", "-", "*", "/"))) {
-                const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
+                const dyn2 = xaGtypChkNumOps(hn_2, arg_vals, state, dyn1);
                 return cons(((argc > 0n) ? xaGtypNumResType(arg_vals, head(dyn2), "i64") : "i64"), dyn2);
-              } else if (al_truthy(xaStrIn(hn_2, "<", "<=", ">", ">="))) {
-                const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
+              } else if (al_truthy(xaStrIn(hn_2, "<", "<=", ">", ">=", "="))) {
+                const dyn2 = xaGtypChkNumOps(hn_2, arg_vals, state, dyn1);
                 return cons("bool", dyn2);
               } else {
                 return cons(xaGtypNormBase(xaTypBuiltinRet(hn_2, argc)), dyn1);

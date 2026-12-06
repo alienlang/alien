@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1422,6 +1422,34 @@ function xaAirOptStMvInlineP(rets: unknown, dests: unknown, guard: unknown, call
   );
 }
 
+/**
+ * Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+ * into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+ */
+// local
+function xaAirOptStFfiCapIsolatedP(): unknown {
+  const src = ("(air-module t (attrs)\n" + "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n" + "    (block entry ((p val) (lo val) (hi val))\n" + "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))\n" + "      (ret r)))\n" + "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div))\n" + "    (block entry ((p val) (lo val) (hi val))\n" + "      (= (r val) (call (sym f_leaf) p lo hi))\n" + "      (ret r)))\n" + "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n" + "    (block entry ((p val) (lo val) (hi val))\n" + "      (= (r val) (call (sym f_leaf) p lo hi))\n" + "      (ret r))))\n");
+  const p = xaAirParseStr(src);
+  const m = (al_truthy(xaAirErrP(p)) ? null : xaAirOptHInlineMod(tail(p)));
+  const fp = ((m === null) ? null : xaAirOptStFindFn(m, "pure_caller"));
+  const ff = ((m === null) ? null : xaAirOptStFindFn(m, "ffi_caller"));
+  return (
+    al_truthy(fp)
+      ? (
+        al_truthy(ff)
+          ? (
+            al_bool((xaAirOptStCountOp(fp, "call") === 1n)) &&
+            (
+              al_bool((xaAirOptStCountOp(ff, "call") === 0n)) &&
+              al_bool((xaAirOptStCountOp(ff, "call.rt") === 1n))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls. */
 // local
 function xaAirOptStFfiMvChecks(): unknown {
@@ -1431,6 +1459,17 @@ function xaAirOptStFfiMvChecks(): unknown {
     xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "", 1n), "ffi-guards-clean-diamond"),
     xaAirOptStCheck(xaAirOptStFfiSandboxP("l.ge", "", 1n), "ffi-guards-nonnegative"),
     xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(call.rt (sym rt_sandbox_tick))", 2n), "ffi-guard-call-diamond"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(call.rt (sym rt_ffi_find_json_special) x x x)", 2n), "ffi-guard-leaf-rt-call-diamond"),
+    xaAirOptStCheck(xaAirOptGvnKeyMemP("l.load:var:0:i64:p"), "gvn-mem-l-load"),
+    xaAirOptStCheck(xaAirOptGvnKeyMemP("l.loadx:var:0:i64:p"), "gvn-mem-l-loadx"),
+    xaAirOptStCheck(xaAirOptGvnKeyMemP("l.tc.load:sandbox"), "gvn-mem-tc-load"),
+    xaAirOptStCheck(al_bool((!al_truthy(xaAirOptGvnKeyMemP("l.gt:i0:wp")))), "gvn-pure-l-gt"),
+    xaAirOptStCheck(al_bool((!al_truthy(xaAirOptGvnKeyMemP("l.and:7:wp")))), "gvn-pure-l-and"),
+    xaAirOptStCheck(al_bool((!al_truthy(xaAirOptGvnKeyMemP("l.load.imm:data:0:val:cst")))), "gvn-pure-l-load-imm"),
+    xaAirOptStCheck(xaAirOptStFfiCapIsolatedP(), "ffi-inline-cap-isolated"),
+    xaAirOptStCheck(xaAirOptHInlineLeafRtP("rt_ffi_find_json_special"), "h-inline-leaf-rt-ffi"),
+    xaAirOptStCheck(al_bool((!al_truthy(xaAirOptHInlineLeafRtP("rt_sandbox_tick")))), "h-inline-leaf-rt-not-tick"),
+    xaAirOptStCheck(al_bool((!al_truthy(xaAirOptHInlineLeafRtP("rt_b_char_code_at")))), "h-inline-leaf-rt-not-non-ffi"),
     xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2n), "ffi-guard-store-diamond"),
     xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2n), "ffi-guard-tc-store-diamond"),
     xaAirOptStCheck(xaAirOptStFfiSandboxAbnormalP(), "ffi-guard-handler-loop"),

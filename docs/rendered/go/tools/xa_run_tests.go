@@ -2792,6 +2792,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_prop_cli_test.aln",
 		"tests/exp_regex_test.aln",
 		"tests/exp_regex_redos_test.aln",
+		"tests/exp_regex_diff_test.aln",
+		"tests/exp_regex_perf_time.aln",
 		"tests/exp_deflate_test.aln",
 		"tests/exp_deflate_bomb_time.aln",
 		"tests/exp_crypto_test.aln",
@@ -2848,6 +2850,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_sketch_scale_test.aln",
 		"tests/exp_mime_test.aln",
 		"tests/exp_mime_scale_test.aln",
+		"tests/exp_cron_test.aln",
+		"tests/exp_cron_scale_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3342,6 +3346,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-mime-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"mime"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-cron-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cron"}),
 			envS,
 			wd,
 			nil,

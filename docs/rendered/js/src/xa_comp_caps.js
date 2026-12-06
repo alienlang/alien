@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 315 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 326 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,11 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -7065,6 +7070,155 @@ function xaChkTraitArgs(args, rem) {
       const _dok = xaChkDeclLoop([it]);
       return xaChkTraitArgs(tail(args), rem);
     }
+  }
+}
+
+/** Counts the `!`-prefixed effect parameters of one declaration's type-parameter list. */
+function xaGtypEvNeff(tps, n) {
+  if ((pairp(tps) === null)) {
+    return n;
+  } else {
+    return xaGtypEvNeff(tail(tps), (
+      (stringp(head(tps)) && (al_len(head(tps)) > 1n) && (al_at(head(tps), 0n) === 33n))
+        ? (n + 1n)
+        : n
+    ));
+  }
+}
+
+/**
+ * Total effect parameters across every variance declaration: each changing fixpoint pass demotes at least one of
+ * them, so this count plus one bounds `xa-gtyp-ev-fix` without ever truncating a converging iteration.
+ */
+function xaGtypEvNparams(decls, n) {
+  if ((decls === null)) {
+    return n;
+  } else {
+    return xaGtypEvNparams(tail(decls), xaGtypEvNeff(nth(1n, head(decls)), n));
+  }
+}
+
+/**
+ * Folds one normalized operand base into the exactness class of an arithmetic or comparison call: `exact` while
+ * every known operand is `i64`/`int`, `f64` while every one is `f64`, nil while none is known, and `bad` on a
+ * `num` operand or an exact-with-float mix, both of which the runtime, `alien-verify` and Lean 4 reject.
+ */
+function xaNumExactJoin(acc, t0) {
+  if (al_eq(acc, sym("bad"))) {
+    return sym("bad");
+  } else if (al_equal(t0, "num")) {
+    return sym("bad");
+  } else if ((al_equal(t0, "i64") || al_equal(t0, "int"))) {
+    if (((acc === null) || al_eq(acc, sym("exact")))) {
+      return sym("exact");
+    } else {
+      return sym("bad");
+    }
+  } else if (al_equal(t0, "f64")) {
+    if (((acc === null) || al_eq(acc, sym("f64")))) {
+      return sym("f64");
+    } else {
+      return sym("bad");
+    }
+  } else {
+    return acc;
+  }
+}
+
+/** The one diagnostic both passes raise when an arithmetic or comparison call mixes exactness. */
+function xaNumExactErr(fname, hn) {
+  throw new Error(("Type error in " + (fname + (": operands of " + (hn + " must be all exact integers or all f64")))));
+}
+
+/** Exactness class of a generic-pass builtin call's already-inferred argument types. */
+function xaGtypNumFold(args, subst, acc) {
+  if ((args === null)) {
+    return acc;
+  } else {
+    return xaGtypNumFold(tail(args), subst, xaNumExactJoin(acc, xaGtypDeref(head(args), subst)));
+  }
+}
+
+/**
+ * Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric
+ * check (`=` keeps its gradual argument contract and is held only to exactness).
+ */
+function xaGtypChkNumOps(hn, args, state, dyn) {
+  const _x = (
+    al_eq(xaGtypNumFold(args, head(dyn), null), sym("bad"))
+      ? xaNumExactErr(al_vec_ref(state, 0n), hn)
+      : true
+  );
+  if (al_equal(hn, "=")) {
+    return dyn;
+  } else {
+    return xaGtypChkNumArgs(hn, args, state, dyn);
+  }
+}
+
+/** Exactness class of a Pass A builtin call's operands, read through the generic checker's base normalization. */
+function xaTypNumFold(args, env, state, acc) {
+  if ((pairp(args) === null)) {
+    return acc;
+  } else {
+    return xaTypNumFold(tail(args), env, state, xaNumExactJoin(acc, xaGtypNormBase(xaTypInferVal(head(args), env, state))));
+  }
+}
+
+/**
+ * Expected argument type at position `idx` of a builtin call, gated by the all-operand exactness rule of the
+ * arithmetic and comparison builtins: at position 0 a `num` operand or an exact-with-float mix is rejected
+ * before any single position is checked, because the runtime traps on both.
+ */
+function xaTypBiArgk(hn, argc, args, idx, env, state) {
+  const _x = (
+    (al_equal(idx, 0n) &&
+      al_truthy(xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "=")) &&
+      al_eq(xaTypNumFold(args, env, state, null), sym("bad")))
+      ? xaNumExactErr(head(state), hn)
+      : true
+  );
+  return xaTypBuiltinArgType(hn, argc, idx);
+}
+
+/** Lowercase names of a symbol list, dropping every element that is not a symbol. */
+function xaTrLows(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrLows(tail(xs), (symbolp(head(xs)) ? cons(stringDowncase(al_str(head(xs))), acc) : acc));
+  }
+}
+
+/**
+ * Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
+ * parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+ */
+function xaTrBimplCons(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else {
+    const e = ((pairp(head(xs)) && al_truthy(xaProperListP(head(xs)))) ? xaTrLows(head(xs), null) : null);
+    return xaTrBimplCons(tail(xs), ((xaListLen(e) >= 2n) ? cons(e, acc) : acc));
+  }
+}
+
+/**
+ * Validates the optional constraint slot of a seeded `__xa_impl_meta` record, mirroring
+ * `xal-xif-impl-constraints-p` in `tools/xa_xao_linker.aln` so both ends accept the same records.
+ */
+function xaTrValidImplConsP(cs) {
+  if ((cs === null)) {
+    return true;
+  } else if ((pairp(cs) === null)) {
+    return null;
+  } else if ((pairp(head(cs)) &&
+    al_truthy(xaProperListP(head(cs))) &&
+    (xaListLen(head(cs)) >= 2n) &&
+    al_truthy(xaTrValidSupersP(head(cs))))) {
+    return xaTrValidImplConsP(tail(cs));
+  } else {
+    return null;
   }
 }
 

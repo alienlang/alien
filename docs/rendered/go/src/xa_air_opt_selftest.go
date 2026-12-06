@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1624,6 +1624,30 @@ func xaAirOptStMvInlineP(rets any, dests any, guard any, calls any) any {
 	)
 }
 
+// Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+// into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+// local
+func xaAirOptStFfiCapIsolatedP() any {
+	src := alCat("(air-module t (attrs)\n", "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n", "    (block entry ((p val) (lo val) (hi val))\n", "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))\n", "      (ret r)))\n", "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((p val) (lo val) (hi val))\n", "      (= (r val) (call (sym f_leaf) p lo hi))\n", "      (ret r)))\n", "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n", "    (block entry ((p val) (lo val) (hi val))\n", "      (= (r val) (call (sym f_leaf) p lo hi))\n", "      (ret r))))\n")
+	p := xaAirParseStr(src)
+	m := func() any { if alTruthy(xaAirErrP(p)) { return nil }; return xaAirOptHInlineMod(alTail(p)) }()
+	fp := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "pure_caller") }()
+	ff := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "ffi_caller") }()
+	return alAnd(
+		fp,
+		func() any {
+			return alAnd(
+				ff,
+				func() any {
+					return ((xaAirOptStCountOp(fp, "call") == 1) &&
+						(xaAirOptStCountOp(ff, "call") == 0) &&
+						(xaAirOptStCountOp(ff, "call.rt") == 1))
+				},
+			)
+		},
+	)
+}
+
 // Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 // local
 func xaAirOptStFfiMvChecks() any {
@@ -1635,6 +1659,29 @@ func xaAirOptStFfiMvChecks() any {
 		xaAirOptStCheck(
 			xaAirOptStFfiSandboxP("l.gt", "(call.rt (sym rt_sandbox_tick))", 2),
 			"ffi-guard-call-diamond",
+		),
+		xaAirOptStCheck(
+			xaAirOptStFfiSandboxP("l.gt", "(call.rt (sym rt_ffi_find_json_special) x x x)", 2),
+			"ffi-guard-leaf-rt-call-diamond",
+		),
+		xaAirOptStCheck(xaAirOptGvnKeyMemP("l.load:var:0:i64:p"), "gvn-mem-l-load"),
+		xaAirOptStCheck(xaAirOptGvnKeyMemP("l.loadx:var:0:i64:p"), "gvn-mem-l-loadx"),
+		xaAirOptStCheck(xaAirOptGvnKeyMemP("l.tc.load:sandbox"), "gvn-mem-tc-load"),
+		xaAirOptStCheck((!alTruthy(xaAirOptGvnKeyMemP("l.gt:i0:wp"))), "gvn-pure-l-gt"),
+		xaAirOptStCheck((!alTruthy(xaAirOptGvnKeyMemP("l.and:7:wp"))), "gvn-pure-l-and"),
+		xaAirOptStCheck(
+			(!alTruthy(xaAirOptGvnKeyMemP("l.load.imm:data:0:val:cst"))),
+			"gvn-pure-l-load-imm",
+		),
+		xaAirOptStCheck(xaAirOptStFfiCapIsolatedP(), "ffi-inline-cap-isolated"),
+		xaAirOptStCheck(xaAirOptHInlineLeafRtP("rt_ffi_find_json_special"), "h-inline-leaf-rt-ffi"),
+		xaAirOptStCheck(
+			(!alTruthy(xaAirOptHInlineLeafRtP("rt_sandbox_tick"))),
+			"h-inline-leaf-rt-not-tick",
+		),
+		xaAirOptStCheck(
+			(!alTruthy(xaAirOptHInlineLeafRtP("rt_b_char_code_at"))),
+			"h-inline-leaf-rt-not-non-ffi",
 		),
 		xaAirOptStCheck(
 			xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 9 structs | 106 effectful]
+// [Alien pure view (go) | 189 fns, 9 structs | 102 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -165,6 +165,8 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 // import acr_supervisor as sup
 
 // import acr_tls as tls
+
+// import acr_http_tls_buf
 
 // Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 // detail), and rest the bytes already buffered past them.
@@ -1592,70 +1594,16 @@ func readUntilEofLoop(fd int64, maxBody int64, timeoutMs int64, total int64, chu
 	}
 }
 
-// Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
+// Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
 // local
-// !caps: !io
-func tlsChunkDeadline(timeoutMs int64) int64 {
-	if (timeoutMs < 0) {
-		return -1
+func tlsHeaderSplit(conn tls.Tlsconnection, buf string, idx int64, maxBytes int64) TlsHdrRes {
+	if (idx > maxBytes) {
+		return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
 	} else {
-		return alWrap((sysTimeNs() + alWrap((func() any { if (timeoutMs > 86400000) { return 86400000 }; return timeoutMs }() * 1000000))))
+		after := alWrap((idx + 4))
+		blen := alLen(buf)
+		return TlsHdrOk{Conn: conn, Block: alSub(buf, 0, idx), Rest: func() any { if (after == blen) { return "" }; return alSub(buf, after, blen) }()}
 	}
-}
-
-// Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
-// local
-// !caps: !io
-func tlsChunkMsLeft(deadlineNs int64) int64 {
-	if (deadlineNs < 0) {
-		return -1
-	} else {
-		left := alWrap((deadlineNs - sysTimeNs()))
-		if (left <= 0) {
-			return 0
-		} else {
-			return alWrap((alWrap(alDiv(left, 1000000)) + 1))
-		}
-	}
-}
-
-// Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-// inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-// stream, so it must keep the reader going rather than close the request like an authenticated
-// close_notify would.
-// local
-// !caps: !io
-func tlsReadChunkLoop(conn tls.Tlsconnection, deadlineNs int64, remEmpty int64) P {
-	result := func() P {
-		rd := tls.acrTlsRead(conn, tlsChunkMsLeft(deadlineNs))
-		if (rd == nil) {
-			return nil
-		} else if alEq(alTail(rd), alSym("eof")) {
-			return alCons(alHead(rd), "")
-		} else if (!stringp(alTail(rd))) {
-			return nil
-		} else if (alLen(alTail(rd)) == 0) {
-			if (remEmpty <= 0) {
-				return nil
-			} else {
-				return tlsReadChunkLoop(alHead(rd), deadlineNs, alWrap((remEmpty - 1)))
-			}
-		} else {
-			return alCons(alHead(rd), alTail(rd))
-		}
-	}()
-	alAssert(alTruthy(pair(tls.tlsconnection, str)), "ensures")
-	return result
-}
-
-// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-// means authenticated close_notify EOF (never an empty record).
-// local
-// !caps: !io
-func tlsReadChunk(conn tls.Tlsconnection, timeoutMs int64) P {
-	result := tlsReadChunkLoop(conn, tlsChunkDeadline(timeoutMs), 16)
-	alAssert(alTruthy(pair(tls.tlsconnection, str)), "ensures")
-	return result
 }
 
 // Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
@@ -1663,37 +1611,33 @@ func tlsReadChunk(conn tls.Tlsconnection, timeoutMs int64) P {
 // !caps: !io
 func tlsReadHeaderBlock(conn tls.Tlsconnection, buf string, maxBytes int64, timeoutMs int64, scanFrom int64) TlsHdrRes {
 	blen := alLen(buf)
-	if (blen == 0) {
-		rd := tlsReadChunk(conn, timeoutMs)
-		if (rd == nil) {
-			return TlsHdrErr{Conn: conn, Tag: alSym("timeout"), Detail: "header read timeout"}
-		} else if (alLen(alTail(rd)) == 0) {
-			return TlsHdrErr{Conn: alHead(rd), Tag: alSym("eof"), Detail: "clean eof"}
-		} else {
-			return tlsReadHeaderBlock(alHead(rd), alTail(rd), maxBytes, timeoutMs, 0)
-		}
+	idx := func() any { if (blen == 0) { return -1 }; return stringFind(buf, "\r\n\r\n", scanFrom) }()
+	if (idx >= 0) {
+		return tlsHeaderSplit(conn, buf, idx, maxBytes)
+	} else if (blen >= alWrap((maxBytes + 4))) {
+		return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
 	} else {
-		idx := stringFind(buf, "\r\n\r\n", scanFrom)
-		if (idx >= 0) {
-			if (idx > maxBytes) {
-				return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
-			} else {
-				after := alWrap((idx + 4))
-				return TlsHdrOk{Conn: conn, Block: alSub(buf, 0, idx), Rest: func() any { if (after == blen) { return "" }; return alSub(buf, after, blen) }()}
-			}
-		} else if (blen >= alWrap((maxBytes + 4))) {
-			return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+		g := tlsGatherDelim(
+			conn,
+			func() any { if (blen == 0) { return nil }; return []any{buf} }(),
+			blen,
+			tlsTail(buf, 3),
+			"\r\n\r\n",
+			alWrap((maxBytes + 4)),
+			timeoutMs,
+		)
+		tag := alAt(g, 0)
+		c1 := alAt(g, 1)
+		if alEq(tag, alSym("ok")) {
+			return tlsHeaderSplit(c1, alAt(g, 2), alAt(g, 3), maxBytes)
+		} else if alEq(tag, alSym("cap")) {
+			return TlsHdrErr{Conn: c1, Tag: alSym("too-large"), Detail: "header too large"}
+		} else if alEq(tag, alSym("timeout")) {
+			return TlsHdrErr{Conn: c1, Tag: alSym("timeout"), Detail: "header read timeout"}
+		} else if (alAt(g, 3) == 0) {
+			return TlsHdrErr{Conn: c1, Tag: alSym("eof"), Detail: "clean eof"}
 		} else {
-			rd := tlsReadChunk(conn, timeoutMs)
-			if (rd == nil) {
-				return TlsHdrErr{Conn: conn, Tag: alSym("timeout"), Detail: "header read timeout"}
-			} else if (alLen(alTail(rd)) == 0) {
-				return TlsHdrErr{Conn: alHead(rd), Tag: alSym("eof-partial"), Detail: "unexpected eof in headers"}
-			} else {
-				nextBuf := alCat(buf, alTail(rd))
-				nextScan := func() any { if (blen > 3) { return alWrap((blen - 3)) }; return 0 }()
-				return tlsReadHeaderBlock(alHead(rd), nextBuf, maxBytes, timeoutMs, nextScan)
-			}
+			return TlsHdrErr{Conn: c1, Tag: alSym("eof-partial"), Detail: "unexpected eof in headers"}
 		}
 	}
 }
@@ -1740,32 +1684,46 @@ func tlsReadExactBody(conn tls.Tlsconnection, buf string, want int64, timeoutMs 
 	}
 }
 
+// Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+// local
+func tlsLineSplit(conn tls.Tlsconnection, buf string, idx int64, maxLine int64) TlsBufRes {
+	if (idx > maxLine) {
+		return TlsBufErr{Conn: conn, Detail: "line too long"}
+	} else {
+		return TlsBufOk{Conn: conn, Data: alSub(buf, 0, idx), Rest: alSub(buf, alWrap((idx + 2)), alLen(buf))}
+	}
+}
+
 // Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
 // local
 // !caps: !io
 func tlsReadLineCrlf(conn tls.Tlsconnection, buf string, maxLine int64, timeoutMs int64, scanFrom int64) TlsBufRes {
 	idx := stringFind(buf, "\r\n", scanFrom)
+	blen := alLen(buf)
 	if (idx >= 0) {
-		if (idx > maxLine) {
-			return TlsBufErr{Conn: conn, Detail: "line too long"}
-		} else {
-			return TlsBufOk{Conn: conn, Data: alSub(buf, 0, idx), Rest: alSub(buf, alWrap((idx + 2)), alLen(buf))}
-		}
+		return tlsLineSplit(conn, buf, idx, maxLine)
+	} else if (blen >= alWrap((maxLine + 2))) {
+		return TlsBufErr{Conn: conn, Detail: "line too long"}
 	} else {
-		blen := alLen(buf)
-		if (blen >= alWrap((maxLine + 2))) {
-			return TlsBufErr{Conn: conn, Detail: "line too long"}
+		g := tlsGatherDelim(
+			conn,
+			func() any { if (blen == 0) { return nil }; return []any{buf} }(),
+			blen,
+			tlsTail(buf, 1),
+			"\r\n",
+			alWrap((maxLine + 2)),
+			timeoutMs,
+		)
+		tag := alAt(g, 0)
+		c1 := alAt(g, 1)
+		if alEq(tag, alSym("ok")) {
+			return tlsLineSplit(c1, alAt(g, 2), alAt(g, 3), maxLine)
+		} else if alEq(tag, alSym("cap")) {
+			return TlsBufErr{Conn: c1, Detail: "line too long"}
+		} else if alEq(tag, alSym("timeout")) {
+			return TlsBufErr{Conn: c1, Detail: "unexpected eof or timeout reading line"}
 		} else {
-			rd := tlsReadChunk(conn, timeoutMs)
-			if (rd == nil) {
-				return TlsBufErr{Conn: conn, Detail: "unexpected eof or timeout reading line"}
-			} else if (alLen(alTail(rd)) == 0) {
-				return TlsBufErr{Conn: alHead(rd), Detail: "unexpected eof reading line"}
-			} else {
-				nextBuf := func() any { if (blen == 0) { return alTail(rd) }; return alCat(buf, alTail(rd)) }()
-				nextScan := func() any { if (blen > 1) { return alWrap((blen - 1)) }; return 0 }()
-				return tlsReadLineCrlf(alHead(rd), nextBuf, maxLine, timeoutMs, nextScan)
-			}
+			return TlsBufErr{Conn: c1, Detail: "unexpected eof reading line"}
 		}
 	}
 }

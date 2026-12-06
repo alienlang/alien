@@ -2333,20 +2333,25 @@ pub fn xa_tr_trait_meta(tlow: Val, ctx: Val) -> Val {
     }
 }
 
-/// Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
-/// contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
-/// trait another unit declares still publishes its impl in its own isolated interface pass.
-pub fn xa_tr_impl_meta(f: Val, tlow: Val, tylow: Val) -> Val {
-    let ms = (if tylow.is_none() { None } else { xa_tr_impl_meta_methods(tail(tail(f)), tlow, tylow, None) });
+/// Metadata record of one impl the unit provides, naming each method it defines under the shared mangling contract,
+/// read from the impl block itself rather than the trait table. A parameterized impl passes its type-parameter list as `bp`: its record names the target CONSTRUCTOR, lists the `__xat_bimpl_` templates and carries a fifth constraint slot, so the linker rejects two units implementing one trait for one whole constructor.
+pub fn xa_tr_impl_meta(f: Val, tlow: Val, tylow: Val, bp: Val) -> Val {
+    let ms = if tylow.is_none() {
+        None
+    } else {
+        xa_tr_impl_meta_methods((if al_truthy(&(bp)) { tail(tail(tail(f))) } else { tail(tail(f)) }), tlow, tylow, bp, None)
+    };
     if ms.is_none() {
         None
+    } else if al_truthy(&(bp)) {
+        vec![sym("__xa_impl_meta"), tlow, tylow, ms, xa_tr_bimpl_cons(bp, None)]
     } else {
         vec![sym("__xa_impl_meta"), tlow, tylow, ms]
     }
 }
 
 /// Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
-pub fn xa_tr_impl_meta_methods(ds: Val, tlow: Val, tylow: Val, acc: Val) -> Val {
+pub fn xa_tr_impl_meta_methods(ds: Val, tlow: Val, tylow: Val, bp: Val, acc: Val) -> Val {
     if pairp(ds).is_none() {
         reverse(acc)
     } else {
@@ -2360,7 +2365,21 @@ pub fn xa_tr_impl_meta_methods(ds: Val, tlow: Val, tylow: Val, acc: Val) -> Val 
         } else {
             None
         };
-        xa_tr_impl_meta_methods(tail(ds), tlow, tylow, (if nm.is_none() { acc } else { cons(vec![nm, xa_tr_impl_name(tlow, tylow, nm)], acc) }))
+        xa_tr_impl_meta_methods(tail(ds), tlow, tylow, bp, if nm.is_none() {
+            acc
+        } else {
+            cons(
+                vec![
+                    nm,
+                    if al_truthy(&(bp)) {
+                        xa_tr_bimpl_name(tlow, xa_tr_zenc(tylow), nm)
+                    } else {
+                        xa_tr_impl_name(tlow, tylow, nm)
+                    }
+                ],
+                acc
+            )
+        })
     }
 }
 
@@ -2376,11 +2395,10 @@ pub fn xa_tr_metas_loop(forms: Val, ctx: Val, acc: Val) -> Val {
             let hn = string_downcase(head(f).to_string());
             let hdr = nth(1, f);
             let hok = (pairp(hdr) && symbolp(head(hdr)));
-            let tlow = (if al_truthy(&(hok)) { string_downcase(head(hdr).to_string()) } else { None });
             if ((hn == "trait") && al_truthy(&(hok))) {
-                xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_trait_meta(tlow, ctx), acc))
-            } else if ((hn == "impl") && al_truthy(&(hok)) && pairp(tail(hdr))) {
-                xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_impl_meta(f, tlow, xa_tr_tyname(nth(1, hdr))), acc))
+                xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_trait_meta(string_downcase(head(hdr).to_string()), ctx), acc))
+            } else if (hn == "impl") {
+                xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_impl_any_meta(f, hdr), acc))
             } else {
                 xa_tr_metas_loop(tail(forms), ctx, acc)
             }
@@ -2469,11 +2487,11 @@ pub fn xa_tr_seed_methods(ms: Val, tp: Val, acc: Val) -> Val {
     }
 }
 
-/// Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
-/// name a plain type, so the mangled component is that name's own z-encoding.
+/// Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
+/// plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
 pub fn xa_tr_seed_impl(f: Val, ctx: Val) -> Val {
     let trhit = xa_avl_get(concat("t:", nth(1, f)), ctx);
-    if trhit.is_none() {
+    if (trhit.is_none() || (xa_list_len(f) == 5)) {
         ctx
     } else {
         xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(concat("i:", concat(nth(1, f), concat("|", nth(2, f)))), nth(2, f), ctx))
@@ -2636,12 +2654,20 @@ pub fn xa_tr_valid_meta_p(m: Val) -> Val {
         }
     } else if (h == "__xa_impl_meta") {
         if al_truthy(&(xa_proper_list_p(m))) {
-            if (xa_list_len(m) == 4) {
-                if al_truthy(&(xa_tr_meta_str_p(nth(1, m)))) {
-                    if al_truthy(&(xa_tr_meta_str_p(nth(2, m)))) {
-                        if pairp(nth(3, m)) {
-                            if al_truthy(&(xa_proper_list_p(nth(3, m)))) {
-                                xa_tr_valid_impl_methods_p(nth(3, m))
+            if (xa_list_len(m) >= 4) {
+                if (xa_list_len(m) <= 5) {
+                    if al_truthy(&(xa_tr_meta_str_p(nth(1, m)))) {
+                        if al_truthy(&(xa_tr_meta_str_p(nth(2, m)))) {
+                            if pairp(nth(3, m)) {
+                                if al_truthy(&(xa_proper_list_p(nth(3, m)))) {
+                                    if al_truthy(&(xa_tr_valid_impl_methods_p(nth(3, m)))) {
+                                        (if (xa_list_len(m) == 4) { true } else { xa_tr_valid_impl_cons_p(nth(4, m)) })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
