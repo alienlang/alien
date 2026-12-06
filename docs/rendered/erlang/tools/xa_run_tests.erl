@@ -2741,6 +2741,8 @@ xrt_fmt_check_bench_files() ->
         "bench/linalg_fft/run_bench.aln",
         "bench/graph_analytics/alien_arm.aln",
         "bench/graph_analytics/run.aln",
+        "bench/tensor_decomp/alien_arm.aln",
+        "bench/tensor_decomp/run.aln",
         "bench/bzip2_xz/run.aln",
         "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
@@ -3011,6 +3013,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_fft_test.aln",
         "tests/exp_linalg_test.aln",
         "tests/exp_linalg_fft_oracle_test.aln",
+        "tests/exp_tensor_decomp_test.aln",
+        "tests/exp_tensor_decomp_edge_test.aln",
+        "tests/exp_tensor_decomp_scale_test.aln",
         "tests/exp_autodiff_test.aln",
         "tests/exp_autodiff_edge_test.aln",
         "tests/exp_autodiff_review_test.aln",
@@ -3834,6 +3839,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-spectral-pde-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["spectral_pde"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-tensor-decomp-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["tensor_decomp"]),
             EnvS,
             Wd,
             nil
