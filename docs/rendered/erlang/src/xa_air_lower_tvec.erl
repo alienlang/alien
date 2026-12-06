@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7]).
+-export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7]).
 
 %% Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
 xa_air_h2l_tvec_kind_str(Ek) ->
@@ -163,7 +163,13 @@ xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl) ->
         end
     end.
 
-%% Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+%% True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
+%% lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+xa_air_h2l_tvec_bits_idx_p(Ek) ->
+    (xa_air_h2l_tvec_scale(Ek) =:= 8).
+
+%% Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read; an 8-byte lane takes
+%% `ui-op` as the tagged index bits (byte offset, scale 1), narrower lanes the untagged index.
 % local
 xa_air_h2l_tvec_load_raw(Ek, XOp, UiOp, ConstK, St) ->
     Ety = xa_air_h2l_tvec_ety(Ek),
@@ -180,7 +186,19 @@ xa_air_h2l_tvec_load_raw(Ek, XOp, UiOp, ConstK, St) ->
             xa_air_h2l_emit_fresh(
                 Ety,
                 "l.loadx",
-                [['imm-type', Ety], XOp, UiOp, ['imm-i', Sc], ['imm-i', 11]],
+                [
+                    ['imm-type', Ety],
+                    XOp,
+                    UiOp,
+                    [
+                        'imm-i',
+                        case (Sc =:= 8) of
+                            true -> 1;
+                            false -> Sc
+                        end
+                    ],
+                    ['imm-i', 11]
+                ],
                 St
             )
     end.
@@ -253,16 +271,22 @@ xa_air_h2l_tvec_ref_finish(Ek, Rtn, XOp, IOp, Er, Sblk, Jblk, Src, Dst, Facts, A
             Svr_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St6_1),
             St7_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr_1)], Src), al_cdr(Svr_1)),
             xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St7_1);
-            false -> Sxr_1 = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Er)], ['imm-i', 3]], St),
-            Bxr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Sxr_1)], ['imm-i', 3]], al_cdr(Sxr_1)),
-            Okr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Bxr)], [var, al_car(Er)]], al_cdr(Bxr)),
-            Bro = xa_air_h2l_fresh_blk(al_cdr(Okr)),
+            false -> Sxv = xa_air_h2l_fresh_val(St),
+            Ovv = xa_air_h2l_fresh_val(al_cdr(Sxv)),
+            S1 = xa_air_h2l_emit(
+                [[al_car(Sxv), "i64"], [al_car(Ovv), "b1"]],
+                "l.mul.ovf",
+                [[var, al_car(Er)], ['imm-i', 8]],
+                nil,
+                al_cdr(Ovv)
+            ),
+            Bro = xa_air_h2l_fresh_blk(S1),
             St4_1 = begin
                 _Th1 = al_cdr(Bro),
-                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Okr), al_car(Bro), nil, Sblk, nil, Src), _Th1),
+                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ovv), Sblk, nil, al_car(Bro), nil, Src), _Th1),
                 xa_air_h2l_open_blk(al_car(Bro), nil, nil, _Th2)
             end,
-            Fwr_1 = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[var, al_car(Sxr_1)]], [["tag0", true]], St4_1),
+            Fwr_1 = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[var, al_car(Sxv)]], [["tag0", true]], St4_1),
             St5_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr_1)], Src), al_cdr(Fwr_1)),
             St6_2 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St5_2),
             Svr_2 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St6_2),
@@ -348,9 +372,9 @@ xa_air_h2l_emit_tvec_ref_trap(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, D
         false -> xa_air_h2l_emit_fix_guard(IOp, Tblk, Src, St1)
     end,
     Cr = case ((ConstK =:= nil orelse ConstK =:= []) andalso (Inb =:= var)) of
-        true -> xa_air_h2l_tvec_vidx_inb(IOp, Src, St2);
+        true -> xa_air_h2l_tvec_vidx_inb(Ek, IOp, Src, St2);
         false -> case (ConstK =:= nil orelse ConstK =:= []) of
-            true -> xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St2);
+            true -> xa_air_h2l_tvec_vidx_chk(Ek, XOp, IOp, Tblk, Src, St2);
             false -> case (not al_truthy(Inb)) of
                 true -> xa_air_h2l_tvec_cidx_chk(ConstK, XOp, Tblk, Src, St2);
                 false -> case al_truthy(Known) of
@@ -390,13 +414,22 @@ xa_air_h2l_emit_tvec_ref_trap(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, D
     xa_air_h2l_tvec_ref_finish_tr(Ek, Er, Dst, Facts, Attrs, al_cdr(Er)).
 
 %% Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
-%% enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+%% enters the load block, else the `bounds` trap `tblk`. An 8-byte lane compares the tagged bits against `n << 3` and
+%% passes them on as the byte offset. Leaves no block open; returns `(load-blk index-param . st)`.
 % local
-xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St) ->
+xa_air_h2l_tvec_vidx_chk(Ek, XOp, IOp, Tblk, Src, St) ->
+    BitsP = xa_air_h2l_tvec_bits_idx_p(Ek),
     Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St),
-    Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+    Sr = case al_truthy(BitsP) of
+        true -> Wir;
+        false -> xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir))
+    end,
     Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Sr)),
-    Cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Sr)], [var, al_car(Lr)]], al_cdr(Lr)),
+    L8r = case al_truthy(BitsP) of
+        true -> xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr)], ['imm-i', 3]], al_cdr(Lr));
+        false -> Lr
+    end,
+    Cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Sr)], [var, al_car(L8r)]], al_cdr(L8r)),
     Brl = xa_air_h2l_fresh_blk(al_cdr(Cr)),
     Brn = xa_air_h2l_fresh_blk(al_cdr(Brl)),
     St1 = begin
@@ -407,21 +440,33 @@ xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St) ->
         ),
         xa_air_h2l_open_blk(al_car(Brn), nil, ["cold"], _Th2)
     end,
-    Ar = xa_air_h2l_emit_fresh("i64", "l.add", [[var, al_car(Sr)], [var, al_car(Lr)]], St1),
+    Ur = case al_truthy(BitsP) of
+        true -> xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], St1);
+        false -> al_cons(al_car(Sr), St1)
+    end,
+    Ar = xa_air_h2l_emit_fresh("i64", "l.add", [[var, al_car(Ur)], [var, al_car(Lr)]], al_cdr(Ur)),
     C2r = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Ar)], [var, al_car(Lr)]], al_cdr(Ar)),
+    Pxr = case al_truthy(BitsP) of
+        true -> xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Ar)], ['imm-i', 3]], al_cdr(C2r));
+        false -> al_cons(al_car(Ar), al_cdr(C2r))
+    end,
     St2 = xa_air_h2l_close_blk(
-        xa_air_h2l_br_term(al_car(C2r), al_car(Brl), [al_car(Ar)], Tblk, nil, Src),
-        al_cdr(C2r)
+        xa_air_h2l_br_term(al_car(C2r), al_car(Brl), [al_car(Pxr)], Tblk, nil, Src),
+        al_cdr(Pxr)
     ),
     Pr = xa_air_h2l_fresh_val(St2),
     [al_car(Brl) | al_cons(al_car(Pr), al_cdr(Pr))].
 
-%% Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
-%% block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+%% Variable fixnum index proven within `[0, count)`: enter the load block with no comparison, passing the tagged bits
+%% for an 8-byte lane (already the byte offset) or the untagged index otherwise. Leaves no block open; returns
+%% `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
 % local
-xa_air_h2l_tvec_vidx_inb(IOp, Src, St) ->
+xa_air_h2l_tvec_vidx_inb(Ek, IOp, Src, St) ->
     Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St),
-    Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+    Sr = case al_truthy(xa_air_h2l_tvec_bits_idx_p(Ek)) of
+        true -> Wir;
+        false -> xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir))
+    end,
     Brl = xa_air_h2l_fresh_blk(al_cdr(Sr)),
     St1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Brl), [al_car(Sr)], Src), al_cdr(Brl)),
     Pr = xa_air_h2l_fresh_val(St1),
@@ -486,11 +531,19 @@ xa_air_h2l_emit_tvec_ref_join(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, D
         true -> St1;
         false -> xa_air_h2l_emit_fix_guard(IOp, Sblk, Src, St1)
     end,
+    BitsP = case (ConstK =:= nil orelse ConstK =:= []) of
+        true ->
+            xa_air_h2l_tvec_bits_idx_p(Ek);
+        false -> nil
+    end,
     Uir = case (not (ConstK =:= nil orelse ConstK =:= [])) of
         true -> al_cons(['imm-i', ConstK], St2);
         false ->
             Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St2),
-            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+            Sr = case al_truthy(BitsP) of
+                true -> Wir;
+                false -> xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir))
+            end,
             al_cons([var, al_car(Sr)], al_cdr(Sr))
     end,
     UiOp = al_car(Uir),
@@ -502,7 +555,11 @@ xa_air_h2l_emit_tvec_ref_join(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, D
     St3 = case al_truthy(Bce) of
         true -> al_cdr(Uir);
         false ->
-            Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Uir)),
+            Lr0 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Uir)),
+            Lr = case al_truthy(BitsP) of
+                true -> xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Lr0)], ['imm-i', 3]], al_cdr(Lr0));
+                false -> Lr0
+            end,
             Bndr = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr)),
             Brf = xa_air_h2l_fresh_blk(al_cdr(Bndr)),
             _Th1 = al_cdr(Brf),
