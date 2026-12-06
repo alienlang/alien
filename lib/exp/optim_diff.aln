@@ -15,20 +15,34 @@
   (struct Step (alpha f64) (x f64-vec) (eval Evaluation) (derivative f64) (valid bool))
 
   ;; Stores one curvature observation, newest first in the limited-memory history.
-  (struct Correction (s f64-vec) (y f64-vec) (sy f64))
+  (struct Correction (s f64-vec) (y f64-vec) (sy f64) (initial-scale f64))
 
   (type Objective (fn (f64-vec) Evaluation))
-  (type History (vec Correction))
 
-  ;; Checks callback output shape and IEEE finiteness before taking any dot product.
+  ;; Rejects nonfinite trial coordinates before invoking a domain-sensitive callback.
+  (def- finite-lanes? ((v f64-vec) (i i64) (size i64)) -> bool
+    (if (fx= i size) t
+      (let ((x (f64-vec-ref v i)))
+        (and (f64= (f64- x x) 0.0) (finite-lanes? v (fx+ i 1) size)))))
+
+  ;; A finite SIMD sum of squares certifies every lane; overflow on finite inputs uses the scalar path.
+  (def- finite-trial? ((v f64-vec)) -> bool
+    (let ((size (f64-vec-len v)))
+      (if (and (fx>= size 16) (fx<= size 4096))
+        (let ((q (f64-vec-dot v v)))
+          (or (f64= (f64- q q) 0.0) (finite-lanes? v 0 size)))
+        (finite-lanes? v 0 size))))
+
+  ;; Checks callback output before any directional derivative or convergence comparison uses it.
   (def- valid-eval? ((e Evaluation) (d i64)) -> bool
-    (and (n/finite? (evaluation-value e)) (fx= d (f64-vec-len (evaluation-gradient e)))
-      (n/finite-vector? (evaluation-gradient e))))
+    (let ((v (evaluation-value e)) (g (evaluation-gradient e)))
+      (and (f64= (f64- v v) 0.0) (fx= d (f64-vec-len g)) (finite-trial? g))))
 
-  ;; Gets the infinity norm used for the absolute gradient convergence test.
-  (def- norm-inf ((g f64-vec) (i i64) (size i64) (best f64)) -> f64
-    (if (fx= i size) best
-      (norm-inf g (fx+ i 1) size (n/max-f best (n/abs (f64-vec-ref g i))))))
+  ;; Tests the infinity norm against the tolerance, exiting at the first unconverged lane.
+  (def- within-gradient? ((g f64-vec) (i i64) (size i64) (tol f64) (lo f64)) -> bool
+    (if (fx= i size) t
+      (let ((x (f64-vec-ref g i)))
+        (and (not (or (f64> x tol) (f64< x lo))) (within-gradient? g (fx+ i 1) size tol lo)))))
 
   ;; Checks the common budget, initial vector and convergence threshold.
   (def- initial? ((x f64-vec) (tol f64) (limit i64)) -> bool
@@ -36,7 +50,7 @@
 
   ;; Evaluates one trial without dotting an invalid or shape-changing gradient.
   (def- trial ((f Objective) (x f64-vec) (dir f64-vec) (alpha f64)) -> Step
-    (let* ((xx (f64-vec-axpy alpha dir x)) (valid (n/finite-vector? xx))
+    (let* ((xx (f64-vec-axpy alpha dir x)) (valid (finite-trial? xx))
            (e (if valid (f xx) (make-evaluation (f64/ 0.0 0.0) x)))
            (ok (and valid (valid-eval? e (f64-vec-len x))))
            (der (if ok (f64-vec-dot dir (evaluation-gradient e)) 0.0)))
@@ -85,29 +99,21 @@
         (let ((zero (make-step 0.0 x e deriv t))) (expand f dir zero zero 1.0 c2 48))
         (res/None))))
 
-  ;; Applies the older-to-newer recursion using coefficients saved in a flat workspace.
-  (def- second-pass ((r !f64-vec) (history History) (i i64) (alpha f64-vec)) -> f64-vec
-    (if (fx< i 0) r
-      (let* ((rec (at history i)) (a (f64-vec-ref alpha i))
-             (b (f64/ (f64-vec-dot (correction-y rec) r) (correction-sy rec))))
-        (second-pass (f64-vec-axpy (f64- a b) (correction-s rec) r) history (fx- i 1) alpha))))
-
-  ;; Accumulates newest-to-oldest alpha in place and uses native dots without temporary vectors.
-  (def- first-pass ((q !f64-vec) (history History) (i i64) (size i64) (alpha !f64-vec) (scale f64)) -> f64-vec
-    (if (fx= i size)
-      (let (((r !f64-vec) (f64-vec-scale q scale))) (second-pass r history (fx- i 1) alpha))
-      (let* ((rec (at history i)) (a (f64/ (f64-vec-dot (correction-s rec) q) (correction-sy rec))))
-        (first-pass (f64-vec-axpy (f64- 0.0 a) (correction-y rec) q) history (fx+ i 1) size
-          (f64-vec-set alpha i a) scale))))
+  ;; Runs newest-to-oldest on descent and oldest-to-newest on unwind, saving alpha in the frame.
+  ;; The bounded history keeps native stack depth at most 128.
+  (def- direction-pass ((q !f64-vec) (history (list Correction)) (scale f64)) -> !f64-vec
+    (if (null history) (f64-vec-scale q scale)
+      (let* ((rec (car history)) (sy (correction-sy rec)) (dx (correction-s rec)) (dy (correction-y rec))
+             (a (f64/ (f64-vec-dot dx q) sy))
+             ((r !f64-vec) (direction-pass (f64-vec-axpy (f64- 0.0 a) dy q) (cdr history) scale))
+             (b (f64/ (f64-vec-dot dy r) sy)))
+        (f64-vec-axpy (f64- a b) dx r))))
 
   ;; Starts two-loop recursion with H0 = (s'y)/(y'y) I and q = -g.
   (def- direction ((g f64-vec) (history (list Correction))) -> f64-vec
-    (if (null history) (f64-vec-scale g -1.0)
-      (let* ((rec (car history)) (y (correction-y rec))
-             (scale (f64/ (correction-sy rec) (f64-vec-dot y y)))
-             ((history-v History) (apply vec history)) (size (len history-v))
-             ((q !f64-vec) (f64-vec-scale g -1.0)) ((alpha !f64-vec) (n/fresh-f64 size)))
-        (first-pass q history-v 0 size alpha scale))))
+    (let (((q !f64-vec) (f64-vec-scale g -1.0)))
+      (if (null history) q
+        (direction-pass q history (correction-initial-scale (car history))))))
 
   ;; Retains at most the newest m curvature pairs.
   (def- recent ((xs (list Correction)) (k i64)) -> (list Correction)
@@ -116,8 +122,11 @@
   ;; Drops nonpositive or numerically unusable curvature pairs instead of corrupting H.
   (def- remember ((s f64-vec) (y f64-vec) (history (list Correction)) (mem i64)) -> (list Correction)
     (let ((sy (f64-vec-dot s y)) (yy (f64-vec-dot y y)))
-      (if (and (f64> sy 0.0) (f64> yy 0.0) (n/finite? sy) (n/finite? yy) (n/finite? (f64/ sy yy)))
-        (cons (make-correction s y sy) (recent history (fx- mem 1))) history)))
+      (if (and (f64> sy 0.0) (f64> yy 0.0) (n/finite? sy) (n/finite? yy))
+        (let ((scale (f64/ sy yy)))
+          (if (f64= (f64- scale scale) 0.0)
+            (cons (make-correction s y sy scale) (recent history (fx- mem 1))) history))
+        history)))
 
   ;; Advances the L-BFGS state from an accepted strong-Wolfe step.
   (def- lbfgs-step ((f Objective) (x f64-vec) (e Evaluation) (s Step) (history (list Correction))
@@ -131,7 +140,7 @@
                      (mem i64) (tol f64) (i i64) (limit i64)) -> (res/Result Solution str)
     (let ((g (evaluation-gradient e)))
       (cond
-        ((not (f64> (norm-inf g 0 (f64-vec-len g) 0.0) tol)) (res/Ok (make-solution x (evaluation-value e) i)))
+        ((within-gradient? g 0 (f64-vec-len g) tol (f64- 0.0 tol)) (res/Ok (make-solution x (evaluation-value e) i)))
         ((fx>= i limit) (res/Err "L-BFGS: iteration limit"))
         (t (match (line-search f x e (direction g history) 0.9)
              ((res/Some s) (lbfgs-step f x e s history mem tol i limit))
@@ -161,7 +170,7 @@
                   (i i64) (limit i64) (restarted bool)) -> (res/Result Solution str)
     (let ((g (evaluation-gradient e)))
       (cond
-        ((not (f64> (norm-inf g 0 (f64-vec-len g) 0.0) tol)) (res/Ok (make-solution x (evaluation-value e) i)))
+        ((within-gradient? g 0 (f64-vec-len g) tol (f64- 0.0 tol)) (res/Ok (make-solution x (evaluation-value e) i)))
         ((fx>= i limit) (res/Err "conjugate gradient: iteration limit"))
         (t (match (line-search f x e dir 0.4)
              ((res/None) (if restarted (res/Err "conjugate gradient: strong Wolfe line search failed")
