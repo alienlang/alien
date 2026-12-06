@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 63 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1690,11 +1690,70 @@ function xaGtypEvalDiscardArgs(args, env, kstk, state, dyn) {
 }
 
 /**
+ * `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
+ * emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+ */
+function xaGtypMfldSpec(args) {
+  if ((pairp(args) &&
+    (head(args) === null) &&
+    pairp(tail(args)) &&
+    pairp(tail(tail(args))) &&
+    (nth(2n, args) === null) &&
+    pairp(tail(tail(tail(args)))) &&
+    (tail(tail(tail(tail(args)))) === null))) {
+    const q = nth(3n, args);
+    if ((pairp(q) &&
+      al_equal(head(q), sym("quote")) &&
+      pairp(tail(q)) &&
+      pairp(nth(1n, q)) &&
+      symbolp(head(nth(1n, q))) &&
+      pairp(tail(nth(1n, q))) &&
+      stringp(nth(1n, nth(1n, q))))) {
+      return nth(1n, q);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
+ * carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
+ * value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
+ * own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+ */
+function xaGtypEvalMfld(rhs, spec, env, kstk, state, dyn) {
+  const vs = (
+    (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1n, rhs)) && (!(nth(1n, rhs) === null)))
+      ? nth(1n, rhs)
+      : null
+  );
+  const acc = al_str(head(spec));
+  const tname = nth(1n, spec);
+  const av = ((vs === null) ? null : xaGtypTryAtomVal(vs, head(env)));
+  const vt = ((av === null) ? null : xaGtypDeref(tail(av), head(dyn)));
+  const adtP = (
+    (stringp(vt) && al_equal(vt, ("struct:" + tname))) ||
+    (pairp(vt) && (al_equal(head(vt), "g") && al_equal(nth(1n, vt), tname)))
+  );
+  const shad = al_bool((!(xaAvlGet(acc, head(env)) === null)));
+  if ((al_truthy(shad) || (vs === null))) {
+    return xaGtypCont(null, env, kstk, state, dyn);
+  } else {
+    return xaGtypApplyCall(acc, [vs], [(al_truthy(adtP) ? vt : null)], env, kstk, state, dyn);
+  }
+}
+
+/**
  * Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
  * preserving parameter static types across contract snapshot wrappers.
  */
 function xaGtypEvalUniq(args, env, kstk, state, dyn) {
-  if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
+  if (al_truthy(xaGtypMfldSpec(args))) {
+    return xaGtypEvalMfld(nth(1n, args), xaGtypMfldSpec(args), env, kstk, state, dyn);
+  } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
     return xaGtypEval(nth(1n, nth(2n, args)), env, kstk, state, dyn);
   } else if ((pairp(tail(args)) &&
     pairp(tail(tail(args))) &&

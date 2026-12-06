@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1370,25 +1370,30 @@ func xaoCenvHasNonIntP(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow Xao
 	return xaoCenvHasNonIntCtxP(ks, cenv, rawtbl, shadow, intVars, nil)
 }
 
-// Return true if any concretized e-match variable mentions an `int`- or `num`-typed value.
-func xaoCenvHasNonfixTypedP(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, intVars XaoSymAnyMap) bool {
+// Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
+func xaoCenvHasNonfixTypedCtxP(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, tctx any) bool {
 	if (ks == nil) {
 		return nil
 	} else {
 		nd := alGet(rawtbl, alGet(cenv, alHead(ks)))
-		if ((!(nd == nil)) && alTruthy(xaoExprHasNonfixTypedP(xaoNdExpr(nd), intVars))) {
+		if ((!(nd == nil)) && alTruthy(xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx))) {
 			return true
 		} else {
-			return xaoCenvHasNonfixTypedP(alTail(ks), cenv, rawtbl, intVars)
+			return xaoCenvHasNonfixTypedCtxP(alTail(ks), cenv, rawtbl, shadow, intVars, tctx)
 		}
 	}
+}
+
+// Return true if any concretized e-match variable mentions an `int`- or `num`-typed value.
+func xaoCenvHasNonfixTypedP(ks any, cenv XaoSymIntMap, rawtbl XaoRawTable, intVars XaoSymAnyMap) bool {
+	return xaoCenvHasNonfixTypedCtxP(ks, cenv, rawtbl, map[any]any{}, intVars, nil)
 }
 
 // E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
 // fail-closed T11 exact-int gate in front of the i64 guard.
 func xaoMatchTypeOkCtxP(rname any, repl any, cenv XaoSymIntMap, rawtbl XaoRawTable, shadow XaoShadowSet, intVars XaoSymAnyMap, k any, tctx any) bool {
 	if ((!alTruthy(xaoExactIntSafeLawP(rname))) &&
-		alTruthy(xaoCenvHasNonfixTypedP(mapKeys(cenv), cenv, rawtbl, intVars))) {
+		alTruthy(xaoCenvHasNonfixTypedCtxP(mapKeys(cenv), cenv, rawtbl, shadow, intVars, tctx))) {
 		return nil
 	} else if (alTruthy(xaoI64LawP(rname)) &&
 		alTruthy(xaoCenvHasNonIntCtxP(mapKeys(cenv), cenv, rawtbl, shadow, intVars, tctx))) {

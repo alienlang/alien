@@ -323,11 +323,13 @@ export function xalContractCallArgs(args: unknown, paramKinds: unknown, vt: unkn
   } else if (((args === null) || (paramKinds === null))) {
     return cons(null, null);
   } else {
-    const r = xalContractTerm(head(args), vt, tsigs, tenv, head(paramKinds));
-    if (((r === null) || (!(al_truthy(xalKindBoundaryOkP(head(r), head(paramKinds), true)))))) {
+    const storage = head(paramKinds);
+    const base = xalT14ValueKind(storage);
+    const r = xalContractTerm(head(args), vt, tsigs, tenv, base);
+    if (((r === null) || (!(al_truthy(xalKindBoundaryOkP(head(r), base, true)))))) {
       return cons(null, null);
     } else {
-      return xalContractCallArgs(tail(args), tail(paramKinds), vt, tsigs, tenv, cons(tail(r), acc));
+      return xalContractCallArgs(tail(args), tail(paramKinds), vt, tsigs, tenv, cons(xalT14Pack(storage, tail(r)), acc));
     }
   }
 }

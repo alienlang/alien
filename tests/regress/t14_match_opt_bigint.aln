@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k
+;; BigInt values destructured via ADT and list match binders (monomorphic int, generic Box int, generic Box i64 from
+;; untyped wrapper, alias-shadowed tparam, and cons on list i64) compute exact results alongside monomorphic i64.
+
+(type a i64)
+
+(data MBox (MWrap (val int)))
+
+(data IBox (IWrap (val i64)))
+
+(data (GBox a) (GWrap (val a)))
+
+;; Multiply an int field destructured from a monomorphic ADT match binder.
+(def scale-mbox ((b MBox)) -> int
+  (match b
+    ((MWrap v) (* v 8))))
+
+;; Multiply an int field destructured from a generic ADT match binder.
+(def scale-gbox ((b (GBox int))) -> int
+  (match b
+    ((GWrap v) (* v 8))))
+
+;; Multiply an int field destructured from a nested generic ADT match binder.
+(def scale-nested ((bb (GBox (GBox int)))) -> int
+  (match bb
+    ((GWrap (GWrap v)) (* v 8))))
+
+;; Multiply a value destructured from a generic (GBox i64) whose runtime payload may be a BigInt from untyped code.
+(def scale-gbox-unchecked ((b (GBox i64)))
+  (match b
+    ((GWrap v) (* v 8))))
+
+;; Multiply a head element destructured from a (list i64) whose runtime element may be a BigInt from untyped code.
+(def scale-list-unchecked ((xs (list i64)))
+  (match xs
+    ((cons h _) (* h 8))
+    (_ 0)))
+
+;; Multiply a runtime-checked i64 field destructured from a monomorphic ADT match binder.
+(def scale-fix ((b IBox)) -> i64
+  (match b
+    ((IWrap v) (fx* v 8))))
+
+;; Untyped generic wrapper passing a BigInt into a statically typed (GBox i64) consumer.
+(def wrap-untyped (x)
+  (GWrap x))
+
+;; Untyped list constructor passing a BigInt into a statically typed (list i64) consumer.
+(def list-untyped (x)
+  (list x))
+
+;; Compute BigInt and fixnum results through match binders and return their sum.
+(def main () -> int
+  (let ((big 1000000000000000000000))
+    (+ (+ (scale-mbox (MWrap big)) (scale-gbox (GWrap big)))
+       (+ (+ (scale-nested (GWrap (GWrap big))) (scale-gbox-unchecked (wrap-untyped big)))
+          (+ (scale-list-unchecked (list-untyped big)) (scale-fix (IWrap 5)))))))

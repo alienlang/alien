@@ -858,7 +858,16 @@ func xalUnifyTypelist(fts any, aks any, tps any, tpEnv any, smap any, dmap any) 
 
 // Unifies one generic type expression against an inferred argument kind, extending or checking `tp-env`.
 func xalUnifyTypeTerm(ft any, argK any, tps any, tpEnv any, smap any, dmap any) any {
-	if (symbolp(ft) && (!(member(ft, tps) == nil))) {
+	if alTruthy(xalT14RefTypeP(ft)) {
+		rk := xalT14RefKind(ft, tpEnv, smap, dmap)
+		if (rk == nil) {
+			return xalUnifyTypeTerm(alHead(alTail(ft)), argK, tps, tpEnv, smap, dmap)
+		} else if alTruthy(xalKindBoundaryOkP(argK, xalT14ValueKind(rk), true)) {
+			return alCons(true, tpEnv)
+		} else {
+			return alCons(nil, nil)
+		}
+	} else if (symbolp(ft) && (!(member(ft, tps) == nil))) {
 		if alHas(tpEnv, ft) {
 			if alEqual(alGet(tpEnv, ft), argK) {
 				return alCons(true, tpEnv)
@@ -925,6 +934,7 @@ func xalTypedInferCtorArgs(args any, ftypes any, tps any, tpEnv any, vt any, tsi
 		return alCons(nil, nil)
 	} else {
 		ft := alHead(ftypes)
+		ref := func() any { if alTruthy(xalT14RefTypeP(ft)) { return xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv)) }; return nil }()
 		ek := func() any { if (symbolp(ft) && alTruthy(member(ft, tps)) && alHas(tpEnv, ft)) { return alGet(tpEnv, ft) }; return nil }()
 		ar := xalTypedExpr(alHead(args), vt, tsigs, tenv, nil, ek)
 		if (ar == nil) {
@@ -941,7 +951,7 @@ func xalTypedInferCtorArgs(args any, ftypes any, tps any, tpEnv any, vt any, tsi
 					vt,
 					tsigs,
 					tenv,
-					alCons(alTail(ar), astrs),
+					alCons(xalT14Pack(ref, alTail(ar)), astrs),
 				),
 			)
 		}
@@ -956,6 +966,7 @@ func xalContractInferCtorArgs(args any, ftypes any, tps any, tpEnv any, vt any, 
 		return alCons(nil, nil)
 	} else {
 		ft := alHead(ftypes)
+		ref := func() any { if alTruthy(xalT14RefTypeP(ft)) { return xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv)) }; return nil }()
 		ek := func() any { if (symbolp(ft) && alTruthy(member(ft, tps)) && alHas(tpEnv, ft)) { return alGet(tpEnv, ft) }; return nil }()
 		ar := xalContractTerm(alHead(args), vt, tsigs, tenv, ek)
 		if (ar == nil) {
@@ -972,7 +983,7 @@ func xalContractInferCtorArgs(args any, ftypes any, tps any, tpEnv any, vt any, 
 					vt,
 					tsigs,
 					tenv,
-					alCons(alTail(ar), astrs),
+					alCons(xalT14Pack(ref, alTail(ar)), astrs),
 				),
 			)
 		}
@@ -1397,11 +1408,20 @@ func xalTypedCallArgs(args any, paramKinds any, vt any, tsigs any, tenv any, acc
 	} else if ((args == nil) || (paramKinds == nil)) {
 		return alCons(nil, nil)
 	} else {
-		r := xalTypedExpr(alHead(args), vt, tsigs, tenv, nil, alHead(paramKinds))
-		if ((r == nil) || (!(alTruthy(xalKindBoundaryOkP(alHead(r), alHead(paramKinds), true))))) {
+		storage := alHead(paramKinds)
+		base := xalT14ValueKind(storage)
+		r := xalTypedExpr(alHead(args), vt, tsigs, tenv, nil, base)
+		if ((r == nil) || (!(alTruthy(xalKindBoundaryOkP(alHead(r), base, true))))) {
 			return alCons(nil, nil)
 		} else {
-			return xalTypedCallArgs(alTail(args), alTail(paramKinds), vt, tsigs, tenv, alCons(alTail(r), acc))
+			return xalTypedCallArgs(
+				alTail(args),
+				alTail(paramKinds),
+				vt,
+				tsigs,
+				tenv,
+				alCons(xalT14Pack(storage, alTail(r)), acc),
+			)
 		}
 	}
 }
@@ -2036,8 +2056,7 @@ func xalFilterMissingUnguarded(seen any, remCtors any, acc any) any {
 	}
 }
 
-// Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
-// binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
+// Lowers constructor fields, opening proof-carrying payloads and leaving ordinary fields unvalidated.
 func xalTypedMatchSubpats(pats any, ftypes any, tpEnv any, vt any, tenv any, acc any) any {
 	if ((pats == nil) && (ftypes == nil)) {
 		return alCons(true, []any{reverse(acc), vt})
@@ -2046,10 +2065,10 @@ func xalTypedMatchSubpats(pats any, ftypes any, tpEnv any, vt any, tenv any, acc
 	} else {
 		smap := xalTenvSmap(tenv)
 		dmap := xalTenvDmap(tenv)
-		fk := xalUtdKind(xalFieldTypeKindIn(alHead(ftypes), tpEnv, smap, dmap))
+		fk := xalFieldTypeKindIn(alHead(ftypes), tpEnv, smap, dmap)
 		return xalLetOkOr(
 			xalFailCons,
-			(pinfo(xalTypedMatchPat(alHead(pats), fk, vt, tenv, nil, nil)))(),
+			(pinfo(xalT14Subpat(alHead(pats), fk, vt, tenv)))(),
 			func() any {
 				pstr := alAt(pinfo, 0)
 				vt1 := alAt(pinfo, 1)

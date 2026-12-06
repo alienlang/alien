@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 187 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1945,10 +1945,18 @@ pub fn xan_tmap_entry(tps: Val) -> Val {
     }
 }
 
-/// Read the declared arity of a type name whose tmap entry may be a bare count or a (count . effect-flags) pair.
+/// Encode a declared `data` type's arity and effect flags with a `'data` tag so type resolution can distinguish
+/// generic ADTs from structs, containers and type aliases before `dmap` is built.
+pub fn xan_tmap_entry_data(tps: Val) -> Val {
+    vec![sym("data"), xan_proper_list_len(tps), xan_tparam_epflags(tps)]
+}
+
+/// Read the declared arity of a type name whose tmap entry may be a bare count, a pair, or a tagged data vector.
 pub fn xan_tmap_arity(tmap: Val, tn: Val) -> Val {
     let v = tmap.get(tn);
-    if pairp(v) {
+    if vecp(v) {
+        al_at(v, 1)
+    } else if pairp(v) {
         head(v)
     } else {
         v
@@ -1958,11 +1966,21 @@ pub fn xan_tmap_arity(tmap: Val, tn: Val) -> Val {
 /// Read the positional effect-binder flags of a declared type name, or nil when it binds only value parameters.
 pub fn xan_tmap_epflags(tmap: Val, tn: Val) -> Val {
     let v = tmap.get(tn);
-    if pairp(v) {
+    if vecp(v) {
+        al_at(v, 2)
+    } else if pairp(v) {
         tail(v)
     } else {
         None
     }
+}
+
+/// True when `tn` is registered in `tmap` as a declared `data` (ADT) type.
+pub fn xan_tmap_data_p(tmap: Val, tn: Val) -> Val {
+    (
+        (!tmap.is_none()) &&
+        (tmap.contains_key(tn) && (vecp(tmap.get(tn)) && al_eq(al_at(tmap.get(tn), 0), sym("data"))))
+    )
 }
 
 /// Type variable one def-header parameter binds: a bare symbol, or the head of a Wave-T9C trait-constraint

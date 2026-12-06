@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -941,6 +941,9 @@ pub fn xan_unify_one(fty0: Val, ak0: Val, tp_set: Val, bind: Val) -> Val {
             let prev = bind.get(fty);
             if al_truthy(&(xan_kind_compat_p(ak, prev))) {
                 cons(true, bind)
+            } else if (al_truthy(&(xan_t12_ref_k_p(prev))) &&
+                al_truthy(&(xan_kind_compat_p(ak, xan_t12_ref_k_base(prev))))) {
+                cons(true, bind)
             } else if (al_eq(prev, sym("empty-list")) && al_truthy(&(xan_list_kind_p(ak)))) {
                 cons(true, map_put(bind, fty, ak))
             } else if (al_eq(prev, sym("null")) &&
@@ -1806,7 +1809,11 @@ pub fn xan_vc_cond_eq_brs(brs: Val, tacc: Val, facc: Val) -> Val {
             )
         } else if (((al_eq(ka, sym("bool")) || al_eq(ka, sym("null"))) &&
                 (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")))) ||
-            (al_eq(xan_t12_sym_view(ka), sym("sym")) && al_eq(xan_t12_sym_view(kb), sym("sym")))) {
+            (al_eq(xan_t12_sym_view(ka), sym("sym")) && al_eq(xan_t12_sym_view(kb), sym("sym"))) ||
+            (al_eq(xan_t12_sym_view(xan_strip_utd(ka)), sym("sym")) &&
+                al_eq(xan_t12_sym_view(kb), sym("sym"))) ||
+            (al_eq(xan_t12_sym_view(ka), sym("sym")) &&
+                al_eq(xan_t12_sym_view(xan_strip_utd(kb)), sym("sym")))) {
             xan_vc_cond_eq_brs(tail(brs), cons(xan_st_add_teq(st0, a, v2), tacc), cons(xan_st_add_tne(st0, a, v2), facc))
         } else {
             cons(
@@ -3451,7 +3458,8 @@ pub fn xan_pats_any_wild_like_p(ps: Val, vmap: Val) -> Val {
 
 /// Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
 /// scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
-pub fn xan_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, genv: Val, from_or: Val, is_top: Val) -> Val {
+/// `trust-inv` tracks whether the scrutinee comes from a validated ADT value so variant field invariants may be assumed.
+pub fn xan_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, genv: Val, from_or: Val, is_top: Val, trust_inv: Val) -> Val {
     let u = xan_utd_p(sk0);
     let sk = xan_strip_utd(sk0);
     if (al_truthy(&(u)) &&
@@ -3558,54 +3566,79 @@ pub fn xan_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, genv: Va
     } else if (pairp(pat) && al_truthy(&(xan_proper_list_p(pat))) && symbolp(head(pat))) {
         let hd = head(pat);
         if al_eq(hd, sym("or")) {
-            xan_vc_match_or_alts(tail(pat), sv, sk0, env, vec![st], genv, None)
+            xan_vc_match_or_alts(tail(pat), sv, sk0, env, vec![st], genv, trust_inv, None)
         } else if xan_ge_vmap(genv).contains_key(hd) {
-            let vrec = xan_ge_vmap(genv).get(hd);
-            let dname = al_at(vrec, 0);
-            let fspecs = al_at(vrec, 2);
-            if (!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), dname))) {
-                cons(
-                    None,
-                    concat("ADT pattern '", hd.to_string(), "' does not match scrutinee type ", sk.to_string())
-                )
-            } else {
-                let drec = xan_ge_dmap(genv).get(dname);
-                let tp_bind = xan_bind_tparams(al_at(drec, 0), tail(tail(sk)), HashMap::new());
-                let fks_r = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_bind, None);
-                if head(fks_r).is_none() {
-                    xan_err_cat("Could not resolve ADT field types for ", hd.to_string())
-                } else {
-                    let fks = tail(fks_r);
-                    let bc = xan_vc_find_bound_ctor(sv, st);
-                    if (!bc.is_none()) {
-                        if al_eq(head(bc), hd) {
-                            xan_vc_match_subpats(tail(pat), tail(bc), fks, vec![cons(env, st)], None, genv)
-                        } else {
-                            cons(true, vec![None, vec![st]])
-                        }
-                    } else {
-                        let ar = xan_vc_alloc_adt_fields(tail(pat), fks, st, None);
-                        let fids = head(ar);
-                        let s1 = tail(ar);
-                        let cr = xan_st_app(s1, concat("ctor:", hd.to_string()), cons(sym("ctor"), hd), fids, sk);
-                        let cid = head(cr);
-                        let s2 = tail(cr);
-                        let sr_sv = xan_st_sizeof(s2, sv);
-                        let s3 = xan_vc_add_adt_sizeof_eq(head(sr_sv), fids, fks, tail(sr_sv));
-                        let m_st = xan_st_add_teq(s3, sv, cid);
-                        let f_st = xan_st_add_tne(s2, sv, cid);
-                        xan_let_ok(
-                            (mp(xan_vc_prune_states(vec![m_st], None)))(fp(xan_vc_prune_states(vec![f_st], None))),
-                            xan_vc_match_subpats(tail(pat), fids, fks, xan_vc_tag_env(env, mp, None), fp, genv)
-                        )
-                    }
-                }
-            }
+            xan_vc_match_adt_ctor(hd, tail(pat), sv, sk, env, st, genv, trust_inv)
         } else {
             xan_err_cat("Unsupported match pattern: ", hd.to_string())
         }
     } else {
         cons(None, "Unsupported match pattern")
+    }
+}
+
+/// Match an ADT constructor pattern `(hd pats...)` against scrutinee `(sv, sk)`, assuming declared and instantiated
+/// field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
+pub fn xan_vc_match_adt_ctor(hd: Val, pats: Val, sv: Val, sk: Val, env: Val, st: Val, genv: Val, trust_inv: Val) -> Val {
+    let vrec = xan_ge_vmap(genv).get(hd);
+    let dname = al_at(vrec, 0);
+    let fspecs = al_at(vrec, 2);
+    if (!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), dname))) {
+        cons(
+            None,
+            concat("ADT pattern '", hd.to_string(), "' does not match scrutinee type ", sk.to_string())
+        )
+    } else {
+        let drec = xan_ge_dmap(genv).get(dname);
+        let tp_bind = xan_bind_tparams(al_at(drec, 0), tail(tail(sk)), HashMap::new());
+        let fks_r = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_bind, None);
+        if head(fks_r).is_none() {
+            xan_err_cat("Could not resolve ADT field types for ", hd.to_string())
+        } else {
+            let fks = tail(fks_r);
+            let bc = xan_vc_find_bound_ctor(sv, st);
+            let eff_trust = (if al_truthy(&(trust_inv)) { (!(al_truthy(&(xan_t12_ev_utd_arg_p(sv, st))))) } else { None });
+            if (!bc.is_none()) {
+                if al_eq(head(bc), hd) {
+                    xan_let_ok(
+                        (msts(
+                            if al_truthy(&(eff_trust)) {
+                                xan_t12_match_field_invs(pats, fspecs, tp_bind, tail(bc), fks, vec![st], genv)
+                            } else {
+                                cons(true, vec![st])
+                            }
+                        ))(),
+                        xan_vc_match_subpats(pats, tail(bc), fks, xan_vc_tag_env(env, msts, None), None, genv, eff_trust)
+                    )
+                } else {
+                    cons(true, vec![None, vec![st]])
+                }
+            } else {
+                let ar = xan_vc_alloc_adt_fields(pats, fks, st, None);
+                let fids = head(ar);
+                let s1 = tail(ar);
+                let cr = xan_st_app(s1, concat("ctor:", hd.to_string()), cons(sym("ctor"), hd), fids, sk);
+                let cid = head(cr);
+                let s2 = tail(cr);
+                let sr_sv = xan_st_sizeof(s2, sv);
+                let s3 = xan_vc_add_adt_sizeof_eq(head(sr_sv), fids, fks, tail(sr_sv));
+                let m_st = xan_st_add_teq(s3, sv, cid);
+                let f_st = xan_st_add_tne(s2, sv, cid);
+                xan_let_ok(
+                    (mp(xan_vc_prune_states(vec![m_st], None)))(
+                        fp(xan_vc_prune_states(vec![f_st], None)),
+                        msts(
+                            if al_truthy(&(eff_trust)) {
+                                xan_t12_match_field_invs(pats, fspecs, tp_bind, fids, fks, mp, genv)
+                            } else {
+                                cons(true, mp)
+                            }
+                        )
+                    ),
+                    xan_vc_match_subpats(pats, fids, fks, xan_vc_tag_env(env, msts, None), fp, genv, eff_trust)
+                )
+            }
+        }
     }
 }
 
@@ -3666,26 +3699,32 @@ pub fn xan_vc_sum_adt_sizes(fids: Val, fks: Val, st: Val, lin_acc: Val) -> Val {
 }
 
 /// Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states.
-pub fn xan_vc_match_subpats(pats: Val, fids: Val, fks: Val, ests: Val, fsts: Val, genv: Val) -> Val {
+pub fn xan_vc_match_subpats(pats: Val, fids: Val, fks: Val, ests: Val, fsts: Val, genv: Val, trust_inv: Val) -> Val {
     if (pats.is_none() || ests.is_none()) {
         cons(true, vec![ests, fsts])
     } else {
         xan_let_ok(
-            (r(xan_vc_match_subpat_one(head(pats), head(fids), head(fks), ests, genv, None, fsts)))(),
-            xan_vc_match_subpats(tail(pats), tail(fids), tail(fks), al_at(r, 0), al_at(r, 1), genv)
+            (r(xan_vc_match_subpat_one(head(pats), head(fids), head(fks), ests, genv, trust_inv, None, fsts)))(),
+            xan_vc_match_subpats(tail(pats), tail(fids), tail(fks), al_at(r, 0), al_at(r, 1), genv, trust_inv)
         )
     }
 }
 
 /// Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
 /// The field value is bound as unvalidated (utd): `match` never checks payload types.
-pub fn xan_vc_match_subpat_one(pat: Val, fid: Val, fk: Val, ests: Val, genv: Val, macc: Val, facc: Val) -> Val {
+pub fn xan_vc_match_subpat_one(pat: Val, fid: Val, fk: Val, ests: Val, genv: Val, trust_inv: Val, macc: Val, facc: Val) -> Val {
     if ests.is_none() {
         cons(true, vec![reverse(macc), facc])
     } else {
         let es = head(ests);
         let env1 = head(es);
         let st1 = tail(es);
+        let child_trust = (if al_truthy(&(trust_inv)) { (!(al_truthy(&(xan_t12_ev_utd_arg_p(fid, st1))))) } else { None });
+        let st1_2 = if al_truthy(&(child_trust)) {
+            xan_st_add_ev_fact(st1, sym("inv-ok"), vec![fid])
+        } else {
+            st1
+        };
         let need_exp = (
             pairp(fk) &&
             (
@@ -3696,36 +3735,36 @@ pub fn xan_vc_match_subpat_one(pat: Val, fid: Val, fk: Val, ests: Val, genv: Val
         xan_let_ok(
             (er(
                 if al_truthy(&(need_exp)) {
-                    xan_vc_expand_adt_sts(fid, fk, vec![st1], genv, None)
+                    xan_vc_expand_adt_sts(fid, fk, vec![st1_2], genv, None)
                 } else {
-                    cons(true, vec![st1])
+                    cons(true, vec![st1_2])
                 }
-            ))(sr(xan_vc_match_arm_sts(pat, fid, xan_utd_kind(fk), env1, er, genv, None, None, None))),
-            xan_vc_match_subpat_one(pat, fid, fk, tail(ests), genv, xan_rev_append(al_at(sr, 0), macc), xan_rev_append(al_at(sr, 1), facc))
+            ))(sr(xan_vc_match_arm_sts(pat, fid, xan_utd_kind(fk), env1, er, genv, None, child_trust, None, None))),
+            xan_vc_match_subpat_one(pat, fid, fk, tail(ests), genv, trust_inv, xan_rev_append(al_at(sr, 0), macc), xan_rev_append(al_at(sr, 1), facc))
         )
     }
 }
 
 /// Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives.
-pub fn xan_vc_match_or_alts(alts: Val, sv: Val, sk: Val, env: Val, rem_sts: Val, genv: Val, macc: Val) -> Val {
+pub fn xan_vc_match_or_alts(alts: Val, sv: Val, sk: Val, env: Val, rem_sts: Val, genv: Val, trust_inv: Val, macc: Val) -> Val {
     if (alts.is_none() || rem_sts.is_none()) {
         cons(true, vec![reverse(macc), rem_sts])
     } else {
         xan_let_ok(
-            (r(xan_vc_match_or_step(head(alts), sv, sk, env, rem_sts, genv, None, None)))(),
-            xan_vc_match_or_alts(tail(alts), sv, sk, env, al_at(r, 1), genv, xan_rev_append(al_at(r, 0), macc))
+            (r(xan_vc_match_or_step(head(alts), sv, sk, env, rem_sts, genv, trust_inv, None, None)))(),
+            xan_vc_match_or_alts(tail(alts), sv, sk, env, al_at(r, 1), genv, trust_inv, xan_rev_append(al_at(r, 0), macc))
         )
     }
 }
 
 /// Match one (or ...) alternative pattern across all remaining unmatched states.
-pub fn xan_vc_match_or_step(pat: Val, sv: Val, sk: Val, env: Val, sts: Val, genv: Val, macc: Val, facc: Val) -> Val {
+pub fn xan_vc_match_or_step(pat: Val, sv: Val, sk: Val, env: Val, sts: Val, genv: Val, trust_inv: Val, macc: Val, facc: Val) -> Val {
     if sts.is_none() {
         cons(true, vec![reverse(macc), reverse(facc)])
     } else {
         xan_let_ok(
-            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, true, None)))(),
-            xan_vc_match_or_step(pat, sv, sk, env, tail(sts), genv, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
+            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, true, None, trust_inv)))(),
+            xan_vc_match_or_step(pat, sv, sk, env, tail(sts), genv, trust_inv, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
         )
     }
 }
@@ -4088,7 +4127,10 @@ pub fn xan_vc_retype_ctor_brs(brs: Val, exp_k: Val, genv: Val, acc: Val) -> Val 
                         let tp_e = xan_bind_tparams(al_at(drec, 0), tail(tail(ek)), HashMap::new());
                         let fkb = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_b, None);
                         let fke = xan_vc_field_kinds(fspecs, xan_ge_smap(genv), xan_ge_dmap(genv), tp_e, None);
-                        if (al_truthy(&(head(fkb))) && al_truthy(&(head(fke))) && (tail(fkb) == tail(fke))) {
+                        if (al_truthy(&(head(fkb))) &&
+                            al_truthy(&(head(fke))) &&
+                            (tail(fkb) == tail(fke)) &&
+                            (xan_t12_field_refs(fspecs, tp_b, None) == xan_t12_field_refs(fspecs, tp_e, None))) {
                             vec![rid, (if al_truthy(&(xan_utd_p(rk))) { xan_utd_kind(ek) } else { ek }), st]
                         } else {
                             b
@@ -4119,7 +4161,7 @@ pub fn xan_vc_eval_match_clauses_loop(cls: Val, sv: Val, sk: Val, env: Val, sts:
             let guard = al_at(sr, 3);
             let body = al_at(sr, 4);
             xan_let_ok(
-                (mr(xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, true, None, None)))(),
+                (mr(xan_vc_match_arm_sts(pat, sv, sk, env, sts, genv, true, (!al_truthy(&(xan_utd_p(sk)))), None, None)))(),
                 {
                     let m_ests = al_at(mr, 0);
                     let f_sts = al_at(mr, 1);
@@ -4153,13 +4195,13 @@ pub fn xan_vc_eval_match_clauses_loop(cls: Val, sv: Val, sk: Val, env: Val, sts:
 }
 
 /// Match a single clause's top-level pattern against every currently surviving fallthrough state.
-pub fn xan_vc_match_arm_sts(pat: Val, sv: Val, sk: Val, env: Val, sts: Val, genv: Val, is_top: Val, macc: Val, facc: Val) -> Val {
+pub fn xan_vc_match_arm_sts(pat: Val, sv: Val, sk: Val, env: Val, sts: Val, genv: Val, is_top: Val, trust_inv: Val, macc: Val, facc: Val) -> Val {
     if sts.is_none() {
         cons(true, vec![reverse(macc), reverse(facc)])
     } else {
         xan_let_ok(
-            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, None, is_top)))(),
-            xan_vc_match_arm_sts(pat, sv, sk, env, tail(sts), genv, is_top, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
+            (r(xan_vc_match_pat(pat, sv, sk, env, head(sts), genv, None, is_top, trust_inv)))(),
+            xan_vc_match_arm_sts(pat, sv, sk, env, tail(sts), genv, is_top, trust_inv, xan_rev_append(al_at(r, 0), macc), xan_rev_append(al_at(r, 1), facc))
         )
     }
 }
