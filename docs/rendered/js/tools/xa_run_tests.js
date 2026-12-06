@@ -2758,6 +2758,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/peg/run.aln",
     "bench/scicomp/run.aln",
     "bench/scicomp/bench_scicomp.aln",
+    "bench/fem/run.aln",
+    "bench/fem/alien.aln",
     "bench/raytrace/run.aln",
     "bench/raytrace/raytrace_alien.aln",
     "bench/vision/vision_alien.aln",
@@ -2771,7 +2773,11 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/dsp/run.aln",
     "bench/dsp/alien_arm.aln",
     "bench/prob/alien_arm.aln",
-    "bench/prob/run.aln"
+    "bench/prob/run.aln",
+    "bench/spice/alien_arm.aln",
+    "bench/spice/run.aln",
+    "bench/quant/alien_arm.aln",
+    "bench/quant/run.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2801,6 +2807,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/run_exp_fs_safe_test.aln",
     "tests/exp_bio_test.aln",
     "tests/exp_bio_edge_test.aln",
+    "tests/exp_smt_test.aln",
+    "tests/exp_smt_edge_test.aln",
     "tests/exp_bzip2_xz_test.aln",
     "tests/exp_bzip2_xz_edge_test.aln",
     "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2976,6 +2984,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_scicomp_oracle_test.aln",
     "tests/exp_scicomp_fuzz_test.aln",
     "tests/exp_scicomp_regress_test.aln",
+    "tests/exp_fem_test.aln",
+    "tests/exp_fem_edge_test.aln",
     "tests/exp_raytrace_test.aln",
     "tests/exp_raytrace_hostile_test.aln",
     "tests/exp_raytrace_regress_test.aln",
@@ -2993,7 +3003,13 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_dsp_hostile_test.aln",
     "tests/exp_dsp_oracle_test.aln",
     "tests/exp_prob_test.aln",
-    "tests/exp_prob_edge_test.aln"
+    "tests/exp_prob_edge_test.aln",
+    "tests/exp_spice_test.aln",
+    "tests/exp_spice_edge_test.aln",
+    "tests/exp_spice_review_test.aln",
+    "tests/exp_quant_test.aln",
+    "tests/exp_quant_hostile_test.aln",
+    "tests/exp_quant_regress_test.aln"
   ];
   return append(
     srcFs,
@@ -3126,6 +3142,7 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null),
     xrtCmdJob("exp-tsdb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), envS, wd, null),
     xrtCmdJob("exp-cp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cp"]), envS, wd, null),
+    xrtCmdJob("exp-smt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["smt"]), envS, wd, null),
     xrtCmdJob("exp-timeseries-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["timeseries"]), envS, wd, null),
     xrtCmdJob("exp-search-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["search"]), envS, wd, null),
     xrtCmdJob("exp-geo-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geo"]), envS, wd, null),
@@ -3143,12 +3160,16 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-http2-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http2"]), envS, wd, null),
     xrtCmdJob("exp-peg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["peg"]), envS, wd, null),
     xrtCmdJob("exp-scicomp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), envS, wd, null),
+    xrtCmdJob("exp-fem-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fem"]), envS, wd, null),
     xrtCmdJob("exp-raytrace-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), envS, wd, null),
     xrtCmdJob("exp-vision-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["vision"]), envS, wd, null),
     xrtCmdJob("exp-pathfind-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), envS, wd, null),
     xrtCmdJob("exp-cas-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cas"]), envS, wd, null),
     xrtCmdJob("exp-dsp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), envS, wd, null),
-    xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null)
+    xrtCmdJob("exp-spice-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spice"]), envS, wd, null),
+    xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
+    xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
+    xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null)
   ];
 }
 

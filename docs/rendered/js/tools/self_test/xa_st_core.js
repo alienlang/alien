@@ -1291,6 +1291,7 @@ function xatStage0VmNames() {
     "map-del",
     "map-len",
     "map-keys",
+    "map-merge",
     "mapp",
     "fx+",
     "fx-",

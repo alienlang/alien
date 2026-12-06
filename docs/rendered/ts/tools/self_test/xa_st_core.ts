@@ -1291,6 +1291,7 @@ export function xatStage0VmNames(): unknown {
     "map-del",
     "map-len",
     "map-keys",
+    "map-merge",
     "mapp",
     "fx+",
     "fx-",

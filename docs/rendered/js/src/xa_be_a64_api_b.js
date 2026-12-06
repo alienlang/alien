@@ -889,6 +889,7 @@ function xaBeA64CcswReadsFlagsP(ins) {
     case sym("csinv"):
     case sym("csneg"):
     case sym("ccmp-i"):
+    case sym("fcsel-d"):
     {
       return true;
     }

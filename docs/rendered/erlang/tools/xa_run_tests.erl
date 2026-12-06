@@ -2775,6 +2775,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
         "bench/scicomp/bench_scicomp.aln",
+        "bench/fem/run.aln",
+        "bench/fem/alien.aln",
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
@@ -2788,7 +2790,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/dsp/run.aln",
         "bench/dsp/alien_arm.aln",
         "bench/prob/alien_arm.aln",
-        "bench/prob/run.aln"
+        "bench/prob/run.aln",
+        "bench/spice/alien_arm.aln",
+        "bench/spice/run.aln",
+        "bench/quant/alien_arm.aln",
+        "bench/quant/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2818,6 +2824,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_bio_test.aln",
         "tests/exp_bio_edge_test.aln",
+        "tests/exp_smt_test.aln",
+        "tests/exp_smt_edge_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2993,6 +3001,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
         "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_fem_test.aln",
+        "tests/exp_fem_edge_test.aln",
         "tests/exp_raytrace_test.aln",
         "tests/exp_raytrace_hostile_test.aln",
         "tests/exp_raytrace_regress_test.aln",
@@ -3010,7 +3020,13 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_dsp_hostile_test.aln",
         "tests/exp_dsp_oracle_test.aln",
         "tests/exp_prob_test.aln",
-        "tests/exp_prob_edge_test.aln"
+        "tests/exp_prob_edge_test.aln",
+        "tests/exp_spice_test.aln",
+        "tests/exp_spice_edge_test.aln",
+        "tests/exp_spice_review_test.aln",
+        "tests/exp_quant_test.aln",
+        "tests/exp_quant_hostile_test.aln",
+        "tests/exp_quant_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3717,6 +3733,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-smt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["smt"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-timeseries-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["timeseries"]),
@@ -3853,6 +3877,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-fem-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fem"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-raytrace-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raytrace"]),
@@ -3893,9 +3925,33 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-spice-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["spice"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-prob-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prob"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-prob-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prob"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-quant-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["quant"]),
             EnvS,
             Wd,
             nil
