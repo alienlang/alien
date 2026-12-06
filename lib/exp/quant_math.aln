@@ -5,14 +5,23 @@
 ;;; use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.),
 ;;; so both stay below one ulp. Binary scaling uses exact power-of-two products instead of exponent-bit edits and the
 ;;; log reduction uses exact comparisons, so every result is bit-identical across -O1, -O2, GC heap sizes and the
-;;; x86-64 and AArch64 backends. Every function is total: NaN propagates and no input raises. The private qk-*
-;;; kernels keep the unboxed internal calling convention; the exported names are thin wrappers.
+;;; x86-64 and AArch64 backends. Every function is total: NaN propagates and no input raises. Exported entrypoints
+;;; inline fast paths directly so private qk-* kernels keep the unboxed internal calling convention without tail-call taint.
 (module exp.quant_math
   (export finite? abs-f min-f max-f clamp-f inf nan scale2 exp log log1p veltkamp-hi trunc-int)
 
-  ;; |x| keeping NaN.
-  (def- qk-abs ((x f64)) -> f64
-    (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Body-only inline fdlibm degree-5 Remez kernel keeping parameter occurrences in direct f64 builtin contexts.
+  (defmacro exp-kern-m (hi lo)
+    `(let* ((ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
+            (ek-p (f64+ 1.66666666666666019037e-01
+                    (f64* ek-t2 (f64+ -2.77777777770155933842e-03
+                      (f64* ek-t2 (f64+ 6.61375632143793436117e-05
+                        (f64* ek-t2 (f64+ -1.65339022054652515390e-06 (f64* ek-t2 4.13813679705723846039e-08)))))))))
+            (ek-c (f64- ek-r (f64* ek-t2 ek-p))))
+       (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* ek-r ek-c) (f64- 2.0 ek-c))) ,hi))))
+
+  ;; Body-only inline |x| keeping NaN and keeping parameter x in direct f64 builtin context.
+  (defmacro abs-m (x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64+ ,x 0.0)))
 
   ;; acc * 2^n for -1022 <= n <= 1023 and acc = 1: every partial product is an exact normal power of two.
   (def- qk-pow2 ((n i64) (acc f64)) -> f64
@@ -36,15 +45,6 @@
   (def- qk-scale2 ((y f64) (k i64)) -> f64
     (if (or (f64= y 0.0) (not (f64= (f64- y y) 0.0))) y (qk-scale2-steps y k 2)))
 
-  ;; fdlibm degree-5 Remez kernel for exp(hi - lo) on |hi - lo| <= ln2/2.
-  (def- qk-exp-kernel ((hi f64) (lo f64)) -> f64
-    (let* ((r (f64- hi lo))
-           (t2 (f64* r r))
-           (p (f64+ 1.66666666666666019037e-01 (f64* t2 (f64+ -2.77777777770155933842e-03 (f64* t2 (f64+ 6.61375632143793436117e-05
-                (f64* t2 (f64+ -1.65339022054652515390e-06 (f64* t2 4.13813679705723846039e-08)))))))))
-           (c (f64- r (f64* t2 p))))
-      (f64- 1.0 (f64- (f64- lo (f64/ (f64* r c) (f64- 2.0 c))) hi))))
-
   ;; Reduces |x| >= 0.3465 by the nearest multiple k of ln2 (two exact parts) and rescales by 2^k.
   (def- qk-exp-reduced ((x f64)) -> f64
     (cond
@@ -53,16 +53,10 @@
       ((f64< x -7.45133219101941108420e+02) 0.0)
       (t (let* ((u (f64* x 1.4426950408889634))
                 (k (if (f64< x 0.0) (f64->int (f64- u 0.5)) (f64->int (f64+ u 0.5))))
-                (dk (f64 k)))
-           (qk-scale2 (qk-exp-kernel (f64- x (f64* dk 6.93147180369123816490e-01)) (f64* dk 1.90821492927058770002e-10)) k)))))
-
-  ;; e^x to below one ulp; |x| < 0.3465 needs no reduction and never converts to an integer.
-  (def- qk-exp ((x f64)) -> f64
-    (let ((a (qk-abs x)))
-      (cond
-        ((not (f64< a 0.3465)) (qk-exp-reduced x))
-        ((f64< a 3.725290298461914e-09) (f64+ 1.0 x))
-        (t (qk-exp-kernel x 0.0)))))
+                (dk (f64 k))
+                (hi (f64- x (f64* dk 6.93147180369123816490e-01)))
+                (lo (f64* dk 1.90821492927058770002e-10)))
+           (qk-scale2 (exp-kern-m hi lo) k)))))
 
   ;; fdlibm log(1+f) kernel for m in [sqrt(2)/2, sqrt(2)) plus dk * ln2 in two exact parts.
   (def- qk-log-poly ((m f64) (dk f64)) -> f64
@@ -99,18 +93,13 @@
       ((f64= x 1.0) 0.0)
       (t (qk-log-scale x 0.0))))
 
-  ;; High half of Veltkamp's split (at most 26 significant bits, so its square is exact).
-  (def- qk-vhi ((x f64)) -> f64
-    (let ((c (f64* 134217729.0 x)))
-      (f64- c (f64- c x))))
-
   ;; Rejects NaN and both infinities with one subtraction (x - x is 0 only for finite x).
   (def finite? ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
 
-  ;; Returns |x| (NaN stays NaN).
+  ;; Returns |x| directly without inner tail-call hop (NaN stays NaN).
   (def abs-f ((x f64)) -> f64
-    (qk-abs x))
+    (if (f64< x 0.0) (f64- 0.0 x) x))
 
   ;; Picks the smaller value; the second argument wins ties and NaN comparisons.
   (def min-f ((x f64) (y f64)) -> f64
@@ -134,28 +123,41 @@
 
   ;; Multiplies y by 2^k with C ldexp rounding (exact unless the result leaves the normal range); any k is accepted.
   (def scale2 ((y f64) (k i64)) -> f64
-    (qk-scale2 y k))
+    (cond
+      ((or (f64= y 0.0) (not (f64= (f64- y y) 0.0))) y)
+      ((and (fx>= k -59) (fx<= k 59))
+       (if (fx>= k 0) (f64* y (f64 (fxshl 1 k))) (f64/ y (f64 (fxshl 1 (fx- 0 k))))))
+      (t (qk-scale2-steps y k 2))))
 
-  ;; e^x to below one ulp (0 below -745.13, +inf above 709.78, NaN propagates).
+  ;; e^x to below one ulp (0 below -745.13, +inf above 709.78, NaN propagates); fast path |x| < 0.3465 runs inline.
   (def exp ((x f64)) -> f64
-    (qk-exp x))
+    (let ((a (abs-m x)))
+      (cond
+        ((not (f64< a 0.3465)) (qk-exp-reduced x))
+        ((f64< a 3.725290298461914e-09) (f64+ 1.0 x))
+        (t (exp-kern-m x 0.0)))))
 
   ;; Natural logarithm to below one ulp: NaN or a negative input gives NaN, 0 gives -inf, +inf gives +inf.
   (def log ((x f64)) -> f64
-    (qk-log x))
+    (cond
+      ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
+      ((f64> x 1.7976931348623157e+308) x)
+      ((f64= x 1.0) 0.0)
+      (t (let ((r (qk-log-scale x 0.0))) r))))
 
   ;; Computes log(1 + x) keeping the relative accuracy of a small x via the rounded-argument correction.
   (def log1p ((x f64)) -> f64
     (let ((y (f64+ 1.0 x)))
       (cond
-        ((not (finite? x)) (if (f64> x 0.0) x (nan)))
+        ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) x (f64/ 0.0 0.0)))
         ((f64= y 1.0) x)
         ((not (f64> y 0.0)) (qk-log y))
         (t (f64* (qk-log y) (f64/ x (f64- y 1.0)))))))
 
-  ;; Returns the high half of Veltkamp's split: at most 26 significant bits, so its square is exact.
+  ;; Returns the high half of Veltkamp's split directly without inner hop: at most 26 significant bits.
   (def veltkamp-hi ((x f64)) -> f64
-    (qk-vhi x))
+    (let ((c (f64* 134217729.0 x)))
+      (f64- c (f64- c x))))
 
   ;; Truncates toward zero only after checking that x is finite and inside (lo, hi); anything else returns fallback.
   (def trunc-int ((x f64) (lo i64) (hi i64) (fallback i64)) -> i64
